@@ -22,7 +22,9 @@ text is a view of the
 frame, and `latin1`, `bytes` (lower-case hex) and a string in another
 order are written into the decode text buffer, for which the device
 declares twice its frame (DI 2.2; D-256). Not yet: the writes on the
-wire (slice f; until then `encode` refuses every write); RTU framing
+wire (slice f; until then every output is held, its commands refused
+NOT_SUPPORTED at check 3 with `HELD_UNTIL_WRITES` as the reason, DI 0.15,
+D-257, D-258; `encode` refuses every write); RTU framing
 (#106): an `rtu` or `rtu_over_tcp` channel is bound, then not run: the
 compile disables it and the driver logs `driver-channel-not-run` with the
 reason at each start (D-244, D-257).

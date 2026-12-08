@@ -358,6 +358,24 @@ TEST(Writes, ASetpointWritesItsRegistersWithTheOrdersValue) {
     EXPECT_EQ(out->on.size, 0U);
 }
 
+// Until #105's write slice every output is held (CompiledOutput::held; DI
+// 0.15, D-257, D-258): its commands are refused NOT_SUPPORTED at check 3,
+// and its write lists are still bound and checked.
+TEST(Writes, EveryOutputIsHeldUntilTheWriteSlice) {
+    const Compiled compiled = compile_ok(with_outputs(
+        point("sp", "table: holding, register: 100, type: int32", RW_KEYS) +
+            point("run", "table: coil, register: 12", RW_KEYS),
+        output("o1", "setpoint", "sp") + output("o2", "single", "run")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    ASSERT_EQ(device->outputs.size(), 2U);
+    for (const driver::CompiledOutput& each : device->outputs) {
+        EXPECT_EQ(each.held, HELD_UNTIL_WRITES) << each.name;
+        EXPECT_NE(each.held.text().find("#105"), std::string_view::npos);
+        EXPECT_EQ(each.value.size, 1U) << each.name;
+    }
+}
+
 TEST(Writes, ACoilSingleWritesOneBit) {
     const Compiled compiled = compile_ok(
         with_outputs(point("run", "table: coil, register: 12", RW_KEYS),

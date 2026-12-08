@@ -384,7 +384,7 @@ scada_test_command(modbus_sim_command scada-modbus-sim)
 scada_add_test(scada-drv-modbus-process-integration-test KIND integration
   SOURCES drv_modbus_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
-    scada::driver scada::conf scada::confstore
+    scada::driver scada::drv-modbus scada::conf scada::confstore
   ENVIRONMENT
     "SCADA_TAGD_COMMAND=${tagd_command}"
     "SCADA_DRV_MODBUS_COMMAND=${drv_modbus_command}"

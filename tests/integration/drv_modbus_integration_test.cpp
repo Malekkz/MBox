@@ -5,10 +5,12 @@
 
 #include "compile_fixture.h"
 #include "driver_fixture.h"
+#include "requester.h"
 #include "scada/common/result.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/records.h"
+#include "scada/drv_modbus/protocol.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
@@ -16,10 +18,12 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -42,6 +46,10 @@ constexpr std::int64_t SOME_TIME_MS = 1'700'000'000'000;
 constexpr std::uint64_t APPLIED = 1;
 // What the simulator holds at unit 1, holding register 1.
 constexpr std::int64_t SIM_VALUE = 42;
+// An output's mode MANUAL, and the reason NOT_SUPPORTED of a result (DI
+// 9.4: the reason in the upper 16 bits).
+constexpr std::int64_t MANUAL = 2;
+constexpr std::int32_t NOT_SUPPORTED = 24 << 16;
 
 std::string hex(const scada::tag::ConfigHash& hash) {
     constexpr std::string_view DIGITS = "0123456789abcdef";
@@ -112,8 +120,9 @@ protected:
     }
 
     // Version 1, active, with the expanded file of process drv-modbus
-    // made from `yaml`, as scada-conf writes them.
-    void activate(std::string_view yaml) {
+    // made from `yaml` and its command `sources`, as scada-conf writes them.
+    void activate(std::string_view yaml,
+                  const std::vector<std::string>& sources = {}) {
         const fs::path dir =
             store_ / "versions" / scada::confstore::version_name(1);
         fs::create_directories(dir / "expanded");
@@ -136,6 +145,13 @@ protected:
         file->process = process_;
         file->config_id = std::string(CONFIG_ID);
         file->config_hash = meta.config_hash;
+        file->sources = sources;
+        // Each output's authority entry is placed, as the writer places it.
+        for (scada::conf::OutputAuthority& authority : file->authority) {
+            authority.at.file = "drivers/modbus/c1.yaml";
+            authority.at.line = 1;
+            authority.at.column = 1;
+        }
         file->process_settings.generation_change_limit = "5s";
         file->process_settings.control_attach_grace = "60s";
         ASSERT_TRUE(scada::conf::resolve_process_settings(
@@ -152,18 +168,18 @@ protected:
     // at SIM_VALUE; its port, or 0 when it did not start.
     std::uint16_t start_modbus_sim() {
         const fs::path map = temp_dir() / "devices.txt";
+        // Holding registers 1 (SIM_VALUE) and 2 (0) of unit 1.
         std::ofstream(map) << "device gw 1\nset gw 1 holding 1 " << SIM_VALUE
-                           << "\n";
-        std::optional<ChildProcess> sim =
-            ChildProcess::start(command_from("SCADA_MODBUS_SIM_COMMAND",
-                                             {"--listen", "gw", "--map",
-                                              map.string()}));
-        if (!sim.has_value() ||
-            !sim->wait_for_output(
-                [](std::string_view out) {
-                    return out.find("ready\n") != std::string_view::npos;
-                },
-                WAIT_LIMIT)) {
+                           << " 0\n";
+        std::optional<ChildProcess> sim = ChildProcess::start(
+            command_from("SCADA_MODBUS_SIM_COMMAND",
+                         {"--listen", "gw", "--map", map.string()}));
+        if (!sim.has_value() || !sim->wait_for_output(
+                                    [](std::string_view out) {
+                                        return out.find("ready\n") !=
+                                               std::string_view::npos;
+                                    },
+                                    WAIT_LIMIT)) {
             return 0;
         }
         std::istringstream out(sim->out());
@@ -176,6 +192,9 @@ protected:
     }
 
     [[nodiscard]] const fs::path& store() const { return store_; }
+    [[nodiscard]] std::string sim_out() const {
+        return sim_.has_value() ? sim_->out() : std::string();
+    }
 
 private:
     fs::path store_;
@@ -187,8 +206,8 @@ private:
 // protocol's reason (D-244): BAD with NOT_INIT, never connected, one
 // WARNING record at the start. A stop ends it with exit 0.
 TEST_F(ModbusProcess, ATcpChannelRunsAndAnRtuChannelIsNotRun) {
-    start_tagd({{.name = "c1", .tags = {"d1.p"}},
-                {.name = "c2", .tags = {"d2.p"}}});
+    start_tagd(
+        {{.name = "c1", .tags = {"d1.p"}}, {.name = "c2", .tags = {"d2.p"}}});
     const std::uint16_t port = start_modbus_sim();
     ASSERT_NE(port, 0);
     const LocalPort unused(false);  // nothing listens: it must not connect
@@ -225,6 +244,139 @@ TEST_F(ModbusProcess, ATcpChannelRunsAndAnRtuChannelIsNotRun) {
                     R"(REASON="RTU framing is not supported by this build )"
                     R"(until #106")"))
         << driver->err();
+}
+
+// The SELECT of `value` on `target` by an operator, or with `operation`.
+scada_write_request request_of(std::uint32_t target, std::uint8_t operation,
+                               std::uint64_t value) {
+    scada_write_request request{};
+    request.target_handle = target;
+    request.operation = operation;
+    request.source = SCADA_SOURCE_OPERATOR;
+    request.value_type = SCADA_TYPE_INT64;
+    request.value = value;
+    request.user_id = 1;
+    return request;
+}
+
+// Posts `request` and returns its result. The requester attached before
+// the driver: until its library sees the driver's process up (TD 8.4), a
+// post is PEER_DOWN and nothing is queued.
+std::optional<scada_write_result> post_and_answer(
+    Requester& requester, const scada_write_request& request) {
+    constexpr std::chrono::milliseconds RESULT_WAIT{50};
+    int posted = requester.post(0, request);
+    const auto until = std::chrono::steady_clock::now() + WAIT_LIMIT;
+    while (posted == SCADA_E_PEER_DOWN &&
+           std::chrono::steady_clock::now() < until) {
+        (void)requester.result(0, RESULT_WAIT);
+        posted = requester.post(0, request);
+    }
+    if (posted != SCADA_OK) {
+        ADD_FAILURE() << "post refused: " << posted;
+        return std::nullopt;
+    }
+    return requester.result(0);
+}
+
+::testing::AssertionResult rejected_not_supported(
+    const std::optional<scada_write_result>& result) {
+    if (!result.has_value()) {
+        return ::testing::AssertionFailure() << "no result";
+    }
+    if (result->status != SCADA_RESULT_REJECTED ||
+        result->protocol_error != NOT_SUPPORTED) {
+        return ::testing::AssertionFailure()
+               << "status " << int{result->status} << ", protocol_error "
+               << result->protocol_error;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// Requests of a Modbus write function (5, 6, 15, 16) the simulator read.
+std::size_t write_requests(const std::string& out) {
+    std::size_t count = 0;
+    std::istringstream lines(out);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string kind;
+        std::string time;
+        std::string name;
+        std::string client;
+        std::string unit;
+        int function = 0;
+        if (words >> kind >> time >> name >> client >> unit >> function &&
+            kind == "request" &&
+            (function == 5 || function == 6 || function == 15 ||
+             function == 16)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// Every Modbus output is held until #105's write slice (D-257, D-258): the
+// start log lists it with the protocol's reason, a SELECT and an AUTO
+// DIRECT are refused REJECTED NOT_SUPPORTED at check 3, and nothing is
+// written.
+TEST_F(ModbusProcess, ACommandToAModbusOutputIsRefusedUntilTheWriteSlice) {
+    with_requester({.sources = {"cmd"}, .tags = {{"out1.mode", "int64"}}});
+    start_tagd({{.name = "c1", .tags = {"d1.p", "d1.level"}}});
+    const std::uint16_t port = start_modbus_sim();
+    ASSERT_NE(port, 0);
+    activate(
+        "channels:\n"
+        "  - protocol: modbus\n"
+        "    file: drivers/modbus/c1.yaml\n"
+        "    channel: { name: c1, type: tcp, host: 127.0.0.1, port: " +
+            std::to_string(port) +
+            " }\n"
+            "    devices:\n"
+            "      - name: d1\n"
+            "        unit_id: 1\n"
+            "        points:\n"
+            "          - { name: p, address: { table: holding, "
+            "register: 1, type: uint16 } }\n"
+            "          - { name: level, access: rw, storage: volatile, "
+            "address: { table: holding, register: 2, type: uint16 } }\n"
+            "outputs:\n"
+            "  - { name: out1, area: a, safe_state: { value: 0 }, kind: "
+            "setpoint, target: d1.level, no_feedback: true, sbo: true }\n",
+        {"cmd"});
+    std::unique_ptr<Requester> requester =
+        Requester::attach(base().string(), {"cmd"}, "modbus");
+    ASSERT_TRUE(requester != nullptr &&
+                requester->write_int("out1.mode", MANUAL));
+    std::optional<ChildProcess> driver =
+        start_driver({"--store", store().string()});
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    ASSERT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-running")"));
+    EXPECT_TRUE(has(driver->err(),
+                    R"(MESSAGE_ID="driver-output-held" OUTPUT="out1" )"
+                    R"(TARGET="d1.level" RULE="protocol")"))
+        << driver->err();
+    EXPECT_TRUE(has(
+        driver->err(),
+        "REASON=\"" + std::string(scada::drv_modbus::HELD_UNTIL_WRITES.text()) +
+            "\""));
+    observe();
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return good_with(value, SIM_VALUE);
+    })) << driver->err();
+    // An operator's SELECT of the sbo output, and an AUTO DIRECT, which an
+    // sbo output takes too: both reach the hold of check 3.
+    const std::uint32_t level = requester->handle("d1.level");
+    EXPECT_TRUE(rejected_not_supported(
+        post_and_answer(*requester, request_of(level, SCADA_OP_SELECT, 5))));
+    scada_write_request automatic = request_of(level, SCADA_OP_DIRECT, 5);
+    automatic.source = SCADA_SOURCE_AUTO;
+    automatic.user_id = 0;
+    EXPECT_TRUE(rejected_not_supported(post_and_answer(*requester, automatic)));
+    EXPECT_TRUE(stops_cleanly(*driver));
+    EXPECT_EQ(write_requests(sim_out()), 0U) << sim_out();
 }
 
 }  // namespace

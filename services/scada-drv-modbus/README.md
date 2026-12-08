@@ -6,7 +6,8 @@ the framework's Driver of `libscada-driver`. It runs the active version of
 the version store and follows it (configuration schemas 13.5), attached to
 the tag database of scada-tagd. Today it reads over Modbus TCP. An `rtu`
 or `rtu_over_tcp` channel is logged and not run until #106 (D-244).
-Writes come with #105's write slice.
+Writes come with #105's write slice: until then every output is held,
+and a command to it is refused NOT_SUPPORTED with nothing sent (D-258).
 
 ## Running it
 

@@ -568,7 +568,8 @@ protected:
                                         .retain_dir = nullptr,
                                         .tagd_uid = std::int64_t{::geteuid()}};
         scada_ctx* ctx = nullptr;
-        if (scada_tag_attach_opts(process_.c_str(), &options, &ctx) != SCADA_OK) {
+        if (scada_tag_attach_opts(process_.c_str(), &options, &ctx) !=
+            SCADA_OK) {
             return false;
         }
         std::uint32_t tag = SCADA_INVALID_HANDLE;
@@ -661,9 +662,9 @@ protected:
                               std::to_string(env.watchdog->count()));
         }
         std::vector<std::string> all{
-            "--base-dir", base_.string(), "--retain-dir",
-            scada::test::tagd::retain_dir_for(base_.string()), "--tagd-uid",
-            std::to_string(::geteuid())};
+            "--base-dir",   base_.string(),
+            "--retain-dir", scada::test::tagd::retain_dir_for(base_.string()),
+            "--tagd-uid",   std::to_string(::geteuid())};
         if (driver_heartbeat_ms_) {
             all.insert(all.end(), {"--heartbeat-ms", "50"});
         }
@@ -998,8 +999,8 @@ private:
         add_requester(uid, requester, owners, tags, queues);
         std::ofstream file(tag_set_path());
         file << R"({"format": 1, "heartbeat_check_ms": 50, "processes": [)"
-             << R"({"name": "tagd", "uid": )" << uid << "}, "
-             << R"({"name": ")" << process_ << R"(", "uid": )" << uid
+             << R"({"name": "tagd", "uid": )" << uid << "}, " << R"({"name": ")"
+             << process_ << R"(", "uid": )" << uid
              << R"(, "heartbeat_timeout_ms": )" << HEARTBEAT_TIMEOUT.count()
              << "}" << requester << R"(], "owners": [)" << owners
              << R"(], "queues": [)" << queues << R"(], "tags": [)" << tags
@@ -1066,11 +1067,19 @@ private:
             add_tag(tags, name, "cmd", type, false);
         }
         for (const std::string& source : requester_->sources) {
-            add_queue(queues, "cmd.test." + source, "cmd", process_,
-                      requester_->request_capacity);
-            add_queue(queues, "result.test." + source, process_, "cmd",
-                      requester_->result_capacity);
+            add_queue(queues, "cmd." + short_name() + "." + source, "cmd",
+                      process_, requester_->request_capacity);
+            add_queue(queues, "result." + short_name() + "." + source, process_,
+                      "cmd", requester_->result_capacity);
         }
+    }
+
+    // The process's short name in its queues' names (CS 12.3): `drv-test`
+    // gives `test`, `drv-modbus` gives `modbus`.
+    [[nodiscard]] std::string short_name() const {
+        constexpr std::string_view DRIVER = "drv-";
+        return process_.starts_with(DRIVER) ? process_.substr(DRIVER.size())
+                                            : process_;
     }
 
     static void add_queue(std::string& queues, const std::string& name,
@@ -1094,9 +1103,9 @@ private:
         }
         owners += owners.empty() ? R"({"name": ")" : R"(, {"name": ")";
         owners += owner;
-        owners +=
-            R"(", "process": ")" + (process.empty() ? process_ : process) +
-            R"(", "change_ring_capacity": )";
+        owners += R"(", "process": ")" +
+                  (process.empty() ? process_ : process) +
+                  R"(", "change_ring_capacity": )";
         owners += std::to_string(ring);
         owners += "}";
     }
