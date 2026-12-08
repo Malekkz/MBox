@@ -26,8 +26,10 @@ process. The executable in `services/scada-tagd` only calls it.
   `config_state` 1 through `GenerationHost::set_config` (D-232), and from
   the main loop follows `active` (`src/active_watch.h`, a copy of
   libscada-driver's D-222 watch, and a look every 5 s): a version with the
-  generation's `config_hash` is reported at once; another tag set is logged
-  and takes effect at the next start.
+  generation's `config_hash` is reported at once; another tag set is a
+  generation change by `GenerationHost::change` (D-228): the new generation
+  and its `config_id` with `config_state` 1, or, if it is refused or fails,
+  the old generation kept and the new `config_id` with `config_state` 2.
 - In one loop, every `heartbeat_check_ms` (250 ms by default): writes the
   heartbeat of `proc.tagd`, sets and clears the `down` flag of every
   process, removes entries that do not belong in the generation directory
@@ -188,6 +190,8 @@ the text:
 | `process up` | `3e293a9e793b4fa08fafb02b5f16ae7f` |
 | `process restarted` | `f35dfeb8e8124cc88b219cabf6947b00` |
 | `process not attached` | `0f57ce3d6dbc4891abd0e55e240f04f9` |
+| `the tag set of the active version is refused; the generation is kept` | `0f17a441e3574a45914be43960941ea8` |
+| `the generation change failed; the generation is kept` | `42bd877293a343c29d82226082247f73` |
 | `audit records left unconsumed in a removed generation`, `records left unconsumed in a removed generation` | `42c8e35948cb467eb6d894d3bb0476a8` |
 | `heartbeat late` | `31aad0d613b645d39a83e7978c4531ec` |
 | `heartbeat late before this check` | `c4de2438d3574ca38f45771de9254e3a` |

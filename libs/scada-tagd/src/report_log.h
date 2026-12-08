@@ -40,6 +40,14 @@ inline constexpr std::string_view MESSAGE_ID_QUEUE_RECREATED =
 // A queue's `write_seq` fell in the same file (decision D-51).
 inline constexpr std::string_view MESSAGE_ID_QUEUE_WRITE_SEQ_FELL =
     "d673f795274a49d1882153ae03003b15";
+// The tag set of a new active version is refused while a generation runs
+// (configuration schemas 13.5 G2; decision D-228).
+inline constexpr std::string_view MESSAGE_ID_GENERATION_CHANGE_REFUSED =
+    "0f17a441e3574a45914be43960941ea8";
+// The generation change failed for a fault of the unit while a generation
+// runs; the generation is kept (the lead's ruling on D-228).
+inline constexpr std::string_view MESSAGE_ID_GENERATION_CHANGE_FAILED =
+    "42bd877293a343c29d82226082247f73";
 inline constexpr std::string_view MESSAGE_ID_PROCESS_NOT_ATTACHED =
     "0f57ce3d6dbc4891abd0e55e240f04f9";
 inline constexpr std::string_view MESSAGE_ID_RECORDS_UNCONSUMED =

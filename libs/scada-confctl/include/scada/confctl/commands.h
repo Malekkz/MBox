@@ -25,10 +25,7 @@ inline constexpr int EXIT_FAILED = 1;
 // without --confirm.
 inline constexpr int EXIT_REFUSED = 2;
 // A commit stands, `active` names it, and not every running service
-// applied it within 30 s (the review of slice 102d, Q1). A commit that
-// changes the tag set ends so in this build: it takes effect when
-// `scada-tagd` next starts, until 102g-2 changes the generation at run time
-// (D-210, D-227).
+// applied it within 30 s (the review of slice 102d, Q1; D-210).
 inline constexpr int EXIT_INCOMPLETE = 3;
 
 enum class ConfigCommand : unsigned char {

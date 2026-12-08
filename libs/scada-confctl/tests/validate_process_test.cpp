@@ -407,9 +407,8 @@ TEST_F(CommitProcess, ACommitStandsAndEndsIncomplete) {
     EXPECT_EQ(version.meta.checked[1].protocol, "modbus");
     EXPECT_EQ(version.meta.checked[0].build, build.value());
     EXPECT_EQ(version.meta.checked[1].build, build.value());
-    EXPECT_NE(said().find("active as version 1; the running services do not "
-                          "apply it now; it takes effect when scada-tagd "
-                          "next starts"),
+    EXPECT_NE(said().find("active as version 1; not every running service "
+                          "reported it applied within 30 s"),
               std::string::npos)
         << said();
     EXPECT_NE(said().find("Ctrl-C is safe"), std::string::npos) << said();
@@ -1626,6 +1625,7 @@ protected:
     }
 
     [[nodiscard]] test::tagd::RunningTagd& tagd() { return tagd_.running(); }
+    [[nodiscard]] RealTagd& real_tagd() { return tagd_; }
 
 private:
     RealTagd tagd_;
@@ -1657,6 +1657,55 @@ TEST_F(CommitWithTagd, AReloadWithARealScadaTagdIsApplied) {
     EXPECT_NE(said().find(R"("outcome":"applied")"), std::string::npos)
         << said();
     EXPECT_NE(said().find(R"("kind":"reload")"), std::string::npos) << said();
+}
+
+// A commit that changes the tag set is a generation change that a real
+// scada-tagd makes while it runs (13.5 G2, D-228): applied, exit 0, not
+// incomplete. A heartbeat check of another length changes the tag set.
+TEST_F(CommitWithTagd, ATagSetChangeWithARealScadaTagdIsApplied) {
+    const conf::Files first{{"system.yaml", std::string(conf::SYSTEM)}};
+    ASSERT_EQ(stage_and_commit(first, true, "ana: first", /*json=*/true),
+              EXIT_OK)
+        << said();
+    EXPECT_TRUE(test::tagd::receives(tagd().listener, "READY=1"));
+    const std::string first_hash = active().meta.config_hash;
+
+    const std::string faster =
+        std::string(conf::SYSTEM) + "data_plane: { heartbeat_check_ms: 200 }\n";
+    ASSERT_EQ(stage_and_commit({{"system.yaml", faster}}, true, "ana: faster",
+                               /*json=*/true),
+              EXIT_OK)
+        << said();
+    EXPECT_NE(active().meta.config_hash, first_hash);
+    EXPECT_NE(said().find(R"("outcome":"applied")"), std::string::npos)
+        << said();
+    EXPECT_NE(said().find(R"("kind":"restart")"), std::string::npos) << said();
+    EXPECT_TRUE(test::tagd::logs(tagd(), "generation changed"));
+}
+
+// A tag set the running scada-tagd refuses (it names another user for
+// scada-tagd): scada-tagd keeps its generation and reports state 2, the
+// command switches `active` back and reports the apply failed (13.5, G2
+// refused).
+TEST_F(CommitWithTagd, ATagSetARealScadaTagdRefusesIsSwitchedBack) {
+    const conf::Files first{{"system.yaml", std::string(conf::SYSTEM)}};
+    ASSERT_EQ(stage_and_commit(first, true, "ana: first"), EXIT_OK) << said();
+    EXPECT_TRUE(test::tagd::receives(tagd().listener, "READY=1"));
+
+    real_tagd().set_tagd_uid(context(), real_tagd().uid() + 1);
+    std::string renamed(conf::SYSTEM);
+    const std::string_view old_name = "Test unit";
+    renamed.replace(renamed.find(old_name), old_name.size(), "Other unit");
+    EXPECT_EQ(stage_and_commit({{"system.yaml", renamed}}, true, "ana: two",
+                               /*json=*/true),
+              EXIT_FAILED)
+        << said();
+    real_tagd().set_tagd_uid(context(), real_tagd().uid());
+    EXPECT_NE(said().find(R"("outcome":"failed")"), std::string::npos)
+        << said();
+    EXPECT_EQ(active().number, 1U);
+    EXPECT_TRUE(test::tagd::logs(tagd(), "is refused; the generation is kept"));
+    EXPECT_FALSE(fs::exists(real_tagd().refused()));
 }
 
 // `--observe` at boot with the real scada-tagd (13.5, "G2 refused with no
