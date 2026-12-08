@@ -7328,7 +7328,7 @@ Reason: a cancelled run tested nothing, and a red check from it says nothing abo
 
 Shown on this change's own runs (PR #356, head 67961801):
 1. An edit run cancelled by a second edit 1 s later, run 48178094446: `events` cancelled; `check` and `perf` cancelled under their template names, with no red `check` or `perf`. The second edit's run, 48178100066: `events` succeeded with `run=false`, and the aggregates were skipped under their template names.
-2. The code run, 48178064385: `events` succeeded, and `perf` ran and gated, green after all four shares. The same run's `check` failed, because the push of 204c014a cancelled its tidy shares (`check (tidy): cancelled`): the behaviour of the consequence below, seen live.
+2. The code run, 48178064385: `events` succeeded, and `perf` ran and gated, green after all four shares. The same run's `check` failed, because the push of 204c014a cancelled its tidy share 1 while shares 2 to 6 passed (`check (tidy): cancelled`): the behaviour of the consequence below, seen live.
 3. A failed `events`, run 48178128213, dispatched on a scratch branch whose `events` step exits 1 (never merged; this session cannot delete branches, so it waits for a person to delete it): `check` and `perf` ran and failed, while every other job was skipped.
 
 Consequences: a run cancelled by a newer push still fails the aggregates of the older commit whenever its `events` had finished, since only a cancelled `events` skips them. That commit is superseded, and its own code run decides nothing. The README's "Pipeline" section states the rule.
