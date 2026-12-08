@@ -1,0 +1,60 @@
+{
+"format":"scada-expanded",
+"format_version":"1",
+"writer":"*",
+"process":"drv-modbus",
+"config_id":"67e55995cc10ee95f981de1607cdb6c7fa44ac19485fac0fc56c2fbc9602c2a0",
+"config_hash":null,
+"secrets":[],
+"counts":["98","421","7","45"],
+"files":["drivers/modbus/c1.yaml"],
+"instances":[],
+"fail_safe":[],
+"authority":[],
+"sources":["cmd"],
+"process_settings":{"generation_change_limit":"5s","control_attach_grace":"60s","cpus":[]},
+"root":[
+"mf0:1.1",
+"nP1.1 channels",
+[
+"s2.3",
+[
+"m2.5",
+"nP2.5 protocol",
+"nPv2.15 modbus",
+"nP3.5 file",
+"nPv3.11 drivers/modbus/c1.yaml",
+"nP4.5 channel",
+[
+"m4.14",
+"nP4.16 name",
+"nPv4.22 c1",
+"nP4.26 type",
+"nPv4.32 tcp",
+"nP4.37 host",
+"nPv4.43 192.0.2.1"
+],
+"nP5.5 devices",
+[
+"s6.7",
+[
+"m6.9",
+"nP6.9 name",
+"nPv6.15 d1",
+"nP7.9 unit_id",
+"nPv7.18 1",
+"nP8.9 points",
+[
+"s9.9",
+["m9.11","nP9.13 name","nPv9.19 sa","nP9.23 address",["m9.32","nP9.34 table","nPv9.41 holding","nP9.50 register","nPv9.60 0","nP9.63 type","nPv9.69 string","nP9.77 length","nPv9.85 16"]],
+["m10.11","nP10.13 name","nPv10.19 su","nP10.23 address",["m10.32","nP10.34 table","nPv10.41 holding","nP10.50 register","nPv10.60 8","nP10.63 type","nPv10.69 string","nP10.77 length","nPv10.85 5","nP10.88 encoding","nPv10.98 utf8"]],
+["m11.11","nP11.13 name","nPv11.19 sl","nP11.23 address",["m11.32","nP11.34 table","nPv11.41 holding","nP11.50 register","nPv11.60 20","nP11.64 type","nPv11.70 string","nP11.78 length","nPv11.86 8","nP11.89 encoding","nPv11.99 latin1","nP11.107 byte_order","nPv11.119 little"]],
+["m12.11","nP12.13 name","nPv12.19 sw","nP12.23 address",["m12.32","nP12.34 table","nPv12.41 input","nP12.48 register","nPv12.58 0","nP12.61 type","nPv12.67 string","nP12.75 length","nPv12.83 6","nP12.86 word_order","nPv12.98 little"]],
+["m13.11","nP13.13 name","nPv13.19 by","nP13.23 address",["m13.32","nP13.34 table","nPv13.41 input","nP13.48 register","nPv13.58 10","nP13.62 type","nPv13.68 bytes","nP13.75 length","nPv13.83 240"]]
+]
+]
+]
+]
+]
+]
+}

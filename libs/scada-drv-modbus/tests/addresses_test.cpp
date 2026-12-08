@@ -8,6 +8,7 @@
 #include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
 #include "scada/drv_modbus/binding.h"
+#include "scada/tag/types.h"
 
 #include <gtest/gtest.h>
 
@@ -184,11 +185,59 @@ TEST(Types, AKeyOfAnotherTypeIsRefused) {
         << joined(compiled.errors);
 }
 
-TEST(Types, StringsAreRefusedByName) {
+// `string` and `bytes` (CS A.2; D-256): `length` bytes in the registers
+// they fill, a raw STRING; `ascii` by default.
+TEST(Strings, ALengthTakesTheRegistersItFills) {
+    const Compiled compiled = compile_ok(one_device(
+        point("s", "table: holding, register: 10, type: string, length: 5") +
+        point("b", "table: input, register: 0, type: bytes, length: 4") +
+        point("l",
+              "table: holding, register: 20, type: string, length: 2, "
+              "encoding: latin1")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(point_of(*device, 0).count, 3);
+    EXPECT_EQ(point_of(*device, 0).length, 5);
+    EXPECT_EQ(point_of(*device, 0).type, RawType::STRING);
+    EXPECT_EQ(point_of(*device, 0).encoding, Encoding::ASCII);
+    EXPECT_EQ(device->points[0].rules.raw_kind, driver::RawKind::STRING);
+    EXPECT_EQ(device->points[0].rules.tag_type, tag::TagType::STRING);
+    EXPECT_EQ(point_of(*device, 1).type, RawType::BYTES);
+    EXPECT_EQ(point_of(*device, 1).count, 2);
+    EXPECT_EQ(point_of(*device, 2).encoding, Encoding::LATIN1);
+}
+
+TEST(Strings, TheirKeysAreChecked) {
+    for (const std::string_view address :
+         {"table: holding, register: 0, type: string",
+          "table: holding, register: 0, type: string, length: 0",
+          "table: holding, register: 0, type: string, length: 257",
+          "table: holding, register: 0, type: string, length: 2, encoding: "
+          "utf16",
+          "table: holding, register: 0, type: bytes, length: 2, encoding: "
+          "ascii",
+          "table: holding, register: 0, type: uint16, length: 2",
+          "table: holding, register: 0, type: uint16, encoding: ascii",
+          "table: coil, register: 0, length: 2",
+          "table: holding, register: 0, type: string, length: 2, bit: 1",
+          "table: holding, parts: [ { register: 1 } ], type: string, length: "
+          "2"}) {
+        const Compiled compiled =
+            compile_modbus(one_device(point("s", address)));
+        EXPECT_FALSE(compiled.status.ok()) << address;
+        EXPECT_TRUE(has_error(compiled, "CF-641", "") ||
+                    has_error(compiled, "CF-642", ""))
+            << address << ": " << joined(compiled.errors);
+    }
+}
+
+// A string is one value (CS A.4): one that no request of the device can
+// read, 256 bytes in 128 registers against 125, is CF-650.
+TEST(Strings, AStringNoRequestCanReadIsCf650) {
     const Compiled compiled = compile_modbus(one_device(
-        point("s", "table: holding, register: 1, type: string, length: 4")));
+        point("s", "table: holding, register: 0, type: string, length: 256")));
     EXPECT_FALSE(compiled.status.ok());
-    EXPECT_TRUE(has_error(compiled, "CF-641", "not bound by this driver yet"))
+    EXPECT_TRUE(has_error(compiled, "CF-650", "point s"))
         << joined(compiled.errors);
 }
 
@@ -434,6 +483,8 @@ TEST(Writes, AValueOfSeveralPlacesOrOfATimeTypeIsCF652) {
         {"table: holding, register: 10, type: datetime, fields: [year, month, "
          "day]",
          "setpoint", "", "a value of this raw type"},
+        {"table: holding, register: 10, type: string, length: 4", "setpoint",
+         "", "a value of this raw type"},
         {"on: { table: holding, register: 60, bit: 4 }, off: { table: "
          "holding, register: 60, bit: 5 }",
          "double", "kind: double_point, ", "a double point of several places"},

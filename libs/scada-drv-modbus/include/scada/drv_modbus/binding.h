@@ -77,8 +77,7 @@ struct ModbusDevice final : driver::ProtocolData {
     BitOrder bit_order = BitOrder::NONE;
 };
 
-// A point's raw type (CS A.2). `string` and `bytes` are bound in a later
-// slice (D-242).
+// A point's raw type (CS A.2).
 enum class RawType : std::uint8_t {
     BOOL = 1,
     INT8,
@@ -94,7 +93,16 @@ enum class RawType : std::uint8_t {
     MOD10K,
     EPOCH,
     DATETIME,
+    STRING,  // `string`: text in `encoding`, padding stripped (D-256)
+    BYTES,   // `bytes`: every byte shown as hex, as text (D-256)
 };
+
+// A `string`'s encoding (CS A.2): `ascii` and `utf8` as they stand,
+// `latin1` converted to UTF-8.
+enum class Encoding : std::uint8_t { ASCII = 1, UTF8, LATIN1 };
+
+// The most bytes of a `string` or `bytes` value (CS A.2 `length`).
+inline constexpr std::uint16_t MAX_STRING_BYTES = 256;
 
 // The fields of a `datetime` value (CS A.2), one register each.
 enum class DateField : std::uint8_t {
@@ -159,6 +167,10 @@ struct ModbusPoint final : driver::ProtocolData {
     // `datetime`: the field of each register, from `address` on.
     std::array<DateField, MAX_DATE_FIELDS> fields{};
     std::uint8_t field_count = 0;
+    // `string` and `bytes`: the value's bytes (`length`), in `count`
+    // registers, and a string's encoding.
+    std::uint16_t length = 0;
+    Encoding encoding = Encoding::ASCII;
     // `write.function` (CS A.5): 5, 6, 15 or 16; 0 for `auto`.
     std::uint8_t write_function = 0;
 };

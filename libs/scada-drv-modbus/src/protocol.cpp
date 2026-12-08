@@ -26,7 +26,9 @@
 #include <limits>
 #include <new>
 #include <numeric>
+#include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace scada::drv_modbus {
@@ -73,6 +75,16 @@ constexpr std::int64_t NS_PER_MS = 1'000'000;
 // to 1970-01-01 (days_from_civil).
 constexpr std::int64_t DAYS_PER_ERA = 146'097;
 constexpr std::int64_t DAYS_TO_1970 = 719'468;
+constexpr std::byte ASCII_HIGH{0x80};
+constexpr std::byte NUL{0};
+constexpr std::byte SPACE{' '};
+constexpr unsigned UTF8_LEAD = 0xC0U;
+constexpr unsigned UTF8_CONTINUATION = 0x80U;
+constexpr unsigned UTF8_SIX_BITS = 0x3FU;
+constexpr unsigned UTF8_SHIFT = 6U;
+constexpr unsigned NIBBLE_BITS = 4U;
+constexpr unsigned NIBBLE_MASK = 0x0FU;
+constexpr std::string_view HEX_DIGITS = "0123456789abcdef";
 constexpr std::int64_t LEAP_FEBRUARY = 29;
 
 // What `encode` records in the attempt for `frame_state` and `decode`
@@ -383,6 +395,128 @@ SCADA_RT driver::RawSample datetime_value(std::span<const std::byte> data,
             (seconds * NS_PER_S) + (field_of(DateField::MS) * NS_PER_MS)});
 }
 
+// --- string and bytes (CS A.2; D-256) --------------------------------------
+
+// True when a string's registers are not in the protocol's order, so its
+// bytes are no view of the answer.
+SCADA_RT constexpr bool reordered(const ModbusPoint& point) noexcept {
+    return point.byte_order == Order::LITTLE ||
+           (point.word_order == Order::LITTLE && point.count > 1);
+}
+
+// The value's `length` bytes: a view of the answer's data when its
+// registers are in the protocol's order, else copied into `room` in
+// `word_order` and `byte_order`.
+SCADA_RT std::span<const std::byte> string_bytes(
+    std::span<const std::byte> data, std::uint64_t first,
+    const ModbusPoint& point,
+    std::span<std::byte, MAX_STRING_BYTES + 1> room) noexcept {
+    const std::size_t offset = 2 * (point.address - first);
+    if (!reordered(point)) {
+        return data.subspan(offset, point.length);
+    }
+    for (std::size_t part = 0; part < point.count; ++part) {
+        const std::size_t slot =
+            point.word_order == Order::LITTLE ? point.count - 1 - part : part;
+        const std::uint64_t unit =
+            unit_at(data, first, std::uint64_t{point.address} + slot, point);
+        room[2 * part] = static_cast<std::byte>(unit >> BYTE_BITS);
+        room[(2 * part) + 1] = static_cast<std::byte>(unit & BYTE_MASK);
+    }
+    return std::span<const std::byte>(room).first(point.length);
+}
+
+// A string's text: up to its first NUL, trailing spaces stripped (CS A.2:
+// the padding; D-256).
+SCADA_RT std::span<const std::byte> unpadded(
+    std::span<const std::byte> bytes) noexcept {
+    std::size_t end = 0;
+    while (end < bytes.size() && bytes[end] != NUL) {
+        ++end;
+    }
+    while (end > 0 && bytes[end - 1] == SPACE) {
+        --end;
+    }
+    return bytes.first(end);
+}
+
+// `text` into the sink's text buffer (DI 2.2), as is or, with `latin1`,
+// converted to UTF-8; nothing when the buffer has no room for it.
+SCADA_RT std::optional<std::span<const std::byte>> into_buffer(
+    std::span<const std::byte> text, bool latin1,
+    driver::SampleSink& out) noexcept {
+    const std::span<std::byte> room = out.text_buffer();
+    std::size_t used = 0;
+    for (const std::byte each : text) {
+        const bool high = latin1 && (each & ASCII_HIGH) != std::byte{0};
+        if (used + (high ? 2 : 1) > room.size()) {
+            return std::nullopt;
+        }
+        if (high) {
+            const auto code = std::to_integer<unsigned>(each);
+            room[used++] =
+                static_cast<std::byte>(UTF8_LEAD | (code >> UTF8_SHIFT));
+            room[used++] = static_cast<std::byte>(UTF8_CONTINUATION |
+                                                  (code & UTF8_SIX_BITS));
+        } else {
+            room[used++] = each;
+        }
+    }
+    out.text_used(used);
+    return std::span<const std::byte>(room).first(used);
+}
+
+// `bytes` as lower-case hex, two digits a byte, in the text buffer.
+SCADA_RT std::optional<std::span<const std::byte>> as_hex(
+    std::span<const std::byte> bytes, driver::SampleSink& out) noexcept {
+    const std::span<std::byte> room = out.text_buffer();
+    if (room.size() < 2 * bytes.size()) {
+        return std::nullopt;
+    }
+    std::size_t used = 0;
+    for (const std::byte each : bytes) {
+        const auto code = std::to_integer<unsigned>(each);
+        room[used++] = static_cast<std::byte>(HEX_DIGITS[code >> NIBBLE_BITS]);
+        room[used++] = static_cast<std::byte>(HEX_DIGITS[code & NIBBLE_MASK]);
+    }
+    out.text_used(used);
+    return std::span<const std::byte>(room).first(used);
+}
+
+// The sample of a `string` or `bytes` point (CS A.2; D-256). Its text is a
+// view of the answer when it needs no change, else written into the text
+// buffer (DI 2.2). An `ascii` byte above 127, or text the buffer cannot
+// hold, is DEVICE_INVALID with OUT_OF_RANGE; `utf8` is checked by the
+// framework.
+SCADA_RT driver::RawSample string_value(std::span<const std::byte> data,
+                                        std::uint64_t first,
+                                        const ModbusPoint& point,
+                                        driver::SampleSink& out) noexcept {
+    std::array<std::byte, MAX_STRING_BYTES + 1> room{};
+    const std::span<const std::byte> bytes =
+        string_bytes(data, first, point, room);
+    std::optional<std::span<const std::byte>> text;
+    if (point.type == RawType::BYTES) {
+        text = as_hex(bytes, out);
+    } else {
+        const std::span<const std::byte> unpadded_text = unpadded(bytes);
+        if (point.encoding == Encoding::ASCII &&
+            std::ranges::any_of(unpadded_text, [](std::byte each) {
+                return (each & ASCII_HIGH) != std::byte{0};
+            })) {
+            return out_of_range();
+        }
+        text = point.encoding == Encoding::LATIN1 || reordered(point)
+                   ? into_buffer(unpadded_text,
+                                 point.encoding == Encoding::LATIN1, out)
+                   : std::optional(unpadded_text);
+    }
+    if (!text) {
+        return out_of_range();
+    }
+    return value(driver::raw_string(*text));
+}
+
 // A double point of places (CS A.2): on × 2 + off, 3 when the fault is set.
 SCADA_RT driver::RawSample double_point_value(
     std::span<const std::byte> data, std::uint64_t first,
@@ -412,7 +546,8 @@ SCADA_RT driver::RawSample double_point_value(
 SCADA_RT driver::RawSample sample_of(std::span<const std::byte> data,
                                      std::uint64_t first,
                                      const ModbusPoint& point,
-                                     const driver::PointRules& rules) noexcept {
+                                     const driver::PointRules& rules,
+                                     driver::SampleSink& out) noexcept {
     if (point.places > 0) {
         return double_point_value(data, first, point);
     }
@@ -420,6 +555,9 @@ SCADA_RT driver::RawSample sample_of(std::span<const std::byte> data,
         return value(driver::raw_bool(bit_at(data, point.address - first)));
     }
     switch (point.type) {
+        case RawType::STRING:
+        case RawType::BYTES:
+            return string_value(data, first, point, out);
         case RawType::MOD10K:
             return mod10k_value(data, first, point);
         case RawType::EPOCH:
@@ -476,8 +614,8 @@ SCADA_RT DecodeResult deliver(const driver::CompiledDevice& device,
         if (!inside(request, point)) {
             return DecodeResult{.kind = DecodeResult::Kind::BROKEN};
         }
-        (void)out.add(index,
-                      sample_of(data, request.first, point, compiled.rules));
+        (void)out.add(
+            index, sample_of(data, request.first, point, compiled.rules, out));
     }
     return DecodeResult{.kind = DecodeResult::Kind::SAMPLES};
 }
@@ -608,10 +746,25 @@ driver::DeviceCaps ModbusProtocol::device_caps(
         units =
             std::max<std::uint64_t>(binding.max_registers, binding.max_bits);
     }
-    return driver::DeviceCaps{.max_read_units = units,
-                              .max_write_units = MAX_WRITE_REGISTERS,
-                              .max_frame_bytes = MAX_TCP_FRAME_BYTES,
-                              .max_decoded_text_bytes = 0};
+    // Text that is no view of the frame (`latin1`, `bytes` as hex, a
+    // string in another order) takes at most two bytes a byte of the
+    // answer: such a device declares twice its frame, so its channel has a
+    // decode text buffer (DI 2.2, 2.8; D-256).
+    const bool converts = std::ranges::any_of(
+        device.points, [](const driver::CompiledPoint& point) {
+            const auto* binding =
+                dynamic_cast<const ModbusPoint*>(point.protocol.get());
+            return binding != nullptr &&
+                   (binding->type == RawType::BYTES ||
+                    (binding->type == RawType::STRING &&
+                     (binding->encoding == Encoding::LATIN1 ||
+                      reordered(*binding))));
+        });
+    return driver::DeviceCaps{
+        .max_read_units = units,
+        .max_write_units = MAX_WRITE_REGISTERS,
+        .max_frame_bytes = MAX_TCP_FRAME_BYTES,
+        .max_decoded_text_bytes = converts ? 2 * MAX_TCP_FRAME_BYTES : 0};
 }
 
 driver::PointCaps ModbusProtocol::point_caps(
