@@ -6833,6 +6833,11 @@ Decision:
 
 Consequences: unit tests `Writes.EveryOutputIsHeldUntilTheWriteSlice` (both outputs held with the reason, their write lists still bound), `Process.*` (the name, the options, the usage errors, `--help` without a store, a transport only for `tcp`); process test `ModbusProcess.ATcpChannelRunsAndAnRtuChannelIsNotRun`: scada-tagd, scada-modbus-sim and scada-drv-modbus on a store with a `tcp` and an `rtu_over_tcp` channel. The `tcp` point reads the simulator's value GOOD. The RTU channel's point is BAD with NOT_INIT, its `state`, `connects` and `refused_connects` 0, and its record names `#106`. `config_id` and `config_state` 1 are written, READY is sent, and SIGTERM ends it with exit 0. Process test `ModbusProcess.ACommandToAModbusOutputIsRefusedUntilTheWriteSlice`: the start log's `driver-output-held` names out1 with RULE `protocol` and the reason; an operator's SELECT and an AUTO DIRECT are refused REJECTED NOT_SUPPORTED; the simulator reads no request of function 5, 6, 15 or 16. The fixture's requester queues and `Requester::attach` take the driver's short name (CS 12.3: `test`, `modbus`). The `install-layout` test checks the unit's `ExecStart` and each drop-in's lines.
 
+Extended by slice e-2b (#105):
+- **`run_process`.** The body of scada-drv-modbus's `main` moves into libscada-drv-modbus as `run_process(argv, before_run)`; `main` only hands it the command line. `before_run` is a test build's hook, called right before the Driver runs.
+- **A counted build.** `scada-drv-modbus-counted` (libs/scada-drv-modbus/tests) is scada-drv-modbus with the counting operator new of D-240. That allocator moves out of `drv_test_counted_main.cpp` into `counting_allocator.cpp`, an object library that both counted builds link, so the replacement is in each program. It prints `scada-drv-modbus-counted: large allocations <n>, largest <bytes>`; `scada-drv-modbus-counted-link-test` runs it with `--help` and checks the line. It is a link test only: `--help` returns before the Driver runs, so nothing is counted; the memory gate's runs count a real start and generation changes. It is for the memory gate's runs against scada-drv-modbus, which wait for a ruling on the one-arena five-changes gate (#105): there scada-drv-modbus showed one step of about 128 KiB of heap and VmPeak at a random later change in some runs, then none, while scada-drv-test stayed flat.
+- **The drop-in reaches the unit** (D-263's last step). `install-layout` applies systemd's rule for unit names with dashes (systemd.unit(5)): each installed `scada-drv-<protocol>.service` must take `scada-drv-.service.d/environment.conf` among its prefix drop-ins, and at least one such unit must be installed. It fails on a tree without a driver unit and on one without the drop-in: `install-layout-rejects-no-driver-unit` and `install-layout-rejects-drivers-dropin-removed`, from two modes the reject harness gains, `REMOVE` (a file removed) and `DROP_UNIT` (a unit left out of the list). `systemctl cat` and `show` refuse `--root`, and `systemd-analyze cat-config` does not apply the prefix rule, so no tool shows the merged unit of a staged tree.
+- **A generation change of two channels.** `ModbusProcess.AGenerationChangeOfTwoChannelsRunsTheNewGeneration`: scada-tagd starts again on a tag set with one tag more, version 2 made active first; the driver changes over, both channels read the simulator again under version 2, and a stop ends it with exit 0. The test waits for the driver's `driver-running` before the change: the workers publish values before the start ends, and a generation that retires before it is the start's own retire path (`driver-start-retired`), not a generation change. Without that wait it failed 2 of 20 runs during a rebuild, when scada-tagd restarted inside the start. With it, it passed 20 of 20 runs on an idle machine, 20 of 20 with every CPU busy, and 30 of 30 during a full rebuild. Before #324's fix (PR 327, D-260) such a change aborted the driver. The fixture's `activate` writes any version and replaces `active` by a rename, and the simulator starts with any listeners.
 ## D-258: An output its protocol cannot write yet is held: refused at check 3, never written (#105, W1, DI 0.15)
 
 Date: 2026-12-08
@@ -6936,6 +6941,65 @@ Change to change catches these leaks. Against the start it cannot, because the s
 Consequences:
 - `run_changes` starts and ends with an empty change store. An earlier test's damaged version 3 (a directory where the expanded file goes) would refuse its version 3. Its versions 5 and 6 would outlive it into a later test's store.
 - With a mutant that keeps 2 MiB mapped at each detach, the test fails at changes 2 to 5: VmPeak 278,072, 280,120, 282,168, 284,216 and 286,264 KiB.
+
+## D-262: GenerationHost start and change without memory (#331)
+Date: 2026-12-08
+Phase / issue: 2, #331; follows D-228
+Status: decided
+
+Context: `GenerationHost::start` and `change` allocate as they build a generation: names, notes, the description of the tag set, the lists of a directory. A `std::bad_alloc` from any of them left the library. That is against section 7 of the coding standard. It could also leave a half-built generation directory, or end the process from a `noexcept` function that allocates (`remove_stale_temporaries`).
+
+Decision:
+- **Before the switch of `current`**, out of memory is an error like any other. `start` and `change` return RESOURCE_EXHAUSTED, and the generation being built is removed. A failed `change` leaves the host and its generation unchanged (D-228).
+- **The work that can run out of memory comes before the switch.** The description of the tag set, and the mapping of the header that is set RETIRING, are made before the new generation is created.
+- **After the switch nothing fails.** Setting the old generation RETIRING takes no memory. A note that cannot be had is dropped.
+- **The retain watches after the switch** (the review of PR 343) are three steps, each handled on its own, so that one that runs out of memory does not skip the others:
+  - watching the new generation;
+  - watching the retired one;
+  - loading the values on file.
+
+  A step that fails for want of memory is kept in fixed fields of the host, which allocate nothing: a flag for the first and the third, and four slots for retired generations. It is counted, and tried again at the start of each `check` until it succeeds. The counts are not logged yet: a log record for them would be a new record of the tag database contract, which waits on the product owner (the review of PR 343, item 2). Until then the note of the change says so, when it can be had. A new generation that cannot be watched is first dropped from the keeper, so that the retired one is not also watched as current.
+- **The loss window that remains.** It runs from the change until the first `check` whose retry succeeds, normally one check period, or longer while memory stays short.
+  - Values a process writes in the new generation in that window are on disk only once the watch is made. A power loss inside the window loses them, as a power loss before the first retain write of a generation always does.
+  - A retired generation whose watch is still pending is not finished or removed until the watch is made, so its processes' last values reach the FINAL file late, not never.
+  - If all four slots are taken, a further retired generation is counted and left for the next start, which finishes and removes it (`finish_now`). Its values written after the last retain write are lost on a power loss before that start.
+- **A `start` that fails after its switch** leaves a whole generation that `current` names. The next start reuses it.
+- **The public `start` and `change` catch `std::bad_alloc`** as the last line, so no exception leaves the library.
+- **`check` too** (the review of PR 343). Out of memory it returns a report with only `out_of_memory` and the retain watch counts set. What it left undone, the next check does:
+  - A process's `down` flag moves only after its change is in the report. A check that stops there leaves the flag, and the next check finds the change again.
+  - The retain keeper hands an owner's file to the writer before it marks the owner written. A check that stops there leaves the owner due, and a later check writes it. Before, the owner was marked written first, and its values were not written again until one changed.
+  - Reading the boot id for a retain stamp allocates nothing; before, a `noexcept` function made a string there.
+- **The counts** of retain watches that failed, and of those that could not be kept for a retry, are in `CheckReport` (`retain_watch_failures`, `retain_watch_failures_lost`).
+- **`flush_retained`, the clean stop's write, makes the pending watches first.** A stop before the first check after such a change then writes the new generation's values too.
+- **Two retries have no test that fails without them:**
+  - Dropping the new generation from the keeper when its watch fails (`forget_current`). Every write path makes the pending watches before it writes (`check`, `flush_retained`), so a retired generation is never written as current, and no file of the new generation can exist before that. The drop only keeps a failed watch from leaving the old generation as current.
+  - Loading after a retried watch. With one owner the keeper already holds every value, and the whole scada-tag suite passes with no load at a change at all. The case where it matters, a tag that moves to another owner at a live change, loses the value whatever the memory (#344). Its test waits on that fix.
+- **`remove_generation` allocates nothing through operator new.** It reads the names straight from the directory stream, so the cleanup works when memory is gone. The C library's directory stream still takes memory from `malloc`. If that fails, the directory stays, and the next start sweeps it, as it does any half-built generation (section 3.3).
+- **`remove_stale_temporaries`**, which is `noexcept`, leaves the files when it has no memory for the directory list.
+
+Test: `scada-tag-host-alloc-test` is a program whose `operator new` throws at the Nth allocation of the test's thread. It sweeps N from 0 until a call no longer reaches the fault. It does this in two modes:
+- that allocation only, a passing shortage;
+- that one and every later one, memory gone.
+
+At every N it checks:
+- no exception leaves the call;
+- the result is ok or RESOURCE_EXHAUSTED;
+- a failed `start` leaves nothing, or `current` and a whole `gen-1`;
+- a failed `change` leaves `current` at `gen-1` and nothing of `gen-2`;
+- after the fault, the next `start` or `change`, with memory, succeeds.
+
+Each sweep must also meet failures on both sides of the switch. `HostAllocRetain.*` sweeps a change while a process writes a RETAIN tag, then writes again in the retired generation and leaves it. After the checks that follow:
+- the retired generation must be removed;
+- the FINAL file must hold the last value;
+- a value the process then writes in the new generation must reach its file.
+
+The same is swept with a second change before any check, so that pending retries pass to the next host. Further sweeps:
+- a clean stop before any check after the change must write the value the process wrote in the new generation;
+- a fault inside `check`: nothing may leave it, and the value must still reach the disk. Without the separate handling it fails: a fault inside the watch of the new generation skipped the retired one, which was never finished. The test runs in every build but the fuzz one. Under AddressSanitizer, `alloc_dealloc_mismatch` is off for it alone, because its operator new takes from malloc. Without this change all four tests fail. The first allocation already escapes as `std::bad_alloc`, and with the fix only in `generation_host.cpp` the process ends in `remove_stale_temporaries`.
+
+Reason: the lead's ruling on #331 was to catch at the boundary or not allocate, and to remove whatever is partly created. Catching only at the boundary was not enough. A failure after the switch would have left `change` reporting an error for a generation that `current` already names, so the steps after the switch were made not to fail.
+
+Consequences: threads the host starts are outside the test. They allocate on their own, and the calls under test do not wait for an allocation of theirs.
 
 ## D-263: A driver's malloc arenas at a generation change (#329)
 Date: 2026-12-08
@@ -7204,6 +7268,50 @@ Every diagnostic is unchanged:
 Reason: the lead's ruling on #342, which was to take the speed-ups that help production first and measure each. They do not reach the 30 s target: tsan time falls more slowly than the instruction count, and what is left is spread over every stage. The split that reaches it is the second part.
 
 Consequences: `count_points` (tests, `expanded_text.h`) counts the points of an expanded tree; `point_limit_count` uses it.
+
+## D-270: The perf gate in two shares per architecture (#347)
+Date: 2026-12-08
+Phase / issue: 2, #347; follows D-57 and D-264
+Status: accepted for review (the lead's approval of the #347 plan)
+
+Context: the perf jobs took 21–25 min against their `timeout-minutes: 30`, and PR 332's x86-64 perf job was cancelled at 30 min after all its tests had passed. Step times from CI:
+
+| Head | x86-64 build | x86-64 tests | ARM64 build | ARM64 tests |
+|---|---|---|---|---|
+| 597f558 | 535 s | 599 s | 339 s | 637 s |
+| 9938d67 | 784 s | 822 s | 545 s | 785 s |
+| d59c24b | 837 s | 914 s | 555 s | 773 s |
+
+Two things made the time:
+- **The build was the whole tree:** 596 compile units, though the perf tests need 249.
+- **The 33 perf tests ran one after another.** On d59c24b x86-64 they took 913 s, of which:
+  - `ValidationChildEveryBudget.IsAccepted`: 303 s;
+  - `scada-driver-compile-memory-perf-test`: 337 s, over about 25 cases of 10–40 s;
+  - `ValidationChildMostAcceptedText`: 76 s;
+  - every other test 44 s or less.
+
+`ValidationChildEveryBudget` is by design the worst case of every budget in one accepted tree (D-205), so making it cheaper would loosen what it asserts.
+
+Decision:
+- **Two shares per architecture.** Each is a job `perf (<arch>, share K of 2)`:
+  - share 1: the validation child's memory tests (11 CTest tests, about 430 s on that runner);
+  - share 2: every other perf test (22 tests, about 480 s).
+- **Each share builds only what its tests run,** the target `scada-perf-share-K`: 123 compile units for share 1 and 228 for share 2, against 596. `scada_add_test(KIND perf)` records each perf test's target in its share (`PERF_SHARE`, 2 if not given), with the targets its `add_dependencies` name. `scada_perf_share` does the same for the three perf tests registered by hand: the two seqlock bench runs and `ReferenceReload`.
+- **Every perf test carries exactly one label `perf-share-K`,** and each job runs `ctest --preset perf -L '^perf-share-K$'`. Before its tests, each job runs `tools/check/perf_shares.py verify`, which fails closed:
+  - a perf test with no share label or two fails it;
+  - so does a share label outside 1 to 2 or on a test that is not `perf`;
+  - so does a share that selects no test.
+- **The job `perf`** passes only if every share job passed on both architectures. A failed, cancelled or skipped share fails it, as the job `check` does for tidy.
+
+Coverage: the set of perf tests is unchanged. `ctest -N -L perf` lists the same 33 tests before and after, and `perf_shares.py list` puts each in exactly one share. No test, limit, timeout or assertion changed.
+
+Reason: the lead's approval of the plan on #347. Shares give room for the runners' spread (up to 1.65 times, D-264), and the perf-only build removes the half of the build the gate does not use. Raising the time limit would have hidden the growth, and the gates keep growing.
+
+Consequences:
+- A pull request runs four perf jobs instead of two. The CPU time is about the same, since each job builds less; the set-up is repeated.
+- A new perf test goes to share 2 unless its `scada_add_test` names another. A perf test registered without `scada_add_test` must call `scada_perf_share`, or `verify` fails the job.
+- If a share comes near its limit, the next step is a third share. `scada-driver-compile-memory-perf-test` would be the first candidate.
+- Each share's times from this pull request's own run are in the pull request.
 
 ## D-272: The fail-safe table in the scan cycle, and fail-safe write budgets (#287, slice c2)
 Date: 2026-12-08

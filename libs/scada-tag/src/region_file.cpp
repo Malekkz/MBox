@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -83,10 +84,14 @@ bool header_matches(const RegionHeader& header,
 
 }  // namespace
 
+Fd open_at(int dir_fd, const char* name, int flags, mode_t mode) noexcept {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    return Fd(::openat(dir_fd, name, flags, mode));
+}
+
 Fd open_at(int dir_fd, const std::string& name, int flags,
            mode_t mode) noexcept {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
-    return Fd(::openat(dir_fd, name.c_str(), flags, mode));
+    return open_at(dir_fd, name.c_str(), flags, mode);
 }
 
 std::string errno_text(int error) {
@@ -570,13 +575,18 @@ Result<OpenedRegion> open_region(int dir_fd, std::string_view name,
 
 void remove_stale_temporaries(int dir_fd, std::string_view name,
                               std::uint32_t uid) noexcept {
-    std::string ignored;
-    const Result<std::vector<std::string>> entries =
-        list_directory(dir_fd, ignored);
-    if (!entries.ok()) {
+    // Out of memory the files stay, as on any other error (#331).
+    std::optional<Result<std::vector<std::string>>> entries;
+    try {
+        std::string ignored;
+        entries.emplace(list_directory(dir_fd, ignored));
+    } catch (const std::bad_alloc&) {
         return;
     }
-    for (const std::string& entry : entries.value()) {
+    if (!entries->ok()) {
+        return;
+    }
+    for (const std::string& entry : entries->value()) {
         if (!is_temporary_name_of(entry, name)) {
             continue;
         }
@@ -620,22 +630,65 @@ bool has_live_process(int base_fd, const std::string& name) {
     });
 }
 
-bool remove_generation(int base_fd, const std::string& name) {
+namespace {
+
+// The passes over a generation directory remove_generation makes: whether
+// readdir returns an entry of a directory that changed since the stream
+// was opened is unspecified, so it reads again until a pass removes
+// nothing. A generation directory has no subdirectories of its own.
+constexpr int REMOVE_PASSES = 4;
+
+// Removes what is in the directory open as `dir_fd`, reading the names
+// straight from the stream: no allocation through operator new, so that
+// the cleanup of a generation whose build ran out of memory works (#331,
+// D-262). False if the directory could not be read.
+bool remove_entries(int dir_fd) noexcept {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    const int copy = ::openat(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (copy < 0) {
+        return false;
+    }
+    DIR* const opened = ::fdopendir(copy);
+    if (opened == nullptr) {
+        const Fd unused(copy);  // not taken over: closed here
+        return false;
+    }
+    const std::unique_ptr<DIR, DirCloser> stream(opened);
+    for (int pass = 0; pass < REMOVE_PASSES; ++pass) {
+        bool removed = false;
+        ::rewinddir(stream.get());
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): the stream belongs to this call alone; readdir is safe on separate streams
+        for (const dirent* entry = ::readdir(stream.get()); entry != nullptr;
+             // NOLINTNEXTLINE(concurrency-mt-unsafe): as above
+             entry = ::readdir(stream.get())) {
+            // d_name is the one C array of the interface; it is NUL-terminated.
+            const char* const entry_name = std::data(
+                entry
+                    ->d_name);  // NOLINT(cppcoreguidelines-pro-bounds-array-to-pointer-decay): NUL-terminated by the operating system
+            const std::string_view view(entry_name);
+            if (view == "." || view == "..") {
+                continue;
+            }
+            if (::unlinkat(dir_fd, entry_name, 0) == 0 ||
+                (errno == EISDIR &&
+                 ::unlinkat(dir_fd, entry_name, AT_REMOVEDIR) == 0)) {
+                removed = true;
+            }
+        }
+        if (!removed) {
+            break;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool remove_generation(int base_fd, const std::string& name) noexcept {
     const Fd directory =
         open_at(base_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (directory.valid()) {
-        std::string ignored;
-        const Result<std::vector<std::string>> entries =
-            list_directory(directory.get(), ignored);
-        if (entries.ok()) {
-            for (const std::string& entry : entries.value()) {
-                if (::unlinkat(directory.get(), entry.c_str(), 0) != 0 &&
-                    errno == EISDIR) {
-                    static_cast<void>(::unlinkat(directory.get(), entry.c_str(),
-                                                 AT_REMOVEDIR));
-                }
-            }
-        }
+        static_cast<void>(remove_entries(directory.get()));
     }
     return ::unlinkat(base_fd, name.c_str(), AT_REMOVEDIR) == 0;
 }

@@ -123,7 +123,9 @@ reports the figures and decides nothing (decision D-64).
 
 `ctest --preset perf` is the gate of the pipeline (decision D-57). A
 performance test fails on a target, on every architecture; the pipeline
-runs it in the jobs `perf (x86-64)` and `perf (ARM64)` (D-126). `scada-tag-latency-perf-test`
+runs it in two shares per architecture, the jobs `perf (x86-64, share K of
+2)` and `perf (ARM64, share K of 2)`, which the job `perf` sums up (D-126,
+D-270). `scada-tag-latency-perf-test`
 (conformance test 27) also compares the median of each call with
 `baseline/<processor>.txt` (lines `<call> <median ns>`, as the test prints
 the calls) and fails above `SCADA_PERF_TOLERANCE` times it (2.0). A call the
