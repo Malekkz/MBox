@@ -160,10 +160,12 @@ inline constexpr std::int64_t LOG_QUEUE_POLL_MS = 20;
 
 // One thread's queue of records, made by `Logger::make_queue` and drained by
 // that Logger's worker thread. Exactly one thread may push into a queue at a
-// time. The Logger and the producer share it: a producer that outlives the
-// Logger (a stalled thread that is never joined) pushes into a queue that
-// nobody drains, and its records are dropped and counted, never written to
-// freed memory. A moved Logger keeps its queues.
+// time: the first thread that pushes becomes its producer, and a push from
+// any other thread ends the process. `hand_over` passes the queue on to a
+// later thread (#324). The Logger and the producer share it: a producer that
+// outlives the Logger (a stalled thread that is never joined) pushes into a
+// queue that nobody drains, and its records are dropped and counted, never
+// written to freed memory. A moved Logger keeps its queues.
 class LogQueue {
 public:
     LogQueue(const LogQueue&) = delete;
@@ -200,6 +202,19 @@ public:
 
     // Records it holds, 1 to LOG_MAX_QUEUE_CAPACITY.
     [[nodiscard]] std::size_t capacity() const noexcept;
+
+    // The producer pushes no more: the next push may come from another
+    // thread, which then becomes the producer, and a push from any third
+    // thread ends the process again. Call it only when the producer has
+    // ended or will never push again, with a happens-before from its last
+    // push to the next producer's first: for example the join of its
+    // thread, then this call, then the start of the next producer's thread
+    // or a release store that thread acquires before it pushes. A queue
+    // that has had no producer is unchanged. For a queue kept across
+    // threads that end and start again, as a driver's across a generation
+    // change (decision D-260). Lock-free, no system call; not for a
+    // real-time function.
+    void hand_over() noexcept;
 
     class Impl;  // opaque: only a Logger can make one
     explicit LogQueue(std::unique_ptr<Impl> impl) noexcept;

@@ -1,0 +1,256 @@
+// The scan thread (driver interface contract 13.1, 13.3; #287, D-252): a
+// scan per period until a stop, the SCHED_FIFO request that never fails
+// hard, overruns, and the loop on the calling thread.
+
+#include "scan_worker.h"
+
+#include "hal_fixture.h"
+#include "scada/common/log.h"
+#include "scada/common/realtime.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/driver/channel_engine.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/connections.h"
+#include "scada/driver/failure.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/realtime_thread.h"
+#include "scada/driver/sample_processing.h"
+#include "scan_engine.h"
+#include "test_hal.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace scada::driver::test {
+namespace {
+
+using detail::ScanChannel;
+using detail::ScanEngine;
+using detail::ScanWorker;
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+constexpr auto TIMEOUT = std::chrono::seconds(10);
+constexpr std::int64_t MILLISECOND_NS = 1'000'000;
+
+// Counts writes from the scan thread, so that a test waits for them on a
+// condition with a timeout.
+class CountingTags final : public TagSink {
+public:
+    SCADA_RT void write_point(
+        std::uint32_t /*device*/, std::uint32_t /*point*/,
+        const ProcessedSample& /*sample*/) noexcept override {
+        // NOLINTNEXTLINE(scada-rt): a test sink, so that a test waits on a condition; conformance tests 3 and 29 run the scan with sinks that take no lock
+        const std::lock_guard lock(mutex_);
+        ++writes_;
+        changed_.notify_all();
+    }
+    SCADA_RT void device_state(std::uint32_t /*device*/,
+                               DeviceStatus /*state*/) noexcept override {}
+
+    // Waits until at least `count` writes were made; false on the timeout.
+    [[nodiscard]] bool wait_for_writes(std::uint64_t count) {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, TIMEOUT,
+                                 [&] { return writes_ >= count; });
+    }
+    [[nodiscard]] std::uint64_t writes() {
+        const std::lock_guard lock(mutex_);
+        return writes_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::uint64_t writes_ = 0;
+};
+
+// Keeps each record as one line: the message, then |KEY=value per field.
+class CapturedLines final : public LogSink {
+public:
+    explicit CapturedLines(std::vector<std::string>& lines, std::mutex& mutex)
+        : lines_(&lines), mutex_(&mutex) {}
+    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
+        std::string line(record.message);
+        for (const LogField& field : record.fields) {
+            line +=
+                "|" + std::string(field.key) + "=" + std::string(field.value);
+        }
+        const std::lock_guard lock(*mutex_);
+        lines_->push_back(std::move(line));
+        return {};
+    }
+
+private:
+    std::vector<std::string>* lines_;
+    std::mutex* mutex_;
+};
+
+// One channel of the test HAL, open, behind an engine.
+class ScanWorkerTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        HalCompiled compiled = compile_with(hal_, io_tree("hold"));
+        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+        config_ = std::move(compiled.config);
+        ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
+                  HalStatus::OK);
+        const std::array<ScanChannel, 1> channels{
+            ScanChannel{.compiled = &config_.channels.at(0),
+                        .state = state_.get(),
+                        .tags = &tags_}};
+        auto made = ScanEngine::create(hal_, channels, clock_);
+        ASSERT_TRUE(made.ok());
+        engine_ = std::move(made).value();
+    }
+
+    [[nodiscard]] ScanEngine& engine() { return *engine_; }
+    [[nodiscard]] CountingTags& tags() { return tags_; }
+
+    // Runs `worker` with a log queue for three scans; the lines it logged,
+    // empty after a failure.
+    [[nodiscard]] std::vector<std::string> logged_by(ScanWorker& worker) {
+        std::vector<std::string> lines;
+        std::mutex mutex;
+        Result<Logger> made =
+            Logger::create(std::make_unique<CapturedLines>(lines, mutex),
+                           {.component = "test"});
+        if (!made.ok()) {
+            ADD_FAILURE() << "no logger";
+            return {};
+        }
+        Logger logger = std::move(made).value();
+        Result<std::shared_ptr<LogQueue>> queue = logger.make_queue(8);
+        if (!queue.ok()) {
+            ADD_FAILURE() << "no log queue";
+            return {};
+        }
+        worker.set_log(queue.value());
+        EXPECT_TRUE(worker.start().ok());
+        EXPECT_TRUE(tags_.wait_for_writes(3));
+        worker.request_stop();
+        worker.join();
+        EXPECT_TRUE(logger.flush(std::chrono::milliseconds(10'000)).ok());
+        const std::lock_guard lock(mutex);
+        return lines;
+    }
+
+private:
+    TestLines lines_;
+    TestHal hal_{lines_};
+    CompiledConfig config_;
+    std::unique_ptr<HalChannelState> state_;
+    SystemClock clock_;
+    CountingTags tags_;
+    std::unique_ptr<ScanEngine> engine_;
+};
+
+TEST_F(ScanWorkerTest, ScansEachPeriodUntilStopped) {
+    ScanWorker worker(engine(), MILLISECOND_NS, 0);
+    ASSERT_TRUE(worker.start().ok());
+    // One input point: one write per scan.
+    ASSERT_TRUE(tags().wait_for_writes(10));
+    EXPECT_TRUE(worker.running());
+    worker.request_stop();
+    worker.join();
+    const std::uint64_t scans = worker.progress();
+    EXPECT_GE(scans, 10U);
+    EXPECT_EQ(tags().writes(), scans);
+    // Without a priority asked for, nothing was applied.
+    EXPECT_FALSE(worker.realtime().applied);
+}
+
+TEST_F(ScanWorkerTest, AScanLongerThanThePeriodIsAnOverrun) {
+    // A period of 1 ns: every scan takes longer.
+    ScanWorker worker(engine(), 1, 0);
+    ASSERT_TRUE(worker.start().ok());
+    ASSERT_TRUE(tags().wait_for_writes(5));
+    worker.request_stop();
+    worker.join();
+    EXPECT_GT(worker.overruns(), 0U);
+}
+
+// A period of 0 or less would make the loop spin: refused at start, and
+// the loop on the calling thread returns before any scan.
+TEST_F(ScanWorkerTest, APeriodOfZeroOrLessIsRefused) {
+    for (const std::int64_t period : {std::int64_t{0}, std::int64_t{-1}}) {
+        ScanWorker worker(engine(), period, 0);
+        EXPECT_EQ(worker.start().code(), StatusCode::INVALID_ARGUMENT);
+        worker.run();
+        EXPECT_EQ(worker.progress(), 0U);
+    }
+    EXPECT_EQ(tags().writes(), 0U);
+}
+
+TEST_F(ScanWorkerTest, AStartedWorkerCannotBeStartedAgain) {
+    ScanWorker worker(engine(), MILLISECOND_NS, 0);
+    ASSERT_TRUE(worker.start().ok());
+    EXPECT_FALSE(worker.start().ok());
+    worker.request_stop();
+    worker.join();
+}
+
+// The loop on the calling thread (the probe of conformance test 29): a
+// stop asked for before it runs ends it before any scan.
+TEST_F(ScanWorkerTest, TheLoopRunsOnTheCallingThreadUntilAStop) {
+    ScanWorker worker(engine(), MILLISECOND_NS, 0);
+    worker.request_stop();
+    worker.run();
+    EXPECT_EQ(worker.progress(), 0U);
+    EXPECT_EQ(tags().writes(), 0U);
+    EXPECT_TRUE(worker.running());
+}
+
+// SCHED_FIFO asked for: applied with the capability, refused (EPERM)
+// without it; either way the scan goes on (13.1's fallback mode).
+TEST_F(ScanWorkerTest, ARealtimeRequestNeverStopsTheScan) {
+    ScanWorker worker(engine(), MILLISECOND_NS, 95);
+    ASSERT_TRUE(worker.start().ok());
+    ASSERT_TRUE(tags().wait_for_writes(3));
+    worker.request_stop();
+    worker.join();
+    const RealtimeOutcome outcome = worker.realtime();
+    if (outcome.applied) {
+        EXPECT_EQ(outcome.error, 0);
+    } else {
+        EXPECT_EQ(outcome.error, EPERM);
+    }
+}
+
+// The outcome of asking for SCHED_FIFO is logged once at the thread's
+// start, so that an operator sees a refusal (D-252).
+TEST_F(ScanWorkerTest, TheRealtimeOutcomeIsLoggedAtStart) {
+    ScanWorker worker(engine(), MILLISECOND_NS, 95);
+    const std::vector<std::string> lines = logged_by(worker);
+    ASSERT_EQ(lines.size(), 1U);
+    const std::string& line = lines.front();
+    EXPECT_NE(line.find("|MESSAGE_ID=io-scan-realtime"), std::string::npos);
+    EXPECT_NE(line.find("|RT_PRIORITY=95"), std::string::npos);
+    const std::string outcome = worker.realtime().applied
+                                    ? "|APPLIED=true"
+                                    : "|APPLIED=false|ERRNO=EPERM";
+    EXPECT_NE(line.find(outcome), std::string::npos) << line;
+}
+
+TEST(TryRealtime, APriorityOutOfRangeIsRefusedWithoutAsking) {
+    EXPECT_EQ(try_realtime(0).error, EINVAL);
+    EXPECT_FALSE(try_realtime(0).applied);
+    EXPECT_EQ(try_realtime(100).error, EINVAL);
+    EXPECT_EQ(try_realtime(-1).error, EINVAL);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::driver::test
