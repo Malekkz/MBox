@@ -249,7 +249,10 @@ if(SCADA_SANITIZER STREQUAL "")
     ValidationChildRunTimePatterns ValidationChildAppliesToPatterns
     ValidationChildHealthPatterns ValidationChildMostAcceptedText
     ValidationChildEveryBudget)
+  # Perf share 1 (D-270): its worst case of every budget alone takes about
+  # 5 minutes on the CI runners.
   scada_add_test(scada-conf-validation-child-memory-perf-test KIND perf
+    PERF_SHARE 1
     SOURCES validation_child_memory_perf_test.cpp
     DEPENDS scada::conf scada::test-support
     ENVIRONMENT "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"

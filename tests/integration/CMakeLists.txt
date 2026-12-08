@@ -356,6 +356,8 @@ add_dependencies(scada-driver-refused-root-test
 set_tests_properties(
   scada-driver-process-integration-test.ReferenceReload
   PROPERTIES LABELS perf)
+scada_perf_share(SHARE 2 TARGETS scada-driver-process-integration-test
+  TESTS scada-driver-process-integration-test.ReferenceReload)
 # The check mode of the real scada-drv-test (CS 13.1, conformance test 22;
 # D-211): stage 7's runner on it, and its system calls traced. Not in a
 # sanitizer build: no program built with a sanitizer runs as a check child

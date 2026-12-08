@@ -100,6 +100,13 @@ struct TagReading {
     scada_value value{};
 };
 
+// Whether a read of an output's mode tag is AUTO, as check 5 judges it for
+// an AUTO request and 8.13.2 rule 1 for control lost (ruling O-2): SCADA_OK,
+// INT64, a stored AUTO, and GOOD with no flag but LOCAL_TIME, or BAD with
+// OWNER_DOWN as the only flag (`scada-cmd` down too). Anything else, a
+// region that could not be mapped included, is not AUTO.
+SCADA_RT [[nodiscard]] bool mode_reads_auto(const TagReading& mode) noexcept;
+
 // The reads the checks make, at the check (DI 8.2): the output's mode tag
 // (`<output>.mode`, CS 12.5; owned by `scada-cmd`, by the tests in phase 2)
 // and the panel input of its area. The command thread reads the tag

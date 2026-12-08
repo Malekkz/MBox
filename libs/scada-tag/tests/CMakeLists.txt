@@ -107,6 +107,8 @@ add_test(NAME scada-tag-seqlock-bench-load
     $<TARGET_FILE:scada-tag-seqlock-bench> load string 16 0 2 1)
 set_tests_properties(scada-tag-seqlock-bench-timings
   scada-tag-seqlock-bench-load PROPERTIES LABELS perf TIMEOUT 60)
+scada_perf_share(SHARE 2 TARGETS scada-tag-seqlock-bench
+  TESTS scada-tag-seqlock-bench-timings scada-tag-seqlock-bench-load)
 
 # One end of a reliable queue in the integration tests: posts, consumes,
 # holds a record, or drives a cmd queue. Not installed.
