@@ -683,13 +683,15 @@ TEST_F(ReportLog, MoreRefusedRegionsAreOneWarningWithItsMessageId) {
 // D-277: one error when either retain watch count rose since the last
 // record, with the totals and the current generation; none while both stay.
 TEST_F(ReportLog, AFailedRetainWatchIsOneErrorWithItsMessageId) {
+    constexpr std::uint64_t GENERATION = 4;
+    constexpr std::uint64_t NEXT = 5;
     scada::tagd::WatchFailuresLogged logged;
     scada::tag::CheckReport report;
-    scada::tagd::log_watch_failures(logger(), report, 4, logged);
+    scada::tagd::log_watch_failures(logger(), report, GENERATION, logged);
     EXPECT_TRUE(delivered().empty());
 
     report.retain_watch_failures = 1;
-    scada::tagd::log_watch_failures(logger(), report, 4, logged);
+    scada::tagd::log_watch_failures(logger(), report, GENERATION, logged);
     const std::vector<std::string> records = delivered();
     ASSERT_EQ(records.size(), 1U);
     EXPECT_TRUE(has(records[0], "MESSAGE=retain values not watched"));
@@ -700,8 +702,8 @@ TEST_F(ReportLog, AFailedRetainWatchIsOneErrorWithItsMessageId) {
     EXPECT_TRUE(has(records[0], "MESSAGE_ID=253e2367744040eb8f46df84279d8a96"));
 
     // The same counts at every later check: nothing more.
-    scada::tagd::log_watch_failures(logger(), report, 4, logged);
-    scada::tagd::log_watch_failures(logger(), report, 5, logged);
+    scada::tagd::log_watch_failures(logger(), report, GENERATION, logged);
+    scada::tagd::log_watch_failures(logger(), report, NEXT, logged);
     EXPECT_TRUE(delivered().empty());
 }
 
@@ -730,23 +732,28 @@ TEST_F(ReportLog, EachRiseOfARetainWatchCountIsARecord) {
 // A restart of scada-tagd starts both its counts and what it logged from 0:
 // nothing until a watch fails in this process (the lead's note on D-277).
 TEST_F(ReportLog, ARestartLogsNoRetainWatchRecordUntilARealRise) {
+    constexpr std::uint64_t FAILURES_BEFORE = 5;
+    constexpr std::uint64_t GENERATION_BEFORE = 6;
+    constexpr std::uint64_t GENERATION_AFTER = 7;
+    constexpr std::uint64_t GENERATION_RISEN = 8;
     scada::tagd::WatchFailuresLogged before;
     scada::tag::CheckReport report;
-    report.retain_watch_failures = 5;
+    report.retain_watch_failures = FAILURES_BEFORE;
     report.retain_watch_failures_lost = 2;
-    scada::tagd::log_watch_failures(logger(), report, 6, before);
+    scada::tagd::log_watch_failures(logger(), report, GENERATION_BEFORE,
+                                    before);
     ASSERT_EQ(delivered().size(), 1U);
 
     // The new process: a new host and a new record of what was logged.
     scada::tagd::WatchFailuresLogged after;
     const scada::tag::CheckReport fresh;
-    scada::tagd::log_watch_failures(logger(), fresh, 7, after);
-    scada::tagd::log_watch_failures(logger(), fresh, 7, after);
+    scada::tagd::log_watch_failures(logger(), fresh, GENERATION_AFTER, after);
+    scada::tagd::log_watch_failures(logger(), fresh, GENERATION_AFTER, after);
     EXPECT_TRUE(delivered().empty());
 
     scada::tag::CheckReport risen;
     risen.retain_watch_failures = 1;
-    scada::tagd::log_watch_failures(logger(), risen, 8, after);
+    scada::tagd::log_watch_failures(logger(), risen, GENERATION_RISEN, after);
     const std::vector<std::string> records = delivered();
     ASSERT_EQ(records.size(), 1U);
     EXPECT_TRUE(has(records[0], "FAILURES=1"));
