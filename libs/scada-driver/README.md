@@ -631,6 +631,8 @@ database in development, configure a build with `-DSCADA_ZONEINFO_DIR=...`.
 section 15, the tests that run it and what is still missing (D-231). The
 unit test `scada-driver-conformance-index` checks it against section 15
 and the sources (D-236): `ctest --preset unit -R conformance-index`.
+Its checker, `tests/conformance_index_check.cmake`, also checks each
+protocol driver's index (`libs/scada-drv-modbus/conformance.md`).
 
 ```
 cmake --build --preset dev --target scada-driver-unit-test \
