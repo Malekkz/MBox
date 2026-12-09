@@ -11,7 +11,7 @@
 //
 //   scada-driver-test-sim (--tcp | --pty)
 //       [--map UNIT SPACE FIRST LAST] [--set UNIT SPACE ADDRESS VALUE]
-//       [--silent UNIT] [--silent-for UNIT REQUESTS]
+//       [--silent UNIT] [--silent-for UNIT REQUESTS] [--device-invalid UNIT]
 //       [--silent-between UNIT AFTER REQUESTS] [--close-after ANSWERS]
 //       [--hold-writes UNIT] [--target-silent-write UNIT]
 //       [--unreachable-write UNIT] [--delay-writes UNIT MS]
@@ -37,6 +37,9 @@
 // `--target-silent-write` and `--unreachable-write`: the next write to UNIT
 // is answered as a gateway's 0x0B (forwarded, executed, the unit did not
 // answer) or 0x0A (not forwarded, not executed) would be (R-19, D-182).
+// `--device-invalid`: every read of UNIT is answered, as a whole, that the
+// device cannot serve its values now (a Modbus exception 04; #364).
+//
 // `--refuse-write`: the next write to UNIT is refused with CODE, and not
 // executed; `--busy-write`: answered busy, not executed (D-181).
 //
@@ -269,6 +272,8 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
                      .after = values[4]});
     } else if (arg == "--silent") {
         bus.fault(unit, SimBus::Fault::SILENT);
+    } else if (arg == "--device-invalid") {
+        bus.fault(unit, SimBus::Fault::DEVICE_INVALID);
     } else if (arg == "--silent-for") {
         bus.fault(unit, SimBus::Fault::SILENT);
         options.silent_for.push_back(

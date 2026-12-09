@@ -696,6 +696,13 @@ private:
                     std::int64_t cap_ns = NEVER) noexcept;
     void exchange(const Choice& choice) noexcept;
     void answered(const Choice& choice, const DecodeResult& decoded) noexcept;
+    // The samples of an answer to the whole request (ABSENT, SPLIT,
+    // DEVICE_INVALID) in the sink; false when its split form follows and
+    // nothing is delivered.
+    bool whole_answer(const Choice& choice,
+                      const DecodeResult& decoded) noexcept;
+    // The sink holds one sample of `outcome` per point of `request`.
+    void request_samples(const Request& request, Outcome outcome) noexcept;
     void failed(const Choice& choice, End end) noexcept;
     void after_bad_frame(const Request& request, End end) noexcept;
     // A poll request failed after its retries and was counted: it rests for
