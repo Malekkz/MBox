@@ -109,6 +109,15 @@ set_tests_properties(scada-tag-seqlock-bench-timings
 scada_perf_share(SHARE 2 TARGETS scada-tag-seqlock-bench
   TESTS scada-tag-seqlock-bench-timings scada-tag-seqlock-bench-load)
 
+# The time and memory of scada-tagd's single pass over the retain directory
+# at the reference load and at the bound of 1,023 other owners' files,
+# against the 5 s of a data-plane restart (decision D-279, #351).
+scada_add_test(scada-tag-retain-pass-perf-test KIND perf PERF_SHARE 2
+  SOURCES perf/retain_pass_perf_test.cpp
+  DEPENDS scada::tag)
+target_include_directories(scada-tag-retain-pass-perf-test
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+
 # One end of a reliable queue in the integration tests: posts, consumes,
 # holds a record, or drives a cmd queue. Not installed.
 add_executable(scada-tag-test-queue queue_peer/queue_peer_main.cpp)

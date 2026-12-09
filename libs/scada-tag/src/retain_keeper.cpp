@@ -40,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <stop_token>
@@ -529,8 +530,7 @@ void RetainKeeper::load_watched(const Watched& watched,
         for (const RetainedTag& tag : owner.tags) {
             wanted.push_back({tag.name, tag.type});
         }
-        const LoadedValues loaded =
-            load_retained(directory_.get(), tagd_uid_, owner.name, wanted);
+        const LoadedValues loaded = loaded_for(owner.name, wanted);
         OwnerState& state = states_[owner.name];
         for (std::size_t i = 0; i < loaded.values.size(); ++i) {
             const std::optional<RetainedValue>& value = loaded.values[i];
@@ -574,6 +574,7 @@ void RetainKeeper::load() {
     if (!persists()) {
         return;
     }
+    end_pass();  // a pass of its own, seeing every file as it is now
     OwnNames own_names;
     // Decisions D-59 and D-269: the own files only, for the current and
     // the retired generations alike. A value of a tag that moved is in a
@@ -601,6 +602,7 @@ void RetainKeeper::load() {
             state.dirty = true;
         }
     }
+    end_pass();
 }
 
 bool RetainKeeper::read_owner(const Watched& watched,
@@ -752,7 +754,7 @@ void RetainKeeper::note_restores(const std::string& owner,
         wanted.push_back({tag.name, tag.type});
     }
     const LoadedValues loaded =
-        persists() ? load_retained(directory_.get(), tagd_uid_, owner, wanted)
+        persists() ? loaded_for(owner, wanted)
                    : LoadedValues{};
     OwnerState& state = states_[owner];
     for (std::size_t i = 0; i < tags.size(); ++i) {
@@ -1323,8 +1325,7 @@ bool RetainKeeper::adopt_moved_values() {
         for (const RetainedTag& tag : owner.tags) {
             wanted.push_back({tag.name, tag.type});
         }
-        const LoadedValues loaded =
-            load_retained(directory_.get(), tagd_uid_, owner.name, wanted);
+        const LoadedValues loaded = loaded_for(owner.name, wanted);
         complete = complete && loaded.complete;
         OwnerState& state = states_[owner.name];
         // Review D2 of #93: from a look that did not see every file nothing
@@ -1437,6 +1438,98 @@ void RetainKeeper::remove_files_of_gone_owners() {
     }
 }
 
+void RetainKeeper::build_pass() {
+    Pass pass;
+    const auto add = [&pass](const Watched& watched) {
+        for (const WatchedOwner& owner : watched.owners) {
+            PassOwner& entry = pass.owners[owner.name];
+            for (const RetainedTag& tag : owner.tags) {
+                const bool known = std::ranges::any_of(
+                    std::views::iota(std::size_t{0}, entry.names.size()),
+                    [&](std::size_t i) {
+                        return entry.names[i] == tag.name &&
+                               entry.wanted[i].type == tag.type;
+                    });
+                if (!known) {
+                    entry.names.push_back(tag.name);
+                    entry.wanted.push_back({{}, tag.type});
+                }
+            }
+        }
+    };
+    if (current_ != nullptr) {
+        add(*current_);
+    }
+    for (const std::unique_ptr<Watched>& watched : retired_) {
+        add(*watched);
+    }
+    std::vector<OwnerWanted> owners;
+    owners.reserve(pass.owners.size());
+    for (auto& [name, entry] : pass.owners) {
+        // `names` no longer grows: the views stay valid.
+        for (std::size_t i = 0; i < entry.names.size(); ++i) {
+            entry.wanted[i].name = entry.names[i];
+        }
+        owners.push_back({name, entry.wanted});
+    }
+    LoadedMany many = load_retained_many(directory_.get(), tagd_uid_, owners);
+    std::size_t o = 0;
+    for (auto& [name, entry] : pass.owners) {
+        entry.loaded = std::move(many.owners.at(o++));
+    }
+    pass.files_read = many.files_read;
+    ops_.note_pass(many.files_read);
+    pass_ = std::move(pass);
+}
+
+LoadedValues RetainKeeper::loaded_for(std::string_view owner,
+                                      std::span<const WantedValue> wanted) {
+    if (!pass_.has_value()) {
+        build_pass();
+    }
+    const auto found = pass_->owners.find(owner);
+    if (found == pass_->owners.end()) {
+        return load_retained(directory_.get(), tagd_uid_, owner, wanted);
+    }
+    const PassOwner& entry = found->second;
+    // Where each wanted tag is in the pass.
+    std::vector<std::size_t> at(wanted.size());
+    for (std::size_t i = 0; i < wanted.size(); ++i) {
+        std::size_t j = 0;
+        while (j < entry.wanted.size() &&
+               (entry.wanted[j].name != wanted[i].name ||
+                entry.wanted[j].type != wanted[i].type)) {
+            ++j;
+        }
+        if (j == entry.wanted.size()) {
+            // A tag of no generation watched (a generation just left):
+            // looked up on its own.
+            return load_retained(directory_.get(), tagd_uid_, owner, wanted);
+        }
+        at[i] = j;
+    }
+    LoadedValues loaded;
+    loaded.values.reserve(wanted.size());
+    loaded.sources.reserve(wanted.size());
+    for (const std::size_t j : at) {
+        loaded.values.push_back(entry.loaded.values.at(j));
+        loaded.sources.push_back(entry.loaded.sources.at(j));
+    }
+    loaded.own = entry.loaded.own;
+    loaded.complete = entry.loaded.complete;
+    loaded.rejected = entry.loaded.rejected;
+    for (const AmbiguousValue& one : entry.loaded.ambiguous) {
+        for (std::size_t i = 0; i < at.size(); ++i) {
+            if (at[i] == one.wanted_index) {
+                AmbiguousValue copy = one;
+                copy.wanted_index = i;
+                loaded.ambiguous.push_back(std::move(copy));
+            }
+        }
+    }
+    return loaded;
+}
+
 void RetainKeeper::purge_lost_tags() {
     for (const WatchedOwner& owner : current_->owners) {
         const auto found = states_.find(owner.name);
@@ -1466,6 +1559,7 @@ void RetainKeeper::finish_now(int base_fd, std::uint64_t generation,
     static_cast<void>(watch_retired(base_fd, generation, now_mono_ns));
     const std::unique_ptr<Watched> watched = std::move(retired_.back());
     retired_.pop_back();
+    end_pass();
     if (!persists() || watched->peers == nullptr) {
         return;
     }
@@ -1484,6 +1578,7 @@ void RetainKeeper::finish_now(int base_fd, std::uint64_t generation,
         state.final_source = newer(state.final_source, watched->identity);
         submit(owner.name, now_mono_ns);
     }
+    end_pass();
     // The generation is removed when this returns: its files first.
     wait_bounded(report);
     collect(now_mono_ns, report);
@@ -1496,6 +1591,7 @@ void RetainKeeper::check(int base_fd, std::int64_t now_mono_ns,
                                   pending_problems_.begin(),
                                   pending_problems_.end());
     pending_problems_.clear();
+    end_pass();  // each check is a pass of its own
     for (auto& [name, state] : states_) {
         state.checks_since_write =
             std::min(state.checks_since_write + 1, checks_between_writes_);
@@ -1572,6 +1668,7 @@ void RetainKeeper::check(int base_fd, std::int64_t now_mono_ns,
     if (persists()) {
         keep_alive(now_mono_ns, sample, alive);
     }
+    end_pass();  // its memory is not held between checks
 }
 
 void RetainKeeper::keep_alive(std::int64_t now_mono_ns,

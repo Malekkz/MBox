@@ -320,6 +320,11 @@ public:
     [[nodiscard]] virtual std::int64_t now_mono_ns() noexcept {
         return monotonic_ns();
     }
+    // Told, once per pass of scada-tagd's look at the retain directory
+    // (decision D-279), how many files that pass read. Tests count them.
+    virtual void note_pass(std::size_t files_read) noexcept {
+        static_cast<void>(files_read);
+    }
 };
 
 // The operating system's calls.
@@ -426,6 +431,26 @@ struct LoadedValues {
 [[nodiscard]] LoadedValues load_retained(int dir_fd, std::uint32_t tagd_uid,
                                          std::string_view owner,
                                          std::span<const WantedValue> wanted);
+
+// One owner's request of `load_retained_many`.
+struct OwnerWanted {
+    std::string_view owner;
+    std::span<const WantedValue> wanted;
+};
+
+// What `load_retained_many` found: one LoadedValues per request, in the
+// order asked, and how many files it read (found, valid or not).
+struct LoadedMany {
+    std::vector<LoadedValues> owners;
+    std::size_t files_read = 0;
+};
+
+// `load_retained` for each of `owners` (decision D-279), from one look at
+// the directory: each file is read at most once for all of them, so the
+// cost grows with the files, not with owners times files. An owner may be
+// asked for more than once. Not real-time safe.
+[[nodiscard]] LoadedMany load_retained_many(int dir_fd, std::uint32_t tagd_uid,
+                                            std::span<const OwnerWanted> owners);
 
 // The value of `name` in `file`, or null. `file.values` is sorted.
 [[nodiscard]] const RetainedValue* find_retained(

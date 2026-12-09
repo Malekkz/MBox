@@ -2688,6 +2688,71 @@ TEST_F(Rewrite, ARestartAfterAFlapThatEndsGoodRestoresTheValue) {
 // Storage whose writes take SLOW_WRITE_NS longer while it is slow, by the
 // clock the writer reads (RetainFileOps::now_mono_ns); the calls themselves
 // are the system's.
+// The file system as it is, counting what each pass of the keeper's look
+// at the retain directory read (decision D-279, the single pass).
+class CountedReads final : public RetainFileOps {
+public:
+    int create(int dir_fd, const std::string& name,
+               std::unique_ptr<RetainWriteFile>& out) override {
+        return system_retain_file_ops().create(dir_fd, name, out);
+    }
+    int rename(int dir_fd, const std::string& from,
+               const std::string& target) noexcept override {
+        return system_retain_file_ops().rename(dir_fd, from, target);
+    }
+    int sync_directory(int dir_fd) noexcept override {
+        return system_retain_file_ops().sync_directory(dir_fd);
+    }
+    int unlink(int dir_fd, const std::string& name) noexcept override {
+        return system_retain_file_ops().unlink(dir_fd, name);
+    }
+    void note_pass(std::size_t files_read) noexcept override {
+        const std::scoped_lock lock(mutex_);
+        try {
+            passes_.push_back(files_read);
+        } catch (const std::bad_alloc&) {
+            lost_ = true;
+        }
+    }
+
+    [[nodiscard]] std::vector<std::size_t> passes() {
+        const std::scoped_lock lock(mutex_);
+        EXPECT_FALSE(lost_);
+        return passes_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::size_t> passes_;
+    bool lost_ = false;
+};
+
+// Decision D-279 (the lead's condition): the start's load and a check's
+// adoption each read every file once, for every owner, not once per owner.
+TEST_F(MovedKeeper, EachPassReadsEachFileOnceForEveryOwner) {
+    {
+        const Fd directory = scada::tag::testing::open_directory(retain());
+        std::string detail;
+        for (const char* owner : {"io", "web", "old"}) {
+            RetainFile file;
+            file.values = {{"plant.level", TagType::FLOAT64, VALUE_7, 0}};
+            ASSERT_TRUE(
+                write_retain_file(directory.get(), owner, file, detail).ok())
+                << detail;
+        }
+    }
+    CountedReads counted;
+    TagSet both = level_to_web(retained_set());  // io and web own tags
+    start_host(both, &counted);
+    const std::int64_t now = scada::monotonic_ns();
+    static_cast<void>(round(now));
+    const std::vector<std::size_t> passes = counted.passes();
+    ASSERT_GE(passes.size(), 2U);  // the start's load, the check's adoption
+    for (const std::size_t files : passes) {
+        EXPECT_EQ(files, 3U);
+    }
+}
+
 class SlowStorage final : public RetainFileOps {
 public:
     int create(int dir_fd, const std::string& name,

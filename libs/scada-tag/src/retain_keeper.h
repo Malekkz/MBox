@@ -536,6 +536,18 @@ private:
     // generation. Called once their new owners' files are on disk, so that a
     // value is never only in a file about to lose it.
     void purge_lost_tags();
+    // Decision D-279 (the single pass): what `load_retained` gives for
+    // `wanted` of `owner`, served from one look at the directory for every
+    // owner this keeper watches, built at the first request of the pass;
+    // a request it does not cover is looked up on its own.
+    [[nodiscard]] LoadedValues loaded_for(std::string_view owner,
+                                          std::span<const WantedValue> wanted);
+    // Builds the pass of `loaded_for`.
+    void build_pass();
+    // Ends the pass: the next request looks at the directory again. A check,
+    // a `load` and a `finish_now` are one pass each, so the files written
+    // since are seen.
+    void end_pass() noexcept { pass_.reset(); }
 
     Fd directory_;  // the retain directory; invalid if none
     RetainFileOps& ops_;
@@ -570,6 +582,18 @@ private:
     // Decision D-279, migration: the first check of this keeper writes the
     // file of every current owner again, with its stamps.
     bool first_check_done_ = false;
+    // Decision D-279: one look at the directory, per owner name the union of
+    // the RETAIN tags of every generation watched, and what it found.
+    struct PassOwner {
+        std::vector<std::string> names;  // the wanted names, owned here
+        std::vector<WantedValue> wanted;  // views of `names`
+        LoadedValues loaded;
+    };
+    struct Pass {
+        std::map<std::string, PassOwner, std::less<>> owners;
+        std::size_t files_read = 0;
+    };
+    std::optional<Pass> pass_;
     bool moved_values_adopted_ = false;
     bool adoption_reported_ = false;          // an incomplete look, logged once
     std::int64_t next_adoption_mono_ns_ = 0;  // the next look, if incomplete

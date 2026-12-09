@@ -913,6 +913,46 @@ TEST_F(RetainChoice, MoreValuesThanTheBoundMakeTheLookIncomplete) {
     EXPECT_EQ(value_at(loaded, 0), VALUE_A);
 }
 
+// Decision D-279 (the lead's condition on the single pass): one look serves
+// every owner, each file read once, and gives each owner what a look of
+// its own gives.
+TEST_F(RetainChoice, OneLookReadsEachFileOnceForEveryOwner) {
+    write_a("aaa", stamp_in(1, A_SECOND, WRITTEN_TIME, false), VALUE_A);
+    write_a("bbb", stamp_in(1, 2 * A_SECOND, WRITTEN_TIME, false), VALUE_B);
+    write_a("ccc", stamp_in(2, A_SECOND, WRITTEN_TIME + AN_HOUR, false),
+            VALUE_C);
+    write_a("ctl", stamp_in(1, 3 * A_SECOND, WRITTEN_TIME, false), VALUE_A);
+    scada::tag::testing::touch(base() / "broken.bin");
+    const std::vector<WantedValue> wanted = {{"t.a", TagType::INT64}};
+    const std::vector<WantedValue> none;
+    const std::array<OwnerWanted, 5> owners = {{{"aaa", wanted},
+                                                {"ccc", wanted},
+                                                {"ctl", wanted},
+                                                {"zzz", wanted},
+                                                {"ctl", none}}};
+    const LoadedMany many = load_retained_many(dir(), uid(), owners);
+    EXPECT_EQ(many.files_read, 5U);  // aaa, bbb, broken, ccc, ctl
+    ASSERT_EQ(many.owners.size(), owners.size());
+    for (std::size_t o = 0; o < owners.size(); ++o) {
+        const LoadedValues alone =
+            load_retained(dir(), uid(), owners.at(o).owner, owners.at(o).wanted);
+        const LoadedValues& together = many.owners.at(o);
+        EXPECT_EQ(together.values, alone.values) << o;
+        EXPECT_EQ(together.complete, alone.complete) << o;
+        EXPECT_EQ(together.own.has_value(), alone.own.has_value()) << o;
+        EXPECT_EQ(together.ambiguous.size(), alone.ambiguous.size()) << o;
+        EXPECT_EQ(together.rejected.size(), alone.rejected.size()) << o;
+        ASSERT_EQ(together.sources.size(), alone.sources.size()) << o;
+        for (std::size_t i = 0; i < alone.sources.size(); ++i) {
+            EXPECT_EQ(together.sources[i].own, alone.sources[i].own) << o;
+            EXPECT_EQ(together.sources[i].stamp, alone.sources[i].stamp) << o;
+        }
+    }
+    // An owner with no wanted tag reads its own file and nothing else.
+    const std::array<OwnerWanted, 1> own_only = {{{"ctl", none}}};
+    EXPECT_EQ(load_retained_many(dir(), uid(), own_only).files_read, 1U);
+}
+
 TEST_F(RetainDirectory, LoadKeepsQualityFlagsAndTheMarkOfTheFile) {
     write("ctl", sample());
     const std::vector<WantedValue> wanted = {
