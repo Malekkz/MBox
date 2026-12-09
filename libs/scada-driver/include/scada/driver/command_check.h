@@ -157,6 +157,14 @@ public:
     // expired, against a write at `now_ns` (monotonic).
     [[nodiscard]] bool allows(std::int64_t now_ns) const noexcept;
 
+    // True when no write can be allowed before writes counted at `now_ns`
+    // leave the 24 h window: the day's budget is spent by counted writes
+    // alone (or the limits refuse every write). A refusal for
+    // `min_interval`, or for writes only reserved, is not spent: it ends
+    // when they do. A fail-safe write is FAILED only when this holds
+    // (8.13.4; D-272).
+    [[nodiscard]] bool spent_for_day(std::int64_t now_ns) const noexcept;
+
     // Reserves a write at `now_ns` for a request that expires at
     // `expiry_ns` (monotonic); false, and nothing reserved, when the limits
     // refuse it. A point with no limits keeps no reservation.
@@ -356,6 +364,16 @@ inline constexpr std::int64_t DOUBLE_CLOSED = 2;
 // `safe_state` and `limits.release` (DI 8.13; the committee on the 8a-2c
 // plan), which are configuration, not requests.
 [[nodiscard]] std::optional<OrderChoice> fixed_order(
+    const CompiledPoint& point, const CompiledOutput& output,
+    const TagValue& value) noexcept;
+
+// What the target's tag shows after an OK write of a request of `value` on
+// `output` (8.10; the command thread's Q5): the value the device holds for
+// a setpoint (8.4, the converted value's `written`), the requested value
+// otherwise. Nothing when a setpoint's value cannot be converted. The
+// fail-safe data uses it so that a safe write and an order of the same
+// value show the same (D-272).
+[[nodiscard]] std::optional<TagValue> shown_value(
     const CompiledPoint& point, const CompiledOutput& output,
     const TagValue& value) noexcept;
 

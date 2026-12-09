@@ -355,6 +355,7 @@ private:
     // The next selection's timeout, as of the last wake: the thread wakes
     // for it (8.6, rule 5).
     std::optional<std::int64_t> next_selection_;
+    bool budget_waiting_ = false;  // a fail-safe budget is still asked for
 };
 
 }  // namespace scada::driver::detail

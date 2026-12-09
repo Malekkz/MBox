@@ -1,5 +1,8 @@
 #include "scan_engine.h"
 
+#include "fail_safe.h"
+#include "fail_safe_budget.h"
+
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -39,29 +42,103 @@ bool targeted(const CompiledDevice& device, std::uint32_t point) {
 
 }  // namespace
 
+Status ScanEngine::add_fail_safe_rows(
+    Channel& channel, std::uint32_t channel_index, std::uint32_t device,
+    FailSafeBudgets* budgets, std::vector<const CompiledOutput*>& row_outputs) {
+    const CompiledDevice& each = channel.served.compiled->devices[device];
+    for (std::uint32_t output = 0; output < each.outputs.size(); ++output) {
+        const CompiledOutput& out = each.outputs[output];
+        if (out.point >= each.points.size() ||
+            (!out.fail_safe.safe && !out.fail_safe.release)) {
+            channel.row_of.push_back(NO_FAIL_SAFE_ROW);
+            continue;
+        }
+        const auto row = static_cast<std::uint32_t>(row_outputs.size());
+        channel.row_of.push_back(row);
+        channel.rows.push_back(row);
+        row_outputs.push_back(&out);
+        places_.push_back(FailSafePlace{
+            .channel = channel_index, .device = device, .output = output});
+        // A row whose target is limited needs its budget, built for these
+        // channels (D-272).
+        const WriteLimits& limits = each.points[out.point].write_limits;
+        std::uint32_t slot = NO_BUDGET;
+        if (limits.min_interval_ns > 0 || limits.max_per_day > 0) {
+            if (budgets == nullptr ||
+                channel_index >= budgets->channels().size() ||
+                &budgets->channels()[channel_index] !=
+                    channel.served.compiled) {
+                return Status{StatusCode::INVALID_ARGUMENT,
+                              "a fail-safe output with write limits has no "
+                              "budget"};
+            }
+            slot = budgets->slot_of(channel_index, device, output);
+        }
+        slot_of_row_.push_back(slot);
+    }
+    return Status{};
+}
+
+void ScanEngine::prepare_link(Channel& channel) {
+    const ScanChannel& served = channel.served;
+    const std::size_t capacity = served.link->capacity();
+    channel.pending.reserve(capacity);
+    channel.held.reserve(capacity);
+    channel.writes.reserve(capacity);
+    channel.results.reserve(capacity);
+    channel.batch.reserve(capacity);
+    channel.dropped.reserve(2 * capacity);
+    // The scan thread raises the command thread's eventfd itself, once per
+    // cycle (13.3, 0.16).
+    served.link->set_deferred_wake(true);
+    // Only a channel whose open succeeded runs (D-265).
+    const DeviceStatus state = served.state != nullptr
+                                   ? DeviceStatus::RUNNING
+                                   : DeviceStatus::CONNECTING;
+    const std::size_t devices =
+        std::min(served.compiled->devices.size(), served.link->devices());
+    for (std::size_t device = 0; device < devices; ++device) {
+        served.link->device(device).publish(state, SCAN_DEVICE_EPOCH);
+    }
+}
+
 Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
-    const Hal& hal, std::span<const ScanChannel> channels,
-    const Clock& clock) noexcept {
+    const Hal& hal, std::span<const ScanChannel> channels, const Clock& clock,
+    const FailSafeSettings& fail_safe) noexcept {
     try {
         auto engine = std::make_unique<ScanEngine>(Key{}, hal, clock);
         const std::int64_t now = clock.monotonic_ns();
         std::size_t largest = 0;
+        // The outputs of the fail-safe rows, in row order (D-272).
+        std::vector<const CompiledOutput*> row_outputs;
         engine->channels_.reserve(channels.size());
         engine->counters_ = std::vector<Counters>(channels.size());
         for (const ScanChannel& served : channels) {
-            if (served.compiled == nullptr || served.tags == nullptr) {
-                return Status{StatusCode::INVALID_ARGUMENT,
-                              "a scanned channel has no compiled form or sink"};
+            if (served.compiled == nullptr || served.tags == nullptr ||
+                served.host == nullptr) {
+                return Status{
+                    StatusCode::INVALID_ARGUMENT,
+                    "a scanned channel has no compiled form, sink or host"};
             }
             Channel& channel = engine->channels_.emplace_back();
             channel.served = served;
             channel.counters = &engine->counters_[engine->channels_.size() - 1];
             const CompiledChannel& compiled = *served.compiled;
+            const auto channel_index =
+                static_cast<std::uint32_t>(engine->channels_.size() - 1);
             for (std::uint32_t device = 0; device < compiled.devices.size();
                  ++device) {
                 const CompiledDevice& each = compiled.devices[device];
                 channel.first_point.push_back(
                     static_cast<std::uint32_t>(channel.points.size()));
+                channel.first_output.push_back(
+                    static_cast<std::uint32_t>(channel.row_of.size()));
+                const Status rows =
+                    engine->add_fail_safe_rows(channel, channel_index, device,
+                                               fail_safe.budgets, row_outputs);
+                if (!rows.ok()) {
+                    return rows;
+                }
                 for (std::uint32_t point = 0; point < each.points.size();
                      ++point) {
                     channel.points.push_back(
@@ -76,29 +153,23 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
                 }
             }
             largest = std::max(largest, channel.points.size());
+            channel.safe_writes.reserve(channel.rows.size());
+            channel.safe_results.reserve(channel.rows.size());
+            channel.safe_rows.reserve(channel.rows.size());
+            channel.safe_shown.reserve(channel.rows.size());
+            channel.safe_expiry.reserve(channel.rows.size());
             if (served.link != nullptr) {
-                const std::size_t capacity = served.link->capacity();
-                channel.pending.reserve(capacity);
-                channel.held.reserve(capacity);
-                channel.writes.reserve(capacity);
-                channel.results.reserve(capacity);
-                channel.batch.reserve(capacity);
-                // The scan thread raises the command thread's eventfd
-                // itself, once per cycle (13.3, 0.16).
-                served.link->set_deferred_wake(true);
-                // Only a channel whose open succeeded runs (D-265).
-                const DeviceStatus state = served.state != nullptr
-                                               ? DeviceStatus::RUNNING
-                                               : DeviceStatus::CONNECTING;
-                const std::size_t devices =
-                    std::min(compiled.devices.size(), served.link->devices());
-                for (std::size_t device = 0; device < devices; ++device) {
-                    served.link->device(device).publish(state,
-                                                        SCAN_DEVICE_EPOCH);
-                }
+                prepare_link(channel);
             }
         }
         engine->samples_.resize(largest);
+        engine->budgets_ = fail_safe.budgets;
+        engine->table_ = std::make_unique<FailSafeTable>(
+            row_outputs, fail_safe.grace_ns, now, fail_safe.journal_capacity);
+        // 8 is no state: the first cycle writes every `<output>.failsafe`.
+        engine->shown_.assign(row_outputs.size(), NOT_SHOWN);
+        engine->published_ =
+            std::vector<std::atomic<std::uint8_t>>(row_outputs.size());
         return engine;
     } catch (const std::bad_alloc&) {
         return Status{StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
@@ -107,17 +178,30 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
 
 SCADA_RT void ScanEngine::scan() noexcept {
     OrderLink* posted = nullptr;
+    take_fail_safe_requests(clock_->monotonic_ns());
     for (Channel& channel : channels_) {
         const bool took = take_orders(channel);
-        const bool wrote = write_orders(channel);
+        const bool wrote = fail_safe_cycle(channel, clock_->monotonic_ns());
         if (took || wrote) {
             posted = channel.served.link;
         }
         scan_channel(channel);
     }
+    // A grant asked for wakes the command thread too (D-272), through any
+    // link: every link holds the command thread's one eventfd.
+    if (posted == nullptr && budget_asked_) {
+        for (const Channel& channel : channels_) {
+            if (channel.served.link != nullptr) {
+                posted = channel.served.link;
+                break;
+            }
+        }
+    }
+    budget_asked_ = false;
     // One wake after the last outcome of the cycle is stored, and none
-    // without an outcome (13.3, 0.16). Every link holds its own copy of the
-    // command thread's one eventfd, so any link that posted wakes it.
+    // without an outcome or a grant asked for (13.3, 0.16). Every link
+    // holds its own copy of the command thread's one eventfd, so any link
+    // that posted wakes it.
     if (posted != nullptr) {
         if (posted->wake_command() != 0) {
             wake_errors_.fetch_add(1, std::memory_order_relaxed);
@@ -140,7 +224,23 @@ ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
         .orders_written =
             counters.orders_written.load(std::memory_order_relaxed),
         .write_failures =
-            counters.write_failures.load(std::memory_order_relaxed)};
+            counters.write_failures.load(std::memory_order_relaxed),
+        .safe_writes = counters.safe_writes.load(std::memory_order_relaxed),
+        .safe_failures =
+            counters.safe_failures.load(std::memory_order_relaxed)};
+}
+
+bool ScanEngine::hal_disagrees(std::size_t index) const noexcept {
+    return index < channels_.size() &&
+           channels_[index].counters->disagrees.load(std::memory_order_relaxed);
+}
+
+FailSafeState ScanEngine::fail_safe_state(std::uint32_t row) const noexcept {
+    if (row >= published_.size()) {
+        return FailSafeState::NONE;
+    }
+    return static_cast<FailSafeState>(
+        published_[row].load(std::memory_order_acquire));
 }
 
 SCADA_RT void ScanEngine::scan_channel(Channel& channel) noexcept {
@@ -156,6 +256,15 @@ SCADA_RT void ScanEngine::scan_channel(Channel& channel) noexcept {
     const SampleTimes times{.receive_time_ns = clock_->realtime_ns(),
                             .receive_mono_ns = clock_->monotonic_ns()};
     channel.counters->reads.fetch_add(1, std::memory_order_relaxed);
+    // An OK read after a failed call is the device's return (D-253, "for
+    // c2"): a PENDING row is sent at once. A failed one makes it unusable
+    // for the fail-safe writes.
+    if (status == HalStatus::OK && !channel.hal_ok) {
+        for (const std::uint32_t row : channel.rows) {
+            table_->device_returned(row);
+        }
+    }
+    channel.hal_ok = status == HalStatus::OK;
     if (times.receive_mono_ns - before > SLOW_HAL_CALL_NS) {
         channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
     }

@@ -50,6 +50,7 @@ struct TestLines {
     // out of range, more samples than the channel has points).
     std::vector<std::uint32_t> extra_samples;
     std::uint32_t failing_writes = 0;   // the next N write_outputs fail
+    std::uint32_t failing_safe = 0;     // the next N set_safe_state fail
     std::uint32_t refusing_writes = 0;  // the next N writes are REFUSED
     std::uint32_t unknown_writes = 0;   // the next N writes are UNKNOWN
     bool unusable = false;  // every write is NOT_WRITTEN until cleared
@@ -65,6 +66,11 @@ struct TestLines {
     std::uint32_t opens = 0;
     std::uint32_t closes = 0;
     std::uint32_t write_calls = 0;  // write_outputs calls
+    // The order of the write calls: each takes the next number, and the
+    // last write_outputs and set_safe_state keep theirs (13.5's order).
+    std::uint32_t calls = 0;
+    std::uint32_t last_write_call = 0;
+    std::uint32_t last_safe_call = 0;
 };
 
 // A point's binding: its line and direction.

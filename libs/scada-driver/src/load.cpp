@@ -456,7 +456,8 @@ std::vector<OutputShutdown> output_shutdowns(const CompiledConfig& config) {
                     OutputShutdown{.name = output.name,
                                    .on_shutdown = output.fail_safe.on_shutdown,
                                    .late_safe = safe_at_late_change(output),
-                                   .held = output.held});
+                                   .held = output.held,
+                                   .local = output.local});
             }
         }
     }
@@ -483,10 +484,18 @@ std::vector<StartRecord> removed_output_records(
             const bool holds = output.on_shutdown == FailSafeAction::HOLD;
             std::string why;
             if (!holds) {
-                why = output.held.empty()
-                          ? std::string(" is not acted on until phase 5")
-                          : " cannot be carried out: " +
-                                std::string(output.held.text());
+                if (!output.held.empty()) {
+                    why = " cannot be carried out: " +
+                          std::string(output.held.text());
+                } else if (output.local) {
+                    // The scan engine writes it when a reload ends the
+                    // channel; that step of `scada-io` is #107's (D-254).
+                    why =
+                        " is not acted on until scada-io ends the "
+                        "channel at a reload";
+                } else {
+                    why = " is not acted on until phase 5";
+                }
             }
             std::string message = "output " + output.name;
             message += " was removed: on_shutdown ";
@@ -745,10 +754,15 @@ std::vector<StartRecord> start_log(const CompiledConfig& config,
                 if (commands_held(output)) {
                     held.add([&] { return held_record(device, output); });
                 }
-                if (output.fail_safe.on_control_loss != FailSafeAction::HOLD) {
+                // A local output's control lost and late generation change
+                // are carried out by the scan engine (D-272): nothing to
+                // warn of, unless its backend holds it.
+                const bool carried = output.local && output.held.empty();
+                if (output.fail_safe.on_control_loss != FailSafeAction::HOLD &&
+                    !carried) {
                     loss.add([&] { return loss_record(output); });
                 }
-                if (safe_at_late_change(output)) {
+                if (safe_at_late_change(output) && !carried) {
                     late.add([&] { return late_record(output); });
                 }
             }

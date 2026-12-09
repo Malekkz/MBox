@@ -6705,6 +6705,8 @@ Decision:
   - It stops control lost from starting again until rule 1 or 2 has stopped holding. Otherwise the next cycle would undo the request.
   - This holds in the cycle in which control is first lost too: the request is written, the fail-safe write is not (13.5's cycle).
   - It ends only control lost. A stop and a generation change go on.
+  - Only an order actually written counts (the SCADA review of the 287-c2 plan): the scan cycle calls `order_accepted` for an order that passed its checks at execution and is first on its line, and `order_answered` with its HAL result. A result other than OK takes the superseding back, so control lost can start again (D-272).
+  - **Open, for the owner** (the SCADA review of the 287-c2 plan): how long a superseding order holds control lost off. In AUTO the order comes from the controller judged down, so one stale order could hold fail-safe off for as long as it stays dead. Until the ruling, the superseding lasts until rule 1 or 2 stops holding, as above.
 - **Results** (13.5).
   - OK moves to APPLIED, with no repeat.
   - REFUSED and UNKNOWN each count a refusal, and FAILED follows at `failsafe_max_refusals`. Below it, UNKNOWN stays PENDING and is repeated, with the interval doubled up to 60 s; REFUSED is repeated after the interval.
@@ -7365,6 +7367,49 @@ Consequences:
 - A new perf test goes to share 2 unless its `scada_add_test` names another. A perf test registered without `scada_add_test` must call `scada_perf_share`, or `verify` fails the job.
 - If a share comes near its limit, the next step is a third share. `scada-driver-compile-memory-perf-test` would be the first candidate.
 - Each share's times from this pull request's own run are in the pull request.
+
+## D-272: The fail-safe table in the scan cycle, and fail-safe write budgets (#287, slice c2)
+Date: 2026-12-08
+Phase / issue: 2, #287 (slice 287-c2); follows D-252, D-253 and D-265
+Status: accepted by the SCADA review of the 287-c2 plan, with its changes; the write budget ruled by the lead. Review by a person: fail-safe output behaviour, and command handling.
+
+Context: D-253 built the fail-safe state machine with an injected clock. DI 13.5 sets its place in the scan cycle; DI 8.13.4 and CS `write_limits` make a fail-safe write count against the target's limits "whatever their source". The SCADA review of the plan set eight conditions; how long a superseding order holds control lost off is open with the owner (D-253).
+
+Decision:
+- **The engine owns one table** (`ScanEngine`): a row per output with a safe or release order, attached when the engine is built (an engine is built per attach). Settings: `control_attach_grace`, the journal's capacity, and the write budgets.
+- **The cycle, per channel** (13.5):
+  1. the orders taken are checked and picked, one per line, not yet claimed;
+  2. each picked order ends control lost of its output (`order_accepted`);
+  3. every row is evaluated with what the host reads (rules 1 and 2) and whether the device is usable;
+  4. the writes due go out in one `set_safe_state` call;
+  5. the picked orders are claimed and written (`write_outputs`); a line with a fail-safe write in this cycle is left out, its order waits and its superseding is taken back;
+  6. `read_inputs`, then STALE.
+- **Orders under a stop or a generation limit** whose action writes are ended ABORTED `NOT_STARTED` (60) with nothing sent: written, they would undo the safe state once it is answered OK. ABORTED `NOT_STARTED` is 8.8's answer for an order a stop or a generation change ends before it starts, and its retry guidance is "No": the requester should not send it again while the stop or the limit holds. The plan first chose REJECTED `DEVICE_UNAVAILABLE` ("Later"), which invites a retry that would be refused again; the SCADA review of PR 358 (S1) ruled for ABORTED `NOT_STARTED`.
+- **The device is usable** while its channel is open and its last HAL call was not FAILED. An OK read after a failed call is the device's return (D-253): a PENDING row is sent at once.
+- **The target's tag** after a fail-safe write follows the 0.16 rules: OK gives the value an order of the same value shows (`shown_value`, kept by the compile as `safe_shown` and `release_shown`; a `{ raw }` pattern shows what reading it back gives), UNCERTAIN with LOCAL_TIME, rw targets included; UNKNOWN gives BAD COMM_FAIL, the value kept.
+- **`<output>.failsafe`** goes through `TagSink::fail_safe_state`, within a delivery: every row at the first cycle (so at every attach) and on every change. The tag-backed sink is #107's.
+- **The host is required** (`ScanOrderHost`, INVALID_ARGUMENT without one): `auto_allowed` and `fail_safe_read`. Tests that want no control use the test-only `NoControlHost`. The tag-backed host is #107's; c2 gives it `read_control` (rule 2 from `scada_proc_status` and the hand-over) and `feed_refusal` (the main thread's half), each unit-tested.
+- **The stop and the generation limit** are requested from any thread (`request_fail_safe_shutdown`, `request_generation_limit`) and applied at the start of the next cycle, on the scan thread, so the table and its journal ring keep one producer (D-253). The stop's budget, `on_shutdown` at close and the stop step are 287-d's.
+- **For the main thread** (posting is 287-d's or #107's): each row's published state, a count of rows reaching FAILED (to log each), the journal, `safe_unjournalled`, and `hal_disagrees(channel)`, true while a write was answered NOT_WRITTEN by a call that succeeded on a channel that read usable; the main thread logs it once when it starts and once when it stops.
+- **Fail-safe write budgets** (`FailSafeBudgets`; the lead's ruling for c2). A limited target's write needs a grant first:
+  - one slot word per limited output with a safe action: EMPTY, WANTED, GRANTED, SPENT. The scan thread moves EMPTY to WANTED, GRANTED to EMPTY, and WANTED or SPENT to EMPTY; the command thread moves only WANTED, to GRANTED or SPENT. Each moves by compare-exchange, so neither overwrites the other;
+  - the command thread (`CommandCore::serve_fail_safe`, every loop) first counts every use posted (`commit`, or `release` for NOT_WRITTEN and for a grant given back), then grants: a reservation in the point's limiter, with an expiry of its own that never lapses; SPENT when the day's budget is spent by counted writes alone (`WriteLimiter::spent_for_day`); otherwise it stays WANTED, and the thread looks again within 100 ms;
+  - the scan thread asks once and wakes the command thread (the one deferred wake of 13.3), sends with the grant, and posts the use with the grant's expiry; at most two uses per slot are ever untaken (the use of grant k can be posted after the command thread's look before grant k+1; the look before grant k+2 takes it), so the ring of two records per slot never fills. One record per slot lost the use in that order: the two-thread test found it, and `TwoUsesCanWaitAtOnce` replays the order;
+  - a held grant blocks other writes of the point as a request's reservation does; a row that stops trying gives an unused grant back;
+  - a reload (D-217) counts the old core's untaken uses, then carries each held grant with its output; a grant whose output has no slot in the new configuration gives its reservation back. The two sides must not run on the old object during the take-over (D-217's hand-over at a boundary).
+- **A grant taken for a write that is not sent** (the "never" branch after `would_send`) is posted unused all the same, so that its reservation cannot stay held (the C++ review of PR 358).
+- **The start log for local outputs** (`CompiledOutput::local`, set only by the compile with a HAL): no `driver-control-loss-not-acted` or `driver-late-change-not-acted` record for a local output the scan engine carries out, and a removed local output's record names scada-io's reload step, not phase 5 (the SCADA review of PR 358, S2).
+- **A command thread that stalls** never grants a WANTED slot, so the write waits. This is acceptable: the driver ends the process when the command thread stalls ("command thread stalled", exit for a stall), and the stop step then applies `on_shutdown`. The wait is bounded by the stall limit.
+- **Channels on a helper thread** (13.1) do not exist yet. When they do, a fail-safe write is decided in one cycle and sent by the helper, so the condition is one cycle older at its first byte than on the scan thread; the helper slice must check it again before the first byte or accept that one-cycle gap.
+
+Not in c2: the tag-backed host and sink, the main thread's logs and journal posting (#107, 287-d); the stop step and `on_shutdown` at close (287-d); the end of R-22's check-3 refusal for local outputs (287-d); the owner's ruling on the superseding hold-off.
+
+Consequences:
+- **Tests.** `ScanFailSafeTest` (18), `ScanTwoOutputsTest` (2: the call order of 13.5, and a failed `write_outputs` as the device's return) and `ScanBudgetTest` (5) on the test HAL with a stepped clock; `FailSafeBudget` (8, one with two threads, run under ThreadSanitizer); `FailSafeBudgetServe` (6, one through a test-only seam between the reservation and the grant) and `FailSafeBudgetCarry` (3) in the command core; `FailSafeControl.TheRefusalFeedAndTheControlRead`; `FailSafeEnds.AnOrderNotAnsweredOkTakesTheSupersedingBack` and `.AnOrderAnsweredOkKeepsTheSuperseding`; `FailSafeActions.OrdersAreRefusedUnderAStopOrGenerationThatWrites`; `CompileOutputs.TheValuesTheSafeAndReleaseWritesShow`.
+- The test HAL can fail `set_safe_state` (`failing_safe`) and numbers its write calls, so a test sees their order.
+- **Mutants.** 26 changes to the cycle, the budget and the command core's service; 24 fail a test.
+  - The two that cannot be reached by a test are the line left out of `write_outputs` and its superseding taken back: CF-703 gives a target one output, an order picked ends its own row's control lost before the rows are evaluated, and under a stop or a generation limit that writes the order is refused. The guard stays, as 13.5 requires it.
+  - The reservation released when the scan thread takes its wish back between the command thread's `reserve` and `grant` is reached through a test-only seam there (`set_between_reserve_and_grant_for_test`; the C++ review of PR 358): that mutant fails `FailSafeBudgetServe.AWishTakenBackBeforeItsGrantReleasesTheReservation`.
 
 ## D-273: A cancelled run does not fail the aggregate checks (#354)
 Date: 2026-12-08

@@ -14,6 +14,7 @@
 #include "command_link.h"
 #include "compile_fixture.h"
 #include "fail_safe.h"
+#include "fail_safe_budget.h"
 #include "hal_fixture.h"
 #include "scada/common/fd.h"
 #include "scada/common/large_allocator.h"
@@ -27,6 +28,7 @@
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
+#include "scan_hosts.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
@@ -277,7 +279,8 @@ TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     const std::array<ScanChannel, 1> channels{
         ScanChannel{.compiled = &compiled.config.channels.at(0),
                     .state = state.get(),
-                    .tags = &tags}};
+                    .tags = &tags,
+                    .host = &test::no_control()}};
     auto made = ScanEngine::create(hal, channels, clock);
     ASSERT_TRUE(made.ok());
     const std::unique_ptr<ScanEngine> engine = std::move(made).value();
@@ -360,7 +363,8 @@ protected:
         return ScanChannel{.compiled = &config_.channels.at(0),
                            .state = state_.get(),
                            .tags = &tags,
-                           .link = link_.get()};
+                           .link = link_.get(),
+                           .host = &test::no_control()};
     }
 
 private:
@@ -465,6 +469,125 @@ TEST(ScanAllocation, TenThousandFailSafeStepsAllocateNothing) {
     });
     EXPECT_EQ(counted, 0U);
     EXPECT_GT(table.unjournalled(), 0U);
+}
+
+// A host whose controller comes and goes every 50 reads, in AUTO.
+class FlappingHost final : public detail::ScanOrderHost {
+public:
+    SCADA_RT [[nodiscard]] bool auto_allowed(
+        std::uint32_t /*device*/, std::uint32_t /*output*/) noexcept override {
+        return true;
+    }
+    SCADA_RT void fail_safe_read(std::uint32_t /*device*/,
+                                 std::uint32_t /*output*/, std::int64_t /*now*/,
+                                 detail::FailSafeRead& out) noexcept override {
+        ++reads_;
+        out.mode.code = SCADA_OK;
+        out.mode.value.type = SCADA_TYPE_INT64;
+        out.mode.value.quality = SCADA_QUALITY_GOOD;
+        out.mode.value.value = static_cast<std::uint64_t>(OutputMode::AUTO);
+        out.control = (reads_ / 50) % 2 == 0 ? detail::ControlRead::UP
+                                             : detail::ControlRead::DOWN;
+    }
+
+private:
+    std::uint64_t reads_ = 0;
+};
+
+// The faults of the fail-safe allocation test, by turns.
+void vary_lines(TestLines& lines, std::uint64_t cycle) noexcept {
+    switch (cycle % 11) {
+        case 3:
+            lines.refusing_writes = 1;
+            break;
+        case 5:
+            lines.unknown_writes = 1;
+            break;
+        case 7:
+            lines.failing_safe = 1;
+            break;
+        default:
+            break;
+    }
+    lines.unusable = cycle % 13 == 0;
+}
+
+// The command thread's side, as serve_fail_safe would do it, and the
+// journal's reader.
+void serve_and_drain(detail::FailSafeBudgets& budgets, ScanEngine& engine,
+                     std::int64_t& expiry) noexcept {
+    detail::BudgetUse use{};
+    while (budgets.take_use(use)) {
+    }
+    if (budgets.state(0) == detail::BudgetSlot::WANTED) {
+        (void)budgets.grant(0, expiry++);
+    }
+    detail::FailSafeRecord record{};
+    while (engine.take_fail_safe_record(record)) {
+    }
+}
+
+// The cycles of the fail-safe allocation test: a generation limit at
+// 6,000 and the stop at 9,000.
+void run_fail_safe_cycles(ReadClock& clock, TestLines& lines,
+                          ScanEngine& engine,
+                          detail::FailSafeBudgets& budgets) noexcept {
+    std::int64_t expiry = 1;
+    for (std::uint64_t cycle = 0; cycle < CYCLES; ++cycle) {
+        clock.tick();
+        vary_lines(lines, cycle);
+        if (cycle == 6'000) {
+            engine.request_generation_limit();
+        }
+        if (cycle == 9'000) {
+            engine.request_fail_safe_shutdown();
+        }
+        engine.scan();
+        serve_and_drain(budgets, engine, expiry);
+    }
+}
+
+// The fail-safe part of the scan cycle (D-272): 10,000 cycles of a limited
+// output whose controller comes and goes, its writes granted, refused,
+// timed out, not written and failed by turns, a generation limit and the
+// stop, with the command thread's side of the budget in the counted thread
+// too.
+TEST(ScanAllocation, TenThousandFailSafeCyclesAllocateNothing) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled = compile_with(
+        hal, one_device("          - { name: lamp, access: rw, storage: "
+                        "volatile, write_limits: { max_per_day: 100000 }, "
+                        "address: { line: 5, direction: output, at_start: "
+                        "hold } }\n") +
+                 "outputs:\n"
+                 "  - { name: lamp_cmd, area: a, safe_state: off, kind: "
+                 "single, target: d1.lamp, no_feedback: true, on_shutdown: "
+                 "safe, on_control_loss: { action: safe, after: 0s }, "
+                 "on_generation_change: hold, failsafe_retry: 1s }\n");
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+              HalStatus::OK);
+    ReadClock clock;
+    NullTags tags;
+    FlappingHost host;
+    detail::FailSafeBudgets budgets(compiled.config.channels);
+    ASSERT_EQ(budgets.size(), 1U);
+    const std::array<ScanChannel, 1> channels{
+        ScanChannel{.compiled = &compiled.config.channels.at(0),
+                    .state = state.get(),
+                    .tags = &tags,
+                    .host = &host}};
+    auto made = ScanEngine::create(
+        hal, channels, clock,
+        detail::FailSafeSettings{.grace_ns = 0, .budgets = &budgets});
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    const std::uint64_t counted = allocations_on_a_thread(
+        [&] { run_fail_safe_cycles(clock, lines, *engine, budgets); });
+    EXPECT_EQ(counted, 0U);
+    EXPECT_GT(engine->counts(0).safe_writes, 100U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

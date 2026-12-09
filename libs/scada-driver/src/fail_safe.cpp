@@ -80,6 +80,19 @@ ControlRead judge_control(int code, const scada_proc_status_t& status,
     return refused_fresh ? ControlRead::NOT_KNOWN : ControlRead::DOWN;
 }
 
+void feed_refusal(RefusalHandover& handover, int code,
+                  const scada_map_status& status,
+                  std::int64_t mono_ns) noexcept {
+    handover.publish(mono_ns, code == SCADA_OK && status.refused_now > 0);
+}
+
+ControlRead read_control(int code, const scada_proc_status_t& status,
+                         const RefusalHandover& handover,
+                         std::int64_t now) noexcept {
+    return judge_control(code, status,
+                         handover.refused_fresh(now, REFUSAL_MAX_AGE_NS));
+}
+
 FailSafeTable::FailSafeTable(std::span<const CompiledOutput* const> outputs,
                              std::int64_t grace_ns, std::int64_t attach_ns,
                              std::size_t journal_capacity)
@@ -202,15 +215,21 @@ void FailSafeTable::enter(std::uint32_t index, Row& row,
     set_state(index, row, FailSafeState::PENDING, now);
 }
 
+bool FailSafeTable::would_send(std::uint32_t row_index,
+                               std::int64_t now) const noexcept {
+    const Row& row = rows_[row_index];
+    return row.state == FailSafeState::PENDING && row.device_usable &&
+           row.output->held.empty() && now >= row.next_send_ns &&
+           action_of(*row.output, row.condition) != nullptr;
+}
+
 bool FailSafeTable::due(std::uint32_t row_index, std::int64_t now,
                         FailSafeWrite& out) noexcept {
     Row& row = rows_[row_index];
-    if (row.state != FailSafeState::PENDING || !row.device_usable ||
-        !row.output->held.empty() || now < row.next_send_ns) {
-        return false;
-    }
+    // would_send holds the same test; the choice is checked here too, so
+    // that the dereference below is guarded where it is made.
     const OrderChoice* choice = action_of(*row.output, row.condition);
-    if (choice == nullptr) {
+    if (choice == nullptr || !would_send(row_index, now)) {
         return false;
     }
     out = FailSafeWrite{.row = row_index, .choice = *choice};
@@ -291,6 +310,20 @@ void FailSafeTable::order_accepted(std::uint32_t row_index,
     if (row.condition == FailSafeCondition::CONTROL_LOST) {
         enter(row_index, row, FailSafeCondition::NONE, now);
     }
+}
+
+void FailSafeTable::order_answered(std::uint32_t row_index,
+                                   bool answered_ok) noexcept {
+    if (!answered_ok) {
+        rows_[row_index].superseded = false;
+    }
+}
+
+bool FailSafeTable::refuses_orders(std::uint32_t row_index) const noexcept {
+    const Row& row = rows_[row_index];
+    return (row.condition == FailSafeCondition::SHUTDOWN ||
+            row.condition == FailSafeCondition::GENERATION) &&
+           action_of(*row.output, row.condition) != nullptr;
 }
 
 FailSafeState FailSafeTable::state(std::uint32_t row) const noexcept {

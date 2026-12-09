@@ -1,6 +1,7 @@
 #include "command_core.h"
 
 #include "command_link.h"
+#include "fail_safe_budget.h"
 #include "scada/driver/carry_types.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
@@ -852,9 +853,122 @@ void CommandCore::take_over(CommandCore& old, const CommandCarry& carry,
         retries_.push_back(held);
     }
     old.retries_.clear();
+    // Uses the scan thread posted against the old limiters, before their
+    // history is taken.
+    old.take_fail_safe_uses();
     take_limiters(old, carry);
+    take_fail_safe_grants(old, carry);
+    next_grant_ = old.next_grant_;
     take_slots(old, carry, wall_ns);
     take_outputs(old, carry, now_ns);
+}
+
+WriteLimiter* CommandCore::limiter_of(std::uint32_t slot) noexcept {
+    const FailSafeBudgets::Place& place = budgets_->place(slot);
+    if (place.channel >= config_->channels.size()) {
+        return nullptr;
+    }
+    std::optional<WriteLimiter>& limiter =
+        limiters_[point_index(TargetRef{.channel = place.channel,
+                                        .device = place.device,
+                                        .point = place.point})];
+    return limiter ? &*limiter : nullptr;
+}
+
+void CommandCore::take_fail_safe_uses() noexcept {
+    if (budgets_ == nullptr) {
+        return;
+    }
+    BudgetUse use{};
+    while (budgets_->take_use(use)) {
+        WriteLimiter* limiter = limiter_of(use.slot);
+        if (limiter == nullptr) {
+            continue;
+        }
+        if (use.sent) {
+            limiter->commit(use.sent_ns, use.expiry_ns);
+        } else {
+            limiter->release(use.expiry_ns);
+        }
+    }
+}
+
+bool CommandCore::serve_fail_safe(std::int64_t now_ns) noexcept {
+    if (budgets_ == nullptr) {
+        return false;
+    }
+    bool waiting = false;
+    // Every use first: a slot is asked for again only after its last use
+    // was posted, so no grant can overtake a use (fail_safe_budget.h).
+    take_fail_safe_uses();
+    for (std::uint32_t slot = 0; slot < budgets_->size(); ++slot) {
+        if (budgets_->state(slot) != BudgetSlot::WANTED) {
+            continue;
+        }
+        WriteLimiter* limiter = limiter_of(slot);
+        if (limiter == nullptr) {
+            continue;  // never: a slot is made for a limited point
+        }
+        const std::int64_t expiry = next_grant_;
+        if (limiter->reserve(now_ns, expiry)) {
+            --next_grant_;
+            if (between_reserve_and_grant_) {
+                between_reserve_and_grant_(slot);  // a test's seam only
+            }
+            if (!budgets_->grant(slot, expiry)) {
+                // The scan thread gave its wish back meanwhile.
+                limiter->release(expiry);
+            }
+        } else if (limiter->spent_for_day(now_ns)) {
+            (void)budgets_->spend(slot);
+        } else {
+            waiting = true;  // `min_interval`, or a request's reservation
+        }
+    }
+    return waiting;
+}
+
+void CommandCore::take_fail_safe_grants(const CommandCore& old,
+                                        const CommandCarry& carry) noexcept {
+    if (old.budgets_ == nullptr) {
+        return;
+    }
+    for (std::uint32_t slot = 0; slot < old.budgets_->size(); ++slot) {
+        if (old.budgets_->state(slot) != BudgetSlot::GRANTED) {
+            continue;
+        }
+        const std::int64_t expiry = old.budgets_->expiry(slot);
+        const FailSafeBudgets::Place& was = old.budgets_->place(slot);
+        if (was.channel >= carry.devices.size() ||
+            was.device >= carry.devices[was.channel].size()) {
+            continue;  // its point is gone, and its reservation with it
+        }
+        const CommandDeviceMove& device =
+            carry.devices[was.channel][was.device];
+        // Where its point's history, and so its reservation, went.
+        WriteLimiter* limiter = nullptr;
+        if (device.channel < config_->channels.size() &&
+            was.point < device.point_to.size() &&
+            device.point_to[was.point] != NOT_CARRIED) {
+            std::optional<WriteLimiter>& kept = limiters_[point_index(
+                TargetRef{.channel = device.channel,
+                          .device = device.device,
+                          .point = device.point_to[was.point]})];
+            limiter = kept ? &*kept : nullptr;
+        }
+        const std::uint32_t moved =
+            was.output < device.outputs.size() && budgets_ != nullptr &&
+                    device.outputs[was.output].channel != NOT_CARRIED
+                ? budgets_->slot_of(device.outputs[was.output].channel,
+                                    device.outputs[was.output].device,
+                                    device.outputs[was.output].output)
+                : NO_BUDGET;
+        if (moved != NO_BUDGET && limiter != nullptr) {
+            budgets_->carry_grant(moved, expiry);
+        } else if (limiter != nullptr) {
+            limiter->release(expiry);  // no slot holds it any more
+        }
+    }
 }
 
 void CommandCore::stop_taking(std::int64_t now_ns,

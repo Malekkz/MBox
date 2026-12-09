@@ -3,6 +3,7 @@
 // COMM_FAIL, staleness, on the test HAL.
 
 #include "scan_engine.h"
+#include "scan_hosts.h"
 
 #include "compile_fixture.h"
 #include "hal_fixture.h"
@@ -79,7 +80,8 @@ protected:
         const std::array<ScanChannel, 1> channels{
             ScanChannel{.compiled = &config_.channels.at(0),
                         .state = state_.get(),
-                        .tags = &tags_}};
+                        .tags = &tags_,
+                        .host = &test::no_control()}};
         auto made = ScanEngine::create(hal_, channels, clock_);
         ASSERT_TRUE(made.ok());
         engine_ = std::move(made).value();
@@ -115,11 +117,18 @@ TEST_F(ScanEngineTest, EachInputIsWrittenToItsOwnDeviceAndPoint) {
     // The output's point is not read: a local output is never refreshed
     // (13.2).
     EXPECT_EQ(tags().point(0, 1).writes, 0);
-    // One delivery per channel and scan.
-    ASSERT_EQ(tags().deliveries().size(), 1U);
+    // One delivery of the read per channel and scan; the first scan also
+    // writes the output's `<output>.failsafe` (0, NONE) in one of its own
+    // (D-272), and later scans do not repeat it.
+    ASSERT_EQ(tags().deliveries().size(), 2U);
+    EXPECT_EQ(tags().fail_safe(0, 0), 0);
+    EXPECT_EQ(tags().fail_safe_writes().size(), 1U);
     EXPECT_FALSE(tags().nested());
     EXPECT_EQ(engine().counts(0).reads, 1U);
     EXPECT_EQ(engine().counts(0).stray_samples, 0U);
+    engine().scan();
+    EXPECT_EQ(tags().deliveries().size(), 3U);
+    EXPECT_EQ(tags().fail_safe_writes().size(), 1U);
 }
 
 TEST_F(ScanEngineTest, AFailedReadIsCommFailOnEveryInput) {
@@ -213,6 +222,14 @@ TEST(ScanEngineCreate, AChannelWithoutItsSinkIsRefused) {
                     .tags = nullptr}};
     const auto made = ScanEngine::create(hal, channels, clock);
     EXPECT_EQ(made.status().code(), StatusCode::INVALID_ARGUMENT);
+    // A sink but no host: refused too (D-272).
+    RecordingTags tags;
+    const std::array<ScanChannel, 1> hostless{
+        ScanChannel{.compiled = &compiled.config.channels.at(0),
+                    .state = nullptr,
+                    .tags = &tags}};
+    EXPECT_EQ(ScanEngine::create(hal, hostless, clock).status().code(),
+              StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(ScanEngineCreate, CountsOfAnUnknownChannelAreZero) {

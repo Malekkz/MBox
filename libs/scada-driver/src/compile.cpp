@@ -610,6 +610,15 @@ Status compile_all(const conf::ExpandedConfig& file,
             channel.enabled = false;
         }
     }
+    // Whatever a protocol's `configure` set: only the compile with a HAL
+    // makes an output local.
+    for (CompiledChannel& channel : built.channels) {
+        for (CompiledDevice& device : channel.devices) {
+            for (CompiledOutput& output : device.outputs) {
+                output.local = binding.outputs_need_at_start();
+            }
+        }
+    }
     if (binding.outputs_need_at_start()) {
         refuse_outputs_without_at_start(reader, outputs, built);
         if (!reader.ok()) {

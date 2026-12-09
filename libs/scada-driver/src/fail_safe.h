@@ -99,6 +99,23 @@ private:
 SCADA_RT [[nodiscard]] ControlRead judge_control(
     int code, const scada_proc_status_t& status, bool refused_fresh) noexcept;
 
+// The refusal feed (D-272): the thread that may call
+// `scada_tag_map_status` (the main thread; not real-time) hands each look
+// to the scan thread. A call that failed (`code` not SCADA_OK) publishes no
+// refusal, so that a down process reads DOWN, as rule 2 requires when the
+// cause is not known (#308). `mono_ns` is the look's CLOCK_MONOTONIC time.
+void feed_refusal(RefusalHandover& handover, int code,
+                  const scada_map_status& status,
+                  std::int64_t mono_ns) noexcept;
+
+// Rule 2 for one process on the scan thread (D-272): what
+// `scada_proc_status` returned now (`code`, `status`), judged with the
+// hand-over's verdict at `now` and REFUSAL_MAX_AGE_NS. The tag-backed host
+// of #107 calls it once per cycle per process.
+SCADA_RT [[nodiscard]] ControlRead read_control(
+    int code, const scada_proc_status_t& status,
+    const RefusalHandover& handover, std::int64_t now) noexcept;
+
 // What the table reads for one output in one cycle.
 struct FailSafeInput {
     // The output's mode tag (`<output>.mode`), judged by rule 1 as check 5
@@ -178,6 +195,11 @@ public:
     SCADA_RT [[nodiscard]] bool due(std::uint32_t row, std::int64_t now,
                                     FailSafeWrite& out) noexcept;
 
+    // Whether `due` would give a write of `row` at `now`, with nothing
+    // changed: the scan thread asks for a write budget first (D-272).
+    SCADA_RT [[nodiscard]] bool would_send(std::uint32_t row,
+                                           std::int64_t now) const noexcept;
+
     // The answer to the write `due` gave (13.5 "Results"): OK moves to
     // APPLIED; REFUSED and UNKNOWN each count a refusal, FAILED at
     // `max_refusals`, else a repeat after the interval, which UNKNOWN (a
@@ -201,6 +223,23 @@ public:
     // rule 1 or rule 2 has stopped holding. Call it before `evaluate` in
     // the same cycle, so the request supersedes the fail-safe write.
     SCADA_RT void order_accepted(std::uint32_t row, std::int64_t now) noexcept;
+
+    // The write of the order `order_accepted` named was answered: anything
+    // but OK takes the superseding back, so that control lost can start
+    // again (the SCADA review of the 287-c2 plan; D-253, D-272).
+    SCADA_RT void order_answered(std::uint32_t row, bool answered_ok) noexcept;
+
+    // True while `row`'s condition is the stop or the generation limit
+    // with an action that writes: an order of its output is then refused
+    // with nothing sent, so that it cannot undo the safe state (the SCADA
+    // review of the 287-c2 plan; D-272).
+    [[nodiscard]] bool refuses_orders(std::uint32_t row) const noexcept;
+
+    // The output of `row`, as given to the constructor.
+    [[nodiscard]] const CompiledOutput& output(
+        std::uint32_t row) const noexcept {
+        return *rows_[row].output;
+    }
 
     [[nodiscard]] FailSafeState state(std::uint32_t row) const noexcept;
     [[nodiscard]] FailSafeCondition condition(std::uint32_t row) const noexcept;
