@@ -75,6 +75,10 @@ struct TestLines {
     std::uint32_t calls = 0;
     std::uint32_t last_write_call = 0;
     std::uint32_t last_safe_call = 0;
+    // The number of the last close_channel call, and the write calls made
+    // on a state already closed (13.5 forbids them).
+    std::uint32_t last_close_call = 0;
+    std::uint32_t calls_after_close = 0;
 };
 
 // A point's binding: its line and direction.

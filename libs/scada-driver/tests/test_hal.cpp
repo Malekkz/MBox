@@ -39,7 +39,20 @@ TestLines::Line& line_of(TestLines& lines,
 }
 
 // A channel open on the test lines: nothing of its own but the mark.
-struct TestHalChannel final : HalChannelState {};
+// A channel's open lines; `closed` once close_channel ran on it, so that a
+// write on a closed state is seen (13.5: close_channel only after the
+// channel's set_safe_state).
+struct TestHalChannel final : HalChannelState {
+    bool closed = false;
+};
+
+// Counts a write call on a state already closed.
+SCADA_RT void note_closed(TestLines& lines, HalChannelState& state) noexcept {
+    const auto* channel = dynamic_cast<const TestHalChannel*>(&state);
+    if (channel != nullptr && channel->closed) {
+        ++lines.calls_after_close;
+    }
+}
 
 // The value an output's `safe_state` writes on a line: ON is high, OFF
 // low, a VALUE its low bit.
@@ -294,8 +307,12 @@ HalStatus TestHal::open_channel(
 }
 
 void TestHal::close_channel(const CompiledChannel& channel,
-                            HalChannelState& /*state*/) const noexcept {
+                            HalChannelState& state) const noexcept {
     ++lines_->closes;
+    lines_->last_close_call = ++lines_->calls;
+    if (auto* lines = dynamic_cast<TestHalChannel*>(&state)) {
+        lines->closed = true;
+    }
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledPoint& point : device.points) {
             if (const TestHalPoint* binding = binding_of(point)) {
@@ -343,6 +360,7 @@ TestHal::write_outputs(const CompiledChannel& channel, HalChannelState& state,
                        std::span<HalWriteResult> results) const noexcept {
     ++lines_->write_calls;
     lines_->last_write_call = ++lines_->calls;
+    note_closed(*lines_, state);
     if (lines_->failing_writes > 0) {
         --lines_->failing_writes;
         return HalStatus::FAILED;  // the results are left as they were
@@ -355,6 +373,7 @@ TestHal::set_safe_state(const CompiledChannel& channel, HalChannelState& state,
                         std::span<const HalWrite> writes,
                         std::span<HalWriteResult> results) const noexcept {
     lines_->last_safe_call = ++lines_->calls;
+    note_closed(*lines_, state);
     if (lines_->failing_safe > 0) {
         --lines_->failing_safe;
         return HalStatus::FAILED;  // the results are left as they were

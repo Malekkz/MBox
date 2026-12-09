@@ -284,8 +284,12 @@ TEST_F(LocalStopTest, TheStopWritesSafeLeavesHoldThenClosesTheLines) {
     EXPECT_EQ(report.not_applied, 0U);
     EXPECT_EQ(report.failed, 0U);
     EXPECT_EQ(report.unadopted, 0U);
-    // close_channel after set_safe_state (13.5): the lines are released.
+    // close_channel after set_safe_state (13.5): the lines are released,
+    // and no write reached the state once it was closed.
     EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_GT(lines_hal_.last_safe_call, 0U);
+    EXPECT_LT(lines_hal_.last_safe_call, lines_hal_.last_close_call);
+    EXPECT_EQ(lines_hal_.calls_after_close, 0U);
     EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].requested);
     EXPECT_GT(report.journalled, 0U);
 }
