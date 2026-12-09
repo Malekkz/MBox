@@ -7230,7 +7230,7 @@ Tests:
 ## D-267: The point-limit test under ThreadSanitizer (#342)
 Date: 2026-12-08
 Phase / issue: 2, #342; follows D-128 (#192)
-Status: in progress. This record holds the measurements and the first part, the speed-ups. The split of the test that closes #342 follows in a later pull request.
+Status: decided. Part 1, the speed-ups, is PR 346; part 2, the split, closes #342.
 
 Context: `scada-conf-limits-test` is one test, `Expand.ThePointLimit`: one `validate_and_expand` of 65,536 points. Under tsan its time in CI's last 15 pipeline runs was:
 - typically 42.3–44.6 s;
@@ -7268,6 +7268,38 @@ Every diagnostic is unchanged:
 Reason: the lead's ruling on #342, which was to take the speed-ups that help production first and measure each. They do not reach the 30 s target: tsan time falls more slowly than the instruction count, and what is left is spread over every stage. The split that reaches it is the second part.
 
 Consequences: `count_points` (tests, `expanded_text.h`) counts the points of an expanded tree; `point_limit_count` uses it.
+
+Decision, part 2: the limit in parts under ThreadSanitizer.
+- **A test-only seam.** `TestSkips` in `src/validate_internal.h` is carried in `StageSevenHooks`, which `check_expanded` already receives. It has three flags:
+  - `merged_points` leaves out stage 5's merged-point checks;
+  - `stage5_rules` leaves out stage 5's tag, point, Modbus, channel, output and task rules;
+  - `stages_6_and_7` leaves out stages 6 and 7.
+
+  The tag collection, the run-time expressions and the tag references always run, as stage 6 needs what they find.
+- **Each part proves its own stage ran** (review of PR 353). `TestStageWork`, through a pointer in `StageSevenHooks`, gets the points `check_merged_points` walked and the points `check_point_rules` checked. The merged part asserts 65,536 and 0, the rules part 0 and 65,536, and the stages 6 and 7 part 0 and 0 with a tag set and expanded files. A skip set wrongly in a part's own stage fails it: with the merged-point skip turned on in the merged part, that part fails (0, not 65,536). The production caller passes no pointer.
+- **Production cannot reach it:**
+  - the header is not installed: the install tree holds the executables, units and data, and no library header (`cmake/ScadaTargets.cmake` installs targets' RUNTIME only). `src/` is private to the library and its tests;
+  - only scada-conf's own tests include it;
+  - the one production caller that builds a `StageSevenHooks`, the validation child (`validation_child.cpp`), leaves the default, which skips nothing.
+
+  No public API changed.
+- **Three part tests,** each a binary with its own time limit and each with stages 1 to 4 (parse, schemas, expansion) at 65,536 points. Their times, 3 runs on an idle x86-64 machine:
+
+  | Part | Adds | tsan | dev |
+  |---|---|---|---|
+  | `scada-conf-limits-merged-test` | stage 5's merged-point checks | 24.8–25.5 s | 3.7 s |
+  | `scada-conf-limits-rules-test` | stage 5's other rules | 20.8–21.4 s | 3.5 s |
+  | `scada-conf-limits-stages67-test` | stages 6 and 7: the tag set and the expanded files | 23.4–24.3 s | 4.0 s |
+
+  Together they run every stage at the limit. The first two parts assert 65,536 points and no error; the third also asserts a tag set and expanded files. They run in every build.
+- **The whole chain in one test** (`scada-conf-limits-test`) stays in every build but the ThreadSanitizer one: dev, release, asan-ubsan, the ARM64 builds.
+- **Two parts first.** Stages 1 to 5 in one part took 30.5–30.8 s under tsan, over the target of 30 s. As the lead ruled, stage 5 was split further rather than the target raised.
+
+Reason: the lead's rulings on #342. The time limit stays at 60 s and the test stays in the tsan build. ThreadSanitizer still exercises every stage at the limit, in three parts.
+
+Consequences:
+- A tsan run spends about 70 s of test time on the limit instead of 40 s, spread over three tests that can run in parallel.
+- Each part keeps at least 15% headroom to the 30 s target, and a runner 1.4 times slower stays under 36 s of the 60 s limit.
 
 ## D-270: The perf gate in two shares per architecture (#347)
 Date: 2026-12-08
@@ -7355,3 +7387,25 @@ Consequences:
 - **Mutants.** 26 changes to the cycle, the budget and the command core's service; 24 fail a test.
   - The two that cannot be reached by a test are the line left out of `write_outputs` and its superseding taken back: CF-703 gives a target one output, an order picked ends its own row's control lost before the rows are evaluated, and under a stop or a generation limit that writes the order is refused. The guard stays, as 13.5 requires it.
   - The reservation released when the scan thread takes its wish back between the command thread's `reserve` and `grant` is reached through a test-only seam there (`set_between_reserve_and_grant_for_test`; the C++ review of PR 358): that mutant fails `FailSafeBudgetServe.AWishTakenBackBeforeItsGrantReleasesTheReservation`.
+
+## D-273: A cancelled run does not fail the aggregate checks (#354)
+Date: 2026-12-08
+Phase / issue: 2, #354; follows D-112, D-68 and D-270
+Status: accepted for review (the lead's ruling on #354)
+
+Context: each edit of a pull request's description starts a text-only run in the `-edit` concurrency group (D-112). A second edit soon after cancels the first run. In the cancelled run the `events` job is cancelled, so `needs.events.outputs.run` is empty rather than `'false'`. The aggregates `check` (D-68) and `perf` (D-270) ran on `always() && needs.events.outputs.run != 'false'`, saw `events: cancelled` and failed. That put a red `check` and `perf` on a commit whose code run was green: PR #352, head 554f394, run 48172366262 (cancelled edit run, both red) against run 48158984982 (code run, `perf` green).
+
+Decision (the lead's ruling on #354):
+- `check` and `perf` are skipped only when `needs.events.result == 'cancelled'`. Their condition is `always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'`.
+- When `events` failed, or was skipped for any other reason, they still run and fail.
+- A run whose `events` succeeded always runs them: they gate every code run.
+- Skipped, their names stay the template (`${{ needs.events.outputs.prefix }}check`), so a skipped aggregate never takes the place of the real check of the same commit (D-112).
+
+Reason: a cancelled run tested nothing, and a red check from it says nothing about the commit. The lead's merge check never counts a skipped check as green, so this only removes false reds; it cannot make a false green there. GitHub's own view counts a skipped required check as passed: anyone reading the GitHub UI should read a skipped aggregate as "not run", not as a pass.
+
+Shown on this change's own runs (PR #356, head 67961801):
+1. An edit run cancelled by a second edit 1 s later, run 48178094446: `events` cancelled; `check` and `perf` cancelled under their template names, with no red `check` or `perf`. The second edit's run, 48178100066: `events` succeeded with `run=false`, and the aggregates were skipped under their template names.
+2. The code run, 48178064385: `events` succeeded, and `perf` ran and gated, green after all four shares. The same run's `check` failed, because the push of 204c014a cancelled its tidy share 1 while shares 2 to 6 passed (`check (tidy): cancelled`): the behaviour of the consequence below, seen live.
+3. A failed `events`, run 48178128213, dispatched on a scratch branch whose `events` step exits 1 (never merged; this session cannot delete branches, so it waits for a person to delete it): `check` and `perf` ran and failed, while every other job was skipped.
+
+Consequences: a run cancelled by a newer push still fails the aggregates of the older commit whenever its `events` had finished, since only a cancelled `events` skips them. That commit is superseded, and its own code run decides nothing. The README's "Pipeline" section states the rule.
