@@ -424,6 +424,40 @@ TEST_F(ModbusConformance, IllegalFunctionAndIllegalValueAreAbsent) {
     EXPECT_TRUE(stops());
 }
 
+// Exception 04 (server failure) on every read: DEVICE_INVALID, BAD without
+// COMM_FAIL, the device's other unit read as before; once the fault is
+// cleared the point reads GOOD again (annex A; #364 part 1, D-278). The
+// device's REFUSING after a full poll period of 04 is #364's part 2.
+TEST_F(ModbusConformance, AServerFailureIsInvalidWithoutCommFail) {
+    ASSERT_TRUE(
+        run([](std::uint16_t port) { return two_units(port, FAILS_FAST); }));
+    EXPECT_TRUE(good("d1.p", SIM_VALUE));
+    ASSERT_EQ(sim("fault gw 1 exception 4"), "ok");
+    EXPECT_TRUE(bad_with("d1.p", SCADA_FLAG_LOCAL_TIME, SIM_VALUE));
+    EXPECT_TRUE(reaches("sys.dev.d1.last_status", 4));
+    EXPECT_TRUE(counts("sys.dev.d1.invalid", 1));
+    EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
+    ASSERT_EQ(sim("clear gw 1"), "ok");
+    EXPECT_TRUE(good("d1.p", SIM_VALUE));
+    EXPECT_TRUE(stops());
+}
+
+// Any other exception code (08, memory parity error) on a read:
+// DEVICE_INVALID, BAD without COMM_FAIL, counted as an exception and an
+// invalid sample; never demoted (annex A; D-278).
+TEST_F(ModbusConformance, AnotherExceptionCodeIsInvalidAndCounted) {
+    ASSERT_TRUE(
+        run([](std::uint16_t port) { return two_units(port, FAILS_FAST); }));
+    EXPECT_TRUE(good("d1.p", SIM_VALUE));
+    ASSERT_EQ(sim("fault gw 1 exception 8"), "ok");
+    EXPECT_TRUE(bad_with("d1.p", SCADA_FLAG_LOCAL_TIME, SIM_VALUE));
+    EXPECT_TRUE(counts("sys.dev.d1.exceptions", 3));
+    EXPECT_TRUE(counts("sys.dev.d1.invalid", 3));
+    EXPECT_TRUE(reaches("sys.dev.d1.last_status", 8));
+    EXPECT_EQ(as_int(read(handle("sys.dev.d1.state"))), RUNNING);
+    EXPECT_TRUE(stops());
+}
+
 // Test 19 and exception 06: a busy answer gives no sample and never
 // demotes, however often it comes; it is counted as a refusal.
 TEST_F(ModbusConformance, ABusyAnswerNeverDemotes) {
