@@ -1030,13 +1030,13 @@ void choose_all(OwnerLook& look, std::span<const CandidateFile> files) {
     std::vector<Candidate> all;
     for (std::size_t tag = 0; tag < look.wanted.size(); ++tag) {
         all.clear();
-        const bool own = look.own_of_tag[tag].has_value();
-        if (own) {
-            all.push_back(*look.own_of_tag[tag]);
+        const std::optional<Candidate>& own = look.own_of_tag[tag];
+        if (own.has_value()) {
+            all.push_back(*own);
         }
         all.insert(all.end(), look.of_tag[tag].begin(), look.of_tag[tag].end());
         if (!all.empty()) {
-            choose(look, tag, all, files, own);
+            choose(look, tag, all, files, own.has_value());
         }
     }
 }
@@ -1129,12 +1129,6 @@ void sort_looks(const std::string& entry, std::vector<OwnerLook>& looks,
     }
 }
 
-// Where the files of one look at the directory go.
-struct LookOutput {
-    std::vector<CandidateFile>& files;
-    std::size_t& files_read;
-};
-
 // The files of `names` (sorted) in the order of their names, so that a tie
 // is broken by the name and not by the order of the directory; each read
 // once, for every look that needs it. A look takes at most MAX_OWNERS other
@@ -1143,7 +1137,8 @@ struct LookOutput {
 void read_listed(int dir_fd, std::uint32_t tagd_uid,
                  std::span<const std::string> names,
                  std::vector<OwnerLook>& looks, const ByOwnName& by_own_name,
-                 const WantIndex& wants, LookOutput out) {
+                 const WantIndex& wants, std::vector<CandidateFile>& files,
+                 std::size_t& files_read) {
     std::vector<OwnerLook*> as_own;
     std::vector<OwnerLook*> as_other;
     for (const std::string& entry : names) {
@@ -1152,8 +1147,8 @@ void read_listed(int dir_fd, std::uint32_t tagd_uid,
         }
         sort_looks(entry, looks, by_own_name, as_own, as_other);
         if (!as_own.empty() || !as_other.empty()) {
-            read_for(dir_fd, tagd_uid, entry, as_own, as_other, wants,
-                     out.files, out.files_read);
+            read_for(dir_fd, tagd_uid, entry, as_own, as_other, wants, files,
+                     files_read);
         }
     }
 }
@@ -1187,8 +1182,8 @@ LoadedMany load_retained_many(int dir_fd, std::uint32_t tagd_uid,
     for (OwnerLook& look : looks) {
         look.loaded.complete = complete;
     }
-    read_listed(dir_fd, tagd_uid, names, looks, by_own_name, wants,
-                {files, many.files_read});
+    read_listed(dir_fd, tagd_uid, names, looks, by_own_name, wants, files,
+                many.files_read);
     // An own file the listing did not give (it could not be listed, or the
     // file came after it): read by its name.
     for (auto& [name, own_looks] : by_own_name) {

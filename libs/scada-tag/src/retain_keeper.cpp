@@ -558,15 +558,7 @@ void RetainKeeper::load_watched(const Watched& watched, OwnNames& own_names) {
                 names.insert(value.name);
             }
         }
-        for (const RejectedRetainFile& rejected : loaded.rejected) {
-            if (rejected_seen_.insert(rejected.file).second) {
-                pending_problems_.push_back({rejected.file,
-                                             "ignored: " + rejected.detail,
-                                             RetainProblemKind::FILE_REJECTED,
-                                             {},
-                                             {}});
-            }
-        }
+        report_rejected(loaded);
     }
 }
 
@@ -1364,15 +1356,7 @@ bool RetainKeeper::adopt_moved_values() {
         if (loaded.complete) {
             report_ambiguous(owner.name, wanted, loaded);
         }
-        for (const RejectedRetainFile& rejected : loaded.rejected) {
-            if (rejected_seen_.insert(rejected.file).second) {
-                pending_problems_.push_back({rejected.file,
-                                             "ignored: " + rejected.detail,
-                                             RetainProblemKind::FILE_REJECTED,
-                                             {},
-                                             {}});
-            }
-        }
+        report_rejected(loaded);
     }
     return complete;
 }
@@ -1417,6 +1401,18 @@ void RetainKeeper::remove_files_of_gone_owners() {
     // Unlinked and the directory synced by the writer thread, not here.
     if (!gone.empty()) {
         writer_->submit_removal(std::move(gone));
+    }
+}
+
+void RetainKeeper::report_rejected(const LoadedValues& loaded) {
+    for (const RejectedRetainFile& rejected : loaded.rejected) {
+        if (rejected_seen_.insert(rejected.file).second) {
+            pending_problems_.push_back({rejected.file,
+                                         "ignored: " + rejected.detail,
+                                         RetainProblemKind::FILE_REJECTED,
+                                         {},
+                                         {}});
+        }
     }
 }
 

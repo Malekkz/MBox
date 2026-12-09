@@ -81,6 +81,7 @@ protected:
                 .string();
         ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
         root_ = pattern;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
         dir_ = ::open(root_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         ASSERT_GE(dir_, 0);
     }

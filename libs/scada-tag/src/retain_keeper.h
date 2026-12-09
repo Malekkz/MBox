@@ -546,6 +546,8 @@ private:
                                           std::span<const WantedValue> wanted);
     // Builds the pass of `loaded_for`.
     void build_pass();
+    // Reports each file `loaded` rejected, once per file (FILE_REJECTED).
+    void report_rejected(const LoadedValues& loaded);
     // Reports each ambiguous choice of `loaded`, a look for `owner` with
     // the types of `wanted`, as AMBIGUOUS_RESTORE (decision D-279).
     void report_ambiguous(const std::string& owner,

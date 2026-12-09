@@ -459,36 +459,36 @@ RetainStamp stamp_in(std::uint8_t boot, std::int64_t boottime,
 }
 
 TEST(RetainPrecedence, InOneBootOnlyAStrictlyLaterBootTimeProvesIt) {
-    const RetainStamp before = stamp_in(1, A_SECOND, WRITTEN_TIME, false);
-    RetainStamp after =
+    const RetainStamp old_stamp = stamp_in(1, A_SECOND, WRITTEN_TIME, false);
+    RetainStamp new_stamp =
         stamp_in(1, A_SECOND + 1, WRITTEN_TIME - AN_HOUR, false);
     // The wall clock does not count in one boot, even if it went back.
-    EXPECT_TRUE(provably_later(after, before));
-    EXPECT_FALSE(provably_later(before, after));
-    after.written_boottime_ns = A_SECOND;  // a tie proves nothing
-    EXPECT_FALSE(provably_later(after, before));
-    EXPECT_FALSE(provably_later(before, after));
+    EXPECT_TRUE(provably_later(new_stamp, old_stamp));
+    EXPECT_FALSE(provably_later(old_stamp, new_stamp));
+    new_stamp.written_boottime_ns = A_SECOND;  // a tie proves nothing
+    EXPECT_FALSE(provably_later(new_stamp, old_stamp));
+    EXPECT_FALSE(provably_later(old_stamp, new_stamp));
 }
 
 TEST(RetainPrecedence, AcrossBootsBothClocksSynchronisedAndMoreThanASecond) {
-    const RetainStamp before = stamp_in(1, AN_HOUR, WRITTEN_TIME, true);
-    RetainStamp after =
+    const RetainStamp old_stamp = stamp_in(1, AN_HOUR, WRITTEN_TIME, true);
+    RetainStamp new_stamp =
         stamp_in(2, A_SECOND, WRITTEN_TIME + CROSS_BOOT_MARGIN_NS + 1, true);
-    EXPECT_TRUE(provably_later(after, before));
-    EXPECT_FALSE(provably_later(before, after));
+    EXPECT_TRUE(provably_later(new_stamp, old_stamp));
+    EXPECT_FALSE(provably_later(old_stamp, new_stamp));
     // The boot time of another boot does not count.
-    after.written_boottime_ns = 0;
-    EXPECT_TRUE(provably_later(after, before));
+    new_stamp.written_boottime_ns = 0;
+    EXPECT_TRUE(provably_later(new_stamp, old_stamp));
     // Exactly the margin is not more than it.
-    after.written_time_ns = WRITTEN_TIME + CROSS_BOOT_MARGIN_NS;
-    EXPECT_FALSE(provably_later(after, before));
-    after.written_time_ns = WRITTEN_TIME + AN_HOUR;
-    after.clock_synced = false;  // one side not synchronised
-    EXPECT_FALSE(provably_later(after, before));
-    after.clock_synced = true;
-    RetainStamp unsynced_before = before;
-    unsynced_before.clock_synced = false;  // the other side not synchronised
-    EXPECT_FALSE(provably_later(after, unsynced_before));
+    new_stamp.written_time_ns = WRITTEN_TIME + CROSS_BOOT_MARGIN_NS;
+    EXPECT_FALSE(provably_later(new_stamp, old_stamp));
+    new_stamp.written_time_ns = WRITTEN_TIME + AN_HOUR;
+    new_stamp.clock_synced = false;  // one side not synchronised
+    EXPECT_FALSE(provably_later(new_stamp, old_stamp));
+    new_stamp.clock_synced = true;
+    RetainStamp unsynced_old = old_stamp;
+    unsynced_old.clock_synced = false;  // the other side not synchronised
+    EXPECT_FALSE(provably_later(new_stamp, unsynced_old));
 }
 
 TEST(RetainPrecedence, UnknownBootsNegativeTimesAndVersionOneProveNothing) {
