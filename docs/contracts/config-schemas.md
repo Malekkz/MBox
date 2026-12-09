@@ -2854,7 +2854,7 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
     meta.json                       version id, parent, author, time, comment, config_id, config_hash, format
     tag-set.json                    the tag set of section 12, in the format below
     tag-set-names.json              the map of generated names (section 12.3), with config_hash
-    validator                       the validation child's file identity when it validated this version (13, step 3; D-271); none before 0.21
+    validator                       the validation child's file identity, read before it validated this version (13, step 3; D-271); none before 0.21
     expanded/<process>.json         one per process that loads configuration (13.3)
     signature                       phase 10 (reference 13.5)
   active -> versions/<n>            symbolic link to the active version

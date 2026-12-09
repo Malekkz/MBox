@@ -588,14 +588,15 @@ Status write_meta(const Context& context, const confstore::Store& store,
     return write_private_file(prepared, confstore::META_FILE, text.value());
 }
 
-// `validator` of the version (13.2, D-271): the file identity of the
-// validator that made its tag set, so that `--observe` makes it again only
-// after an update of it. False, and no file, when the validator cannot be
-// looked at: the next start then validates, as for a version made before
-// 0.21.
-Result<bool> write_validator(const Context& context, int prepared) {
-    const std::optional<confstore::ValidatorIdentity> identity =
-        identity_at(context.validation_executable);
+// `validator` of the version (13.2, D-271): `identity`, the file identity
+// of the validator read before it validated, so that `--observe` makes the
+// tag set again only after an update of it. A validator replaced during the
+// validation then differs from the record, and the next start validates
+// again; read after, the record would name the new file for tags the old one
+// made. False, and no file, when the validator could not be looked at: the
+// next start then validates, as for a version made before 0.21.
+Result<bool> write_validator(
+    const std::optional<confstore::ValidatorIdentity>& identity, int prepared) {
     if (!identity.has_value()) {
         return false;
     }
@@ -916,6 +917,10 @@ int run_commit(const ConfigRequest& request, const Context& context,
     Prepared prepared(store, lock, version, context);
     const int dir = made.value().get();
 
+    // Before the validation, so that the record never names a validator
+    // newer than the one that made the tag set (D-271).
+    const std::optional<confstore::ValidatorIdentity> validator =
+        identity_at(context.validation_executable);
     const Result<Validated> validation =
         validate_into(context, store, lock, source.tree, dir);
     if (!validation.ok()) {
@@ -969,7 +974,7 @@ int run_commit(const ConfigRequest& request, const Context& context,
                         ? EXIT_REFUSED
                         : EXIT_FAILED);
     }
-    const Result<bool> recorded = write_validator(context, dir);
+    const Result<bool> recorded = write_validator(validator, dir);
     if (!recorded.ok()) {
         return fail(request, out, err, recorded.status());
     }

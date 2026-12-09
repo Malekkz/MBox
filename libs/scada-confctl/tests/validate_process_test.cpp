@@ -1206,6 +1206,30 @@ TEST_F(BootProcess, AChangedValidatorIdentityValidatesAgain) {
     EXPECT_TRUE(logged_with(MESSAGE_GENERATED_REFUSED).empty());
 }
 
+// The record names the validator as it was before the commit validated
+// (D-271): one replaced after that, here during the question, differs from
+// the record, so the next start validates again and commits for the tags
+// the stored tag set lacks. Read when the record is written, it would name
+// the new file, and the start would trust tags the old one made.
+TEST_F(BootProcess, AValidatorReplacedDuringTheCommitValidatesAgain) {
+    const fs::path validator = context().validation_executable;
+    prompter().set_interactive(true);
+    prompter().answer("y");
+    prompter().on_ask([&validator] {
+        fs::last_write_time(validator, fs::last_write_time(validator) +
+                                           std::chrono::seconds(1));
+    });
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), false, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    ASSERT_TRUE(records_validator(1));
+    ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().meta.comment, "generated tags changed");
+}
+
 // A `validator` record that cannot be read counts as another validator
 // (D-271): the start validates and commits for the missing tags.
 TEST_F(BootProcess, AnUnreadableValidatorRecordValidatesAgain) {

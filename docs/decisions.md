@@ -7491,7 +7491,7 @@ Reason: the owner's ruling. A refusal reads as down, so a process that cannot ma
   - A difference commits from `rechecked.tmp/` with origin `generated` and comment "generated tags changed", after a NOTICE naming the counts and the first names. It joins a uid or format change in one commit.
   - Refusals keep status 4 (the lead: no new exit status, so `RestartPreventExitStatus=` is unchanged). The refusal gets its own ERROR `MESSAGE_ID` (`4cb197dc…`) when the tags were the only reason. So does an active tree this build refuses when looked at, which is the update's fault.
 - **Only after a change of the validator.** Validating at every start was measured too costly, through the child in release on this container: 9.0 s for 65,536 written points, 6.7 s for 1,000,000 tags, 60 s for the most accepted text, and 87–89 s with every budget at once. `scada-conf-observe` is a oneshot wanted by `multi-user.target`, which is ordered after it, so that time would fall inside boot completion.
-  - So each version records the validation child's file identity in `versions/<n>/validator`: device, inode, size and modification time in ns, a record of its own, format 1. Step 3 validates only when the installed validator's identity differs, or there is no record (a version made before 0.21) or an unreadable one. A validator that cannot be looked at is not compared (WARNING).
+  - So each version records the validation child's file identity in `versions/<n>/validator`: device, inode, size and modification time in ns, a record of its own, format 1. Step 3 validates only when the installed validator's identity differs, or there is no record (a version made before 0.21) or an unreadable one. A validator that cannot be looked at is not compared (WARNING). A commit reads the identity before it validates and records that one, so a validator replaced during the validation differs from the record, and the next start validates again.
   - Why not `meta.json`: its decoder is sequential, so a new key needs format 2, which a build before 0.21 refuses. That breaks CS 13.2's "a rolled-back build is never locked out". A build before 0.21 reads a version's files by name, and checks exact names only on the `<n>.tmp` it writes itself, so it ignores the new file.
   - Why not D-212's hash: `conf::executable_build` is SHA-256 of the whole executable, about 3.5 s for the 46 MB unoptimised `scada-conf` in the dev build, at every commit and start. The test suites of the dev build ran out of their time limits with it.
   - Why the identity is safe (the lead's ruling): any reinstall, update or restore to another unit replaces the file and changes it. A false "different" costs one validation. A false "same" needs an in-place rewrite that keeps inode, size and modification time. It can only leave the old situation, drivers refusing to start with a clear error, which is visible and safe, not silent.
@@ -7502,10 +7502,11 @@ Reason: the owner's ruling. A refusal reads as down, so a process that cannot ma
   - an unchanged validator does no validation (the validator made not executable, status 0);
   - a changed modification time, then a changed size, validates again, and the same identity does not;
   - an unreadable record validates again;
+  - a validator replaced during the commit (after its validation, before the record is written) validates again at the next start;
   - the refused commit for generated tags has its own record and status 4;
   - an active tree this build refuses is status 4;
   - a version with its validator record keeps `meta.json` format 1, read by `read_meta`;
-  - the record's pinned form (libs/scada-confstore/tests/records_test.cpp).
+  - the record's pinned form (libs/scada-confstore/tests/records_test.cpp), and the fuzz target `validator_fuzz`: what the reader accepts is written and read back equal.
 
   Mutants killed: detection off; the shared refusal ID; validation at every start.
 
@@ -7513,6 +7514,7 @@ Consequences:
 - Every tag set gains one tag per process, so every `config_hash` changes. The first start after the upgrade commits the active tree again (origin `generated`), and the drivers start once that generation change is applied, with no manual step (migration notes of CS 0.21 and DI 0.17).
 - `tests/integration/driver_fixture.h` lists the 8th process signal.
 - The corpus and the tag-set tests of scada-conf count the new tags.
+- Follow-up, the validator identity: it assumes a root file system on a block device, as reference 4.4's read-only root is. On an overlayfs, tmpfs or initramfs root, `st_dev` and `st_ino` can change at each boot. Then every start would validate again, up to about 90 s, past reference 15.2's 60 s target. If such a root is ever supported, the record must change to a content identity, such as the executable's ELF build-id.
 
 ## D-272: The fail-safe table in the scan cycle, and fail-safe write budgets (#287, slice c2)
 Date: 2026-12-08
