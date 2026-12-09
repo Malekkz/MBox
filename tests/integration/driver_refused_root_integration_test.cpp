@@ -1,0 +1,241 @@
+// A driver process that cannot map a region of another process (tag
+// database 3.3; decision D-271): its `sys.proc.drv-test.regions_refused`
+// counts it and it logs `driver-regions-refused`; once the region can be
+// mapped the count is 0 again. The refusal is made by permission: the
+// driver runs as another user in the database's group, and the requester's
+// command queue, which the driver consumes, is made readable by its owner
+// alone, so the driver's `open` fails with EACCES. It must run as root to
+// start the driver as another user: the CTest label `root` keeps it out of
+// the presets that run unprivileged (`sudo ctest --preset root`).
+
+#include "driver_fixture.h"
+#include "requester.h"
+#include "tagd_fixture.h"
+
+#include "scada/tag/scada_tag.h"
+
+#include <gtest/gtest.h>
+
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace scada::test::driver_it;
+
+// The driver's user and the database's group. Neither needs to exist in
+// the user database.
+constexpr uid_t DRIVER_UID = 65533;
+constexpr gid_t DB_GID = 65534;
+constexpr mode_t TRAVERSABLE = 0711;
+constexpr mode_t RUNNABLE = 0755;
+constexpr mode_t OWNER_ONLY = 0600;
+constexpr mode_t REGION_MODE = 0640;
+// Three log periods of the driver (1 s) in its heartbeats (50 ms).
+constexpr std::uint64_t SEVERAL_LOG_PERIODS_OF_BEATS = 60;
+// How often `heartbeats_pass` looks at the heartbeat.
+constexpr std::chrono::milliseconds POLL{10};
+
+class RegionsRefusedAsUser : public DriverProcess {
+protected:
+    void SetUp() override {
+        ASSERT_EQ(::geteuid(), 0U)
+            << "this test starts the driver as another user and must run as "
+               "root: sudo ctest --preset root";
+        DriverProcess::SetUp();
+        ASSERT_FALSE(HasFailure());
+        ASSERT_TRUE(share_with_driver()) << "cannot prepare " << base();
+        ASSERT_TRUE(copy_commands(base().parent_path() / "bin"))
+            << "cannot copy the executables";
+    }
+
+    // The file of the queue `name` in generation 1.
+    [[nodiscard]] std::filesystem::path queue_file(
+        const std::string& name) const {
+        return base() / "gen-1" / name;
+    }
+
+    struct Running {
+        std::unique_ptr<Requester> requester;
+        std::filesystem::path queue;  // the request queue, made 0600
+        ChildProcess sim;
+        ChildProcess driver;
+    };
+
+    // The requester attached, its request queue readable by its owner
+    // alone, and the driver started as its user, consuming that queue.
+    std::optional<Running> run_with_refused_queue() {
+        with_requester({.sources = {"cmd"}});
+        start_tagd({{.name = "line1", .tags = {"d1.v"}}});
+        std::unique_ptr<Requester> requester =
+            Requester::attach(base().string(), {"cmd"});
+        const std::filesystem::path queue = queue_file("cmd.test.cmd");
+        if (requester == nullptr || ::chmod(queue.c_str(), OWNER_ONLY) != 0) {
+            return std::nullopt;
+        }
+        std::optional<ChildProcess> sim =
+            start_sim({"--set", "1", "0", "0", "5"});
+        if (!sim.has_value()) {
+            return std::nullopt;
+        }
+        std::optional<ChildProcess> driver = start_driver(
+            joined(std::vector<std::string>{"--source", "cmd"},
+                   tcp_channel("line1", port_of(*sim)), device("d1", 1, "0")));
+        if (!driver.has_value()) {
+            return std::nullopt;
+        }
+        return Running{.requester = std::move(requester),
+                       .queue = queue,
+                       .sim = std::move(*sim),
+                       .driver = std::move(*driver)};
+    }
+
+    // Waits until the driver has written `beats` more heartbeats, as a
+    // context of this process sees in its `proc` region; false after
+    // WAIT_LIMIT.
+    [[nodiscard]] bool heartbeats_pass(std::uint64_t beats) const {
+        const std::string base_dir = base().string();
+        const scada_attach_opts options{.base_dir = base_dir.c_str(),
+                                        .retain_dir = nullptr,
+                                        .tagd_uid = std::int64_t{0}};
+        scada_ctx* ctx = nullptr;
+        std::uint16_t index = 0;
+        scada_proc_status_t status{};
+        if (scada_tag_observe_opts(&options, &ctx) != SCADA_OK) {
+            return false;
+        }
+        bool passed = false;
+        if (scada_proc_resolve(ctx, "drv-test", &index) == SCADA_OK &&
+            scada_proc_status(ctx, index, &status) == SCADA_OK) {
+            const std::uint64_t until = status.heartbeat + beats;
+            const auto deadline = std::chrono::steady_clock::now() + WAIT_LIMIT;
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (scada_proc_status(ctx, index, &status) == SCADA_OK &&
+                    status.heartbeat >= until) {
+                    passed = true;
+                    break;
+                }
+                std::this_thread::sleep_for(POLL);
+            }
+        }
+        scada_tag_detach(ctx);
+        return passed;
+    }
+
+    // The refusal in the tag, and in the record with the queue's name: the
+    // driver opened that queue by its name.
+    ::testing::AssertionResult counted_and_named(std::uint32_t refused,
+                                                 ChildProcess& driver) {
+        if (!eventually(refused, at_least_one)) {
+            return ::testing::AssertionFailure()
+                   << "regions_refused stayed 0: " << driver.err();
+        }
+        if (!logs(driver, R"(MESSAGE_ID="driver-regions-refused")") ||
+            !logs(driver, R"(REGION="cmd.test.cmd")")) {
+            return ::testing::AssertionFailure()
+                   << "no named record: " << driver.err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    static bool at_least_one(const scada_value& value) {
+        return value.quality == SCADA_QUALITY_GOOD && value.value >= 1;
+    }
+    static bool none(const scada_value& value) {
+        return value.quality == SCADA_QUALITY_GOOD && value.value == 0;
+    }
+
+private:
+    // The test's directory traversable, and the base and retain
+    // directories in the database's group: scada-tagd (root here) keeps
+    // them, and the driver reaches them through their group.
+    [[nodiscard]] bool share_with_driver() const {
+        const std::filesystem::path top = base().parent_path();
+        const std::string retain =
+            scada::test::tagd::retain_dir_for(base().string());
+        return ::chmod(top.c_str(), TRAVERSABLE) == 0 &&
+               ::chown(base().c_str(), 0, DB_GID) == 0 &&
+               ::chown(retain.c_str(), 0, DB_GID) == 0;
+    }
+
+    // Copies scada-test-as-user and scada-drv-test to `bin`, which the
+    // driver's user can reach, and runs the driver through them.
+    [[nodiscard]] bool copy_commands(const std::filesystem::path& bin) {
+        if (::mkdir(bin.c_str(), RUNNABLE) != 0) {
+            return false;
+        }
+        std::optional<std::vector<std::string>> as_user =
+            copies_in(bin, command_from("SCADA_TEST_AS_USER_COMMAND", {}));
+        std::optional<std::vector<std::string>> driver =
+            copies_in(bin, command_from("SCADA_DRV_TEST_COMMAND", {}));
+        if (!as_user.has_value() || !driver.has_value()) {
+            return false;
+        }
+        run_driver_as(DRIVER_UID, DB_GID, std::move(*as_user),
+                      std::move(*driver));
+        return true;
+    }
+
+    // `command` with each element that is an absolute path to a regular
+    // file replaced by a copy in `bin`, mode 0755, which the driver's user
+    // can run; nothing if a copy fails.
+    static std::optional<std::vector<std::string>> copies_in(
+        const std::filesystem::path& bin, std::vector<std::string> command) {
+        for (std::string& element : command) {
+            const std::filesystem::path original(element);
+            std::error_code error;
+            if (!original.is_absolute() ||
+                !std::filesystem::is_regular_file(original, error)) {
+                continue;
+            }
+            const std::filesystem::path copy = bin / original.filename();
+            std::filesystem::copy_file(
+                original, copy,
+                std::filesystem::copy_options::overwrite_existing, error);
+            if (error || ::chmod(copy.c_str(), RUNNABLE) != 0) {
+                return std::nullopt;
+            }
+            element = copy.string();
+        }
+        return command;
+    }
+};
+
+// The owner's ruling on #308 (D-271): the refusal is seen in the tag and
+// the log, and goes once the region can be mapped.
+TEST_F(RegionsRefusedAsUser, ARefusedQueueIsCountedLoggedAndClearsAgain) {
+    std::optional<Running> running = run_with_refused_queue();
+    if (!running.has_value()) {
+        FAIL() << "no simulator, requester or driver";
+    }
+    ChildProcess& driver = running->driver;
+    observe();
+    const std::uint32_t refused = handle("sys.proc.drv-test.regions_refused");
+    EXPECT_TRUE(counted_and_named(refused, driver));
+    // The refusal stays over several looks of the driver's log, once a
+    // second: 60 heartbeats of 50 ms. It is logged once, on the rise only.
+    ASSERT_TRUE(heartbeats_pass(SEVERAL_LOG_PERIODS_OF_BEATS));
+
+    // Readable by the group again: mapped at the next look, about a second
+    // later (TD 8.4), and nothing is refused.
+    ASSERT_EQ(::chmod(running->queue.c_str(), REGION_MODE), 0);
+    EXPECT_TRUE(eventually(refused, none)) << driver.err();
+    EXPECT_TRUE(stops_cleanly(driver));
+    EXPECT_EQ(count_of(driver.err(), R"(MESSAGE_ID="driver-regions-refused")"),
+              1U)
+        << driver.err();
+}
+
+}  // namespace

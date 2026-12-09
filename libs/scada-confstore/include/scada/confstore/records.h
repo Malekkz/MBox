@@ -51,6 +51,8 @@ inline constexpr std::uint64_t MAX_ELAPSED_MS = 86'400'000;
 // The largest file of each kind; a reader refuses a larger one before
 // reading it.
 inline constexpr std::size_t MAX_META_BYTES = std::size_t{64} << 10U;
+// The bound of `validator` (D-271).
+inline constexpr std::size_t MAX_VALIDATOR_BYTES = 512;
 inline constexpr std::size_t MAX_APPLY_BYTES = std::size_t{64} << 10U;
 inline constexpr std::size_t MAX_HISTORY_ENTRY_BYTES = std::size_t{128} << 10U;
 // `history` is renamed to `history.1` before an entry would take it past
@@ -172,10 +174,11 @@ struct ApplyRecord {
 // Why a version was committed (13.2): the origin of its `started` entry.
 enum class Origin : std::uint8_t {
     COMMIT,
-    ROLLBACK,  // `rollback_of` names the version restored
-    UID,       // automatic: a service uid changed
-    FORMAT,    // automatic: the expanded format changed
-    INITIAL,   // automatic: the first start
+    ROLLBACK,   // `rollback_of` names the version restored
+    UID,        // automatic: a service uid changed
+    FORMAT,     // automatic: the expanded format changed
+    INITIAL,    // automatic: the first start
+    GENERATED,  // automatic: the generated tags changed (D-271)
 };
 
 // The first entry of a commit in `history`, written before the link moves
@@ -262,6 +265,24 @@ using HistoryEntry = std::variant<StartedEntry, ResultEntry, SwitchBackEntry>;
 // order); OUT_OF_RANGE for input over the file's bound; UNSUPPORTED for
 // another `format_version`.
 [[nodiscard]] Result<Meta> read_meta(std::string_view text);
+
+// The file identity of the validation child's executable (13.2, D-271):
+// what `stat` gives for it. Any reinstall or update of the file changes it.
+struct ValidatorIdentity {
+    std::uint64_t device = 0;
+    std::uint64_t inode = 0;
+    std::uint64_t size = 0;
+    std::uint64_t mtime_ns = 0;  // modification time, ns since the epoch
+
+    friend bool operator==(const ValidatorIdentity&,
+                           const ValidatorIdentity&) = default;
+};
+
+// `validator` of a version (13.2, D-271): one object, format 1, with the
+// four fields as decimal text. The reader's codes as above.
+[[nodiscard]] Result<std::string> write_validator(
+    const ValidatorIdentity& identity);
+[[nodiscard]] Result<ValidatorIdentity> read_validator(std::string_view text);
 [[nodiscard]] Result<ApplyRecord> read_apply_record(std::string_view text);
 
 // A whole `history` or `history.1` file.

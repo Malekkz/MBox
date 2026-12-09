@@ -162,6 +162,8 @@ struct PreparedCommit {
     std::vector<std::string> warnings;
     confstore::Origin origin = confstore::Origin::COMMIT;
     std::optional<VersionNumber> rollback_of;
+    // `<n>.tmp` holds `validator` (D-271).
+    bool validator = false;
 };
 
 // A commit's steps 1 to 3 (13.4) on a `<n>.tmp` the caller wrote, after
@@ -170,7 +172,8 @@ struct PreparedCommit {
 // the caller's `<n>.tmp` (the review of slice 102d, B2).
 //
 // Before the rename it checks `<n>.tmp` (B3): it must hold exactly
-// `tree/`, `meta.json`, `tag-set.json`, `tag-set-names.json` and, when
+// `tree/`, `meta.json`, `tag-set.json`, `tag-set-names.json`,
+// `validator` when `validator` is set, and, when
 // `processes` is not empty, `expanded/` with one `<p>.json` for each of
 // them; `tree/` must hold at least one file and be within the tree
 // bounds above, its names tree names. Each entry is opened without

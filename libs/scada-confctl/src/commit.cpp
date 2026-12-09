@@ -534,6 +534,31 @@ Status copy_tree(const Context& context, const std::filesystem::path& source,
     return {};
 }
 
+// The file `name` of `<n>.tmp`, open as `prepared`, made with `bytes`,
+// private until the commit settles it.
+Status write_private_file(int prepared, std::string_view name,
+                          std::string_view bytes) {
+    const std::string path(name);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    const Fd file(::openat(prepared, path.c_str(),
+                           O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                           PRIVATE_FILE_MODE));
+    if (!file.valid()) {
+        return failed(errno, "a file of the version cannot be made");
+    }
+    while (!bytes.empty()) {
+        const ssize_t wrote = ::write(file.get(), bytes.data(), bytes.size());
+        if (wrote < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return failed(errno, "a file of the version cannot be written");
+        }
+        bytes.remove_prefix(static_cast<std::size_t>(wrote));
+    }
+    return {};
+}
+
 // `meta.json` of the version (13.2), private until the commit settles it.
 Status write_meta(const Context& context, const confstore::Store& store,
                   int prepared, confstore::VersionNumber version,
@@ -560,25 +585,31 @@ Status write_meta(const Context& context, const confstore::Store& store,
                 "the comment or the author cannot be recorded (a comment is "
                 "at most 1,024 bytes of text)"};
     }
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
-    const Fd file(::openat(prepared, std::string(confstore::META_FILE).c_str(),
-                           O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                           PRIVATE_FILE_MODE));
-    if (!file.valid()) {
-        return failed(errno, "meta.json cannot be made");
+    return write_private_file(prepared, confstore::META_FILE, text.value());
+}
+
+// `validator` of the version (13.2, D-271): `identity`, the file identity
+// of the validator read before it validated, so that `--observe` makes the
+// tag set again only after an update of it. A validator replaced during the
+// validation then differs from the record, and the next start validates
+// again; read after, the record would name the new file for tags the old one
+// made. False, and no file, when the validator could not be looked at: the
+// next start then validates, as for a version made before 0.21.
+Result<bool> write_validator(
+    const std::optional<confstore::ValidatorIdentity>& identity, int prepared) {
+    if (!identity.has_value()) {
+        return false;
     }
-    std::string_view rest = text.value();
-    while (!rest.empty()) {
-        const ssize_t wrote = ::write(file.get(), rest.data(), rest.size());
-        if (wrote < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return failed(errno, "meta.json cannot be written");
-        }
-        rest.remove_prefix(static_cast<std::size_t>(wrote));
+    const Result<std::string> text = confstore::write_validator(*identity);
+    if (!text.ok()) {
+        return text.status();
     }
-    return {};
+    if (const Status status = write_private_file(
+            prepared, confstore::VALIDATOR_FILE, text.value());
+        !status.ok()) {
+        return status;
+    }
+    return true;
 }
 
 // Whether the staged tree is the active version's (D-210: a manual commit
@@ -886,6 +917,10 @@ int run_commit(const ConfigRequest& request, const Context& context,
     Prepared prepared(store, lock, version, context);
     const int dir = made.value().get();
 
+    // Before the validation, so that the record never names a validator
+    // newer than the one that made the tag set (D-271).
+    const std::optional<confstore::ValidatorIdentity> validator =
+        identity_at(context.validation_executable);
     const Result<Validated> validation =
         validate_into(context, store, lock, source.tree, dir);
     if (!validation.ok()) {
@@ -939,6 +974,10 @@ int run_commit(const ConfigRequest& request, const Context& context,
                         ? EXIT_REFUSED
                         : EXIT_FAILED);
     }
+    const Result<bool> recorded = write_validator(validator, dir);
+    if (!recorded.ok()) {
+        return fail(request, out, err, recorded.status());
+    }
     if (InterruptGuard::flag().load()) {
         return fail(request, out, err, STOPPED);
     }
@@ -953,6 +992,7 @@ int run_commit(const ConfigRequest& request, const Context& context,
     commit.processes = validated.processes;
     commit.origin = source.origin;
     commit.rollback_of = source.rollback_of;
+    commit.validator = recorded.value();
     commit.kind = decision.value().kind;
     commit.not_installed = decision.value().not_installed;
     for (const conf::Diagnostic& warning : validated.report.warnings) {
