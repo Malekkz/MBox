@@ -535,8 +535,10 @@ TEST_F(Restore, TheCInterfaceReportsWhatAttachDidWithRetainedValues) {
     status.directory_unusable = NOT_CLEARED;
     ASSERT_EQ(scada_tag_retain_status(ctx, &status), SCADA_OK);
     EXPECT_EQ(status.values_restored, 2U);
-    // The own file serves both tags: the broken one is not looked at.
-    EXPECT_EQ(status.files_rejected, 0U);
+    // Decision D-279: the other files are looked at even when the own file
+    // has every tag, since one may be provably later; the broken one is
+    // counted, and the own file serves both tags.
+    EXPECT_EQ(status.files_rejected, 1U);
     EXPECT_EQ(status.final_waits_expired, 0U);
     EXPECT_EQ(status.directory_unusable, 0U);
     EXPECT_EQ(scada_tag_retain_status(ctx, nullptr), SCADA_E_INVALID);

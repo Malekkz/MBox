@@ -832,28 +832,40 @@ const RetainedValue* find_retained(const RetainFile& file,
 
 namespace {
 
-// For each tag of `wanted` that `loaded` has no value for, the value of the
-// most recently written retain file other than `own_name` that has it with
-// the same type. At most MAX_OWNERS files are read, one at a time, each
-// within MAX_RETAIN_FILE_BYTES; only the wanted values are kept.
-void take_from_other_files(int dir_fd, std::uint32_t tagd_uid,
-                           const std::string& own_name,
-                           std::span<const WantedValue> wanted,
-                           LoadedValues& loaded) {
+// For each wanted tag, the value of the other owners' files that is
+// provably later than every other one it was compared with (decision D-279),
+// with its source and its file's name. At most MAX_OWNERS files are read,
+// one at a time, each within MAX_RETAIN_FILE_BYTES; only the wanted values
+// are kept. The files are looked at in the order of their names, so that
+// where no file is provably later the choice does not depend on the order
+// of the directory.
+struct OtherValues {
+    std::vector<std::optional<RetainedValue>> values;
+    std::vector<RetainSource> sources;
+    std::vector<std::string> files;
+};
+
+OtherValues values_of_other_files(int dir_fd, std::uint32_t tagd_uid,
+                                  const std::string& own_name,
+                                  std::span<const WantedValue> wanted,
+                                  LoadedValues& loaded) {
+    OtherValues others;
+    others.values.resize(wanted.size());
+    others.sources.resize(wanted.size());
+    others.files.resize(wanted.size());
     std::string detail;
     bool listed_all = true;
-    const Result<std::vector<std::string>> entries =
+    Result<std::vector<std::string>> entries =
         list_directory(dir_fd, detail, listed_all);
     if (!entries.ok()) {
         loaded.complete = false;
-        return;
+        return others;
     }
     loaded.complete = loaded.complete && listed_all;
-    std::vector<std::int64_t> found_written(wanted.size());
-    std::vector<std::optional<RetainedValue>> others(wanted.size());
-    std::vector<RetainSource> other_sources(wanted.size());
+    std::vector<std::string> names = std::move(entries).value();
+    std::ranges::sort(names);
     std::size_t files = 0;
-    for (const std::string& entry : entries.value()) {
+    for (const std::string& entry : names) {
         if (entry == own_name || !owner_of_retain_file(entry).has_value()) {
             continue;
         }
@@ -873,27 +885,27 @@ void take_from_other_files(int dir_fd, std::uint32_t tagd_uid,
             }
             continue;
         }
-        const std::int64_t written = other.value().written_time_ns;
+        const RetainStamp stamp = stamp_of(other.value());
         for (std::size_t i = 0; i < wanted.size(); ++i) {
             const RetainedValue* value =
                 find_retained(other.value(), wanted[i].name);
-            const bool newer =
-                !others[i].has_value() || written > found_written[i];
-            if (!loaded.values[i].has_value() && value != nullptr &&
-                value->type == wanted[i].type && newer) {
-                others[i] = *value;
-                other_sources[i] = {false, other.value().final,
-                                    stamp_of(other.value())};
-                found_written[i] = written;
+            if (value == nullptr || value->type != wanted[i].type ||
+                (others.values[i].has_value() &&
+                 !provably_later(stamp, others.sources[i].stamp))) {
+                continue;
             }
+            others.values[i] = *value;
+            others.sources[i] = {false, other.value().final, stamp};
+            others.files[i] = entry;
         }
     }
-    for (std::size_t i = 0; i < wanted.size(); ++i) {
-        if (!loaded.values[i].has_value()) {
-            loaded.values[i] = std::move(others[i]);
-            loaded.sources[i] = other_sources[i];
-        }
-    }
+    return others;
+}
+
+// True if two retained values of one tag differ in what a restore gives.
+bool differs(const RetainedValue& one, const RetainedValue& other) noexcept {
+    return one.value != other.value || one.quality != other.quality ||
+           one.quality_flags != other.quality_flags;
 }
 
 }  // namespace
@@ -923,11 +935,28 @@ LoadedValues load_retained(int dir_fd, std::uint32_t tagd_uid,
         loaded.complete = false;
         loaded.rejected.push_back({own_name, detail});
     }
-    // A tag that moved to this owner.
-    if (std::ranges::any_of(loaded.values, [](const auto& value) {
-            return !value.has_value();
-        })) {
-        take_from_other_files(dir_fd, tagd_uid, own_name, wanted, loaded);
+    if (wanted.empty()) {
+        return loaded;
+    }
+    // Decision D-279: another owner's file is read also for a tag the own
+    // file holds, since it may be provably later.
+    OtherValues others =
+        values_of_other_files(dir_fd, tagd_uid, own_name, wanted, loaded);
+    for (std::size_t i = 0; i < wanted.size(); ++i) {
+        if (!others.values[i].has_value()) {
+            continue;
+        }
+        if (!loaded.values[i].has_value() ||
+            provably_later(others.sources[i].stamp, loaded.sources[i].stamp)) {
+            loaded.values[i] = std::move(others.values[i]);
+            loaded.sources[i] = others.sources[i];
+        } else if (!provably_later(loaded.sources[i].stamp,
+                                   others.sources[i].stamp) &&
+                   differs(*loaded.values[i], *others.values[i])) {
+            loaded.ambiguous.push_back(
+                {*loaded.values[i], *others.values[i], loaded.sources[i].stamp,
+                 others.sources[i].stamp, std::move(others.files[i])});
+        }
     }
     return loaded;
 }

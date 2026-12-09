@@ -378,6 +378,16 @@ struct RetainSource {
     RetainStamp stamp;
 };
 
+// A value the own file and another owner's file hold differently, neither
+// file provably later than the other (decision D-279).
+struct AmbiguousValue {
+    RetainedValue own;    // kept
+    RetainedValue other;  // not taken
+    RetainStamp own_stamp;
+    RetainStamp other_stamp;
+    std::string other_file;
+};
+
 // What `load_retained` found.
 struct LoadedValues {
     // One for each wanted tag, in the order asked; nothing if no file has it
@@ -396,6 +406,10 @@ struct LoadedValues {
     // value that is on file, or hold an older one.
     bool complete = true;
     std::vector<RejectedRetainFile> rejected;
+    // Decision D-279: the wanted values that the own file and another
+    // owner's file both hold, differently, where neither file is provably
+    // later; the own file's value is the one in `values`.
+    std::vector<AmbiguousValue> ambiguous;
 };
 
 // The retained values of the tags `wanted` of `owner`, from the directory

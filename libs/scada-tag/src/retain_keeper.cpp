@@ -1272,10 +1272,22 @@ bool RetainKeeper::adopt_moved_values() {
             RetainedValue taken = *value;
             taken.adopted = true;
             taken.source_not_final = taken.source_not_final || !source.final;
-            if (state.values.try_emplace(taken.name, taken).second) {
-                state.not_written.insert_or_assign(taken.name, source.stamp);
-                state.dirty = true;
+            // Decision D-279: where the own file holds the tag too, the
+            // other file is provably later than it (`load_retained`), and
+            // the owner's value here is the own file's: no generation is
+            // retired and the owner has no region. It is replaced.
+            const bool own_has =
+                loaded.own.has_value() &&
+                find_retained(*loaded.own, taken.name) != nullptr;
+            const std::string name = taken.name;
+            if (own_has) {
+                state.values.insert_or_assign(name, std::move(taken));
+            } else if (!state.values.try_emplace(name, std::move(taken))
+                            .second) {
+                continue;
             }
+            state.not_written.insert_or_assign(name, source.stamp);
+            state.dirty = true;
         }
         for (const RejectedRetainFile& rejected : loaded.rejected) {
             if (rejected_seen_.insert(rejected.file).second) {

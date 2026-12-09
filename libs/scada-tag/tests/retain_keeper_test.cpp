@@ -1445,8 +1445,12 @@ TEST_F(MovedKeeper, TakenValuesKeepTheirFileAndFollowTheRuleOfAttach) {
     {
         const Fd directory = scada::tag::testing::open_directory(retain());
         std::string detail;
+        // Decision D-279: of two other files, the one provably later wins;
+        // in one boot, by the boot time of the write.
         RetainFile older;
         older.written_time_ns = OLDER;
+        older.boot_id.fill(1);
+        older.written_boottime_ns = OLDER;
         older.values = {
             {"plant.count", TagType::UINT64, VALUE_9, 0},  // not RETAIN
             {"plant.level", TagType::FLOAT64, VALUE_7, 0}};
@@ -1454,6 +1458,8 @@ TEST_F(MovedKeeper, TakenValuesKeepTheirFileAndFollowTheRuleOfAttach) {
             write_retain_file(directory.get(), "io", older, detail).ok());
         RetainFile newer;
         newer.written_time_ns = NEWER;
+        newer.boot_id = older.boot_id;
+        newer.written_boottime_ns = NEWER;
         newer.values = {newest};
         ASSERT_TRUE(
             write_retain_file(directory.get(), "old", newer, detail).ok());
@@ -1981,6 +1987,7 @@ struct MoveCase {
     bool live;           // a change while running (D-228), else a restart
     bool second_change;  // a second change before the first check
     bool io_stays;       // io keeps its other tags, else it is gone
+    bool web_before;     // web owned plant.level before io (#351, D-279)
     WebAttaches web;
 };
 
@@ -1988,6 +1995,7 @@ std::string describe_case(const MoveCase& move) {
     std::string text = move.live ? "live" : "restart";
     text += move.second_change ? ", second change" : "";
     text += move.io_stays ? ", io stays" : ", io gone";
+    text += move.web_before ? ", web owned it before" : "";
     switch (move.web) {
         case WebAttaches::NEVER:
             return text + ", web never attaches";
@@ -2007,7 +2015,9 @@ protected:
     // io writes VALUE_7 in its generation, which a check writes to io.bin;
     // the tag set changes as `move` says; io writes VALUE_8 in its
     // generation and leaves. After every round VALUE_8 is in a file; at the
-    // end it is in web's.
+    // end it is in web's. With `web_before`, web owned plant.level in the
+    // generation before io's and left VALUE_5 in its file, which is FINAL
+    // and earlier than io's (#351, D-279).
     void run(const MoveCase& move) {
         SCOPED_TRACE(describe_case(move));
         const std::int64_t now = scada::monotonic_ns();
@@ -2020,6 +2030,13 @@ protected:
 private:
     [[nodiscard]] ::testing::AssertionResult io_writes_and_the_tag_moves(
         const MoveCase& move, std::int64_t now) {
+        if (move.web_before) {
+            if (const ::testing::AssertionResult left = web_leaves_a_file();
+                !left) {
+                return left;
+            }
+            drop_host();
+        }
         start_host(retained_set());
         Attached former = attached("io");
         if (former == nullptr) {
@@ -2045,8 +2062,10 @@ private:
     [[nodiscard]] ::testing::AssertionResult every_round_keeps_the_value(
         WebAttaches when, std::int64_t now) {
         Attached web;
+        // A retain interval apart: a value adopted for an owner that wrote
+        // its file in this life of the keeper waits for it (D-62).
         for (int i = 1; i <= SWEEP_ROUNDS; ++i) {
-            static_cast<void>(round(now + i));
+            static_cast<void>(round(now + (i * INTERVAL_NS)));
             if (!value_somewhere(VALUE_8)) {
                 return ::testing::AssertionFailure() << "after round " << i;
             }
@@ -2061,6 +2080,22 @@ private:
             }
         }
         return ::testing::AssertionSuccess();
+    }
+
+    // web owns plant.level, writes VALUE_5, which a check writes to
+    // web.bin, and leaves; its FINAL file is written once the next
+    // generation retires this one.
+    [[nodiscard]] ::testing::AssertionResult web_leaves_a_file() {
+        start_host(moved_to_web(retained_set()));
+        Attached web = attached("web");
+        if (web == nullptr) {
+            return ::testing::AssertionFailure() << "web did not attach";
+        }
+        write(*web, "plant.level", SCADA_TYPE_FLOAT64, VALUE_5);
+        if (round(scada::monotonic_ns()).retain_written.size() != 1U) {
+            return ::testing::AssertionFailure() << "web.bin was not written";
+        }
+        return ::testing::AssertionSuccess();  // web leaves here
     }
 
     [[nodiscard]] ::testing::AssertionResult change_to(const MoveCase& move,
@@ -2118,13 +2153,16 @@ std::vector<MoveCase> move_cases() {
     for (const bool live : {false, true}) {
         for (const bool second_change : {false, true}) {
             for (const bool io_stays : {false, true}) {
-                for (const WebAttaches web :
-                     {WebAttaches::NEVER, WebAttaches::AFTER_FINAL,
-                      WebAttaches::AFTER_REMOVAL}) {
-                    cases.push_back({.live = live,
-                                     .second_change = second_change,
-                                     .io_stays = io_stays,
-                                     .web = web});
+                for (const bool web_before : {false, true}) {
+                    for (const WebAttaches web :
+                         {WebAttaches::NEVER, WebAttaches::AFTER_FINAL,
+                          WebAttaches::AFTER_REMOVAL}) {
+                        cases.push_back({.live = live,
+                                         .second_change = second_change,
+                                         .io_stays = io_stays,
+                                         .web_before = web_before,
+                                         .web = web});
+                    }
                 }
             }
         }
