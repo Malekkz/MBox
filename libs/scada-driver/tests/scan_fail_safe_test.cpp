@@ -697,7 +697,10 @@ class LogLinesSink final : public LogSink {
 public:
     explicit LogLinesSink(LogLines& lines) : lines_(&lines) {}
     [[nodiscard]] Status write(const LogRecord& record) noexcept override {
-        std::string line(record.message);
+        // The level first, as the journal's PRIORITY number.
+        std::string line = "L" +
+                           std::to_string(static_cast<int>(record.level)) +
+                           "|" + std::string(record.message);
         for (const LogField& field : record.fields) {
             line.append("|").append(field.key).append("=").append(field.value);
         }
@@ -787,7 +790,10 @@ TEST_F(FailSafeLogTest, ARowReachingFailedIsLogged) {
     }
     ASSERT_EQ(failsafe(), 3);
     (void)log_->drain(engine());
-    EXPECT_EQ(lines_with(logged(), "|TO=failed"), 1U);
+    // At ERROR (3): the journal's PRIORITY number.
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(lines_with(lines, "|TO=failed"), 1U);
+    EXPECT_EQ(lines_with(lines, "L3|output's fail-safe state changed|"), 1U);
 }
 
 // The journal's lost records are logged once per growth, with the total.

@@ -94,7 +94,10 @@ class LinesSink final : public LogSink {
 public:
     explicit LinesSink(Lines& lines) : lines_(&lines) {}
     [[nodiscard]] Status write(const LogRecord& record) noexcept override {
-        std::string line(record.message);
+        // The level first, as the journal's PRIORITY number.
+        std::string line = "L" +
+                           std::to_string(static_cast<int>(record.level)) +
+                           "|" + std::string(record.message);
         for (const LogField& field : record.fields) {
             line.append("|").append(field.key).append("=").append(field.value);
         }
@@ -351,12 +354,16 @@ TEST_F(StopStepTest, TheLoadIsLoggedWithItsCase) {
     detail::log_step_load(active, queue_.get(), clock_);
     const std::vector<std::string> lines = logged();
     EXPECT_EQ(count_with(lines,
-                         "no output's safe state was applied|"
+                         "L3|stop step: no configuration loaded, no output's "
+                         "safe state was applied|"
                          "MESSAGE_ID=io-safe-not-loaded|"
                          "CASE=observe_refused|"
                          "REASON=the generation is not running"),
               1U);
-    EXPECT_EQ(count_with(lines, "io-safe-loaded|SOURCE=active"), 1U);
+    EXPECT_EQ(count_with(lines,
+                         "L5|stop step: configuration chosen|"
+                         "MESSAGE_ID=io-safe-loaded|SOURCE=active"),
+              1U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
