@@ -185,6 +185,9 @@ void describe_device(Describer& describer, NodeId device_node,
                 device.points[output.point].protocol.get())) {
             Describer::lists(*line, output, script.value_list_only);
         }
+        if (script.holds_outputs) {
+            output.held = "the test backend cannot write it";
+        }
     }
 }
 
@@ -277,7 +280,8 @@ HalStatus TestHal::open_channel(
                 output.point < device.points.size()
                     ? binding_of(device.points[output.point])
                     : nullptr;
-            if (binding != nullptr &&
+            // A held output is never written, `at_start` included (W1).
+            if (binding != nullptr && output.held.empty() &&
                 output.fail_safe.at_start == AtStart::SAFE &&
                 output.fail_safe.safe.has_value()) {
                 line_of(*lines_, *binding).level =

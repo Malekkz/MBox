@@ -18,6 +18,7 @@
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
 
+#include "channel_opener.h"
 #include "command_link.h"
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
@@ -83,6 +84,14 @@ public:
 struct ScanChannel {
     const CompiledChannel* compiled = nullptr;
     HalChannelState* state = nullptr;
+    // With a null `state`: the slot through which the main thread hands the
+    // state over once open_channel succeeds (13.5; D-254). The scan thread
+    // takes it over at the start of the channel's next cycle: its devices
+    // are published RUNNING and its PENDING fail-safe rows are sent at once,
+    // after `at_start` (the device's return, D-253). Until then each point
+    // of the channel is written BAD at every change of the slot's status:
+    // COMM_FAIL for FAILED or not tried, 5.2's ABSENT for ABSENT.
+    ChannelSlot* slot = nullptr;
     TagSink* tags = nullptr;
     OrderLink* link = nullptr;
     ScanOrderHost* host = nullptr;
@@ -296,6 +305,11 @@ private:
         // The last HAL call on the channel was not FAILED: with an open
         // state, the device is usable (check 8; D-253 "for c2").
         bool hal_ok = true;
+        // The open state the scan thread uses: `served.state`, or the one
+        // taken over from `served.slot`; null while the channel is not open.
+        HalChannelState* state = nullptr;
+        // The slot status last written to the channel's points.
+        OpenStatus shown_open = OpenStatus::OPEN;
     };
 
     SCADA_RT void scan_channel(Channel& channel) noexcept;
@@ -308,6 +322,11 @@ private:
                               std::uint32_t device, FailSafeBudgets* budgets,
                               std::vector<const CompiledOutput*>& row_outputs);
     static void prepare_link(Channel& channel);
+    // The start of a channel's cycle: takes over a state handed over
+    // through its slot, or writes its points BAD at a change of the slot's
+    // status (13.5; D-254).
+    SCADA_RT void adopt(Channel& channel) noexcept;
+    SCADA_RT void fail_unopened(Channel& channel, OpenStatus status) noexcept;
     SCADA_RT void take_fail_safe_requests(std::int64_t now) noexcept;
     SCADA_RT bool fail_safe_cycle(Channel& channel, std::int64_t now) noexcept;
     SCADA_RT void send_safe_writes(Channel& channel, std::int64_t now) noexcept;

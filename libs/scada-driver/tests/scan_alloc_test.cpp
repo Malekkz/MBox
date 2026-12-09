@@ -11,6 +11,7 @@
 
 #include "scan_worker.h"
 
+#include "channel_opener.h"
 #include "command_link.h"
 #include "compile_fixture.h"
 #include "fail_safe.h"
@@ -295,6 +296,48 @@ TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     EXPECT_EQ(counted, 0U);
     EXPECT_EQ(worker.progress(), CYCLES);
     EXPECT_GT(engine->counts(0).read_failures, 1'000U);
+}
+
+// A channel that could not be opened at first (13.5; D-254): its points
+// are written BAD while its slot fails, then the state handed over at
+// cycle 5,000 is taken over, its devices published and its rows sent, all
+// inside the counted thread. The open itself is the main thread's, made
+// before the count.
+TEST(ScanAllocation, TenThousandCyclesWithALateOpenAllocateNothing) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled = compile_with(hal, scanned_tree());
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+              HalStatus::OK);
+    ReadClock clock;
+    NullTags tags;
+    detail::ChannelSlot slot;
+    slot.failed(detail::OpenStatus::FAILED);
+    const std::array<ScanChannel, 1> channels{
+        ScanChannel{.compiled = &compiled.config.channels.at(0),
+                    .slot = &slot,
+                    .tags = &tags,
+                    .host = &test::no_control()}};
+    auto made = ScanEngine::create(hal, channels, clock);
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    const std::uint64_t counted = allocations_on_a_thread([&] {
+        for (std::uint64_t cycle = 0; cycle < CYCLES; ++cycle) {
+            clock.tick();
+            if (cycle == 2'000) {
+                slot.failed(detail::OpenStatus::ABSENT);
+            }
+            if (cycle == 5'000) {
+                slot.hand_over(state.get());
+            }
+            engine->scan();
+        }
+    });
+    EXPECT_EQ(counted, 0U);
+    EXPECT_TRUE(slot.adopted());
+    EXPECT_EQ(engine->counts(0).reads, CYCLES - 5'000);
 }
 
 // The command thread's part, inside the counted thread: before each read

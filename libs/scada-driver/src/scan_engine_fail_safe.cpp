@@ -114,7 +114,7 @@ SCADA_RT bool ScanEngine::fail_safe_cycle(Channel& channel,
             table_->order_accepted(row, now);
         }
     }
-    const bool usable = channel.served.state != nullptr && channel.hal_ok;
+    const bool usable = channel.state != nullptr && channel.hal_ok;
     for (const std::uint32_t row : channel.rows) {
         const FailSafePlace& place = places_[row];
         FailSafeRead read{};
@@ -137,7 +137,7 @@ SCADA_RT void ScanEngine::send_safe_writes(Channel& channel,
     channel.safe_rows.clear();
     channel.safe_shown.clear();
     channel.safe_expiry.clear();
-    if (channel.served.state == nullptr) {
+    if (channel.state == nullptr) {
         return;  // never usable: `due` gives nothing (13.5)
     }
     const CompiledChannel& compiled = *channel.served.compiled;
@@ -183,9 +183,8 @@ SCADA_RT void ScanEngine::send_safe_writes(Channel& channel,
     // Within the reserved capacity: no allocation.
     channel.safe_results.resize(channel.safe_writes.size());
     const std::int64_t first_sent = clock_->monotonic_ns();
-    const HalStatus status =
-        hal_->set_safe_state(compiled, *channel.served.state,
-                             channel.safe_writes, channel.safe_results);
+    const HalStatus status = hal_->set_safe_state(
+        compiled, *channel.state, channel.safe_writes, channel.safe_results);
     const std::int64_t last_sent = clock_->monotonic_ns();
     channel.counters->safe_writes.fetch_add(channel.safe_writes.size(),
                                             std::memory_order_relaxed);

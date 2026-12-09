@@ -173,7 +173,7 @@ SCADA_RT std::optional<Answer> ScanEngine::check_order(
         return Answer{.status = SCADA_RESULT_REJECTED,
                       .reason = Reason::CONFIG_MISMATCH};  // 8.8
     }
-    if (channel.served.state == nullptr) {
+    if (channel.state == nullptr) {
         // Its open failed: no HAL call (13.5; the committee on 287-b2).
         return Answer{.status = SCADA_RESULT_REJECTED,
                       .reason = Reason::COMM_FAIL};
@@ -329,7 +329,7 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
         channel.results.resize(channel.writes.size());
         const std::int64_t first_sent = clock_->monotonic_ns();
         const HalStatus status =
-            hal_->write_outputs(*channel.served.compiled, *channel.served.state,
+            hal_->write_outputs(*channel.served.compiled, *channel.state,
                                 channel.writes, channel.results);
         const std::int64_t last_sent = clock_->monotonic_ns();
         channel.counters->orders_written.fetch_add(channel.writes.size(),
