@@ -1513,7 +1513,11 @@ void GenerationHost::Impl::finish_change(Impl& next, std::uint64_t generation,
                 next.open_.directory.get(), generation, detail);
             !watched.ok()) {
             // The new header was just built; this is a fault of the file
-            // system, reported, and the change stands.
+            // system, reported, and the change stands. The keeper must not
+            // go on taking the generation left for the current one; the
+            // watch is tried again at the next check (decision D-269).
+            next.keeper_->forget_current();
+            next.rewatch_current_ = true;
             not_watched(detail);
         }
     } catch (const std::bad_alloc&) {

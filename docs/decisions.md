@@ -7322,6 +7322,7 @@ Decision:
   - the removal runs only once `moved_values_adopted_` is true for the current generation, and only `adopt_moved_values` sets it;
   - a second change before the first check resets the members again, and the adoption waits until no generation is retired;
   - an owner that attaches midway restores its values at attach and is skipped by the adoption (it has a region); the removal waits until its file is written.
+- **A watch that fails at the change.** If `watch_current` fails for the new generation after the switch (a fault of the file system; the change stands), the keeper forgets the generation left (`forget_current`) and the watch is tried again at the next check, as after a shortage of memory (D-262). Before, the keeper kept the generation left as its current one, so the adoption for the new owners waited for a restart (the lead's review of PR 359; this predates the PR).
 - **P1: no FINAL file for an owner that never attached.** `finish` and `finish_now` write no FINAL file for an owner whose `tags` region was never made in that generation; the owner is done.
   - Contract 12 says a FINAL file "holds what the owner wrote in that generation before it left it". An owner that never attached wrote nothing there, and a FINAL file from it would cut newer values in other owners' files.
   - "Region never made" is the right test because a `tags` region, once made, stays in a retired generation until the generation is removed, after the keeper is done with it. Nothing else removes it:
@@ -7339,11 +7340,21 @@ Tests (`libs/scada-tag/tests/retain_keeper_test.cpp`):
 - `MovedKeeper.AChangeWhileRunningMovesTheValueToTheNewOwnersFile`: #344's scenario through `GenerationHost::change`.
 - `EveryPath/MoveSweep.AMovedValueIsOnFileAfterEveryCheckAndEndsInTheNewOwners`: 24 cases, each in a fresh fixture. The dimensions are restart or live; with or without a second change (or a second restart) before the first check; `io` gone or keeping its other tags; and `web` never attaching, attaching after `io`'s FINAL, or attaching after every older generation is removed. After every check the latest value (8) is in `io.bin` or `web.bin`; at the end `web.bin` holds 8, marked adopted, from a FINAL source.
 - `MovedKeeper.AStartWritesNoFinalFileForAnOwnerThatNeverAttached`: three restarts before the first check, so that the start of generation 4 finishes generation 2 (`finish_now`), in which `web` never attached.
+- The lead's review of PR 359:
+  - `MovedKeeper.AChangeAfterARemovalPassStillRemovesTheNewGoneOwner`: generation 1 has made its own pass over gone owners' files before the change; `io.bin` is still removed after it.
+  - `MovedKeeper.AnIncompleteLookIsReportedAgainAfterAChange`: the incomplete look is reported once before the change and once after it.
+  - `MovedKeeper.ANewOwnersNewerValueSurvivesASecondChange`: `web` attaches after `io`'s FINAL file, restores 8 and writes 9 before a second change; `web.bin` ends with 9 from its own FINAL file of generation 2, and `io.bin` is removed.
+  - `MovedKeeper.AChangeWhoseWatchFailsWatchesTheNewGenerationAtTheNextCheck`: the limit on descriptors is raised one at a time until a change succeeds, which happens with only its watch failed; `web.bin` then gets the value at the following checks.
 - Each part fails its own tests when removed:
 
   | Removed | Tests that fail |
   |---|---|
-  | the reset in `watch_current` | 7 (the first test and 6 live sweep cases) |
+  | the whole reset in `watch_current` | 10 (the first test, 6 live sweep cases, and three of the review's tests) |
+  | only `gone_owners_removed_ = false` | 1 (`AChangeAfterARemovalPassStillRemovesTheNewGoneOwner`) |
+  | only `adoption_reported_ = false` | 1 (`AnIncompleteLookIsReportedAgainAfterAChange`) |
+  | only `moved_values_adopted_ = false` | 9 |
+  | only `next_adoption_mono_ns_ = 0` | 11 |
+  | `forget_current` and the retry on a failed watch | 1 (`AChangeWhoseWatchFailsWatchesTheNewGenerationAtTheNextCheck`) |
   | P1 in `finish` | 13 (the sweep's 12 second-change cases and the start test) |
   | P1 in `finish_now` | 1 (the start test) |
   | P2 | 13 (the sweep's 12 second-change cases and the start test) |
