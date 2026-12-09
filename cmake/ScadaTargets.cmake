@@ -208,6 +208,7 @@ function(scada_add_fuzz_target name)
   add_executable(${name} ${arg_SOURCES})
   target_link_libraries(${name} PRIVATE ${arg_DEPENDS})
   scada_target_defaults(${name})
+  set_property(GLOBAL APPEND PROPERTY SCADA_FUZZ_TARGETS ${name})
 
   if(NOT SCADA_SANITIZER STREQUAL "fuzz")
     target_link_libraries(${name} PRIVATE scada::fuzz-replay)
@@ -248,8 +249,25 @@ function(scada_add_fuzz_target name)
     add_test(NAME ${name} COMMAND ${fuzz_command})
   endif()
   math(EXPR timeout "${SCADA_FUZZ_SECONDS} + 60")
+  # REQUIRED_FILES names the executable, so that
+  # `tools/check/fuzz_targets.py verify` can tell, before the run, that the
+  # fuzz build made it (D-280).
   set_tests_properties(${name} PROPERTIES
     LABELS fuzz
     TIMEOUT ${timeout}
+    REQUIRED_FILES "$<TARGET_FILE:${name}>"
     ENVIRONMENT "${SCADA_TEST_ENVIRONMENT}")
+endfunction()
+
+# scada_fuzz_targets()
+#
+# Called once, after every directory: the target `scada-fuzz-targets`, which
+# builds every fuzz target and what they link, and nothing else. The `fuzz`
+# build preset builds only it (D-280): the fuzz build runs no other test.
+function(scada_fuzz_targets)
+  add_custom_target(scada-fuzz-targets)
+  get_property(targets GLOBAL PROPERTY SCADA_FUZZ_TARGETS)
+  if(targets)
+    add_dependencies(scada-fuzz-targets ${targets})
+  endif()
 endfunction()

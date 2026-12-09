@@ -679,6 +679,11 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
   mappings of their own, so a generation change's resident peak does not
   depend on where small heap blocks fall (D-240). One run pins a small
   block at each attach (`--pin-small-block-at-attach`, test-only).
+  `scada-drv-modbus-memory-perf-test.<gate>` runs ten of the gates
+  against scada-drv-modbus (`SCADA_MEMORY_DRIVER_PROCESS=drv-modbus`,
+  each channel given a `host`), at the same limits; its one-arena gate
+  makes 15 changes and allows 128 KiB of growth after the first in all
+  (D-268).
 - The golden vectors are in `tests/golden/driver-vectors.txt`, a data file
   that the protocols and their simulators share (its header gives the
   format); `tests/golden_vectors_test.cpp` runs them. They compare value

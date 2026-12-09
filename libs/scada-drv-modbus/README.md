@@ -46,8 +46,9 @@ and `ModbusConformance`, the conformance tests of DI 15 that depend on the
 protocol, with the simulator driven through its control socket. Which DI 15
 test runs where is in `conformance.md`, the conformance index, which
 `scada-drv-modbus-conformance-index` checks against DI 15 and the sources.
-`scada-drv-modbus-counted` is the driver
-with the counting operator new of D-240, for the memory gate.
+`scada-drv-modbus-counted` is the driver with the counting operator new of
+D-240, for the memory gate's runs
+(`ctest --preset perf -R scada-drv-modbus-memory-perf-test`, D-268).
 
 The unit tests compile expanded files with the framework's compile step,
 as the driver does, and the corpus's pinned Modbus files with it. The

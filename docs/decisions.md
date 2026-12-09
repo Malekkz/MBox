@@ -6859,7 +6859,7 @@ Decision:
     | Worst tree, reload through the detach | 549,956 KiB |
     | Enable fallback under the bound | 504,272 KiB |
 
-    These are within 2 % of scada-drv-test's figures (D-185, D-222). The STRING trees were not measured: Modbus strings came with PR 328 (D-256), after these figures; slice e-2's committed gate run covers them. scada-drv-test's strings tree is at most 582,416 KiB (D-237). The gates hold every tree to 660 MiB resident. 768 MiB is that and 108 MiB for the allocator and for the page cache of the files the driver reads, which the kernel reclaims before the limit is reached. A tree the gates pass never meets the limit, and a leak is stopped before it takes the device's memory.
+    These are within 2 % of scada-drv-test's figures (D-185, D-222). The STRING trees were not measured: Modbus strings came with PR 328 (D-256), after these figures; slice e-2's committed gate run covers them (D-268: at most 585,168 KiB, the string channels tree). scada-drv-test's strings tree is at most 582,416 KiB (D-237). The gates hold every tree to 660 MiB resident. 768 MiB is that and 108 MiB for the allocator and for the page cache of the files the driver reads, which the kernel reclaims before the limit is reached. A tree the gates pass never meets the limit, and a leak is stopped before it takes the device's memory.
     - **VmPeak is not what the limit counts (#329).** #329 measures a VmPeak of about 920 MB for a driver of 5 channels with glibc's default malloc arenas, and 621.6 MB with `MALLOC_ARENA_MAX=1`. VmPeak is address space: each thread that allocates reserves an arena, most of it never touched. The memory controller charges the pages a process touches: its resident anonymous pages, the shared memory it faults first, and page cache, which is reclaimed before the limit acts. VmHWM measures the first two, so the figures above are VmHWM. The largest VmHWM #329 reports, 606,580 KiB (592 MiB) after a damaged version and its fix, is 176 MiB under 768 MiB. #329 has since bounded the arenas: every `scada-drv-*` unit, this one included, takes `MALLOC_ARENA_MAX=1` from the prefix drop-in `scada-drv-.service.d/environment.conf`, with a VmPeak of about 638 MB (D-263). The limit does not change.
 - **Link test.** `scada-drv-modbus-link-test` holds the executable to D-185's forbidden symbols, as `scada-driver-link-test` holds scada-drv-test.
 - **Test fixture.** `DriverProcess` (`tests/integration/driver_fixture.h`) takes the process name, the variable that names the driver's command, and whether the driver takes `--heartbeat-ms`. The defaults are scada-drv-test's. `ModbusProcess` sets `drv-modbus`, `SCADA_DRV_MODBUS_COMMAND` and no heartbeat option.
@@ -6870,7 +6870,7 @@ Consequences: unit tests `Writes.EveryOutputIsHeldUntilTheWriteSlice` (both outp
 
 Extended by slice e-2b (#105):
 - **`run_process`.** The body of scada-drv-modbus's `main` moves into libscada-drv-modbus as `run_process(argv, before_run)`; `main` only hands it the command line. `before_run` is a test build's hook, called right before the Driver runs.
-- **A counted build.** `scada-drv-modbus-counted` (libs/scada-drv-modbus/tests) is scada-drv-modbus with the counting operator new of D-240. That allocator moves out of `drv_test_counted_main.cpp` into `counting_allocator.cpp`, an object library that both counted builds link, so the replacement is in each program. It prints `scada-drv-modbus-counted: large allocations <n>, largest <bytes>`; `scada-drv-modbus-counted-link-test` runs it with `--help` and checks the line. It is a link test only: `--help` returns before the Driver runs, so nothing is counted; the memory gate's runs count a real start and generation changes. It is for the memory gate's runs against scada-drv-modbus, which wait for a ruling on the one-arena five-changes gate (#105): there scada-drv-modbus showed one step of about 128 KiB of heap and VmPeak at a random later change in some runs, then none, while scada-drv-test stayed flat.
+- **A counted build.** `scada-drv-modbus-counted` (libs/scada-drv-modbus/tests) is scada-drv-modbus with the counting operator new of D-240. That allocator moves out of `drv_test_counted_main.cpp` into `counting_allocator.cpp`, an object library that both counted builds link, so the replacement is in each program. It prints `scada-drv-modbus-counted: large allocations <n>, largest <bytes>`; `scada-drv-modbus-counted-link-test` runs it with `--help` and checks the line. It is a link test only: `--help` returns before the Driver runs, so nothing is counted; the memory gate's runs count a real start and generation changes. It is for the memory gate's runs against scada-drv-modbus, which D-268 adds with the owner's ruling on the one-arena gate: there scada-drv-modbus showed one step of about 128 KiB of heap and VmPeak at a random later change in some runs, then none, while scada-drv-test stayed flat.
 - **The drop-in reaches the unit** (D-263's last step). `install-layout` applies systemd's rule for unit names with dashes (systemd.unit(5)): each installed `scada-drv-<protocol>.service` must take `scada-drv-.service.d/environment.conf` among its prefix drop-ins, and at least one such unit must be installed. It fails on a tree without a driver unit and on one without the drop-in: `install-layout-rejects-no-driver-unit` and `install-layout-rejects-drivers-dropin-removed`, from two modes the reject harness gains, `REMOVE` (a file removed) and `DROP_UNIT` (a unit left out of the list). `systemctl cat` and `show` refuse `--root`, and `systemd-analyze cat-config` does not apply the prefix rule, so no tool shows the merged unit of a staged tree.
 - **A generation change of two channels.** `ModbusProcess.AGenerationChangeOfTwoChannelsRunsTheNewGeneration`: scada-tagd starts again on a tag set with one tag more, version 2 made active first; the driver changes over, both channels read the simulator again under version 2, and a stop ends it with exit 0. The test waits for the driver's `driver-running` before the change: the workers publish values before the start ends, and a generation that retires before it is the start's own retire path (`driver-start-retired`), not a generation change. Without that wait it failed 2 of 20 runs during a rebuild, when scada-tagd restarted inside the start. With it, it passed 20 of 20 runs on an idle machine, 20 of 20 with every CPU busy, and 30 of 30 during a full rebuild. Before #324's fix (PR 327, D-260) such a change aborted the driver. The fixture's `activate` writes any version and replaces `active` by a rename, and the simulator starts with any listeners.
 ## D-258: An output its protocol cannot write yet is held: refused at check 3, never written (#105, W1, DI 0.15)
@@ -7528,6 +7528,22 @@ Shown on this change's own runs (PR #356, head 67961801):
 
 Consequences: a run cancelled by a newer push still fails the aggregates of the older commit whenever its `events` had finished, since only a cancelled `events` skips them. That commit is superseded, and its own code run decides nothing. The README's "Pipeline" section states the rule.
 
+## D-268: The memory gate's runs against scada-drv-modbus, and its one-arena change-to-change gate (#105, slice e-2b)
+
+Date: 2026-12-09
+Phase / issue: 2, #105 (slice e-2b; the owner's ruling of 2026-12-09 on #105, "move with the recommendations")
+Status: approved by the product owner on 2026-12-09 (#105), on the lead's and the systems reviewer's recommendation.
+
+Context: D-255 and D-257 left the memory gate's runs against the real Modbus driver to slice e-2. Run against scada-drv-modbus, nine of the ten gates passed at their limits. The one-arena change-to-change gate of D-263 (`FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst`: after the first change, VmPeak and the heap must not grow, VmHWM at most +1,024 KiB) failed 3 of 6 runs, each by one step of 128 KiB of heap and VmPeak at a later change. Over 15 changes, 4 runs showed at most one such step each, at a random change (8, 11; none in two runs), then none for up to 7 more changes; scada-drv-test stayed flat in 7 runs. ModbusProtocol keeps no state across loads; a `strace -k` of `brk` showed no rise past the earlier break after the first change. The step is the C library's top pad (M_TOP_PAD, 128 KiB), taken once when the single arena's larger heap (the Modbus compiled data, about 14 MiB more than scada-drv-test's) is placed differently by thread timing: the brk placement D-263 describes, not a leak.
+
+Decision:
+- **The runs.** `compile_memory_perf_test` runs against the driver that SCADA_MEMORY_DRIVER_PROCESS names (`drv-test` by default). For `drv-modbus` the generated trees give each channel a `host` and a `port` (CS A.1) instead of scada-drv-test's endpoints: 127.0.0.1 and a port the test process holds bound and never listens on, so every connect is refused at once and no program on the machine is reached (the C++ review of PR 362), the tag set and the expanded file are the process `drv-modbus`'s, and the commands are scada-drv-modbus and scada-drv-modbus-counted (D-257). Ten gates run so, one CTest test each (`scada-drv-modbus-memory-perf-test.<gate>`, label perf, in perf share 2 of D-270 with the targets they run): the six generation-change gates and four reload gates of D-213, D-222, D-240, D-261 and D-263, at their limits. Not run so: the reload bound's derivation (the reference tree, which has no `host`, and a scada-drv-test option) and the pinned-block hook of scada-drv-test.
+- **The one-arena gate for scada-drv-modbus** (the owner's ruling): 15 changes, VmPeak and the heap at most 128 KiB above the first change's in all, VmHWM within +1 MiB as before. A leak at each change passes the allowance within a few changes; one placement step does not. The gate catches a leak of about 9 KiB per change or more (128 KiB over the 14 later changes); a smaller one is left to the 7-day soak of phase 10 (reference 18.2). "Heap" is the size of the `[heap]` mapping, how far the program break reaches, not the memory in use. For scada-drv-test the gate is unchanged: 5 changes, VmPeak and the heap exactly as after the first.
+- **The heap's growth pinned** (the systems review of PR 362): one heap extension is the C library's top pad, 128 KiB by default, plus the request rounded up to pages, so a single step could exceed the allowance (132 KiB at change 6 in one review run). The drivers' drop-in `scada-drv-.service.d/environment.conf` (D-263) therefore also sets `MALLOC_TOP_PAD_=65536`, `MALLOC_MMAP_THRESHOLD_=65536` and `MALLOC_TRIM_THRESHOLD_=131072`: a step is at most 64 KiB of pad and a block under 64 KiB, larger blocks are mappings of their own, and the fixed thresholds turn off the dynamic ones, which move with the blocks freed. The one-arena gate reads its environment from that file, so it runs the drivers as their units do; the layout check holds the file's four lines. The gate stops at once when the file cannot be read, assigns nothing, or holds a line that is not one assignment NAME=VALUE without quotes or white space (`DeployedDriverEnvironment.*`). scada-drv-test's one-arena gate is so measured under the whole deployed allocator environment too, its exact limits unchanged (5 changes, VmPeak and the heap equal to the first change's). Only the one-arena gates measure the drivers under the deployed allocator environment; the others keep the default arenas. Under that environment the worst tree's check that VmPeak after the change is at most VmPeak after the start fails by 72 to 116 KiB, as it did with one arena alone (D-263); #365 tracks it. Evidence (perf build, x86-64, 2026-12-09, under load: four busy loops and a parallel build): the Modbus one-arena gate passed 10 of 10 runs of 15 changes, VmPeak flat after change 1 in every run and the heap at most 72 KiB above change 1 (one run; the other nine flat), VmPeak about 635,750 KiB and the heap about 119,350 KiB, as before the pin. Every gate of both drivers run once more with the drop-in's whole environment: the budgets do not move (VmHWM after a damaged version and its fix 550,188 KiB for the Modbus worst tree against 550,324 KiB; scada-drv-test's reloads within 7 MiB lower), and the gates that run with the default arenas fail with it as they fail with one arena alone (the worst and strings trees up to 140 KiB of VmPeak above the start; the converting tree up to 252 KiB of VmPeak and 32 KiB of heap from change 1 to 5): the effect of one arena that D-263 records, not of the pin, which is why those gates keep the default arenas.
+- `later_changes_add_nothing` takes the allowance; 0 keeps its exact check. It first requires every sample of every change to have been read (VmPeak, VmHWM and heap above 0), since a failed read would pass a bound.
+
+Consequences: every other gate holds scada-drv-modbus at the limits scada-drv-test is held to. The committed run's figures (perf build, x86-64, 2026-12-09): VmHWM after a damaged version and its fix 550,324 KiB for the worst tree, 158,364 KiB for the converting tree, 559,872 KiB for the strings tree and 585,168 KiB for the string channels tree, all under the gates' 660 MiB and the unit's `MemoryMax=768M` (D-257); after a reload at most 550,312 KiB. The one-arena gate passed 6 of 6 runs of 15 changes, the run in the log with no step at all (VmPeak 635,592 KiB, heap 119,276 KiB from change 1 to 15); scada-drv-test's exact five-changes gate passed 3 of 3 runs.
+
 ## D-274: The stop step, R-22's end for local outputs, and the journal to the log (#287, slice d2)
 
 Date: 2026-12-09
@@ -7577,6 +7593,56 @@ Decision:
 - Part 2, the state `REFUSING` (a full poll period of exception 04, its probes and its recovery through INITIALISING), is the owner's ruling on #364 and comes as DI 0.19 in a separate pull request (person review).
 
 Consequences: a device that reports its values invalid as a whole shows BAD at once instead of a stale GOOD value. No contract text changes: the behaviour is the one DI 2.2 and annex A state.
+
+## D-280: The fuzz build makes only the fuzz targets (#367)
+Date: 2026-12-09
+Phase / issue: 2, #367; follows D-270
+Status: accepted for review (the lead's approval of the #367 plan)
+
+Context: the `fuzz` job reached its `timeout-minutes: 30` and was cancelled on main at 942ab38f and on PR 366. Step times of the last main runs:
+
+| Run | Build | Fuzz every target |
+|---|---|---|
+| 48124585619 | 1148 s | 552 s |
+| 48143297843 | 1191 s | 552 s |
+| 48167921103 | 719 s | 552 s |
+| 48192869237 | 879 s | 552 s |
+| 48214738609 | 675 s | 552 s |
+| 48232880506 | 702 s | 551 s |
+| 48248993262 | 1028 s | 551 s |
+| 48257815269 | 777 s | 551 s |
+| 48261208334 (942ab38f) | 1231 s | cancelled at 552 s |
+
+The fuzz run is fixed by design: 34 targets of 60 s each (plus start-up), four at a time on the four processors. The build was the whole tree, 597 compile units with AddressSanitizer, UndefinedBehaviorSanitizer and the fuzzer's coverage instrumentation, though the job runs only the 34 tests labelled `fuzz`.
+
+Measured on a four-processor machine with the same Clang 18.1 and the `fuzz` preset, from an empty build directory:
+- the whole tree: 597 units, 811 s;
+- only the fuzz targets: 216 units, 221 s (27%), and 166 s in a second run.
+
+At 27%, the builds of the table take 180–330 s, so the job needs about 12–15 min against its 30.
+
+Decision:
+- **`scada-fuzz-targets`:** `scada_add_fuzz_target` adds each fuzz target to it, and `scada_fuzz_targets()` creates it once, after every directory. It builds the fuzz targets and the libraries they link, nothing else.
+- **The `fuzz` build preset builds only that target** (`"targets"`), so `cmake --build --preset fuzz` makes the same thing for a developer and for the pipeline. The `fuzz` build has no other test; `ctest --preset fuzz` runs the label `fuzz` as before.
+- **The check fails closed:** each `fuzz` test names its executable in `REQUIRED_FILES`. After the build and before the run, the job runs `tools/check/fuzz_targets.py verify --build-dir build/fuzz`. It fails the job if any of these holds:
+  - no test is labelled `fuzz`;
+  - a `fuzz` test names no executable, or more than one;
+  - the executable is missing or cannot be run, with the message that it was not built and the question whether it depends on `scada-fuzz-targets`.
+  Its self-test is `scada-check-fuzz-targets-test`, on made-up lists.
+
+Coverage: the fuzz run is unchanged. The same 34 tests run, each for `SCADA_FUZZ_SECONDS` (60 s), with the same corpora, test timeout and job limit.
+
+What is lost: the `fuzz` job was the pipeline's only build of the whole tree with Clang. Both sanitizer jobs and every build-and-test job use GCC 13.3, as their CI logs show ("The CXX compiler identification is GNU 13.3.0"). From now on, the remaining Clang coverage is:
+- the 216 units of the fuzz targets, compiled with Clang and `-Werror`;
+- clang-tidy, which runs Clang's front end with the project's flags on every unit the `check` job selects, with `--warnings-as-errors=*`, so Clang's compiler warnings on changed code still fail it.
+A Clang-only warning in a unit that neither covers is no longer caught.
+
+Reason: the lead's approval of the plan on #367. The build was the part that varied (675–1231 s) and grew; building only what the job runs removes three quarters of it. Raising the limit or shortening the time per target would have hidden the growth or weakened the fuzzing.
+
+Consequences:
+- Each new fuzz target adds about 15 s to the fuzz step (61 s on one of four processors). About 60 more targets fit before the job nears its limit again. Then the next step is shares, as for perf (D-270).
+- A fuzz target must be made with `scada_add_fuzz_target`, or the `fuzz` build does not make it. A hand-registered `fuzz` test without `REQUIRED_FILES` fails `verify`.
+- The job's own times from this pull request's run are in the pull request.
 
 ## D-281: The Modbus conformance index and its process tests against the simulator (#105, slice e-2a-1)
 
