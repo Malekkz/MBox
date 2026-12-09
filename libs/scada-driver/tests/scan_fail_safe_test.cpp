@@ -304,11 +304,18 @@ TEST_F(ScanFailSafeTest, AnOrderInTheSameCycleSupersedesTheSafeWrite) {
     EXPECT_EQ(safe_writes(), 0U);
     EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
     EXPECT_EQ(failsafe(), 0);
-    // The order is not undone while control stays lost.
-    clock_.advance(100 * SECOND_NS);
+    // The order is not undone within its hold: the longer of `after` (0)
+    // and the owner's heartbeat timeout, 3 s when the host does not know it
+    // (D-276).
+    clock_.advance(3 * SECOND_NS - 1);  // from the order's cycle
     engine().scan();
     EXPECT_EQ(safe_writes(), 0U);
     EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
+    // Then control lost starts again, with no newer order (D-276).
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 1U);
+    EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
 }
 
 TEST_F(ScanFailSafeTest, ARefusedAutoOrderDoesNotSupersede) {

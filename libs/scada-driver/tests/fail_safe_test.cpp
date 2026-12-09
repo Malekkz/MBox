@@ -301,13 +301,14 @@ TEST(FailSafeEnds, AnAcceptedRequestSupersedesUntilARuleStopsHolding) {
     ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
     rig.table.order_accepted(0, 3 * SECOND_NS);
     EXPECT_EQ(rig.state(), FailSafeState::NONE);
-    // Still AUTO and down: the request is not undone.
+    // Still AUTO and down: the request is not undone within its hold (the
+    // default heartbeat timeout of 3 s here; D-276).
     EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
-    EXPECT_FALSE(rig.step(200 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_FALSE(rig.step(5 * SECOND_NS, input(ControlRead::DOWN)));
     EXPECT_EQ(rig.state(), FailSafeState::NONE);
     // Up once, then down again: a new loss of control.
-    rig.step(201 * SECOND_NS, input(ControlRead::UP));
-    EXPECT_TRUE(rig.step(202 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.step(5 * SECOND_NS + 1, input(ControlRead::UP));
+    EXPECT_TRUE(rig.step(5 * SECOND_NS + 2, input(ControlRead::DOWN)));
 }
 
 TEST(FailSafeEnds, ARequestInTheSameCycleComesFirst) {
@@ -346,8 +347,79 @@ TEST(FailSafeEnds, AnOrderAnsweredOkKeepsTheSuperseding) {
     rig.table.order_accepted(0, 3 * SECOND_NS);
     rig.table.order_answered(0, true);
     EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
-    EXPECT_FALSE(rig.step(100 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_FALSE(rig.step(5 * SECOND_NS, input(ControlRead::DOWN)));
     EXPECT_EQ(rig.state(), FailSafeState::NONE);
+}
+
+// --- The superseding limit (D-276, DI 0.18) ---------------------------------
+
+// The owner's ruling of 2026-12-09 on #287: a request holds control lost
+// off for the longer of `after` and the owner's heartbeat timeout, then
+// control lost may start again if no newer request was accepted.
+FailSafeInput down_with_heartbeat(std::int64_t heartbeat_ns) {
+    FailSafeInput read = input(ControlRead::DOWN);
+    read.heartbeat_timeout_ns = heartbeat_ns;
+    return read;
+}
+
+constexpr std::int64_t HALF_SECOND_NS = SECOND_NS / 2;
+
+TEST(FailSafeSupersedeLimit,
+     TheHeartbeatTimeoutBoundsTheHoldWhenAfterIsShorter) {
+    Rig rig;  // `after` 0
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.order_accepted(0, 3 * SECOND_NS);
+    rig.table.order_answered(0, true);
+    EXPECT_FALSE(rig.step(3 * SECOND_NS + HALF_SECOND_NS - 1,
+                          down_with_heartbeat(HALF_SECOND_NS)));
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    EXPECT_TRUE(rig.step(3 * SECOND_NS + HALF_SECOND_NS,
+                         down_with_heartbeat(HALF_SECOND_NS)));
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+}
+
+TEST(FailSafeSupersedeLimit, AfterBoundsTheHoldWhenItIsLonger) {
+    CompiledOutput output = make_output();
+    output.fail_safe.control_loss_after_ns = 2 * SECOND_NS;
+    Rig rig(std::move(output));
+    seen_up(rig);
+    rig.step(2 * SECOND_NS, input(ControlRead::DOWN));
+    ASSERT_TRUE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.order_accepted(0, 5 * SECOND_NS);
+    rig.table.order_answered(0, true);
+    EXPECT_FALSE(
+        rig.step(7 * SECOND_NS - 1, down_with_heartbeat(HALF_SECOND_NS)));
+    EXPECT_TRUE(rig.step(7 * SECOND_NS, down_with_heartbeat(HALF_SECOND_NS)));
+}
+
+TEST(FailSafeSupersedeLimit, ANewerRequestStartsTheHoldAgain) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.order_accepted(0, 3 * SECOND_NS);
+    rig.table.order_answered(0, true);
+    rig.step(3 * SECOND_NS + 1, down_with_heartbeat(HALF_SECOND_NS));
+    rig.table.order_accepted(0, 3 * SECOND_NS + 400'000'000);
+    rig.table.order_answered(0, true);
+    EXPECT_FALSE(rig.step(3 * SECOND_NS + HALF_SECOND_NS,
+                          down_with_heartbeat(HALF_SECOND_NS)));
+    EXPECT_FALSE(rig.step(3 * SECOND_NS + 900'000'000 - 1,
+                          down_with_heartbeat(HALF_SECOND_NS)));
+    EXPECT_TRUE(rig.step(3 * SECOND_NS + 900'000'000,
+                         down_with_heartbeat(HALF_SECOND_NS)));
+}
+
+// A heartbeat timeout not known takes the default of a process, 3 s, the
+// longest default: never a shorter hold than the owner's own.
+TEST(FailSafeSupersedeLimit, AnUnknownHeartbeatTimeoutTakesThreeSeconds) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.order_accepted(0, 3 * SECOND_NS);
+    rig.table.order_answered(0, true);
+    EXPECT_FALSE(rig.step(6 * SECOND_NS - 1, down_with_heartbeat(0)));
+    EXPECT_TRUE(rig.step(6 * SECOND_NS, down_with_heartbeat(0)));
 }
 
 // --- States and repeats -----------------------------------------------------

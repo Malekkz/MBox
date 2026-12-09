@@ -6706,7 +6706,7 @@ Decision:
   - This holds in the cycle in which control is first lost too: the request is written, the fail-safe write is not (13.5's cycle).
   - It ends only control lost. A stop and a generation change go on.
   - Only an order actually written counts (the SCADA review of the 287-c2 plan): the scan cycle calls `order_accepted` for an order that passed its checks at execution and is first on its line, and `order_answered` with its HAL result. A result other than OK takes the superseding back, so control lost can start again (D-272).
-  - **Open, for the owner** (the SCADA review of the 287-c2 plan): how long a superseding order holds control lost off. In AUTO the order comes from the controller judged down, so one stale order could hold fail-safe off for as long as it stays dead. Until the ruling, the superseding lasts until rule 1 or 2 stops holding, as above.
+  - **Open, for the owner** (the SCADA review of the 287-c2 plan): how long a superseding order holds control lost off. In AUTO the order comes from the controller judged down, so one stale order could hold fail-safe off for as long as it stays dead. Until the ruling, the superseding lasts until rule 1 or 2 stops holding, as above. Ruled on 2026-12-09: D-276.
 - **Results** (13.5).
   - OK moves to APPLIED, with no repeat.
   - REFUSED and UNKNOWN each count a refusal, and FAILED follows at `failsafe_max_refusals`. Below it, UNKNOWN stays PENDING and is repeated, with the interval doubled up to 60 s; REFUSED is repeated after the interval.
@@ -7713,3 +7713,20 @@ Decision:
 - `ModbusProcess::sim_out()` reads the simulator's output pipe before returning it. It was `const` and returned only what had been read, so `ACommandToAModbusOutputIsRefusedUntilTheWriteSlice`'s count of write requests saw nothing; it counts what was sent now.
 
 Consequences: the Modbus driver's conformance against DI 15 is visible row by row, and the index cannot claim a test that does not exist. Found on the way: the framework's whole-answer DEVICE_INVALID (fixed by #364 part 1, D-278) and REFUSING (#364 part 2).
+
+## D-276: The superseding limit (#287, DI 0.18)
+
+Date: 2026-12-09
+Phase / issue: 2, #287; resolves the open item of D-253 ("how long a superseding order holds control lost off")
+Status: ruled by the product owner on 2026-12-09 (#287), approved as proposed in the 287-c2 plan. Driver interface contract 0.18, after #308's 0.17 (PR 355).
+
+Context: an accepted request ends control lost (8.13.2) and, until this ruling, held it off until rule 1 or 2 stopped holding (D-253). In AUTO the request comes from the controller judged down, so one stale request held the fail-safe action off for as long as the controller stayed dead.
+
+Decision:
+- An accepted request holds control lost off for the longer of the output's `after` and the owner's `heartbeat_timeout_ms` (CS 12.2), counted from the latest accepted request. Then control lost may start again if no newer request was accepted; `after` has passed by then, so it holds at once. The superseding still ends earlier when rule 1 or 2 stops holding, and a request whose write is not answered OK still takes it back (D-272).
+- The owner's timeout comes with the host's read of rule 2: `FailSafeRead::heartbeat_timeout_ns`, which the tag-backed host of #107 fills from the same `scada_proc_status` call (`heartbeat_timeout_ms`, TD 10.1). When the host does not know it (0), the table takes 3 s, the default of a process and the longest default, so that an unknown timeout never ends a superseding sooner than the owner's own would.
+- A newer accepted request starts the hold again.
+
+Consequences:
+- Tests: `FailSafeSupersedeLimit` (4: the heartbeat timeout bounds the hold when `after` is shorter, `after` when it is longer, a newer request starts it again, an unknown timeout takes 3 s); each fails with the hold unbounded. `FailSafeEnds.AnAcceptedRequestSupersedesUntilARuleStopsHolding`, `.AnOrderAnsweredOkKeepsTheSuperseding` and `ScanFailSafeTest.AnOrderInTheSameCycleSupersedesTheSafeWrite` asserted the unbounded hold over 100 s and 200 s; they now check the hold within its bound, and the engine test that control lost starts again after it.
+- Migration (DI 0.18): no key, default, code or `config_hash` changes; a local output whose controller stays down goes to its `on_control_loss` action once the hold has passed.

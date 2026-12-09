@@ -159,10 +159,12 @@ SCADA_RT bool ScanEngine::fail_safe_cycle(Channel& channel,
         FailSafeRead read{};
         channel.served.host->fail_safe_read(place.device, place.output, now,
                                             read);
-        table_->evaluate(row, now,
-                         FailSafeInput{.mode = read.mode,
-                                       .control = read.control,
-                                       .device_usable = usable});
+        table_->evaluate(
+            row, now,
+            FailSafeInput{.mode = read.mode,
+                          .control = read.control,
+                          .device_usable = usable,
+                          .heartbeat_timeout_ns = read.heartbeat_timeout_ns});
     }
     send_safe_writes(channel, now);
     posted |= write_orders(channel);
