@@ -7577,3 +7577,20 @@ Decision:
 - Part 2, the state `REFUSING` (a full poll period of exception 04, its probes and its recovery through INITIALISING), is the owner's ruling on #364 and comes as DI 0.19 in a separate pull request (person review).
 
 Consequences: a device that reports its values invalid as a whole shows BAD at once instead of a stale GOOD value. No contract text changes: the behaviour is the one DI 2.2 and annex A state.
+
+## D-281: The Modbus conformance index and its process tests against the simulator (#105, slice e-2a-1)
+
+Date: 2026-12-09
+Phase / issue: 2, #105 (slice e-2a-1); follows D-231, D-236 and D-243
+Status: accepted by the lead (the e-2a plan of 2026-12-09: two pull requests, the row mapping below)
+
+Context: DI 15 asks each phase 2 driver to pass the conformance tests against its simulator, with the tests of its own issue. Its 46 tests split into those that depend on the protocol or its wire and those the framework runs with its test protocol (#104). The Modbus writes are #105's slice f, Modbus RTU framing is #106.
+
+Decision:
+- **The index.** `libs/scada-drv-modbus/conformance.md`, in the format of the framework's (D-231): one row per DI 15 test, `covered`, `partial` (naming its gaps) or `elsewhere` (naming an issue, slice or phase). `scada-drv-modbus-conformance-index` (unit) runs the framework's checker on it, which now takes `INDEX_NAME` for its closing line; the checker is shared, not copied, so both indexes fail alike on a missing row, an extra or doubled row, an unknown status, or a test name that does not exist.
+- **The row mapping.** A test the framework runs alone (threads, stall, allocation, sample processing, scheduling order, `max_age`, identity, traces, reload rows, system tags, fail-safe, `keep_last`) is `elsewhere` #104, pointing to the framework's index; the write tests (21 to 28, 36, 41, 43, 46) are `elsewhere` #105 slice f, every Modbus output being held until then (D-257, D-258); `rtu_over_tcp` framing (42) is #106; phase 5's are phase 5. A protocol test not yet run against the simulator is `elsewhere` #105 slice e-2a-2 until that slice lands and the row names its tests.
+- **The process tests.** The suite `ModbusConformance` of `scada-drv-modbus-process-integration-test` (one CTest test per suite, beside `ModbusProcess`) runs scada-drv-modbus against scada-tagd and scada-modbus-sim, driven through the simulator's control socket, never by the driver: the read functions 1 to 4; exceptions 01 and 03 (ABSENT), 02 (the split form once, test 11), 04 and 08 (DEVICE_INVALID, BAD without COMM_FAIL, D-278), 06 (busy never demotes) and 0A/0B (that unit demoted alone, the connection kept, test 19); demotion, probes at least `backoff` apart and recovery, and time-outs within `startup_grace` (test 15); a lost connection, refused connections and the reconnect (test 16). Timing is asserted by lower bounds from the simulator's own request times, never by upper bounds; every wait is on a condition with a time limit.
+- **Shared test code.** The process fixture moves to `tests/integration/drv_modbus_fixture.h`. The simulator's control client becomes `scada::test::LineClient` in `tests/support` (a line protocol on a Unix socket), used by these tests and by the simulator's own process test.
+- `ModbusProcess::sim_out()` reads the simulator's output pipe before returning it. It was `const` and returned only what had been read, so `ACommandToAModbusOutputIsRefusedUntilTheWriteSlice`'s count of write requests saw nothing; it counts what was sent now.
+
+Consequences: the Modbus driver's conformance against DI 15 is visible row by row, and the index cannot claim a test that does not exist. Found on the way: the framework's whole-answer DEVICE_INVALID (fixed by #364 part 1, D-278) and REFUSING (#364 part 2).
