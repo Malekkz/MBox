@@ -315,7 +315,7 @@ typedef struct {
                                      provably later than every other: the
                                      own file's value, or without one the
                                      most recently written file's, was taken
-                                     (contract 2.5, section 12) */
+                                     (contract 2.4, section 12) */
 } scada_retain_status_t; /* NOLINT(readability-identifier-naming): the name is fixed by the contract, section 13 */
 
 /*
@@ -364,7 +364,7 @@ typedef struct {
     uint8_t judged_age_known;   /* 1 if judged_age_ns holds the age */
     uint8_t ambiguous;          /* 1 if the files held this tag differently
                                    and none was provably later than every
-                                   other (contract 2.5, section 12;
+                                   other (contract 2.4, section 12;
                                    scada_retain_status_t.ambiguous_restores) */
     uint8_t reserved;           /* 0 */
     int64_t judged_age_ns;      /* the age an age bound judges (contract 1.2,

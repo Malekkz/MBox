@@ -739,10 +739,14 @@ void Attachment::apply_retained(std::span<std::byte> tags,
         std::tie(info.judged_by, info.judged_age_ns) =
             judged_age(*value, source, info.age_ns, clock);
         info.stored_quality = value->quality;
-        // Decision D-279: no file was provably later than every other.
-        info.ambiguous = std::ranges::any_of(
-            loaded.ambiguous,
-            [i](const AmbiguousValue& one) { return one.wanted_index == i; });
+        // Decision D-279: no file was provably later than every other, or
+        // the look did not see every file (a later value may be in one it
+        // did not read).
+        info.ambiguous =
+            !loaded.complete ||
+            std::ranges::any_of(loaded.ambiguous, [i](const AmbiguousValue& one) {
+                return one.wanted_index == i;
+            });
         if (info.ambiguous) {
             ++ambiguous_restores_;
         }

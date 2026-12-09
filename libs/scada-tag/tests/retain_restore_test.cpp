@@ -742,6 +742,56 @@ TEST_F(Restore, AnAmbiguousRestoreKeepsTheOwnValueAndSaysSo) {
     scada_tag_detach(ctx);
 }
 
+// Decision D-279 (the lead's ruling 4): at most four values of other files
+// are kept per wanted tag. A look that needs more is incomplete, and every
+// value it restores is ambiguous: a later one may be in a file it did not
+// read.
+class RestoreAtTheBound : public Restore {
+protected:
+    // io.bin and `copies` other files with the same values: no ambiguity
+    // while every file is seen. Then io attaches through the C interface.
+    void attach_with_copies(int copies) {
+        write_file("io", values_file());
+        for (int i = 0; i < copies; ++i) {
+            write_file("copy" + std::to_string(i), values_file());
+        }
+        start_host(retained_set());
+        const std::string base_dir = base().string();
+        const std::string retain_dir = retain().string();
+        scada_attach_opts opts{};
+        opts.base_dir = base_dir.c_str();
+        opts.retain_dir = retain_dir.c_str();
+        opts.tagd_uid = uid();
+        scada_ctx* ctx = nullptr;
+        ASSERT_EQ(scada_tag_attach_opts("io", &opts, &ctx), SCADA_OK);
+        ASSERT_EQ(scada_tag_retain_status(ctx, &status_), SCADA_OK);
+        std::uint32_t handle = SCADA_INVALID_HANDLE;
+        ASSERT_EQ(scada_tag_resolve(ctx, "plant.level", &handle), SCADA_OK);
+        ASSERT_EQ(scada_tag_retain_info(ctx, handle, &level_), SCADA_OK);
+        scada_tag_detach(ctx);
+    }
+
+    // Two retained tags of io: 4 x 2 values of other files are kept.
+    static constexpr int KEPT_FILES = 4;
+    scada_retain_status_t status_{};
+    scada_tag_retain_info_t level_{};
+};
+
+TEST_F(RestoreAtTheBound, FourOtherFilesAreSeenWholeAndNothingIsAmbiguous) {
+    ASSERT_NO_FATAL_FAILURE(attach_with_copies(KEPT_FILES));
+    EXPECT_EQ(status_.values_restored, 2U);
+    EXPECT_EQ(status_.ambiguous_restores, 0U);
+    EXPECT_EQ(level_.ambiguous, 0);
+}
+
+TEST_F(RestoreAtTheBound, AFifthMakesTheLookIncompleteAndEveryValueAmbiguous) {
+    ASSERT_NO_FATAL_FAILURE(attach_with_copies(KEPT_FILES + 1));
+    EXPECT_EQ(status_.values_restored, 2U);
+    EXPECT_EQ(status_.ambiguous_restores, 2U);
+    EXPECT_EQ(level_.ambiguous, 1);
+    EXPECT_EQ(level_.origin, SCADA_RETAIN_OWN_PERIODIC);
+}
+
 // Decision D-279: another owner's file of the same boot, written later than
 // the own file, is provably later; its value is restored, unambiguously.
 TEST_F(Restore, AnOtherFileProvablyLaterThanTheOwnGivesTheValue) {
