@@ -74,6 +74,13 @@ std::int64_t ChannelOpener::poll(std::int64_t now) noexcept {
             note(index, OpenStatus::OPEN);
             continue;
         }
+        if (state != nullptr) {
+            // A backend that set a state with FAILED or ABSENT broke 13.5's
+            // strong guarantee: its lines are released all the same, so
+            // that no line descriptor leaks (the systems review of PR 360).
+            hal_->close_channel(channel, *state);
+            state.reset();
+        }
         const std::int64_t max_ns =
             std::max<std::int64_t>(channel.connection.reconnect_max_ns, 1);
         if (status == HalStatus::ABSENT) {

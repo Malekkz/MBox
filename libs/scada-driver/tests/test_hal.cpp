@@ -303,7 +303,7 @@ HalStatus TestHal::open_channel(
         }
     }
     state = std::move(made);
-    return HalStatus::OK;
+    return lines_->failing_open_with_state ? HalStatus::FAILED : HalStatus::OK;
 }
 
 void TestHal::close_channel(const CompiledChannel& channel,
