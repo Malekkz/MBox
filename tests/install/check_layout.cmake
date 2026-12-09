@@ -299,14 +299,19 @@ if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service.d/start.conf")
   endif()
 endif()
 
-# Every driver runs with one malloc arena (decision D-263, #329): the drop-in
-# that systemd applies to each unit scada-drv-<protocol>.service.
+# Every driver runs with one malloc arena (decision D-263, #329) and the heap
+# growth pinned (D-268): the drop-in that systemd applies to each unit
+# scada-drv-<protocol>.service.
 expect_file("${UNITDIR}/scada-drv-.service.d/environment.conf")
 if(EXISTS "${STAGE}/${UNITDIR}/scada-drv-.service.d/environment.conf")
   file(STRINGS "${STAGE}/${UNITDIR}/scada-drv-.service.d/environment.conf"
     driver_environment REGEX "^[^#]")
-  if(NOT driver_environment STREQUAL "[Service];Environment=MALLOC_ARENA_MAX=1")
-    message(SEND_ERROR "the drivers' drop-in is not Environment=MALLOC_ARENA_MAX=1: ${driver_environment}")
+  set(expected_environment "[Service]" "Environment=MALLOC_ARENA_MAX=1"
+    "Environment=MALLOC_TOP_PAD_=65536"
+    "Environment=MALLOC_MMAP_THRESHOLD_=65536"
+    "Environment=MALLOC_TRIM_THRESHOLD_=131072")
+  if(NOT driver_environment STREQUAL expected_environment)
+    message(SEND_ERROR "the drivers' drop-in is not ${expected_environment}: ${driver_environment}")
   endif()
 endif()
 

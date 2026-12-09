@@ -307,6 +307,10 @@ if(SCADA_SANITIZER STREQUAL "")
   # times out on the lock.
   set_tests_properties(scada-driver-compile-memory-perf-test
     PROPERTIES RESOURCE_LOCK scada-check-user)
+  # The one-arena gate runs the driver with the environment of its unit's
+  # drop-in (D-263, D-268), read from the file.
+  target_compile_definitions(scada-driver-compile-memory-perf-test PRIVATE
+    "SCADA_DRIVER_ENVIRONMENT_DROPIN=\"${PROJECT_SOURCE_DIR}/deploy/systemd/scada-drv-.service.d/environment.conf\"")
   # The generation-change and reload gates again, against the real Modbus
   # driver and its counted build (D-257): the same trees with a channel
   # `host`, the same limits. One CTest test each, as the strings trees take

@@ -100,6 +100,25 @@ std::string driver_process() {
                                               : std::string(named);
 }
 
+// The environment the drivers are deployed with: each `Environment=`
+// assignment of the drop-in every unit scada-drv-<protocol>.service reads
+// (deploy/systemd/scada-drv-.service.d/environment.conf; D-263, D-268), so
+// that a gate run with it runs as the units do. Empty, with a failure, when
+// the file cannot be read or assigns nothing.
+std::vector<std::string> deployed_driver_environment() {
+    std::ifstream file(SCADA_DRIVER_ENVIRONMENT_DROPIN);
+    std::vector<std::string> assignments;
+    constexpr std::string_view KEY = "Environment=";
+    std::string line;
+    while (std::getline(file, line)) {
+        if (line.starts_with(KEY)) {
+            assignments.push_back(line.substr(KEY.size()));
+        }
+    }
+    EXPECT_FALSE(assignments.empty()) << SCADA_DRIVER_ENVIRONMENT_DROPIN;
+    return assignments;
+}
+
 // scada-drv-test takes each channel's endpoint on its command line; a
 // protocol driver takes it from the channel's keys (`host`).
 bool takes_endpoints() {
@@ -2426,6 +2445,7 @@ TEST(GenerationChangeMemory, TheStringChannelsTreeToItselfAddsNoMemory) {
 }
 
 // #329 (D-263): the setting the drivers are deployed with, one malloc arena
+// and the heap's growth pinned (D-268), read from their drop-in
 // (deploy/systemd/scada-drv-.service.d/environment.conf), held change to
 // change as D-261 holds the converting tree: five changes of the tree of
 // five STRING channels, whose workers run on threads of their own, every
@@ -2434,10 +2454,11 @@ TEST(GenerationChangeMemory, TheStringChannelsTreeToItselfAddsNoMemory) {
 // first change on the worst and strings trees (D-263).
 // Against scada-drv-modbus (D-268, the owner's ruling of 2026-12-09 on
 // #105): 15 changes, and VmPeak and the heap may rise at most 128 KiB in
-// all after the first. With one arena its larger heap (the Modbus compiled
-// data) sometimes takes one step of the C library's top pad, 128 KiB, at a
-// random later change and none after it; a leak at each change passes the
-// allowance within a few changes, and VmHWM keeps its 1 MiB.
+// all after the first. With one arena and the C library's default top pad
+// its larger heap (the Modbus compiled data) sometimes took one step of
+// 128 KiB or more at a random later change; with the pinned pad a step is
+// at most 64 KiB and a block under 64 KiB. A leak of about 9 KiB or more
+// at each change passes the allowance, and VmHWM keeps its 1 MiB.
 TEST(GenerationChangeMemory,
      FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst) {
     const bool modbus = driver_process() == "drv-modbus";
@@ -2445,8 +2466,8 @@ TEST(GenerationChangeMemory,
     constexpr std::size_t MODBUS_CHANGES = 15;
     constexpr std::int64_t MODBUS_GROWTH_KIB = 128;
     const std::size_t changes = modbus ? MODBUS_CHANGES : DRV_TEST_CHANGES;
-    const ChangesFigures figures =
-        run_changes(string_channels_file, changes, {"MALLOC_ARENA_MAX=1"});
+    const ChangesFigures figures = run_changes(string_channels_file, changes,
+                                               deployed_driver_environment());
     ASSERT_EQ(figures.failure, "");
     report_changes(figures, "the string channels tree, one arena");
     ASSERT_EQ(figures.peak_kib.size(), changes);
