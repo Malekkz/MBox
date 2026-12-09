@@ -465,13 +465,14 @@ TEST(TagNames, GeneratedTagsCountAgainstTheLimit) {
              {"drivers/modbus/line1.yaml", one_device()},
              {"alarms/site.yaml", alarm_on("ps1.m1.nope")}}));
     };
-    // 21 process tags, the area's, line1's 5 and 3 periods, the device's
-    // 17, its 4 point and bit tags: 51, passed at the last point.
-    EXPECT_EQ(with_limit(51), Lines{"alarms/site.yaml:2:12: error CF-310: tag "
+    // 29 process tags (3 of each of the 7 services, 8 of drv-modbus), the
+    // area's, line1's 5 and 3 periods, the device's 17, its 4 point and bit
+    // tags: 59, passed at the last point.
+    EXPECT_EQ(with_limit(59), Lines{"alarms/site.yaml:2:12: error CF-310: tag "
                                     "\"ps1.m1.nope\" does not exist"});
-    EXPECT_EQ(with_limit(50),
-              Lines{"drivers/modbus/line1.yaml:7:11: error CF-1001: 51 tags, "
-                    "the limit is 50\n  from template "
+    EXPECT_EQ(with_limit(58),
+              Lines{"drivers/modbus/line1.yaml:7:11: error CF-1001: 59 tags, "
+                    "the limit is 58\n  from template "
                     "templates/meter_a.yaml:10:13 (point alarm_on)"});
 }
 
@@ -1049,20 +1050,20 @@ TEST(TagNames, TheCountOfDeviceTags) {
         }
         return errors(expand(files));
     };
-    // 51 tags without identify (GeneratedTagsCountAgainstTheLimit), and the
+    // 59 tags without identify (GeneratedTagsCountAgainstTheLimit), and the
     // two identity tags.
-    EXPECT_EQ(with_limit(53, {}), Lines{});
-    EXPECT_EQ(with_limit(52, {}).size(), 1U);
+    EXPECT_EQ(with_limit(61, {}), Lines{});
+    EXPECT_EQ(with_limit(60, {}).size(), 1U);
     // An output of five tags with `refresh`, and the device's
     // `refresh_failures`.
     const std::string_view refreshed =
         "outputs:\n  - { name: ps1.sp, area: ps1, kind: setpoint, target: "
         "ps1.m1.flow, no_feedback: true, interlocks: [], safe_state: hold, "
         "refresh: 10s }\n";
-    EXPECT_EQ(with_limit(59, refreshed), Lines{});
-    EXPECT_EQ(with_limit(58, refreshed),
-              Lines{"outputs/ps1.yaml:2:13: error CF-1001: 59 tags, the limit "
-                    "is 58"});
+    EXPECT_EQ(with_limit(67, refreshed), Lines{});
+    EXPECT_EQ(with_limit(66, refreshed),
+              Lines{"outputs/ps1.yaml:2:13: error CF-1001: 67 tags, the limit "
+                    "is 66"});
 }
 
 // Item 6: the types and places of the other tags: an interlock is BOOL; an

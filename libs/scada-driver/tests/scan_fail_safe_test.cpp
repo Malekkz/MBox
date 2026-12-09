@@ -9,9 +9,12 @@
 #include "compile_fixture.h"
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
+#include "fail_safe_log.h"
 #include "hal_fixture.h"
 #include "scada/common/fd.h"
+#include "scada/common/log.h"
 #include "scada/common/realtime.h"
+#include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
@@ -27,6 +30,10 @@
 #include <sys/eventfd.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#include <chrono>
+#include <mutex>
+#include <string_view>
 
 #include <array>
 #include <cstddef>
@@ -673,6 +680,175 @@ TEST_F(ScanTwoOutputsTest, AFailedWriteOutputsThenAGoodReadSendsAtOnce) {
     engine().scan();  // well before the retry
     EXPECT_EQ(engine().counts(0).safe_writes, 2U);
     EXPECT_EQ(safe_writes(), 1U);  // and OK this time
+}
+
+// --- The journal to the log (8.13.5; D-274) --------------------------------
+
+class LogLines {
+public:
+    void add(std::string line) {
+        const std::scoped_lock lock(mutex_);
+        lines_.push_back(std::move(line));
+    }
+    [[nodiscard]] std::vector<std::string> snapshot() {
+        const std::scoped_lock lock(mutex_);
+        return lines_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::string> lines_;
+};
+
+class LogLinesSink final : public LogSink {
+public:
+    explicit LogLinesSink(LogLines& lines) : lines_(&lines) {}
+    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
+        // The level first, as the journal's PRIORITY number.
+        std::string line = "L" +
+                           std::to_string(static_cast<int>(record.level)) +
+                           "|" + std::string(record.message);
+        for (const LogField& field : record.fields) {
+            line.append("|").append(field.key).append("=").append(field.value);
+        }
+        lines_->add(std::move(line));
+        return {};
+    }
+
+private:
+    LogLines* lines_;
+};
+
+std::size_t lines_with(const std::vector<std::string>& lines,
+                       std::string_view part) {
+    std::size_t count = 0;
+    for (const std::string& line : lines) {
+        if (line.find(part) != std::string::npos) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+class FailSafeLogTest : public ScanFailSafeTest {
+protected:
+    void SetUp() override {
+        ScanFailSafeTest::SetUp();
+        Result<Logger> made =
+            Logger::create(std::make_unique<LogLinesSink>(log_lines_),
+                           {.component = "unit-test"});
+        ASSERT_TRUE(made.ok());
+        logger_ = std::make_unique<Logger>(std::move(made).value());
+        Result<std::shared_ptr<LogQueue>> queue = logger_->make_queue(64);
+        ASSERT_TRUE(queue.ok());
+        Result<std::unique_ptr<detail::FailSafeLog>> log =
+            detail::FailSafeLog::create(engine(), clock_);
+        ASSERT_TRUE(log.ok());
+        log_ = std::move(log).value();
+        log_->set_log(queue.value());
+    }
+
+    std::vector<std::string> logged() {
+        EXPECT_TRUE(logger_->flush(std::chrono::seconds(30)).ok());
+        return log_lines_.snapshot();
+    }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): as above
+    LogLines log_lines_;
+    std::unique_ptr<Logger> logger_;
+    std::unique_ptr<detail::FailSafeLog> log_;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+};
+
+// Control lost: the first write and the change to APPLIED each become one
+// `io-failsafe` record, with the condition and the control read; the
+// journal is empty after the drain.
+TEST_F(FailSafeLogTest, EachJournalRecordBecomesOneLogRecord) {
+    seen_up();
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    engine().scan();
+    ASSERT_EQ(failsafe(), 1);
+    const std::size_t taken = log_->drain(engine());
+    EXPECT_GE(taken, 2U);
+    FailSafeRecord left{};
+    EXPECT_FALSE(engine().take_fail_safe_record(left));
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(lines_with(lines,
+                         "io-failsafe|OUTPUT=lamp_cmd|EVENT=first_"
+                         "write|CONDITION=control_lost|CONTROL=down"),
+              1U);
+    EXPECT_EQ(lines_with(lines,
+                         "|EVENT=state|CONDITION=control_lost|"
+                         "FROM=pending|TO=applied|CONTROL=down"),
+              1U);
+    EXPECT_EQ(lines_with(lines, "io-failsafe|"), taken);
+}
+
+// A row that reaches FAILED is logged at the level of a failure, with TO
+// failed (8.13.3; refusals past max_refusals).
+TEST_F(FailSafeLogTest, ARowReachingFailedIsLogged) {
+    seen_up();
+    host_.set(true, ControlRead::DOWN);
+    lines_.refusing_writes = 1000;
+    for (int cycle = 0; cycle < 20 && failsafe() != 3; ++cycle) {
+        clock_.advance(detail::FAILSAFE_MAX_INTERVAL_NS);
+        engine().scan();
+    }
+    ASSERT_EQ(failsafe(), 3);
+    (void)log_->drain(engine());
+    // At ERROR (3): the journal's PRIORITY number.
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(lines_with(lines, "|TO=failed"), 1U);
+    EXPECT_EQ(lines_with(lines, "L3|output's fail-safe state changed|"), 1U);
+}
+
+// The journal's lost records are logged once per growth, with the total.
+TEST_F(FailSafeLogTest, LostJournalRecordsAreLoggedOncePerGrowth) {
+    const std::array<ScanChannel, 1> channels{
+        ScanChannel{.compiled = &config_.channels.at(0),
+                    .state = state_.get(),
+                    .tags = &tags_,
+                    .link = &link_,
+                    .host = &host_}};
+    auto made = ScanEngine::create(
+        hal_, channels, clock_,
+        detail::FailSafeSettings{.grace_ns = GRACE_NS, .journal_capacity = 1});
+    ASSERT_TRUE(made.ok());
+    engine_ = std::move(made).value();
+    seen_up();
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    engine().scan();
+    ASSERT_GT(engine().safe_unjournalled(), 0U);
+    (void)log_->drain(engine());
+    (void)log_->drain(engine());  // no growth: no second record
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(
+        lines_with(lines, "io-failsafe-unjournalled|COUNT=" +
+                              std::to_string(engine().safe_unjournalled())),
+        1U);
+}
+
+// A HAL disagreement is logged once when it starts and once when it ends
+// (the SCADA ruling on PR 349; D-272), not at every drain.
+TEST_F(FailSafeLogTest, AHalDisagreementIsLoggedAtItsStartAndItsEnd) {
+    seen_up();
+    host_.set(true, ControlRead::DOWN);
+    lines_.unusable = true;
+    clock_.advance(1);
+    engine().scan();
+    ASSERT_TRUE(engine().hal_disagrees(0));
+    (void)log_->drain(engine());
+    (void)log_->drain(engine());
+    lines_.unusable = false;
+    clock_.advance(RETRY_NS);
+    engine().scan();
+    ASSERT_FALSE(engine().hal_disagrees(0));
+    (void)log_->drain(engine());
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(lines_with(lines, "io-hal-disagrees|CHANNEL=c1|STATE=start"), 1U);
+    EXPECT_EQ(lines_with(lines, "io-hal-disagrees|CHANNEL=c1|STATE=end"), 1U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

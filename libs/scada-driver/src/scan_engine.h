@@ -29,6 +29,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace scada::driver::detail {
@@ -210,6 +211,18 @@ public:
     }
     void request_generation_limit() noexcept {
         generation_requested_.store(true, std::memory_order_release);
+    }
+
+    // The channels and the name of channel `index` (empty out of range);
+    // any thread.
+    [[nodiscard]] std::size_t channel_count() const noexcept {
+        return channels_.size();
+    }
+    [[nodiscard]] std::string_view channel_name(
+        std::size_t index) const noexcept {
+        return index < channels_.size()
+                   ? std::string_view(channels_[index].served.compiled->name)
+                   : std::string_view();
     }
 
     // The fail-safe rows and where each is; any thread.

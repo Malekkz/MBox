@@ -438,10 +438,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
+      # The preset builds only the fuzz targets (D-280); the check fails the
+      # job if a fuzz test's executable was not built.
       - name: Build
         run: |
           cmake --preset fuzz
           cmake --build --preset fuzz
+      - name: Every fuzz test's executable built
+        run: python3 tools/check/fuzz_targets.py verify --build-dir build/fuzz
       # Each target runs for SCADA_FUZZ_SECONDS (60 s) on one processor, so
       # targets run side by side, one per processor.
       - name: Fuzz every target

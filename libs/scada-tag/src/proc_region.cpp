@@ -227,6 +227,8 @@ DownReason ProcProbe::observe(int dir_fd,
                               std::int64_t now_mono_ns, MonoClock clock) {
     const std::string name = proc_region_name(parameters.process);
     const RegionIdentity identity = proc_region_identity(parameters);
+    // Not refused unless this look is (section 3.3).
+    refused_errno_ = 0;
 
     struct stat info {};
     if (::fstatat(dir_fd, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -244,8 +246,10 @@ DownReason ProcProbe::observe(int dir_fd,
     if (!region_.has_value()) {
         std::string ignored;
         Result<OpenedRegion> opened =
-            open_region(dir_fd, name, identity, MapAccess::READ_ONLY, ignored);
+            open_region(dir_fd, name, identity, MapAccess::READ_ONLY, ignored,
+                        &refused_errno_);
         if (!opened.ok()) {
+            // Missing for the down flag, refused or not (D-271).
             return DownReason::REGION_MISSING;
         }
         region_ = std::move(opened).value();

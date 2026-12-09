@@ -20,6 +20,7 @@ The library is built in slices. These are the first two:
 | The fail-safe state machine of local outputs: control lost, grace, repeats, precedence, journal (D-253); carried out by the scan cycle, its stop, generation limit and journal for the main thread (D-272), all internal | `src/fail_safe.h`, `src/scan_engine.h`, `src/scan_engine_fail_safe.cpp` | 8.13.2 to 8.13.4, 13.5 |
 | The write budget of fail-safe writes, shared by the scan and command threads without a lock (D-272) | `src/fail_safe_budget.h` | 8.9, 8.13.4 |
 | The open of local channels and their hand-over to the scan thread, and the orderly stop of local outputs, all internal until `scada-io` runs them (D-254, #107) | `src/channel_opener.h`, `src/local_stop.h` | 13.4, 13.5 |
+| The stop step of local outputs and its choice of file, and the fail-safe journal to the log, internal until `scada-io-safe` and `scada-io` run them (D-274, #107) | `src/stop_step.h`, `src/fail_safe_log.h` | 8.13.5, 13.4 |
 | The run-time objects of an exchange: connection state, attempt, sample sink | `scada/driver/exchange.h` | 2.2, 3.1 |
 | The compiled channel, device, point and poll group | `scada/driver/compiled.h` | 3.1, 6.1, 6.4, 6.5 |
 | Block planning of reads | `scada/driver/plan.h` | 6.3, 6.5, 6.6, 5.5 |
@@ -229,6 +230,24 @@ time, before the run returns. The journal's order across threads is the
 drain's, not the records' times. The main thread's queue holds 1024
 records; a worker's, two per device of its channel and at least 64, unless
 `DriverSettings::worker_log_queue` sets it (below 64 for tests only).
+
+The main thread writes `sys.proc.<process>.regions_refused`, the
+`refused_now` of `scada_tag_map_status` (TD 2.2): the regions of other
+processes it could not map at their latest look, read at every heartbeat
+and written when it changes (D-271). Each sample that finds it higher than
+the one before is a rise. The 1 s log pass that follows, in the same loop
+turn, logs WARNING `regions refused` once for the rises since the last
+record: MESSAGE_ID `driver-regions-refused`; NOW, the count at the latest
+rise; RISES; COUNT, refused looks since the attach; the KIND, INDEX and
+ERRNO of that rise's latest refusal; and its REGION and PROCESS where the
+driver can name them. A `proc` region is named by its process
+(`scada_proc_status`), an owner's region by the owner's name and process
+(`scada_owner_info`), and a queue the driver opened by the queue's name. A
+queue the driver did not open keeps its number alone, with REGION and
+PROCESS empty (#357). So a rise and fall within one second, 0 to 1 to 0,
+is still logged. A region that
+stays refused is looked at again once a second and adds to COUNT, not to
+the records.
 
 `log_dropped` counts dropped records, not lost events: after a burst it can
 be above zero while every COUNT still arrived. Compare the records' COUNTs
@@ -631,6 +650,8 @@ database in development, configure a build with `-DSCADA_ZONEINFO_DIR=...`.
 section 15, the tests that run it and what is still missing (D-231). The
 unit test `scada-driver-conformance-index` checks it against section 15
 and the sources (D-236): `ctest --preset unit -R conformance-index`.
+Its checker, `tests/conformance_index_check.cmake`, also checks each
+protocol driver's index (`libs/scada-drv-modbus/conformance.md`).
 
 ```
 cmake --build --preset dev --target scada-driver-unit-test \
@@ -676,6 +697,11 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
   mappings of their own, so a generation change's resident peak does not
   depend on where small heap blocks fall (D-240). One run pins a small
   block at each attach (`--pin-small-block-at-attach`, test-only).
+  `scada-drv-modbus-memory-perf-test.<gate>` runs ten of the gates
+  against scada-drv-modbus (`SCADA_MEMORY_DRIVER_PROCESS=drv-modbus`,
+  each channel given a `host`), at the same limits; its one-arena gate
+  makes 15 changes and allows 128 KiB of growth after the first in all
+  (D-268).
 - The golden vectors are in `tests/golden/driver-vectors.txt`, a data file
   that the protocols and their simulators share (its header gives the
   format); `tests/golden_vectors_test.cpp` runs them. They compare value

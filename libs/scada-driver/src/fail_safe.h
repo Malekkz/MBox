@@ -167,6 +167,14 @@ struct FailSafeRecord {
     ControlRead control = ControlRead::UP;
 };
 
+// The raw value a fail-safe order writes (8.4): an `on` or `off` list's
+// fixed pattern, or the configured value's pattern in the raw type the
+// output writes. The scan engine's writes and the stop step's take it from
+// here, so both send the values of the one fail-safe table (13.5).
+SCADA_RT [[nodiscard]] RawValue fail_safe_raw(
+    const CompiledPoint& point, const CompiledOutput& output,
+    const OrderChoice& choice) noexcept;
+
 class FailSafeTable {
 public:
     // One row per entry of `outputs`, in order (each pointer must outlive

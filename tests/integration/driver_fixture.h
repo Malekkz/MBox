@@ -115,7 +115,7 @@ inline constexpr std::array<SystemTag, 5> CHANNEL_SYSTEM_TAGS{{
     {.signal = "secured", .type = "bool"},
     {.signal = "requests_per_s", .type = "float64"},
 }};
-inline constexpr std::array<SystemTag, 7> PROCESS_SYSTEM_TAGS{{
+inline constexpr std::array<SystemTag, 8> PROCESS_SYSTEM_TAGS{{
     {.signal = "realtime", .type = "bool"},
     {.signal = "config_id", .type = "uint64"},
     {.signal = "config_state", .type = "int64"},
@@ -123,6 +123,7 @@ inline constexpr std::array<SystemTag, 7> PROCESS_SYSTEM_TAGS{{
     {.signal = "answers_dropped", .type = "uint64"},
     {.signal = "safe_unjournalled", .type = "uint64"},
     {.signal = "log_dropped", .type = "uint64"},
+    {.signal = "regions_refused", .type = "uint64"},
 }};
 // scada-drv-test's poll groups; "idle" polls every 60 s (D-236).
 inline constexpr std::array<std::string_view, 4> POLL_GROUPS{"fast", "normal",
@@ -586,6 +587,17 @@ protected:
     }
     // The next tag sets have the requester `cmd` (D-151).
     void with_requester(RequesterSetup setup) { requester_ = std::move(setup); }
+    // The next tag sets give the driver process the user `uid`, and the
+    // next drivers run as `uid` in group `gid` through `as_user`
+    // (scada-test-as-user) as the command `driver`: the root tests, which
+    // need a driver that is not root (D-271).
+    void run_driver_as(uid_t uid, gid_t gid, std::vector<std::string> as_user,
+                       std::vector<std::string> driver) {
+        driver_user_ = DriverUser{.uid = uid,
+                                  .gid = gid,
+                                  .as_user = std::move(as_user),
+                                  .driver = std::move(driver)};
+    }
     // The next tag sets are whole again.
     void whole_tag_sets() {
         omitted_.clear();
@@ -651,9 +663,15 @@ protected:
         // What an earlier driver sent is not this one's.
         while (listener_->receive(milliseconds{0}).has_value()) {
         }
-        std::vector<std::string> command{
-            "env", "-u",           "WATCHDOG_PID", "-u", "JOURNAL_STREAM",
-            "-u",  "WATCHDOG_USEC"};
+        std::vector<std::string> command;
+        if (driver_user_.has_value()) {
+            command = driver_user_->as_user;
+            command.push_back(std::to_string(driver_user_->uid));
+            command.push_back(std::to_string(driver_user_->gid));
+        }
+        command.insert(command.end(),
+                       {"env", "-u", "WATCHDOG_PID", "-u", "JOURNAL_STREAM",
+                        "-u", "WATCHDOG_USEC"});
         command.push_back("NOTIFY_SOCKET=" + (env.socket.empty()
                                                   ? listener_->socket_name()
                                                   : env.socket));
@@ -669,8 +687,13 @@ protected:
             all.insert(all.end(), {"--heartbeat-ms", "50"});
         }
         all.insert(all.end(), args.begin(), args.end());
-        const std::vector<std::string> drv =
-            command_from(driver_command.c_str(), all);
+        std::vector<std::string> drv;
+        if (driver_user_.has_value()) {
+            drv = driver_user_->driver;
+            drv.insert(drv.end(), all.begin(), all.end());
+        } else {
+            drv = command_from(driver_command.c_str(), all);
+        }
         command.insert(command.end(), drv.begin(), drv.end());
         auto driver = ChildProcess::start(command);
         if (!driver.has_value()) {
@@ -1003,7 +1026,9 @@ private:
         std::ofstream file(tag_set_path());
         file << R"({"format": 1, "heartbeat_check_ms": 50, "processes": [)"
              << R"({"name": "tagd", "uid": )" << uid << "}, " << R"({"name": ")"
-             << process_name << R"(", "uid": )" << uid
+             << process_name << R"(", "uid": )"
+             << (driver_user_.has_value() ? std::to_string(driver_user_->uid)
+                                          : uid)
              << R"(, "heartbeat_timeout_ms": )" << HEARTBEAT_TIMEOUT.count()
              << "}" << requester << R"(], "owners": [)" << owners
              << R"(], "queues": [)" << queues << R"(], "tags": [)" << tags
@@ -1122,6 +1147,14 @@ private:
     std::vector<std::pair<std::string, std::string>> retyped_;
     bool process_tags_ = true;  // the process's owner and its tags
     std::optional<RequesterSetup> requester_;
+    // `run_driver_as`.
+    struct DriverUser {
+        uid_t uid = 0;
+        gid_t gid = 0;
+        std::vector<std::string> as_user;
+        std::vector<std::string> driver;
+    };
+    std::optional<DriverUser> driver_user_;
     std::optional<RunningTagd> tagd_;
     std::unique_ptr<NotifyListener> listener_;
     scada_ctx* ctx_ = nullptr;

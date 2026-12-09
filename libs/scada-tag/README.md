@@ -240,6 +240,18 @@ taken, and the call then writes nothing (`NOT_FOUND`), as it does when the
 tag set has no such owner. Only the thread that runs the checks calls it
 (D-232).
 
+`GenerationHost::check` writes a third tag of the owner,
+`sys.proc.tagd.regions_refused` (configuration schemas 12.5, D-271), at
+the first check and when it changes, and reports the same count in
+`CheckReport::regions_refused`: the regions of other processes whose
+latest look was refused (contract 3.3), each once. They are the `proc`
+regions the check probes (`ProcProbe::refused_errno`), the queue regions it
+watches, and the `tags` regions and `proc` regions the retain keeper looks
+at, in the current and the retired generations. A refused `proc` region is
+missing to the liveness check, as an absent one: the `down` flag does not
+tell them apart. A tag set without the tag is checked as before, and the
+count is only reported.
+
 `GenerationHost::check`, called every `heartbeat_check_ms`:
 
 - A process is down if its `proc` region is missing, fails a check of

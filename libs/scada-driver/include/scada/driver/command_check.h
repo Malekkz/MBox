@@ -385,12 +385,21 @@ inline constexpr std::int64_t DOUBLE_CLOSED = 2;
 // output whose `on_shutdown` or `on_generation_change` is not `hold`, or
 // that has a `refresh`, refuses DIRECT, SELECT and OPERATE at check 3 with
 // REJECTED NOT_SUPPORTED. An output whose fail-safe data is not compiled
-// refuses them too (fail closed).
+// refuses them too (fail closed). For a local output (`CompiledOutput::
+// local`) the scan engine carries out its actions (8.13; D-272, D-254,
+// D-274), so only a `refresh` and an action not compiled still hold it.
 [[nodiscard]] constexpr bool commands_held_by_r22(
     const CompiledOutput& output) noexcept {
-    return output.fail_safe.on_shutdown != FailSafeAction::HOLD ||
-           output.fail_safe.on_generation_change != FailSafeAction::HOLD ||
-           output.fail_safe.refresh_ns > 0;
+    const OutputFailSafe& fail_safe = output.fail_safe;
+    if (output.local) {
+        return fail_safe.on_shutdown == FailSafeAction::NOT_COMPILED ||
+               fail_safe.on_control_loss == FailSafeAction::NOT_COMPILED ||
+               fail_safe.on_generation_change == FailSafeAction::NOT_COMPILED ||
+               fail_safe.refresh_ns > 0;
+    }
+    return fail_safe.on_shutdown != FailSafeAction::HOLD ||
+           fail_safe.on_generation_change != FailSafeAction::HOLD ||
+           fail_safe.refresh_ns > 0;
 }
 
 // Check 3's refusal of DIRECT, SELECT and OPERATE (DI 8.2, 0.15): R-22, or
