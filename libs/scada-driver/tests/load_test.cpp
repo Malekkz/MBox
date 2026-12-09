@@ -1455,6 +1455,35 @@ TEST_F(StopStepLoad, ACurrentNamingAGoneGenerationIsDamagedNotNoGeneration) {
     EXPECT_EQ(loaded.config, nullptr);
 }
 
+// Any other I/O failure of the look is REFUSED, and the active version
+// does not stand in (the C++ review of PR 361). Here ENOTDIR: a valid base
+// directory whose `current` names a regular file where the generation
+// directory should be, which holds when the tests run as root too. (A base
+// directory that is itself a file is refused for its permissions, not as
+// an I/O error.)
+TEST_F(StopStepLoad, AnotherIoFailureOfTheLookIsRefusedWithNoFallback) {
+    add_version(1, ID_A, HASH_1, expanded_text(io_tree(), ID_A, HASH_1));
+    set_active(1);
+    const fs::path base = root() / "shm";
+    fs::create_directory(base);
+    ASSERT_EQ(::chmod(base.c_str(), 02750), 0);
+    { std::ofstream(base / "gen-7") << "x"; }
+    fs::create_symlink("gen-7", base / "current");
+    const std::string base_text = base.string();
+    const scada_attach_opts opts{.base_dir = base_text.c_str(),
+                                 .retain_dir = nullptr,
+                                 .tagd_uid = static_cast<int64_t>(::getuid())};
+    const GenerationLook look = detail::look_at_generation(&opts);
+    ASSERT_EQ(look.kind, GenerationLook::Kind::REFUSED) << look.reason;
+    EXPECT_NE(look.reason.find("errno " + std::to_string(ENOTDIR)),
+              std::string::npos)
+        << look.reason;
+    const StepLoad loaded = load_for(look);
+    EXPECT_EQ(loaded.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(loaded.case_name, "observe_refused");
+    EXPECT_EQ(loaded.config, nullptr);
+}
+
 // No base directory: no generation (ENOENT), so the active version.
 TEST_F(StopStepLoad, NoBaseDirectoryIsNoGeneration) {
     const std::string missing = (root() / "no-shm").string();
