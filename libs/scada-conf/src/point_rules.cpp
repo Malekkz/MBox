@@ -124,6 +124,11 @@ public:
         reporter_.flush();
     }
 
+    // The points checked so far, for the tests (TestStageWork).
+    [[nodiscard]] std::size_t points_checked() const noexcept {
+        return points_checked_;
+    }
+
 private:
     // --- Placing errors --------------------------------------------------
 
@@ -212,6 +217,7 @@ private:
             if (!point_name) {
                 continue;
             }
+            ++points_checked_;
             point_name_ = text(*point_name);
             check_point(point);
         }
@@ -809,15 +815,20 @@ private:
     // Of the whole run.
     std::uint64_t pattern_work_ = 0;
     bool over_budget_ = false;
+    std::size_t points_checked_ = 0;
 };
 
 }  // namespace
 
 void check_point_rules(const ExpandedTree& tree,
                        std::span<const CheckedFile> files,
-                       Diagnostics& diagnostics, std::uint64_t pattern_work) {
+                       Diagnostics& diagnostics, std::uint64_t pattern_work,
+                       std::size_t* points_checked) {
     Checker checker(tree, files, diagnostics, pattern_work);
     checker.run();
+    if (points_checked != nullptr) {
+        *points_checked = checker.points_checked();
+    }
 }
 
 }  // namespace scada::conf

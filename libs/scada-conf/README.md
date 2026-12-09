@@ -719,7 +719,16 @@ ctest --preset dev -R 'scada-conf|_fuzz-corpus'
   they share are in `tests/expand_cases.h`. The point limit at N + 1 is
   `tests/limits_past_test.cpp` (`scada-conf-limits-past-test`), apart
   from the one at N, so that each has its own time limit (#190); both
-  build their tree with `tests/point_limit_tree.h`.
+  build their tree with `tests/point_limit_tree.h`. Under ThreadSanitizer
+  the whole chain at 65,536 points runs in three parts instead
+  (`scada-conf-limits-merged-test`, `-rules-test` and `-stages67-test`,
+  `tests/point_limit_parts.h`; #342, D-267). Each runs stages 1 to 4 and
+  one of: stage 5's merged-point checks, stage 5's other rules, or stages
+  6 and 7. The rest is left out through the test-only `TestSkips` of
+  `src/validate_internal.h`, a header that is not installed, and each
+  part checks through `TestStageWork` that its own stage walked all
+  65,536 points. The three parts run in every build; `scada-conf-limits-test` runs in every build
+  but that one.
 - `tests/validation_child_test.cpp`: the validation child's code
   in-process, the way the sanitizer builds test it, and each of root's
   checks, by changing what the child sends.

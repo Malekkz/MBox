@@ -79,9 +79,27 @@ scada_add_test(scada-conf-schema-limits-test KIND unit
 
 # The limits of stage 4 at their edges: millions of nodes each, so each has
 # a time limit of its own, apart from the unit tests above.
-scada_add_test(scada-conf-limits-test KIND unit
-  SOURCES limits_test.cpp
-  DEPENDS scada::conf scada::test-support)
+# The whole chain at 65,536 points in one test: every build but the
+# ThreadSanitizer one, where it took about 40 s of its 60 s (#342, D-267)
+# and the three parts below cover the same code at the limit.
+if(NOT SCADA_SANITIZER STREQUAL "thread")
+  scada_add_test(scada-conf-limits-test KIND unit
+    SOURCES limits_test.cpp
+    DEPENDS scada::conf scada::test-support)
+endif()
+# The same limit in three parts (#342, D-267), each with stages 1 to 4 and:
+# stage 5's merged-point checks; stage 5's other rules; stages 6 and 7.
+# Together the whole chain at 65,536 points, each well inside its time
+# limit under ThreadSanitizer, where the whole chain in one test took about
+# 40 s of its 60 s. They run in every build.
+foreach(part merged rules stages67)
+  scada_add_test(scada-conf-limits-${part}-test KIND unit
+    SOURCES limits_${part}_test.cpp
+    DEPENDS scada::conf scada::test-support)
+  # validate_internal.h: the test-only TestSkips.
+  target_include_directories(scada-conf-limits-${part}-test
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+endforeach()
 scada_add_test(scada-conf-limits-past-test KIND unit
   SOURCES limits_past_test.cpp
   DEPENDS scada::conf scada::test-support)

@@ -11,6 +11,7 @@
 #include "scada/conf/references.h"
 #include "scada/conf/schema.h"
 
+#include <cstddef>
 #include <span>
 
 namespace scada::conf {
@@ -39,10 +40,12 @@ namespace scada::conf {
 // unless a test gives another.
 // Fails with INTERNAL, a defect of this software, when a computed value's
 // key has no rule in its protocol's schema; otherwise OK, the errors in
-// `diagnostics`.
+// `diagnostics`. `points_checked`, when given, gets the number of points
+// walked, for the tests that prove the check ran (#342, D-267).
 [[nodiscard]] Status check_merged_points(
     const ExpandedTree& tree, std::span<const CheckedFile> files,
-    Diagnostics& diagnostics, const SchemaSet& schemas = SchemaSet::builtin());
+    Diagnostics& diagnostics, const SchemaSet& schemas = SchemaSet::builtin(),
+    std::size_t* points_checked = nullptr);
 
 }  // namespace scada::conf
 

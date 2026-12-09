@@ -241,8 +241,14 @@ jobs:
     needs: [events, perf-share]
     # Always, so that a failed, cancelled or skipped share fails this job:
     # a job left out because a needed job failed would be skipped, and a
-    # skipped job counts as passed for a required check.
-    if: always() && needs.events.outputs.run != 'false'
+    # skipped job counts as passed for a required check. Not when `events`
+    # was cancelled: the whole run was, as when an edit's run is replaced by
+    # the next edit's, and a failure here would put a red check on a commit
+    # whose code run is green (#354, D-273). Skipped, its name stays the
+    # template, which takes the place of no real check (D-112). A failed or
+    # otherwise skipped `events` still fails it, and a run whose `events`
+    # succeeded always runs it.
+    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -361,8 +367,14 @@ jobs:
     needs: [events, check-files, check-tidy]
     # Always, so that a failed, cancelled or skipped part fails this job:
     # a job left out because a needed job failed would be skipped, and a
-    # skipped job counts as passed for a required check.
-    if: always() && needs.events.outputs.run != 'false'
+    # skipped job counts as passed for a required check. Not when `events`
+    # was cancelled: the whole run was, as when an edit's run is replaced by
+    # the next edit's, and a failure here would put a red check on a commit
+    # whose code run is green (#354, D-273). Skipped, its name stays the
+    # template, which takes the place of no real check (D-112). A failed or
+    # otherwise skipped `events` still fails it, and a run whose `events`
+    # succeeded always runs it.
+    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
