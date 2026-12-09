@@ -7713,3 +7713,30 @@ Decision:
 - `ModbusProcess::sim_out()` reads the simulator's output pipe before returning it. It was `const` and returned only what had been read, so `ACommandToAModbusOutputIsRefusedUntilTheWriteSlice`'s count of write requests saw nothing; it counts what was sent now.
 
 Consequences: the Modbus driver's conformance against DI 15 is visible row by row, and the index cannot claim a test that does not exist. Found on the way: the framework's whole-answer DEVICE_INVALID (fixed by #364 part 1, D-278) and REFUSING (#364 part 2).
+
+## D-282: The memory gates under the deployed allocator environment wait for the settling (#365)
+
+Date: 2026-12-09
+Phase / issue: 2, #365; follows D-261, D-263 and D-268
+Status: accepted by the lead (the trace and the gate as proposed; exact, so no owner ruling)
+
+Context: the drivers run with one malloc arena and the heap's growth pinned (their drop-in, D-263, D-268), but every gate except the one-arena ones runs with the default arenas, under which the exact change-to-change and change-to-start checks hold. Under the deployed environment they did not: the converting tree grew a few KiB at each of five changes (VmPeak up to 252 KiB, the heap up to 32 KiB), and the worst tree's VmPeak after the change was 72 to 136 KiB above the start's. #365 asked whether that is a leak or fragmentation that settles.
+
+The trace (perf build, x86-64, two runs a driver, 30 changes each under the drop-in's whole environment):
+
+| Tree, driver | Change 1 | Plateau | Last growth |
+|---|---|---|---|
+| Converting, scada-drv-test | VmPeak 174,100 KiB, heap 29,796 | 174,360; the heap 29,772 to 29,828 as it is trimmed | VmPeak change 12, heap change 14 |
+| Converting, scada-drv-modbus | 177,328, heap 32,996 | 177,508, heap 33,032 | VmPeak change 15, heap change 7 |
+| Worst, scada-drv-test | 603,924 (start 603,788), heap 79,712 | 603,960, heap 79,748 | change 9 |
+| Worst, scada-drv-modbus | 609,124 (start 609,008), heap 85,708 | 609,152, heap 85,736 | change 9 |
+
+Both runs of each reached the same plateau to the KiB, and VmHWM moved at most a few hundred KiB. A leak would raise them at every change: this is one arena's free lists settling, done by change 15. The five-changes gate fails under one arena because it ends inside the settling.
+
+Decision:
+- `settled_after(figures, settle)`: every sample read; VmPeak, the main catch of a leak: its highest of changes `settle` + 1 to the last at most its highest of changes 1 to `settle`, exactly, without slack; the heap: its lowest of the later changes at most its highest of the earlier ones, exactly; VmHWM within 1 MiB of change 1. The heap is held by its floor, not its highest value (the lead's choice (A) after the first loaded runs): the pinned trim moves the break with the last free block at the top of the heap, so scada-drv-test's heap moves within a 56 KiB range from change to change with no trend (29,772 to 29,828 KiB on the converting tree; its highest value fell after change 20 in one of the first loaded runs, which failed an exact highest-against-highest check), while scada-drv-modbus's stays flat. A leak fails the floor check once it lifts the floor above the earlier ceiling: about 6 KiB a change on scada-drv-test, less where the heap is flat.
+- `ThirtyChangesOfTheConvertingTreeUnderTheDeployedEnvironmentSettle`: 30 changes, settle 20 (5 changes past the last growth seen), both drivers, perf share 2 (in the whole binary for scada-drv-test; `scada-drv-modbus-memory-perf-test.<gate>` for scada-drv-modbus). About 60 s a driver.
+- `TwentyChangesOfTheWorstTreeUnderTheDeployedEnvironmentSettle`: 20 changes, settle 13 (4 past change 9), the heap's floor and VmHWM only, not VmPeak (the lead's choice (4)). Under load (four busy loops on four CPUs) scada-drv-test's worst tree failed an exact VmPeak check in 2 of 4 runs: a last step of 4 KiB at change 19 and of 8 KiB at change 18, ending at 603,960 and 603,964 KiB, within a few KiB of the unloaded plateau (603,960 from change 9), the growth from change 1 +36 to +40 KiB in all, as unloaded. The moment the old generation's memory is freed moves with the workers' timing, and with it where the last free-list placement falls; nothing climbs. What the worst-tree gate no longer sees: a leak of mapped blocks (64 KiB and more, under the pinned mmap threshold) shows only in VmPeak and VmHWM, so on this tree it is caught at VmHWM's +1 MiB only. VmPeak is held exactly by the converting tree's gate, which held 20 of 20 loaded runs. The worst-tree gate runs on both drivers, each its own CTest test in perf share 1 (`scada-drv-test-memory-settle-perf-test`, `scada-drv-modbus-memory-settle-perf-test`), as a change of the worst tree takes about 9.5 s (about 190 s a driver). The whole binary's run leaves it out (`GTEST_FILTER`), so it runs once.
+- The gates under the default arenas are unchanged.
+
+Consequences: a leak of the deployed drivers on a generation change is gated on the converting and the worst tree, not only on the strings tree of the one-arena gate. Perf time per x86-64 job, from main's last runs and these figures: share 1 about 7.5 min plus about 2.5 min of build (the memory test and both drivers) and 6.5 min of the worst-tree runs, about 16.5 min; share 2 about 13 to 16 min plus 2 min, about 15 to 18 min. If a share passes 22 min on ARM64, it is split further, not shortened (the lead).
