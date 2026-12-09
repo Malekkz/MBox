@@ -814,6 +814,20 @@ protected:
     }
 
     // The messages logged with `message_id`, after a flush.
+    // Version 1's `meta.json` as a build before 0.21 wrote it: format 1,
+    // with no `validator_build` (D-271).
+    void forget_validator() {
+        const fs::path path = store() / "versions" / "1" / "meta.json";
+        Result<confstore::Meta> meta = confstore::read_meta(tree_text(path));
+        ASSERT_TRUE(meta.ok());
+        ASSERT_TRUE(meta.value().validator_build.has_value());
+        meta.value().validator_build.reset();
+        const Result<std::string> text = confstore::write_meta(meta.value());
+        ASSERT_TRUE(text.ok());
+        fs::permissions(path, fs::perms::owner_write, fs::perm_options::add);
+        std::ofstream(path, std::ios::trunc | std::ios::binary) << text.value();
+    }
+
     // Removes from version 1's stored tag set every tag whose name ends
     // with `suffix`, as a build that did not generate them wrote it;
     // returns how many.
@@ -1105,15 +1119,37 @@ TEST_F(BootProcess, AnUpgradeThatAddsGeneratedTagsCommitsTheActiveTreeAgain) {
         EXIT_INCOMPLETE)
         << said();
     ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    forget_validator();
     EXPECT_EQ(observe(), BOOT_OK);
     EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
     EXPECT_EQ(active().meta.comment, "generated tags changed");
+    EXPECT_TRUE(active().meta.validator_build.has_value());
     const std::optional<confstore::StartedEntry> entry = started(2);
     ASSERT_TRUE(entry.has_value());
     EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).origin,
               confstore::Origin::GENERATED);
     EXPECT_GT(stored_tags_ending(2, ".regions_refused"), 0U);
     EXPECT_EQ(logged_with(MESSAGE_AUTOMATIC_COMMIT).size(), 1U);
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+}
+
+// An ordinary start, whose validator is the one that validated the active
+// version, does not validate it again (D-271): the validator is made not
+// executable, so a launch would fail the step, and the stored tag set lacks
+// tags, so a validation would commit. Nothing is committed, and the status
+// is 0.
+TEST_F(BootProcess, AnUnchangedValidatorDoesNoValidation) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    ASSERT_TRUE(active().meta.validator_build.has_value());
+    ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    fs::permissions(
+        context().validation_executable,
+        fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read);
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
     EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
 }
 
@@ -1143,6 +1179,7 @@ TEST_F(BootProcess, AnActiveTreeThisBuildRefusesIsStatusFour) {
     ASSERT_TRUE(fs::is_regular_file(system));
     fs::permissions(system, fs::perms::owner_write, fs::perm_options::add);
     std::ofstream(system, std::ios::app) << "no_such_key: 1\n";
+    forget_validator();
     EXPECT_EQ(observe(), BOOT_AUTOMATIC_REFUSED);
     EXPECT_EQ(versions(), std::vector<std::string>{"1"});
     EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
@@ -1158,6 +1195,7 @@ TEST_F(BootProcess, ARefusedCommitForGeneratedTagsHasItsOwnRecord) {
         EXIT_INCOMPLETE)
         << said();
     ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    forget_validator();
     fs::remove(context().driver_dir / "scada-drv-modbus");
     EXPECT_EQ(observe(), BOOT_AUTOMATIC_REFUSED);
     EXPECT_EQ(versions(), std::vector<std::string>{"1"});

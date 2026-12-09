@@ -94,6 +94,10 @@ struct Meta {
     std::string expanded_format;
     // By protocol, in byte order, each once.
     std::vector<CheckedBuild> checked;
+    // The build of the validation child that validated this version
+    // (13.2; D-271): `--observe` compares the tag set this build makes only
+    // when the installed one differs. None in a version made before 0.21.
+    std::optional<std::string> validator_build;
 
     friend bool operator==(const Meta&, const Meta&) = default;
 };

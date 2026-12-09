@@ -554,6 +554,9 @@ Status write_meta(const Context& context, const confstore::Store& store,
     meta.config_hash = validated.config_hash;
     meta.expanded_format = std::string(conf::EXPANDED_FORMAT_VERSION);
     meta.checked = validated.checked;
+    // The validator that made this version's tag set (D-271): `--observe`
+    // makes it again only after an update of it.
+    meta.validator_build = build_at(context.validation_executable);
     const Result<std::string> text = confstore::write_meta(meta);
     if (!text.ok()) {
         return {StatusCode::INVALID_ARGUMENT,

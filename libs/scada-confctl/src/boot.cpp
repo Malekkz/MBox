@@ -362,20 +362,6 @@ std::filesystem::path checker_of(const Context& context,
 // The build of the installed checker at `path` (D-212), none if it cannot be
 // read: a missing or unreadable driver counts as changed, and its check
 // then says why.
-std::optional<std::string> installed_build(const std::filesystem::path& path) {
-    constexpr int FLAGS =
-        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY;
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd file(::open(path.c_str(), FLAGS));
-    if (!file.valid()) {
-        return std::nullopt;
-    }
-    Result<std::string> build = conf::executable_build(file.get());
-    if (!build.ok()) {
-        return std::nullopt;
-    }
-    return std::move(build).value();
-}
 
 // The expanded file of `process` in the version open on `version`, for its
 // table of files: the places its check may name.
@@ -449,8 +435,7 @@ int driver_update_step(const Context& context, const confstore::Store& store,
     std::vector<conf::ReceivedExpanded> changed;
     std::string protocols;
     for (const confstore::CheckedBuild& checked : active.value().meta.checked) {
-        if (installed_build(checker_of(context, checked.protocol)) ==
-            checked.build) {
+        if (build_at(checker_of(context, checked.protocol)) == checked.build) {
             continue;
         }
         const std::string process = checked.protocol == "io"
@@ -771,8 +756,21 @@ int automatic_commit_step(const Context& context, const confstore::Store& store,
     }
     AutomaticReason& reason = found.value();
     const confstore::VersionNumber before = active.value().number;
+    // The generated tags are made again only when the installed validator
+    // is not the one that validated the active version, or that is not
+    // recorded (a version made before 0.21): ordinary starts skip the
+    // validation, which takes up to about 90 s for the largest tree
+    // accepted (D-271).
+    const std::optional<std::string> validator =
+        build_at(context.validation_executable);
+    const bool regenerate_tags =
+        !validator.has_value() ||
+        active.value().meta.validator_build != validator;
+    if (!regenerate_tags && !any_reason(reason)) {
+        return BOOT_OK;
+    }
     int code = copy_active(context, store, lock, active.value(), log);
-    if (code == BOOT_OK) {
+    if (code == BOOT_OK && regenerate_tags) {
         const Result<scada::tag::TagSet> stored =
             tag_set_of(active.value().dir.get());
         Result<Regenerated> made =

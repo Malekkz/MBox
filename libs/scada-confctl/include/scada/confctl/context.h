@@ -126,6 +126,12 @@ struct Setups {
 [[nodiscard]] Setups setups(const Context& context,
                             const confchild::HostLock& held);
 
+// The build of the executable at `path` (`conf::executable_build`, D-212),
+// or none if it cannot be opened or read: a driver's checker, or the
+// validation child (`meta.json`'s `validator_build`, D-271).
+[[nodiscard]] std::optional<std::string> build_at(
+    const std::filesystem::path& path);
+
 }  // namespace scada::confctl
 
 #endif  // SCADA_CONFCTL_CONTEXT_H

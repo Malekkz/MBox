@@ -177,7 +177,9 @@ bool valid_meta(const Meta& meta) {
            detail::is_digest_text(meta.config_hash) &&
            detail::parse_decimal(meta.expanded_format, MAX_EXPANDED_FORMAT)
                    .value_or(0) != 0 &&
-           valid_checked(meta.checked);
+           valid_checked(meta.checked) &&
+           (!meta.validator_build.has_value() ||
+            detail::is_token_text(*meta.validator_build, MAX_BUILD_BYTES));
 }
 
 // The fields of 13.4 and 13.5 that must agree with the state.
@@ -714,6 +716,13 @@ Status meta_fields(Decoder& decoder, Meta& meta) {
     if (status.ok()) {
         status = read_checked(decoder, meta.checked);
     }
+    // Format version 2 exactly when the validator's build is recorded
+    // (D-271): a version made before 0.21 is version 1 and has none.
+    if (status.ok() && decoder.version_2()) {
+        std::string build;
+        status = read_text(decoder, "validator_build", build);
+        meta.validator_build = std::move(build);
+    }
     return status;
 }
 
@@ -927,7 +936,7 @@ Result<std::string> write_meta_unguarded(const Meta& meta) {
     }
     json::Writer writer;
     writer.begin_object(true);
-    detail::write_header(writer, META_KIND);
+    detail::write_header(writer, META_KIND, meta.validator_build.has_value());
     detail::write_field(writer, "version", decimal(meta.version));
     detail::write_optional(writer, "parent", optional_decimal(meta.parent));
     write_author(writer, meta.author);
@@ -943,6 +952,9 @@ Result<std::string> write_meta_unguarded(const Meta& meta) {
         detail::write_field(writer, entry.protocol, entry.build);
     }
     writer.end_object();
+    if (meta.validator_build.has_value()) {
+        detail::write_field(writer, "validator_build", *meta.validator_build);
+    }
     writer.end_object();
     return finish(writer);
 }
@@ -1002,7 +1014,7 @@ Result<std::string> write_history_entry_unguarded(const HistoryEntry& entry) {
 
 Result<Meta> read_meta_unguarded(std::string_view text) {
     return read_record<Meta>(text, MAX_META_BYTES, META_KIND, meta_fields,
-                             valid_meta);
+                             valid_meta, /*version_2=*/true);
 }
 
 Result<ApplyRecord> read_apply_record_unguarded(std::string_view text) {

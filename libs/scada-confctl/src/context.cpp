@@ -1,5 +1,6 @@
 #include "scada/confctl/context.h"
 
+#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/check_run.h"
@@ -10,6 +11,7 @@
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
 
+#include <fcntl.h>
 #include <pwd.h>
 #include <sys/types.h>
 
@@ -21,6 +23,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::confctl {
@@ -148,6 +151,21 @@ Setups setups(const Context& context, const confchild::HostLock& held) {
     out.child.allow_test_build = context.allow_test_build;
     out.checks.allow_test_build = context.allow_test_build;
     return out;
+}
+
+std::optional<std::string> build_at(const std::filesystem::path& path) {
+    constexpr int FLAGS =
+        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd file(::open(path.c_str(), FLAGS));
+    if (!file.valid()) {
+        return std::nullopt;
+    }
+    Result<std::string> build = conf::executable_build(file.get());
+    if (!build.ok()) {
+        return std::nullopt;
+    }
+    return std::move(build).value();
 }
 
 }  // namespace scada::confctl
