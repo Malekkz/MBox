@@ -7342,3 +7342,25 @@ Consequences:
 - A new perf test goes to share 2 unless its `scada_add_test` names another. A perf test registered without `scada_add_test` must call `scada_perf_share`, or `verify` fails the job.
 - If a share comes near its limit, the next step is a third share. `scada-driver-compile-memory-perf-test` would be the first candidate.
 - Each share's times from this pull request's own run are in the pull request.
+
+## D-273: A cancelled run does not fail the aggregate checks (#354)
+Date: 2026-12-08
+Phase / issue: 2, #354; follows D-112, D-68 and D-270
+Status: accepted for review (the lead's ruling on #354)
+
+Context: each edit of a pull request's description starts a text-only run in the `-edit` concurrency group (D-112). A second edit soon after cancels the first run. In the cancelled run the `events` job is cancelled, so `needs.events.outputs.run` is empty rather than `'false'`. The aggregates `check` (D-68) and `perf` (D-270) ran on `always() && needs.events.outputs.run != 'false'`, saw `events: cancelled` and failed. That put a red `check` and `perf` on a commit whose code run was green: PR #352, head 554f394, run 48172366262 (cancelled edit run, both red) against run 48158984982 (code run, `perf` green).
+
+Decision (the lead's ruling on #354):
+- `check` and `perf` are skipped only when `needs.events.result == 'cancelled'`. Their condition is `always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'`.
+- When `events` failed, or was skipped for any other reason, they still run and fail.
+- A run whose `events` succeeded always runs them: they gate every code run.
+- Skipped, their names stay the template (`${{ needs.events.outputs.prefix }}check`), so a skipped aggregate never takes the place of the real check of the same commit (D-112).
+
+Reason: a cancelled run tested nothing, and a red check from it says nothing about the commit. The lead's merge check never counts a skipped check as green, so this only removes false reds; it cannot make a false green there. GitHub's own view counts a skipped required check as passed: anyone reading the GitHub UI should read a skipped aggregate as "not run", not as a pass.
+
+Shown on this change's own runs (PR #356, head 67961801):
+1. An edit run cancelled by a second edit 1 s later, run 48178094446: `events` cancelled; `check` and `perf` cancelled under their template names, with no red `check` or `perf`. The second edit's run, 48178100066: `events` succeeded with `run=false`, and the aggregates were skipped under their template names.
+2. The code run, 48178064385: `events` succeeded, and `perf` ran and gated, green after all four shares. The same run's `check` failed, because the push of 204c014a cancelled its tidy share 1 while shares 2 to 6 passed (`check (tidy): cancelled`): the behaviour of the consequence below, seen live.
+3. A failed `events`, run 48178128213, dispatched on a scratch branch whose `events` step exits 1 (never merged; this session cannot delete branches, so it waits for a person to delete it): `check` and `perf` ran and failed, while every other job was skipped.
+
+Consequences: a run cancelled by a newer push still fails the aggregates of the older commit whenever its `events` had finished, since only a cancelled `events` skips them. That commit is superseded, and its own code run decides nothing. The README's "Pipeline" section states the rule.

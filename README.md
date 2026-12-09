@@ -170,6 +170,15 @@ job needs it. `events` must not be a required check, because it succeeds in
 a run that tests nothing. The checks meant to be required are the nine of
 the table.
 
+`perf` and `check` run whatever their parts did, so that a failed,
+cancelled or skipped part fails them, except when `events` itself was
+cancelled. That happens only when the whole run was cancelled, for example
+an edit's run that the next edit replaced (#354, D-273). They are then
+skipped. A skipped `perf` or `check` shows the name's template, never
+`perf` or `check`, so it never takes the place of the real check of the
+same commit. GitHub's own view counts a skipped required check as passed,
+so read a skipped aggregate as "not run", not as a pass.
+
 The `check` target runs in five further jobs, which `check` sums up
 (decision D-68). `check (format, banned, rt)` runs the formatter, the
 banned-function and the `SCADA_RT` checks on every file, once, and the
