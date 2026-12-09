@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| Contract version | 2.2 |
+| Contract version | 2.3 |
 | Layout version | 2 |
-| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. |
+| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. |
 | Implements | Reference architecture 1.1, section 5 |
 | Owners of this contract | `scada-tagd`, `libscada-tag` |
 
@@ -12,7 +12,7 @@ This contract defines the shared-memory data plane exactly enough that two
 independent implementations would interoperate. All access goes through
 `libscada-tag`; no other code may depend on the binary layout.
 
-This is version 2.2, and layout version 2 is frozen. Layout version 2
+This is version 2.3, and layout version 2 is frozen. Layout version 2
 differs from 1 only in the request id encoding (section 14.2). A later
 change is one of three levels (product owner, 2026-11-22, D-66):
 
@@ -1738,7 +1738,9 @@ know they are there, and any number may run.
   later writes of the same owner. `scada-tagd` never writes a FINAL file for
   an owner from a generation older than one in which the owner has a ready
   `tags` region, or older than the generation its file is already marked
-  FINAL for: newer values are never replaced by older ones. The same holds
+  FINAL for: newer values are never replaced by older ones. Nor does it
+  write one from a generation in which the owner never made its `tags`
+  region: the owner wrote nothing there. The same holds
   at the 30-s timeout of a generation for the values of an owner still
   attached there: they are written, not marked FINAL, only if no newer
   generation holds a ready region of the owner or a FINAL file of it.
@@ -1915,17 +1917,17 @@ know they are there, and any number may run.
   owners' files hold (a tag that moved to it), with the precedence attach
   uses and the quality, flags and source time those files hold, and its
   file is written; it then restores them when it attaches, however late.
-  This runs once per start of `scada-tagd`, which is enough: a generation
-  changes only at a start of `scada-tagd`, so no tag moves while it
-  runs. If any file but a missing one cannot be read (an open that fails,
+  This runs once per current generation: after a start of `scada-tagd`
+  and again after each change while it runs (section 11.3), since a tag
+  can move at either. If any file but a missing one cannot be read (an open that fails,
   a damaged file), the retain directory cannot be listed or holds more
   than 65,536 entries, or more than 1,023 other owners' files are needed,
   the look is incomplete: nothing is taken for that owner, it is tried
   again once per retain interval, no file of a gone owner is removed, and
   it is logged once. At start,
-  `scada-tagd` reads the values of the owners of `current` from their own
-  files only: a former owner's file may still be replaced by its FINAL
-  file.
+  `scada-tagd` reads the values of the owners of `current`, and of every
+  retired generation, from their own files only: a former owner's file
+  may still be replaced by its FINAL file.
 - A retired generation that cannot be removed (something in it another
   user made and `scada-tagd` cannot unlink) is tried again at every check,
   for at most 60 s (twice the 30 s timeout) after it retired; then it is
@@ -2860,6 +2862,15 @@ Smaller points where this contract adds to or narrows the reference:
 | 2.1 | 2026-12-02 | Issue #104 (D-209), approved by the product owner on 2026-12-02. Section 13: `scada_tag_config_hash` and `SCADA_CONFIG_HASH_SIZE`, the generation's `config_hash` from its header, for a process or an observer context; `SCADA_E_INVALID` for NULL. A driver needs it to load the version of its generation (configuration schemas 13.5). Nothing else changes. |
 | 2.1 (erratum) | 2026-12-07 | Issue #118 (D-247), editorial, by the lead; no version change. Section 10.1: the sentence saying a heartbeat can lie ahead of the reader's clock only by far less than the timeout was false under preemption. It now says a reader reads its clock again before judging a heartbeat that lies more than the timeout ahead stale, and judges it stale only if it is still more than the timeout ahead of that reading. The three rules, their order and the layout are unchanged. |
 | 2.2 | 2026-12-07 | Issue #117 (D-248), approved by the product owner on 2026-12-07. Section 13: `scada_tag_map_status` and `scada_map_status` (32 bytes), with the `SCADA_REGION_*` values: the count, error, region and time of the regions of other processes a context could not map, and how many are refused now. Section 3.3: such a region still reads as missing; the library counts the refusal and keeps the latest, which the call reports; what counts as a refusal; the safety note (#308). Nothing else changes. |
+| 2.3 | 2026-12-09 | Issue #344 (D-269), approved by the product owner on 2026-12-09. Section 12: the adoption of the values of tags that moved to an owner without a `tags` region runs once per current generation, after a start and after each change while running (11.3, D-228), not once per start; `scada-tagd` writes no FINAL file for an owner from a generation in which the owner never made its `tags` region; it reads the retired generations' owners from their own files only, as it does the owners of `current`. The precedence of a restore is unchanged (#351). Nothing else changes. |
+
+Migration, 2.2 to 2.3: none. Only `scada-tagd`'s handling of retain files
+changes; no structure, layout, file format, owner, mode, library function
+or return code changes, and the layout version stays 2. A retain
+directory written by 2.2 is read as before. What changes for a site: after
+a change while running that moves a RETAIN tag to an owner that has not
+attached, the value is in the new owner's file before the former owner's
+file is removed, as after a restart.
 
 Migration, 2.1 to 2.2: none. One read-only function is added to the
 library interface; no structure, layout, owner, mode, file, return code or

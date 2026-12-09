@@ -27,12 +27,14 @@
 #include <gtest/gtest.h>
 
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -1260,6 +1262,76 @@ protected:
         return web_has || io_has;
     }
 
+    // Changes to `target` under a limit on descriptors raised one at a time
+    // from the lowest free one, until the change succeeds; a change that
+    // fails before the switch leaves nothing (D-262). Fails unless the
+    // change that succeeded could not watch its generation.
+    [[nodiscard]] ::testing::AssertionResult changes_with_its_watch_failed(
+        const TagSet& target) {
+        rlimit saved{};
+        const int lowest_free = ::dup(0);
+        if (::getrlimit(RLIMIT_NOFILE, &saved) != 0 || lowest_free < 0 ||
+            ::close(lowest_free) != 0) {
+            return ::testing::AssertionFailure() << "no descriptor limit";
+        }
+        constexpr rlim_t MOST_EXTRA = 64;
+        bool changed = false;
+        for (rlim_t extra = 0; extra < MOST_EXTRA && !changed; ++extra) {
+            rlimit tight = saved;
+            tight.rlim_cur = static_cast<rlim_t>(lowest_free) + extra;
+            const bool limited = ::setrlimit(RLIMIT_NOFILE, &tight) == 0;
+            std::string detail;
+            changed = limited && host().change(target, detail).ok();
+            if (::setrlimit(RLIMIT_NOFILE, &saved) != 0 || !limited) {
+                return ::testing::AssertionFailure() << "setrlimit";
+            }
+        }
+        const bool unwatched =
+            std::ranges::any_of(host().notes(), [](const std::string& note) {
+                return note.find("are not watched") != std::string::npos;
+            });
+        if (!changed || !unwatched) {
+            return ::testing::AssertionFailure()
+                   << "the change never failed only at its watch";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Generation 1 with io attached: it writes VALUE_7, which a check writes
+    // to io.bin, then `value`, and leaves.
+    [[nodiscard]] ::testing::AssertionResult io_wrote_and_left(
+        std::uint64_t value) {
+        start_host(retained_set());
+        Attached former = attached("io");
+        if (former == nullptr) {
+            return ::testing::AssertionFailure() << "io did not attach";
+        }
+        write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+        if (round(scada::monotonic_ns()).retain_written.size() != 1U) {
+            return ::testing::AssertionFailure() << "io.bin was not written";
+        }
+        write(*former, "plant.level", SCADA_TYPE_FLOAT64, value);
+        return ::testing::AssertionSuccess();  // io leaves here
+    }
+
+    // web.bin holds `value` for plant.level, taken from another owner's
+    // FINAL file (D-269).
+    [[nodiscard]] ::testing::AssertionResult web_holds_adopted(
+        std::uint64_t value) const {
+        if (!has_file("web")) {
+            return ::testing::AssertionFailure() << "no web.bin";
+        }
+        const RetainFile file = file_of("web");
+        const RetainedValue* level = find_retained(file, "plant.level");
+        if (level == nullptr || level->value != value || !level->adopted ||
+            level->source_not_final) {
+            return ::testing::AssertionFailure()
+                   << "web.bin does not hold " << value
+                   << " adopted from a FINAL file";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // Rounds at `now + first` and the `count - 1` ns after it; fails at the
     // first after which no file holds `value`.
     [[nodiscard]] ::testing::AssertionResult rounds_keep(std::int64_t now,
@@ -1708,6 +1780,371 @@ TEST_F(MovedKeeper, AnOlderValueBeforeTheCutIsNotTaken) {
     }
     EXPECT_FALSE(has_file("web"));
 }
+
+// Decision D-269 (#344): the same as (a), through a change while running
+// (D-228) instead of a restart. Generation 1's life had already made the
+// look for moved values, so the look after the change must be a new one.
+TEST_F(MovedKeeper, AChangeWhileRunningMovesTheValueToTheNewOwnersFile) {
+    start_host(retained_set());
+    Attached former = attached("io");
+    ASSERT_NE(former, nullptr);
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+    const std::int64_t now = scada::monotonic_ns();
+    ASSERT_EQ(round(now).retain_written.size(), 1U);  // io.bin
+    std::string detail;
+    ASSERT_TRUE(host().change(moved_to_web(retained_set()), detail).ok())
+        << detail;
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_8);  // in gen 1
+    former.reset();
+    ASSERT_TRUE(rounds_keep(now, 1, ROUNDS, VALUE_8));
+    EXPECT_FALSE(std::filesystem::exists(generation_dir(1)));
+    ASSERT_TRUE(has_file("web"));
+    const RetainFile level_file = file_of("web");
+    const RetainedValue* level = find_retained(level_file, "plant.level");
+    ASSERT_NE(level, nullptr);
+    EXPECT_EQ(level->value, VALUE_8);
+    EXPECT_TRUE(level->adopted);
+    EXPECT_FALSE(level->source_not_final);
+    EXPECT_FALSE(has_file("io"));
+}
+
+// Decision D-269 (the lead's review of PR 359): a change whose watch of the
+// new generation fails, a fault of the file system (here no descriptor is
+// left for the header), forgets the generation left as the current one and
+// watches the new one at the next check: the moved value is taken into the
+// new owner's file then, not only after a restart. The limit on
+// descriptors is raised one at a time until the change succeeds; a change
+// that fails before the switch leaves nothing (D-262).
+TEST_F(MovedKeeper,
+       AChangeWhoseWatchFailsWatchesTheNewGenerationAtTheNextCheck) {
+    start_host(retained_set());
+    Attached former = attached("io");
+    ASSERT_NE(former, nullptr);
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_8);
+    const std::int64_t now = scada::monotonic_ns();
+    ASSERT_EQ(round(now).retain_written.size(), 1U);  // io.bin
+    former.reset();
+    ASSERT_TRUE(changes_with_its_watch_failed(moved_to_web(retained_set())));
+    ASSERT_TRUE(rounds_keep(now, 1, ROUNDS, VALUE_8));
+    ASSERT_TRUE(has_file("web"));
+    EXPECT_EQ(value_in(file_of("web"), "plant.level"), VALUE_8);
+    EXPECT_FALSE(has_file("io"));
+}
+
+// Decision D-269, at a start (`finish_now`): a generation in which web
+// never attached, removed at the start of a later one, leaves no FINAL file
+// of web, which would claim that generation's values and keep the value io
+// left from being taken.
+TEST_F(MovedKeeper, AStartWritesNoFinalFileForAnOwnerThatNeverAttached) {
+    ASSERT_TRUE(io_wrote_and_left(VALUE_8));  // generation 1
+    TagSet moved = moved_to_web(retained_set());
+    drop_host();
+    start_host(moved);  // generation 2; web never attaches to it
+    for (const std::string_view extra : {"plant.extra", "plant.extra2"}) {
+        moved.tags.push_back({.name = std::string(extra),
+                              .owner = "web",
+                              .type = TagType::BOOL});
+        drop_host();
+        // Generations 3 and 4: the start of 4 finishes and removes 2.
+        start_host(moved);
+    }
+    ASSERT_EQ(host().generation(), 4U);
+    ASSERT_FALSE(std::filesystem::exists(generation_dir(2)));
+    ASSERT_TRUE(rounds_keep(scada::monotonic_ns(), 0, ROUNDS, VALUE_8));
+    EXPECT_TRUE(web_holds_adopted(VALUE_8));
+    EXPECT_FALSE(has_file("io"));
+}
+
+// `retained_set` with plant.level moved to web; io keeps its other tags.
+TagSet level_moved_to_web(TagSet set) {
+    set.owners.push_back({.name = "web",
+                          .process = "web",
+                          .change_ring_capacity = MIN_CHANGE_RING_CAPACITY});
+    for (auto& tag : set.tags) {
+        if (tag.name == "plant.level") {
+            tag.owner = "web";
+        }
+    }
+    return set;
+}
+
+// `set` with one tag of web more: another config hash.
+TagSet with_web_extra(TagSet set) {
+    set.tags.push_back(
+        {.name = "plant.extra", .owner = "web", .type = TagType::BOOL});
+    return set;
+}
+
+// Decision D-269 (the lead's review of PR 359): generation 1 has finished
+// its own removal of gone owners' files (there were none) before the
+// change; after it, the file of io, now a gone owner, is removed once web's
+// file holds the value.
+TEST_F(MovedKeeper, AChangeAfterARemovalPassStillRemovesTheNewGoneOwner) {
+    start_host(retained_set());
+    Attached former = attached("io");
+    ASSERT_NE(former, nullptr);
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+    const std::int64_t now = scada::monotonic_ns();
+    ASSERT_EQ(round(now).retain_written.size(), 1U);  // io.bin
+    // io's file is done now: this check makes generation 1's pass.
+    static_cast<void>(round(now + 1));
+    std::string detail;
+    ASSERT_TRUE(host().change(moved_to_web(retained_set()), detail).ok())
+        << detail;
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_8);
+    former.reset();
+    ASSERT_TRUE(rounds_keep(now, 2, ROUNDS, VALUE_8));
+    EXPECT_TRUE(web_holds_adopted(VALUE_8));
+    EXPECT_FALSE(has_file("io"));
+}
+
+// Decision D-269 (the lead's review of PR 359): web, the new owner,
+// attaches after io's FINAL file, restores io's value and writes a newer
+// one before a second change while running. Its own value is kept, from
+// its FINAL file of generation 2, and io's file is removed.
+TEST_F(MovedKeeper, ANewOwnersNewerValueSurvivesASecondChange) {
+    start_host(retained_set());
+    Attached former = attached("io");
+    ASSERT_NE(former, nullptr);
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+    const std::int64_t now = scada::monotonic_ns();
+    ASSERT_EQ(round(now).retain_written.size(), 1U);  // io.bin
+    const TagSet moved = moved_to_web(retained_set());
+    std::string detail;
+    ASSERT_TRUE(host().change(moved, detail).ok()) << detail;
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_8);
+    former.reset();
+    static_cast<void>(round(now + 1));  // io's FINAL file
+    Attached web = attached("web");
+    ASSERT_NE(web, nullptr);
+    ASSERT_EQ(read(*web, "plant.level"), VALUE_8);
+    write(*web, "plant.level", SCADA_TYPE_FLOAT64, VALUE_9);
+    ASSERT_TRUE(rounds_keep(now, 2, 2, VALUE_9));
+    ASSERT_TRUE(host().change(with_web_extra(moved), detail).ok()) << detail;
+    web.reset();  // web leaves generation 2
+    ASSERT_TRUE(rounds_keep(now, 4, ROUNDS, VALUE_9));
+    const RetainFile file = file_of("web");
+    const RetainedValue* level = find_retained(file, "plant.level");
+    ASSERT_NE(level, nullptr);
+    EXPECT_EQ(level->value, VALUE_9);
+    EXPECT_FALSE(level->adopted);
+    EXPECT_TRUE(file.final);
+    EXPECT_EQ(file.source.generation, 2U);
+    EXPECT_FALSE(has_file("io"));
+}
+
+// Decision D-269 (the lead's review of PR 359): an incomplete look for
+// moved values is reported once per current generation, so again after a
+// change while running.
+TEST_F(MovedKeeper, AnIncompleteLookIsReportedAgainAfterAChange) {
+    {
+        const Fd directory = scada::tag::testing::open_directory(retain());
+        std::string detail;
+        RetainFile moved;
+        moved.values = {{"plant.level", TagType::FLOAT64, VALUE_7, 0}};
+        ASSERT_TRUE(
+            write_retain_file(directory.get(), "io", moved, detail).ok());
+    }
+    // An open error (ELOOP under O_NOFOLLOW): every look is incomplete.
+    std::filesystem::create_symlink("io.bin", retain() / "link.bin");
+    const TagSet moved = moved_to_web(retained_set());
+    start_host(moved);
+    const std::int64_t now = scada::monotonic_ns();
+    const auto incomplete = [](const CheckReport& report) {
+        return std::ranges::count(report.retain_problems,
+                                  RetainProblemKind::ADOPTION_INCOMPLETE,
+                                  &RetainProblem::kind);
+    };
+    std::ptrdiff_t before = 0;
+    for (int i = 0; i < ROUNDS; ++i) {
+        before += incomplete(round(now + (i * INTERVAL_NS)));
+    }
+    ASSERT_EQ(before, 1);
+    std::string detail;
+    ASSERT_TRUE(host().change(with_web_extra(moved), detail).ok()) << detail;
+    std::ptrdiff_t after = 0;
+    for (int i = ROUNDS; i < 2 * ROUNDS; ++i) {
+        after += incomplete(round(now + (i * INTERVAL_NS)));
+    }
+    EXPECT_EQ(after, 1);
+    EXPECT_TRUE(has_file("io"));
+}
+
+// When web, the new owner of plant.level, attaches.
+enum class WebAttaches : std::uint8_t {
+    NEVER,
+    AFTER_FINAL,    // after the check that wrote io's FINAL file
+    AFTER_REMOVAL,  // after every older generation is removed
+};
+
+struct MoveCase {
+    bool live;           // a change while running (D-228), else a restart
+    bool second_change;  // a second change before the first check
+    bool io_stays;       // io keeps its other tags, else it is gone
+    WebAttaches web;
+};
+
+std::string describe_case(const MoveCase& move) {
+    std::string text = move.live ? "live" : "restart";
+    text += move.second_change ? ", second change" : "";
+    text += move.io_stays ? ", io stays" : ", io gone";
+    switch (move.web) {
+        case WebAttaches::NEVER:
+            return text + ", web never attaches";
+        case WebAttaches::AFTER_FINAL:
+            return text + ", web attaches after io's FINAL";
+        case WebAttaches::AFTER_REMOVAL:
+            return text + ", web attaches after the removal";
+    }
+    return text;
+}
+
+class MoveSweep : public MovedKeeper,
+                  public ::testing::WithParamInterface<MoveCase> {
+protected:
+    static constexpr int SWEEP_ROUNDS = 10;
+
+    // io writes VALUE_7 in its generation, which a check writes to io.bin;
+    // the tag set changes as `move` says; io writes VALUE_8 in its
+    // generation and leaves. After every round VALUE_8 is in a file; at the
+    // end it is in web's.
+    void run(const MoveCase& move) {
+        SCOPED_TRACE(describe_case(move));
+        const std::int64_t now = scada::monotonic_ns();
+        ASSERT_TRUE(io_writes_and_the_tag_moves(move, now));
+        ASSERT_TRUE(every_round_keeps_the_value(move.web, now));
+        EXPECT_TRUE(web_holds_adopted(VALUE_8));
+        EXPECT_EQ(has_file("io"), move.io_stays);
+    }
+
+private:
+    [[nodiscard]] ::testing::AssertionResult io_writes_and_the_tag_moves(
+        const MoveCase& move, std::int64_t now) {
+        start_host(retained_set());
+        Attached former = attached("io");
+        if (former == nullptr) {
+            return ::testing::AssertionFailure() << "io did not attach";
+        }
+        write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+        static_cast<void>(round(now));
+        if (!has_file("io")) {
+            return ::testing::AssertionFailure() << "no io.bin";
+        }
+        const TagSet target = move.io_stays ? level_moved_to_web(retained_set())
+                                            : moved_to_web(retained_set());
+        if (const ::testing::AssertionResult changed = change_to(move, target);
+            !changed) {
+            return changed;
+        }
+        write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_8);
+        return ::testing::AssertionSuccess();  // io leaves here
+    }
+
+    // The rounds after the change: VALUE_8 is in a file after each; web
+    // attaches when `when` says and restores it.
+    [[nodiscard]] ::testing::AssertionResult every_round_keeps_the_value(
+        WebAttaches when, std::int64_t now) {
+        Attached web;
+        for (int i = 1; i <= SWEEP_ROUNDS; ++i) {
+            static_cast<void>(round(now + i));
+            if (!value_somewhere(VALUE_8)) {
+                return ::testing::AssertionFailure() << "after round " << i;
+            }
+            if (web != nullptr || !attaches_now(when)) {
+                continue;
+            }
+            web = attached("web");
+            if (web == nullptr || read(*web, "plant.level") != VALUE_8 ||
+                web->status().final_waits_expired != 0) {
+                return ::testing::AssertionFailure()
+                       << "web did not restore the value after round " << i;
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    [[nodiscard]] ::testing::AssertionResult change_to(const MoveCase& move,
+                                                       const TagSet& target) {
+        if (!move.live) {
+            drop_host();
+            start_host(target);
+            if (move.second_change) {
+                drop_host();
+                start_host(with_web_extra(target));
+            }
+            return ::testing::AssertionSuccess();
+        }
+        std::string detail;
+        if (!host().change(target, detail).ok() ||
+            (move.second_change &&
+             !host().change(with_web_extra(target), detail).ok())) {
+            return ::testing::AssertionFailure() << detail;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // True when web should attach after the round just run.
+    [[nodiscard]] bool attaches_now(WebAttaches when) {
+        switch (when) {
+            case WebAttaches::NEVER:
+                return false;
+            case WebAttaches::AFTER_FINAL:
+                return file_of("io").final;
+            case WebAttaches::AFTER_REMOVAL:
+                for (std::uint64_t older = 1; older < host().generation();
+                     ++older) {
+                    if (std::filesystem::exists(generation_dir(older))) {
+                        return false;
+                    }
+                }
+                return true;
+        }
+        return false;
+    }
+};
+
+// Decision D-269 (the lead's conditions on #344): the removal of a gone
+// owner's file never runs before the adoption it must follow, on the
+// restart path, after a second change before the first check, and with
+// the new owner attaching at each point; io gone or keeping its other
+// tags.
+// NOLINTNEXTLINE(scada-banned): the `new` is inside the framework's macro
+TEST_P(MoveSweep, AMovedValueIsOnFileAfterEveryCheckAndEndsInTheNewOwners) {
+    run(GetParam());
+}
+
+std::vector<MoveCase> move_cases() {
+    std::vector<MoveCase> cases;
+    for (const bool live : {false, true}) {
+        for (const bool second_change : {false, true}) {
+            for (const bool io_stays : {false, true}) {
+                for (const WebAttaches web :
+                     {WebAttaches::NEVER, WebAttaches::AFTER_FINAL,
+                      WebAttaches::AFTER_REMOVAL}) {
+                    cases.push_back({.live = live,
+                                     .second_change = second_change,
+                                     .io_stays = io_stays,
+                                     .web = web});
+                }
+            }
+        }
+    }
+    return cases;
+}
+
+std::string case_name(const ::testing::TestParamInfo<MoveCase>& info) {
+    std::string name;
+    for (const char letter : describe_case(info.param)) {
+        if (std::isalnum(static_cast<unsigned char>(letter)) != 0) {
+            name += letter;
+        }
+    }
+    return name;
+}
+
+// NOLINTNEXTLINE(scada-banned): the `new` is inside the framework's macro
+INSTANTIATE_TEST_SUITE_P(EveryPath, MoveSweep,
+                         ::testing::ValuesIn(move_cases()), case_name);
 
 }  // namespace
 
