@@ -235,13 +235,14 @@ SCADA_RT bool ScanEngine::pick_orders(Channel& channel,
         }
         // Under the stop or the generation limit with an action that
         // writes, an order would undo the safe state once it is answered
-        // OK: refused with nothing sent (the SCADA review of the 287-c2
-        // plan; D-272).
+        // OK: ended ABORTED NOT_STARTED with nothing sent, as an order a
+        // stop or a generation change ends is (8.8; the SCADA review of
+        // PR 358, S1; D-272).
         const std::uint32_t row = row_of(channel, order.device, order.output);
         if (row != NO_FAIL_SAFE_ROW && table_->refuses_orders(row)) {
             posted |= refuse(channel, order,
-                             Answer{.status = SCADA_RESULT_REJECTED,
-                                    .reason = Reason::DEVICE_UNAVAILABLE});
+                             Answer{.status = SCADA_RESULT_ABORTED,
+                                    .reason = Reason::NOT_STARTED});
             erase();
             continue;
         }

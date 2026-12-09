@@ -164,7 +164,13 @@ SCADA_RT void ScanEngine::send_safe_writes(Channel& channel,
         }
         FailSafeWrite write{};
         if (!table_->due(row, now, write)) {
-            continue;  // never: would_send held
+            // Never: would_send held. A grant taken is posted unused all
+            // the same, so that its reservation cannot stay held (the C++
+            // review of PR 358).
+            if (slot != NO_BUDGET && expiry != 0) {
+                budgets_->used(slot, false, 0, expiry);
+            }
+            continue;
         }
         const FailSafePlace& place = places_[row];
         const CompiledOutput& output = table_->output(row);

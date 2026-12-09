@@ -515,9 +515,10 @@ TEST_F(ScanFailSafeTest, TheStopSendsSafeAndRefusesOrders) {
     engine().scan();
     const std::vector<detail::Outcome> taken = outcomes();
     ASSERT_EQ(taken.size(), 1U);
-    EXPECT_EQ(taken.front().status, SCADA_RESULT_REJECTED);
+    // ABORTED NOT_STARTED, as an order a stop ends (8.8; S1 of PR 358).
+    EXPECT_EQ(taken.front().status, SCADA_RESULT_ABORTED);
     EXPECT_EQ(taken.front().reason,
-              static_cast<std::uint16_t>(Reason::DEVICE_UNAVAILABLE));
+              static_cast<std::uint16_t>(Reason::NOT_STARTED));
     EXPECT_FALSE(taken.front().sent);
     EXPECT_EQ(lines_.lines[LAMP_LINE].writes, 0U);
     EXPECT_FALSE(lines_.lines[LAMP_LINE].level);

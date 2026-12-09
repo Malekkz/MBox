@@ -742,6 +742,29 @@ TEST(FailSafeBudgetServe, AGrantHoldsItsWriteUntilItIsGivenBack) {
     EXPECT_EQ(rig.old_core.in_flight(), 1U);
 }
 
+// The scan thread takes its wish back between the reservation and the
+// grant: the grant fails, and the reservation is released, so the day's
+// one write is still free (the C++ review of PR 358).
+TEST(FailSafeBudgetServe, AWishTakenBackBeforeItsGrantReleasesTheReservation) {
+    Rig rig(WriteLimits{.max_per_day = 1}, true);
+    detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);
+    rig.old_core.attach_fail_safe_budgets(&budgets);
+    ScanSide scan{&budgets, pump_slot(budgets, rig.old_config)};
+    ASSERT_EQ(scan.take(), detail::BudgetTake::WAIT);
+    int seen = 0;
+    rig.old_core.set_between_reserve_and_grant_for_test(
+        [&budgets, &seen](std::uint32_t slot) {
+            ++seen;
+            budgets.give_back(slot);
+        });
+    (void)rig.old_core.serve_fail_safe(NOW);
+    EXPECT_EQ(seen, 1);
+    EXPECT_EQ(budgets.state(scan.slot), detail::BudgetSlot::EMPTY);
+    rig.old_core.take(0, Rig::request(PUMP_SPEED, SCADA_OP_DIRECT, 12.5, 5),
+                      NOW, WALL);
+    EXPECT_EQ(rig.old_core.in_flight(), 1U);
+}
+
 TEST(FailSafeBudgetServe, NotWrittenGivesTheReservationBack) {
     Rig rig(WriteLimits{.max_per_day = 1}, true);
     detail::FailSafeBudgets budgets(with_safe(rig.old_config).channels);

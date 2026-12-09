@@ -912,6 +912,9 @@ bool CommandCore::serve_fail_safe(std::int64_t now_ns) noexcept {
         const std::int64_t expiry = next_grant_;
         if (limiter->reserve(now_ns, expiry)) {
             --next_grant_;
+            if (between_reserve_and_grant_) {
+                between_reserve_and_grant_(slot);  // a test's seam only
+            }
             if (!budgets_->grant(slot, expiry)) {
                 // The scan thread gave its wish back meanwhile.
                 limiter->release(expiry);

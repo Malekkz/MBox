@@ -274,6 +274,8 @@ struct OutputShutdown {
     // CompiledOutput::held: the protocol cannot write the output, so no
     // fail-safe write of it can be carried out (D-258).
     HeldReason held;
+    // CompiledOutput::local.
+    bool local = false;
 };
 
 // Every output of `config`, in the order of its channels and devices.
