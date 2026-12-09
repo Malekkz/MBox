@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -443,6 +444,77 @@ TEST(RetainFile, RestoreCarriesTheFlagsThatDescribeTheValue) {
               QUALITY_FLAGS_MASK & ~(flag(QualityFlag::NOT_INIT) |
                                      flag(QualityFlag::OWNER_DOWN) |
                                      flag(QualityFlag::RESTORED)));
+}
+
+// The precedence of decision D-279 (#351): which of two files is provably
+// later.
+RetainStamp stamp_in(std::uint8_t boot, std::int64_t boottime,
+                     std::int64_t realtime, bool synced) {
+    RetainStamp stamp;
+    stamp.boot_id.fill(boot);
+    stamp.written_boottime_ns = boottime;
+    stamp.written_time_ns = realtime;
+    stamp.clock_synced = synced;
+    return stamp;
+}
+
+TEST(RetainPrecedence, InOneBootOnlyAStrictlyLaterBootTimeProvesIt) {
+    const RetainStamp earlier = stamp_in(1, A_SECOND, WRITTEN_TIME, false);
+    RetainStamp later =
+        stamp_in(1, A_SECOND + 1, WRITTEN_TIME - AN_HOUR, false);
+    // The wall clock does not count in one boot, even if it went back.
+    EXPECT_TRUE(provably_later(later, earlier));
+    EXPECT_FALSE(provably_later(earlier, later));
+    later.written_boottime_ns = A_SECOND;  // a tie proves nothing
+    EXPECT_FALSE(provably_later(later, earlier));
+    EXPECT_FALSE(provably_later(earlier, later));
+}
+
+TEST(RetainPrecedence, AcrossBootsBothClocksSynchronisedAndMoreThanASecond) {
+    const RetainStamp earlier = stamp_in(1, AN_HOUR, WRITTEN_TIME, true);
+    RetainStamp later =
+        stamp_in(2, A_SECOND, WRITTEN_TIME + CROSS_BOOT_MARGIN_NS + 1, true);
+    EXPECT_TRUE(provably_later(later, earlier));
+    EXPECT_FALSE(provably_later(earlier, later));
+    // The boot time of another boot does not count.
+    later.written_boottime_ns = 0;
+    EXPECT_TRUE(provably_later(later, earlier));
+    // Exactly the margin is not more than it.
+    later.written_time_ns = WRITTEN_TIME + CROSS_BOOT_MARGIN_NS;
+    EXPECT_FALSE(provably_later(later, earlier));
+    later.written_time_ns = WRITTEN_TIME + AN_HOUR;
+    later.clock_synced = false;  // one side not synchronised
+    EXPECT_FALSE(provably_later(later, earlier));
+    later.clock_synced = true;
+    RetainStamp unsynced_earlier = earlier;
+    unsynced_earlier.clock_synced = false;  // the other side not synchronised
+    EXPECT_FALSE(provably_later(later, unsynced_earlier));
+}
+
+TEST(RetainPrecedence, UnknownBootsNegativeTimesAndVersionOneProveNothing) {
+    // A version 1 file: no boot id, no CLOCK_SYNCED.
+    RetainStamp version_one;
+    version_one.written_time_ns = WRITTEN_TIME;
+    const RetainStamp later =
+        stamp_in(2, AN_HOUR, WRITTEN_TIME + AN_HOUR, true);
+    EXPECT_FALSE(provably_later(later, version_one));
+    EXPECT_FALSE(provably_later(version_one, later));
+    // Two unknown boot ids are not one boot; only synchronised clocks tell.
+    RetainStamp unknown_later;
+    unknown_later.written_boottime_ns = AN_HOUR;
+    unknown_later.written_time_ns = WRITTEN_TIME + AN_HOUR;
+    EXPECT_FALSE(provably_later(unknown_later, version_one));
+    // Negative times, as a damaged or forged file may hold.
+    const RetainStamp negative = stamp_in(1, -AN_HOUR, -AN_HOUR, true);
+    const RetainStamp same_boot = stamp_in(1, A_SECOND, WRITTEN_TIME, true);
+    EXPECT_FALSE(provably_later(same_boot, negative));
+    const RetainStamp other_boot = stamp_in(2, A_SECOND, WRITTEN_TIME, true);
+    EXPECT_FALSE(provably_later(other_boot, negative));
+    // The largest difference does not overflow.
+    const RetainStamp zero = stamp_in(3, 0, 0, true);
+    const RetainStamp largest =
+        stamp_in(4, 0, std::numeric_limits<std::int64_t>::max(), true);
+    EXPECT_TRUE(provably_later(largest, zero));
 }
 
 // The age rule of decision D-59.

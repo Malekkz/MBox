@@ -170,6 +170,20 @@ struct RetainClockSample {
 [[nodiscard]] std::optional<std::int64_t> retained_age_ns(
     const RetainStamp& stamp, const RetainClockSample& now) noexcept;
 
+// How much later the wall-clock time of a file of another boot must be to
+// prove it later (decision D-279): more than the error two synchronised
+// clocks may have between boots.
+inline constexpr std::int64_t CROSS_BOOT_MARGIN_NS = 1'000'000'000;
+
+// True if a file stamped `later` is provably later than one stamped
+// `earlier` (decision D-279): in one boot (equal boot ids, not all zero) a
+// strictly greater written boot time; across boots, both stamps
+// CLOCK_SYNCED and a written time greater by more than
+// CROSS_BOOT_MARGIN_NS. False otherwise: a tie, a version 1 stamp, an
+// unknown boot id without synchronised clocks, or a negative time.
+[[nodiscard]] bool provably_later(const RetainStamp& later,
+                                  const RetainStamp& earlier) noexcept;
+
 // The stamp that makes none of `stamps` look newer than it is (decision
 // D-59): in one boot (equal boot ids, none all zero) the earliest boot time
 // and the earliest wall-clock time; across boots no boot id, the earliest
