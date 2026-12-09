@@ -127,7 +127,17 @@ struct FailSafeInput {
     // its channel is open). No write goes to a device that is not; one
     // goes at once when it returns.
     bool device_usable = false;
+    // The heartbeat timeout of the same owner (`heartbeat_timeout_ms` of
+    // `scada_proc_status`, TD 10.1), in ns; 0: not known, and the default
+    // of a process (`DEFAULT_SUPERSEDE_HEARTBEAT_NS`) is taken. A request
+    // holds control lost off for the longer of `after` and this (D-276).
+    std::int64_t heartbeat_timeout_ns = 0;
 };
+
+// The heartbeat timeout taken when the owner's is not known: TD's default
+// for a process (3 s; CS 12.2), the longest default, so that an unknown
+// timeout never ends a superseding sooner than the owner's own (D-276).
+inline constexpr std::int64_t DEFAULT_SUPERSEDE_HEARTBEAT_NS = 3'000'000'000;
 
 // A write the table wants sent now: the output's row and the order its
 // action sends (`OutputFailSafe::safe` or `release`).
@@ -266,10 +276,11 @@ private:
         FailSafeState state = FailSafeState::NONE;
         FailSafeCondition condition = FailSafeCondition::NONE;
         ControlRead control = ControlRead::UP;  // at the condition's start
-        bool seen_up = false;        // rule 3: control read UP since attach
-        bool superseded = false;     // a request was accepted while 1, 2 hold
-        bool lost_armed = false;     // rules 1 and 2 hold after the grace
-        bool device_usable = false;  // at the last evaluate
+        bool seen_up = false;     // rule 3: control read UP since attach
+        bool superseded = false;  // a request was accepted while 1, 2 hold
+        std::int64_t superseded_ns = 0;  // when that request was accepted
+        bool lost_armed = false;         // rules 1 and 2 hold after the grace
+        bool device_usable = false;      // at the last evaluate
         bool first_written = false;
         std::uint8_t refusals = 0;
         std::int64_t lost_since_ns = 0;  // when lost_armed became true
