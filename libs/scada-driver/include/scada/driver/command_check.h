@@ -157,6 +157,14 @@ public:
     // expired, against a write at `now_ns` (monotonic).
     [[nodiscard]] bool allows(std::int64_t now_ns) const noexcept;
 
+    // True when no write can be allowed before writes counted at `now_ns`
+    // leave the 24 h window: the day's budget is spent by counted writes
+    // alone (or the limits refuse every write). A refusal for
+    // `min_interval`, or for writes only reserved, is not spent: it ends
+    // when they do. A fail-safe write is FAILED only when this holds
+    // (8.13.4; D-272).
+    [[nodiscard]] bool spent_for_day(std::int64_t now_ns) const noexcept;
+
     // Reserves a write at `now_ns` for a request that expires at
     // `expiry_ns` (monotonic); false, and nothing reserved, when the limits
     // refuse it. A point with no limits keeps no reservation.
@@ -359,6 +367,16 @@ inline constexpr std::int64_t DOUBLE_CLOSED = 2;
     const CompiledPoint& point, const CompiledOutput& output,
     const TagValue& value) noexcept;
 
+// What the target's tag shows after an OK write of a request of `value` on
+// `output` (8.10; the command thread's Q5): the value the device holds for
+// a setpoint (8.4, the converted value's `written`), the requested value
+// otherwise. Nothing when a setpoint's value cannot be converted. The
+// fail-safe data uses it so that a safe write and an order of the same
+// value show the same (D-272).
+[[nodiscard]] std::optional<TagValue> shown_value(
+    const CompiledPoint& point, const CompiledOutput& output,
+    const TagValue& value) noexcept;
+
 // The list of `output` that `list` names is not empty.
 [[nodiscard]] bool has_list(const CompiledOutput& output,
                             OrderList list) noexcept;
@@ -367,12 +385,21 @@ inline constexpr std::int64_t DOUBLE_CLOSED = 2;
 // output whose `on_shutdown` or `on_generation_change` is not `hold`, or
 // that has a `refresh`, refuses DIRECT, SELECT and OPERATE at check 3 with
 // REJECTED NOT_SUPPORTED. An output whose fail-safe data is not compiled
-// refuses them too (fail closed).
+// refuses them too (fail closed). For a local output (`CompiledOutput::
+// local`) the scan engine carries out its actions (8.13; D-272, D-254,
+// D-274), so only a `refresh` and an action not compiled still hold it.
 [[nodiscard]] constexpr bool commands_held_by_r22(
     const CompiledOutput& output) noexcept {
-    return output.fail_safe.on_shutdown != FailSafeAction::HOLD ||
-           output.fail_safe.on_generation_change != FailSafeAction::HOLD ||
-           output.fail_safe.refresh_ns > 0;
+    const OutputFailSafe& fail_safe = output.fail_safe;
+    if (output.local) {
+        return fail_safe.on_shutdown == FailSafeAction::NOT_COMPILED ||
+               fail_safe.on_control_loss == FailSafeAction::NOT_COMPILED ||
+               fail_safe.on_generation_change == FailSafeAction::NOT_COMPILED ||
+               fail_safe.refresh_ns > 0;
+    }
+    return fail_safe.on_shutdown != FailSafeAction::HOLD ||
+           fail_safe.on_generation_change != FailSafeAction::HOLD ||
+           fail_safe.refresh_ns > 0;
 }
 
 // Check 3's refusal of DIRECT, SELECT and OPERATE (DI 8.2, 0.15): R-22, or

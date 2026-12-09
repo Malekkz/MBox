@@ -387,13 +387,24 @@ private:
     // Fills `watched.owners` and `watched.processes` from its header.
     void describe(Watched& watched, bool retired,
                   std::int64_t now_mono_ns) const;
-    // Loads the values on file for the owners of `watched`; with
-    // `own_only` from each owner's own file only. Names of the owner's own
-    // file go to `own_names`.
-    void load_watched(
-        const Watched& watched,
-        std::map<std::string, std::vector<std::string>, std::less<>>& own_names,
-        bool own_only);
+    // Loads the values in each owner's own file for the owners of
+    // `watched`; values of other owners' files are left to the adoption
+    // (decision D-269). Names of the owner's own file go to `own_names`.
+    void load_watched(const Watched& watched,
+                      std::map<std::string, std::vector<std::string>,
+                               std::less<>>& own_names);
+    // Whether `finish` writes nothing for `owner` from the retired
+    // `watched`, which it has `left` or which `timed_out`: a newer
+    // generation holds its values (D-59), or it never attached there
+    // (D-269).
+    [[nodiscard]] bool nothing_from(int base_fd, const Watched& watched,
+                                    const WatchedOwner& owner, bool left,
+                                    bool timed_out,
+                                    std::int64_t now_mono_ns) const;
+    // Whether `owner`'s tags region was made in `watched`, so that the
+    // owner attached there at some time (decision D-269).
+    [[nodiscard]] static bool region_made(const Watched& watched,
+                                          const WatchedOwner& owner) noexcept;
 
     // Reads the RETAIN tags of `owner` in `watched` into the state of its
     // name. False if its `tags` region is missing.

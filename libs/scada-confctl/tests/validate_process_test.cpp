@@ -34,6 +34,7 @@
 #include "scada/confstore/store.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
+#include "scada/test/child_process.h"
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -50,6 +51,7 @@
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <iostream>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -1757,8 +1759,15 @@ public:
             }
             // The store's group, so that scada-tagd reads the versions.
             context.owner.gid = TAGD_USER;
-            program_ =
-                test::tagd::command_from("SCADA_TAGD_AS_USER_COMMAND", {});
+            // As TAGD_USER, which may not reach the build tree.
+            const std::optional<std::vector<std::string>> copied =
+                test::tagd::with_copies_in(
+                    root / "bin",
+                    test::tagd::command_from("SCADA_TAGD_AS_USER_COMMAND", {}));
+            if (!copied.has_value()) {
+                return ::testing::AssertionFailure() << "copy to " << root;
+            }
+            program_ = *copied;
         }
         set_tagd_uid(context, uid_);
         return ::testing::AssertionSuccess();
@@ -1766,9 +1775,18 @@ public:
 
     // From now on the commits give the process `tagd` the uid `uid`.
     void set_tagd_uid(Context& context, std::uint32_t uid) {
+        set_user(context, "scada-tagd", uid);
+    }
+
+    // From now on the commits give the service user `user` the uid `uid`.
+    void set_user(Context& context, const std::string& user,
+                  std::uint32_t uid) {
+        overrides_.insert_or_assign(user, uid);
         std::map<std::string, std::uint32_t, std::less<>> users =
             conf::unit_users();
-        users.insert_or_assign("scada-tagd", uid);
+        for (const auto& [name, given] : overrides_) {
+            users.insert_or_assign(name, given);
+        }
         lookup_.emplace(users);
         context.users = &*lookup_;
     }
@@ -1805,6 +1823,10 @@ public:
 
     [[nodiscard]] std::uint32_t uid() const { return uid_; }
     [[nodiscard]] fs::path refused() const { return run_ / "refused.json"; }
+    [[nodiscard]] const fs::path& base() const { return base_; }
+    [[nodiscard]] fs::path retain() const {
+        return store_.parent_path() / "retain";
+    }
     // Only after `start()` succeeded.
     [[nodiscard]] test::tagd::RunningTagd& running() {
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access): see above
@@ -1822,6 +1844,7 @@ private:
     std::uint32_t uid_ = 0;
     std::vector<std::string> program_;
     std::optional<conf::FixedUidLookup> lookup_;
+    std::map<std::string, std::uint32_t, std::less<>> overrides_;
     std::optional<confcommit::TagReportSource> source_;
     std::optional<test::tagd::RunningTagd> tagd_;
     fs::path store_;
@@ -1851,6 +1874,31 @@ protected:
 
     [[nodiscard]] test::tagd::RunningTagd& tagd() { return tagd_.running(); }
     [[nodiscard]] RealTagd& real_tagd() { return tagd_; }
+
+    // `one` is the only version and still `active`; scada-tagd reports its
+    // config_id with state 1 from `gen-1` and changed no generation.
+    [[nodiscard]] ::testing::AssertionResult still_running(
+        const confstore::Version& one) {
+        const std::optional<std::uint64_t> one_id =
+            confcommit::config_id_tag(one.meta.config_id);
+        const confcommit::ProcessReading report = tagd_.report();
+        std::error_code error;
+        const std::string current =
+            fs::read_symlink(tagd_.base() / "current", error).string();
+        if (versions() != std::vector<std::string>{"1"} ||
+            active().meta.config_id != one.meta.config_id ||
+            !one_id.has_value() || report.config_id != one_id ||
+            report.config_state != confcommit::STATE_APPLIED ||
+            current != "gen-1" ||
+            tagd().child.err().find("generation changed") !=
+                std::string::npos) {
+            return ::testing::AssertionFailure()
+                   << "the running configuration changed; current " << current
+                   << "\n"
+                   << tagd().child.err();
+        }
+        return ::testing::AssertionSuccess();
+    }
 
 private:
     RealTagd tagd_;
@@ -1906,6 +1954,101 @@ TEST_F(CommitWithTagd, ATagSetChangeWithARealScadaTagdIsApplied) {
         << said();
     EXPECT_NE(said().find(R"("kind":"restart")"), std::string::npos) << said();
     EXPECT_TRUE(test::tagd::logs(tagd(), "generation changed"));
+}
+
+// #102's acceptance, "a rollback restores the previous tree and its
+// generation", with a real scada-tagd: after a restart commit (another tag
+// set), a rollback to the version before is another change while running
+// (D-228). scada-tagd builds the next generation from the earlier tag set
+// and reports the new version's config_id, which is the earlier one's,
+// with state 1.
+TEST_F(CommitWithTagd, ARollbackToTheEarlierTagSetRestoresItsGeneration) {
+    const conf::Files first{{"system.yaml", std::string(conf::SYSTEM)}};
+    ASSERT_EQ(stage_and_commit(first, true, "ana: first"), EXIT_OK) << said();
+    ASSERT_TRUE(test::tagd::receives(tagd().listener, "READY=1"));
+    const confstore::Version one = active();
+    const std::string faster =
+        std::string(conf::SYSTEM) + "data_plane: { heartbeat_check_ms: 200 }\n";
+    ASSERT_EQ(stage_and_commit({{"system.yaml", faster}}, true, "ana: faster"),
+              EXIT_OK)
+        << said();
+    ASSERT_NE(active().meta.config_hash, one.meta.config_hash);
+
+    ASSERT_EQ(rollback(std::nullopt, "ana: roll back", /*json=*/true), EXIT_OK)
+        << said();
+    EXPECT_NE(said().find(R"("outcome":"applied")"), std::string::npos)
+        << said();
+    EXPECT_NE(said().find(R"("kind":"restart")"), std::string::npos) << said();
+    const confstore::Version three = active();
+    EXPECT_EQ(three.number, 3U);
+    EXPECT_EQ(three.meta.config_hash, one.meta.config_hash);
+    EXPECT_EQ(three.meta.config_id, one.meta.config_id);
+    EXPECT_EQ(tree_at(store() / "versions" / "3" / "tree"),
+              tree_at(store() / "versions" / "1" / "tree"));
+    const std::uint64_t three_id =
+        confcommit::config_id_tag(three.meta.config_id).value_or(0);
+    ASSERT_NE(three_id, 0U);
+    EXPECT_EQ(real_tagd().report().config_id, three_id);
+    EXPECT_EQ(real_tagd().report().config_state, confcommit::STATE_APPLIED);
+    std::error_code error;
+    EXPECT_EQ(fs::read_symlink(real_tagd().base() / "current", error).string(),
+              "gen-3");
+}
+
+// A system.yaml with an unknown key inside the `time:` mapping of line 2,
+// so that the column is not 1, and the place a diagnostic gives for it,
+// `system.yaml:<line>:<column>: error CF-201: `, taken from the text.
+struct MisplacedKey {
+    std::string text;
+    std::string place;
+};
+
+MisplacedKey unknown_key_in_system() {
+    MisplacedKey bad{.text = std::string(conf::SYSTEM), .place = {}};
+    constexpr std::string_view SYNC = "sync: { mode: none }";
+    const std::size_t sync_at = bad.text.find(SYNC);
+    if (sync_at == std::string::npos) {
+        return bad;  // the place stays empty: the test fails
+    }
+    bad.text.insert(sync_at + SYNC.size(), ", bogus_key: 1");
+    const std::size_t key = bad.text.find("bogus_key");
+    std::size_t line = 1;
+    std::size_t line_start = 0;
+    for (std::size_t i = 0; i < key; ++i) {
+        if (bad.text[i] == '\n') {
+            ++line;
+            line_start = i + 1;
+        }
+    }
+    bad.place = "system.yaml:" + std::to_string(line) + ":" +
+                std::to_string(key - line_start + 1) + ": error CF-201: ";
+    return bad;
+}
+
+// #102's acceptance, "invalid configuration is rejected with its file and
+// line, and the running configuration is unchanged", end to end with a
+// real scada-tagd: a tree with an unknown key on line 2, column 50 of
+// system.yaml, committed over a running version, is refused with that
+// place, commits nothing, and leaves `active`, scada-tagd's generation and
+// its report as they were.
+TEST_F(CommitWithTagd,
+       AnInvalidTreeIsRejectedWithItsFileAndLineAndChangesNothing) {
+    const conf::Files first{{"system.yaml", std::string(conf::SYSTEM)}};
+    ASSERT_EQ(stage_and_commit(first, true, "ana: first"), EXIT_OK) << said();
+    ASSERT_TRUE(test::tagd::receives(tagd().listener, "READY=1"));
+    const confstore::Version one = active();
+
+    const MisplacedKey bad = unknown_key_in_system();
+    ASSERT_EQ(bad.place, "system.yaml:2:50: error CF-201: ") << bad.text;
+    EXPECT_EQ(stage_and_commit({{"system.yaml", bad.text}}, true, "ana: bad"),
+              EXIT_FAILED)
+        << said();
+    EXPECT_NE(said().find(bad.place + "unknown key \"bogus_key\""),
+              std::string::npos)
+        << said();
+    EXPECT_NE(said().find("nothing was committed"), std::string::npos)
+        << said();
+    EXPECT_TRUE(still_running(one));
 }
 
 // A tag set the running scada-tagd refuses (it names another user for
@@ -1991,6 +2134,300 @@ TEST_F(BootWithTagd, ATagSetRefusedAtBootIsSwitchedBackFromTheRealRecord) {
     EXPECT_EQ(tagd().report().config_id,
               confcommit::config_id_tag(active().meta.config_id));
     EXPECT_EQ(tagd().report().config_state, confcommit::STATE_APPLIED);
+}
+
+// Tag database conformance test 21 end to end (decision D-266): a commit
+// that changes the tag set, through the real commit and its observer, with
+// the real scada-tagd following the store (D-228) and a real driver of two
+// channels. scada-drv-test runs as the Modbus driver's process on the
+// Modbus tree: its test protocol takes this subset of the Modbus
+// addresses (D-185). The 5 s are the product's own measures: the
+// observer's against `data_plane.generation_change_limit` (`applied`, not
+// `late`), and the driver's DURATION_MS from its RETIRING. Every wait is on
+// a condition with a time limit.
+using test::ChildProcess;
+
+class EndToEndChange : public CommitProcess {
+protected:
+    // The uid the driver runs as, in scada-tagd's group.
+    static constexpr std::uint32_t DRIVER_USER = 65532;
+    // The value each simulator holds in holding register 1 of unit 1.
+    static constexpr std::uint16_t SIM_VALUE = 1234;
+    // The driver's process in the tag set.
+    static constexpr std::string_view DRIVER = "drv-modbus";
+
+    void SetUp() override {
+        // Validation gives each service a uid of its own (CF-1005): the
+        // driver and scada-tagd run as two users, which needs root.
+        ASSERT_EQ(::geteuid(), 0U) << "run with sudo ctest --preset root";
+        CommitProcess::SetUp();
+        ASSERT_TRUE(tagd_.prepare(context(), store()));
+        tagd_.set_user(context(), "scada-" + std::string(DRIVER), DRIVER_USER);
+        tagd_.observe_with(context());
+        ASSERT_TRUE(tagd_.start());
+        ASSERT_TRUE(
+            test::tagd::logs(tagd_.running(), "no active configuration"));
+        ASSERT_TRUE(start_sim());
+        ASSERT_TRUE(start_sim());
+    }
+
+    // One simulator more, serving SIM_VALUE; it has said its port.
+    ::testing::AssertionResult start_sim() {
+        std::optional<ChildProcess> sim =
+            ChildProcess::start(test::tagd::command_from(
+                "SCADA_DRIVER_TEST_SIM_COMMAND",
+                {"--tcp", "--map", "1", "3", "0", "3", "--set", "1", "3", "1",
+                 std::to_string(SIM_VALUE)}));
+        if (!sim) {
+            return ::testing::AssertionFailure()
+                   << "the simulator did not start";
+        }
+        if (!sim->wait_for_output(
+                [](std::string_view out) {
+                    return out.find('\n') != std::string_view::npos;
+                },
+                test::tagd::WAIT_LIMIT)) {
+            return ::testing::AssertionFailure()
+                   << "no port from the simulator";
+        }
+        sims_.push_back(std::move(*sim));
+        return ::testing::AssertionSuccess();
+    }
+
+    void TearDown() override {
+        if (driver_.has_value()) {
+            static_cast<void>(driver_->send_signal(SIGKILL));
+        }
+        for (ChildProcess& sim : sims_) {
+            static_cast<void>(sim.send_signal(SIGKILL));
+        }
+        tagd_.stop();
+        CommitProcess::TearDown();
+    }
+
+    // The tree: two Modbus TCP channels of one meter each, whose point
+    // `flow` is retained (the test checker stands for the protocol's check
+    // mode and accepts channels named `accept_...`); `extra` adds a manual tag,
+    // which changes the tag set. The hosts are documentation addresses: the
+    // driver is pointed at the simulators by --endpoint.
+    static conf::Files tree(bool extra) {
+        std::string tags =
+            "tags:\n"
+            "  - { name: ps1.sp, type: manual, value_type: float64, area: ps1 "
+            "}\n";
+        if (extra) {
+            tags +=
+                "  - { name: ps1.extra, type: manual, value_type: bool, area: "
+                "ps1 }\n";
+        }
+        const auto channel = [](std::string_view name, std::string_view host,
+                                std::string_view device) {
+            return "channel:\n  name: " + std::string(name) +
+                   "\n  type: tcp\n  host: " + std::string(host) +
+                   "\n  poll_groups:\n    fast: { period: 200ms, priority: 1 "
+                   "}\ndevices:\n  - { name: " +
+                   std::string(device) + ", template: meter_t, unit_id: 1 }\n";
+        };
+        return {
+            {"system.yaml",
+             "unit: { id: site-0042, name: Test unit }\n"
+             "time: { timezone: Etc/UTC, sync: { mode: none } }\n"},
+            {"areas.yaml", "areas:\n  ps1: { description: Station }\n"},
+            {"templates/meter_t.yaml",
+             "template: meter_t\nprotocol: modbus\npoints:\n"
+             "  - { name: flow, address: { table: holding, register: 1, type: "
+             "uint16 }, poll_group: fast, retain: true }\n"},
+            {"drivers/modbus/accept_a.yaml",
+             channel("accept_a", "192.0.2.10", "ps1.m1")},
+            {"drivers/modbus/accept_b.yaml",
+             channel("accept_b", "192.0.2.11", "ps1.m2")},
+            {"tags/site.yaml", tags},
+        };
+    }
+
+    // scada-drv-test as the Modbus driver's process, its channels at the
+    // simulators, as DRIVER_USER in scada-tagd's group.
+    ::testing::AssertionResult start_driver() {
+        std::vector<std::string> args{
+            "--store",      store().string(),
+            "--process",    std::string(DRIVER),
+            "--base-dir",   tagd_.base().string(),
+            "--retain-dir", tagd_.retain().string(),
+            "--tagd-uid",   std::to_string(tagd_.uid())};
+        for (std::size_t i = 0; i < sims_.size(); ++i) {
+            args.insert(
+                args.end(),
+                {"--endpoint", std::string(i == 0 ? "accept_a" : "accept_b"),
+                 "tcp", "127.0.0.1", std::to_string(port_of(sims_[i]))});
+        }
+        // As DRIVER_USER, which may not reach the build tree.
+        const std::optional<std::vector<std::string>> command =
+            test::tagd::with_copies_in(
+                real_tagd().base().parent_path() / "bin",
+                test::tagd::command_from("SCADA_DRV_AS_USER_COMMAND", args));
+        if (!command.has_value()) {
+            return ::testing::AssertionFailure() << "the driver was not copied";
+        }
+        std::optional<ChildProcess> driver = ChildProcess::start(*command);
+        if (!driver.has_value()) {
+            return ::testing::AssertionFailure() << "the driver did not start";
+        }
+        driver_.emplace(std::move(*driver));
+        return ::testing::AssertionSuccess();
+    }
+
+    static std::uint16_t port_of(const ChildProcess& sim) {
+        std::istringstream text(sim.out());
+        std::string word;
+        std::uint16_t port = 0;
+        text >> word >> port;
+        return word == "tcp" ? port : 0;
+    }
+
+    // The driver has logged `line` `times` times.
+    ::testing::AssertionResult driver_logs(std::string_view line,
+                                           std::size_t times = 1) {
+        if (driver().wait_for_error(
+                [&](std::string_view err) {
+                    std::size_t count = 0;
+                    for (std::size_t at = err.find(line);
+                         at != std::string_view::npos;
+                         at = err.find(line, at + line.size())) {
+                        ++count;
+                    }
+                    return count >= times;
+                },
+                test::tagd::WAIT_LIMIT)) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure() << "fewer than " << times << " "
+                                             << line << ": " << driver().err();
+    }
+
+    [[nodiscard]] ChildProcess& driver() {
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): only after start_driver() succeeded
+        return *driver_;
+    }
+    [[nodiscard]] RealTagd& real_tagd() { return tagd_; }
+
+    // `process`'s report, as the observer reads it.
+    [[nodiscard]] confcommit::ProcessReading report_of(
+        std::string_view process) const {
+        confcommit::TagReportSource source(
+            {.base_dir = tagd_.base().string(), .tagd_uid = tagd_.uid()});
+        return source.read(std::string(process));
+    }
+
+private:
+    RealTagd tagd_;
+    std::vector<ChildProcess> sims_;
+    std::optional<ChildProcess> driver_;
+};
+
+// The value of `key` in the `index`th line of `text` that holds `marker`
+// (0 for the first), written `KEY="value"` or `"key":value`; an empty
+// string if there is no such line or key.
+std::string value_in(std::string_view text, std::string_view marker,
+                     std::size_t index, std::string_view key) {
+    std::size_t found_at = 0;
+    for (std::size_t seen = 0;; ++seen) {
+        found_at = text.find(marker, found_at);
+        if (found_at == std::string_view::npos) {
+            return {};
+        }
+        if (seen == index) {
+            break;
+        }
+        found_at += marker.size();
+    }
+    const std::size_t begin = text.rfind('\n', found_at);
+    const std::size_t end = text.find('\n', found_at);
+    const std::size_t from_line =
+        begin == std::string_view::npos ? 0 : begin + 1;
+    const std::string_view line = text.substr(
+        from_line, end == std::string_view::npos ? std::string_view::npos
+                                                 : end - from_line);
+    for (const std::string& form :
+         {std::string(key) + "=\"", "\"" + std::string(key) + "\":"}) {
+        const std::size_t found = line.find(form);
+        if (found == std::string_view::npos) {
+            continue;
+        }
+        const std::size_t from = found + form.size();
+        std::size_t stop = from;
+        while (stop < line.size() && line[stop] != '"' && line[stop] != ',' &&
+               line[stop] != '}') {
+            ++stop;
+        }
+        return std::string(line.substr(from, stop - from));
+    }
+    return {};
+}
+
+TEST_F(EndToEndChange, Conformance21ACommitOfANewTagSetCompletesWithin5s) {
+    constexpr std::uint64_t LIMIT_MS = 5000;
+    constexpr std::string_view RETAINED = R"(MESSAGE_ID="driver-retained")";
+    ASSERT_TRUE(start_driver());
+    ASSERT_EQ(stage_and_commit(tree(false), true, "ana: first", /*json=*/true),
+              EXIT_OK)
+        << said() << driver().err();
+    ASSERT_NE(said().find(R"("outcome":"applied")"), std::string::npos)
+        << said() << driver().err();
+    // Ready once it built the generation of the first `active`.
+    ASSERT_TRUE(
+        test::tagd::receives(real_tagd().running().listener, "READY=1"));
+    ASSERT_TRUE(driver_logs(R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(driver_logs(RETAINED));
+    const std::string first_hash = active().meta.config_hash;
+
+    ASSERT_EQ(stage_and_commit(tree(true), true, "ana: extra", /*json=*/true),
+              EXIT_OK)
+        << said() << driver().err();
+    EXPECT_NE(active().meta.config_hash, first_hash);
+    EXPECT_NE(said().find(R"("kind":"restart")"), std::string::npos) << said();
+    // (i) the observer's measure, from the rename of `active` (G5).
+    EXPECT_NE(said().find(R"("outcome":"applied")"), std::string::npos)
+        << said() << driver().err();
+    const std::string elapsed = value_in(said(), "elapsed_ms", 0, "elapsed_ms");
+    ASSERT_FALSE(elapsed.empty()) << said();
+    EXPECT_LE(std::stoull(elapsed), LIMIT_MS);
+    // (ii) the driver's measure, from its RETIRING.
+    constexpr std::string_view CHANGED =
+        R"(MESSAGE_ID="driver-generation-changed")";
+    ASSERT_TRUE(driver_logs(CHANGED));
+    const std::string took =
+        value_in(driver().err(), CHANGED, 0, "DURATION_MS");
+    ASSERT_FALSE(took.empty()) << driver().err();
+    EXPECT_LE(std::stoull(took), LIMIT_MS);
+    std::cout << "commit elapsed_ms=" << elapsed
+              << " driver DURATION_MS=" << took << " limit_ms=" << LIMIT_MS
+              << "\n";
+    RecordProperty("commit_elapsed_ms", elapsed);
+    RecordProperty("driver_duration_ms", took);
+    // (iii) every process of the new generation reports the new config_id
+    // with state 1, and `current` names the new generation.
+    const std::uint64_t new_id =
+        confcommit::config_id_tag(active().meta.config_id).value_or(0);
+    ASSERT_NE(new_id, 0U);
+    EXPECT_EQ(real_tagd().report().config_id, new_id);
+    EXPECT_EQ(real_tagd().report().config_state, confcommit::STATE_APPLIED);
+    EXPECT_EQ(report_of(DRIVER).config_id, new_id);
+    EXPECT_EQ(report_of(DRIVER).config_state, confcommit::STATE_APPLIED);
+    std::error_code error;
+    EXPECT_EQ(fs::read_symlink(real_tagd().base() / "current", error).string(),
+              "gen-2");
+    // (iv) the attach to the new generation restored the retained values
+    // of the one left, none by a FINAL wait that ran out.
+    ASSERT_TRUE(driver_logs(RETAINED, 2));
+    const std::string restored =
+        value_in(driver().err(), RETAINED, 1, "VALUES_RESTORED");
+    EXPECT_FALSE(restored.empty()) << driver().err();
+    EXPECT_NE(restored, "0") << driver().err();
+    EXPECT_EQ(value_in(driver().err(), RETAINED, 1, "FINAL_WAITS_EXPIRED"),
+              "0");
+    // (v) scada-tagd removes the generation left.
+    EXPECT_TRUE(
+        test::tagd::logs(real_tagd().running(), "retired generation removed"));
 }
 
 }  // namespace

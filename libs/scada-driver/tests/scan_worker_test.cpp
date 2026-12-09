@@ -17,6 +17,7 @@
 #include "scada/driver/realtime_thread.h"
 #include "scada/driver/sample_processing.h"
 #include "scan_engine.h"
+#include "scan_hosts.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
@@ -109,7 +110,8 @@ protected:
         const std::array<ScanChannel, 1> channels{
             ScanChannel{.compiled = &config_.channels.at(0),
                         .state = state_.get(),
-                        .tags = &tags_}};
+                        .tags = &tags_,
+                        .host = &test::no_control()}};
         auto made = ScanEngine::create(hal_, channels, clock_);
         ASSERT_TRUE(made.ok());
         engine_ = std::move(made).value();

@@ -18,6 +18,7 @@
 #include "scada/confstore/store.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/zone_table.h"
 
@@ -144,6 +145,11 @@ struct FileCompile {
 [[nodiscard]] FileCompile compile_file(
     std::unique_ptr<conf::ExpandedConfig> file, const FrameProtocol& protocol,
     const ZoneSource& zones) noexcept;
+// As above, with a HAL's binding keys (`scada-io` and its stop step;
+// D-251, D-274).
+[[nodiscard]] FileCompile compile_file(
+    std::unique_ptr<conf::ExpandedConfig> file, const Hal& hal,
+    const ZoneSource& zones) noexcept;
 
 // Loads the configuration of `process` for the generation whose header
 // carries `config_hash`: the version of that generation (13.5, through
@@ -158,6 +164,12 @@ struct FileCompile {
                                      std::string_view process,
                                      std::string_view config_hash,
                                      const FrameProtocol& protocol,
+                                     const ZoneSource& zones) noexcept;
+// As above, compiled with a HAL (D-274).
+[[nodiscard]] Loaded load_generation(const confstore::Store& store,
+                                     std::string_view process,
+                                     std::string_view config_hash,
+                                     const Hal& hal,
                                      const ZoneSource& zones) noexcept;
 
 // A version's expanded file, held open so that it can be loaded again
@@ -180,12 +192,26 @@ struct HeldFile {
     const confstore::Store& store, confstore::VersionNumber number,
     std::string_view process);
 
+// Opens the version `active` names once and, from that one open, holds
+// its `expanded/<process>.json` as `hold_version_file` does: nothing when
+// that version has no file of the process (no channel), so that `active`
+// moving between the look and the hold cannot mix two versions (the
+// systems review of PR 361). The store's errors; DATA_CORRUPT when
+// something other than a regular file is at the file's path. May throw
+// std::bad_alloc.
+[[nodiscard]] Result<std::optional<HeldFile>> hold_active_file(
+    const confstore::Store& store, std::string_view process);
+
 // Loads the configuration from `held` as `load_generation` loads the file
 // it opens: read whole from offset 0, its `config_id` and `config_hash`
 // checked against the version's, compiled. The descriptor stays open, so
 // the same file can be loaded again. Never throws.
 [[nodiscard]] Loaded load_held(const HeldFile& held, std::string_view process,
                                const FrameProtocol& protocol,
+                               const ZoneSource& zones) noexcept;
+// As above, compiled with a HAL (D-274).
+[[nodiscard]] Loaded load_held(const HeldFile& held, std::string_view process,
+                               const Hal& hal,
                                const ZoneSource& zones) noexcept;
 
 // Whether the version `active` names holds `expanded/<process>.json`: a
@@ -274,6 +300,8 @@ struct OutputShutdown {
     // CompiledOutput::held: the protocol cannot write the output, so no
     // fail-safe write of it can be carried out (D-258).
     HeldReason held;
+    // CompiledOutput::local.
+    bool local = false;
 };
 
 // Every output of `config`, in the order of its channels and devices.
@@ -323,6 +351,9 @@ inline constexpr std::size_t MAX_ERROR_PARTS = 8;
 // rules of R-22 (DI 8.13 interim).
 inline constexpr std::string_view RULE_PROTOCOL = "protocol";
 inline constexpr std::string_view RULE_ON_SHUTDOWN = "on_shutdown";
+// A local output's only: an action its HAL compile left not compiled
+// (D-274).
+inline constexpr std::string_view RULE_ON_CONTROL_LOSS = "on_control_loss";
 inline constexpr std::string_view RULE_ON_GENERATION_CHANGE =
     "on_generation_change";
 inline constexpr std::string_view RULE_REFRESH = "refresh";

@@ -740,13 +740,16 @@ struct R22Outcomes {
 };
 
 // `held`: the protocol's reason (CompiledOutput::held; DI 0.15, D-258).
-R22Outcomes r22_outcomes(const OutputFailSafe& fail_safe,
-                         HeldReason held = {}) {
+// `local`: a local output's (CompiledOutput::local; D-274).
+R22Outcomes r22_outcomes(const OutputFailSafe& fail_safe, HeldReason held = {},
+                         bool local = false) {
     Rig rig;
     rig.breaker_cmd.fail_safe = fail_safe;
     rig.setpoint.fail_safe = fail_safe;
     rig.breaker_cmd.held = held;
     rig.setpoint.held = held;
+    rig.breaker_cmd.local = local;
+    rig.setpoint.local = local;
     R22Outcomes outcomes{
         .direct = check_request(direct_float(1.0), rig.target(rig.setpoint),
                                 rig.reads, NOW),
@@ -770,6 +773,13 @@ OutputFailSafe holding_but(void (*change)(OutputFailSafe&)) {
 bool refused_by_r22(const CheckOutcome& outcome) {
     return outcome.answer == rejected(Reason::NOT_SUPPORTED) &&
            !outcome.order && !outcome.select;
+}
+
+// DIRECT, SELECT and OPERATE all refused by R-22.
+void expect_all_refused(const R22Outcomes& outcomes) {
+    EXPECT_TRUE(refused_by_r22(outcomes.direct));
+    EXPECT_TRUE(refused_by_r22(outcomes.select));
+    EXPECT_TRUE(refused_by_r22(outcomes.operate));
 }
 
 TEST(CommandCheck, Check3R22RefusesWritesAndSelectionsOnOutputsItHolds) {
@@ -808,6 +818,56 @@ TEST(CommandCheck, Check3R22LeavesOutputsThatHoldOnStopAndGeneration) {
         EXPECT_TRUE(outcomes.select.select);
         EXPECT_TRUE(outcomes.operate.order);
     }
+}
+
+// A local output's on_shutdown, on_control_loss and on_generation_change
+// are carried out by the scan engine and the stop (D-272, D-254), so R-22
+// no longer refuses its commands for them (the SCADA review of the 287-d
+// plan, D; D-274).
+TEST(CommandCheck, Check3R22TakesCommandsOnALocalOutputWhoseActionsAreCarried) {
+    OutputFailSafe all = test::HOLD_FAIL_SAFE;
+    all.on_shutdown = FailSafeAction::SAFE;
+    all.on_control_loss = FailSafeAction::RELEASE;
+    all.on_generation_change = FailSafeAction::SAFE;
+    for (const OutputFailSafe& taking : {
+             all,
+             holding_but([](OutputFailSafe& data) {
+                 data.on_shutdown = FailSafeAction::RELEASE;
+             }),
+             holding_but([](OutputFailSafe& data) {
+                 data.on_generation_change = FailSafeAction::SAFE;
+             }),
+             test::HOLD_FAIL_SAFE,
+         }) {
+        const R22Outcomes outcomes = r22_outcomes(taking, {}, true);
+        EXPECT_TRUE(outcomes.direct.order);
+        EXPECT_TRUE(outcomes.select.select);
+        EXPECT_TRUE(outcomes.operate.order);
+    }
+}
+
+// Still refused on a local output: a `refresh` (8.12 is not carried out),
+// any action not compiled (fail closed), and an output its backend holds
+// (W1). The same actions on a remote output stay refused (the first test).
+TEST(CommandCheck, Check3R22StillRefusesALocalOutputWithRefreshOrNoData) {
+    for (const OutputFailSafe& held : {
+             holding_but(
+                 [](OutputFailSafe& data) { data.refresh_ns = SECOND; }),
+             holding_but([](OutputFailSafe& data) {
+                 data.on_shutdown = FailSafeAction::NOT_COMPILED;
+             }),
+             holding_but([](OutputFailSafe& data) {
+                 data.on_control_loss = FailSafeAction::NOT_COMPILED;
+             }),
+             holding_but([](OutputFailSafe& data) {
+                 data.on_generation_change = FailSafeAction::NOT_COMPILED;
+             }),
+             OutputFailSafe{},  // not compiled
+         }) {
+        expect_all_refused(r22_outcomes(held, {}, true));
+    }
+    expect_all_refused(r22_outcomes(
+        test::HOLD_FAIL_SAFE, HeldReason("the backend cannot write it"), true));
 }
 
 // R-22 leaves CANCEL to its own rules (with no selection possible, OK

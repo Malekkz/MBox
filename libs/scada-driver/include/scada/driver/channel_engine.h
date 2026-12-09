@@ -72,6 +72,14 @@ public:
     SCADA_RT virtual void device_state(std::uint32_t device,
                                        DeviceStatus state) noexcept = 0;
 
+    // `<output>.failsafe` (DI 8.13.3, CS 12.5) of output `output` of
+    // `device` now reads `state`: 0 NONE, 1 APPLIED, 2 PENDING, 3 FAILED.
+    // Written by the thread that writes the output's target, within a
+    // delivery. A sink without the tag ignores it (D-272).
+    SCADA_RT virtual void fail_safe_state(std::uint32_t /*device*/,
+                                          std::uint32_t /*output*/,
+                                          std::int64_t /*state*/) noexcept {}
+
     // The writes between these two calls are the samples of one delivery,
     // in order (DI 5.3): several samples of one point there are that many
     // writes and change entries (conformance test 6; #293, D-237). An

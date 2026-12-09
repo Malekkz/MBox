@@ -2,6 +2,7 @@
 
 #include "start_wait.h"
 
+#include "scada/common/log.h"
 #include "scada/tag/scada_tag.h"
 
 #include <algorithm>
@@ -40,6 +41,13 @@ AttachVerdict attach_verdict(int code, int error_number) noexcept {
         default:
             return AttachVerdict::FAULT;
     }
+}
+
+LogLevel retained_log_level(const scada_retain_status_t& status) noexcept {
+    return status.final_waits_expired > 0 || status.files_rejected > 0 ||
+                   status.directory_unusable > 0
+               ? LogLevel::WARNING
+               : LogLevel::INFO;
 }
 
 }  // namespace scada::driver::detail

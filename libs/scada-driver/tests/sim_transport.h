@@ -223,6 +223,35 @@ public:
                                DeviceStatus state) noexcept override {
         states_.emplace_back(device, state);
     }
+    // Every `<output>.failsafe` write, in order.
+    struct FailSafeWritten {
+        std::uint32_t device = 0;
+        std::uint32_t output = 0;
+        std::int64_t state = 0;
+        bool in_delivery = false;
+    };
+    SCADA_RT void fail_safe_state(std::uint32_t device, std::uint32_t output,
+                                  std::int64_t state) noexcept override {
+        fail_safe_.push_back(FailSafeWritten{.device = device,
+                                             .output = output,
+                                             .state = state,
+                                             .in_delivery = delivering_});
+    }
+    [[nodiscard]] const std::vector<FailSafeWritten>& fail_safe_writes()
+        const noexcept {
+        return fail_safe_;
+    }
+    // The last `<output>.failsafe` written for the output; -1 for none.
+    [[nodiscard]] std::int64_t fail_safe(std::uint32_t device,
+                                         std::uint32_t output) const {
+        std::int64_t last = -1;
+        for (const FailSafeWritten& written : fail_safe_) {
+            if (written.device == device && written.output == output) {
+                last = written.state;
+            }
+        }
+        return last;
+    }
     SCADA_RT void delivery_begins() noexcept override {
         nested_ = nested_ || delivering_;
         delivering_ = true;
@@ -284,6 +313,7 @@ public:
     }
 
 private:
+    std::vector<FailSafeWritten> fail_safe_;
     std::map<std::pair<std::uint32_t, std::uint32_t>, Written> points_;
     std::vector<std::pair<std::uint32_t, DeviceStatus>> states_;
     std::vector<ChannelLink> links_;

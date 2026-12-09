@@ -24,6 +24,8 @@
 
 #include <fcntl.h>
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -430,6 +432,17 @@ Status RetainKeeper::watch_current(int dir_fd, std::uint64_t generation,
     watched->identity = {generation,
                          watched->header->contents().created_time_ns};
     watched->peers = std::make_unique<PeerRegions>(watched->header->contents());
+    // Decision D-269 (#344): the look for moved values and the removal of
+    // gone owners' files are once per current generation, not per keeper.
+    // After a change while running (D-228) the new generation's owners
+    // differ; a look made for the old one would let the removal run
+    // without the adoption it must follow (D-59).
+    if (current_ == nullptr || current_->generation != generation) {
+        moved_values_adopted_ = false;
+        gone_owners_removed_ = false;
+        adoption_reported_ = false;
+        next_adoption_mono_ns_ = 0;
+    }
     current_ = std::move(watched);
     describe(*current_, false, monotonic_ns());
     return {};
@@ -466,8 +479,7 @@ std::optional<GenerationState> RetainKeeper::watch_retired(
 
 void RetainKeeper::load_watched(
     const Watched& watched,
-    std::map<std::string, std::vector<std::string>, std::less<>>& own_names,
-    bool own_only) {
+    std::map<std::string, std::vector<std::string>, std::less<>>& own_names) {
     for (const WatchedOwner& owner : watched.owners) {
         std::vector<WantedValue> wanted;
         wanted.reserve(owner.tags.size());
@@ -479,7 +491,7 @@ void RetainKeeper::load_watched(
         OwnerState& state = states_[owner.name];
         for (std::size_t i = 0; i < loaded.values.size(); ++i) {
             const std::optional<RetainedValue>& value = loaded.values[i];
-            if (value.has_value() && (!own_only || loaded.sources.at(i).own) &&
+            if (value.has_value() && loaded.sources.at(i).own &&
                 state.values.try_emplace(value->name, *value).second) {
                 // Not written by the owner in this life of scada-tagd: the
                 // file keeps the stamp it came with (decision D-59).
@@ -518,16 +530,16 @@ void RetainKeeper::load() {
         return;
     }
     std::map<std::string, std::vector<std::string>, std::less<>> own_names;
-    // Decision D-59: for the current generation the own files only. A value
-    // of a tag that moved is in a file of its former owner, which a retired
-    // generation may still replace with a FINAL one; it is taken once no
-    // generation is retired (`adopt_moved_values`), or by the owner's
-    // restore at attach.
+    // Decisions D-59 and D-269: the own files only, for the current and
+    // the retired generations alike. A value of a tag that moved is in a
+    // file of its former owner, which a retired generation may still replace
+    // with a FINAL one; it is taken once no generation is retired
+    // (`adopt_moved_values`), or by the owner's restore at attach.
     if (current_ != nullptr) {
-        load_watched(*current_, own_names, true);
+        load_watched(*current_, own_names);
     }
     for (const std::unique_ptr<Watched>& watched : retired_) {
-        load_watched(*watched, own_names, false);
+        load_watched(*watched, own_names);
     }
     for (auto& [name, state] : states_) {
         // A value found only in another owner's file, or a name the owner
@@ -728,6 +740,17 @@ void RetainKeeper::read_current() {
             current_->dir_fd, current_->peers->tags_slot(owner.index)));
         static_cast<void>(read_owner(*current_, owner));
     }
+}
+
+bool RetainKeeper::region_made(const Watched& watched,
+                               const WatchedOwner& owner) noexcept {
+    // A tags region, once made, stays until the generation is removed: the
+    // sweep removes only entries of a wrong owner, in the current
+    // generation, and an owner replaces a stale region of its own name only
+    // when it attaches to the current one (decision D-269).
+    struct stat info {};
+    return ::fstatat(watched.dir_fd, tags_region_name(owner.name).c_str(),
+                     &info, AT_SYMLINK_NOFOLLOW) == 0;
 }
 
 bool RetainKeeper::current_has_region(const std::string& name) {
@@ -1079,6 +1102,22 @@ bool RetainKeeper::has_left(Watched& watched, const WatchedOwner& owner,
                                  now_mono_ns) == DownReason::NOT_RUNNING;
 }
 
+bool RetainKeeper::nothing_from(int base_fd, const Watched& watched,
+                                const WatchedOwner& owner, bool left,
+                                bool timed_out,
+                                std::int64_t now_mono_ns) const {
+    // A newer generation holds newer values: nothing from this one. Also at
+    // the timeout, while the owner hangs here (decision D-59, point 6).
+    if ((left || timed_out) && newer_region_exists(base_fd, watched.generation,
+                                                   owner.name, now_mono_ns)) {
+        return true;
+    }
+    // Decision D-269: an owner that never attached in this generation held
+    // nothing here; a FINAL file from it would claim this generation's
+    // values and cut newer ones elsewhere.
+    return left && !region_made(watched, owner);
+}
+
 void RetainKeeper::finish(int base_fd, Watched& watched,
                           std::int64_t now_mono_ns) {
     const bool timed_out =
@@ -1108,12 +1147,8 @@ void RetainKeeper::finish(int base_fd, Watched& watched,
             continue;
         }
         const bool left = has_left(watched, owner, now_mono_ns);
-        if ((left || timed_out) &&
-            newer_region_exists(base_fd, watched.generation, owner.name,
-                                now_mono_ns)) {
-            // A newer generation holds newer values: nothing from this one.
-            // Also at the timeout, while the owner hangs here (decision
-            // D-59, point 6).
+        if (nothing_from(base_fd, watched, owner, left, timed_out,
+                         now_mono_ns)) {
             owner.done = true;
         } else if (left) {
             static_cast<void>(read_owner(watched, owner));
@@ -1307,11 +1342,13 @@ void RetainKeeper::finish_now(int base_fd, std::uint64_t generation,
         return;
     }
     std::map<std::string, std::vector<std::string>, std::less<>> ignored;
-    load_watched(*watched, ignored, false);
+    load_watched(*watched, ignored);
     for (const WatchedOwner& owner : watched->owners) {
         // Decision D-45: a newer generation that holds a region of the
         // owner holds newer values; nothing is written from this one.
-        if (newer_region_exists(base_fd, generation, owner.name, now_mono_ns)) {
+        // Decision D-269: nor from one the owner never attached in.
+        if (newer_region_exists(base_fd, generation, owner.name, now_mono_ns) ||
+            !region_made(*watched, owner)) {
             continue;
         }
         static_cast<void>(read_owner(*watched, owner));

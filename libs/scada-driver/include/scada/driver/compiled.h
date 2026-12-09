@@ -230,6 +230,13 @@ struct OutputFailSafe {
     std::optional<OrderChoice> safe{};
     std::optional<OrderChoice> release{};
     // NOLINTEND(readability-redundant-member-init)
+    // What the target's tag shows after an OK write of `safe` or `release`
+    // (8.10; DI 13.5, 0.16): the value an order of the same value would
+    // show (`shown_value`), or for a `{ raw }` pattern the value a read of
+    // that pattern gives (the SCADA review of the 287-c2 plan; D-272).
+    // Meaningful only when the order is set.
+    TagValue safe_shown{};
+    TagValue release_shown{};
     std::int64_t refresh_ns = 0;
     // A local output's `at_start`, compiled by its HAL's
     // `describe_channels` (13.5; D-251).
@@ -313,6 +320,11 @@ struct CompiledOutput {
     // `local_panel.input` tag, and the value that input reads when the
     // panel is in local (`local_panel.active`; CS 7.1; DI 8.2 check 6).
     bool local_blocks_auto = false;
+    // The output is a local one (`scada-io`'s, DI 13): set by the compile
+    // with a HAL for every output, cleared by every other compile, never
+    // from a key or a protocol's `configure`. The fail-safe of a local
+    // output is carried out by the scan engine (8.13; D-272).
+    bool local = false;
     std::string panel_input{};
     bool panel_active = true;
     OutputFailSafe fail_safe{};

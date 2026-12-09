@@ -17,7 +17,10 @@ The library is built in slices. These are the first two:
 | The frame protocol interface and the capabilities | `scada/driver/protocol.h` | 2.2, 2.3, 2.8 |
 | The HAL interface of local I/O, for `scada-io` (D-251; the fail-safe of local outputs follows in #287) | `scada/driver/hal.h` | 13.5 |
 | The SCHED_FIFO request of the scan thread, which never fails hard (D-252); the scan engine and thread themselves are internal (`src/scan_engine.h`, `src/scan_worker.h`) | `scada/driver/realtime_thread.h` | 2.5, 13.1 |
-| The fail-safe state machine of local outputs: control lost, grace, repeats, precedence, journal (D-253); internal until the scan cycle carries it out (287-c2) | `src/fail_safe.h` | 8.13.2 to 8.13.4 |
+| The fail-safe state machine of local outputs: control lost, grace, repeats, precedence, journal (D-253); carried out by the scan cycle, its stop, generation limit and journal for the main thread (D-272), all internal | `src/fail_safe.h`, `src/scan_engine.h`, `src/scan_engine_fail_safe.cpp` | 8.13.2 to 8.13.4, 13.5 |
+| The write budget of fail-safe writes, shared by the scan and command threads without a lock (D-272) | `src/fail_safe_budget.h` | 8.9, 8.13.4 |
+| The open of local channels and their hand-over to the scan thread, and the orderly stop of local outputs, all internal until `scada-io` runs them (D-254, #107) | `src/channel_opener.h`, `src/local_stop.h` | 13.4, 13.5 |
+| The stop step of local outputs and its choice of file, and the fail-safe journal to the log, internal until `scada-io-safe` and `scada-io` run them (D-274, #107) | `src/stop_step.h`, `src/fail_safe_log.h` | 8.13.5, 13.4 |
 | The run-time objects of an exchange: connection state, attempt, sample sink | `scada/driver/exchange.h` | 2.2, 3.1 |
 | The compiled channel, device, point and poll group | `scada/driver/compiled.h` | 3.1, 6.1, 6.4, 6.5 |
 | Block planning of reads | `scada/driver/plan.h` | 6.3, 6.5, 6.6, 5.5 |
@@ -99,6 +102,14 @@ the version store (D-207, amending D-142):
   `generation_change_limit` the late change is logged at WARNING with the
   hold outputs left held: the safe write past the limit (G6) comes with
   phase 5.
+- After every attach (at start and after each generation change) the
+  driver logs once what the attach did with its retained values (TD 12,
+  D-266): `driver-retained` with VALUES_RESTORED, FINAL_WAITS_EXPIRED,
+  FILES_REJECTED, DIRECTORY_UNUSABLE and AGES_UNKNOWN, the counts of
+  `scada_tag_retain_status`. It is at WARNING when FINAL_WAITS_EXPIRED,
+  FILES_REJECTED or DIRECTORY_UNUSABLE is above 0, since values may then be
+  older than the last ones written or missing, and at INFO otherwise. A restored value reads UNCERTAIN
+  with RESTORED until the first poll of its point writes it again.
 - A connection the change did not alter is kept across it (DI 9.2 step 8,
   D-226): same channel name, still enabled, the same reconnect row, and
   idle when its worker stopped (connected, no order sent and answered

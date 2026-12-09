@@ -26,7 +26,7 @@ if(SCADA_SANITIZER STREQUAL "")
   scada_add_test(scada-confctl-validate-test
     KIND integration
     SOURCES validate_process_test.cpp
-    SUITES RollbackPowerCut
+    SUITES RollbackPowerCut EndToEndChange
     DEPENDS scada::confctl scada::confcommit-tag scada::tagd scada::service
       scada::test-support
     ENVIRONMENT
@@ -35,7 +35,12 @@ if(SCADA_SANITIZER STREQUAL "")
       # The real scada-tagd on the commits' store (CommitWithTagd, D-227);
       # as root it runs as a user of its own, 65533.
       "SCADA_TAGD_COMMAND=$<TARGET_FILE:scada-tagd>"
-      "SCADA_TAGD_AS_USER_COMMAND=$<TARGET_FILE:scada-test-as-user>|65533|65533|$<TARGET_FILE:scada-tagd>")
+      "SCADA_TAGD_AS_USER_COMMAND=$<TARGET_FILE:scada-test-as-user>|65533|65533|$<TARGET_FILE:scada-tagd>"
+      # Conformance test 21 end to end (EndToEndChange, D-266): the test
+      # protocol's driver as the Modbus driver's process, at its simulator,
+      # as a user of its own, 65532, in scada-tagd's group.
+      "SCADA_DRV_AS_USER_COMMAND=$<TARGET_FILE:scada-test-as-user>|65532|65533|$<TARGET_FILE:scada-drv-test>"
+      "SCADA_DRIVER_TEST_SIM_COMMAND=$<TARGET_FILE:scada-driver-test-sim>")
   # The shared trees of libscada-conf's tests, and tag_set_builder.h they
   # reach; commit_fixture.h, the file operations that stop as a power cut
   # would.
@@ -49,8 +54,15 @@ if(SCADA_SANITIZER STREQUAL "")
     "SCADA_CONFCTL_INITIAL_TREE_SOURCE=\"${PROJECT_SOURCE_DIR}/deploy/initial-tree\""
     "SCADA_CONFCTL_SYSUSERS_FILE=\"${PROJECT_SOURCE_DIR}/deploy/sysusers.d/scada-processes.conf\"")
   add_dependencies(scada-confctl-validate-test scada-conf
-    scada-conf-test-checker scada-tagd scada-test-as-user)
+    scada-conf-test-checker scada-tagd scada-test-as-user scada-drv-test
+    scada-driver-test-sim)
+  # Conformance test 21 end to end needs a uid per service (CF-1005), so
+  # scada-tagd and the driver run as users of their own: as root only
+  # (sudo ctest --preset root, on both architectures; D-266).
+  set_tests_properties(scada-confctl-validate-test.EndToEndChange
+    PROPERTIES LABELS root)
   set_tests_properties(scada-confctl-validate-test.RollbackPowerCut
+    scada-confctl-validate-test.EndToEndChange
     scada-confctl-validate-test.others
     PROPERTIES RESOURCE_LOCK scada-check-user)
 endif()

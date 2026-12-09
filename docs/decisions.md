@@ -6705,6 +6705,8 @@ Decision:
   - It stops control lost from starting again until rule 1 or 2 has stopped holding. Otherwise the next cycle would undo the request.
   - This holds in the cycle in which control is first lost too: the request is written, the fail-safe write is not (13.5's cycle).
   - It ends only control lost. A stop and a generation change go on.
+  - Only an order actually written counts (the SCADA review of the 287-c2 plan): the scan cycle calls `order_accepted` for an order that passed its checks at execution and is first on its line, and `order_answered` with its HAL result. A result other than OK takes the superseding back, so control lost can start again (D-272).
+  - **Open, for the owner** (the SCADA review of the 287-c2 plan): how long a superseding order holds control lost off. In AUTO the order comes from the controller judged down, so one stale order could hold fail-safe off for as long as it stays dead. Until the ruling, the superseding lasts until rule 1 or 2 stops holding, as above.
 - **Results** (13.5).
   - OK moves to APPLIED, with no repeat.
   - REFUSED and UNKNOWN each count a refusal, and FAILED follows at `failsafe_max_refusals`. Below it, UNKNOWN stays PENDING and is repeated, with the interval doubled up to 60 s; REFUSED is repeated after the interval.
@@ -6753,6 +6755,41 @@ Consequences:
   - a generation limit that keeps `hold`;
   - a first write journalled at every repeat;
   - the mode ignored.
+
+## D-254: The open, the hand-over and the orderly stop of local outputs (#287, slice d1)
+Date: 2026-12-09
+Phase / issue: 2, #287 (slice 287-d1); follows D-252, D-253, D-265 and D-272
+Status: plan approved by the SCADA review with conditions A-2, A-3, Q1, Q2, Q4, C, D and E (the lead's message of 2026-12-09). Review by a person: fail-safe output behaviour, shutdown and restart behaviour, and command handling. Slice d2 (the stop step's library function, R-22's end for local outputs, the journal to the log) never merges before this one.
+
+Context: DI 13.4 and 13.5 set what a local output does at start, at an orderly stop and when its channel cannot be opened. The scan engine of D-252 took a channel's state at create and never another; nothing stopped it in order. Wiring all of it into a running `scada-io` is #107's (#287's scope).
+
+Decision:
+- **The open and the hand-over** (13.5, "a channel open_channel could not open").
+  - `ChannelOpener`, on the main thread, opens each local channel outside the cycle. FAILED is retried at the channel's `reconnect` back-off, doubling from `min` to `max`; ABSENT at `max`, so that a device plugged back in is found again. Each change between not tried, failed, absent and open is logged once (`io-channel-open`), not at every retry.
+  - An opened state goes to the scan thread through a `ChannelSlot`: one release store of the state, then of the status; the scan thread loads it with acquire at the start of the channel's cycle. No lock is shared with the cycle.
+  - At the take-over the scan thread publishes the devices RUNNING and calls `device_returned` on the channel's rows: a fail-safe write still due goes out in that cycle, after `at_start`.
+  - Until then the channel is not read and makes no HAL call. Each of its points, outputs included, is written BAD once per change of the slot's status: COMM_FAIL for failed or not tried, 5.2's ABSENT (no COMM_FAIL) for absent. Its rows stay PENDING.
+  - **Deviation (A-3).** 13.5 says commands to such a channel are refused at check 8. Check 8's list (8.2) does not name CONNECTING, the state its devices are published in, and no listed state fits a channel never opened. Its orders therefore reach the scan thread and are refused there as check 11 refuses a remote order whose connection is down: REJECTED `COMM_FAIL`, nothing sent (D-265). The requester sees the same answer a remote driver's would give. Whether 13.5 should name check 11 instead is the lead's to raise as a DI erratum.
+- **`at_start`** (13.4) is the backend's, in the line request itself. The test HAL models it (`hold` keeps the level found and drives it, `safe` requests the safe level) and gives a held output (W1) no level; CF-642 already refuses an output without one.
+- **The orderly stop** (`LocalStop`, main thread; 13.4, 13.5):
+  1. `begin`: the command thread has been joined first (C), so no order is admitted any more and the limiters are the main thread's. The opener is stopped (E), so no channel opens during the stop. The scan thread is asked to apply `on_shutdown` at its next cycle.
+  2. From that cycle on, every order is ended ABORTED `NOT_STARTED` with nothing sent, hold rows included (A-2). An order written before that cycle was answered in its own cycle, by its HAL result (R-14). The answers are posted inside the scan cycle, so its one wake raises the command thread's eventfd (D-265).
+  3. `step`, at each tick of the main thread, which keeps sending its watchdog notifications between two (E): it serves the write budgets (C; `CommandCore::serve_fail_safe` on the main thread), and reports the stop done once a stop cycle found every row of an opened channel out of PENDING and no state handed over waiting, or once the bound has passed: the smaller of 5 s and what remains of the stop budget, with no key of its own (Q1). It never blocks.
+  4. The main thread stops and joins the scan thread.
+  5. `finish`: each row still PENDING is journalled `NOT_APPLIED` (a new journal event) and logged (`io-failsafe-not-applied`); the stop step repeats its write after the process ends. Each FAILED row is logged (`io-failsafe-stop-failed`). Every opened channel is closed, after its writes (13.5). The journal is drained after the last stop cycle (E).
+  - A channel never opened is not waited for; its rows are journalled `NOT_APPLIED` (its `at_start` never happened either).
+  - **Write limits at the stop (C).** A limited `on_shutdown` write needs its grant as any fail-safe write (D-272); with the command thread joined, the main thread grants it, and a spent budget makes the row FAILED, logged, without waiting for the bound.
+- **End a channel at a reload, a detach or G3** uses the same calls (`set_safe_state` with `on_shutdown`, then `close_channel`); orchestrating it is #107's (Q4).
+
+For #107:
+- The installed unit's stop timeout covers the whole stop: the command thread's stop, the stop cycles (at most 5 s), the joins and the close.
+- The orderly stop and the installed stop step ship together with R-22's end for local outputs (Q2); no runtime flag.
+- The install documentation names 13.4's deployment requirement: a released line keeps its level on the controller, or a hardware pull or watchdog holds it.
+
+Consequences:
+- Tests: `ScanOpenTest` (11: retries and their back-off, the log once per change, a stopped opener, the BAD tags of a channel not open, the refusal of its orders, the take-over, the write still due at it, the close, the hand-over under ThreadSanitizer); `ScanAtStart` (3, test 38's `at_start` rows); `LocalStopTest` (8) and `LocalStopBudgetTest` (2), test 38's framework rows for the orderly stop; `ScanAllocation.TenThousandCyclesWithALateOpenAllocateNothing` and `FullOrderQueue.TheStopWithAFullQueueAllocatesNothing` (conformance test 3).
+- `release` at the stop is the table's (D-253, `FailSafeActions`); the stop tests use `safe` and `hold`, the lines of the test HAL being single bits.
+- Mutants: 21 changes to the open, the take-over, the stop and the opener; 20 fail a test. After the C++ review of PR 360, a 22nd, the channels closed in `begin` before the stop cycles' `set_safe_state`, fails `LocalStopTest.TheStopWritesSafeLeavesHoldThenClosesTheLines`: the test HAL numbers each close and counts a write on a closed state, and the test asks for the safe write before the close and no write after it. The one left is `stop_settled`'s wait for a state handed over and not yet taken over: the opener hands over on the main thread before `begin` requests the stop, and the scan thread reads the request with acquire at the start of a cycle whose take-over step comes first, so no stop cycle can see such a state. The guard stays. A take-over's own call of `device_returned` was dropped as redundant: the rows see the device usable at that cycle's evaluation, and that edge is the return (D-253).
 
 ## D-255: The decode text buffer and the chain text room (#302, DI 0.13)
 
@@ -7225,6 +7262,29 @@ Tests:
   - a wake without an outcome;
   - a retry of the wake after EAGAIN, killed by `AWakeThatMeetsAFullCounterIsNotRetried` (the C++ review of PR 332).
 
+Consequences: a dispatch costs about 2 × 30 minutes of runner time. The output is kept for 90 days as `arenas-<arch>`.
+
+## D-266: Tag database conformance test 21 end to end, and the driver's record of what attach restored (#102, slice 102h)
+
+Date: 2026-12-08
+Phase / issue: 2, #102 (slice 102h); tag database contract 15 (test 21), 11.3, 12; configuration schemas 13.5 (G1 to G6); driver interface contract 11.3; D-213, D-228
+Status: proposed (the plan approved by the lead on 2026-12-08, with rulings Q1 (a), Q2 and (A) below).
+
+Context: #102 asks that a commit with a new tag set completes the generation change within 5 s on both architectures, which is tag database conformance test 21 with real processes. Each part of test 21 already had a test, but by a restart of `scada-tagd` on another `--tag-set`; nothing drove it from a commit through the run-time change of D-228. A real commit writes expanded files for `scada-io` and `scada-drv-modbus` only, and when this slice was planned libscada-drv-modbus built no executable. The real `scada-drv-modbus` (D-257, #338) landed on `main` during this slice; moving the test onto it, with `scada-modbus-sim`, is #345 (the lead's ruling: keep `scada-drv-test` here). A retained tag of a real tree belongs to a driver point (CS 5.2), and the driver's first poll after the attach writes over the restored value, while `scada_tag_retain_status` and `scada_tag_retain_info` answer only the owner.
+
+Decision:
+- **The test.** `EndToEndChange.Conformance21ACommitOfANewTagSetCompletesWithin5s` (in `scada-confctl-validate-test`) runs the real `config commit` with its observer, the real `scada-tagd --store` (D-228), and `scada-drv-test` as the process `drv-modbus` on a Modbus tree: its test protocol takes this subset of the Modbus addresses (D-185). The tree has two TCP channels (`accept_a`, `accept_b`, so that the test checker of stage 7 accepts them), one meter each, whose point `flow` is retained; the hosts are documentation addresses and `--endpoint` points the channels at two `scada-driver-test-sim` processes. The second commit adds a manual tag, which changes the tag set. It asserts: (i) the commit ends `applied`, kind `restart`, and its `elapsed_ms`, which the observer counts from the rename of `active` and judges against `data_plane.generation_change_limit` (G5), is at most 5,000; (ii) the driver's `driver-generation-changed` DURATION_MS, from its RETIRING, is at most 5,000; (iii) `scada-tagd` and the driver report the new `config_id` with `config_state` 1 and `current` names `gen-2`; (iv) the driver's attach to the new generation restored retained values (below), none by a FINAL wait that ran out; (v) `scada-tagd` removes the generation left. Both measures are printed and recorded as test properties, so CI shows the margin. Measured locally on x86-64: 1,104 ms and 1,204 ms by the observer, 385 ms and 424 ms by the driver.
+- **Root.** The full chain runs root-only, CF-1005 is the reason, and each part has non-root coverage. Validation gives each service a uid of its own (CF-1005), so `scada-tagd` (65533) and the driver (65532, in `scada-tagd`'s group) run as two users through `scada-test-as-user`, which needs root. The suite is its own CTest entry with the label `root` and runs in "Test as root (dev)" on both architectures. The parts of test 21 also run without root: the run-time change with a reattach (`TagdStore.AnotherTagSetIsBuiltAndReported`), the commit with a real `scada-tagd` (`CommitWithTagd.ATagSetChangeWithARealScadaTagdIsApplied`), the restore's quality (`Retained.Conformance21AValueWrittenRightBeforeTheChangeIsRestored`) and the driver's record below (`GenerationChange.EachAttachLogsTheRetainedValuesItRestored`).
+- **The record `driver-retained` (the lead's ruling (A)).** After each successful attach, in store mode and in `--config` mode, the driver logs once what the attach did with its retained values: VALUES_RESTORED, FINAL_WAITS_EXPIRED, FILES_REJECTED, DIRECTORY_UNUSABLE and AGES_UNKNOWN from `scada_tag_retain_status`. It is at WARNING when FINAL_WAITS_EXPIRED, FILES_REJECTED or DIRECTORY_UNUSABLE is above 0, and at INFO otherwise (the lead's review of PR 350; `retained_log_level`, tested level by level in `StartWait`). It is logged by the main thread, outside any `SCADA_RT` function; without memory for the record it is left out. No per-tag origin (N = 0): at the attach the driver has not loaded its configuration, so it has no tag names to give; a per-tag record would need a second record after the load, which test 21 does not need. DI 11.3 names kinds of records, not a closed set: the driver's records of D-207 and D-213 came the same way, and the driver's README is their list. The restored value itself reads UNCERTAIN with RESTORED only until the first poll of its point; its quality stays tested by the owner in `Retained.Conformance21...`.
+- **G6 stays with #264 (the lead's ruling Q1 (a)).** The safe write of `hold` outputs past `generation_change_limit` is fail-safe behaviour for phase 5 (D-213's interim of DI 9.2 step 9); the driver logs a late change only. #102's acceptance does not name G6.
+- **#102 stays open until #344.** A live change that moves a retained tag to an owner that has not attached loses its value (#344, found by PR 343's sweep). Test 21's tree keeps each retained tag with its owner, so this test does not reach it; #102 closes with #344's fix (D-269).
+- **The queue part (the lead's ruling Q2).** The test driver produces no event queue, so the end-to-end test adds none. The library's drain does not depend on what starts RETIRING: a restart of `scada-tagd` and the run-time change of D-228 both set the old header RETIRING and the processes see it at their heartbeat (TD 11.3 step 2). The `RetiringQueues.Conformance21...` tests stay as they are.
+
+Tests:
+- `libs/scada-confctl/tests/validate_process_test.cpp`: `EndToEndChange.Conformance21ACommitOfANewTagSetCompletesWithin5s` (label `root`).
+- `tests/integration/driver_store_integration_test.cpp`: `GenerationChange.EachAttachLogsTheRetainedValuesItRestored`: the first attach logs VALUES_RESTORED 0, the attach after a generation change more than 0 and FINAL_WAITS_EXPIRED 0. Without the record the test fails.
+- `tests/conformance.md`, row 21.
+
 ## D-267: The point-limit test under ThreadSanitizer (#342)
 Date: 2026-12-08
 Phase / issue: 2, #342; follows D-128 (#192)
@@ -7298,6 +7358,66 @@ Reason: the lead's rulings on #342. The time limit stays at 60 s and the test st
 Consequences:
 - A tsan run spends about 70 s of test time on the limit instead of 40 s, spread over three tests that can run in parallel.
 - Each part keeps at least 15% headroom to the 30 s target, and a runner 1.4 times slower stays under 36 s of the 60 s limit.
+
+## D-269: A retained value moved to an owner that has not attached survives a change while running and an owner that never attached (#344)
+
+Date: 2026-12-08
+Phase / issue: 2, #344; tag database contract 12 and 11.3 (2.2 to 2.3); D-45, D-59, D-228
+Status: accepted (root cause and fix approved by the lead on 2026-12-08, with P1 and P2 below; reviewed by a person in PR 359; contract 2.3 approved by the product owner on 2026-12-09).
+
+Context: #344 found that a change while running (D-228) that moves a RETAIN tag to an owner that has not attached loses its value. #344's sweep then found a second path that predates D-228. When a tag moves to an owner that never attached in an intermediate generation, an older value replaces the newer one. Both run through `RetainKeeper` in libscada-tag.
+
+1. **The live change.** `moved_values_adopted_`, `gone_owners_removed_`, `adoption_reported_` and `next_adoption_mono_ns_` were per keeper, and a keeper lives across a change while running.
+   - `moved_values_adopted_` was set in generation 1's life (nothing had moved), so after the change the adoption into the new owner's file never ran.
+   - The removal of the gone owner's file did run: it was still pending, because at the check that wrote `io.bin` the writer had not finished.
+2. **An owner that never attached.** Take generation 1 with `io` (7, then 8), generation 2 with `web`, which never attached, and generation 3 with `web`, all before the first check.
+   - `load()` loaded retired generations with other owners' files, so `web`'s state took 7 from `io`'s periodic file.
+   - Finishing generation 2 found `web` "left" (it had no lock there) and wrote a FINAL `web.bin` with generation 2's identity holding 7.
+   - That FINAL is newer than `io`'s generation 1 FINAL (8), so the adoption kept 7 and `io.bin` was removed.
+   - `finish_now`, at a start that removes left-over generations, had the same pattern.
+   - Two restarts of `scada-tagd` before the first check show it on `main` without D-228.
+
+Decision:
+- **Once per current generation.** `watch_current` resets the four members when it takes a generation other than the one it watched. The adoption then runs at the first check with no retired generation, after every FINAL file is on disk, and the removal stays gated on it (D-59). This keeps the order of D-59 on every path:
+  - the removal runs only once `moved_values_adopted_` is true for the current generation, and only `adopt_moved_values` sets it;
+  - a second change before the first check resets the members again, and the adoption waits until no generation is retired;
+  - an owner that attaches midway restores its values at attach and is skipped by the adoption (it has a region); the removal waits until its file is written.
+- **A watch that fails at the change.** If `watch_current` fails for the new generation after the switch (a fault of the file system; the change stands), the keeper forgets the generation left (`forget_current`) and the watch is tried again at the next check, as after a shortage of memory (D-262). Before, the keeper kept the generation left as its current one, so the adoption for the new owners waited for a restart (the lead's review of PR 359; this predates the PR).
+- **P1: no FINAL file for an owner that never attached.** `finish` and `finish_now` write no FINAL file for an owner whose `tags` region was never made in that generation; the owner is done.
+  - Contract 12 says a FINAL file "holds what the owner wrote in that generation before it left it". An owner that never attached wrote nothing there, and a FINAL file from it would cut newer values in other owners' files.
+  - "Region never made" is the right test because a `tags` region, once made, stays in a retired generation until the generation is removed, after the keeper is done with it. Nothing else removes it:
+    - the sweep (`GenerationHost::sweep`) removes only entries of a wrong owner, in the current generation;
+    - an owner replaces a stale region of its own name (`own_region.cpp`) only when it attaches, and attach to a retired generation is refused.
+  - The one window is a process killed between that unlink and the create of its new region in the current generation. The generation is then finished without a FINAL file for it. The next attach's FINAL wait runs out, the periodic file is used, and `final_waits_expired` counts it (a WARNING in the driver's `driver-retained`, D-266). At most the changes since the last periodic write are lost, which is the same bound as an owner that dies.
+  - An earlier FINAL file of the owner from an older generation is kept as it is. P1 writes nothing that could replace it, and which file wins is #351 (below).
+- **P2: own files only for retired generations.** `load()` and `finish_now` load each owner's own file only, for retired generations as already for the current one. Values of moved tags are left to the adoption (once no generation is retired) or to the restore at attach, as D-59 says.
+  - Nothing else relied on loading other owners' files there. `load_watched` had three callers: `load()` for the current generation (own only), `load()` for retired generations and `finish_now` (both with other owners' files). The parameter is removed. All 780 unit tests of libscada-tag pass without it.
+- **Known and harmless: a stale copy.** When the former owner stays an owner (it keeps other tags) and has not attached, its file keeps the moved tag's value until the owner next writes its file. Nothing is lost: a restore takes only the owner's own tags, and the new owner has the value in its own file. This is unchanged on the restart path.
+- **Contract 2.3.** Tag database contract section 12 said the adoption "runs once per start of `scada-tagd`, which is enough: a generation changes only at a start", which D-228 made untrue. It now says once per current generation, and it also states P1 and P2. This is behaviour local to `scada-tagd`, so it is a minor version with a migration note of none: no format, layout or library function changes. The lead ruled on 2026-12-08 that it goes in #344's pull request. The product owner approved all three sentences on 2026-12-09 (recorded on #344).
+- **Known gap: #351.** A tag that moves away from an owner and later back to it (`web` → `io` → `web`) restores `web`'s older own file over `io`'s newer FINAL file. That is contract 12's precedence ("from the owner's own file; for a tag the own file does not have, from the most recently written other file"). It predates D-228, and a fix is a contract change, so it is #351. The failing sweep dimension is with that issue.
+
+Tests (`libs/scada-tag/tests/retain_keeper_test.cpp`):
+- `MovedKeeper.AChangeWhileRunningMovesTheValueToTheNewOwnersFile`: #344's scenario through `GenerationHost::change`.
+- `EveryPath/MoveSweep.AMovedValueIsOnFileAfterEveryCheckAndEndsInTheNewOwners`: 24 cases, each in a fresh fixture. The dimensions are restart or live; with or without a second change (or a second restart) before the first check; `io` gone or keeping its other tags; and `web` never attaching, attaching after `io`'s FINAL, or attaching after every older generation is removed. After every check the latest value (8) is in `io.bin` or `web.bin`; at the end `web.bin` holds 8, marked adopted, from a FINAL source.
+- `MovedKeeper.AStartWritesNoFinalFileForAnOwnerThatNeverAttached`: three restarts before the first check, so that the start of generation 4 finishes generation 2 (`finish_now`), in which `web` never attached.
+- The lead's review of PR 359:
+  - `MovedKeeper.AChangeAfterARemovalPassStillRemovesTheNewGoneOwner`: generation 1 has made its own pass over gone owners' files before the change; `io.bin` is still removed after it.
+  - `MovedKeeper.AnIncompleteLookIsReportedAgainAfterAChange`: the incomplete look is reported once before the change and once after it.
+  - `MovedKeeper.ANewOwnersNewerValueSurvivesASecondChange`: `web` attaches after `io`'s FINAL file, restores 8 and writes 9 before a second change; `web.bin` ends with 9 from its own FINAL file of generation 2, and `io.bin` is removed.
+  - `MovedKeeper.AChangeWhoseWatchFailsWatchesTheNewGenerationAtTheNextCheck`: the limit on descriptors is raised one at a time until a change succeeds, which happens with only its watch failed; `web.bin` then gets the value at the following checks.
+- Each part fails its own tests when removed:
+
+  | Removed | Tests that fail |
+  |---|---|
+  | the whole reset in `watch_current` | 10 (the first test, 6 live sweep cases, and three of the review's tests) |
+  | only `gone_owners_removed_ = false` | 1 (`AChangeAfterARemovalPassStillRemovesTheNewGoneOwner`) |
+  | only `adoption_reported_ = false` | 1 (`AnIncompleteLookIsReportedAgainAfterAChange`) |
+  | only `moved_values_adopted_ = false` | 9 |
+  | only `next_adoption_mono_ns_ = 0` | 11 |
+  | `forget_current` and the retry on a failed watch | 1 (`AChangeWhoseWatchFailsWatchesTheNewGenerationAtTheNextCheck`) |
+  | P1 in `finish` | 13 (the sweep's 12 second-change cases and the start test) |
+  | P1 in `finish_now` | 1 (the start test) |
+  | P2 | 13 (the sweep's 12 second-change cases and the start test) |
 
 ## D-270: The perf gate in two shares per architecture (#347)
 Date: 2026-12-08
@@ -7394,6 +7514,49 @@ Consequences:
 - `tests/integration/driver_fixture.h` lists the 8th process signal.
 - The corpus and the tag-set tests of scada-conf count the new tags.
 
+## D-272: The fail-safe table in the scan cycle, and fail-safe write budgets (#287, slice c2)
+Date: 2026-12-08
+Phase / issue: 2, #287 (slice 287-c2); follows D-252, D-253 and D-265
+Status: accepted by the SCADA review of the 287-c2 plan, with its changes; the write budget ruled by the lead. Review by a person: fail-safe output behaviour, and command handling.
+
+Context: D-253 built the fail-safe state machine with an injected clock. DI 13.5 sets its place in the scan cycle; DI 8.13.4 and CS `write_limits` make a fail-safe write count against the target's limits "whatever their source". The SCADA review of the plan set eight conditions; how long a superseding order holds control lost off is open with the owner (D-253).
+
+Decision:
+- **The engine owns one table** (`ScanEngine`): a row per output with a safe or release order, attached when the engine is built (an engine is built per attach). Settings: `control_attach_grace`, the journal's capacity, and the write budgets.
+- **The cycle, per channel** (13.5):
+  1. the orders taken are checked and picked, one per line, not yet claimed;
+  2. each picked order ends control lost of its output (`order_accepted`);
+  3. every row is evaluated with what the host reads (rules 1 and 2) and whether the device is usable;
+  4. the writes due go out in one `set_safe_state` call;
+  5. the picked orders are claimed and written (`write_outputs`); a line with a fail-safe write in this cycle is left out, its order waits and its superseding is taken back;
+  6. `read_inputs`, then STALE.
+- **Orders under a stop or a generation limit** whose action writes are ended ABORTED `NOT_STARTED` (60) with nothing sent: written, they would undo the safe state once it is answered OK. ABORTED `NOT_STARTED` is 8.8's answer for an order a stop or a generation change ends before it starts, and its retry guidance is "No": the requester should not send it again while the stop or the limit holds. The plan first chose REJECTED `DEVICE_UNAVAILABLE` ("Later"), which invites a retry that would be refused again; the SCADA review of PR 358 (S1) ruled for ABORTED `NOT_STARTED`.
+- **The device is usable** while its channel is open and its last HAL call was not FAILED. An OK read after a failed call is the device's return (D-253): a PENDING row is sent at once.
+- **The target's tag** after a fail-safe write follows the 0.16 rules: OK gives the value an order of the same value shows (`shown_value`, kept by the compile as `safe_shown` and `release_shown`; a `{ raw }` pattern shows what reading it back gives), UNCERTAIN with LOCAL_TIME, rw targets included; UNKNOWN gives BAD COMM_FAIL, the value kept.
+- **`<output>.failsafe`** goes through `TagSink::fail_safe_state`, within a delivery: every row at the first cycle (so at every attach) and on every change. The tag-backed sink is #107's.
+- **The host is required** (`ScanOrderHost`, INVALID_ARGUMENT without one): `auto_allowed` and `fail_safe_read`. Tests that want no control use the test-only `NoControlHost`. The tag-backed host is #107's; c2 gives it `read_control` (rule 2 from `scada_proc_status` and the hand-over) and `feed_refusal` (the main thread's half), each unit-tested.
+- **The stop and the generation limit** are requested from any thread (`request_fail_safe_shutdown`, `request_generation_limit`) and applied at the start of the next cycle, on the scan thread, so the table and its journal ring keep one producer (D-253). The stop's budget, `on_shutdown` at close and the stop step are 287-d's.
+- **For the main thread** (posting is 287-d's or #107's): each row's published state, a count of rows reaching FAILED (to log each), the journal, `safe_unjournalled`, and `hal_disagrees(channel)`, true while a write was answered NOT_WRITTEN by a call that succeeded on a channel that read usable; the main thread logs it once when it starts and once when it stops.
+- **Fail-safe write budgets** (`FailSafeBudgets`; the lead's ruling for c2). A limited target's write needs a grant first:
+  - one slot word per limited output with a safe action: EMPTY, WANTED, GRANTED, SPENT. The scan thread moves EMPTY to WANTED, GRANTED to EMPTY, and WANTED or SPENT to EMPTY; the command thread moves only WANTED, to GRANTED or SPENT. Each moves by compare-exchange, so neither overwrites the other;
+  - the command thread (`CommandCore::serve_fail_safe`, every loop) first counts every use posted (`commit`, or `release` for NOT_WRITTEN and for a grant given back), then grants: a reservation in the point's limiter, with an expiry of its own that never lapses; SPENT when the day's budget is spent by counted writes alone (`WriteLimiter::spent_for_day`); otherwise it stays WANTED, and the thread looks again within 100 ms;
+  - the scan thread asks once and wakes the command thread (the one deferred wake of 13.3), sends with the grant, and posts the use with the grant's expiry; at most two uses per slot are ever untaken (the use of grant k can be posted after the command thread's look before grant k+1; the look before grant k+2 takes it), so the ring of two records per slot never fills. One record per slot lost the use in that order: the two-thread test found it, and `TwoUsesCanWaitAtOnce` replays the order;
+  - a held grant blocks other writes of the point as a request's reservation does; a row that stops trying gives an unused grant back;
+  - a reload (D-217) counts the old core's untaken uses, then carries each held grant with its output; a grant whose output has no slot in the new configuration gives its reservation back. The two sides must not run on the old object during the take-over (D-217's hand-over at a boundary).
+- **A grant taken for a write that is not sent** (the "never" branch after `would_send`) is posted unused all the same, so that its reservation cannot stay held (the C++ review of PR 358).
+- **The start log for local outputs** (`CompiledOutput::local`, set only by the compile with a HAL): no `driver-control-loss-not-acted` or `driver-late-change-not-acted` record for a local output the scan engine carries out, and a removed local output's record names scada-io's reload step, not phase 5 (the SCADA review of PR 358, S2).
+- **A command thread that stalls** never grants a WANTED slot, so the write waits. This is acceptable: the driver ends the process when the command thread stalls ("command thread stalled", exit for a stall), and the stop step then applies `on_shutdown`. The wait is bounded by the stall limit.
+- **Channels on a helper thread** (13.1) do not exist yet. When they do, a fail-safe write is decided in one cycle and sent by the helper, so the condition is one cycle older at its first byte than on the scan thread; the helper slice must check it again before the first byte or accept that one-cycle gap.
+
+Not in c2: the tag-backed host and sink, the main thread's logs and journal posting (#107, 287-d); the stop step and `on_shutdown` at close (287-d); the end of R-22's check-3 refusal for local outputs (287-d); the owner's ruling on the superseding hold-off.
+
+Consequences:
+- **Tests.** `ScanFailSafeTest` (18), `ScanTwoOutputsTest` (2: the call order of 13.5, and a failed `write_outputs` as the device's return) and `ScanBudgetTest` (5) on the test HAL with a stepped clock; `FailSafeBudget` (8, one with two threads, run under ThreadSanitizer); `FailSafeBudgetServe` (6, one through a test-only seam between the reservation and the grant) and `FailSafeBudgetCarry` (3) in the command core; `FailSafeControl.TheRefusalFeedAndTheControlRead`; `FailSafeEnds.AnOrderNotAnsweredOkTakesTheSupersedingBack` and `.AnOrderAnsweredOkKeepsTheSuperseding`; `FailSafeActions.OrdersAreRefusedUnderAStopOrGenerationThatWrites`; `CompileOutputs.TheValuesTheSafeAndReleaseWritesShow`.
+- The test HAL can fail `set_safe_state` (`failing_safe`) and numbers its write calls, so a test sees their order.
+- **Mutants.** 26 changes to the cycle, the budget and the command core's service; 24 fail a test.
+  - The two that cannot be reached by a test are the line left out of `write_outputs` and its superseding taken back: CF-703 gives a target one output, an order picked ends its own row's control lost before the rows are evaluated, and under a stop or a generation limit that writes the order is refused. The guard stays, as 13.5 requires it.
+  - The reservation released when the scan thread takes its wish back between the command thread's `reserve` and `grant` is reached through a test-only seam there (`set_between_reserve_and_grant_for_test`; the C++ review of PR 358): that mutant fails `FailSafeBudgetServe.AWishTakenBackBeforeItsGrantReleasesTheReservation`.
+
 ## D-273: A cancelled run does not fail the aggregate checks (#354)
 Date: 2026-12-08
 Phase / issue: 2, #354; follows D-112, D-68 and D-270
@@ -7415,3 +7578,38 @@ Shown on this change's own runs (PR #356, head 67961801):
 3. A failed `events`, run 48178128213, dispatched on a scratch branch whose `events` step exits 1 (never merged; this session cannot delete branches, so it waits for a person to delete it): `check` and `perf` ran and failed, while every other job was skipped.
 
 Consequences: a run cancelled by a newer push still fails the aggregates of the older commit whenever its `events` had finished, since only a cancelled `events` skips them. That commit is superseded, and its own code run decides nothing. The README's "Pipeline" section states the rule.
+
+## D-274: The stop step, R-22's end for local outputs, and the journal to the log (#287, slice d2)
+
+Date: 2026-12-09
+Phase / issue: 2, #287 (slice 287-d2); follows D-254 (slice d1), D-253 and D-272
+Status: plan approved by the SCADA review with conditions C, D and E (the lead's message of 2026-12-09). Review by a person: fail-safe output behaviour, shutdown and restart behaviour, and command handling (R-22). Never merges before slice d1 (D-254).
+
+Context: DI 13.4 gives `scada-io` a stop step, `scada-io-safe`, which the service manager runs after every stop: it reads the current generation's expanded file, or the active version's when there is no generation, writes each output's `on_shutdown` and releases the lines. R-22 (8.13 interim) refused commands to every output whose fail-safe actions were not carried out; d1 and D-272 now carry them out for local outputs. The journal of 8.13.5 goes to the log until phase 5 posts it to the events queue (#287). The executable, its unit and its install are #107's.
+
+Decision:
+- **The stop step** (`run_stop_step`, `src/stop_step.{h,cpp}`; 13.4):
+  - For each channel that runs (enabled, `not_run` empty): every output's `at_start` is set to `hold` for the open, so that no line changes on the way; `open_channel`; one `set_safe_state` with each output's `on_shutdown` order (`safe` or `release`), taken from the one fail-safe table through `fail_safe_raw`, which the scan engine uses too (13.5: "never other values"); `close_channel`. `hold` writes nothing.
+  - Not written, each logged as not carried out (`io-safe-not-carried-out`): an output its backend holds (W1), and an output whose target has `write_limits` (C): the budget `scada-io` kept ended with it, so a write here could pass the day's limit. On a controller that meets 13.4's keep-last-level requirement, every other local output ends a crash at its safe level, written by the stop step; a limited output keeps the level it had before the crash, which may be a running level. That is the crash-path gap the PR names. Skipping limited outputs is interim: skip and log, pending CS 0.22 (D-275), which forbids write limits on local outputs (the owner's ruling of 2026-12-09 on #287; the SCADA review of PR 361).
+  - A channel that does not open is logged (`io-safe-channel`, STATE `failed` or `absent`) and closed only if the backend set a state (below).
+  - After a good open the channel is closed on every exit by a guard (13.5), and everything the writes need is allocated before the open, so nothing after it can fail for memory; the test HAL cannot inject an allocation failure there, and none is left to inject (the systems review of PR 361). A write answered other than OK is logged at ERROR (`io-safe-write-failed`).
+  - The bound is 5 s (13.4): no channel is begun after it, and each one not begun is logged (STATE `bound_passed`). No channel: nothing is done.
+- **Its file** (`stop_step_load`):
+  - `look_at_generation` opens an observer (TD 11.4) and reads the generation's `config_hash`. ENOENT is "no generation" only when `current` itself is absent from the base directory (lstat; a missing base directory included). The tag library answers ENOENT for a generation directory or header that is gone too, so ENOENT with `current` present is DAMAGED, case `damaged`, and loads nothing (the SCADA review of PR 361; `StopStepLoad.ACurrentNamingAGoneGenerationIsDamagedNotNoGeneration`).
+  - A generation found: its file through `load_generation`, compiled with the HAL. No generation: the active version's through `hold_active_file` and `load_held`, the look and the hold made against one open of the version, so that `active` moving in between cannot mix two versions (the systems review of PR 361); an active version with no file of the process is no channel (13.4 "exits 0").
+  - Any other failure of the look (a generation not running, retiring, refused permissions or layout), and any load of the generation's file that is not LOADED, loads nothing. The active version is never put in the generation's place: it may be another configuration whose lines differ, so its safe values could drive the wrong line, while a step that does nothing leaves the lines as the stop left them, which 13.4's crash safety already puts on the hardware. `STEP_FALLS_BACK_ON_A_REFUSED_LOOK` holds that choice in one place. The lead ruled so on 2026-12-09: driving a line with another configuration's safe values is the worse error, and 13.4 already puts crash safety on the hardware.
+  - `log_step_load` makes nothing loaded one ERROR record, `io-safe-not-loaded`, saying no output's safe state was applied, with CASE (`observe_refused`, `damaged`, `no_match`, `refused`, `unreadable`, `active_unreadable`) and REASON, so that the operator knows which case it was (the lead's ruling); a choice made is one NOTICE, `io-safe-loaded`, with SOURCE.
+  - `compile_file`, `load_generation` and `load_held` take a HAL as well as a protocol, through one generic path.
+- **R-22 for local outputs** (D): `commands_held_by_r22` holds a local output (`CompiledOutput::local`, set only by the HAL compile) only for a `refresh` (8.12 is not carried out) or an action not compiled (fail closed). Still refused at check 3: an output its backend holds (W1), and every remote output whose `on_shutdown` or `on_generation_change` is not `hold`. The start log's `driver-output-held` names only those rules for a local output; PR 358 already dropped "on_control_loss not acted on" for local outputs.
+- **A state set with a failed open** (the systems review of PR 360): a backend that answers FAILED or ABSENT with its state set breaks 13.5's strong guarantee. The channel opener and the stop step call `close_channel` on such a state all the same, so that no line descriptor leaks, and keep nothing (`ScanOpenTest.AStateSetWithAFailedOpenIsClosedAndNotKept`, `StopStepTest.AStateSetWithAFailedOpenIsClosedAndNotWritten`).
+- **The journal to the log** (`FailSafeLog`, `src/fail_safe_log.{h,cpp}`; 8.13.5): the main thread drains the journal at each tick and once more after `LocalStop::finish`. Each record is one `io-failsafe` log record: OUTPUT, EVENT (`state`, `first_write`, `not_applied`), CONDITION, FROM and TO for a state change, CONTROL for control lost, and the record's monotonic time. A change to FAILED is ERROR, PENDING and NOT_APPLIED WARNING, the rest NOTICE. A growth of `safe_unjournalled` is one `io-failsafe-unjournalled` record with the total; each channel's HAL disagreement (D-272) is logged once when it starts and once when it ends (`io-hal-disagrees`).
+
+For #107:
+- `scada-io-safe` calls `look_at_generation`, `stop_step_load`, `log_step_load` and `run_stop_step`, exits 0 for no file, and its unit runs it after every stop of `scada-io` (13.4), with its own 5 s bound.
+- The orderly stop, the stop step and this R-22 end ship together (D-254, Q2).
+- The install documentation names 13.4's deployment requirement (D-254).
+
+Consequences:
+- Tests: `StopStepTest` (10: safe written and hold left alone, every line opened as hold, release, a held output and a limited output skipped and logged, a refused write, a channel that does not open, no channel and a disabled channel, the bound, the load's record and its CASE), test 38's framework rows for the stop step; `StopStepLoad` (8, one per branch of the choice: the active version with no generation, the generation's own version, no file, no match and a refused look with no other version standing in, a damaged and a refused generation file, `current` naming a generation that is gone, another I/O failure of the look (ENOTDIR, REFUSED with no fallback; the C++ review of PR 361), no base directory); `FailSafeLogTest` (4: each journal record logged once, FAILED, lost records once per growth, a disagreement's start and end); `CommandCheck.Check3R22TakesCommandsOnALocalOutputWhoseActionsAreCarried`, `.Check3R22StillRefusesALocalOutputWithRefreshOrNoData`; `StartLog.ALocalOutputIsHeldOnlyForRefreshOrAnActionNotCompiled`.
+- Mutants: 21 changes to the stop step, its choice of file, the journal's log, the defensive close and the R-22 lift; each fails a test. Two survived at first, the not-loaded record at NOTICE and a change to FAILED below ERROR; the test sinks now write each record's level and the tests ask for ERROR.
+- The expanded-file fixture of the load tests now places each authority entry in the tree's file, as `scada-conf` does, so that a tree with outputs can be written.

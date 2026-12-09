@@ -16,7 +16,10 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/identity.h"
 #include "scada/driver/point_rules.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
+#include "scada/driver/write_conversion.h"
 #include "scada/tag/types.h"
 
 #include <algorithm>
@@ -688,13 +691,14 @@ private:
             return;
         }
         bool readable = true;
-        made->safe = safe_order(*safe_state, point, output, readable);
+        made->safe =
+            safe_order(*safe_state, point, output, readable, made->safe_shown);
         if (const std::optional<conf::NodeId> limits =
                 reader_->child(place.node, "limits")) {
             if (const std::optional<conf::NodeId> release =
                     reader_->child(*limits, "release")) {
-                made->release =
-                    fixed_value_order(*release, point, output, readable);
+                made->release = fixed_value_order(
+                    *release, point, output, readable, made->release_shown);
             }
         }
         if (!readable) {
@@ -720,13 +724,14 @@ private:
     // The order of a `safe_state`: none for `hold`; `off` and `on` for a
     // single (false, true) and a double (1 open, 2 closed); `{ value }` or
     // `{ raw }` for a setpoint. A form of another kind clears `readable`.
+    // `shown` gets what the target's tag shows after its OK write.
     std::optional<OrderChoice> safe_order(conf::NodeId node,
                                           const CompiledPoint& point,
                                           const CompiledOutput& output,
-                                          bool& readable) {
+                                          bool& readable, TagValue& shown) {
         const conf::Document& document = reader_->document();
         if (document.kind(node) != NodeKind::SCALAR) {
-            return fixed_value_order(node, point, output, readable);
+            return fixed_value_order(node, point, output, readable, shown);
         }
         const std::string_view word = document.text(node);
         if (word == "hold") {
@@ -741,12 +746,12 @@ private:
             return std::nullopt;
         }
         if (output.kind == OutputKind::SINGLE) {
-            return fixed_order(point, output, bool_value(turned_on));
+            return shown_order(point, output, bool_value(turned_on), shown);
         }
         if (output.kind == OutputKind::DOUBLE) {
-            return fixed_order(
+            return shown_order(
                 point, output,
-                int64_value(turned_on ? DOUBLE_CLOSED : DOUBLE_OPEN));
+                int64_value(turned_on ? DOUBLE_CLOSED : DOUBLE_OPEN), shown);
         }
         readable = false;
         reader_->refuse(FRAMEWORK_REFUSAL_VALUE, node,
@@ -761,7 +766,8 @@ private:
     std::optional<OrderChoice> fixed_value_order(conf::NodeId node,
                                                  const CompiledPoint& point,
                                                  const CompiledOutput& output,
-                                                 bool& readable) {
+                                                 bool& readable,
+                                                 TagValue& shown) {
         const std::optional<conf::NodeId> value = reader_->child(node, "value");
         const std::optional<conf::NodeId> raw = reader_->child(node, "raw");
         if (output.kind != OutputKind::SETPOINT ||
@@ -779,15 +785,51 @@ private:
                 readable = false;
                 return std::nullopt;
             }
-            return fixed_order(point, output, *engineering);
+            return shown_order(point, output, *engineering, shown);
         }
-        const std::uint8_t width = write_rules(point, output).raw_width;
+        const WriteRules rules = write_rules(point, output);
+        const std::uint8_t width = rules.raw_width;
         const std::optional<std::uint64_t> pattern = raw_pattern(*raw, width);
         if (!pattern || !has_list(output, OrderList::VALUE)) {
             return std::nullopt;
         }
+        const std::optional<RawValue> written =
+            raw_from_pattern(rules.raw_kind, width, *pattern);
+        if (!written) {
+            return std::nullopt;
+        }
+        shown = read_back(point, *written);
         return OrderChoice{
             .list = OrderList::VALUE, .pattern = *pattern, .width = width};
+    }
+
+    // fixed_order, and in `shown` what an order of `value` shows on OK.
+    static std::optional<OrderChoice> shown_order(const CompiledPoint& point,
+                                                  const CompiledOutput& output,
+                                                  const TagValue& value,
+                                                  TagValue& shown) {
+        const std::optional<OrderChoice> choice =
+            fixed_order(point, output, value);
+        const std::optional<TagValue> after = shown_value(point, output, value);
+        if (!choice || !after) {
+            return std::nullopt;
+        }
+        shown = *after;
+        return choice;
+    }
+
+    // The tag value a read of `raw` gives the point (5): a `{ raw }`
+    // pattern is written as it stands, so the tag shows what reading it
+    // back would show. Processed on a state of its own.
+    static TagValue read_back(const CompiledPoint& point, const RawValue& raw) {
+        PointState state;
+        init_point_state(state, point.rules.tag_type);
+        reset_point_state(state, point.rules.tag_type, 0);
+        ProcessedSample processed{};
+        process_sample(point.rules, state,
+                       RawSample{.outcome = Outcome::VALUE, .raw = raw}, {},
+                       SampleTimes{}, processed);
+        return processed.tag.value;
     }
 
     // A raw pattern (CS 2.3) that fits `width`: 0 to 2^w - 1, or a negative

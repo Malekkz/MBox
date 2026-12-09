@@ -2473,6 +2473,30 @@ protected:
         }
         return ::testing::AssertionSuccess();
     }
+
+    // Generation `number`'s tags with d1.p retained (D-266).
+    static std::vector<ChannelTags> retained_tags_of(std::size_t number) {
+        std::vector<ChannelTags> tags = tags_of(number);
+        tags.front().retain = true;
+        return tags;
+    }
+
+    // The driver runs generation 1 with d1.p retained and good.
+    ::testing::AssertionResult runs_retained() {
+        start_tagd(retained_tags_of(1));
+        add_version(1, ID_A, generation_hash(), output_yaml());
+        set_active(1);
+        if (!launch() || !logs(driver(), R"(MESSAGE_ID="driver-running")")) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        observe();
+        if (!eventually(handle("d1.p"), [](const scada_value& value) {
+                return good_with(value, SIM_VALUE);
+            })) {
+            return ::testing::AssertionFailure() << "d1.p is not good";
+        }
+        return ::testing::AssertionSuccess();
+    }
 };
 
 // --- The live reload's commands (DI 12, conformance test 31; D-217, D-218)
@@ -3284,6 +3308,65 @@ TEST_F(GenerationChange, EveryTagIsNotInitAfterTheReattachUntilItsFirstPoll) {
         return good_with(value, SIM_VALUE);
     }));
     EXPECT_TRUE(reports(ID_B_TAG, APPLIED));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The value of FIELD in the `index`th record of `err` that holds `line`
+// (0 for the first), or an empty string.
+std::string field_of_record(std::string_view err, std::string_view line,
+                            std::size_t index, std::string_view field) {
+    std::size_t found = 0;
+    for (std::size_t seen = 0;; ++seen) {
+        found = err.find(line, found);
+        if (found == std::string_view::npos) {
+            return {};
+        }
+        if (seen == index) {
+            break;
+        }
+        found += line.size();
+    }
+    const std::size_t begin = err.rfind('\n', found);
+    const std::size_t end = err.find('\n', found);
+    const std::string_view record =
+        err.substr(begin == std::string_view::npos ? 0 : begin + 1,
+                   end == std::string_view::npos ? std::string_view::npos
+                                                 : end - (begin + 1));
+    const std::string key = std::string(field) + "=\"";
+    const std::size_t value = record.find(key);
+    if (value == std::string_view::npos) {
+        return {};
+    }
+    const std::size_t from = value + key.size();
+    const std::size_t stop = record.find('"', from);
+    if (stop == std::string_view::npos) {
+        return {};
+    }
+    return std::string(record.substr(from, stop - from));
+}
+
+// D-266: after each attach the driver logs what the attach did with its
+// retained values. The first attach finds no file; the attach after a
+// generation change restores the values of the generation left, none of
+// them by a FINAL wait that ran out.
+TEST_F(GenerationChange, EachAttachLogsTheRetainedValuesItRestored) {
+    constexpr std::string_view RETAINED = R"(MESSAGE_ID="driver-retained")";
+    ASSERT_TRUE(runs_retained());
+    EXPECT_EQ(field_of_record(driver().err(), RETAINED, 0, "VALUES_RESTORED"),
+              "0");
+    prepare_tag_set(retained_tags_of(2));
+    add_version(2, ID_B, generation_hash(), output_yaml());
+    set_active(2);
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    ASSERT_TRUE(logs_times(RETAINED, 2));
+    const std::string restored =
+        field_of_record(driver().err(), RETAINED, 1, "VALUES_RESTORED");
+    EXPECT_FALSE(restored.empty()) << driver().err();
+    EXPECT_NE(restored, "0") << driver().err();
+    EXPECT_EQ(
+        field_of_record(driver().err(), RETAINED, 1, "FINAL_WAITS_EXPIRED"),
+        "0");
     EXPECT_TRUE(stops_cleanly());
 }
 

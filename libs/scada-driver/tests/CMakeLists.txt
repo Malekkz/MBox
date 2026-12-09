@@ -20,9 +20,14 @@ scada_add_test(scada-driver-unit-test KIND unit
     failure_test.cpp
     hal_test.cpp
     fail_safe_test.cpp
+    fail_safe_budget_test.cpp
     scan_engine_test.cpp
     scan_worker_test.cpp
-    scan_orders_test.cpp
+    scan_fail_safe_test.cpp
+    scan_open_test.cpp
+    local_stop_test.cpp
+    stop_step_test.cpp
+  scan_orders_test.cpp
     golden_samples_test.cpp
     golden_vectors_test.cpp
     golden_write_test.cpp

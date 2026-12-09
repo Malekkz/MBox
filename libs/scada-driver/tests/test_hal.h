@@ -39,8 +39,11 @@ struct TestLines {
         std::uint32_t safe_writes = 0;  // set_safe_state that set it
     };
     std::array<Line, TEST_HAL_LINES> lines{};
-    bool absent = false;              // open_channel answers ABSENT
-    bool failing_open = false;        // open_channel answers FAILED
+    bool absent = false;        // open_channel answers ABSENT
+    bool failing_open = false;  // open_channel answers FAILED
+    // open_channel requests the lines, sets the state and still answers
+    // FAILED: a backend that breaks 13.5's strong guarantee.
+    bool failing_open_with_state = false;
     std::uint32_t failing_reads = 0;  // the next N read_inputs fail
     // read_inputs leaves out the sample of the point with this index
     // within the channel, as a backend with a bug would.
@@ -50,6 +53,7 @@ struct TestLines {
     // out of range, more samples than the channel has points).
     std::vector<std::uint32_t> extra_samples;
     std::uint32_t failing_writes = 0;   // the next N write_outputs fail
+    std::uint32_t failing_safe = 0;     // the next N set_safe_state fail
     std::uint32_t refusing_writes = 0;  // the next N writes are REFUSED
     std::uint32_t unknown_writes = 0;   // the next N writes are UNKNOWN
     bool unusable = false;  // every write is NOT_WRITTEN until cleared
@@ -59,12 +63,25 @@ struct TestLines {
     // describe_channels compiles each output's value list only (no `on`
     // or `off`), so a single writes through its value list.
     bool value_list_only = false;
+    // describe_channels holds every output (`CompiledOutput::held`, W1):
+    // a backend that cannot write them yet. open_channel then writes no
+    // `at_start` level to them, and nothing else writes them (8.2 check 3).
+    bool holds_outputs = false;
     // Called at the start of each read_inputs when set: a test moves its
     // clock here to make the call slow.
     std::function<void()> before_read;
     std::uint32_t opens = 0;
     std::uint32_t closes = 0;
     std::uint32_t write_calls = 0;  // write_outputs calls
+    // The order of the write calls: each takes the next number, and the
+    // last write_outputs and set_safe_state keep theirs (13.5's order).
+    std::uint32_t calls = 0;
+    std::uint32_t last_write_call = 0;
+    std::uint32_t last_safe_call = 0;
+    // The number of the last close_channel call, and the write calls made
+    // on a state already closed (13.5 forbids them).
+    std::uint32_t last_close_call = 0;
+    std::uint32_t calls_after_close = 0;
 };
 
 // A point's binding: its line and direction.

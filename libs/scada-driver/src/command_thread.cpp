@@ -11,6 +11,7 @@
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -41,6 +42,9 @@ constexpr int WAIT_MS = 1000;
 // While results are held for a retry: wake at least this often, so that
 // one is posted soon after its queue has room.
 constexpr int RETRY_WAIT_MS = 50;
+// How soon a fail-safe write budget still asked for is looked at again
+// (D-272): the scan thread asks once, and the limits may allow it later.
+constexpr int BUDGET_WAIT_MS = 100;
 // `begin_stop` waits at most this for the thread's first part of the stop.
 constexpr int BEGIN_STOP_WAIT_MS = 1000;
 constexpr std::int64_t NOTIFY_PERIOD_NS = 1'000'000'000;
@@ -233,6 +237,9 @@ void CommandThread::run() noexcept {
     bool taking = true;
     while (!stopping_.load(std::memory_order_acquire)) {
         int timeout = core_->held() > 0 ? RETRY_WAIT_MS : WAIT_MS;
+        if (budget_waiting_) {
+            timeout = std::min(timeout, BUDGET_WAIT_MS);
+        }
         if (next_selection_) {
             // Woken at a selection's timeout, so that its end is logged
             // then (rule 5; Q6).
@@ -351,6 +358,8 @@ void CommandThread::finish_wake(bool holding) noexcept {
     const std::int64_t now = clock_->monotonic_ns();
     core_->collect(now, clock_->realtime_ns());
     core_->retry(now);
+    // The fail-safe write budgets the scan thread asked for (D-272).
+    budget_waiting_ = core_->serve_fail_safe(now);
     // Selections whose timeout passed or whose mode or device changed end
     // now, and are logged (rule 3; Q4, Q6).
     // Not while a reload is held: a device view may show another device

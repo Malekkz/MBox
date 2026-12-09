@@ -173,6 +173,38 @@ TEST(FailSafeControl, AStaleOrAbsentHandOverIsNotARefusal) {
         handover.refused_fresh(20 * SECOND_NS, detail::REFUSAL_MAX_AGE_NS));
 }
 
+TEST(FailSafeControl, TheRefusalFeedAndTheControlRead) {
+    RefusalHandover handover;
+    const scada_proc_status_t running{};
+    scada_proc_status_t down{};
+    down.down = 1;
+    scada_map_status refused{};
+    refused.refused_now = 1;
+    // A running control is up whatever the feed says.
+    feed_refusal(handover, SCADA_OK, refused, 10 * SECOND_NS);
+    EXPECT_EQ(detail::read_control(SCADA_OK, running, handover, 10 * SECOND_NS),
+              ControlRead::UP);
+    // Down with a fresh refusal: NOT_KNOWN, until the look is too old.
+    EXPECT_EQ(detail::read_control(SCADA_OK, down, handover, 11 * SECOND_NS),
+              ControlRead::NOT_KNOWN);
+    EXPECT_EQ(
+        detail::read_control(SCADA_OK, down, handover,
+                             10 * SECOND_NS + detail::REFUSAL_MAX_AGE_NS + 1),
+        ControlRead::DOWN);
+    // A call that failed, or a status that answered an error, is DOWN.
+    EXPECT_EQ(detail::read_control(SCADA_E_INVALID, running, handover,
+                                   11 * SECOND_NS),
+              ControlRead::NOT_KNOWN);
+    // A look that found no refusal, and a map-status call that failed,
+    // publish none.
+    feed_refusal(handover, SCADA_OK, scada_map_status{}, 12 * SECOND_NS);
+    EXPECT_EQ(detail::read_control(SCADA_OK, down, handover, 12 * SECOND_NS),
+              ControlRead::DOWN);
+    feed_refusal(handover, SCADA_E_INVALID, refused, 13 * SECOND_NS);
+    EXPECT_EQ(detail::read_control(SCADA_OK, down, handover, 13 * SECOND_NS),
+              ControlRead::DOWN);
+}
+
 TEST(FailSafeControl, NotKnownCountsAsDown) {
     Rig rig;
     seen_up(rig);
@@ -292,6 +324,30 @@ TEST(FailSafeEnds, ARequestInTheSameCycleComesFirst) {
     normal.table.order_accepted(0, 2 * SECOND_NS);
     normal.step(2 * SECOND_NS, input(ControlRead::UP));
     EXPECT_TRUE(normal.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+TEST(FailSafeEnds, AnOrderNotAnsweredOkTakesTheSupersedingBack) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.order_accepted(0, 3 * SECOND_NS);
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    // The order's write failed: control lost starts again (`after` 0).
+    rig.table.order_answered(0, false);
+    EXPECT_TRUE(rig.step(3 * SECOND_NS + 1, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+}
+
+TEST(FailSafeEnds, AnOrderAnsweredOkKeepsTheSuperseding) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.order_accepted(0, 3 * SECOND_NS);
+    rig.table.order_answered(0, true);
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_FALSE(rig.step(100 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
 }
 
 // --- States and repeats -----------------------------------------------------
@@ -564,6 +620,24 @@ std::int64_t send_refused(Rig& rig, std::int64_t now) {
     EXPECT_TRUE(rig.step(now, input(ControlRead::DOWN))) << now;
     rig.table.result(0, now, HalWriteResult::REFUSED);
     return now + RETRY_NS;
+}
+
+TEST(FailSafeActions, OrdersAreRefusedUnderAStopOrGenerationThatWrites) {
+    Rig rig;
+    seen_up(rig);
+    EXPECT_FALSE(rig.table.refuses_orders(0));
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_FALSE(rig.table.refuses_orders(0));  // control lost: superseded
+    rig.table.generation_limit(3 * SECOND_NS);
+    EXPECT_TRUE(rig.table.refuses_orders(0));
+    rig.table.shutdown(4 * SECOND_NS);
+    EXPECT_TRUE(rig.table.refuses_orders(0));
+    // A stop that holds writes nothing, so nothing is protected.
+    CompiledOutput output = make_output();
+    output.fail_safe.on_shutdown = FailSafeAction::HOLD;
+    Rig holding(output);
+    holding.table.shutdown(SECOND_NS);
+    EXPECT_FALSE(holding.table.refuses_orders(0));
 }
 
 TEST(FailSafeActions, ANewConditionStartsWithNoRefusalCounted) {

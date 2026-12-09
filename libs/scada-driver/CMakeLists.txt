@@ -35,7 +35,13 @@ scada_add_library(scada-driver
     src/sample_processing.cpp
     src/realtime_thread.cpp
     src/fail_safe.cpp
+    src/fail_safe_budget.cpp
     src/scan_engine.cpp
+    src/scan_engine_fail_safe.cpp
+    src/channel_opener.cpp
+    src/local_stop.cpp
+    src/fail_safe_log.cpp
+    src/stop_step.cpp
   src/scan_engine_orders.cpp
     src/scan_worker.cpp
     src/scheduler.cpp

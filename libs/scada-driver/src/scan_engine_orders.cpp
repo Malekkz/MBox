@@ -20,6 +20,7 @@
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
+#include "scada/driver/tag_value.h"
 #include "scada/driver/write_outcome.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
@@ -31,7 +32,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
+#include <functional>
 #include <optional>
 
 namespace scada::driver::detail {
@@ -172,7 +173,7 @@ SCADA_RT std::optional<Answer> ScanEngine::check_order(
         return Answer{.status = SCADA_RESULT_REJECTED,
                       .reason = Reason::CONFIG_MISMATCH};  // 8.8
     }
-    if (channel.served.state == nullptr) {
+    if (channel.state == nullptr) {
         // Its open failed: no HAL call (13.5; the committee on 287-b2).
         return Answer{.status = SCADA_RESULT_REJECTED,
                       .reason = Reason::COMM_FAIL};
@@ -187,24 +188,21 @@ SCADA_RT std::optional<Answer> ScanEngine::check_order(
     // Check 6 again, right before the write (8.2 check 11, R-21): local
     // control taken while it was queued wins, and nothing is written.
     if (order.request.source == SCADA_SOURCE_AUTO &&
-        (channel.served.host == nullptr ||
-         !channel.served.host->auto_allowed(order.device, order.output))) {
+        !channel.served.host->auto_allowed(order.device, order.output)) {
         return Answer{.status = SCADA_RESULT_NOT_AUTHORISED,
                       .reason = Reason::LOCAL_AUTHORITY};
     }
     return std::nullopt;
 }
 
-SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
+SCADA_RT bool ScanEngine::pick_orders(Channel& channel,
+                                      std::int64_t now) noexcept {
+    channel.batch.clear();
     if (channel.served.link == nullptr || channel.pending.empty()) {
         return false;
     }
-    OrderLink& link = *channel.served.link;
     const CompiledChannel& compiled = *channel.served.compiled;
     bool posted = false;
-    channel.writes.clear();
-    channel.batch.clear();
-    const std::int64_t now = clock_->monotonic_ns();
     std::size_t index = 0;
     while (index < channel.pending.size()) {
         const Order& order = channel.pending[index];
@@ -212,6 +210,16 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
             channel.pending.erase(channel.pending.begin() +
                                   static_cast<std::ptrdiff_t>(index));
         };
+        // The stop (A-2 of the SCADA review of the 287-d plan; D-254): no
+        // order is written after the stop request, hold rows included. A
+        // write already made in an earlier cycle was answered then.
+        if (stopping_) {
+            posted |= refuse(channel, order,
+                             Answer{.status = SCADA_RESULT_ABORTED,
+                                    .reason = Reason::NOT_STARTED});
+            erase();
+            continue;
+        }
         const CompiledOutput* output = output_of(compiled, order);
         if (output != nullptr) {
             const std::uint32_t line =
@@ -219,9 +227,12 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
             // At most one write per line in a call (13.5): a later order
             // of the line waits for the next cycle, so each line is
             // written in the order its orders were taken.
-            if (std::any_of(channel.writes.begin(), channel.writes.end(),
-                            [line](const HalWrite& write) {
-                                return write.point == line;
+            if (std::any_of(channel.batch.begin(), channel.batch.end(),
+                            [&channel, &compiled, line](std::size_t picked) {
+                                const Order& other = channel.pending[picked];
+                                return channel.first_point[other.device] +
+                                           output_of(compiled, other)->point ==
+                                       line;
                             })) {
                 ++index;
                 continue;
@@ -232,46 +243,79 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
             erase();
             continue;
         }
-        // The claim at its first byte: the stop that took it first answered
-        // it, and nothing of it is written.
-        if (!channel.held.claim(link, order.ticket)) {
+        // Under the stop or the generation limit with an action that
+        // writes, an order would undo the safe state once it is answered
+        // OK: ended ABORTED NOT_STARTED with nothing sent, as an order a
+        // stop or a generation change ends is (8.8; the SCADA review of
+        // PR 358, S1; D-272).
+        const std::uint32_t row = row_of(channel, order.device, order.output);
+        if (row != NO_FAIL_SAFE_ROW && table_->refuses_orders(row)) {
+            posted |= refuse(channel, order,
+                             Answer{.status = SCADA_RESULT_ABORTED,
+                                    .reason = Reason::NOT_STARTED});
             erase();
             continue;
         }
-        const WriteList& list = list_of(*output, order.list);
-        channel.writes.push_back(
-            HalWrite{.point = channel.first_point[order.device] + output->point,
-                     .value = raw_of(order, list.steps.front())});
         channel.batch.push_back(index);
         ++index;
     }
-    if (channel.writes.empty()) {
-        return posted;
+    return posted;
+}
+
+SCADA_RT void ScanEngine::batch_writes(Channel& channel) noexcept {
+    OrderLink& link = *channel.served.link;
+    const CompiledChannel& compiled = *channel.served.compiled;
+    channel.writes.clear();
+    channel.dropped.clear();
+    std::size_t kept = 0;
+    for (const std::size_t index : channel.batch) {
+        const Order& order = channel.pending[index];
+        const CompiledOutput& output = *output_of(compiled, order);
+        const std::uint32_t line =
+            channel.first_point[order.device] + output.point;
+        const std::uint32_t row = row_of(channel, order.device, order.output);
+        if (line_has_safe_write(channel, line)) {
+            // A line with a fail-safe write in this cycle is left out of
+            // write_outputs (13.5); the order waits, and its superseding is
+            // taken back, since it was not written.
+            if (row != NO_FAIL_SAFE_ROW) {
+                table_->order_answered(row, false);
+            }
+            continue;
+        }
+        // The claim at its first byte: the stop that took it first answered
+        // it, and nothing of it is written.
+        if (!channel.held.claim(link, order.ticket)) {
+            channel.dropped.push_back(index);
+            if (row != NO_FAIL_SAFE_ROW) {
+                table_->order_answered(row, false);
+            }
+            continue;
+        }
+        const WriteList& list = list_of(output, order.list);
+        channel.writes.push_back(HalWrite{
+            .point = line, .value = raw_of(order, list.steps.front())});
+        channel.batch[kept++] = index;
     }
-    // Within the reserved capacity: no allocation.
-    channel.results.resize(channel.writes.size());
-    const std::int64_t first_sent = clock_->monotonic_ns();
-    const HalStatus status = hal_->write_outputs(
-        compiled, *channel.served.state, channel.writes, channel.results);
-    const std::int64_t last_sent = clock_->monotonic_ns();
-    channel.counters->orders_written.fetch_add(channel.writes.size(),
-                                               std::memory_order_relaxed);
-    if (last_sent - first_sent > SLOW_HAL_CALL_NS) {
-        channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (status != HalStatus::OK) {
-        // The channel was not usable: nothing of the call was written.
-        channel.counters->write_failures.fetch_add(1,
-                                                   std::memory_order_relaxed);
-        std::fill(channel.results.begin(), channel.results.end(),
-                  HalWriteResult::NOT_WRITTEN);
-    }
+    channel.batch.resize(kept);
+}
+
+SCADA_RT bool ScanEngine::answer_writes(Channel& channel, HalStatus status,
+                                        std::int64_t first_sent,
+                                        std::int64_t last_sent) noexcept {
+    OrderLink& link = *channel.served.link;
+    bool posted = false;
     TagSink& tags = *channel.served.tags;
     tags.delivery_begins();
     for (std::size_t write = 0; write < channel.batch.size(); ++write) {
         const Order& order = channel.pending[channel.batch[write]];
         const HalWriteResult result = channel.results[write];
         settle_target(channel, order, result);
+        note_result(channel, status, result);
+        const std::uint32_t row = row_of(channel, order.device, order.output);
+        if (row != NO_FAIL_SAFE_ROW) {
+            table_->order_answered(row, result == HalWriteResult::OK);
+        }
         const WriteAnswer answered = answer_of(result);
         // Posted after the write, never before (the committee on 287-b2).
         posted |= channel.held.end(
@@ -282,32 +326,78 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
                            .sent = answered.sent});
     }
     tags.delivery_ends();
-    // The batch's indexes rise: erased from the last, the others stay.
-    for (auto it = channel.batch.rbegin(); it != channel.batch.rend(); ++it) {
-        channel.pending.erase(channel.pending.begin() +
-                              static_cast<std::ptrdiff_t>(*it));
+    return posted;
+}
+
+SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
+    if (channel.served.link == nullptr || channel.batch.empty()) {
+        return false;
     }
+    batch_writes(channel);
+    bool posted = false;
+    if (!channel.writes.empty()) {
+        // Within the reserved capacity: no allocation.
+        channel.results.resize(channel.writes.size());
+        const std::int64_t first_sent = clock_->monotonic_ns();
+        const HalStatus status =
+            hal_->write_outputs(*channel.served.compiled, *channel.state,
+                                channel.writes, channel.results);
+        const std::int64_t last_sent = clock_->monotonic_ns();
+        channel.counters->orders_written.fetch_add(channel.writes.size(),
+                                                   std::memory_order_relaxed);
+        if (last_sent - first_sent > SLOW_HAL_CALL_NS) {
+            channel.counters->slow_calls.fetch_add(1,
+                                                   std::memory_order_relaxed);
+        }
+        if (status != HalStatus::OK) {
+            // The channel was not usable: nothing of the call was written.
+            channel.counters->write_failures.fetch_add(
+                1, std::memory_order_relaxed);
+            channel.hal_ok = false;
+            std::fill(channel.results.begin(), channel.results.end(),
+                      HalWriteResult::NOT_WRITTEN);
+        }
+        posted = answer_writes(channel, status, first_sent, last_sent);
+    }
+    // The written orders and the ones the stop took leave the queue, the
+    // highest index first so the others stay where they are.
+    channel.dropped.insert(channel.dropped.end(), channel.batch.begin(),
+                           channel.batch.end());
+    std::sort(channel.dropped.begin(), channel.dropped.end(), std::greater<>());
+    for (const std::size_t index : channel.dropped) {
+        channel.pending.erase(channel.pending.begin() +
+                              static_cast<std::ptrdiff_t>(index));
+    }
+    channel.batch.clear();
     return posted;
 }
 
 SCADA_RT void ScanEngine::settle_target(Channel& channel, const Order& order,
                                         HalWriteResult result) noexcept {
     const CompiledOutput& output = *output_of(*channel.served.compiled, order);
+    settle_point(channel, order.device, output.point, result,
+                 order.value.written);
+}
+
+SCADA_RT void ScanEngine::settle_point(Channel& channel, std::uint32_t device,
+                                       std::uint32_t point_index,
+                                       HalWriteResult result,
+                                       const TagValue& written) noexcept {
     const CompiledPoint& point =
-        channel.served.compiled->devices[order.device].points[output.point];
+        channel.served.compiled->devices[device].points[point_index];
     if (!point.rules.has_tag) {
         return;
     }
-    const std::uint32_t index =
-        channel.first_point[order.device] + output.point;
+    const std::uint32_t index = channel.first_point[device] + point_index;
     PointState& state = channel.states[index];
     if (result == HalWriteResult::OK) {
         // Written, not confirmed (8.10), for every local target, rw or wo:
         // a local output is never read back (13.2), so an OK is the only
         // news of its level, and it settles an earlier UNKNOWN. UNCERTAIN
         // with LOCAL_TIME, never GOOD; the source time is the time of the
-        // OK (the SCADA review of PR 332).
-        state.value = order.value.written;
+        // OK (the SCADA review of PR 332). A fail-safe write is settled the
+        // same way (13.5, 0.16; D-272).
+        state.value = written;
         state.quality = tag::Quality::UNCERTAIN;
         state.flags = SCADA_FLAG_LOCAL_TIME;
     } else if (result == HalWriteResult::UNKNOWN) {
@@ -327,6 +417,20 @@ SCADA_RT void ScanEngine::settle_target(Channel& channel, const Order& order,
                         .flags = state.flags,
                         .source_time_ns = state.source_time_ns}};
     write(channel, index);
+}
+
+SCADA_RT void ScanEngine::note_result(Channel& channel, HalStatus status,
+                                      HalWriteResult result) noexcept {
+    // A NOT_WRITTEN from a call that succeeded, on a channel that reads
+    // usable: the HAL and the channel's state disagree (D-272). An OK ends
+    // it; a call that failed makes the channel unusable, which agrees.
+    std::atomic<bool>& disagrees = channel.counters->disagrees;
+    if (result == HalWriteResult::OK) {
+        disagrees.store(false, std::memory_order_relaxed);
+    } else if (result == HalWriteResult::NOT_WRITTEN &&
+               status == HalStatus::OK && channel.hal_ok) {
+        disagrees.store(true, std::memory_order_relaxed);
+    }
 }
 
 }  // namespace scada::driver::detail

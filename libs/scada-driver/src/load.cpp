@@ -14,6 +14,7 @@
 #include "scada/driver/command_check.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/zone_table.h"
 #include "zone_file.h"
@@ -150,13 +151,17 @@ bool passing(const Status& status) noexcept {
 // The read, the checks and the compile of the expanded file open as
 // `opened`, of the version `out` names (its `config_id` and `config_hash`
 // set); `opened` stays the caller's.
+// `Binding`: a FrameProtocol, or a Hal for `scada-io` and its stop step
+// (D-274); each has its own `compile_file`.
+template <typename Binding>
 Loaded load_opened(Loaded out, int opened, std::string_view process,
-                   const FrameProtocol& protocol, const ZoneSource& zones);
+                   const Binding& protocol, const ZoneSource& zones);
 
 // One try of the load; `missing` set when the version's file was not
 // found, which `load` tries once more (D-213).
+template <typename Binding>
 Loaded load_once(const confstore::Store& store, std::string_view process,
-                 std::string_view config_hash, const FrameProtocol& protocol,
+                 std::string_view config_hash, const Binding& protocol,
                  const ZoneSource& zones, bool& missing) {
     Loaded out;
     out.config_hash = std::string(config_hash);
@@ -195,8 +200,9 @@ Loaded load_once(const confstore::Store& store, std::string_view process,
     return load_opened(std::move(out), opened.get(), process, protocol, zones);
 }
 
+template <typename Binding>
 Loaded load_opened(Loaded out, int opened, std::string_view process,
-                   const FrameProtocol& protocol, const ZoneSource& zones) {
+                   const Binding& protocol, const ZoneSource& zones) {
     const std::string_view config_hash = out.config_hash;
     struct stat about {};
     if (::fstat(opened, &about) == 0 && about.st_size > 0) {
@@ -267,8 +273,9 @@ Loaded load_opened(Loaded out, int opened, std::string_view process,
 // The load, with one more try when the version's file was not found: the
 // version may have been removed by retention between its choice and the
 // open (the lead's ruling on slice 9, Q6; D-213). A second miss is DAMAGED.
+template <typename Binding>
 Loaded load(const confstore::Store& store, std::string_view process,
-            std::string_view config_hash, const FrameProtocol& protocol,
+            std::string_view config_hash, const Binding& protocol,
             const ZoneSource& zones) {
     bool missing = false;
     Loaded first =
@@ -299,10 +306,19 @@ std::pair<std::string, std::string> held_by(const CompiledOutput& output) {
         actions += (actions.empty() ? "" : ", ") + std::string(rule) + ": " +
                    std::string(action);
     };
-    if (fail_safe.on_shutdown != FailSafeAction::HOLD) {
+    // A local output's actions hold it only when not compiled (R-22;
+    // D-274): the scan engine carries out the others.
+    const auto holds = [&](FailSafeAction action) {
+        return output.local ? action == FailSafeAction::NOT_COMPILED
+                            : action != FailSafeAction::HOLD;
+    };
+    if (holds(fail_safe.on_shutdown)) {
         add(RULE_ON_SHUTDOWN, action_word(fail_safe.on_shutdown));
     }
-    if (fail_safe.on_generation_change != FailSafeAction::HOLD) {
+    if (output.local && holds(fail_safe.on_control_loss)) {
+        add(RULE_ON_CONTROL_LOSS, action_word(fail_safe.on_control_loss));
+    }
+    if (holds(fail_safe.on_generation_change)) {
         add(RULE_ON_GENERATION_CHANGE,
             action_word(fail_safe.on_generation_change));
     }
@@ -357,7 +373,10 @@ StartRecord held_record(const CompiledDevice& device,
     std::string message = "the driver refuses commands to output " +
                           output.name + " (target " + target + ")";
     if (output.held.empty()) {
-        message += " under the interim rule R-22 until fail-safe actions exist";
+        message += output.local
+                       ? " under the interim rule R-22 until refresh exists"
+                       : " under the interim rule R-22 until fail-safe "
+                         "actions exist";
     } else {
         message += ": " + std::string(output.held.text());
         if (!actions.empty()) {
@@ -456,7 +475,8 @@ std::vector<OutputShutdown> output_shutdowns(const CompiledConfig& config) {
                     OutputShutdown{.name = output.name,
                                    .on_shutdown = output.fail_safe.on_shutdown,
                                    .late_safe = safe_at_late_change(output),
-                                   .held = output.held});
+                                   .held = output.held,
+                                   .local = output.local});
             }
         }
     }
@@ -483,10 +503,18 @@ std::vector<StartRecord> removed_output_records(
             const bool holds = output.on_shutdown == FailSafeAction::HOLD;
             std::string why;
             if (!holds) {
-                why = output.held.empty()
-                          ? std::string(" is not acted on until phase 5")
-                          : " cannot be carried out: " +
-                                std::string(output.held.text());
+                if (!output.held.empty()) {
+                    why = " cannot be carried out: " +
+                          std::string(output.held.text());
+                } else if (output.local) {
+                    // The scan engine writes it when a reload ends the
+                    // channel; that step of `scada-io` is #107's (D-254).
+                    why =
+                        " is not acted on until scada-io ends the "
+                        "channel at a reload";
+                } else {
+                    why = " is not acted on until phase 5";
+                }
             }
             std::string message = "output " + output.name;
             message += " was removed: on_shutdown ";
@@ -598,9 +626,12 @@ std::string DirectoryZones::digest() const {
     return hex(digest.finish());
 }
 
-FileCompile compile_file(std::unique_ptr<conf::ExpandedConfig> file,
-                         const FrameProtocol& protocol,
-                         const ZoneSource& zones) noexcept {
+namespace {
+
+template <typename Binding>
+FileCompile compile_file_with(std::unique_ptr<conf::ExpandedConfig> file,
+                              const Binding& protocol,
+                              const ZoneSource& zones) noexcept {
     FileCompile out;
     try {
         if (file == nullptr) {
@@ -624,12 +655,14 @@ FileCompile compile_file(std::unique_ptr<conf::ExpandedConfig> file,
     return out;
 }
 
-Loaded load_generation(const confstore::Store& store, std::string_view process,
-                       std::string_view config_hash,
-                       const FrameProtocol& protocol,
-                       const ZoneSource& zones) noexcept {
+template <typename Binding>
+Loaded load_generation_with(const confstore::Store& store,
+                            std::string_view process,
+                            std::string_view config_hash,
+                            const Binding& binding,
+                            const ZoneSource& zones) noexcept {
     try {
-        return load(store, process, config_hash, protocol, zones);
+        return load(store, process, config_hash, binding, zones);
     } catch (const std::bad_alloc&) {
         // No memory passes: retried (D-213).
         Loaded out;
@@ -639,15 +672,62 @@ Loaded load_generation(const confstore::Store& store, std::string_view process,
     }
 }
 
-Result<HeldFile> hold_version_file(const confstore::Store& store,
-                                   confstore::VersionNumber number,
-                                   std::string_view process) {
-    Result<confstore::Version> version = store.open_version(number);
-    if (!version.ok()) {
-        return version.status();
+template <typename Binding>
+Loaded load_held_with(const HeldFile& held, std::string_view process,
+                      const Binding& binding,
+                      const ZoneSource& zones) noexcept {
+    try {
+        Loaded out;
+        out.version = held.version;
+        out.config_id = held.config_id;
+        out.config_hash = held.config_hash;
+        if (!held.file.valid()) {
+            return ending(std::move(out), LoadOutcome::DAMAGED,
+                          "no file is held");
+        }
+        return load_opened(std::move(out), held.file.get(), process, binding,
+                           zones);
+    } catch (const std::bad_alloc&) {
+        Loaded out;
+        out.outcome = LoadOutcome::UNREADABLE;
+        out.reason = "out of memory while loading";
+        return out;
     }
-    int error = 0;
-    Fd opened = open_file(version.value(), process, error);
+}
+
+}  // namespace
+
+FileCompile compile_file(std::unique_ptr<conf::ExpandedConfig> file,
+                         const FrameProtocol& protocol,
+                         const ZoneSource& zones) noexcept {
+    return compile_file_with(std::move(file), protocol, zones);
+}
+
+FileCompile compile_file(std::unique_ptr<conf::ExpandedConfig> file,
+                         const Hal& hal, const ZoneSource& zones) noexcept {
+    return compile_file_with(std::move(file), hal, zones);
+}
+
+Loaded load_generation(const confstore::Store& store, std::string_view process,
+                       std::string_view config_hash,
+                       const FrameProtocol& protocol,
+                       const ZoneSource& zones) noexcept {
+    return load_generation_with(store, process, config_hash, protocol, zones);
+}
+
+Loaded load_generation(const confstore::Store& store, std::string_view process,
+                       std::string_view config_hash, const Hal& hal,
+                       const ZoneSource& zones) noexcept {
+    return load_generation_with(store, process, config_hash, hal, zones);
+}
+
+namespace {
+
+// The hold of `process`'s file in the version open as `version`; `error`
+// gets the open's errno when the file cannot be opened.
+Result<HeldFile> hold_in(const confstore::Version& version,
+                         std::string_view process, int& error) {
+    Fd opened = open_file(version, process, error);
     if (!opened.valid()) {
         return Status{StatusCode::NOT_FOUND,
                       "the version's expanded file cannot be opened"};
@@ -659,33 +739,58 @@ Result<HeldFile> hold_version_file(const confstore::Store& store,
     }
     HeldFile held;
     held.file = std::move(opened);
-    held.version = number;
-    held.config_id = version.value().meta.config_id;
-    held.config_hash = version.value().meta.config_hash;
+    held.version = version.number;
+    held.config_id = version.meta.config_id;
+    held.config_hash = version.meta.config_hash;
     held.bytes = static_cast<std::uint64_t>(about.st_size);
     return held;
+}
+
+}  // namespace
+
+Result<std::optional<HeldFile>> hold_active_file(const confstore::Store& store,
+                                                 std::string_view process) {
+    Result<confstore::Version> active = store.open_active();
+    if (!active.ok()) {
+        return active.status();
+    }
+    int error = 0;
+    Result<HeldFile> held = hold_in(active.value(), process, error);
+    if (held.ok()) {
+        return std::optional<HeldFile>(std::move(held).value());
+    }
+    if (held.status().code() == StatusCode::NOT_FOUND && error == ENOENT) {
+        return std::optional<HeldFile>();  // no file of the process
+    }
+    if (held.status().code() == StatusCode::NOT_FOUND && error == ELOOP) {
+        // O_NOFOLLOW met a link: no regular file (active_has_file's case).
+        return Status{StatusCode::DATA_CORRUPT,
+                      "the expanded file of the active version is not a "
+                      "regular file"};
+    }
+    return held.status();
+}
+
+Result<HeldFile> hold_version_file(const confstore::Store& store,
+                                   confstore::VersionNumber number,
+                                   std::string_view process) {
+    Result<confstore::Version> version = store.open_version(number);
+    if (!version.ok()) {
+        return version.status();
+    }
+    int error = 0;
+    return hold_in(version.value(), process, error);
 }
 
 Loaded load_held(const HeldFile& held, std::string_view process,
                  const FrameProtocol& protocol,
                  const ZoneSource& zones) noexcept {
-    try {
-        Loaded out;
-        out.version = held.version;
-        out.config_id = held.config_id;
-        out.config_hash = held.config_hash;
-        if (!held.file.valid()) {
-            return ending(std::move(out), LoadOutcome::DAMAGED,
-                          "no file is held");
-        }
-        return load_opened(std::move(out), held.file.get(), process, protocol,
-                           zones);
-    } catch (const std::bad_alloc&) {
-        Loaded out;
-        out.outcome = LoadOutcome::UNREADABLE;
-        out.reason = "out of memory while loading";
-        return out;
-    }
+    return load_held_with(held, process, protocol, zones);
+}
+
+Loaded load_held(const HeldFile& held, std::string_view process, const Hal& hal,
+                 const ZoneSource& zones) noexcept {
+    return load_held_with(held, process, hal, zones);
 }
 
 Result<bool> active_has_file(const confstore::Store& store,
@@ -745,10 +850,15 @@ std::vector<StartRecord> start_log(const CompiledConfig& config,
                 if (commands_held(output)) {
                     held.add([&] { return held_record(device, output); });
                 }
-                if (output.fail_safe.on_control_loss != FailSafeAction::HOLD) {
+                // A local output's control lost and late generation change
+                // are carried out by the scan engine (D-272): nothing to
+                // warn of, unless its backend holds it.
+                const bool carried = output.local && output.held.empty();
+                if (output.fail_safe.on_control_loss != FailSafeAction::HOLD &&
+                    !carried) {
                     loss.add([&] { return loss_record(output); });
                 }
-                if (safe_at_late_change(output)) {
+                if (safe_at_late_change(output) && !carried) {
                     late.add([&] { return late_record(output); });
                 }
             }

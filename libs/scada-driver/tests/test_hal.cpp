@@ -39,7 +39,20 @@ TestLines::Line& line_of(TestLines& lines,
 }
 
 // A channel open on the test lines: nothing of its own but the mark.
-struct TestHalChannel final : HalChannelState {};
+// A channel's open lines; `closed` once close_channel ran on it, so that a
+// write on a closed state is seen (13.5: close_channel only after the
+// channel's set_safe_state).
+struct TestHalChannel final : HalChannelState {
+    bool closed = false;
+};
+
+// Counts a write call on a state already closed.
+SCADA_RT void note_closed(TestLines& lines, HalChannelState& state) noexcept {
+    const auto* channel = dynamic_cast<const TestHalChannel*>(&state);
+    if (channel != nullptr && channel->closed) {
+        ++lines.calls_after_close;
+    }
+}
 
 // The value an output's `safe_state` writes on a line: ON is high, OFF
 // low, a VALUE its low bit.
@@ -185,6 +198,9 @@ void describe_device(Describer& describer, NodeId device_node,
                 device.points[output.point].protocol.get())) {
             Describer::lists(*line, output, script.value_list_only);
         }
+        if (script.holds_outputs) {
+            output.held = "the test backend cannot write it";
+        }
     }
 }
 
@@ -277,7 +293,8 @@ HalStatus TestHal::open_channel(
                 output.point < device.points.size()
                     ? binding_of(device.points[output.point])
                     : nullptr;
-            if (binding != nullptr &&
+            // A held output is never written, `at_start` included (W1).
+            if (binding != nullptr && output.held.empty() &&
                 output.fail_safe.at_start == AtStart::SAFE &&
                 output.fail_safe.safe.has_value()) {
                 line_of(*lines_, *binding).level =
@@ -286,12 +303,16 @@ HalStatus TestHal::open_channel(
         }
     }
     state = std::move(made);
-    return HalStatus::OK;
+    return lines_->failing_open_with_state ? HalStatus::FAILED : HalStatus::OK;
 }
 
 void TestHal::close_channel(const CompiledChannel& channel,
-                            HalChannelState& /*state*/) const noexcept {
+                            HalChannelState& state) const noexcept {
     ++lines_->closes;
+    lines_->last_close_call = ++lines_->calls;
+    if (auto* lines = dynamic_cast<TestHalChannel*>(&state)) {
+        lines->closed = true;
+    }
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledPoint& point : device.points) {
             if (const TestHalPoint* binding = binding_of(point)) {
@@ -338,6 +359,8 @@ TestHal::write_outputs(const CompiledChannel& channel, HalChannelState& state,
                        std::span<const HalWrite> writes,
                        std::span<HalWriteResult> results) const noexcept {
     ++lines_->write_calls;
+    lines_->last_write_call = ++lines_->calls;
+    note_closed(*lines_, state);
     if (lines_->failing_writes > 0) {
         --lines_->failing_writes;
         return HalStatus::FAILED;  // the results are left as they were
@@ -349,6 +372,12 @@ SCADA_RT HalStatus
 TestHal::set_safe_state(const CompiledChannel& channel, HalChannelState& state,
                         std::span<const HalWrite> writes,
                         std::span<HalWriteResult> results) const noexcept {
+    lines_->last_safe_call = ++lines_->calls;
+    note_closed(*lines_, state);
+    if (lines_->failing_safe > 0) {
+        --lines_->failing_safe;
+        return HalStatus::FAILED;  // the results are left as they were
+    }
     return write(channel, state, writes, results, true);
 }
 

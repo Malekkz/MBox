@@ -3,6 +3,7 @@
 
 #include "../src/start_wait.h"
 
+#include "scada/common/log.h"
 #include "scada/tag/scada_tag.h"
 
 #include <gtest/gtest.h>
@@ -47,6 +48,30 @@ TEST(StartWait, AnythingElseIsAFault) {
     EXPECT_EQ(attach_verdict(SCADA_E_BUSY, 0), AttachVerdict::FAULT);
     EXPECT_EQ(attach_verdict(SCADA_E_LAYOUT, 0), AttachVerdict::FAULT);
     EXPECT_EQ(attach_verdict(SCADA_E_INVALID, 0), AttachVerdict::FAULT);
+}
+
+// D-266, the lead's review of PR 350: the record of what an attach did with
+// the retained values is INFO when nothing went wrong, also with values
+// restored or ages unknown, and WARNING when a FINAL wait ran out, a retain
+// file was rejected or the retain directory could not be used.
+TEST(StartWait, TheRetainedRecordIsInfoWhenNothingWentWrong) {
+    scada_retain_status_t status{};
+    EXPECT_EQ(retained_log_level(status), LogLevel::INFO);
+    status.values_restored = 3;
+    status.ages_unknown = 1;
+    EXPECT_EQ(retained_log_level(status), LogLevel::INFO);
+}
+
+TEST(StartWait, TheRetainedRecordIsAWarningForEachKindOfTrouble) {
+    scada_retain_status_t expired{};
+    expired.final_waits_expired = 1;
+    EXPECT_EQ(retained_log_level(expired), LogLevel::WARNING);
+    scada_retain_status_t rejected{};
+    rejected.files_rejected = 1;
+    EXPECT_EQ(retained_log_level(rejected), LogLevel::WARNING);
+    scada_retain_status_t unusable{};
+    unusable.directory_unusable = 1;
+    EXPECT_EQ(retained_log_level(unusable), LogLevel::WARNING);
 }
 
 }  // namespace

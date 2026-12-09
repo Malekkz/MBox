@@ -53,6 +53,8 @@ TEST(HalCompile, TheLineBindingAndAtStartAreCompiled) {
     // The HAL's `at_start` survives the framework's compile of the
     // output's fail-safe keys, which comes after it.
     EXPECT_EQ(device.outputs[0].fail_safe.at_start, AtStart::SAFE);
+    // Only the compile with a HAL makes an output local (D-272).
+    EXPECT_TRUE(device.outputs[0].local);
     ASSERT_TRUE(device.outputs[0].fail_safe.safe.has_value());
     EXPECT_EQ(device.outputs[0].fail_safe.safe.value_or(OrderChoice{}).list,
               OrderList::OFF);
@@ -148,6 +150,8 @@ TEST(HalCompile, ARemoteOutputHasNoAtStart) {
                   .outputs.at(0)
                   .fail_safe.at_start,
               AtStart::NOT_COMPILED);
+    EXPECT_FALSE(
+        compiled.config.channels.at(0).devices.at(0).outputs.at(0).local);
 }
 
 // The test HAL itself, as the scan will use it.
