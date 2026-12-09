@@ -50,7 +50,13 @@ inline constexpr std::string_view MESSAGE_NOT_RECORDED =
 // The switch back at boot, done (NOTICE).
 inline constexpr std::string_view MESSAGE_SWITCHED_BACK =
     "851bbf980c9a4abdb267f7bf61d5bf51";
-// An automatic commit of a changed uid or format, made (NOTICE).
+// The automatic commit for changed generated tags refused, or the active
+// tree refused by this build when looked at for them (ERROR, status 4;
+// D-271).
+inline constexpr std::string_view MESSAGE_GENERATED_REFUSED =
+    "4cb197dc273d4ce4ac1d28088cc2eb1d";
+// An automatic commit of a changed uid, format or generated tags, made
+// (NOTICE).
 inline constexpr std::string_view MESSAGE_AUTOMATIC_COMMIT =
     "740672cba29e4319899d2f9e53f78864";
 // The first commit, refused (`--recover` exits 1).

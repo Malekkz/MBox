@@ -120,6 +120,14 @@ CommandThread::~CommandThread() {
         retired_.exchange(nullptr, std::memory_order_acquire));
 }
 
+void CommandThread::remember_queue(scada_queue* queue,
+                                   const std::string& name) {
+    scada_queue_stats_t stats{};
+    if (scada_queue_stats(queue, &stats) == SCADA_OK) {
+        queue_names_.emplace_back(stats.queue_id, name);
+    }
+}
+
 Status CommandThread::open(const std::string& process,
                            std::span<const std::string> sources,
                            std::string& detail) noexcept {
@@ -142,6 +150,7 @@ Status CommandThread::open(const std::string& process,
             int code = scada_queue_open(ctx_, request.c_str(), &taken);
             if (code == SCADA_OK) {
                 requests_.push_back(taken);
+                remember_queue(taken, request);
                 code = scada_queue_open(ctx_, result.c_str(), &answers);
                 if (code != SCADA_OK) {
                     detail = "cannot open the queue " + result + " (code " +
@@ -149,6 +158,7 @@ Status CommandThread::open(const std::string& process,
                     return {StatusCode::NOT_FOUND, "a result queue"};
                 }
                 results_.push_back(answers);
+                remember_queue(answers, result);
             } else {
                 detail = "cannot open the queue " + request + " (code " +
                          std::to_string(code) + ")";

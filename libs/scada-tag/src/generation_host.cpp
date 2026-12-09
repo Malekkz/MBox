@@ -21,6 +21,7 @@
 #include "scada/common/status.h"
 #include "scada/tag/header_builder.h"
 #include "scada/tag/liveness.h"
+#include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/types.h"
 
@@ -123,6 +124,8 @@ struct WatchedQueue {
     std::optional<OpenedRegion> region;
     // Broken at the last check that could judge it.
     bool broken = false;
+    // The errno of the refused mapping at the latest check, or 0 (D-271).
+    int refused_errno = 0;
     // Checks in a row without a usable file while the producer was not
     // down, and whether that was reported.
     std::uint32_t missing_checks = 0;
@@ -146,10 +149,12 @@ constexpr std::uint32_t MISSING_CHECKS_REPORTED = 2;
 // `dir_fd`, as ProcProbe does for `proc` regions: drops the mapping when the
 // name is gone, refers to another file or the file was shrunk (section
 // 3.3), and maps the file again if it passes the checks of section 3.1.
-// True if a mapping is held afterwards.
+// True if a mapping is held afterwards. `refused_errno` gets the errno of a
+// refused mapping (section 3.3, `open_region`'s `os_error`), or 0 (D-271).
 bool follow_region(int dir_fd, const std::string& name,
                    const RegionIdentity& identity,
-                   std::optional<OpenedRegion>& region) {
+                   std::optional<OpenedRegion>& region, int& refused_errno) {
+    refused_errno = 0;
     struct stat info {};
     if (::fstatat(dir_fd, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
         region.reset();
@@ -165,8 +170,8 @@ bool follow_region(int dir_fd, const std::string& name,
         return true;
     }
     std::string ignored;
-    Result<OpenedRegion> opened =
-        open_region(dir_fd, name, identity, MapAccess::READ_ONLY, ignored);
+    Result<OpenedRegion> opened = open_region(
+        dir_fd, name, identity, MapAccess::READ_ONLY, ignored, &refused_errno);
     if (!opened.ok()) {
         return false;
     }
@@ -693,6 +698,9 @@ struct OwnConfigTags {
 // The names of those tags.
 constexpr std::string_view CONFIG_ID_TAG = "sys.proc.tagd.config_id";
 constexpr std::string_view CONFIG_STATE_TAG = "sys.proc.tagd.config_state";
+// The regions of other processes scada-tagd cannot map (12.5, D-271).
+constexpr std::string_view REGIONS_REFUSED_TAG =
+    "sys.proc.tagd.regions_refused";
 
 // Everything a GenerationHost holds. The public class forwards to it.
 class GenerationHost::Impl {
@@ -839,6 +847,10 @@ private:
     // a baseline and is not reported.
     static void note_starts(Peer& peer, bool is_up, bool came_up,
                             CheckReport& report);
+    // The regions of other processes this check and the keeper's could not
+    // map, into `report.regions_refused` and, when it changed, into
+    // `sys.proc.tagd.regions_refused` (D-271).
+    void note_regions_refused(CheckReport& report);
     // Applies the range rule of section 9.2 to `queue` and adds to
     // `report` a change of its state. Called after every `proc` region was
     // observed in this check.
@@ -857,6 +869,12 @@ private:
     OwnedOwner own_owner_;
     std::uint32_t own_ring_capacity_ = 0;
     std::optional<OwnConfigTags> config_;
+    // `sys.proc.tagd.regions_refused`, if the tag set gives it, and the
+    // count the previous check found (D-271). Written by `check`, which
+    // runs on the thread of `set_config`.
+    std::optional<OwnTag> regions_refused_tag_;
+    std::uint64_t regions_refused_ = 0;
+    bool regions_refused_written_ = false;
     // HostOptions::after_config_write.
     std::function<void(std::uint32_t)> after_config_write_;
     bool reused_ = false;
@@ -1222,6 +1240,7 @@ Status GenerationHost::Impl::attach_own_owner(std::string& detail) {
         config_ =
             OwnConfigTags{.config_id = *id_tag, .config_state = *state_tag};
     }
+    regions_refused_tag_ = own_tag(REGIONS_REFUSED_TAG, TagType::UINT64);
     return {};
 }
 
@@ -1663,6 +1682,7 @@ CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
     sweep(report);
     retry_watches();
     keeper_->check(base_.get(), now_mono_ns, report, sample, alive);
+    note_regions_refused(report);
     if (!start_report_.retain_written.empty() ||
         !start_report_.retain_problems.empty()) {
         report.retain_written.insert(report.retain_written.begin(),
@@ -1693,10 +1713,67 @@ CheckReport GenerationHost::Impl::flush_retained() {
     return report;
 }
 
+void GenerationHost::Impl::note_regions_refused(CheckReport& report) {
+    std::vector<RegionRefusal> procs;
+    for (const Peer& peer : peers_) {
+        if (const int error = peer.probe.refused_errno(); error != 0) {
+            procs.push_back({.generation = open_.generation,
+                             .kind = SCADA_REGION_PROC,
+                             .index = peer.region.process_index,
+                             .error = error,
+                             .name = proc_region_name(peer.region.process),
+                             .process = peer.region.process});
+        }
+    }
+    RegionRefusal latest_tags;
+    const std::uint64_t tags = keeper_->refusals(procs, latest_tags);
+    // The keeper probes the `proc` regions of the current generation too:
+    // each region counts once (D-271).
+    const auto key = [](const RegionRefusal& refusal) {
+        return std::pair{refusal.generation, refusal.index};
+    };
+    std::ranges::sort(procs, {}, key);
+    const auto [first, last] = std::ranges::unique(procs, {}, key);
+    procs.erase(first, last);
+    RegionsRefused& refused = report.regions_refused;
+    refused.now = procs.size() + tags;
+    if (!procs.empty()) {
+        refused.example = procs.front();
+    } else if (tags != 0) {
+        refused.example = latest_tags;
+    }
+    for (const WatchedQueue& queue : queues_) {
+        if (queue.refused_errno != 0) {
+            if (refused.now == 0) {
+                refused.example = {
+                    .generation = open_.generation,
+                    .kind = SCADA_REGION_QUEUE,
+                    .index = static_cast<std::uint16_t>(queue.queue_id),
+                    .error = queue.refused_errno,
+                    .name = queue.name,
+                    .process =
+                        peers_.at(queue.producer_process).region.process};
+            }
+            ++refused.now;
+        }
+    }
+    refused.rose = refused.now > regions_refused_;
+    const bool changed = refused.now != regions_refused_;
+    regions_refused_ = refused.now;
+    // Written on change, and once at the first check, so that a reader
+    // finds the value GOOD (D-271).
+    if (regions_refused_tag_.has_value() &&
+        (changed || !regions_refused_written_)) {
+        write_own(*regions_refused_tag_, refused.now, realtime_ns(),
+                  monotonic_ns());
+        regions_refused_written_ = true;
+    }
+}
+
 void GenerationHost::Impl::judge_queue(WatchedQueue& queue,
                                        CheckReport& report) {
     if (!follow_region(open_.directory.get(), queue.name, queue.identity,
-                       queue.region) ||
+                       queue.region, queue.refused_errno) ||
         !queue.region.has_value()) {
         // A producer that is down may not have created it yet. One that is
         // up created it at attach; a check may fall into a recreation, so
@@ -1914,15 +1991,19 @@ GenerationHost::GenerationHost(GenerationHost&&) noexcept = default;
 GenerationHost& GenerationHost::operator=(GenerationHost&&) noexcept = default;
 
 Status GenerationHost::change(const TagSet& tag_set, std::string& detail) {
+    // Initialised from the lambda, not assigned in a try: GCC 13 with
+    // optimisation then sees no path on which the unique_ptr is moved from
+    // uninitialised storage (-Wmaybe-uninitialized, PR 355).
     Result<std::unique_ptr<Impl>> next =
-        Status(StatusCode::RESOURCE_EXHAUSTED, "out of memory");
-    try {
-        next = impl_->change(tag_set, detail);
-    } catch (const std::bad_alloc&) {
-        // Before anything of the new generation was created, or while it
-        // was being made and removed again: this host is unchanged.
-        next = out_of_memory(detail);
-    }
+        [&]() -> Result<std::unique_ptr<Impl>> {
+        try {
+            return impl_->change(tag_set, detail);
+        } catch (const std::bad_alloc&) {
+            // Before anything of the new generation was created, or while it
+            // was being made and removed again: this host is unchanged.
+            return out_of_memory(detail);
+        }
+    }();
     if (!next.ok()) {
         return next.status();
     }
@@ -1945,16 +2026,18 @@ Result<GenerationHost> GenerationHost::start(const TagSet& tag_set,
                                              std::string& detail,
                                              HostStartFailure& failure) {
     failure = HostStartFailure::NONE;
+    // Initialised from the lambda, as in `change`.
     Result<std::unique_ptr<Impl>> impl =
-        Status(StatusCode::RESOURCE_EXHAUSTED, "out of memory");
-    try {
-        impl = Impl::start(tag_set, options, detail, failure);
-    } catch (const std::bad_alloc&) {
-        // No exception leaves the library (coding standard, section 7). A
-        // generation already switched to is whole: the next start reuses
-        // it (D-262).
-        impl = out_of_memory(detail);
-    }
+        [&]() -> Result<std::unique_ptr<Impl>> {
+        try {
+            return Impl::start(tag_set, options, detail, failure);
+        } catch (const std::bad_alloc&) {
+            // No exception leaves the library (coding standard, section 7). A
+            // generation already switched to is whole: the next start reuses
+            // it (D-262).
+            return out_of_memory(detail);
+        }
+    }();
     if (!impl.ok()) {
         if (failure == HostStartFailure::NONE) {
             failure = HostStartFailure::OTHER;

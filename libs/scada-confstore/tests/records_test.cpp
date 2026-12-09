@@ -182,6 +182,46 @@ TEST(MetaFile, ReadsBackEqual) {
     EXPECT_EQ(again.value(), first);
 }
 
+// `validator` (D-271): its own record, format 1, so that `meta.json` stays
+// format 1. It reads back what was written; another kind, a missing field
+// or a value that is no decimal is refused.
+TEST(ValidatorFile, TheFormIsPinnedAndReadsBack) {
+    const ValidatorIdentity identity{.device = 2049,
+                                     .inode = 131074,
+                                     .size = 46231464,
+                                     .mtime_ns = 1765267860123456789};
+    const std::string text = text_of(write_validator(identity));
+    EXPECT_EQ(text, R"({
+"format":"scada-conf-validator",
+"format_version":"1",
+"device":"2049",
+"inode":"131074",
+"size":"46231464",
+"mtime_ns":"1765267860123456789"
+}
+)");
+    const Result<ValidatorIdentity> again = read_validator(text);
+    ASSERT_TRUE(again.ok());
+    EXPECT_EQ(again.value(), identity);
+
+    EXPECT_EQ(read_validator(
+                  replaced(text, "scada-conf-validator", "scada-conf-meta"))
+                  .status()
+                  .code(),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(read_validator(replaced(text, R"("inode")", R"("node")"))
+                  .status()
+                  .code(),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(
+        read_validator(replaced(text, R"("2049")", R"("-1")")).status().code(),
+        StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(read_validator(std::string(MAX_VALIDATOR_BYTES + 1, ' '))
+                  .status()
+                  .code(),
+              StatusCode::OUT_OF_RANGE);
+}
+
 void expect_meta_refused(const std::function<void(Meta&)>& change,
                          std::size_t index) {
     Meta meta = sample_meta();

@@ -1,11 +1,11 @@
 # Code shared by tests. Not installed.
 
 # Starts real processes for integration tests, traces the system calls of
-# one, and makes temporary directories that a killed test does not leave
+# one, talks to a line protocol on a Unix socket, and makes temporary directories that a killed test does not leave
 # behind.
 scada_add_library(scada-test-support
   SOURCES src/child_process.cpp src/cpu_affinity.cpp src/exec.cpp
-          src/syscall_trace.cpp
+          src/line_client.cpp src/syscall_trace.cpp
           src/temp_directory.cpp)
 
 # The cleaner of TempDirectory. The library starts it by the command below:

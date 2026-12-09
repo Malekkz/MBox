@@ -7463,6 +7463,59 @@ Consequences:
 - If a share comes near its limit, the next step is a third share. `scada-driver-compile-memory-perf-test` would be the first candidate.
 - Each share's times from this pull request's own run are in the pull request.
 
+## D-271: Each process publishes its refused regions as a system tag (#308)
+
+Context: the product owner ruled on 2026-12-08 ([#308](https://github.com/Malekkz/MBox/issues/308#issuecomment-7522489381)) that a region a reader cannot map (a resource limit, EACCES, and so on) counts as down: tag database 3.3 makes it read as missing, and 10.1 makes a missing region down. The ruling asks for visibility in the same pull request as the code, with the contract bump it needs: each process publishes its refusal state (`refused_now`, TD 2.2) as a system tag, and logs when it rises. The lead ruled on the name, the type, the cadence, the logging and the scope (tagd's option 1, all in this pull request).
+
+Decision:
+- **The tag.** `sys.proc.<process>.regions_refused`, UINT64, owner `<process>`, not retained (CS 0.21, 12.5). It is generated for every process of CS 12.2 and, as the 8th process signal of DI 0.17, 11.1, for every driver process. The value is the number of regions of other processes whose latest look was refused, each once. No cumulative tag: the count of refused looks grows once a second for a region that stays refused, and only the log carries it.
+- **A driver.** The main thread reads `scada_tag_map_status` at every heartbeat (`publish_counts`) and writes `refused_now` when it changed. A sample higher than the one before is a rise, and the status at that rise is kept. The 1 s log pass runs after `publish_counts` in the same loop turn (the C++ review of PR 355). It logs WARNING `regions refused`, MESSAGE_ID `driver-regions-refused`, once for the rises since the last record: NOW (at the latest rise), RISES, COUNT (`refused`), and KIND, INDEX and ERRNO. So a rise is logged in the period it happens, and so is a 0 to 1 to 0 within one second. It does not log on every refused look, which would be once a second for one region that stays refused. The root test checks one record across three log periods of a steady refusal; a mutant that logs at every look gives 4.
+- **scada-tagd.** `GenerationHost::check` counts four sources and writes `sys.proc.tagd.regions_refused` at the first check and when it changes:
+  - the `proc` probes of its liveness check;
+  - the queue regions it watches (`follow_region`);
+  - the keeper's `tags` regions (`PeerRegions::refusals().refused_now`);
+  - the keeper's `proc` probes, in the current and the retired generations.
+
+  `proc` regions are counted once each by generation and process index. Today only the keeper's probes of retired generations run, so no region is probed twice. The deduplication is defensive and no test reaches it. `CheckReport::regions_refused` carries the count, whether it rose, and one refused region. libscada-tagd logs WARNING `regions refused` with MESSAGE_ID `e3a42dfe0ca849f693b22534e2a7115e` when it rose (README of libscada-tagd).
+- **The errno classification is reused, not copied.** `ProcProbe::observe` and `follow_region` pass `open_region`'s `os_error`, the classification `PeerRegions` uses for `open` and `mmap` (EMFILE, ENFILE, EACCES, ENOMEM; ENOMEM, EAGAIN, EACCES). They do not pre-fault, so `prefault_refusal` does not apply.
+- **The down flag is unchanged.** A refused `proc` region still makes `observe` return REGION_MISSING; `refused_errno()` only tells it apart. Test: `RegionsRefused.ARefusedProcRegionIsDownAndCounted` checks that processes whose regions are refused stay down with no change, count 2 in the report and the tag, and come up with the count back at 0 once the regions can be mapped.
+- **The driver end to end:** `scada-driver-refused-root-test`, label `root` (the lead's request: a refusal across the process boundary, made by permission, not by a descriptor limit). The driver runs as user 65533 in the database's group (`DriverProcess::run_driver_as`, through scada-test-as-user). The requester's command queue is made 0600, so the driver's `open` fails with EACCES. Expected: `regions_refused` ≥ 1 and the record `driver-regions-refused`; then mode 0640 and `regions_refused` 0. With the chmod left out the test fails. It passed 10 runs in a row in 2.2 s each.
+- **The region by name** (the SCADA review of PR 355; the lead's ruling). tagd's record and `RegionRefusal` give REGION (the file name, such as `proc.io`) and PROCESS from the header. A driver's record gives them where the driver can tell: a `proc` region by its process (`scada_proc_status`), an owner's regions through `scada_owner_info`, and a queue it opened, by the id `scada_queue_stats` gave it then. Only a queue it did not open keeps its number, with REGION and PROCESS empty. A call that names every region, `scada_region_name`, is #357, a later TD minor addition.
+- **Not counted:** the keeper's one-time read of a queue's `write_seq` when it removes a retired generation (`queue_pair`). Its refusal already shows as an unknown count in `records left unconsumed`.
+
+Reason: the owner's ruling. A refusal reads as down, so a process that cannot map a region must say so, or a resource limit looks like a dead peer. Both tags are written on change only, as the other counters of 11.1 are, so a steady state adds no change entries.
+
+- **The upgrade path** (the SCADA review of PR 355; the product owner's ruling of 2026-12-09, option A on #308).
+  - Problem: a driver refuses a tag set without its tag (D-146), and nothing committed the active tree again after an upgrade. A manual commit is refused as "nothing to commit", since `config_id` covers the tree's bytes alone (commit.cpp, `not_the_active_tree`; shown by test before this change). The expanded-format commit fires only on a new `format_version`.
+  - The fix: a third automatic commit in `scada-conf --observe` step 3, for changed generated tags. The active tree is copied to `rechecked.tmp/` and validated by this build through the validation child, into a private directory with no stage 7 (`validate_only_in_child`). The tags of the tag set it makes are compared with the stored `tag-set.json`'s by name, owner, type and flags.
+  - A difference commits from `rechecked.tmp/` with origin `generated` and comment "generated tags changed", after a NOTICE naming the counts and the first names. It joins a uid or format change in one commit.
+  - Refusals keep status 4 (the lead: no new exit status, so `RestartPreventExitStatus=` is unchanged). The refusal gets its own ERROR `MESSAGE_ID` (`4cb197dc…`) when the tags were the only reason. So does an active tree this build refuses when looked at, which is the update's fault.
+- **Only after a change of the validator.** Validating at every start was measured too costly, through the child in release on this container: 9.0 s for 65,536 written points, 6.7 s for 1,000,000 tags, 60 s for the most accepted text, and 87–89 s with every budget at once. `scada-conf-observe` is a oneshot wanted by `multi-user.target`, which is ordered after it, so that time would fall inside boot completion.
+  - So each version records the validation child's file identity in `versions/<n>/validator`: device, inode, size and modification time in ns, a record of its own, format 1. Step 3 validates only when the installed validator's identity differs, or there is no record (a version made before 0.21) or an unreadable one. A validator that cannot be looked at is not compared (WARNING). A commit reads the identity before it validates and records that one, so a validator replaced during the validation differs from the record, and the next start validates again.
+  - Why not `meta.json`: its decoder is sequential, so a new key needs format 2, which a build before 0.21 refuses. That breaks CS 13.2's "a rolled-back build is never locked out". A build before 0.21 reads a version's files by name, and checks exact names only on the `<n>.tmp` it writes itself, so it ignores the new file.
+  - Why not D-212's hash: `conf::executable_build` is SHA-256 of the whole executable, about 3.5 s for the 46 MB unoptimised `scada-conf` in the dev build, at every commit and start. The test suites of the dev build ran out of their time limits with it.
+  - Why the identity is safe (the lead's ruling): any reinstall, update or restore to another unit replaces the file and changes it. A false "different" costs one validation. A false "same" needs an in-place rewrite that keeps inode, size and modification time. It can only leave the old situation, drivers refusing to start with a clear error, which is visible and safe, not silent.
+- **The first start after a software update** pays the validation once: 9 s at the point limit, about 90 s for the largest accepted tree. The product owner ruled that start outside reference 15.2's 60 s target; the target stays binding for every other start. The unit's ordering and `TimeoutStartSec=1060s` are unchanged.
+- **Tests** (libs/scada-confctl/tests/validate_process_test.cpp, BootProcess):
+  - an upgrade that adds generated tags commits again, origin `generated`;
+  - an unchanged start commits nothing;
+  - an unchanged validator does no validation (the validator made not executable, status 0);
+  - a changed modification time, then a changed size, validates again, and the same identity does not;
+  - an unreadable record validates again;
+  - a validator replaced during the commit (after its validation, before the record is written) validates again at the next start;
+  - the refused commit for generated tags has its own record and status 4;
+  - an active tree this build refuses is status 4;
+  - a version with its validator record keeps `meta.json` format 1, read by `read_meta`;
+  - the record's pinned form (libs/scada-confstore/tests/records_test.cpp), and the fuzz target `validator_fuzz`: what the reader accepts is written and read back equal.
+
+  Mutants killed: detection off; the shared refusal ID; validation at every start.
+
+Consequences:
+- Every tag set gains one tag per process, so every `config_hash` changes. The first start after the upgrade commits the active tree again (origin `generated`), and the drivers start once that generation change is applied, with no manual step (migration notes of CS 0.21 and DI 0.17).
+- `tests/integration/driver_fixture.h` lists the 8th process signal.
+- The corpus and the tag-set tests of scada-conf count the new tags.
+- Follow-up, the validator identity: it assumes a root file system on a block device, as reference 4.4's read-only root is. On an overlayfs, tmpfs or initramfs root, `st_dev` and `st_ino` can change at each boot. Then every start would validate again, up to about 90 s, past reference 15.2's 60 s target. If such a root is ever supported, the record must change to a content identity, such as the executable's ELF build-id.
+
 ## D-272: The fail-safe table in the scan cycle, and fail-safe write budgets (#287, slice c2)
 Date: 2026-12-08
 Phase / issue: 2, #287 (slice 287-c2); follows D-252, D-253 and D-265
@@ -7643,6 +7696,23 @@ Consequences:
 - Each new fuzz target adds about 15 s to the fuzz step (61 s on one of four processors). About 60 more targets fit before the job nears its limit again. Then the next step is shares, as for perf (D-270).
 - A fuzz target must be made with `scada_add_fuzz_target`, or the `fuzz` build does not make it. A hand-registered `fuzz` test without `REQUIRED_FILES` fails `verify`.
 - The job's own times from this pull request's run are in the pull request.
+
+## D-281: The Modbus conformance index and its process tests against the simulator (#105, slice e-2a-1)
+
+Date: 2026-12-09
+Phase / issue: 2, #105 (slice e-2a-1); follows D-231, D-236 and D-243
+Status: accepted by the lead (the e-2a plan of 2026-12-09: two pull requests, the row mapping below)
+
+Context: DI 15 asks each phase 2 driver to pass the conformance tests against its simulator, with the tests of its own issue. Its 46 tests split into those that depend on the protocol or its wire and those the framework runs with its test protocol (#104). The Modbus writes are #105's slice f, Modbus RTU framing is #106.
+
+Decision:
+- **The index.** `libs/scada-drv-modbus/conformance.md`, in the format of the framework's (D-231): one row per DI 15 test, `covered`, `partial` (naming its gaps) or `elsewhere` (naming an issue, slice or phase). `scada-drv-modbus-conformance-index` (unit) runs the framework's checker on it, which now takes `INDEX_NAME` for its closing line; the checker is shared, not copied, so both indexes fail alike on a missing row, an extra or doubled row, an unknown status, or a test name that does not exist.
+- **The row mapping.** A test the framework runs alone (threads, stall, allocation, sample processing, scheduling order, `max_age`, identity, traces, reload rows, system tags, fail-safe, `keep_last`) is `elsewhere` #104, pointing to the framework's index; the write tests (21 to 28, 36, 41, 43, 46) are `elsewhere` #105 slice f, every Modbus output being held until then (D-257, D-258); `rtu_over_tcp` framing (42) is #106; phase 5's are phase 5. A protocol test not yet run against the simulator is `elsewhere` #105 slice e-2a-2 until that slice lands and the row names its tests.
+- **The process tests.** The suite `ModbusConformance` of `scada-drv-modbus-process-integration-test` (one CTest test per suite, beside `ModbusProcess`) runs scada-drv-modbus against scada-tagd and scada-modbus-sim, driven through the simulator's control socket, never by the driver: the read functions 1 to 4; exceptions 01 and 03 (ABSENT), 02 (the split form once, test 11), 04 and 08 (DEVICE_INVALID, BAD without COMM_FAIL, D-278), 06 (busy never demotes) and 0A/0B (that unit demoted alone, the connection kept, test 19); demotion, probes at least `backoff` apart and recovery, and time-outs within `startup_grace` (test 15); a lost connection, refused connections and the reconnect (test 16). Timing is asserted by lower bounds from the simulator's own request times, never by upper bounds; every wait is on a condition with a time limit.
+- **Shared test code.** The process fixture moves to `tests/integration/drv_modbus_fixture.h`. The simulator's control client becomes `scada::test::LineClient` in `tests/support` (a line protocol on a Unix socket), used by these tests and by the simulator's own process test.
+- `ModbusProcess::sim_out()` reads the simulator's output pipe before returning it. It was `const` and returned only what had been read, so `ACommandToAModbusOutputIsRefusedUntilTheWriteSlice`'s count of write requests saw nothing; it counts what was sent now.
+
+Consequences: the Modbus driver's conformance against DI 15 is visible row by row, and the index cannot claim a test that does not exist. Found on the way: the framework's whole-answer DEVICE_INVALID (fixed by #364 part 1, D-278) and REFUSING (#364 part 2).
 
 ## D-282: The memory gates under the deployed allocator environment wait for the settling (#365)
 

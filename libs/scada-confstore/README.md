@@ -59,7 +59,7 @@ if (version.ok()) {
 ## How to test it
 
 ```
-ctest --preset dev -R 'scada-confstore|meta_fuzz|apply_record_fuzz|history_fuzz|lock_holder_fuzz'
+ctest --preset dev -R 'scada-confstore|meta_fuzz|apply_record_fuzz|history_fuzz|lock_holder_fuzz|validator_fuzz'
 sudo ctest --preset root -R scada-confstore   # a lock file of another owner
 ```
 

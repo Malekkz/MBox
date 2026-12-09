@@ -314,6 +314,33 @@ struct LostIds {
 [[nodiscard]] LostIds lost_ids(const QueueChange& change) noexcept;
 
 // What one liveness check changed.
+// A region of another process that scada-tagd could not map (tag database
+// contract 3.3; D-271).
+struct RegionRefusal {
+    std::uint64_t generation = 0;
+    std::uint8_t kind = 0;    // SCADA_REGION_* of scada_tag.h
+    std::uint16_t index = 0;  // process index, queue id or owner index
+    int error = 0;            // the errno of the refusal
+    // Its file name in the generation directory and the process that
+    // writes it, from the header: for the operator, who must know which
+    // process reads as down (review of PR 355). Empty if unknown.
+    std::string name;
+    std::string process;
+};
+
+// The regions of other processes scada-tagd could not map at their latest
+// look (D-271): its `proc` probes, the queues it watches and the regions
+// its retain keeper reads, in the current and the retired generations.
+struct RegionsRefused {
+    // How many, each region once however many parts look at it: the value
+    // of `sys.proc.tagd.regions_refused` (configuration schemas 12.5).
+    std::uint64_t now = 0;
+    // `now` is higher than at the previous check.
+    bool rose = false;
+    // One of them, while `now` is not 0.
+    RegionRefusal example;
+};
+
 struct CheckReport {
     std::vector<ProcessChange> changes;
     std::vector<SweptEntry> swept;
@@ -347,6 +374,7 @@ struct CheckReport {
     // those that could not even be kept for that (decision D-262).
     std::uint64_t retain_watch_failures = 0;
     std::uint64_t retain_watch_failures_lost = 0;
+    RegionsRefused regions_refused;
 };
 
 // One running generation, as scada-tagd holds it. Move-only. Destroying it

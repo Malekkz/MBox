@@ -231,6 +231,24 @@ drain's, not the records' times. The main thread's queue holds 1024
 records; a worker's, two per device of its channel and at least 64, unless
 `DriverSettings::worker_log_queue` sets it (below 64 for tests only).
 
+The main thread writes `sys.proc.<process>.regions_refused`, the
+`refused_now` of `scada_tag_map_status` (TD 2.2): the regions of other
+processes it could not map at their latest look, read at every heartbeat
+and written when it changes (D-271). Each sample that finds it higher than
+the one before is a rise. The 1 s log pass that follows, in the same loop
+turn, logs WARNING `regions refused` once for the rises since the last
+record: MESSAGE_ID `driver-regions-refused`; NOW, the count at the latest
+rise; RISES; COUNT, refused looks since the attach; the KIND, INDEX and
+ERRNO of that rise's latest refusal; and its REGION and PROCESS where the
+driver can name them. A `proc` region is named by its process
+(`scada_proc_status`), an owner's region by the owner's name and process
+(`scada_owner_info`), and a queue the driver opened by the queue's name. A
+queue the driver did not open keeps its number alone, with REGION and
+PROCESS empty (#357). So a rise and fall within one second, 0 to 1 to 0,
+is still logged. A region that
+stays refused is looked at again once a second and adds to COUNT, not to
+the records.
+
 `log_dropped` counts dropped records, not lost events: after a burst it can
 be above zero while every COUNT still arrived. Compare the records' COUNTs
 with `restarts` before concluding that events were lost. A mismatch record
@@ -632,6 +650,8 @@ database in development, configure a build with `-DSCADA_ZONEINFO_DIR=...`.
 section 15, the tests that run it and what is still missing (D-231). The
 unit test `scada-driver-conformance-index` checks it against section 15
 and the sources (D-236): `ctest --preset unit -R conformance-index`.
+Its checker, `tests/conformance_index_check.cmake`, also checks each
+protocol driver's index (`libs/scada-drv-modbus/conformance.md`).
 
 ```
 cmake --build --preset dev --target scada-driver-unit-test \
