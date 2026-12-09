@@ -1414,6 +1414,7 @@ void RetainKeeper::remove_files_of_gone_owners() {
         }
     }
     gone_owners_removed_ = true;
+    purge_lost_tags();
     std::string ignored;
     const Result<std::vector<std::string>> entries =
         list_directory(directory_.get(), ignored);
@@ -1433,6 +1434,30 @@ void RetainKeeper::remove_files_of_gone_owners() {
     // Unlinked and the directory synced by the writer thread, not here.
     if (!gone.empty()) {
         writer_->submit_removal(std::move(gone));
+    }
+}
+
+void RetainKeeper::purge_lost_tags() {
+    for (const WatchedOwner& owner : current_->owners) {
+        const auto found = states_.find(owner.name);
+        if (found == states_.end()) {
+            continue;
+        }
+        OwnerState& state = found->second;
+        std::set<std::string_view, std::less<>> owned;
+        for (const RetainedTag& tag : owner.tags) {
+            owned.insert(tag.name);
+        }
+        const std::size_t dropped =
+            std::erase_if(state.values, [&owned](const auto& entry) {
+                return !owned.contains(entry.first);
+            });
+        std::erase_if(state.not_written, [&owned](const auto& entry) {
+            return !owned.contains(entry.first);
+        });
+        if (dropped != 0) {
+            state.dirty = true;
+        }
     }
 }
 
@@ -1476,6 +1501,19 @@ void RetainKeeper::check(int base_fd, std::int64_t now_mono_ns,
             std::min(state.checks_since_write + 1, checks_between_writes_);
     }
     collect(now_mono_ns, report);
+    if (persists() && current_ != nullptr && !first_check_done_) {
+        // Decision D-279, migration (m2): a file written before the purge
+        // may hold an old copy of a tag its owner had lost. Every file this
+        // keeper keeps is written again at its first check; a value not
+        // written since keeps its stamp, so no value looks newer.
+        first_check_done_ = true;
+        for (const WatchedOwner& owner : current_->owners) {
+            const auto found = states_.find(owner.name);
+            if (found != states_.end() && found->second.has_file) {
+                found->second.dirty = true;
+            }
+        }
+    }
     if (persists() && current_ != nullptr) {
         read_current();
     }

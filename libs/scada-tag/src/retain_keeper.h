@@ -528,8 +528,14 @@ private:
     [[nodiscard]] bool adopt_moved_values();
     // Removes the files of owners that are in no generation any more, once
     // `adopt_moved_values` ran and every owner of the current generation
-    // with values has its file on disk.
+    // with values has its file on disk; then, once per current generation,
+    // `purge_lost_tags`.
     void remove_files_of_gone_owners();
+    // Decision D-279: drops from each current owner's state, and so from its
+    // next file, the values of tags it does not own in the current
+    // generation. Called once their new owners' files are on disk, so that a
+    // value is never only in a file about to lose it.
+    void purge_lost_tags();
 
     Fd directory_;  // the retain directory; invalid if none
     RetainFileOps& ops_;
@@ -561,6 +567,9 @@ private:
     std::set<std::string, std::less<>> rejected_seen_;
     std::vector<RetainProblem> pending_problems_;
     bool gone_owners_removed_ = false;
+    // Decision D-279, migration: the first check of this keeper writes the
+    // file of every current owner again, with its stamps.
+    bool first_check_done_ = false;
     bool moved_values_adopted_ = false;
     bool adoption_reported_ = false;          // an incomplete look, logged once
     std::int64_t next_adoption_mono_ns_ = 0;  // the next look, if incomplete
