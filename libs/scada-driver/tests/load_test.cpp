@@ -980,6 +980,48 @@ TEST(StartLog, ALocalOutputsControlLostAndLateChangeAreNotWarnedOf) {
     EXPECT_EQ(late, (std::vector<std::string>{"held", "remote"}));
 }
 
+// R-22 for a local output (D-274): its fail-safe actions are carried out,
+// so only a `refresh` or an action not compiled holds it, and the record
+// names only those rules. A remote output with the same actions is held as
+// before.
+TEST(StartLog, ALocalOutputIsHeldOnlyForRefreshOrAnActionNotCompiled) {
+    OutputFailSafe acting = HOLDS;
+    acting.on_shutdown = FailSafeAction::SAFE;
+    acting.on_generation_change = FailSafeAction::RELEASE;
+    acting.safe = OrderChoice{};
+    acting.release = OrderChoice{};
+    CompiledOutput carried = output_with("carried", acting);
+    carried.local = true;
+    OutputFailSafe refreshing = acting;
+    refreshing.refresh_ns = 2'000'000'000;
+    CompiledOutput refresh = output_with("refresh", refreshing);
+    refresh.local = true;
+    OutputFailSafe missing = acting;
+    missing.on_control_loss = FailSafeAction::NOT_COMPILED;
+    CompiledOutput uncompiled = output_with("uncompiled", missing);
+    uncompiled.local = true;
+    const CompiledOutput remote = output_with("remote", acting);
+    const std::vector<StartRecord> records = start_log(
+        config_of({carried, refresh, uncompiled, remote}),
+        LoadContext{
+            .version = 1, .zone_directory = "/zones", .zone_digest = "d"});
+    std::vector<std::pair<std::string, std::string>> held;
+    for (const StartRecord& record : records) {
+        if (field(record, "MESSAGE_ID") == "driver-output-held") {
+            held.emplace_back(field(record, "OUTPUT"), field(record, "RULE"));
+            if (field(record, "OUTPUT") == "refresh") {
+                EXPECT_NE(record.message.find("until refresh exists"),
+                          std::string::npos)
+                    << record.message;
+            }
+        }
+    }
+    EXPECT_EQ(held, (std::vector<std::pair<std::string, std::string>>{
+                        {"refresh", "refresh"},
+                        {"uncompiled", "on_control_loss"},
+                        {"remote", "on_shutdown,on_generation_change"}}));
+}
+
 // A local output removed at a reload is written by the reload step of
 // scada-io (#107), not by phase 5: the record says so.
 TEST(ChangeRecords, ARemovedLocalOutputNamesTheReloadStep) {

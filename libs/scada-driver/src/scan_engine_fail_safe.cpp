@@ -31,14 +31,9 @@
 
 namespace scada::driver::detail {
 
-namespace {
-
-// The raw value a fail-safe order writes (8.4): an `on` or `off` list's
-// fixed pattern, or the configured value's pattern in the raw type the
-// output writes.
-SCADA_RT RawValue safe_raw(const CompiledPoint& point,
-                           const CompiledOutput& output,
-                           const OrderChoice& choice) noexcept {
+SCADA_RT RawValue fail_safe_raw(const CompiledPoint& point,
+                                const CompiledOutput& output,
+                                const OrderChoice& choice) noexcept {
     const WriteList* list = &output.value;
     if (choice.list == OrderList::ON) {
         list = &output.on;
@@ -56,6 +51,8 @@ SCADA_RT RawValue safe_raw(const CompiledPoint& point,
                     .width = choice.width,
                     .pattern = choice.pattern};
 }
+
+namespace {
 
 // What the target shows after an OK of `choice`: the safe or the release
 // value the compile kept (D-272).
@@ -220,7 +217,7 @@ SCADA_RT void ScanEngine::send_safe_writes(Channel& channel,
             compiled.devices[place.device].points[output.point];
         channel.safe_writes.push_back(
             HalWrite{.point = channel.first_point[place.device] + output.point,
-                     .value = safe_raw(point, output, write.choice)});
+                     .value = fail_safe_raw(point, output, write.choice)});
         channel.safe_rows.push_back(row);
         channel.safe_shown.push_back(&shown_of(output.fail_safe, write.choice));
         channel.safe_expiry.push_back(expiry);

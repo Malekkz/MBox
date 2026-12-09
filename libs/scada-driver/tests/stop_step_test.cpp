@@ -1,0 +1,330 @@
+// The stop step of local outputs (driver interface contract 13.4; #287
+// slice 287-d2, D-274) on the test HAL: on_shutdown safe and release
+// written, hold left alone, every line opened as hold, an output its
+// backend holds or with write_limits not written and logged, a channel
+// that does not open, no channel, a disabled channel, and the 5 s bound.
+// Conformance test 38's framework rows for the stop step.
+
+#include "stop_step.h"
+#include "compile_fixture.h"
+#include "hal_fixture.h"
+#include "scada/common/log.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/transport.h"
+#include "scan_hosts.h"
+#include "test_hal.h"
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::driver {
+namespace {
+
+using detail::run_stop_step;
+using detail::STOP_STEP_BOUND_NS;
+using detail::StopStepReport;
+using test::compile_with;
+using test::HalCompiled;
+using test::StepClock;
+using test::TestHal;
+using test::TestLines;
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+constexpr std::uint32_t LAMP_LINE = 5;
+constexpr std::uint32_t HORN_LINE = 6;
+constexpr std::chrono::seconds WAIT{30};
+
+// The lamp's on_shutdown is safe (off), the horn's hold; the horn is
+// requested `at_start: safe`, which the step must not apply.
+std::string tree(std::string_view lamp_keys = "",
+                 std::string_view channel = "c1") {
+    std::string text = test::one_device(
+        "          - { name: button, address: { line: 3, direction: input } "
+        "}\n"
+        "          - { name: lamp, access: rw, storage: volatile, " +
+        std::string(lamp_keys) +
+        "address: { line: 5, direction: output, at_start: hold } }\n"
+        "          - { name: horn, access: rw, storage: volatile, "
+        "address: { line: 6, direction: output, at_start: safe } }\n");
+    if (channel != "c1") {
+        const std::size_t at = text.find("name: c1");
+        text.replace(at, 8, "name: " + std::string(channel));
+    }
+    return text +
+           "outputs:\n"
+           "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.lamp, no_feedback: true, on_shutdown: safe, "
+           "on_control_loss: { action: hold }, on_generation_change: hold }\n"
+           "  - { name: horn_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.horn, no_feedback: true, on_shutdown: hold, "
+           "on_control_loss: { action: hold }, on_generation_change: hold }\n";
+}
+
+class Lines {
+public:
+    void add(std::string line) {
+        const std::scoped_lock lock(mutex_);
+        lines_.push_back(std::move(line));
+    }
+    [[nodiscard]] std::vector<std::string> snapshot() {
+        const std::scoped_lock lock(mutex_);
+        return lines_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::string> lines_;
+};
+
+class LinesSink final : public LogSink {
+public:
+    explicit LinesSink(Lines& lines) : lines_(&lines) {}
+    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
+        std::string line(record.message);
+        for (const LogField& field : record.fields) {
+            line.append("|").append(field.key).append("=").append(field.value);
+        }
+        lines_->add(std::move(line));
+        return {};
+    }
+
+private:
+    Lines* lines_;
+};
+
+std::size_t count_with(const std::vector<std::string>& lines,
+                       std::string_view part) {
+    std::size_t count = 0;
+    for (const std::string& line : lines) {
+        if (line.find(part) != std::string::npos) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// A clock that moves by `step_ns` at each monotonic read, as a slow open
+// would make it.
+class MovingClock final : public Clock {
+public:
+    explicit MovingClock(std::int64_t step_ns) noexcept : step_ns_(step_ns) {}
+    [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
+        now_ns_ += step_ns_;
+        return now_ns_;
+    }
+    [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
+        return now_ns_;
+    }
+
+private:
+    std::int64_t step_ns_;
+    mutable std::int64_t now_ns_ = 1'000'000'000;
+};
+
+class StopStepTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        Result<Logger> made = Logger::create(
+            std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
+        ASSERT_TRUE(made.ok());
+        logger_ = std::make_unique<Logger>(std::move(made).value());
+        Result<std::shared_ptr<LogQueue>> queue = logger_->make_queue(32);
+        ASSERT_TRUE(queue.ok());
+        queue_ = queue.value();
+        compile("");
+    }
+
+    void compile(std::string_view lamp_keys) {
+        HalCompiled compiled = compile_with(hal_, tree(lamp_keys));
+        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+        config_ = std::move(compiled.config);
+    }
+
+    // Both output lines found high, as the process left them.
+    void lines_high() {
+        lines_hal_.lines[LAMP_LINE].level = true;
+        lines_hal_.lines[HORN_LINE].level = true;
+    }
+
+    StopStepReport run(const Clock& clock) {
+        return run_stop_step(hal_, config_, clock, queue_.get());
+    }
+
+    std::vector<std::string> logged() {
+        EXPECT_TRUE(logger_->flush(WAIT).ok());
+        return lines_.snapshot();
+    }
+
+    [[nodiscard]] CompiledOutput& lamp_cmd() {
+        return config_.channels.at(0).devices.at(0).outputs.at(0);
+    }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): the parts the tests drive, named as in the other scan fixtures
+    TestLines lines_hal_;
+    TestHal hal_{lines_hal_};
+    CompiledConfig config_;
+    StepClock clock_;
+    Lines lines_;
+    std::unique_ptr<Logger> logger_;
+    std::shared_ptr<LogQueue> queue_;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+};
+
+// on_shutdown safe gives the safe level through set_safe_state; hold is
+// left as found; the channel is opened once and closed once (13.4).
+TEST_F(StopStepTest, OnShutdownSafeIsWrittenAndHoldIsLeftAlone) {
+    lines_high();
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.channels, 1U);
+    EXPECT_EQ(report.opened, 1U);
+    EXPECT_EQ(report.written, 1U);
+    EXPECT_EQ(report.not_written, 0U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_TRUE(lines_hal_.lines[HORN_LINE].level);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 0U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
+    EXPECT_EQ(lines_hal_.opens, 1U);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_GT(lines_hal_.last_safe_call, 0U);
+    EXPECT_EQ(count_with(logged(), "io-safe-done"), 1U);
+}
+
+// Every output is requested as hold whatever its `at_start`: the horn's
+// `at_start: safe` would drive it low at the open, and its on_shutdown is
+// hold, so the step must leave it high.
+TEST_F(StopStepTest, EveryOutputIsOpenedAsHoldWhateverItsAtStart) {
+    ASSERT_EQ(
+        config_.channels.at(0).devices.at(0).outputs.at(1).fail_safe.at_start,
+        AtStart::SAFE);
+    lines_high();
+    (void)run(clock_);
+    EXPECT_TRUE(lines_hal_.lines[HORN_LINE].level);
+}
+
+// on_shutdown release writes the release order (CS 7.4), from the one
+// fail-safe table.
+TEST_F(StopStepTest, OnShutdownReleaseWritesTheReleaseOrder) {
+    CompiledOutput& lamp = lamp_cmd();
+    lamp.fail_safe.on_shutdown = FailSafeAction::RELEASE;
+    lamp.fail_safe.release = OrderChoice{.list = OrderList::ON};
+    lines_hal_.lines[LAMP_LINE].level = false;
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.written, 1U);
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+}
+
+// An output its backend holds (W1) gets nothing, and the step logs it as
+// not carried out (the SCADA review of the 287-d plan, E).
+TEST_F(StopStepTest, AHeldOutputIsNotWrittenAndIsLogged) {
+    lines_hal_.holds_outputs = true;
+    compile("");
+    ASSERT_FALSE(lamp_cmd().held.empty());
+    lines_high();
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.held, 1U);
+    EXPECT_EQ(report.written, 0U);
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, "io-safe-not-carried-out|OUTPUT=lamp_cmd"), 1U);
+}
+
+// An output with write_limits is skipped and logged: the budget the
+// process kept ended with it (C; the crash-path gap the PR names).
+TEST_F(StopStepTest, ALimitedOutputIsNotWrittenAndIsLogged) {
+    compile("write_limits: { max_per_day: 10 }, ");
+    lines_high();
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.limited, 1U);
+    EXPECT_EQ(report.written, 0U);
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines,
+                         "io-safe-not-carried-out|OUTPUT=lamp_cmd|"
+                         "REASON=it has write_limits"),
+              1U);
+}
+
+// A refused write is counted and logged at ERROR with its result; the
+// channel is still closed.
+TEST_F(StopStepTest, ARefusedWriteIsCountedAndLogged) {
+    lines_high();
+    lines_hal_.refusing_writes = 1;
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.not_written, 1U);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_EQ(count_with(logged(),
+                         "io-safe-write-failed|OUTPUT=lamp_cmd|"
+                         "RESULT=refused"),
+              1U);
+}
+
+// A channel that does not open is logged with its state and never closed
+// (13.5's strong guarantee); nothing is written.
+TEST_F(StopStepTest, AChannelThatDoesNotOpenIsLoggedAndNotClosed) {
+    lines_hal_.failing_open = true;
+    StopStepReport report = run(clock_);
+    EXPECT_EQ(report.not_opened, 1U);
+    EXPECT_EQ(report.written, 0U);
+    EXPECT_EQ(lines_hal_.closes, 0U);
+    lines_hal_.failing_open = false;
+    lines_hal_.absent = true;
+    report = run(clock_);
+    EXPECT_EQ(report.not_opened, 1U);
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, "io-safe-channel|CHANNEL=c1|STATE=failed"), 1U);
+    EXPECT_EQ(count_with(lines, "io-safe-channel|CHANNEL=c1|STATE=absent"), 1U);
+}
+
+// No channel: nothing is opened and nothing written (13.4 "exits 0 when
+// scada-io has no channel"); a disabled channel is not opened either.
+TEST_F(StopStepTest, NoChannelAndADisabledChannelDoNothing) {
+    config_.channels.at(0).enabled = false;
+    StopStepReport report = run(clock_);
+    EXPECT_EQ(report.channels, 0U);
+    EXPECT_EQ(lines_hal_.opens, 0U);
+    config_.channels.clear();
+    report = run(clock_);
+    EXPECT_EQ(report.channels, 0U);
+    EXPECT_EQ(report.written, 0U);
+    EXPECT_EQ(lines_hal_.opens, 0U);
+}
+
+// The bound (13.4, 5 s): a channel is not begun once it has passed, and
+// is logged. The clock moves 3 s at each read: the first channel begins
+// at 3 s, the second would at 6 s.
+TEST_F(StopStepTest, NoChannelIsBegunAfterTheBound) {
+    HalCompiled second = compile_with(hal_, tree("", "c2"));
+    ASSERT_TRUE(second.status.ok()) << second.errors;
+    config_.channels.push_back(std::move(second.config.channels.at(0)));
+    lines_high();
+    const MovingClock slow(STOP_STEP_BOUND_NS * 3 / 5);
+    const StopStepReport report = run(slow);
+    EXPECT_EQ(report.channels, 2U);
+    EXPECT_EQ(report.opened, 1U);
+    EXPECT_EQ(report.not_begun, 1U);
+    EXPECT_EQ(lines_hal_.opens, 1U);
+    EXPECT_EQ(count_with(logged(),
+                         "io-safe-channel|CHANNEL=c2|"
+                         "STATE=bound_passed"),
+              1U);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::driver

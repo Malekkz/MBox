@@ -1,0 +1,247 @@
+#include "stop_step.h"
+
+#include "fail_safe.h"
+#include "scada/common/log.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/transport.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <new>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace scada::driver::detail {
+
+namespace {
+
+// Why an output's on_shutdown is not written by the step.
+enum class Skip : std::uint8_t { NONE, HOLD, HELD, LIMITED, NOT_COMPILED };
+
+bool limited(const WriteLimits& limits) noexcept {
+    return limits.min_interval_ns > 0 || limits.max_per_day > 0;
+}
+
+// The order on_shutdown sends, or why none is sent.
+Skip choose(const CompiledDevice& device, const CompiledOutput& output,
+            const OrderChoice*& choice) noexcept {
+    choice = nullptr;
+    const OutputFailSafe& fail_safe = output.fail_safe;
+    switch (fail_safe.on_shutdown) {
+        case FailSafeAction::HOLD:
+            return Skip::HOLD;
+        case FailSafeAction::NOT_COMPILED:
+            return Skip::NOT_COMPILED;
+        case FailSafeAction::SAFE:
+            choice = fail_safe.safe ? &*fail_safe.safe : nullptr;
+            break;
+        case FailSafeAction::RELEASE:
+            choice = fail_safe.release ? &*fail_safe.release : nullptr;
+            break;
+    }
+    if (choice == nullptr) {
+        // `safe` with a `hold` safe state writes nothing (CS 7.2).
+        return Skip::HOLD;
+    }
+    if (!output.held.empty()) {
+        return Skip::HELD;
+    }
+    if (output.point >= device.points.size() ||
+        limited(device.points[output.point].write_limits)) {
+        return Skip::LIMITED;
+    }
+    return Skip::NONE;
+}
+
+class StepLog {
+public:
+    StepLog(LogQueue* log, const Clock& clock) noexcept
+        : log_(log), clock_(&clock) {}
+
+    void skipped(const CompiledOutput& output, Skip why) noexcept {
+        if (log_ == nullptr) {
+            return;
+        }
+        std::string_view reason = "its on_shutdown is not compiled";
+        if (why == Skip::HELD) {
+            reason = output.held.text();
+        } else if (why == Skip::LIMITED) {
+            reason = "it has write_limits, whose budget ended with scada-io";
+        }
+        (void)log_->push(
+            LogLevel::WARNING, clock_->realtime_ns(),
+            "output's on_shutdown not carried out by the stop step",
+            {{"MESSAGE_ID", "io-safe-not-carried-out"},
+             {"OUTPUT", output.name},
+             {"REASON", reason}});
+    }
+
+    void not_written(const CompiledOutput& output,
+                     HalWriteResult result) noexcept {
+        if (log_ == nullptr) {
+            return;
+        }
+        std::string_view word = "unknown";
+        if (result == HalWriteResult::REFUSED) {
+            word = "refused";
+        } else if (result == HalWriteResult::NOT_WRITTEN) {
+            word = "not_written";
+        }
+        (void)log_->push(LogLevel::ERROR, clock_->realtime_ns(),
+                         "output's on_shutdown write failed in the stop step",
+                         {{"MESSAGE_ID", "io-safe-write-failed"},
+                          {"OUTPUT", output.name},
+                          {"RESULT", word}});
+    }
+
+    void channel(const CompiledChannel& channel, std::string_view what,
+                 LogLevel level) noexcept {
+        if (log_ == nullptr) {
+            return;
+        }
+        (void)log_->push(level, clock_->realtime_ns(),
+                         "channel not served by the stop step",
+                         {{"MESSAGE_ID", "io-safe-channel"},
+                          {"CHANNEL", channel.name},
+                          {"STATE", what}});
+    }
+
+    void done(const StopStepReport& report) noexcept {
+        if (log_ == nullptr) {
+            return;
+        }
+        try {
+            const std::string written = std::to_string(report.written);
+            const std::string failed =
+                std::to_string(report.not_written + report.held +
+                               report.limited + report.not_compiled);
+            const std::string not_opened =
+                std::to_string(report.not_opened + report.not_begun);
+            (void)log_->push(LogLevel::NOTICE, clock_->realtime_ns(),
+                             "stop step done",
+                             {{"MESSAGE_ID", "io-safe-done"},
+                              {"WRITTEN", written},
+                              {"NOT_CARRIED_OUT", failed},
+                              {"CHANNELS_NOT_SERVED", not_opened}});
+        } catch (const std::bad_alloc&) {
+            return;
+        }
+    }
+
+private:
+    LogQueue* log_;
+    const Clock* clock_;
+};
+
+// One output to write: its device, output and HalWrite.
+struct Planned {
+    const CompiledOutput* output = nullptr;
+    HalWrite write{};
+};
+
+// The writes of `channel`, its skipped outputs logged and counted; every
+// output's at_start set to HOLD for the open.
+void plan_channel(CompiledChannel& channel, std::vector<Planned>& planned,
+                  StopStepReport& report, StepLog& log) {
+    planned.clear();
+    std::uint32_t first_point = 0;
+    for (CompiledDevice& device : channel.devices) {
+        for (CompiledOutput& output : device.outputs) {
+            output.fail_safe.at_start = AtStart::HOLD;
+            const OrderChoice* choice = nullptr;
+            const Skip why = choose(device, output, choice);
+            if (why == Skip::HOLD) {
+                continue;
+            }
+            if (why != Skip::NONE) {
+                if (why == Skip::HELD) {
+                    ++report.held;
+                } else if (why == Skip::LIMITED) {
+                    ++report.limited;
+                } else {
+                    ++report.not_compiled;
+                }
+                log.skipped(output, why);
+                continue;
+            }
+            planned.push_back(Planned{
+                .output = &output,
+                .write =
+                    HalWrite{.point = first_point + output.point,
+                             .value = fail_safe_raw(device.points[output.point],
+                                                    output, *choice)}});
+        }
+        first_point += static_cast<std::uint32_t>(device.points.size());
+    }
+}
+
+void serve_channel(const Hal& hal, CompiledChannel& channel,
+                   std::vector<Planned>& planned, StopStepReport& report,
+                   StepLog& log) {
+    plan_channel(channel, planned, report, log);
+    std::unique_ptr<HalChannelState> state;
+    const HalStatus opened = hal.open_channel(channel, state);
+    if (opened != HalStatus::OK || state == nullptr) {
+        ++report.not_opened;
+        log.channel(channel, opened == HalStatus::ABSENT ? "absent" : "failed",
+                    LogLevel::ERROR);
+        return;
+    }
+    ++report.opened;
+    if (!planned.empty()) {
+        std::vector<HalWrite> writes;
+        writes.reserve(planned.size());
+        for (const Planned& one : planned) {
+            writes.push_back(one.write);
+        }
+        // A result the backend leaves unset reads NOT_WRITTEN; a FAILED call
+        // sets each result as far as it got (13.5).
+        std::vector<HalWriteResult> results(writes.size(),
+                                            HalWriteResult::NOT_WRITTEN);
+        (void)hal.set_safe_state(channel, *state, writes, results);
+        for (std::size_t i = 0; i < planned.size(); ++i) {
+            if (results[i] == HalWriteResult::OK) {
+                ++report.written;
+            } else {
+                ++report.not_written;
+                log.not_written(*planned[i].output, results[i]);
+            }
+        }
+    }
+    hal.close_channel(channel, *state);
+}
+
+}  // namespace
+
+StopStepReport run_stop_step(const Hal& hal, CompiledConfig& config,
+                             const Clock& clock, LogQueue* log) noexcept {
+    StopStepReport report;
+    StepLog step_log(log, clock);
+    const std::int64_t deadline = clock.monotonic_ns() + STOP_STEP_BOUND_NS;
+    try {
+        std::vector<Planned> planned;
+        for (CompiledChannel& channel : config.channels) {
+            if (!channel.enabled || !channel.not_run.empty()) {
+                continue;
+            }
+            ++report.channels;
+            if (clock.monotonic_ns() >= deadline) {
+                ++report.not_begun;
+                step_log.channel(channel, "bound_passed", LogLevel::ERROR);
+                continue;
+            }
+            serve_channel(hal, channel, planned, report, step_log);
+        }
+    } catch (const std::bad_alloc&) {
+        // A channel whose plan could not be made is left as the stop left
+        // it; the count says so.
+        ++report.not_begun;
+    }
+    step_log.done(report);
+    return report;
+}
+
+}  // namespace scada::driver::detail

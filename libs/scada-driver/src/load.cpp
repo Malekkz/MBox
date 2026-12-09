@@ -299,10 +299,19 @@ std::pair<std::string, std::string> held_by(const CompiledOutput& output) {
         actions += (actions.empty() ? "" : ", ") + std::string(rule) + ": " +
                    std::string(action);
     };
-    if (fail_safe.on_shutdown != FailSafeAction::HOLD) {
+    // A local output's actions hold it only when not compiled (R-22;
+    // D-274): the scan engine carries out the others.
+    const auto holds = [&](FailSafeAction action) {
+        return output.local ? action == FailSafeAction::NOT_COMPILED
+                            : action != FailSafeAction::HOLD;
+    };
+    if (holds(fail_safe.on_shutdown)) {
         add(RULE_ON_SHUTDOWN, action_word(fail_safe.on_shutdown));
     }
-    if (fail_safe.on_generation_change != FailSafeAction::HOLD) {
+    if (output.local && holds(fail_safe.on_control_loss)) {
+        add(RULE_ON_CONTROL_LOSS, action_word(fail_safe.on_control_loss));
+    }
+    if (holds(fail_safe.on_generation_change)) {
         add(RULE_ON_GENERATION_CHANGE,
             action_word(fail_safe.on_generation_change));
     }
@@ -357,7 +366,10 @@ StartRecord held_record(const CompiledDevice& device,
     std::string message = "the driver refuses commands to output " +
                           output.name + " (target " + target + ")";
     if (output.held.empty()) {
-        message += " under the interim rule R-22 until fail-safe actions exist";
+        message += output.local
+                       ? " under the interim rule R-22 until refresh exists"
+                       : " under the interim rule R-22 until fail-safe "
+                         "actions exist";
     } else {
         message += ": " + std::string(output.held.text());
         if (!actions.empty()) {

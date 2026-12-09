@@ -325,6 +325,9 @@ inline constexpr std::size_t MAX_ERROR_PARTS = 8;
 // rules of R-22 (DI 8.13 interim).
 inline constexpr std::string_view RULE_PROTOCOL = "protocol";
 inline constexpr std::string_view RULE_ON_SHUTDOWN = "on_shutdown";
+// A local output's only: an action its HAL compile left not compiled
+// (D-274).
+inline constexpr std::string_view RULE_ON_CONTROL_LOSS = "on_control_loss";
 inline constexpr std::string_view RULE_ON_GENERATION_CHANGE =
     "on_generation_change";
 inline constexpr std::string_view RULE_REFRESH = "refresh";
