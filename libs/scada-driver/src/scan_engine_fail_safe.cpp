@@ -18,6 +18,7 @@
 #include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"
 
+#include "channel_opener.h"
 #include "command_link.h"
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
@@ -73,10 +74,51 @@ SCADA_RT const TagValue& shown_of(const OutputFailSafe& fail_safe,
 SCADA_RT void ScanEngine::take_fail_safe_requests(std::int64_t now) noexcept {
     if (shutdown_requested_.exchange(false, std::memory_order_acq_rel)) {
         table_->shutdown(now);
+        stopping_ = true;
     }
     if (generation_requested_.exchange(false, std::memory_order_acq_rel)) {
         table_->generation_limit(now);
     }
+}
+
+SCADA_RT void ScanEngine::publish_stop() noexcept {
+    if (!stopping_) {
+        return;
+    }
+    bool settled = true;
+    for (const Channel& channel : channels_) {
+        if (channel.state == nullptr) {
+            // Never opened: not waited for, unless a state was handed over
+            // that this cycle did not take over yet.
+            const ChannelSlot* const slot = channel.served.slot;
+            if (slot != nullptr && slot->state() != nullptr) {
+                settled = false;
+            }
+            continue;
+        }
+        for (const std::uint32_t row : channel.rows) {
+            if (table_->state(row) == FailSafeState::PENDING) {
+                settled = false;
+            }
+        }
+    }
+    stop_cycles_.fetch_add(1, std::memory_order_relaxed);
+    stop_settled_.store(settled, std::memory_order_release);
+}
+
+const CompiledOutput* ScanEngine::fail_safe_output(
+    std::uint32_t row) const noexcept {
+    return row < places_.size() ? &table_->output(row) : nullptr;
+}
+
+std::size_t ScanEngine::journal_not_applied(std::int64_t now) noexcept {
+    std::size_t count = 0;
+    for (std::uint32_t row = 0; row < places_.size(); ++row) {
+        if (table_->not_applied(row, now)) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 SCADA_RT std::uint32_t ScanEngine::row_of(const Channel& channel,

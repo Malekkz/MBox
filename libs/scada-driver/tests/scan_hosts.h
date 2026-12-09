@@ -51,7 +51,8 @@ public:
     void advance(std::int64_t by_ns) noexcept { now_ns_ += by_ns; }
 
 private:
-    std::int64_t now_ns_ = 1'000'000'000;
+    static constexpr std::int64_t START_NS = 1'000'000'000;  // 1 s
+    std::int64_t now_ns_ = START_NS;
 };
 
 // A host whose mode tag and controller the test sets.

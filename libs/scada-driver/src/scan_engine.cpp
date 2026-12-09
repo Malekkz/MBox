@@ -1,5 +1,6 @@
 #include "scan_engine.h"
 
+#include "channel_opener.h"
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
 
@@ -200,6 +201,7 @@ SCADA_RT void ScanEngine::scan() noexcept {
         }
     }
     budget_asked_ = false;
+    publish_stop();
     // One wake after the last outcome of the cycle is stored, and none
     // without an outcome or a grant asked for (13.3, 0.16). Every link
     // holds its own copy of the command thread's one eventfd, so any link
@@ -263,8 +265,7 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
         return;
     }
     // Taken over (13.5): from this cycle on the channel is read and
-    // written. `at_start` was applied in the open itself; a fail-safe write
-    // still due goes out now, as at the device's return (D-253).
+    // written. `at_start` was applied in the open itself.
     channel.state = state;
     channel.hal_ok = true;
     channel.shown_open = OpenStatus::OPEN;
@@ -278,9 +279,8 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
                                         SCAN_DEVICE_EPOCH);
         }
     }
-    for (const std::uint32_t row : channel.rows) {
-        table_->device_returned(row);
-    }
+    // The rows see the device usable at this cycle's evaluation: that edge
+    // is the device's return (D-253), so a write still due goes now.
 }
 
 SCADA_RT void ScanEngine::fail_unopened(Channel& channel,

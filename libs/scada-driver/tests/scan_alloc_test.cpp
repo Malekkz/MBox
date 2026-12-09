@@ -298,6 +298,22 @@ TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     EXPECT_GT(engine->counts(0).read_failures, 1'000U);
 }
 
+// The cycles of the late-open test: ABSENT at 2,000, the state handed
+// over at 5,000.
+void run_late_open(ReadClock& clock, detail::ChannelSlot& slot,
+                   HalChannelState& state, ScanEngine& engine) noexcept {
+    for (std::uint64_t cycle = 0; cycle < CYCLES; ++cycle) {
+        clock.tick();
+        if (cycle == 2'000) {
+            slot.failed(detail::OpenStatus::ABSENT);
+        }
+        if (cycle == 5'000) {
+            slot.hand_over(&state);
+        }
+        engine.scan();
+    }
+}
+
 // A channel that could not be opened at first (13.5; D-254): its points
 // are written BAD while its slot fails, then the state handed over at
 // cycle 5,000 is taken over, its devices published and its rows sent, all
@@ -323,18 +339,8 @@ TEST(ScanAllocation, TenThousandCyclesWithALateOpenAllocateNothing) {
     auto made = ScanEngine::create(hal, channels, clock);
     ASSERT_TRUE(made.ok());
     const std::unique_ptr<ScanEngine> engine = std::move(made).value();
-    const std::uint64_t counted = allocations_on_a_thread([&] {
-        for (std::uint64_t cycle = 0; cycle < CYCLES; ++cycle) {
-            clock.tick();
-            if (cycle == 2'000) {
-                slot.failed(detail::OpenStatus::ABSENT);
-            }
-            if (cycle == 5'000) {
-                slot.hand_over(state.get());
-            }
-            engine->scan();
-        }
-    });
+    const std::uint64_t counted = allocations_on_a_thread(
+        [&] { run_late_open(clock, slot, *state, *engine); });
     EXPECT_EQ(counted, 0U);
     EXPECT_TRUE(slot.adopted());
     EXPECT_EQ(engine->counts(0).reads, CYCLES - 5'000);
@@ -346,11 +352,21 @@ TEST(ScanAllocation, TenThousandCyclesWithALateOpenAllocateNothing) {
 // (conformance test 3; D-265). Admitting and reading allocate nothing.
 class OrderFeeder {
 public:
-    OrderFeeder(OrderLink& link, const Order& order, ReadPattern pattern)
-        : link_(&link), order_(order), pattern_(pattern) {}
+    // With `stop`, the stop is requested at the cycle `stop_at`, so that
+    // every later order is ended ABORTED NOT_STARTED (D-254).
+    OrderFeeder(OrderLink& link, const Order& order, ReadPattern pattern,
+                ScanEngine* stop = nullptr, std::uint64_t stop_at = 0)
+        : link_(&link),
+          order_(order),
+          pattern_(pattern),
+          stop_(stop),
+          stop_at_(stop_at) {}
 
     void operator()() noexcept {
         pattern_();
+        if (stop_ != nullptr && ++cycles_ == stop_at_) {
+            stop_->request_fail_safe_shutdown();
+        }
         detail::Outcome outcome{};
         while (link_->take_outcome(outcome)) {
             ++answered_;
@@ -369,6 +385,9 @@ private:
     OrderLink* link_;
     Order order_;
     ReadPattern pattern_;
+    ScanEngine* stop_;
+    std::uint64_t stop_at_;
+    std::uint64_t cycles_ = 0;
     std::uint64_t tickets_ = 0;
     std::uint64_t answered_ = 0;
 };
@@ -436,6 +455,28 @@ TEST_F(FullOrderQueue, TenThousandCyclesAllocateNothing) {
     EXPECT_EQ(worker.progress(), CYCLES);
     // One line: one order written per cycle, every cycle but the first.
     EXPECT_GE(engine->counts(0).orders_written, CYCLES - 1);
+}
+
+// The stop at cycle 9,000 with the queue kept full (D-254): its on_shutdown
+// write and every later order ended ABORTED NOT_STARTED, inside the
+// counted thread.
+TEST_F(FullOrderQueue, TheStopWithAFullQueueAllocatesNothing) {
+    ReadClock clock;
+    NullTags tags;
+    const std::array<ScanChannel, 1> channels{channel(tags)};
+    auto made = ScanEngine::create(hal(), channels, clock);
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    ScanWorker worker(*engine, 1, 0);
+    lines().before_read =
+        OrderFeeder(link(), lamp_order(), ReadPattern(lines(), clock, worker),
+                    engine.get(), 9'000);
+    const std::uint64_t counted =
+        allocations_on_a_thread([&worker] { worker.run(); });
+    EXPECT_EQ(counted, 0U);
+    EXPECT_GT(engine->stop_cycles(), 900U);
+    // No order written after the stop's cycle.
+    EXPECT_LE(engine->counts(0).orders_written, 9'001U);
 }
 
 // One cycle of the fail-safe allocation test below: every row is

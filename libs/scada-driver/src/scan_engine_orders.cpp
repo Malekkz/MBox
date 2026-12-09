@@ -210,6 +210,16 @@ SCADA_RT bool ScanEngine::pick_orders(Channel& channel,
             channel.pending.erase(channel.pending.begin() +
                                   static_cast<std::ptrdiff_t>(index));
         };
+        // The stop (A-2 of the SCADA review of the 287-d plan; D-254): no
+        // order is written after the stop request, hold rows included. A
+        // write already made in an earlier cycle was answered then.
+        if (stopping_) {
+            posted |= refuse(channel, order,
+                             Answer{.status = SCADA_RESULT_ABORTED,
+                                    .reason = Reason::NOT_STARTED});
+            erase();
+            continue;
+        }
         const CompiledOutput* output = output_of(compiled, order);
         if (output != nullptr) {
             const std::uint32_t line =

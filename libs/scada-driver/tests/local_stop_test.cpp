@@ -1,0 +1,479 @@
+// The orderly stop of local outputs (driver interface contract 13.4, 13.5;
+// #287 slice 287-d1, D-254), on the test HAL with a clock the test moves:
+// on_shutdown at the stop, no order after it, the bound, a channel never
+// opened, a late open, the write budgets, and the close after the writes.
+// Conformance test 38's framework rows for the orderly stop.
+
+#include "local_stop.h"
+#include "channel_opener.h"
+#include "command_link.h"
+#include "compile_fixture.h"
+#include "fail_safe.h"
+#include "fail_safe_budget.h"
+#include "hal_fixture.h"
+#include "scada/common/fd.h"
+#include "scada/common/log.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/driver/command_check.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
+#include "scada/driver/tag_value.h"
+#include "scada/tag/scada_tag.h"
+#include "scan_engine.h"
+#include "scan_hosts.h"
+#include "sim_transport.h"
+#include "test_hal.h"
+
+#include <gtest/gtest.h>
+#include <sys/eventfd.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::driver {
+namespace {
+
+using detail::ChannelOpener;
+using detail::FailSafeEvent;
+using detail::FailSafeRecord;
+using detail::FailSafeState;
+using detail::LocalStop;
+using detail::LocalStopReport;
+using detail::Order;
+using detail::OrderLink;
+using detail::ScanChannel;
+using detail::ScanEngine;
+using test::compile_with;
+using test::ControlHost;
+using test::HalCompiled;
+using test::RecordingTags;
+using test::StepClock;
+using test::TestHal;
+using test::TestLines;
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+constexpr std::int64_t SECOND_NS = 1'000'000'000;
+constexpr std::uint32_t LAMP = 1;  // d1's points
+constexpr std::uint32_t HORN = 2;
+constexpr std::uint32_t LAMP_LINE = 5;
+constexpr std::uint32_t HORN_LINE = 6;
+constexpr std::size_t CAPACITY = 8;
+constexpr std::chrono::seconds WAIT{30};
+
+// The lamp's on_shutdown is safe (off), the horn's hold; neither acts on
+// control lost, so only the stop writes.
+std::string tree(std::string_view lamp_keys = "") {
+    return test::one_device(
+               "          - { name: button, address: { line: 3, direction: "
+               "input } }\n"
+               "          - { name: lamp, access: rw, storage: volatile, " +
+               std::string(lamp_keys) +
+               "address: { line: 5, direction: output, at_start: hold } }\n"
+               "          - { name: horn, access: rw, storage: volatile, "
+               "address: { line: 6, direction: output, at_start: hold } }\n") +
+           "outputs:\n"
+           "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.lamp, no_feedback: true, on_shutdown: safe, "
+           "on_control_loss: { action: hold }, on_generation_change: hold }\n"
+           "  - { name: horn_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.horn, no_feedback: true, on_shutdown: hold, "
+           "on_control_loss: { action: hold }, on_generation_change: hold }\n";
+}
+
+class Lines {
+public:
+    void add(std::string line) {
+        const std::scoped_lock lock(mutex_);
+        lines_.push_back(std::move(line));
+    }
+    [[nodiscard]] std::vector<std::string> snapshot() {
+        const std::scoped_lock lock(mutex_);
+        return lines_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::string> lines_;
+};
+
+class LinesSink final : public LogSink {
+public:
+    explicit LinesSink(Lines& lines) : lines_(&lines) {}
+    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
+        std::string line(record.message);
+        for (const LogField& field : record.fields) {
+            line.append("|").append(field.key).append("=").append(field.value);
+        }
+        lines_->add(std::move(line));
+        return {};
+    }
+
+private:
+    Lines* lines_;
+};
+
+std::size_t count_with(const std::vector<std::string>& lines,
+                       std::string_view part) {
+    std::size_t count = 0;
+    for (const std::string& line : lines) {
+        if (line.find(part) != std::string::npos) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// An order ended by the stop: ABORTED NOT_STARTED, nothing sent (A-2).
+bool aborted(const detail::Outcome& outcome) {
+    return outcome.status == SCADA_RESULT_ABORTED &&
+           outcome.reason == static_cast<std::uint16_t>(Reason::NOT_STARTED) &&
+           !outcome.sent;
+}
+
+class LocalStopTest : public ::testing::Test {
+protected:
+    void SetUp() override { set_up(""); }
+
+    void set_up(std::string_view lamp_keys) {
+        HalCompiled compiled = compile_with(hal_, tree(lamp_keys));
+        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+        config_ = std::move(compiled.config);
+        ASSERT_TRUE(wake_.valid());
+        ASSERT_TRUE(link_.open(wake_.get()).ok());
+        Result<Logger> made = Logger::create(
+            std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
+        ASSERT_TRUE(made.ok());
+        logger_ = std::make_unique<Logger>(std::move(made).value());
+        Result<std::shared_ptr<LogQueue>> queue = logger_->make_queue(16);
+        ASSERT_TRUE(queue.ok());
+        queue_ = queue.value();
+        opener_ =
+            std::make_unique<ChannelOpener>(hal_, config_.channels, clock_);
+    }
+
+    void build(detail::FailSafeBudgets* budgets = nullptr) {
+        const std::array<ScanChannel, 1> channels{
+            ScanChannel{.compiled = &config_.channels.at(0),
+                        .slot = &opener_->slot(0),
+                        .tags = &tags_,
+                        .link = &link_,
+                        .host = &host_}};
+        auto made = ScanEngine::create(
+            hal_, channels, clock_,
+            detail::FailSafeSettings{.grace_ns = 0, .budgets = budgets});
+        ASSERT_TRUE(made.ok());
+        engine_ = std::move(made).value();
+        stop_ = std::make_unique<LocalStop>(*engine_, *opener_, clock_);
+        stop_->set_log(queue_);
+    }
+
+    // Opens the channel and lets the scan thread take it over, with both
+    // output lines found high.
+    void open_and_run() {
+        lines_hal_.lines[LAMP_LINE].level = true;
+        lines_hal_.lines[HORN_LINE].level = true;
+        ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+        engine_->scan();
+        ASSERT_TRUE(opener_->slot(0).adopted());
+    }
+
+    [[nodiscard]] Order order_of(std::uint32_t point, std::uint32_t output) {
+        Order made{};
+        made.ticket = ++tickets_;
+        made.device = 0;
+        made.point = point;
+        made.output = output;
+        made.list = OrderList::ON;
+        made.epoch = detail::SCAN_DEVICE_EPOCH;
+        made.request.source = SCADA_SOURCE_OPERATOR;
+        made.request.expiry_mono_ns = clock_.monotonic_ns() + 10 * SECOND_NS;
+        made.value.written = bool_value(true);
+        return made;
+    }
+
+    [[nodiscard]] std::vector<detail::Outcome> outcomes() {
+        std::vector<detail::Outcome> taken;
+        detail::Outcome outcome{};
+        while (link_.take_outcome(outcome)) {
+            taken.push_back(outcome);
+        }
+        return taken;
+    }
+
+    // The one outcome posted since the last read; none if not exactly one.
+    [[nodiscard]] std::optional<detail::Outcome> one_outcome() {
+        const std::vector<detail::Outcome> taken = outcomes();
+        if (taken.size() != 1) {
+            return std::nullopt;
+        }
+        return taken.front();
+    }
+
+    // The command thread's eventfd was raised since it was last read.
+    bool woke() {
+        std::uint64_t count = 0;
+        return ::read(wake_.get(), &count, sizeof(count)) ==
+               static_cast<ssize_t>(sizeof(count));
+    }
+
+    std::vector<std::string> logged() {
+        EXPECT_TRUE(logger_->flush(WAIT).ok());
+        return lines_.snapshot();
+    }
+
+    // The stop to its end: step() at `now` until done, then finish().
+    LocalStopReport run_stop(std::vector<FailSafeRecord>* records = nullptr) {
+        for (int cycle = 0; cycle < 100; ++cycle) {
+            engine_->scan();
+            if (stop_->step(clock_.monotonic_ns())) {
+                break;
+            }
+            clock_.advance(SECOND_NS / 10);
+        }
+        return stop_->finish([records](const FailSafeRecord& record) {
+            if (records != nullptr) {
+                records->push_back(record);
+            }
+        });
+    }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): the parts the tests drive, named as in the other scan fixtures
+    TestLines lines_hal_;
+    TestHal hal_{lines_hal_};
+    CompiledConfig config_;
+    StepClock clock_;
+    RecordingTags tags_;
+    ControlHost host_;
+    Fd wake_{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
+    OrderLink link_{CAPACITY, 1};
+    Lines lines_;
+    std::unique_ptr<Logger> logger_;
+    std::shared_ptr<LogQueue> queue_;
+    std::unique_ptr<ChannelOpener> opener_;
+    std::unique_ptr<ScanEngine> engine_;
+    std::unique_ptr<LocalStop> stop_;
+    std::uint64_t tickets_ = 0;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+};
+
+// --- on_shutdown (13.4; test 38) -------------------------------------------
+
+TEST_F(LocalStopTest, TheStopWritesSafeLeavesHoldThenClosesTheLines) {
+    build();
+    open_and_run();
+    stop_->begin(clock_.monotonic_ns(), 10 * SECOND_NS);
+    const LocalStopReport report = run_stop();
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);  // safe: off
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_TRUE(lines_hal_.lines[HORN_LINE].level);  // hold: untouched
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 0U);
+    EXPECT_FALSE(report.timed_out);
+    EXPECT_EQ(report.not_applied, 0U);
+    EXPECT_EQ(report.failed, 0U);
+    EXPECT_EQ(report.unadopted, 0U);
+    // close_channel after set_safe_state (13.5): the lines are released.
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].requested);
+    EXPECT_GT(report.journalled, 0U);
+}
+
+TEST_F(LocalStopTest, TheBoundIsTheSmallerOfFiveSecondsAndTheBudgetLeft) {
+    build();
+    open_and_run();
+    lines_hal_.unusable = true;  // every write NOT_WRITTEN: stays PENDING
+    const std::int64_t begun = clock_.monotonic_ns();
+    stop_->begin(begun, 60 * SECOND_NS);
+    engine_->scan();
+    EXPECT_FALSE(stop_->step(begun + 5 * SECOND_NS - 1));
+    EXPECT_TRUE(stop_->step(begun + 5 * SECOND_NS));
+    // A stop budget left smaller than 5 s shortens it.
+    LocalStop shorter(*engine_, *opener_, clock_);
+    shorter.begin(begun, SECOND_NS);
+    EXPECT_FALSE(shorter.step(begun + SECOND_NS - 1));
+    EXPECT_TRUE(shorter.step(begun + SECOND_NS));
+}
+
+// A write still PENDING at the bound is journalled NOT_APPLIED and logged,
+// and left to the stop step (Q1; D-254).
+TEST_F(LocalStopTest, AWriteNotAppliedByTheBoundIsJournalledAndLogged) {
+    build();
+    open_and_run();
+    lines_hal_.unusable = true;
+    stop_->begin(clock_.monotonic_ns(), 10 * SECOND_NS);
+    std::vector<FailSafeRecord> records;
+    const LocalStopReport report = run_stop(&records);
+    EXPECT_TRUE(report.timed_out);
+    EXPECT_EQ(report.not_applied, 1U);
+    std::size_t not_applied = 0;
+    for (const FailSafeRecord& record : records) {
+        not_applied += record.event == FailSafeEvent::NOT_APPLIED ? 1U : 0U;
+    }
+    EXPECT_EQ(not_applied, 1U);
+    EXPECT_EQ(count_with(logged(),
+                         "MESSAGE_ID=io-failsafe-not-applied|OUTPUT=lamp_cmd"),
+              1U);
+    EXPECT_EQ(lines_hal_.closes, 1U);  // closed all the same
+}
+
+// --- No order after the stop (A-2) -----------------------------------------
+
+TEST_F(LocalStopTest, EveryOrderAfterTheStopIsAbortedHoldRowsIncluded) {
+    build();
+    open_and_run();
+    Order lamp_on = order_of(LAMP, 0);
+    Order horn_on = order_of(HORN, 1);
+    ASSERT_TRUE(link_.admit(lamp_on));
+    ASSERT_TRUE(link_.admit(horn_on));
+    stop_->begin(clock_.monotonic_ns(), 10 * SECOND_NS);
+    engine_->scan();
+    const std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 2U);
+    EXPECT_TRUE(aborted(answered[0]));
+    EXPECT_TRUE(aborted(answered[1]));
+    EXPECT_EQ(lines_hal_.write_calls, 0U);
+    EXPECT_TRUE(lines_hal_.lines[HORN_LINE].level);
+    // The answers were posted in the cycle: its one wake raised the
+    // command thread's eventfd (D-265).
+    EXPECT_TRUE(woke());
+}
+
+// A write made before the cycle that applies the stop completes and is
+// answered (R-14); the next order is aborted.
+TEST_F(LocalStopTest, AWriteInFlightAtTheStopCompletesAndIsAnswered) {
+    build();
+    open_and_run();
+    Order horn_on = order_of(HORN, 1);
+    ASSERT_TRUE(link_.admit(horn_on));
+    // The stop signal arrives while the cycle runs, after its writes.
+    lines_hal_.before_read = [this] {
+        stop_->begin(clock_.monotonic_ns(), 10 * SECOND_NS);
+    };
+    engine_->scan();
+    lines_hal_.before_read = nullptr;
+    const std::optional<detail::Outcome> written = one_outcome();
+    EXPECT_TRUE(written.has_value() && written->status == SCADA_RESULT_OK &&
+                written->sent);
+    Order again = order_of(HORN, 1);
+    ASSERT_TRUE(link_.admit(again));
+    engine_->scan();
+    const std::optional<detail::Outcome> refused = one_outcome();
+    EXPECT_TRUE(refused.has_value() && aborted(*refused));
+    EXPECT_EQ(lines_hal_.write_calls, 1U);
+}
+
+// --- Channels not open, and opening late (E) --------------------------------
+
+TEST_F(LocalStopTest, AChannelNeverOpenedIsNotWaitedFor) {
+    lines_hal_.failing_open = true;
+    (void)opener_->poll(clock_.monotonic_ns());
+    build();
+    engine_->scan();
+    stop_->begin(clock_.monotonic_ns(), 10 * SECOND_NS);
+    engine_->scan();
+    EXPECT_TRUE(stop_->step(clock_.monotonic_ns()));
+    const LocalStopReport report = stop_->finish({});
+    EXPECT_FALSE(report.timed_out);
+    EXPECT_EQ(report.not_applied, 1U);  // at_start never happened either
+    EXPECT_EQ(lines_hal_.closes, 0U);
+}
+
+TEST_F(LocalStopTest, NoChannelOpensOnceTheStopHasBegun) {
+    lines_hal_.failing_open = true;
+    (void)opener_->poll(clock_.monotonic_ns());
+    build();
+    stop_->begin(clock_.monotonic_ns(), 10 * SECOND_NS);
+    lines_hal_.failing_open = false;
+    EXPECT_EQ(opener_->poll(clock_.monotonic_ns() + 60 * SECOND_NS), NEVER_NS);
+    EXPECT_EQ(lines_hal_.opens, 1U);
+}
+
+// A state handed over just before the stop, which the scan thread had not
+// taken over yet: the first stop cycle takes it over and writes its
+// on_shutdown before the close.
+TEST_F(LocalStopTest, AStateHandedOverJustBeforeTheStopIsWrittenThenClosed) {
+    lines_hal_.failing_open = true;
+    (void)opener_->poll(clock_.monotonic_ns());
+    build();
+    engine_->scan();
+    lines_hal_.failing_open = false;
+    lines_hal_.lines[LAMP_LINE].level = true;
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns() + 60 * SECOND_NS), NEVER_NS);
+    stop_->begin(clock_.monotonic_ns(), 10 * SECOND_NS);
+    const LocalStopReport report = run_stop();
+    EXPECT_TRUE(opener_->slot(0).adopted());
+    EXPECT_EQ(report.unadopted, 0U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+}
+
+// --- Write limits at the stop (C)
+// ---------------------------------------------
+
+class LocalStopBudgetTest : public LocalStopTest {
+protected:
+    void SetUp() override {
+        set_up("write_limits: { max_per_day: 1 }, ");
+        budgets_.emplace(config_.channels);
+        build(&*budgets_);
+        slot_ = budgets_->slot_of(0, 0, 0);
+        ASSERT_NE(slot_, detail::NO_BUDGET);
+    }
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): as above
+    std::optional<detail::FailSafeBudgets> budgets_;
+    std::uint32_t slot_ = detail::NO_BUDGET;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+};
+
+// The command thread is joined: the main thread's step() serves the
+// budget, and the granted write goes out.
+TEST_F(LocalStopBudgetTest, TheStopServesTheBudgetAndTheWriteGoesOut) {
+    open_and_run();
+    stop_->set_budget_server([this](std::int64_t now) {
+        if (budgets_->state(slot_) == detail::BudgetSlot::WANTED) {
+            (void)budgets_->grant(slot_, now + SECOND_NS);
+        }
+    });
+    stop_->begin(clock_.monotonic_ns(), 10 * SECOND_NS);
+    const LocalStopReport report = run_stop();
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_EQ(report.failed, 0U);
+    EXPECT_FALSE(report.timed_out);
+}
+
+// The day's budget is spent: the write is FAILED and logged, not waited
+// for until the bound.
+TEST_F(LocalStopBudgetTest, ASpentBudgetFailsTheWriteAndLogsIt) {
+    open_and_run();
+    stop_->set_budget_server([this](std::int64_t /*now*/) {
+        if (budgets_->state(slot_) == detail::BudgetSlot::WANTED) {
+            (void)budgets_->spend(slot_);
+        }
+    });
+    stop_->begin(clock_.monotonic_ns(), 10 * SECOND_NS);
+    const LocalStopReport report = run_stop();
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+    EXPECT_TRUE(report.failed == 1U && !report.timed_out);
+    EXPECT_EQ(engine_->fail_safe_state(0), FailSafeState::FAILED);
+    EXPECT_EQ(count_with(logged(),
+                         "MESSAGE_ID=io-failsafe-stop-failed|OUTPUT=lamp_cmd"),
+              1U);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::driver

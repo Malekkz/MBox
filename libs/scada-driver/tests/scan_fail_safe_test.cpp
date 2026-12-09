@@ -17,7 +17,6 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/tag_value.h"
-#include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 #include "scan_hosts.h"
@@ -30,7 +29,6 @@
 #include <unistd.h>
 
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -43,14 +41,12 @@ namespace scada::driver {
 namespace {
 
 using detail::ControlRead;
-using detail::FailSafeRead;
 using detail::FailSafeRecord;
 using detail::FailSafeState;
 using detail::Order;
 using detail::OrderLink;
 using detail::ScanChannel;
 using detail::ScanEngine;
-using detail::ScanOrderHost;
 using test::compile_with;
 using test::HalCompiled;
 using test::RecordingTags;

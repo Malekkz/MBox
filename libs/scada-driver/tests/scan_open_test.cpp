@@ -14,10 +14,11 @@
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
-#include "scada/driver/transport.h"
+#include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 #include "scan_engine.h"
@@ -31,7 +32,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -162,6 +162,20 @@ protected:
         engine_ = std::move(made).value();
     }
 
+    // Each retry after a failed open comes at twice the last back-off, up
+    // to `max_ns`; `now` ends at the last retry.
+    void expect_doubling(std::int64_t& now, std::int64_t min_ns,
+                         std::int64_t max_ns) {
+        std::uint32_t opens = lines_hal_.opens;
+        std::int64_t backoff = min_ns;
+        while (backoff < max_ns) {
+            now += backoff;
+            backoff = std::min(max_ns, backoff * 2);
+            EXPECT_EQ(opener_->poll(now), now + backoff);
+            EXPECT_EQ(lines_hal_.opens, ++opens);
+        }
+    }
+
     std::vector<std::string> lines() {
         EXPECT_TRUE(logger_->flush(WAIT).ok());
         return lines_.snapshot();
@@ -190,6 +204,7 @@ protected:
         return taken;
     }
 
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): the parts the tests drive, named as in the other scan fixtures
     TestLines lines_hal_;
     TestHal hal_{lines_hal_};
     CompiledConfig config_;
@@ -203,6 +218,7 @@ protected:
     std::unique_ptr<ChannelOpener> opener_;
     std::unique_ptr<ScanEngine> engine_;
     std::uint64_t tickets_ = 0;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
 };
 
 // --- The main thread's retries ---------------------------------------------
@@ -217,14 +233,7 @@ TEST_F(ScanOpenTest, AFailedOpenIsRetriedAtTheBackOffDoublingToTheMaximum) {
     EXPECT_EQ(opener_->slot(0).status(), OpenStatus::FAILED);
     EXPECT_EQ(opener_->poll(now + min_ns - 1), now + min_ns);  // not due
     EXPECT_EQ(lines_hal_.opens, 1U);
-    std::uint32_t opens = 1;
-    std::int64_t backoff = min_ns;
-    while (backoff < max_ns) {
-        now += backoff;
-        backoff = std::min(max_ns, backoff * 2);
-        EXPECT_EQ(opener_->poll(now), now + backoff);
-        EXPECT_EQ(lines_hal_.opens, ++opens);
-    }
+    expect_doubling(now, min_ns, max_ns);
     now += max_ns;
     EXPECT_EQ(opener_->poll(now), now + max_ns);  // stays at the maximum
     // One record for the change to failed, none for the retries.

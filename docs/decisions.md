@@ -6756,6 +6756,41 @@ Consequences:
   - a first write journalled at every repeat;
   - the mode ignored.
 
+## D-254: The open, the hand-over and the orderly stop of local outputs (#287, slice d1)
+Date: 2026-12-09
+Phase / issue: 2, #287 (slice 287-d1); follows D-252, D-253, D-265 and D-272
+Status: plan approved by the SCADA review with conditions A-2, A-3, Q1, Q2, Q4, C, D and E (the lead's message of 2026-12-09). Review by a person: fail-safe output behaviour, shutdown and restart behaviour, and command handling. Slice d2 (the stop step's library function, R-22's end for local outputs, the journal to the log) never merges before this one.
+
+Context: DI 13.4 and 13.5 set what a local output does at start, at an orderly stop and when its channel cannot be opened. The scan engine of D-252 took a channel's state at create and never another; nothing stopped it in order. Wiring all of it into a running `scada-io` is #107's (#287's scope).
+
+Decision:
+- **The open and the hand-over** (13.5, "a channel open_channel could not open").
+  - `ChannelOpener`, on the main thread, opens each local channel outside the cycle. FAILED is retried at the channel's `reconnect` back-off, doubling from `min` to `max`; ABSENT at `max`, so that a device plugged back in is found again. Each change between not tried, failed, absent and open is logged once (`io-channel-open`), not at every retry.
+  - An opened state goes to the scan thread through a `ChannelSlot`: one release store of the state, then of the status; the scan thread loads it with acquire at the start of the channel's cycle. No lock is shared with the cycle.
+  - At the take-over the scan thread publishes the devices RUNNING and calls `device_returned` on the channel's rows: a fail-safe write still due goes out in that cycle, after `at_start`.
+  - Until then the channel is not read and makes no HAL call. Each of its points, outputs included, is written BAD once per change of the slot's status: COMM_FAIL for failed or not tried, 5.2's ABSENT (no COMM_FAIL) for absent. Its rows stay PENDING.
+  - **Deviation (A-3).** 13.5 says commands to such a channel are refused at check 8. Check 8's list (8.2) does not name CONNECTING, the state its devices are published in, and no listed state fits a channel never opened. Its orders therefore reach the scan thread and are refused there as check 11 refuses a remote order whose connection is down: REJECTED `COMM_FAIL`, nothing sent (D-265). The requester sees the same answer a remote driver's would give. Whether 13.5 should name check 11 instead is the lead's to raise as a DI erratum.
+- **`at_start`** (13.4) is the backend's, in the line request itself. The test HAL models it (`hold` keeps the level found and drives it, `safe` requests the safe level) and gives a held output (W1) no level; CF-642 already refuses an output without one.
+- **The orderly stop** (`LocalStop`, main thread; 13.4, 13.5):
+  1. `begin`: the command thread has been joined first (C), so no order is admitted any more and the limiters are the main thread's. The opener is stopped (E), so no channel opens during the stop. The scan thread is asked to apply `on_shutdown` at its next cycle.
+  2. From that cycle on, every order is ended ABORTED `NOT_STARTED` with nothing sent, hold rows included (A-2). An order written before that cycle was answered in its own cycle, by its HAL result (R-14). The answers are posted inside the scan cycle, so its one wake raises the command thread's eventfd (D-265).
+  3. `step`, at each tick of the main thread, which keeps sending its watchdog notifications between two (E): it serves the write budgets (C; `CommandCore::serve_fail_safe` on the main thread), and reports the stop done once a stop cycle found every row of an opened channel out of PENDING and no state handed over waiting, or once the bound has passed: the smaller of 5 s and what remains of the stop budget, with no key of its own (Q1). It never blocks.
+  4. The main thread stops and joins the scan thread.
+  5. `finish`: each row still PENDING is journalled `NOT_APPLIED` (a new journal event) and logged (`io-failsafe-not-applied`); the stop step repeats its write after the process ends. Each FAILED row is logged (`io-failsafe-stop-failed`). Every opened channel is closed, after its writes (13.5). The journal is drained after the last stop cycle (E).
+  - A channel never opened is not waited for; its rows are journalled `NOT_APPLIED` (its `at_start` never happened either).
+  - **Write limits at the stop (C).** A limited `on_shutdown` write needs its grant as any fail-safe write (D-272); with the command thread joined, the main thread grants it, and a spent budget makes the row FAILED, logged, without waiting for the bound.
+- **End a channel at a reload, a detach or G3** uses the same calls (`set_safe_state` with `on_shutdown`, then `close_channel`); orchestrating it is #107's (Q4).
+
+For #107:
+- The installed unit's stop timeout covers the whole stop: the command thread's stop, the stop cycles (at most 5 s), the joins and the close.
+- The orderly stop and the installed stop step ship together with R-22's end for local outputs (Q2); no runtime flag.
+- The install documentation names 13.4's deployment requirement: a released line keeps its level on the controller, or a hardware pull or watchdog holds it.
+
+Consequences:
+- Tests: `ScanOpenTest` (11: retries and their back-off, the log once per change, a stopped opener, the BAD tags of a channel not open, the refusal of its orders, the take-over, the write still due at it, the close, the hand-over under ThreadSanitizer); `ScanAtStart` (3, test 38's `at_start` rows); `LocalStopTest` (8) and `LocalStopBudgetTest` (2), test 38's framework rows for the orderly stop; `ScanAllocation.TenThousandCyclesWithALateOpenAllocateNothing` and `FullOrderQueue.TheStopWithAFullQueueAllocatesNothing` (conformance test 3).
+- `release` at the stop is the table's (D-253, `FailSafeActions`); the stop tests use `safe` and `hold`, the lines of the test HAL being single bits.
+- Mutants: 21 changes to the open, the take-over, the stop and the opener; 20 fail a test. The one left is `stop_settled`'s wait for a state handed over and not yet taken over: the opener hands over on the main thread before `begin` requests the stop, and the scan thread reads the request with acquire at the start of a cycle whose take-over step comes first, so no stop cycle can see such a state. The guard stays. A take-over's own call of `device_returned` was dropped as redundant: the rows see the device usable at that cycle's evaluation, and that edge is the return (D-253).
+
 ## D-255: The decode text buffer and the chain text room (#302, DI 0.13)
 
 Date: 2026-12-07
