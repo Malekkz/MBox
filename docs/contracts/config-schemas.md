@@ -4209,7 +4209,8 @@ D-275). An input is never written, so its keys are not refused. A local
 line has no flash to wear, and a limit would leave the output, after a
 crash, at the level it had before: the stop step (B.4) could not write it
 without the budget the process kept, while every other output goes to its
-safe level. `storage: volatile` is the storage of a writable `io` point.
+safe level. `storage` stays required for a writable `io` point (CF-619),
+and `volatile` is the only value it accepts (CF-623).
 Scaling uses the common `scale` of section 4.7. Phase 2 reads single IIO
 values only, through the helper; buffered capture and IIO analog outputs
 need set-up that the service user cannot do, and are reserved in both
