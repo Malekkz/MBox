@@ -39,8 +39,11 @@ struct TestLines {
         std::uint32_t safe_writes = 0;  // set_safe_state that set it
     };
     std::array<Line, TEST_HAL_LINES> lines{};
-    bool absent = false;              // open_channel answers ABSENT
-    bool failing_open = false;        // open_channel answers FAILED
+    bool absent = false;        // open_channel answers ABSENT
+    bool failing_open = false;  // open_channel answers FAILED
+    // open_channel requests the lines, sets the state and still answers
+    // FAILED: a backend that breaks 13.5's strong guarantee.
+    bool failing_open_with_state = false;
     std::uint32_t failing_reads = 0;  // the next N read_inputs fail
     // read_inputs leaves out the sample of the point with this index
     // within the channel, as a backend with a bug would.

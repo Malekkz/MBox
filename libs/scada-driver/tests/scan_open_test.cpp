@@ -240,6 +240,21 @@ TEST_F(ScanOpenTest, AFailedOpenIsRetriedAtTheBackOffDoublingToTheMaximum) {
     EXPECT_EQ(count_with(lines(), "STATE=failed"), 1U);
 }
 
+// A backend that answers FAILED with its state set breaks 13.5's strong
+// guarantee: the opener releases the lines all the same, so that no line
+// descriptor leaks, and keeps nothing (the systems review of PR 360).
+TEST_F(ScanOpenTest, AStateSetWithAFailedOpenIsClosedAndNotKept) {
+    lines_hal_.failing_open_with_state = true;
+    const std::int64_t now = clock_.monotonic_ns();
+    (void)opener_->poll(now);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::FAILED);
+    EXPECT_EQ(opener_->slot(0).state(), nullptr);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].requested);
+    EXPECT_EQ(opener_->close_all(), 0U);
+    EXPECT_EQ(lines_hal_.closes, 1U);  // nothing kept to close again
+}
+
 TEST_F(ScanOpenTest,
        AnAbsentDeviceIsRetriedAtTheMaximumAndLoggedOncePerChange) {
     const std::int64_t max_ns = config_.channels[0].connection.reconnect_max_ns;
