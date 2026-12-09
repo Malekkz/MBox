@@ -705,7 +705,9 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
   environment the converting tree (30 changes) and the worst tree
   (20 changes, `scada-drv-test-memory-settle-perf-test` and
   `scada-drv-modbus-memory-settle-perf-test`, perf share 1) must settle:
-  the last changes add nothing over the earlier ones (D-282).
+  the last changes add nothing over the earlier ones (D-282). A leak too
+  small for these gates is left to the 7-day soak of phase 10 ("no
+  leaks", reference 18.2).
 - The golden vectors are in `tests/golden/driver-vectors.txt`, a data file
   that the protocols and their simulators share (its header gives the
   format); `tests/golden_vectors_test.cpp` runs them. They compare value
