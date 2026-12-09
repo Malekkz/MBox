@@ -127,9 +127,15 @@ struct Setups {
                             const confchild::HostLock& held);
 
 // The build of the executable at `path` (`conf::executable_build`, D-212),
-// or none if it cannot be opened or read: a driver's checker, or the
-// validation child (a version's `validator-build`, D-271).
+// or none if it cannot be opened or read: a driver's checker.
 [[nodiscard]] std::optional<std::string> build_at(
+    const std::filesystem::path& path);
+
+// The file identity of the executable at `path` (D-271: the validation
+// child, a version's `validator`), from one `fstat` of it opened without
+// following a link, or none if it cannot be opened or is not a regular file
+// with a modification time after the epoch.
+[[nodiscard]] std::optional<confstore::ValidatorIdentity> identity_at(
     const std::filesystem::path& path);
 
 }  // namespace scada::confctl

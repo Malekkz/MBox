@@ -577,21 +577,22 @@ std::string text_of(const TagChange& change) {
     return text;
 }
 
-// The validator recorded for the version open on `version`
-// (`validator-build`, D-271), or none: a version made before 0.21, or a
-// record that cannot be read, which counts as another validator.
-std::optional<std::string> recorded_validator(int version) {
-    const Result<std::string> text = confstore::read_file_at(
-        version, std::string(confstore::VALIDATOR_BUILD_FILE),
-        confstore::MAX_VALIDATOR_BUILD_BYTES);
+// The validator recorded for the version open on `version` (`validator`,
+// D-271), or none: a version made before 0.21, or a record that cannot be
+// read, which counts as another validator.
+std::optional<confstore::ValidatorIdentity> recorded_validator(int version) {
+    const Result<std::string> text =
+        confstore::read_file_at(version, std::string(confstore::VALIDATOR_FILE),
+                                confstore::MAX_VALIDATOR_BYTES);
     if (!text.ok()) {
         return std::nullopt;
     }
-    Result<std::string> build = confstore::read_validator_build(text.value());
-    if (!build.ok()) {
+    const Result<confstore::ValidatorIdentity> identity =
+        confstore::read_validator(text.value());
+    if (!identity.ok()) {
         return std::nullopt;
     }
-    return std::move(build).value();
+    return identity.value();
 }
 
 // What an automatic commit commits for (13.2, 13.3; D-271): the uids that
@@ -778,15 +779,15 @@ int automatic_commit_step(const Context& context, const confstore::Store& store,
     // recorded (a version made before 0.21): ordinary starts skip the
     // validation, which takes 9 s at the point limit and about 90 s for the
     // largest tree accepted (D-271).
-    const std::optional<std::string> validator =
-        build_at(context.validation_executable);
-    // A validator whose build cannot be read cannot validate either: the
+    const std::optional<confstore::ValidatorIdentity> validator =
+        identity_at(context.validation_executable);
+    // A validator that cannot be looked at cannot validate either: the
     // tags are not compared, and the step says so; a commit would fail the
     // same way.
     if (!validator.has_value()) {
         note(log, LogLevel::WARNING,
-             "the validator's build cannot be read: the generated tags are "
-             "not compared");
+             "the validator cannot be looked at: the generated tags are not "
+             "compared");
     }
     const bool regenerate_tags =
         validator.has_value() &&

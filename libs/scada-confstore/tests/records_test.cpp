@@ -182,39 +182,44 @@ TEST(MetaFile, ReadsBackEqual) {
     EXPECT_EQ(again.value(), first);
 }
 
-// `validator-build` (D-271): its own record, format 1, so that `meta.json`
-// stays format 1. It reads back what was written; a build that is no
-// token, another kind or a missing field is refused.
-TEST(ValidatorBuildFile, TheFormIsPinnedAndReadsBack) {
-    const std::string text = text_of(write_validator_build("build-9e01"));
+// `validator` (D-271): its own record, format 1, so that `meta.json` stays
+// format 1. It reads back what was written; another kind, a missing field
+// or a value that is no decimal is refused.
+TEST(ValidatorFile, TheFormIsPinnedAndReadsBack) {
+    const ValidatorIdentity identity{.device = 2049,
+                                     .inode = 131074,
+                                     .size = 46231464,
+                                     .mtime_ns = 1765267860123456789};
+    const std::string text = text_of(write_validator(identity));
     EXPECT_EQ(text, R"({
-"format":"scada-conf-validator-build",
+"format":"scada-conf-validator",
 "format_version":"1",
-"build":"build-9e01"
+"device":"2049",
+"inode":"131074",
+"size":"46231464",
+"mtime_ns":"1765267860123456789"
 }
 )");
-    const Result<std::string> build = read_validator_build(text);
-    ASSERT_TRUE(build.ok());
-    EXPECT_EQ(build.value(), "build-9e01");
+    const Result<ValidatorIdentity> again = read_validator(text);
+    ASSERT_TRUE(again.ok());
+    EXPECT_EQ(again.value(), identity);
 
-    EXPECT_EQ(write_validator_build("a build").status().code(),
-              StatusCode::INVALID_ARGUMENT);
-    EXPECT_EQ(write_validator_build("").status().code(),
-              StatusCode::INVALID_ARGUMENT);
-    EXPECT_EQ(read_validator_build(replaced(text, "scada-conf-validator-build",
-                                            "scada-conf-meta"))
+    EXPECT_EQ(read_validator(
+                  replaced(text, "scada-conf-validator", "scada-conf-meta"))
                   .status()
                   .code(),
               StatusCode::DATA_CORRUPT);
-    EXPECT_EQ(read_validator_build(replaced(text, R"("build")", R"("built")"))
+    EXPECT_EQ(read_validator(replaced(text, R"("inode")", R"("node")"))
                   .status()
                   .code(),
               StatusCode::DATA_CORRUPT);
     EXPECT_EQ(
-        read_validator_build(std::string(MAX_VALIDATOR_BUILD_BYTES + 1, ' '))
-            .status()
-            .code(),
-        StatusCode::OUT_OF_RANGE);
+        read_validator(replaced(text, R"("2049")", R"("-1")")).status().code(),
+        StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(read_validator(std::string(MAX_VALIDATOR_BYTES + 1, ' '))
+                  .status()
+                  .code(),
+              StatusCode::OUT_OF_RANGE);
 }
 
 void expect_meta_refused(const std::function<void(Meta&)>& change,

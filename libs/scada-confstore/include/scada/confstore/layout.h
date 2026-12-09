@@ -49,11 +49,11 @@ inline constexpr std::string_view META_FILE = "meta.json";
 inline constexpr std::string_view TAG_SET_FILE = "tag-set.json";
 inline constexpr std::string_view TAG_SET_NAMES_FILE = "tag-set-names.json";
 inline constexpr std::string_view EXPANDED_DIR = "expanded";
-// The build of the validation child that validated the version (13.2,
-// D-271); none in a version made before 0.21. A file of its own, so that
-// `meta.json` stays format 1 and a build from before 0.21, which reads a
-// version's files by name, is never locked out.
-inline constexpr std::string_view VALIDATOR_BUILD_FILE = "validator-build";
+// The file identity of the validation child that validated the version
+// (13.2, D-271); none in a version made before 0.21. A file of its own, so
+// that `meta.json` stays format 1 and a build from before 0.21, which reads
+// a version's files by name, is never locked out.
+inline constexpr std::string_view VALIDATOR_FILE = "validator";
 
 // What an entry of `versions/` is (13.2, 13.4).
 enum class EntryKind : std::uint8_t {

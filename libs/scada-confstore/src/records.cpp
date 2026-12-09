@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <new>
 #include <optional>
 #include <span>
@@ -29,7 +30,7 @@ using detail::Decoder;
 using detail::TOO_LARGE;
 
 constexpr std::string_view META_KIND = "scada-conf-meta";
-constexpr std::string_view VALIDATOR_BUILD_KIND = "scada-conf-validator-build";
+constexpr std::string_view VALIDATOR_KIND = "scada-conf-validator";
 constexpr std::string_view APPLY_KIND = "scada-conf-apply";
 constexpr std::string_view HISTORY_KIND = "scada-conf-history";
 constexpr Status NO_MEMORY{StatusCode::RESOURCE_EXHAUSTED,
@@ -922,23 +923,47 @@ std::string_view to_text(Origin origin) noexcept {
 
 namespace {
 
-bool valid_validator_build(const std::string& build) {
-    return detail::is_token_text(build, MAX_BUILD_BYTES);
-}
-
-Status validator_build_fields(Decoder& decoder, std::string& build) {
-    return read_text(decoder, "build", build);
-}
-
-Result<std::string> write_validator_build_unguarded(std::string_view build) {
-    const std::string text(build);
-    if (!valid_validator_build(text)) {
-        return BAD_RECORD;
+Status read_u64(Decoder& decoder, std::string_view name, std::uint64_t& out) {
+    const Result<std::string> text = decoder.field(name);
+    if (!text.ok()) {
+        return text.status();
     }
+    const std::optional<std::uint64_t> number = detail::parse_decimal(
+        text.value(), std::numeric_limits<std::uint64_t>::max());
+    if (!number.has_value()) {
+        return CORRUPT;
+    }
+    out = *number;
+    return {};
+}
+
+Status validator_fields(Decoder& decoder, ValidatorIdentity& identity) {
+    Status status = read_u64(decoder, "device", identity.device);
+    if (status.ok()) {
+        status = read_u64(decoder, "inode", identity.inode);
+    }
+    if (status.ok()) {
+        status = read_u64(decoder, "size", identity.size);
+    }
+    if (status.ok()) {
+        status = read_u64(decoder, "mtime_ns", identity.mtime_ns);
+    }
+    return status;
+}
+
+bool valid_validator(const ValidatorIdentity& /*identity*/) {
+    return true;
+}
+
+Result<std::string> write_validator_unguarded(
+    const ValidatorIdentity& identity) {
     json::Writer writer;
     writer.begin_object(true);
-    detail::write_header(writer, VALIDATOR_BUILD_KIND);
-    detail::write_field(writer, "build", text);
+    detail::write_header(writer, VALIDATOR_KIND);
+    detail::write_field(writer, "device", decimal(identity.device));
+    detail::write_field(writer, "inode", decimal(identity.inode));
+    detail::write_field(writer, "size", decimal(identity.size));
+    detail::write_field(writer, "mtime_ns", decimal(identity.mtime_ns));
     writer.end_object();
     return finish(writer);
 }
@@ -1143,15 +1168,15 @@ Result<std::string> write_meta(const Meta& meta) {
     return guarded([&] { return write_meta_unguarded(meta); });
 }
 
-Result<std::string> write_validator_build(std::string_view build) {
-    return guarded([&] { return write_validator_build_unguarded(build); });
+Result<std::string> write_validator(const ValidatorIdentity& identity) {
+    return guarded([&] { return write_validator_unguarded(identity); });
 }
 
-Result<std::string> read_validator_build(std::string_view text) {
+Result<ValidatorIdentity> read_validator(std::string_view text) {
     return guarded([&] {
-        return read_record<std::string>(
-            text, MAX_VALIDATOR_BUILD_BYTES, VALIDATOR_BUILD_KIND,
-            validator_build_fields, valid_validator_build);
+        return read_record<ValidatorIdentity>(text, MAX_VALIDATOR_BYTES,
+                                              VALIDATOR_KIND, validator_fields,
+                                              valid_validator);
     });
 }
 

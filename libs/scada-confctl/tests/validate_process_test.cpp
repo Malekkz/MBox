@@ -813,10 +813,9 @@ protected:
         return run_observe(context(), log_.value());
     }
 
-    // Version 1 as a build before 0.21 made it: no `validator-build`
-    // (D-271).
+    // Version 1 as a build before 0.21 made it: no `validator` (D-271).
     void forget_validator() {
-        const fs::path path = store() / "versions" / "1" / "validator-build";
+        const fs::path path = store() / "versions" / "1" / "validator";
         ASSERT_TRUE(fs::is_regular_file(path));
         fs::remove(path);
     }
@@ -824,7 +823,7 @@ protected:
     // Whether version `version` records its validator (D-271).
     [[nodiscard]] bool records_validator(int version) const {
         return fs::is_regular_file(store() / "versions" /
-                                   std::to_string(version) / "validator-build");
+                                   std::to_string(version) / "validator");
     }
 
     // Removes from version 1's stored tag set every tag whose name ends
@@ -1148,10 +1147,10 @@ TEST_F(BootProcess, AVersionWithItsValidatorKeepsMetaFormatOne) {
     EXPECT_NE(meta.find(R"("format_version":"1")"), std::string::npos) << meta;
     EXPECT_EQ(meta.find("validator"), std::string::npos) << meta;
     EXPECT_TRUE(confstore::read_meta(meta).ok());
-    const Result<std::string> build =
-        confstore::read_validator_build(tree_text(version / "validator-build"));
-    ASSERT_TRUE(build.ok());
-    EXPECT_FALSE(build.value().empty());
+    const Result<confstore::ValidatorIdentity> identity =
+        confstore::read_validator(tree_text(version / "validator"));
+    ASSERT_TRUE(identity.ok());
+    EXPECT_GT(identity.value().size, 0U);
 }
 
 // An ordinary start, whose validator is the one that validated the active
@@ -1172,6 +1171,52 @@ TEST_F(BootProcess, AnUnchangedValidatorDoesNoValidation) {
     EXPECT_EQ(observe(), BOOT_OK);
     EXPECT_EQ(versions(), std::vector<std::string>{"1"});
     EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+}
+
+// The validator's identity changed, as an update replaces it: by its
+// modification time, then by its size. Each start after such a change
+// validates again, which commits for the tags the stored tag set lacks; a
+// start with the same identity after that does not (D-271).
+TEST_F(BootProcess, AChangedValidatorIdentityValidatesAgain) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    const fs::path validator = context().validation_executable;
+    fs::last_write_time(
+        validator, fs::last_write_time(validator) + std::chrono::seconds(1));
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().meta.comment, "generated tags changed");
+    EXPECT_TRUE(records_validator(2));
+
+    // The same identity as version 2's: nothing again.
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+
+    // A byte more: another size, so a validation, which finds the tags
+    // version 2 holds and commits nothing.
+    std::ofstream(validator, std::ios::app | std::ios::binary) << '\n';
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_TRUE(logged_with(MESSAGE_GENERATED_REFUSED).empty());
+}
+
+// A `validator` record that cannot be read counts as another validator
+// (D-271): the start validates and commits for the missing tags.
+TEST_F(BootProcess, AnUnreadableValidatorRecordValidatesAgain) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    const fs::path record = store() / "versions" / "1" / "validator";
+    fs::permissions(record, fs::perms::owner_write, fs::perm_options::add);
+    std::ofstream(record, std::ios::trunc | std::ios::binary) << "{}\n";
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().meta.comment, "generated tags changed");
 }
 
 // A start whose build makes the stored tag set again commits nothing, and

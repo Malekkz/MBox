@@ -2505,10 +2505,26 @@ its start, split by whether a service must run for it:
      `--recover`) is observed again for 30 s (R3, G5) and recorded, and a
      refused G2 is switched back (13.5);
   2. the switch back at boot of a version `scada-tagd` refused (13.5);
-  3. the automatic commits of a changed uid or a changed expanded format
-     (13.2, 13.3), each validated through stage 7 from a copy of the active
-     tree, `rechecked.tmp/` (13.2), and its apply observed, with a NOTICE
-     of its own `MESSAGE_ID`;
+  3. the automatic commits of a changed uid, a changed expanded format or
+     changed generated tags (13.2, 13.3; D-271), each validated through
+     stage 7 from a copy of the active tree, `rechecked.tmp/` (13.2), and its
+     apply observed, with a NOTICE of its own `MESSAGE_ID`. The generated
+     tags are compared when the validation child's executable is not the
+     one the active version's `validator` record names (its device, inode,
+     size and modification time), or the version has no such record (made
+     before 0.21) or one that cannot be read. The active tree is then
+     validated by this build through the validation child, into a private
+     directory and without the checks of stage 7, and the tags of the tag
+     set it makes are compared, by name, owner, type and flags, with those
+     of the stored `tag-set.json`. Any difference is a reason, logged at
+     NOTICE as `generated tags changed:` with the counts and the first
+     names. A start whose validator is the recorded one validates nothing
+     here. The commit has origin `generated` and comment "generated tags
+     changed", and it folds with a uid or format change into one commit
+     whose comments it joins. Its refusal, and an active tree this build
+     refuses when looked at for this, is status 4 with an ERROR of its own
+     `MESSAGE_ID`. A validator that cannot be looked at is not compared
+     (WARNING);
   4. the check after a driver update (13.1).
 
   The first step that ends with a status other than 0 (below) ends
@@ -2532,7 +2548,7 @@ it is not restarted. `--observe` exits:
 | 1 | A failure of the oneshot itself (the store, the lock, memory) | yes, `Restart=on-failure` |
 | 2 | The check after a driver update refused the active version (13.1) | no |
 | 3 | A version `scada-tagd` refused at boot, and no version to go back to (13.5) | no |
-| 4 | An automatic commit refused: `active` stays as it is (13.2, 13.3) | no |
+| 4 | An automatic commit refused, or the active tree refused by this build when looked at for changed generated tags: `active` stays as it is (13.2, 13.3; D-271) | no |
 | 5 | A switch back at boot whose history entry could not be written: nothing moved (13.5) | no |
 
 Statuses 2 to 5 are listed in the unit's `RestartPreventExitStatus=`, so
@@ -2838,6 +2854,7 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
     meta.json                       version id, parent, author, time, comment, config_id, config_hash, format
     tag-set.json                    the tag set of section 12, in the format below
     tag-set-names.json              the map of generated names (section 12.3), with config_hash
+    validator                       the validation child's file identity when it validated this version (13, step 3; D-271); none before 0.21
     expanded/<process>.json         one per process that loads configuration (13.3)
     signature                       phase 10 (reference 13.5)
   active -> versions/<n>            symbolic link to the active version
@@ -2924,8 +2941,9 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
     none if it is there, so recovery never writes it twice.
 
   The origin of a `started` entry is one of `commit`, `rollback` (with the
-  version restored), `uid`, `format` and `initial` (automatic commits for a
-  changed uid, a changed expanded format and the first start); a switch
+  version restored), `uid`, `format`, `generated` and `initial` (automatic
+  commits for a changed uid, a changed expanded format, changed generated
+  tags and the first start); a switch
   back after a refused G2 is not an origin but the result `failed` of the
   refused version, with the version it went back to. A third kind of entry,
   **`switch_back`**, records the switch back at boot of 13.5: the refused
@@ -3968,7 +3986,7 @@ the reference finds it.
 | 0.19 (erratum) | 2026-12-07 | 13.5 said `scada-tagd` "is started with the tag set path `/var/lib/scada/conf/active/tag-set.json` (its unit passes it, #105)". It now says that `scada-tagd` reads that file through the directory of the version `active` names, opened once, as the same paragraph asks of every service, and that its unit passes the store directory (`--store`), not `--tag-set`, which is for hand use and tests (D-227). Ruled by the lead on #102 (slice 102g-1): editorial, no behaviour change and no version bump. **Migration:** none. |
 | 0.19 (erratum) | 2026-12-07 | CF-650 (A.6) named `max_registers`, `max_bits` and the ranges; it now names `max_gap` too, and a `parts` value whose registers one request cannot read, which A.4 already implies: a multi-register value is always atomic, so its parts are read in one request, and a gap between them is bridged only within `max_gap` (with `gap_policy: illegal`, none). The message may name the point. Ruled by the lead on #105 as an erratum (wording only, no version bump; D-242). No implemented behaviour changes: no protocol bound `parts` before the Modbus `configure` (#105). |
 | 0.20 | 2026-12-08 | The default `padding` of a Modbus `string` address (A.2): without `padding`, the NUL bytes at the end of the text are stripped, as with `padding: nul`; `padding: space` strips the spaces at the end only. Before, A.2 said only that `padding` (`nul`, `space`) is stripped, so a string without the key kept its trailing NULs, which an HMI shows and which break string comparisons (the SCADA review of PR 328). A `bytes` value is never stripped. Approved by the product owner on 2026-12-08 (#105; D-256). **Migration:** none: the Modbus driver refused every `string` address before this version (CF-641, D-242), so no configuration in use changes. |
-| 0.21 | 2026-12-08 | A generated tag `sys.proc.<process>.regions_refused` (12.5), UINT64, for every process of 12.2 and every driver process (its 8th process signal, driver interface contract 0.17, 11.1): the regions of other processes the process could not map at their latest look (tag database 3.3, `refused_now` of 2.2), so that a process that reads another as down because it cannot map its region is seen. Ruled by the product owner on 2026-12-08 ([#308](https://github.com/Malekkz/MBox/issues/308#issuecomment-7522489381): a refused region counts as down; each process publishes its refusal state as a system tag and logs when it rises; D-271). **Migration:** no file changes: the tag is generated. Every tag set gains one tag per process, so every `config_hash` changes and the first commit after the upgrade changes the generation (12.7), as any added generated tag does. A tag set built before this version lacks the tag: a driver of this version refuses to start on it (`the tag set has no tag sys.proc.<process>.regions_refused`, as for any missing system tag of driver interface contract 11.1, D-146), and `scada-tagd` runs without writing it. So a unit upgraded to this version commits its active configuration again before its drivers start. |
+| 0.21 | 2026-12-08 | A generated tag `sys.proc.<process>.regions_refused` (12.5), UINT64, for every process of 12.2 and every driver process (its 8th process signal, driver interface contract 0.17, 11.1): the regions of other processes the process could not map at their latest look (tag database 3.3, `refused_now` of 2.2), so that a process that reads another as down because it cannot map its region is seen. Ruled by the product owner on 2026-12-08 ([#308](https://github.com/Malekkz/MBox/issues/308#issuecomment-7522489381): a refused region counts as down; each process publishes its refusal state as a system tag and logs when it rises; D-271). Also (D-271, ruled by the product owner on 2026-12-09, option A on #308): a third automatic commit of `scada-conf --observe` (13, step 3), for changed generated tags, origin `generated`, gated by the new per-version record `validator` (13.2), the validation child's file identity; its refusal is status 4 with an ERROR of its own `MESSAGE_ID`. **Migration:** no file changes: the tag is generated. Every tag set gains one tag per process, so every `config_hash` changes. The versions in the store have no `validator` record, so the first start after the upgrade validates the active tree with this build, finds the new tags and commits it again (origin `generated`). The drivers, which refuse a tag set without their tag (driver interface contract 11.1, D-146), start once that commit's generation change is applied. No manual commit is needed, and none could be made: a manual commit of the active tree is refused (D-210). That first start takes longer, by the validation: 9 s for a tree at the 65,536-point limit and about 90 s for the largest tree accepted (release build; D-271). The product owner ruled that start outside reference 15.2's 60 s target. Every later start skips the validation. `meta.json` stays format 1, and a build from before 0.21 reads every version, `validator` aside. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

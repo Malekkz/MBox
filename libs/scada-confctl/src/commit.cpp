@@ -588,22 +588,23 @@ Status write_meta(const Context& context, const confstore::Store& store,
     return write_private_file(prepared, confstore::META_FILE, text.value());
 }
 
-// `validator-build` of the version (13.2, D-271): the validator that made
-// its tag set, so that `--observe` makes it again only after an update of
-// it. False, and no file, when the validator's build cannot be read: the
-// next start then validates, as for a version made before 0.21.
-Result<bool> write_validator_build(const Context& context, int prepared) {
-    const std::optional<std::string> build =
-        build_at(context.validation_executable);
-    if (!build.has_value()) {
+// `validator` of the version (13.2, D-271): the file identity of the
+// validator that made its tag set, so that `--observe` makes it again only
+// after an update of it. False, and no file, when the validator cannot be
+// looked at: the next start then validates, as for a version made before
+// 0.21.
+Result<bool> write_validator(const Context& context, int prepared) {
+    const std::optional<confstore::ValidatorIdentity> identity =
+        identity_at(context.validation_executable);
+    if (!identity.has_value()) {
         return false;
     }
-    const Result<std::string> text = confstore::write_validator_build(*build);
+    const Result<std::string> text = confstore::write_validator(*identity);
     if (!text.ok()) {
-        return false;
+        return text.status();
     }
     if (const Status status = write_private_file(
-            prepared, confstore::VALIDATOR_BUILD_FILE, text.value());
+            prepared, confstore::VALIDATOR_FILE, text.value());
         !status.ok()) {
         return status;
     }
@@ -968,7 +969,7 @@ int run_commit(const ConfigRequest& request, const Context& context,
                         ? EXIT_REFUSED
                         : EXIT_FAILED);
     }
-    const Result<bool> recorded = write_validator_build(context, dir);
+    const Result<bool> recorded = write_validator(context, dir);
     if (!recorded.ok()) {
         return fail(request, out, err, recorded.status());
     }
@@ -986,7 +987,7 @@ int run_commit(const ConfigRequest& request, const Context& context,
     commit.processes = validated.processes;
     commit.origin = source.origin;
     commit.rollback_of = source.rollback_of;
-    commit.validator_build = recorded.value();
+    commit.validator = recorded.value();
     commit.kind = decision.value().kind;
     commit.not_installed = decision.value().not_installed;
     for (const conf::Diagnostic& warning : validated.report.warnings) {
