@@ -128,7 +128,7 @@ struct Setups {
 
 // The build of the executable at `path` (`conf::executable_build`, D-212),
 // or none if it cannot be opened or read: a driver's checker, or the
-// validation child (`meta.json`'s `validator_build`, D-271).
+// validation child (a version's `validator-build`, D-271).
 [[nodiscard]] std::optional<std::string> build_at(
     const std::filesystem::path& path);
 

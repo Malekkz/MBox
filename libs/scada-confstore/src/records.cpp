@@ -29,6 +29,7 @@ using detail::Decoder;
 using detail::TOO_LARGE;
 
 constexpr std::string_view META_KIND = "scada-conf-meta";
+constexpr std::string_view VALIDATOR_BUILD_KIND = "scada-conf-validator-build";
 constexpr std::string_view APPLY_KIND = "scada-conf-apply";
 constexpr std::string_view HISTORY_KIND = "scada-conf-history";
 constexpr Status NO_MEMORY{StatusCode::RESOURCE_EXHAUSTED,
@@ -177,9 +178,7 @@ bool valid_meta(const Meta& meta) {
            detail::is_digest_text(meta.config_hash) &&
            detail::parse_decimal(meta.expanded_format, MAX_EXPANDED_FORMAT)
                    .value_or(0) != 0 &&
-           valid_checked(meta.checked) &&
-           (!meta.validator_build.has_value() ||
-            detail::is_token_text(*meta.validator_build, MAX_BUILD_BYTES));
+           valid_checked(meta.checked);
 }
 
 // The fields of 13.4 and 13.5 that must agree with the state.
@@ -716,13 +715,6 @@ Status meta_fields(Decoder& decoder, Meta& meta) {
     if (status.ok()) {
         status = read_checked(decoder, meta.checked);
     }
-    // Format version 2 exactly when the validator's build is recorded
-    // (D-271): a version made before 0.21 is version 1 and has none.
-    if (status.ok() && decoder.version_2()) {
-        std::string build;
-        status = read_text(decoder, "validator_build", build);
-        meta.validator_build = std::move(build);
-    }
     return status;
 }
 
@@ -930,13 +922,34 @@ std::string_view to_text(Origin origin) noexcept {
 
 namespace {
 
+bool valid_validator_build(const std::string& build) {
+    return detail::is_token_text(build, MAX_BUILD_BYTES);
+}
+
+Status validator_build_fields(Decoder& decoder, std::string& build) {
+    return read_text(decoder, "build", build);
+}
+
+Result<std::string> write_validator_build_unguarded(std::string_view build) {
+    const std::string text(build);
+    if (!valid_validator_build(text)) {
+        return BAD_RECORD;
+    }
+    json::Writer writer;
+    writer.begin_object(true);
+    detail::write_header(writer, VALIDATOR_BUILD_KIND);
+    detail::write_field(writer, "build", text);
+    writer.end_object();
+    return finish(writer);
+}
+
 Result<std::string> write_meta_unguarded(const Meta& meta) {
     if (!valid_meta(meta)) {
         return BAD_RECORD;
     }
     json::Writer writer;
     writer.begin_object(true);
-    detail::write_header(writer, META_KIND, meta.validator_build.has_value());
+    detail::write_header(writer, META_KIND);
     detail::write_field(writer, "version", decimal(meta.version));
     detail::write_optional(writer, "parent", optional_decimal(meta.parent));
     write_author(writer, meta.author);
@@ -952,9 +965,6 @@ Result<std::string> write_meta_unguarded(const Meta& meta) {
         detail::write_field(writer, entry.protocol, entry.build);
     }
     writer.end_object();
-    if (meta.validator_build.has_value()) {
-        detail::write_field(writer, "validator_build", *meta.validator_build);
-    }
     writer.end_object();
     return finish(writer);
 }
@@ -1014,7 +1024,7 @@ Result<std::string> write_history_entry_unguarded(const HistoryEntry& entry) {
 
 Result<Meta> read_meta_unguarded(std::string_view text) {
     return read_record<Meta>(text, MAX_META_BYTES, META_KIND, meta_fields,
-                             valid_meta, /*version_2=*/true);
+                             valid_meta);
 }
 
 Result<ApplyRecord> read_apply_record_unguarded(std::string_view text) {
@@ -1131,6 +1141,18 @@ Status set_warnings(StartedEntry& entry,
 
 Result<std::string> write_meta(const Meta& meta) {
     return guarded([&] { return write_meta_unguarded(meta); });
+}
+
+Result<std::string> write_validator_build(std::string_view build) {
+    return guarded([&] { return write_validator_build_unguarded(build); });
+}
+
+Result<std::string> read_validator_build(std::string_view text) {
+    return guarded([&] {
+        return read_record<std::string>(
+            text, MAX_VALIDATOR_BUILD_BYTES, VALIDATOR_BUILD_KIND,
+            validator_build_fields, valid_validator_build);
+    });
 }
 
 Result<std::string> write_apply_record(const ApplyRecord& record) {

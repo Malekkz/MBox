@@ -182,33 +182,39 @@ TEST(MetaFile, ReadsBackEqual) {
     EXPECT_EQ(again.value(), first);
 }
 
-// D-271: with the validator's build recorded, `meta.json` is format 2,
-// the field after `checked`; without it, format 1 exactly as before 0.21,
-// which the reader still takes. A build that is no token is refused.
-TEST(MetaFile, TheValidatorBuildMakesFormatTwo) {
-    Meta meta = sample_meta();
-    meta.validator_build = "build-9e01";
-    const std::string text = text_of(write_meta(meta));
-    EXPECT_NE(text.find(R"("format_version":"2")"), std::string::npos) << text;
-    EXPECT_NE(text.find("\"checked\":{\n\"iec104\":\"build-7f3a\",\n"
-                        "\"modbus\":\"build-12c0\"\n},\n"
-                        "\"validator_build\":\"build-9e01\"\n}"),
-              std::string::npos)
-        << text;
-    const Result<Meta> again = read_meta(text);
-    ASSERT_TRUE(again.ok());
-    EXPECT_EQ(again.value(), meta);
+// `validator-build` (D-271): its own record, format 1, so that `meta.json`
+// stays format 1. It reads back what was written; a build that is no
+// token, another kind or a missing field is refused.
+TEST(ValidatorBuildFile, TheFormIsPinnedAndReadsBack) {
+    const std::string text = text_of(write_validator_build("build-9e01"));
+    EXPECT_EQ(text, R"({
+"format":"scada-conf-validator-build",
+"format_version":"1",
+"build":"build-9e01"
+}
+)");
+    const Result<std::string> build = read_validator_build(text);
+    ASSERT_TRUE(build.ok());
+    EXPECT_EQ(build.value(), "build-9e01");
 
-    // A format 1 file has none, and a format 2 file must have it.
-    const Result<Meta> old = read_meta(meta_text());
-    ASSERT_TRUE(old.ok());
-    EXPECT_FALSE(old.value().validator_build.has_value());
-    EXPECT_EQ(meta_code(replaced(meta_text(), R"("format_version":"1")",
-                                 R"("format_version":"2")")),
+    EXPECT_EQ(write_validator_build("a build").status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(write_validator_build("").status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(read_validator_build(replaced(text, "scada-conf-validator-build",
+                                            "scada-conf-meta"))
+                  .status()
+                  .code(),
               StatusCode::DATA_CORRUPT);
-
-    meta.validator_build = "a build";
-    EXPECT_EQ(write_meta(meta).status().code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(read_validator_build(replaced(text, R"("build")", R"("built")"))
+                  .status()
+                  .code(),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(
+        read_validator_build(std::string(MAX_VALIDATOR_BUILD_BYTES + 1, ' '))
+            .status()
+            .code(),
+        StatusCode::OUT_OF_RANGE);
 }
 
 void expect_meta_refused(const std::function<void(Meta&)>& change,

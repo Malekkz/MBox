@@ -577,6 +577,23 @@ std::string text_of(const TagChange& change) {
     return text;
 }
 
+// The validator recorded for the version open on `version`
+// (`validator-build`, D-271), or none: a version made before 0.21, or a
+// record that cannot be read, which counts as another validator.
+std::optional<std::string> recorded_validator(int version) {
+    const Result<std::string> text = confstore::read_file_at(
+        version, std::string(confstore::VALIDATOR_BUILD_FILE),
+        confstore::MAX_VALIDATOR_BUILD_BYTES);
+    if (!text.ok()) {
+        return std::nullopt;
+    }
+    Result<std::string> build = confstore::read_validator_build(text.value());
+    if (!build.ok()) {
+        return std::nullopt;
+    }
+    return std::move(build).value();
+}
+
 // What an automatic commit commits for (13.2, 13.3; D-271): the uids that
 // changed, whether the format did, and the generated tags that did.
 struct AutomaticReason {
@@ -759,13 +776,21 @@ int automatic_commit_step(const Context& context, const confstore::Store& store,
     // The generated tags are made again only when the installed validator
     // is not the one that validated the active version, or that is not
     // recorded (a version made before 0.21): ordinary starts skip the
-    // validation, which takes up to about 90 s for the largest tree
-    // accepted (D-271).
+    // validation, which takes 9 s at the point limit and about 90 s for the
+    // largest tree accepted (D-271).
     const std::optional<std::string> validator =
         build_at(context.validation_executable);
+    // A validator whose build cannot be read cannot validate either: the
+    // tags are not compared, and the step says so; a commit would fail the
+    // same way.
+    if (!validator.has_value()) {
+        note(log, LogLevel::WARNING,
+             "the validator's build cannot be read: the generated tags are "
+             "not compared");
+    }
     const bool regenerate_tags =
-        !validator.has_value() ||
-        active.value().meta.validator_build != validator;
+        validator.has_value() &&
+        recorded_validator(active.value().dir.get()) != validator;
     if (!regenerate_tags && !any_reason(reason)) {
         return BOOT_OK;
     }

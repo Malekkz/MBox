@@ -51,6 +51,8 @@ inline constexpr std::uint64_t MAX_ELAPSED_MS = 86'400'000;
 // The largest file of each kind; a reader refuses a larger one before
 // reading it.
 inline constexpr std::size_t MAX_META_BYTES = std::size_t{64} << 10U;
+// The bound of `validator-build` (D-271).
+inline constexpr std::size_t MAX_VALIDATOR_BUILD_BYTES = 512;
 inline constexpr std::size_t MAX_APPLY_BYTES = std::size_t{64} << 10U;
 inline constexpr std::size_t MAX_HISTORY_ENTRY_BYTES = std::size_t{128} << 10U;
 // `history` is renamed to `history.1` before an entry would take it past
@@ -94,10 +96,6 @@ struct Meta {
     std::string expanded_format;
     // By protocol, in byte order, each once.
     std::vector<CheckedBuild> checked;
-    // The build of the validation child that validated this version
-    // (13.2; D-271): `--observe` compares the tag set this build makes only
-    // when the installed one differs. None in a version made before 0.21.
-    std::optional<std::string> validator_build;
 
     friend bool operator==(const Meta&, const Meta&) = default;
 };
@@ -267,6 +265,13 @@ using HistoryEntry = std::variant<StartedEntry, ResultEntry, SwitchBackEntry>;
 // order); OUT_OF_RANGE for input over the file's bound; UNSUPPORTED for
 // another `format_version`.
 [[nodiscard]] Result<Meta> read_meta(std::string_view text);
+
+// `validator-build` of a version (13.2, D-271): one object, format 1, whose
+// field `build` is the validation child's build, a token of at most
+// MAX_BUILD_BYTES. INVALID_ARGUMENT to write another; the reader's codes as
+// above.
+[[nodiscard]] Result<std::string> write_validator_build(std::string_view build);
+[[nodiscard]] Result<std::string> read_validator_build(std::string_view text);
 [[nodiscard]] Result<ApplyRecord> read_apply_record(std::string_view text);
 
 // A whole `history` or `history.1` file.
