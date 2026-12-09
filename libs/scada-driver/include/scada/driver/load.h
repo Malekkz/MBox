@@ -18,6 +18,7 @@
 #include "scada/confstore/store.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/zone_table.h"
 
@@ -144,6 +145,11 @@ struct FileCompile {
 [[nodiscard]] FileCompile compile_file(
     std::unique_ptr<conf::ExpandedConfig> file, const FrameProtocol& protocol,
     const ZoneSource& zones) noexcept;
+// As above, with a HAL's binding keys (`scada-io` and its stop step;
+// D-251, D-274).
+[[nodiscard]] FileCompile compile_file(
+    std::unique_ptr<conf::ExpandedConfig> file, const Hal& hal,
+    const ZoneSource& zones) noexcept;
 
 // Loads the configuration of `process` for the generation whose header
 // carries `config_hash`: the version of that generation (13.5, through
@@ -158,6 +164,12 @@ struct FileCompile {
                                      std::string_view process,
                                      std::string_view config_hash,
                                      const FrameProtocol& protocol,
+                                     const ZoneSource& zones) noexcept;
+// As above, compiled with a HAL (D-274).
+[[nodiscard]] Loaded load_generation(const confstore::Store& store,
+                                     std::string_view process,
+                                     std::string_view config_hash,
+                                     const Hal& hal,
                                      const ZoneSource& zones) noexcept;
 
 // A version's expanded file, held open so that it can be loaded again
@@ -186,6 +198,10 @@ struct HeldFile {
 // the same file can be loaded again. Never throws.
 [[nodiscard]] Loaded load_held(const HeldFile& held, std::string_view process,
                                const FrameProtocol& protocol,
+                               const ZoneSource& zones) noexcept;
+// As above, compiled with a HAL (D-274).
+[[nodiscard]] Loaded load_held(const HeldFile& held, std::string_view process,
+                               const Hal& hal,
                                const ZoneSource& zones) noexcept;
 
 // Whether the version `active` names holds `expanded/<process>.json`: a

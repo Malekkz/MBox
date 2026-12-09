@@ -18,7 +18,10 @@
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/zone_table.h"
+#include "scada/tag/scada_tag.h"
 #include "scada/test/temp_directory.h"
+#include "stop_step.h"
+#include "test_hal.h"
 #include "test_protocol.h"
 #include "tzif_builder.h"
 
@@ -130,6 +133,13 @@ std::string expanded_text(std::string_view yaml, std::string_view config_id,
     }
     file->config_id = std::string(config_id);
     file->config_hash = std::string(config_hash);
+    // Each output's authority entry is placed where `scada-conf` found it;
+    // the fixture leaves the place empty.
+    for (conf::OutputAuthority& authority : file->authority) {
+        authority.at.file = file->tree.document.files().front();
+        authority.at.line = 1;
+        authority.at.column = 1;
+    }
     // As `scada-conf` writes them; the fixture leaves them empty.
     file->process_settings.generation_change_limit = "5s";
     file->process_settings.control_attach_grace = "60s";
@@ -1269,6 +1279,109 @@ TEST(StartLog, ALongValueFitsOnlyWhenTheMessageNamesIt) {
     record.fields.back().second.pop_back();
     record.message = "m";
     EXPECT_TRUE(fits_logger(record));
+}
+
+// --- The stop step's file (DI 13.4; D-274) ---------------------------------
+
+// A channel of the test HAL with one output whose on_shutdown is safe.
+std::string io_tree() {
+    return test::one_device(
+               "          - { name: lamp, access: rw, storage: volatile, "
+               "address: { line: 5, direction: output, at_start: hold } }\n") +
+           "outputs:\n"
+           "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.lamp, no_feedback: true, on_shutdown: safe, "
+           "on_control_loss: { action: hold }, on_generation_change: hold }\n";
+}
+
+using detail::GenerationLook;
+using detail::StepLoad;
+using detail::stop_step_load;
+
+class StopStepLoad : public LoadStore {
+protected:
+    [[nodiscard]] StepLoad load_for(const GenerationLook& look) const {
+        const DirectoryZones zones(root().string());
+        return stop_step_load(store(), PROCESS, look, hal_, zones);
+    }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): the test HAL the loads compile with
+    test::TestLines lines_;
+    test::TestHal hal_{lines_};
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+};
+
+GenerationLook found(std::string_view config_hash) {
+    return GenerationLook{.kind = GenerationLook::Kind::FOUND,
+                          .config_hash = std::string(config_hash),
+                          .reason = {}};
+}
+
+const GenerationLook NO_GENERATION{
+    .kind = GenerationLook::Kind::NONE, .config_hash = {}, .reason = {}};
+
+// With no generation, the active version's file, compiled with the HAL:
+// its outputs are local (the SCADA review of the 287-d plan, E).
+TEST_F(StopStepLoad, WithNoGenerationTheActiveVersionIsLoaded) {
+    add_version(1, ID_A, HASH_1, expanded_text(io_tree(), ID_A, HASH_1));
+    add_version(2, ID_B, HASH_2, expanded_text(io_tree(), ID_B, HASH_2));
+    set_active(2);
+    const StepLoad loaded = load_for(NO_GENERATION);
+    ASSERT_EQ(loaded.source, StepLoad::Source::ACTIVE) << loaded.reason;
+    ASSERT_NE(loaded.config, nullptr);
+    EXPECT_EQ(loaded.config->config_id, ID_B);
+    const CompiledOutput& output =
+        loaded.config->channels.at(0).devices.at(0).outputs.at(0);
+    EXPECT_TRUE(output.local);
+    EXPECT_EQ(output.fail_safe.on_shutdown, FailSafeAction::SAFE);
+}
+
+// A generation runs: its own version, not the active one.
+TEST_F(StopStepLoad, AGenerationLoadsItsOwnVersionNotTheActive) {
+    add_version(1, ID_A, HASH_1, expanded_text(io_tree(), ID_A, HASH_1));
+    add_version(2, ID_B, HASH_2, expanded_text(io_tree(), ID_B, HASH_2));
+    set_active(2);
+    const StepLoad loaded = load_for(found(HASH_1));
+    ASSERT_EQ(loaded.source, StepLoad::Source::GENERATION) << loaded.reason;
+    EXPECT_EQ(loaded.config->config_id, ID_A);
+}
+
+// The active version has no file of the process: no channel, nothing to
+// do (13.4 "exits 0 when scada-io has no channel").
+TEST_F(StopStepLoad, AnActiveVersionWithoutTheFileIsNoFile) {
+    add_version(1, ID_A, HASH_1, std::nullopt);
+    set_active(1);
+    const StepLoad loaded = load_for(NO_GENERATION);
+    EXPECT_EQ(loaded.source, StepLoad::Source::NO_FILE);
+    EXPECT_EQ(loaded.config, nullptr);
+}
+
+// A generation whose version cannot be loaded is never replaced by the
+// active version, nor is a refused look (D-274): the active version may be
+// another configuration whose lines differ.
+TEST_F(StopStepLoad, NoOtherVersionStandsInForTheGenerations) {
+    add_version(1, ID_A, HASH_1, expanded_text(io_tree(), ID_A, HASH_1));
+    set_active(1);
+    const StepLoad missing = load_for(found(HASH_2));
+    EXPECT_EQ(missing.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(missing.config, nullptr);
+    EXPECT_FALSE(missing.reason.empty());
+    const StepLoad refused =
+        load_for(GenerationLook{.kind = GenerationLook::Kind::REFUSED,
+                                .config_hash = {},
+                                .reason = "the generation is not running"});
+    EXPECT_EQ(refused.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(refused.reason, "the generation is not running");
+}
+
+// No base directory: no generation (ENOENT), so the active version.
+TEST_F(StopStepLoad, NoBaseDirectoryIsNoGeneration) {
+    const std::string missing = (root() / "no-shm").string();
+    const scada_attach_opts opts{.base_dir = missing.c_str(),
+                                 .retain_dir = nullptr,
+                                 .tagd_uid = static_cast<int64_t>(::getuid())};
+    const GenerationLook look = detail::look_at_generation(&opts);
+    EXPECT_EQ(look.kind, GenerationLook::Kind::NONE) << look.reason;
 }
 
 }  // namespace

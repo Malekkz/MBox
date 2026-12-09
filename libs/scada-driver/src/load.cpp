@@ -14,6 +14,7 @@
 #include "scada/driver/command_check.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/zone_table.h"
 #include "zone_file.h"
@@ -150,13 +151,17 @@ bool passing(const Status& status) noexcept {
 // The read, the checks and the compile of the expanded file open as
 // `opened`, of the version `out` names (its `config_id` and `config_hash`
 // set); `opened` stays the caller's.
+// `Binding`: a FrameProtocol, or a Hal for `scada-io` and its stop step
+// (D-274); each has its own `compile_file`.
+template <typename Binding>
 Loaded load_opened(Loaded out, int opened, std::string_view process,
-                   const FrameProtocol& protocol, const ZoneSource& zones);
+                   const Binding& protocol, const ZoneSource& zones);
 
 // One try of the load; `missing` set when the version's file was not
 // found, which `load` tries once more (D-213).
+template <typename Binding>
 Loaded load_once(const confstore::Store& store, std::string_view process,
-                 std::string_view config_hash, const FrameProtocol& protocol,
+                 std::string_view config_hash, const Binding& protocol,
                  const ZoneSource& zones, bool& missing) {
     Loaded out;
     out.config_hash = std::string(config_hash);
@@ -195,8 +200,9 @@ Loaded load_once(const confstore::Store& store, std::string_view process,
     return load_opened(std::move(out), opened.get(), process, protocol, zones);
 }
 
+template <typename Binding>
 Loaded load_opened(Loaded out, int opened, std::string_view process,
-                   const FrameProtocol& protocol, const ZoneSource& zones) {
+                   const Binding& protocol, const ZoneSource& zones) {
     const std::string_view config_hash = out.config_hash;
     struct stat about {};
     if (::fstat(opened, &about) == 0 && about.st_size > 0) {
@@ -267,8 +273,9 @@ Loaded load_opened(Loaded out, int opened, std::string_view process,
 // The load, with one more try when the version's file was not found: the
 // version may have been removed by retention between its choice and the
 // open (the lead's ruling on slice 9, Q6; D-213). A second miss is DAMAGED.
+template <typename Binding>
 Loaded load(const confstore::Store& store, std::string_view process,
-            std::string_view config_hash, const FrameProtocol& protocol,
+            std::string_view config_hash, const Binding& protocol,
             const ZoneSource& zones) {
     bool missing = false;
     Loaded first =
@@ -619,9 +626,12 @@ std::string DirectoryZones::digest() const {
     return hex(digest.finish());
 }
 
-FileCompile compile_file(std::unique_ptr<conf::ExpandedConfig> file,
-                         const FrameProtocol& protocol,
-                         const ZoneSource& zones) noexcept {
+namespace {
+
+template <typename Binding>
+FileCompile compile_file_with(std::unique_ptr<conf::ExpandedConfig> file,
+                              const Binding& protocol,
+                              const ZoneSource& zones) noexcept {
     FileCompile out;
     try {
         if (file == nullptr) {
@@ -645,12 +655,14 @@ FileCompile compile_file(std::unique_ptr<conf::ExpandedConfig> file,
     return out;
 }
 
-Loaded load_generation(const confstore::Store& store, std::string_view process,
-                       std::string_view config_hash,
-                       const FrameProtocol& protocol,
-                       const ZoneSource& zones) noexcept {
+template <typename Binding>
+Loaded load_generation_with(const confstore::Store& store,
+                            std::string_view process,
+                            std::string_view config_hash,
+                            const Binding& binding,
+                            const ZoneSource& zones) noexcept {
     try {
-        return load(store, process, config_hash, protocol, zones);
+        return load(store, process, config_hash, binding, zones);
     } catch (const std::bad_alloc&) {
         // No memory passes: retried (D-213).
         Loaded out;
@@ -658,6 +670,55 @@ Loaded load_generation(const confstore::Store& store, std::string_view process,
         out.reason = "out of memory while loading";
         return out;
     }
+}
+
+template <typename Binding>
+Loaded load_held_with(const HeldFile& held, std::string_view process,
+                      const Binding& binding,
+                      const ZoneSource& zones) noexcept {
+    try {
+        Loaded out;
+        out.version = held.version;
+        out.config_id = held.config_id;
+        out.config_hash = held.config_hash;
+        if (!held.file.valid()) {
+            return ending(std::move(out), LoadOutcome::DAMAGED,
+                          "no file is held");
+        }
+        return load_opened(std::move(out), held.file.get(), process, binding,
+                           zones);
+    } catch (const std::bad_alloc&) {
+        Loaded out;
+        out.outcome = LoadOutcome::UNREADABLE;
+        out.reason = "out of memory while loading";
+        return out;
+    }
+}
+
+}  // namespace
+
+FileCompile compile_file(std::unique_ptr<conf::ExpandedConfig> file,
+                         const FrameProtocol& protocol,
+                         const ZoneSource& zones) noexcept {
+    return compile_file_with(std::move(file), protocol, zones);
+}
+
+FileCompile compile_file(std::unique_ptr<conf::ExpandedConfig> file,
+                         const Hal& hal, const ZoneSource& zones) noexcept {
+    return compile_file_with(std::move(file), hal, zones);
+}
+
+Loaded load_generation(const confstore::Store& store, std::string_view process,
+                       std::string_view config_hash,
+                       const FrameProtocol& protocol,
+                       const ZoneSource& zones) noexcept {
+    return load_generation_with(store, process, config_hash, protocol, zones);
+}
+
+Loaded load_generation(const confstore::Store& store, std::string_view process,
+                       std::string_view config_hash, const Hal& hal,
+                       const ZoneSource& zones) noexcept {
+    return load_generation_with(store, process, config_hash, hal, zones);
 }
 
 Result<HeldFile> hold_version_file(const confstore::Store& store,
@@ -690,23 +751,12 @@ Result<HeldFile> hold_version_file(const confstore::Store& store,
 Loaded load_held(const HeldFile& held, std::string_view process,
                  const FrameProtocol& protocol,
                  const ZoneSource& zones) noexcept {
-    try {
-        Loaded out;
-        out.version = held.version;
-        out.config_id = held.config_id;
-        out.config_hash = held.config_hash;
-        if (!held.file.valid()) {
-            return ending(std::move(out), LoadOutcome::DAMAGED,
-                          "no file is held");
-        }
-        return load_opened(std::move(out), held.file.get(), process, protocol,
-                           zones);
-    } catch (const std::bad_alloc&) {
-        Loaded out;
-        out.outcome = LoadOutcome::UNREADABLE;
-        out.reason = "out of memory while loading";
-        return out;
-    }
+    return load_held_with(held, process, protocol, zones);
+}
+
+Loaded load_held(const HeldFile& held, std::string_view process, const Hal& hal,
+                 const ZoneSource& zones) noexcept {
+    return load_held_with(held, process, hal, zones);
 }
 
 Result<bool> active_has_file(const confstore::Store& store,

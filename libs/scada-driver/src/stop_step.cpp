@@ -4,8 +4,12 @@
 #include "scada/common/log.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/load.h"
 #include "scada/driver/transport.h"
+#include "scada/tag/scada_tag.h"
 
+#include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -242,6 +246,115 @@ StopStepReport run_stop_step(const Hal& hal, CompiledConfig& config,
     }
     step_log.done(report);
     return report;
+}
+
+GenerationLook look_at_generation(const scada_attach_opts* opts) noexcept {
+    GenerationLook look;
+    try {
+        scada_ctx* ctx = nullptr;
+        errno = 0;
+        const int code = opts != nullptr ? scada_tag_observe_opts(opts, &ctx)
+                                         : scada_tag_observe(&ctx);
+        const int error = errno;
+        if (code != SCADA_OK) {
+            if (code == SCADA_E_IO && error == ENOENT) {
+                look.kind = GenerationLook::Kind::NONE;
+                look.reason = "no current generation";
+                return look;
+            }
+            look.reason = "the look at the current generation failed with " +
+                          std::to_string(code) + " (errno " +
+                          std::to_string(error) + ")";
+            return look;
+        }
+        std::array<std::uint8_t, SCADA_CONFIG_HASH_SIZE> hash{};
+        const int read = scada_tag_config_hash(ctx, hash.data());
+        scada_tag_detach(ctx);
+        if (read != SCADA_OK) {
+            look.reason = "the generation's config_hash cannot be read";
+            return look;
+        }
+        static constexpr std::string_view DIGITS = "0123456789abcdef";
+        static constexpr unsigned NIBBLE_BITS = 4;
+        static constexpr unsigned NIBBLE_MASK = 0x0F;
+        for (const std::uint8_t byte : hash) {
+            look.config_hash.push_back(DIGITS[byte >> NIBBLE_BITS]);
+            look.config_hash.push_back(DIGITS[byte & NIBBLE_MASK]);
+        }
+        look.kind = GenerationLook::Kind::FOUND;
+    } catch (const std::bad_alloc&) {
+        look = GenerationLook{};
+    }
+    return look;
+}
+
+namespace {
+
+StepLoad from_loaded(Loaded loaded, StepLoad::Source source) {
+    StepLoad out;
+    if (loaded.outcome != LoadOutcome::LOADED || loaded.config == nullptr) {
+        out.reason = std::move(loaded.reason);
+        return out;
+    }
+    out.source = source;
+    out.config = std::move(loaded.config);
+    return out;
+}
+
+StepLoad load_active(const confstore::Store& store, std::string_view process,
+                     const Hal& hal, const ZoneSource& zones) {
+    StepLoad out;
+    const Result<bool> has = active_has_file(store, process);
+    if (!has.ok()) {
+        out.reason = "the active version cannot be read: " +
+                     std::string(has.status().message());
+        return out;
+    }
+    if (!has.value()) {
+        out.source = StepLoad::Source::NO_FILE;
+        return out;
+    }
+    const Result<confstore::VersionNumber> number = store.active_number();
+    if (!number.ok()) {
+        out.reason = std::string(number.status().message());
+        return out;
+    }
+    const Result<HeldFile> held =
+        hold_version_file(store, number.value(), process);
+    if (!held.ok()) {
+        out.reason = std::string(held.status().message());
+        return out;
+    }
+    return from_loaded(load_held(held.value(), process, hal, zones),
+                       StepLoad::Source::ACTIVE);
+}
+
+}  // namespace
+
+StepLoad stop_step_load(const confstore::Store& store, std::string_view process,
+                        const GenerationLook& look, const Hal& hal,
+                        const ZoneSource& zones) noexcept {
+    try {
+        switch (look.kind) {
+            case GenerationLook::Kind::FOUND:
+                return from_loaded(
+                    load_generation(store, process, look.config_hash, hal,
+                                    zones),
+                    StepLoad::Source::GENERATION);
+            case GenerationLook::Kind::NONE:
+                return load_active(store, process, hal, zones);
+            case GenerationLook::Kind::REFUSED:
+                break;
+        }
+        if (STEP_FALLS_BACK_ON_A_REFUSED_LOOK) {
+            return load_active(store, process, hal, zones);
+        }
+        StepLoad out;
+        out.reason = look.reason;
+        return out;
+    } catch (const std::bad_alloc&) {
+        return StepLoad{};
+    }
 }
 
 }  // namespace scada::driver::detail

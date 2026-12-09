@@ -21,12 +21,18 @@
 // Main thread of the step's own process; allocates; not real-time.
 
 #include "scada/common/log.h"
+#include "scada/confstore/store.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/load.h"
 #include "scada/driver/transport.h"
+#include "scada/tag/scada_tag.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
 
 namespace scada::driver::detail {
 
@@ -57,6 +63,61 @@ struct StopStepReport {
                                            CompiledConfig& config,
                                            const Clock& clock,
                                            LogQueue* log) noexcept;
+
+// What a look at the current generation found (13.4: the step reads the
+// expanded file "whose config_hash is the current generation's ... or the
+// active version's when there is no generation").
+struct GenerationLook {
+    enum class Kind : std::uint8_t {
+        FOUND,    // a generation runs: `config_hash` is its, lower-case hex
+        NONE,     // no generation: no base directory or no `current`
+        REFUSED,  // any other failure of the look: `reason` says which
+    };
+    Kind kind = Kind::REFUSED;
+    std::string config_hash;
+    std::string reason;
+};
+
+// Looks at the current generation as an observer (TD 11.4): ENOENT from
+// `scada_tag_observe_opts` is NONE; any other failure is REFUSED, a
+// generation not running (EAGAIN), retiring, refused permissions or
+// layout included. `opts` as for `scada_tag_observe_opts` (tests); null:
+// the defaults.
+[[nodiscard]] GenerationLook look_at_generation(
+    const scada_attach_opts* opts) noexcept;
+
+// Whether a look that failed other than with NONE falls back to the active
+// version too. No (D-274): the active version may be another
+// configuration whose lines differ, so its safe values could drive the
+// wrong line, while a step that does nothing leaves the lines as the stop
+// left them, which 13.4's crash safety already puts on the hardware.
+inline constexpr bool STEP_FALLS_BACK_ON_A_REFUSED_LOOK = false;
+
+// What the stop step loads.
+struct StepLoad {
+    enum class Source : std::uint8_t {
+        GENERATION,  // the current generation's file
+        ACTIVE,      // the active version's: there is no generation
+        NO_FILE,     // the active version has no file of the process: no
+                     // channel, nothing to do (13.4 "exits 0")
+        NOTHING,     // nothing can be loaded: `reason` says why
+    };
+    Source source = Source::NOTHING;
+    std::unique_ptr<CompiledConfig> config;
+    std::string reason;
+};
+
+// The stop step's choice of file (13.4): the generation's when `look`
+// found one, through `load_generation`; the active version's when it found
+// none, through `hold_version_file` and `load_held`; NOTHING for a refused
+// look (STEP_FALLS_BACK_ON_A_REFUSED_LOOK) and for any load that is not
+// LOADED, which is never replaced by another version's. Compiled with
+// `hal`.
+[[nodiscard]] StepLoad stop_step_load(const confstore::Store& store,
+                                      std::string_view process,
+                                      const GenerationLook& look,
+                                      const Hal& hal,
+                                      const ZoneSource& zones) noexcept;
 
 }  // namespace scada::driver::detail
 
