@@ -1003,7 +1003,7 @@ TEST(StartLog, ALocalOutputIsHeldOnlyForRefreshOrAnActionNotCompiled) {
     CompiledOutput carried = output_with("carried", acting);
     carried.local = true;
     OutputFailSafe refreshing = acting;
-    refreshing.refresh_ns = 2'000'000'000;
+    refreshing.refresh_ns = TEN_SECONDS_NS;
     CompiledOutput refresh = output_with("refresh", refreshing);
     refresh.local = true;
     OutputFailSafe missing = acting;
@@ -1365,13 +1365,30 @@ TEST_F(StopStepLoad, NoOtherVersionStandsInForTheGenerations) {
     const StepLoad missing = load_for(found(HASH_2));
     EXPECT_EQ(missing.source, StepLoad::Source::NOTHING);
     EXPECT_EQ(missing.config, nullptr);
+    EXPECT_EQ(missing.case_name, "no_match");
     EXPECT_FALSE(missing.reason.empty());
     const StepLoad refused =
         load_for(GenerationLook{.kind = GenerationLook::Kind::REFUSED,
                                 .config_hash = {},
                                 .reason = "the generation is not running"});
     EXPECT_EQ(refused.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(refused.case_name, "observe_refused");
     EXPECT_EQ(refused.reason, "the generation is not running");
+}
+
+// A generation whose file is damaged, or refused by the compile, loads
+// nothing either, and says which (the lead's ruling; D-274).
+TEST_F(StopStepLoad, ADamagedOrRefusedGenerationFileLoadsNothing) {
+    add_version(1, ID_A, HASH_1, std::string("{ not an expanded file"));
+    add_version(2, ID_B, HASH_2, expanded_text(io_tree(), ID_B, HASH_2));
+    set_active(2);
+    const StepLoad damaged = load_for(found(HASH_1));
+    EXPECT_EQ(damaged.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(damaged.case_name, "damaged");
+    lines_.forgets_at_start = true;  // the compile then refuses (CF-642)
+    const StepLoad refused = load_for(found(HASH_2));
+    EXPECT_EQ(refused.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(refused.case_name, "refused");
 }
 
 // No base directory: no generation (ENOENT), so the active version.

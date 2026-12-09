@@ -7467,3 +7467,34 @@ Shown on this change's own runs (PR #356, head 67961801):
 3. A failed `events`, run 48178128213, dispatched on a scratch branch whose `events` step exits 1 (never merged; this session cannot delete branches, so it waits for a person to delete it): `check` and `perf` ran and failed, while every other job was skipped.
 
 Consequences: a run cancelled by a newer push still fails the aggregates of the older commit whenever its `events` had finished, since only a cancelled `events` skips them. That commit is superseded, and its own code run decides nothing. The README's "Pipeline" section states the rule.
+
+## D-274: The stop step, R-22's end for local outputs, and the journal to the log (#287, slice d2)
+
+Date: 2026-12-09
+Phase / issue: 2, #287 (slice 287-d2); follows D-254 (slice d1), D-253 and D-272
+Status: plan approved by the SCADA review with conditions C, D and E (the lead's message of 2026-12-09). Review by a person: fail-safe output behaviour, shutdown and restart behaviour, and command handling (R-22). Never merges before slice d1 (D-254).
+
+Context: DI 13.4 gives `scada-io` a stop step, `scada-io-safe`, which the service manager runs after every stop: it reads the current generation's expanded file, or the active version's when there is no generation, writes each output's `on_shutdown` and releases the lines. R-22 (8.13 interim) refused commands to every output whose fail-safe actions were not carried out; d1 and D-272 now carry them out for local outputs. The journal of 8.13.5 goes to the log until phase 5 posts it to the events queue (#287). The executable, its unit and its install are #107's.
+
+Decision:
+- **The stop step** (`run_stop_step`, `src/stop_step.{h,cpp}`; 13.4):
+  - For each channel that runs (enabled, `not_run` empty): every output's `at_start` is set to `hold` for the open, so that no line changes on the way; `open_channel`; one `set_safe_state` with each output's `on_shutdown` order (`safe` or `release`), taken from the one fail-safe table through `fail_safe_raw`, which the scan engine uses too (13.5: "never other values"); `close_channel`. `hold` writes nothing.
+  - Not written, each logged as not carried out (`io-safe-not-carried-out`): an output its backend holds (W1), and an output whose target has `write_limits` (C): the budget `scada-io` kept ended with it, so a write here could pass the day's limit. That output's state after a crash rests on the hardware, as every local output's does once its line is released (13.4 "Crash safety"). This is the crash-path gap the PR names.
+  - A channel that does not open is logged (`io-safe-channel`, STATE `failed` or `absent`) and never closed (13.5's strong guarantee). A write answered other than OK is logged at ERROR (`io-safe-write-failed`).
+  - The bound is 5 s (13.4): no channel is begun after it, and each one not begun is logged (STATE `bound_passed`). No channel: nothing is done.
+- **Its file** (`stop_step_load`):
+  - `look_at_generation` opens an observer (TD 11.4) and reads the generation's `config_hash`; ENOENT (no base directory, no `current`) is "no generation".
+  - A generation found: its file through `load_generation`, compiled with the HAL. No generation: the active version's through `hold_version_file` and `load_held`; an active version with no file of the process is no channel (13.4 "exits 0").
+  - Any other failure of the look (a generation not running, retiring, refused permissions or layout), and any load of the generation's file that is not LOADED, loads nothing. The active version is never put in the generation's place: it may be another configuration whose lines differ, so its safe values could drive the wrong line, while a step that does nothing leaves the lines as the stop left them, which 13.4's crash safety already puts on the hardware. `STEP_FALLS_BACK_ON_A_REFUSED_LOOK` holds that choice in one place. The lead was asked on 2026-12-09; this record follows the answer.
+  - `compile_file`, `load_generation` and `load_held` take a HAL as well as a protocol, through one generic path.
+- **R-22 for local outputs** (D): `commands_held_by_r22` holds a local output (`CompiledOutput::local`, set only by the HAL compile) only for a `refresh` (8.12 is not carried out) or an action not compiled (fail closed). Still refused at check 3: an output its backend holds (W1), and every remote output whose `on_shutdown` or `on_generation_change` is not `hold`. The start log's `driver-output-held` names only those rules for a local output; PR 358 already dropped "on_control_loss not acted on" for local outputs.
+- **The journal to the log** (`FailSafeLog`, `src/fail_safe_log.{h,cpp}`; 8.13.5): the main thread drains the journal at each tick and once more after `LocalStop::finish`. Each record is one `io-failsafe` log record: OUTPUT, EVENT (`state`, `first_write`, `not_applied`), CONDITION, FROM and TO for a state change, CONTROL for control lost, and the record's monotonic time. A change to FAILED is ERROR, PENDING and NOT_APPLIED WARNING, the rest NOTICE. A growth of `safe_unjournalled` is one `io-failsafe-unjournalled` record with the total; each channel's HAL disagreement (D-272) is logged once when it starts and once when it ends (`io-hal-disagrees`).
+
+For #107:
+- `scada-io-safe` calls `look_at_generation`, `stop_step_load` and `run_stop_step`, exits 0 for no file, and its unit runs it after every stop of `scada-io` (13.4), with its own 5 s bound.
+- The orderly stop, the stop step and this R-22 end ship together (D-254, Q2).
+- The install documentation names 13.4's deployment requirement (D-254).
+
+Consequences:
+- Tests: `StopStepTest` (9: safe written and hold left alone, every line opened as hold, release, a held output and a limited output skipped and logged, a refused write, a channel that does not open, no channel and a disabled channel, the bound), test 38's framework rows for the stop step; `StopStepLoad` (5: the active version with no generation, the generation's own version, no file, no other version standing in, no base directory); `FailSafeLogTest` (4: each journal record logged once, FAILED, lost records once per growth, a disagreement's start and end); `CommandCheck.Check3R22TakesCommandsOnALocalOutputWhoseActionsAreCarried`, `.Check3R22StillRefusesALocalOutputWithRefreshOrNoData`; `StartLog.ALocalOutputIsHeldOnlyForRefreshOrAnActionNotCompiled`.
+- The expanded-file fixture of the load tests now places each authority entry in the tree's file, as `scada-conf` does, so that a tree with outputs can be written.

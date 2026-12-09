@@ -2,10 +2,13 @@
 
 #include "fail_safe.h"
 #include "scada/common/log.h"
+#include "scada/common/result.h"
+#include "scada/confstore/store.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/load.h"
 #include "scada/driver/transport.h"
+#include "scada/driver/zone_table.h"
 #include "scada/tag/scada_tag.h"
 
 #include <array>
@@ -16,6 +19,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::driver::detail {
@@ -290,9 +294,25 @@ GenerationLook look_at_generation(const scada_attach_opts* opts) noexcept {
 
 namespace {
 
+std::string_view case_of(LoadOutcome outcome) noexcept {
+    switch (outcome) {
+        case LoadOutcome::NO_MATCH:
+            return "no_match";
+        case LoadOutcome::REFUSED:
+            return "refused";
+        case LoadOutcome::UNREADABLE:
+            return "unreadable";
+        case LoadOutcome::DAMAGED:
+        case LoadOutcome::LOADED:
+            break;
+    }
+    return "damaged";
+}
+
 StepLoad from_loaded(Loaded loaded, StepLoad::Source source) {
     StepLoad out;
     if (loaded.outcome != LoadOutcome::LOADED || loaded.config == nullptr) {
+        out.case_name = case_of(loaded.outcome);
         out.reason = std::move(loaded.reason);
         return out;
     }
@@ -304,6 +324,7 @@ StepLoad from_loaded(Loaded loaded, StepLoad::Source source) {
 StepLoad load_active(const confstore::Store& store, std::string_view process,
                      const Hal& hal, const ZoneSource& zones) {
     StepLoad out;
+    out.case_name = "active_unreadable";
     const Result<bool> has = active_has_file(store, process);
     if (!has.ok()) {
         out.reason = "the active version cannot be read: " +
@@ -312,6 +333,7 @@ StepLoad load_active(const confstore::Store& store, std::string_view process,
     }
     if (!has.value()) {
         out.source = StepLoad::Source::NO_FILE;
+        out.case_name = {};
         return out;
     }
     const Result<confstore::VersionNumber> number = store.active_number();
@@ -350,11 +372,39 @@ StepLoad stop_step_load(const confstore::Store& store, std::string_view process,
             return load_active(store, process, hal, zones);
         }
         StepLoad out;
+        out.case_name = "observe_refused";
         out.reason = look.reason;
         return out;
     } catch (const std::bad_alloc&) {
-        return StepLoad{};
+        StepLoad out;
+        out.case_name = "unreadable";
+        return out;
     }
+}
+
+void log_step_load(const StepLoad& load, LogQueue* log,
+                   const Clock& clock) noexcept {
+    if (log == nullptr) {
+        return;
+    }
+    if (load.source == StepLoad::Source::NOTHING) {
+        (void)log->push(LogLevel::ERROR, clock.realtime_ns(),
+                        "stop step: no configuration loaded, no output's "
+                        "safe state was applied",
+                        {{"MESSAGE_ID", "io-safe-not-loaded"},
+                         {"CASE", load.case_name},
+                         {"REASON", load.reason}});
+        return;
+    }
+    std::string_view source = "generation";
+    if (load.source == StepLoad::Source::ACTIVE) {
+        source = "active";
+    } else if (load.source == StepLoad::Source::NO_FILE) {
+        source = "no_file";
+    }
+    (void)log->push(LogLevel::NOTICE, clock.realtime_ns(),
+                    "stop step: configuration chosen",
+                    {{"MESSAGE_ID", "io-safe-loaded"}, {"SOURCE", source}});
 }
 
 }  // namespace scada::driver::detail

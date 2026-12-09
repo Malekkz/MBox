@@ -9,6 +9,7 @@
 #include "compile_fixture.h"
 #include "hal_fixture.h"
 #include "scada/common/log.h"
+#include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
@@ -59,8 +60,9 @@ std::string tree(std::string_view lamp_keys = "",
         "          - { name: horn, access: rw, storage: volatile, "
         "address: { line: 6, direction: output, at_start: safe } }\n");
     if (channel != "c1") {
-        const std::size_t at = text.find("name: c1");
-        text.replace(at, 8, "name: " + std::string(channel));
+        const std::size_t place = text.find("name: c1");
+        text.replace(place, std::string_view("name: c1").size(),
+                     "name: " + std::string(channel));
     }
     return text +
            "outputs:\n"
@@ -120,11 +122,11 @@ std::size_t count_with(const std::vector<std::string>& lines,
 class MovingClock final : public Clock {
 public:
     explicit MovingClock(std::int64_t step_ns) noexcept : step_ns_(step_ns) {}
-    [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
+    SCADA_RT [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
         now_ns_ += step_ns_;
         return now_ns_;
     }
-    [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
+    SCADA_RT [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
         return now_ns_;
     }
 
@@ -322,6 +324,26 @@ TEST_F(StopStepTest, NoChannelIsBegunAfterTheBound) {
                          "io-safe-channel|CHANNEL=c2|"
                          "STATE=bound_passed"),
               1U);
+}
+
+// Nothing loaded is one ERROR record that names its case and says no
+// safe state was applied; a choice made is one NOTICE (D-274).
+TEST_F(StopStepTest, TheLoadIsLoggedWithItsCase) {
+    detail::StepLoad nothing;
+    nothing.case_name = "observe_refused";
+    nothing.reason = "the generation is not running";
+    detail::log_step_load(nothing, queue_.get(), clock_);
+    detail::StepLoad active;
+    active.source = detail::StepLoad::Source::ACTIVE;
+    detail::log_step_load(active, queue_.get(), clock_);
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines,
+                         "no output's safe state was applied|"
+                         "MESSAGE_ID=io-safe-not-loaded|"
+                         "CASE=observe_refused|"
+                         "REASON=the generation is not running"),
+              1U);
+    EXPECT_EQ(count_with(lines, "io-safe-loaded|SOURCE=active"), 1U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

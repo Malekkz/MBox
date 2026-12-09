@@ -2,18 +2,19 @@
 
 #include "fail_safe.h"
 #include "scada/common/log.h"
+#include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/transport.h"
 #include "scan_engine.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <span>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace scada::driver::detail {
@@ -72,6 +73,9 @@ std::string_view event_word(FailSafeEvent event) noexcept {
 
 namespace {
 
+// The most fields of one journal record.
+constexpr std::size_t MAX_RECORD_FIELDS = 8;
+
 LogLevel level_of(const FailSafeRecord& record) noexcept {
     if (record.event == FailSafeEvent::NOT_APPLIED) {
         return LogLevel::WARNING;
@@ -120,24 +124,23 @@ void FailSafeLog::record(const ScanEngine& engine,
     const std::string_view name =
         output != nullptr ? std::string_view(output->name) : std::string_view();
     try {
-        const std::string at = std::to_string(record.mono_ns);
-        std::array<LogField, 8> fields{};
-        std::size_t count = 0;
-        fields[count++] = {"MESSAGE_ID", "io-failsafe"};
-        fields[count++] = {"OUTPUT", name};
-        fields[count++] = {"EVENT", event_word(record.event)};
-        fields[count++] = {"CONDITION", condition_word(record.condition)};
+        const std::string mono = std::to_string(record.mono_ns);
+        std::vector<LogField> fields;
+        fields.reserve(MAX_RECORD_FIELDS);
+        fields.push_back({"MESSAGE_ID", "io-failsafe"});
+        fields.push_back({"OUTPUT", name});
+        fields.push_back({"EVENT", event_word(record.event)});
+        fields.push_back({"CONDITION", condition_word(record.condition)});
         if (record.event == FailSafeEvent::STATE) {
-            fields[count++] = {"FROM", state_word(record.from)};
-            fields[count++] = {"TO", state_word(record.to)};
+            fields.push_back({"FROM", state_word(record.from)});
+            fields.push_back({"TO", state_word(record.to)});
         }
         if (record.condition == FailSafeCondition::CONTROL_LOST) {
-            fields[count++] = {"CONTROL", control_word(record.control)};
+            fields.push_back({"CONTROL", control_word(record.control)});
         }
-        fields[count++] = {"MONO_NS", at};
+        fields.push_back({"MONO_NS", mono});
         (void)log_->push(level_of(record), clock_->realtime_ns(),
-                         message_of(record),
-                         std::span<const LogField>(fields.data(), count));
+                         message_of(record), std::span<const LogField>(fields));
     } catch (const std::bad_alloc&) {
         // The record is lost to the log; the journal's own count does not
         // see it, which the main thread's memory alarm covers.

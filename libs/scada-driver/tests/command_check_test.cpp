@@ -775,6 +775,13 @@ bool refused_by_r22(const CheckOutcome& outcome) {
            !outcome.order && !outcome.select;
 }
 
+// DIRECT, SELECT and OPERATE all refused by R-22.
+void expect_all_refused(const R22Outcomes& outcomes) {
+    EXPECT_TRUE(refused_by_r22(outcomes.direct));
+    EXPECT_TRUE(refused_by_r22(outcomes.select));
+    EXPECT_TRUE(refused_by_r22(outcomes.operate));
+}
+
 TEST(CommandCheck, Check3R22RefusesWritesAndSelectionsOnOutputsItHolds) {
     for (const OutputFailSafe& held : {
              holding_but([](OutputFailSafe& data) {
@@ -857,16 +864,10 @@ TEST(CommandCheck, Check3R22StillRefusesALocalOutputWithRefreshOrNoData) {
              }),
              OutputFailSafe{},  // not compiled
          }) {
-        const R22Outcomes outcomes = r22_outcomes(held, {}, true);
-        EXPECT_TRUE(refused_by_r22(outcomes.direct));
-        EXPECT_TRUE(refused_by_r22(outcomes.select));
-        EXPECT_TRUE(refused_by_r22(outcomes.operate));
+        expect_all_refused(r22_outcomes(held, {}, true));
     }
-    const R22Outcomes backend = r22_outcomes(
-        test::HOLD_FAIL_SAFE, HeldReason("the backend cannot write it"), true);
-    EXPECT_TRUE(refused_by_r22(backend.direct));
-    EXPECT_TRUE(refused_by_r22(backend.select));
-    EXPECT_TRUE(refused_by_r22(backend.operate));
+    expect_all_refused(r22_outcomes(
+        test::HOLD_FAIL_SAFE, HeldReason("the backend cannot write it"), true));
 }
 
 // R-22 leaves CANCEL to its own rules (with no selection possible, OK

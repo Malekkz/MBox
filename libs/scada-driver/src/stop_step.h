@@ -104,8 +104,19 @@ struct StepLoad {
     };
     Source source = Source::NOTHING;
     std::unique_ptr<CompiledConfig> config;
+    // For NOTHING, which case it was (CASE of `io-safe-not-loaded`):
+    // `observe_refused`, `damaged`, `no_match`, `refused`, `unreadable`,
+    // or `active_unreadable` (the lead's ruling, D-274).
+    std::string_view case_name;
     std::string reason;
 };
+
+// The step's record of what it loaded: for NOTHING one ERROR record,
+// `io-safe-not-loaded`, with CASE and REASON, saying that no safe state was
+// applied; otherwise one NOTICE record, `io-safe-loaded`, with SOURCE. `log`
+// may be null.
+void log_step_load(const StepLoad& load, LogQueue* log,
+                   const Clock& clock) noexcept;
 
 // The stop step's choice of file (13.4): the generation's when `look`
 // found one, through `load_generation`; the active version's when it found
