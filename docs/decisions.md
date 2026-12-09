@@ -7577,6 +7577,7 @@ Decision:
 - Part 2, the state `REFUSING` (a full poll period of exception 04, its probes and its recovery through INITIALISING), is the owner's ruling on #364 and comes as DI 0.19 in a separate pull request (person review).
 
 Consequences: a device that reports its values invalid as a whole shows BAD at once instead of a stale GOOD value. No contract text changes: the behaviour is the one DI 2.2 and annex A state.
+
 ## D-280: The fuzz build makes only the fuzz targets (#367)
 Date: 2026-12-09
 Phase / issue: 2, #367; follows D-270
