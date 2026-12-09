@@ -7643,3 +7643,30 @@ Consequences:
 - Each new fuzz target adds about 15 s to the fuzz step (61 s on one of four processors). About 60 more targets fit before the job nears its limit again. Then the next step is shares, as for perf (D-270).
 - A fuzz target must be made with `scada_add_fuzz_target`, or the `fuzz` build does not make it. A hand-registered `fuzz` test without `REQUIRED_FILES` fails `verify`.
 - The job's own times from this pull request's run are in the pull request.
+
+## D-282: The memory gates under the deployed allocator environment wait for the settling (#365)
+
+Date: 2026-12-09
+Phase / issue: 2, #365; follows D-261, D-263 and D-268
+Status: accepted by the lead (the trace and the gate as proposed; exact, so no owner ruling)
+
+Context: the drivers run with one malloc arena and the heap's growth pinned (their drop-in, D-263, D-268), but every gate except the one-arena ones runs with the default arenas, under which the exact change-to-change and change-to-start checks hold. Under the deployed environment they did not: the converting tree grew a few KiB at each of five changes (VmPeak up to 252 KiB, the heap up to 32 KiB), and the worst tree's VmPeak after the change was 72 to 136 KiB above the start's. #365 asked whether that is a leak or fragmentation that settles.
+
+The trace (perf build, x86-64, two runs a driver, 30 changes each under the drop-in's whole environment):
+
+| Tree, driver | Change 1 | Plateau | Last growth |
+|---|---|---|---|
+| Converting, scada-drv-test | VmPeak 174,100 KiB, heap 29,796 | 174,360; the heap 29,772 to 29,828 as it is trimmed | VmPeak change 12, heap change 14 |
+| Converting, scada-drv-modbus | 177,328, heap 32,996 | 177,508, heap 33,032 | VmPeak change 15, heap change 7 |
+| Worst, scada-drv-test | 603,924 (start 603,788), heap 79,712 | 603,960, heap 79,748 | change 9 |
+| Worst, scada-drv-modbus | 609,124 (start 609,008), heap 85,708 | 609,152, heap 85,736 | change 9 |
+
+Both runs of each reached the same plateau to the KiB, and VmHWM moved at most a few hundred KiB. A leak would raise them at every change: this is one arena's free lists settling, done by change 15. The five-changes gate fails under one arena because it ends inside the settling.
+
+Decision:
+- `settled_after(figures, settle)`: every sample read; VmPeak, the main catch of a leak: its highest of changes `settle` + 1 to the last at most its highest of changes 1 to `settle`, exactly, without slack; the heap: its lowest of the later changes at most its highest of the earlier ones, exactly; VmHWM within 1 MiB of change 1. The heap is held by its floor, not its highest value (the lead's choice (A) after the first loaded runs): the pinned trim moves the break with the last free block at the top of the heap, so scada-drv-test's heap moves within a 56 KiB range from change to change with no trend (29,772 to 29,828 KiB on the converting tree; its highest value fell after change 20 in one of the first loaded runs, which failed an exact highest-against-highest check), while scada-drv-modbus's stays flat. A leak fails the floor check once it lifts the floor above the earlier ceiling: about 6 KiB a change on scada-drv-test, less where the heap is flat.
+- `ThirtyChangesOfTheConvertingTreeUnderTheDeployedEnvironmentSettle`: 30 changes, settle 20 (5 changes past the last growth seen), both drivers, perf share 2 (in the whole binary for scada-drv-test; `scada-drv-modbus-memory-perf-test.<gate>` for scada-drv-modbus). About 60 s a driver.
+- `TwentyChangesOfTheWorstTreeUnderTheDeployedEnvironmentSettle`: 20 changes, settle 13 (4 past change 9), both drivers, each its own CTest test in perf share 1 (`scada-drv-test-memory-settle-perf-test`, `scada-drv-modbus-memory-settle-perf-test`), as a change of the worst tree takes about 9.5 s (about 190 s a driver). The whole binary's run leaves it out (`GTEST_FILTER`), so it runs once.
+- The gates under the default arenas are unchanged.
+
+Consequences: a leak of the deployed drivers on a generation change is gated on the converting and the worst tree, not only on the strings tree of the one-arena gate. Perf time per x86-64 job, from main's last runs and these figures: share 1 about 7.5 min plus about 2.5 min of build (the memory test and both drivers) and 6.5 min of the worst-tree runs, about 16.5 min; share 2 about 13 to 16 min plus 2 min, about 15 to 18 min. If a share passes 22 min on ARM64, it is split further, not shortened (the lead).
