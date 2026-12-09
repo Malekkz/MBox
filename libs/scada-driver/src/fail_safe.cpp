@@ -226,10 +226,12 @@ bool FailSafeTable::would_send(std::uint32_t row_index,
 bool FailSafeTable::due(std::uint32_t row_index, std::int64_t now,
                         FailSafeWrite& out) noexcept {
     Row& row = rows_[row_index];
-    if (!would_send(row_index, now)) {
+    // would_send holds the same test; the choice is checked here too, so
+    // that the dereference below is guarded where it is made.
+    const OrderChoice* choice = action_of(*row.output, row.condition);
+    if (choice == nullptr || !would_send(row_index, now)) {
         return false;
     }
-    const OrderChoice* choice = action_of(*row.output, row.condition);
     out = FailSafeWrite{.row = row_index, .choice = *choice};
     // A caller that reports no result does not get the write again before
     // the interval.
