@@ -819,6 +819,18 @@ TEST_F(RetainChoice, EqualValuesAreNoAmbiguity) {
     EXPECT_TRUE(loaded.ambiguous.empty());
 }
 
+TEST_F(RetainChoice, EqualValuesOfFilesThatCannotBeOrderedComeFromTheFirst) {
+    // Only values that differ need a proof: the first file by name gives
+    // the value and its stamp, not the most recently written one.
+    write_a("aaa", stamp_in(1, AN_HOUR, WRITTEN_TIME, false), VALUE_A);
+    write_a("bbb", stamp_in(2, AN_HOUR, WRITTEN_TIME + AN_HOUR, false),
+            VALUE_A);
+    const LoadedValues loaded = load_a();
+    EXPECT_EQ(value_at(loaded, 0), VALUE_A);
+    EXPECT_EQ(loaded.sources[0].stamp.written_time_ns, WRITTEN_TIME);
+    EXPECT_TRUE(loaded.ambiguous.empty());
+}
+
 TEST_F(RetainChoice, TheValueProvablyLaterThanEveryOtherIsTaken) {
     write_a("ctl", stamp_in(1, A_SECOND, WRITTEN_TIME, false), VALUE_A);
     write_a("aaa", stamp_in(1, 3 * A_SECOND, WRITTEN_TIME - AN_HOUR, false),
