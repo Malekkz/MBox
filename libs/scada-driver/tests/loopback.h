@@ -66,6 +66,10 @@ public:
         // as mapped.
         NO_VALUE,
         VALUES_INVALID,
+        // A read answered as a whole that the device cannot serve its
+        // values now (AnswerStatus DEVICE_INVALID; a Modbus exception 04);
+        // a write as mapped.
+        DEVICE_INVALID,
     };
     void fault(std::uint8_t unit_id, Fault fault) { faults_[unit_id] = fault; }
     // Requests of `unit_id` that start at a register from `first` to `last`
