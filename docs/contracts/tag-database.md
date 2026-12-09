@@ -1778,7 +1778,10 @@ know they are there, and any number may run.
   each in `scada_retain_status_t.ambiguous_restores` and sets
   `scada_tag_retain_info_t.ambiguous` for the tag; `scada-tagd`'s
   adoption logs one once per tag and generation, at WARNING, with the
-  tag, both values, both files and both stamps.
+  tag, both values, both files and both stamps. Every process whose
+  attach reports `ambiguous_restores` above 0 logs it at WARNING after
+  that attach, as the drivers' `driver-retained` record does; the
+  counter alone is not enough.
 - Before it loads them, attach waits, at most 2 seconds, looking every
   20 ms, until every owner that held one of these tags in a RETIRING
   generation still in the base directory has its file marked FINAL for the
