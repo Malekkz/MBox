@@ -7713,3 +7713,26 @@ Decision:
 - `ModbusProcess::sim_out()` reads the simulator's output pipe before returning it. It was `const` and returned only what had been read, so `ACommandToAModbusOutputIsRefusedUntilTheWriteSlice`'s count of write requests saw nothing; it counts what was sent now.
 
 Consequences: the Modbus driver's conformance against DI 15 is visible row by row, and the index cannot claim a test that does not exist. Found on the way: the framework's whole-answer DEVICE_INVALID (fixed by #364 part 1, D-278) and REFUSING (#364 part 2).
+
+## D-275: No write limit on local I/O (#287, CS 0.22)
+
+Date: 2026-12-09
+Phase / issue: 2, #287; follows D-274 (slice d2's stop step)
+Status: ruled by the product owner on 2026-12-09 (#287): write limits on local I/O outputs are not allowed. Configuration schemas contract 0.22, after #308's 0.21 (PR 355).
+
+Context: the stop step (DI 13.4) runs after `scada-io` has ended, without the write budget the process kept for each output with `write_limits` (D-272). Slice d2 therefore skipped a limited local output and logged it (D-274), so that after a crash such an output kept its pre-crash level, possibly a running one, while every other output went to its safe level. The SCADA review of PR 361 asked for an owner's decision.
+
+Decision:
+- A writable (`rw`, `wo`) point of an `io` channel refuses `write_limits` (given, or from a `defaults` map) and `storage: nvm`, which gives a point the default limits of CS 7.2: CF-623, at stage 5 (point rules of `libscada-conf`), in CS Annex B.2. `storage` stays required for a writable `io` point (CF-619), and `volatile` is the only value it accepts (CF-623).
+- An input (`ro`) `io` point is not refused: it is never written, by a command or by the stop step, so its limits do nothing. The ruling is about outputs.
+- `storage: nvm` on a writable `io` point is refused, rather than kept with the 7.2 default limits not applied to it. This goes past the letter of the ruling, which names write limits, so the committee should judge it. Reasons, with the other option:
+  - Not applying the default would give `nvm` two meanings, by protocol. A configuration that says `nvm` states that writes wear the device's memory; accepting it and dropping the limit would silently override that statement, and a local line has no such memory, so the statement is wrong rather than one to honour.
+  - Refusing changes validation only (one rule, one code). Not applying the default changes the driver framework's compile as well (D-185 gives every `nvm` point its default), plus DI text, and `nvm`'s other effects (CF-706, CF-714: no program drive, no `refresh`) would still hold on an output with no memory to protect.
+  - A configuration that wants a local output without a limit already has `storage: volatile`; the migration is one word.
+- Every other protocol keeps `write_limits` and `nvm` as before.
+- No framework code is added (DI unchanged): validation refuses the tree before any driver compiles it.
+- The stop step's skip of a limited output (D-274) stays as a second line: after this version a committed tree has no such output.
+
+Consequences:
+- Test: `PointRules.ALocalPointCannotHaveWriteLimits`, with `rw` and `wo` outputs, each refused with `write_limits` and with `nvm`, at the file, line and column of the key. Its `ro` input with `nvm` and `write_limits` must be accepted. It fails without the rule, without the `nvm` refusal, without `wo` in the access check (the C++ review of #371), and with a rule that refuses inputs too.
+- Migration (CS 0.22): a configuration that gives a writable `io` point `write_limits` or `storage: nvm` is refused at validation; no `io` driver ran before #107.
