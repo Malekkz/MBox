@@ -2480,8 +2480,14 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
 // from change to change, so its lowest over the later changes is held to
 // its highest over the earlier ones, exactly: a leak fails it once it lifts
 // the floor above that ceiling. VmHWM within 1 MiB of change 1.
+enum class SettledPeak : std::uint8_t {
+    HELD,     // VmPeak of the later changes at most the earlier ones'
+    NOT_HELD  // only the heap and VmHWM (the worst tree; D-282)
+};
+
 ::testing::AssertionResult settled_after(const ChangesFigures& figures,
-                                         std::size_t settle) {
+                                         std::size_t settle,
+                                         SettledPeak peak = SettledPeak::HELD) {
     constexpr std::int64_t HWM_DRIFT_KIB = 1024;
     if (const ::testing::AssertionResult read = every_sample_read(figures);
         !read) {
@@ -2505,7 +2511,9 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
         figures.heap_kib.begin() + static_cast<std::ptrdiff_t>(settle),
         figures.heap_kib.end());
     const std::int64_t hwm_most = highest(figures.hwm_kib, 0, count);
-    if (peak_after > peak_before || heap_floor_after > heap_before ||
+    const bool peak_grew =
+        peak == SettledPeak::HELD && peak_after > peak_before;
+    if (peak_grew || heap_floor_after > heap_before ||
         hwm_most > figures.hwm_kib[0] + HWM_DRIFT_KIB) {
         return ::testing::AssertionFailure()
                << "changes " << settle + 1 << " to " << count
@@ -2563,7 +2571,12 @@ TEST(GenerationChangeMemory,
 }
 
 // #365 (D-282): the worst tree likewise, 20 changes with the last 7 held
-// to the first 13: in every trace its last growth was at change 9. Its own
+// to the first 13 (its last growth at change 9 unloaded): the heap's floor
+// and VmHWM only. Under load its VmPeak took a last step of 4 to 8 KiB as
+// late as change 19 (the moment the old generation's memory is freed
+// moves with the workers' timing), within a few KiB of the same plateau;
+// VmPeak is held exactly by the converting tree's gate. A leak of mapped
+// blocks (64 KiB and more) shows here only in VmHWM, at 1 MiB. Its own
 // CTest tests in perf share 1, one per driver, as a change of this tree
 // takes about 9.5 s.
 TEST(GenerationChangeMemory,
@@ -2577,7 +2590,7 @@ TEST(GenerationChangeMemory,
     ASSERT_EQ(figures.failure, "");
     report_changes(figures, "the worst tree, deployed");
     ASSERT_EQ(figures.peak_kib.size(), CHANGES);
-    EXPECT_TRUE(settled_after(figures, SETTLE));
+    EXPECT_TRUE(settled_after(figures, SETTLE, SettledPeak::NOT_HELD));
     // No large container went back to the heap (D-240).
     EXPECT_EQ(figures.large_allocations, 0);
 }
