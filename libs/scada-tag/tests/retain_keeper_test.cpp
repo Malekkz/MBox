@@ -42,13 +42,16 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <iterator>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -290,6 +293,51 @@ protected:
         static_cast<void>(round(now));
         static_cast<void>(round(now + 1));
         return now;
+    }
+
+    // A retain file of `owner` holding only plant.level = `value`, stamped
+    // in boot `boot` at `written` (CLOCK_REALTIME) and `boottime`.
+    [[nodiscard]] ::testing::AssertionResult level_file(
+        std::string_view owner, std::uint8_t boot, std::int64_t written,
+        std::int64_t boottime, std::uint64_t value) const {
+        RetainFile file;
+        file.written_time_ns = written;
+        file.boot_id.fill(boot);
+        file.written_boottime_ns = boottime;
+        file.values = {{"plant.level", TagType::FLOAT64, value, 0}};
+        const Fd directory = scada::tag::testing::open_directory(retain_);
+        std::string detail;
+        if (!write_retain_file(directory.get(), owner, file, detail).ok()) {
+            return ::testing::AssertionFailure() << detail;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The problems of `kind` that `checks` rounds a retain interval apart
+    // from `now` report.
+    [[nodiscard]] std::vector<RetainProblem> problems_of(RetainProblemKind kind,
+                                                         std::int64_t now,
+                                                         int checks) {
+        std::vector<RetainProblem> found;
+        for (int i = 0; i < checks; ++i) {
+            const CheckReport report = round(now + (i * INTERVAL_NS));
+            std::ranges::copy_if(report.retain_problems,
+                                 std::back_inserter(found),
+                                 [kind](const RetainProblem& problem) {
+                                     return problem.kind == kind;
+                                 });
+        }
+        return found;
+    }
+
+    // The files the rounds of the D-62 gate after `now` write: a
+    // retain_now change is written within it.
+    [[nodiscard]] std::size_t writes_within_the_gate(std::int64_t now) {
+        std::size_t written = 0;
+        for (std::int64_t i = 1; i <= GATE_CHECKS; ++i) {
+            written += round(now + (i * CHECK_NS)).retain_written.size();
+        }
+        return written;
     }
 
     [[nodiscard]] CheckReport two_rounds(std::int64_t now) {
@@ -917,11 +965,7 @@ TEST_F(Keeper, AValueReadFromARetiredGenerationKeepsTheTimeOfTheRead) {
     ASSERT_EQ(read(*feeder, "plant.level"), VALUE_8);
     write(*feeder, "plant.mode", SCADA_TYPE_INT64, 2);
     // A retain_now change: written within the gate of decision D-62.
-    std::size_t written = 0;
-    for (std::int64_t i = 1; i <= GATE_CHECKS; ++i) {
-        written += round(now + 1 + (i * CHECK_NS)).retain_written.size();
-    }
-    ASSERT_EQ(written, 1U);
+    ASSERT_EQ(writes_within_the_gate(now + 1), 1U);
     const RetainFile file = file_of("io");
     EXPECT_EQ(value_in(file, "plant.level"), VALUE_8);
     EXPECT_EQ(value_in(file, "plant.mode"), 2U);
@@ -1545,9 +1589,9 @@ TEST_F(LostTags, AFileWrittenAfterAMoveHoldsNoRecordOfALostTag) {
     feeder.reset();  // io leaves generation 1; neither attaches to 2
     rounds(now, SETTLE_ROUNDS);
     EXPECT_EQ(value_in(file_of("web"), "plant.level"), VALUE_7);
-    const RetainFile io = file_of("io");
-    EXPECT_EQ(find_retained(io, "plant.level"), nullptr);
-    EXPECT_EQ(value_in(io, "plant.mode"), 1U);
+    const RetainFile former = file_of("io");
+    EXPECT_EQ(find_retained(former, "plant.level"), nullptr);
+    EXPECT_EQ(value_in(former, "plant.mode"), 1U);
 }
 
 // Decision D-279, case (b): the former owner keeps other tags and writes
@@ -1558,30 +1602,30 @@ TEST_F(LostTags, AFileWrittenAfterAMoveHoldsNoRecordOfALostTag) {
 // test holds the end-to-end result, not the purge alone.
 TEST_F(LostTags, AMoveBackRestoresTheNewOwnersValueNotTheOldCopy) {
     start_host(retained_set());
-    Attached io = attached("io");
-    ASSERT_NE(io, nullptr);
-    write(*io, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
-    write(*io, "plant.mode", SCADA_TYPE_INT64, 1);
+    Attached former = attached("io");
+    ASSERT_NE(former, nullptr);
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+    write(*former, "plant.mode", SCADA_TYPE_INT64, 1);
     std::int64_t now = scada::monotonic_ns();
     ASSERT_EQ(round(now).retain_written.size(), 1U);
     std::string detail;
     const TagSet moved = level_to_web(retained_set());
     ASSERT_TRUE(host().change(moved, detail).ok()) << detail;
-    io.reset();
+    former.reset();
     rounds(now, SETTLE_ROUNDS);  // generation 1 finished and removed
-    io = attached("io");
+    former = attached("io");
     Attached web = attached("web");
-    ASSERT_NE(io, nullptr);
+    ASSERT_NE(former, nullptr);
     ASSERT_NE(web, nullptr);
     ASSERT_EQ(read(*web, "plant.level"), VALUE_7);
     write(*web, "plant.level", SCADA_TYPE_FLOAT64, VALUE_9);
     rounds(now, SETTLE_ROUNDS);
-    write(*io, "plant.mode", SCADA_TYPE_INT64, 2);  // io.bin written again
+    write(*former, "plant.mode", SCADA_TYPE_INT64, 2);  // io.bin written again
     rounds(now, SETTLE_ROUNDS);
     ASSERT_EQ(value_in(file_of("web"), "plant.level"), VALUE_9);
     // The move back, to a set with another hash.
     ASSERT_TRUE(host().change(changed_set(), detail).ok()) << detail;
-    io.reset();
+    former.reset();
     web.reset();
     rounds(now, SETTLE_ROUNDS);
     const Attached back = attached("io");
@@ -1594,53 +1638,47 @@ TEST_F(LostTags, AMoveBackRestoresTheNewOwnersValueNotTheOldCopy) {
 // neither is provably later (two boots, no synchronised clock). The new
 // owner, not attached, takes the most recently written one's value, and
 // the check reports it once with both values and both stamps.
+// True if `problem` is the AMBIGUOUS_RESTORE of `owner` described by
+// `expected`.
+::testing::AssertionResult same_ambiguity(const RetainProblem& problem,
+                                          std::string_view owner,
+                                          const AmbiguousRestore& expected) {
+    const AmbiguousRestore& got = problem.ambiguous;
+    const auto fields = [](const AmbiguousRestore& one) {
+        return std::tie(one.tag, one.kept_value, one.kept_file, one.kept_stamp,
+                        one.other_value, one.other_file, one.other_stamp);
+    };
+    if (problem.subject != owner || fields(got) != fields(expected)) {
+        return ::testing::AssertionFailure()
+               << problem.subject << " " << got.tag << " kept "
+               << got.kept_value << " " << got.kept_file << " "
+               << got.kept_stamp << ", other " << got.other_value << " "
+               << got.other_file << " " << got.other_stamp;
+    }
+    return ::testing::AssertionSuccess();
+}
+
 TEST_F(MovedKeeper, AnAmbiguousAdoptionIsReportedOnceWithBothValues) {
     constexpr std::int64_t OLDER = 10;
     constexpr std::int64_t NEWER = 20;
-    {
-        const Fd directory = scada::tag::testing::open_directory(retain());
-        std::string detail;
-        RetainFile older;
-        older.written_time_ns = OLDER;
-        older.boot_id.fill(1);
-        older.written_boottime_ns = NEWER;
-        older.values = {{"plant.level", TagType::FLOAT64, VALUE_7, 0}};
-        ASSERT_TRUE(
-            write_retain_file(directory.get(), "io", older, detail).ok());
-        RetainFile newer;
-        newer.written_time_ns = NEWER;
-        newer.boot_id.fill(2);
-        newer.written_boottime_ns = OLDER;
-        newer.values = {{"plant.level", TagType::FLOAT64, VALUE_8, 0}};
-        ASSERT_TRUE(
-            write_retain_file(directory.get(), "old", newer, detail).ok());
-    }
+    ASSERT_TRUE(level_file("io", 1, OLDER, NEWER, VALUE_7));
+    ASSERT_TRUE(level_file("old", 2, NEWER, OLDER, VALUE_8));
     start_host(moved_to_web(retained_set()));
-    const std::int64_t now = scada::monotonic_ns();
-    std::vector<RetainProblem> ambiguous;
     constexpr int CHECKS = 3;
-    for (int i = 0; i < CHECKS; ++i) {
-        const CheckReport report = round(now + (i * INTERVAL_NS));
-        for (const RetainProblem& problem : report.retain_problems) {
-            if (problem.kind == RetainProblemKind::AMBIGUOUS_RESTORE) {
-                ambiguous.push_back(problem);
-            }
-        }
-    }
+    const std::vector<RetainProblem> ambiguous = problems_of(
+        RetainProblemKind::AMBIGUOUS_RESTORE, scada::monotonic_ns(), CHECKS);
     ASSERT_EQ(ambiguous.size(), 1U);
-    const RetainProblem& problem = ambiguous.front();
-    EXPECT_EQ(problem.subject, "web");
-    EXPECT_EQ(problem.ambiguous.tag, "plant.level");
-    EXPECT_EQ(problem.ambiguous.kept_file, "old.bin");
-    EXPECT_EQ(problem.ambiguous.other_file, "io.bin");
-    // FLOAT64 bit patterns 8 and 7: subnormal numbers, written exactly.
-    EXPECT_EQ(problem.ambiguous.kept_value,
-              "4e-323");  // the shortest text of the bits 8
-    EXPECT_EQ(problem.ambiguous.other_value, "3.5e-323");
-    EXPECT_EQ(problem.ambiguous.kept_stamp,
-              "20/10/02020202020202020202020202020202/0");
-    EXPECT_EQ(problem.ambiguous.other_stamp,
-              "10/20/01010101010101010101010101010101/0");
+    // FLOAT64 bit patterns 8 and 7: subnormal numbers, in their shortest
+    // text.
+    EXPECT_TRUE(same_ambiguity(
+        ambiguous.front(), "web",
+        {.tag = "plant.level",
+         .kept_value = "4e-323",
+         .kept_file = "old.bin",
+         .kept_stamp = "20/10/02020202020202020202020202020202/0",
+         .other_value = "3.5e-323",
+         .other_file = "io.bin",
+         .other_stamp = "10/20/01010101010101010101010101010101/0"}));
     EXPECT_EQ(value_in(file_of("web"), "plant.level"), VALUE_8);
 }
 
@@ -2742,7 +2780,7 @@ TEST_F(MovedKeeper, EachPassReadsEachFileOnceForEveryOwner) {
         }
     }
     CountedReads counted;
-    TagSet both = level_to_web(retained_set());  // io and web own tags
+    const TagSet both = level_to_web(retained_set());  // io and web own tags
     start_host(both, &counted);
     const std::int64_t now = scada::monotonic_ns();
     static_cast<void>(round(now));

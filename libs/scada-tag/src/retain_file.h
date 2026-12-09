@@ -391,8 +391,8 @@ struct AmbiguousValue {
     RetainedValue other;  // not taken
     RetainStamp kept_stamp;
     RetainStamp other_stamp;
-    std::string kept_file;   // a file name in the retain directory
-    std::string other_file;  // the same
+    std::string kept_file;         // a file name in the retain directory
+    std::string other_file;        // the same
     std::size_t wanted_index = 0;  // of the tag in the wanted tags
 };
 
@@ -449,8 +449,8 @@ struct LoadedMany {
 // the directory: each file is read at most once for all of them, so the
 // cost grows with the files, not with owners times files. An owner may be
 // asked for more than once. Not real-time safe.
-[[nodiscard]] LoadedMany load_retained_many(int dir_fd, std::uint32_t tagd_uid,
-                                            std::span<const OwnerWanted> owners);
+[[nodiscard]] LoadedMany load_retained_many(
+    int dir_fd, std::uint32_t tagd_uid, std::span<const OwnerWanted> owners);
 
 // The value of `name` in `file`, or null. `file.values` is sorted.
 [[nodiscard]] const RetainedValue* find_retained(

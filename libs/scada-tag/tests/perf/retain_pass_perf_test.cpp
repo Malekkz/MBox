@@ -14,14 +14,16 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <limits>
+#include <ratio>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -33,24 +35,20 @@ using namespace scada::tag;
 constexpr double PASS_BOUND_MS = 1'000.0;
 // What a pass may add to the memory of scada-tagd at 65,536 retained tags,
 // against the 110 MiB of room under D-172's gate of 300 MiB.
-constexpr long PASS_MEMORY_BOUND_KB = 64L * 1024L;
+constexpr long KIB_PER_MIB = 1'024;
+constexpr long PASS_MEMORY_BOUND_KB = 64L * KIB_PER_MIB;
 constexpr int RUNS = 3;
 constexpr std::int64_t WRITTEN_TIME = 1'700'000'000'000'000'000;
 constexpr std::int64_t BOOT_TIME = 1'000'000;
+constexpr std::uint8_t BOOT = 7;
 
 std::string tag_name(int owner, int tag) {
-    std::array<char, 64> text{};
-    static_cast<void>(std::snprintf(text.data(), text.size(),
-                                    "plant.area%04d.point%05d.value", owner,
-                                    tag));
-    return text.data();
+    return "plant.area" + std::to_string(owner) + ".point" +
+           std::to_string(tag) + ".value";
 }
 
 std::string owner_name(int owner) {
-    std::array<char, 32> text{};
-    static_cast<void>(
-        std::snprintf(text.data(), text.size(), "drv%04d", owner));
-    return text.data();
+    return "drv" + std::to_string(owner);
 }
 
 // The resident memory of this process, in kB, from /proc/self/status.
@@ -63,10 +61,17 @@ long resident_kb() {
             status >> value;
             return value;
         }
-        status.ignore(1024, '\n');
+        status.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
     }
     return 0;
 }
+
+// What one layout's passes measured.
+struct Measured {
+    double best_ms = std::numeric_limits<double>::max();
+    long grown_kb = 0;
+    std::size_t files_read = 0;
+};
 
 class RetainPass : public ::testing::Test {
 protected:
@@ -89,16 +94,19 @@ protected:
     }
 
     // `owners` files of `tags` retained values each, every owner's own.
-    void write_files(int owners, int tags) {
-        names_.clear();
-        names_.resize(static_cast<std::size_t>(owners));
+    [[nodiscard]] ::testing::AssertionResult write_files(int owners, int tags) {
+        names_.assign(static_cast<std::size_t>(owners), {});
+        owner_names_.clear();
         for (int owner = 0; owner < owners; ++owner) {
+            owner_names_.push_back(owner_name(owner));
             RetainFile file;
             file.written_time_ns = WRITTEN_TIME + owner;
             file.written_boottime_ns = BOOT_TIME + owner;
-            file.boot_id.fill(7);
+            file.boot_id.fill(BOOT);
             file.clock_synced = true;
             auto& names = names_.at(static_cast<std::size_t>(owner));
+            names.reserve(static_cast<std::size_t>(tags));
+            file.values.reserve(static_cast<std::size_t>(tags));
             for (int tag = 0; tag < tags; ++tag) {
                 names.push_back(tag_name(owner, tag));
                 file.values.push_back({names.back(), TagType::FLOAT64,
@@ -106,79 +114,79 @@ protected:
             }
             std::ranges::sort(file.values, {}, &RetainedValue::name);
             std::string detail;
-            ASSERT_TRUE(
-                write_retain_file(dir_, owner_name(owner), file, detail).ok())
-                << detail;
+            if (!write_retain_file(dir_, owner_names_.back(), file, detail)
+                     .ok()) {
+                return ::testing::AssertionFailure() << detail;
+            }
         }
+        return ::testing::AssertionSuccess();
     }
 
-    // One pass for every owner: its time in ms, best of RUNS, and the
-    // growth of resident memory over the first.
-    void pass(int owners, int tags, double& best_ms, long& grown_kb,
-              std::size_t& files_read) {
-        std::vector<std::string> owner_names;
-        std::vector<std::vector<WantedValue>> wanted(
-            static_cast<std::size_t>(owners));
-        std::vector<OwnerWanted> requests;
-        for (int owner = 0; owner < owners; ++owner) {
-            owner_names.push_back(owner_name(owner));
-        }
-        for (int owner = 0; owner < owners; ++owner) {
-            auto& list = wanted.at(static_cast<std::size_t>(owner));
-            for (const std::string& name :
-                 names_.at(static_cast<std::size_t>(owner))) {
-                list.push_back({name, TagType::FLOAT64});
+    // The request of a pass: every owner, every tag of its own.
+    [[nodiscard]] std::vector<OwnerWanted> requests() {
+        wanted_.assign(names_.size(), {});
+        std::vector<OwnerWanted> all;
+        all.reserve(names_.size());
+        for (std::size_t owner = 0; owner < names_.size(); ++owner) {
+            wanted_[owner].reserve(names_[owner].size());
+            for (const std::string& name : names_[owner]) {
+                wanted_[owner].push_back({name, TagType::FLOAT64});
             }
-            requests.push_back(
-                {owner_names.at(static_cast<std::size_t>(owner)), list});
+            all.push_back({owner_names_[owner], wanted_[owner]});
         }
-        best_ms = 1e18;
-        grown_kb = 0;
+        return all;
+    }
+
+    // RUNS passes for every owner: the best time, and the growth of resident
+    // memory over the first. Fails if a look is not whole.
+    [[nodiscard]] ::testing::AssertionResult measure(std::size_t tags,
+                                                     Measured& out) {
+        const std::vector<OwnerWanted> all = requests();
         for (int run = 0; run < RUNS; ++run) {
             const long before = resident_kb();
             const auto start = std::chrono::steady_clock::now();
-            const LoadedMany many =
-                load_retained_many(dir_, ::getuid(), requests);
-            const double took =
-                std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - start)
-                    .count();
+            const LoadedMany many = load_retained_many(dir_, ::getuid(), all);
+            const double took = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - start)
+                                    .count();
             if (run == 0) {
-                grown_kb = resident_kb() - before;
+                out.grown_kb = resident_kb() - before;
             }
-            best_ms = std::min(best_ms, took);
-            files_read = many.files_read;
-            ASSERT_EQ(many.owners.size(), static_cast<std::size_t>(owners));
-            for (const LoadedValues& loaded : many.owners) {
-                ASSERT_TRUE(loaded.complete);
-                ASSERT_EQ(loaded.values.size(), static_cast<std::size_t>(tags));
+            out.best_ms = std::min(out.best_ms, took);
+            out.files_read = many.files_read;
+            const bool whole = std::ranges::all_of(
+                many.owners, [tags](const LoadedValues& loaded) {
+                    return loaded.complete && loaded.values.size() == tags;
+                });
+            if (!whole || many.owners.size() != all.size()) {
+                return ::testing::AssertionFailure() << "a look not whole";
             }
         }
-        std::printf(
-            "retain pass: %d owners x %d tags, %zu files read: %.1f ms "
-            "(bound %.0f ms), resident memory +%ld kB\n",
-            owners, tags, files_read, best_ms, PASS_BOUND_MS, grown_kb);
+        std::cout << "retain pass: " << all.size() << " owners x " << tags
+                  << " tags, " << out.files_read
+                  << " files read: " << out.best_ms << " ms (bound "
+                  << PASS_BOUND_MS << " ms), resident memory +" << out.grown_kb
+                  << " kB\n";
+        return ::testing::AssertionSuccess();
     }
-
-    [[nodiscard]] int dir() const { return dir_; }
 
 private:
     std::filesystem::path root_;
     int dir_ = -1;
     std::vector<std::vector<std::string>> names_;
+    std::vector<std::string> owner_names_;
+    std::vector<std::vector<WantedValue>> wanted_;
 };
 
 // The reference load: 50,000 tags, one owner per simulated device.
 TEST_F(RetainPass, TheReferenceLoadIsReadInOnePassWellUnderARestart) {
     constexpr int OWNERS = 300;
     constexpr int TAGS = 167;
-    ASSERT_NO_FATAL_FAILURE(write_files(OWNERS, TAGS));
-    double best_ms = 0;
-    long grown_kb = 0;
-    std::size_t files_read = 0;
-    ASSERT_NO_FATAL_FAILURE(pass(OWNERS, TAGS, best_ms, grown_kb, files_read));
-    EXPECT_EQ(files_read, static_cast<std::size_t>(OWNERS));
-    EXPECT_LT(best_ms, PASS_BOUND_MS);
+    ASSERT_TRUE(write_files(OWNERS, TAGS));
+    Measured measured;
+    ASSERT_TRUE(measure(TAGS, measured));
+    EXPECT_EQ(measured.files_read, static_cast<std::size_t>(OWNERS));
+    EXPECT_LT(measured.best_ms, PASS_BOUND_MS);
 }
 
 // The bound of D-45: an owner and 1,023 other owners' files, 65,536
@@ -186,14 +194,12 @@ TEST_F(RetainPass, TheReferenceLoadIsReadInOnePassWellUnderARestart) {
 TEST_F(RetainPass, TheBoundOf1023OtherFilesIsReadInOnePassWithinItsMemory) {
     constexpr int OWNERS = 1'024;
     constexpr int TAGS = 64;
-    ASSERT_NO_FATAL_FAILURE(write_files(OWNERS, TAGS));
-    double best_ms = 0;
-    long grown_kb = 0;
-    std::size_t files_read = 0;
-    ASSERT_NO_FATAL_FAILURE(pass(OWNERS, TAGS, best_ms, grown_kb, files_read));
-    EXPECT_EQ(files_read, static_cast<std::size_t>(OWNERS));
-    EXPECT_LT(best_ms, PASS_BOUND_MS);
-    EXPECT_LT(grown_kb, PASS_MEMORY_BOUND_KB);
+    ASSERT_TRUE(write_files(OWNERS, TAGS));
+    Measured measured;
+    ASSERT_TRUE(measure(TAGS, measured));
+    EXPECT_EQ(measured.files_read, static_cast<std::size_t>(OWNERS));
+    EXPECT_LT(measured.best_ms, PASS_BOUND_MS);
+    EXPECT_LT(measured.grown_kb, PASS_MEMORY_BOUND_KB);
 }
 
 }  // namespace

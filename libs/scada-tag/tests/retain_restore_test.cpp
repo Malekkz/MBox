@@ -702,44 +702,64 @@ TEST_F(Restore, AMovedTagHasTheOriginOfAnotherOwner) {
 // Decision D-279: io.bin and web.bin hold plant.level differently, and
 // neither is provably later (no boot id, no synchronised clock). The own
 // file's value is restored, and the restore says it was ambiguous.
+// What a restore did, as io's attach through the C interface reads it.
+struct RestoreThroughC {
+    scada_retain_status_t status{};
+    scada_tag_retain_info_t level{};
+    scada_tag_retain_info_t mode{};
+    std::uint64_t level_value = 0;
+};
+
+// The status, the information of plant.level and plant.mode and the value
+// of plant.level after io attaches through the C interface.
+::testing::AssertionResult restore_through_c(const std::string& base_dir,
+                                             const std::string& retain_dir,
+                                             std::uint32_t tagd_uid,
+                                             RestoreThroughC& out) {
+    scada_attach_opts opts{};
+    opts.base_dir = base_dir.c_str();
+    opts.retain_dir = retain_dir.c_str();
+    opts.tagd_uid = tagd_uid;
+    scada_ctx* ctx = nullptr;
+    if (scada_tag_attach_opts("io", &opts, &ctx) != SCADA_OK) {
+        return ::testing::AssertionFailure() << "io did not attach";
+    }
+    std::uint32_t level = SCADA_INVALID_HANDLE;
+    std::uint32_t mode = SCADA_INVALID_HANDLE;
+    scada_value value{};
+    const bool read =
+        scada_tag_retain_status(ctx, &out.status) == SCADA_OK &&
+        scada_tag_resolve(ctx, "plant.level", &level) == SCADA_OK &&
+        scada_tag_resolve(ctx, "plant.mode", &mode) == SCADA_OK &&
+        scada_tag_retain_info(ctx, level, &out.level) == SCADA_OK &&
+        scada_tag_retain_info(ctx, mode, &out.mode) == SCADA_OK &&
+        scada_tag_read(ctx, level, &value) == SCADA_OK;
+    out.level_value = value.value;
+    scada_tag_detach(ctx);
+    if (!read) {
+        return ::testing::AssertionFailure() << "a call failed";
+    }
+    return ::testing::AssertionSuccess();
+}
+
 TEST_F(Restore, AnAmbiguousRestoreKeepsTheOwnValueAndSaysSo) {
     write_file("io", values_file());
     RetainFile other;
     other.written_time_ns = SOURCE_TIME;
-    other.values = {{"plant.level", TagType::FLOAT64, LEVEL_BITS + 1,
-                     SOURCE_TIME}};
+    other.values = {
+        {"plant.level", TagType::FLOAT64, LEVEL_BITS + 1, SOURCE_TIME}};
     write_file("web", other);
     start_host(retained_set());
     // Through the C interface, where the counter and the flag are read.
-    const std::string base_dir = base().string();
-    const std::string retain_dir = retain().string();
-    scada_attach_opts opts{};
-    opts.base_dir = base_dir.c_str();
-    opts.retain_dir = retain_dir.c_str();
-    opts.tagd_uid = uid();
-    scada_ctx* ctx = nullptr;
-    ASSERT_EQ(scada_tag_attach_opts("io", &opts, &ctx), SCADA_OK);
-    scada_retain_status_t status{};
-    ASSERT_EQ(scada_tag_retain_status(ctx, &status), SCADA_OK);
-    EXPECT_EQ(status.values_restored, 2U);
-    EXPECT_EQ(status.ambiguous_restores, 1U);
-    const auto info_through_c = [ctx](const char* name) {
-        std::uint32_t handle = SCADA_INVALID_HANDLE;
-        EXPECT_EQ(scada_tag_resolve(ctx, name, &handle), SCADA_OK);
-        scada_tag_retain_info_t info{};
-        EXPECT_EQ(scada_tag_retain_info(ctx, handle, &info), SCADA_OK);
-        return info;
-    };
-    const scada_tag_retain_info_t level = info_through_c("plant.level");
-    EXPECT_EQ(level.origin, SCADA_RETAIN_OWN_PERIODIC);
-    EXPECT_EQ(level.ambiguous, 1);
-    EXPECT_EQ(info_through_c("plant.mode").ambiguous, 0);
-    std::uint32_t handle = SCADA_INVALID_HANDLE;
-    ASSERT_EQ(scada_tag_resolve(ctx, "plant.level", &handle), SCADA_OK);
-    scada_value value{};
-    ASSERT_EQ(scada_tag_read(ctx, handle, &value), SCADA_OK);
-    EXPECT_EQ(value.value, LEVEL_BITS);
-    scada_tag_detach(ctx);
+    RestoreThroughC restore;
+    ASSERT_TRUE(
+        restore_through_c(base().string(), retain().string(), uid(), restore));
+    EXPECT_EQ(restore.status.values_restored, 2U);
+    EXPECT_EQ(restore.status.ambiguous_restores, 1U);
+    EXPECT_EQ(restore.level.origin, SCADA_RETAIN_OWN_PERIODIC);
+    EXPECT_EQ(restore.level.ambiguous, 1);
+    EXPECT_EQ(restore.mode.ambiguous, 0);
+    EXPECT_EQ(restore.level_value, LEVEL_BITS);
 }
 
 // Decision D-279 (the lead's ruling 4): at most four values of other files
@@ -748,48 +768,38 @@ TEST_F(Restore, AnAmbiguousRestoreKeepsTheOwnValueAndSaysSo) {
 // read.
 class RestoreAtTheBound : public Restore {
 protected:
+    // Two retained tags of io: 4 x 2 values of other files are kept.
+    static constexpr int KEPT_FILES = 4;
+
     // io.bin and `copies` other files with the same values: no ambiguity
     // while every file is seen. Then io attaches through the C interface.
-    void attach_with_copies(int copies) {
+    [[nodiscard]] ::testing::AssertionResult attach_with_copies(
+        int copies, RestoreThroughC& restore) {
         write_file("io", values_file());
         for (int i = 0; i < copies; ++i) {
             write_file("copy" + std::to_string(i), values_file());
         }
         start_host(retained_set());
-        const std::string base_dir = base().string();
-        const std::string retain_dir = retain().string();
-        scada_attach_opts opts{};
-        opts.base_dir = base_dir.c_str();
-        opts.retain_dir = retain_dir.c_str();
-        opts.tagd_uid = uid();
-        scada_ctx* ctx = nullptr;
-        ASSERT_EQ(scada_tag_attach_opts("io", &opts, &ctx), SCADA_OK);
-        ASSERT_EQ(scada_tag_retain_status(ctx, &status_), SCADA_OK);
-        std::uint32_t handle = SCADA_INVALID_HANDLE;
-        ASSERT_EQ(scada_tag_resolve(ctx, "plant.level", &handle), SCADA_OK);
-        ASSERT_EQ(scada_tag_retain_info(ctx, handle, &level_), SCADA_OK);
-        scada_tag_detach(ctx);
+        return restore_through_c(base().string(), retain().string(), uid(),
+                                 restore);
     }
-
-    // Two retained tags of io: 4 x 2 values of other files are kept.
-    static constexpr int KEPT_FILES = 4;
-    scada_retain_status_t status_{};
-    scada_tag_retain_info_t level_{};
 };
 
 TEST_F(RestoreAtTheBound, FourOtherFilesAreSeenWholeAndNothingIsAmbiguous) {
-    ASSERT_NO_FATAL_FAILURE(attach_with_copies(KEPT_FILES));
-    EXPECT_EQ(status_.values_restored, 2U);
-    EXPECT_EQ(status_.ambiguous_restores, 0U);
-    EXPECT_EQ(level_.ambiguous, 0);
+    RestoreThroughC restore;
+    ASSERT_TRUE(attach_with_copies(KEPT_FILES, restore));
+    EXPECT_EQ(restore.status.values_restored, 2U);
+    EXPECT_EQ(restore.status.ambiguous_restores, 0U);
+    EXPECT_EQ(restore.level.ambiguous, 0);
 }
 
 TEST_F(RestoreAtTheBound, AFifthMakesTheLookIncompleteAndEveryValueAmbiguous) {
-    ASSERT_NO_FATAL_FAILURE(attach_with_copies(KEPT_FILES + 1));
-    EXPECT_EQ(status_.values_restored, 2U);
-    EXPECT_EQ(status_.ambiguous_restores, 2U);
-    EXPECT_EQ(level_.ambiguous, 1);
-    EXPECT_EQ(level_.origin, SCADA_RETAIN_OWN_PERIODIC);
+    RestoreThroughC restore;
+    ASSERT_TRUE(attach_with_copies(KEPT_FILES + 1, restore));
+    EXPECT_EQ(restore.status.values_restored, 2U);
+    EXPECT_EQ(restore.status.ambiguous_restores, 2U);
+    EXPECT_EQ(restore.level.ambiguous, 1);
+    EXPECT_EQ(restore.level.origin, SCADA_RETAIN_OWN_PERIODIC);
 }
 
 // Decision D-279: another owner's file of the same boot, written later than
@@ -809,8 +819,8 @@ TEST_F(Restore, AnOtherFileProvablyLaterThanTheOwnGivesTheValue) {
     other.written_time_ns = now.realtime_ns - EARLIER_NS;
     other.written_boottime_ns = now.boottime_ns - EARLIER_NS + 1;
     other.final = true;
-    other.values = {{"plant.level", TagType::FLOAT64, LEVEL_BITS + 1,
-                     SOURCE_TIME}};
+    other.values = {
+        {"plant.level", TagType::FLOAT64, LEVEL_BITS + 1, SOURCE_TIME}};
     write_file("web", other);
     start_host(retained_set());
     const Attached feeder = attached("io");

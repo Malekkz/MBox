@@ -586,9 +586,10 @@ TEST_F(ReportLog, AnAmbiguousRestoreIsAWarningWithBothValuesAndStamps) {
     EXPECT_TRUE(has(records[0], "KEPT_STAMP=10/20/0101/0"));
     EXPECT_TRUE(has(records[0], "OTHER_VALUE=7 from io.bin"));
     EXPECT_TRUE(has(records[0], "OTHER_STAMP=30/40/0202/1"));
-    EXPECT_TRUE(has(records[0], std::string("MESSAGE_ID=") +
-                                    std::string(scada::tagd::
-                                                    MESSAGE_ID_AMBIGUOUS_RESTORE)));
+    EXPECT_TRUE(
+        has(records[0],
+            std::string("MESSAGE_ID=") +
+                std::string(scada::tagd::MESSAGE_ID_AMBIGUOUS_RESTORE)));
 }
 
 // Decision D-171.

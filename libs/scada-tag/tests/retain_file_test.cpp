@@ -459,46 +459,46 @@ RetainStamp stamp_in(std::uint8_t boot, std::int64_t boottime,
 }
 
 TEST(RetainPrecedence, InOneBootOnlyAStrictlyLaterBootTimeProvesIt) {
-    const RetainStamp earlier = stamp_in(1, A_SECOND, WRITTEN_TIME, false);
-    RetainStamp later =
+    const RetainStamp before = stamp_in(1, A_SECOND, WRITTEN_TIME, false);
+    RetainStamp after =
         stamp_in(1, A_SECOND + 1, WRITTEN_TIME - AN_HOUR, false);
     // The wall clock does not count in one boot, even if it went back.
-    EXPECT_TRUE(provably_later(later, earlier));
-    EXPECT_FALSE(provably_later(earlier, later));
-    later.written_boottime_ns = A_SECOND;  // a tie proves nothing
-    EXPECT_FALSE(provably_later(later, earlier));
-    EXPECT_FALSE(provably_later(earlier, later));
+    EXPECT_TRUE(provably_later(after, before));
+    EXPECT_FALSE(provably_later(before, after));
+    after.written_boottime_ns = A_SECOND;  // a tie proves nothing
+    EXPECT_FALSE(provably_later(after, before));
+    EXPECT_FALSE(provably_later(before, after));
 }
 
 TEST(RetainPrecedence, AcrossBootsBothClocksSynchronisedAndMoreThanASecond) {
-    const RetainStamp earlier = stamp_in(1, AN_HOUR, WRITTEN_TIME, true);
-    RetainStamp later =
+    const RetainStamp before = stamp_in(1, AN_HOUR, WRITTEN_TIME, true);
+    RetainStamp after =
         stamp_in(2, A_SECOND, WRITTEN_TIME + CROSS_BOOT_MARGIN_NS + 1, true);
-    EXPECT_TRUE(provably_later(later, earlier));
-    EXPECT_FALSE(provably_later(earlier, later));
+    EXPECT_TRUE(provably_later(after, before));
+    EXPECT_FALSE(provably_later(before, after));
     // The boot time of another boot does not count.
-    later.written_boottime_ns = 0;
-    EXPECT_TRUE(provably_later(later, earlier));
+    after.written_boottime_ns = 0;
+    EXPECT_TRUE(provably_later(after, before));
     // Exactly the margin is not more than it.
-    later.written_time_ns = WRITTEN_TIME + CROSS_BOOT_MARGIN_NS;
-    EXPECT_FALSE(provably_later(later, earlier));
-    later.written_time_ns = WRITTEN_TIME + AN_HOUR;
-    later.clock_synced = false;  // one side not synchronised
-    EXPECT_FALSE(provably_later(later, earlier));
-    later.clock_synced = true;
-    RetainStamp unsynced_earlier = earlier;
-    unsynced_earlier.clock_synced = false;  // the other side not synchronised
-    EXPECT_FALSE(provably_later(later, unsynced_earlier));
+    after.written_time_ns = WRITTEN_TIME + CROSS_BOOT_MARGIN_NS;
+    EXPECT_FALSE(provably_later(after, before));
+    after.written_time_ns = WRITTEN_TIME + AN_HOUR;
+    after.clock_synced = false;  // one side not synchronised
+    EXPECT_FALSE(provably_later(after, before));
+    after.clock_synced = true;
+    RetainStamp unsynced_before = before;
+    unsynced_before.clock_synced = false;  // the other side not synchronised
+    EXPECT_FALSE(provably_later(after, unsynced_before));
 }
 
 TEST(RetainPrecedence, UnknownBootsNegativeTimesAndVersionOneProveNothing) {
     // A version 1 file: no boot id, no CLOCK_SYNCED.
     RetainStamp version_one;
     version_one.written_time_ns = WRITTEN_TIME;
-    const RetainStamp later =
+    const RetainStamp synced =
         stamp_in(2, AN_HOUR, WRITTEN_TIME + AN_HOUR, true);
-    EXPECT_FALSE(provably_later(later, version_one));
-    EXPECT_FALSE(provably_later(version_one, later));
+    EXPECT_FALSE(provably_later(synced, version_one));
+    EXPECT_FALSE(provably_later(version_one, synced));
     // Two unknown boot ids are not one boot; only synchronised clocks tell.
     RetainStamp unknown_later;
     unknown_later.written_boottime_ns = AN_HOUR;
@@ -849,12 +849,13 @@ TEST_F(RetainChoice, AProvablyLatestValueIsFoundWhereTheFirstPassMissesIt) {
     // the own file only. The pass that follows proofs from the own file
     // ends at bbb, which aaa disproves; aaa is still found.
     write_a("ctl", stamp_in(1, A_SECOND, WRITTEN_TIME, false), VALUE_A);
-    write_a("aaa", stamp_in(1, 5 * A_SECOND, WRITTEN_TIME, false), VALUE_A);
+    constexpr std::int64_t FIVE_SECONDS = 5 * A_SECOND;
+    write_a("aaa", stamp_in(1, FIVE_SECONDS, WRITTEN_TIME, false), VALUE_A);
     write_a("bbb", stamp_in(1, 3 * A_SECOND, WRITTEN_TIME, false), VALUE_B);
     const LoadedValues loaded = load_a();
     EXPECT_EQ(value_at(loaded, 0), VALUE_A);
     EXPECT_FALSE(loaded.sources[0].own);
-    EXPECT_EQ(loaded.sources[0].stamp.written_boottime_ns, 5 * A_SECOND);
+    EXPECT_EQ(loaded.sources[0].stamp.written_boottime_ns, FIVE_SECONDS);
     EXPECT_TRUE(loaded.ambiguous.empty());
 }
 
@@ -885,13 +886,14 @@ TEST_F(RetainChoice, AcrossBootsWithoutASynchronisedClockTheOwnFileStays) {
 
 TEST_F(RetainChoice, AcrossBootsTheMarginOfOneSecondDecides) {
     write_a("ctl", stamp_in(1, AN_HOUR, WRITTEN_TIME, true), VALUE_A);
-    write_a("aaa", stamp_in(2, A_SECOND, WRITTEN_TIME + CROSS_BOOT_MARGIN_NS,
-                            true),
+    write_a("aaa",
+            stamp_in(2, A_SECOND, WRITTEN_TIME + CROSS_BOOT_MARGIN_NS, true),
             VALUE_B);
     EXPECT_EQ(value_at(load_a(), 0), VALUE_A);
-    write_a("aaa", stamp_in(2, A_SECOND,
-                            WRITTEN_TIME + CROSS_BOOT_MARGIN_NS + 1, true),
-            VALUE_B);
+    write_a(
+        "aaa",
+        stamp_in(2, A_SECOND, WRITTEN_TIME + CROSS_BOOT_MARGIN_NS + 1, true),
+        VALUE_B);
     const LoadedValues loaded = load_a();
     EXPECT_EQ(value_at(loaded, 0), VALUE_B);
     EXPECT_TRUE(loaded.ambiguous.empty());
@@ -913,6 +915,25 @@ TEST_F(RetainChoice, MoreValuesThanTheBoundMakeTheLookIncomplete) {
     EXPECT_EQ(value_at(loaded, 0), VALUE_A);
 }
 
+// True if `together`, from a look for many owners, is what `alone`, a look
+// for one, found.
+::testing::AssertionResult same_look(const LoadedValues& together,
+                                     const LoadedValues& alone) {
+    const auto same_source = [](const RetainSource& one,
+                                const RetainSource& other) {
+        return one.own == other.own && one.stamp == other.stamp;
+    };
+    if (together.values != alone.values ||
+        together.complete != alone.complete ||
+        together.own.has_value() != alone.own.has_value() ||
+        together.ambiguous.size() != alone.ambiguous.size() ||
+        together.rejected.size() != alone.rejected.size() ||
+        !std::ranges::equal(together.sources, alone.sources, same_source)) {
+        return ::testing::AssertionFailure() << "the looks differ";
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // Decision D-279 (the lead's condition on the single pass): one look serves
 // every owner, each file read once, and gives each owner what a look of
 // its own gives.
@@ -925,31 +946,23 @@ TEST_F(RetainChoice, OneLookReadsEachFileOnceForEveryOwner) {
     scada::tag::testing::touch(base() / "broken.bin");
     const std::vector<WantedValue> wanted = {{"t.a", TagType::INT64}};
     const std::vector<WantedValue> none;
-    const std::array<OwnerWanted, 5> owners = {{{"aaa", wanted},
-                                                {"ccc", wanted},
-                                                {"ctl", wanted},
-                                                {"zzz", wanted},
-                                                {"ctl", none}}};
+    const std::vector<OwnerWanted> owners = {{"aaa", wanted},
+                                             {"ccc", wanted},
+                                             {"ctl", wanted},
+                                             {"zzz", wanted},
+                                             {"ctl", none}};
     const LoadedMany many = load_retained_many(dir(), uid(), owners);
     EXPECT_EQ(many.files_read, 5U);  // aaa, bbb, broken, ccc, ctl
     ASSERT_EQ(many.owners.size(), owners.size());
-    for (std::size_t o = 0; o < owners.size(); ++o) {
-        const LoadedValues alone =
-            load_retained(dir(), uid(), owners.at(o).owner, owners.at(o).wanted);
-        const LoadedValues& together = many.owners.at(o);
-        EXPECT_EQ(together.values, alone.values) << o;
-        EXPECT_EQ(together.complete, alone.complete) << o;
-        EXPECT_EQ(together.own.has_value(), alone.own.has_value()) << o;
-        EXPECT_EQ(together.ambiguous.size(), alone.ambiguous.size()) << o;
-        EXPECT_EQ(together.rejected.size(), alone.rejected.size()) << o;
-        ASSERT_EQ(together.sources.size(), alone.sources.size()) << o;
-        for (std::size_t i = 0; i < alone.sources.size(); ++i) {
-            EXPECT_EQ(together.sources[i].own, alone.sources[i].own) << o;
-            EXPECT_EQ(together.sources[i].stamp, alone.sources[i].stamp) << o;
-        }
+    for (std::size_t index = 0; index < owners.size(); ++index) {
+        const OwnerWanted& asked = owners.at(index);
+        EXPECT_TRUE(
+            same_look(many.owners.at(index),
+                      load_retained(dir(), uid(), asked.owner, asked.wanted)))
+            << index;
     }
     // An owner with no wanted tag reads its own file and nothing else.
-    const std::array<OwnerWanted, 1> own_only = {{{"ctl", none}}};
+    const std::vector<OwnerWanted> own_only = {{"ctl", none}};
     EXPECT_EQ(load_retained_many(dir(), uid(), own_only).files_read, 1U);
 }
 

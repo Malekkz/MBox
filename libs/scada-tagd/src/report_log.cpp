@@ -232,15 +232,15 @@ void log_retain_problem(scada::Logger& logger,
         // stamp written_time_ns/written_boottime_ns/boot_id/clock_synced.
         // Seven fields: a record holds at most LOG_MAX_FIELDS.
         const scada::tag::AmbiguousRestore& one = problem.ambiguous;
-        logger.log(level, message,
-                   {{"SUBJECT", problem.subject},
-                    {"TAG", one.tag},
-                    {"KEPT_VALUE", one.kept_value + " from " + one.kept_file},
-                    {"KEPT_STAMP", one.kept_stamp},
-                    {"OTHER_VALUE",
-                     one.other_value + " from " + one.other_file},
-                    {"OTHER_STAMP", one.other_stamp},
-                    {"MESSAGE_ID", message_id}});
+        logger.log(
+            level, message,
+            {{"SUBJECT", problem.subject},
+             {"TAG", one.tag},
+             {"KEPT_VALUE", one.kept_value + " from " + one.kept_file},
+             {"KEPT_STAMP", one.kept_stamp},
+             {"OTHER_VALUE", one.other_value + " from " + one.other_file},
+             {"OTHER_STAMP", one.other_stamp},
+             {"MESSAGE_ID", message_id}});
         return;
     }
     if (problem.kind == RetainProblemKind::UNSAVED_AT_EXIT) {

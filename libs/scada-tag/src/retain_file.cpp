@@ -869,9 +869,9 @@ struct OwnerLook {
     std::vector<std::optional<Candidate>> own_of_tag;
     std::vector<std::vector<Candidate>> of_tag;
     std::optional<std::uint16_t> own_file;  // index into the files
-    std::size_t kept = 0;    // values of other files kept
-    std::size_t others = 0;  // other owners' files looked at
-    bool stopped = false;    // takes no more other files
+    std::size_t kept = 0;                   // values of other files kept
+    std::size_t others = 0;                 // other owners' files looked at
+    bool stopped = false;                   // takes no more other files
     // What the file being read is to this look.
     enum class Role : std::uint8_t { NONE, OWN, OTHER } role = Role::NONE;
     LoadedValues loaded;
@@ -888,8 +888,8 @@ struct Want {
 using WantIndex = std::unordered_map<std::string_view, std::vector<Want>>;
 
 Candidate candidate_of(const RetainedValue& value, std::uint16_t index) {
-    return {value.value,         value.source_time_ns, index,
-            value.quality_flags, value.quality,        value.adopted,
+    return {value.value,           value.source_time_ns, index,
+            value.quality_flags,   value.quality,        value.adopted,
             value.source_not_final};
 }
 
@@ -995,12 +995,12 @@ RetainedValue retained(const WantedValue& wanted, const Candidate& from) {
             .source_not_final = from.source_not_final};
 }
 
-// Takes for wanted tag `i` of `look` the value of `all`, which is not empty
-// and starts with the own file's value if `own`, by the precedence of
+// Takes for wanted tag `tag` of `look` the value of `all`, which is not
+// empty and starts with the own file's value if `own`, by the precedence of
 // decision D-279, and records an ambiguous choice.
-void choose(OwnerLook& look, std::size_t i, std::span<const Candidate> all,
+void choose(OwnerLook& look, std::size_t tag, std::span<const Candidate> all,
             std::span<const CandidateFile> files, bool own) {
-    const WantedValue& wanted = look.wanted[i];
+    const WantedValue& wanted = look.wanted[tag];
     LoadedValues& loaded = look.loaded;
     const Candidate* pick = provably_latest(all, files);
     const bool ambiguous = pick == nullptr;
@@ -1008,8 +1008,8 @@ void choose(OwnerLook& look, std::size_t i, std::span<const Candidate> all,
         pick = &fallback(all, files, own);
     }
     const CandidateFile& file = files[pick->file];
-    loaded.values[i] = retained(wanted, *pick);
-    loaded.sources[i] = {pick->file == look.own_file, file.final, file.stamp};
+    loaded.values[tag] = retained(wanted, *pick);
+    loaded.sources[tag] = {pick->file == look.own_file, file.final, file.stamp};
     if (!ambiguous) {
         return;
     }
@@ -1017,11 +1017,26 @@ void choose(OwnerLook& look, std::size_t i, std::span<const Candidate> all,
     for (const Candidate& other : all) {
         const CandidateFile& rival = files[other.file];
         if (differs(*pick, other) && !provably_later(file.stamp, rival.stamp)) {
-            loaded.ambiguous.push_back({retained(wanted, *pick),
-                                        retained(wanted, other), file.stamp,
-                                        rival.stamp, file.name, rival.name,
-                                        i});
+            loaded.ambiguous.push_back(
+                {retained(wanted, *pick), retained(wanted, other), file.stamp,
+                 rival.stamp, file.name, rival.name, tag});
             return;
+        }
+    }
+}
+
+// Chooses each wanted tag of `look` that some file holds.
+void choose_all(OwnerLook& look, std::span<const CandidateFile> files) {
+    std::vector<Candidate> all;
+    for (std::size_t tag = 0; tag < look.wanted.size(); ++tag) {
+        all.clear();
+        const bool own = look.own_of_tag[tag].has_value();
+        if (own) {
+            all.push_back(*look.own_of_tag[tag]);
+        }
+        all.insert(all.end(), look.of_tag[tag].begin(), look.of_tag[tag].end());
+        if (!all.empty()) {
+            choose(look, tag, all, files, own);
         }
     }
 }
@@ -1070,20 +1085,16 @@ void read_for(int dir_fd, std::uint32_t tagd_uid, const std::string& name,
     for (OwnerLook* look : as_other) {
         look->role = OwnerLook::Role::NONE;
     }
-    files.push_back({name, stamp_of(file.value()),
-                     file.value().final});
+    files.push_back({name, stamp_of(file.value()), file.value().final});
 }
 
-}  // namespace
-
-LoadedMany load_retained_many(int dir_fd, std::uint32_t tagd_uid,
-                              std::span<const OwnerWanted> owners) {
+// One look per request, with its lists sized.
+std::vector<OwnerLook> start_looks(std::span<const OwnerWanted> owners) {
     std::vector<OwnerLook> looks(owners.size());
-    std::map<std::string, std::vector<OwnerLook*>, std::less<>> by_own_name;
-    for (std::size_t o = 0; o < owners.size(); ++o) {
-        OwnerLook& look = looks[o];
-        look.own_name = retain_file_name(owners[o].owner);
-        look.wanted = owners[o].wanted;
+    for (std::size_t index = 0; index < owners.size(); ++index) {
+        OwnerLook& look = looks[index];
+        look.own_name = retain_file_name(owners[index].owner);
+        look.wanted = owners[index].wanted;
         look.own_of_tag.resize(look.wanted.size());
         look.of_tag.resize(look.wanted.size());
         look.loaded.values.resize(look.wanted.size());
@@ -1091,12 +1102,73 @@ LoadedMany load_retained_many(int dir_fd, std::uint32_t tagd_uid,
         // Decision D-279: other owners' files are read also for a tag the
         // own file holds, since one may be provably later.
         look.stopped = look.wanted.empty();
-        by_own_name[look.own_name].push_back(&look);
     }
+    return looks;
+}
+
+using ByOwnName = std::map<std::string, std::vector<OwnerLook*>, std::less<>>;
+
+// What the file `entry` is to each look: its own, another owner's it still
+// takes, or nothing (past MAX_OWNERS other files the look is incomplete).
+void sort_looks(const std::string& entry, std::vector<OwnerLook>& looks,
+                const ByOwnName& by_own_name, std::vector<OwnerLook*>& as_own,
+                std::vector<OwnerLook*>& as_other) {
+    as_own.clear();
+    as_other.clear();
+    const auto own = by_own_name.find(entry);
+    for (OwnerLook& look : looks) {
+        if (own != by_own_name.end() &&
+            std::ranges::find(own->second, &look) != own->second.end()) {
+            as_own.push_back(&look);
+        } else if (!look.stopped && ++look.others > MAX_OWNERS) {
+            look.loaded.complete = false;
+            look.stopped = true;
+        } else if (!look.stopped) {
+            as_other.push_back(&look);
+        }
+    }
+}
+
+// Where the files of one look at the directory go.
+struct LookOutput {
+    std::vector<CandidateFile>& files;
+    std::size_t& files_read;
+};
+
+// The files of `names` (sorted) in the order of their names, so that a tie
+// is broken by the name and not by the order of the directory; each read
+// once, for every look that needs it. A look takes at most MAX_OWNERS other
+// files, each within MAX_RETAIN_FILE_BYTES, and keeps only the wanted
+// values.
+void read_listed(int dir_fd, std::uint32_t tagd_uid,
+                 std::span<const std::string> names,
+                 std::vector<OwnerLook>& looks, const ByOwnName& by_own_name,
+                 const WantIndex& wants, LookOutput out) {
+    std::vector<OwnerLook*> as_own;
+    std::vector<OwnerLook*> as_other;
+    for (const std::string& entry : names) {
+        if (!owner_of_retain_file(entry).has_value()) {
+            continue;
+        }
+        sort_looks(entry, looks, by_own_name, as_own, as_other);
+        if (!as_own.empty() || !as_other.empty()) {
+            read_for(dir_fd, tagd_uid, entry, as_own, as_other, wants,
+                     out.files, out.files_read);
+        }
+    }
+}
+
+}  // namespace
+
+LoadedMany load_retained_many(int dir_fd, std::uint32_t tagd_uid,
+                              std::span<const OwnerWanted> owners) {
+    std::vector<OwnerLook> looks = start_looks(owners);
+    ByOwnName by_own_name;
     WantIndex wants;
     for (OwnerLook& look : looks) {
-        for (std::size_t i = 0; i < look.wanted.size(); ++i) {
-            wants[look.wanted[i].name].push_back({&look, i});
+        by_own_name[look.own_name].push_back(&look);
+        for (std::size_t tag = 0; tag < look.wanted.size(); ++tag) {
+            wants[look.wanted[tag].name].push_back({&look, tag});
         }
     }
     LoadedMany many;
@@ -1105,66 +1177,30 @@ LoadedMany load_retained_many(int dir_fd, std::uint32_t tagd_uid,
     bool listed_all = true;
     Result<std::vector<std::string>> entries =
         list_directory(dir_fd, detail, listed_all);
+    // Without every name, a value may be in a file not looked at.
+    const bool complete = entries.ok() && listed_all;
     std::vector<std::string> names;
     if (entries.ok()) {
         names = std::move(entries).value();
         std::ranges::sort(names);
     }
     for (OwnerLook& look : looks) {
-        // Without every name, a value may be in a file not looked at.
-        look.loaded.complete = entries.ok() && listed_all;
+        look.loaded.complete = complete;
     }
-    // The files in the order of their names, so that a tie is broken by the
-    // name and not by the order of the directory; each read once, for every
-    // look that needs it. A look takes at most MAX_OWNERS other files, each
-    // within MAX_RETAIN_FILE_BYTES, and keeps only the wanted values.
-    std::vector<OwnerLook*> as_own;
-    std::vector<OwnerLook*> as_other;
-    for (const std::string& entry : names) {
-        if (!owner_of_retain_file(entry).has_value()) {
-            continue;
-        }
-        as_own.clear();
-        as_other.clear();
-        const auto own = by_own_name.find(entry);
-        for (OwnerLook& look : looks) {
-            if (own != by_own_name.end() &&
-                std::ranges::find(own->second, &look) != own->second.end()) {
-                as_own.push_back(&look);
-            } else if (!look.stopped && ++look.others > MAX_OWNERS) {
-                look.loaded.complete = false;
-                look.stopped = true;
-            } else if (!look.stopped) {
-                as_other.push_back(&look);
-            }
-        }
-        if (!as_own.empty() || !as_other.empty()) {
-            read_for(dir_fd, tagd_uid, entry, as_own, as_other, wants,
-                     files, many.files_read);
-        }
-    }
+    read_listed(dir_fd, tagd_uid, names, looks, by_own_name, wants,
+                {files, many.files_read});
     // An own file the listing did not give (it could not be listed, or the
     // file came after it): read by its name.
     for (auto& [name, own_looks] : by_own_name) {
         if (!own_looks.front()->own_file.has_value() &&
-            std::ranges::find(names, name) == names.end()) {
+            !std::ranges::binary_search(names, name)) {
             read_for(dir_fd, tagd_uid, name, own_looks, {}, wants, files,
                      many.files_read);
         }
     }
-    std::vector<Candidate> all;
     many.owners.reserve(looks.size());
     for (OwnerLook& look : looks) {
-        for (std::size_t i = 0; i < look.wanted.size(); ++i) {
-            all.clear();
-            if (look.own_of_tag[i].has_value()) {
-                all.push_back(*look.own_of_tag[i]);
-            }
-            all.insert(all.end(), look.of_tag[i].begin(), look.of_tag[i].end());
-            if (!all.empty()) {
-                choose(look, i, all, files, look.own_of_tag[i].has_value());
-            }
-        }
+        choose_all(look, files);
         many.owners.push_back(std::move(look.loaded));
     }
     return many;
@@ -1174,8 +1210,8 @@ LoadedValues load_retained(int dir_fd, std::uint32_t tagd_uid,
                            std::string_view owner,
                            std::span<const WantedValue> wanted) {
     const OwnerWanted one{owner, wanted};
-    return std::move(
-        load_retained_many(dir_fd, tagd_uid, std::span(&one, 1)).owners.front());
+    return std::move(load_retained_many(dir_fd, tagd_uid, std::span(&one, 1))
+                         .owners.front());
 }
 
 }  // namespace scada::tag

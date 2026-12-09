@@ -39,6 +39,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace scada::tag {
@@ -382,8 +384,8 @@ private:
     // `watched`; values of other owners' files are left to the adoption
     // (decision D-269). Names of the owner's own file go to `own_names`,
     // each once however many generations hold the owner (D-279, D1).
-    using OwnNames = std::map<std::string, std::set<std::string, std::less<>>,
-                              std::less<>>;
+    using OwnNames =
+        std::map<std::string, std::set<std::string, std::less<>>, std::less<>>;
     void load_watched(const Watched& watched, OwnNames& own_names);
     // Whether `finish` writes nothing for `owner` from the retired
     // `watched`, which it has `left` or which `timed_out`: a newer
@@ -544,6 +546,14 @@ private:
                                           std::span<const WantedValue> wanted);
     // Builds the pass of `loaded_for`.
     void build_pass();
+    // Reports each ambiguous choice of `loaded`, a look for `owner` with
+    // the types of `wanted`, as AMBIGUOUS_RESTORE (decision D-279).
+    void report_ambiguous(const std::string& owner,
+                          std::span<const WantedValue> wanted,
+                          const LoadedValues& loaded);
+    // Decision D-279, migration (m2): at the first check of this keeper,
+    // marks every current owner with a file to be written again.
+    void rewrite_at_first_check();
     // Ends the pass: the next request looks at the directory again. A check,
     // a `load` and a `finish_now` are one pass each, so the files written
     // since are seen.
@@ -585,8 +595,12 @@ private:
     // Decision D-279: one look at the directory, per owner name the union of
     // the RETAIN tags of every generation watched, and what it found.
     struct PassOwner {
-        std::vector<std::string> names;  // the wanted names, owned here
+        std::vector<std::string> names;   // the wanted names, owned here
         std::vector<WantedValue> wanted;  // views of `names`
+        // Each wanted tag once, while the pass is built.
+        std::set<std::pair<std::string_view, TagType>> seen;
+        // Where each name is in `wanted`: one place per type it has.
+        std::unordered_map<std::string_view, std::vector<std::size_t>> at;
         LoadedValues loaded;
     };
     struct Pass {
