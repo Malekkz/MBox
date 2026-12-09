@@ -7615,3 +7615,68 @@ Consequences:
 - Tests: `StopStepTest` (10: safe written and hold left alone, every line opened as hold, release, a held output and a limited output skipped and logged, a refused write, a channel that does not open, no channel and a disabled channel, the bound, the load's record and its CASE), test 38's framework rows for the stop step; `StopStepLoad` (8, one per branch of the choice: the active version with no generation, the generation's own version, no file, no match and a refused look with no other version standing in, a damaged and a refused generation file, `current` naming a generation that is gone, another I/O failure of the look (ENOTDIR, REFUSED with no fallback; the C++ review of PR 361), no base directory); `FailSafeLogTest` (4: each journal record logged once, FAILED, lost records once per growth, a disagreement's start and end); `CommandCheck.Check3R22TakesCommandsOnALocalOutputWhoseActionsAreCarried`, `.Check3R22StillRefusesALocalOutputWithRefreshOrNoData`; `StartLog.ALocalOutputIsHeldOnlyForRefreshOrAnActionNotCompiled`.
 - Mutants: 21 changes to the stop step, its choice of file, the journal's log, the defensive close and the R-22 lift; each fails a test. Two survived at first, the not-loaded record at NOTICE and a change to FAILED below ERROR; the test sinks now write each record's level and the tests ask for ERROR.
 - The expanded-file fixture of the load tests now places each authority entry in the tree's file, as `scada-conf` does, so that a tree with outputs can be written.
+
+## D-278: A read answered DEVICE_INVALID as a whole writes its points BAD (#364, part 1)
+
+Date: 2026-12-09
+Phase / issue: 2, #364 (W2, part 1); found by #105's Modbus process tests against scada-modbus-sim (slice e-2a-1)
+Status: accepted by the lead (a defect against DI 2.2 and annex A; no ruling needed)
+
+Context: DI 2.2 gives `decode` the read result `DEVICE_INVALID`, "the device answered that it cannot serve the values now (5.2, 4)", and annex A maps Modbus exception 04 and the codes it does not name to it: "`DEVICE_INVALID`, BAD". The engine built ABSENT samples for a whole-request `ABSENT`, but treated a whole-request `DEVICE_INVALID` as `SAMPLES` with an empty sink: nothing was written. A point read before kept its GOOD value and went STALE at `max_age`; scada-drv-modbus against the simulator's `exception 8` read GOOD with STALE. The framework's row 4 covered only `DEVICE_INVALID` samples that a protocol delivers per point.
+
+Decision:
+- `ChannelEngine::invalid_answer` replaces the sink with one `DEVICE_INVALID` sample per point of the request, as the ABSENT path does, on a poll and on a whole poll cycle read as a probe (published as a poll). Each is BAD with no flags of a mapping (the sample's default mark), without COMM_FAIL, and counted in `sys.dev.<device>.invalid`; the answer is an answer, so nothing is demoted and the device stays RUNNING.
+- Tests: `ChannelEngine.AWholeAnswerDeviceInvalidWritesEveryPointBadNotCommFail` (fails without the fix: no write, the point GOOD, `invalid` 0), on the loopback's new fault `DEVICE_INVALID`; `DriverProcess.AWholeAnswerDeviceInvalidIsBadWithoutCommFail`, on scada-driver-test-sim's new option `--device-invalid UNIT`. The Modbus process tests for exceptions 04 and 08 follow in #105 once this is on main.
+- Part 2, the state `REFUSING` (a full poll period of exception 04, its probes and its recovery through INITIALISING), is the owner's ruling on #364 and comes as DI 0.19 in a separate pull request (person review).
+
+Consequences: a device that reports its values invalid as a whole shows BAD at once instead of a stale GOOD value. No contract text changes: the behaviour is the one DI 2.2 and annex A state.
+
+## D-280: The fuzz build makes only the fuzz targets (#367)
+Date: 2026-12-09
+Phase / issue: 2, #367; follows D-270
+Status: accepted for review (the lead's approval of the #367 plan)
+
+Context: the `fuzz` job reached its `timeout-minutes: 30` and was cancelled on main at 942ab38f and on PR 366. Step times of the last main runs:
+
+| Run | Build | Fuzz every target |
+|---|---|---|
+| 48124585619 | 1148 s | 552 s |
+| 48143297843 | 1191 s | 552 s |
+| 48167921103 | 719 s | 552 s |
+| 48192869237 | 879 s | 552 s |
+| 48214738609 | 675 s | 552 s |
+| 48232880506 | 702 s | 551 s |
+| 48248993262 | 1028 s | 551 s |
+| 48257815269 | 777 s | 551 s |
+| 48261208334 (942ab38f) | 1231 s | cancelled at 552 s |
+
+The fuzz run is fixed by design: 34 targets of 60 s each (plus start-up), four at a time on the four processors. The build was the whole tree, 597 compile units with AddressSanitizer, UndefinedBehaviorSanitizer and the fuzzer's coverage instrumentation, though the job runs only the 34 tests labelled `fuzz`.
+
+Measured on a four-processor machine with the same Clang 18.1 and the `fuzz` preset, from an empty build directory:
+- the whole tree: 597 units, 811 s;
+- only the fuzz targets: 216 units, 221 s (27%), and 166 s in a second run.
+
+At 27%, the builds of the table take 180–330 s, so the job needs about 12–15 min against its 30.
+
+Decision:
+- **`scada-fuzz-targets`:** `scada_add_fuzz_target` adds each fuzz target to it, and `scada_fuzz_targets()` creates it once, after every directory. It builds the fuzz targets and the libraries they link, nothing else.
+- **The `fuzz` build preset builds only that target** (`"targets"`), so `cmake --build --preset fuzz` makes the same thing for a developer and for the pipeline. The `fuzz` build has no other test; `ctest --preset fuzz` runs the label `fuzz` as before.
+- **The check fails closed:** each `fuzz` test names its executable in `REQUIRED_FILES`. After the build and before the run, the job runs `tools/check/fuzz_targets.py verify --build-dir build/fuzz`. It fails the job if any of these holds:
+  - no test is labelled `fuzz`;
+  - a `fuzz` test names no executable, or more than one;
+  - the executable is missing or cannot be run, with the message that it was not built and the question whether it depends on `scada-fuzz-targets`.
+  Its self-test is `scada-check-fuzz-targets-test`, on made-up lists.
+
+Coverage: the fuzz run is unchanged. The same 34 tests run, each for `SCADA_FUZZ_SECONDS` (60 s), with the same corpora, test timeout and job limit.
+
+What is lost: the `fuzz` job was the pipeline's only build of the whole tree with Clang. Both sanitizer jobs and every build-and-test job use GCC 13.3, as their CI logs show ("The CXX compiler identification is GNU 13.3.0"). From now on, the remaining Clang coverage is:
+- the 216 units of the fuzz targets, compiled with Clang and `-Werror`;
+- clang-tidy, which runs Clang's front end with the project's flags on every unit the `check` job selects, with `--warnings-as-errors=*`, so Clang's compiler warnings on changed code still fail it.
+A Clang-only warning in a unit that neither covers is no longer caught.
+
+Reason: the lead's approval of the plan on #367. The build was the part that varied (675–1231 s) and grew; building only what the job runs removes three quarters of it. Raising the limit or shortening the time per target would have hidden the growth or weakened the fuzzing.
+
+Consequences:
+- Each new fuzz target adds about 15 s to the fuzz step (61 s on one of four processors). About 60 more targets fit before the job nears its limit again. Then the next step is shares, as for perf (D-270).
+- A fuzz target must be made with `scada_add_fuzz_target`, or the `fuzz` build does not make it. A hand-registered `fuzz` test without `REQUIRED_FILES` fails `verify`.
+- The job's own times from this pull request's run are in the pull request.
