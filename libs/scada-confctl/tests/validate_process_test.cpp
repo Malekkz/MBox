@@ -1650,6 +1650,31 @@ protected:
     [[nodiscard]] test::tagd::RunningTagd& tagd() { return tagd_.running(); }
     [[nodiscard]] RealTagd& real_tagd() { return tagd_; }
 
+    // `one` is the only version and still `active`; scada-tagd reports its
+    // config_id with state 1 from `gen-1` and changed no generation.
+    [[nodiscard]] ::testing::AssertionResult still_running(
+        const confstore::Version& one) {
+        const std::optional<std::uint64_t> one_id =
+            confcommit::config_id_tag(one.meta.config_id);
+        const confcommit::ProcessReading report = tagd_.report();
+        std::error_code error;
+        const std::string current =
+            fs::read_symlink(tagd_.base() / "current", error).string();
+        if (versions() != std::vector<std::string>{"1"} ||
+            active().meta.config_id != one.meta.config_id ||
+            !one_id.has_value() || report.config_id != one_id ||
+            report.config_state != confcommit::STATE_APPLIED ||
+            current != "gen-1" ||
+            tagd().child.err().find("generation changed") !=
+                std::string::npos) {
+            return ::testing::AssertionFailure()
+                   << "the running configuration changed; current " << current
+                   << "\n"
+                   << tagd().child.err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
 private:
     RealTagd tagd_;
 };
@@ -1743,6 +1768,62 @@ TEST_F(CommitWithTagd, ARollbackToTheEarlierTagSetRestoresItsGeneration) {
     std::error_code error;
     EXPECT_EQ(fs::read_symlink(real_tagd().base() / "current", error).string(),
               "gen-3");
+}
+
+// A system.yaml with an unknown key inside the `time:` mapping of line 2,
+// so that the column is not 1, and the place a diagnostic gives for it,
+// `system.yaml:<line>:<column>: error CF-201: `, taken from the text.
+struct MisplacedKey {
+    std::string text;
+    std::string place;
+};
+
+MisplacedKey unknown_key_in_system() {
+    MisplacedKey bad{.text = std::string(conf::SYSTEM), .place = {}};
+    constexpr std::string_view SYNC = "sync: { mode: none }";
+    const std::size_t sync_at = bad.text.find(SYNC);
+    if (sync_at == std::string::npos) {
+        return bad;  // the place stays empty: the test fails
+    }
+    bad.text.insert(sync_at + SYNC.size(), ", bogus_key: 1");
+    const std::size_t key = bad.text.find("bogus_key");
+    std::size_t line = 1;
+    std::size_t line_start = 0;
+    for (std::size_t i = 0; i < key; ++i) {
+        if (bad.text[i] == '\n') {
+            ++line;
+            line_start = i + 1;
+        }
+    }
+    bad.place = "system.yaml:" + std::to_string(line) + ":" +
+                std::to_string(key - line_start + 1) + ": error CF-201: ";
+    return bad;
+}
+
+// #102's acceptance, "invalid configuration is rejected with its file and
+// line, and the running configuration is unchanged", end to end with a
+// real scada-tagd: a tree with an unknown key on line 2, column 50 of
+// system.yaml, committed over a running version, is refused with that
+// place, commits nothing, and leaves `active`, scada-tagd's generation and
+// its report as they were.
+TEST_F(CommitWithTagd,
+       AnInvalidTreeIsRejectedWithItsFileAndLineAndChangesNothing) {
+    const conf::Files first{{"system.yaml", std::string(conf::SYSTEM)}};
+    ASSERT_EQ(stage_and_commit(first, true, "ana: first"), EXIT_OK) << said();
+    ASSERT_TRUE(test::tagd::receives(tagd().listener, "READY=1"));
+    const confstore::Version one = active();
+
+    const MisplacedKey bad = unknown_key_in_system();
+    ASSERT_EQ(bad.place, "system.yaml:2:50: error CF-201: ") << bad.text;
+    EXPECT_EQ(stage_and_commit({{"system.yaml", bad.text}}, true, "ana: bad"),
+              EXIT_FAILED)
+        << said();
+    EXPECT_NE(said().find(bad.place + "unknown key \"bogus_key\""),
+              std::string::npos)
+        << said();
+    EXPECT_NE(said().find("nothing was committed"), std::string::npos)
+        << said();
+    EXPECT_TRUE(still_running(one));
 }
 
 // A tag set the running scada-tagd refuses (it names another user for
