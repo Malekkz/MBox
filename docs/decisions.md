@@ -6859,7 +6859,7 @@ Decision:
     | Worst tree, reload through the detach | 549,956 KiB |
     | Enable fallback under the bound | 504,272 KiB |
 
-    These are within 2 % of scada-drv-test's figures (D-185, D-222). The STRING trees were not measured: Modbus strings came with PR 328 (D-256), after these figures; slice e-2's committed gate run covers them. scada-drv-test's strings tree is at most 582,416 KiB (D-237). The gates hold every tree to 660 MiB resident. 768 MiB is that and 108 MiB for the allocator and for the page cache of the files the driver reads, which the kernel reclaims before the limit is reached. A tree the gates pass never meets the limit, and a leak is stopped before it takes the device's memory.
+    These are within 2 % of scada-drv-test's figures (D-185, D-222). The STRING trees were not measured: Modbus strings came with PR 328 (D-256), after these figures; slice e-2's committed gate run covers them (D-268: at most 585,168 KiB, the string channels tree). scada-drv-test's strings tree is at most 582,416 KiB (D-237). The gates hold every tree to 660 MiB resident. 768 MiB is that and 108 MiB for the allocator and for the page cache of the files the driver reads, which the kernel reclaims before the limit is reached. A tree the gates pass never meets the limit, and a leak is stopped before it takes the device's memory.
     - **VmPeak is not what the limit counts (#329).** #329 measures a VmPeak of about 920 MB for a driver of 5 channels with glibc's default malloc arenas, and 621.6 MB with `MALLOC_ARENA_MAX=1`. VmPeak is address space: each thread that allocates reserves an arena, most of it never touched. The memory controller charges the pages a process touches: its resident anonymous pages, the shared memory it faults first, and page cache, which is reclaimed before the limit acts. VmHWM measures the first two, so the figures above are VmHWM. The largest VmHWM #329 reports, 606,580 KiB (592 MiB) after a damaged version and its fix, is 176 MiB under 768 MiB. #329 has since bounded the arenas: every `scada-drv-*` unit, this one included, takes `MALLOC_ARENA_MAX=1` from the prefix drop-in `scada-drv-.service.d/environment.conf`, with a VmPeak of about 638 MB (D-263). The limit does not change.
 - **Link test.** `scada-drv-modbus-link-test` holds the executable to D-185's forbidden symbols, as `scada-driver-link-test` holds scada-drv-test.
 - **Test fixture.** `DriverProcess` (`tests/integration/driver_fixture.h`) takes the process name, the variable that names the driver's command, and whether the driver takes `--heartbeat-ms`. The defaults are scada-drv-test's. `ModbusProcess` sets `drv-modbus`, `SCADA_DRV_MODBUS_COMMAND` and no heartbeat option.
@@ -6870,7 +6870,7 @@ Consequences: unit tests `Writes.EveryOutputIsHeldUntilTheWriteSlice` (both outp
 
 Extended by slice e-2b (#105):
 - **`run_process`.** The body of scada-drv-modbus's `main` moves into libscada-drv-modbus as `run_process(argv, before_run)`; `main` only hands it the command line. `before_run` is a test build's hook, called right before the Driver runs.
-- **A counted build.** `scada-drv-modbus-counted` (libs/scada-drv-modbus/tests) is scada-drv-modbus with the counting operator new of D-240. That allocator moves out of `drv_test_counted_main.cpp` into `counting_allocator.cpp`, an object library that both counted builds link, so the replacement is in each program. It prints `scada-drv-modbus-counted: large allocations <n>, largest <bytes>`; `scada-drv-modbus-counted-link-test` runs it with `--help` and checks the line. It is a link test only: `--help` returns before the Driver runs, so nothing is counted; the memory gate's runs count a real start and generation changes. It is for the memory gate's runs against scada-drv-modbus, which wait for a ruling on the one-arena five-changes gate (#105): there scada-drv-modbus showed one step of about 128 KiB of heap and VmPeak at a random later change in some runs, then none, while scada-drv-test stayed flat.
+- **A counted build.** `scada-drv-modbus-counted` (libs/scada-drv-modbus/tests) is scada-drv-modbus with the counting operator new of D-240. That allocator moves out of `drv_test_counted_main.cpp` into `counting_allocator.cpp`, an object library that both counted builds link, so the replacement is in each program. It prints `scada-drv-modbus-counted: large allocations <n>, largest <bytes>`; `scada-drv-modbus-counted-link-test` runs it with `--help` and checks the line. It is a link test only: `--help` returns before the Driver runs, so nothing is counted; the memory gate's runs count a real start and generation changes. It is for the memory gate's runs against scada-drv-modbus, which D-268 adds with the owner's ruling on the one-arena gate: there scada-drv-modbus showed one step of about 128 KiB of heap and VmPeak at a random later change in some runs, then none, while scada-drv-test stayed flat.
 - **The drop-in reaches the unit** (D-263's last step). `install-layout` applies systemd's rule for unit names with dashes (systemd.unit(5)): each installed `scada-drv-<protocol>.service` must take `scada-drv-.service.d/environment.conf` among its prefix drop-ins, and at least one such unit must be installed. It fails on a tree without a driver unit and on one without the drop-in: `install-layout-rejects-no-driver-unit` and `install-layout-rejects-drivers-dropin-removed`, from two modes the reject harness gains, `REMOVE` (a file removed) and `DROP_UNIT` (a unit left out of the list). `systemctl cat` and `show` refuse `--root`, and `systemd-analyze cat-config` does not apply the prefix rule, so no tool shows the merged unit of a staged tree.
 - **A generation change of two channels.** `ModbusProcess.AGenerationChangeOfTwoChannelsRunsTheNewGeneration`: scada-tagd starts again on a tag set with one tag more, version 2 made active first; the driver changes over, both channels read the simulator again under version 2, and a stop ends it with exit 0. The test waits for the driver's `driver-running` before the change: the workers publish values before the start ends, and a generation that retires before it is the start's own retire path (`driver-start-retired`), not a generation change. Without that wait it failed 2 of 20 runs during a rebuild, when scada-tagd restarted inside the start. With it, it passed 20 of 20 runs on an idle machine, 20 of 20 with every CPU busy, and 30 of 30 during a full rebuild. Before #324's fix (PR 327, D-260) such a change aborted the driver. The fixture's `activate` writes any version and replaces `active` by a rename, and the simulator starts with any listeners.
 ## D-258: An output its protocol cannot write yet is held: refused at check 3, never written (#105, W1, DI 0.15)
@@ -7463,6 +7463,59 @@ Consequences:
 - If a share comes near its limit, the next step is a third share. `scada-driver-compile-memory-perf-test` would be the first candidate.
 - Each share's times from this pull request's own run are in the pull request.
 
+## D-271: Each process publishes its refused regions as a system tag (#308)
+
+Context: the product owner ruled on 2026-12-08 ([#308](https://github.com/Malekkz/MBox/issues/308#issuecomment-7522489381)) that a region a reader cannot map (a resource limit, EACCES, and so on) counts as down: tag database 3.3 makes it read as missing, and 10.1 makes a missing region down. The ruling asks for visibility in the same pull request as the code, with the contract bump it needs: each process publishes its refusal state (`refused_now`, TD 2.2) as a system tag, and logs when it rises. The lead ruled on the name, the type, the cadence, the logging and the scope (tagd's option 1, all in this pull request).
+
+Decision:
+- **The tag.** `sys.proc.<process>.regions_refused`, UINT64, owner `<process>`, not retained (CS 0.21, 12.5). It is generated for every process of CS 12.2 and, as the 8th process signal of DI 0.17, 11.1, for every driver process. The value is the number of regions of other processes whose latest look was refused, each once. No cumulative tag: the count of refused looks grows once a second for a region that stays refused, and only the log carries it.
+- **A driver.** The main thread reads `scada_tag_map_status` at every heartbeat (`publish_counts`) and writes `refused_now` when it changed. A sample higher than the one before is a rise, and the status at that rise is kept. The 1 s log pass runs after `publish_counts` in the same loop turn (the C++ review of PR 355). It logs WARNING `regions refused`, MESSAGE_ID `driver-regions-refused`, once for the rises since the last record: NOW (at the latest rise), RISES, COUNT (`refused`), and KIND, INDEX and ERRNO. So a rise is logged in the period it happens, and so is a 0 to 1 to 0 within one second. It does not log on every refused look, which would be once a second for one region that stays refused. The root test checks one record across three log periods of a steady refusal; a mutant that logs at every look gives 4.
+- **scada-tagd.** `GenerationHost::check` counts four sources and writes `sys.proc.tagd.regions_refused` at the first check and when it changes:
+  - the `proc` probes of its liveness check;
+  - the queue regions it watches (`follow_region`);
+  - the keeper's `tags` regions (`PeerRegions::refusals().refused_now`);
+  - the keeper's `proc` probes, in the current and the retired generations.
+
+  `proc` regions are counted once each by generation and process index. Today only the keeper's probes of retired generations run, so no region is probed twice. The deduplication is defensive and no test reaches it. `CheckReport::regions_refused` carries the count, whether it rose, and one refused region. libscada-tagd logs WARNING `regions refused` with MESSAGE_ID `e3a42dfe0ca849f693b22534e2a7115e` when it rose (README of libscada-tagd).
+- **The errno classification is reused, not copied.** `ProcProbe::observe` and `follow_region` pass `open_region`'s `os_error`, the classification `PeerRegions` uses for `open` and `mmap` (EMFILE, ENFILE, EACCES, ENOMEM; ENOMEM, EAGAIN, EACCES). They do not pre-fault, so `prefault_refusal` does not apply.
+- **The down flag is unchanged.** A refused `proc` region still makes `observe` return REGION_MISSING; `refused_errno()` only tells it apart. Test: `RegionsRefused.ARefusedProcRegionIsDownAndCounted` checks that processes whose regions are refused stay down with no change, count 2 in the report and the tag, and come up with the count back at 0 once the regions can be mapped.
+- **The driver end to end:** `scada-driver-refused-root-test`, label `root` (the lead's request: a refusal across the process boundary, made by permission, not by a descriptor limit). The driver runs as user 65533 in the database's group (`DriverProcess::run_driver_as`, through scada-test-as-user). The requester's command queue is made 0600, so the driver's `open` fails with EACCES. Expected: `regions_refused` ≥ 1 and the record `driver-regions-refused`; then mode 0640 and `regions_refused` 0. With the chmod left out the test fails. It passed 10 runs in a row in 2.2 s each.
+- **The region by name** (the SCADA review of PR 355; the lead's ruling). tagd's record and `RegionRefusal` give REGION (the file name, such as `proc.io`) and PROCESS from the header. A driver's record gives them where the driver can tell: a `proc` region by its process (`scada_proc_status`), an owner's regions through `scada_owner_info`, and a queue it opened, by the id `scada_queue_stats` gave it then. Only a queue it did not open keeps its number, with REGION and PROCESS empty. A call that names every region, `scada_region_name`, is #357, a later TD minor addition.
+- **Not counted:** the keeper's one-time read of a queue's `write_seq` when it removes a retired generation (`queue_pair`). Its refusal already shows as an unknown count in `records left unconsumed`.
+
+Reason: the owner's ruling. A refusal reads as down, so a process that cannot map a region must say so, or a resource limit looks like a dead peer. Both tags are written on change only, as the other counters of 11.1 are, so a steady state adds no change entries.
+
+- **The upgrade path** (the SCADA review of PR 355; the product owner's ruling of 2026-12-09, option A on #308).
+  - Problem: a driver refuses a tag set without its tag (D-146), and nothing committed the active tree again after an upgrade. A manual commit is refused as "nothing to commit", since `config_id` covers the tree's bytes alone (commit.cpp, `not_the_active_tree`; shown by test before this change). The expanded-format commit fires only on a new `format_version`.
+  - The fix: a third automatic commit in `scada-conf --observe` step 3, for changed generated tags. The active tree is copied to `rechecked.tmp/` and validated by this build through the validation child, into a private directory with no stage 7 (`validate_only_in_child`). The tags of the tag set it makes are compared with the stored `tag-set.json`'s by name, owner, type and flags.
+  - A difference commits from `rechecked.tmp/` with origin `generated` and comment "generated tags changed", after a NOTICE naming the counts and the first names. It joins a uid or format change in one commit.
+  - Refusals keep status 4 (the lead: no new exit status, so `RestartPreventExitStatus=` is unchanged). The refusal gets its own ERROR `MESSAGE_ID` (`4cb197dc…`) when the tags were the only reason. So does an active tree this build refuses when looked at, which is the update's fault.
+- **Only after a change of the validator.** Validating at every start was measured too costly, through the child in release on this container: 9.0 s for 65,536 written points, 6.7 s for 1,000,000 tags, 60 s for the most accepted text, and 87–89 s with every budget at once. `scada-conf-observe` is a oneshot wanted by `multi-user.target`, which is ordered after it, so that time would fall inside boot completion.
+  - So each version records the validation child's file identity in `versions/<n>/validator`: device, inode, size and modification time in ns, a record of its own, format 1. Step 3 validates only when the installed validator's identity differs, or there is no record (a version made before 0.21) or an unreadable one. A validator that cannot be looked at is not compared (WARNING). A commit reads the identity before it validates and records that one, so a validator replaced during the validation differs from the record, and the next start validates again.
+  - Why not `meta.json`: its decoder is sequential, so a new key needs format 2, which a build before 0.21 refuses. That breaks CS 13.2's "a rolled-back build is never locked out". A build before 0.21 reads a version's files by name, and checks exact names only on the `<n>.tmp` it writes itself, so it ignores the new file.
+  - Why not D-212's hash: `conf::executable_build` is SHA-256 of the whole executable, about 3.5 s for the 46 MB unoptimised `scada-conf` in the dev build, at every commit and start. The test suites of the dev build ran out of their time limits with it.
+  - Why the identity is safe (the lead's ruling): any reinstall, update or restore to another unit replaces the file and changes it. A false "different" costs one validation. A false "same" needs an in-place rewrite that keeps inode, size and modification time. It can only leave the old situation, drivers refusing to start with a clear error, which is visible and safe, not silent.
+- **The first start after a software update** pays the validation once: 9 s at the point limit, about 90 s for the largest accepted tree. The product owner ruled that start outside reference 15.2's 60 s target; the target stays binding for every other start. The unit's ordering and `TimeoutStartSec=1060s` are unchanged.
+- **Tests** (libs/scada-confctl/tests/validate_process_test.cpp, BootProcess):
+  - an upgrade that adds generated tags commits again, origin `generated`;
+  - an unchanged start commits nothing;
+  - an unchanged validator does no validation (the validator made not executable, status 0);
+  - a changed modification time, then a changed size, validates again, and the same identity does not;
+  - an unreadable record validates again;
+  - a validator replaced during the commit (after its validation, before the record is written) validates again at the next start;
+  - the refused commit for generated tags has its own record and status 4;
+  - an active tree this build refuses is status 4;
+  - a version with its validator record keeps `meta.json` format 1, read by `read_meta`;
+  - the record's pinned form (libs/scada-confstore/tests/records_test.cpp), and the fuzz target `validator_fuzz`: what the reader accepts is written and read back equal.
+
+  Mutants killed: detection off; the shared refusal ID; validation at every start.
+
+Consequences:
+- Every tag set gains one tag per process, so every `config_hash` changes. The first start after the upgrade commits the active tree again (origin `generated`), and the drivers start once that generation change is applied, with no manual step (migration notes of CS 0.21 and DI 0.17).
+- `tests/integration/driver_fixture.h` lists the 8th process signal.
+- The corpus and the tag-set tests of scada-conf count the new tags.
+- Follow-up, the validator identity: it assumes a root file system on a block device, as reference 4.4's read-only root is. On an overlayfs, tmpfs or initramfs root, `st_dev` and `st_ino` can change at each boot. Then every start would validate again, up to about 90 s, past reference 15.2's 60 s target. If such a root is ever supported, the record must change to a content identity, such as the executable's ELF build-id.
+
 ## D-272: The fail-safe table in the scan cycle, and fail-safe write budgets (#287, slice c2)
 Date: 2026-12-08
 Phase / issue: 2, #287 (slice 287-c2); follows D-252, D-253 and D-265
@@ -7527,6 +7580,139 @@ Shown on this change's own runs (PR #356, head 67961801):
 3. A failed `events`, run 48178128213, dispatched on a scratch branch whose `events` step exits 1 (never merged; this session cannot delete branches, so it waits for a person to delete it): `check` and `perf` ran and failed, while every other job was skipped.
 
 Consequences: a run cancelled by a newer push still fails the aggregates of the older commit whenever its `events` had finished, since only a cancelled `events` skips them. That commit is superseded, and its own code run decides nothing. The README's "Pipeline" section states the rule.
+
+## D-268: The memory gate's runs against scada-drv-modbus, and its one-arena change-to-change gate (#105, slice e-2b)
+
+Date: 2026-12-09
+Phase / issue: 2, #105 (slice e-2b; the owner's ruling of 2026-12-09 on #105, "move with the recommendations")
+Status: approved by the product owner on 2026-12-09 (#105), on the lead's and the systems reviewer's recommendation.
+
+Context: D-255 and D-257 left the memory gate's runs against the real Modbus driver to slice e-2. Run against scada-drv-modbus, nine of the ten gates passed at their limits. The one-arena change-to-change gate of D-263 (`FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst`: after the first change, VmPeak and the heap must not grow, VmHWM at most +1,024 KiB) failed 3 of 6 runs, each by one step of 128 KiB of heap and VmPeak at a later change. Over 15 changes, 4 runs showed at most one such step each, at a random change (8, 11; none in two runs), then none for up to 7 more changes; scada-drv-test stayed flat in 7 runs. ModbusProtocol keeps no state across loads; a `strace -k` of `brk` showed no rise past the earlier break after the first change. The step is the C library's top pad (M_TOP_PAD, 128 KiB), taken once when the single arena's larger heap (the Modbus compiled data, about 14 MiB more than scada-drv-test's) is placed differently by thread timing: the brk placement D-263 describes, not a leak.
+
+Decision:
+- **The runs.** `compile_memory_perf_test` runs against the driver that SCADA_MEMORY_DRIVER_PROCESS names (`drv-test` by default). For `drv-modbus` the generated trees give each channel a `host` and a `port` (CS A.1) instead of scada-drv-test's endpoints: 127.0.0.1 and a port the test process holds bound and never listens on, so every connect is refused at once and no program on the machine is reached (the C++ review of PR 362), the tag set and the expanded file are the process `drv-modbus`'s, and the commands are scada-drv-modbus and scada-drv-modbus-counted (D-257). Ten gates run so, one CTest test each (`scada-drv-modbus-memory-perf-test.<gate>`, label perf, in perf share 2 of D-270 with the targets they run): the six generation-change gates and four reload gates of D-213, D-222, D-240, D-261 and D-263, at their limits. Not run so: the reload bound's derivation (the reference tree, which has no `host`, and a scada-drv-test option) and the pinned-block hook of scada-drv-test.
+- **The one-arena gate for scada-drv-modbus** (the owner's ruling): 15 changes, VmPeak and the heap at most 128 KiB above the first change's in all, VmHWM within +1 MiB as before. A leak at each change passes the allowance within a few changes; one placement step does not. The gate catches a leak of about 9 KiB per change or more (128 KiB over the 14 later changes); a smaller one is left to the 7-day soak of phase 10 (reference 18.2). "Heap" is the size of the `[heap]` mapping, how far the program break reaches, not the memory in use. For scada-drv-test the gate is unchanged: 5 changes, VmPeak and the heap exactly as after the first.
+- **The heap's growth pinned** (the systems review of PR 362): one heap extension is the C library's top pad, 128 KiB by default, plus the request rounded up to pages, so a single step could exceed the allowance (132 KiB at change 6 in one review run). The drivers' drop-in `scada-drv-.service.d/environment.conf` (D-263) therefore also sets `MALLOC_TOP_PAD_=65536`, `MALLOC_MMAP_THRESHOLD_=65536` and `MALLOC_TRIM_THRESHOLD_=131072`: a step is at most 64 KiB of pad and a block under 64 KiB, larger blocks are mappings of their own, and the fixed thresholds turn off the dynamic ones, which move with the blocks freed. The one-arena gate reads its environment from that file, so it runs the drivers as their units do; the layout check holds the file's four lines. The gate stops at once when the file cannot be read, assigns nothing, or holds a line that is not one assignment NAME=VALUE without quotes or white space (`DeployedDriverEnvironment.*`). scada-drv-test's one-arena gate is so measured under the whole deployed allocator environment too, its exact limits unchanged (5 changes, VmPeak and the heap equal to the first change's). Only the one-arena gates measure the drivers under the deployed allocator environment; the others keep the default arenas. Under that environment the worst tree's check that VmPeak after the change is at most VmPeak after the start fails by 72 to 116 KiB, as it did with one arena alone (D-263); #365 tracks it. Evidence (perf build, x86-64, 2026-12-09, under load: four busy loops and a parallel build): the Modbus one-arena gate passed 10 of 10 runs of 15 changes, VmPeak flat after change 1 in every run and the heap at most 72 KiB above change 1 (one run; the other nine flat), VmPeak about 635,750 KiB and the heap about 119,350 KiB, as before the pin. Every gate of both drivers run once more with the drop-in's whole environment: the budgets do not move (VmHWM after a damaged version and its fix 550,188 KiB for the Modbus worst tree against 550,324 KiB; scada-drv-test's reloads within 7 MiB lower), and the gates that run with the default arenas fail with it as they fail with one arena alone (the worst and strings trees up to 140 KiB of VmPeak above the start; the converting tree up to 252 KiB of VmPeak and 32 KiB of heap from change 1 to 5): the effect of one arena that D-263 records, not of the pin, which is why those gates keep the default arenas.
+- `later_changes_add_nothing` takes the allowance; 0 keeps its exact check. It first requires every sample of every change to have been read (VmPeak, VmHWM and heap above 0), since a failed read would pass a bound.
+
+Consequences: every other gate holds scada-drv-modbus at the limits scada-drv-test is held to. The committed run's figures (perf build, x86-64, 2026-12-09): VmHWM after a damaged version and its fix 550,324 KiB for the worst tree, 158,364 KiB for the converting tree, 559,872 KiB for the strings tree and 585,168 KiB for the string channels tree, all under the gates' 660 MiB and the unit's `MemoryMax=768M` (D-257); after a reload at most 550,312 KiB. The one-arena gate passed 6 of 6 runs of 15 changes, the run in the log with no step at all (VmPeak 635,592 KiB, heap 119,276 KiB from change 1 to 15); scada-drv-test's exact five-changes gate passed 3 of 3 runs.
+
+## D-274: The stop step, R-22's end for local outputs, and the journal to the log (#287, slice d2)
+
+Date: 2026-12-09
+Phase / issue: 2, #287 (slice 287-d2); follows D-254 (slice d1), D-253 and D-272
+Status: plan approved by the SCADA review with conditions C, D and E (the lead's message of 2026-12-09). Review by a person: fail-safe output behaviour, shutdown and restart behaviour, and command handling (R-22). Never merges before slice d1 (D-254).
+
+Context: DI 13.4 gives `scada-io` a stop step, `scada-io-safe`, which the service manager runs after every stop: it reads the current generation's expanded file, or the active version's when there is no generation, writes each output's `on_shutdown` and releases the lines. R-22 (8.13 interim) refused commands to every output whose fail-safe actions were not carried out; d1 and D-272 now carry them out for local outputs. The journal of 8.13.5 goes to the log until phase 5 posts it to the events queue (#287). The executable, its unit and its install are #107's.
+
+Decision:
+- **The stop step** (`run_stop_step`, `src/stop_step.{h,cpp}`; 13.4):
+  - For each channel that runs (enabled, `not_run` empty): every output's `at_start` is set to `hold` for the open, so that no line changes on the way; `open_channel`; one `set_safe_state` with each output's `on_shutdown` order (`safe` or `release`), taken from the one fail-safe table through `fail_safe_raw`, which the scan engine uses too (13.5: "never other values"); `close_channel`. `hold` writes nothing.
+  - Not written, each logged as not carried out (`io-safe-not-carried-out`): an output its backend holds (W1), and an output whose target has `write_limits` (C): the budget `scada-io` kept ended with it, so a write here could pass the day's limit. On a controller that meets 13.4's keep-last-level requirement, every other local output ends a crash at its safe level, written by the stop step; a limited output keeps the level it had before the crash, which may be a running level. That is the crash-path gap the PR names. Skipping limited outputs is interim: skip and log, pending CS 0.22 (D-275), which forbids write limits on local outputs (the owner's ruling of 2026-12-09 on #287; the SCADA review of PR 361).
+  - A channel that does not open is logged (`io-safe-channel`, STATE `failed` or `absent`) and closed only if the backend set a state (below).
+  - After a good open the channel is closed on every exit by a guard (13.5), and everything the writes need is allocated before the open, so nothing after it can fail for memory; the test HAL cannot inject an allocation failure there, and none is left to inject (the systems review of PR 361). A write answered other than OK is logged at ERROR (`io-safe-write-failed`).
+  - The bound is 5 s (13.4): no channel is begun after it, and each one not begun is logged (STATE `bound_passed`). No channel: nothing is done.
+- **Its file** (`stop_step_load`):
+  - `look_at_generation` opens an observer (TD 11.4) and reads the generation's `config_hash`. ENOENT is "no generation" only when `current` itself is absent from the base directory (lstat; a missing base directory included). The tag library answers ENOENT for a generation directory or header that is gone too, so ENOENT with `current` present is DAMAGED, case `damaged`, and loads nothing (the SCADA review of PR 361; `StopStepLoad.ACurrentNamingAGoneGenerationIsDamagedNotNoGeneration`).
+  - A generation found: its file through `load_generation`, compiled with the HAL. No generation: the active version's through `hold_active_file` and `load_held`, the look and the hold made against one open of the version, so that `active` moving in between cannot mix two versions (the systems review of PR 361); an active version with no file of the process is no channel (13.4 "exits 0").
+  - Any other failure of the look (a generation not running, retiring, refused permissions or layout), and any load of the generation's file that is not LOADED, loads nothing. The active version is never put in the generation's place: it may be another configuration whose lines differ, so its safe values could drive the wrong line, while a step that does nothing leaves the lines as the stop left them, which 13.4's crash safety already puts on the hardware. `STEP_FALLS_BACK_ON_A_REFUSED_LOOK` holds that choice in one place. The lead ruled so on 2026-12-09: driving a line with another configuration's safe values is the worse error, and 13.4 already puts crash safety on the hardware.
+  - `log_step_load` makes nothing loaded one ERROR record, `io-safe-not-loaded`, saying no output's safe state was applied, with CASE (`observe_refused`, `damaged`, `no_match`, `refused`, `unreadable`, `active_unreadable`) and REASON, so that the operator knows which case it was (the lead's ruling); a choice made is one NOTICE, `io-safe-loaded`, with SOURCE.
+  - `compile_file`, `load_generation` and `load_held` take a HAL as well as a protocol, through one generic path.
+- **R-22 for local outputs** (D): `commands_held_by_r22` holds a local output (`CompiledOutput::local`, set only by the HAL compile) only for a `refresh` (8.12 is not carried out) or an action not compiled (fail closed). Still refused at check 3: an output its backend holds (W1), and every remote output whose `on_shutdown` or `on_generation_change` is not `hold`. The start log's `driver-output-held` names only those rules for a local output; PR 358 already dropped "on_control_loss not acted on" for local outputs.
+- **A state set with a failed open** (the systems review of PR 360): a backend that answers FAILED or ABSENT with its state set breaks 13.5's strong guarantee. The channel opener and the stop step call `close_channel` on such a state all the same, so that no line descriptor leaks, and keep nothing (`ScanOpenTest.AStateSetWithAFailedOpenIsClosedAndNotKept`, `StopStepTest.AStateSetWithAFailedOpenIsClosedAndNotWritten`).
+- **The journal to the log** (`FailSafeLog`, `src/fail_safe_log.{h,cpp}`; 8.13.5): the main thread drains the journal at each tick and once more after `LocalStop::finish`. Each record is one `io-failsafe` log record: OUTPUT, EVENT (`state`, `first_write`, `not_applied`), CONDITION, FROM and TO for a state change, CONTROL for control lost, and the record's monotonic time. A change to FAILED is ERROR, PENDING and NOT_APPLIED WARNING, the rest NOTICE. A growth of `safe_unjournalled` is one `io-failsafe-unjournalled` record with the total; each channel's HAL disagreement (D-272) is logged once when it starts and once when it ends (`io-hal-disagrees`).
+
+For #107:
+- `scada-io-safe` calls `look_at_generation`, `stop_step_load`, `log_step_load` and `run_stop_step`, exits 0 for no file, and its unit runs it after every stop of `scada-io` (13.4), with its own 5 s bound.
+- The orderly stop, the stop step and this R-22 end ship together (D-254, Q2).
+- The install documentation names 13.4's deployment requirement (D-254).
+
+Consequences:
+- Tests: `StopStepTest` (10: safe written and hold left alone, every line opened as hold, release, a held output and a limited output skipped and logged, a refused write, a channel that does not open, no channel and a disabled channel, the bound, the load's record and its CASE), test 38's framework rows for the stop step; `StopStepLoad` (8, one per branch of the choice: the active version with no generation, the generation's own version, no file, no match and a refused look with no other version standing in, a damaged and a refused generation file, `current` naming a generation that is gone, another I/O failure of the look (ENOTDIR, REFUSED with no fallback; the C++ review of PR 361), no base directory); `FailSafeLogTest` (4: each journal record logged once, FAILED, lost records once per growth, a disagreement's start and end); `CommandCheck.Check3R22TakesCommandsOnALocalOutputWhoseActionsAreCarried`, `.Check3R22StillRefusesALocalOutputWithRefreshOrNoData`; `StartLog.ALocalOutputIsHeldOnlyForRefreshOrAnActionNotCompiled`.
+- Mutants: 21 changes to the stop step, its choice of file, the journal's log, the defensive close and the R-22 lift; each fails a test. Two survived at first, the not-loaded record at NOTICE and a change to FAILED below ERROR; the test sinks now write each record's level and the tests ask for ERROR.
+- The expanded-file fixture of the load tests now places each authority entry in the tree's file, as `scada-conf` does, so that a tree with outputs can be written.
+
+## D-278: A read answered DEVICE_INVALID as a whole writes its points BAD (#364, part 1)
+
+Date: 2026-12-09
+Phase / issue: 2, #364 (W2, part 1); found by #105's Modbus process tests against scada-modbus-sim (slice e-2a-1)
+Status: accepted by the lead (a defect against DI 2.2 and annex A; no ruling needed)
+
+Context: DI 2.2 gives `decode` the read result `DEVICE_INVALID`, "the device answered that it cannot serve the values now (5.2, 4)", and annex A maps Modbus exception 04 and the codes it does not name to it: "`DEVICE_INVALID`, BAD". The engine built ABSENT samples for a whole-request `ABSENT`, but treated a whole-request `DEVICE_INVALID` as `SAMPLES` with an empty sink: nothing was written. A point read before kept its GOOD value and went STALE at `max_age`; scada-drv-modbus against the simulator's `exception 8` read GOOD with STALE. The framework's row 4 covered only `DEVICE_INVALID` samples that a protocol delivers per point.
+
+Decision:
+- `ChannelEngine::invalid_answer` replaces the sink with one `DEVICE_INVALID` sample per point of the request, as the ABSENT path does, on a poll and on a whole poll cycle read as a probe (published as a poll). Each is BAD with no flags of a mapping (the sample's default mark), without COMM_FAIL, and counted in `sys.dev.<device>.invalid`; the answer is an answer, so nothing is demoted and the device stays RUNNING.
+- Tests: `ChannelEngine.AWholeAnswerDeviceInvalidWritesEveryPointBadNotCommFail` (fails without the fix: no write, the point GOOD, `invalid` 0), on the loopback's new fault `DEVICE_INVALID`; `DriverProcess.AWholeAnswerDeviceInvalidIsBadWithoutCommFail`, on scada-driver-test-sim's new option `--device-invalid UNIT`. The Modbus process tests for exceptions 04 and 08 follow in #105 once this is on main.
+- Part 2, the state `REFUSING` (a full poll period of exception 04, its probes and its recovery through INITIALISING), is the owner's ruling on #364 and comes as DI 0.19 in a separate pull request (person review).
+
+Consequences: a device that reports its values invalid as a whole shows BAD at once instead of a stale GOOD value. No contract text changes: the behaviour is the one DI 2.2 and annex A state.
+
+## D-280: The fuzz build makes only the fuzz targets (#367)
+Date: 2026-12-09
+Phase / issue: 2, #367; follows D-270
+Status: accepted for review (the lead's approval of the #367 plan)
+
+Context: the `fuzz` job reached its `timeout-minutes: 30` and was cancelled on main at 942ab38f and on PR 366. Step times of the last main runs:
+
+| Run | Build | Fuzz every target |
+|---|---|---|
+| 48124585619 | 1148 s | 552 s |
+| 48143297843 | 1191 s | 552 s |
+| 48167921103 | 719 s | 552 s |
+| 48192869237 | 879 s | 552 s |
+| 48214738609 | 675 s | 552 s |
+| 48232880506 | 702 s | 551 s |
+| 48248993262 | 1028 s | 551 s |
+| 48257815269 | 777 s | 551 s |
+| 48261208334 (942ab38f) | 1231 s | cancelled at 552 s |
+
+The fuzz run is fixed by design: 34 targets of 60 s each (plus start-up), four at a time on the four processors. The build was the whole tree, 597 compile units with AddressSanitizer, UndefinedBehaviorSanitizer and the fuzzer's coverage instrumentation, though the job runs only the 34 tests labelled `fuzz`.
+
+Measured on a four-processor machine with the same Clang 18.1 and the `fuzz` preset, from an empty build directory:
+- the whole tree: 597 units, 811 s;
+- only the fuzz targets: 216 units, 221 s (27%), and 166 s in a second run.
+
+At 27%, the builds of the table take 180–330 s, so the job needs about 12–15 min against its 30.
+
+Decision:
+- **`scada-fuzz-targets`:** `scada_add_fuzz_target` adds each fuzz target to it, and `scada_fuzz_targets()` creates it once, after every directory. It builds the fuzz targets and the libraries they link, nothing else.
+- **The `fuzz` build preset builds only that target** (`"targets"`), so `cmake --build --preset fuzz` makes the same thing for a developer and for the pipeline. The `fuzz` build has no other test; `ctest --preset fuzz` runs the label `fuzz` as before.
+- **The check fails closed:** each `fuzz` test names its executable in `REQUIRED_FILES`. After the build and before the run, the job runs `tools/check/fuzz_targets.py verify --build-dir build/fuzz`. It fails the job if any of these holds:
+  - no test is labelled `fuzz`;
+  - a `fuzz` test names no executable, or more than one;
+  - the executable is missing or cannot be run, with the message that it was not built and the question whether it depends on `scada-fuzz-targets`.
+  Its self-test is `scada-check-fuzz-targets-test`, on made-up lists.
+
+Coverage: the fuzz run is unchanged. The same 34 tests run, each for `SCADA_FUZZ_SECONDS` (60 s), with the same corpora, test timeout and job limit.
+
+What is lost: the `fuzz` job was the pipeline's only build of the whole tree with Clang. Both sanitizer jobs and every build-and-test job use GCC 13.3, as their CI logs show ("The CXX compiler identification is GNU 13.3.0"). From now on, the remaining Clang coverage is:
+- the 216 units of the fuzz targets, compiled with Clang and `-Werror`;
+- clang-tidy, which runs Clang's front end with the project's flags on every unit the `check` job selects, with `--warnings-as-errors=*`, so Clang's compiler warnings on changed code still fail it.
+A Clang-only warning in a unit that neither covers is no longer caught.
+
+Reason: the lead's approval of the plan on #367. The build was the part that varied (675–1231 s) and grew; building only what the job runs removes three quarters of it. Raising the limit or shortening the time per target would have hidden the growth or weakened the fuzzing.
+
+Consequences:
+- Each new fuzz target adds about 15 s to the fuzz step (61 s on one of four processors). About 60 more targets fit before the job nears its limit again. Then the next step is shares, as for perf (D-270).
+- A fuzz target must be made with `scada_add_fuzz_target`, or the `fuzz` build does not make it. A hand-registered `fuzz` test without `REQUIRED_FILES` fails `verify`.
+- The job's own times from this pull request's run are in the pull request.
+
+## D-281: The Modbus conformance index and its process tests against the simulator (#105, slice e-2a-1)
+
+Date: 2026-12-09
+Phase / issue: 2, #105 (slice e-2a-1); follows D-231, D-236 and D-243
+Status: accepted by the lead (the e-2a plan of 2026-12-09: two pull requests, the row mapping below)
+
+Context: DI 15 asks each phase 2 driver to pass the conformance tests against its simulator, with the tests of its own issue. Its 46 tests split into those that depend on the protocol or its wire and those the framework runs with its test protocol (#104). The Modbus writes are #105's slice f, Modbus RTU framing is #106.
+
+Decision:
+- **The index.** `libs/scada-drv-modbus/conformance.md`, in the format of the framework's (D-231): one row per DI 15 test, `covered`, `partial` (naming its gaps) or `elsewhere` (naming an issue, slice or phase). `scada-drv-modbus-conformance-index` (unit) runs the framework's checker on it, which now takes `INDEX_NAME` for its closing line; the checker is shared, not copied, so both indexes fail alike on a missing row, an extra or doubled row, an unknown status, or a test name that does not exist.
+- **The row mapping.** A test the framework runs alone (threads, stall, allocation, sample processing, scheduling order, `max_age`, identity, traces, reload rows, system tags, fail-safe, `keep_last`) is `elsewhere` #104, pointing to the framework's index; the write tests (21 to 28, 36, 41, 43, 46) are `elsewhere` #105 slice f, every Modbus output being held until then (D-257, D-258); `rtu_over_tcp` framing (42) is #106; phase 5's are phase 5. A protocol test not yet run against the simulator is `elsewhere` #105 slice e-2a-2 until that slice lands and the row names its tests.
+- **The process tests.** The suite `ModbusConformance` of `scada-drv-modbus-process-integration-test` (one CTest test per suite, beside `ModbusProcess`) runs scada-drv-modbus against scada-tagd and scada-modbus-sim, driven through the simulator's control socket, never by the driver: the read functions 1 to 4; exceptions 01 and 03 (ABSENT), 02 (the split form once, test 11), 04 and 08 (DEVICE_INVALID, BAD without COMM_FAIL, D-278), 06 (busy never demotes) and 0A/0B (that unit demoted alone, the connection kept, test 19); demotion, probes at least `backoff` apart and recovery, and time-outs within `startup_grace` (test 15); a lost connection, refused connections and the reconnect (test 16). Timing is asserted by lower bounds from the simulator's own request times, never by upper bounds; every wait is on a condition with a time limit.
+- **Shared test code.** The process fixture moves to `tests/integration/drv_modbus_fixture.h`. The simulator's control client becomes `scada::test::LineClient` in `tests/support` (a line protocol on a Unix socket), used by these tests and by the simulator's own process test.
+- `ModbusProcess::sim_out()` reads the simulator's output pipe before returning it. It was `const` and returned only what had been read, so `ACommandToAModbusOutputIsRefusedUntilTheWriteSlice`'s count of write requests saw nothing; it counts what was sent now.
+
+Consequences: the Modbus driver's conformance against DI 15 is visible row by row, and the index cannot claim a test that does not exist. Found on the way: the framework's whole-answer DEVICE_INVALID (fixed by #364 part 1, D-278) and REFUSING (#364 part 2).
 
 ## D-275: No write limit on local I/O (#287, CS 0.22)
 

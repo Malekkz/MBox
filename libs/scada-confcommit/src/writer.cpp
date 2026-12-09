@@ -1305,6 +1305,9 @@ Status check_prepared(int version, const PreparedCommit& request,
     if (!request.processes.empty()) {
         top.emplace_back(confstore::EXPANDED_DIR);
     }
+    if (request.validator) {
+        top.emplace_back(confstore::VALIDATOR_FILE);
+    }
     std::sort(top.begin(), top.end());
     if (const Status status = expect_names(version, top); !status.ok()) {
         return status;
@@ -1317,6 +1320,13 @@ Status check_prepared(int version, const PreparedCommit& request,
     for (const std::string_view name :
          {confstore::TAG_SET_FILE, confstore::TAG_SET_NAMES_FILE}) {
         if (const Status status = check_file(version, std::string(name), check);
+            !status.ok()) {
+            return status;
+        }
+    }
+    if (request.validator) {
+        if (const Status status = check_file(
+                version, std::string(confstore::VALIDATOR_FILE), check);
             !status.ok()) {
             return status;
         }

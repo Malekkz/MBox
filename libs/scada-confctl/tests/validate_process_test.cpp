@@ -32,6 +32,8 @@
 #include "scada/confstore/lock.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
+#include "scada/tag/tag_set.h"
+#include "scada/tag/tag_set_json.h"
 #include "scada/test/child_process.h"
 
 #include <fcntl.h>
@@ -813,6 +815,65 @@ protected:
         return run_observe(context(), log_.value());
     }
 
+    // Version 1 as a build before 0.21 made it: no `validator` (D-271).
+    void forget_validator() {
+        const fs::path path = store() / "versions" / "1" / "validator";
+        ASSERT_TRUE(fs::is_regular_file(path));
+        fs::remove(path);
+    }
+
+    // Whether version `version` records its validator (D-271).
+    [[nodiscard]] bool records_validator(int version) const {
+        return fs::is_regular_file(store() / "versions" /
+                                   std::to_string(version) / "validator");
+    }
+
+    // Removes from version 1's stored tag set every tag whose name ends
+    // with `suffix`, as a build that did not generate them wrote it;
+    // returns how many.
+    std::size_t drop_stored_tags(std::string_view suffix) {
+        const fs::path path = store() / "versions" / "1" / "tag-set.json";
+        std::string detail;
+        Result<tag::TagSet> set =
+            tag::parse_tag_set_json(tree_text(path), detail);
+        if (!set.ok()) {
+            ADD_FAILURE() << detail;
+            return 0;
+        }
+        const std::size_t before = set.value().tags.size();
+        std::erase_if(set.value().tags,
+                      [suffix](const tag::TagDefinition& tag) {
+                          return tag.name.ends_with(suffix);
+                      });
+        const Result<std::string> text =
+            tag::write_tag_set_json(set.value(), detail);
+        if (!text.ok()) {
+            ADD_FAILURE() << detail;
+            return 0;
+        }
+        fs::permissions(path, fs::perms::owner_write, fs::perm_options::add);
+        std::ofstream(path, std::ios::trunc | std::ios::binary) << text.value();
+        return before - set.value().tags.size();
+    }
+
+    // How many tags of version `version`'s stored tag set end with
+    // `suffix`.
+    std::size_t stored_tags_ending(int version, std::string_view suffix) {
+        const fs::path path =
+            store() / "versions" / std::to_string(version) / "tag-set.json";
+        std::string detail;
+        const Result<tag::TagSet> set =
+            tag::parse_tag_set_json(tree_text(path), detail);
+        if (!set.ok()) {
+            ADD_FAILURE() << detail;
+            return 0;
+        }
+        return static_cast<std::size_t>(std::ranges::count_if(
+            set.value().tags, [suffix](const tag::TagDefinition& tag) {
+                return tag.name.ends_with(suffix);
+            }));
+    }
+
     // The messages logged with `message_id`, after a flush.
     [[nodiscard]] std::vector<std::string> logged_with(
         std::string_view message_id) {
@@ -1047,6 +1108,194 @@ TEST_F(BootProcess, AChangedFormatCommitsTheActiveTreeAgain) {
     ASSERT_TRUE(entry.has_value());
     EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).origin,
               confstore::Origin::FORMAT);
+}
+
+// An upgrade whose build generates tags the stored tag set lacks (#308,
+// D-271: `regions_refused`) commits the active tree again at the first
+// start, with origin `generated`: no manual edit, which a manual commit
+// could not make (`config_id` covers the tree's bytes alone). Version 1's
+// stored tag set is made as an older build left it.
+TEST_F(BootProcess, AnUpgradeThatAddsGeneratedTagsCommitsTheActiveTreeAgain) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    forget_validator();
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().meta.comment, "generated tags changed");
+    EXPECT_TRUE(records_validator(2));
+    const std::optional<confstore::StartedEntry> entry = started(2);
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).origin,
+              confstore::Origin::GENERATED);
+    EXPECT_GT(stored_tags_ending(2, ".regions_refused"), 0U);
+    EXPECT_EQ(logged_with(MESSAGE_AUTOMATIC_COMMIT).size(), 1U);
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+}
+
+// The validator's record is a file of its own (D-271): `meta.json` of a
+// version made with it is format 1, which the meta reader of a build from
+// before 0.21 reads, and the file is the record its reader takes. A build
+// before 0.21 opens a version's files by name and checks exact names only
+// on the `<n>.tmp` it writes itself, so it is never locked out (13.2).
+TEST_F(BootProcess, AVersionWithItsValidatorKeepsMetaFormatOne) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    const fs::path version = store() / "versions" / "1";
+    const std::string meta = tree_text(version / "meta.json");
+    EXPECT_NE(meta.find(R"("format_version":"1")"), std::string::npos) << meta;
+    EXPECT_EQ(meta.find("validator"), std::string::npos) << meta;
+    EXPECT_TRUE(confstore::read_meta(meta).ok());
+    const Result<confstore::ValidatorIdentity> identity =
+        confstore::read_validator(tree_text(version / "validator"));
+    ASSERT_TRUE(identity.ok());
+    EXPECT_GT(identity.value().size, 0U);
+}
+
+// An ordinary start, whose validator is the one that validated the active
+// version, does not validate it again (D-271): the validator is made not
+// executable, so a launch would fail the step, and the stored tag set lacks
+// tags, so a validation would commit. Nothing is committed, and the status
+// is 0.
+TEST_F(BootProcess, AnUnchangedValidatorDoesNoValidation) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    ASSERT_TRUE(records_validator(1));
+    ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    fs::permissions(
+        context().validation_executable,
+        fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read);
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+}
+
+// The validator's identity changed, as an update replaces it: by its
+// modification time, then by its size. Each start after such a change
+// validates again, which commits for the tags the stored tag set lacks; a
+// start with the same identity after that does not (D-271).
+TEST_F(BootProcess, AChangedValidatorIdentityValidatesAgain) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    const fs::path validator = context().validation_executable;
+    fs::last_write_time(
+        validator, fs::last_write_time(validator) + std::chrono::seconds(1));
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().meta.comment, "generated tags changed");
+    EXPECT_TRUE(records_validator(2));
+
+    // The same identity as version 2's: nothing again.
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+
+    // A byte more: another size, so a validation, which finds the tags
+    // version 2 holds and commits nothing.
+    std::ofstream(validator, std::ios::app | std::ios::binary) << '\n';
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_TRUE(logged_with(MESSAGE_GENERATED_REFUSED).empty());
+}
+
+// The record names the validator as it was before the commit validated
+// (D-271): one replaced after that, here during the question, differs from
+// the record, so the next start validates again and commits for the tags
+// the stored tag set lacks. Read when the record is written, it would name
+// the new file, and the start would trust tags the old one made.
+TEST_F(BootProcess, AValidatorReplacedDuringTheCommitValidatesAgain) {
+    const fs::path validator = context().validation_executable;
+    prompter().set_interactive(true);
+    prompter().answer("y");
+    prompter().on_ask([&validator] {
+        fs::last_write_time(validator, fs::last_write_time(validator) +
+                                           std::chrono::seconds(1));
+    });
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), false, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    ASSERT_TRUE(records_validator(1));
+    ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().meta.comment, "generated tags changed");
+}
+
+// A `validator` record that cannot be read counts as another validator
+// (D-271): the start validates and commits for the missing tags.
+TEST_F(BootProcess, AnUnreadableValidatorRecordValidatesAgain) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    const fs::path record = store() / "versions" / "1" / "validator";
+    fs::permissions(record, fs::perms::owner_write, fs::perm_options::add);
+    std::ofstream(record, std::ios::trunc | std::ios::binary) << "{}\n";
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().meta.comment, "generated tags changed");
+}
+
+// A start whose build makes the stored tag set again commits nothing, and
+// leaves no `rechecked.tmp/` (D-271).
+TEST_F(BootProcess, AnUnchangedStartCommitsNothing) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    EXPECT_TRUE(logged_with(MESSAGE_AUTOMATIC_COMMIT).empty());
+}
+
+// An active tree this build refuses, with nothing to commit for, is
+// status 4 with the record of D-271, and nothing moves: the update's fault,
+// which a person must look at. Version 1's stored tree is given a key no
+// schema has, as a build with another schema would see it.
+TEST_F(BootProcess, AnActiveTreeThisBuildRefusesIsStatusFour) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    const fs::path system = store() / "versions" / "1" / "tree" / "system.yaml";
+    ASSERT_TRUE(fs::is_regular_file(system));
+    fs::permissions(system, fs::perms::owner_write, fs::perm_options::add);
+    std::ofstream(system, std::ios::app) << "no_such_key: 1\n";
+    forget_validator();
+    EXPECT_EQ(observe(), BOOT_AUTOMATIC_REFUSED);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    EXPECT_EQ(logged_with(MESSAGE_GENERATED_REFUSED).size(), 1U);
+}
+
+// The automatic commit for changed generated tags refused (here stage 7:
+// the driver's checker is gone) is status 4, as the other automatic
+// commits, with a record of its own (D-271).
+TEST_F(BootProcess, ARefusedCommitForGeneratedTagsHasItsOwnRecord) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    forget_validator();
+    fs::remove(context().driver_dir / "scada-drv-modbus");
+    EXPECT_EQ(observe(), BOOT_AUTOMATIC_REFUSED);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    EXPECT_EQ(active().number, 1U);
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    EXPECT_EQ(logged_with(MESSAGE_GENERATED_REFUSED).size(), 1U);
+    EXPECT_TRUE(logged_with(MESSAGE_AUTOMATIC_REFUSED).empty());
 }
 
 // A refused automatic commit leaves active as it is: exit 4 (13.2), and
@@ -1650,6 +1899,31 @@ protected:
     [[nodiscard]] test::tagd::RunningTagd& tagd() { return tagd_.running(); }
     [[nodiscard]] RealTagd& real_tagd() { return tagd_; }
 
+    // `one` is the only version and still `active`; scada-tagd reports its
+    // config_id with state 1 from `gen-1` and changed no generation.
+    [[nodiscard]] ::testing::AssertionResult still_running(
+        const confstore::Version& one) {
+        const std::optional<std::uint64_t> one_id =
+            confcommit::config_id_tag(one.meta.config_id);
+        const confcommit::ProcessReading report = tagd_.report();
+        std::error_code error;
+        const std::string current =
+            fs::read_symlink(tagd_.base() / "current", error).string();
+        if (versions() != std::vector<std::string>{"1"} ||
+            active().meta.config_id != one.meta.config_id ||
+            !one_id.has_value() || report.config_id != one_id ||
+            report.config_state != confcommit::STATE_APPLIED ||
+            current != "gen-1" ||
+            tagd().child.err().find("generation changed") !=
+                std::string::npos) {
+            return ::testing::AssertionFailure()
+                   << "the running configuration changed; current " << current
+                   << "\n"
+                   << tagd().child.err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
 private:
     RealTagd tagd_;
 };
@@ -1743,6 +2017,62 @@ TEST_F(CommitWithTagd, ARollbackToTheEarlierTagSetRestoresItsGeneration) {
     std::error_code error;
     EXPECT_EQ(fs::read_symlink(real_tagd().base() / "current", error).string(),
               "gen-3");
+}
+
+// A system.yaml with an unknown key inside the `time:` mapping of line 2,
+// so that the column is not 1, and the place a diagnostic gives for it,
+// `system.yaml:<line>:<column>: error CF-201: `, taken from the text.
+struct MisplacedKey {
+    std::string text;
+    std::string place;
+};
+
+MisplacedKey unknown_key_in_system() {
+    MisplacedKey bad{.text = std::string(conf::SYSTEM), .place = {}};
+    constexpr std::string_view SYNC = "sync: { mode: none }";
+    const std::size_t sync_at = bad.text.find(SYNC);
+    if (sync_at == std::string::npos) {
+        return bad;  // the place stays empty: the test fails
+    }
+    bad.text.insert(sync_at + SYNC.size(), ", bogus_key: 1");
+    const std::size_t key = bad.text.find("bogus_key");
+    std::size_t line = 1;
+    std::size_t line_start = 0;
+    for (std::size_t i = 0; i < key; ++i) {
+        if (bad.text[i] == '\n') {
+            ++line;
+            line_start = i + 1;
+        }
+    }
+    bad.place = "system.yaml:" + std::to_string(line) + ":" +
+                std::to_string(key - line_start + 1) + ": error CF-201: ";
+    return bad;
+}
+
+// #102's acceptance, "invalid configuration is rejected with its file and
+// line, and the running configuration is unchanged", end to end with a
+// real scada-tagd: a tree with an unknown key on line 2, column 50 of
+// system.yaml, committed over a running version, is refused with that
+// place, commits nothing, and leaves `active`, scada-tagd's generation and
+// its report as they were.
+TEST_F(CommitWithTagd,
+       AnInvalidTreeIsRejectedWithItsFileAndLineAndChangesNothing) {
+    const conf::Files first{{"system.yaml", std::string(conf::SYSTEM)}};
+    ASSERT_EQ(stage_and_commit(first, true, "ana: first"), EXIT_OK) << said();
+    ASSERT_TRUE(test::tagd::receives(tagd().listener, "READY=1"));
+    const confstore::Version one = active();
+
+    const MisplacedKey bad = unknown_key_in_system();
+    ASSERT_EQ(bad.place, "system.yaml:2:50: error CF-201: ") << bad.text;
+    EXPECT_EQ(stage_and_commit({{"system.yaml", bad.text}}, true, "ana: bad"),
+              EXIT_FAILED)
+        << said();
+    EXPECT_NE(said().find(bad.place + "unknown key \"bogus_key\""),
+              std::string::npos)
+        << said();
+    EXPECT_NE(said().find("nothing was committed"), std::string::npos)
+        << said();
+    EXPECT_TRUE(still_running(one));
 }
 
 // A tag set the running scada-tagd refuses (it names another user for

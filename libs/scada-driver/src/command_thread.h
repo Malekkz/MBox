@@ -271,6 +271,20 @@ public:
         return core_->selections_ended(why);
     }
 
+    // The name of the queue `queue_id` if this thread opened it, or null,
+    // for the record of a refused region (D-271). Set while the queues are
+    // opened, before the thread starts, and never changed after: any
+    // thread.
+    [[nodiscard]] const std::string* queue_name(
+        std::uint16_t queue_id) const noexcept {
+        for (const auto& [id, name] : queue_names_) {
+            if (id == queue_id) {
+                return &name;
+            }
+        }
+        return nullptr;
+    }
+
     // Results lost (8.8). Any thread.
     [[nodiscard]] std::uint64_t answers_dropped() const noexcept {
         return current_.load(std::memory_order_acquire)->answers_dropped();
@@ -315,6 +329,11 @@ private:
     const Clock* clock_;
     std::vector<scada_queue*> requests_;  // one per source
     std::vector<scada_queue*> results_;   // one per source
+    // Records the id of `queue`, opened as `name`, for `queue_name`. May
+    // throw std::bad_alloc (`open` catches it).
+    void remember_queue(scada_queue* queue, const std::string& name);
+    // The id and name of each queue opened (`queue_name`).
+    std::vector<std::pair<std::uint16_t, std::string>> queue_names_;
     scada_waitset* waitset_ = nullptr;
     int waitset_fd_ = -1;  // the wait set's own; never closed here
     Fd outcome_fd_;

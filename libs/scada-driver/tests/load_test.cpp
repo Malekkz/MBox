@@ -18,7 +18,10 @@
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/zone_table.h"
+#include "scada/tag/scada_tag.h"
 #include "scada/test/temp_directory.h"
+#include "stop_step.h"
+#include "test_hal.h"
 #include "test_protocol.h"
 #include "tzif_builder.h"
 
@@ -41,6 +44,7 @@
 #include <vector>
 
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace scada::driver {
@@ -130,6 +134,13 @@ std::string expanded_text(std::string_view yaml, std::string_view config_id,
     }
     file->config_id = std::string(config_id);
     file->config_hash = std::string(config_hash);
+    // Each output's authority entry is placed where `scada-conf` found it;
+    // the fixture leaves the place empty.
+    for (conf::OutputAuthority& authority : file->authority) {
+        authority.at.file = file->tree.document.files().front();
+        authority.at.line = 1;
+        authority.at.column = 1;
+    }
     // As `scada-conf` writes them; the fixture leaves them empty.
     file->process_settings.generation_change_limit = "5s";
     file->process_settings.control_attach_grace = "60s";
@@ -770,6 +781,46 @@ TEST_F(LoadStore, ADirectoryAtTheFileIsDamagedNotIdle) {
               StatusCode::DATA_CORRUPT);
 }
 
+// The active version's file held from one open of the version (the
+// systems review of PR 361): nothing for no file, the file of the version
+// `active` named at the open, and a damaged version for anything but a
+// regular file.
+TEST_F(LoadStore, TheActiveFileIsHeldFromOneOpenOfTheVersion) {
+    EXPECT_EQ(hold_active_file(store(), PROCESS).status().code(),
+              StatusCode::NOT_FOUND);
+    add_version(1, ID_A, HASH_1, std::nullopt);
+    set_active(1);
+    const Result<std::optional<HeldFile>> none =
+        hold_active_file(store(), PROCESS);
+    ASSERT_TRUE(none.ok()) << none.status().message();
+    EXPECT_FALSE(none.value().has_value());
+    add_version(2, ID_B, HASH_2,
+                expanded_text(test::one_device(ONE_POINT), ID_B, HASH_2));
+    fs::remove(root() / "active");
+    set_active(2);
+    const Result<std::optional<HeldFile>> held =
+        hold_active_file(store(), PROCESS);
+    ASSERT_TRUE(held.ok()) << held.status().message();
+    const std::optional<HeldFile>& file = held.value();
+    if (!file.has_value()) {
+        ADD_FAILURE() << "no file held";
+        return;
+    }
+    EXPECT_EQ(file->version, 2U);
+    EXPECT_EQ(file->config_id, ID_B);
+}
+
+// Something other than a regular file at the active version's path is a
+// damaged version, never "no file".
+TEST_F(LoadStore, ADirectoryAtTheActiveFileIsNotHeld) {
+    add_version(1, ID_A, HASH_1, std::nullopt);
+    fs::create_directory(root() / "versions" / confstore::version_name(1) /
+                         confstore::expanded_file_path(PROCESS));
+    set_active(1);
+    EXPECT_EQ(hold_active_file(store(), PROCESS).status().code(),
+              StatusCode::DATA_CORRUPT);
+}
+
 TEST(ConfigIdTag, TheFirstSixtyFourBits) {
     EXPECT_EQ(config_id_tag("0123456789abcdef" + std::string(48, '0')),
               0x0123'4567'89ab'cdefU);
@@ -978,6 +1029,48 @@ TEST(StartLog, ALocalOutputsControlLostAndLateChangeAreNotWarnedOf) {
     }
     EXPECT_EQ(loss, (std::vector<std::string>{"held", "remote"}));
     EXPECT_EQ(late, (std::vector<std::string>{"held", "remote"}));
+}
+
+// R-22 for a local output (D-274): its fail-safe actions are carried out,
+// so only a `refresh` or an action not compiled holds it, and the record
+// names only those rules. A remote output with the same actions is held as
+// before.
+TEST(StartLog, ALocalOutputIsHeldOnlyForRefreshOrAnActionNotCompiled) {
+    OutputFailSafe acting = HOLDS;
+    acting.on_shutdown = FailSafeAction::SAFE;
+    acting.on_generation_change = FailSafeAction::RELEASE;
+    acting.safe = OrderChoice{};
+    acting.release = OrderChoice{};
+    CompiledOutput carried = output_with("carried", acting);
+    carried.local = true;
+    OutputFailSafe refreshing = acting;
+    refreshing.refresh_ns = TEN_SECONDS_NS;
+    CompiledOutput refresh = output_with("refresh", refreshing);
+    refresh.local = true;
+    OutputFailSafe missing = acting;
+    missing.on_control_loss = FailSafeAction::NOT_COMPILED;
+    CompiledOutput uncompiled = output_with("uncompiled", missing);
+    uncompiled.local = true;
+    const CompiledOutput remote = output_with("remote", acting);
+    const std::vector<StartRecord> records = start_log(
+        config_of({carried, refresh, uncompiled, remote}),
+        LoadContext{
+            .version = 1, .zone_directory = "/zones", .zone_digest = "d"});
+    std::vector<std::pair<std::string, std::string>> held;
+    for (const StartRecord& record : records) {
+        if (field(record, "MESSAGE_ID") == "driver-output-held") {
+            held.emplace_back(field(record, "OUTPUT"), field(record, "RULE"));
+            if (field(record, "OUTPUT") == "refresh") {
+                EXPECT_NE(record.message.find("until refresh exists"),
+                          std::string::npos)
+                    << record.message;
+            }
+        }
+    }
+    EXPECT_EQ(held, (std::vector<std::pair<std::string, std::string>>{
+                        {"refresh", "refresh"},
+                        {"uncompiled", "on_control_loss"},
+                        {"remote", "on_shutdown,on_generation_change"}}));
 }
 
 // A local output removed at a reload is written by the reload step of
@@ -1227,6 +1320,178 @@ TEST(StartLog, ALongValueFitsOnlyWhenTheMessageNamesIt) {
     record.fields.back().second.pop_back();
     record.message = "m";
     EXPECT_TRUE(fits_logger(record));
+}
+
+// --- The stop step's file (DI 13.4; D-274) ---------------------------------
+
+// A channel of the test HAL with one output whose on_shutdown is safe.
+std::string io_tree() {
+    return test::one_device(
+               "          - { name: lamp, access: rw, storage: volatile, "
+               "address: { line: 5, direction: output, at_start: hold } }\n") +
+           "outputs:\n"
+           "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.lamp, no_feedback: true, on_shutdown: safe, "
+           "on_control_loss: { action: hold }, on_generation_change: hold }\n";
+}
+
+using detail::GenerationLook;
+using detail::StepLoad;
+using detail::stop_step_load;
+
+class StopStepLoad : public LoadStore {
+protected:
+    [[nodiscard]] StepLoad load_for(const GenerationLook& look) const {
+        const DirectoryZones zones(root().string());
+        return stop_step_load(store(), PROCESS, look, hal_, zones);
+    }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): the test HAL the loads compile with
+    test::TestLines lines_;
+    test::TestHal hal_{lines_};
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+};
+
+GenerationLook found(std::string_view config_hash) {
+    return GenerationLook{.kind = GenerationLook::Kind::FOUND,
+                          .config_hash = std::string(config_hash),
+                          .reason = {}};
+}
+
+const GenerationLook NO_GENERATION{
+    .kind = GenerationLook::Kind::NONE, .config_hash = {}, .reason = {}};
+
+// With no generation, the active version's file, compiled with the HAL:
+// its outputs are local (the SCADA review of the 287-d plan, E).
+TEST_F(StopStepLoad, WithNoGenerationTheActiveVersionIsLoaded) {
+    add_version(1, ID_A, HASH_1, expanded_text(io_tree(), ID_A, HASH_1));
+    add_version(2, ID_B, HASH_2, expanded_text(io_tree(), ID_B, HASH_2));
+    set_active(2);
+    const StepLoad loaded = load_for(NO_GENERATION);
+    ASSERT_EQ(loaded.source, StepLoad::Source::ACTIVE) << loaded.reason;
+    ASSERT_NE(loaded.config, nullptr);
+    EXPECT_EQ(loaded.config->config_id, ID_B);
+    const CompiledOutput& output =
+        loaded.config->channels.at(0).devices.at(0).outputs.at(0);
+    EXPECT_TRUE(output.local);
+    EXPECT_EQ(output.fail_safe.on_shutdown, FailSafeAction::SAFE);
+}
+
+// A generation runs: its own version, not the active one.
+TEST_F(StopStepLoad, AGenerationLoadsItsOwnVersionNotTheActive) {
+    add_version(1, ID_A, HASH_1, expanded_text(io_tree(), ID_A, HASH_1));
+    add_version(2, ID_B, HASH_2, expanded_text(io_tree(), ID_B, HASH_2));
+    set_active(2);
+    const StepLoad loaded = load_for(found(HASH_1));
+    ASSERT_EQ(loaded.source, StepLoad::Source::GENERATION) << loaded.reason;
+    EXPECT_EQ(loaded.config->config_id, ID_A);
+}
+
+// The active version has no file of the process: no channel, nothing to
+// do (13.4 "exits 0 when scada-io has no channel").
+TEST_F(StopStepLoad, AnActiveVersionWithoutTheFileIsNoFile) {
+    add_version(1, ID_A, HASH_1, std::nullopt);
+    set_active(1);
+    const StepLoad loaded = load_for(NO_GENERATION);
+    EXPECT_EQ(loaded.source, StepLoad::Source::NO_FILE);
+    EXPECT_EQ(loaded.config, nullptr);
+}
+
+// A generation whose version cannot be loaded is never replaced by the
+// active version, nor is a refused look (D-274): the active version may be
+// another configuration whose lines differ.
+TEST_F(StopStepLoad, NoOtherVersionStandsInForTheGenerations) {
+    add_version(1, ID_A, HASH_1, expanded_text(io_tree(), ID_A, HASH_1));
+    set_active(1);
+    const StepLoad missing = load_for(found(HASH_2));
+    EXPECT_EQ(missing.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(missing.config, nullptr);
+    EXPECT_EQ(missing.case_name, "no_match");
+    EXPECT_FALSE(missing.reason.empty());
+    const StepLoad refused =
+        load_for(GenerationLook{.kind = GenerationLook::Kind::REFUSED,
+                                .config_hash = {},
+                                .reason = "the generation is not running"});
+    EXPECT_EQ(refused.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(refused.case_name, "observe_refused");
+    EXPECT_EQ(refused.reason, "the generation is not running");
+}
+
+// A generation whose file is damaged, or refused by the compile, loads
+// nothing either, and says which (the lead's ruling; D-274).
+TEST_F(StopStepLoad, ADamagedOrRefusedGenerationFileLoadsNothing) {
+    add_version(1, ID_A, HASH_1, std::string("{ not an expanded file"));
+    add_version(2, ID_B, HASH_2, expanded_text(io_tree(), ID_B, HASH_2));
+    set_active(2);
+    const StepLoad damaged = load_for(found(HASH_1));
+    EXPECT_EQ(damaged.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(damaged.case_name, "damaged");
+    lines_.forgets_at_start = true;  // the compile then refuses (CF-642)
+    const StepLoad refused = load_for(found(HASH_2));
+    EXPECT_EQ(refused.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(refused.case_name, "refused");
+}
+
+// `current` is there but names a generation that is gone: the tag library
+// answers ENOENT as for no generation, and the step must not take it for
+// one (the SCADA review of PR 361). It loads nothing, case `damaged`.
+TEST_F(StopStepLoad, ACurrentNamingAGoneGenerationIsDamagedNotNoGeneration) {
+    add_version(1, ID_A, HASH_1, expanded_text(io_tree(), ID_A, HASH_1));
+    set_active(1);
+    const fs::path base = root() / "shm";
+    fs::create_directory(base);
+    // The base directory's owner and mode, as scada-tagd makes it (TD 3.1).
+    ASSERT_EQ(::chmod(base.c_str(), 02750), 0);
+    fs::create_symlink("gen-7", base / "current");
+    const std::string base_text = base.string();
+    const scada_attach_opts opts{.base_dir = base_text.c_str(),
+                                 .retain_dir = nullptr,
+                                 .tagd_uid = static_cast<int64_t>(::getuid())};
+    const GenerationLook look = detail::look_at_generation(&opts);
+    ASSERT_EQ(look.kind, GenerationLook::Kind::DAMAGED) << look.reason;
+    const StepLoad loaded = load_for(look);
+    EXPECT_EQ(loaded.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(loaded.case_name, "damaged");
+    EXPECT_EQ(loaded.config, nullptr);
+}
+
+// Any other I/O failure of the look is REFUSED, and the active version
+// does not stand in (the C++ review of PR 361). Here ENOTDIR: a valid base
+// directory whose `current` names a regular file where the generation
+// directory should be, which holds when the tests run as root too. (A base
+// directory that is itself a file is refused for its permissions, not as
+// an I/O error.)
+TEST_F(StopStepLoad, AnotherIoFailureOfTheLookIsRefusedWithNoFallback) {
+    add_version(1, ID_A, HASH_1, expanded_text(io_tree(), ID_A, HASH_1));
+    set_active(1);
+    const fs::path base = root() / "shm";
+    fs::create_directory(base);
+    ASSERT_EQ(::chmod(base.c_str(), 02750), 0);
+    { std::ofstream(base / "gen-7") << "x"; }
+    fs::create_symlink("gen-7", base / "current");
+    const std::string base_text = base.string();
+    const scada_attach_opts opts{.base_dir = base_text.c_str(),
+                                 .retain_dir = nullptr,
+                                 .tagd_uid = static_cast<int64_t>(::getuid())};
+    const GenerationLook look = detail::look_at_generation(&opts);
+    ASSERT_EQ(look.kind, GenerationLook::Kind::REFUSED) << look.reason;
+    EXPECT_NE(look.reason.find("errno " + std::to_string(ENOTDIR)),
+              std::string::npos)
+        << look.reason;
+    const StepLoad loaded = load_for(look);
+    EXPECT_EQ(loaded.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(loaded.case_name, "observe_refused");
+    EXPECT_EQ(loaded.config, nullptr);
+}
+
+// No base directory: no generation (ENOENT), so the active version.
+TEST_F(StopStepLoad, NoBaseDirectoryIsNoGeneration) {
+    const std::string missing = (root() / "no-shm").string();
+    const scada_attach_opts opts{.base_dir = missing.c_str(),
+                                 .retain_dir = nullptr,
+                                 .tagd_uid = static_cast<int64_t>(::getuid())};
+    const GenerationLook look = detail::look_at_generation(&opts);
+    EXPECT_EQ(look.kind, GenerationLook::Kind::NONE) << look.reason;
 }
 
 }  // namespace

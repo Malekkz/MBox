@@ -13,3 +13,7 @@ scada_add_fuzz_target(history_fuzz
 scada_add_fuzz_target(lock_holder_fuzz
   SOURCES lock_holder_fuzz.cpp
   DEPENDS scada::confstore)
+
+scada_add_fuzz_target(validator_fuzz
+  SOURCES validator_fuzz.cpp
+  DEPENDS scada::confstore)

@@ -830,6 +830,23 @@ TEST(ProcessTags, LogDroppedIsWrittenWhenItChanges) {
     EXPECT_EQ(written.back().bits, 4U);
 }
 
+TEST(ProcessTags, RegionsRefusedIsWrittenWhenItChanges) {
+    // D-271: the regions of other processes this one cannot map, which read
+    // as a process that is down. It rises and falls with the latest looks.
+    constexpr auto REGIONS_REFUSED =
+        static_cast<std::uint32_t>(ProcessSignal::REGIONS_REFUSED);
+    ProcessTags tags = recorded_process_tags();
+    (void)tags.publish_start();
+    EXPECT_FALSE(tags.regions_refused(0));  // 0 since the start
+    EXPECT_TRUE(tags.regions_refused(2));
+    EXPECT_FALSE(tags.regions_refused(2));
+    EXPECT_TRUE(tags.regions_refused(0));  // mapped again
+    const std::vector<Recorded> written = writes_of(REGIONS_REFUSED);
+    ASSERT_EQ(written.size(), 3U);  // 0 at the start, 2, 0
+    EXPECT_EQ(written[1].bits, 2U);
+    EXPECT_EQ(written.back().bits, 0U);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace

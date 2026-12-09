@@ -333,6 +333,23 @@ scada_add_test(scada-driver-process-integration-test KIND integration
     ReloadedStrings)
 add_dependencies(scada-driver-process-integration-test
   scada-tagd scada-drv-test scada-driver-test-sim)
+# A driver that cannot map a region of another process (D-271): it runs the
+# driver as another user, so it must run as root, with the label `root`
+# (`sudo ctest --preset root`), and never in parallel with the other tests
+# that run processes as the users 65533 and 65534.
+scada_add_test(scada-driver-refused-root-test KIND integration
+  SOURCES driver_refused_root_integration_test.cpp
+  DEPENDS scada::tagd scada::tag scada::service scada::test-support
+    scada::driver scada::conf scada::confstore
+  ENVIRONMENT
+    "SCADA_TAGD_COMMAND=${tagd_command}"
+    "SCADA_DRV_TEST_COMMAND=${drv_test_command}"
+    "SCADA_DRIVER_TEST_SIM_COMMAND=${driver_sim_command}"
+    "SCADA_TEST_AS_USER_COMMAND=${as_user_command}")
+set_tests_properties(scada-driver-refused-root-test PROPERTIES LABELS root
+  RESOURCE_LOCK scada-check-user)
+add_dependencies(scada-driver-refused-root-test
+  scada-tagd scada-drv-test scada-driver-test-sim scada-test-as-user)
 # The reload on the reference load (D-223) is a performance test: run by
 # `ctest --preset perf`, with the release flags, and not by the
 # integration runs.
@@ -385,12 +402,16 @@ scada_test_command(drv_modbus_command scada-drv-modbus)
 scada_test_command(modbus_sim_command scada-modbus-sim)
 scada_add_test(scada-drv-modbus-process-integration-test KIND integration
   SOURCES drv_modbus_integration_test.cpp
+    drv_modbus_conformance_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
     scada::driver scada::drv-modbus scada::conf scada::confstore
   ENVIRONMENT
     "SCADA_TAGD_COMMAND=${tagd_command}"
     "SCADA_DRV_MODBUS_COMMAND=${drv_modbus_command}"
-    "SCADA_MODBUS_SIM_COMMAND=${modbus_sim_command}")
+    "SCADA_MODBUS_SIM_COMMAND=${modbus_sim_command}"
+  # One CTest test per suite: the conformance tests against the simulator
+  # (libs/scada-drv-modbus/conformance.md) run apart from the process tests.
+  SUITES ModbusProcess ModbusConformance)
 add_dependencies(scada-drv-modbus-process-integration-test
   scada-tagd scada-drv-modbus scada-modbus-sim)
 target_include_directories(scada-drv-modbus-process-integration-test PRIVATE

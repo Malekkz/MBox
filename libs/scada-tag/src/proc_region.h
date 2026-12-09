@@ -191,7 +191,9 @@ public:
     // `clock` read again when it lies more than the timeout ahead.
     //
     // A region that is absent or fails a check of section 3.1 is reported
-    // as REGION_MISSING; it is looked for again at the next call.
+    // as REGION_MISSING; it is looked for again at the next call. So is one
+    // whose mapping is refused (section 3.3), which `refused_errno` then
+    // tells apart: the down flag does not change for it (D-271).
     [[nodiscard]] DownReason observe(int dir_fd,
                                      const ProcRegionParameters& parameters,
                                      std::uint32_t heartbeat_timeout_ms,
@@ -205,6 +207,10 @@ public:
     // `starts_of` the region `observe` mapped last, or nothing while it
     // maps none.
     [[nodiscard]] std::optional<std::uint32_t> starts() const noexcept;
+
+    // The errno of the refusal (section 3.3: `open_region`'s `os_error`)
+    // of the latest `observe`, or 0 if its look was none (D-271).
+    [[nodiscard]] int refused_errno() const noexcept { return refused_errno_; }
 
     // How many times `observe` has mapped a region: a new value means a
     // new file, whose counts do not continue the old ones.
@@ -220,6 +226,7 @@ public:
 private:
     std::optional<OpenedRegion> region_;
     std::uint64_t mappings_ = 0;
+    int refused_errno_ = 0;
 };
 
 // The `starts` field of `region`, the mapped `proc` region of a process,

@@ -111,7 +111,8 @@
     },
     {
       "name": "fuzz",
-      "configurePreset": "fuzz"
+      "configurePreset": "fuzz",
+      "targets": ["scada-fuzz-targets"]
     },
     {
       "name": "dev-arm64",
