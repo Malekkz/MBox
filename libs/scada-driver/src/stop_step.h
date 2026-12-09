@@ -17,7 +17,7 @@
 //     limit. After a crash it keeps the level it had, which may be a
 //     running level, while every other output ends at its safe level on a
 //     controller that keeps a released line's level (13.4). Interim: skip
-//     and log, pending the owner's decision on write limits for local
+//     and log, pending CS 0.22 (D-275), which forbids write limits on local
 //     outputs (the SCADA reviews of the 287-d plan, C, and of PR 361).
 //
 // Main thread of the step's own process; allocates; not real-time.
