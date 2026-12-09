@@ -64,6 +64,7 @@ constexpr std::array<SignalSpec, PROCESS_SIGNALS> PROCESS_SPECS{{
     {.name = "answers_dropped", .type = SCADA_TYPE_UINT64},
     {.name = "safe_unjournalled", .type = SCADA_TYPE_UINT64},
     {.name = "log_dropped", .type = SCADA_TYPE_UINT64},
+    {.name = "regions_refused", .type = SCADA_TYPE_UINT64},
 }};
 
 std::uint64_t bits_of(std::int64_t value) noexcept {
@@ -235,6 +236,12 @@ bool ProcessTags::stale_outcomes(std::uint64_t count) noexcept {
     SystemSlot& stale = element(
         slots_, static_cast<std::size_t>(ProcessSignal::STALE_OUTCOMES));
     return write_slot(write_, ctx_, stale, count, false, refused_);
+}
+
+bool ProcessTags::regions_refused(std::uint64_t count) noexcept {
+    SystemSlot& refused = element(
+        slots_, static_cast<std::size_t>(ProcessSignal::REGIONS_REFUSED));
+    return write_slot(write_, ctx_, refused, count, false, refused_);
 }
 
 bool ProcessTags::stopped() noexcept {

@@ -89,6 +89,102 @@
 namespace scada::driver {
 namespace {
 
+// The real driver the generation-change and reload gates run (D-257):
+// SCADA_MEMORY_DRIVER_PROCESS names its process, `drv-test` by default
+// (scada-drv-test), `drv-modbus` for scada-drv-modbus, whose commands are
+// then in SCADA_DRV_TEST_COMMAND and SCADA_DRV_TEST_COUNTED_COMMAND.
+std::string driver_process() {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* const named = std::getenv("SCADA_MEMORY_DRIVER_PROCESS");
+    return named == nullptr || *named == '\0' ? std::string("drv-test")
+                                              : std::string(named);
+}
+
+// The environment of a drop-in: its `Environment=` assignments, each one
+// NAME=VALUE, or why there are none to run with.
+struct DriverEnvironment {
+    std::vector<std::string> assignments;
+    std::string error;  // empty when the assignments are usable
+};
+
+// Parses `text`, the drop-in at `path`. Each `Environment=` line must hold
+// exactly one assignment NAME=VALUE: NAME of upper-case letters, digits
+// and `_`, VALUE without quotes, backslashes or white space (no several
+// assignments on one line, no quoting to interpret). A refused line, or a
+// drop-in with no assignment, is an error naming `path`: a gate that ran
+// without the deployed environment would measure something else (the C++
+// review of PR 362).
+DriverEnvironment parse_driver_environment(std::string_view text,
+                                           std::string_view path) {
+    DriverEnvironment out;
+    constexpr std::string_view KEY = "Environment=";
+    constexpr std::string_view REFUSED = "\"'\\ \t";
+    std::size_t line_number = 0;
+    while (!text.empty()) {
+        const std::size_t end = text.find('\n');
+        const std::string_view line = text.substr(0, end);
+        text = end == std::string_view::npos ? std::string_view{}
+                                             : text.substr(end + 1);
+        ++line_number;
+        if (!line.starts_with(KEY)) {
+            continue;
+        }
+        const std::string_view assignment = line.substr(KEY.size());
+        const std::size_t equals = assignment.find('=');
+        const std::string_view name = assignment.substr(0, equals);
+        const bool name_ok =
+            !name.empty() && equals != std::string_view::npos &&
+            std::ranges::all_of(name, [](char letter) {
+                return (letter >= 'A' && letter <= 'Z') ||
+                       (letter >= '0' && letter <= '9') || letter == '_';
+            });
+        if (!name_ok ||
+            assignment.find_first_of(REFUSED) != std::string_view::npos) {
+            out.assignments.clear();
+            out.error = std::string(path) + ":" + std::to_string(line_number) +
+                        ": not one assignment NAME=VALUE without quotes or "
+                        "white space: " +
+                        std::string(line);
+            return out;
+        }
+        out.assignments.emplace_back(assignment);
+    }
+    if (out.assignments.empty()) {
+        out.error = std::string(path) + ": no Environment= assignment";
+    }
+    return out;
+}
+
+// The drop-in at `path`, read and parsed; an unreadable file is an error,
+// as parse_driver_environment's are.
+DriverEnvironment read_driver_environment(const std::string& path) {
+    std::ifstream file(path);
+    if (!file) {
+        return {.assignments = {}, .error = path + ": cannot be read"};
+    }
+    std::string text;
+    std::string line;
+    while (std::getline(file, line)) {
+        text += line;
+        text += '\n';
+    }
+    return parse_driver_environment(text, path);
+}
+
+// The environment the drivers are deployed with: the drop-in every unit
+// scada-drv-<protocol>.service reads
+// (deploy/systemd/scada-drv-.service.d/environment.conf; D-263, D-268), so
+// that a gate run with it runs as the units do.
+DriverEnvironment deployed_driver_environment() {
+    return read_driver_environment(SCADA_DRIVER_ENVIRONMENT_DROPIN);
+}
+
+// scada-drv-test takes each channel's endpoint on its command line; a
+// protocol driver takes it from the channel's keys (`host`).
+bool takes_endpoints() {
+    return driver_process() == "drv-test";
+}
+
 constexpr unsigned MIB_BITS = 20;
 // The bits from KiB to bytes.
 constexpr unsigned KIB_BITS = 10;
@@ -210,6 +306,35 @@ private:
 };
 
 // The name of point `index`, padded with `pad` letters.
+// A protocol driver's channel `host` (CS A.1), where nothing listens on
+// its default port; scada-drv-test takes its endpoints on the command line
+// instead (takes_endpoints()), and its trees stay as they were.
+// The port a protocol driver's channels connect to: one this process
+// holds bound and never listens on, so that each connect is refused at
+// once and no other program on the machine is reached (the C++ review of
+// PR 362; Modbus would otherwise take 502). Kept for the whole run.
+std::uint16_t refusing_port() {
+    static const scada::test::driver_it::LocalPort REFUSING(false);
+    return REFUSING.port();
+}
+
+// The keys a protocol driver's channel takes for its endpoint, `host` and
+// `port`; none for scada-drv-test, which takes endpoints on its command
+// line.
+constexpr std::size_t ENDPOINT_KEYS = 2;
+std::size_t endpoint_keys() {
+    return takes_endpoints() ? 0U : ENDPOINT_KEYS;
+}
+
+void channel_host(Root& root) {
+    if (!takes_endpoints()) {
+        root.key("host");
+        root.scalar('s', "127.0.0.1");
+        root.key("port");
+        root.scalar('i', std::to_string(refusing_port()));
+    }
+}
+
 std::string point_name(std::size_t index, std::size_t pad) {
     std::string name = "p" + std::to_string(index);
     if (pad > 0) {
@@ -329,11 +454,13 @@ Root root_of(std::size_t points, std::size_t pad, std::size_t rules = 0,
     root.key("file");
     root.scalar('s', "drivers/modbus/a.yaml");
     root.key("channel");
-    root.begin_map(disabled ? 3 : 2);
+    const std::size_t channel_keys = (disabled ? 3U : 2U) + endpoint_keys();
+    root.begin_map(channel_keys);
     root.key("name");
     root.scalar('s', "c1");
     root.key("type");
     root.scalar('s', "tcp");
+    channel_host(root);
     if (disabled) {
         root.key("enabled");
         root.scalar('b', "false");
@@ -461,11 +588,12 @@ Root string_channels_root(std::size_t points, bool converting = false) {
         root.key("file");
         root.scalar('s', "drivers/modbus/a.yaml");
         root.key("channel");
-        root.begin_map(2);
+        root.begin_map(2U + endpoint_keys());
         root.key("name");
         root.scalar('s', "c" + std::to_string(channels + 1));
         root.key("type");
         root.scalar('s', "tcp");
+        channel_host(root);
         root.end();
         root.key("devices");
         root.begin_sequence();
@@ -656,11 +784,12 @@ std::string outputs_file(std::size_t pairs) {
     root.key("file");
     root.scalar('s', "drivers/modbus/a.yaml");
     root.key("channel");
-    root.begin_map(2);
+    root.begin_map(2U + endpoint_keys());
     root.key("name");
     root.scalar('s', "c1");
     root.key("type");
     root.scalar('s', "tcp");
+    channel_host(root);
     root.end();
     root.key("devices");
     root.begin_sequence();
@@ -981,10 +1110,10 @@ void add_channel_tags(const CompiledChannel& channel, Owned owned) {
     }
 }
 
-// The tag set of `compiled` as scada-drv-test, a real driver, needs it
-// (CS 12.5; DI 11.1): per channel an owner `drv-test.<channel>` with the
+// The tag set of `compiled` as the real driver (driver_process()) needs it
+// (CS 12.5; DI 11.1): per channel an owner `<process>.<channel>` with the
 // tags of its points and bits and the system tags of the channel and its
-// devices, and the owner `drv-test` with the `sys.proc` tags; and `more`
+// devices, and the owner `<process>` with the `sys.proc` tags; and `more`
 // tags more, so that each generation's `config_hash` differs.
 bool write_driver_tag_set(const CompiledConfig& compiled, std::size_t more) {
     namespace it = scada::test::driver_it;
@@ -998,15 +1127,16 @@ bool write_driver_tag_set(const CompiledConfig& compiled, std::size_t more) {
         tags += name + R"(", "owner": ")" + owner + R"(", "type": ")";
         tags += std::string(type) + "\"}";
     };
-    const auto add_owner = [&owners](const std::string& owner,
-                                     std::size_t count) {
+    const std::string process = driver_process();
+    const auto add_owner = [&owners, &process](const std::string& owner,
+                                               std::size_t count) {
         owners += owners.empty() ? R"({"name": ")" : R"(, {"name": ")";
-        owners += owner +
-                  R"(", "process": "drv-test", "change_ring_capacity": )" +
+        owners += owner + R"(", "process": ")" + process +
+                  R"(", "change_ring_capacity": )" +
                   std::to_string(ring_for(count)) + "}";
     };
     for (const CompiledChannel& channel : compiled.channels) {
-        const std::string owner = "drv-test." + channel.name;
+        const std::string owner = process + "." + channel.name;
         std::size_t count = 0;
         add_channel_tags(channel,
                          [&](const std::string& name, std::string_view type) {
@@ -1015,21 +1145,20 @@ bool write_driver_tag_set(const CompiledConfig& compiled, std::size_t more) {
                          });
         add_owner(owner, count);
     }
-    add_owner("drv-test", it::PROCESS_SYSTEM_TAGS.size() + 1);
+    add_owner(process, it::PROCESS_SYSTEM_TAGS.size() + 1);
     for (const it::SystemTag& tag : it::PROCESS_SYSTEM_TAGS) {
-        add_tag("sys.proc.drv-test." + std::string(tag.signal), "drv-test",
+        add_tag("sys.proc." + process + "." + std::string(tag.signal), process,
                 tag.type);
     }
     for (std::size_t extra = 0; extra < more; ++extra) {
-        add_tag("drv-test.more" + std::to_string(extra), "drv-test", "int64");
+        add_tag(process + ".more" + std::to_string(extra), process, "int64");
     }
     std::ofstream file(change_tag_set_path());
     file << R"({"format": 1, "heartbeat_check_ms": 50, "processes": [)"
-         << R"({"name": "tagd", "uid": )" << uid << "}, "
-         << R"({"name": "drv-test", "uid": )" << uid
-         << R"(, "heartbeat_timeout_ms": )" << PROCESS_HEARTBEAT_TIMEOUT_MS
-         << R"(}], "owners": [)" << owners << R"(], "queues": [], "tags": [)"
-         << tags << "]}\n";
+         << R"({"name": "tagd", "uid": )" << uid << "}, " << R"({"name": ")"
+         << process << R"(", "uid": )" << uid << R"(, "heartbeat_timeout_ms": )"
+         << PROCESS_HEARTBEAT_TIMEOUT_MS << R"(}], "owners": [)" << owners
+         << R"(], "queues": [], "tags": [)" << tags << "]}\n";
     return file.good();
 }
 
@@ -1694,8 +1823,8 @@ bool replace_same(std::string& text, std::string_view from,
 }
 
 // Version `number` of the change's store: the worst file as the expanded
-// file of drv-test of `config_id` and `hash`, its meta.json, then
-// `active`.
+// file of the real driver's process of `config_id` and `hash`, its
+// meta.json, then `active`.
 bool write_change_version(confstore::VersionNumber number,
                           std::string_view config_id, const std::string& hash,
                           std::string (*make)() = worst_file) {
@@ -1708,7 +1837,8 @@ bool write_change_version(confstore::VersionNumber number,
     if (place == std::string::npos) {
         return false;
     }
-    text.replace(place, FROM.size(), R"("process":"drv-test")");
+    text.replace(place, FROM.size(),
+                 R"("process":")" + driver_process() + "\"");
     if (!replace_same(text,
                       R"("config_id":")" + std::string(HEX_ID_DIGITS, 'a'),
                       R"("config_id":")" + std::string(config_id)) ||
@@ -1733,8 +1863,9 @@ bool write_change_version(confstore::VersionNumber number,
     }
     std::ofstream(version / "meta.json", std::ios::binary) << meta_text.value();
     {
-        std::ofstream file(version / confstore::expanded_file_path("drv-test"),
-                           std::ios::binary);
+        std::ofstream file(
+            version / confstore::expanded_file_path(driver_process()),
+            std::ios::binary);
         file << text;
         if (!file) {
             return false;
@@ -1808,10 +1939,10 @@ struct ChangeFigures {
     std::int64_t start_ms = -1;
 };
 
-// The count scada-drv-test-counted prints at its end, or -1.
+// The count a counted driver (scada-drv-test-counted,
+// scada-drv-modbus-counted) prints at its end, or -1.
 std::int64_t large_allocations_of(std::string_view err) {
-    constexpr std::string_view KEY =
-        "scada-drv-test-counted: large allocations ";
+    constexpr std::string_view KEY = "-counted: large allocations ";
     const std::size_t found = err.rfind(KEY);
     if (found == std::string_view::npos) {
         return -1;
@@ -1823,8 +1954,8 @@ std::int64_t large_allocations_of(std::string_view err) {
     return error == std::errc{} ? count : -1;
 }
 
-// scada-drv-test --store on the change's store and base directory, its
-// channel at a port where nothing listens.
+// The real driver --store on the change's store and base directory, its
+// channels at a port where nothing listens.
 std::optional<scada::test::ChildProcess> start_change_driver(
     const std::vector<std::string>& extra = {},
     const char* command_variable = "SCADA_DRV_TEST_COMMAND",
@@ -1842,8 +1973,10 @@ std::optional<scada::test::ChildProcess> start_change_driver(
     // An endpoint for each channel a test tree may have: `c1` of the
     // generated trees, `c1` to `c10` of the reference load. A channel the
     // tree does not have leaves its endpoint unused.
+    // A protocol driver takes its channels' `host` from the tree instead.
     namespace ref = scada::test::driver_it::reference;
-    for (std::size_t channel = 0; channel < ref::CHANNELS; ++channel) {
+    for (std::size_t channel = 0; takes_endpoints() && channel < ref::CHANNELS;
+         ++channel) {
         command.insert(command.end(), {"--endpoint", ref::channel_name(channel),
                                        "tcp", "127.0.0.1", "1"});
     }
@@ -1879,8 +2012,8 @@ bool write_damaged_version(confstore::VersionNumber number,
     const fs::path version =
         root / "versions" / confstore::version_name(number);
     std::error_code error;
-    fs::create_directories(version / confstore::expanded_file_path("drv-test"),
-                           error);
+    fs::create_directories(
+        version / confstore::expanded_file_path(driver_process()), error);
     confstore::Meta meta;
     meta.version = number;
     meta.author = {0, "root"};
@@ -2270,21 +2403,56 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
     EXPECT_EQ(figures.large_allocations, 0);
 }
 
+// Each change has its three figures, each read (above 0).
+::testing::AssertionResult every_sample_read(const ChangesFigures& figures) {
+    if (figures.hwm_kib.size() != figures.peak_kib.size() ||
+        figures.heap_kib.size() != figures.peak_kib.size()) {
+        return ::testing::AssertionFailure()
+               << "figures of " << figures.peak_kib.size() << ", "
+               << figures.hwm_kib.size() << " and " << figures.heap_kib.size()
+               << " changes";
+    }
+    for (std::size_t change = 0; change < figures.peak_kib.size(); ++change) {
+        if (figures.peak_kib[change] <= 0 || figures.hwm_kib[change] <= 0 ||
+            figures.heap_kib[change] <= 0) {
+            return ::testing::AssertionFailure()
+                   << "change " << change + 1 << " not read: VmPeak "
+                   << figures.peak_kib[change] << ", VmHWM "
+                   << figures.hwm_kib[change] << ", heap "
+                   << figures.heap_kib[change];
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // Every change after the first against the first: VmPeak and the heap see
 // a leak that maps memory or moves the brk; VmHWM sees one inside a
 // thread's malloc arena, whose address space is reserved up front (the
 // systems review of PR 335). VmHWM's tolerance is four times the drift
 // measured over four changes without a leak (224 KiB). D-261.
+// `growth_kib`: how far VmPeak and the heap may rise in all after the first
+// change; 0, as every gate but one has it, holds them exactly (the heap
+// equal). The one-arena gate of scada-drv-modbus takes 128 KiB (D-268).
 ::testing::AssertionResult later_changes_add_nothing(
-    const ChangesFigures& figures) {
+    const ChangesFigures& figures, std::int64_t growth_kib = 0) {
     constexpr std::int64_t HWM_DRIFT_KIB = 1024;
+    // Every sample read: one that failed (-1, or a heap of 0) would pass the
+    // checks below (the C++ review of PR 362).
+    if (const ::testing::AssertionResult read = every_sample_read(figures);
+        !read) {
+        return read;
+    }
     ::testing::AssertionResult result = ::testing::AssertionSuccess();
     bool failed = false;
     for (std::size_t change = 1; change < figures.peak_kib.size(); ++change) {
-        const bool peak = figures.peak_kib[change] <= figures.peak_kib[0];
+        const bool peak =
+            figures.peak_kib[change] <= figures.peak_kib[0] + growth_kib;
         const bool hwm =
             figures.hwm_kib[change] <= figures.hwm_kib[0] + HWM_DRIFT_KIB;
-        const bool heap = figures.heap_kib[change] == figures.heap_kib[0];
+        const bool heap =
+            growth_kib == 0
+                ? figures.heap_kib[change] == figures.heap_kib[0]
+                : figures.heap_kib[change] <= figures.heap_kib[0] + growth_kib;
         if (!peak || !hwm || !heap) {
             if (!failed) {
                 result = ::testing::AssertionFailure();
@@ -2292,11 +2460,11 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
             }
             result << "change " << change + 1 << ": VmPeak "
                    << figures.peak_kib[change] << " KiB (change 1 "
-                   << figures.peak_kib[0] << "), VmHWM "
+                   << figures.peak_kib[0] << " + " << growth_kib << "), VmHWM "
                    << figures.hwm_kib[change] << " KiB (change 1 "
                    << figures.hwm_kib[0] << " + " << HWM_DRIFT_KIB << "), heap "
                    << figures.heap_kib[change] << " KiB (change 1 "
-                   << figures.heap_kib[0] << ")\n";
+                   << figures.heap_kib[0] << " + " << growth_kib << ")\n";
         }
     }
     return result;
@@ -2382,24 +2550,84 @@ TEST(GenerationChangeMemory, TheStringChannelsTreeToItselfAddsNoMemory) {
     EXPECT_EQ(figures.large_allocations, 0);
 }
 
+// The drop-in the one-arena gate runs with is read whole, or refused with
+// its path (the C++ review of PR 362).
+TEST(DeployedDriverEnvironment, TheInstalledDropInGivesItsFourAssignments) {
+    const DriverEnvironment environment = deployed_driver_environment();
+    EXPECT_EQ(environment.error, "");
+    EXPECT_EQ(
+        environment.assignments,
+        (std::vector<std::string>{"MALLOC_ARENA_MAX=1", "MALLOC_TOP_PAD_=65536",
+                                  "MALLOC_MMAP_THRESHOLD_=65536",
+                                  "MALLOC_TRIM_THRESHOLD_=131072"}));
+}
+
+TEST(DeployedDriverEnvironment, ADropInWithoutAnAssignmentIsAnError) {
+    for (const std::string_view text :
+         {std::string_view{},
+          std::string_view{"# only a comment\n[Service]\n"}}) {
+        const DriverEnvironment environment =
+            parse_driver_environment(text, "x.conf");
+        EXPECT_TRUE(environment.assignments.empty());
+        EXPECT_EQ(environment.error, "x.conf: no Environment= assignment");
+    }
+}
+
+TEST(DeployedDriverEnvironment, AnUnreadableDropInIsAnError) {
+    const std::string missing = SCADA_DRIVER_ENVIRONMENT_DROPIN ".missing";
+    const DriverEnvironment environment = read_driver_environment(missing);
+    EXPECT_TRUE(environment.assignments.empty());
+    EXPECT_EQ(environment.error, missing + ": cannot be read");
+}
+
+TEST(DeployedDriverEnvironment, QuotesSpacesAndSeveralAssignmentsAreRefused) {
+    for (const std::string_view line :
+         {"Environment=\"MALLOC_ARENA_MAX=1\"", "Environment=A='1'",
+          "Environment=MALLOC_ARENA_MAX=1 MALLOC_TOP_PAD_=0",
+          "Environment=A=1\tB=2", "Environment=A=\\1", "Environment=a=1",
+          "Environment==1", "Environment=NOVALUE"}) {
+        const std::string text =
+            "[Service]\nEnvironment=OK=1\n" + std::string(line) + "\n";
+        const DriverEnvironment environment =
+            parse_driver_environment(text, "x.conf");
+        EXPECT_TRUE(environment.assignments.empty()) << line;
+        EXPECT_TRUE(environment.error.starts_with("x.conf:3: "))
+            << line << ": " << environment.error;
+    }
+}
+
 // #329 (D-263): the setting the drivers are deployed with, one malloc arena
+// and the heap's growth pinned (D-268), read from their drop-in
 // (deploy/systemd/scada-drv-.service.d/environment.conf), held change to
 // change as D-261 holds the converting tree: five changes of the tree of
 // five STRING channels, whose workers run on threads of their own, every
 // later change against the first in VmPeak, VmHWM and the heap. Not
 // against the start: with one arena the heap grows by 60 to 112 KiB at the
 // first change on the worst and strings trees (D-263).
+// Against scada-drv-modbus (D-268, the owner's ruling of 2026-12-09 on
+// #105): 15 changes, and VmPeak and the heap may rise at most 128 KiB in
+// all after the first. With one arena and the C library's default top pad
+// its larger heap (the Modbus compiled data) sometimes took one step of
+// 128 KiB or more at a random later change; with the pinned pad a step is
+// at most 64 KiB and a block under 64 KiB. A leak of about 9 KiB or more
+// at each change passes the allowance, and VmHWM keeps its 1 MiB.
 TEST(GenerationChangeMemory,
      FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst) {
-    constexpr std::size_t CHANGES = 5;
+    const bool modbus = driver_process() == "drv-modbus";
+    constexpr std::size_t DRV_TEST_CHANGES = 5;
+    constexpr std::size_t MODBUS_CHANGES = 15;
+    constexpr std::int64_t MODBUS_GROWTH_KIB = 128;
+    const std::size_t changes = modbus ? MODBUS_CHANGES : DRV_TEST_CHANGES;
+    const DriverEnvironment environment = deployed_driver_environment();
+    ASSERT_EQ(environment.error, "");
     const ChangesFigures figures =
-        run_changes(string_channels_file, CHANGES, {"MALLOC_ARENA_MAX=1"});
+        run_changes(string_channels_file, changes, environment.assignments);
     ASSERT_EQ(figures.failure, "");
     report_changes(figures, "the string channels tree, one arena");
-    ASSERT_EQ(figures.peak_kib.size(), CHANGES);
-    EXPECT_GT(figures.peak_kib[0], 0);
-    EXPECT_GT(figures.hwm_kib[0], 0);
-    EXPECT_TRUE(later_changes_add_nothing(figures));
+    ASSERT_EQ(figures.peak_kib.size(), changes);
+    // Every sample read, then the bounds (later_changes_add_nothing).
+    EXPECT_TRUE(
+        later_changes_add_nothing(figures, modbus ? MODBUS_GROWTH_KIB : 0));
     // No large container went back to the heap (D-240).
     EXPECT_EQ(figures.large_allocations, 0);
 }
@@ -2507,7 +2735,7 @@ std::int64_t version_file_bytes(confstore::VersionNumber number) {
     const std::uintmax_t size = std::filesystem::file_size(
         std::filesystem::path(change_store()) / "versions" /
             confstore::version_name(number) /
-            confstore::expanded_file_path("drv-test"),
+            confstore::expanded_file_path(driver_process()),
         error);
     return error ? -1 : static_cast<std::int64_t>(size);
 }
@@ -2575,7 +2803,10 @@ ReloadFigures run_reload(std::string (*make)(), std::uint64_t bound,
         return figures;
     }
     std::optional<scada::test::ChildProcess> driver =
-        start_change_driver({"--reload-fallback-bytes", std::to_string(bound)});
+        bound == scada::driver::RELOAD_FALLBACK_BYTES
+            ? start_change_driver()
+            : start_change_driver(
+                  {"--reload-fallback-bytes", std::to_string(bound)});
     if (!driver.has_value()) {
         scada::test::tagd::stop(*tagd);
         figures.failure = "the driver did not start";

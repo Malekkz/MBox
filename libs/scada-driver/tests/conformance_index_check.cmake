@@ -1,8 +1,11 @@
-# Checks libs/scada-driver/conformance.md against section 15 of the driver
+# Checks a driver's conformance index (libs/scada-driver/conformance.md,
+# libs/scada-drv-modbus/conformance.md) against section 15 of the driver
 # interface contract and the sources (D-231, D-236). Run as a CTest test:
 #
 #   cmake -DCONTRACT=<contract> -DINDEX=<index> -DSOURCE_DIR=<source dir>
-#         -P conformance_index_check.cmake
+#         [-DINDEX_NAME=<name>] -P conformance_index_check.cmake
+#
+# INDEX_NAME names the index in the closing line (default `driver`).
 #
 # Fails, naming each problem, when
 # - section 15 of the contract does not number its tests 1, 2, 3, ...,
@@ -195,5 +198,8 @@ if(problems)
   message(FATAL_ERROR "${INDEX} does not match:\n  ${text}")
 endif()
 list(LENGTH gtests gtest_count)
-message(STATUS "driver conformance index: ${count} tests of section 15 "
+if(NOT DEFINED INDEX_NAME)
+  set(INDEX_NAME driver)
+endif()
+message(STATUS "${INDEX_NAME} conformance index: ${count} tests of section 15 "
   "(${gtest_count} GoogleTest tests looked at)")

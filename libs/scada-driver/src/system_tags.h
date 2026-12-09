@@ -67,8 +67,9 @@ enum class ProcessSignal : std::uint8_t {
     ANSWERS_DROPPED,
     SAFE_UNJOURNALLED,
     LOG_DROPPED,
+    REGIONS_REFUSED,
 };
-inline constexpr std::size_t PROCESS_SIGNALS = 7;
+inline constexpr std::size_t PROCESS_SIGNALS = 8;
 
 // `sys.proc.<process>.config_state` (11.1).
 enum class ConfigState : std::uint8_t {
@@ -278,6 +279,12 @@ public:
     // `stale_outcomes` with `count`, the outcomes of an older generation
     // dropped (DI 9.2 step 7), if it changed. True if it wrote.
     bool stale_outcomes(std::uint64_t count) noexcept;
+
+    // `regions_refused` with `count`, the regions of other processes this
+    // process could not map at their latest look and has not mapped since
+    // (TD 2.2 `refused_now`; DI 11.1, D-271), if it changed. True if it
+    // wrote.
+    bool regions_refused(std::uint64_t count) noexcept;
 
     // Writes the library refused.
     [[nodiscard]] std::uint64_t refused() const noexcept { return refused_; }

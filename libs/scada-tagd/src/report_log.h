@@ -77,6 +77,10 @@ inline constexpr std::string_view MESSAGE_ID_ALIVE_UNSAVED_AT_EXIT =
     "fcf967a2b58d48e0a0b13081e9dc43a8";
 inline constexpr std::string_view MESSAGE_ID_AMBIGUOUS_RESTORE =
     "59fc92b9ab9645b7b0613eee3691750c";
+// More regions of other processes cannot be mapped than at the previous
+// check (tag database 3.3; decision D-271).
+inline constexpr std::string_view MESSAGE_ID_REGIONS_REFUSED =
+    "e3a42dfe0ca849f693b22534e2a7115e";
 
 // Logs records of late heartbeats: `heartbeat late` at WARNING, or, for a
 // baseline, `heartbeat late before this check` at INFO.
@@ -110,6 +114,13 @@ void log_clock_wait(scada::Logger& logger, const scada::tag::ClockWait& wait);
 // generation`, with GENERATION and PROCESS ("<name> (pid <pid>)").
 void log_still_attached(scada::Logger& logger,
                         const scada::tag::RetiredGeneration& retired);
+
+// Logs, when `refused.rose`, that more regions of other processes cannot
+// be mapped than at the previous check: WARNING, `regions refused`, with
+// NOW, and GENERATION, KIND (SCADA_REGION_*), INDEX and ERRNO of one of
+// them (D-271). Nothing otherwise.
+void log_regions_refused(scada::Logger& logger,
+                         const scada::tag::RegionsRefused& refused);
 
 // Logs that the retain directory is not usable at the start: CRITICAL,
 // `the retain directory is not usable`, with DIRECTORY, STATUS and DETAIL.

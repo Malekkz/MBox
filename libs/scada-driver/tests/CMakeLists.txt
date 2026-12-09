@@ -307,6 +307,46 @@ if(SCADA_SANITIZER STREQUAL "")
   # times out on the lock.
   set_tests_properties(scada-driver-compile-memory-perf-test
     PROPERTIES RESOURCE_LOCK scada-check-user)
+  # The one-arena gate runs the driver with the environment of its unit's
+  # drop-in (D-263, D-268), read from the file.
+  target_compile_definitions(scada-driver-compile-memory-perf-test PRIVATE
+    "SCADA_DRIVER_ENVIRONMENT_DROPIN=\"${PROJECT_SOURCE_DIR}/deploy/systemd/scada-drv-.service.d/environment.conf\"")
+  # The generation-change and reload gates again, against the real Modbus
+  # driver and its counted build (D-257): the same trees with a channel
+  # `host`, the same limits. One CTest test each, as the strings trees take
+  # minutes. Not here: the reload bound's derivation (the reference tree and
+  # a scada-drv-test option) and the pinned-block hook of scada-drv-test.
+  set(modbus_memory_gates
+    GenerationChangeMemory.TheWorstTreeToTheWorstTreeAddsNoMemory
+    GenerationChangeMemory.TheConvertingTreeToTheConvertingTreeAddsNoMemory
+    GenerationChangeMemory.FiveChangesOfTheConvertingTreeAddNothingAfterTheFirst
+    GenerationChangeMemory.TheStringsTreeToTheStringsTreeAddsNoMemory
+    GenerationChangeMemory.TheStringChannelsTreeToItselfAddsNoMemory
+    GenerationChangeMemory.FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst
+    ReloadMemory.TheWorstShapeJustUnderTheBoundReloadsLiveWithinTheBudget
+    ReloadMemory.TheConvertingTreeJustUnderTheBoundReloadsLiveWithinTheBudget
+    ReloadMemory.TheWorstTreeReloadsThroughTheDetachWithinTheBudget
+    ReloadMemory.AnEnableFallbackUnderTheBoundIsWithinTheBudget)
+  foreach(gate IN LISTS modbus_memory_gates)
+    set(gate_test "scada-drv-modbus-memory-perf-test.${gate}")
+    add_test(NAME ${gate_test}
+      COMMAND scada-driver-compile-memory-perf-test --gtest_filter=${gate})
+    set_tests_properties(${gate_test} PROPERTIES
+      LABELS perf
+      TIMEOUT 600
+      RESOURCE_LOCK scada-check-user
+      ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};SCADA_TAGD_COMMAND=${memory_tagd_command};SCADA_MEMORY_DRIVER_PROCESS=drv-modbus;SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-modbus>;SCADA_DRV_TEST_COUNTED_COMMAND=$<TARGET_FILE:scada-drv-modbus-counted>")
+  endforeach()
+  add_dependencies(scada-driver-compile-memory-perf-test scada-drv-modbus
+    scada-drv-modbus-counted)
+  # Registered by hand, so each needs its perf share (D-270): share 2, which
+  # builds the memory test already, with the drivers they run.
+  list(TRANSFORM modbus_memory_gates PREPEND "scada-drv-modbus-memory-perf-test."
+    OUTPUT_VARIABLE modbus_memory_gate_tests)
+  scada_perf_share(SHARE 2
+    TARGETS scada-driver-compile-memory-perf-test scada-tagd scada-drv-modbus
+      scada-drv-modbus-counted
+    TESTS ${modbus_memory_gate_tests})
 endif()
 
 # The link test of D-185 (the review of 8a-3, Q5): a driver executable

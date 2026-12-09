@@ -70,7 +70,7 @@ struct Signal {
 };
 
 // Driver interface contract 11.1: per driver process, channel and device.
-constexpr std::array<Signal, 7> PROCESS_SIGNALS = {{
+constexpr std::array<Signal, 8> PROCESS_SIGNALS = {{
     {"realtime", "bool"},
     {"config_id", "uint64"},
     {"config_state", "int64"},
@@ -78,6 +78,7 @@ constexpr std::array<Signal, 7> PROCESS_SIGNALS = {{
     {"answers_dropped", "uint64"},
     {"safe_unjournalled", "uint64"},
     {"log_dropped", "uint64"},
+    {"regions_refused", "uint64"},
 }};
 constexpr std::array<Signal, 5> CHANNEL_SIGNALS = {{
     {"state", "int64"},
@@ -475,6 +476,9 @@ private:
                           TagOrigin::GENERATED, none);
             add_generated(dotted({"sys.proc", service, "config_state"}),
                           "int64", TagOrigin::GENERATED, none);
+            // The regions of other processes it cannot map (12.5, D-271).
+            add_generated(dotted({"sys.proc", service, "regions_refused"}),
+                          "uint64", TagOrigin::GENERATED, none);
         }
         for (const std::string_view protocol : protocols) {
             if (protocol.empty()) {

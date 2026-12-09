@@ -18,6 +18,7 @@
 #include "scada/common/status.h"
 #include "scada/tag/generation_host.h"
 #include "scada/tag/liveness.h"
+#include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/types.h"
 
@@ -1967,6 +1968,54 @@ std::vector<std::uint64_t> RetainKeeper::retired() const {
     }
     std::ranges::sort(generations);
     return generations;
+}
+
+std::uint64_t RetainKeeper::refusals(std::vector<RegionRefusal>& procs,
+                                     RegionRefusal& latest_tags) {
+    std::uint64_t tags = 0;
+    const auto add = [&](Watched& watched) {
+        for (const WatchedProcess& process : watched.processes) {
+            if (const int error = process.probe.refused_errno(); error != 0) {
+                procs.push_back(
+                    {.generation = watched.generation,
+                     .kind = SCADA_REGION_PROC,
+                     .index = process.region.process_index,
+                     .error = error,
+                     .name = proc_region_name(process.region.process),
+                     .process = process.region.process});
+            }
+        }
+        if (!watched.peers) {
+            return;
+        }
+        const MapRefusals peers = watched.peers->refusals();
+        if (peers.refused_now != 0) {
+            tags += peers.refused_now;
+            latest_tags = {.generation = watched.generation,
+                           .kind = peers.last_kind,
+                           .index = peers.last_index,
+                           .error = peers.last_errno,
+                           .name = {},
+                           .process = {}};
+            // The keeper asks only for `tags` regions (`want`), by owner.
+            const HeaderContents& contents = watched.header->contents();
+            if (peers.last_index < contents.owners.size()) {
+                const OwnerInfo& owner = contents.owners[peers.last_index];
+                latest_tags.name = tags_region_name(owner.name);
+                if (owner.process_index < contents.processes.size()) {
+                    latest_tags.process =
+                        contents.processes[owner.process_index].name;
+                }
+            }
+        }
+    };
+    if (current_) {
+        add(*current_);
+    }
+    for (const std::unique_ptr<Watched>& watched : retired_) {
+        add(*watched);
+    }
+    return tags;
 }
 
 }  // namespace scada::tag

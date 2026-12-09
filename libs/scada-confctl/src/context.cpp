@@ -1,5 +1,6 @@
 #include "scada/confctl/context.h"
 
+#include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/check_run.h"
@@ -9,8 +10,11 @@
 #include "scada/confctl/caller.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
+#include "scada/confstore/records.h"
 
+#include <fcntl.h>
 #include <pwd.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 #include <chrono>
@@ -21,6 +25,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::confctl {
@@ -148,6 +153,42 @@ Setups setups(const Context& context, const confchild::HostLock& held) {
     out.child.allow_test_build = context.allow_test_build;
     out.checks.allow_test_build = context.allow_test_build;
     return out;
+}
+
+std::optional<std::string> build_at(const std::filesystem::path& path) {
+    constexpr int FLAGS =
+        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd file(::open(path.c_str(), FLAGS));
+    if (!file.valid()) {
+        return std::nullopt;
+    }
+    Result<std::string> build = conf::executable_build(file.get());
+    if (!build.ok()) {
+        return std::nullopt;
+    }
+    return std::move(build).value();
+}
+
+std::optional<confstore::ValidatorIdentity> identity_at(
+    const std::filesystem::path& path) {
+    constexpr int FLAGS =
+        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd file(::open(path.c_str(), FLAGS));
+    struct stat info {};
+    if (!file.valid() || ::fstat(file.get(), &info) != 0 ||
+        !S_ISREG(info.st_mode) || info.st_mtim.tv_sec < 0 || info.st_size < 0) {
+        return std::nullopt;
+    }
+    constexpr std::uint64_t NS_PER_S = 1'000'000'000;
+    return confstore::ValidatorIdentity{
+        .device = static_cast<std::uint64_t>(info.st_dev),
+        .inode = static_cast<std::uint64_t>(info.st_ino),
+        .size = static_cast<std::uint64_t>(info.st_size),
+        .mtime_ns =
+            (static_cast<std::uint64_t>(info.st_mtim.tv_sec) * NS_PER_S) +
+            static_cast<std::uint64_t>(info.st_mtim.tv_nsec)};
 }
 
 }  // namespace scada::confctl

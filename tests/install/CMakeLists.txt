@@ -42,6 +42,7 @@ set(rejected_cases
   "preset-without-observe|${SCADA_INSTALL_SYSTEMD_PRESETDIR}/50-scada.preset|DELETE|scada-conf-observe"
   "drivers-default-arenas|${unitdir}/scada-drv-.service.d/environment.conf|DELETE|^Environment=MALLOC_ARENA_MAX=1$"
   "drivers-second-arena-setting|${unitdir}/scada-drv-.service.d/environment.conf|APPEND|Environment=MALLOC_ARENA_MAX=8"
+  "drivers-dynamic-mmap-threshold|${unitdir}/scada-drv-.service.d/environment.conf|DELETE|^Environment=MALLOC_MMAP_THRESHOLD_=65536$"
   # The drop-in must reach each driver unit, and one must be installed
   # (D-257, D-263): without the drop-in, and with no driver unit in UNITS.
   "drivers-dropin-removed|${unitdir}/scada-drv-.service.d/environment.conf|REMOVE|1"

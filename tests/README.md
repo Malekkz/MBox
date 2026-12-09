@@ -151,8 +151,10 @@ scada_add_fuzz_target(foo_frame_fuzz
   DEPENDS scada::foo)
 ```
 
-In the `fuzz` build this is fuzzed for 60 s as test `foo_frame_fuzz`. In every
-other build the seed corpus is replayed once as unit test
+In the `fuzz` build this is fuzzed for 60 s as test `foo_frame_fuzz`; the
+helper adds it to `scada-fuzz-targets`, the one target that build makes
+(D-280); no other executable is built there. In every other
+build the seed corpus is replayed once as unit test
 `foo_frame_fuzz-corpus`. When fuzzing finds a failing input, it is written to
 `build/fuzz/.../<name>-work/artifacts/`; fix the bug and add that file to the
 seed corpus.

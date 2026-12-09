@@ -5,6 +5,7 @@
 
 #include "scada/common/clock.h"
 #include "scada/test/child_process.h"
+#include "scada/test/line_client.h"
 #include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
@@ -38,6 +39,8 @@ namespace scada::modbus_sim {
 namespace {
 
 using scada::test::ChildProcess;
+using scada::test::connect_unix;
+using scada::test::LineClient;
 using scada::test::TempDirectory;
 using scada::test::UniqueFd;
 using std::chrono::milliseconds;
@@ -79,20 +82,6 @@ std::vector<std::byte> read_holding(unsigned tid, unsigned unit,
                   address & 0xFFU, quantity >> 8U, quantity & 0xFFU});
 }
 
-// A connection to the control socket at `path`; invalid when refused.
-UniqueFd connect_unix(const std::string& path) {
-    UniqueFd peer(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
-    sockaddr_un address{};
-    address.sun_family = AF_UNIX;
-    std::copy(path.begin(), path.end(), std::begin(address.sun_path));
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,scada-banned): the sockets interface takes a sockaddr pointer
-    if (::connect(peer.get(), reinterpret_cast<sockaddr*>(&address),
-                  sizeof address) != 0) {
-        return {};
-    }
-    return peer;
-}
-
 // The simulator started with listener `gw` and the control socket `control`.
 std::optional<ChildProcess> start_child(
     const std::string& control, const std::vector<std::string>& extra = {}) {
@@ -114,7 +103,8 @@ public:
         : dir_(std::move(dir)),
           child_(std::move(child)),
           port_(port),
-          control_path_(std::move(control)) {}
+          control_path_(std::move(control)),
+          control_(control_path_) {}
 
     static std::unique_ptr<Sim> start(
         const std::vector<std::string>& extra = {}) {
@@ -146,32 +136,7 @@ public:
 
     // Sends `line` on the control socket and returns its reply line.
     std::string command(const std::string& line) {
-        if (!control_.valid()) {
-            control_ = connect_unix(control_path_);
-            if (!control_.valid()) {
-                return "connect failed";
-            }
-        }
-        const std::string text = line + "\n";
-        if (::send(control_.get(), text.data(), text.size(), MSG_NOSIGNAL) !=
-            static_cast<ssize_t>(text.size())) {
-            return "send failed";
-        }
-        std::string reply;
-        std::array<char, 256> chunk{};
-        while (reply.find('\n') == std::string::npos) {
-            pollfd ready{.fd = control_.get(), .events = POLLIN, .revents = 0};
-            if (::poll(&ready, 1, static_cast<int>(WAIT.count())) != 1) {
-                return "no reply";
-            }
-            const ssize_t got =
-                ::recv(control_.get(), chunk.data(), chunk.size(), 0);
-            if (got <= 0) {
-                return "closed";
-            }
-            reply.append(chunk.data(), static_cast<std::size_t>(got));
-        }
-        return reply.substr(0, reply.find('\n'));
+        return control_.command(line, WAIT);
     }
 
     // A TCP connection to the listener; invalid when refused.
@@ -199,7 +164,7 @@ private:
     ChildProcess child_;
     std::uint16_t port_;
     std::string control_path_;
-    UniqueFd control_;
+    LineClient control_;
 };
 
 bool send_all(const UniqueFd& peer, const std::vector<std::byte>& frame) {
