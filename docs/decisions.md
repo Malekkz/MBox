@@ -7303,7 +7303,7 @@ Consequences:
 
 Date: 2026-12-08
 Phase / issue: 2, #344; tag database contract 12 and 11.3 (2.2 to 2.3); D-45, D-59, D-228
-Status: proposed (root cause and fix approved by the lead on 2026-12-08, with P1 and P2 below; needs review by a person).
+Status: accepted (root cause and fix approved by the lead on 2026-12-08, with P1 and P2 below; reviewed by a person in PR 359; contract 2.3 approved by the product owner on 2026-12-09).
 
 Context: #344 found that a change while running (D-228) that moves a RETAIN tag to an owner that has not attached loses its value. #344's sweep then found a second path that predates D-228. When a tag moves to an owner that never attached in an intermediate generation, an older value replaces the newer one. Both run through `RetainKeeper` in libscada-tag.
 
@@ -7333,7 +7333,7 @@ Decision:
 - **P2: own files only for retired generations.** `load()` and `finish_now` load each owner's own file only, for retired generations as already for the current one. Values of moved tags are left to the adoption (once no generation is retired) or to the restore at attach, as D-59 says.
   - Nothing else relied on loading other owners' files there. `load_watched` had three callers: `load()` for the current generation (own only), `load()` for retired generations and `finish_now` (both with other owners' files). The parameter is removed. All 780 unit tests of libscada-tag pass without it.
 - **Known and harmless: a stale copy.** When the former owner stays an owner (it keeps other tags) and has not attached, its file keeps the moved tag's value until the owner next writes its file. Nothing is lost: a restore takes only the owner's own tags, and the new owner has the value in its own file. This is unchanged on the restart path.
-- **Contract 2.3.** Tag database contract section 12 says the adoption "runs once per start of `scada-tagd`, which is enough: a generation changes only at a start", which D-228 made untrue. Version 2.3 will say once per current generation, and will also state P1 and P2. This is behaviour local to `scada-tagd`, so it is a minor version with a migration note of none: no format, layout or library function changes. The lead ruled on 2026-12-08 that it goes in #344's pull request. It is a separate commit that follows once the product owner approves, and the fix merges only together with it.
+- **Contract 2.3.** Tag database contract section 12 said the adoption "runs once per start of `scada-tagd`, which is enough: a generation changes only at a start", which D-228 made untrue. It now says once per current generation, and it also states P1 and P2. This is behaviour local to `scada-tagd`, so it is a minor version with a migration note of none: no format, layout or library function changes. The lead ruled on 2026-12-08 that it goes in #344's pull request. The product owner approved all three sentences on 2026-12-09 (recorded on #344).
 - **Known gap: #351.** A tag that moves away from an owner and later back to it (`web` → `io` → `web`) restores `web`'s older own file over `io`'s newer FINAL file. That is contract 12's precedence ("from the owner's own file; for a tag the own file does not have, from the most recently written other file"). It predates D-228, and a fix is a contract change, so it is #351. The failing sweep dimension is with that issue.
 
 Tests (`libs/scada-tag/tests/retain_keeper_test.cpp`):
