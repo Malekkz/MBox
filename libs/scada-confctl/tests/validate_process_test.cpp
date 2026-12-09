@@ -1534,8 +1534,15 @@ public:
             }
             // The store's group, so that scada-tagd reads the versions.
             context.owner.gid = TAGD_USER;
-            program_ =
-                test::tagd::command_from("SCADA_TAGD_AS_USER_COMMAND", {});
+            // As TAGD_USER, which may not reach the build tree.
+            const std::optional<std::vector<std::string>> copied =
+                test::tagd::with_copies_in(
+                    root / "bin",
+                    test::tagd::command_from("SCADA_TAGD_AS_USER_COMMAND", {}));
+            if (!copied.has_value()) {
+                return ::testing::AssertionFailure() << "copy to " << root;
+            }
+            program_ = *copied;
         }
         set_tagd_uid(context, uid_);
         return ::testing::AssertionSuccess();
@@ -1947,8 +1954,15 @@ protected:
                 {"--endpoint", std::string(i == 0 ? "accept_a" : "accept_b"),
                  "tcp", "127.0.0.1", std::to_string(port_of(sims_[i]))});
         }
-        std::optional<ChildProcess> driver = ChildProcess::start(
-            test::tagd::command_from("SCADA_DRV_AS_USER_COMMAND", args));
+        // As DRIVER_USER, which may not reach the build tree.
+        const std::optional<std::vector<std::string>> command =
+            test::tagd::with_copies_in(
+                real_tagd().base().parent_path() / "bin",
+                test::tagd::command_from("SCADA_DRV_AS_USER_COMMAND", args));
+        if (!command.has_value()) {
+            return ::testing::AssertionFailure() << "the driver was not copied";
+        }
+        std::optional<ChildProcess> driver = ChildProcess::start(*command);
         if (!driver.has_value()) {
             return ::testing::AssertionFailure() << "the driver did not start";
         }
