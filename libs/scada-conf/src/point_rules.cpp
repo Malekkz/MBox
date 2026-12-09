@@ -264,15 +264,16 @@ private:
             check_states(point);
         }
         check_write_limits(point);
-        if (protocol_ == "io") {
+        if (protocol_ == "io" && (access == "rw" || access == "wo")) {
             check_local_write_limits(point);
         }
     }
 
-    // D-275 (CS 0.22, the owner's ruling of 2026-12-09 on #287): a point of
-    // a local (`io`) channel has no write limit, given or from `storage:
-    // nvm`'s default. After a crash a limited output would keep its
-    // pre-crash level while the stop step drives every other output safe.
+    // D-275 (CS 0.22, the owner's ruling of 2026-12-09 on #287): a writable
+    // point of a local (`io`) channel has no write limit, given or from
+    // `storage: nvm`'s default. After a crash a limited output would keep its
+    // pre-crash level while the stop step drives every other output safe. An
+    // input is never written, so its limits do nothing and are not refused.
     void check_local_write_limits(NodeId point) {
         if (const std::optional<NodeId> limits =
                 expanded_.child(point, "write_limits")) {

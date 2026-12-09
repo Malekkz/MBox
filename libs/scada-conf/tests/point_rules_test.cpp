@@ -90,7 +90,8 @@ TEST(PointRules, AWritablePointNeedsStorage) {
 
 // A local (`io`) point refuses `write_limits`, given or as `storage: nvm`'s
 // default (the owner's ruling of 2026-12-09 on #287). `volatile` without a
-// limit is valid, and a Modbus point keeps both (the cap test below).
+// limit is valid, an input is never written so its keys are not refused, and
+// a Modbus point keeps both (the cap test below).
 TEST(PointRules, ALocalPointCannotHaveWriteLimits) {
     const Lines found = only_errors(expand(
         {{"templates/io_a.yaml",
@@ -101,7 +102,9 @@ TEST(PointRules, ALocalPointCannotHaveWriteLimits) {
           "  - { name: horn, access: rw, storage: nvm, address: { line: 2, "
           "direction: output, at_start: hold } }\n"
           "  - { name: bell, access: rw, storage: volatile, address: { line: "
-          "3, direction: output, at_start: hold } }\n"},
+          "3, direction: output, at_start: hold } }\n"
+          "  - { name: knob, access: ro, storage: nvm, write_limits: { "
+          "max_per_day: 10 }, address: { line: 4, direction: input } }\n"},
          {"drivers/io/local.yaml",
           "channel: { name: local, backend: gpio, chip: gpiochip0 }\n"
           "devices:\n  - { name: ps1.a, template: io_a }\n"}}));
