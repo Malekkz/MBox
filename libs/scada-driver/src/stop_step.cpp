@@ -3,12 +3,13 @@
 #include "fail_safe.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
+#include "scada/confstore/layout.h"
 #include "scada/confstore/store.h"
+#include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/load.h"
 #include "scada/driver/transport.h"
-#include "scada/driver/zone_table.h"
 #include "scada/tag/scada_tag.h"
 
 #include <array>
@@ -193,6 +194,11 @@ void serve_channel(const Hal& hal, CompiledChannel& channel,
     std::unique_ptr<HalChannelState> state;
     const HalStatus opened = hal.open_channel(channel, state);
     if (opened != HalStatus::OK || state == nullptr) {
+        if (state != nullptr) {
+            // A state set with FAILED or ABSENT (a backend that broke
+            // 13.5's guarantee): its lines are released all the same.
+            hal.close_channel(channel, *state);
+        }
         ++report.not_opened;
         log.channel(channel, opened == HalStatus::ABSENT ? "absent" : "failed",
                     LogLevel::ERROR);

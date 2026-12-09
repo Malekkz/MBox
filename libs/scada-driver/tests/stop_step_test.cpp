@@ -292,6 +292,19 @@ TEST_F(StopStepTest, AChannelThatDoesNotOpenIsLoggedAndNotClosed) {
     EXPECT_EQ(count_with(lines, "io-safe-channel|CHANNEL=c1|STATE=absent"), 1U);
 }
 
+// A state set with a FAILED open is closed all the same, and nothing is
+// written to it (the systems review of PR 360).
+TEST_F(StopStepTest, AStateSetWithAFailedOpenIsClosedAndNotWritten) {
+    lines_high();
+    lines_hal_.failing_open_with_state = true;
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.not_opened, 1U);
+    EXPECT_EQ(report.written, 0U);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].requested);
+}
+
 // No channel: nothing is opened and nothing written (13.4 "exits 0 when
 // scada-io has no channel"); a disabled channel is not opened either.
 TEST_F(StopStepTest, NoChannelAndADisabledChannelDoNothing) {
