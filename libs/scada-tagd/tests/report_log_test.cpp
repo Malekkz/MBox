@@ -559,6 +559,38 @@ TEST_F(ReportLog, ALateRetainNowWriteIsAWarningWithItsMessageId) {
     EXPECT_TRUE(has(records[0], "MESSAGE_ID=51a87b54784a4a21bd45dfb59069996d"));
 }
 
+// Decision D-279: an ambiguous value taken for an owner is a WARNING with
+// the tag, both values, both files and both stamps.
+TEST_F(ReportLog, AnAmbiguousRestoreIsAWarningWithBothValuesAndStamps) {
+    RetainProblem problem{"web",
+                          "the retain files hold the tag differently and "
+                          "none is provably later",
+                          RetainProblemKind::AMBIGUOUS_RESTORE,
+                          {},
+                          {}};
+    problem.ambiguous = {.tag = "plant.level",
+                         .kept_value = "42.5",
+                         .kept_file = "web.bin",
+                         .kept_stamp = "10/20/0101/0",
+                         .other_value = "7",
+                         .other_file = "io.bin",
+                         .other_stamp = "30/40/0202/1"};
+    scada::tagd::log_retain_problem(logger(), problem);
+    const std::vector<std::string> records = delivered();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0], "MESSAGE=retained value ambiguous"));
+    EXPECT_TRUE(has(records[0], "PRIORITY=4"));
+    EXPECT_TRUE(has(records[0], "SUBJECT=web"));
+    EXPECT_TRUE(has(records[0], "TAG=plant.level"));
+    EXPECT_TRUE(has(records[0], "KEPT_VALUE=42.5 from web.bin"));
+    EXPECT_TRUE(has(records[0], "KEPT_STAMP=10/20/0101/0"));
+    EXPECT_TRUE(has(records[0], "OTHER_VALUE=7 from io.bin"));
+    EXPECT_TRUE(has(records[0], "OTHER_STAMP=30/40/0202/1"));
+    EXPECT_TRUE(has(records[0], std::string("MESSAGE_ID=") +
+                                    std::string(scada::tagd::
+                                                    MESSAGE_ID_AMBIGUOUS_RESTORE)));
+}
+
 // Decision D-171.
 TEST_F(ReportLog, AFailedWriteOfTheAliveFileIsAWarningWithItsMessageId) {
     scada::tagd::log_retain_problem(
@@ -669,7 +701,9 @@ TEST(ReportLogIds, EveryMessageIdIsDistinct) {
                                          MESSAGE_ID_MOVED_VALUES_INCOMPLETE,
                                          MESSAGE_ID_RETAIN_NOW_LATE,
                                          MESSAGE_ID_ALIVE_WRITE_FAILED,
-                                         MESSAGE_ID_CLOCK_NOT_SYNCHRONISED};
+                                         MESSAGE_ID_CLOCK_NOT_SYNCHRONISED,
+                                         MESSAGE_ID_ALIVE_UNSAVED_AT_EXIT,
+                                         MESSAGE_ID_AMBIGUOUS_RESTORE};
     std::ranges::sort(ids);
     EXPECT_EQ(std::ranges::adjacent_find(ids), ids.end());
 }

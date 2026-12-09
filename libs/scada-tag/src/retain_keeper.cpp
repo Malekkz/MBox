@@ -26,28 +26,72 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <map>
-#include <set>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace scada::tag {
 
 namespace {
+
+// A retained value as text for a log record (decision D-279): a BOOL as
+// 0 or 1, an INT64 signed, a FLOAT64 in the shortest form that reads back
+// the same bits.
+std::string value_text(TagType type, std::uint64_t bits) {
+    switch (type) {
+        case TagType::INT64:
+            return std::to_string(std::bit_cast<std::int64_t>(bits));
+        case TagType::FLOAT64: {
+            std::array<char, 32> text{};
+            const std::to_chars_result written =
+                std::to_chars(text.data(), text.data() + text.size(),
+                              std::bit_cast<double>(bits));
+            return written.ec == std::errc{}
+                       ? std::string(text.data(), written.ptr)
+                       : std::to_string(bits);
+        }
+        case TagType::BOOL:
+        case TagType::UINT64:
+        case TagType::STRING:
+            break;
+    }
+    return std::to_string(bits);
+}
+
+// A file's stamp as one log value of at most 70 bytes (decision D-279):
+// written_time_ns/written_boottime_ns/boot_id in hex/clock_synced.
+std::string stamp_text(const RetainStamp& stamp) {
+    constexpr std::string_view HEX = "0123456789abcdef";
+    constexpr unsigned NIBBLE = 4U;
+    constexpr unsigned LOW = 0x0FU;
+    std::string text = std::to_string(stamp.written_time_ns) + "/" +
+                       std::to_string(stamp.written_boottime_ns) + "/";
+    for (const std::uint8_t byte : stamp.boot_id) {
+        text.push_back(HEX[byte >> NIBBLE]);
+        text.push_back(HEX[byte & LOW]);
+    }
+    text += stamp.clock_synced ? "/1" : "/0";
+    return text;
+}
 
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 // The names of owners with unsaved values that `values unsaved at exit`
@@ -1314,6 +1358,28 @@ bool RetainKeeper::adopt_moved_values() {
             }
             state.not_written.insert_or_assign(name, source.stamp);
             state.dirty = true;
+        }
+        // Decision D-279: once per tag and generation, as the look that
+        // took the values is (an incomplete one takes nothing).
+        for (std::size_t i = 0; loaded.complete && i < loaded.ambiguous.size();
+             ++i) {
+            const AmbiguousValue& one = loaded.ambiguous[i];
+            const TagType type = wanted.at(one.wanted_index).type;
+            pending_problems_.push_back(
+                {owner.name,
+                 "the retain files hold the tag differently and none is "
+                 "provably later",
+                 RetainProblemKind::AMBIGUOUS_RESTORE,
+                 {},
+                 {},
+                 0,
+                 {.tag = one.kept.name,
+                  .kept_value = value_text(type, one.kept.value),
+                  .kept_file = one.kept_file,
+                  .kept_stamp = stamp_text(one.kept_stamp),
+                  .other_value = value_text(type, one.other.value),
+                  .other_file = one.other_file,
+                  .other_stamp = stamp_text(one.other_stamp)}});
         }
         for (const RejectedRetainFile& rejected : loaded.rejected) {
             if (rejected_seen_.insert(rejected.file).second) {

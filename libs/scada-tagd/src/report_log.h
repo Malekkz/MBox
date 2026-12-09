@@ -75,6 +75,8 @@ inline constexpr std::string_view MESSAGE_ID_CLOCK_NOT_SYNCHRONISED =
     "06d76e7575f84222a2addbc95ee1fae9";
 inline constexpr std::string_view MESSAGE_ID_ALIVE_UNSAVED_AT_EXIT =
     "fcf967a2b58d48e0a0b13081e9dc43a8";
+inline constexpr std::string_view MESSAGE_ID_AMBIGUOUS_RESTORE =
+    "59fc92b9ab9645b7b0613eee3691750c";
 
 // Logs records of late heartbeats: `heartbeat late` at WARNING, or, for a
 // baseline, `heartbeat late before this check` at INFO.

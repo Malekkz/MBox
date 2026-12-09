@@ -1485,6 +1485,60 @@ TEST_F(MovedKeeper, TheNewOwnersFileIsWrittenBeforeTheFormerOwnersIsRemoved) {
     EXPECT_FALSE(level->source_not_final);
 }
 
+// Decision D-279: two other owners' files hold a moved tag differently and
+// neither is provably later (two boots, no synchronised clock). The new
+// owner, not attached, takes the most recently written one's value, and
+// the check reports it once with both values and both stamps.
+TEST_F(MovedKeeper, AnAmbiguousAdoptionIsReportedOnceWithBothValues) {
+    constexpr std::int64_t OLDER = 10;
+    constexpr std::int64_t NEWER = 20;
+    {
+        const Fd directory = scada::tag::testing::open_directory(retain());
+        std::string detail;
+        RetainFile older;
+        older.written_time_ns = OLDER;
+        older.boot_id.fill(1);
+        older.written_boottime_ns = NEWER;
+        older.values = {{"plant.level", TagType::FLOAT64, VALUE_7, 0}};
+        ASSERT_TRUE(
+            write_retain_file(directory.get(), "io", older, detail).ok());
+        RetainFile newer;
+        newer.written_time_ns = NEWER;
+        newer.boot_id.fill(2);
+        newer.written_boottime_ns = OLDER;
+        newer.values = {{"plant.level", TagType::FLOAT64, VALUE_8, 0}};
+        ASSERT_TRUE(
+            write_retain_file(directory.get(), "old", newer, detail).ok());
+    }
+    start_host(moved_to_web(retained_set()));
+    const std::int64_t now = scada::monotonic_ns();
+    std::vector<RetainProblem> ambiguous;
+    constexpr int CHECKS = 3;
+    for (int i = 0; i < CHECKS; ++i) {
+        const CheckReport report = round(now + (i * INTERVAL_NS));
+        for (const RetainProblem& problem : report.retain_problems) {
+            if (problem.kind == RetainProblemKind::AMBIGUOUS_RESTORE) {
+                ambiguous.push_back(problem);
+            }
+        }
+    }
+    ASSERT_EQ(ambiguous.size(), 1U);
+    const RetainProblem& problem = ambiguous.front();
+    EXPECT_EQ(problem.subject, "web");
+    EXPECT_EQ(problem.ambiguous.tag, "plant.level");
+    EXPECT_EQ(problem.ambiguous.kept_file, "old.bin");
+    EXPECT_EQ(problem.ambiguous.other_file, "io.bin");
+    // FLOAT64 bit patterns 8 and 7: subnormal numbers, written exactly.
+    EXPECT_EQ(problem.ambiguous.kept_value,
+              "4e-323");  // the shortest text of the bits 8
+    EXPECT_EQ(problem.ambiguous.other_value, "3.5e-323");
+    EXPECT_EQ(problem.ambiguous.kept_stamp,
+              "20/10/02020202020202020202020202020202/0");
+    EXPECT_EQ(problem.ambiguous.other_stamp,
+              "10/20/01010101010101010101010101010101/0");
+    EXPECT_EQ(value_in(file_of("web"), "plant.level"), VALUE_8);
+}
+
 // Conditions of the lead on the fixes of point 4: the values a new owner
 // takes from other owners' files keep what the file holds, follow the same
 // rule as attach (one function, `load_retained`), and are only its RETAIN

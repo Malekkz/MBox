@@ -173,6 +173,24 @@ enum class RetainProblemKind : std::uint8_t {
     // RETAIN_WAIT_LIMIT, the owner files being on disk: the alive file
     // before it stays, with older stamps (decision D-171).
     ALIVE_UNSAVED_AT_EXIT,
+    // A value taken for an owner that has not attached, where the retain
+    // files held the tag differently and none was provably later than every
+    // other (decision D-279): the own file's value was kept, or without
+    // one the most recently written file's. Once per tag and generation.
+    AMBIGUOUS_RESTORE,
+};
+
+// AMBIGUOUS_RESTORE only (decision D-279): the tag, and for the value kept
+// and for one not taken, the value as text, the file and its stamp. File
+// names are outside input: any bytes but '/' and NUL.
+struct AmbiguousRestore {
+    std::string tag;
+    std::string kept_value;
+    std::string kept_file;
+    std::string kept_stamp;
+    std::string other_value;
+    std::string other_file;
+    std::string other_stamp;
 };
 
 // A retain file that was ignored because it failed its checks, or one that
@@ -189,6 +207,7 @@ struct RetainProblem {
     std::string unsaved_owners;  // cut to fit a log value, ending in "..."
     std::string kept_written_time_ns;
     std::size_t unsaved_count = 0;  // every owner, also those cut
+    AmbiguousRestore ambiguous{};   // AMBIGUOUS_RESTORE only
 };
 
 // Records a producer posted in a retired generation that its consumer did

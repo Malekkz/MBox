@@ -221,6 +221,27 @@ void log_retain_problem(scada::Logger& logger,
             message = "alive file unsaved at exit";
             message_id = MESSAGE_ID_ALIVE_UNSAVED_AT_EXIT;
             break;
+        case RetainProblemKind::AMBIGUOUS_RESTORE:
+            message = "retained value ambiguous";
+            message_id = MESSAGE_ID_AMBIGUOUS_RESTORE;
+            break;
+    }
+    if (problem.kind == RetainProblemKind::AMBIGUOUS_RESTORE) {
+        // Decision D-279: SUBJECT is the owner; KEPT_* the value taken and
+        // OTHER_* one not taken, each value "<value> from <file>" and each
+        // stamp written_time_ns/written_boottime_ns/boot_id/clock_synced.
+        // Seven fields: a record holds at most LOG_MAX_FIELDS.
+        const scada::tag::AmbiguousRestore& one = problem.ambiguous;
+        logger.log(level, message,
+                   {{"SUBJECT", problem.subject},
+                    {"TAG", one.tag},
+                    {"KEPT_VALUE", one.kept_value + " from " + one.kept_file},
+                    {"KEPT_STAMP", one.kept_stamp},
+                    {"OTHER_VALUE",
+                     one.other_value + " from " + one.other_file},
+                    {"OTHER_STAMP", one.other_stamp},
+                    {"MESSAGE_ID", message_id}});
+        return;
     }
     if (problem.kind == RetainProblemKind::UNSAVED_AT_EXIT) {
         // KEPT_WRITTEN_TIME_NS: the file of SUBJECT that survives the write
