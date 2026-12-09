@@ -105,10 +105,13 @@ the version store (D-207, amending D-142):
 - After every attach (at start and after each generation change) the
   driver logs once what the attach did with its retained values (TD 12,
   D-266): `driver-retained` with VALUES_RESTORED, FINAL_WAITS_EXPIRED,
-  FILES_REJECTED, DIRECTORY_UNUSABLE and AGES_UNKNOWN, the counts of
-  `scada_tag_retain_status`. It is at WARNING when FINAL_WAITS_EXPIRED,
-  FILES_REJECTED or DIRECTORY_UNUSABLE is above 0, since values may then be
-  older than the last ones written or missing, and at INFO otherwise. A restored value reads UNCERTAIN
+  FILES_REJECTED, DIRECTORY_UNUSABLE, AGES_UNKNOWN and AMBIGUOUS_RESTORES,
+  the counts of `scada_tag_retain_status`. It is at WARNING when
+  FINAL_WAITS_EXPIRED, FILES_REJECTED, DIRECTORY_UNUSABLE or
+  AMBIGUOUS_RESTORES is above 0, since values may then be older than the
+  last ones written or missing, and at INFO otherwise. AMBIGUOUS_RESTORES
+  counts values restored where the retain files held a tag differently and
+  none was provably later than every other (TD 12, D-279). A restored value reads UNCERTAIN
   with RESTORED until the first poll of its point writes it again.
 - A connection the change did not alter is kept across it (DI 9.2 step 8,
   D-226): same channel name, still enabled, the same reconnect row, and

@@ -27,8 +27,11 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -38,16 +41,60 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace scada::tag {
 
 namespace {
+
+// A retained value as text for a log record (decision D-279): a BOOL as
+// 0 or 1, an INT64 signed, a FLOAT64 in the shortest form that reads back
+// the same bits.
+std::string value_text(TagType type, std::uint64_t bits) {
+    switch (type) {
+        case TagType::INT64:
+            return std::to_string(std::bit_cast<std::int64_t>(bits));
+        case TagType::FLOAT64: {
+            // The longest text of a double: 24 bytes.
+            constexpr std::size_t DOUBLE_TEXT_BYTES = 32;
+            std::array<char, DOUBLE_TEXT_BYTES> text{};
+            const std::to_chars_result written =
+                std::to_chars(text.data(), text.data() + text.size(),
+                              std::bit_cast<double>(bits));
+            return written.ec == std::errc{}
+                       ? std::string(text.data(), written.ptr)
+                       : std::to_string(bits);
+        }
+        case TagType::BOOL:
+        case TagType::UINT64:
+        case TagType::STRING:
+            break;
+    }
+    return std::to_string(bits);
+}
+
+// A file's stamp as one log value of at most 70 bytes (decision D-279):
+// written_time_ns/written_boottime_ns/boot_id in hex/clock_synced.
+std::string stamp_text(const RetainStamp& stamp) {
+    constexpr std::string_view HEX = "0123456789abcdef";
+    constexpr unsigned NIBBLE = 4U;
+    constexpr unsigned LOW = 0x0FU;
+    std::string text = std::to_string(stamp.written_time_ns) + "/" +
+                       std::to_string(stamp.written_boottime_ns) + "/";
+    for (const std::uint8_t byte : stamp.boot_id) {
+        text.push_back(HEX[byte >> NIBBLE]);
+        text.push_back(HEX[byte & LOW]);
+    }
+    text += stamp.clock_synced ? "/1" : "/0";
+    return text;
+}
 
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 // The names of owners with unsaved values that `values unsaved at exit`
@@ -477,17 +524,14 @@ std::optional<GenerationState> RetainKeeper::watch_retired(
     return state;
 }
 
-void RetainKeeper::load_watched(
-    const Watched& watched,
-    std::map<std::string, std::vector<std::string>, std::less<>>& own_names) {
+void RetainKeeper::load_watched(const Watched& watched, OwnNames& own_names) {
     for (const WatchedOwner& owner : watched.owners) {
         std::vector<WantedValue> wanted;
         wanted.reserve(owner.tags.size());
         for (const RetainedTag& tag : owner.tags) {
             wanted.push_back({tag.name, tag.type});
         }
-        const LoadedValues loaded =
-            load_retained(directory_.get(), tagd_uid_, owner.name, wanted);
+        const LoadedValues loaded = loaded_for(owner.name, wanted);
         OwnerState& state = states_[owner.name];
         for (std::size_t i = 0; i < loaded.values.size(); ++i) {
             const std::optional<RetainedValue>& value = loaded.values[i];
@@ -508,20 +552,14 @@ void RetainKeeper::load_watched(
                 state.final_on_disk =
                     newer(state.final_on_disk, loaded.own->source);
             }
-            std::vector<std::string>& names = own_names[owner.name];
+            // A set: an owner in the current and a retired generation loads
+            // the same file twice, and its names count once (D-279, D1).
+            std::set<std::string, std::less<>>& names = own_names[owner.name];
             for (const RetainedValue& value : loaded.own->values) {
-                names.push_back(value.name);
+                names.insert(value.name);
             }
         }
-        for (const RejectedRetainFile& rejected : loaded.rejected) {
-            if (rejected_seen_.insert(rejected.file).second) {
-                pending_problems_.push_back({rejected.file,
-                                             "ignored: " + rejected.detail,
-                                             RetainProblemKind::FILE_REJECTED,
-                                             {},
-                                             {}});
-            }
-        }
+        report_rejected(loaded);
     }
 }
 
@@ -529,7 +567,8 @@ void RetainKeeper::load() {
     if (!persists()) {
         return;
     }
-    std::map<std::string, std::vector<std::string>, std::less<>> own_names;
+    end_pass();  // a pass of its own, seeing every file as it is now
+    OwnNames own_names;
     // Decisions D-59 and D-269: the own files only, for the current and
     // the retired generations alike. A value of a tag that moved is in a
     // file of its former owner, which a retired generation may still replace
@@ -556,6 +595,7 @@ void RetainKeeper::load() {
             state.dirty = true;
         }
     }
+    end_pass();
 }
 
 bool RetainKeeper::read_owner(const Watched& watched,
@@ -574,6 +614,20 @@ bool RetainKeeper::read_owner(const Watched& watched,
     }
     OwnerState& state = states_[owner.name];
     state.forgotten.clear();
+    // Decision D-279, D2: a value in the region of a retired generation was
+    // written there at some time before this read, not by the owner in this
+    // life of the keeper; it keeps the time of this read as its stamp, so a
+    // rewrite never makes it look later than it is (section 12).
+    std::optional<RetainStamp> read_time;
+    if (!current) {
+        const RetainClockSample clock = ops_.clock_now();
+        read_time = RetainStamp{.written_time_ns = clock.realtime_ns,
+                                .written_boottime_ns = clock.boottime_ns,
+                                .boot_id = clock.boot_id,
+                                .clock_synced = clock.clock_synced};
+    }
+    const RetainStamp* const read_stamp =
+        read_time.has_value() ? &*read_time : nullptr;
     // Restored values this keeper does not have as they are on file.
     std::vector<RetainedTag> restored_tags;
     std::vector<RecordCopy> restored_copies;
@@ -610,7 +664,7 @@ bool RetainKeeper::read_owner(const Watched& watched,
             // record on file stays. So does anything else that is no value.
             continue;
         }
-        if (note_value(state, tag, copy)) {
+        if (note_value(state, tag, copy, read_stamp)) {
             restored_tags.push_back(tag);
             restored_copies.push_back(copy);
         }
@@ -641,7 +695,8 @@ void RetainKeeper::forget(OwnerState& state, const RetainedTag& tag) {
 }
 
 bool RetainKeeper::note_value(OwnerState& state, const RetainedTag& tag,
-                              const RecordCopy& copy) {
+                              const RecordCopy& copy,
+                              const RetainStamp* read_stamp) {
     const RetainedValue seen = value_seen(tag.name, tag.type, copy);
     const auto known = state.values.find(tag.name);
     if (known != state.values.end() &&
@@ -662,8 +717,17 @@ bool RetainKeeper::note_value(OwnerState& state, const RetainedTag& tag,
         forget(state, tag);
         return false;
     }
-    state.not_written.erase(tag.name);  // a write of the owner
-    if (known != state.values.end() && known->second == seen) {
+    const bool unchanged = known != state.values.end() && known->second == seen;
+    if (read_stamp == nullptr) {
+        state.not_written.erase(tag.name);  // a write of the owner
+    } else if (unchanged) {
+        // Read from a retired generation: an older stamp stays (D2).
+        state.not_written.try_emplace(tag.name, *read_stamp);
+    } else {
+        // Written there after the keeper last knew it: at most this old.
+        state.not_written.insert_or_assign(tag.name, *read_stamp);
+    }
+    if (unchanged) {
         return false;
     }
     state.values.insert_or_assign(tag.name, seen);
@@ -683,8 +747,7 @@ void RetainKeeper::note_restores(const std::string& owner,
         wanted.push_back({tag.name, tag.type});
     }
     const LoadedValues loaded =
-        persists() ? load_retained(directory_.get(), tagd_uid_, owner, wanted)
-                   : LoadedValues{};
+        persists() ? loaded_for(owner, wanted) : LoadedValues{};
     OwnerState& state = states_[owner];
     for (std::size_t i = 0; i < tags.size(); ++i) {
         const RetainedTag& tag = tags[i];
@@ -1254,8 +1317,7 @@ bool RetainKeeper::adopt_moved_values() {
         for (const RetainedTag& tag : owner.tags) {
             wanted.push_back({tag.name, tag.type});
         }
-        const LoadedValues loaded =
-            load_retained(directory_.get(), tagd_uid_, owner.name, wanted);
+        const LoadedValues loaded = loaded_for(owner.name, wanted);
         complete = complete && loaded.complete;
         OwnerState& state = states_[owner.name];
         // Review D2 of #93: from a look that did not see every file nothing
@@ -1273,20 +1335,29 @@ bool RetainKeeper::adopt_moved_values() {
             RetainedValue taken = *value;
             taken.adopted = true;
             taken.source_not_final = taken.source_not_final || !source.final;
-            if (state.values.try_emplace(taken.name, taken).second) {
-                state.not_written.insert_or_assign(taken.name, source.stamp);
-                state.dirty = true;
+            // Decision D-279: where the own file holds the tag too, the
+            // other file is provably later than it (`load_retained`), and
+            // the owner's value here is the own file's: no generation is
+            // retired and the owner has no region. It is replaced.
+            const bool own_has =
+                loaded.own.has_value() &&
+                find_retained(*loaded.own, taken.name) != nullptr;
+            const std::string name = taken.name;
+            if (own_has) {
+                state.values.insert_or_assign(name, std::move(taken));
+            } else if (!state.values.try_emplace(name, std::move(taken))
+                            .second) {
+                continue;
             }
+            state.not_written.insert_or_assign(name, source.stamp);
+            state.dirty = true;
         }
-        for (const RejectedRetainFile& rejected : loaded.rejected) {
-            if (rejected_seen_.insert(rejected.file).second) {
-                pending_problems_.push_back({rejected.file,
-                                             "ignored: " + rejected.detail,
-                                             RetainProblemKind::FILE_REJECTED,
-                                             {},
-                                             {}});
-            }
+        // Decision D-279: once per tag and generation, as the look that
+        // took the values is (an incomplete one takes nothing).
+        if (loaded.complete) {
+            report_ambiguous(owner.name, wanted, loaded);
         }
+        report_rejected(loaded);
     }
     return complete;
 }
@@ -1311,6 +1382,7 @@ void RetainKeeper::remove_files_of_gone_owners() {
         }
     }
     gone_owners_removed_ = true;
+    purge_lost_tags();
     std::string ignored;
     const Result<std::vector<std::string>> entries =
         list_directory(directory_.get(), ignored);
@@ -1333,15 +1405,184 @@ void RetainKeeper::remove_files_of_gone_owners() {
     }
 }
 
+void RetainKeeper::report_rejected(const LoadedValues& loaded) {
+    for (const RejectedRetainFile& rejected : loaded.rejected) {
+        if (rejected_seen_.insert(rejected.file).second) {
+            pending_problems_.push_back({rejected.file,
+                                         "ignored: " + rejected.detail,
+                                         RetainProblemKind::FILE_REJECTED,
+                                         {},
+                                         {}});
+        }
+    }
+}
+
+void RetainKeeper::report_ambiguous(const std::string& owner,
+                                    std::span<const WantedValue> wanted,
+                                    const LoadedValues& loaded) {
+    for (const AmbiguousValue& one : loaded.ambiguous) {
+        const TagType type = wanted[one.wanted_index].type;
+        pending_problems_.push_back(
+            {owner,
+             "the retain files hold the tag differently and none is "
+             "provably later",
+             RetainProblemKind::AMBIGUOUS_RESTORE,
+             {},
+             {},
+             0,
+             {.tag = one.kept.name,
+              .kept_value = value_text(type, one.kept.value),
+              .kept_file = one.kept_file,
+              .kept_stamp = stamp_text(one.kept_stamp),
+              .other_value = value_text(type, one.other.value),
+              .other_file = one.other_file,
+              .other_stamp = stamp_text(one.other_stamp)}});
+    }
+}
+
+void RetainKeeper::rewrite_at_first_check() {
+    // Decision D-279, migration (m2): a file written before the purge may
+    // hold an old copy of a tag its owner had lost. Every file this keeper
+    // keeps is written again at its first check; a value not written since
+    // keeps its stamp, so no value looks newer.
+    first_check_done_ = true;
+    for (const WatchedOwner& owner : current_->owners) {
+        const auto found = states_.find(owner.name);
+        if (found != states_.end() && found->second.has_file) {
+            found->second.dirty = true;
+        }
+    }
+}
+
+void RetainKeeper::build_pass() {
+    Pass pass;
+    // The tags watched keep their names for the life of the pass: the set
+    // holds views of them until `names` owns its copies.
+    const auto add = [&pass](const Watched& watched) {
+        for (const WatchedOwner& owner : watched.owners) {
+            PassOwner& entry = pass.owners[owner.name];
+            for (const RetainedTag& tag : owner.tags) {
+                if (entry.seen.emplace(tag.name, tag.type).second) {
+                    entry.names.push_back(tag.name);
+                    entry.wanted.push_back({{}, tag.type});
+                }
+            }
+        }
+    };
+    if (current_ != nullptr) {
+        add(*current_);
+    }
+    for (const std::unique_ptr<Watched>& watched : retired_) {
+        add(*watched);
+    }
+    std::vector<OwnerWanted> owners;
+    owners.reserve(pass.owners.size());
+    for (auto& [name, entry] : pass.owners) {
+        entry.seen.clear();
+        // `names` no longer grows: the views stay valid.
+        for (std::size_t tag = 0; tag < entry.names.size(); ++tag) {
+            entry.wanted[tag].name = entry.names[tag];
+            entry.at[entry.names[tag]].push_back(tag);
+        }
+        owners.push_back({name, entry.wanted});
+    }
+    LoadedMany many = load_retained_many(directory_.get(), tagd_uid_, owners);
+    std::size_t next = 0;
+    for (auto& [name, entry] : pass.owners) {
+        entry.loaded = std::move(many.owners.at(next++));
+    }
+    pass.files_read = many.files_read;
+    ops_.note_pass(many.files_read);
+    pass_ = std::move(pass);
+}
+
+LoadedValues RetainKeeper::loaded_for(std::string_view owner,
+                                      std::span<const WantedValue> wanted) {
+    if (!pass_.has_value()) {
+        build_pass();
+    }
+    if (!pass_.has_value()) {
+        return load_retained(directory_.get(), tagd_uid_, owner, wanted);
+    }
+    const auto found = pass_->owners.find(owner);
+    if (found == pass_->owners.end()) {
+        return load_retained(directory_.get(), tagd_uid_, owner, wanted);
+    }
+    const PassOwner& entry = found->second;
+    // Where each wanted tag is in the pass.
+    std::vector<std::size_t> places(wanted.size());
+    for (std::size_t tag = 0; tag < wanted.size(); ++tag) {
+        const auto name = entry.at.find(wanted[tag].name);
+        if (name == entry.at.end()) {
+            // A tag of no generation watched (a generation just left):
+            // looked up on its own.
+            return load_retained(directory_.get(), tagd_uid_, owner, wanted);
+        }
+        const auto place =
+            std::ranges::find_if(name->second, [&](std::size_t index) {
+                return entry.wanted[index].type == wanted[tag].type;
+            });
+        if (place == name->second.end()) {
+            return load_retained(directory_.get(), tagd_uid_, owner, wanted);
+        }
+        places[tag] = *place;
+    }
+    LoadedValues loaded;
+    loaded.values.reserve(wanted.size());
+    loaded.sources.reserve(wanted.size());
+    for (const std::size_t place : places) {
+        loaded.values.push_back(entry.loaded.values.at(place));
+        loaded.sources.push_back(entry.loaded.sources.at(place));
+    }
+    loaded.own = entry.loaded.own;
+    loaded.complete = entry.loaded.complete;
+    loaded.rejected = entry.loaded.rejected;
+    for (const AmbiguousValue& one : entry.loaded.ambiguous) {
+        for (std::size_t tag = 0; tag < places.size(); ++tag) {
+            if (places[tag] == one.wanted_index) {
+                AmbiguousValue copy = one;
+                copy.wanted_index = tag;
+                loaded.ambiguous.push_back(std::move(copy));
+            }
+        }
+    }
+    return loaded;
+}
+
+void RetainKeeper::purge_lost_tags() {
+    for (const WatchedOwner& owner : current_->owners) {
+        const auto found = states_.find(owner.name);
+        if (found == states_.end()) {
+            continue;
+        }
+        OwnerState& state = found->second;
+        std::set<std::string_view, std::less<>> owned;
+        for (const RetainedTag& tag : owner.tags) {
+            owned.insert(tag.name);
+        }
+        const std::size_t dropped =
+            std::erase_if(state.values, [&owned](const auto& entry) {
+                return !owned.contains(entry.first);
+            });
+        std::erase_if(state.not_written, [&owned](const auto& entry) {
+            return !owned.contains(entry.first);
+        });
+        if (dropped != 0) {
+            state.dirty = true;
+        }
+    }
+}
+
 void RetainKeeper::finish_now(int base_fd, std::uint64_t generation,
                               std::int64_t now_mono_ns, CheckReport& report) {
     static_cast<void>(watch_retired(base_fd, generation, now_mono_ns));
     const std::unique_ptr<Watched> watched = std::move(retired_.back());
     retired_.pop_back();
+    end_pass();
     if (!persists() || watched->peers == nullptr) {
         return;
     }
-    std::map<std::string, std::vector<std::string>, std::less<>> ignored;
+    OwnNames ignored;
     load_watched(*watched, ignored);
     for (const WatchedOwner& owner : watched->owners) {
         // Decision D-45: a newer generation that holds a region of the
@@ -1356,6 +1597,7 @@ void RetainKeeper::finish_now(int base_fd, std::uint64_t generation,
         state.final_source = newer(state.final_source, watched->identity);
         submit(owner.name, now_mono_ns);
     }
+    end_pass();
     // The generation is removed when this returns: its files first.
     wait_bounded(report);
     collect(now_mono_ns, report);
@@ -1368,11 +1610,15 @@ void RetainKeeper::check(int base_fd, std::int64_t now_mono_ns,
                                   pending_problems_.begin(),
                                   pending_problems_.end());
     pending_problems_.clear();
+    end_pass();  // each check is a pass of its own
     for (auto& [name, state] : states_) {
         state.checks_since_write =
             std::min(state.checks_since_write + 1, checks_between_writes_);
     }
     collect(now_mono_ns, report);
+    if (persists() && current_ != nullptr && !first_check_done_) {
+        rewrite_at_first_check();
+    }
     if (persists() && current_ != nullptr) {
         read_current();
     }
@@ -1431,6 +1677,7 @@ void RetainKeeper::check(int base_fd, std::int64_t now_mono_ns,
     if (persists()) {
         keep_alive(now_mono_ns, sample, alive);
     }
+    end_pass();  // its memory is not held between checks
 }
 
 void RetainKeeper::keep_alive(std::int64_t now_mono_ns,

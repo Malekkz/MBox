@@ -45,9 +45,10 @@ enum class AttachVerdict : std::uint8_t {
 [[nodiscard]] AttachVerdict attach_verdict(int code, int error_number) noexcept;
 
 // The level of the `driver-retained` record after an attach (D-266):
-// WARNING when a FINAL wait ran out, a retain file was rejected or the
-// retain directory could not be used, since values may then be older or
-// missing; INFO otherwise.
+// WARNING when a FINAL wait ran out, a retain file was rejected, the
+// retain directory could not be used, or a value was restored where no
+// file was provably later than every other (D-279), since values may then
+// be older or missing; INFO otherwise.
 [[nodiscard]] LogLevel retained_log_level(
     const scada_retain_status_t& status) noexcept;
 

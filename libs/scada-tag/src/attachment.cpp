@@ -739,6 +739,17 @@ void Attachment::apply_retained(std::span<std::byte> tags,
         std::tie(info.judged_by, info.judged_age_ns) =
             judged_age(*value, source, info.age_ns, clock);
         info.stored_quality = value->quality;
+        // Decision D-279: no file was provably later than every other, or
+        // the look did not see every file (a later value may be in one it
+        // did not read).
+        info.ambiguous = !loaded.complete ||
+                         std::ranges::any_of(loaded.ambiguous,
+                                             [i](const AmbiguousValue& one) {
+                                                 return one.wanted_index == i;
+                                             });
+        if (info.ambiguous) {
+            ++ambiguous_restores_;
+        }
         retain_infos_.push_back(info);
         if (!info.age_ns.has_value()) {
             ++ages_unknown_;
@@ -1207,6 +1218,7 @@ int Attachment::retain_info(std::uint32_t handle,
     out.judged_by = to_raw(found->judged_by);
     out.judged_age_known = found->judged_age_ns.has_value() ? 1 : 0;
     out.judged_age_ns = found->judged_age_ns.value_or(0);
+    out.ambiguous = found->ambiguous ? 1 : 0;
     return SCADA_OK;
 }
 
@@ -1230,6 +1242,7 @@ AttachmentStatus Attachment::status() {
     status.ages_unknown = ages_unknown_;
     status.bounds_unused = bounds_unused_;
     status.alive_unusable = alive_unusable_;
+    status.ambiguous_restores = ambiguous_restores_;
     status.final_waits_expired = final_waits_expired_;
     status.files_rejected = files_rejected_;
     status.directory_unusable = directory_unusable_;

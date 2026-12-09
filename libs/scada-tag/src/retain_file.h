@@ -170,6 +170,20 @@ struct RetainClockSample {
 [[nodiscard]] std::optional<std::int64_t> retained_age_ns(
     const RetainStamp& stamp, const RetainClockSample& now) noexcept;
 
+// How much later the wall-clock time of a file of another boot must be to
+// prove it later (decision D-279): more than the error two synchronised
+// clocks may have between boots.
+inline constexpr std::int64_t CROSS_BOOT_MARGIN_NS = 1'000'000'000;
+
+// True if a file stamped `later` is provably later than one stamped
+// `earlier` (decision D-279): in one boot (equal boot ids, not all zero) a
+// strictly greater written boot time; across boots, both stamps
+// CLOCK_SYNCED and a written time greater by more than
+// CROSS_BOOT_MARGIN_NS. False otherwise: a tie, a version 1 stamp, an
+// unknown boot id without synchronised clocks, or a negative time.
+[[nodiscard]] bool provably_later(const RetainStamp& later,
+                                  const RetainStamp& earlier) noexcept;
+
 // The stamp that makes none of `stamps` look newer than it is (decision
 // D-59): in one boot (equal boot ids, none all zero) the earliest boot time
 // and the earliest wall-clock time; across boots no boot id, the earliest
@@ -306,6 +320,11 @@ public:
     [[nodiscard]] virtual std::int64_t now_mono_ns() noexcept {
         return monotonic_ns();
     }
+    // Told, once per pass of scada-tagd's look at the retain directory
+    // (decision D-279), how many files that pass read. Tests count them.
+    virtual void note_pass(std::size_t files_read) noexcept {
+        static_cast<void>(files_read);
+    }
 };
 
 // The operating system's calls.
@@ -364,6 +383,19 @@ struct RetainSource {
     RetainStamp stamp;
 };
 
+// A value of one tag that files hold differently where none is provably
+// later than every other (decision D-279): the one kept, by the fallback
+// of that decision, and one it was not provably later than.
+struct AmbiguousValue {
+    RetainedValue kept;
+    RetainedValue other;  // not taken
+    RetainStamp kept_stamp;
+    RetainStamp other_stamp;
+    std::string kept_file;         // a file name in the retain directory
+    std::string other_file;        // the same
+    std::size_t wanted_index = 0;  // of the tag in the wanted tags
+};
+
 // What `load_retained` found.
 struct LoadedValues {
     // One for each wanted tag, in the order asked; nothing if no file has it
@@ -382,17 +414,43 @@ struct LoadedValues {
     // value that is on file, or hold an older one.
     bool complete = true;
     std::vector<RejectedRetainFile> rejected;
+    // Decision D-279: the wanted values that files hold differently where
+    // none is provably later than every other; `values` has the one kept.
+    std::vector<AmbiguousValue> ambiguous;
 };
 
 // The retained values of the tags `wanted` of `owner`, from the directory
-// open as `dir_fd`: each from the owner's own file if it has the name with
-// that type; otherwise from another owner's file that has it (a tag that
-// moved to another owner, decision D-45), the most recently written file
-// first. A record whose type differs is skipped. A file that fails its
-// checks is ignored and listed in `rejected`.
+// open as `dir_fd`, by the precedence of decision D-279: of the files that
+// hold a tag with its type, the owner's own and other owners' (a tag that
+// moved, decision D-45), the value provably later than every value that
+// differs from it; failing that, the own file's, and without one the most
+// recently written file's, a tie to the first by name, recorded in
+// `ambiguous` where the values differ. A record whose type differs is
+// skipped. A file that fails its checks is ignored and listed in
+// `rejected`. Not real-time safe.
 [[nodiscard]] LoadedValues load_retained(int dir_fd, std::uint32_t tagd_uid,
                                          std::string_view owner,
                                          std::span<const WantedValue> wanted);
+
+// One owner's request of `load_retained_many`.
+struct OwnerWanted {
+    std::string_view owner;
+    std::span<const WantedValue> wanted;
+};
+
+// What `load_retained_many` found: one LoadedValues per request, in the
+// order asked, and how many files it read (found, valid or not).
+struct LoadedMany {
+    std::vector<LoadedValues> owners;
+    std::size_t files_read = 0;
+};
+
+// `load_retained` for each of `owners` (decision D-279), from one look at
+// the directory: each file is read at most once for all of them, so the
+// cost grows with the files, not with owners times files. An owner may be
+// asked for more than once. Not real-time safe.
+[[nodiscard]] LoadedMany load_retained_many(
+    int dir_fd, std::uint32_t tagd_uid, std::span<const OwnerWanted> owners);
 
 // The value of `name` in `file`, or null. `file.values` is sorted.
 [[nodiscard]] const RetainedValue* find_retained(

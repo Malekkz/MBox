@@ -123,6 +123,9 @@ struct AttachmentStatus {
     // Values judged on the age of their retain file for want of a usable
     // entry of the alive file (contract 1.2, section 12).
     std::uint32_t alive_unusable = 0;
+    // Values restored where no file was provably later than every other
+    // that held the tag differently (decision D-279).
+    std::uint32_t ambiguous_restores = 0;
     // Retain files that failed their checks and were ignored.
     std::uint32_t files_rejected = 0;
     // Owners whose retained values were not restored because the retain
@@ -161,6 +164,7 @@ struct RetainInfo {
     std::optional<std::int64_t> judged_age_ns;  // nothing: unknown
     Quality stored_quality = Quality::BAD;  // as on file; BAD if not restored
     bool final_wait_expired = false;
+    bool ambiguous = false;  // decision D-279
 };
 
 // The tag regions of one owner of the attached process, mapped read-write.
@@ -852,6 +856,7 @@ private:
     // read once at attach; nothing if there is no usable one.
     std::optional<AliveEntry> alive_entry_;
     std::uint32_t alive_unusable_ = 0;
+    std::uint32_t ambiguous_restores_ = 0;
     std::function<RetainClockSample()> retain_clock_;
     std::int64_t final_wait_ns_ = RETAIN_FINAL_WAIT_NS;
     std::uint32_t final_waits_expired_ = 0;

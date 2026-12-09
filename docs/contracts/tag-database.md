@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| Contract version | 2.3 |
+| Contract version | 2.4 |
 | Layout version | 2 |
-| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. |
+| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. 2.4 approved by the product owner on 2026-12-09 (issue #351, D-279): the precedence of retain files by provable recency, and an ambiguous restore made visible. |
 | Implements | Reference architecture 1.1, section 5 |
 | Owners of this contract | `scada-tagd`, `libscada-tag` |
 
@@ -12,7 +12,7 @@ This contract defines the shared-memory data plane exactly enough that two
 independent implementations would interoperate. All access goes through
 `libscada-tag`; no other code may depend on the binary layout.
 
-This is version 2.3, and layout version 2 is frozen. Layout version 2
+This is version 2.4, and layout version 2 is frozen. Layout version 2
 differs from 1 only in the request id encoding (section 14.2). A later
 change is one of three levels (product owner, 2026-11-22, D-66):
 
@@ -271,6 +271,10 @@ accepted for layout version 1:
 - Processes must not run in a private time namespace: heartbeat times are
   compared across processes on `CLOCK_MONOTONIC` (section 10.1), and an
   offset clock would make a process look stale or keep it alive.
+- Every process that writes a retain directory (`scada-tagd`) runs in the
+  host's time namespace (2.4): the `written_boottime_ns` of a retain file
+  is compared with that of another file of the same `boot_id` (section 12),
+  and an offset CLOCK_BOOTTIME would make an older file look later.
 - Real-time processes need a locked-memory limit that covers their mappings;
   `scada-tagd` needs write access to the retain directory.
 - Swap may be on. The library pre-faults every mapping but locks none, so
@@ -1749,10 +1753,32 @@ know they are there, and any number may run.
   `scada-tagd` in its log; a record whose name is unknown or whose type
   differs is skipped.
 - When an owner creates a new `tags` region, the library loads the retained
-  values for that owner's tags before setting `ready`. A value is taken from
-  the owner's own file; for a tag the own file does not have (a tag that
-  moved to this owner), from the most recently written other file that has
-  it with the same type. At most 1,023 files are read.
+  values for that owner's tags before setting `ready`. A value is taken by
+  the precedence below from the owner's own file and every other file that
+  has the tag with the same type (a tag that moved to this owner, or a copy
+  written before 2.4). At most 1,023 other files are read, and at most four
+  of their values are kept per tag; a look that needs more is incomplete.
+- **Precedence (2.4).** A file stamped L is provably later than a file
+  stamped E when:
+  - both have the same `boot_id`, not all zero, E's `written_boottime_ns`
+    is not negative, and L's is strictly greater; the generation of a
+    FINAL file is not used;
+  - or, with different boot ids, both carry CLOCK_SYNCED, E's
+    `written_time_ns` is not negative, and L's is greater by more than
+    1 s.
+
+  Nothing else proves it: a tie, a version 1 file, an unknown boot id
+  without synchronised clocks, a negative time. Of the values of one tag,
+  the value provably later than every value that differs from it is
+  taken. Failing that, the own file's value is taken; without one, the
+  value of the file with the greatest `written_time_ns`, a tie to the first
+  file by name in byte order. Either fallback, where the values differ, is
+  an ambiguous restore, and so is every value a look that was incomplete
+  restores (a later value may be in a file it did not read). Attach counts
+  each in `scada_retain_status_t.ambiguous_restores` and sets
+  `scada_tag_retain_info_t.ambiguous` for the tag; `scada-tagd`'s
+  adoption logs one once per tag and generation, at WARNING, with the
+  tag, both values, both files and both stamps.
 - Before it loads them, attach waits, at most 2 seconds, looking every
   20 ms, until every owner that held one of these tags in a RETIRING
   generation still in the base directory has its file marked FINAL for the
@@ -1917,6 +1943,8 @@ know they are there, and any number may run.
   owners' files hold (a tag that moved to it), with the precedence attach
   uses and the quality, flags and source time those files hold, and its
   file is written; it then restores them when it attaches, however late.
+  Where the own file holds the tag too, a provably later value of another
+  file replaces it.
   This runs once per current generation: after a start of `scada-tagd`
   and again after each change while it runs (section 11.3), since a tag
   can move at either. If any file but a missing one cannot be read (an open that fails,
@@ -1928,6 +1956,21 @@ know they are there, and any number may run.
   `scada-tagd` reads the values of the owners of `current`, and of every
   retired generation, from their own files only: a former owner's file
   may still be replaced by its FINAL file.
+- **What an owner's file holds (2.4).** Once per current generation,
+  after the adoption and once every owner of `current` has its file,
+  `scada-tagd` drops from each owner's values those of tags it does not
+  own in `current`, and its next file holds none of them. A FINAL file of a
+  retired generation holds what its owner owned there.
+- At its first check after each start, `scada-tagd` writes again the file
+  of every owner of `current` it holds a file of, with the stamps its
+  values had: a site sees the owner files written at every start.
+- A value `scada-tagd` reads from the `tags` region of a retired
+  generation is not a write of the owner in its life: a rewrite that
+  carries it is stamped no later than the time of that read, or keeps the
+  older stamp the value had (a rewrite never makes an old value look new).
+- `scada-tagd` reads each retain file at most once per check for all the
+  owners it looks up, so the cost of a check grows with the files, not
+  with owners times files.
 - A retired generation that cannot be removed (something in it another
   user made and `scada-tagd` cannot unlink) is tried again at every check,
   for at most 60 s (twice the 30 s timeout) after it retired; then it is
@@ -2248,7 +2291,7 @@ typedef struct {                 /* section 12; since attach; all 0 for an obser
   uint32_t ages_unknown;         /* values restored whose age is unknown */
   uint32_t bounds_unused;        /* 1.1: age bounds of the attach that named no RETAIN tag of the caller */
   uint32_t alive_unusable;       /* 1.2: own values judged on the retain file's stamp for want of a usable alive entry */
-  uint32_t reserved;             /* 0 */
+  uint32_t ambiguous_restores;   /* 2.4: values restored where no file was provably later than every other that differs, or by a look that was incomplete */
 } scada_retain_status_t;         /* 32 bytes */
 
 enum { SCADA_RETAIN_NONE = 0, SCADA_RETAIN_OWN_FINAL = 1,
@@ -2263,7 +2306,8 @@ typedef struct {                 /* section 12; what the restore of this attach 
   uint8_t  final_wait_expired;   /* the wait for a FINAL file this tag needed ran out */
   uint8_t  judged_by;            /* 1.2: SCADA_RETAIN_JUDGED_*: the stamp that gave judged_age_ns */
   uint8_t  judged_age_known;     /* 1.2 */
-  uint8_t  reserved[2];
+  uint8_t  ambiguous;            /* 2.4: 1 if this tag's restore was ambiguous (section 12) */
+  uint8_t  reserved;             /* 0 */
   int64_t  judged_age_ns;        /* 1.2: the age a bound judges, if judged_age_known, otherwise 0 */
 } scada_tag_retain_info_t;       /* 32 bytes */
 
@@ -2863,6 +2907,30 @@ Smaller points where this contract adds to or narrows the reference:
 | 2.1 (erratum) | 2026-12-07 | Issue #118 (D-247), editorial, by the lead; no version change. Section 10.1: the sentence saying a heartbeat can lie ahead of the reader's clock only by far less than the timeout was false under preemption. It now says a reader reads its clock again before judging a heartbeat that lies more than the timeout ahead stale, and judges it stale only if it is still more than the timeout ahead of that reading. The three rules, their order and the layout are unchanged. |
 | 2.2 | 2026-12-07 | Issue #117 (D-248), approved by the product owner on 2026-12-07. Section 13: `scada_tag_map_status` and `scada_map_status` (32 bytes), with the `SCADA_REGION_*` values: the count, error, region and time of the regions of other processes a context could not map, and how many are refused now. Section 3.3: such a region still reads as missing; the library counts the refusal and keeps the latest, which the call reports; what counts as a refusal; the safety note (#308). Nothing else changes. |
 | 2.3 | 2026-12-09 | Issue #344 (D-269), approved by the product owner on 2026-12-09. Section 12: the adoption of the values of tags that moved to an owner without a `tags` region runs once per current generation, after a start and after each change while running (11.3, D-228), not once per start; `scada-tagd` writes no FINAL file for an owner from a generation in which the owner never made its `tags` region; it reads the retired generations' owners from their own files only, as it does the owners of `current`. The precedence of a restore is unchanged (#351). Nothing else changes. |
+| 2.4 | 2026-12-09 | Issue #351 (D-279), approved by the product owner on 2026-12-09 on the committee's unanimous view. Section 12: the precedence of retain files by provable recency (one boot: a strictly later boot time; two boots: both CLOCK_SYNCED and more than 1 s later), over the own file and every other file that holds the tag, for attach and for `scada-tagd`'s adoption; the fallback (the own file, else the latest written time, a tie by name) and the ambiguous restore it records, also for a look that was incomplete; at most four values of other files kept per tag; the purge of tags an owner no longer owns from its file; the rewrite of every owner file at each start; a value read from a retired region keeps the time of the read as its stamp; one read of each file per check. Section 13: `ambiguous_restores` and `ambiguous` in the reserved space of `scada_retain_status_t` and `scada_tag_retain_info_t`, both still 32 bytes. Section 3.4: the process that writes retain files runs in the host's time namespace. |
+
+Migration, 2.3 to 2.4. No layout version and no file format changes: the
+retain file stays at version 2, and the stamps it already carries decide.
+- `scada_retain_status_t.reserved` becomes `ambiguous_restores`, and
+  `scada_tag_retain_info_t.reserved[0]` becomes `ambiguous`; both structs
+  keep their 32 bytes. A reader built against 2.3 sees 0 there, as it did.
+  The driver's `driver-retained` record carries AMBIGUOUS_RESTORES and is
+  a WARNING when it is above 0.
+- The fix holds for a file from its first rewrite on 2.4. `scada-tagd`
+  writes every owner file it keeps at its first check after each start, so
+  for the owners of `current` the window closes at the first start of
+  `scada-tagd` on 2.4. A file of an owner that is in no generation keeps
+  what it had until it is removed. Until each file has been written once, a
+  copy of a moved tag written before the upgrade can still be restored;
+  the upgrade notes (#107) tell operators to check retained setpoints once
+  after the upgrade.
+- Attach reads every other owner's file at each restore, also when the own
+  file holds every tag: about 25 ms per attach at 1,023 other files (D-279),
+  and one more `files_rejected` for each damaged file at each look. A
+  damaged other file also makes the values of that restore ambiguous.
+- `scada-tagd` writes its owner files at every start, keeping their
+  stamps, and reads each retain file once per check: about 0.1 s at 1,023
+  files.
 
 Migration, 2.2 to 2.3: none. Only `scada-tagd`'s handling of retain files
 changes; no structure, layout, file format, owner, mode, library function

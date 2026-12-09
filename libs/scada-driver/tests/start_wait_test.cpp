@@ -53,7 +53,8 @@ TEST(StartWait, AnythingElseIsAFault) {
 // D-266, the lead's review of PR 350: the record of what an attach did with
 // the retained values is INFO when nothing went wrong, also with values
 // restored or ages unknown, and WARNING when a FINAL wait ran out, a retain
-// file was rejected or the retain directory could not be used.
+// file was rejected, the retain directory could not be used, or a restore
+// was ambiguous (D-279).
 TEST(StartWait, TheRetainedRecordIsInfoWhenNothingWentWrong) {
     scada_retain_status_t status{};
     EXPECT_EQ(retained_log_level(status), LogLevel::INFO);
@@ -72,6 +73,10 @@ TEST(StartWait, TheRetainedRecordIsAWarningForEachKindOfTrouble) {
     scada_retain_status_t unusable{};
     unusable.directory_unusable = 1;
     EXPECT_EQ(retained_log_level(unusable), LogLevel::WARNING);
+    // D-279: a value restored where no file was provably later.
+    scada_retain_status_t ambiguous{};
+    ambiguous.ambiguous_restores = 1;
+    EXPECT_EQ(retained_log_level(ambiguous), LogLevel::WARNING);
 }
 
 }  // namespace

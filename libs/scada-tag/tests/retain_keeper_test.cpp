@@ -42,13 +42,16 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <iterator>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -279,6 +282,62 @@ protected:
                 round(written_at + (i * CHECK_NS)).retain_written.empty());
         }
         return round(written_at + GATE_NS);
+    }
+
+    // Decision D-279, migration (m2): the first check of a keeper writes
+    // every file it keeps again. Runs that check and one more, so that an
+    // owner made dirty after them is written at the check a retain interval
+    // after the time returned (D-62: the gate and the interval have passed).
+    [[nodiscard]] std::int64_t migrated() {
+        const std::int64_t now = scada::monotonic_ns();
+        static_cast<void>(round(now));
+        static_cast<void>(round(now + 1));
+        return now;
+    }
+
+    // A retain file of `owner` holding only plant.level = `value`, stamped
+    // in boot `boot` at `written` (CLOCK_REALTIME) and `boottime`.
+    [[nodiscard]] ::testing::AssertionResult level_file(
+        std::string_view owner, std::uint8_t boot, std::int64_t written,
+        std::int64_t boottime, std::uint64_t value) const {
+        RetainFile file;
+        file.written_time_ns = written;
+        file.boot_id.fill(boot);
+        file.written_boottime_ns = boottime;
+        file.values = {{"plant.level", TagType::FLOAT64, value, 0}};
+        const Fd directory = scada::tag::testing::open_directory(retain_);
+        std::string detail;
+        if (!write_retain_file(directory.get(), owner, file, detail).ok()) {
+            return ::testing::AssertionFailure() << detail;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The problems of `kind` that `checks` rounds a retain interval apart
+    // from `now` report.
+    [[nodiscard]] std::vector<RetainProblem> problems_of(RetainProblemKind kind,
+                                                         std::int64_t now,
+                                                         int checks) {
+        std::vector<RetainProblem> found;
+        for (int i = 0; i < checks; ++i) {
+            const CheckReport report = round(now + (i * INTERVAL_NS));
+            std::ranges::copy_if(report.retain_problems,
+                                 std::back_inserter(found),
+                                 [kind](const RetainProblem& problem) {
+                                     return problem.kind == kind;
+                                 });
+        }
+        return found;
+    }
+
+    // The files the rounds of the D-62 gate after `now` write: a
+    // retain_now change is written within it.
+    [[nodiscard]] std::size_t writes_within_the_gate(std::int64_t now) {
+        std::size_t written = 0;
+        for (std::int64_t i = 1; i <= GATE_CHECKS; ++i) {
+            written += round(now + (i * CHECK_NS)).retain_written.size();
+        }
+        return written;
     }
 
     [[nodiscard]] CheckReport two_rounds(std::int64_t now) {
@@ -864,6 +923,56 @@ TEST_F(Keeper, AChangeWhileRunningKeepsWhatTheOwnerWroteUntilItLeft) {
     EXPECT_EQ(read(*again, "plant.mode"), 2U);
 }
 
+// Decision D-279, D1 (a defect found and fixed): an owner of the current
+// and of a retired generation has its file loaded once for each, and its
+// names count once. Its file holds what it wrote, so nothing is rewritten.
+TEST_F(Keeper, AnOwnerInTwoGenerationsIsNotRewrittenForNothing) {
+    start_host(retained_set());
+    const Attached feeder = attached("io");  // stays in generation 1
+    ASSERT_NE(feeder, nullptr);
+    write(*feeder, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+    const std::int64_t now = scada::monotonic_ns();
+    ASSERT_EQ(round(now).retain_written.size(), 1U);
+    std::string detail;
+    ASSERT_TRUE(host().change(changed_set(), detail).ok()) << detail;
+    EXPECT_TRUE(round(now + INTERVAL_NS).retain_written.empty());
+    EXPECT_TRUE(round(now + (2 * INTERVAL_NS)).retain_written.empty());
+}
+
+// Decision D-279, D2 (a defect found and fixed): a value read from the
+// region of a retired generation is not a write of the owner in this life
+// of the keeper. A later rewrite that still carries it keeps the time of
+// that read as its stamp, never the time of the rewrite (section 12: a
+// rewrite never makes a value look newer than it is).
+TEST_F(Keeper, AValueReadFromARetiredGenerationKeepsTheTimeOfTheRead) {
+    start_host(retained_set());
+    Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    write(*feeder, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+    write(*feeder, "plant.mode", SCADA_TYPE_INT64, 1);
+    const std::int64_t now = scada::monotonic_ns();
+    ASSERT_EQ(round(now).retain_written.size(), 1U);
+    std::string detail;
+    ASSERT_TRUE(host().change(changed_set(), detail).ok()) << detail;
+    write(*feeder, "plant.level", SCADA_TYPE_FLOAT64, VALUE_8);  // in gen 1
+    feeder.reset();
+    ASSERT_EQ(two_rounds(now + 1).retired.size(), 1U);  // io's FINAL file
+    const RetainClockSample between = retain_clock_now();
+    // Generation 2: io writes plant.mode only. plant.level is still the
+    // value read from generation 1.
+    feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    ASSERT_EQ(read(*feeder, "plant.level"), VALUE_8);
+    write(*feeder, "plant.mode", SCADA_TYPE_INT64, 2);
+    // A retain_now change: written within the gate of decision D-62.
+    ASSERT_EQ(writes_within_the_gate(now + 1), 1U);
+    const RetainFile file = file_of("io");
+    EXPECT_EQ(value_in(file, "plant.level"), VALUE_8);
+    EXPECT_EQ(value_in(file, "plant.mode"), 2U);
+    EXPECT_EQ(file.boot_id, between.boot_id);
+    EXPECT_LT(file.written_boottime_ns, between.boottime_ns);
+}
+
 // Decision D-228: after a change, a retain file written for the new
 // generation carries the new tag set's config hash, not the one the keeper
 // was started with.
@@ -1020,16 +1129,16 @@ TEST_F(Keeper, ARestoredValueNotWrittenSinceKeepsTheQualityOnFile) {
             << detail;
     }
     start_host(retained_set());
+    const std::int64_t now = migrated();
     const Attached feeder = attached("io");
     ASSERT_NE(feeder, nullptr);
     ASSERT_EQ(feeder->status().values_restored, 1U);
-    const std::int64_t now = scada::monotonic_ns();
     // The restored record (UNCERTAIN, RESTORED, SUBSTITUTED) is no change.
-    EXPECT_TRUE(round(now).retain_written.empty());
+    EXPECT_TRUE(round(now + INTERVAL_NS).retain_written.empty());
     // A write of another tag writes the file again; plant.mode keeps what
     // the owner stored, not what the restore made of it.
     write(*feeder, "plant.level", SCADA_TYPE_FLOAT64, VALUE_5);
-    ASSERT_EQ(round(now + INTERVAL_NS).retain_written.size(), 1U);
+    ASSERT_EQ(round(now + (2 * INTERVAL_NS)).retain_written.size(), 1U);
     const RetainFile file = file_of("io");
     ASSERT_NE(find_retained(file, "plant.mode"), nullptr);
     EXPECT_EQ(*find_retained(file, "plant.mode"), stored.values.at(0));
@@ -1053,7 +1162,12 @@ protected:
             write_retain_file(directory.get(), "io", stored_, detail).ok())
             << detail;
         start_host(retained_set());
+        // Checks after these write only what the restore changed.
+        start_ = migrated() + INTERVAL_NS;
     }
+
+    // A retain interval after the first checks (`migrated`).
+    [[nodiscard]] std::int64_t start() const { return start_; }
 
     // The process `io`, attached with a bound on plant.mode.
     [[nodiscard]] Attached bounded() const {
@@ -1073,7 +1187,7 @@ protected:
     // `flags` (decision D-45): the value leaves the file at its next write.
     void expect_bad_write_removes(Attachment& feeder, std::uint64_t value,
                                   std::uint16_t flags) {
-        const std::int64_t now = scada::monotonic_ns();
+        const std::int64_t now = start();
         EXPECT_TRUE(round(now).retain_written.empty());
         write_flagged(feeder, "plant.mode", value, SCADA_QUALITY_BAD, flags);
         write(feeder, "plant.level", SCADA_TYPE_FLOAT64, VALUE_5);
@@ -1085,6 +1199,7 @@ protected:
 
 private:
     RetainFile stored_;
+    std::int64_t start_ = 0;
 };
 
 TEST_F(KeeperWithBound, ARestoreBeyondTheBoundIsNoChangeAndKeepsTheValue) {
@@ -1097,7 +1212,7 @@ TEST_F(KeeperWithBound, ARestoreBeyondTheBoundIsNoChangeAndKeepsTheValue) {
     ASSERT_EQ(restored.quality, SCADA_QUALITY_BAD);
     ASSERT_EQ(restored.quality_flags,
               SCADA_FLAG_RESTORED | SCADA_FLAG_SUBSTITUTED);
-    const std::int64_t now = scada::monotonic_ns();
+    const std::int64_t now = start();
     EXPECT_TRUE(round(now).retain_written.empty());
     // A write of another tag writes the file again; plant.mode stays as the
     // owner stored it, for a later restore to judge again.
@@ -1127,7 +1242,7 @@ TEST_F(KeeperWithBound, ABadWriteWithRestoredButOtherFlagsRemovesTheValue) {
 TEST_F(KeeperWithBound, AfterAnIncompleteLookTheFileKeepsTheValue) {
     const Attached feeder = bounded();
     ASSERT_NE(feeder, nullptr);
-    const std::int64_t now = scada::monotonic_ns();
+    const std::int64_t now = start();
     EXPECT_TRUE(round(now).retain_written.empty());
     // The owner's own file damaged: the look is incomplete. (The keeper
     // still holds the file's values and writes them below.)
@@ -1431,6 +1546,142 @@ TEST_F(MovedKeeper, TheNewOwnersFileIsWrittenBeforeTheFormerOwnersIsRemoved) {
     EXPECT_FALSE(level->source_not_final);
 }
 
+// The tag set of `Keeper::retained_set` with plant.level moved to `web`;
+// `io` keeps plant.mode and plant.count.
+TagSet level_to_web(TagSet set) {
+    set.owners.push_back({.name = "web",
+                          .process = "web",
+                          .change_ring_capacity = MIN_CHANGE_RING_CAPACITY});
+    for (auto& tag : set.tags) {
+        if (tag.name == "plant.level") {
+            tag.owner = "web";
+        }
+    }
+    return set;
+}
+
+class LostTags : public MovedKeeper {
+protected:
+    // `count` rounds a retain interval apart, from `now` on.
+    void rounds(std::int64_t& now, int count) {
+        for (int i = 0; i < count; ++i) {
+            now += INTERVAL_NS;
+            static_cast<void>(round(now));
+        }
+    }
+};
+
+constexpr int SETTLE_ROUNDS = 6;
+
+// Decision D-279, the purge: once the tag's new owner has its file, the
+// former owner's next file holds no record of the tag it lost.
+TEST_F(LostTags, AFileWrittenAfterAMoveHoldsNoRecordOfALostTag) {
+    start_host(retained_set());
+    Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    write(*feeder, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+    write(*feeder, "plant.mode", SCADA_TYPE_INT64, 1);
+    std::int64_t now = scada::monotonic_ns();
+    ASSERT_EQ(round(now).retain_written.size(), 1U);
+    std::string detail;
+    ASSERT_TRUE(host().change(level_to_web(retained_set()), detail).ok())
+        << detail;
+    feeder.reset();  // io leaves generation 1; neither attaches to 2
+    rounds(now, SETTLE_ROUNDS);
+    EXPECT_EQ(value_in(file_of("web"), "plant.level"), VALUE_7);
+    const RetainFile former = file_of("io");
+    EXPECT_EQ(find_retained(former, "plant.level"), nullptr);
+    EXPECT_EQ(value_in(former, "plant.mode"), 1U);
+}
+
+// Decision D-279, case (b): the former owner keeps other tags and writes
+// its file again after the move; a move back restores the new owner's
+// value, not the former owner's old copy. The purge keeps the copy out of
+// the former owner's file (the test above); here the new owner's FINAL
+// file, written after that rewrite, would also win by its stamp, so this
+// test holds the end-to-end result, not the purge alone.
+TEST_F(LostTags, AMoveBackRestoresTheNewOwnersValueNotTheOldCopy) {
+    start_host(retained_set());
+    Attached former = attached("io");
+    ASSERT_NE(former, nullptr);
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+    write(*former, "plant.mode", SCADA_TYPE_INT64, 1);
+    std::int64_t now = scada::monotonic_ns();
+    ASSERT_EQ(round(now).retain_written.size(), 1U);
+    std::string detail;
+    const TagSet moved = level_to_web(retained_set());
+    ASSERT_TRUE(host().change(moved, detail).ok()) << detail;
+    former.reset();
+    rounds(now, SETTLE_ROUNDS);  // generation 1 finished and removed
+    former = attached("io");
+    Attached web = attached("web");
+    ASSERT_NE(former, nullptr);
+    ASSERT_NE(web, nullptr);
+    ASSERT_EQ(read(*web, "plant.level"), VALUE_7);
+    write(*web, "plant.level", SCADA_TYPE_FLOAT64, VALUE_9);
+    rounds(now, SETTLE_ROUNDS);
+    write(*former, "plant.mode", SCADA_TYPE_INT64, 2);  // io.bin written again
+    rounds(now, SETTLE_ROUNDS);
+    ASSERT_EQ(value_in(file_of("web"), "plant.level"), VALUE_9);
+    // The move back, to a set with another hash.
+    ASSERT_TRUE(host().change(changed_set(), detail).ok()) << detail;
+    former.reset();
+    web.reset();
+    rounds(now, SETTLE_ROUNDS);
+    const Attached back = attached("io");
+    ASSERT_NE(back, nullptr);
+    EXPECT_EQ(read(*back, "plant.level"), VALUE_9);
+    EXPECT_EQ(read(*back, "plant.mode"), 2U);
+}
+
+// Decision D-279: two other owners' files hold a moved tag differently and
+// neither is provably later (two boots, no synchronised clock). The new
+// owner, not attached, takes the most recently written one's value, and
+// the check reports it once with both values and both stamps.
+// True if `problem` is the AMBIGUOUS_RESTORE of `owner` described by
+// `expected`.
+::testing::AssertionResult same_ambiguity(const RetainProblem& problem,
+                                          std::string_view owner,
+                                          const AmbiguousRestore& expected) {
+    const AmbiguousRestore& got = problem.ambiguous;
+    const auto fields = [](const AmbiguousRestore& one) {
+        return std::tie(one.tag, one.kept_value, one.kept_file, one.kept_stamp,
+                        one.other_value, one.other_file, one.other_stamp);
+    };
+    if (problem.subject != owner || fields(got) != fields(expected)) {
+        return ::testing::AssertionFailure()
+               << problem.subject << " " << got.tag << " kept "
+               << got.kept_value << " " << got.kept_file << " "
+               << got.kept_stamp << ", other " << got.other_value << " "
+               << got.other_file << " " << got.other_stamp;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST_F(MovedKeeper, AnAmbiguousAdoptionIsReportedOnceWithBothValues) {
+    constexpr std::int64_t OLDER = 10;
+    constexpr std::int64_t NEWER = 20;
+    ASSERT_TRUE(level_file("io", 1, OLDER, NEWER, VALUE_7));
+    ASSERT_TRUE(level_file("old", 2, NEWER, OLDER, VALUE_8));
+    start_host(moved_to_web(retained_set()));
+    constexpr int CHECKS = 3;
+    const std::vector<RetainProblem> ambiguous = problems_of(
+        RetainProblemKind::AMBIGUOUS_RESTORE, scada::monotonic_ns(), CHECKS);
+    ASSERT_EQ(ambiguous.size(), 1U);
+    // FLOAT64 bit patterns 8 and 7: subnormal numbers, in their shortest
+    // text.
+    EXPECT_TRUE(same_ambiguity(
+        ambiguous.front(), "web",
+        {.tag = "plant.level",
+         .kept_value = "4e-323",
+         .kept_file = "old.bin",
+         .kept_stamp = "20/10/02020202020202020202020202020202/0",
+         .other_value = "3.5e-323",
+         .other_file = "io.bin",
+         .other_stamp = "10/20/01010101010101010101010101010101/0"}));
+    EXPECT_EQ(value_in(file_of("web"), "plant.level"), VALUE_8);
+}
+
 // Conditions of the lead on the fixes of point 4: the values a new owner
 // takes from other owners' files keep what the file holds, follow the same
 // rule as attach (one function, `load_retained`), and are only its RETAIN
@@ -1445,8 +1696,12 @@ TEST_F(MovedKeeper, TakenValuesKeepTheirFileAndFollowTheRuleOfAttach) {
     {
         const Fd directory = scada::tag::testing::open_directory(retain());
         std::string detail;
+        // Decision D-279: of two other files, the one provably later wins;
+        // in one boot, by the boot time of the write.
         RetainFile older;
         older.written_time_ns = OLDER;
+        older.boot_id.fill(1);
+        older.written_boottime_ns = OLDER;
         older.values = {
             {"plant.count", TagType::UINT64, VALUE_9, 0},  // not RETAIN
             {"plant.level", TagType::FLOAT64, VALUE_7, 0}};
@@ -1454,6 +1709,8 @@ TEST_F(MovedKeeper, TakenValuesKeepTheirFileAndFollowTheRuleOfAttach) {
             write_retain_file(directory.get(), "io", older, detail).ok());
         RetainFile newer;
         newer.written_time_ns = NEWER;
+        newer.boot_id = older.boot_id;
+        newer.written_boottime_ns = NEWER;
         newer.values = {newest};
         ASSERT_TRUE(
             write_retain_file(directory.get(), "old", newer, detail).ok());
@@ -1541,9 +1798,9 @@ private:
 TEST_F(KeeperAfterRestore, AWriteThatKeepsRestoredButSetsGoodIsAChange) {
     old_file();
     start_host(retained_set());
+    const std::int64_t now = migrated() + INTERVAL_NS;
     const Attached feeder = attached("io");
     ASSERT_NE(feeder, nullptr);
-    const std::int64_t now = scada::monotonic_ns();
     EXPECT_TRUE(round(now).retain_written.empty());  // exactly the restore
     write_flagged(*feeder, "plant.mode", VALUE_7, SCADA_QUALITY_GOOD,
                   SCADA_FLAG_RESTORED);
@@ -1588,6 +1845,26 @@ TEST_F(KeeperAfterRestore, TheRewriteAtStartKeepsTheStampOfTheValues) {
     ASSERT_EQ(feeder->retain_info(handle, info), SCADA_OK);
     EXPECT_EQ(info.age_known, 1);
     EXPECT_GE(info.age_ns, old_age());
+}
+
+// Decision D-279, migration (m2): a file written before the purge may hold
+// an old copy of a tag its owner lost, which `load` cannot tell from a
+// value. Every file the keeper keeps is written again at its first check,
+// once, with the stamp and the values it had.
+TEST_F(KeeperAfterRestore, TheFirstCheckWritesEveryFileAgainWithItsStamp) {
+    old_file({{"plant.level", TagType::FLOAT64, VALUE_5, 0}});
+    const RetainFile before = file_of("io");
+    start_host(retained_set());
+    const std::int64_t now = scada::monotonic_ns();
+    const CheckReport first = round(now);
+    ASSERT_EQ(first.retain_written.size(), 1U);
+    EXPECT_EQ(first.retain_written.at(0).owner, "io");
+    const RetainFile after = file_of("io");
+    EXPECT_EQ(stamp_of(after), old_stamp());
+    EXPECT_EQ(after.values, before.values);
+    // Once: nothing more while nothing changes.
+    EXPECT_TRUE(round(now + INTERVAL_NS).retain_written.empty());
+    EXPECT_TRUE(round(now + (2 * INTERVAL_NS)).retain_written.empty());
 }
 
 TEST_F(KeeperAfterRestore,
@@ -1981,6 +2258,7 @@ struct MoveCase {
     bool live;           // a change while running (D-228), else a restart
     bool second_change;  // a second change before the first check
     bool io_stays;       // io keeps its other tags, else it is gone
+    bool web_before;     // web owned plant.level before io (#351, D-279)
     WebAttaches web;
 };
 
@@ -1988,6 +2266,7 @@ std::string describe_case(const MoveCase& move) {
     std::string text = move.live ? "live" : "restart";
     text += move.second_change ? ", second change" : "";
     text += move.io_stays ? ", io stays" : ", io gone";
+    text += move.web_before ? ", web owned it before" : "";
     switch (move.web) {
         case WebAttaches::NEVER:
             return text + ", web never attaches";
@@ -2007,7 +2286,9 @@ protected:
     // io writes VALUE_7 in its generation, which a check writes to io.bin;
     // the tag set changes as `move` says; io writes VALUE_8 in its
     // generation and leaves. After every round VALUE_8 is in a file; at the
-    // end it is in web's.
+    // end it is in web's. With `web_before`, web owned plant.level in the
+    // generation before io's and left VALUE_5 in its file, which is FINAL
+    // and earlier than io's (#351, D-279).
     void run(const MoveCase& move) {
         SCOPED_TRACE(describe_case(move));
         const std::int64_t now = scada::monotonic_ns();
@@ -2020,6 +2301,13 @@ protected:
 private:
     [[nodiscard]] ::testing::AssertionResult io_writes_and_the_tag_moves(
         const MoveCase& move, std::int64_t now) {
+        if (move.web_before) {
+            if (const ::testing::AssertionResult left = web_leaves_a_file();
+                !left) {
+                return left;
+            }
+            drop_host();
+        }
         start_host(retained_set());
         Attached former = attached("io");
         if (former == nullptr) {
@@ -2045,8 +2333,10 @@ private:
     [[nodiscard]] ::testing::AssertionResult every_round_keeps_the_value(
         WebAttaches when, std::int64_t now) {
         Attached web;
+        // A retain interval apart: a value adopted for an owner that wrote
+        // its file in this life of the keeper waits for it (D-62).
         for (int i = 1; i <= SWEEP_ROUNDS; ++i) {
-            static_cast<void>(round(now + i));
+            static_cast<void>(round(now + (i * INTERVAL_NS)));
             if (!value_somewhere(VALUE_8)) {
                 return ::testing::AssertionFailure() << "after round " << i;
             }
@@ -2061,6 +2351,22 @@ private:
             }
         }
         return ::testing::AssertionSuccess();
+    }
+
+    // web owns plant.level, writes VALUE_5, which a check writes to
+    // web.bin, and leaves; its FINAL file is written once the next
+    // generation retires this one.
+    [[nodiscard]] ::testing::AssertionResult web_leaves_a_file() {
+        start_host(moved_to_web(retained_set()));
+        Attached web = attached("web");
+        if (web == nullptr) {
+            return ::testing::AssertionFailure() << "web did not attach";
+        }
+        write(*web, "plant.level", SCADA_TYPE_FLOAT64, VALUE_5);
+        if (round(scada::monotonic_ns()).retain_written.size() != 1U) {
+            return ::testing::AssertionFailure() << "web.bin was not written";
+        }
+        return ::testing::AssertionSuccess();  // web leaves here
     }
 
     [[nodiscard]] ::testing::AssertionResult change_to(const MoveCase& move,
@@ -2118,13 +2424,16 @@ std::vector<MoveCase> move_cases() {
     for (const bool live : {false, true}) {
         for (const bool second_change : {false, true}) {
             for (const bool io_stays : {false, true}) {
-                for (const WebAttaches web :
-                     {WebAttaches::NEVER, WebAttaches::AFTER_FINAL,
-                      WebAttaches::AFTER_REMOVAL}) {
-                    cases.push_back({.live = live,
-                                     .second_change = second_change,
-                                     .io_stays = io_stays,
-                                     .web = web});
+                for (const bool web_before : {false, true}) {
+                    for (const WebAttaches web :
+                         {WebAttaches::NEVER, WebAttaches::AFTER_FINAL,
+                          WebAttaches::AFTER_REMOVAL}) {
+                        cases.push_back({.live = live,
+                                         .second_change = second_change,
+                                         .io_stays = io_stays,
+                                         .web_before = web_before,
+                                         .web = web});
+                    }
                 }
             }
         }
@@ -2417,6 +2726,71 @@ TEST_F(Rewrite, ARestartAfterAFlapThatEndsGoodRestoresTheValue) {
 // Storage whose writes take SLOW_WRITE_NS longer while it is slow, by the
 // clock the writer reads (RetainFileOps::now_mono_ns); the calls themselves
 // are the system's.
+// The file system as it is, counting what each pass of the keeper's look
+// at the retain directory read (decision D-279, the single pass).
+class CountedReads final : public RetainFileOps {
+public:
+    int create(int dir_fd, const std::string& name,
+               std::unique_ptr<RetainWriteFile>& out) override {
+        return system_retain_file_ops().create(dir_fd, name, out);
+    }
+    int rename(int dir_fd, const std::string& from,
+               const std::string& target) noexcept override {
+        return system_retain_file_ops().rename(dir_fd, from, target);
+    }
+    int sync_directory(int dir_fd) noexcept override {
+        return system_retain_file_ops().sync_directory(dir_fd);
+    }
+    int unlink(int dir_fd, const std::string& name) noexcept override {
+        return system_retain_file_ops().unlink(dir_fd, name);
+    }
+    void note_pass(std::size_t files_read) noexcept override {
+        const std::scoped_lock lock(mutex_);
+        try {
+            passes_.push_back(files_read);
+        } catch (const std::bad_alloc&) {
+            lost_ = true;
+        }
+    }
+
+    [[nodiscard]] std::vector<std::size_t> passes() {
+        const std::scoped_lock lock(mutex_);
+        EXPECT_FALSE(lost_);
+        return passes_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::size_t> passes_;
+    bool lost_ = false;
+};
+
+// Decision D-279 (the lead's condition): the start's load and a check's
+// adoption each read every file once, for every owner, not once per owner.
+TEST_F(MovedKeeper, EachPassReadsEachFileOnceForEveryOwner) {
+    {
+        const Fd directory = scada::tag::testing::open_directory(retain());
+        std::string detail;
+        for (const char* owner : {"io", "web", "old"}) {
+            RetainFile file;
+            file.values = {{"plant.level", TagType::FLOAT64, VALUE_7, 0}};
+            ASSERT_TRUE(
+                write_retain_file(directory.get(), owner, file, detail).ok())
+                << detail;
+        }
+    }
+    CountedReads counted;
+    const TagSet both = level_to_web(retained_set());  // io and web own tags
+    start_host(both, &counted);
+    const std::int64_t now = scada::monotonic_ns();
+    static_cast<void>(round(now));
+    const std::vector<std::size_t> passes = counted.passes();
+    ASSERT_GE(passes.size(), 2U);  // the start's load, the check's adoption
+    for (const std::size_t files : passes) {
+        EXPECT_EQ(files, 3U);
+    }
+}
+
 class SlowStorage final : public RetainFileOps {
 public:
     int create(int dir_fd, const std::string& name,

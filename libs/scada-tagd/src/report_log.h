@@ -75,6 +75,8 @@ inline constexpr std::string_view MESSAGE_ID_CLOCK_NOT_SYNCHRONISED =
     "06d76e7575f84222a2addbc95ee1fae9";
 inline constexpr std::string_view MESSAGE_ID_ALIVE_UNSAVED_AT_EXIT =
     "fcf967a2b58d48e0a0b13081e9dc43a8";
+inline constexpr std::string_view MESSAGE_ID_AMBIGUOUS_RESTORE =
+    "59fc92b9ab9645b7b0613eee3691750c";
 // More regions of other processes cannot be mapped than at the previous
 // check (tag database 3.3; decision D-271).
 inline constexpr std::string_view MESSAGE_ID_REGIONS_REFUSED =

@@ -39,6 +39,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace scada::tag {
@@ -389,10 +391,11 @@ private:
                   std::int64_t now_mono_ns) const;
     // Loads the values in each owner's own file for the owners of
     // `watched`; values of other owners' files are left to the adoption
-    // (decision D-269). Names of the owner's own file go to `own_names`.
-    void load_watched(const Watched& watched,
-                      std::map<std::string, std::vector<std::string>,
-                               std::less<>>& own_names);
+    // (decision D-269). Names of the owner's own file go to `own_names`,
+    // each once however many generations hold the owner (D-279, D1).
+    using OwnNames =
+        std::map<std::string, std::set<std::string, std::less<>>, std::less<>>;
+    void load_watched(const Watched& watched, OwnNames& own_names);
     // Whether `finish` writes nothing for `owner` from the retired
     // `watched`, which it has `left` or which `timed_out`: a newer
     // generation holds its values (D-59), or it never attached there
@@ -419,12 +422,17 @@ private:
     // What `read_owner` learns from `copy`, a record of `tag` that holds a
     // value or is BAD with RESTORED (contract 1.1, section 12): a change of
     // value, quality or flags makes the owner dirty; a write of the owner,
-    // unlike the restore, ends the stamp it came with. True for a restore of a
-    // value this keeper does not have as it is on file, which `note_restores`
-    // takes.
+    // unlike the restore, ends the stamp it came with. A value read from a
+    // retired generation is no write in this life: it takes `read_stamp`,
+    // the time of the read, or keeps an older stamp if the keeper had it
+    // already (decision D-279, D2);
+    // `read_stamp` is null for the current generation. True for a restore of
+    // a value this keeper does not have as it is on file, which
+    // `note_restores` takes.
     [[nodiscard]] static bool note_value(OwnerState& state,
                                          const RetainedTag& tag,
-                                         const RecordCopy& copy);
+                                         const RecordCopy& copy,
+                                         const RetainStamp* read_stamp);
     // Takes the restored records `copies` of `tags` of `owner` with the
     // value, quality, flags and stamp of the file they came from, marked
     // adopted when that file is another owner's (decision D-59, review B2,
@@ -531,8 +539,36 @@ private:
     [[nodiscard]] bool adopt_moved_values();
     // Removes the files of owners that are in no generation any more, once
     // `adopt_moved_values` ran and every owner of the current generation
-    // with values has its file on disk.
+    // with values has its file on disk; then, once per current generation,
+    // `purge_lost_tags`.
     void remove_files_of_gone_owners();
+    // Decision D-279: drops from each current owner's state, and so from its
+    // next file, the values of tags it does not own in the current
+    // generation. Called once their new owners' files are on disk, so that a
+    // value is never only in a file about to lose it.
+    void purge_lost_tags();
+    // Decision D-279 (the single pass): what `load_retained` gives for
+    // `wanted` of `owner`, served from one look at the directory for every
+    // owner this keeper watches, built at the first request of the pass;
+    // a request it does not cover is looked up on its own.
+    [[nodiscard]] LoadedValues loaded_for(std::string_view owner,
+                                          std::span<const WantedValue> wanted);
+    // Builds the pass of `loaded_for`.
+    void build_pass();
+    // Reports each file `loaded` rejected, once per file (FILE_REJECTED).
+    void report_rejected(const LoadedValues& loaded);
+    // Reports each ambiguous choice of `loaded`, a look for `owner` with
+    // the types of `wanted`, as AMBIGUOUS_RESTORE (decision D-279).
+    void report_ambiguous(const std::string& owner,
+                          std::span<const WantedValue> wanted,
+                          const LoadedValues& loaded);
+    // Decision D-279, migration (m2): at the first check of this keeper,
+    // marks every current owner with a file to be written again.
+    void rewrite_at_first_check();
+    // Ends the pass: the next request looks at the directory again. A check,
+    // a `load` and a `finish_now` are one pass each, so the files written
+    // since are seen.
+    void end_pass() noexcept { pass_.reset(); }
 
     Fd directory_;  // the retain directory; invalid if none
     RetainFileOps& ops_;
@@ -564,6 +600,25 @@ private:
     std::set<std::string, std::less<>> rejected_seen_;
     std::vector<RetainProblem> pending_problems_;
     bool gone_owners_removed_ = false;
+    // Decision D-279, migration: the first check of this keeper writes the
+    // file of every current owner again, with its stamps.
+    bool first_check_done_ = false;
+    // Decision D-279: one look at the directory, per owner name the union of
+    // the RETAIN tags of every generation watched, and what it found.
+    struct PassOwner {
+        std::vector<std::string> names;   // the wanted names, owned here
+        std::vector<WantedValue> wanted;  // views of `names`
+        // Each wanted tag once, while the pass is built.
+        std::set<std::pair<std::string_view, TagType>> seen;
+        // Where each name is in `wanted`: one place per type it has.
+        std::unordered_map<std::string_view, std::vector<std::size_t>> at;
+        LoadedValues loaded;
+    };
+    struct Pass {
+        std::map<std::string, PassOwner, std::less<>> owners;
+        std::size_t files_read = 0;
+    };
+    std::optional<Pass> pass_;
     bool moved_values_adopted_ = false;
     bool adoption_reported_ = false;          // an incomplete look, logged once
     std::int64_t next_adoption_mono_ns_ = 0;  // the next look, if incomplete
