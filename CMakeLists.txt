@@ -43,6 +43,8 @@ if(BUILD_TESTING)
   # Decision D-270: what each perf share builds, once every test is known.
   scada_perf_share_targets()
 endif()
+# Decision D-280: what the `fuzz` build preset builds.
+scada_fuzz_targets()
 
 # Decision D-190: the data plane's daemon never links the validator.
 scada_forbid_link(TARGET scada-tagd FORBIDDEN libscada-conf)
