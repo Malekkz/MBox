@@ -67,30 +67,6 @@ uid_t owner_of(const std::filesystem::path& path) {
     return ::testing::AssertionSuccess();
 }
 
-// `command` with each element that is an absolute path to a regular file
-// replaced by a copy in `bin`, mode 0755, which any user can run; nothing
-// if a copy fails.
-std::optional<std::vector<std::string>> with_copies_in(
-    const std::filesystem::path& bin, std::vector<std::string> command) {
-    for (std::string& element : command) {
-        const std::filesystem::path original(element);
-        std::error_code error;
-        if (!original.is_absolute() ||
-            !std::filesystem::is_regular_file(original, error)) {
-            continue;
-        }
-        const std::filesystem::path copy = bin / original.filename();
-        std::filesystem::copy_file(
-            original, copy, std::filesystem::copy_options::overwrite_existing,
-            error);
-        if (error || ::chmod(copy.c_str(), TRAVERSABLE) != 0) {
-            return std::nullopt;
-        }
-        element = copy.string();
-    }
-    return command;
-}
-
 class ConfTagdUsers : public RestartFromConfiguration {
 protected:
     void SetUp() override {
@@ -148,12 +124,15 @@ private:
         if (::mkdir(bin.c_str(), TRAVERSABLE) != 0) {
             return false;
         }
-        const std::optional<std::vector<std::string>> tagd = with_copies_in(
-            bin, tagd::command_from("SCADA_TAGD_AS_USER_COMMAND", {}));
-        const std::optional<std::vector<std::string>> as_user = with_copies_in(
-            bin, tagd::command_from("SCADA_TEST_AS_USER_COMMAND", {}));
-        const std::optional<std::vector<std::string>> peer = with_copies_in(
-            bin, tagd::command_from("SCADA_TAG_PEER_COMMAND", {}));
+        const std::optional<std::vector<std::string>> tagd =
+            tagd::with_copies_in(
+                bin, tagd::command_from("SCADA_TAGD_AS_USER_COMMAND", {}));
+        const std::optional<std::vector<std::string>> as_user =
+            tagd::with_copies_in(
+                bin, tagd::command_from("SCADA_TEST_AS_USER_COMMAND", {}));
+        const std::optional<std::vector<std::string>> peer =
+            tagd::with_copies_in(
+                bin, tagd::command_from("SCADA_TAG_PEER_COMMAND", {}));
         if (!tagd || !as_user || !peer) {
             return false;
         }

@@ -6,6 +6,9 @@
 // back-off, and, idle or refused, for a change of `active` or `current`
 // with a poll.
 
+#include "scada/common/log.h"
+#include "scada/tag/scada_tag.h"
+
 #include <cstdint>
 
 namespace scada::driver::detail {
@@ -40,6 +43,13 @@ enum class AttachVerdict : std::uint8_t {
 // The verdict on `code`, a result of `scada_tag_attach_opts`, with
 // `error_number` the errno it left for SCADA_E_IO.
 [[nodiscard]] AttachVerdict attach_verdict(int code, int error_number) noexcept;
+
+// The level of the `driver-retained` record after an attach (D-266):
+// WARNING when a FINAL wait ran out, a retain file was rejected or the
+// retain directory could not be used, since values may then be older or
+// missing; INFO otherwise.
+[[nodiscard]] LogLevel retained_log_level(
+    const scada_retain_status_t& status) noexcept;
 
 }  // namespace scada::driver::detail
 

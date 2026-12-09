@@ -26,10 +26,37 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace scada::test::tagd {
+
+// `command` with each element that is an absolute path to a regular file
+// replaced by a copy in `bin`, mode 0755, which any user can run; nothing
+// if a copy fails. A service started as another user may not reach the
+// build tree (a runner's home directory is private).
+inline std::optional<std::vector<std::string>> with_copies_in(
+    const std::filesystem::path& bin, std::vector<std::string> command) {
+    constexpr mode_t RUNNABLE = 0755;
+    for (std::string& element : command) {
+        const std::filesystem::path original(element);
+        std::error_code error;
+        if (!original.is_absolute() ||
+            !std::filesystem::is_regular_file(original, error)) {
+            continue;
+        }
+        const std::filesystem::path copy = bin / original.filename();
+        std::filesystem::copy_file(
+            original, copy, std::filesystem::copy_options::overwrite_existing,
+            error);
+        if (error || ::chmod(copy.c_str(), RUNNABLE) != 0) {
+            return std::nullopt;
+        }
+        element = copy.string();
+    }
+    return command;
+}
 
 using scada::service::NotifyListener;
 using scada::test::ChildEnding;

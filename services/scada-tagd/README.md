@@ -59,6 +59,11 @@ kept and runs on: `scada-tagd` logs why (journald `MESSAGE_ID`s in
 `config_state` 2, and `scada-conf` switches `active` back. A fault of the
 unit at start still ends `scada-tagd` with code 1.
 
+Tag database conformance test 21 runs this end to end (D-266): a commit
+that changes the tag set, with a driver of two channels attached, ends
+`applied` within the 5 s of `generation_change_limit`
+(`EndToEndChange.Conformance21ACommitOfANewTagSetCompletesWithin5s`, as root).
+
 `main()` only converts the arguments and calls `scada::tagd::run`. The
 details are in `libs/scada-tagd/README.md`.
 
