@@ -7359,6 +7359,66 @@ Consequences:
 - A tsan run spends about 70 s of test time on the limit instead of 40 s, spread over three tests that can run in parallel.
 - Each part keeps at least 15% headroom to the 30 s target, and a runner 1.4 times slower stays under 36 s of the 60 s limit.
 
+## D-269: A retained value moved to an owner that has not attached survives a change while running and an owner that never attached (#344)
+
+Date: 2026-12-08
+Phase / issue: 2, #344; tag database contract 12 and 11.3 (2.2 to 2.3); D-45, D-59, D-228
+Status: accepted (root cause and fix approved by the lead on 2026-12-08, with P1 and P2 below; reviewed by a person in PR 359; contract 2.3 approved by the product owner on 2026-12-09).
+
+Context: #344 found that a change while running (D-228) that moves a RETAIN tag to an owner that has not attached loses its value. #344's sweep then found a second path that predates D-228. When a tag moves to an owner that never attached in an intermediate generation, an older value replaces the newer one. Both run through `RetainKeeper` in libscada-tag.
+
+1. **The live change.** `moved_values_adopted_`, `gone_owners_removed_`, `adoption_reported_` and `next_adoption_mono_ns_` were per keeper, and a keeper lives across a change while running.
+   - `moved_values_adopted_` was set in generation 1's life (nothing had moved), so after the change the adoption into the new owner's file never ran.
+   - The removal of the gone owner's file did run: it was still pending, because at the check that wrote `io.bin` the writer had not finished.
+2. **An owner that never attached.** Take generation 1 with `io` (7, then 8), generation 2 with `web`, which never attached, and generation 3 with `web`, all before the first check.
+   - `load()` loaded retired generations with other owners' files, so `web`'s state took 7 from `io`'s periodic file.
+   - Finishing generation 2 found `web` "left" (it had no lock there) and wrote a FINAL `web.bin` with generation 2's identity holding 7.
+   - That FINAL is newer than `io`'s generation 1 FINAL (8), so the adoption kept 7 and `io.bin` was removed.
+   - `finish_now`, at a start that removes left-over generations, had the same pattern.
+   - Two restarts of `scada-tagd` before the first check show it on `main` without D-228.
+
+Decision:
+- **Once per current generation.** `watch_current` resets the four members when it takes a generation other than the one it watched. The adoption then runs at the first check with no retired generation, after every FINAL file is on disk, and the removal stays gated on it (D-59). This keeps the order of D-59 on every path:
+  - the removal runs only once `moved_values_adopted_` is true for the current generation, and only `adopt_moved_values` sets it;
+  - a second change before the first check resets the members again, and the adoption waits until no generation is retired;
+  - an owner that attaches midway restores its values at attach and is skipped by the adoption (it has a region); the removal waits until its file is written.
+- **A watch that fails at the change.** If `watch_current` fails for the new generation after the switch (a fault of the file system; the change stands), the keeper forgets the generation left (`forget_current`) and the watch is tried again at the next check, as after a shortage of memory (D-262). Before, the keeper kept the generation left as its current one, so the adoption for the new owners waited for a restart (the lead's review of PR 359; this predates the PR).
+- **P1: no FINAL file for an owner that never attached.** `finish` and `finish_now` write no FINAL file for an owner whose `tags` region was never made in that generation; the owner is done.
+  - Contract 12 says a FINAL file "holds what the owner wrote in that generation before it left it". An owner that never attached wrote nothing there, and a FINAL file from it would cut newer values in other owners' files.
+  - "Region never made" is the right test because a `tags` region, once made, stays in a retired generation until the generation is removed, after the keeper is done with it. Nothing else removes it:
+    - the sweep (`GenerationHost::sweep`) removes only entries of a wrong owner, in the current generation;
+    - an owner replaces a stale region of its own name (`own_region.cpp`) only when it attaches, and attach to a retired generation is refused.
+  - The one window is a process killed between that unlink and the create of its new region in the current generation. The generation is then finished without a FINAL file for it. The next attach's FINAL wait runs out, the periodic file is used, and `final_waits_expired` counts it (a WARNING in the driver's `driver-retained`, D-266). At most the changes since the last periodic write are lost, which is the same bound as an owner that dies.
+  - An earlier FINAL file of the owner from an older generation is kept as it is. P1 writes nothing that could replace it, and which file wins is #351 (below).
+- **P2: own files only for retired generations.** `load()` and `finish_now` load each owner's own file only, for retired generations as already for the current one. Values of moved tags are left to the adoption (once no generation is retired) or to the restore at attach, as D-59 says.
+  - Nothing else relied on loading other owners' files there. `load_watched` had three callers: `load()` for the current generation (own only), `load()` for retired generations and `finish_now` (both with other owners' files). The parameter is removed. All 780 unit tests of libscada-tag pass without it.
+- **Known and harmless: a stale copy.** When the former owner stays an owner (it keeps other tags) and has not attached, its file keeps the moved tag's value until the owner next writes its file. Nothing is lost: a restore takes only the owner's own tags, and the new owner has the value in its own file. This is unchanged on the restart path.
+- **Contract 2.3.** Tag database contract section 12 said the adoption "runs once per start of `scada-tagd`, which is enough: a generation changes only at a start", which D-228 made untrue. It now says once per current generation, and it also states P1 and P2. This is behaviour local to `scada-tagd`, so it is a minor version with a migration note of none: no format, layout or library function changes. The lead ruled on 2026-12-08 that it goes in #344's pull request. The product owner approved all three sentences on 2026-12-09 (recorded on #344).
+- **Known gap: #351.** A tag that moves away from an owner and later back to it (`web` → `io` → `web`) restores `web`'s older own file over `io`'s newer FINAL file. That is contract 12's precedence ("from the owner's own file; for a tag the own file does not have, from the most recently written other file"). It predates D-228, and a fix is a contract change, so it is #351. The failing sweep dimension is with that issue.
+
+Tests (`libs/scada-tag/tests/retain_keeper_test.cpp`):
+- `MovedKeeper.AChangeWhileRunningMovesTheValueToTheNewOwnersFile`: #344's scenario through `GenerationHost::change`.
+- `EveryPath/MoveSweep.AMovedValueIsOnFileAfterEveryCheckAndEndsInTheNewOwners`: 24 cases, each in a fresh fixture. The dimensions are restart or live; with or without a second change (or a second restart) before the first check; `io` gone or keeping its other tags; and `web` never attaching, attaching after `io`'s FINAL, or attaching after every older generation is removed. After every check the latest value (8) is in `io.bin` or `web.bin`; at the end `web.bin` holds 8, marked adopted, from a FINAL source.
+- `MovedKeeper.AStartWritesNoFinalFileForAnOwnerThatNeverAttached`: three restarts before the first check, so that the start of generation 4 finishes generation 2 (`finish_now`), in which `web` never attached.
+- The lead's review of PR 359:
+  - `MovedKeeper.AChangeAfterARemovalPassStillRemovesTheNewGoneOwner`: generation 1 has made its own pass over gone owners' files before the change; `io.bin` is still removed after it.
+  - `MovedKeeper.AnIncompleteLookIsReportedAgainAfterAChange`: the incomplete look is reported once before the change and once after it.
+  - `MovedKeeper.ANewOwnersNewerValueSurvivesASecondChange`: `web` attaches after `io`'s FINAL file, restores 8 and writes 9 before a second change; `web.bin` ends with 9 from its own FINAL file of generation 2, and `io.bin` is removed.
+  - `MovedKeeper.AChangeWhoseWatchFailsWatchesTheNewGenerationAtTheNextCheck`: the limit on descriptors is raised one at a time until a change succeeds, which happens with only its watch failed; `web.bin` then gets the value at the following checks.
+- Each part fails its own tests when removed:
+
+  | Removed | Tests that fail |
+  |---|---|
+  | the whole reset in `watch_current` | 10 (the first test, 6 live sweep cases, and three of the review's tests) |
+  | only `gone_owners_removed_ = false` | 1 (`AChangeAfterARemovalPassStillRemovesTheNewGoneOwner`) |
+  | only `adoption_reported_ = false` | 1 (`AnIncompleteLookIsReportedAgainAfterAChange`) |
+  | only `moved_values_adopted_ = false` | 9 |
+  | only `next_adoption_mono_ns_ = 0` | 11 |
+  | `forget_current` and the retry on a failed watch | 1 (`AChangeWhoseWatchFailsWatchesTheNewGenerationAtTheNextCheck`) |
+  | P1 in `finish` | 13 (the sweep's 12 second-change cases and the start test) |
+  | P1 in `finish_now` | 1 (the start test) |
+  | P2 | 13 (the sweep's 12 second-change cases and the start test) |
+
 ## D-270: The perf gate in two shares per architecture (#347)
 Date: 2026-12-08
 Phase / issue: 2, #347; follows D-57 and D-264
