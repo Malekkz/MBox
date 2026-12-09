@@ -839,9 +839,10 @@ protected:
             return 0;
         }
         const std::size_t before = set.value().tags.size();
-        std::erase_if(set.value().tags, [suffix](const tag::TagDefinition& t) {
-            return t.name.ends_with(suffix);
-        });
+        std::erase_if(set.value().tags,
+                      [suffix](const tag::TagDefinition& tag) {
+                          return tag.name.ends_with(suffix);
+                      });
         const Result<std::string> text =
             tag::write_tag_set_json(set.value(), detail);
         if (!text.ok()) {
@@ -866,8 +867,8 @@ protected:
             return 0;
         }
         return static_cast<std::size_t>(std::ranges::count_if(
-            set.value().tags, [suffix](const tag::TagDefinition& t) {
-                return t.name.ends_with(suffix);
+            set.value().tags, [suffix](const tag::TagDefinition& tag) {
+                return tag.name.ends_with(suffix);
             }));
     }
 

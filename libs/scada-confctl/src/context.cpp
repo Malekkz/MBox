@@ -10,6 +10,7 @@
 #include "scada/confctl/caller.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
+#include "scada/confstore/records.h"
 
 #include <fcntl.h>
 #include <pwd.h>

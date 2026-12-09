@@ -31,8 +31,10 @@
 #include <fcntl.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -756,6 +758,58 @@ int refused(Logger& log, std::string_view message_id,
     return BOOT_AUTOMATIC_REFUSED;
 }
 
+// Whether the generated tags are made again (D-271): only when the
+// installed validator is not the one that validated the version open on
+// `version`, or none is recorded there (a version made before 0.21), so that
+// ordinary starts skip the validation, which takes 9 s at the point limit
+// and about 90 s for the largest tree accepted. A validator that cannot be
+// looked at cannot validate either: not compared, with a WARNING; a commit
+// would fail the same way.
+bool validator_changed(const Context& context, int version, Logger& log) {
+    const std::optional<confstore::ValidatorIdentity> validator =
+        identity_at(context.validation_executable);
+    if (!validator.has_value()) {
+        note(log, LogLevel::WARNING,
+             "the validator cannot be looked at: the generated tags are not "
+             "compared");
+        return false;
+    }
+    return recorded_validator(version) != validator;
+}
+
+// The tree in `rechecked.tmp/` validated by this build and its generated
+// tags compared with those of `active` into `reason.tags` (D-271). BOOT_OK
+// then, BOOT_FAILED for a failure of the step, or BOOT_AUTOMATIC_REFUSED,
+// logged, when this build refuses the tree and nothing else is a reason:
+// the update's fault, which a person must look at.
+int compare_tags(const Context& context, const confstore::Store& store,
+                 const confstore::StoreLock& lock,
+                 const confstore::Version& active, AutomaticReason& reason,
+                 Logger& log) {
+    const Result<scada::tag::TagSet> stored = tag_set_of(active.dir.get());
+    Result<Regenerated> made =
+        stored.ok() ? regenerate(context, store, lock, stored.value())
+                    : Result<Regenerated>(stored.status());
+    if (!made.ok()) {
+        note(log, LogLevel::ERROR, made.status().message());
+        return BOOT_FAILED;
+    }
+    if (made.value().accepted) {
+        reason.tags = std::move(made.value().tags);
+        return BOOT_OK;
+    }
+    if (any_reason(reason)) {
+        return BOOT_OK;  // the commit refuses it, with its own record
+    }
+    for (const conf::Diagnostic& error : made.value().report.errors) {
+        note(log, LogLevel::ERROR, conf::format(error));
+    }
+    static_cast<void>(remove_rechecked(context, store, lock));
+    return refused(log, MESSAGE_GENERATED_REFUSED,
+                   "this build refuses the active tree: active stays as it is",
+                   active.number);
+}
+
 // Step 3 of `--observe`: the automatic commit of a changed uid, expanded
 // format or generated tags (13.2, 13.3, 0.16; D-271), from `rechecked.tmp/`.
 // The active tree is copied there and validated by this build at every
@@ -774,50 +828,16 @@ int automatic_commit_step(const Context& context, const confstore::Store& store,
     }
     AutomaticReason& reason = found.value();
     const confstore::VersionNumber before = active.value().number;
-    // The generated tags are made again only when the installed validator
-    // is not the one that validated the active version, or that is not
-    // recorded (a version made before 0.21): ordinary starts skip the
-    // validation, which takes 9 s at the point limit and about 90 s for the
-    // largest tree accepted (D-271).
-    const std::optional<confstore::ValidatorIdentity> validator =
-        identity_at(context.validation_executable);
-    // A validator that cannot be looked at cannot validate either: the
-    // tags are not compared, and the step says so; a commit would fail the
-    // same way.
-    if (!validator.has_value()) {
-        note(log, LogLevel::WARNING,
-             "the validator cannot be looked at: the generated tags are not "
-             "compared");
-    }
     const bool regenerate_tags =
-        validator.has_value() &&
-        recorded_validator(active.value().dir.get()) != validator;
+        validator_changed(context, active.value().dir.get(), log);
     if (!regenerate_tags && !any_reason(reason)) {
         return BOOT_OK;
     }
     int code = copy_active(context, store, lock, active.value(), log);
     if (code == BOOT_OK && regenerate_tags) {
-        const Result<scada::tag::TagSet> stored =
-            tag_set_of(active.value().dir.get());
-        Result<Regenerated> made =
-            stored.ok() ? regenerate(context, store, lock, stored.value())
-                        : Result<Regenerated>(stored.status());
-        if (!made.ok()) {
-            note(log, LogLevel::ERROR, made.status().message());
-            code = BOOT_FAILED;
-        } else if (made.value().accepted) {
-            reason.tags = std::move(made.value().tags);
-        } else if (!any_reason(reason)) {
-            // Nothing to commit for, and this build refuses the tree that
-            // runs: the update's fault, which a person must look at.
-            for (const conf::Diagnostic& error : made.value().report.errors) {
-                note(log, LogLevel::ERROR, conf::format(error));
-            }
-            static_cast<void>(remove_rechecked(context, store, lock));
-            return refused(log, MESSAGE_GENERATED_REFUSED,
-                           "this build refuses the active tree: active stays "
-                           "as it is",
-                           before);
+        code = compare_tags(context, store, lock, active.value(), reason, log);
+        if (code == BOOT_AUTOMATIC_REFUSED) {
+            return code;
         }
     }
     if (code == BOOT_OK && !any_reason(reason)) {
