@@ -864,6 +864,60 @@ TEST_F(Keeper, AChangeWhileRunningKeepsWhatTheOwnerWroteUntilItLeft) {
     EXPECT_EQ(read(*again, "plant.mode"), 2U);
 }
 
+// Decision D-279, D1 (a defect found and fixed): an owner of the current
+// and of a retired generation has its file loaded once for each, and its
+// names count once. Its file holds what it wrote, so nothing is rewritten.
+TEST_F(Keeper, AnOwnerInTwoGenerationsIsNotRewrittenForNothing) {
+    start_host(retained_set());
+    const Attached feeder = attached("io");  // stays in generation 1
+    ASSERT_NE(feeder, nullptr);
+    write(*feeder, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+    const std::int64_t now = scada::monotonic_ns();
+    ASSERT_EQ(round(now).retain_written.size(), 1U);
+    std::string detail;
+    ASSERT_TRUE(host().change(changed_set(), detail).ok()) << detail;
+    EXPECT_TRUE(round(now + INTERVAL_NS).retain_written.empty());
+    EXPECT_TRUE(round(now + (2 * INTERVAL_NS)).retain_written.empty());
+}
+
+// Decision D-279, D2 (a defect found and fixed): a value read from the
+// region of a retired generation is not a write of the owner in this life
+// of the keeper. A later rewrite that still carries it keeps the time of
+// that read as its stamp, never the time of the rewrite (section 12: a
+// rewrite never makes a value look newer than it is).
+TEST_F(Keeper, AValueReadFromARetiredGenerationKeepsTheTimeOfTheRead) {
+    start_host(retained_set());
+    Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    write(*feeder, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+    write(*feeder, "plant.mode", SCADA_TYPE_INT64, 1);
+    const std::int64_t now = scada::monotonic_ns();
+    ASSERT_EQ(round(now).retain_written.size(), 1U);
+    std::string detail;
+    ASSERT_TRUE(host().change(changed_set(), detail).ok()) << detail;
+    write(*feeder, "plant.level", SCADA_TYPE_FLOAT64, VALUE_8);  // in gen 1
+    feeder.reset();
+    ASSERT_EQ(two_rounds(now + 1).retired.size(), 1U);  // io's FINAL file
+    const RetainClockSample between = retain_clock_now();
+    // Generation 2: io writes plant.mode only. plant.level is still the
+    // value read from generation 1.
+    feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    ASSERT_EQ(read(*feeder, "plant.level"), VALUE_8);
+    write(*feeder, "plant.mode", SCADA_TYPE_INT64, 2);
+    // A retain_now change: written within the gate of decision D-62.
+    std::size_t written = 0;
+    for (std::int64_t i = 1; i <= GATE_CHECKS; ++i) {
+        written += round(now + 1 + (i * CHECK_NS)).retain_written.size();
+    }
+    ASSERT_EQ(written, 1U);
+    const RetainFile file = file_of("io");
+    EXPECT_EQ(value_in(file, "plant.level"), VALUE_8);
+    EXPECT_EQ(value_in(file, "plant.mode"), 2U);
+    EXPECT_EQ(file.boot_id, between.boot_id);
+    EXPECT_LT(file.written_boottime_ns, between.boottime_ns);
+}
+
 // Decision D-228: after a change, a retain file written for the new
 // generation carries the new tag set's config hash, not the one the keeper
 // was started with.

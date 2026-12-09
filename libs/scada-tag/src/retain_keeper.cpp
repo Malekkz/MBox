@@ -34,6 +34,7 @@
 #include <exception>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -476,9 +477,8 @@ std::optional<GenerationState> RetainKeeper::watch_retired(
     return state;
 }
 
-void RetainKeeper::load_watched(
-    const Watched& watched,
-    std::map<std::string, std::vector<std::string>, std::less<>>& own_names) {
+void RetainKeeper::load_watched(const Watched& watched,
+                                OwnNames& own_names) {
     for (const WatchedOwner& owner : watched.owners) {
         std::vector<WantedValue> wanted;
         wanted.reserve(owner.tags.size());
@@ -507,9 +507,11 @@ void RetainKeeper::load_watched(
                 state.final_on_disk =
                     newer(state.final_on_disk, loaded.own->source);
             }
-            std::vector<std::string>& names = own_names[owner.name];
+            // A set: an owner in the current and a retired generation loads
+            // the same file twice, and its names count once (D-279, D1).
+            std::set<std::string, std::less<>>& names = own_names[owner.name];
             for (const RetainedValue& value : loaded.own->values) {
-                names.push_back(value.name);
+                names.insert(value.name);
             }
         }
         for (const RejectedRetainFile& rejected : loaded.rejected) {
@@ -528,7 +530,7 @@ void RetainKeeper::load() {
     if (!persists()) {
         return;
     }
-    std::map<std::string, std::vector<std::string>, std::less<>> own_names;
+    OwnNames own_names;
     // Decisions D-59 and D-269: the own files only, for the current and
     // the retired generations alike. A value of a tag that moved is in a
     // file of its former owner, which a retired generation may still replace
@@ -573,6 +575,20 @@ bool RetainKeeper::read_owner(const Watched& watched,
     }
     OwnerState& state = states_[owner.name];
     state.forgotten.clear();
+    // Decision D-279, D2: a value in the region of a retired generation was
+    // written there at some time before this read, not by the owner in this
+    // life of the keeper; it keeps the time of this read as its stamp, so a
+    // rewrite never makes it look later than it is (section 12).
+    std::optional<RetainStamp> read_time;
+    if (!current) {
+        const RetainClockSample clock = ops_.clock_now();
+        read_time = RetainStamp{.written_time_ns = clock.realtime_ns,
+                                .written_boottime_ns = clock.boottime_ns,
+                                .boot_id = clock.boot_id,
+                                .clock_synced = clock.clock_synced};
+    }
+    const RetainStamp* const read_stamp =
+        read_time.has_value() ? &*read_time : nullptr;
     // Restored values this keeper does not have as they are on file.
     std::vector<RetainedTag> restored_tags;
     std::vector<RecordCopy> restored_copies;
@@ -609,7 +625,7 @@ bool RetainKeeper::read_owner(const Watched& watched,
             // record on file stays. So does anything else that is no value.
             continue;
         }
-        if (note_value(state, tag, copy)) {
+        if (note_value(state, tag, copy, read_stamp)) {
             restored_tags.push_back(tag);
             restored_copies.push_back(copy);
         }
@@ -640,7 +656,8 @@ void RetainKeeper::forget(OwnerState& state, const RetainedTag& tag) {
 }
 
 bool RetainKeeper::note_value(OwnerState& state, const RetainedTag& tag,
-                              const RecordCopy& copy) {
+                              const RecordCopy& copy,
+                              const RetainStamp* read_stamp) {
     const RetainedValue seen = value_seen(tag.name, tag.type, copy);
     const auto known = state.values.find(tag.name);
     if (known != state.values.end() &&
@@ -661,8 +678,17 @@ bool RetainKeeper::note_value(OwnerState& state, const RetainedTag& tag,
         forget(state, tag);
         return false;
     }
-    state.not_written.erase(tag.name);  // a write of the owner
-    if (known != state.values.end() && known->second == seen) {
+    const bool unchanged = known != state.values.end() && known->second == seen;
+    if (read_stamp == nullptr) {
+        state.not_written.erase(tag.name);  // a write of the owner
+    } else if (unchanged) {
+        // Read from a retired generation: an older stamp stays (D2).
+        state.not_written.try_emplace(tag.name, *read_stamp);
+    } else {
+        // Written there after the keeper last knew it: at most this old.
+        state.not_written.insert_or_assign(tag.name, *read_stamp);
+    }
+    if (unchanged) {
         return false;
     }
     state.values.insert_or_assign(tag.name, seen);
@@ -1352,7 +1378,7 @@ void RetainKeeper::finish_now(int base_fd, std::uint64_t generation,
     if (!persists() || watched->peers == nullptr) {
         return;
     }
-    std::map<std::string, std::vector<std::string>, std::less<>> ignored;
+    OwnNames ignored;
     load_watched(*watched, ignored);
     for (const WatchedOwner& owner : watched->owners) {
         // Decision D-45: a newer generation that holds a region of the

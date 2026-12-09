@@ -380,10 +380,11 @@ private:
                   std::int64_t now_mono_ns) const;
     // Loads the values in each owner's own file for the owners of
     // `watched`; values of other owners' files are left to the adoption
-    // (decision D-269). Names of the owner's own file go to `own_names`.
-    void load_watched(const Watched& watched,
-                      std::map<std::string, std::vector<std::string>,
-                               std::less<>>& own_names);
+    // (decision D-269). Names of the owner's own file go to `own_names`,
+    // each once however many generations hold the owner (D-279, D1).
+    using OwnNames = std::map<std::string, std::set<std::string, std::less<>>,
+                              std::less<>>;
+    void load_watched(const Watched& watched, OwnNames& own_names);
     // Whether `finish` writes nothing for `owner` from the retired
     // `watched`, which it has `left` or which `timed_out`: a newer
     // generation holds its values (D-59), or it never attached there
@@ -410,12 +411,17 @@ private:
     // What `read_owner` learns from `copy`, a record of `tag` that holds a
     // value or is BAD with RESTORED (contract 1.1, section 12): a change of
     // value, quality or flags makes the owner dirty; a write of the owner,
-    // unlike the restore, ends the stamp it came with. True for a restore of a
-    // value this keeper does not have as it is on file, which `note_restores`
-    // takes.
+    // unlike the restore, ends the stamp it came with. A value read from a
+    // retired generation is no write in this life: it takes `read_stamp`,
+    // the time of the read, or keeps an older stamp if the keeper had it
+    // already (decision D-279, D2);
+    // `read_stamp` is null for the current generation. True for a restore of
+    // a value this keeper does not have as it is on file, which
+    // `note_restores` takes.
     [[nodiscard]] static bool note_value(OwnerState& state,
                                          const RetainedTag& tag,
-                                         const RecordCopy& copy);
+                                         const RecordCopy& copy,
+                                         const RetainStamp* read_stamp);
     // Takes the restored records `copies` of `tags` of `owner` with the
     // value, quality, flags and stamp of the file they came from, marked
     // adopted when that file is another owner's (decision D-59, review B2,
