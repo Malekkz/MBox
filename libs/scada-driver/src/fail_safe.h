@@ -140,6 +140,8 @@ struct FailSafeWrite {
 enum class FailSafeEvent : std::uint8_t {
     STATE = 1,    // the state changed from `from` to `to`
     FIRST_WRITE,  // the first write of the condition was handed out
+    NOT_APPLIED,  // the stop ended with the row PENDING: left to the stop
+                  // step (13.4; D-254)
 };
 
 // One journal record. `control` is the read of rule 2 when the condition
@@ -217,6 +219,11 @@ public:
     // The write limit of `row`'s target is spent (8.9): PENDING becomes
     // FAILED (8.13.4 "Refusals and budgets").
     SCADA_RT void limit_spent(std::uint32_t row, std::int64_t now) noexcept;
+
+    // The stop ended (D-254): journals NOT_APPLIED for `row` if it is
+    // PENDING, and says whether it was. The thread that owned the table
+    // must have ended (joined), so that the journal keeps one producer.
+    bool not_applied(std::uint32_t row, std::int64_t now) noexcept;
 
     // A request for `row`'s output passed checks 2 to 10 (8.13.2): control
     // lost ends at once, with no write, and does not start again until

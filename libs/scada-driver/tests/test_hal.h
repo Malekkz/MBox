@@ -60,6 +60,10 @@ struct TestLines {
     // describe_channels compiles each output's value list only (no `on`
     // or `off`), so a single writes through its value list.
     bool value_list_only = false;
+    // describe_channels holds every output (`CompiledOutput::held`, W1):
+    // a backend that cannot write them yet. open_channel then writes no
+    // `at_start` level to them, and nothing else writes them (8.2 check 3).
+    bool holds_outputs = false;
     // Called at the start of each read_inputs when set: a test moves its
     // clock here to make the call slow.
     std::function<void()> before_read;
@@ -71,6 +75,10 @@ struct TestLines {
     std::uint32_t calls = 0;
     std::uint32_t last_write_call = 0;
     std::uint32_t last_safe_call = 0;
+    // The number of the last close_channel call, and the write calls made
+    // on a state already closed (13.5 forbids them).
+    std::uint32_t last_close_call = 0;
+    std::uint32_t calls_after_close = 0;
 };
 
 // A point's binding: its line and direction.

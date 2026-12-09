@@ -354,6 +354,22 @@ void FailSafeTable::set_state(std::uint32_t index, Row& row, FailSafeState next,
                            .control = row.control});
 }
 
+bool FailSafeTable::not_applied(std::uint32_t row_index,
+                                std::int64_t now) noexcept {
+    const Row& row = rows_[row_index];
+    if (row.state != FailSafeState::PENDING) {
+        return false;
+    }
+    journal(FailSafeRecord{.mono_ns = now,
+                           .row = row_index,
+                           .event = FailSafeEvent::NOT_APPLIED,
+                           .from = row.state,
+                           .to = row.state,
+                           .condition = row.condition,
+                           .control = row.control});
+    return true;
+}
+
 void FailSafeTable::journal(const FailSafeRecord& record) noexcept {
     if (!journal_.push(record)) {
         unjournalled_.fetch_add(1, std::memory_order_relaxed);

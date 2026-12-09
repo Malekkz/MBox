@@ -1,5 +1,6 @@
 #include "scan_engine.h"
 
+#include "channel_opener.h"
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
 
@@ -122,6 +123,7 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             }
             Channel& channel = engine->channels_.emplace_back();
             channel.served = served;
+            channel.state = served.state;
             channel.counters = &engine->counters_[engine->channels_.size() - 1];
             const CompiledChannel& compiled = *served.compiled;
             const auto channel_index =
@@ -180,6 +182,7 @@ SCADA_RT void ScanEngine::scan() noexcept {
     OrderLink* posted = nullptr;
     take_fail_safe_requests(clock_->monotonic_ns());
     for (Channel& channel : channels_) {
+        adopt(channel);
         const bool took = take_orders(channel);
         const bool wrote = fail_safe_cycle(channel, clock_->monotonic_ns());
         if (took || wrote) {
@@ -198,6 +201,7 @@ SCADA_RT void ScanEngine::scan() noexcept {
         }
     }
     budget_asked_ = false;
+    publish_stop();
     // One wake after the last outcome of the cycle is stored, and none
     // without an outcome or a grant asked for (13.3, 0.16). Every link
     // holds its own copy of the command thread's one eventfd, so any link
@@ -243,16 +247,73 @@ FailSafeState ScanEngine::fail_safe_state(std::uint32_t row) const noexcept {
         published_[row].load(std::memory_order_acquire));
 }
 
-SCADA_RT void ScanEngine::scan_channel(Channel& channel) noexcept {
-    if (channel.served.state == nullptr) {
-        // Not open: no HAL call; its tags are 287-d's to write (13.5).
+SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
+    if (channel.state != nullptr) {
         return;
+    }
+    ChannelSlot* const slot = channel.served.slot;
+    HalChannelState* const state = slot != nullptr ? slot->state() : nullptr;
+    if (state == nullptr) {
+        // Not open: never tried or FAILED is COMM_FAIL, ABSENT is 5.2's
+        // ABSENT; written once per change of the slot's status (13.5).
+        const OpenStatus status =
+            slot != nullptr ? slot->status() : OpenStatus::FAILED;
+        if (status != channel.shown_open) {
+            fail_unopened(channel, status);
+            channel.shown_open = status;
+        }
+        return;
+    }
+    // Taken over (13.5): from this cycle on the channel is read and
+    // written. `at_start` was applied in the open itself.
+    channel.state = state;
+    channel.hal_ok = true;
+    channel.shown_open = OpenStatus::OPEN;
+    slot->adopt();
+    if (channel.served.link != nullptr) {
+        OrderLink& link = *channel.served.link;
+        const std::size_t devices =
+            std::min(channel.served.compiled->devices.size(), link.devices());
+        for (std::size_t device = 0; device < devices; ++device) {
+            link.device(device).publish(DeviceStatus::RUNNING,
+                                        SCAN_DEVICE_EPOCH);
+        }
+    }
+    // The rows see the device usable at this cycle's evaluation: that edge
+    // is the device's return (D-253), so a write still due goes now.
+}
+
+SCADA_RT void ScanEngine::fail_unopened(Channel& channel,
+                                        OpenStatus status) noexcept {
+    const RawSample failed{.outcome = status == OpenStatus::ABSENT
+                                          ? driver::Outcome::ABSENT
+                                          : driver::Outcome::COMM_FAIL};
+    const SampleTimes times{.receive_time_ns = clock_->realtime_ns(),
+                            .receive_mono_ns = clock_->monotonic_ns()};
+    TagSink& tags = *channel.served.tags;
+    tags.delivery_begins();
+    // Every point, outputs included: an output of a channel not open is not
+    // driven, and its level is not known (13.5).
+    for (std::uint32_t index = 0; index < channel.points.size(); ++index) {
+        const PointRef ref = channel.points[index];
+        const CompiledPoint& point =
+            channel.served.compiled->devices[ref.device].points[ref.point];
+        process_sample(point.rules, channel.states[index], failed,
+                       NO_COMPANIONS, times, processed_);
+        write(channel, index);
+    }
+    tags.delivery_ends();
+}
+
+SCADA_RT void ScanEngine::scan_channel(Channel& channel) noexcept {
+    if (channel.state == nullptr) {
+        return;  // not open: no HAL call (13.5); adopt() wrote its tags
     }
     SampleSink sink(
         std::span<DeliveredSample>(samples_).first(channel.points.size()));
     const std::int64_t before = clock_->monotonic_ns();
-    const HalStatus status = hal_->read_inputs(*channel.served.compiled,
-                                               *channel.served.state, sink);
+    const HalStatus status =
+        hal_->read_inputs(*channel.served.compiled, *channel.state, sink);
     const SampleTimes times{.receive_time_ns = clock_->realtime_ns(),
                             .receive_mono_ns = clock_->monotonic_ns()};
     channel.counters->reads.fetch_add(1, std::memory_order_relaxed);

@@ -17,7 +17,6 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/tag_value.h"
-#include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 #include "scan_hosts.h"
@@ -30,7 +29,6 @@
 #include <unistd.h>
 
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -43,14 +41,12 @@ namespace scada::driver {
 namespace {
 
 using detail::ControlRead;
-using detail::FailSafeRead;
 using detail::FailSafeRecord;
 using detail::FailSafeState;
 using detail::Order;
 using detail::OrderLink;
 using detail::ScanChannel;
 using detail::ScanEngine;
-using detail::ScanOrderHost;
 using test::compile_with;
 using test::HalCompiled;
 using test::RecordingTags;
@@ -100,49 +96,8 @@ std::string tree(const std::string& limits = "", bool horn = false) {
            horn_output;
 }
 
-class StepClock final : public Clock {
-public:
-    SCADA_RT [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
-        return now_ns_;
-    }
-    SCADA_RT [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
-        return now_ns_ + test::SimClock::REALTIME_OFFSET_NS;
-    }
-    void advance(std::int64_t by_ns) noexcept { now_ns_ += by_ns; }
-
-private:
-    std::int64_t now_ns_ = SECOND_NS;
-};
-
-// A host whose mode tag and controller the test sets.
-class ControlHost final : public ScanOrderHost {
-public:
-    SCADA_RT [[nodiscard]] bool auto_allowed(
-        std::uint32_t /*device*/, std::uint32_t /*output*/) noexcept override {
-        return allowed_;
-    }
-    SCADA_RT void fail_safe_read(std::uint32_t /*device*/,
-                                 std::uint32_t /*output*/, std::int64_t /*now*/,
-                                 FailSafeRead& out) noexcept override {
-        out.mode.code = SCADA_OK;
-        out.mode.value.type = SCADA_TYPE_INT64;
-        out.mode.value.quality = SCADA_QUALITY_GOOD;
-        out.mode.value.value =
-            std::bit_cast<std::uint64_t>(static_cast<std::int64_t>(
-                automatic_ ? OutputMode::AUTO : OutputMode::MANUAL));
-        out.control = control_;
-    }
-    void set(bool automatic, ControlRead control) noexcept {
-        automatic_ = automatic;
-        control_ = control;
-    }
-    void allow(bool allowed) noexcept { allowed_ = allowed; }
-
-private:
-    bool automatic_ = true;
-    ControlRead control_ = ControlRead::UP;
-    bool allowed_ = true;
-};
+using test::ControlHost;
+using test::StepClock;
 
 class ScanFailSafeTest : public ::testing::Test {
 protected:

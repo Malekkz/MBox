@@ -18,6 +18,7 @@
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
 
+#include "channel_opener.h"
 #include "command_link.h"
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
@@ -83,6 +84,14 @@ public:
 struct ScanChannel {
     const CompiledChannel* compiled = nullptr;
     HalChannelState* state = nullptr;
+    // With a null `state`: the slot through which the main thread hands the
+    // state over once open_channel succeeds (13.5; D-254). The scan thread
+    // takes it over at the start of the channel's next cycle: its devices
+    // are published RUNNING and its PENDING fail-safe rows are sent at once,
+    // after `at_start` (the device's return, D-253). Until then each point
+    // of the channel is written BAD at every change of the slot's status:
+    // COMM_FAIL for FAILED or not tried, 5.2's ABSENT for ABSENT.
+    ChannelSlot* slot = nullptr;
     TagSink* tags = nullptr;
     OrderLink* link = nullptr;
     ScanOrderHost* host = nullptr;
@@ -231,6 +240,26 @@ public:
     // (the SCADA ruling on PR 349; D-272). Any thread.
     [[nodiscard]] bool hal_disagrees(std::size_t index) const noexcept;
 
+    // The orderly stop (13.4; D-254). From the cycle that applies the stop
+    // request on, every order is ended ABORTED NOT_STARTED with nothing
+    // sent (the SCADA review of the 287-d plan, A-2). `stop_settled` is
+    // true after a stop cycle in which every fail-safe row of an opened
+    // channel had left PENDING and no state handed over was waiting to be
+    // taken over; a channel never opened is not waited for. Any thread.
+    [[nodiscard]] bool stop_settled() const noexcept {
+        return stop_settled_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::uint64_t stop_cycles() const noexcept {
+        return stop_cycles_.load(std::memory_order_relaxed);
+    }
+    // The output of fail-safe row `row`; null for an unknown row.
+    [[nodiscard]] const CompiledOutput* fail_safe_output(
+        std::uint32_t row) const noexcept;
+    // After the scan thread has ended: journals NOT_APPLIED for each row
+    // still PENDING (left to the stop step) and returns how many there
+    // were (D-254).
+    std::size_t journal_not_applied(std::int64_t now) noexcept;
+
     // Wakes of the command thread that failed other than with EAGAIN:
     // counted, never logged (13.3, 0.16). Any thread.
     [[nodiscard]] std::uint64_t wake_errors() const noexcept {
@@ -296,6 +325,11 @@ private:
         // The last HAL call on the channel was not FAILED: with an open
         // state, the device is usable (check 8; D-253 "for c2").
         bool hal_ok = true;
+        // The open state the scan thread uses: `served.state`, or the one
+        // taken over from `served.slot`; null while the channel is not open.
+        HalChannelState* state = nullptr;
+        // The slot status last written to the channel's points.
+        OpenStatus shown_open = OpenStatus::OPEN;
     };
 
     SCADA_RT void scan_channel(Channel& channel) noexcept;
@@ -308,7 +342,13 @@ private:
                               std::uint32_t device, FailSafeBudgets* budgets,
                               std::vector<const CompiledOutput*>& row_outputs);
     static void prepare_link(Channel& channel);
+    // The start of a channel's cycle: takes over a state handed over
+    // through its slot, or writes its points BAD at a change of the slot's
+    // status (13.5; D-254).
+    SCADA_RT void adopt(Channel& channel) noexcept;
+    SCADA_RT void fail_unopened(Channel& channel, OpenStatus status) noexcept;
     SCADA_RT void take_fail_safe_requests(std::int64_t now) noexcept;
+    SCADA_RT void publish_stop() noexcept;
     SCADA_RT bool fail_safe_cycle(Channel& channel, std::int64_t now) noexcept;
     SCADA_RT void send_safe_writes(Channel& channel, std::int64_t now) noexcept;
     SCADA_RT void publish_fail_safe_states(Channel& channel) noexcept;
@@ -366,6 +406,10 @@ private:
     std::vector<DeliveredSample> samples_;
     ProcessedSample processed_{};
     std::atomic<std::uint64_t> wake_errors_{0};
+    // The stop (D-254): set by the scan thread when it takes the request.
+    bool stopping_ = false;
+    std::atomic<bool> stop_settled_{false};
+    std::atomic<std::uint64_t> stop_cycles_{0};
     // The fail-safe table and its rows (D-272): where each row is, the
     // state last written to its `<output>.failsafe` (8 for none yet, so the
     // first cycle writes every row) and the state published to any thread.
