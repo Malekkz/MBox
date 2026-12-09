@@ -100,23 +100,83 @@ std::string driver_process() {
                                               : std::string(named);
 }
 
-// The environment the drivers are deployed with: each `Environment=`
-// assignment of the drop-in every unit scada-drv-<protocol>.service reads
-// (deploy/systemd/scada-drv-.service.d/environment.conf; D-263, D-268), so
-// that a gate run with it runs as the units do. Empty, with a failure, when
-// the file cannot be read or assigns nothing.
-std::vector<std::string> deployed_driver_environment() {
-    std::ifstream file(SCADA_DRIVER_ENVIRONMENT_DROPIN);
+// The environment of a drop-in: its `Environment=` assignments, each one
+// NAME=VALUE, or why there are none to run with.
+struct DriverEnvironment {
     std::vector<std::string> assignments;
+    std::string error;  // empty when the assignments are usable
+};
+
+// Parses `text`, the drop-in at `path`. Each `Environment=` line must hold
+// exactly one assignment NAME=VALUE: NAME of upper-case letters, digits
+// and `_`, VALUE without quotes, backslashes or white space (no several
+// assignments on one line, no quoting to interpret). A refused line, or a
+// drop-in with no assignment, is an error naming `path`: a gate that ran
+// without the deployed environment would measure something else (the C++
+// review of PR 362).
+DriverEnvironment parse_driver_environment(std::string_view text,
+                                           std::string_view path) {
+    DriverEnvironment out;
     constexpr std::string_view KEY = "Environment=";
+    constexpr std::string_view REFUSED = "\"'\\ \t";
+    std::size_t line_number = 0;
+    while (!text.empty()) {
+        const std::size_t end = text.find('\n');
+        const std::string_view line = text.substr(0, end);
+        text = end == std::string_view::npos ? std::string_view{}
+                                             : text.substr(end + 1);
+        ++line_number;
+        if (!line.starts_with(KEY)) {
+            continue;
+        }
+        const std::string_view assignment = line.substr(KEY.size());
+        const std::size_t equals = assignment.find('=');
+        const std::string_view name = assignment.substr(0, equals);
+        const bool name_ok =
+            !name.empty() && equals != std::string_view::npos &&
+            std::ranges::all_of(name, [](char letter) {
+                return (letter >= 'A' && letter <= 'Z') ||
+                       (letter >= '0' && letter <= '9') || letter == '_';
+            });
+        if (!name_ok ||
+            assignment.find_first_of(REFUSED) != std::string_view::npos) {
+            out.assignments.clear();
+            out.error = std::string(path) + ":" + std::to_string(line_number) +
+                        ": not one assignment NAME=VALUE without quotes or "
+                        "white space: " +
+                        std::string(line);
+            return out;
+        }
+        out.assignments.emplace_back(assignment);
+    }
+    if (out.assignments.empty()) {
+        out.error = std::string(path) + ": no Environment= assignment";
+    }
+    return out;
+}
+
+// The drop-in at `path`, read and parsed; an unreadable file is an error,
+// as parse_driver_environment's are.
+DriverEnvironment read_driver_environment(const std::string& path) {
+    std::ifstream file(path);
+    if (!file) {
+        return {.assignments = {}, .error = path + ": cannot be read"};
+    }
+    std::string text;
     std::string line;
     while (std::getline(file, line)) {
-        if (line.starts_with(KEY)) {
-            assignments.push_back(line.substr(KEY.size()));
-        }
+        text += line;
+        text += '\n';
     }
-    EXPECT_FALSE(assignments.empty()) << SCADA_DRIVER_ENVIRONMENT_DROPIN;
-    return assignments;
+    return parse_driver_environment(text, path);
+}
+
+// The environment the drivers are deployed with: the drop-in every unit
+// scada-drv-<protocol>.service reads
+// (deploy/systemd/scada-drv-.service.d/environment.conf; D-263, D-268), so
+// that a gate run with it runs as the units do.
+DriverEnvironment deployed_driver_environment() {
+    return read_driver_environment(SCADA_DRIVER_ENVIRONMENT_DROPIN);
 }
 
 // scada-drv-test takes each channel's endpoint on its command line; a
@@ -2490,6 +2550,52 @@ TEST(GenerationChangeMemory, TheStringChannelsTreeToItselfAddsNoMemory) {
     EXPECT_EQ(figures.large_allocations, 0);
 }
 
+// The drop-in the one-arena gate runs with is read whole, or refused with
+// its path (the C++ review of PR 362).
+TEST(DeployedDriverEnvironment, TheInstalledDropInGivesItsFourAssignments) {
+    const DriverEnvironment environment = deployed_driver_environment();
+    EXPECT_EQ(environment.error, "");
+    EXPECT_EQ(
+        environment.assignments,
+        (std::vector<std::string>{"MALLOC_ARENA_MAX=1", "MALLOC_TOP_PAD_=65536",
+                                  "MALLOC_MMAP_THRESHOLD_=65536",
+                                  "MALLOC_TRIM_THRESHOLD_=131072"}));
+}
+
+TEST(DeployedDriverEnvironment, ADropInWithoutAnAssignmentIsAnError) {
+    for (const std::string_view text :
+         {std::string_view{},
+          std::string_view{"# only a comment\n[Service]\n"}}) {
+        const DriverEnvironment environment =
+            parse_driver_environment(text, "x.conf");
+        EXPECT_TRUE(environment.assignments.empty());
+        EXPECT_EQ(environment.error, "x.conf: no Environment= assignment");
+    }
+}
+
+TEST(DeployedDriverEnvironment, AnUnreadableDropInIsAnError) {
+    const std::string missing = SCADA_DRIVER_ENVIRONMENT_DROPIN ".missing";
+    const DriverEnvironment environment = read_driver_environment(missing);
+    EXPECT_TRUE(environment.assignments.empty());
+    EXPECT_EQ(environment.error, missing + ": cannot be read");
+}
+
+TEST(DeployedDriverEnvironment, QuotesSpacesAndSeveralAssignmentsAreRefused) {
+    for (const std::string_view line :
+         {"Environment=\"MALLOC_ARENA_MAX=1\"", "Environment=A='1'",
+          "Environment=MALLOC_ARENA_MAX=1 MALLOC_TOP_PAD_=0",
+          "Environment=A=1\tB=2", "Environment=A=\\1", "Environment=a=1",
+          "Environment==1", "Environment=NOVALUE"}) {
+        const std::string text =
+            "[Service]\nEnvironment=OK=1\n" + std::string(line) + "\n";
+        const DriverEnvironment environment =
+            parse_driver_environment(text, "x.conf");
+        EXPECT_TRUE(environment.assignments.empty()) << line;
+        EXPECT_TRUE(environment.error.starts_with("x.conf:3: "))
+            << line << ": " << environment.error;
+    }
+}
+
 // #329 (D-263): the setting the drivers are deployed with, one malloc arena
 // and the heap's growth pinned (D-268), read from their drop-in
 // (deploy/systemd/scada-drv-.service.d/environment.conf), held change to
@@ -2512,13 +2618,14 @@ TEST(GenerationChangeMemory,
     constexpr std::size_t MODBUS_CHANGES = 15;
     constexpr std::int64_t MODBUS_GROWTH_KIB = 128;
     const std::size_t changes = modbus ? MODBUS_CHANGES : DRV_TEST_CHANGES;
-    const ChangesFigures figures = run_changes(string_channels_file, changes,
-                                               deployed_driver_environment());
+    const DriverEnvironment environment = deployed_driver_environment();
+    ASSERT_EQ(environment.error, "");
+    const ChangesFigures figures =
+        run_changes(string_channels_file, changes, environment.assignments);
     ASSERT_EQ(figures.failure, "");
     report_changes(figures, "the string channels tree, one arena");
     ASSERT_EQ(figures.peak_kib.size(), changes);
-    EXPECT_GT(figures.peak_kib[0], 0);
-    EXPECT_GT(figures.hwm_kib[0], 0);
+    // Every sample read, then the bounds (later_changes_add_nothing).
     EXPECT_TRUE(
         later_changes_add_nothing(figures, modbus ? MODBUS_GROWTH_KIB : 0));
     // No large container went back to the heap (D-240).
