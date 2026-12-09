@@ -495,10 +495,23 @@ protected:
     void sweep(bool forever, bool twice);
     void sweep_check(bool forever);
 
-    std::uint64_t watch_failures_seen_ = 0;
+    // At the end of a change sweep: some round failed after the switch, and
+    // a failed watch reached the check reports, where scada-tagd logs it
+    // (D-277).
+    [[nodiscard]] ::testing::AssertionResult faults_after_the_switch(
+        int after) const {
+        if (after == 0) {
+            return broken("no fault after the switch");
+        }
+        if (watch_failures_seen_ == 0) {
+            return broken("no check report counted a failed retain watch");
+        }
+        return ::testing::AssertionSuccess();
+    }
 
 private:
     std::filesystem::path retain_;
+    std::uint64_t watch_failures_seen_ = 0;
 };
 
 // One change with the fault after `passing` allocations, and with `twice`
@@ -613,11 +626,7 @@ void HostAllocRetain::sweep(bool forever, bool twice) {
         ASSERT_TRUE(done.verdict)
             << "fault after " << passing << " allocations";
         if (!done.reached) {
-            EXPECT_GT(after, 0) << "no fault after the switch";
-            // A failed watch reaches the check reports, where scada-tagd
-            // logs it (D-277).
-            EXPECT_GT(watch_failures_seen_, 0U)
-                << "no check report counted a failed retain watch";
+            EXPECT_TRUE(faults_after_the_switch(after));
             return;
         }
         after += done.before_switch ? 0 : 1;
