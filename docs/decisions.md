@@ -7527,3 +7527,21 @@ Shown on this change's own runs (PR #356, head 67961801):
 3. A failed `events`, run 48178128213, dispatched on a scratch branch whose `events` step exits 1 (never merged; this session cannot delete branches, so it waits for a person to delete it): `check` and `perf` ran and failed, while every other job was skipped.
 
 Consequences: a run cancelled by a newer push still fails the aggregates of the older commit whenever its `events` had finished, since only a cancelled `events` skips them. That commit is superseded, and its own code run decides nothing. The README's "Pipeline" section states the rule.
+
+## D-275: No write limit on local I/O (#287, CS 0.22)
+
+Date: 2026-12-09
+Phase / issue: 2, #287; follows D-274 (slice d2's stop step)
+Status: ruled by the product owner on 2026-12-09 (#287): write limits on local I/O outputs are not allowed. Configuration schemas contract 0.22, after #308's 0.21 (PR 355).
+
+Context: the stop step (DI 13.4) runs after `scada-io` has ended, without the write budget the process kept for each output with `write_limits` (D-272). Slice d2 therefore skipped a limited local output and logged it (D-274), so that after a crash such an output kept its pre-crash level, possibly a running one, while every other output went to its safe level. The SCADA review of PR 361 asked for an owner's decision.
+
+Decision:
+- A point of an `io` channel refuses `write_limits` (given, or from a `defaults` map) and `storage: nvm`, which gives a point the default limits of CS 7.2: CF-623, at stage 5 (point rules of `libscada-conf`), in CS Annex B.2. A local line has no flash to wear. `storage: volatile` stays required for a writable `io` point (CF-619).
+- Every other protocol keeps `write_limits` and `nvm` as before.
+- No framework code is added (DI unchanged): validation refuses the tree before any driver compiles it.
+- The stop step's skip of a limited output (D-274) stays as a second line: after this version a committed tree has no such output.
+
+Consequences:
+- Test: `PointRules.ALocalPointCannotHaveWriteLimits` (fails without the rule).
+- Migration (CS 0.22): a configuration that gives an `io` point `write_limits` or `storage: nvm` is refused at validation; no `io` driver ran before #107.

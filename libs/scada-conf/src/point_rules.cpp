@@ -49,6 +49,7 @@ constexpr std::uint16_t CF_IDENTITY_NOT_READ = 616;
 constexpr std::uint16_t CF_HEALTH_RULES_PER_POINT = 617;
 constexpr std::uint16_t CF_NO_BIT_ORDER = 618;
 constexpr std::uint16_t CF_NO_STORAGE = 619;
+constexpr std::uint16_t CF_LOCAL_WRITE_LIMITS = 623;
 constexpr std::uint16_t CF_KEEP_LAST_NO_MAX_AGE = 640;
 
 // 4.6: the poll groups of a channel that gives none, and their periods.
@@ -263,6 +264,30 @@ private:
             check_states(point);
         }
         check_write_limits(point);
+        if (protocol_ == "io") {
+            check_local_write_limits(point);
+        }
+    }
+
+    // D-275 (CS 0.22, the owner's ruling of 2026-12-09 on #287): a point of
+    // a local (`io`) channel has no write limit, given or from `storage:
+    // nvm`'s default. After a crash a limited output would keep its
+    // pre-crash level while the stop step drives every other output safe.
+    void check_local_write_limits(NodeId point) {
+        if (const std::optional<NodeId> limits =
+                expanded_.child(point, "write_limits")) {
+            error(*limits, CF_LOCAL_WRITE_LIMITS,
+                  "point " + quote_text(point_name_) +
+                      " is local I/O and cannot have write_limits");
+        }
+        if (const std::optional<NodeId> storage =
+                expanded_.scalar(point, "storage");
+            storage && text(*storage) == "nvm") {
+            error(*storage, CF_LOCAL_WRITE_LIMITS,
+                  "point " + quote_text(point_name_) +
+                      " is local I/O and cannot have storage: nvm, which "
+                      "gives it write_limits");
+        }
     }
 
     // D-127: `write_limits.max_per_day` at most MAX_WRITES_PER_DAY, the

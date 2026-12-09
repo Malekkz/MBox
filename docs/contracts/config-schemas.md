@@ -2048,6 +2048,7 @@ runtime diagnostics only.
 | CF-620 | Two channels on one serial device path | `channels {a} and {b} use {device}` |
 | CW-621 | Two channels to one host and port | `channels {a} and {b} both connect to {endpoint}; most devices allow one client` |
 | CF-622 | A key or value of a protocol schema refused by its rules (Annex A.1: `data_bits` 7 on RTU, a loopback, multicast or broadcast address) | `{key}: {reason}` |
+| CF-623 | A point of a local (`io`) channel with `write_limits`, or with `storage: nvm`, which gives it default write limits (Annex B.2; D-275) | `point {name} is local I/O and cannot have write_limits` or `... cannot have storage: nvm, which gives it write_limits` |
 | CF-640 | `keep_last` (in `on_invalid` or an `action`) on a point without `max_age` | `point {name}: keep_last needs max_age` |
 | CF-641 to CF-649, CW-641 to CW-649 | Reserved for refusals and warnings of the shared driver framework when it compiles a process's expanded file (driver interface contract), each listed there. They are a second line: validation refuses the same trees first wherever it can, so a committed version never meets them unless validation and the framework disagree | as listed |
 | CF-650 to CF-699 | Refusals of a protocol's `configure` and `plan` (section 13.1), each listed in the protocol's annex | as listed |
@@ -3967,6 +3968,7 @@ the reference finds it.
 | 0.19 (erratum) | 2026-12-07 | 13.5 said `scada-tagd` "is started with the tag set path `/var/lib/scada/conf/active/tag-set.json` (its unit passes it, #105)". It now says that `scada-tagd` reads that file through the directory of the version `active` names, opened once, as the same paragraph asks of every service, and that its unit passes the store directory (`--store`), not `--tag-set`, which is for hand use and tests (D-227). Ruled by the lead on #102 (slice 102g-1): editorial, no behaviour change and no version bump. **Migration:** none. |
 | 0.19 (erratum) | 2026-12-07 | CF-650 (A.6) named `max_registers`, `max_bits` and the ranges; it now names `max_gap` too, and a `parts` value whose registers one request cannot read, which A.4 already implies: a multi-register value is always atomic, so its parts are read in one request, and a gap between them is bridged only within `max_gap` (with `gap_policy: illegal`, none). The message may name the point. Ruled by the lead on #105 as an erratum (wording only, no version bump; D-242). No implemented behaviour changes: no protocol bound `parts` before the Modbus `configure` (#105). |
 | 0.20 | 2026-12-08 | The default `padding` of a Modbus `string` address (A.2): without `padding`, the NUL bytes at the end of the text are stripped, as with `padding: nul`; `padding: space` strips the spaces at the end only. Before, A.2 said only that `padding` (`nul`, `space`) is stripped, so a string without the key kept its trailing NULs, which an HMI shows and which break string comparisons (the SCADA review of PR 328). A `bytes` value is never stripped. Approved by the product owner on 2026-12-08 (#105; D-256). **Migration:** none: the Modbus driver refused every `string` address before this version (CF-641, D-242), so no configuration in use changes. |
+| 0.22 | 2026-12-09 | No write limit on local I/O (Annex B.2, CF-623): a point of an `io` channel refuses `write_limits`, and `storage: nvm`, which gives it the default limits of 7.2. After a crash, the stop step (B.4) could not write a limited output without the budget `scada-io` kept, so it would keep its pre-crash level while every other output goes to its safe level. Ruled by the product owner on 2026-12-09 (#287; D-275). **Migration:** a configuration that gives a point of an `io` channel `write_limits` or `storage: nvm` is refused at validation (CF-623); give it `storage: volatile` and no `write_limits`. No `io` driver ran before #107, so no running configuration changes, and every other protocol is unchanged. Until this version, the stop step of `libscada-driver` skipped a limited local output and logged it (D-274). |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4180,6 +4182,13 @@ the other channels run.
 | `filter` | duration, `0ms` to `60s` | `0ms` | First-order filter time constant of an analog input (reference 6.5) |
 | `clamp` | `[min, max]` | none | Clamping of an analog value after scaling (reference 6.5) |
 
+
+A point of an `io` channel has no `write_limits`, and no `storage: nvm`,
+which would give it the default limits of 7.2 (CF-623; D-275). A local
+line has no flash to wear, and a limit would leave the output, after a
+crash, at the level it had before: the stop step (B.4) could not write it
+without the budget the process kept, while every other output goes to its
+safe level. `storage: volatile` is the storage of a writable `io` point.
 Scaling uses the common `scale` of section 4.7. Phase 2 reads single IIO
 values only, through the helper; buffered capture and IIO analog outputs
 need set-up that the service user cannot do, and are reserved in both
