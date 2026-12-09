@@ -1031,7 +1031,8 @@ void choose(const WantedValue& wanted, std::span<const Candidate> all,
         if (differs(*pick, other) && !provably_later(file.stamp, rival.stamp)) {
             loaded.ambiguous.push_back({retained(wanted, *pick),
                                         retained(wanted, other), file.stamp,
-                                        rival.stamp, file.name, rival.name});
+                                        rival.stamp, file.name, rival.name,
+                                        i});
             return;
         }
     }

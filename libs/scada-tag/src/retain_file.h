@@ -388,6 +388,7 @@ struct AmbiguousValue {
     RetainStamp other_stamp;
     std::string kept_file;   // a file name in the retain directory
     std::string other_file;  // the same
+    std::size_t wanted_index = 0;  // of the tag in the wanted tags
 };
 
 // What `load_retained` found.

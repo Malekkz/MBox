@@ -439,6 +439,7 @@ int scada_tag_retain_status(scada_ctx* ctx, scada_retain_status_t* out) {
         out->ages_unknown = status.ages_unknown;
         out->bounds_unused = status.bounds_unused;
         out->alive_unusable = status.alive_unusable;
+        out->ambiguous_restores = status.ambiguous_restores;
         return SCADA_OK;
     });
 }

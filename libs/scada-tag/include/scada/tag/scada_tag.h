@@ -310,7 +310,12 @@ typedef struct {
                                      its checks, no entry, or a boot time
                                      later than now (contract 1.2,
                                      section 12) */
-    uint32_t reserved;            /* 0 */
+    uint32_t ambiguous_restores;  /* values restored where the retain files
+                                     held the tag differently and none was
+                                     provably later than every other: the
+                                     own file's value, or without one the
+                                     most recently written file's, was taken
+                                     (contract 2.5, section 12) */
 } scada_retain_status_t; /* NOLINT(readability-identifier-naming): the name is fixed by the contract, section 13 */
 
 /*
@@ -357,7 +362,11 @@ typedef struct {
                                    needed ran out */
     uint8_t judged_by;          /* SCADA_RETAIN_JUDGED_* */
     uint8_t judged_age_known;   /* 1 if judged_age_ns holds the age */
-    uint8_t reserved[2];        /* 0 */
+    uint8_t ambiguous;          /* 1 if the files held this tag differently
+                                   and none was provably later than every
+                                   other (contract 2.5, section 12;
+                                   scada_retain_status_t.ambiguous_restores) */
+    uint8_t reserved;           /* 0 */
     int64_t judged_age_ns;      /* the age an age bound judges (contract 1.2,
                                    section 12) if judged_age_known is 1,
                                    otherwise 0; with judged_by FILE it is

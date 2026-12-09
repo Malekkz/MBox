@@ -2450,7 +2450,9 @@ void Driver::Impl::log_retained() noexcept {
               std::to_string(status.final_waits_expired)},
              {"FILES_REJECTED", std::to_string(status.files_rejected)},
              {"DIRECTORY_UNUSABLE", std::to_string(status.directory_unusable)},
-             {"AGES_UNKNOWN", std::to_string(status.ages_unknown)}});
+             {"AGES_UNKNOWN", std::to_string(status.ages_unknown)},
+             {"AMBIGUOUS_RESTORES",
+              std::to_string(status.ambiguous_restores)}});
     } catch (const std::bad_alloc&) {
         // The record is diagnosis only: without memory it is left out.
         return;

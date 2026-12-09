@@ -699,6 +699,79 @@ TEST_F(Restore, AMovedTagHasTheOriginOfAnotherOwner) {
     EXPECT_EQ(info_of(*feeder, "plant.mode").origin, SCADA_RETAIN_NONE);
 }
 
+// Decision D-279: io.bin and web.bin hold plant.level differently, and
+// neither is provably later (no boot id, no synchronised clock). The own
+// file's value is restored, and the restore says it was ambiguous.
+TEST_F(Restore, AnAmbiguousRestoreKeepsTheOwnValueAndSaysSo) {
+    write_file("io", values_file());
+    RetainFile other;
+    other.written_time_ns = SOURCE_TIME;
+    other.values = {{"plant.level", TagType::FLOAT64, LEVEL_BITS + 1,
+                     SOURCE_TIME}};
+    write_file("web", other);
+    start_host(retained_set());
+    // Through the C interface, where the counter and the flag are read.
+    const std::string base_dir = base().string();
+    const std::string retain_dir = retain().string();
+    scada_attach_opts opts{};
+    opts.base_dir = base_dir.c_str();
+    opts.retain_dir = retain_dir.c_str();
+    opts.tagd_uid = uid();
+    scada_ctx* ctx = nullptr;
+    ASSERT_EQ(scada_tag_attach_opts("io", &opts, &ctx), SCADA_OK);
+    scada_retain_status_t status{};
+    ASSERT_EQ(scada_tag_retain_status(ctx, &status), SCADA_OK);
+    EXPECT_EQ(status.values_restored, 2U);
+    EXPECT_EQ(status.ambiguous_restores, 1U);
+    const auto info_through_c = [ctx](const char* name) {
+        std::uint32_t handle = SCADA_INVALID_HANDLE;
+        EXPECT_EQ(scada_tag_resolve(ctx, name, &handle), SCADA_OK);
+        scada_tag_retain_info_t info{};
+        EXPECT_EQ(scada_tag_retain_info(ctx, handle, &info), SCADA_OK);
+        return info;
+    };
+    const scada_tag_retain_info_t level = info_through_c("plant.level");
+    EXPECT_EQ(level.origin, SCADA_RETAIN_OWN_PERIODIC);
+    EXPECT_EQ(level.ambiguous, 1);
+    EXPECT_EQ(info_through_c("plant.mode").ambiguous, 0);
+    std::uint32_t handle = SCADA_INVALID_HANDLE;
+    ASSERT_EQ(scada_tag_resolve(ctx, "plant.level", &handle), SCADA_OK);
+    scada_value value{};
+    ASSERT_EQ(scada_tag_read(ctx, handle, &value), SCADA_OK);
+    EXPECT_EQ(value.value, LEVEL_BITS);
+    scada_tag_detach(ctx);
+}
+
+// Decision D-279: another owner's file of the same boot, written later than
+// the own file, is provably later; its value is restored, unambiguously.
+TEST_F(Restore, AnOtherFileProvablyLaterThanTheOwnGivesTheValue) {
+    const RetainClockSample now = retain_clock_now();
+    RetainFile own = values_file();
+    own.boot_id = now.boot_id;
+    // Microseconds ago, not hours: the boot may be younger than an hour,
+    // and a negative boot time proves nothing.
+    constexpr std::int64_t EARLIER_NS = 2'000;
+    own.written_time_ns = now.realtime_ns - EARLIER_NS;
+    own.written_boottime_ns = now.boottime_ns - EARLIER_NS;
+    write_file("io", own);
+    RetainFile other;
+    other.boot_id = now.boot_id;
+    other.written_time_ns = now.realtime_ns - EARLIER_NS;
+    other.written_boottime_ns = now.boottime_ns - EARLIER_NS + 1;
+    other.final = true;
+    other.values = {{"plant.level", TagType::FLOAT64, LEVEL_BITS + 1,
+                     SOURCE_TIME}};
+    write_file("web", other);
+    start_host(retained_set());
+    const Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    EXPECT_EQ(read(*feeder, "plant.level").value, LEVEL_BITS + 1);
+    const scada_tag_retain_info_t level = info_of(*feeder, "plant.level");
+    EXPECT_EQ(level.origin, SCADA_RETAIN_OTHER_OWNER);
+    EXPECT_EQ(level.ambiguous, 0);
+    EXPECT_EQ(feeder->status().ambiguous_restores, 0U);
+}
+
 // Review D3 of #93: a value taken from another owner's file that is not
 // FINAL reports an expired FINAL wait, although no wait happened (#90).
 TEST_F(Restore, AMovedTagFromAFileThatIsNotFinalReportsAnExpiredWait) {
@@ -1377,10 +1450,10 @@ TEST_F(RestoreWithAlive, TheCInterfaceGivesTheJudgedAgeAndTheCounter) {
     scada_ctx* ctx = nullptr;
     ASSERT_EQ(scada_tag_attach_opts("io", &opts, &ctx), SCADA_OK);
     scada_retain_status_t status{};
-    status.reserved = NOT_CLEARED;
+    status.ambiguous_restores = NOT_CLEARED;
     ASSERT_EQ(scada_tag_retain_status(ctx, &status), SCADA_OK);
     EXPECT_EQ(status.alive_unusable, 2U);
-    EXPECT_EQ(status.reserved, 0U);
+    EXPECT_EQ(status.ambiguous_restores, 0U);
     std::uint32_t handle = SCADA_INVALID_HANDLE;
     ASSERT_EQ(scada_tag_resolve(ctx, "plant.level", &handle), SCADA_OK);
     scada_tag_retain_info_t info{};
@@ -1388,8 +1461,8 @@ TEST_F(RestoreWithAlive, TheCInterfaceGivesTheJudgedAgeAndTheCounter) {
     EXPECT_EQ(info.judged_by, SCADA_RETAIN_JUDGED_FILE);
     EXPECT_EQ(info.judged_age_known, info.age_known);
     EXPECT_EQ(info.judged_age_ns, info.age_ns);
-    EXPECT_EQ(info.reserved[0], 0);
-    EXPECT_EQ(info.reserved[1], 0);
+    EXPECT_EQ(info.ambiguous, 0);
+    EXPECT_EQ(info.reserved, 0);
     scada_tag_detach(ctx);
 }
 
