@@ -7713,3 +7713,32 @@ Decision:
 - `ModbusProcess::sim_out()` reads the simulator's output pipe before returning it. It was `const` and returned only what had been read, so `ACommandToAModbusOutputIsRefusedUntilTheWriteSlice`'s count of write requests saw nothing; it counts what was sent now.
 
 Consequences: the Modbus driver's conformance against DI 15 is visible row by row, and the index cannot claim a test that does not exist. Found on the way: the framework's whole-answer DEVICE_INVALID (fixed by #364 part 1, D-278) and REFUSING (#364 part 2).
+
+## D-277: A log record for retain watches not made (#331)
+Date: 2026-12-09
+Phase / issue: 2, #331; follows D-262
+Status: accepted (the product owner's ruling on #331, option A, 2026-12-09; the lead's approval of the plan)
+
+Context: since D-262, a generation change that runs out of memory while it makes the retain watches keeps the change, keeps the failed watch for a retry at the next check, and counts it in `CheckReport` (`retain_watch_failures`, `retain_watch_failures_lost`). Nothing logged the counts. In that window, values written in the new generation reach the disk only once the watch is made, and a retired generation is finished late. A record of the tag database contract needed the owner's ruling. The ruling was option A: a new ERROR record, a minor contract version (2.5, after #351's 2.4) and a migration note.
+
+Decision:
+- **`retain values not watched`** (ERROR, MESSAGE_ID `253e2367744040eb8f46df84279d8a96`). Fields:
+  - FAILURES and LOST: the two counts since the start of `scada-tagd`;
+  - GENERATION: the current generation.
+- **When:** at a check, or at the stop's flush, at which either count is higher than at the last such record. `scada-tagd` keeps the last logged counts (`WatchFailuresLogged`). Flat counts log nothing, so a pending retry that repeats at every check makes one record, not one per check.
+  - A rise of the lost count alone is a record too: a watch that could not be kept for a retry is the worse case.
+  - A restart of `scada-tagd` starts both the counts and what it logged at 0, so nothing is logged until a watch fails in the new process.
+- **ERROR:** the unit lacks memory, and values can be lost in a power loss while the watch is pending (D-262's window). The level is the same as `retain files not all read for moved tags`.
+- **Not real-time:** the record is written in `scada-tagd`'s loop, beside the other records of a check, and in no function of the library.
+- **Contract:** tag database 2.5, section 11.3, step 4, with a change-log row and a migration note. `libs/scada-tagd/README.md` lists the ID.
+
+Tests:
+- `ReportLog` (scada-tagd-unit-test):
+  - a rise logs one ERROR with its fields and ID, and the same counts log nothing;
+  - each rise is a record, including a rise of the lost count alone;
+  - after a restart (new counts and new state), nothing is logged until a real rise.
+  - `ReportLogIds.EveryMessageIdIsDistinct` includes the new ID.
+- End to end: the allocation-fault seam is the replaced `operator new` of `scada-tag-host-alloc-test`, which `scada-tagd`'s tests do not have, so `serve` is not driven under it. Instead, `HostAllocRetain`'s change sweeps now assert that some check report after a failed change counts a failed watch. That report is what `serve` hands to the record.
+- Mutants, each fails a test: a lost-only rise not logged; a record at every check with a count above 0; the ID of `regions refused`; the library reporting 0 failures (all four change sweeps fail).
+
+Consequences: an operator sees a generation change that ran short of memory in the journal, once per rise. The alarm service of a later phase may read the same counts, which D-262 put in `CheckReport`.

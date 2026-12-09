@@ -32,6 +32,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -412,8 +413,12 @@ protected:
     }
 
     // A check, and the writes it started.
+    // One check and the write it starts; keeps the highest count of failed
+    // retain watches a report gave, which scada-tagd logs (D-277).
     void round(std::int64_t now) {
-        static_cast<void>(host().check(now));
+        const CheckReport report = host().check(now);
+        watch_failures_seen_ =
+            std::max(watch_failures_seen_, report.retain_watch_failures);
         static_cast<void>(host().wait_retained_written());
     }
 
@@ -489,6 +494,8 @@ protected:
     void sweep_flush(bool forever);
     void sweep(bool forever, bool twice);
     void sweep_check(bool forever);
+
+    std::uint64_t watch_failures_seen_ = 0;
 
 private:
     std::filesystem::path retain_;
@@ -607,6 +614,10 @@ void HostAllocRetain::sweep(bool forever, bool twice) {
             << "fault after " << passing << " allocations";
         if (!done.reached) {
             EXPECT_GT(after, 0) << "no fault after the switch";
+            // A failed watch reaches the check reports, where scada-tagd
+            // logs it (D-277).
+            EXPECT_GT(watch_failures_seen_, 0U)
+                << "no check report counted a failed retain watch";
             return;
         }
         after += done.before_switch ? 0 : 1;

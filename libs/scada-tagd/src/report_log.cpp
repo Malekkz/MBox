@@ -306,6 +306,25 @@ void log_regions_refused(scada::Logger& logger,
                 {"MESSAGE_ID", MESSAGE_ID_REGIONS_REFUSED}});
 }
 
+// A watch that failed leaves values written meanwhile in memory only until
+// a later check makes it, and one that could not be kept leaves a retired
+// generation to be finished late (D-262): the unit lacks memory.
+void log_watch_failures(scada::Logger& logger,
+                        const scada::tag::CheckReport& report,
+                        std::uint64_t generation, WatchFailuresLogged& logged) {
+    if (report.retain_watch_failures <= logged.failures &&
+        report.retain_watch_failures_lost <= logged.lost) {
+        return;
+    }
+    logged = {.failures = report.retain_watch_failures,
+              .lost = report.retain_watch_failures_lost};
+    logger.log(LogLevel::ERROR, "retain values not watched",
+               {{"FAILURES", std::to_string(logged.failures)},
+                {"LOST", std::to_string(logged.lost)},
+                {"GENERATION", std::to_string(generation)},
+                {"MESSAGE_ID", MESSAGE_ID_RETAIN_NOT_WATCHED}});
+}
+
 void log_report(scada::Logger& logger, const scada::tag::CheckReport& report,
                 LateLog& late_log, std::int64_t now_mono_ns) {
     // One record each, not one list: a field holds at most
