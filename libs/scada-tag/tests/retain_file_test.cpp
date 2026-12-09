@@ -757,6 +757,150 @@ TEST_F(RetainDirectory, LoadTakesTheOwnFileFirstThenTheNewestOther) {
     EXPECT_EQ(loaded.sources[2].stamp.written_time_ns, NEWER_WRITTEN);
 }
 
+// The precedence of decision D-279 among more than two files.
+class RetainChoice : public RetainDirectory {
+protected:
+    // A file of `owner` stamped `stamp` holding `value` for t.a.
+    void write_a(std::string_view owner, const RetainStamp& stamp,
+                 std::uint64_t value) {
+        RetainFile file;
+        file.written_time_ns = stamp.written_time_ns;
+        file.written_boottime_ns = stamp.written_boottime_ns;
+        file.boot_id = stamp.boot_id;
+        file.clock_synced = stamp.clock_synced;
+        file.values = {{"t.a", TagType::INT64, value, 0}};
+        write(owner, file);
+    }
+
+    [[nodiscard]] LoadedValues load_a() const {
+        const std::vector<WantedValue> wanted = {{"t.a", TagType::INT64}};
+        return load_retained(dir(), uid(), "ctl", wanted);
+    }
+};
+
+constexpr std::uint64_t VALUE_A = 11;
+constexpr std::uint64_t VALUE_B = 22;
+constexpr std::uint64_t VALUE_C = 33;
+
+TEST_F(RetainChoice, TwoOtherFilesThatCannotBeOrderedGiveTheNewestTime) {
+    // Two boots, no synchronised clock: neither file is provably later.
+    write_a("aaa", stamp_in(1, AN_HOUR, WRITTEN_TIME + AN_HOUR, false),
+            VALUE_A);
+    write_a("bbb", stamp_in(2, AN_HOUR, WRITTEN_TIME, false), VALUE_B);
+    const LoadedValues loaded = load_a();
+    ASSERT_TRUE(loaded.values[0].has_value());
+    EXPECT_EQ(value_at(loaded, 0), VALUE_A);
+    EXPECT_FALSE(loaded.sources[0].own);
+    ASSERT_EQ(loaded.ambiguous.size(), 1U);
+    EXPECT_EQ(loaded.ambiguous[0].kept_file, "aaa.bin");
+    EXPECT_EQ(loaded.ambiguous[0].kept.value, VALUE_A);
+    EXPECT_EQ(loaded.ambiguous[0].other_file, "bbb.bin");
+    EXPECT_EQ(loaded.ambiguous[0].other.value, VALUE_B);
+    EXPECT_EQ(loaded.ambiguous[0].other_stamp.written_time_ns, WRITTEN_TIME);
+}
+
+TEST_F(RetainChoice, ATieOfWrittenTimesGoesToTheFirstFileByName) {
+    write_a("zzz", stamp_in(2, AN_HOUR, WRITTEN_TIME, false), VALUE_B);
+    write_a("mmm", stamp_in(1, AN_HOUR, WRITTEN_TIME, false), VALUE_A);
+    const LoadedValues loaded = load_a();
+    EXPECT_EQ(value_at(loaded, 0), VALUE_A);
+    ASSERT_EQ(loaded.ambiguous.size(), 1U);
+    EXPECT_EQ(loaded.ambiguous[0].kept_file, "mmm.bin");
+}
+
+TEST_F(RetainChoice, EqualValuesAreNoAmbiguity) {
+    write_a("aaa", stamp_in(1, AN_HOUR, WRITTEN_TIME + AN_HOUR, false),
+            VALUE_A);
+    write_a("bbb", stamp_in(2, AN_HOUR, WRITTEN_TIME, false), VALUE_A);
+    write_a("ctl", stamp_in(3, AN_HOUR, WRITTEN_TIME, false), VALUE_A);
+    const LoadedValues loaded = load_a();
+    EXPECT_EQ(value_at(loaded, 0), VALUE_A);
+    EXPECT_TRUE(loaded.sources[0].own);
+    EXPECT_TRUE(loaded.ambiguous.empty());
+}
+
+TEST_F(RetainChoice, TheValueProvablyLaterThanEveryOtherIsTaken) {
+    write_a("ctl", stamp_in(1, A_SECOND, WRITTEN_TIME, false), VALUE_A);
+    write_a("aaa", stamp_in(1, 3 * A_SECOND, WRITTEN_TIME - AN_HOUR, false),
+            VALUE_C);
+    write_a("bbb", stamp_in(1, 2 * A_SECOND, WRITTEN_TIME + AN_HOUR, false),
+            VALUE_B);
+    const LoadedValues loaded = load_a();
+    EXPECT_EQ(value_at(loaded, 0), VALUE_C);
+    EXPECT_FALSE(loaded.sources[0].own);
+    EXPECT_EQ(loaded.sources[0].stamp.written_boottime_ns, 3 * A_SECOND);
+    EXPECT_TRUE(loaded.ambiguous.empty());
+}
+
+TEST_F(RetainChoice, AProvablyLatestValueIsFoundWhereTheFirstPassMissesIt) {
+    // The own file and aaa hold one value, aaa later; bbb is later than
+    // the own file only. The pass that follows proofs from the own file
+    // ends at bbb, which aaa disproves; aaa is still found.
+    write_a("ctl", stamp_in(1, A_SECOND, WRITTEN_TIME, false), VALUE_A);
+    write_a("aaa", stamp_in(1, 5 * A_SECOND, WRITTEN_TIME, false), VALUE_A);
+    write_a("bbb", stamp_in(1, 3 * A_SECOND, WRITTEN_TIME, false), VALUE_B);
+    const LoadedValues loaded = load_a();
+    EXPECT_EQ(value_at(loaded, 0), VALUE_A);
+    EXPECT_FALSE(loaded.sources[0].own);
+    EXPECT_EQ(loaded.sources[0].stamp.written_boottime_ns, 5 * A_SECOND);
+    EXPECT_TRUE(loaded.ambiguous.empty());
+}
+
+TEST_F(RetainChoice, AnOtherFileLaterThanTheOwnButNotThanAThirdKeepsTheOwn) {
+    write_a("ctl", stamp_in(1, A_SECOND, WRITTEN_TIME, false), VALUE_A);
+    write_a("aaa", stamp_in(1, 2 * A_SECOND, WRITTEN_TIME, false), VALUE_B);
+    write_a("bbb", stamp_in(2, A_SECOND, WRITTEN_TIME + AN_HOUR, false),
+            VALUE_C);
+    const LoadedValues loaded = load_a();
+    EXPECT_EQ(value_at(loaded, 0), VALUE_A);
+    EXPECT_TRUE(loaded.sources[0].own);
+    ASSERT_EQ(loaded.ambiguous.size(), 1U);
+    EXPECT_EQ(loaded.ambiguous[0].kept_file, "ctl.bin");
+    EXPECT_EQ(loaded.ambiguous[0].other_file, "aaa.bin");
+}
+
+TEST_F(RetainChoice, AcrossBootsWithoutASynchronisedClockTheOwnFileStays) {
+    write_a("ctl", stamp_in(1, AN_HOUR, WRITTEN_TIME, true), VALUE_A);
+    write_a("aaa", stamp_in(2, A_SECOND, WRITTEN_TIME + AN_HOUR, false),
+            VALUE_B);
+    const LoadedValues loaded = load_a();
+    EXPECT_EQ(value_at(loaded, 0), VALUE_A);
+    ASSERT_EQ(loaded.ambiguous.size(), 1U);
+    EXPECT_EQ(loaded.ambiguous[0].kept_stamp.written_time_ns, WRITTEN_TIME);
+    EXPECT_EQ(loaded.ambiguous[0].other_stamp.written_time_ns,
+              WRITTEN_TIME + AN_HOUR);
+}
+
+TEST_F(RetainChoice, AcrossBootsTheMarginOfOneSecondDecides) {
+    write_a("ctl", stamp_in(1, AN_HOUR, WRITTEN_TIME, true), VALUE_A);
+    write_a("aaa", stamp_in(2, A_SECOND, WRITTEN_TIME + CROSS_BOOT_MARGIN_NS,
+                            true),
+            VALUE_B);
+    EXPECT_EQ(value_at(load_a(), 0), VALUE_A);
+    write_a("aaa", stamp_in(2, A_SECOND,
+                            WRITTEN_TIME + CROSS_BOOT_MARGIN_NS + 1, true),
+            VALUE_B);
+    const LoadedValues loaded = load_a();
+    EXPECT_EQ(value_at(loaded, 0), VALUE_B);
+    EXPECT_TRUE(loaded.ambiguous.empty());
+}
+
+TEST_F(RetainChoice, MoreValuesThanTheBoundMakeTheLookIncomplete) {
+    // Four values of other files for one wanted tag are kept, not five.
+    constexpr std::array<std::string_view, 4> FOUR = {"aaa", "bbb", "ccc",
+                                                      "ddd"};
+    std::int64_t boottime = A_SECOND;
+    for (const std::string_view owner : FOUR) {
+        boottime += A_SECOND;
+        write_a(owner, stamp_in(1, boottime, WRITTEN_TIME, false), VALUE_A);
+    }
+    EXPECT_TRUE(load_a().complete);
+    write_a("eee", stamp_in(1, AN_HOUR, WRITTEN_TIME, false), VALUE_B);
+    const LoadedValues loaded = load_a();
+    EXPECT_FALSE(loaded.complete);
+    EXPECT_EQ(value_at(loaded, 0), VALUE_A);
+}
+
 TEST_F(RetainDirectory, LoadKeepsQualityFlagsAndTheMarkOfTheFile) {
     write("ctl", sample());
     const std::vector<WantedValue> wanted = {

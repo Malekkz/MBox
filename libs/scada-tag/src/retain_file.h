@@ -378,14 +378,16 @@ struct RetainSource {
     RetainStamp stamp;
 };
 
-// A value the own file and another owner's file hold differently, neither
-// file provably later than the other (decision D-279).
+// A value of one tag that files hold differently where none is provably
+// later than every other (decision D-279): the one kept, by the fallback
+// of that decision, and one it was not provably later than.
 struct AmbiguousValue {
-    RetainedValue own;    // kept
+    RetainedValue kept;
     RetainedValue other;  // not taken
-    RetainStamp own_stamp;
+    RetainStamp kept_stamp;
     RetainStamp other_stamp;
-    std::string other_file;
+    std::string kept_file;   // a file name in the retain directory
+    std::string other_file;  // the same
 };
 
 // What `load_retained` found.
@@ -406,18 +408,20 @@ struct LoadedValues {
     // value that is on file, or hold an older one.
     bool complete = true;
     std::vector<RejectedRetainFile> rejected;
-    // Decision D-279: the wanted values that the own file and another
-    // owner's file both hold, differently, where neither file is provably
-    // later; the own file's value is the one in `values`.
+    // Decision D-279: the wanted values that files hold differently where
+    // none is provably later than every other; `values` has the one kept.
     std::vector<AmbiguousValue> ambiguous;
 };
 
 // The retained values of the tags `wanted` of `owner`, from the directory
-// open as `dir_fd`: each from the owner's own file if it has the name with
-// that type; otherwise from another owner's file that has it (a tag that
-// moved to another owner, decision D-45), the most recently written file
-// first. A record whose type differs is skipped. A file that fails its
-// checks is ignored and listed in `rejected`.
+// open as `dir_fd`, by the precedence of decision D-279: of the files that
+// hold a tag with its type, the owner's own and other owners' (a tag that
+// moved, decision D-45), the value provably later than every value that
+// differs from it; failing that, the own file's, and without one the most
+// recently written file's, a tie to the first by name, recorded in
+// `ambiguous` where the values differ. A record whose type differs is
+// skipped. A file that fails its checks is ignored and listed in
+// `rejected`. Not real-time safe.
 [[nodiscard]] LoadedValues load_retained(int dir_fd, std::uint32_t tagd_uid,
                                          std::string_view owner,
                                          std::span<const WantedValue> wanted);
