@@ -167,6 +167,7 @@ the standard error stream.
 | `the retain directory is not usable` | CRITICAL, at the start, which then fails | `DIRECTORY`, `STATUS`, `DETAIL` |
 | `retain files not all read for moved tags` | ERROR, once per start: the retain directory could not be listed, or holds more than 1,023 other owners' files, so the values of tags that moved to an owner that has not attached cannot all be found. Files of owners that are gone are kept, and it is tried again at every check | `SUBJECT`, `DETAIL` |
 | `retain_now change reached the disk late` | WARNING, once per owner until a later change is on disk within 1 s: from the check before the one that saw a `retain_now` change to the end of the write that carried it took more than 1,000 ms. Causes: a slow write (with the writes queued before it, more than the 200 ms budget), or a check that came late or ran long. At risk: a power loss in that time restores the mode or control authority from before the change. A write that hangs in `fsync` is reported only when it ends (D-62) | `SUBJECT` (owner), `DETAIL` (the time) |
+| `retained value ambiguous` | WARNING, once per tag and generation: the value of a tag that moved to an owner that has not attached was taken where the retain files held it differently and none was provably later than every other (TD 12, D-279). The own file's value was kept, or without one the most recently written file's. Check the setpoint once | `SUBJECT` (owner), `TAG`, `KEPT_VALUE` and `OTHER_VALUE` (`<value> from <file>`), `KEPT_STAMP` and `OTHER_STAMP` (`written_time_ns/written_boottime_ns/boot_id/clock_synced`) |
 | `alive file not written` | WARNING, once until a write succeeds: the alive file could not be written; tried again 60 s later (D-171) | `SUBJECT` (`.alive`), `DETAIL` (with the failures since start) |
 | `clock synchronised` | NOTICE, at the start: the clock came within the wait (contract 3.4) | `WAITED_MS` |
 | `clock not synchronised at start` | WARNING, at the start: the wait for the clock ran out; values with an age bound from another boot restore BAD (contract 3.4) | `WAITED_MS`, `DETAIL` |
@@ -203,6 +204,7 @@ the text:
 | `values unsaved at exit` | `7cf5c1c8535f44f6a297db538666d7a3` |
 | `retain files not all read for moved tags` | `624f9b58ba224d5eadd528279c0f8e7d` |
 | `retain_now change reached the disk late` | `51a87b54784a4a21bd45dfb59069996d` |
+| `retained value ambiguous` | `59fc92b9ab9645b7b0613eee3691750c` |
 | `alive file not written` | `b406f73171184aa6891491ba8e1be9dc` |
 | `clock not synchronised at start` | `06d76e7575f84222a2addbc95ee1fae9` |
 | `alive file unsaved at exit` | `fcf967a2b58d48e0a0b13081e9dc43a8` |
