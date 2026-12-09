@@ -249,10 +249,29 @@ private:
 // A protocol driver's channel `host` (CS A.1), where nothing listens on
 // its default port; scada-drv-test takes its endpoints on the command line
 // instead (takes_endpoints()), and its trees stay as they were.
+// The port a protocol driver's channels connect to: one this process
+// holds bound and never listens on, so that each connect is refused at
+// once and no other program on the machine is reached (the C++ review of
+// PR 362; Modbus would otherwise take 502). Kept for the whole run.
+std::uint16_t refusing_port() {
+    static const scada::test::driver_it::LocalPort REFUSING(false);
+    return REFUSING.port();
+}
+
+// The keys a protocol driver's channel takes for its endpoint, `host` and
+// `port`; none for scada-drv-test, which takes endpoints on its command
+// line.
+constexpr std::size_t ENDPOINT_KEYS = 2;
+std::size_t endpoint_keys() {
+    return takes_endpoints() ? 0U : ENDPOINT_KEYS;
+}
+
 void channel_host(Root& root) {
     if (!takes_endpoints()) {
         root.key("host");
         root.scalar('s', "127.0.0.1");
+        root.key("port");
+        root.scalar('i', std::to_string(refusing_port()));
     }
 }
 
@@ -375,8 +394,7 @@ Root root_of(std::size_t points, std::size_t pad, std::size_t rules = 0,
     root.key("file");
     root.scalar('s', "drivers/modbus/a.yaml");
     root.key("channel");
-    const std::size_t channel_keys =
-        (disabled ? 3U : 2U) + (takes_endpoints() ? 0U : 1U);
+    const std::size_t channel_keys = (disabled ? 3U : 2U) + endpoint_keys();
     root.begin_map(channel_keys);
     root.key("name");
     root.scalar('s', "c1");
@@ -510,7 +528,7 @@ Root string_channels_root(std::size_t points, bool converting = false) {
         root.key("file");
         root.scalar('s', "drivers/modbus/a.yaml");
         root.key("channel");
-        root.begin_map(takes_endpoints() ? 2U : 3U);
+        root.begin_map(2U + endpoint_keys());
         root.key("name");
         root.scalar('s', "c" + std::to_string(channels + 1));
         root.key("type");
@@ -706,7 +724,7 @@ std::string outputs_file(std::size_t pairs) {
     root.key("file");
     root.scalar('s', "drivers/modbus/a.yaml");
     root.key("channel");
-    root.begin_map(takes_endpoints() ? 2U : 3U);
+    root.begin_map(2U + endpoint_keys());
     root.key("name");
     root.scalar('s', "c1");
     root.key("type");
@@ -2325,6 +2343,28 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
     EXPECT_EQ(figures.large_allocations, 0);
 }
 
+// Each change has its three figures, each read (above 0).
+::testing::AssertionResult every_sample_read(const ChangesFigures& figures) {
+    if (figures.hwm_kib.size() != figures.peak_kib.size() ||
+        figures.heap_kib.size() != figures.peak_kib.size()) {
+        return ::testing::AssertionFailure()
+               << "figures of " << figures.peak_kib.size() << ", "
+               << figures.hwm_kib.size() << " and " << figures.heap_kib.size()
+               << " changes";
+    }
+    for (std::size_t change = 0; change < figures.peak_kib.size(); ++change) {
+        if (figures.peak_kib[change] <= 0 || figures.hwm_kib[change] <= 0 ||
+            figures.heap_kib[change] <= 0) {
+            return ::testing::AssertionFailure()
+                   << "change " << change + 1 << " not read: VmPeak "
+                   << figures.peak_kib[change] << ", VmHWM "
+                   << figures.hwm_kib[change] << ", heap "
+                   << figures.heap_kib[change];
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // Every change after the first against the first: VmPeak and the heap see
 // a leak that maps memory or moves the brk; VmHWM sees one inside a
 // thread's malloc arena, whose address space is reserved up front (the
@@ -2336,6 +2376,12 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
 ::testing::AssertionResult later_changes_add_nothing(
     const ChangesFigures& figures, std::int64_t growth_kib = 0) {
     constexpr std::int64_t HWM_DRIFT_KIB = 1024;
+    // Every sample read: one that failed (-1, or a heap of 0) would pass the
+    // checks below (the C++ review of PR 362).
+    if (const ::testing::AssertionResult read = every_sample_read(figures);
+        !read) {
+        return read;
+    }
     ::testing::AssertionResult result = ::testing::AssertionSuccess();
     bool failed = false;
     for (std::size_t change = 1; change < figures.peak_kib.size(); ++change) {
