@@ -320,6 +320,11 @@ struct CompiledOutput {
     // `local_panel.input` tag, and the value that input reads when the
     // panel is in local (`local_panel.active`; CS 7.1; DI 8.2 check 6).
     bool local_blocks_auto = false;
+    // The output is a local one (`scada-io`'s, DI 13): set by the compile
+    // with a HAL for every output, cleared by every other compile, never
+    // from a key or a protocol's `configure`. The fail-safe of a local
+    // output is carried out by the scan engine (8.13; D-272).
+    bool local = false;
     std::string panel_input{};
     bool panel_active = true;
     OutputFailSafe fail_safe{};

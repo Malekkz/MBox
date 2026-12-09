@@ -14,6 +14,7 @@
 #include "scada/conf/validate.h"
 #include "tag_set_builder.h"
 
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -26,7 +27,33 @@ namespace scada::conf {
 // file, so that a test reaches them; the writer's name, fixed so that a
 // file can be pinned; and whether the configurations themselves are kept
 // beside their texts, for the round trip of conformance test 21.
+// Tests only (#342, D-267): parts of the chain left out, so that the test
+// of a limit can run under a sanitizer in parts that together cover the
+// whole chain. This header is not installed, and no caller in the library
+// or a service sets them: every one passes the default.
+struct TestSkips {
+    // Stage 5's checkers that only add diagnostics, in two groups: the
+    // merged points; and the tag, point, Modbus, channel, output and task
+    // rules. The tag collection, the run-time expressions and the tag
+    // references always run, as stage 6 needs what they find.
+    bool merged_points = false;
+    bool stage5_rules = false;
+    // Stages 6 and 7.
+    bool stages_6_and_7 = false;
+};
+
+// What the checkers that TestSkips can leave out did, so that a test of one
+// part proves its own stage ran and a wrongly set skip fails it (#342,
+// D-267). Zero for a checker that did not run.
+struct TestStageWork {
+    std::size_t merged_points = 0;  // points check_merged_points walked
+    std::size_t rule_points = 0;    // points check_point_rules checked
+};
+
 struct StageSevenHooks {
+    // Tests only, see TestSkips and TestStageWork.
+    TestSkips test_skips;
+    TestStageWork* test_work = nullptr;
     ExpandedFileLimits limits;
     std::string writer = std::string(EXPANDED_WRITER);
     std::vector<ExpandedConfig>* keep = nullptr;

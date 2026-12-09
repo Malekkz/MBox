@@ -7230,7 +7230,7 @@ Tests:
 ## D-267: The point-limit test under ThreadSanitizer (#342)
 Date: 2026-12-08
 Phase / issue: 2, #342; follows D-128 (#192)
-Status: in progress. This record holds the measurements and the first part, the speed-ups. The split of the test that closes #342 follows in a later pull request.
+Status: decided. Part 1, the speed-ups, is PR 346; part 2, the split, closes #342.
 
 Context: `scada-conf-limits-test` is one test, `Expand.ThePointLimit`: one `validate_and_expand` of 65,536 points. Under tsan its time in CI's last 15 pipeline runs was:
 - typically 42.3–44.6 s;
@@ -7268,6 +7268,38 @@ Every diagnostic is unchanged:
 Reason: the lead's ruling on #342, which was to take the speed-ups that help production first and measure each. They do not reach the 30 s target: tsan time falls more slowly than the instruction count, and what is left is spread over every stage. The split that reaches it is the second part.
 
 Consequences: `count_points` (tests, `expanded_text.h`) counts the points of an expanded tree; `point_limit_count` uses it.
+
+Decision, part 2: the limit in parts under ThreadSanitizer.
+- **A test-only seam.** `TestSkips` in `src/validate_internal.h` is carried in `StageSevenHooks`, which `check_expanded` already receives. It has three flags:
+  - `merged_points` leaves out stage 5's merged-point checks;
+  - `stage5_rules` leaves out stage 5's tag, point, Modbus, channel, output and task rules;
+  - `stages_6_and_7` leaves out stages 6 and 7.
+
+  The tag collection, the run-time expressions and the tag references always run, as stage 6 needs what they find.
+- **Each part proves its own stage ran** (review of PR 353). `TestStageWork`, through a pointer in `StageSevenHooks`, gets the points `check_merged_points` walked and the points `check_point_rules` checked. The merged part asserts 65,536 and 0, the rules part 0 and 65,536, and the stages 6 and 7 part 0 and 0 with a tag set and expanded files. A skip set wrongly in a part's own stage fails it: with the merged-point skip turned on in the merged part, that part fails (0, not 65,536). The production caller passes no pointer.
+- **Production cannot reach it:**
+  - the header is not installed: the install tree holds the executables, units and data, and no library header (`cmake/ScadaTargets.cmake` installs targets' RUNTIME only). `src/` is private to the library and its tests;
+  - only scada-conf's own tests include it;
+  - the one production caller that builds a `StageSevenHooks`, the validation child (`validation_child.cpp`), leaves the default, which skips nothing.
+
+  No public API changed.
+- **Three part tests,** each a binary with its own time limit and each with stages 1 to 4 (parse, schemas, expansion) at 65,536 points. Their times, 3 runs on an idle x86-64 machine:
+
+  | Part | Adds | tsan | dev |
+  |---|---|---|---|
+  | `scada-conf-limits-merged-test` | stage 5's merged-point checks | 24.8–25.5 s | 3.7 s |
+  | `scada-conf-limits-rules-test` | stage 5's other rules | 20.8–21.4 s | 3.5 s |
+  | `scada-conf-limits-stages67-test` | stages 6 and 7: the tag set and the expanded files | 23.4–24.3 s | 4.0 s |
+
+  Together they run every stage at the limit. The first two parts assert 65,536 points and no error; the third also asserts a tag set and expanded files. They run in every build.
+- **The whole chain in one test** (`scada-conf-limits-test`) stays in every build but the ThreadSanitizer one: dev, release, asan-ubsan, the ARM64 builds.
+- **Two parts first.** Stages 1 to 5 in one part took 30.5–30.8 s under tsan, over the target of 30 s. As the lead ruled, stage 5 was split further rather than the target raised.
+
+Reason: the lead's rulings on #342. The time limit stays at 60 s and the test stays in the tsan build. ThreadSanitizer still exercises every stage at the limit, in three parts.
+
+Consequences:
+- A tsan run spends about 70 s of test time on the limit instead of 40 s, spread over three tests that can run in parallel.
+- Each part keeps at least 15% headroom to the 30 s target, and a runner 1.4 times slower stays under 36 s of the 60 s limit.
 
 ## D-270: The perf gate in two shares per architecture (#347)
 Date: 2026-12-08
@@ -7329,7 +7361,7 @@ Decision:
   4. the writes due go out in one `set_safe_state` call;
   5. the picked orders are claimed and written (`write_outputs`); a line with a fail-safe write in this cycle is left out, its order waits and its superseding is taken back;
   6. `read_inputs`, then STALE.
-- **Orders under a stop or a generation limit** whose action writes are refused REJECTED `DEVICE_UNAVAILABLE` with nothing sent: written, they would undo the safe state once it is answered OK. The reason is this record's choice; nothing in the contract names one. `DEVICE_UNAVAILABLE` (27, REJECTED, "Later" in the reason table of 8.8) is check 8's answer for a device that cannot take a command now (demoted, refusing, initialising); the writer holding the output at its fail-safe state is the same kind of refusal: nothing is sent, the requester may try again later, and it is not the requester's mistake (unlike `INVALID_VALUE` or `NOT_SUPPORTED`) nor a change of configuration (`CONFIG_MISMATCH`). The SCADA review checks this choice at the PR's review (the lead's note on the 287-c2 plan).
+- **Orders under a stop or a generation limit** whose action writes are ended ABORTED `NOT_STARTED` (60) with nothing sent: written, they would undo the safe state once it is answered OK. ABORTED `NOT_STARTED` is 8.8's answer for an order a stop or a generation change ends before it starts, and its retry guidance is "No": the requester should not send it again while the stop or the limit holds. The plan first chose REJECTED `DEVICE_UNAVAILABLE` ("Later"), which invites a retry that would be refused again; the SCADA review of PR 358 (S1) ruled for ABORTED `NOT_STARTED`.
 - **The device is usable** while its channel is open and its last HAL call was not FAILED. An OK read after a failed call is the device's return (D-253): a PENDING row is sent at once.
 - **The target's tag** after a fail-safe write follows the 0.16 rules: OK gives the value an order of the same value shows (`shown_value`, kept by the compile as `safe_shown` and `release_shown`; a `{ raw }` pattern shows what reading it back gives), UNCERTAIN with LOCAL_TIME, rw targets included; UNKNOWN gives BAD COMM_FAIL, the value kept.
 - **`<output>.failsafe`** goes through `TagSink::fail_safe_state`, within a delivery: every row at the first cycle (so at every attach) and on every change. The tag-backed sink is #107's.
@@ -7342,14 +7374,38 @@ Decision:
   - the scan thread asks once and wakes the command thread (the one deferred wake of 13.3), sends with the grant, and posts the use with the grant's expiry; at most two uses per slot are ever untaken (the use of grant k can be posted after the command thread's look before grant k+1; the look before grant k+2 takes it), so the ring of two records per slot never fills. One record per slot lost the use in that order: the two-thread test found it, and `TwoUsesCanWaitAtOnce` replays the order;
   - a held grant blocks other writes of the point as a request's reservation does; a row that stops trying gives an unused grant back;
   - a reload (D-217) counts the old core's untaken uses, then carries each held grant with its output; a grant whose output has no slot in the new configuration gives its reservation back. The two sides must not run on the old object during the take-over (D-217's hand-over at a boundary).
+- **A grant taken for a write that is not sent** (the "never" branch after `would_send`) is posted unused all the same, so that its reservation cannot stay held (the C++ review of PR 358).
+- **The start log for local outputs** (`CompiledOutput::local`, set only by the compile with a HAL): no `driver-control-loss-not-acted` or `driver-late-change-not-acted` record for a local output the scan engine carries out, and a removed local output's record names scada-io's reload step, not phase 5 (the SCADA review of PR 358, S2).
 - **A command thread that stalls** never grants a WANTED slot, so the write waits. This is acceptable: the driver ends the process when the command thread stalls ("command thread stalled", exit for a stall), and the stop step then applies `on_shutdown`. The wait is bounded by the stall limit.
 - **Channels on a helper thread** (13.1) do not exist yet. When they do, a fail-safe write is decided in one cycle and sent by the helper, so the condition is one cycle older at its first byte than on the scan thread; the helper slice must check it again before the first byte or accept that one-cycle gap.
 
 Not in c2: the tag-backed host and sink, the main thread's logs and journal posting (#107, 287-d); the stop step and `on_shutdown` at close (287-d); the end of R-22's check-3 refusal for local outputs (287-d); the owner's ruling on the superseding hold-off.
 
 Consequences:
-- **Tests.** `ScanFailSafeTest` (18), `ScanTwoOutputsTest` (2: the call order of 13.5, and a failed `write_outputs` as the device's return) and `ScanBudgetTest` (5) on the test HAL with a stepped clock; `FailSafeBudget` (8, one with two threads, run under ThreadSanitizer); `FailSafeBudgetServe` (5) and `FailSafeBudgetCarry` (3) in the command core; `FailSafeControl.TheRefusalFeedAndTheControlRead`; `FailSafeEnds.AnOrderNotAnsweredOkTakesTheSupersedingBack` and `.AnOrderAnsweredOkKeepsTheSuperseding`; `FailSafeActions.OrdersAreRefusedUnderAStopOrGenerationThatWrites`; `CompileOutputs.TheValuesTheSafeAndReleaseWritesShow`.
+- **Tests.** `ScanFailSafeTest` (18), `ScanTwoOutputsTest` (2: the call order of 13.5, and a failed `write_outputs` as the device's return) and `ScanBudgetTest` (5) on the test HAL with a stepped clock; `FailSafeBudget` (8, one with two threads, run under ThreadSanitizer); `FailSafeBudgetServe` (6, one through a test-only seam between the reservation and the grant) and `FailSafeBudgetCarry` (3) in the command core; `FailSafeControl.TheRefusalFeedAndTheControlRead`; `FailSafeEnds.AnOrderNotAnsweredOkTakesTheSupersedingBack` and `.AnOrderAnsweredOkKeepsTheSuperseding`; `FailSafeActions.OrdersAreRefusedUnderAStopOrGenerationThatWrites`; `CompileOutputs.TheValuesTheSafeAndReleaseWritesShow`.
 - The test HAL can fail `set_safe_state` (`failing_safe`) and numbers its write calls, so a test sees their order.
-- **Mutants.** 26 changes to the cycle, the budget and the command core's service; 23 fail a test. Three cannot be reached by a test:
-  - the line left out of `write_outputs`, and its superseding taken back (two mutants): CF-703 gives a target one output, an order picked ends its own row's control lost before the rows are evaluated, and under a stop or a generation limit that writes the order is refused. The guard stays, as 13.5 requires it;
-  - the reservation released when the scan thread takes its wish back between the command thread's `reserve` and `grant`: only an interleaving of the two threads reaches it.
+- **Mutants.** 26 changes to the cycle, the budget and the command core's service; 24 fail a test.
+  - The two that cannot be reached by a test are the line left out of `write_outputs` and its superseding taken back: CF-703 gives a target one output, an order picked ends its own row's control lost before the rows are evaluated, and under a stop or a generation limit that writes the order is refused. The guard stays, as 13.5 requires it.
+  - The reservation released when the scan thread takes its wish back between the command thread's `reserve` and `grant` is reached through a test-only seam there (`set_between_reserve_and_grant_for_test`; the C++ review of PR 358): that mutant fails `FailSafeBudgetServe.AWishTakenBackBeforeItsGrantReleasesTheReservation`.
+
+## D-273: A cancelled run does not fail the aggregate checks (#354)
+Date: 2026-12-08
+Phase / issue: 2, #354; follows D-112, D-68 and D-270
+Status: accepted for review (the lead's ruling on #354)
+
+Context: each edit of a pull request's description starts a text-only run in the `-edit` concurrency group (D-112). A second edit soon after cancels the first run. In the cancelled run the `events` job is cancelled, so `needs.events.outputs.run` is empty rather than `'false'`. The aggregates `check` (D-68) and `perf` (D-270) ran on `always() && needs.events.outputs.run != 'false'`, saw `events: cancelled` and failed. That put a red `check` and `perf` on a commit whose code run was green: PR #352, head 554f394, run 48172366262 (cancelled edit run, both red) against run 48158984982 (code run, `perf` green).
+
+Decision (the lead's ruling on #354):
+- `check` and `perf` are skipped only when `needs.events.result == 'cancelled'`. Their condition is `always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'`.
+- When `events` failed, or was skipped for any other reason, they still run and fail.
+- A run whose `events` succeeded always runs them: they gate every code run.
+- Skipped, their names stay the template (`${{ needs.events.outputs.prefix }}check`), so a skipped aggregate never takes the place of the real check of the same commit (D-112).
+
+Reason: a cancelled run tested nothing, and a red check from it says nothing about the commit. The lead's merge check never counts a skipped check as green, so this only removes false reds; it cannot make a false green there. GitHub's own view counts a skipped required check as passed: anyone reading the GitHub UI should read a skipped aggregate as "not run", not as a pass.
+
+Shown on this change's own runs (PR #356, head 67961801):
+1. An edit run cancelled by a second edit 1 s later, run 48178094446: `events` cancelled; `check` and `perf` cancelled under their template names, with no red `check` or `perf`. The second edit's run, 48178100066: `events` succeeded with `run=false`, and the aggregates were skipped under their template names.
+2. The code run, 48178064385: `events` succeeded, and `perf` ran and gated, green after all four shares. The same run's `check` failed, because the push of 204c014a cancelled its tidy share 1 while shares 2 to 6 passed (`check (tidy): cancelled`): the behaviour of the consequence below, seen live.
+3. A failed `events`, run 48178128213, dispatched on a scratch branch whose `events` step exits 1 (never merged; this session cannot delete branches, so it waits for a person to delete it): `check` and `perf` ran and failed, while every other job was skipped.
+
+Consequences: a run cancelled by a newer push still fails the aggregates of the older commit whenever its `events` had finished, since only a cancelled `events` skips them. That commit is superseded, and its own code run decides nothing. The README's "Pipeline" section states the rule.

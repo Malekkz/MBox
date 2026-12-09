@@ -948,6 +948,55 @@ TEST(StartLog, AHoldOutputWithASafeWriteIsNotActedOnAtALateChange) {
     EXPECT_NE(records[1].message.find("until phase 5"), std::string::npos);
 }
 
+// A local output's control lost and late generation change are carried
+// out by the scan engine (D-272): no "not acted on" record for it, unless
+// its backend holds it (the SCADA review of PR 358, S2).
+TEST(StartLog, ALocalOutputsControlLostAndLateChangeAreNotWarnedOf) {
+    OutputFailSafe both = HOLDS;
+    both.on_control_loss = FailSafeAction::SAFE;
+    both.control_loss_after_ns = 0;
+    both.safe = OrderChoice{};
+    CompiledOutput local = output_with("local", both);
+    local.local = true;
+    CompiledOutput held = output_with("held", both);
+    held.local = true;
+    held.held = "the backend cannot write it";
+    const CompiledOutput remote = output_with("remote", both);
+    const std::vector<StartRecord> records = start_log(
+        config_of({local, held, remote}),
+        LoadContext{
+            .version = 1, .zone_directory = "/zones", .zone_digest = "d"});
+    std::vector<std::string> loss;
+    std::vector<std::string> late;
+    for (const StartRecord& record : records) {
+        if (field(record, "MESSAGE_ID") == "driver-control-loss-not-acted") {
+            loss.push_back(field(record, "OUTPUT"));
+        }
+        if (field(record, "MESSAGE_ID") == "driver-late-change-not-acted") {
+            late.push_back(field(record, "OUTPUT"));
+        }
+    }
+    EXPECT_EQ(loss, (std::vector<std::string>{"held", "remote"}));
+    EXPECT_EQ(late, (std::vector<std::string>{"held", "remote"}));
+}
+
+// A local output removed at a reload is written by the reload step of
+// scada-io (#107), not by phase 5: the record says so.
+TEST(ChangeRecords, ARemovedLocalOutputNamesTheReloadStep) {
+    OutputFailSafe safe = HOLDS;
+    safe.on_shutdown = FailSafeAction::SAFE;
+    CompiledOutput gone = output_with("gone", safe);
+    gone.local = true;
+    const std::vector<OutputShutdown> old =
+        output_shutdowns(config_of({output_with("kept", HOLDS), gone}));
+    const std::vector<StartRecord> records =
+        removed_output_records(old, config_of({output_with("kept", HOLDS)}));
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records[0].message.find("phase 5"), std::string::npos);
+    EXPECT_NE(records[0].message.find("scada-io ends the channel"),
+              std::string::npos);
+}
+
 // DI 8.13.1: an output the new configuration no longer has gets its old
 // on_shutdown at G3, which phase 2 logs and does not carry out (D-213).
 TEST(ChangeRecords, ARemovedOutputNamesItsOnShutdown) {

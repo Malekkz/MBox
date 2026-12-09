@@ -32,6 +32,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -296,6 +297,14 @@ public:
     // request). True while a slot is still WANTED, so that the thread looks
     // again soon: the scan thread asks only once. Allocates nothing.
     bool serve_fail_safe(std::int64_t now_ns) noexcept;
+    // Tests only: called in serve_fail_safe between a slot's reservation
+    // and its grant, so that a test can take the wish back there and see
+    // the reservation released (the C++ review of PR 358). Unset in the
+    // driver.
+    void set_between_reserve_and_grant_for_test(
+        std::function<void(std::uint32_t)> hook) noexcept {
+        between_reserve_and_grant_ = std::move(hook);
+    }
 
     // A request taken from the `cmd` queue of `source` at `now_ns`
     // (monotonic; `wall_ns` the realtime clock, for the result's time):
@@ -549,6 +558,7 @@ private:
     // never lapses and is found again by it (D-272).
     FailSafeBudgets* budgets_ = nullptr;
     std::int64_t next_grant_ = std::numeric_limits<std::int64_t>::max();
+    std::function<void(std::uint32_t)> between_reserve_and_grant_;
     std::vector<std::optional<RateReference>> references_;  // per output
     std::vector<std::uint32_t> pending_;  // per output: its orders in flight
     // Per output: its selection, and where it is (8.6). Sized at the start.
