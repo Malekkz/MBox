@@ -7228,7 +7228,7 @@ Tests:
 ## D-267: The point-limit test under ThreadSanitizer (#342)
 Date: 2026-12-08
 Phase / issue: 2, #342; follows D-128 (#192)
-Status: in progress. This record holds the measurements and the first part, the speed-ups. The split of the test that closes #342 follows in a later pull request.
+Status: decided. Part 1, the speed-ups, is PR 346; part 2, the split, closes #342.
 
 Context: `scada-conf-limits-test` is one test, `Expand.ThePointLimit`: one `validate_and_expand` of 65,536 points. Under tsan its time in CI's last 15 pipeline runs was:
 - typically 42.3–44.6 s;
@@ -7266,6 +7266,38 @@ Every diagnostic is unchanged:
 Reason: the lead's ruling on #342, which was to take the speed-ups that help production first and measure each. They do not reach the 30 s target: tsan time falls more slowly than the instruction count, and what is left is spread over every stage. The split that reaches it is the second part.
 
 Consequences: `count_points` (tests, `expanded_text.h`) counts the points of an expanded tree; `point_limit_count` uses it.
+
+Decision, part 2: the limit in parts under ThreadSanitizer.
+- **A test-only seam.** `TestSkips` in `src/validate_internal.h` is carried in `StageSevenHooks`, which `check_expanded` already receives. It has three flags:
+  - `merged_points` leaves out stage 5's merged-point checks;
+  - `stage5_rules` leaves out stage 5's tag, point, Modbus, channel, output and task rules;
+  - `stages_6_and_7` leaves out stages 6 and 7.
+
+  The tag collection, the run-time expressions and the tag references always run, as stage 6 needs what they find.
+- **Each part proves its own stage ran** (review of PR 353). `TestStageWork`, through a pointer in `StageSevenHooks`, gets the points `check_merged_points` walked and the points `check_point_rules` checked. The merged part asserts 65,536 and 0, the rules part 0 and 65,536, and the stages 6 and 7 part 0 and 0 with a tag set and expanded files. A skip set wrongly in a part's own stage fails it: with the merged-point skip turned on in the merged part, that part fails (0, not 65,536). The production caller passes no pointer.
+- **Production cannot reach it:**
+  - the header is not installed: the install tree holds the executables, units and data, and no library header (`cmake/ScadaTargets.cmake` installs targets' RUNTIME only). `src/` is private to the library and its tests;
+  - only scada-conf's own tests include it;
+  - the one production caller that builds a `StageSevenHooks`, the validation child (`validation_child.cpp`), leaves the default, which skips nothing.
+
+  No public API changed.
+- **Three part tests,** each a binary with its own time limit and each with stages 1 to 4 (parse, schemas, expansion) at 65,536 points. Their times, 3 runs on an idle x86-64 machine:
+
+  | Part | Adds | tsan | dev |
+  |---|---|---|---|
+  | `scada-conf-limits-merged-test` | stage 5's merged-point checks | 24.8–25.5 s | 3.7 s |
+  | `scada-conf-limits-rules-test` | stage 5's other rules | 20.8–21.4 s | 3.5 s |
+  | `scada-conf-limits-stages67-test` | stages 6 and 7: the tag set and the expanded files | 23.4–24.3 s | 4.0 s |
+
+  Together they run every stage at the limit. The first two parts assert 65,536 points and no error; the third also asserts a tag set and expanded files. They run in every build.
+- **The whole chain in one test** (`scada-conf-limits-test`) stays in every build but the ThreadSanitizer one: dev, release, asan-ubsan, the ARM64 builds.
+- **Two parts first.** Stages 1 to 5 in one part took 30.5–30.8 s under tsan, over the target of 30 s. As the lead ruled, stage 5 was split further rather than the target raised.
+
+Reason: the lead's rulings on #342. The time limit stays at 60 s and the test stays in the tsan build. ThreadSanitizer still exercises every stage at the limit, in three parts.
+
+Consequences:
+- A tsan run spends about 70 s of test time on the limit instead of 40 s, spread over three tests that can run in parallel.
+- Each part keeps at least 15% headroom to the 30 s target, and a runner 1.4 times slower stays under 36 s of the 60 s limit.
 
 ## D-270: The perf gate in two shares per architecture (#347)
 Date: 2026-12-08
