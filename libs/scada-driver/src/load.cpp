@@ -721,15 +721,13 @@ Loaded load_generation(const confstore::Store& store, std::string_view process,
     return load_generation_with(store, process, config_hash, hal, zones);
 }
 
-Result<HeldFile> hold_version_file(const confstore::Store& store,
-                                   confstore::VersionNumber number,
-                                   std::string_view process) {
-    Result<confstore::Version> version = store.open_version(number);
-    if (!version.ok()) {
-        return version.status();
-    }
-    int error = 0;
-    Fd opened = open_file(version.value(), process, error);
+namespace {
+
+// The hold of `process`'s file in the version open as `version`; `error`
+// gets the open's errno when the file cannot be opened.
+Result<HeldFile> hold_in(const confstore::Version& version,
+                         std::string_view process, int& error) {
+    Fd opened = open_file(version, process, error);
     if (!opened.valid()) {
         return Status{StatusCode::NOT_FOUND,
                       "the version's expanded file cannot be opened"};
@@ -741,11 +739,47 @@ Result<HeldFile> hold_version_file(const confstore::Store& store,
     }
     HeldFile held;
     held.file = std::move(opened);
-    held.version = number;
-    held.config_id = version.value().meta.config_id;
-    held.config_hash = version.value().meta.config_hash;
+    held.version = version.number;
+    held.config_id = version.meta.config_id;
+    held.config_hash = version.meta.config_hash;
     held.bytes = static_cast<std::uint64_t>(about.st_size);
     return held;
+}
+
+}  // namespace
+
+Result<std::optional<HeldFile>> hold_active_file(const confstore::Store& store,
+                                                 std::string_view process) {
+    Result<confstore::Version> active = store.open_active();
+    if (!active.ok()) {
+        return active.status();
+    }
+    int error = 0;
+    Result<HeldFile> held = hold_in(active.value(), process, error);
+    if (held.ok()) {
+        return std::optional<HeldFile>(std::move(held).value());
+    }
+    if (held.status().code() == StatusCode::NOT_FOUND && error == ENOENT) {
+        return std::optional<HeldFile>();  // no file of the process
+    }
+    if (held.status().code() == StatusCode::NOT_FOUND && error == ELOOP) {
+        // O_NOFOLLOW met a link: no regular file (active_has_file's case).
+        return Status{StatusCode::DATA_CORRUPT,
+                      "the expanded file of the active version is not a "
+                      "regular file"};
+    }
+    return held.status();
+}
+
+Result<HeldFile> hold_version_file(const confstore::Store& store,
+                                   confstore::VersionNumber number,
+                                   std::string_view process) {
+    Result<confstore::Version> version = store.open_version(number);
+    if (!version.ok()) {
+        return version.status();
+    }
+    int error = 0;
+    return hold_in(version.value(), process, error);
 }
 
 Loaded load_held(const HeldFile& held, std::string_view process,

@@ -3,7 +3,6 @@
 #include "fail_safe.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
-#include "scada/confstore/layout.h"
 #include "scada/confstore/store.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
@@ -21,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -190,10 +190,40 @@ void plan_channel(CompiledChannel& channel, std::vector<Planned>& planned,
     }
 }
 
+// Closes an opened channel on every exit, an exception included, as 13.5
+// asks after a successful open (the systems review of PR 361).
+class CloseOnExit {
+public:
+    CloseOnExit(const Hal& hal, const CompiledChannel& channel,
+                HalChannelState& state) noexcept
+        : hal_(&hal), channel_(&channel), state_(&state) {}
+    ~CloseOnExit() { hal_->close_channel(*channel_, *state_); }
+    CloseOnExit(const CloseOnExit&) = delete;
+    CloseOnExit& operator=(const CloseOnExit&) = delete;
+    CloseOnExit(CloseOnExit&&) = delete;
+    CloseOnExit& operator=(CloseOnExit&&) = delete;
+
+private:
+    const Hal* hal_;
+    const CompiledChannel* channel_;
+    HalChannelState* state_;
+};
+
 void serve_channel(const Hal& hal, CompiledChannel& channel,
                    std::vector<Planned>& planned, StopStepReport& report,
                    StepLog& log) {
     plan_channel(channel, planned, report, log);
+    // Everything the writes need is allocated before the open, so nothing
+    // after it can fail for memory.
+    std::vector<HalWrite> writes;
+    writes.reserve(planned.size());
+    for (const Planned& one : planned) {
+        writes.push_back(one.write);
+    }
+    // A result the backend leaves unset reads NOT_WRITTEN; a FAILED call
+    // sets each result as far as it got (13.5).
+    std::vector<HalWriteResult> results(writes.size(),
+                                        HalWriteResult::NOT_WRITTEN);
     std::unique_ptr<HalChannelState> state;
     const HalStatus opened = hal.open_channel(channel, state);
     if (opened != HalStatus::OK || state == nullptr) {
@@ -208,27 +238,19 @@ void serve_channel(const Hal& hal, CompiledChannel& channel,
         return;
     }
     ++report.opened;
-    if (!planned.empty()) {
-        std::vector<HalWrite> writes;
-        writes.reserve(planned.size());
-        for (const Planned& one : planned) {
-            writes.push_back(one.write);
-        }
-        // A result the backend leaves unset reads NOT_WRITTEN; a FAILED call
-        // sets each result as far as it got (13.5).
-        std::vector<HalWriteResult> results(writes.size(),
-                                            HalWriteResult::NOT_WRITTEN);
-        (void)hal.set_safe_state(channel, *state, writes, results);
-        for (std::size_t i = 0; i < planned.size(); ++i) {
-            if (results[i] == HalWriteResult::OK) {
-                ++report.written;
-            } else {
-                ++report.not_written;
-                log.not_written(*planned[i].output, results[i]);
-            }
+    const CloseOnExit close(hal, channel, *state);
+    if (writes.empty()) {
+        return;
+    }
+    (void)hal.set_safe_state(channel, *state, writes, results);
+    for (std::size_t i = 0; i < planned.size(); ++i) {
+        if (results[i] == HalWriteResult::OK) {
+            ++report.written;
+        } else {
+            ++report.not_written;
+            log.not_written(*planned[i].output, results[i]);
         }
     }
-    hal.close_channel(channel, *state);
 }
 
 }  // namespace
@@ -359,29 +381,23 @@ StepLoad load_active(const confstore::Store& store, std::string_view process,
                      const Hal& hal, const ZoneSource& zones) {
     StepLoad out;
     out.case_name = "active_unreadable";
-    const Result<bool> has = active_has_file(store, process);
-    if (!has.ok()) {
+    // One open of the active version for the look and the hold, so that
+    // `active` moving in between cannot mix two versions (the systems
+    // review of PR 361).
+    const Result<std::optional<HeldFile>> held =
+        hold_active_file(store, process);
+    if (!held.ok()) {
         out.reason = "the active version cannot be read: " +
-                     std::string(has.status().message());
+                     std::string(held.status().message());
         return out;
     }
-    if (!has.value()) {
+    const std::optional<HeldFile>& file = held.value();
+    if (!file.has_value()) {
         out.source = StepLoad::Source::NO_FILE;
         out.case_name = {};
         return out;
     }
-    const Result<confstore::VersionNumber> number = store.active_number();
-    if (!number.ok()) {
-        out.reason = std::string(number.status().message());
-        return out;
-    }
-    const Result<HeldFile> held =
-        hold_version_file(store, number.value(), process);
-    if (!held.ok()) {
-        out.reason = std::string(held.status().message());
-        return out;
-    }
-    return from_loaded(load_held(held.value(), process, hal, zones),
+    return from_loaded(load_held(*file, process, hal, zones),
                        StepLoad::Source::ACTIVE);
 }
 

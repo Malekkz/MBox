@@ -781,6 +781,46 @@ TEST_F(LoadStore, ADirectoryAtTheFileIsDamagedNotIdle) {
               StatusCode::DATA_CORRUPT);
 }
 
+// The active version's file held from one open of the version (the
+// systems review of PR 361): nothing for no file, the file of the version
+// `active` named at the open, and a damaged version for anything but a
+// regular file.
+TEST_F(LoadStore, TheActiveFileIsHeldFromOneOpenOfTheVersion) {
+    EXPECT_EQ(hold_active_file(store(), PROCESS).status().code(),
+              StatusCode::NOT_FOUND);
+    add_version(1, ID_A, HASH_1, std::nullopt);
+    set_active(1);
+    const Result<std::optional<HeldFile>> none =
+        hold_active_file(store(), PROCESS);
+    ASSERT_TRUE(none.ok()) << none.status().message();
+    EXPECT_FALSE(none.value().has_value());
+    add_version(2, ID_B, HASH_2,
+                expanded_text(test::one_device(ONE_POINT), ID_B, HASH_2));
+    fs::remove(root() / "active");
+    set_active(2);
+    const Result<std::optional<HeldFile>> held =
+        hold_active_file(store(), PROCESS);
+    ASSERT_TRUE(held.ok()) << held.status().message();
+    const std::optional<HeldFile>& file = held.value();
+    if (!file.has_value()) {
+        ADD_FAILURE() << "no file held";
+        return;
+    }
+    EXPECT_EQ(file->version, 2U);
+    EXPECT_EQ(file->config_id, ID_B);
+}
+
+// Something other than a regular file at the active version's path is a
+// damaged version, never "no file".
+TEST_F(LoadStore, ADirectoryAtTheActiveFileIsNotHeld) {
+    add_version(1, ID_A, HASH_1, std::nullopt);
+    fs::create_directory(root() / "versions" / confstore::version_name(1) /
+                         confstore::expanded_file_path(PROCESS));
+    set_active(1);
+    EXPECT_EQ(hold_active_file(store(), PROCESS).status().code(),
+              StatusCode::DATA_CORRUPT);
+}
+
 TEST(ConfigIdTag, TheFirstSixtyFourBits) {
     EXPECT_EQ(config_id_tag("0123456789abcdef" + std::string(48, '0')),
               0x0123'4567'89ab'cdefU);
