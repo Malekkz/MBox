@@ -141,4 +141,11 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/perf_shares_test.py")
   set_tests_properties(scada-check-perf-shares-test PROPERTIES
     LABELS unit TIMEOUT 60)
+  # The fuzz build's check that it made every fuzz test's executable
+  # (D-280), on made-up lists: each way of missing one fails. Under a second.
+  add_test(NAME scada-check-fuzz-targets-test
+    COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz_targets_test.py")
+  set_tests_properties(scada-check-fuzz-targets-test PROPERTIES
+    LABELS unit TIMEOUT 60)
 endif()

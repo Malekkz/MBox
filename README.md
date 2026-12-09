@@ -94,7 +94,7 @@ end of a run.
 | `ctest --preset model` | Model check of the sequence lock, the change ring and the repair after an owner restart (conformance test 4); needs herd7, see `tests/model/README.md`. Only this preset runs it. |
 | `ctest --preset asan-ubsan` | Unit and integration tests under AddressSanitizer with leak detection and UndefinedBehaviorSanitizer |
 | `ctest --preset tsan` | Unit and integration tests under ThreadSanitizer |
-| `ctest --preset fuzz` | Every fuzz target for 60 s each; needs Clang |
+| `ctest --preset fuzz` | Every fuzz target for 60 s each; needs Clang. `cmake --build --preset fuzz` builds only the fuzz targets (`scada-fuzz-targets`, decision D-280), so the `fuzz` build has no other test |
 
 Each preset has its own build directory, so configure and build it first, for
 example `cmake --preset tsan && cmake --build --preset tsan`. The sanitizer
@@ -162,7 +162,7 @@ else:
 | `check` | Passes only if `check (format, banned, rt)` and every `check (tidy K of 6)` passed and the six shares together linted every selected translation unit exactly once; prints the totals and each share's seconds against its predicted ones | x86-64 |
 | `sanitizers (asan-ubsan)` | Build and tests of the `asan-ubsan` preset | x86-64 |
 | `sanitizers (tsan)` | Build and tests of the `tsan` preset | x86-64 |
-| `fuzz` | Every fuzz target for 60 s | x86-64 |
+| `fuzz` | `fuzz`: builds only the fuzz targets, checks that each fuzz test's executable was built (`tools/check/fuzz_targets.py`), and runs every fuzz target for 60 s | x86-64 |
 | `model check` | herd7 builds; `ctest --preset model` (conformance test 4) | x86-64 |
 
 A first job, `events`, decides whether the run tests anything; every other
