@@ -514,28 +514,125 @@ Result<scada::tag::TagSet> tag_set_of(int version) {
     return set;
 }
 
-// What an automatic commit commits for (13.2, 13.3): the uids that changed
-// and whether the format did.
+// The generated tags this build makes from the active tree against those of
+// its stored tag set (13.3, D-271): the names added, removed, and kept with
+// another owner, type or flag. Names come from the tag sets: outside input
+// for the log only.
+struct TagChange {
+    std::vector<std::string> added;
+    std::vector<std::string> removed;
+    std::vector<std::string> changed;
+};
+
+bool any_change(const TagChange& change) noexcept {
+    return !change.added.empty() || !change.removed.empty() ||
+           !change.changed.empty();
+}
+
+// The owner, type and flags of a tag, as one comparable text.
+std::string tag_shape(const scada::tag::TagDefinition& tag) {
+    return tag.owner + '|' + std::to_string(static_cast<int>(tag.type)) + '|' +
+           (tag.retain ? 'r' : '-') + (tag.retain_now ? 'n' : '-') +
+           (tag.writable_by_command ? 'w' : '-');
+}
+
+TagChange compare_tags(const scada::tag::TagSet& stored,
+                       const scada::tag::TagSet& made) {
+    std::map<std::string, std::string, std::less<>> before;
+    for (const scada::tag::TagDefinition& tag : stored.tags) {
+        before.emplace(tag.name, tag_shape(tag));
+    }
+    TagChange change;
+    for (const scada::tag::TagDefinition& tag : made.tags) {
+        const auto found = before.find(tag.name);
+        if (found == before.end()) {
+            change.added.push_back(tag.name);
+        } else {
+            if (found->second != tag_shape(tag)) {
+                change.changed.push_back(tag.name);
+            }
+            before.erase(found);
+        }
+    }
+    for (const auto& [name, shape] : before) {
+        change.removed.push_back(name);
+    }
+    return change;
+}
+
+// At most this many names of each kind are logged.
+constexpr std::size_t MAX_NAMES_LOGGED = 5;
+
+std::string names_of(const std::vector<std::string>& names) {
+    std::string text;
+    for (std::size_t i = 0; i < names.size() && i < MAX_NAMES_LOGGED; ++i) {
+        text += (i == 0 ? "" : ", ") + names[i];
+    }
+    if (names.size() > MAX_NAMES_LOGGED) {
+        text += ", ...";
+    }
+    return text;
+}
+
+std::string text_of(const TagChange& change) {
+    std::string text = std::to_string(change.added.size()) + " added, " +
+                       std::to_string(change.removed.size()) + " removed, " +
+                       std::to_string(change.changed.size()) + " changed";
+    for (const auto& [label, names] :
+         {std::pair<std::string_view, const std::vector<std::string>*>{
+              "added", &change.added},
+          {"removed", &change.removed},
+          {"changed", &change.changed}}) {
+        if (!names->empty()) {
+            text += "; ";
+            text += label;
+            text += ": " + names_of(*names);
+        }
+    }
+    return text;
+}
+
+// What an automatic commit commits for (13.2, 13.3; D-271): the uids that
+// changed, whether the format did, and the generated tags that did.
 struct AutomaticReason {
     std::vector<std::string> uids;
     bool format = false;
+    TagChange tags;
 };
 
 bool any_reason(const AutomaticReason& reason) noexcept {
-    return !reason.uids.empty() || reason.format;
+    return !reason.uids.empty() || reason.format || any_change(reason.tags);
 }
 
+// A uid change names the commit, then a format change, then the tags.
 confstore::Origin origin_of(const AutomaticReason& reason) noexcept {
-    return reason.uids.empty() ? confstore::Origin::FORMAT
-                               : confstore::Origin::UID;
+    if (!reason.uids.empty()) {
+        return confstore::Origin::UID;
+    }
+    return reason.format ? confstore::Origin::FORMAT
+                         : confstore::Origin::GENERATED;
 }
 
 std::string comment_of(const AutomaticReason& reason) {
-    if (reason.uids.empty()) {
-        return "expanded format changed";
+    std::string comment;
+    const auto add = [&comment](std::string_view part) {
+        comment += (comment.empty() ? "" : "; ") + std::string(part);
+    };
+    if (!reason.uids.empty()) {
+        add("service uid changed");
     }
-    return reason.format ? "service uid changed; expanded format changed"
-                         : "service uid changed";
+    if (reason.format) {
+        add("expanded format changed");
+    }
+    if (any_change(reason.tags)) {
+        add("generated tags changed");
+    }
+    return comment;
+}
+
+// Only the generated tags: the refusal has a record of its own (D-271).
+bool only_tags(const AutomaticReason& reason) noexcept {
+    return reason.uids.empty() && !reason.format && any_change(reason.tags);
 }
 
 Result<AutomaticReason> automatic_reason(const Context& context,
@@ -588,8 +685,78 @@ int copy_active(const Context& context, const confstore::Store& store,
     return BOOT_OK;
 }
 
-// Step 3 of `--observe`: the automatic commit of a changed uid or expanded
-// format (13.2, 13.3, 0.16), from `rechecked.tmp/`.
+// What this build makes of the tree in `rechecked.tmp/` (D-271): validated
+// by the validation child into a private directory, never into the store,
+// with no check of stage 7 (the commit runs those), and its tag set read
+// there and compared with `stored`.
+struct Regenerated {
+    bool accepted = false;
+    conf::Report report;
+    TagChange tags;
+};
+
+Result<Regenerated> regenerate(const Context& context,
+                               const confstore::Store& store,
+                               const confstore::StoreLock& lock,
+                               const scada::tag::TagSet& stored) {
+    Result<confchild::HostLock> host = take_host_lock_under(
+        store, lock, context.host_lock, context.host_lock_wait);
+    if (!host.ok()) {
+        return host.status();
+    }
+    Setups setup = setups(context, host.value());
+    setup.child.staging = context.store_root / confstore::RECHECKED_TMP;
+    Regenerated out;
+    const conf::ValidatedFiles compare = [&stored, &out](
+                                             int dir, conf::ChildValidation&) {
+        const Result<std::string> text =
+            confstore::read_file_at(dir, std::string(confstore::TAG_SET_FILE),
+                                    scada::tag::MAX_TAG_SET_JSON_BYTES);
+        if (!text.ok()) {
+            return text.status();
+        }
+        std::string detail;
+        const Result<scada::tag::TagSet> made =
+            scada::tag::parse_tag_set_json(text.value(), detail);
+        if (!made.ok()) {
+            return Status(StatusCode::DATA_CORRUPT,
+                          "the tag set this build made cannot be read back");
+        }
+        out.tags = compare_tags(stored, made.value());
+        return Status{};
+    };
+    Result<conf::ChildValidation> validated = conf::validate_only_in_child(
+        setup.child, context.temporary_parent, compare);
+    if (!validated.ok()) {
+        return validated.status();
+    }
+    out.accepted =
+        validated.value().accepted && conf::passed(validated.value().report);
+    out.report = std::move(validated.value().report);
+    return out;
+}
+
+// The record of a refusal of step 3: its own when only the generated tags
+// were the reason, or when this build refuses the active tree (D-271);
+// that of the uid and format commits otherwise. Status 4 either way, so
+// `RestartPreventExitStatus=` is unchanged (the lead's ruling).
+std::string_view refusal_id(const AutomaticReason& reason) noexcept {
+    return only_tags(reason) ? MESSAGE_GENERATED_REFUSED
+                             : MESSAGE_AUTOMATIC_REFUSED;
+}
+
+int refused(Logger& log, std::string_view message_id,
+            const std::string& message, confstore::VersionNumber active) {
+    log.log(
+        LogLevel::ERROR, message,
+        {{MESSAGE_ID_KEY, message_id}, {VERSION_KEY, std::to_string(active)}});
+    return BOOT_AUTOMATIC_REFUSED;
+}
+
+// Step 3 of `--observe`: the automatic commit of a changed uid, expanded
+// format or generated tags (13.2, 13.3, 0.16; D-271), from `rechecked.tmp/`.
+// The active tree is copied there and validated by this build at every
+// start, to compare the generated tags; it is committed only for a reason.
 int automatic_commit_step(const Context& context, const confstore::Store& store,
                           const confstore::StoreLock& lock, Logger& log) {
     const Result<confstore::Version> active = store.open_active();
@@ -597,31 +764,64 @@ int automatic_commit_step(const Context& context, const confstore::Store& store,
         return active.status().code() == StatusCode::NOT_FOUND ? BOOT_OK
                                                                : BOOT_FAILED;
     }
-    const Result<AutomaticReason> reason =
-        automatic_reason(context, active.value());
-    if (!reason.ok()) {
-        note(log, LogLevel::ERROR, reason.status().message());
+    Result<AutomaticReason> found = automatic_reason(context, active.value());
+    if (!found.ok()) {
+        note(log, LogLevel::ERROR, found.status().message());
         return BOOT_FAILED;
     }
-    if (!any_reason(reason.value())) {
+    AutomaticReason& reason = found.value();
+    const confstore::VersionNumber before = active.value().number;
+    int code = copy_active(context, store, lock, active.value(), log);
+    if (code == BOOT_OK) {
+        const Result<scada::tag::TagSet> stored =
+            tag_set_of(active.value().dir.get());
+        Result<Regenerated> made =
+            stored.ok() ? regenerate(context, store, lock, stored.value())
+                        : Result<Regenerated>(stored.status());
+        if (!made.ok()) {
+            note(log, LogLevel::ERROR, made.status().message());
+            code = BOOT_FAILED;
+        } else if (made.value().accepted) {
+            reason.tags = std::move(made.value().tags);
+        } else if (!any_reason(reason)) {
+            // Nothing to commit for, and this build refuses the tree that
+            // runs: the update's fault, which a person must look at.
+            for (const conf::Diagnostic& error : made.value().report.errors) {
+                note(log, LogLevel::ERROR, conf::format(error));
+            }
+            static_cast<void>(remove_rechecked(context, store, lock));
+            return refused(log, MESSAGE_GENERATED_REFUSED,
+                           "this build refuses the active tree: active stays "
+                           "as it is",
+                           before);
+        }
+    }
+    if (code == BOOT_OK && !any_reason(reason)) {
+        if (const Status removed = remove_rechecked(context, store, lock);
+            !removed.ok()) {
+            note(log, LogLevel::ERROR, removed.message());
+            return BOOT_FAILED;
+        }
         return BOOT_OK;
     }
-    for (const std::string& uid : reason.value().uids) {
+    for (const std::string& uid : reason.uids) {
         note(log, LogLevel::NOTICE, "service uid changed: " + uid);
     }
-    if (reason.value().format) {
+    if (reason.format) {
         note(log, LogLevel::NOTICE,
              "expanded format changed: " + active.value().meta.expanded_format +
                  " -> " + std::string(conf::EXPANDED_FORMAT_VERSION));
     }
-    const confstore::VersionNumber before = active.value().number;
-    const int code = copy_active(context, store, lock, active.value(), log);
+    if (any_change(reason.tags)) {
+        note(log, LogLevel::NOTICE,
+             "generated tags changed: " + text_of(reason.tags));
+    }
     if (code == BOOT_OK) {
         const ConfigRequest request{.command = ConfigCommand::COMMIT,
                                     .source = {},
                                     .json = false,
                                     .confirm = true,
-                                    .comment = comment_of(reason.value()),
+                                    .comment = comment_of(reason),
                                     .version = {},
                                     .limit = {}};
         std::ostringstream out;
@@ -630,7 +830,7 @@ int automatic_commit_step(const Context& context, const confstore::Store& store,
             request, context, store, lock,
             detail::CommitSource{
                 .tree = context.store_root / confstore::RECHECKED_TMP,
-                .origin = origin_of(reason.value()),
+                .origin = origin_of(reason),
                 .allow_active_tree = true,
                 .observe = true,
                 .rollback_of = std::nullopt,
@@ -652,8 +852,7 @@ int automatic_commit_step(const Context& context, const confstore::Store& store,
     const Result<confstore::VersionNumber> now = store.active_number();
     if (code == BOOT_OK && now.ok() && now.value() > before) {
         log.log(LogLevel::NOTICE,
-                "automatic commit of the active tree: " +
-                    comment_of(reason.value()),
+                "automatic commit of the active tree: " + comment_of(reason),
                 {{MESSAGE_ID_KEY, MESSAGE_AUTOMATIC_COMMIT},
                  {VERSION_KEY, std::to_string(now.value())}});
         return BOOT_OK;
@@ -664,22 +863,20 @@ int automatic_commit_step(const Context& context, const confstore::Store& store,
     if (const std::optional<confstore::ApplyRecord> failed =
             failed_apply_after(store, before);
         code == BOOT_OK && failed.has_value()) {
-        log.log(LogLevel::ERROR,
-                "the automatic commit made version " +
-                    std::to_string(failed->version) +
-                    ", which failed to apply: active was switched back and "
-                    "stays as it is; a service whose uid changed waits for a "
-                    "commit",
-                {{MESSAGE_ID_KEY, MESSAGE_AUTOMATIC_REFUSED},
-                 {VERSION_KEY, std::to_string(before)}});
-        return BOOT_AUTOMATIC_REFUSED;
+        return refused(log, refusal_id(reason),
+                       "the automatic commit made version " +
+                           std::to_string(failed->version) +
+                           ", which failed to apply: active was switched back "
+                           "and stays as it is; a service whose uid changed, "
+                           "or a driver that needs the new tags, waits for a "
+                           "commit",
+                       before);
     }
-    log.log(LogLevel::ERROR,
-            "the automatic commit of the active tree was refused: active "
-            "stays as it is; a service whose uid changed waits for a commit",
-            {{MESSAGE_ID_KEY, MESSAGE_AUTOMATIC_REFUSED},
-             {VERSION_KEY, std::to_string(before)}});
-    return BOOT_AUTOMATIC_REFUSED;
+    return refused(log, refusal_id(reason),
+                   "the automatic commit of the active tree was refused: "
+                   "active stays as it is; a service whose uid changed, or a "
+                   "driver that needs the new tags, waits for a commit",
+                   before);
 }
 
 }  // namespace

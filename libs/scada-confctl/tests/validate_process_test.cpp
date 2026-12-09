@@ -32,6 +32,8 @@
 #include "scada/confstore/lock.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
+#include "scada/tag/tag_set.h"
+#include "scada/tag/tag_set_json.h"
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -538,33 +540,6 @@ TEST_F(CommitProcess, AGenerationChangedDuringTheQuestionCommitsNothing) {
     EXPECT_TRUE(versions().empty());
 }
 
-// After an update that generates other tags from the same tree (#308,
-// D-271), the active tree is still not committed again by hand: the
-// refusal compares `config_id`, which covers the tree's bytes alone (CS
-// 13), never the tag set a build makes from it. Version 1's stored tag set
-// is changed here as an older build would have left it.
-TEST_F(CommitProcess, TheActiveTreeIsNotCommittedAgainAfterAnUpdate) {
-    const conf::Files files = tree_checked_as("accept", "accept");
-    ASSERT_EQ(stage_and_commit(files, true, "ana"), EXIT_INCOMPLETE) << said();
-    int changed = 0;
-    for (const char* name : {"tag-set.json", "tag-set-names.json"}) {
-        const fs::path stored = store() / "versions" / "1" / name;
-        if (fs::exists(stored)) {
-            std::ofstream(stored, std::ios::app) << " ";
-            ++changed;
-        }
-    }
-    ASSERT_GT(changed, 0) << "no stored tag set in version 1";
-    ASSERT_EQ(stage_and_commit(files, true, "ana: after the update"),
-              EXIT_FAILED)
-        << said();
-    EXPECT_NE(said().find("nothing to commit: the staged tree is the active "
-                          "one"),
-              std::string::npos)
-        << said();
-    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
-}
-
 // A manual commit of the active tree is refused before anything moves
 // (D-210), and the version after it gets the next number and its parent.
 TEST_F(CommitProcess, TheActiveTreeIsNotCommittedAgain) {
@@ -839,6 +814,51 @@ protected:
     }
 
     // The messages logged with `message_id`, after a flush.
+    // Removes from version 1's stored tag set every tag whose name ends
+    // with `suffix`, as a build that did not generate them wrote it;
+    // returns how many.
+    std::size_t drop_stored_tags(std::string_view suffix) {
+        const fs::path path = store() / "versions" / "1" / "tag-set.json";
+        std::string detail;
+        Result<tag::TagSet> set =
+            tag::parse_tag_set_json(tree_text(path), detail);
+        if (!set.ok()) {
+            ADD_FAILURE() << detail;
+            return 0;
+        }
+        const std::size_t before = set.value().tags.size();
+        std::erase_if(set.value().tags, [suffix](const tag::TagDefinition& t) {
+            return t.name.ends_with(suffix);
+        });
+        const Result<std::string> text =
+            tag::write_tag_set_json(set.value(), detail);
+        if (!text.ok()) {
+            ADD_FAILURE() << detail;
+            return 0;
+        }
+        fs::permissions(path, fs::perms::owner_write, fs::perm_options::add);
+        std::ofstream(path, std::ios::trunc | std::ios::binary) << text.value();
+        return before - set.value().tags.size();
+    }
+
+    // How many tags of version `version`'s stored tag set end with
+    // `suffix`.
+    std::size_t stored_tags_ending(int version, std::string_view suffix) {
+        const fs::path path =
+            store() / "versions" / std::to_string(version) / "tag-set.json";
+        std::string detail;
+        const Result<tag::TagSet> set =
+            tag::parse_tag_set_json(tree_text(path), detail);
+        if (!set.ok()) {
+            ADD_FAILURE() << detail;
+            return 0;
+        }
+        return static_cast<std::size_t>(std::ranges::count_if(
+            set.value().tags, [suffix](const tag::TagDefinition& t) {
+                return t.name.ends_with(suffix);
+            }));
+    }
+
     [[nodiscard]] std::vector<std::string> logged_with(
         std::string_view message_id) {
         std::vector<std::string> found;
@@ -1072,6 +1092,79 @@ TEST_F(BootProcess, AChangedFormatCommitsTheActiveTreeAgain) {
     ASSERT_TRUE(entry.has_value());
     EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).origin,
               confstore::Origin::FORMAT);
+}
+
+// An upgrade whose build generates tags the stored tag set lacks (#308,
+// D-271: `regions_refused`) commits the active tree again at the first
+// start, with origin `generated`: no manual edit, which a manual commit
+// could not make (`config_id` covers the tree's bytes alone). Version 1's
+// stored tag set is made as an older build left it.
+TEST_F(BootProcess, AnUpgradeThatAddsGeneratedTagsCommitsTheActiveTreeAgain) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().meta.comment, "generated tags changed");
+    const std::optional<confstore::StartedEntry> entry = started(2);
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).origin,
+              confstore::Origin::GENERATED);
+    EXPECT_GT(stored_tags_ending(2, ".regions_refused"), 0U);
+    EXPECT_EQ(logged_with(MESSAGE_AUTOMATIC_COMMIT).size(), 1U);
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+}
+
+// A start whose build makes the stored tag set again commits nothing, and
+// leaves no `rechecked.tmp/` (D-271).
+TEST_F(BootProcess, AnUnchangedStartCommitsNothing) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    EXPECT_TRUE(logged_with(MESSAGE_AUTOMATIC_COMMIT).empty());
+}
+
+// An active tree this build refuses, with nothing to commit for, is
+// status 4 with the record of D-271, and nothing moves: the update's fault,
+// which a person must look at. Version 1's stored tree is given a key no
+// schema has, as a build with another schema would see it.
+TEST_F(BootProcess, AnActiveTreeThisBuildRefusesIsStatusFour) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    const fs::path system = store() / "versions" / "1" / "tree" / "system.yaml";
+    ASSERT_TRUE(fs::is_regular_file(system));
+    fs::permissions(system, fs::perms::owner_write, fs::perm_options::add);
+    std::ofstream(system, std::ios::app) << "no_such_key: 1\n";
+    EXPECT_EQ(observe(), BOOT_AUTOMATIC_REFUSED);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    EXPECT_EQ(logged_with(MESSAGE_GENERATED_REFUSED).size(), 1U);
+}
+
+// The automatic commit for changed generated tags refused (here stage 7:
+// the driver's checker is gone) is status 4, as the other automatic
+// commits, with a record of its own (D-271).
+TEST_F(BootProcess, ARefusedCommitForGeneratedTagsHasItsOwnRecord) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    ASSERT_GT(drop_stored_tags(".regions_refused"), 0U);
+    fs::remove(context().driver_dir / "scada-drv-modbus");
+    EXPECT_EQ(observe(), BOOT_AUTOMATIC_REFUSED);
+    EXPECT_EQ(versions(), std::vector<std::string>{"1"});
+    EXPECT_EQ(active().number, 1U);
+    EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
+    EXPECT_EQ(logged_with(MESSAGE_GENERATED_REFUSED).size(), 1U);
+    EXPECT_TRUE(logged_with(MESSAGE_AUTOMATIC_REFUSED).empty());
 }
 
 // A refused automatic commit leaves active as it is: exit 4 (13.2), and

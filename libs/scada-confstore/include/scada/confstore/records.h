@@ -172,10 +172,11 @@ struct ApplyRecord {
 // Why a version was committed (13.2): the origin of its `started` entry.
 enum class Origin : std::uint8_t {
     COMMIT,
-    ROLLBACK,  // `rollback_of` names the version restored
-    UID,       // automatic: a service uid changed
-    FORMAT,    // automatic: the expanded format changed
-    INITIAL,   // automatic: the first start
+    ROLLBACK,   // `rollback_of` names the version restored
+    UID,        // automatic: a service uid changed
+    FORMAT,     // automatic: the expanded format changed
+    INITIAL,    // automatic: the first start
+    GENERATED,  // automatic: the generated tags changed (D-271)
 };
 
 // The first entry of a commit in `history`, written before the link moves

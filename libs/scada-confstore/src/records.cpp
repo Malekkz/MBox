@@ -57,12 +57,13 @@ constexpr std::array<std::pair<ApplyState, std::string_view>, 9> STATE_TEXTS = {
      {ApplyState::REVERTING_AT_BOOT, "reverting_at_boot"},
      {ApplyState::SWITCHED_BACK, "switched_back"}}};
 
-constexpr std::array<std::pair<Origin, std::string_view>, 5> ORIGIN_TEXTS = {
+constexpr std::array<std::pair<Origin, std::string_view>, 6> ORIGIN_TEXTS = {
     {{Origin::COMMIT, "commit"},
      {Origin::ROLLBACK, "rollback"},
      {Origin::UID, "uid"},
      {Origin::FORMAT, "format"},
-     {Origin::INITIAL, "initial"}}};
+     {Origin::INITIAL, "initial"},
+     {Origin::GENERATED, "generated"}}};
 
 template <typename Enum, std::size_t N>
 std::string_view text_of(
