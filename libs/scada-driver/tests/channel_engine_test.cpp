@@ -1359,6 +1359,26 @@ TEST(ChannelEngine, AnAbsentAnswerWritesThePointsAbsentNotCommFail) {
     EXPECT_NE(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
 }
 
+TEST(ChannelEngine, AWholeAnswerDeviceInvalidWritesEveryPointBadNotCommFail) {
+    // 2.2, 5.2 row 4, annex A (#364, D-278): a read answered as a whole
+    // that the device cannot serve its values (Modbus exception 04) writes
+    // each point of the request DEVICE_INVALID, BAD without COMM_FAIL, and
+    // counts it in `invalid`; it never demotes. Before the fix nothing was
+    // written and the point kept its GOOD value.
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    rig.bus.set(1, 0, 0, 4);
+    rig.run_until(FAST_PERIOD - MILLISECOND);
+    ASSERT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    const int writes = rig.tags.point(0, 0).writes;
+    rig.bus.fault(1, Fault::DEVICE_INVALID);
+    rig.run_until(3 * FAST_PERIOD - MILLISECOND);
+    EXPECT_EQ(rig.state(0), DeviceStatus::RUNNING);  // an answer
+    EXPECT_GT(rig.tags.point(0, 0).writes, writes);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+    EXPECT_FALSE(rig.tags.has_flag(0, 0, Flag::COMM_FAIL));
+    EXPECT_GT(rig.engine.device_counts(0).invalid, 0U);
+}
+
 TEST(ChannelEngine, OnRtuOverTcpAReadTimeOutNeverClosesTheConnection) {
     // 7.3: no close for read time-outs, the quiet time after each, and the
     // device demoted by its count.

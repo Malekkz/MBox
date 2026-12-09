@@ -1104,6 +1104,9 @@ void ChannelEngine::answered(const Choice& choice,
             cut_chain(device, request.chained);
         } else if (choice.cycle) {
             // A whole poll cycle as a probe (R8): published as a poll.
+            if (decoded.kind == DecodeResult::Kind::DEVICE_INVALID) {
+                request_samples(request, Outcome::DEVICE_INVALID);
+            }
             deliver(choice, std::span(sink_storage_).first(sink_count_));
         }
         return;
@@ -1129,6 +1132,17 @@ void ChannelEngine::answered(const Choice& choice,
         run.rests[choice.request] = RequestRest{};  // its block answers (G8)
         ++run.answers;
     }
+    if (whole_answer(choice, decoded)) {
+        deliver(choice, std::span(sink_storage_).first(sink_count_));
+    }
+}
+
+bool ChannelEngine::whole_answer(const Choice& choice,
+                                 const DecodeResult& decoded) noexcept {
+    const std::uint32_t device = choice.device;
+    DeviceRun& run = devices_[device];
+    const Request& request =
+        channel_->devices[device].plan.requests[choice.request];
     const bool refused = decoded.kind == DecodeResult::Kind::SPLIT;
     if ((refused && !scheduler_.refused(device, choice.request)) ||
         decoded.kind == DecodeResult::Kind::ABSENT) {
@@ -1139,18 +1153,29 @@ void ChannelEngine::answered(const Choice& choice,
             note_event(device, DeviceEvent::POINT_ABSENT, 0,
                        static_cast<std::uint32_t>(request.points.size()), {});
         }
-        sink_count_ = 0;
-        for (const std::uint32_t point : request.points) {
-            if (sink_count_ < sink_storage_.size()) {
-                sink_storage_[sink_count_++] = DeliveredSample{
-                    .point = point,
-                    .sample = RawSample{.outcome = Outcome::ABSENT}};
-            }
-        }
+        request_samples(request, Outcome::ABSENT);
     } else if (refused) {
-        return;  // its split form follows
+        return false;  // its split form follows
+    } else if (decoded.kind == DecodeResult::Kind::DEVICE_INVALID) {
+        // The device answered that it cannot serve the request's values
+        // now (2.2, 5.2 row 4, annex A): every point is written
+        // DEVICE_INVALID, BAD without COMM_FAIL, and counted in `invalid`
+        // (#364, D-278).
+        request_samples(request, Outcome::DEVICE_INVALID);
     }
-    deliver(choice, std::span(sink_storage_).first(sink_count_));
+    return true;
+}
+
+void ChannelEngine::request_samples(const Request& request,
+                                    Outcome outcome) noexcept {
+    // Whatever the protocol put in the sink is replaced.
+    sink_count_ = 0;
+    for (const std::uint32_t point : request.points) {
+        if (sink_count_ < sink_storage_.size()) {
+            sink_storage_[sink_count_++] = DeliveredSample{
+                .point = point, .sample = RawSample{.outcome = outcome}};
+        }
+    }
 }
 
 void ChannelEngine::after_bad_frame(const Request& request, End end) noexcept {

@@ -635,6 +635,40 @@ TEST_F(DriverProcess, ARefusedConnectionIsCommFail) {
     EXPECT_TRUE(stops_cleanly(*driver));
 }
 
+// #364 (D-278): a device that answers every read, as a whole, that it
+// cannot serve its values now (2.2, 5.2 row 4, annex A's exception 04) has
+// its point written BAD without COMM_FAIL, and counted in `invalid`; the
+// answer keeps it RUNNING. Before the fix nothing was written: the point
+// stayed NOT_INIT, and a point read before would have kept its GOOD value.
+TEST_F(DriverProcess, AWholeAnswerDeviceInvalidIsBadWithoutCommFail) {
+    start_tagd({{.name = "line1", .tags = {"d1.v"}}});
+    auto sim =
+        start_sim({"--set", "1", "0", "0", "5", "--device-invalid", "1"});
+    if (!sim.has_value()) {
+        FAIL() << "no simulator";
+    }
+    auto driver = start_driver(
+        joined(tcp_channel("line1", port_of(*sim)), device("d1", 1, "0")));
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    observe();
+    EXPECT_TRUE(eventually(handle("d1.v"), [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags &
+                (SCADA_FLAG_COMM_FAIL | SCADA_FLAG_NOT_INIT)) == 0;
+    })) << driver->err();
+    EXPECT_TRUE(
+        eventually(handle("sys.dev.d1.invalid"), [](const scada_value& value) {
+            return value.quality == SCADA_QUALITY_GOOD && value.value >= 1;
+        }));
+    EXPECT_TRUE(
+        eventually(handle("sys.dev.d1.state"), [](const scada_value& value) {
+            return value.value == 3;  // RUNNING
+        }));
+    EXPECT_TRUE(stops_cleanly(*driver));
+}
+
 // --- 11.1: the system tags --------------------------------------------------
 
 bool good(const scada_value& value) {

@@ -7578,3 +7578,18 @@ Consequences:
 - Tests: `StopStepTest` (10: safe written and hold left alone, every line opened as hold, release, a held output and a limited output skipped and logged, a refused write, a channel that does not open, no channel and a disabled channel, the bound, the load's record and its CASE), test 38's framework rows for the stop step; `StopStepLoad` (8, one per branch of the choice: the active version with no generation, the generation's own version, no file, no match and a refused look with no other version standing in, a damaged and a refused generation file, `current` naming a generation that is gone, another I/O failure of the look (ENOTDIR, REFUSED with no fallback; the C++ review of PR 361), no base directory); `FailSafeLogTest` (4: each journal record logged once, FAILED, lost records once per growth, a disagreement's start and end); `CommandCheck.Check3R22TakesCommandsOnALocalOutputWhoseActionsAreCarried`, `.Check3R22StillRefusesALocalOutputWithRefreshOrNoData`; `StartLog.ALocalOutputIsHeldOnlyForRefreshOrAnActionNotCompiled`.
 - Mutants: 21 changes to the stop step, its choice of file, the journal's log, the defensive close and the R-22 lift; each fails a test. Two survived at first, the not-loaded record at NOTICE and a change to FAILED below ERROR; the test sinks now write each record's level and the tests ask for ERROR.
 - The expanded-file fixture of the load tests now places each authority entry in the tree's file, as `scada-conf` does, so that a tree with outputs can be written.
+
+## D-278: A read answered DEVICE_INVALID as a whole writes its points BAD (#364, part 1)
+
+Date: 2026-12-09
+Phase / issue: 2, #364 (W2, part 1); found by #105's Modbus process tests against scada-modbus-sim (slice e-2a-1)
+Status: accepted by the lead (a defect against DI 2.2 and annex A; no ruling needed)
+
+Context: DI 2.2 gives `decode` the read result `DEVICE_INVALID`, "the device answered that it cannot serve the values now (5.2, 4)", and annex A maps Modbus exception 04 and the codes it does not name to it: "`DEVICE_INVALID`, BAD". The engine built ABSENT samples for a whole-request `ABSENT`, but treated a whole-request `DEVICE_INVALID` as `SAMPLES` with an empty sink: nothing was written. A point read before kept its GOOD value and went STALE at `max_age`; scada-drv-modbus against the simulator's `exception 8` read GOOD with STALE. The framework's row 4 covered only `DEVICE_INVALID` samples that a protocol delivers per point.
+
+Decision:
+- `ChannelEngine::invalid_answer` replaces the sink with one `DEVICE_INVALID` sample per point of the request, as the ABSENT path does, on a poll and on a whole poll cycle read as a probe (published as a poll). Each is BAD with no flags of a mapping (the sample's default mark), without COMM_FAIL, and counted in `sys.dev.<device>.invalid`; the answer is an answer, so nothing is demoted and the device stays RUNNING.
+- Tests: `ChannelEngine.AWholeAnswerDeviceInvalidWritesEveryPointBadNotCommFail` (fails without the fix: no write, the point GOOD, `invalid` 0), on the loopback's new fault `DEVICE_INVALID`; `DriverProcess.AWholeAnswerDeviceInvalidIsBadWithoutCommFail`, on scada-driver-test-sim's new option `--device-invalid UNIT`. The Modbus process tests for exceptions 04 and 08 follow in #105 once this is on main.
+- Part 2, the state `REFUSING` (a full poll period of exception 04, its probes and its recovery through INITIALISING), is the owner's ruling on #364 and comes as DI 0.19 in a separate pull request (person review).
+
+Consequences: a device that reports its values invalid as a whole shows BAD at once instead of a stale GOOD value. No contract text changes: the behaviour is the one DI 2.2 and annex A state.
