@@ -334,6 +334,14 @@ if(SCADA_SANITIZER STREQUAL "")
   endforeach()
   add_dependencies(scada-driver-compile-memory-perf-test scada-drv-modbus
     scada-drv-modbus-counted)
+  # Registered by hand, so each needs its perf share (D-270): share 2, which
+  # builds the memory test already, with the drivers they run.
+  list(TRANSFORM modbus_memory_gates PREPEND "scada-drv-modbus-memory-perf-test."
+    OUTPUT_VARIABLE modbus_memory_gate_tests)
+  scada_perf_share(SHARE 2
+    TARGETS scada-driver-compile-memory-perf-test scada-tagd scada-drv-modbus
+      scada-drv-modbus-counted
+    TESTS ${modbus_memory_gate_tests})
 endif()
 
 # The link test of D-185 (the review of 8a-3, Q5): a driver executable
