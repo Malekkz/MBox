@@ -10,7 +10,10 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/load.h"
 #include "scada/driver/transport.h"
+#include "scada/tag/generation_host.h"
 #include "scada/tag/scada_tag.h"
+
+#include <sys/stat.h>
 
 #include <array>
 #include <cerrno>
@@ -258,6 +261,24 @@ StopStepReport run_stop_step(const Hal& hal, CompiledConfig& config,
     return report;
 }
 
+namespace {
+
+// The link to the current generation in the base directory (TD 3.1).
+constexpr std::string_view CURRENT_LINK = "current";
+
+// True when the base directory has no `current`, the base directory itself
+// missing included: only then is there no generation (13.4).
+bool current_absent(const scada_attach_opts* opts) {
+    const std::string base = opts != nullptr && opts->base_dir != nullptr
+                                 ? std::string(opts->base_dir)
+                                 : std::string(tag::DEFAULT_BASE_DIR);
+    const std::string link = base + "/" + std::string(CURRENT_LINK);
+    struct stat about {};
+    return ::lstat(link.c_str(), &about) != 0 && errno == ENOENT;
+}
+
+}  // namespace
+
 GenerationLook look_at_generation(const scada_attach_opts* opts) noexcept {
     GenerationLook look;
     try {
@@ -268,8 +289,15 @@ GenerationLook look_at_generation(const scada_attach_opts* opts) noexcept {
         const int error = errno;
         if (code != SCADA_OK) {
             if (code == SCADA_E_IO && error == ENOENT) {
-                look.kind = GenerationLook::Kind::NONE;
-                look.reason = "no current generation";
+                if (current_absent(opts)) {
+                    look.kind = GenerationLook::Kind::NONE;
+                    look.reason = "no current generation";
+                } else {
+                    look.kind = GenerationLook::Kind::DAMAGED;
+                    look.reason =
+                        "current names a generation whose "
+                        "directory or header is gone";
+                }
                 return look;
             }
             look.reason = "the look at the current generation failed with " +
@@ -371,6 +399,12 @@ StepLoad stop_step_load(const confstore::Store& store, std::string_view process,
                     StepLoad::Source::GENERATION);
             case GenerationLook::Kind::NONE:
                 return load_active(store, process, hal, zones);
+            case GenerationLook::Kind::DAMAGED: {
+                StepLoad out;
+                out.case_name = "damaged";
+                out.reason = look.reason;
+                return out;
+            }
             case GenerationLook::Kind::REFUSED:
                 break;
         }

@@ -14,9 +14,11 @@
 //     nothing is sent to it;
 //   - an output whose target has `write_limits` (DI 8.9): the budget the
 //     process kept died with it, so a write here could pass the day's
-//     limit. Its safe state after a crash rests on the hardware, as every
-//     local output's does once its line is released (13.4 "Crash safety";
-//     the SCADA review of the 287-d plan, C).
+//     limit. After a crash it keeps the level it had, which may be a
+//     running level, while every other output ends at its safe level on a
+//     controller that keeps a released line's level (13.4). Interim: skip
+//     and log, pending the owner's decision on write limits for local
+//     outputs (the SCADA reviews of the 287-d plan, C, and of PR 361).
 //
 // Main thread of the step's own process; allocates; not real-time.
 
@@ -71,6 +73,8 @@ struct GenerationLook {
     enum class Kind : std::uint8_t {
         FOUND,    // a generation runs: `config_hash` is its, lower-case hex
         NONE,     // no generation: no base directory or no `current`
+        DAMAGED,  // `current` is there, but the generation it names, or its
+                  // header, is not (ENOENT with `current` present)
         REFUSED,  // any other failure of the look: `reason` says which
     };
     Kind kind = Kind::REFUSED;
@@ -78,9 +82,12 @@ struct GenerationLook {
     std::string reason;
 };
 
-// Looks at the current generation as an observer (TD 11.4): ENOENT from
-// `scada_tag_observe_opts` is NONE; any other failure is REFUSED, a
-// generation not running (EAGAIN), retiring, refused permissions or
+// Looks at the current generation as an observer (TD 11.4). ENOENT from
+// `scada_tag_observe_opts` is NONE only when `current` itself is absent
+// from the base directory (lstat; TD 3.1), and DAMAGED when it is there:
+// the tag library answers ENOENT for a generation directory or header that
+// is gone too (the SCADA review of PR 361). Any other failure is REFUSED,
+// a generation not running (EAGAIN), retiring, refused permissions or
 // layout included. `opts` as for `scada_tag_observe_opts` (tests); null:
 // the defaults.
 [[nodiscard]] GenerationLook look_at_generation(

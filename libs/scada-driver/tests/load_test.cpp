@@ -44,6 +44,7 @@
 #include <vector>
 
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace scada::driver {
@@ -1389,6 +1390,29 @@ TEST_F(StopStepLoad, ADamagedOrRefusedGenerationFileLoadsNothing) {
     const StepLoad refused = load_for(found(HASH_2));
     EXPECT_EQ(refused.source, StepLoad::Source::NOTHING);
     EXPECT_EQ(refused.case_name, "refused");
+}
+
+// `current` is there but names a generation that is gone: the tag library
+// answers ENOENT as for no generation, and the step must not take it for
+// one (the SCADA review of PR 361). It loads nothing, case `damaged`.
+TEST_F(StopStepLoad, ACurrentNamingAGoneGenerationIsDamagedNotNoGeneration) {
+    add_version(1, ID_A, HASH_1, expanded_text(io_tree(), ID_A, HASH_1));
+    set_active(1);
+    const fs::path base = root() / "shm";
+    fs::create_directory(base);
+    // The base directory's owner and mode, as scada-tagd makes it (TD 3.1).
+    ASSERT_EQ(::chmod(base.c_str(), 02750), 0);
+    fs::create_symlink("gen-7", base / "current");
+    const std::string base_text = base.string();
+    const scada_attach_opts opts{.base_dir = base_text.c_str(),
+                                 .retain_dir = nullptr,
+                                 .tagd_uid = static_cast<int64_t>(::getuid())};
+    const GenerationLook look = detail::look_at_generation(&opts);
+    ASSERT_EQ(look.kind, GenerationLook::Kind::DAMAGED) << look.reason;
+    const StepLoad loaded = load_for(look);
+    EXPECT_EQ(loaded.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(loaded.case_name, "damaged");
+    EXPECT_EQ(loaded.config, nullptr);
 }
 
 // No base directory: no generation (ENOENT), so the active version.
