@@ -641,6 +641,162 @@ TEST(Failure, ADeviceWithItsCheckPendingIsNotEligibleForTheRun) {
     EXPECT_TRUE(tracked.read_timed_out(SECOND_DEVICE, SECOND).lost);
 }
 
+// --- REFUSING (3.5, 7.4; DI 0.19, the owner's ruling on #364, D-278) ----
+
+// A device with a full poll period of 2 s, as the engine gives it, and
+// `grace_ns` of startup_grace.
+FailureTracker::Device refusing_device(std::int64_t grace_ns = 0) {
+    return {.unit_id = 1,
+            .rules = rules(3, grace_ns),
+            .full_period_ns = 2 * SECOND};
+}
+
+TEST(Refusing, AFullPeriodOfRefusalsMakesTheDeviceRefusing) {
+    FailureTracker tracked = tracker({refusing_device()});
+    EXPECT_FALSE(tracked.refused_service(FIRST, SECOND));
+    EXPECT_FALSE(tracked.refused_service(FIRST, 2 * SECOND));
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::INITIALISING);
+    EXPECT_TRUE(tracked.refused_service(FIRST, 3 * SECOND));  // 2 s since
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::REFUSING);
+    EXPECT_FALSE(tracked.polled(FIRST));
+    EXPECT_TRUE(tracked.probes_for_unit(FIRST));
+    EXPECT_EQ(tracked.probe_due_ns(FIRST), 13 * SECOND);  // `backoff` 10 s
+    EXPECT_EQ(tracked.failures(FIRST), 0U);
+}
+
+TEST(Refusing, AnyOtherEndOfARequestStartsThePeriodAgain) {
+    // "Every request of a full poll period": an answer that is not a
+    // refusal, or a failure, ends the run.
+    for (const RequestEnd end : {RequestEnd::ANSWERED, RequestEnd::FAILED}) {
+        FailureTracker tracked = tracker({refusing_device()});
+        (void)tracked.refused_service(FIRST, SECOND);
+        (void)tracked.request_ended(FIRST, end, 2 * SECOND);
+        EXPECT_FALSE(tracked.refused_service(FIRST, 3 * SECOND));
+        EXPECT_FALSE(tracked.refused_service(FIRST, 4 * SECOND));
+        EXPECT_NE(tracked.state(FIRST), DeviceStatus::REFUSING);
+        EXPECT_TRUE(tracked.refused_service(FIRST, 5 * SECOND));
+    }
+}
+
+TEST(Refusing, BusyLeavesThePeriodRunning) {
+    FailureTracker busy = tracker({refusing_device()});
+    (void)busy.refused_service(FIRST, SECOND);
+    (void)busy.request_ended(FIRST, RequestEnd::NOT_COUNTED, 2 * SECOND);
+    EXPECT_TRUE(busy.refused_service(FIRST, 3 * SECOND));
+}
+
+TEST(Refusing, RefusalsWithinTheGraceDoNotStartThePeriod) {
+    FailureTracker tracked = tracker({refusing_device(5 * SECOND)});
+    EXPECT_FALSE(tracked.refused_service(FIRST, SECOND));
+    EXPECT_FALSE(tracked.refused_service(FIRST, 4 * SECOND));
+    EXPECT_FALSE(tracked.refused_service(FIRST, 5 * SECOND));  // starts here
+    EXPECT_FALSE(tracked.refused_service(FIRST, 6 * SECOND));
+    EXPECT_TRUE(tracked.refused_service(FIRST, 7 * SECOND));
+}
+
+TEST(Refusing, AProbeThatIsNotARefusalRecoversThroughInitialising) {
+    FailureTracker tracked = tracker({refusing_device()});
+    (void)tracked.refused_service(FIRST, SECOND);
+    ASSERT_TRUE(tracked.refused_service(FIRST, 3 * SECOND));
+    const std::uint64_t epoch = tracked.epoch(FIRST);
+    tracked.probe_ended(FIRST, true, 13 * SECOND, true);  // refused again
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::REFUSING);
+    EXPECT_EQ(tracked.probe_due_ns(FIRST), 33 * SECOND);  // doubled to 20 s
+    tracked.probe_ended(FIRST, false, 33 * SECOND);       // no answer
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::REFUSING);
+    EXPECT_EQ(tracked.probe_due_ns(FIRST), 68 * SECOND);  // 35 s, the max
+    EXPECT_EQ(tracked.epoch(FIRST), epoch);
+    tracked.probe_ended(FIRST, true, 68 * SECOND);  // a valid answer
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::INITIALISING);
+    EXPECT_TRUE(tracked.polled(FIRST));
+    // RUNNING by a poll that answers, never straight from REFUSING.
+    (void)tracked.request_ended(FIRST, RequestEnd::ANSWERED, 69 * SECOND);
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::RUNNING);
+    // A full period of refusals after that makes it REFUSING again.
+    (void)tracked.refused_service(FIRST, 70 * SECOND);
+    EXPECT_TRUE(tracked.refused_service(FIRST, 72 * SECOND));
+}
+
+TEST(Refusing, ARecoveredDeviceWithIdentityChecksItFirst) {
+    FailureTracker::Device device = refusing_device();
+    device.identify = true;
+    FailureTracker tracked = tracker({device});
+    tracked.identity_passed(FIRST);
+    (void)tracked.refused_service(FIRST, SECOND);
+    ASSERT_TRUE(tracked.refused_service(FIRST, 3 * SECOND));
+    EXPECT_FALSE(tracked.identity_pending(FIRST));
+    tracked.probe_ended(FIRST, true, 13 * SECOND);
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::INITIALISING);
+    EXPECT_TRUE(tracked.identity_pending(FIRST));
+    (void)tracked.request_ended(FIRST, RequestEnd::ANSWERED, 14 * SECOND);
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::INITIALISING);  // M4
+}
+
+TEST(Refusing, ARefusalOnTheIdentityReadKeepsTheCheckPending) {
+    // "Identity not yet read" (the owner's ruling): no RUNNING, no
+    // MISMATCH; a full period of them makes the device REFUSING.
+    FailureTracker::Device device = refusing_device();
+    device.identify = true;
+    FailureTracker tracked = tracker({device});
+    EXPECT_FALSE(tracked.refused_service(FIRST, SECOND));
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::INITIALISING);
+    EXPECT_TRUE(tracked.identity_pending(FIRST));
+    EXPECT_TRUE(tracked.refused_service(FIRST, 3 * SECOND));
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::REFUSING);
+}
+
+TEST(Refusing, ADemotedDeviceWhoseProbeIsRefusedIsInitialising) {
+    // The owner's ruling on #364: a refusal is an answer, so the probe
+    // recovers the device to INITIALISING; the full-period rule decides
+    // afterwards.
+    FailureTracker tracked = tracker({refusing_device()});
+    fail(tracked, FIRST, 3, SECOND);
+    ASSERT_EQ(tracked.state(FIRST), DeviceStatus::DEMOTED);
+    tracked.probe_ended(FIRST, true, 11 * SECOND, true);
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::INITIALISING);
+    (void)tracked.refused_service(FIRST, 12 * SECOND);
+    EXPECT_TRUE(tracked.refused_service(FIRST, 14 * SECOND));
+}
+
+TEST(Refusing, ARecoveryByARefusedProbeIsNotServedUntilAnAnswer) {
+    // 11.3, D-278: the engine logs "recovered" only once served.
+    FailureTracker::Device device = refusing_device();
+    device.rules.demote_after = 1;
+    FailureTracker tracked = tracker({device});
+    EXPECT_TRUE(tracked.served(FIRST));
+    (void)tracked.request_ended(FIRST, RequestEnd::FAILED, 5 * SECOND);
+    ASSERT_EQ(tracked.state(FIRST), DeviceStatus::DEMOTED);
+    tracked.probe_ended(FIRST, true, 20 * SECOND, true);
+    ASSERT_EQ(tracked.state(FIRST), DeviceStatus::INITIALISING);
+    EXPECT_FALSE(tracked.served(FIRST));
+    (void)tracked.refused_service(FIRST, 21 * SECOND);
+    EXPECT_FALSE(tracked.served(FIRST));
+    (void)tracked.request_ended(FIRST, RequestEnd::ANSWERED, 22 * SECOND);
+    EXPECT_TRUE(tracked.served(FIRST));
+}
+
+TEST(Refusing, RefusingIsKeptAcrossALostConnection) {
+    FailureTracker tracked = tracker({refusing_device()});
+    (void)tracked.refused_service(FIRST, SECOND);
+    ASSERT_TRUE(tracked.refused_service(FIRST, 3 * SECOND));
+    tracked.lost();
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::CONNECTING);
+    tracked.connected(4 * SECOND);
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::REFUSING);
+    EXPECT_TRUE(tracked.probes_for_unit(FIRST));
+}
+
+TEST(Refusing, NoFullPeriodNeverRefusing) {
+    // A device without a full poll period (no poll group) never becomes
+    // REFUSING by its period.
+    FailureTracker tracked =
+        tracker({{.unit_id = 1, .rules = rules(), .has_poll_group = false}});
+    for (std::int64_t at = 1; at <= 100; ++at) {
+        EXPECT_FALSE(tracked.refused_service(FIRST, at * SECOND));
+    }
+    EXPECT_NE(tracked.state(FIRST), DeviceStatus::REFUSING);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace

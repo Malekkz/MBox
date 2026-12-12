@@ -7,6 +7,7 @@
 #include "scada/driver/connections.h"
 #include "scada/driver/driver.h"
 #include "scada/driver/exchange.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/identity.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
@@ -139,11 +140,12 @@ constexpr std::string_view USAGE =
     "         | [--source S]...\n"
     "         ( --channel NAME (tcp HOST PORT | serial PATH BAUD)\n"
     "               [--connect-timeout-ms N] [--reconnect-ms MIN MAX]\n"
+    "               [--groups-at-most-ms N]\n"
     "               [--max-pending-writes N]\n"
     "               [--disabled] [--hang | --spin | --hang-after N]\n"
     "           ( --device NAME UNIT [--timeout-ms N] [--retries N] "
     "[--disabled]\n"
-    "             [--write-interval-ms N]\n"
+    "             [--write-interval-ms N] [--backoff-ms MIN MAX]\n"
     "             ( --point NAME FIRST GROUP [--max-age-ms N]\n"
     "                 [--bit N NAME]... [--tag-false]\n"
     "                 [--substitute RAW VALUE] )...\n"
@@ -657,6 +659,18 @@ private:
         if (arg == "--connect-timeout-ms") {
             return millis(channel.connection.connect_timeout_ns);
         }
+        if (arg == "--groups-at-most-ms") {
+            // Every poll group's period capped: a full poll period (DI 7.4)
+            // short enough for a process test.
+            std::int64_t most_ns = 0;
+            if (!millis(most_ns)) {
+                return false;
+            }
+            for (CompiledPollGroup& group : channel.poll_groups) {
+                group.period_ns = std::min(group.period_ns, most_ns);
+            }
+            return true;
+        }
         if (arg == "--reconnect-ms") {
             const bool valid = millis(channel.connection.reconnect_min_ns) &&
                                millis(channel.connection.reconnect_max_ns);
@@ -708,18 +722,35 @@ private:
         return device_option(arg, channel.devices.back());
     }
 
-    bool device_option(std::string_view arg, CompiledDevice& device) {
+    // The failure rules of a device (7.4): `--timeout-ms`, `--retries` and
+    // `--backoff-ms`; nullopt for another option.
+    std::optional<bool> failure_option(std::string_view arg,
+                                       FailureRules& rules) {
         if (arg == "--timeout-ms") {
-            const bool valid = millis(device.failure.timeout_ns);
-            device.failure.write_timeout_ns = device.failure.timeout_ns;
+            const bool valid = millis(rules.timeout_ns);
+            rules.write_timeout_ns = rules.timeout_ns;
             return valid;
+        }
+        if (arg == "--retries") {
+            return take(rules.retries, MAX_RETRIES);
+        }
+        if (arg == "--backoff-ms") {
+            // `backoff` and `backoff_max`: probes soon enough for a process
+            // test to see several.
+            return millis(rules.backoff_ns) && millis(rules.backoff_max_ns) &&
+                   rules.backoff_max_ns >= rules.backoff_ns;
+        }
+        return std::nullopt;
+    }
+
+    bool device_option(std::string_view arg, CompiledDevice& device) {
+        if (const std::optional<bool> valid =
+                failure_option(arg, device.failure)) {
+            return *valid;
         }
         if (arg == "--disabled") {
             device.enabled = false;  // its tags get the writes of 9.1 only
             return true;
-        }
-        if (arg == "--retries") {
-            return take(device.failure.retries, MAX_RETRIES);
         }
         if (arg == "--write-interval-ms") {
             // The device's `min_write_interval` (6.4): a list waits between

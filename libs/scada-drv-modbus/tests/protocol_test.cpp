@@ -392,6 +392,8 @@ void expect_exception(Exchange& exchange, const ExceptionCase& one) {
     // The code itself, on every result: 04 and an unnamed code both give
     // DEVICE_INVALID and stay apart only by it.
     EXPECT_EQ(result.raw, one.code) << one.code;
+    // 04 alone refuses service (2.2, DI 0.19; D-278).
+    EXPECT_EQ(driver::refuses_service(result), one.code == 0x04) << one.code;
     EXPECT_TRUE(exchange.samples().empty());
 }
 

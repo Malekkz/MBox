@@ -389,6 +389,9 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
             return DecodeResult{.kind = Kind::BUSY};
         case AnswerStatus::DEVICE_INVALID:
             return DecodeResult{.kind = Kind::DEVICE_INVALID};
+        case AnswerStatus::REFUSES_SERVICE:
+            return DecodeResult{.kind = Kind::DEVICE_INVALID,
+                                .reason = REFUSES_SERVICE};
         case AnswerStatus::ABSENT:
             return DecodeResult{.kind = Kind::ABSENT};
         case AnswerStatus::UNREACHABLE:

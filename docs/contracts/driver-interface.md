@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.18 |
+| Contract version | 0.19 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -142,7 +142,11 @@ struct DecodeResult {
                   // already delivered for it are dropped, not written
   };
   Kind kind = Kind::BROKEN;
-  std::uint16_t reason = 0;          // a reason of 8.8, for REFUSED
+  std::uint16_t reason = 0;          // a reason of 8.8, for REFUSED; for
+                                     // a read's whole-answer
+                                     // DEVICE_INVALID, REJECTED_MODE marks
+                                     // an answer that refuses service (3.5,
+                                     // 7.4), any other value none
   std::uint16_t raw = 0;             // the protocol's code, for REFUSED
 };
 
@@ -585,7 +589,7 @@ Published as `sys.dev.<device>.state` (INT64):
 | 3 | `RUNNING` | Polled | From samples (5) |
 | 4 | `DEMOTED` | Failures reached `demote_after` (7.4) | BAD, COMM_FAIL |
 | 5 | `MISMATCH` | Identity check failed with `on_mismatch: refuse` (3.6) | BAD, no COMM_FAIL; writes refused |
-| 6 | `REFUSING` | Answers on an open connection that refuse service: a server function off, a device not started (annex A: exception 04 on every request of a full poll period). A gateway with no route to its unit is `COMM_FAIL` and demotes that unit (annex A) | BAD, no COMM_FAIL |
+| 6 | `REFUSING` | Answers on an open connection that refuse service (a whole-answer `DEVICE_INVALID` marked `REJECTED_MODE`, 2.2): a server function off, a device not started (annex A: exception 04 on every request of a full poll period: the longest period of the channel's poll groups, not of the device's own points, as for the restart grace). Probed at `backoff`; recovers through `INITIALISING` (7.4). A gateway with no route to its unit is `COMM_FAIL` and demotes that unit (annex A) | BAD, no COMM_FAIL |
 
 Only the framework changes the state; the worker publishes it in the tag
 and in an atomic the command thread reads (2.4). A refused TCP connection
@@ -603,6 +607,9 @@ connections too, and its tags must keep COMM_FAIL.
   (BOOL), and on a mismatch with `refuse` sets `MISMATCH`.
 - A `pattern` is the pattern form of CS (linear matching time, no general
   regular expression): the text compared comes from the device.
+- An answer to an identity read that refuses service (2.2) is no verdict:
+  the identity is not read yet, the device stays `INITIALISING` and is not
+  `MISMATCH`. Such answers count toward `REFUSING` as any other (7.4).
 - `MISMATCH` is left by a reload of the device or a later check that
   matches. A device in `MISMATCH` answers every write REJECTED with
   `CONFIG_MISMATCH` and is read only for its identity points, at
@@ -1158,6 +1165,22 @@ were ruled by the product owner on 2026-11-23 (R-15, R-17).
   most one probe in flight per channel, with the device's timeout but at
   most 1 s, so that 200 dead devices behind one gateway at night do not
   starve the live ones (CS may lower the bound).
+- **Refusal of service.** An answer that refuses service (2.2) is no
+  failure and empties the unit's count, but it makes no device `RUNNING`.
+  When every request of a device that ends in a full poll period (the
+  longest period of its channel's poll groups), after `startup_grace`,
+  ends in such an answer, the device is `REFUSING`: tags BAD without
+  COMM_FAIL; no polls; one probe every `backoff`, doubling to
+  `backoff_max`, within the probe budget, as a demoted device. Any other
+  answer (`ABSENT` and an unmarked `DEVICE_INVALID` included), or a
+  failure, starts the period again; busy leaves it. Only marked answers
+  count: an unmarked `DEVICE_INVALID` never makes a device `REFUSING`.
+- A probe of a refusing device answered by anything but a refusal recovers
+  it to `INITIALISING` (identity check, `startup_grace`), then `RUNNING`;
+  never straight to `RUNNING`. A full poll period of refusals after that
+  makes it `REFUSING` again. A probe of a demoted device answered with a
+  refusal recovers it to `INITIALISING` too: the device is alive. A lost
+  connection keeps a device `REFUSING`.
 
 Phase 2.
 
@@ -1220,7 +1243,7 @@ sent to the device. Every check runs for every source.
 | 5 | Source against mode (reference 8.1, below) | Command | NOT_AUTHORISED |
 | 6 | For AUTO, on an output whose area is `local_blocks_auto` (CS 7.1): the area's local-panel input (`authority.local_panel.input`, CS 7.1: the digital input of the physical local/remote switch, reference 8.3) reads GOOD and not active. While it is active, and while it is not GOOD (fail closed, ruling R-16), AUTO is refused | Command | NOT_AUTHORISED, `LOCAL_AUTHORITY` |
 | 7 | Selection rules (8.6) | Command | REJECTED, `NOT_SELECTED`, `ALREADY_SELECTED`, `SELECTION_MISMATCH`, `SELECTED` |
-| 8 | Device state (3.5): `DISABLED`, `MISMATCH`, `DEMOTED`, `REFUSING`, and `INITIALISING` before its identity check has passed (R-12; a `READ_NOW` on a demoted device is a probe instead, 8.14) | Command | REJECTED, `CONFIG_MISMATCH` (disabled, mismatch) or `DEVICE_UNAVAILABLE` (demoted, refusing, initialising) |
+| 8 | Device state (3.5): `DISABLED`, `MISMATCH`, `DEMOTED`, `REFUSING`, and `INITIALISING` before its identity check has passed (R-12; a `READ_NOW` on a demoted or refusing device is a probe instead, 8.14) | Command | REJECTED, `CONFIG_MISMATCH` (disabled, mismatch) or `DEVICE_UNAVAILABLE` (demoted, refusing, initialising) |
 | 9 | Write rate limits (8.9) | Command | REJECTED, `RATE_LIMITED` |
 | 10 | The order queue to the worker has room | Command | REJECTED, `BUSY` |
 | 11 | When the worker starts the order: the connection is up; `expiry_mono_ns` checked on the worker's clock right before the first byte (TD 9.2); for AUTO, check 6 again right before the first byte, never between the steps of a list (R-21) | Worker | REJECTED, `COMM_FAIL` (nothing sent); EXPIRED; NOT_AUTHORISED, `LOCAL_AUTHORITY` (nothing sent) |
@@ -1878,10 +1901,11 @@ device answered (outcomes `VALUE`, `NO_VALUE`, `ABSENT`, `DEVICE_INVALID`;
 the tag says which), TIMEOUT when it was `COMM_FAIL`. It needs no mode check
 and no selection; it is a request and needs its event record (TD 9.3).
 
-On a demoted device (R-12), a `READ_NOW` of a point outside every
-`side_effect`, `exclusive` and `no_read` range is sent at once as a probe,
-with the probe's timeout (7.4): a valid answer recovers the device to
-`INITIALISING`, so that an operator who restored a device need not wait up
+On a demoted or refusing device (R-12; 0.19), a `READ_NOW` of a point
+outside every `side_effect`, `exclusive` and `no_read` range is sent at
+once as a probe, with the probe's timeout (7.4): a valid answer recovers
+the device to `INITIALISING` (for a refusing device, an answer that is not
+a refusal), so that an operator who restored a device need not wait up
 to `backoff_max`. At most one such probe per device in 10 s; a further one
 is refused `BUSY`.
 Phase 2.
@@ -2114,8 +2138,9 @@ log at configure), counts per exception code (the log).
   no system call; it is the only logging path of every other thread, and it
   is allowed in `SCADA_RT` functions of a real-time thread.
 - Each record has a fixed `MESSAGE_ID`, a level and named fields: device
-  demoted, recovered, connection lost, connection refused, connection closed
-  by the driver, identity mismatch, point absent (summary per connection),
+  demoted, recovered, device refusing service (WARNING, on entering
+  `REFUSING`), serving again (NOTICE, on leaving it), connection lost,
+  connection refused, connection closed by the driver, identity mismatch, point absent (summary per connection),
   decoded text over the device's bound (once per device, 5.1),
   stall (with the channel, surviving the restart in the log), deadline
   overrun, reload refused, configuration loaded, output held (one per
@@ -2136,6 +2161,12 @@ log at configure), counts per exception code (the log).
   the last record: NOW, RISES, COUNT, the KIND, INDEX and ERRNO of the
   latest rise's refusal, and its REGION and PROCESS where the driver can
   name them; TD 2.2, D-271).
+- Device demoted, recovered, refusing service and serving again are each
+  logged once per episode, so that neither a reconnect nor a refused probe
+  repeats one (7.4; 0.19). A demoted device whose probe is answered with a
+  refusal of service leaves `DEMOTED` without "recovered": that record
+  comes with its first answer that is no refusal. If it enters `REFUSING`
+  first, "refusing service" alone ends the demoted episode.
 - Rate limit, the pattern of TD 10.1: the first record at once, then at
   most one summary per 10 s with a count, per `MESSAGE_ID` and device. A
   device that flaps every back-off period writes two records per period at
@@ -3012,6 +3043,7 @@ match, so these are no longer differences from the reference in force.
 | 0.16 | 2026-12-08 | Issue #287, slice 287-b2 (D-265), approved by the product owner on 2026-12-08 (#287; the committee's option (a)). 13.3: a new allowed call of the scan thread, a `write` of 8 bytes to the command thread's eventfd, at most one per cycle and only when the cycle posted an outcome; `EAGAIN` is not retried; the `read` of the order eventfd is one per channel per cycle. 13.2: a local write whose result is UNKNOWN answers TIMEOUT `NO_RESPONSE`, and its target's tag goes BAD with COMM_FAIL keeping its last value until a later write settles it. **Migration:** none. It only adds an allowed call and a result rule; no key, default, interface or earlier result changes. 0.15 is #105's (W1). |
 | 0.17 | 2026-12-08 | Issue #308 (D-271), ruled by the product owner on 2026-12-08 ([#308](https://github.com/Malekkz/MBox/issues/308#issuecomment-7522489381)): a refused region counts as down, and each process publishes its refusal state as a system tag and logs when it rises. 11.1: an 8th process signal, `regions_refused` (UINT64), `refused_now` of TD 2.2, written when it changes and read at every heartbeat. 11.3: the record "regions refused" when it rises. Configuration schemas contract 0.21 generates the tag. **Migration:** a driver of this version refuses a tag set without the tag, as for any missing system tag of 11.1 (D-146). At the first start after the upgrade, `scada-conf --observe` commits the active configuration again with the new tags (CS 0.21, 13 step 3, origin `generated`). The drivers start once its generation change is applied, with no manual step. |
 | 0.18 | 2026-12-09 | The superseding limit (8.13.2, 8.13.3): an accepted request ends control lost and holds it off for the longer of `after` and the owner's `heartbeat_timeout_ms`, or until rule 1 or 2 stops holding; then control lost may start again with no newer accepted request. Before, the hold lasted until rule 1 or 2 stopped holding, so one stale AUTO request from a dead controller held the fail-safe action off indefinitely (the SCADA review of the 287-c2 plan). Ruled by the product owner on 2026-12-09 (#287; D-276). **Migration:** no key, default, code or `config_hash` changes. A local output whose controller stays down after an accepted request goes to its `on_control_loss` action once the hold has passed: at most the owner's heartbeat timeout (500 ms by default for a real-time process) after the request when `after` is shorter. `libscada-driver`'s fail-safe table takes the timeout from the host's `scada_proc_status` read, 3 s when it is not known. No remote output acts on control loss before phase 6. |
+| 0.19 | 2026-12-12 | Ruled by the product owner on 2026-12-12 (#364 part 2; D-278). 2.2: `reason` `REJECTED_MODE` on a read's whole-answer `DEVICE_INVALID` marks an answer that refuses service; only marked answers count toward `REFUSING`; Modbus marks exception 04 only (annex A). 3.5 and 7.4: a full poll period of refusals after `startup_grace` makes a device `REFUSING`; it is probed at `backoff` within the probe budget, as a demoted device; the first answer that is not a refusal recovers it to `INITIALISING` (identity check, `startup_grace`), never straight to `RUNNING`; a demoted device whose probe is refused recovers to `INITIALISING`; a lost connection keeps `REFUSING`. 3.6: a refusal on an identity read is no verdict, no `MISMATCH`. 8.2 check 8 and 8.14: a `READ_NOW` on a refusing device is a probe; every other command to it stays REJECTED `DEVICE_UNAVAILABLE`, and fail-safe writes stay PENDING (8.13). 11.3: the records "device refusing service" (WARNING, `driver-device-refusing`) and "device serving again" (NOTICE, `driver-device-serving`), once per episode as the demoted and recovered pair; a demoted device recovered by a refused probe logs "recovered" only at its first answer that is no refusal, and none if it becomes `REFUSING` first. **Migration:** none: no key, default, code or `config_hash` changes. A protocol that set `reason` on a read's `DEVICE_INVALID` must leave it 0 unless the answer refuses service; no protocol in the tree did. A device that refuses service for a full poll period, which before stayed `RUNNING` with BAD points, is now `REFUSING`, with the same tag qualities, and is probed instead of polled. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |
@@ -3059,7 +3091,7 @@ tables, even where a device mirrors one table in another.
 | 01 illegal function | `ABSENT` for the request's points | REJECTED, `NOT_SUPPORTED` | No |
 | 02 illegal address | On a merged read, the split form once (6.3); points refused again `ABSENT` | REJECTED, `INVALID_VALUE` | No |
 | 03 illegal value | `ABSENT` (a read that splits an aligned value) | REJECTED, `INVALID_VALUE` | No |
-| 04 server failure | `DEVICE_INVALID`, BAD; if every request of a full poll period after `startup_grace` gets it, the device is `REFUSING` | REJECTED, `REJECTED_MODE` | No |
+| 04 server failure | `DEVICE_INVALID` marked a refusal of service (2.2), BAD; if every request of a full poll period after `startup_grace` gets it, the device is `REFUSING` (7.4) | REJECTED, `REJECTED_MODE` | No |
 | 06 busy | No sample; the next poll reads again | REJECTED, `BUSY` | No |
 | 0A gateway path unavailable | `COMM_FAIL` for that unit only | REJECTED, `COMM_FAIL` (not forwarded) | Yes, that unit |
 | 0B gateway target failed to respond | `COMM_FAIL` for that unit only | TIMEOUT, `NO_RESPONSE` (forwarded: executed or not is unknown; no close; R-19) | Yes, that unit |
@@ -3067,7 +3099,7 @@ tables, even where a device mirrors one table in another.
 | Timeout, broken frame | `COMM_FAIL` | TIMEOUT, `NO_RESPONSE` (after send; 7.3) | Yes |
 
 The decode result of each answer on a read (2.2): 01 and 03 `ABSENT`; 02
-`SPLIT`; 04 `DEVICE_INVALID`; 06 `BUSY`; 0A `UNREACHABLE`; 0B
+`SPLIT`; 04 `DEVICE_INVALID` with `reason` `REJECTED_MODE`; 06 `BUSY`; 0A `UNREACHABLE`; 0B
 `TARGET_SILENT`; other codes `DEVICE_INVALID`; on a write, `REFUSED` with
 the reason of the table, or `BUSY`, `UNREACHABLE` (0A) and `TARGET_SILENT`
 (0B).

@@ -162,6 +162,30 @@ void demote(Rig& rig) {
     rig.host.epochs[0] = rig.engine.failures().epoch(0);
 }
 
+// Makes device 0 REFUSING: unit 1 refuses service for a full period of
+// the slow group (10 s).
+void refuse(Rig& rig) {
+    rig.bus.fault(1, SimBus::Fault::REFUSES_SERVICE);
+    rig.run_for(11 * SECOND);
+    ASSERT_EQ(rig.engine.failures().state(0), DeviceStatus::REFUSING);
+    rig.host.epochs[0] = rig.engine.failures().epoch(0);
+}
+
+TEST(EngineReadNow, AReadNowOfARefusingDeviceIsAProbeAtOnce) {
+    // The owner's ruling on #364 (DI 0.19, D-278): a READ_NOW may probe a
+    // refusing device at once, as a demoted one; an answer with values
+    // recovers it to INITIALISING.
+    Rig rig(channel_of(1));
+    rig.start();
+    refuse(rig);
+    rig.bus.fault(1, SimBus::Fault::NONE);
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    EXPECT_NE(rig.engine.failures().state(0), DeviceStatus::REFUSING);
+}
+
 TEST(EngineReadNow, AReadNowReadsItsPointOnceAndIsAnsweredOk) {
     Rig rig(channel_of(1));
     rig.start();

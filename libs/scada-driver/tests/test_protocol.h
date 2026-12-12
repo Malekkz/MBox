@@ -60,6 +60,9 @@ enum class AnswerStatus : std::uint8_t {
     // of 5.2; DI conformance tests 4 and 19, D-236).
     NO_VALUE = 8,
     VALUES_INVALID = 9,
+    // The device refuses service (2.2: DEVICE_INVALID marked
+    // REFUSES_SERVICE, as Modbus exception 04; DI 0.19, D-278).
+    REFUSES_SERVICE = 10,
 };
 
 // The binding of a device: its unit id, and its decoded-text bound (2.8;

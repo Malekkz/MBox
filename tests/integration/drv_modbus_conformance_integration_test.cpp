@@ -33,6 +33,7 @@ namespace {
 constexpr std::int64_t CONNECTING = 1;
 constexpr std::int64_t RUNNING = 3;
 constexpr std::int64_t DEMOTED = 4;
+constexpr std::int64_t REFUSING = 6;
 // What the simulator holds at unit 2, holding register 1.
 constexpr std::int64_t UNIT_2_VALUE = 7;
 
@@ -429,8 +430,8 @@ TEST_F(ModbusConformance, IllegalFunctionAndIllegalValueAreAbsent) {
 
 // Exception 04 (server failure) on every read: DEVICE_INVALID, BAD without
 // COMM_FAIL, the device's other unit read as before; once the fault is
-// cleared the point reads GOOD again (annex A; #364 part 1, D-278). The
-// device's REFUSING after a full poll period of 04 is #364's part 2.
+// cleared the point reads GOOD again (annex A; #364 part 1, D-278), well
+// within the full poll period (10 s) that would make the device REFUSING.
 TEST_F(ModbusConformance, AServerFailureIsInvalidWithoutCommFail) {
     ASSERT_TRUE(
         run([](std::uint16_t port) { return two_units(port, FAILS_FAST); }));
@@ -439,11 +440,39 @@ TEST_F(ModbusConformance, AServerFailureIsInvalidWithoutCommFail) {
     EXPECT_TRUE(bad_with("d1.p", SCADA_FLAG_LOCAL_TIME, SIM_VALUE));
     EXPECT_TRUE(reaches("sys.dev.d1.last_status", 4));
     EXPECT_TRUE(counts("sys.dev.d1.invalid", 1));
-    // Not demoted, as for 08; REFUSING after a full poll period is #364's
-    // part 2.
+    // Not demoted, as for 08, and not yet REFUSING: that takes a full poll
+    // period (the next test).
     EXPECT_EQ(as_int(read(handle("sys.dev.d1.state"))), RUNNING);
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     ASSERT_EQ(sim("clear gw 1"), "ok");
+    EXPECT_TRUE(good("d1.p", SIM_VALUE));
+    EXPECT_TRUE(stops());
+}
+
+// DI 3.5, 7.4 (0.19; the owner's ruling on #364, D-278): exception 04 on
+// every read for a full poll period (one group of 200 ms here) makes d1
+// REFUSING, its point BAD without COMM_FAIL, while d2 reads on; once the
+// fault is cleared a probe recovers d1 through INITIALISING to RUNNING.
+TEST_F(ModbusConformance, AFullPeriodOfServerFailuresIsRefusing) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        std::string text = two_units(port, FAILS_FAST);
+        const std::string reconnect = "reconnect: { min: 100ms, max: 400ms }";
+        text.replace(text.find(reconnect), reconnect.size(),
+                     reconnect +
+                         ", poll_groups: { fast: { period: 200ms, "
+                         "priority: 1 } }");
+        return text;
+    }));
+    EXPECT_TRUE(good("d1.p", SIM_VALUE));
+    ASSERT_EQ(sim("fault gw 1 exception 4"), "ok");
+    EXPECT_TRUE(reaches("sys.dev.d1.state", REFUSING));
+    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) == 0;
+    }));
+    EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
+    ASSERT_EQ(sim("clear gw 1"), "ok");
+    EXPECT_TRUE(reaches("sys.dev.d1.state", RUNNING));
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
     EXPECT_TRUE(stops());
 }

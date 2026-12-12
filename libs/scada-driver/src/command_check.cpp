@@ -4,6 +4,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/identity.h"
+#include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/selection.h"
 #include "scada/driver/tag_value.h"
@@ -22,6 +23,10 @@
 namespace scada::driver {
 
 namespace {
+
+static_assert(REFUSES_SERVICE ==
+                  static_cast<std::uint16_t>(Reason::REJECTED_MODE),
+              "2.2's refusal of service is the 8.8 reason REJECTED_MODE");
 
 constexpr std::uint32_t RAW_MAX = 0xFFFF;
 constexpr int REASON_SHIFT = 16;
@@ -335,11 +340,13 @@ std::optional<Answer> refused_by_state(DeviceStatus state,
         case DeviceStatus::MISMATCH:
             return rejected(Reason::CONFIG_MISMATCH);
         case DeviceStatus::DEMOTED:
+        case DeviceStatus::REFUSING:
             if (read_now) {
-                return std::nullopt;  // a probe instead (8.14)
+                // A probe instead (8.14); for REFUSING, the owner's ruling
+                // on #364 (DI 0.19, D-278).
+                return std::nullopt;
             }
             return rejected(Reason::DEVICE_UNAVAILABLE);
-        case DeviceStatus::REFUSING:
         case DeviceStatus::INITIALISING:
             return rejected(Reason::DEVICE_UNAVAILABLE);
         case DeviceStatus::CONNECTING:

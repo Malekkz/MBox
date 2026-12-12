@@ -79,9 +79,25 @@ struct DecodeResult {
                          // already delivered for it are dropped, not written
     };
     Kind kind = Kind::BROKEN;
-    std::uint16_t reason = 0;  // a reason of 8.8, for REFUSED
-    std::uint16_t raw = 0;     // the protocol's code, for REFUSED
+    // A reason of 8.8, for REFUSED. On a read's DEVICE_INVALID,
+    // REFUSES_SERVICE marks that the device refuses service (a server
+    // function off, a device not started; Modbus exception 04): only such
+    // answers make a device REFUSING (3.5, 7.4; DI 0.19, D-278).
+    std::uint16_t reason = 0;
+    std::uint16_t raw = 0;  // the protocol's code
 };
+
+// The 8.8 reason REJECTED_MODE, as a read's DEVICE_INVALID carries it when
+// the device refuses service (2.2; D-278).
+inline constexpr std::uint16_t REFUSES_SERVICE = 23;
+
+// True when `decoded` is a read's whole answer that the device refuses
+// service (2.2): DEVICE_INVALID marked REFUSES_SERVICE.
+[[nodiscard]] constexpr bool refuses_service(
+    const DecodeResult& decoded) noexcept {
+    return decoded.kind == DecodeResult::Kind::DEVICE_INVALID &&
+           decoded.reason == REFUSES_SERVICE;
+}
 
 // Static facts of a device (2.8). Each has a default, so a protocol sets
 // only what applies.

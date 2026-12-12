@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -89,6 +90,27 @@ AnswerStatus data_status(SimBus::Fault fault) noexcept {
     return AnswerStatus::OK;
 }
 
+// The status of a read answered as a whole on `fault`, with no data;
+// none when the fault does not answer so.
+std::optional<AnswerStatus> whole_status(SimBus::Fault fault) {
+    switch (fault) {
+        case SimBus::Fault::ABSENT:
+            return AnswerStatus::ABSENT;
+        case SimBus::Fault::DEVICE_INVALID:
+            return AnswerStatus::DEVICE_INVALID;
+        case SimBus::Fault::REFUSES_SERVICE:
+            return AnswerStatus::REFUSES_SERVICE;
+        case SimBus::Fault::BUSY:
+            return AnswerStatus::BUSY;
+        case SimBus::Fault::UNREACHABLE:
+            return AnswerStatus::UNREACHABLE;
+        case SimBus::Fault::TARGET_SILENT:
+            return AnswerStatus::TARGET_SILENT;
+        default:
+            return std::nullopt;
+    }
+}
+
 }  // namespace
 
 std::vector<std::byte> SimBus::answer(std::span<const std::byte> request,
@@ -139,20 +161,8 @@ std::vector<std::byte> SimBus::answer(std::span<const std::byte> request,
         append(out, 0, 2);
         return out;
     }
-    if (now_fault == Fault::BUSY || now_fault == Fault::UNREACHABLE ||
-        now_fault == Fault::ABSENT || now_fault == Fault::TARGET_SILENT ||
-        now_fault == Fault::DEVICE_INVALID) {
-        AnswerStatus status = AnswerStatus::ABSENT;
-        if (now_fault == Fault::DEVICE_INVALID) {
-            status = AnswerStatus::DEVICE_INVALID;
-        } else if (now_fault == Fault::BUSY) {
-            status = AnswerStatus::BUSY;
-        } else if (now_fault == Fault::UNREACHABLE) {
-            status = AnswerStatus::UNREACHABLE;
-        } else if (now_fault == Fault::TARGET_SILENT) {
-            status = AnswerStatus::TARGET_SILENT;
-        }
-        append(out, static_cast<std::uint8_t>(status), 1);
+    if (const std::optional<AnswerStatus> status = whole_status(now_fault)) {
+        append(out, static_cast<std::uint8_t>(*status), 1);
         append(out, 0, 2);
         return out;
     }
@@ -226,6 +236,7 @@ std::vector<std::byte> SimBus::answer_write(std::span<const std::byte> request,
         case Fault::NO_VALUE:
         case Fault::VALUES_INVALID:
         case Fault::DEVICE_INVALID:
+        case Fault::REFUSES_SERVICE:
             break;
     }
     std::vector<std::byte> out;
