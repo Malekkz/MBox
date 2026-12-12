@@ -2,7 +2,7 @@
 
 Each test of driver interface section 15 (DI 15), with the tests that run it
 for the Modbus TCP driver against `scada-modbus-sim`, as of the index's date
-(2026-12-09; issue #105, slice e-2a-1). DI 15 asks each phase 2 driver to
+(2026-12-12; issue #105, slices e-2a-1 and e-2a-2a). DI 15 asks each phase 2 driver to
 pass the tests against its simulator; a test that does not depend on the
 protocol is run by the framework with its test protocol, and its row here
 points to `libs/scada-driver/conformance.md` (#104). Keep it current: a pull
@@ -20,7 +20,7 @@ Status, as in the framework's index:
 - **elsewhere**: another issue, slice or phase owns the test.
 
 Unit tests are in `libs/scada-drv-modbus/tests`. Process tests are the
-suites `ModbusConformance` and `ModbusProcess` of
+suites `ModbusConformance`, `ModbusScheduling` and `ModbusProcess` of
 `scada-drv-modbus-process-integration-test` in `tests/integration` (one
 CTest test per suite), which run `scada-drv-modbus` against `scada-tagd`
 and `scada-modbus-sim`, driven through the simulator's control socket.
@@ -32,24 +32,24 @@ write tests are slice f's. Modbus RTU framing is #106's (D-244).
 |----|--------|-------|----------------|
 | 1 | elsewhere | | The thread check is the framework's test protocol's (#104). |
 | 2 | elsewhere | | The stall watch is the framework's (#104). |
-| 3 | elsewhere | `ModbusAlloc.ConfigureAndPlanOfTheLargestDeviceTakeNoLargeHeapBlock` checks configure and plan, not the worker | The engine's worker half is #104's. A count of Modbus `encode`, `frame_state` and `decode` on a worker thread is #105, slice e-2a-2. |
+| 3 | elsewhere | `ModbusAlloc.ConfigureAndPlanOfTheLargestDeviceTakeNoLargeHeapBlock` checks configure and plan, not the worker | The engine's worker half is #104's. A count of Modbus `encode`, `frame_state` and `decode` on a worker thread is #105, slice e-2a-2b. |
 | 4 | partial | `Decode.EachExceptionCodeIsTheDecodeResultOfAnnexA`; `ModbusConformance.IllegalFunctionAndIllegalValueAreAbsent`, `.ABusyAnswerNeverDemotes`, `.AGatewayWithoutARouteDemotesThatUnitOnly`, `.ASilentUnitIsDemotedProbedAtItsBackOffAndRecovers`, `.AServerFailureIsInvalidWithoutCommFail`, `.AnotherExceptionCodeIsInvalidAndCounted` | Each answer of annex A to its outcome: 01 and 03 `ABSENT`, 04 and the other codes `DEVICE_INVALID` (BAD, no COMM_FAIL; D-278), 06 no sample, 0A and 0B and a time-out `COMM_FAIL` that counts. Not yet: 04's `REFUSING` after a full poll period (#364, part 2). The outcomes themselves are #104's. |
 | 5 | covered | `Golden.TheBytesOfEveryModbusVectorDecodeToItsRawValue`; `Decode.RegisterValuesInEachOrder`, `.BitsFieldsAndBytesOfARegister`, `.CoilsAreBitsLeastSignificantFirst`, `.PartsAreJoinedMostSignificantFirst` | The bytes half of the shared golden vectors (`libs/scada-driver/tests/golden/driver-vectors.txt`, D-243); the processing half is the framework's (#104). |
 | 6 | elsewhere | | Sample processing (#104). |
 | 7 | elsewhere | | Sample processing (#104). The Modbus time types are `Decode.AnEpochInItsResolution` and the tests after it. |
 | 8 | elsewhere | | Companions in the framework's plan (#104); a Modbus value of several registers is atomic (`Parts.PartsThatOneRequestCannotReadAreCF650`). |
 | 9 | elsewhere | | The scheduler (#104). |
-| 10 | elsewhere | `Plan.AdjacentRegistersAreOneRequestAndTablesAreNeverMerged`, `.AGapIsNotBridgedUnlessTheDeviceAnswersIt`, `.AnotherUnitIdOfAPointIsARequestOfItsOwn` plan the requests | The requests on the wire against the simulator, and the ranges, are #105, slice e-2a-2. |
+| 10 | partial | `ModbusScheduling.AdjacentRegistersAreOneRequestOnTheWire`, `.NoReadAndExclusiveRangesAreHonouredOnTheWire`; `Plan.AdjacentRegistersAreOneRequestAndTablesAreNeverMerged`, `.AGapIsNotBridgedUnlessTheDeviceAnswersIt`, `.AnotherUnitIdOfAPointIsARequestOfItsOwn` | On the wire: eight adjacent registers in one request at every poll; a `no_read` range never read, even where a gap would be bridged; an `exclusive` range read alone. `side_effect` is test 14's row. Not yet on the wire: an `atomic` range (#105, slice e-2a-2b); the plan never splits one (`Configure.AnAtomicRangeLargerThanARequestIsCF650`). |
 | 11 | covered | `ModbusConformance.AnIllegalAddressSplitsAMergedReadOnce`; `Decode.EachExceptionCodeIsTheDecodeResultOfAnnexA` (02 is `SPLIT`) | The merged read of three registers is sent once; the device's missing register is `ABSENT`. |
-| 12 | elsewhere | | Pacing against the simulator is #105, slice e-2a-2. |
-| 13 | elsewhere | | Keep-alive against the simulator is #105, slice e-2a-2. |
-| 14 | elsewhere | | `side_effect` ranges against the simulator are #105, slice e-2a-2. |
-| 15 | partial | `ModbusConformance.ASilentUnitIsDemotedProbedAtItsBackOffAndRecovers`, `.TimeOutsWithinTheStartupGraceDoNotCount` | Demotion after `demote_after`, probes at least `backoff` apart, recovery, and `startup_grace`. Not yet: devices sharing a unit id share their count (#105, slice e-2a-2). |
-| 16 | partial | `ModbusConformance.ALostConnectionFailsEveryDeviceAndARefusedOneIsConnecting` | A lost connection, then refused connections (`CONNECTING`, COMM_FAIL, `refused_connects`), then a reconnect. Not yet: the back-off reset after the first valid answer, on the wire (#105, slice e-2a-2); the engine's test is #104's. |
+| 12 | partial | `ModbusScheduling.NoTwoRequestsToADeviceAreCloserThanItsInterval` | A device's `min_request_interval` between every two requests on the wire (the simulator's times, 10 ms allowed for delivery jitter). Not yet: write spacing (#105, slice f); a live device's period with dead devices on the channel (#105, slice e-2a-2b). |
+| 13 | covered | `ModbusScheduling.AnIdleDeviceGetsAKeepAliveOutsideItsSideEffectRange` | Polled every 10 s with `keepalive: 1s`: the requests between the polls never read the `side_effect` range. |
+| 14 | partial | `ModbusScheduling.ALostSideEffectReadIsNeverReadAgainOnItsConnection`, `.AnIdleDeviceGetsAKeepAliveOutsideItsSideEffectRange` | A lost read of the range closes the connection with no second read on it (7.3), and the keep-alive never reads it. Not yet: "read once per poll" (no test counts the range's reads in a poll period), the probe, the identity check and `READ_NOW` (#105, slice e-2a-2b, with test 39). |
+| 15 | partial | `ModbusConformance.ASilentUnitIsDemotedProbedAtItsBackOffAndRecovers`, `.TimeOutsWithinTheStartupGraceDoNotCount` | Demotion after `demote_after`, probes at least `backoff` apart, recovery, and `startup_grace`. Not yet: devices sharing a unit id share their count (#105, slice e-2a-2b). |
+| 16 | partial | `ModbusConformance.ALostConnectionFailsEveryDeviceAndARefusedOneIsConnecting` | A lost connection, then refused connections (`CONNECTING`, COMM_FAIL, `refused_connects`), then a reconnect. Not yet: the back-off reset after the first valid answer, on the wire (#105, slice e-2a-2b); the engine's test is #104's. |
 | 17 | elsewhere | | `max_age` (#104). |
 | 18 | elsewhere | | The identity check (#104); a Modbus identity point is an ordinary point. |
-| 19 | partial | `ModbusConformance.AGatewayWithoutARouteDemotesThatUnitOnly`, `.ABusyAnswerNeverDemotes` | Exceptions 0A and 0B demote that unit only and keep the connection; busy never demotes. Not yet: a sentinel-only answer and cached values with a health rule (#105, slice e-2a-2). |
-| 20 | elsewhere | | A restart indication against the simulator's `restart` is #105, slice e-2a-2. |
+| 19 | partial | `ModbusConformance.AGatewayWithoutARouteDemotesThatUnitOnly`, `.ABusyAnswerNeverDemotes` | Exceptions 0A and 0B demote that unit only and keep the connection; busy never demotes. Not yet: a sentinel-only answer and cached values with a health rule (#105, slice e-2a-2b). |
+| 20 | elsewhere | | A restart indication against the simulator's `restart` is #105, slice e-2a-2b. |
 | 21 | elsewhere | `ModbusProcess.ACommandToAModbusOutputIsRefusedUntilTheWriteSlice` shows check 3's hold | The checks of 8.2 with Modbus writes are #105, slice f. |
 | 22 | elsewhere | | Selections with Modbus writes: #105, slice f. |
 | 23 | elsewhere | | Expiry with Modbus writes: #105, slice f. |
@@ -64,11 +64,11 @@ write tests are slice f's. Modbus RTU framing is #106's (D-244).
 | 32 | covered | `Configure.*`, `Types.*`, `Parts.*`, `Strings.*`, `DoublePoint.*`, `Writes.*` | Each refusal with its CS code, file and line; `Corpus.EveryPinnedModbusFileCompiles` compiles the corpus's Modbus files. |
 | 33 | partial | `fuzz:frame_fuzz`, `fuzz:decode_fuzz`, `fuzz:configure_fuzz` | Modbus TCP's `frame_state`, `decode` and `configure`. Modbus RTU's are #106's; the expanded file's loader is #104's. |
 | 34 | elsewhere | | The system tags (#104). |
-| 35 | elsewhere | | One dead unit of N = 5 and N = 20 against the simulator is #105, slice e-2a-2 (N = 2 is in test 15's row). |
+| 35 | elsewhere | | One dead unit of N = 5 and N = 20 against the simulator is #105, slice e-2a-2b (N = 2 is in test 15's row). |
 | 36 | elsewhere | | A write time-out's reconnect: #105, slice f. |
 | 37 | elsewhere | | Fail-safe of `scada-io` (#104, #287); the remote half is phase 5. |
 | 38 | elsewhere | | Local outputs of `scada-io` (#104, #287). |
-| 39 | elsewhere | | `READ_NOW` against the simulator is #105, slice e-2a-2. |
+| 39 | elsewhere | | `READ_NOW` against the simulator is #105, slice e-2a-2b. |
 | 40 | elsewhere | | `keep_last` (#104). |
 | 41 | elsewhere | | An order across a reconnect: #105, slice f. |
 | 42 | elsewhere | | `rtu_over_tcp` framing (#106). |

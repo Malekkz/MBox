@@ -36,12 +36,15 @@ constexpr std::int64_t DEMOTED = 4;
 // What the simulator holds at unit 2, holding register 1.
 constexpr std::int64_t UNIT_2_VALUE = 7;
 
-// A point `name` on `table` at `reg`, in the 200 ms poll group; a
-// register gets type uint16.
-std::string point(std::string_view name, std::string_view table, int reg) {
+// A point `name` on `table` at `reg`, in poll group `group` (the 200 ms
+// `fast` by default); a register gets type uint16.
+std::string point(std::string_view name, std::string_view table, int reg,
+                  std::string_view group = "fast") {
     std::string text = "          - { name: ";
     text += name;
-    text += ", poll_group: fast, address: { table: ";
+    text += ", poll_group: ";
+    text += group;
+    text += ", address: { table: ";
     text += table;
     text += ", register: ";
     text += std::to_string(reg);
@@ -110,9 +113,10 @@ std::int64_t as_int(const scada_value& value) {
 }
 
 // One `request` line of the simulator: its time (ns, CLOCK_MONOTONIC),
-// unit, function, address and quantity.
+// connection (client), unit, function, address and quantity.
 struct Request {
     std::int64_t time_ns = 0;
+    int client = 0;
     int unit = 0;
     int function = 0;
     int address = 0;
@@ -127,9 +131,8 @@ std::vector<Request> requests_in(const std::string& out) {
         std::istringstream words(line);
         std::string kind;
         std::string name;
-        std::string client;
         Request request;
-        if (words >> kind >> request.time_ns >> name >> client >>
+        if (words >> kind >> request.time_ns >> name >> request.client >>
                 request.unit >> request.function >> request.address >>
                 request.quantity &&
             kind == "request") {
@@ -436,6 +439,9 @@ TEST_F(ModbusConformance, AServerFailureIsInvalidWithoutCommFail) {
     EXPECT_TRUE(bad_with("d1.p", SCADA_FLAG_LOCAL_TIME, SIM_VALUE));
     EXPECT_TRUE(reaches("sys.dev.d1.last_status", 4));
     EXPECT_TRUE(counts("sys.dev.d1.invalid", 1));
+    // Not demoted, as for 08; REFUSING after a full poll period is #364's
+    // part 2.
+    EXPECT_EQ(as_int(read(handle("sys.dev.d1.state"))), RUNNING);
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     ASSERT_EQ(sim("clear gw 1"), "ok");
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
@@ -517,8 +523,12 @@ TEST_F(ModbusConformance, ASilentUnitIsDemotedProbedAtItsBackOffAndRecovers) {
 }
 
 // Test 15: time-outs within startup_grace do not count. A unit silent from
-// the start, with a grace of 10 s, times out several times and is still
-// INITIALISING, not demoted; it is demoted only after the grace.
+// the start, with a grace of 15 s, times out several times and is still
+// INITIALISING, not demoted; it is demoted only after the grace. Three
+// time-outs of 200 ms on the 200 ms group, and the counter's publication
+// (at most once a second), take about 2 s: the read of the state has about
+// 13 s of margin before the grace ends, for a loaded machine (the review of
+// PR 370; 10 s left about 8 s).
 TEST_F(ModbusConformance, TimeOutsWithinTheStartupGraceDoNotCount) {
     constexpr std::int64_t INITIALISING = 2;
     ASSERT_TRUE(run(
@@ -527,7 +537,7 @@ TEST_F(ModbusConformance, TimeOutsWithinTheStartupGraceDoNotCount) {
                 port, {device("d1", 1, FAILS_FAST, {point("p", "holding", 1)}),
                        device("d2", 2,
                               std::string(FAILS_FAST) +
-                                  "        startup_grace: 10s\n",
+                                  "        startup_grace: 15s\n",
                               {point("p", "holding", 1)})});
         },
         "fault gw 2 silent\n"));
@@ -560,6 +570,271 @@ TEST_F(ModbusConformance,
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(counts("sys.drv.c1.connects", 2));
     EXPECT_TRUE(stops());
+}
+
+// --- Scheduling on the wire (DI 15 tests 10, 12 to 14) ---------------------
+
+// The suite of the plan's and the scheduler's tests against the simulator:
+// a CTest test of its own (slice e-2a-2).
+class ModbusScheduling : public ModbusConformance {};
+
+// True when `request`, a read of `table`'s function, covers any register of
+// `first` to `last`.
+bool covers(const Request& request, int first, int last) {
+    return request.address <= last &&
+           request.address + request.quantity - 1 >= first;
+}
+
+// The requests to `unit` in `out` that cover any of `first` to `last`.
+std::vector<Request> covering(const std::string& out, int unit, int first,
+                              int last) {
+    std::vector<Request> found = requests_to(out, unit);
+    std::erase_if(found, [first, last](const Request& request) {
+        return !covers(request, first, last);
+    });
+    return found;
+}
+
+// Each request to `unit` in `out`, as "address+quantity", for a message.
+std::string shapes(const std::string& out, int unit) {
+    std::string text;
+    for (const Request& request : requests_to(out, unit)) {
+        text += std::to_string(request.address) + "+" +
+                std::to_string(request.quantity) + " ";
+    }
+    return text;
+}
+
+// At least `least` requests to `unit` in `out`, every two at least
+// `gap_ns` apart.
+::testing::AssertionResult spaced_at_least(const std::string& out, int unit,
+                                           std::size_t least,
+                                           std::int64_t gap_ns) {
+    const std::vector<Request> requests = requests_to(out, unit);
+    if (requests.size() < least) {
+        return ::testing::AssertionFailure()
+               << requests.size() << " requests, under " << least;
+    }
+    for (std::size_t i = 1; i < requests.size(); ++i) {
+        if (requests[i].time_ns - requests[i - 1].time_ns < gap_ns) {
+            return ::testing::AssertionFailure()
+                   << "requests " << i - 1 << " and " << i << " "
+                   << requests[i].time_ns - requests[i - 1].time_ns
+                   << " ns apart";
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The requests to `unit` in `out` after its first poll and before its next,
+// a poll of `period_ns` later: from 500 ms after the first request to 1 s
+// before the next poll.
+std::vector<Request> between_polls(const std::string& out, int unit,
+                                   std::int64_t period_ns) {
+    constexpr std::int64_t AFTER_POLL_NS = 500'000'000;
+    constexpr std::int64_t BEFORE_NEXT_NS = 1'000'000'000;
+    std::vector<Request> requests = requests_to(out, unit);
+    if (requests.empty()) {
+        return requests;
+    }
+    const std::int64_t first = requests.front().time_ns;
+    std::erase_if(requests, [first, period_ns](const Request& request) {
+        return request.time_ns <= first + AFTER_POLL_NS ||
+               request.time_ns >= first + period_ns - BEFORE_NEXT_NS;
+    });
+    return requests;
+}
+
+// On the first connection of `unit` in `out`, the last request covers
+// `first` to `last` (a lost read that was not tried again before the
+// close), and the range is read again on a later connection.
+::testing::AssertionResult lost_read_not_tried_again(const std::string& out,
+                                                     int unit, int first,
+                                                     int last) {
+    std::vector<Request> requests = requests_to(out, unit);
+    if (requests.empty()) {
+        return ::testing::AssertionFailure() << "no request";
+    }
+    const int first_client = requests.front().client;
+    const auto on_first = [first_client](const Request& request) {
+        return request.client == first_client;
+    };
+    const auto last_on_first =
+        std::find_if(requests.rbegin(), requests.rend(), on_first);
+    if (!covers(*last_on_first, first, last)) {
+        return ::testing::AssertionFailure()
+               << "the first connection's last request is "
+               << last_on_first->address << "+" << last_on_first->quantity;
+    }
+    std::erase_if(requests, on_first);
+    if (std::ranges::none_of(requests, [first, last](const Request& request) {
+            return covers(request, first, last);
+        })) {
+        return ::testing::AssertionFailure()
+               << "the range was not read after the reconnect";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// Test 10: eight adjacent holding registers of one poll group are one
+// request on the wire, at every poll: the simulator sees only reads of
+// address 1, quantity 8.
+TEST_F(ModbusScheduling, AdjacentRegistersAreOneRequestOnTheWire) {
+    constexpr int UNIT = 3;
+    constexpr int FIRST = 1;
+    constexpr int COUNT = 8;
+    ASSERT_TRUE(run(
+        [](std::uint16_t port) {
+            return tree(
+                port,
+                {device(
+                    "d3", UNIT, "",
+                    {point("r1", "holding", 1), point("r2", "holding", 2),
+                     point("r3", "holding", 3), point("r4", "holding", 4),
+                     point("r5", "holding", 5), point("r6", "holding", 6),
+                     point("r7", "holding", 7), point("r8", "holding", 8)})});
+        },
+        "device gw 3\nset gw 3 holding 1 1 2 3 4 5 6 7 8\n",
+        {"d3.r1", "d3.r2", "d3.r3", "d3.r4", "d3.r5", "d3.r6", "d3.r7",
+         "d3.r8"}));
+    EXPECT_TRUE(good("d3.r8", COUNT));
+    EXPECT_TRUE(counts("sys.dev.d3.requests", 5));
+    EXPECT_TRUE(stops());
+    const std::vector<Request> requests = requests_to(sim_out(), UNIT);
+    EXPECT_GE(requests.size(), 5U);
+    EXPECT_TRUE(std::ranges::all_of(requests, [](const Request& request) {
+        return request.function == 3 && request.address == FIRST &&
+               request.quantity == COUNT;
+    })) << shapes(sim_out(), UNIT);
+}
+
+// Test 10, the ranges: the device answers zeros for unmapped registers and
+// the plan may bridge a gap of 4, but holding 3 and 4 are `no_read` and are
+// never read, inside a block or alone; holding 10 and 11 are `exclusive`
+// and are read alone, never merged with 9 or 12 beside them.
+TEST_F(ModbusScheduling, NoReadAndExclusiveRangesAreHonouredOnTheWire) {
+    constexpr int UNIT = 4;
+    ASSERT_TRUE(run(
+        [](std::uint16_t port) {
+            return tree(
+                port,
+                {device("d4", UNIT,
+                        "        read: { max_gap: 4, gap_policy: reads_zero, "
+                        "ranges: [ { kind: no_read, table: holding, first: 3, "
+                        "last: 4 }, { kind: exclusive, table: holding, "
+                        "first: 10, last: 11 } ] }\n",
+                        {point("a1", "holding", 1), point("a2", "holding", 2),
+                         point("a5", "holding", 5), point("a6", "holding", 6),
+                         point("b9", "holding", 9), point("b10", "holding", 10),
+                         point("b11", "holding", 11),
+                         point("b12", "holding", 12)})});
+        },
+        "device gw 4 gap zero\nset gw 4 holding 1 1 2\nset gw 4 holding 5 5 6\n"
+        "set gw 4 holding 9 9 10 11 12\n",
+        {"d4.a1", "d4.a2", "d4.a5", "d4.a6", "d4.b9", "d4.b10", "d4.b11",
+         "d4.b12"}));
+    EXPECT_TRUE(good("d4.a6", 6));
+    EXPECT_TRUE(good("d4.b10", 10));
+    EXPECT_TRUE(good("d4.b12", 12));
+    EXPECT_TRUE(counts("sys.dev.d4.requests", 8));
+    EXPECT_TRUE(stops());
+    const std::string out = sim_out();
+    EXPECT_TRUE(covering(out, UNIT, 3, 4).empty()) << shapes(out, UNIT);
+    const std::vector<Request> exclusive = covering(out, UNIT, 10, 11);
+    EXPECT_FALSE(exclusive.empty());
+    EXPECT_TRUE(std::ranges::all_of(exclusive, [](const Request& request) {
+        return request.address == 10 && request.quantity == 2;
+    })) << shapes(out, UNIT);
+}
+
+// Test 12: a device's `min_request_interval` of 300 ms keeps every two of
+// its requests at least that far apart, though its two tables make two
+// requests per 200 ms poll. The times are the simulator's, taken when a
+// request's last byte was read, so a gap differs from the driver's by the
+// two requests' delivery delays; 10 ms is allowed for that (299.7 ms seen
+// for a 300 ms interval). Pacing that failed would show gaps near 0 or the
+// poll's 200 ms.
+TEST_F(ModbusScheduling, NoTwoRequestsToADeviceAreCloserThanItsInterval) {
+    constexpr int UNIT = 3;
+    constexpr std::int64_t INTERVAL_NS = 300'000'000;
+    constexpr std::int64_t DELIVERY_JITTER_NS = 10'000'000;
+    ASSERT_TRUE(run(
+        [](std::uint16_t port) {
+            return tree(
+                port,
+                {device("d3", UNIT, "        min_request_interval: 300ms\n",
+                        {point("h", "holding", 1), point("i", "input", 1)})});
+        },
+        "device gw 3\nset gw 3 holding 1 4\nset gw 3 input 1 5\n",
+        {"d3.h", "d3.i"}));
+    EXPECT_TRUE(good("d3.i", 5));
+    EXPECT_TRUE(counts("sys.dev.d3.requests", 8));
+    EXPECT_TRUE(stops());
+    EXPECT_TRUE(
+        spaced_at_least(sim_out(), UNIT, 8, INTERVAL_NS - DELIVERY_JITTER_NS));
+}
+
+// Test 13: an idle device gets a keep-alive outside every side-effect
+// range. Its points are polled every 10 s; with `keepalive: 1s` requests
+// come between the polls, and none of those reads holding 1, the device's
+// `side_effect` range.
+TEST_F(ModbusScheduling, AnIdleDeviceGetsAKeepAliveOutsideItsSideEffectRange) {
+    constexpr int UNIT = 3;
+    constexpr std::int64_t SLOW_PERIOD_NS = 10'000'000'000;
+    ASSERT_TRUE(run(
+        [](std::uint16_t port) {
+            return tree(
+                port, {device("d3", UNIT,
+                              "        keepalive: 1s\n"
+                              "        read: { ranges: [ { kind: side_effect, "
+                              "table: holding, first: 1, last: 1 } ] }\n",
+                              {point("s", "holding", 1, "slow"),
+                               point("q", "holding", 5, "slow")})});
+        },
+        "device gw 3\nset gw 3 holding 1 4\nset gw 3 holding 5 6\n",
+        {"d3.s", "d3.q"}));
+    EXPECT_TRUE(good("d3.q", 6));
+    // The first poll, then at least two keep-alives before the next poll.
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return between_polls(std::string(out), UNIT, SLOW_PERIOD_NS).size() >=
+               2;
+    }));
+    EXPECT_TRUE(stops());
+    const std::vector<Request> between =
+        between_polls(sim_out(), UNIT, SLOW_PERIOD_NS);
+    EXPECT_GE(between.size(), 2U);
+    EXPECT_TRUE(std::ranges::none_of(between, [](const Request& request) {
+        return covers(request, 1, 1);
+    })) << shapes(sim_out(), UNIT);
+}
+
+// Test 14: a read of a `side_effect` range whose answer is lost is never
+// read again on its connection: on TCP the time-out closes the connection
+// at once (7.3), and the next read of the range comes on a new one.
+TEST_F(ModbusScheduling, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {
+    constexpr int UNIT = 3;
+    ASSERT_TRUE(run(
+        [](std::uint16_t port) {
+            return tree(
+                port,
+                {device("d3", UNIT,
+                        std::string(FAILS_FAST) +
+                            "        read: { ranges: [ { kind: "
+                            "side_effect, table: holding, first: 1, "
+                            "last: 1 } ] }\n",
+                        {point("s", "holding", 1), point("q", "holding", 2)})});
+        },
+        "device gw 3\nset gw 3 holding 1 4 7\nrange gw 3 side_effect holding 1 "
+        "1\n",
+        {"d3.s", "d3.q"}));
+    EXPECT_TRUE(good("d3.q", 7));
+    ASSERT_EQ(sim("fault gw 3 silent addresses 1 1 times 1"), "ok");
+    // The lost read closed the connection; a second one reads again.
+    EXPECT_TRUE(counts("sys.drv.c1.connects", 2));
+    EXPECT_TRUE(good("d3.q", 7));
+    EXPECT_TRUE(stops());
+    EXPECT_TRUE(lost_read_not_tried_again(sim_out(), UNIT, 1, 1))
+        << shapes(sim_out(), UNIT);
 }
 
 }  // namespace
