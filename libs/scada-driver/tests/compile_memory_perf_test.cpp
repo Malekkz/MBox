@@ -2475,19 +2475,22 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
 // under the deployed environment holds the later changes to the earlier
 // ones instead of to the first. VmPeak, the main catch of a leak: its
 // highest over changes `settle` + 1 to the last at most its highest over
-// changes 1 to `settle`, exactly. The heap: the pinned trim moves the break
-// with the last free block at the top, by up to 56 KiB on scada-drv-test
-// from change to change, so its lowest over the later changes is held to
-// its highest over the earlier ones, exactly: a leak fails it once it lifts
-// the floor above that ceiling. VmHWM within 1 MiB of change 1.
+// changes 1 to `settle` plus `peak_allowance_kib`. The heap: the pinned trim
+// moves the break with the last free block at the top, by up to 56 KiB on
+// scada-drv-test from change to change, so its lowest over the later changes is
+// held to its highest over the earlier ones, exactly: a leak fails it once it
+// lifts the floor above that ceiling. VmHWM within 1 MiB of change 1.
 enum class SettledPeak : std::uint8_t {
     HELD,     // VmPeak of the later changes at most the earlier ones'
     NOT_HELD  // only the heap and VmHWM (the worst tree; D-282)
 };
 
+// `peak_allowance_kib`: how far the later changes' VmPeak may rise above
+// the earlier changes' highest (the owner's 16 KiB for the converting tree:
+// a late page or few on ARM64, D-282).
 ::testing::AssertionResult settled_after(const ChangesFigures& figures,
-                                         std::size_t settle,
-                                         SettledPeak peak = SettledPeak::HELD) {
+                                         std::size_t settle, SettledPeak peak,
+                                         std::int64_t peak_allowance_kib) {
     constexpr std::int64_t HWM_DRIFT_KIB = 1024;
     if (const ::testing::AssertionResult read = every_sample_read(figures);
         !read) {
@@ -2511,18 +2514,18 @@ enum class SettledPeak : std::uint8_t {
         figures.heap_kib.begin() + static_cast<std::ptrdiff_t>(settle),
         figures.heap_kib.end());
     const std::int64_t hwm_most = highest(figures.hwm_kib, 0, count);
-    const bool peak_grew =
-        peak == SettledPeak::HELD && peak_after > peak_before;
+    const bool peak_grew = peak == SettledPeak::HELD &&
+                           peak_after > peak_before + peak_allowance_kib;
     if (peak_grew || heap_floor_after > heap_before ||
         hwm_most > figures.hwm_kib[0] + HWM_DRIFT_KIB) {
         return ::testing::AssertionFailure()
                << "changes " << settle + 1 << " to " << count
                << ": VmPeak up to " << peak_after << " KiB (changes 1 to "
-               << settle << " " << peak_before << "), heap at least "
-               << heap_floor_after << " KiB (changes 1 to " << settle
-               << " up to " << heap_before << "); VmHWM up to " << hwm_most
-               << " KiB (change 1 " << figures.hwm_kib[0] << " + "
-               << HWM_DRIFT_KIB << ")";
+               << settle << " " << peak_before << " + " << peak_allowance_kib
+               << "), heap at least " << heap_floor_after
+               << " KiB (changes 1 to " << settle << " up to " << heap_before
+               << "); VmHWM up to " << hwm_most << " KiB (change 1 "
+               << figures.hwm_kib[0] << " + " << HWM_DRIFT_KIB << ")";
     }
     return ::testing::AssertionSuccess();
 }
@@ -2552,12 +2555,15 @@ TEST(GenerationChangeMemory,
 
 // #365 (D-282): the converting tree as the drivers are deployed, one arena
 // and the heap's growth pinned (their drop-in): 30 changes, the last 10
-// held to the first 20 (settled_after). The five-changes gate above keeps
+// held to the first 20 (settled_after), VmPeak within the owner's 16 KiB
+// (a one-page step at change 21 on ARM64). The five-changes gate above keeps
 // the default arenas, under which nothing settles to wait for.
 TEST(GenerationChangeMemory,
      ThirtyChangesOfTheConvertingTreeUnderTheDeployedEnvironmentSettle) {
     constexpr std::size_t CHANGES = 30;
     constexpr std::size_t SETTLE = 20;
+    // The owner's ruling on #365 (D-282): a late page or few of VmPeak.
+    constexpr std::int64_t PEAK_ALLOWANCE_KIB = 16;
     const DriverEnvironment environment = deployed_driver_environment();
     ASSERT_EQ(environment.error, "");
     const ChangesFigures figures = run_changes(
@@ -2565,7 +2571,8 @@ TEST(GenerationChangeMemory,
     ASSERT_EQ(figures.failure, "");
     report_changes(figures, "the converting tree, deployed");
     ASSERT_EQ(figures.peak_kib.size(), CHANGES);
-    EXPECT_TRUE(settled_after(figures, SETTLE));
+    EXPECT_TRUE(
+        settled_after(figures, SETTLE, SettledPeak::HELD, PEAK_ALLOWANCE_KIB));
     // No large container went back to the heap (D-240).
     EXPECT_EQ(figures.large_allocations, 0);
 }
@@ -2575,7 +2582,7 @@ TEST(GenerationChangeMemory,
 // and VmHWM only. Under load its VmPeak took a last step of 4 to 8 KiB as
 // late as change 19 (the moment the old generation's memory is freed
 // moves with the workers' timing), within a few KiB of the same plateau;
-// VmPeak is held exactly by the converting tree's gate. A leak of mapped
+// VmPeak is held by the converting tree's gate (16 KiB). A leak of mapped
 // blocks (64 KiB and more) shows here only in VmHWM, at 1 MiB. Its own
 // CTest tests in perf share 1, one per driver, as a change of this tree
 // takes about 9.5 s.
@@ -2590,7 +2597,7 @@ TEST(GenerationChangeMemory,
     ASSERT_EQ(figures.failure, "");
     report_changes(figures, "the worst tree, deployed");
     ASSERT_EQ(figures.peak_kib.size(), CHANGES);
-    EXPECT_TRUE(settled_after(figures, SETTLE, SettledPeak::NOT_HELD));
+    EXPECT_TRUE(settled_after(figures, SETTLE, SettledPeak::NOT_HELD, 0));
     // No large container went back to the heap (D-240).
     EXPECT_EQ(figures.large_allocations, 0);
 }
