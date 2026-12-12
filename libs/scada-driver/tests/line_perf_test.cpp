@@ -9,6 +9,7 @@
 
 #include "channel_builder.h"
 #include "loopback.h"
+#include "scada/common/realtime.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
@@ -331,16 +332,19 @@ TEST(LinePerf, FiftyDeadOnASaturatedLine) {
     // The first case at 19,200 bit/s, where the live units need more than
     // their 1 s period: the dead take their turns as on the faster line
     // (measured: COMM_FAIL by 55 s, all DEMOTED at 469 s, a worst live gap
-    // of 103.1 s, 2.03 s once all are DEMOTED). One of the lines #147's
+    // of 103.1 s, 2.03 s once all are DEMOTED, the returned unit RUNNING
+    // 112 s after its return). One of the lines #147's
     // share is measured on.
     const Figures figures = measure(250, 19'200);
     print("250 units at 19,200 bit/s, 50 dead", figures);
     EXPECT_GT(figures.bad_ns, 0);
     EXPECT_LE(figures.bad_ns, 60 * SECOND);
     EXPECT_GT(figures.all_demoted_ns, 0);
-    EXPECT_LE(figures.all_demoted_ns, 10 * MINUTE);
+    EXPECT_LE(figures.all_demoted_ns, 500 * SECOND);
     EXPECT_LE(figures.start_gap_ns, 110 * SECOND);
     EXPECT_LE(figures.demoted_gap_ns, 2 * SECOND + 100 * MILLISECOND);
+    EXPECT_GE(figures.back_running_ns, 0);
+    EXPECT_LE(figures.back_running_ns, 120 * SECOND);
 }
 
 // What a block of a live unit sees: unit 1 answers its block at register 0
@@ -413,20 +417,30 @@ TEST(LinePerf, ADeadBlockOfALiveUnitAmongDeadUnits) {
     // In the contract's order the live block waits like any live unit while
     // the dead units take their turns, and its dead block rests after
     // `demote_after` failures (G8). Measured: 18.6 s, 64.9 s and 157.6 s
-    // until the others are DEMOTED, 3.19 s, 4.53 s and 5.19 s after; the
-    // known limit of #147.
+    // until the others are DEMOTED (at 56 s, 195 s and 476 s), 3.19 s,
+    // 4.53 s and 5.19 s after; the dead block at rest at 51 s, 174 s and
+    // 422 s. The known limit of #147.
     const BlockFigures small = dead_block(25, 19'200);
     EXPECT_LE(small.live_block_gap_ns, 20 * SECOND);
     EXPECT_LE(small.demoted_gap_ns, 3500 * MILLISECOND);
     EXPECT_GT(small.rested_ns, 0);
+    EXPECT_LE(small.rested_ns, 55 * SECOND);
+    EXPECT_GT(small.all_demoted_ns, 0);
+    EXPECT_LE(small.all_demoted_ns, 60 * SECOND);
     const BlockFigures middle = dead_block(100, 38'400);
     EXPECT_LE(middle.live_block_gap_ns, 70 * SECOND);
     EXPECT_LE(middle.demoted_gap_ns, 5 * SECOND);
     EXPECT_GT(middle.rested_ns, 0);
+    EXPECT_LE(middle.rested_ns, 190 * SECOND);
+    EXPECT_GT(middle.all_demoted_ns, 0);
+    EXPECT_LE(middle.all_demoted_ns, 210 * SECOND);
     const BlockFigures large = dead_block(250, 38'400);
     EXPECT_LE(large.live_block_gap_ns, 165 * SECOND);
     EXPECT_LE(large.demoted_gap_ns, 5500 * MILLISECOND);
     EXPECT_GT(large.rested_ns, 0);
+    EXPECT_LE(large.rested_ns, 450 * SECOND);
+    EXPECT_GT(large.all_demoted_ns, 0);
+    EXPECT_LE(large.all_demoted_ns, 510 * SECOND);
 }
 
 // Live units with serial noise among the dead (#147, the committee's change
@@ -502,11 +516,164 @@ TEST(LinePerf, NoisyLiveUnitsAmongFiftyDead) {
     // in the dead units' first round and lasts as long as a live unit's
     // worst gap (102.8 s).
     const NoiseFigures some = noisy_line(10, 20);
-    EXPECT_LE(some.noisy_bad_ns, 1 * SECOND);
+    EXPECT_LE(some.noisy_bad_ns, 650 * MILLISECOND);
     EXPECT_LE(some.live_gap_ns, 110 * SECOND);
     const NoiseFigures one = noisy_line(1, 200);
     EXPECT_LE(one.noisy_bad_ns, 110 * SECOND);
     EXPECT_LE(one.live_gap_ns, 110 * SECOND);
+}
+
+// Where orders end in the next case: when each first reached the wire.
+class FirstSent final : public OrderHost {
+public:
+    explicit FirstSent(const ChannelEngine& engine) : engine_(&engine) {}
+    SCADA_RT [[nodiscard]] std::uint64_t epoch(
+        std::uint32_t device) const noexcept override {
+        return engine_->failures().epoch(device);
+    }
+    SCADA_RT bool claim(std::uint64_t /*ticket*/) noexcept override {
+        return true;
+    }
+    SCADA_RT bool auto_allowed(std::uint32_t /*device*/,
+                               std::uint32_t /*output*/) noexcept override {
+        return true;
+    }
+    SCADA_RT void ended(const OrderEnd& end) noexcept override {
+        if (end.ticket < first_sent_.size() && end.sent) {
+            first_sent_[end.ticket] = end.first_sent_ns;
+        }
+    }
+    // Room for tickets up to `count` - 1.
+    void reserve(std::size_t count) { first_sent_.resize(count, -1); }
+    // When order `ticket` first reached the wire; -1 never.
+    [[nodiscard]] std::int64_t first_sent(std::size_t ticket) const {
+        return first_sent_[ticket];
+    }
+
+private:
+    const ChannelEngine* engine_;
+    std::vector<std::int64_t> first_sent_;  // by ticket
+};
+
+// The orders of the next case: one every 2 s to the next dead unit not yet
+// DEMOTED and one to the next live unit, and when each was added.
+class OrderLoad {
+public:
+    static constexpr std::uint8_t UNITS = 250;
+
+    OrderLoad()
+        : line_(line_of(UNITS, 38'400, NORMAL), UNITS),
+          host_(line_.engine),
+          dead_(every_fifth(UNITS)) {
+        line_.engine.set_order_host(host_);
+    }
+
+    // Every fifth unit dies at 2 min; orders from 130 s to `end_ns`.
+    void run(std::int64_t end_ns) {
+        for (std::int64_t now = SECOND; now <= end_ns; now += SECOND) {
+            (void)run_engine(line_.engine, line_.clock, now);
+            if (now == 2 * MINUTE) {
+                for (std::uint8_t unit = 5; unit <= UNITS; unit += 5) {
+                    line_.bus.fault(unit, Fault::SILENT);
+                }
+            }
+            if (now >= 130 * SECOND && now % (2 * SECOND) == 0) {
+                order_dead();
+                order_live();
+            }
+        }
+    }
+
+    struct Waits {
+        std::int64_t to_dead_ns = 0;
+        std::int64_t to_live_ns = 0;
+        std::size_t sent_dead = 0;
+    };
+    // The worst wait from an order to its first byte.
+    [[nodiscard]] Waits waits() const {
+        Waits out;
+        for (std::size_t ticket = 1; ticket < added_.size(); ++ticket) {
+            const std::int64_t sent = host_.first_sent(ticket);
+            if (sent < 0) {
+                continue;
+            }
+            const std::int64_t wait = sent - added_[ticket];
+            if (to_dead_[ticket]) {
+                out.to_dead_ns = std::max(out.to_dead_ns, wait);
+                ++out.sent_dead;
+            } else {
+                out.to_live_ns = std::max(out.to_live_ns, wait);
+            }
+        }
+        return out;
+    }
+
+private:
+    void order(std::uint8_t unit, bool failing) {
+        const std::uint64_t ticket = added_.size();
+        added_.push_back(line_.clock.monotonic_ns());
+        to_dead_.push_back(failing);
+        host_.reserve(added_.size());
+        line_.engine.add_order(
+            EngineOrder{.ticket = ticket,
+                        .expiry_ns = line_.clock.monotonic_ns() + MINUTE,
+                        .epoch = host_.epoch(unit - 1U),
+                        .device = unit - 1U,
+                        .point = 0,
+                        .read_now = true});
+    }
+    void order_dead() {
+        for (std::uint8_t tries = 0; tries < UNITS / 5; ++tries) {
+            const std::uint8_t unit = next_dead_;
+            next_dead_ = next_dead_ + 5 > UNITS ? 5 : next_dead_ + 5;
+            if (line_.engine.failures().state(unit - 1U) !=
+                DeviceStatus::DEMOTED) {
+                order(unit, true);
+                return;
+            }
+        }
+    }
+    void order_live() {
+        while (dead_[next_live_]) {
+            next_live_ = next_live_ == UNITS ? 1 : next_live_ + 1;
+        }
+        order(next_live_, false);
+        next_live_ = next_live_ == UNITS ? 1 : next_live_ + 1;
+    }
+
+    Line line_;
+    FirstSent host_;
+    std::vector<bool> dead_;
+    std::vector<std::int64_t> added_{0};  // by ticket; 0 is none
+    std::vector<bool> to_dead_{false};    // by ticket
+    std::uint8_t next_dead_ = 5;
+    std::uint8_t next_live_ = 1;
+};
+
+TEST(LinePerf, AnOrderToAFailingUnitOnABusyLine) {
+    // The baseline of the order rule of #147: the first line with all 250
+    // answering until 2 min, when every fifth dies; from 130 s to 600 s,
+    // every 2 s an order to the next dead unit not yet DEMOTED (its failure
+    // count above 0, its points COMM_FAIL) and one to a live unit. (A unit
+    // dead from the start is still INITIALISING, which refuses an order
+    // before it is sent.) An order is step 2 of DI 6.2, ahead of every
+    // poll, so in the contract's order it waits only for the exchange on
+    // the line, and to a dead unit it then holds the line one time-out.
+    // READ_NOW stands for any order here: a write takes the same turn (6.2
+    // step 2). Measured: the worst wait from the order to its first byte
+    // 0.02 s to a failing unit (126 orders sent), 1.05 s to a live one,
+    // behind an order to a failing unit and its time-out. D-283 puts an
+    // order to a failing unit at the head of 3b, at most 5 s later.
+    OrderLoad load;
+    load.run(600 * SECOND);
+    const OrderLoad::Waits waits = load.waits();
+    std::cout << std::format(
+        "250 units, 50 dead: an order waits at most {:.2f} s for the wire to "
+        "a failing unit ({} sent), {:.2f} s to a live unit\n",
+        seconds(waits.to_dead_ns), waits.sent_dead, seconds(waits.to_live_ns));
+    EXPECT_GT(waits.sent_dead, 50U);
+    EXPECT_LE(waits.to_dead_ns, 25 * MILLISECOND);
+    EXPECT_LE(waits.to_live_ns, 1100 * MILLISECOND);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
