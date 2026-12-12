@@ -2103,6 +2103,7 @@ protected:
             ADD_FAILURE() << "no requester";
             return nullptr;
         }
+        mode_written_ = SteadyClock::now();
         return requester;
     }
 
@@ -2296,27 +2297,75 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
-    // The SELECT of SELECTED_VALUE on d1.level answered OK: its id.
-    static std::optional<std::uint64_t> selected(Requester& requester) {
+    // Check 5 (the source against the output's mode) answers NOT_AUTHORISED
+    // with no reason while the driver reads `out1.mode` BAD with
+    // OWNER_DOWN: the requester that writes it is a new process to the
+    // driver after a change, and the driver's library maps its region at
+    // its next look, at most once a second (TD 11.2). Any other refusal,
+    // check 6's LOCAL_AUTHORITY included, is not this (#376).
+    static bool mode_not_seen_yet(const scada_write_result& answer) {
+        return answer.status == SCADA_RESULT_NOT_AUTHORISED &&
+               answer.protocol_error == 0;
+    }
+
+    // Check 5's refusal is accepted only this long after attach_requester
+    // wrote `out1.mode`: one look of the driver's library (at most 1 s, TD
+    // 11.2), and about as much again for a sanitizer build on a loaded
+    // machine. Measured under tsan with every core busy, 80 answers: the
+    // first OK at 1.0 s on average, 1.09 s at worst. A refusal later than
+    // this fails the test, so a driver that kept refusing commands after a
+    // change would not pass (#376).
+    static constexpr milliseconds MODE_SEEN_WITHIN{2000};
+
+    // How long since attach_requester wrote `out1.mode`, in ms.
+    [[nodiscard]] std::int64_t since_mode_written() const {
+        return std::chrono::duration_cast<milliseconds>(SteadyClock::now() -
+                                                        mode_written_)
+            .count();
+    }
+
+    // Check 5 still refuses: within MODE_SEEN_WITHIN, true (ask again);
+    // later, a failure, and false.
+    [[nodiscard]] bool mode_may_be_unseen() const {
+        if (SteadyClock::now() - mode_written_ <= MODE_SEEN_WITHIN) {
+            return true;
+        }
+        ADD_FAILURE() << "check 5 still refused " << since_mode_written()
+                      << " ms after out1.mode was written";
+        return false;
+    }
+
+    // The SELECT of SELECTED_VALUE on d1.level answered OK: its id. Check
+    // 5's refusal is asked again within MODE_SEEN_WITHIN of the mode's
+    // write (#376); any other answer ends it.
+    std::optional<std::uint64_t> selected(Requester& requester) const {
         scada_write_request select =
             direct(requester.handle("d1.level"), SELECTED_VALUE);
         select.operation = SCADA_OP_SELECT;
-        if (requester.post(0, select, LONG_LIFETIME) != SCADA_OK) {
-            return std::nullopt;
+        for (;;) {
+            if (requester.post(0, select, LONG_LIFETIME) != SCADA_OK) {
+                return std::nullopt;
+            }
+            const std::optional<scada_write_result> result =
+                requester.result(0);
+            if (!result.has_value()) {
+                return std::nullopt;
+            }
+            if (is(result, SCADA_RESULT_OK, 0)) {
+                return result->request_id;
+            }
+            if (!mode_not_seen_yet(*result) || !mode_may_be_unseen()) {
+                return std::nullopt;
+            }
         }
-        const std::optional<scada_write_result> result = requester.result(0);
-        if (!result.has_value() || !is(result, SCADA_RESULT_OK, 0)) {
-            return std::nullopt;
-        }
-        return result->request_id;
     }
 
-    // The OPERATE naming `selection` is refused NOT_SELECTED. The new
-    // generation's tags of the requester are seen within about a second
-    // (TD 8.4); until then another check may refuse it first. It is never
-    // executed.
-    static ::testing::AssertionResult not_selected(Requester& again,
-                                                   std::uint64_t selection) {
+    // The OPERATE naming `selection` is refused NOT_SELECTED. Until the
+    // driver sees the requester's tags another check may refuse it first:
+    // check 5 within MODE_SEEN_WITHIN of the mode's write (#376), any other
+    // as REJECTED within WAIT_LIMIT. It is never executed.
+    ::testing::AssertionResult not_selected(Requester& again,
+                                            std::uint64_t selection) const {
         scada_write_request named =
             direct(again.handle("d1.level"), SELECTED_VALUE);
         named.operation = SCADA_OP_OPERATE;
@@ -2325,6 +2374,13 @@ protected:
         while (SteadyClock::now() < until) {
             const scada_write_result answer =
                 post_and_answer(again, named).value_or(scada_write_result{});
+            if (mode_not_seen_yet(answer)) {
+                if (!mode_may_be_unseen()) {
+                    return ::testing::AssertionFailure()
+                           << "check 5 past MODE_SEEN_WITHIN";
+                }
+                continue;
+            }
             if (answer.status != SCADA_RESULT_REJECTED) {
                 return ::testing::AssertionFailure()
                        << "status " << int{answer.status};
@@ -2497,6 +2553,10 @@ protected:
         }
         return ::testing::AssertionSuccess();
     }
+
+private:
+    // When attach_requester last wrote `out1.mode` MANUAL (#376).
+    SteadyClock::time_point mode_written_;
 };
 
 // --- The live reload's commands (DI 12, conformance test 31; D-217, D-218)

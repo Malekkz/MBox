@@ -279,6 +279,12 @@ nothing.
 - The mode tag, the panel input and a first write's current value must be
   GOOD with no flag but LOCAL_TIME, which every owner's write without a
   device time carries (#197).
+- Right after a generation change, a command can be refused at check 5
+  (`NOT_AUTHORISED`, no reason) for up to about 1 s: the process that
+  writes the mode tag is new to the driver in the new generation, and the
+  driver reads the tag BAD with OWNER_DOWN until its library maps that
+  process's region, at its look once a second (TD 11.2). A requester may
+  repeat the command (#376).
 - Write limits are kept in memory per point. An order reserves its write
   at check 9; the reservation is given back if nothing is sent, ends at the
   request's expiry, and is counted when the first byte is. A write that was
