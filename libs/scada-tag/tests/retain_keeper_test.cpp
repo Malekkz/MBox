@@ -2276,7 +2276,7 @@ public:
         return clock;
     }
 
-    void step_back(std::int64_t ns) noexcept { back_ns_ += ns; }
+    void step_back(std::int64_t step_ns) noexcept { back_ns_ += step_ns; }
 
 private:
     std::atomic<std::int64_t> back_ns_{0};

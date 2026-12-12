@@ -413,7 +413,8 @@ private:
         // outranked at the load, with the own file's stamp (decision D-279,
         // D2): the same record read again from a retired generation is that
         // file's record, not a write of unknown age.
-        std::map<std::string, std::pair<RetainedValue, RetainStamp>, std::less<>>
+        std::map<std::string, std::pair<RetainedValue, RetainStamp>,
+                 std::less<>>
             outranked;
         // The written_time_ns of the owner's file on disk, as last read or
         // written; nothing if it has none known (review D4 of #93).
