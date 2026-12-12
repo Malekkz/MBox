@@ -7647,6 +7647,25 @@ Decision:
 
 Consequences: a device that reports its values invalid as a whole shows BAD at once instead of a stale GOOD value. No contract text changes: the behaviour is the one DI 2.2 and annex A state.
 
+### D-278, part 2: REFUSING (#364, DI 0.19)
+
+Date: 2026-12-12
+Status: ruled by the product owner on #364 (2026-12-12); person review (device state, command check 8)
+
+Context: DI 3.5 and annex A named `REFUSING` (a full poll period of exception 04) but no protocol-neutral signal carried "refuses service" from `decode` to the framework, and nothing set the state: a device answering 04 to everything stayed RUNNING with BAD points and was polled at full rate.
+
+Decision (the owner's ruling, with the additions the owner approved):
+- **The signal (DI 2.2).** `DecodeResult::reason` `REJECTED_MODE` on a read's whole-answer `DEVICE_INVALID` marks a refusal of service (`driver::REFUSES_SERVICE`, `driver::refuses_service()`; a `static_assert` ties it to 8.8's reason). Only marked results count; Modbus marks exception 04 only. An unmarked `DEVICE_INVALID` never makes a device REFUSING.
+- **Entering.** `FailureTracker::refused_service`: a refusal empties the unit's count and makes no device RUNNING. The first refusal after `startup_grace` starts a window; any other answer (ABSENT and unmarked DEVICE_INVALID included) or a failure ends it; busy leaves it. When the window reaches the device's full poll period (the longest group period of its channel, as for the restart grace), the device is REFUSING: tags BAD without COMM_FAIL (the samples of the refusal are written as DEVICE_INVALID, part 1), no polls, a probe at `backoff` doubling to `backoff_max` within the probe budget.
+- **Leaving.** A probe answered by anything but a refusal recovers the device to INITIALISING (identity check, `startup_grace`), never straight to RUNNING; a refused probe doubles the back-off. A demoted device whose probe is refused recovers to INITIALISING (it is alive); a full period of refusals then makes it REFUSING. A lost connection keeps REFUSING, as it keeps DEMOTED.
+- **Identity.** A refusal on an identity read is "identity not yet read": no verdict, no MISMATCH, the device stays INITIALISING; those refusals count toward REFUSING as any other, so a device refusing everything during INITIALISING becomes REFUSING after a full period instead of waiting forever.
+- **Commands.** Check 8: REFUSING stays REJECTED `DEVICE_UNAVAILABLE`, except a `READ_NOW`, which probes at once as on a demoted device (8.14). Fail-safe writes stay PENDING (8.13.4, unchanged).
+- **The PR 366 note.** A whole poll cycle read as a probe (R8) and answered ABSENT now writes its points ABSENT, as a poll's answer does, instead of publishing what the protocol left in the sink. Test: `ChannelEngine.AProbeCycleAnsweredAbsentWritesItsPointsAbsent` (fails without the fix: `points_absent` 0).
+- **Tests.** `Refusing.*` (FailureTracker); `ChannelEngine.AFullPeriodOfRefusalsIsRefusingProbedAndRecovered`, `AnUnmarkedDeviceInvalidNeverMakesTheDeviceRefusing`, `ADemotedDeviceWhoseProbeIsRefusedIsInitialisingThenRefusing`; `EngineReadNow.AReadNowOfARefusingDeviceIsAProbeAtOnce`; `CommandCheck.Check8AReadNowOnARefusingDeviceIsAProbe`; the Modbus decode test checks the mark on 04 and its absence on every other code; `DriverProcess.ADeviceRefusingServiceIsRefusingWithoutCommFail` on scada-driver-test-sim's new `--refuse-service UNIT` (the test driver's new `--groups-at-most-ms` caps the poll groups so a full period is 1 s); `ModbusConformance.AFullPeriodOfServerFailuresIsRefusing` (one 200 ms group) against scada-modbus-sim.
+- **Migration:** none (DI 0.19): no key, default, code or `config_hash` changes.
+
+Consequences: a device that refuses service is probed instead of polled at full rate, with the qualities it had. A point never read before the refusals keeps NOT_INIT with its BAD (D-131: never a value nobody read).
+
 ## D-280: The fuzz build makes only the fuzz targets (#367)
 Date: 2026-12-09
 Phase / issue: 2, #367; follows D-270

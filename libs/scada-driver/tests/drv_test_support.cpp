@@ -139,6 +139,7 @@ constexpr std::string_view USAGE =
     "         | [--source S]...\n"
     "         ( --channel NAME (tcp HOST PORT | serial PATH BAUD)\n"
     "               [--connect-timeout-ms N] [--reconnect-ms MIN MAX]\n"
+    "               [--groups-at-most-ms N]\n"
     "               [--max-pending-writes N]\n"
     "               [--disabled] [--hang | --spin | --hang-after N]\n"
     "           ( --device NAME UNIT [--timeout-ms N] [--retries N] "
@@ -656,6 +657,18 @@ private:
         CompiledChannel& channel = options_.config.channels.back();
         if (arg == "--connect-timeout-ms") {
             return millis(channel.connection.connect_timeout_ns);
+        }
+        if (arg == "--groups-at-most-ms") {
+            // Every poll group's period capped: a full poll period (DI 7.4)
+            // short enough for a process test.
+            std::int64_t most_ns = 0;
+            if (!millis(most_ns)) {
+                return false;
+            }
+            for (CompiledPollGroup& group : channel.poll_groups) {
+                group.period_ns = std::min(group.period_ns, most_ns);
+            }
+            return true;
         }
         if (arg == "--reconnect-ms") {
             const bool valid = millis(channel.connection.reconnect_min_ns) &&

@@ -87,12 +87,18 @@ void FailureTracker::connected(std::int64_t now_ns) noexcept {
 void FailureTracker::connect_device(std::uint32_t device,
                                     std::int64_t now_ns) noexcept {
     Run& run = runs_[device];
-    enter(run,
-          run.demoted ? DeviceStatus::DEMOTED : DeviceStatus::INITIALISING);
+    DeviceStatus state = DeviceStatus::INITIALISING;
+    if (run.demoted) {
+        state = DeviceStatus::DEMOTED;
+    } else if (run.refusing) {
+        state = DeviceStatus::REFUSING;  // kept as a demotion is (D-278)
+    }
+    enter(run, state);
     run.grace_until_ns = later(now_ns, devices_[device].rules.startup_grace_ns);
-    // A demoted device is checked when a probe recovers it.
+    run.refusing_since_ns = NO_REFUSAL;
+    // A demoted or refusing device is checked when a probe recovers it.
     run.identity_pending = false;
-    if (!run.demoted) {
+    if (state == DeviceStatus::INITIALISING) {
         begin_check(device, now_ns);
     }
 }
@@ -191,6 +197,8 @@ bool FailureTracker::request_ended(std::uint32_t device, RequestEnd end,
     if (end == RequestEnd::NOT_COUNTED) {
         return false;
     }
+    // A request that was not refused ends a run of refusals (D-278).
+    run.refusing_since_ns = NO_REFUSAL;
     if (end == RequestEnd::ANSWERED) {
         count_of(device) = 0;
         if (!run.identity_pending) {
@@ -234,13 +242,30 @@ bool FailureTracker::count_failure(std::uint32_t device,
 }
 
 void FailureTracker::probe_ended(std::uint32_t device, bool answered,
-                                 std::int64_t now_ns) noexcept {
-    if (device >= devices_.size() ||
-        runs_[device].state != DeviceStatus::DEMOTED) {
+                                 std::int64_t now_ns, bool refused) noexcept {
+    if (device >= devices_.size()) {
+        return;
+    }
+    if (runs_[device].state == DeviceStatus::REFUSING) {
+        // A refusing device probes for itself (D-278): only an answer that
+        // does not refuse service recovers it.
+        Run& run = runs_[device];
+        if (answered && !refused) {
+            count_of(device) = 0;
+            recover(device, now_ns);
+            return;
+        }
+        run.backoff_ns = doubled(run.backoff_ns, devices_[device].rules);
+        run.probe_due_ns = later(now_ns, run.backoff_ns);
+        return;
+    }
+    if (runs_[device].state != DeviceStatus::DEMOTED) {
         return;
     }
     // One probe serves every demoted device of the unit: they share the
-    // failure count (3.4; Q5).
+    // failure count (3.4; Q5). A refusal of service is an answer: the
+    // device is alive, and the full-period rule decides after the
+    // recovery (the owner's ruling on #364).
     if (answered) {
         count_of(device) = 0;
     }
@@ -250,20 +275,57 @@ void FailureTracker::probe_ended(std::uint32_t device, bool answered,
             run.state != DeviceStatus::DEMOTED) {
             continue;
         }
-        const FailureRules& rules = devices_[other].rules;
         if (answered) {
-            enter(run, DeviceStatus::INITIALISING);
-            run.demoted = false;
-            run.probe_recovered = true;
-            begin_check(other, now_ns);
+            recover(other, now_ns);
             continue;
         }
-        run.backoff_ns = doubled(run.backoff_ns, rules);
+        run.backoff_ns = doubled(run.backoff_ns, devices_[other].rules);
         run.probe_due_ns = later(now_ns, run.backoff_ns);
     }
 }
 
+void FailureTracker::recover(std::uint32_t device,
+                             std::int64_t now_ns) noexcept {
+    Run& run = runs_[device];
+    enter(run, DeviceStatus::INITIALISING);
+    run.demoted = false;
+    run.refusing = false;
+    run.refusing_since_ns = NO_REFUSAL;
+    run.probe_recovered = true;
+    begin_check(device, now_ns);
+}
+
+bool FailureTracker::refused_service(std::uint32_t device,
+                                     std::int64_t now_ns) noexcept {
+    if (device >= devices_.size() || !counted(device) ||
+        runs_[device].state == DeviceStatus::MISMATCH) {
+        return false;
+    }
+    Run& run = runs_[device];
+    // An answer: the unit's count empties; the device is not RUNNING by it.
+    count_of(device) = 0;
+    if (now_ns < run.grace_until_ns) {
+        return false;  // within startup_grace: the run starts after it
+    }
+    if (run.refusing_since_ns == NO_REFUSAL) {
+        run.refusing_since_ns = now_ns;
+    }
+    if (now_ns - run.refusing_since_ns < devices_[device].full_period_ns) {
+        return false;
+    }
+    enter(run, DeviceStatus::REFUSING);
+    run.refusing = true;
+    run.refusing_since_ns = NO_REFUSAL;
+    run.identity_pending = false;
+    run.probe_due_ns = later(now_ns, run.backoff_ns);
+    return true;
+}
+
 bool FailureTracker::probes_for_unit(std::uint32_t device) const noexcept {
+    if (device < devices_.size() &&
+        runs_[device].state == DeviceStatus::REFUSING) {
+        return true;  // for itself (D-278)
+    }
     if (device >= devices_.size() ||
         runs_[device].state != DeviceStatus::DEMOTED) {
         return false;

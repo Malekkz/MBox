@@ -1085,7 +1085,7 @@ void ChannelEngine::answered(const Choice& choice,
         // The device answered, busy or not: it is alive (7.4). A probe
         // neither adds to the run of time-outs nor empties it, nor resets
         // the reconnect back-off (7.3; the lead's ruling R10).
-        failures_.probe_ended(device, true, now);
+        failures_.probe_ended(device, true, now, refuses_service(decoded));
         scheduler_.probe_done();
         if (choice.identity_probe) {
             // A probe by the identity cycle (D-147, S4): the device is
@@ -1106,6 +1106,10 @@ void ChannelEngine::answered(const Choice& choice,
             // A whole poll cycle as a probe (R8): published as a poll.
             if (decoded.kind == DecodeResult::Kind::DEVICE_INVALID) {
                 request_samples(request, Outcome::DEVICE_INVALID);
+            } else if (decoded.kind == DecodeResult::Kind::ABSENT) {
+                // As a poll's (the review of PR 366): whatever the
+                // protocol left in the sink is not published.
+                request_samples(request, Outcome::ABSENT);
             }
             deliver(choice, std::span(sink_storage_).first(sink_count_));
         }
@@ -1127,7 +1131,13 @@ void ChannelEngine::answered(const Choice& choice,
         cut_chain(device, request.chained);
         return;
     }
-    (void)failures_.request_ended(device, RequestEnd::ANSWERED, now);
+    if (refuses_service(decoded)) {
+        // An answer that refuses service: no RUNNING by it, and a full
+        // period of them makes the device REFUSING (3.5, 7.4; D-278).
+        (void)failures_.refused_service(device, now);
+    } else {
+        (void)failures_.request_ended(device, RequestEnd::ANSWERED, now);
+    }
     if (choice.kind == Choice::Kind::POLL) {
         run.rests[choice.request] = RequestRest{};  // its block answers (G8)
         ++run.answers;

@@ -141,10 +141,13 @@ std::vector<std::byte> SimBus::answer(std::span<const std::byte> request,
     }
     if (now_fault == Fault::BUSY || now_fault == Fault::UNREACHABLE ||
         now_fault == Fault::ABSENT || now_fault == Fault::TARGET_SILENT ||
-        now_fault == Fault::DEVICE_INVALID) {
+        now_fault == Fault::DEVICE_INVALID ||
+        now_fault == Fault::REFUSES_SERVICE) {
         AnswerStatus status = AnswerStatus::ABSENT;
         if (now_fault == Fault::DEVICE_INVALID) {
             status = AnswerStatus::DEVICE_INVALID;
+        } else if (now_fault == Fault::REFUSES_SERVICE) {
+            status = AnswerStatus::REFUSES_SERVICE;
         } else if (now_fault == Fault::BUSY) {
             status = AnswerStatus::BUSY;
         } else if (now_fault == Fault::UNREACHABLE) {
@@ -226,6 +229,7 @@ std::vector<std::byte> SimBus::answer_write(std::span<const std::byte> request,
         case Fault::NO_VALUE:
         case Fault::VALUES_INVALID:
         case Fault::DEVICE_INVALID:
+        case Fault::REFUSES_SERVICE:
             break;
     }
     std::vector<std::byte> out;

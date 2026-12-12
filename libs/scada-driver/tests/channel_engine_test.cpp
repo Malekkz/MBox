@@ -1140,6 +1140,86 @@ TEST(ChannelEngine, ADeviceWithoutAProbeRequestIsProbedByAWholePollCycle) {
     EXPECT_EQ(rig.tags.point(0, 0).value, 3);
 }
 
+TEST(ChannelEngine, AFullPeriodOfRefusalsIsRefusingProbedAndRecovered) {
+    // DI 3.5, 7.4 (0.19, the owner's ruling on #364, D-278): every read of
+    // a full poll period (the slow group's 10 s) refuses service: REFUSING,
+    // its point BAD (STALE, D-131) without COMM_FAIL, no more polls, a probe
+    // every back-off. A probe answered with values recovers it through
+    // INITIALISING to RUNNING.
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    rig.bus.set(1, 0, 0, 4);
+    rig.run_until(500 * MILLISECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::RUNNING);
+    rig.bus.fault(1, Fault::REFUSES_SERVICE);
+    rig.run_until(11 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::REFUSING);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+    EXPECT_FALSE(rig.tags.has_flag(0, 0, Flag::COMM_FAIL));
+    EXPECT_FALSE(rig.tags.has_flag(0, 0, Flag::NOT_INIT));
+    const std::size_t before = requests_of(rig.bus, 1);
+    rig.run_until(15 * SECOND);
+    // Probes only, at 1, 2 and 4 s of back-off: three at most in 4 s,
+    // against twenty polls of the fast group.
+    EXPECT_LE(requests_of(rig.bus, 1), before + 3);
+    EXPECT_GE(requests_of(rig.bus, 1), before + 1);
+    EXPECT_EQ(rig.state(0), DeviceStatus::REFUSING);
+    rig.bus.fault(1, Fault::NONE);
+    rig.run_until(25 * SECOND);
+    EXPECT_EQ(rig.state(0), DeviceStatus::RUNNING);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(rig.tags.point(0, 0).value, 4);
+}
+
+TEST(ChannelEngine, AnUnmarkedDeviceInvalidNeverMakesTheDeviceRefusing) {
+    // Only a refusal of service counts (2.2, D-278): a whole-answer
+    // DEVICE_INVALID without the mark, for six full periods, leaves the
+    // device RUNNING, its point BAD.
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    rig.bus.fault(1, Fault::DEVICE_INVALID);
+    rig.run_until(60 * SECOND);
+    EXPECT_EQ(rig.state(0), DeviceStatus::RUNNING);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+}
+
+TEST(ChannelEngine,
+     ADemotedDeviceWhoseProbeIsRefusedIsInitialisingThenRefusing) {
+    // The owner's ruling on #364: a refusal is an answer, so the probe
+    // recovers the demoted device to INITIALISING, not to REFUSING; a full
+    // period of refusals after that makes it REFUSING.
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    rig.bus.fault(1, Fault::SILENT);
+    rig.run_until(500 * MILLISECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    rig.bus.fault(1, Fault::REFUSES_SERVICE);
+    std::int64_t at = 500 * MILLISECOND;
+    while (rig.state(0) == DeviceStatus::DEMOTED && at < 5 * SECOND) {
+        at += 10 * MILLISECOND;
+        rig.run_until(at);
+    }
+    EXPECT_NE(rig.state(0), DeviceStatus::DEMOTED);
+    EXPECT_NE(rig.state(0), DeviceStatus::REFUSING);
+    rig.run_until(at + 11 * SECOND);
+    EXPECT_EQ(rig.state(0), DeviceStatus::REFUSING);
+}
+
+TEST(ChannelEngine, AProbeCycleAnsweredAbsentWritesItsPointsAbsent) {
+    // The review of PR 366: a whole poll cycle read as a probe (R8) and
+    // answered ABSENT writes its points ABSENT, as a poll's answer does,
+    // whatever the protocol left in the sink.
+    Rig rig(side_effect_only(TransportKind::SERIAL), 1);
+    rig.bus.fault(1, Fault::SILENT);
+    rig.run_until(500 * MILLISECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    rig.bus.fault(1, Fault::ABSENT);
+    std::int64_t at = 500 * MILLISECOND;
+    while (rig.state(0) == DeviceStatus::DEMOTED && at < 5 * SECOND) {
+        at += MILLISECOND;
+        rig.run_until(at);
+    }
+    ASSERT_NE(rig.state(0), DeviceStatus::DEMOTED);
+    EXPECT_EQ(rig.engine.points_absent(0), 1U);
+}
+
 TEST(ChannelEngine, BytesThatStartNoAnswerEndTheSecondStage) {
     // A serial unit sends three bytes 5 ms after the request and nothing
     // more: the answer is broken 20 ms (the margin) after its first byte,
