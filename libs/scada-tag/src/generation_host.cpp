@@ -720,14 +720,15 @@ public:
     // The rest of `change` once `current` names the new generation, `next`:
     // the old one set RETIRING, the retain keeper handed to `next`. Nothing
     // here may fail (D-228, D-262).
+    // `retired_at` is the stamp of the start of the change (D-279, D2).
     void finish_change(Impl& next, std::uint64_t generation,
-                       const std::string& name,
-                       const ConfigHash& hash) noexcept;
+                       const std::string& name, const ConfigHash& hash,
+                       const RetainStamp& retired_at) noexcept;
 
     // Keeps the watch of the retired generation `generation` to try again
     // at the next check; counts it.
-    void keep_retired_watch(std::uint64_t generation,
-                            std::int64_t now) noexcept;
+    void keep_retired_watch(std::uint64_t generation, std::int64_t now,
+                            const RetainStamp& retired_at) noexcept;
 
     // The counts of retain watches that failed for want of memory, into
     // `report` (D-262).
@@ -895,6 +896,7 @@ private:
     struct RetiredWatch {
         std::uint64_t generation = 0;
         std::int64_t retired_mono_ns = 0;
+        RetainStamp retired_at;
         bool pending = false;
     };
     static constexpr std::size_t RETIRED_WATCH_SLOTS = 4;
@@ -1398,6 +1400,10 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::start(
 
 Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::change(
     const TagSet& tag_set, std::string& detail) {
+    // Decision D-279, D2: before the new generation exists, so that no
+    // write in it can come before this stamp, which values read from the
+    // generation this change retires take.
+    const RetainStamp retired_at = keeper_->stamp_now();
     const ProcessDefinition* self = nullptr;
     const Result<ResolvedTagSet> resolved =
         checked_tag_set(tag_set, tagd_uid_, self, detail);
@@ -1495,13 +1501,13 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::change(
         static_cast<void>(remove_generation(base_.get(), name));
         return prepared;
     }
-    finish_change(*next, generation, name, hash.value());
+    finish_change(*next, generation, name, hash.value(), retired_at);
     return next;
 }
 
-void GenerationHost::Impl::finish_change(Impl& next, std::uint64_t generation,
-                                         const std::string& name,
-                                         const ConfigHash& hash) noexcept {
+void GenerationHost::Impl::finish_change(
+    Impl& next, std::uint64_t generation, const std::string& name,
+    const ConfigHash& hash, const RetainStamp& retired_at) noexcept {
     // RETIRING through this host's own mapping of the old header: nothing
     // after the switch may fail (decisions D-228, D-262). A note that
     // cannot be had for want of memory is dropped; the retained values of
@@ -1547,9 +1553,9 @@ void GenerationHost::Impl::finish_change(Impl& next, std::uint64_t generation,
     }
     const std::int64_t now = monotonic_ns();
     try {
-        next.keeper_->watch_retired(base_.get(), old, now);
+        next.keeper_->watch_retired(base_.get(), old, now, retired_at);
     } catch (const std::bad_alloc&) {
-        next.keep_retired_watch(old, now);
+        next.keep_retired_watch(old, now, retired_at);
     }
     try {
         next.keeper_->load();
@@ -1559,13 +1565,15 @@ void GenerationHost::Impl::finish_change(Impl& next, std::uint64_t generation,
     }
 }
 
-void GenerationHost::Impl::keep_retired_watch(std::uint64_t generation,
-                                              std::int64_t now) noexcept {
+void GenerationHost::Impl::keep_retired_watch(
+    std::uint64_t generation, std::int64_t now,
+    const RetainStamp& retired_at) noexcept {
     ++watch_failures_;
     for (RetiredWatch& slot : rewatch_retired_) {
         if (!slot.pending) {
             slot = {.generation = generation,
                     .retired_mono_ns = now,
+                    .retired_at = retired_at,
                     .pending = true};
             return;
         }
@@ -1592,7 +1600,7 @@ void GenerationHost::Impl::retry_watches() {
     for (RetiredWatch& slot : rewatch_retired_) {
         if (slot.pending) {
             keeper_->watch_retired(base_.get(), slot.generation,
-                                   slot.retired_mono_ns);
+                                   slot.retired_mono_ns, slot.retired_at);
             slot.pending = false;
             reload_ = true;
         }
@@ -1621,8 +1629,9 @@ Status GenerationHost::Impl::watch_generations(std::string& detail) {
         if (!generation.has_value() || *generation == open_.generation) {
             continue;
         }
-        const std::optional<GenerationState> state =
-            keeper_->watch_retired(base_.get(), *generation, now);
+        const std::optional<GenerationState> state = keeper_->watch_retired(
+            base_.get(), *generation, now,
+            keeper_->successor_stamp(base_.get(), *generation));
         if (state.has_value() && state != GenerationState::RETIRING) {
             // Left RUNNING by a scada-tagd that stopped between switching
             // `current` and retiring it.

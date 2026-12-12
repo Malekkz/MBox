@@ -221,9 +221,29 @@ public:
     // first. Its owners are finished and it is removed by `check`. Returns
     // the state its header has, or nothing if it has no usable header; such
     // a generation is removed once no process holds a lock in it.
+    // `retired_at` is the stamp a value read from its regions takes
+    // (decision D-279, D2): a time no write in a newer generation can
+    // precede, or the unknown stamp `RetainStamp{}` where none is known.
     std::optional<GenerationState> watch_retired(int base_fd,
                                                  std::uint64_t generation,
-                                                 std::int64_t now_mono_ns);
+                                                 std::int64_t now_mono_ns,
+                                                 const RetainStamp& retired_at);
+
+    // The stamp of now, by the clocks a retain file is stamped with (D-59).
+    [[nodiscard]] RetainStamp stamp_now() noexcept;
+
+    // The stamp values read from the retired generation `generation` take
+    // (decision D-279, D2): a time no write in a newer generation can
+    // precede. The creation of the next newer generation in the base
+    // directory open as `base_fd`, in this boot (the base directory does not
+    // outlive one), its boot time taken back from now by the wall clock's
+    // difference, at most now: only if the wall clock stepped back after
+    // that creation can it come out later. Now if there is no newer
+    // generation (one built later comes after it); the unknown stamp
+    // `RetainStamp{}`, which orders against nothing, if the newer one's
+    // header cannot be read.
+    [[nodiscard]] RetainStamp successor_stamp(int base_fd,
+                                              std::uint64_t generation);
 
     // Stops watching the current generation: called when a new current
     // generation could not be watched, so that the one before it, now
@@ -332,6 +352,9 @@ private:
         std::vector<WatchedOwner> owners;
         std::vector<WatchedProcess> processes;
         std::int64_t retired_mono_ns = 0;
+        // Retired generations: the stamp a value read from their regions
+        // takes (decision D-279, D2).
+        RetainStamp retired_stamp;
         bool removal_reported = false;
     };
     struct OwnerState {
@@ -424,8 +447,8 @@ private:
     // value, quality or flags makes the owner dirty; a write of the owner,
     // unlike the restore, ends the stamp it came with. A value read from a
     // retired generation is no write in this life: it takes `read_stamp`,
-    // the time of the read, or keeps an older stamp if the keeper had it
-    // already (decision D-279, D2);
+    // the time that generation retired, or keeps an older stamp if the
+    // keeper had it already (decision D-279, D2);
     // `read_stamp` is null for the current generation. True for a restore of
     // a value this keeper does not have as it is on file, which
     // `note_restores` takes.

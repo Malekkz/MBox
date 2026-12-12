@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -495,11 +496,64 @@ Status RetainKeeper::watch_current(int dir_fd, std::uint64_t generation,
     return {};
 }
 
+RetainStamp RetainKeeper::stamp_now() noexcept {
+    const RetainClockSample clock = ops_.clock_now();
+    return {.written_time_ns = clock.realtime_ns,
+            .written_boottime_ns = clock.boottime_ns,
+            .boot_id = clock.boot_id,
+            .clock_synced = clock.clock_synced};
+}
+
+RetainStamp RetainKeeper::successor_stamp(int base_fd,
+                                          std::uint64_t generation) {
+    std::string ignored;
+    const Result<std::vector<std::string>> entries =
+        list_directory(base_fd, ignored);
+    if (!entries.ok()) {
+        return {};
+    }
+    std::optional<std::uint64_t> successor;
+    for (const std::string& entry : entries.value()) {
+        const std::uint64_t newer =
+            parse_generation_dir_name(entry).value_or(0);
+        if (newer > generation &&
+            newer <
+                successor.value_or(std::numeric_limits<std::uint64_t>::max())) {
+            successor = newer;
+        }
+    }
+    const RetainStamp now = stamp_now();
+    if (!successor.has_value()) {
+        return now;
+    }
+    const Fd directory =
+        open_at(base_fd, generation_dir_name(*successor),
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const Result<HeaderView> header =
+        directory.valid()
+            ? HeaderView::open(directory.get(), *successor, tagd_uid_, ignored)
+            : Result<HeaderView>(Status(StatusCode::NOT_FOUND, "gone"));
+    if (!header.ok()) {
+        return {};
+    }
+    const std::int64_t created = header.value().contents().created_time_ns;
+    // Not negative: a creation the wall clock puts after now is taken as
+    // now, and one that would come before the boot as the boot.
+    const std::int64_t since = std::clamp<std::int64_t>(
+        now.written_time_ns - created, 0, now.written_boottime_ns);
+    return {.written_time_ns = std::min(created, now.written_time_ns),
+            .written_boottime_ns = now.written_boottime_ns - since,
+            .boot_id = now.boot_id,
+            .clock_synced = now.clock_synced};
+}
+
 std::optional<GenerationState> RetainKeeper::watch_retired(
-    int base_fd, std::uint64_t generation, std::int64_t now_mono_ns) {
+    int base_fd, std::uint64_t generation, std::int64_t now_mono_ns,
+    const RetainStamp& retired_at) {
     auto watched = std::make_unique<Watched>();
     watched->generation = generation;
     watched->retired_mono_ns = now_mono_ns;
+    watched->retired_stamp = retired_at;
     watched->directory =
         open_at(base_fd, generation_dir_name(generation),
                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -614,20 +668,14 @@ bool RetainKeeper::read_owner(const Watched& watched,
     }
     OwnerState& state = states_[owner.name];
     state.forgotten.clear();
-    // Decision D-279, D2: a value in the region of a retired generation was
-    // written there at some time before this read, not by the owner in this
-    // life of the keeper; it keeps the time of this read as its stamp, so a
-    // rewrite never makes it look later than it is (section 12).
-    std::optional<RetainStamp> read_time;
-    if (!current) {
-        const RetainClockSample clock = ops_.clock_now();
-        read_time = RetainStamp{.written_time_ns = clock.realtime_ns,
-                                .written_boottime_ns = clock.boottime_ns,
-                                .boot_id = clock.boot_id,
-                                .clock_synced = clock.clock_synced};
-    }
+    // Decision D-279, D2: a value in the region of a retired generation is
+    // not a write of the owner in this life of the keeper. It takes the
+    // stamp of the generation's retirement, which no write in a newer
+    // generation can precede: a rewrite never makes it look later than it
+    // is, nor later than what the tag's new owner wrote since (section 12;
+    // the C++ review of PR 373).
     const RetainStamp* const read_stamp =
-        read_time.has_value() ? &*read_time : nullptr;
+        current ? nullptr : &watched.retired_stamp;
     // Restored values this keeper does not have as they are on file.
     std::vector<RetainedTag> restored_tags;
     std::vector<RecordCopy> restored_copies;
@@ -1575,7 +1623,8 @@ void RetainKeeper::purge_lost_tags() {
 
 void RetainKeeper::finish_now(int base_fd, std::uint64_t generation,
                               std::int64_t now_mono_ns, CheckReport& report) {
-    static_cast<void>(watch_retired(base_fd, generation, now_mono_ns));
+    static_cast<void>(watch_retired(base_fd, generation, now_mono_ns,
+                                    successor_stamp(base_fd, generation)));
     const std::unique_ptr<Watched> watched = std::move(retired_.back());
     retired_.pop_back();
     end_pass();

@@ -941,10 +941,11 @@ TEST_F(Keeper, AnOwnerInTwoGenerationsIsNotRewrittenForNothing) {
 
 // Decision D-279, D2 (a defect found and fixed): a value read from the
 // region of a retired generation is not a write of the owner in this life
-// of the keeper. A later rewrite that still carries it keeps the time of
-// that read as its stamp, never the time of the rewrite (section 12: a
-// rewrite never makes a value look newer than it is).
-TEST_F(Keeper, AValueReadFromARetiredGenerationKeepsTheTimeOfTheRead) {
+// of the keeper. A later rewrite that still carries it keeps the time the
+// generation retired as its stamp, never the time of the read or of the
+// rewrite (section 12: a rewrite never makes a value look newer than it
+// is; the C++ review of PR 373 for the read).
+TEST_F(Keeper, AValueReadFromARetiredGenerationKeepsTheTimeItRetired) {
     start_host(retained_set());
     Attached feeder = attached("io");
     ASSERT_NE(feeder, nullptr);
@@ -954,10 +955,11 @@ TEST_F(Keeper, AValueReadFromARetiredGenerationKeepsTheTimeOfTheRead) {
     ASSERT_EQ(round(now).retain_written.size(), 1U);
     std::string detail;
     ASSERT_TRUE(host().change(changed_set(), detail).ok()) << detail;
+    // The generation retired before this; its region is read later.
+    const RetainClockSample retired = retain_clock_now();
     write(*feeder, "plant.level", SCADA_TYPE_FLOAT64, VALUE_8);  // in gen 1
     feeder.reset();
     ASSERT_EQ(two_rounds(now + 1).retired.size(), 1U);  // io's FINAL file
-    const RetainClockSample between = retain_clock_now();
     // Generation 2: io writes plant.mode only. plant.level is still the
     // value read from generation 1.
     feeder = attached("io");
@@ -969,8 +971,8 @@ TEST_F(Keeper, AValueReadFromARetiredGenerationKeepsTheTimeOfTheRead) {
     const RetainFile file = file_of("io");
     EXPECT_EQ(value_in(file, "plant.level"), VALUE_8);
     EXPECT_EQ(value_in(file, "plant.mode"), 2U);
-    EXPECT_EQ(file.boot_id, between.boot_id);
-    EXPECT_LT(file.written_boottime_ns, between.boottime_ns);
+    EXPECT_EQ(file.boot_id, retired.boot_id);
+    EXPECT_LE(file.written_boottime_ns, retired.boottime_ns);
 }
 
 // Decision D-228: after a change, a retain file written for the new
@@ -1592,6 +1594,50 @@ TEST_F(LostTags, AFileWrittenAfterAMoveHoldsNoRecordOfALostTag) {
     const RetainFile former = file_of("io");
     EXPECT_EQ(find_retained(former, "plant.level"), nullptr);
     EXPECT_EQ(value_in(former, "plant.mode"), 1U);
+}
+
+// Decision D-279, D2 (the C++ review of PR 373): a value the keeper reads
+// from a retired region is stamped with the time its generation retired,
+// not the time of the read. The new owner wrote the tag after the move
+// and before the keeper read the former owner's region; the former owner's
+// FINAL file must not then look later than the new owner's file.
+TEST_F(LostTags, ANewOwnersWriteBeforeTheOldRegionIsReadStillWins) {
+    start_host(retained_set());
+    Attached former = attached("io");
+    ASSERT_NE(former, nullptr);
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+    const std::int64_t now = scada::monotonic_ns();
+    ASSERT_EQ(round(now).retain_written.size(), 1U);
+    std::string detail;
+    ASSERT_TRUE(host().change(level_to_web(retained_set()), detail).ok())
+        << detail;
+    // web attaches while io is still in generation 1: no wait for its FINAL
+    // file.
+    AttachOptions quick = options();
+    quick.retain_final_wait_ns = 1;
+    Result<Attached> web = Attachment::attach("web", quick, detail);
+    ASSERT_TRUE(web.ok()) << detail;
+    ASSERT_EQ(read(*web.value(), "plant.level"), VALUE_7);
+    write(*web.value(), "plant.level", SCADA_TYPE_FLOAT64, VALUE_9);
+    ASSERT_EQ(round(now + INTERVAL_NS).retain_written.size(), 1U);
+    ASSERT_EQ(value_in(file_of("web"), "plant.level"), VALUE_9);
+    // io leaves now: the keeper reads its region after web's write, and
+    // writes its FINAL file, which still holds its copy (it owned the tag
+    // in generation 1).
+    former.reset();
+    static_cast<void>(round(now + (2 * INTERVAL_NS)));
+    const RetainFile io_file = file_of("io");
+    ASSERT_TRUE(io_file.final);
+    ASSERT_EQ(value_in(io_file, "plant.level"), VALUE_7);
+    // A restore now, before the purge, takes web's value.
+    const Fd directory = scada::tag::testing::open_directory(retain());
+    const std::vector<WantedValue> wanted = {
+        {"plant.level", TagType::FLOAT64}};
+    const LoadedValues loaded =
+        load_retained(directory.get(), uid(), "web", wanted);
+    ASSERT_TRUE(loaded.values.at(0).has_value());
+    EXPECT_EQ(loaded.values.at(0)->value, VALUE_9);
+    EXPECT_TRUE(loaded.sources.at(0).own);
 }
 
 // Decision D-279, case (b): the former owner keeps other tags and writes
