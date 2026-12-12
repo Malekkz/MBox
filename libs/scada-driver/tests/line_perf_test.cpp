@@ -327,6 +327,188 @@ TEST(LinePerf, FiveDeadAmongTwentyFiveUnits) {
     EXPECT_LE(figures.back_running_ns, 5 * MINUTE + 30 * SECOND);
 }
 
+TEST(LinePerf, FiftyDeadOnASaturatedLine) {
+    // The first case at 19,200 bit/s, where the live units need more than
+    // their 1 s period: the dead take their turns as on the faster line
+    // (measured: COMM_FAIL by 55 s, all DEMOTED at 469 s, a worst live gap
+    // of 103.1 s, 2.03 s once all are DEMOTED). One of the lines #147's
+    // share is measured on.
+    const Figures figures = measure(250, 19'200);
+    print("250 units at 19,200 bit/s, 50 dead", figures);
+    EXPECT_GT(figures.bad_ns, 0);
+    EXPECT_LE(figures.bad_ns, 60 * SECOND);
+    EXPECT_GT(figures.all_demoted_ns, 0);
+    EXPECT_LE(figures.all_demoted_ns, 10 * MINUTE);
+    EXPECT_LE(figures.start_gap_ns, 110 * SECOND);
+    EXPECT_LE(figures.demoted_gap_ns, 2 * SECOND + 100 * MILLISECOND);
+}
+
+// What a block of a live unit sees: unit 1 answers its block at register 0
+// and never its block at register 200, while every fifth other unit is
+// dead (PR 137's defect 4, #147).
+struct BlockFigures {
+    std::int64_t live_block_gap_ns = 0;  // unit 1's live block, after 10 s
+    std::int64_t demoted_gap_ns = 0;     // the same, once the dead are DEMOTED
+    std::int64_t rested_ns = -1;         // the dead block at rest (G8)
+    std::int64_t all_demoted_ns = -1;
+};
+
+BlockFigures dead_block(std::uint8_t units, std::uint32_t bit_rate) {
+    std::vector<DeviceSpec> specs;
+    for (std::uint8_t unit = 1; unit <= units; ++unit) {
+        std::vector<PointSpec> points = adjacent(0, 1, NORMAL);
+        if (unit == 1) {
+            points.push_back(PointSpec{.first = 200, .group = NORMAL});
+        }
+        specs.push_back({.name = "d" + std::to_string(unit),
+                         .unit_id = unit,
+                         .points = points});
+    }
+    CompiledChannel channel = make_channel(specs, ReadRules{.max_units = 64});
+    channel.transport = TransportKind::SERIAL;
+    channel.line.bit_rate = bit_rate;
+    Line line(std::move(channel), units);
+    line.bus.map(1, 0, 200, 200);
+    line.bus.silent_from(1, 200);
+    const std::vector<bool> dead = every_fifth(units);
+    for (std::uint8_t unit = 5; unit <= units; unit += 5) {
+        line.bus.fault(unit, Fault::SILENT);
+    }
+    BlockFigures out;
+    for (std::int64_t now = SECOND; now <= 20 * MINUTE; now += SECOND) {
+        (void)run_engine(line.engine, line.clock, now);
+        if (out.rested_ns < 0 && line.engine.counts().rests > 0) {
+            out.rested_ns = line.clock.monotonic_ns();
+        }
+        if (out.all_demoted_ns < 0 && all_demoted(line, dead)) {
+            out.all_demoted_ns = line.clock.monotonic_ns();
+        }
+    }
+    std::int64_t last = -1;
+    for (const LoggedRequest& request : line.bus.log()) {
+        if (request.unit_id != 1 || request.first != 0) {
+            continue;
+        }
+        if (last >= 10 * SECOND) {
+            out.live_block_gap_ns =
+                std::max(out.live_block_gap_ns, request.time_ns - last);
+            if (out.all_demoted_ns > 0 && last >= out.all_demoted_ns) {
+                out.demoted_gap_ns =
+                    std::max(out.demoted_gap_ns, request.time_ns - last);
+            }
+        }
+        last = request.time_ns;
+    }
+    std::cout << std::format(
+        "{} units at {} bit/s, a dead block of a live unit and {} dead units: "
+        "the live block's worst gap {:.2f} s, {:.2f} s once all are DEMOTED "
+        "(at {:.0f} s); the dead block at rest at {:.0f} s\n",
+        units, bit_rate, units / 5, seconds(out.live_block_gap_ns),
+        seconds(out.demoted_gap_ns), seconds(out.all_demoted_ns),
+        seconds(out.rested_ns));
+    return out;
+}
+
+TEST(LinePerf, ADeadBlockOfALiveUnitAmongDeadUnits) {
+    // In the contract's order the live block waits like any live unit while
+    // the dead units take their turns, and its dead block rests after
+    // `demote_after` failures (G8). Measured: 18.6 s, 64.9 s and 157.6 s
+    // until the others are DEMOTED, 3.19 s, 4.53 s and 5.19 s after; the
+    // known limit of #147.
+    const BlockFigures small = dead_block(25, 19'200);
+    EXPECT_LE(small.live_block_gap_ns, 20 * SECOND);
+    EXPECT_LE(small.demoted_gap_ns, 3500 * MILLISECOND);
+    EXPECT_GT(small.rested_ns, 0);
+    const BlockFigures middle = dead_block(100, 38'400);
+    EXPECT_LE(middle.live_block_gap_ns, 70 * SECOND);
+    EXPECT_LE(middle.demoted_gap_ns, 5 * SECOND);
+    EXPECT_GT(middle.rested_ns, 0);
+    const BlockFigures large = dead_block(250, 38'400);
+    EXPECT_LE(large.live_block_gap_ns, 165 * SECOND);
+    EXPECT_LE(large.demoted_gap_ns, 5500 * MILLISECOND);
+    EXPECT_GT(large.rested_ns, 0);
+}
+
+// Live units with serial noise among the dead (#147, the committee's change
+// 1): the longest COMM_FAIL of a noisy unit, sampled every 100 ms, and the
+// worst gap of the quiet live units.
+struct NoiseFigures {
+    std::int64_t noisy_bad_ns = 0;
+    std::int64_t live_gap_ns = 0;
+};
+
+NoiseFigures noisy_line(std::uint8_t noisy, std::uint32_t per_mille) {
+    constexpr std::uint8_t UNITS = 250;
+    constexpr std::int64_t STEP = 100 * MILLISECOND;
+    Line line(line_of(UNITS, 38'400, NORMAL), UNITS);
+    const std::vector<bool> dead = every_fifth(UNITS);
+    std::vector<bool> lossy(UNITS + 1U, false);
+    std::uint8_t made = 0;
+    for (std::uint8_t unit = 1; unit <= UNITS && made < noisy; ++unit) {
+        if (!dead[unit]) {
+            lossy[unit] = true;
+            line.bus.lossy(unit, per_mille);
+            ++made;
+        }
+    }
+    for (std::uint8_t unit = 5; unit <= UNITS; unit += 5) {
+        line.bus.fault(unit, Fault::SILENT);
+    }
+    NoiseFigures out;
+    std::vector<std::int64_t> bad_since(UNITS + 1U, -1);
+    for (std::int64_t now = STEP; now <= 20 * MINUTE; now += STEP) {
+        (void)run_engine(line.engine, line.clock, now);
+        for (std::uint8_t unit = 1; unit <= UNITS; ++unit) {
+            if (!lossy[unit]) {
+                continue;
+            }
+            const bool bad =
+                line.tags.has_flag(unit - 1U, 0, tag::QualityFlag::COMM_FAIL);
+            if (bad && bad_since[unit] < 0) {
+                bad_since[unit] = now;
+            } else if (!bad && bad_since[unit] >= 0) {
+                out.noisy_bad_ns =
+                    std::max(out.noisy_bad_ns, now - bad_since[unit]);
+                bad_since[unit] = -1;
+            }
+        }
+    }
+    std::vector<std::int64_t> last(UNITS + 1U, -1);
+    for (const LoggedRequest& request : line.bus.log()) {
+        const std::uint8_t unit = request.unit_id;
+        if (dead[unit] || lossy[unit]) {
+            continue;
+        }
+        if (last[unit] >= 10 * SECOND) {
+            out.live_gap_ns =
+                std::max(out.live_gap_ns, request.time_ns - last[unit]);
+        }
+        last[unit] = request.time_ns;
+    }
+    std::cout << std::format(
+        "250 units, 50 dead, {} live units losing {} per mille of their "
+        "reads: a noisy unit's longest COMM_FAIL {:.1f} s, the other live "
+        "units' worst gap {:.2f} s\n",
+        noisy, per_mille, seconds(out.noisy_bad_ns), seconds(out.live_gap_ns));
+    return out;
+}
+
+TEST(LinePerf, NoisyLiveUnitsAmongFiftyDead) {
+    // A lost read is retried within its request's turn; only when every
+    // retry is lost does DI 7.4 count a failure and the point go COMM_FAIL
+    // until the next answer. Measured in the contract's order over 20 min:
+    // 10 units losing 2 %, a longest COMM_FAIL of 0.6 s (the other live
+    // units' worst gap 101.8 s); one unit losing 20 %, 100.8 s, which falls
+    // in the dead units' first round and lasts as long as a live unit's
+    // worst gap (102.8 s).
+    const NoiseFigures some = noisy_line(10, 20);
+    EXPECT_LE(some.noisy_bad_ns, 1 * SECOND);
+    EXPECT_LE(some.live_gap_ns, 110 * SECOND);
+    const NoiseFigures one = noisy_line(1, 200);
+    EXPECT_LE(one.noisy_bad_ns, 110 * SECOND);
+    EXPECT_LE(one.live_gap_ns, 110 * SECOND);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace

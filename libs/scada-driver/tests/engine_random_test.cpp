@@ -25,7 +25,14 @@
 // Each seed builds its own channel (transport, line, failure keys, chains,
 // poll groups per unit, a second block in another group) and its own faults
 // over time; the seeds are fixed, so every run is the
-// same and a failure names its seed.
+// same and a failure names its seed. Since #147 a second stream of each
+// seed adds units dead from the start, units that die together, and a unit
+// with serial noise for the whole run, whatever its mode: it loses
+// NOISE_PER_MILLE of its reads. Invariants 3 and 6 do not take the noisy
+// unit as their subject (its lost reads are counted failures, and with
+// `demote_after` 1 a demotion); invariants 1, 2 and 4 hold for it, and its
+// lost reads fit in the slack of the others' bounds (measured: a loss of
+// 500 per mille still does).
 
 #include "channel_builder.h"
 #include "loopback.h"
@@ -74,6 +81,12 @@ constexpr std::uint32_t SHARED_REGISTER = 60;  // a second device on unit 1
 constexpr std::size_t SPIN_STEPS = 2'000;
 constexpr std::int64_t SAMPLE = 100 * MILLISECOND;  // the run's sampling
 constexpr std::int64_t NEVER_NS = std::numeric_limits<std::int64_t>::max();
+// A noisy unit's reads that get no answer, per mille (#147).
+constexpr std::uint32_t NOISE_PER_MILLE = 200;
+// The second stream of a seed: the deaths together and the noise (#147).
+// Apart from the first, so the channels and faults of the first are as
+// before.
+constexpr std::uint64_t SECOND_STREAM = 0xA5A5A5A5A5A5A5A5ULL;
 
 // What a unit does from a time on.
 enum class Mode : std::uint8_t {
@@ -107,6 +120,8 @@ struct Scenario {
     std::vector<Event> events;
     // When the peer closes a stream, or noise arrives on a serial line.
     std::vector<std::int64_t> transport_faults;
+    // The unit with serial noise for the whole run, or 0 (#147).
+    std::uint8_t noisy = 0;
 };
 
 // SplitMix64 with our own arithmetic: the standard distributions differ
@@ -234,6 +249,45 @@ void add_events(Random& random, Scenario& out, std::int64_t end_ns) {
     }
 }
 
+// From the seed's second stream (#147): some units dead from the start,
+// some that die together, and a unit with serial noise. The events stay in
+// time order, the first stream's first at a tie.
+void add_group_events(std::uint64_t seed, Scenario& out) {
+    Random random{seed ^ SECOND_STREAM};
+    const auto units_from = [&](std::int64_t count) {
+        std::vector<std::uint8_t> chosen;
+        const std::int64_t start = pick(random, 1, out.units);
+        for (std::int64_t index = 0; index < count; ++index) {
+            chosen.push_back(static_cast<std::uint8_t>(
+                ((start - 1 + index) % out.units) + 1));
+        }
+        return chosen;
+    };
+    if (pick(random, 0, 2) == 0) {
+        const std::int64_t count =
+            pick(random, 1, std::max<std::int64_t>(1, out.units / 2));
+        for (const std::uint8_t unit : units_from(count)) {
+            out.events.push_back(
+                {.time_ns = 0, .unit = unit, .mode = Mode::SILENT});
+        }
+    }
+    if (pick(random, 0, 2) == 0) {
+        const std::int64_t time = pick(random, 10, 60) * SECOND;
+        for (const std::uint8_t unit : units_from(pick(random, 2, out.units))) {
+            out.events.push_back(
+                {.time_ns = time, .unit = unit, .mode = Mode::SILENT});
+        }
+    }
+    if (pick(random, 0, 2) == 0) {
+        out.noisy = units_from(1).front();
+    }
+    std::stable_sort(
+        out.events.begin(), out.events.end(),
+        [](const Scenario::Event& left, const Scenario::Event& right) {
+            return left.time_ns < right.time_ns;
+        });
+}
+
 Scenario scenario_of(std::uint64_t seed, std::int64_t end_ns) {
     Random random{seed};
     Scenario out;
@@ -268,6 +322,7 @@ Scenario scenario_of(std::uint64_t seed, std::int64_t end_ns) {
     out.channel.connection.connect_timeout_ns = 500 * MILLISECOND;
     set_keys(random, out);
     add_events(random, out, end_ns);
+    add_group_events(seed, out);
     return out;
 }
 
@@ -280,6 +335,9 @@ struct Harness {
         for (std::uint8_t unit = 1; unit <= scenario.units; ++unit) {
             bus.map(unit, 0, 0, 199);
             transport.latency(unit, scenario.latency_ns[unit - 1U]);
+        }
+        if (scenario.noisy != 0) {
+            bus.lossy(scenario.noisy, NOISE_PER_MILLE);
         }
     }
 
@@ -451,7 +509,7 @@ std::vector<std::string> check(const Harness& run,
                           " block silent and GOOD at " +
                           std::to_string(now_ns / MILLISECOND));
         }
-        if (state.mode == Mode::ANSWERS &&
+        if (state.mode == Mode::ANSWERS && unit != run.scenario.noisy &&
             !recovered(run, unit, state, now_ns)) {
             out.push_back("unit " + std::to_string(unit) +
                           " answering and not RUNNING at " +
@@ -697,6 +755,7 @@ void scan(const Harness& run, std::vector<UnitState>& units,
         }
         std::int64_t& last = last_value[request.unit_id];
         if (state.mode == Mode::ANSWERS &&
+            request.unit_id != run.scenario.noisy &&
             last >= state.since_ns + recover_bound(run, request.unit_id) &&
             request.time_ns - last >
                 live_gap_bound(run, request.unit_id, last, request.time_ns)) {

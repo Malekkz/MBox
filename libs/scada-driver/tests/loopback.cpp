@@ -27,6 +27,11 @@ constexpr std::uint64_t BYTE_MASK = 0xFFU;
 constexpr unsigned UNIT_BITS = 16;  // a register of the test protocol
 constexpr std::size_t TX_BYTES = 256;
 constexpr std::size_t SINK_SAMPLES = 256;
+// xorshift64's shifts (Marsaglia), and the per-mille scale of `lossy`.
+constexpr unsigned XORSHIFT_A = 13;
+constexpr unsigned XORSHIFT_B = 7;
+constexpr unsigned XORSHIFT_C = 17;
+constexpr std::uint64_t PER_MILLE = 1000;
 
 std::uint64_t get(std::span<const std::byte> bytes, std::size_t offset,
                   std::size_t width) {
@@ -146,8 +151,9 @@ std::vector<std::byte> SimBus::answer(std::span<const std::byte> request,
     if (busy != busy_at_.end() && busy->second == first) {
         now_fault = Fault::BUSY;
     }
+    // A lossy unit's draw comes first, so every read of it draws.
     const auto silent = silent_from_.find(unit_id);
-    if (now_fault == Fault::SILENT ||
+    if (lost(unit_id) || now_fault == Fault::SILENT ||
         (silent != silent_from_.end() && first >= silent->second.first &&
          first <= silent->second.second)) {
         return out;
@@ -198,6 +204,17 @@ std::uint16_t SimBus::value(std::uint8_t unit_id, std::uint8_t space,
                             std::uint32_t address) const {
     const auto found = registers_.find(Key{key_of(unit_id, space), address});
     return found == registers_.end() ? 0 : found->second;
+}
+
+bool SimBus::lost(std::uint8_t unit_id) {
+    const auto lossy = lossy_.find(unit_id);
+    if (lossy == lossy_.end() || lossy->second == 0) {
+        return false;
+    }
+    noise_state_ ^= noise_state_ << XORSHIFT_A;
+    noise_state_ ^= noise_state_ >> XORSHIFT_B;
+    noise_state_ ^= noise_state_ << XORSHIFT_C;
+    return noise_state_ % PER_MILLE < lossy->second;
 }
 
 std::vector<std::byte> SimBus::answer_write(std::span<const std::byte> request,
