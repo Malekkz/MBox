@@ -241,7 +241,7 @@ public:
     // False from a recovery that a probe answered by a refusal of service
     // made, until an answer that is no refusal: the device left DEMOTED but
     // has not served yet, so no "recovered" is logged (11.3; D-278).
-    [[nodiscard]] bool served(std::uint32_t device) const noexcept;
+    [[nodiscard]] SCADA_RT bool served(std::uint32_t device) const noexcept;
     // The device's epoch: moved by every change of its state, a restart
     // (INITIALISING), a lost connection (CONNECTING) and every other, and
     // by nothing else; a close followed by a reconnect within

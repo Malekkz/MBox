@@ -2139,13 +2139,8 @@ log at configure), counts per exception code (the log).
   is allowed in `SCADA_RT` functions of a real-time thread.
 - Each record has a fixed `MESSAGE_ID`, a level and named fields: device
   demoted, recovered, device refusing service (WARNING, on entering
-  `REFUSING`) and serving again (NOTICE, on leaving it), each of the four
-  once per episode, so that neither a reconnect nor a refused probe repeats
-  it (7.4; 0.19). A demoted device whose probe is answered with a refusal
-  of service leaves `DEMOTED` without "recovered": that record comes with
-  its first answer that is no refusal, and entering `REFUSING` first ends
-  the demoted episode with "refusing service" alone, connection lost, connection refused, connection closed
-  by the driver, identity mismatch, point absent (summary per connection),
+  `REFUSING`), serving again (NOTICE, on leaving it), connection lost,
+  connection refused, connection closed by the driver, identity mismatch, point absent (summary per connection),
   decoded text over the device's bound (once per device, 5.1),
   stall (with the channel, surviving the restart in the log), deadline
   overrun, reload refused, configuration loaded, output held (one per
@@ -2166,6 +2161,12 @@ log at configure), counts per exception code (the log).
   the last record: NOW, RISES, COUNT, the KIND, INDEX and ERRNO of the
   latest rise's refusal, and its REGION and PROCESS where the driver can
   name them; TD 2.2, D-271).
+- Device demoted, recovered, refusing service and serving again are each
+  logged once per episode, so that neither a reconnect nor a refused probe
+  repeats one (7.4; 0.19). A demoted device whose probe is answered with a
+  refusal of service leaves `DEMOTED` without "recovered": that record
+  comes with its first answer that is no refusal. If it enters `REFUSING`
+  first, "refusing service" alone ends the demoted episode.
 - Rate limit, the pattern of TD 10.1: the first record at once, then at
   most one summary per 10 s with a count, per `MESSAGE_ID` and device. A
   device that flaps every back-off period writes two records per period at
