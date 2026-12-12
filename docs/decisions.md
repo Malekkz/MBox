@@ -7741,6 +7741,12 @@ Extended by slice e-2a-2a (#105, 2026-12-12):
 - **Times on the wire.** The simulator stamps a request when its last byte is read, so a gap it sees is the driver's gap plus the difference of the two requests' delivery delays. The pacing test allows 10 ms for that (a gap of 299.7 ms was seen for an interval of 300 ms on loopback); a pacing that failed would show gaps near 0 or the poll's 200 ms. Every other timing assertion stays a lower bound without allowance.
 - The review of PR 370: the test of exception 04 also holds the device RUNNING; `LineClient` waits again when `poll` is interrupted by a signal; the `startup_grace` test's grace is 15 s, leaving about 13 s of margin after its three time-outs.
 
+Extended by slice e-2a-2b-1 (#105, 2026-12-12):
+- **Failure handling behind a gateway** (DI 15 tests 15, 19 and 35):
+  - Two devices on one unit id share their failure count. The proof is a count, not a time: the time-outs the two devices counted equal the requests the simulator saw before the first probe, which their `backoff` of 10 s keeps out of the window. That is 2, where separate counts would need 4.
+  - A sentinel-only answer and a health rule with `comm_fail: true`. A health rule is a device-level `health` list in the expanded tree, as the compiler reads it.
+  - One silent unit of N = 5 and N = 20 is demoted alone, and no connection is closed before the driver's own stop. A silent gateway is reconnected. The suite `OfFiveAndTwenty/ModbusGateway` is parameterised by N and is a CTest test of its own.
+
 ## D-275: No write limit on local I/O (#287, CS 0.22)
 
 Date: 2026-12-09
