@@ -46,6 +46,32 @@ TEST_F(DriverProcess, ADeviceThatDiesAndComesBackIsDemotedAndRecovered) {
         << err;
 }
 
+TEST_F(DriverProcess, ADeviceRefusingServiceIsLoggedOnce) {
+    // DI 11.3 (0.19, D-278): every read of d1 refuses service; with every
+    // poll group capped at 1 s, a full period makes it REFUSING, logged
+    // once. Probes refused after it, and leaving it, are the engine's
+    // tests.
+    start_tagd({{.name = "line1", .tags = {"d1.v"}}});
+    std::optional<ChildProcess> sim =
+        start_sim({"--set", "1", "0", "0", "5", "--refuse-service", "1"});
+    if (!sim.has_value()) {
+        FAIL() << "no simulator";
+    }
+    std::vector<std::string> channel = tcp_channel("line1", port_of(*sim));
+    channel.insert(channel.end(), {"--groups-at-most-ms", "1000"});
+    std::optional<ChildProcess> driver =
+        start_driver(joined(channel, device("d1", 1, "0")));
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    EXPECT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-device-refusing" )"
+                              R"(CHANNEL="line1" DEVICE="d1")"));
+    EXPECT_TRUE(stops_cleanly(*driver));
+    const std::string err = driver->err();
+    EXPECT_EQ(count_of(err, "driver-device-refusing"), 1U) << err;
+    EXPECT_EQ(count_of(err, "driver-device-serving"), 0U) << err;
+}
+
 TEST_F(DriverProcess, APeerThatClosesTheConnectionIsALoss) {
     start_tagd({{.name = "line1", .tags = {"d1.v"}}});
     std::optional<ChildProcess> sim =

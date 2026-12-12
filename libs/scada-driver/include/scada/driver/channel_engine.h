@@ -211,8 +211,13 @@ enum class DeviceEvent : std::uint8_t {
     // text than its bound (5.1, D-238): the first time, once per device;
     // `check` holds the bound.
     TEXT_OVER_BOUND,
+    // The device refuses service: it entered REFUSING (7.4; DI 0.19,
+    // D-278), once per episode.
+    REFUSING,
+    // A refusing device answered and is no longer REFUSING.
+    SERVING,
 };
-inline constexpr std::size_t DEVICE_EVENTS = 7;
+inline constexpr std::size_t DEVICE_EVENTS = 9;
 
 // An event of the channel's connection, for the log (11.3; D-149).
 enum class ChannelEvent : std::uint8_t {
@@ -662,9 +667,10 @@ private:
         std::uint64_t restarts = 0;
         // Per DeviceEvent: since the worker last took them.
         std::array<EventRecord, DEVICE_EVENTS> events{};
-        bool logged_demoted = false;  // a DEMOTED event not yet RECOVERED
-        bool absent_noted = false;    // POINT_ABSENT since the connect
-        bool text_noted = false;      // TEXT_OVER_BOUND, once (D-238)
+        bool logged_demoted = false;   // a DEMOTED event not yet RECOVERED
+        bool logged_refusing = false;  // a REFUSING event not yet SERVING
+        bool absent_noted = false;     // POINT_ABSENT since the connect
+        bool text_noted = false;       // TEXT_OVER_BOUND, once (D-238)
         // When a READ_NOW last probed it (monotonic), or none (8.14).
         std::optional<std::int64_t> read_probe_ns;
         // Per point, the request a READ_NOW of it sends, found once at the

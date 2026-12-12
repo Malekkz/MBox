@@ -741,6 +741,17 @@ void ChannelEngine::publish_states() noexcept {
             run.logged_demoted = false;
             note_event(device, DeviceEvent::RECOVERED, 0, 0, {});
         }
+        // A refusal of service and the answer that ends it, once each, in
+        // the same way: REFUSING is kept across a reconnect (7.4; D-278).
+        if (state == DeviceStatus::REFUSING && !run.logged_refusing) {
+            run.logged_refusing = true;
+            note_event(device, DeviceEvent::REFUSING, 0, 0, {});
+        } else if (run.logged_refusing && state != DeviceStatus::REFUSING &&
+                   state != DeviceStatus::CONNECTING &&
+                   state != DeviceStatus::DISABLED) {
+            run.logged_refusing = false;
+            note_event(device, DeviceEvent::SERVING, 0, 0, {});
+        }
         if (state == DeviceStatus::DEMOTED ||
             state == DeviceStatus::CONNECTING) {
             // What a chain held from before is never published (P9).

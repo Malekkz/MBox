@@ -2998,6 +2998,35 @@ TEST(EngineEvents, ADemotionAndItsRecoveryAreNotedOnceEach) {
     EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::DEMOTED), 0U);
 }
 
+TEST(EngineEvents, ARefusalOfServiceAndItsEndAreNotedOncePerEpisode) {
+    // DI 11.3 (0.19, D-278): entering REFUSING is noted once, not again for
+    // refused probes or after a reconnect; the answer that ends it is noted
+    // once; a second episode is noted again.
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    rig.bus.fault(1, Fault::REFUSES_SERVICE);
+    rig.run_until(11 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::REFUSING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::REFUSING), 1U);
+    rig.run_until(15 * SECOND);  // refused probes
+    rig.transport.close_by_peer();
+    rig.run_until(20 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::REFUSING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::REFUSING), 0U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::SERVING), 0U);
+    rig.bus.fault(1, Fault::NONE);
+    rig.run_until(30 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::RUNNING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::SERVING), 1U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::REFUSING), 0U);
+    // Neither a demotion nor a recovery.
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::DEMOTED), 0U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 0U);
+    rig.bus.fault(1, Fault::REFUSES_SERVICE);
+    rig.run_until(45 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::REFUSING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::REFUSING), 1U);
+}
+
 TEST(EngineEvents, AReconnectIsNoNewDemotionAndALossIsNoted) {
     Rig rig(channel_of(2, quick_failure(0, 1), TransportKind::TCP), 2);
     rig.bus.fault(1, Fault::SILENT);

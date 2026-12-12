@@ -418,6 +418,21 @@ TEST_F(Logged, TheDeviceRecordsOfTheFailureRules) {
                   "DEVICE=d1|POINTS=7|COUNT=1"}));
 }
 
+TEST_F(Logged, TheDeviceRecordsOfARefusalOfService) {
+    // DI 11.3 (0.19, D-278): entering REFUSING and leaving it.
+    ASSERT_TRUE(start());
+    EventRecord one;
+    one.count = 1;
+    log().add(0, DeviceEvent::REFUSING, one, 0, WALL);
+    log().add(1, DeviceEvent::SERVING, one, 0, WALL);
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{
+                  "device refusing service|MESSAGE_ID=driver-device-refusing|"
+                  "CHANNEL=line1|DEVICE=d1|COUNT=1",
+                  "device serving again|MESSAGE_ID=driver-device-serving|"
+                  "CHANNEL=line1|DEVICE=d2|COUNT=1"}));
+}
+
 TEST_F(Logged, TheChannelRecordsOfTheConnection) {
     ASSERT_TRUE(start());
     EventRecord lost;
