@@ -7,6 +7,7 @@
 #include "scada/driver/connections.h"
 #include "scada/driver/driver.h"
 #include "scada/driver/exchange.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/identity.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
@@ -721,25 +722,35 @@ private:
         return device_option(arg, channel.devices.back());
     }
 
-    bool device_option(std::string_view arg, CompiledDevice& device) {
+    // The failure rules of a device (7.4): `--timeout-ms`, `--retries` and
+    // `--backoff-ms`; nullopt for another option.
+    std::optional<bool> failure_option(std::string_view arg,
+                                       FailureRules& rules) {
         if (arg == "--timeout-ms") {
-            const bool valid = millis(device.failure.timeout_ns);
-            device.failure.write_timeout_ns = device.failure.timeout_ns;
+            const bool valid = millis(rules.timeout_ns);
+            rules.write_timeout_ns = rules.timeout_ns;
             return valid;
+        }
+        if (arg == "--retries") {
+            return take(rules.retries, MAX_RETRIES);
+        }
+        if (arg == "--backoff-ms") {
+            // `backoff` and `backoff_max`: probes soon enough for a process
+            // test to see several.
+            return millis(rules.backoff_ns) && millis(rules.backoff_max_ns) &&
+                   rules.backoff_max_ns >= rules.backoff_ns;
+        }
+        return std::nullopt;
+    }
+
+    bool device_option(std::string_view arg, CompiledDevice& device) {
+        if (const std::optional<bool> valid =
+                failure_option(arg, device.failure)) {
+            return *valid;
         }
         if (arg == "--disabled") {
             device.enabled = false;  // its tags get the writes of 9.1 only
             return true;
-        }
-        if (arg == "--retries") {
-            return take(device.failure.retries, MAX_RETRIES);
-        }
-        if (arg == "--backoff-ms") {
-            // `backoff` and `backoff_max` (7.4): probes soon enough for a
-            // process test to see several.
-            return millis(device.failure.backoff_ns) &&
-                   millis(device.failure.backoff_max_ns) &&
-                   device.failure.backoff_max_ns >= device.failure.backoff_ns;
         }
         if (arg == "--write-interval-ms") {
             // The device's `min_write_interval` (6.4): a list waits between
