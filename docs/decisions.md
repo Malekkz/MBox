@@ -7733,6 +7733,12 @@ Decision:
 
 Consequences: the Modbus driver's conformance against DI 15 is visible row by row, and the index cannot claim a test that does not exist. Found on the way: the framework's whole-answer DEVICE_INVALID (fixed by #364 part 1, D-278) and REFUSING (#364 part 2).
 
+
+Extended by slice e-2a-2a (#105, 2026-12-12):
+- **The suite `ModbusScheduling`** (a CTest test of its own) runs DI 15 tests 10, 12, 13 and 14 against the simulator: eight adjacent registers in one request at every poll; a `no_read` range never read where a gap would be bridged, and an `exclusive` range read alone; a device's `min_request_interval` between every two requests; a keep-alive between 10 s polls that never reads the `side_effect` range; a lost `side_effect` read that closes the connection with no second read on it.
+- **Times on the wire.** The simulator stamps a request when its last byte is read, so a gap it sees is the driver's gap plus the difference of the two requests' delivery delays. The pacing test allows 10 ms for that (a gap of 299.7 ms was seen for an interval of 300 ms on loopback); a pacing that failed would show gaps near 0 or the poll's 200 ms. Every other timing assertion stays a lower bound without allowance.
+- The review of PR 370: the test of exception 04 also holds the device RUNNING; `LineClient` waits again when `poll` is interrupted by a signal; the `startup_grace` test's grace is 15 s, leaving about 13 s of margin after its three time-outs.
+
 ## D-275: No write limit on local I/O (#287, CS 0.22)
 
 Date: 2026-12-09
