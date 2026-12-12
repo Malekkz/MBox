@@ -26,7 +26,7 @@ public:
     explicit LineClient(std::string path) : path_(std::move(path)) {}
 
     // Sends `line` and a newline, and returns the reply without its
-    // newline, waiting at most `limit` for it; on a failure a text that
+    // newline, waiting at most `limit` for all of it; on a failure a text that
     // says which step failed ("connect failed", "send failed", "no reply",
     // "closed"), never a reply.
     [[nodiscard]] std::string command(

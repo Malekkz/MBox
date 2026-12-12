@@ -20,6 +20,24 @@ namespace scada::test {
 namespace {
 // The bytes of one read of a reply.
 constexpr std::size_t REPLY_CHUNK = 256;
+
+// Waits until `peer` is readable or `deadline` has passed; true when
+// readable. A signal is no answer: the wait goes on for the time left (the
+// C++ reviews of PR 370 and PR 377), never for the whole limit again.
+bool readable_before(int peer, std::chrono::steady_clock::time_point deadline) {
+    pollfd ready{.fd = peer, .events = POLLIN, .revents = 0};
+    while (true) {
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (left.count() <= 0) {
+            return false;  // past the deadline, however much keeps coming
+        }
+        const int polled = ::poll(&ready, 1, static_cast<int>(left.count()));
+        if (polled >= 0 || errno != EINTR) {
+            return polled == 1;
+        }
+    }
+}
 }  // namespace
 
 UniqueFd connect_unix(const std::string& path) {
@@ -57,16 +75,11 @@ std::string LineClient::command(const std::string& line,
     }
     std::string reply;
     std::array<char, REPLY_CHUNK> chunk{};
+    // One deadline for the whole reply: a reply in slow parts does not
+    // extend the wait past `limit`.
+    const auto deadline = std::chrono::steady_clock::now() + limit;
     while (reply.find('\n') == std::string::npos) {
-        pollfd ready{.fd = peer_.get(), .events = POLLIN, .revents = 0};
-        // A signal is no answer: wait again (the C++ review of PR 370). The
-        // wait restarts with the whole limit, so a stream of signals can
-        // lengthen it; tests send none.
-        int polled = ::poll(&ready, 1, static_cast<int>(limit.count()));
-        while (polled < 0 && errno == EINTR) {
-            polled = ::poll(&ready, 1, static_cast<int>(limit.count()));
-        }
-        if (polled != 1) {
+        if (!readable_before(peer_.get(), deadline)) {
             peer_.reset();
             return "no reply";
         }
