@@ -144,7 +144,7 @@ constexpr std::string_view USAGE =
     "               [--disabled] [--hang | --spin | --hang-after N]\n"
     "           ( --device NAME UNIT [--timeout-ms N] [--retries N] "
     "[--disabled]\n"
-    "             [--write-interval-ms N]\n"
+    "             [--write-interval-ms N] [--backoff-ms MIN MAX]\n"
     "             ( --point NAME FIRST GROUP [--max-age-ms N]\n"
     "                 [--bit N NAME]... [--tag-false]\n"
     "                 [--substitute RAW VALUE] )...\n"
@@ -733,6 +733,13 @@ private:
         }
         if (arg == "--retries") {
             return take(device.failure.retries, MAX_RETRIES);
+        }
+        if (arg == "--backoff-ms") {
+            // `backoff` and `backoff_max` (7.4): probes soon enough for a
+            // process test to see several.
+            return millis(device.failure.backoff_ns) &&
+                   millis(device.failure.backoff_max_ns) &&
+                   device.failure.backoff_max_ns >= device.failure.backoff_ns;
         }
         if (arg == "--write-interval-ms") {
             // The device's `min_write_interval` (6.4): a list waits between
