@@ -1191,14 +1191,14 @@ TEST(ChannelEngine,
     rig.run_until(500 * MILLISECOND);
     ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
     rig.bus.fault(1, Fault::REFUSES_SERVICE);
-    std::int64_t at = 500 * MILLISECOND;
-    while (rig.state(0) == DeviceStatus::DEMOTED && at < 5 * SECOND) {
-        at += 10 * MILLISECOND;
-        rig.run_until(at);
+    std::int64_t when = 500 * MILLISECOND;
+    while (rig.state(0) == DeviceStatus::DEMOTED && when < 5 * SECOND) {
+        when += 10 * MILLISECOND;
+        rig.run_until(when);
     }
     EXPECT_NE(rig.state(0), DeviceStatus::DEMOTED);
     EXPECT_NE(rig.state(0), DeviceStatus::REFUSING);
-    rig.run_until(at + 11 * SECOND);
+    rig.run_until(when + 11 * SECOND);
     EXPECT_EQ(rig.state(0), DeviceStatus::REFUSING);
 }
 
@@ -1211,10 +1211,10 @@ TEST(ChannelEngine, AProbeCycleAnsweredAbsentWritesItsPointsAbsent) {
     rig.run_until(500 * MILLISECOND);
     ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
     rig.bus.fault(1, Fault::ABSENT);
-    std::int64_t at = 500 * MILLISECOND;
-    while (rig.state(0) == DeviceStatus::DEMOTED && at < 5 * SECOND) {
-        at += MILLISECOND;
-        rig.run_until(at);
+    std::int64_t when = 500 * MILLISECOND;
+    while (rig.state(0) == DeviceStatus::DEMOTED && when < 5 * SECOND) {
+        when += MILLISECOND;
+        rig.run_until(when);
     }
     ASSERT_NE(rig.state(0), DeviceStatus::DEMOTED);
     EXPECT_EQ(rig.engine.points_absent(0), 1U);

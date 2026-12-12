@@ -67,7 +67,7 @@ public:
         NO_VALUE,
         VALUES_INVALID,
         // A read answered as a whole that the device cannot serve its
-        // values now (AnswerStatus DEVICE_INVALID; a Modbus exception 04);
+        // values now (AnswerStatus DEVICE_INVALID; a Modbus exception 08);
         // a write as mapped.
         DEVICE_INVALID,
         // A read answered as a whole that the device refuses service

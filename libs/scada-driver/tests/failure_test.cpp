@@ -666,7 +666,7 @@ TEST(Refusing, AFullPeriodOfRefusalsMakesTheDeviceRefusing) {
 
 TEST(Refusing, AnyOtherEndOfARequestStartsThePeriodAgain) {
     // "Every request of a full poll period": an answer that is not a
-    // refusal, or a failure, ends the run; busy does not.
+    // refusal, or a failure, ends the run.
     for (const RequestEnd end : {RequestEnd::ANSWERED, RequestEnd::FAILED}) {
         FailureTracker tracked = tracker({refusing_device()});
         (void)tracked.refused_service(FIRST, SECOND);
@@ -676,6 +676,9 @@ TEST(Refusing, AnyOtherEndOfARequestStartsThePeriodAgain) {
         EXPECT_NE(tracked.state(FIRST), DeviceStatus::REFUSING);
         EXPECT_TRUE(tracked.refused_service(FIRST, 5 * SECOND));
     }
+}
+
+TEST(Refusing, BusyLeavesThePeriodRunning) {
     FailureTracker busy = tracker({refusing_device()});
     (void)busy.refused_service(FIRST, SECOND);
     (void)busy.request_ended(FIRST, RequestEnd::NOT_COUNTED, 2 * SECOND);
