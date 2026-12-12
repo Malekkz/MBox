@@ -1657,6 +1657,42 @@ TEST_F(LostTags, ANewOwnersWriteBeforeTheOldRegionIsReadStillWins) {
     expect_web_restores(VALUE_9);
 }
 
+// Decision D-279, D2 (the C++ review of PR 373), the start path: scada-tagd
+// restarts on a tag set that moves plant.level to web and finds io's
+// generation retired, the next one being the one it created. web writes
+// and its file is written; io then writes in its retired generation, every
+// tag it has there (a file is as old as its oldest value), and the keeper
+// reads that after web's file: io's values take the time of the start,
+// not of the read, and web's value is restored.
+TEST_F(LostTags, ANewOwnersWriteAfterARestartBeatsTheRetiredGeneration) {
+    start_host(retained_set());
+    Attached former = attached("io");
+    ASSERT_NE(former, nullptr);
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+    const std::int64_t now = scada::monotonic_ns();
+    ASSERT_EQ(round(now).retain_written.size(), 1U);
+    drop_host();
+    start_host(level_to_web(retained_set()));
+    AttachOptions quick = options();
+    quick.retain_final_wait_ns = 1;  // io's FINAL file is not written yet
+    std::string detail;
+    Result<Attached> web = Attachment::attach("web", quick, detail);
+    ASSERT_TRUE(web.ok()) << detail;
+    write(*web.value(), "plant.level", SCADA_TYPE_FLOAT64, VALUE_9);
+    const std::int64_t later = scada::monotonic_ns();
+    static_cast<void>(round(later));
+    ASSERT_EQ(value_in(file_of("web"), "plant.level"), VALUE_9);
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_8);
+    write(*former, "plant.mode", SCADA_TYPE_INT64, 2);
+    static_cast<void>(round(later + INTERVAL_NS));
+    former.reset();
+    static_cast<void>(round(later + (2 * INTERVAL_NS)));
+    const RetainFile io_file = file_of("io");
+    ASSERT_TRUE(io_file.final);
+    ASSERT_EQ(value_in(io_file, "plant.level"), VALUE_8);
+    expect_web_restores(VALUE_9);
+}
+
 // Decision D-279, case (b): the former owner keeps other tags and writes
 // its file again after the move; a move back restores the new owner's
 // value, not the former owner's old copy. The purge keeps the copy out of
