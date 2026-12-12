@@ -135,8 +135,10 @@ struct FailSafeInput {
 };
 
 // The heartbeat timeout taken when the owner's is not known: TD's default
-// for a process (3 s; CS 12.2), the longest default, so that an unknown
-// timeout never ends a superseding sooner than the owner's own (D-276).
+// for a process (3 s; CS 12.2), the longest default. An owner configured
+// above it (up to 600 s) gets a shorter hold than its own timeout; that errs
+// toward the safe action, since rules 1 and 2 already judge control lost
+// (D-276).
 inline constexpr std::int64_t DEFAULT_SUPERSEDE_HEARTBEAT_NS = 3'000'000'000;
 
 // A write the table wants sent now: the output's row and the order its

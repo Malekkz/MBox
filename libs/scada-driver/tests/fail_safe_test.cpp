@@ -411,7 +411,7 @@ TEST(FailSafeSupersedeLimit, ANewerRequestStartsTheHoldAgain) {
 }
 
 // A heartbeat timeout not known takes the default of a process, 3 s, the
-// longest default: never a shorter hold than the owner's own.
+// longest default (D-276).
 TEST(FailSafeSupersedeLimit, AnUnknownHeartbeatTimeoutTakesThreeSeconds) {
     Rig rig;
     seen_up(rig);

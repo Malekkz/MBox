@@ -72,17 +72,23 @@ public:
             std::bit_cast<std::uint64_t>(static_cast<std::int64_t>(
                 automatic_ ? OutputMode::AUTO : OutputMode::MANUAL));
         out.control = control_;
+        out.heartbeat_timeout_ns = heartbeat_timeout_ns_;
     }
     void set(bool automatic, detail::ControlRead control) noexcept {
         automatic_ = automatic;
         control_ = control;
     }
     void allow(bool allowed) noexcept { allowed_ = allowed; }
+    // The owner's heartbeat timeout the host reports; 0: not known (D-276).
+    void heartbeat_timeout(std::int64_t timeout_ns) noexcept {
+        heartbeat_timeout_ns_ = timeout_ns;
+    }
 
 private:
     bool automatic_ = true;
     detail::ControlRead control_ = detail::ControlRead::UP;
     bool allowed_ = true;
+    std::int64_t heartbeat_timeout_ns_ = 0;
 };
 
 }  // namespace scada::driver::test
