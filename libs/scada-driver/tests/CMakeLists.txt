@@ -82,9 +82,10 @@ scada_add_test(scada-driver-unit-test KIND unit
     zone_table_test.cpp
   DEPENDS scada::driver scada::test-support
   # One CTest test for ChannelEngine, the longest suite (23 s of 37 s under
-  # TSan), and one for the others, so that each stays well within the 60 s
-  # limit under load (the review of PR 248).
-  SUITES ChannelEngine)
+  # TSan), one each for ZoneTable and TextPattern, the next longest (#375),
+  # and one for the others, so that each stays well within the 60 s limit
+  # under load (the review of PR 248).
+  SUITES ChannelEngine ZoneTable TextPattern)
 # The compile step's tests read the expanded files that scada-conf's corpus
 # pins (D-185).
 target_compile_definitions(scada-driver-unit-test PRIVATE
