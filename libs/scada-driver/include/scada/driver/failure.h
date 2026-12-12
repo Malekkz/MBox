@@ -238,6 +238,10 @@ public:
         std::uint32_t device) const noexcept;
 
     [[nodiscard]] DeviceStatus state(std::uint32_t device) const noexcept;
+    // False from a recovery that a probe answered by a refusal of service
+    // made, until an answer that is no refusal: the device left DEMOTED but
+    // has not served yet, so no "recovered" is logged (11.3; D-278).
+    [[nodiscard]] bool served(std::uint32_t device) const noexcept;
     // The device's epoch: moved by every change of its state, a restart
     // (INITIALISING), a lost connection (CONNECTING) and every other, and
     // by nothing else; a close followed by a reconnect within
@@ -266,6 +270,7 @@ private:
         std::int64_t probe_due_ns = 0;
         bool demoted = false;   // kept across a lost connection
         bool refusing = false;  // REFUSING, kept likewise (3.5; D-278)
+        bool served = true;     // see served()
         // The start of the current run of answers that refuse service
         // (2.2: DEVICE_INVALID marked REJECTED_MODE), at the earliest at the
         // end of the grace; NO_REFUSAL when there is none.
@@ -290,7 +295,9 @@ private:
 
     // A probe recovered `device` at `now_ns`: INITIALISING, its check
     // pending, no longer demoted or refusing.
-    SCADA_RT void recover(std::uint32_t device, std::int64_t now_ns) noexcept;
+    // `served`: by an answer that is no refusal.
+    SCADA_RT void recover(std::uint32_t device, std::int64_t now_ns,
+                          bool served) noexcept;
 
     // An enabled `device` at a connect at `now_ns` (`connected`).
     void connect_device(std::uint32_t device, std::int64_t now_ns) noexcept;

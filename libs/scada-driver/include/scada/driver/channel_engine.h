@@ -735,6 +735,9 @@ private:
     SCADA_RT void count_answer(DeviceRun& run,
                                const DecodeResult& decoded) noexcept;
     SCADA_RT void publish_states() noexcept;
+    // The log events of `device`'s state `state` (11.3; D-149, D-278).
+    SCADA_RT void note_transitions(std::uint32_t device,
+                                   DeviceStatus state) noexcept;
     SCADA_RT void fail_points(std::uint32_t device) noexcept;
     // The points of `request` are written BAD with COMM_FAIL now.
     SCADA_RT void fail_points_of(std::uint32_t device,

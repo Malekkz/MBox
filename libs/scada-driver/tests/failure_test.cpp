@@ -758,6 +758,23 @@ TEST(Refusing, ADemotedDeviceWhoseProbeIsRefusedIsInitialising) {
     EXPECT_TRUE(tracked.refused_service(FIRST, 14 * SECOND));
 }
 
+TEST(Refusing, ARecoveryByARefusedProbeIsNotServedUntilAnAnswer) {
+    // 11.3, D-278: the engine logs "recovered" only once served.
+    FailureTracker::Device device = refusing_device();
+    device.rules.demote_after = 1;
+    FailureTracker tracked = tracker({device});
+    EXPECT_TRUE(tracked.served(FIRST));
+    (void)tracked.request_ended(FIRST, RequestEnd::FAILED, 5 * SECOND);
+    ASSERT_EQ(tracked.state(FIRST), DeviceStatus::DEMOTED);
+    tracked.probe_ended(FIRST, true, 20 * SECOND, true);
+    ASSERT_EQ(tracked.state(FIRST), DeviceStatus::INITIALISING);
+    EXPECT_FALSE(tracked.served(FIRST));
+    (void)tracked.refused_service(FIRST, 21 * SECOND);
+    EXPECT_FALSE(tracked.served(FIRST));
+    (void)tracked.request_ended(FIRST, RequestEnd::ANSWERED, 22 * SECOND);
+    EXPECT_TRUE(tracked.served(FIRST));
+}
+
 TEST(Refusing, RefusingIsKeptAcrossALostConnection) {
     FailureTracker tracked = tracker({refusing_device()});
     (void)tracked.refused_service(FIRST, SECOND);

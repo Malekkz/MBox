@@ -208,6 +208,7 @@ bool FailureTracker::request_ended(std::uint32_t device, RequestEnd end,
         // that answers probes but no poll keeps its growing back-off.
         run.backoff_ns = devices_[device].rules.backoff_ns;
         run.probe_recovered = false;
+        run.served = true;
         return false;
     }
     return count_failure(device, now_ns);
@@ -252,7 +253,7 @@ void FailureTracker::probe_ended(std::uint32_t device, bool answered,
         Run& run = runs_[device];
         if (answered && !refused) {
             count_of(device) = 0;
-            recover(device, now_ns);
+            recover(device, now_ns, true);
             return;
         }
         run.backoff_ns = doubled(run.backoff_ns, devices_[device].rules);
@@ -276,7 +277,7 @@ void FailureTracker::probe_ended(std::uint32_t device, bool answered,
             continue;
         }
         if (answered) {
-            recover(other, now_ns);
+            recover(other, now_ns, !refused);
             continue;
         }
         run.backoff_ns = doubled(run.backoff_ns, devices_[other].rules);
@@ -284,9 +285,10 @@ void FailureTracker::probe_ended(std::uint32_t device, bool answered,
     }
 }
 
-void FailureTracker::recover(std::uint32_t device,
-                             std::int64_t now_ns) noexcept {
+void FailureTracker::recover(std::uint32_t device, std::int64_t now_ns,
+                             bool served) noexcept {
     Run& run = runs_[device];
+    run.served = served;
     enter(run, DeviceStatus::INITIALISING);
     run.demoted = false;
     run.refusing = false;
@@ -354,6 +356,10 @@ DeviceStatus FailureTracker::state(std::uint32_t device) const noexcept {
     return device < runs_.size() ? runs_[device].state : DeviceStatus::DISABLED;
 }
 
+bool FailureTracker::served(std::uint32_t device) const noexcept {
+    return device >= devices_.size() || runs_[device].served;
+}
+
 std::int64_t FailureTracker::probe_due_ns(std::uint32_t device) const noexcept {
     return device < runs_.size() ? runs_[device].probe_due_ns : 0;
 }
@@ -371,6 +377,7 @@ bool FailureTracker::identity_ended(std::uint32_t device, RequestEnd end,
         case RequestEnd::ANSWERED:
             // Not RUNNING, no back-off reset, `probe_recovered` kept (DI 7.3).
             count_of(device) = 0;
+            runs_[device].served = true;
             return false;
         case RequestEnd::FAILED:
             return count_failure(device, now_ns);

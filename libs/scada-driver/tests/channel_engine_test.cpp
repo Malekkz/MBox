@@ -3027,6 +3027,61 @@ TEST(EngineEvents, ARefusalOfServiceAndItsEndAreNotedOncePerEpisode) {
     EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::REFUSING), 1U);
 }
 
+// Demotes device 0 (unit 1 silent), then has unit 1 refuse service and
+// runs until a probe has recovered it to INITIALISING; returns that time.
+std::int64_t refused_probe(Rig& rig) {
+    rig.bus.fault(1, Fault::SILENT);
+    rig.run_until(500 * MILLISECOND);
+    rig.bus.fault(1, Fault::REFUSES_SERVICE);
+    std::int64_t when = 500 * MILLISECOND;
+    while (rig.state(0) == DeviceStatus::DEMOTED && when < 5 * SECOND) {
+        when += 10 * MILLISECOND;
+        rig.run_until(when);
+    }
+    return when;
+}
+
+TEST(EngineEvents, ARefusedProbeIsNoRecoveryAndRefusingEndsTheDemotion) {
+    // The owner's ruling on #364 (11.3, D-278): demoted, then a probe
+    // answered with a refusal: INITIALISING but no "recovered"; a full
+    // period of refusals then logs "refusing service", which ends the
+    // demoted episode without a "recovered".
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    const std::int64_t when = refused_probe(rig);
+    ASSERT_EQ(rig.state(0), DeviceStatus::INITIALISING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::DEMOTED), 1U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 0U);
+    rig.run_until(when + 11 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::REFUSING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::REFUSING), 1U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 0U);
+    // Serving again ends the refusal only: the demotion was ended.
+    rig.bus.fault(1, Fault::NONE);
+    rig.run_until(when + 25 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::RUNNING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::SERVING), 1U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 0U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::DEMOTED), 0U);
+}
+
+TEST(EngineEvents, ARefusedProbeThenAnAnswerIsOneRecovery) {
+    // Demoted, a probe answered with a refusal (no "recovered"), then an
+    // answer with values: "recovered" once, and no "refusing service".
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    const std::int64_t when = refused_probe(rig);
+    ASSERT_EQ(rig.state(0), DeviceStatus::INITIALISING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::DEMOTED), 1U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 0U);
+    rig.bus.fault(1, Fault::NONE);
+    rig.run_until(when + 2 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::RUNNING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 1U);
+    rig.run_until(when + 15 * SECOND);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 0U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::REFUSING), 0U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::DEMOTED), 0U);
+}
+
 TEST(EngineEvents, AReconnectIsNoNewDemotionAndALossIsNoted) {
     Rig rig(channel_of(2, quick_failure(0, 1), TransportKind::TCP), 2);
     rig.bus.fault(1, Fault::SILENT);

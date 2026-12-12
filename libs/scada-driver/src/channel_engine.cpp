@@ -724,40 +724,50 @@ void ChannelEngine::publish_states() noexcept {
     for (std::uint32_t device = 0; device < devices_.size(); ++device) {
         DeviceRun& run = devices_[device];
         const DeviceStatus state = failures_.state(device);
+        note_transitions(device, state);
         if (state == run.published) {
             continue;
         }
         run.published = state;
         tags_->device_state(device, state);
-        // A demotion and the recovery that ends it, once each: a demoted
-        // device is DEMOTED again after every reconnect, which is not a new
-        // demotion (11.3; D-149).
-        if (state == DeviceStatus::DEMOTED && !run.logged_demoted) {
-            run.logged_demoted = true;
-            note_event(device, DeviceEvent::DEMOTED, 0, 0, {});
-        } else if (run.logged_demoted && state != DeviceStatus::DEMOTED &&
-                   state != DeviceStatus::CONNECTING &&
-                   state != DeviceStatus::DISABLED) {
-            run.logged_demoted = false;
-            note_event(device, DeviceEvent::RECOVERED, 0, 0, {});
-        }
-        // A refusal of service and the answer that ends it, once each, in
-        // the same way: REFUSING is kept across a reconnect (7.4; D-278).
-        if (state == DeviceStatus::REFUSING && !run.logged_refusing) {
-            run.logged_refusing = true;
-            note_event(device, DeviceEvent::REFUSING, 0, 0, {});
-        } else if (run.logged_refusing && state != DeviceStatus::REFUSING &&
-                   state != DeviceStatus::CONNECTING &&
-                   state != DeviceStatus::DISABLED) {
-            run.logged_refusing = false;
-            note_event(device, DeviceEvent::SERVING, 0, 0, {});
-        }
         if (state == DeviceStatus::DEMOTED ||
             state == DeviceStatus::CONNECTING) {
             // What a chain held from before is never published (P9).
             drop_chain(run);
             fail_points(device);  // BAD with COMM_FAIL (7.4, 7.3)
         }
+    }
+}
+
+void ChannelEngine::note_transitions(std::uint32_t device,
+                                     DeviceStatus state) noexcept {
+    DeviceRun& run = devices_[device];
+    // A demotion and the recovery that ends it, once each: a demoted device
+    // is DEMOTED again after every reconnect, which is not a new demotion
+    // (11.3; D-149). A recovery by a probe answered with a refusal of
+    // service is no "recovered" (D-278): the episode stays open until the
+    // device serves, or ends in REFUSING, whose record says what happened.
+    const bool away =
+        state == DeviceStatus::CONNECTING || state == DeviceStatus::DISABLED;
+    if (state == DeviceStatus::DEMOTED && !run.logged_demoted) {
+        run.logged_demoted = true;
+        note_event(device, DeviceEvent::DEMOTED, 0, 0, {});
+    } else if (run.logged_demoted && state == DeviceStatus::REFUSING) {
+        run.logged_demoted = false;
+    } else if (run.logged_demoted && state != DeviceStatus::DEMOTED && !away &&
+               failures_.served(device)) {
+        run.logged_demoted = false;
+        note_event(device, DeviceEvent::RECOVERED, 0, 0, {});
+    }
+    // A refusal of service and the answer that ends it, once each, in the
+    // same way: REFUSING is kept across a reconnect (7.4; D-278).
+    if (state == DeviceStatus::REFUSING && !run.logged_refusing) {
+        run.logged_refusing = true;
+        note_event(device, DeviceEvent::REFUSING, 0, 0, {});
+    } else if (run.logged_refusing && state != DeviceStatus::REFUSING &&
+               !away) {
+        run.logged_refusing = false;
+        note_event(device, DeviceEvent::SERVING, 0, 0, {});
     }
 }
 
