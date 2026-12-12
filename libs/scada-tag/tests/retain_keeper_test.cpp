@@ -1571,6 +1571,40 @@ protected:
             static_cast<void>(round(now));
         }
     }
+    // Moves plant.level from io to web and has web, attached at once, read
+    // io's copy and write VALUE_9, which reaches web's file. `web` stays
+    // attached, so that no FINAL file of web is written.
+    void web_writes_after_the_move(std::int64_t now, Attached& web) {
+        std::string detail;
+        ASSERT_TRUE(host().change(level_to_web(retained_set()), detail).ok())
+            << detail;
+        // web attaches while io is still in generation 1: no wait for its FINAL
+        // file.
+        AttachOptions quick = options();
+        quick.retain_final_wait_ns = 1;
+        Result<Attached> attached = Attachment::attach("web", quick, detail);
+        ASSERT_TRUE(attached.ok()) << detail;
+        web = std::move(attached.value());
+        ASSERT_EQ(read(*web, "plant.level"), VALUE_7);
+        write(*web, "plant.level", SCADA_TYPE_FLOAT64, VALUE_9);
+        ASSERT_EQ(round(now + INTERVAL_NS).retain_written.size(), 1U);
+        ASSERT_EQ(value_in(file_of("web"), "plant.level"), VALUE_9);
+    }
+
+    // What a restore of web's plant.level gives now.
+    void expect_web_restores(std::uint64_t expected) {
+        const Fd directory = scada::tag::testing::open_directory(retain());
+        const std::vector<WantedValue> wanted = {
+            {"plant.level", TagType::FLOAT64}};
+        const LoadedValues loaded =
+            load_retained(directory.get(), uid(), "web", wanted);
+        const std::optional<RetainedValue>& restored = loaded.values.at(0);
+        ASSERT_TRUE(restored.has_value());
+        if (restored.has_value()) {
+            EXPECT_EQ(restored->value, expected);
+        }
+        EXPECT_TRUE(loaded.sources.at(0).own);
+    }
 };
 
 constexpr int SETTLE_ROUNDS = 6;
@@ -1608,19 +1642,9 @@ TEST_F(LostTags, ANewOwnersWriteBeforeTheOldRegionIsReadStillWins) {
     write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
     const std::int64_t now = scada::monotonic_ns();
     ASSERT_EQ(round(now).retain_written.size(), 1U);
-    std::string detail;
-    ASSERT_TRUE(host().change(level_to_web(retained_set()), detail).ok())
-        << detail;
-    // web attaches while io is still in generation 1: no wait for its FINAL
-    // file.
-    AttachOptions quick = options();
-    quick.retain_final_wait_ns = 1;
-    Result<Attached> web = Attachment::attach("web", quick, detail);
-    ASSERT_TRUE(web.ok()) << detail;
-    ASSERT_EQ(read(*web.value(), "plant.level"), VALUE_7);
-    write(*web.value(), "plant.level", SCADA_TYPE_FLOAT64, VALUE_9);
-    ASSERT_EQ(round(now + INTERVAL_NS).retain_written.size(), 1U);
-    ASSERT_EQ(value_in(file_of("web"), "plant.level"), VALUE_9);
+    Attached web;
+    web_writes_after_the_move(now, web);
+    ASSERT_FALSE(HasFatalFailure());
     // io leaves now: the keeper reads its region after web's write, and
     // writes its FINAL file, which still holds its copy (it owned the tag
     // in generation 1).
@@ -1630,16 +1654,7 @@ TEST_F(LostTags, ANewOwnersWriteBeforeTheOldRegionIsReadStillWins) {
     ASSERT_TRUE(io_file.final);
     ASSERT_EQ(value_in(io_file, "plant.level"), VALUE_7);
     // A restore now, before the purge, takes web's value.
-    const Fd directory = scada::tag::testing::open_directory(retain());
-    const std::vector<WantedValue> wanted = {{"plant.level", TagType::FLOAT64}};
-    const LoadedValues loaded =
-        load_retained(directory.get(), uid(), "web", wanted);
-    const std::optional<RetainedValue>& restored = loaded.values.at(0);
-    ASSERT_TRUE(restored.has_value());
-    if (restored.has_value()) {
-        EXPECT_EQ(restored->value, VALUE_9);
-    }
-    EXPECT_TRUE(loaded.sources.at(0).own);
+    expect_web_restores(VALUE_9);
 }
 
 // Decision D-279, case (b): the former owner keeps other tags and writes
