@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <iterator>
@@ -58,7 +59,14 @@ std::string LineClient::command(const std::string& line,
     std::array<char, REPLY_CHUNK> chunk{};
     while (reply.find('\n') == std::string::npos) {
         pollfd ready{.fd = peer_.get(), .events = POLLIN, .revents = 0};
-        if (::poll(&ready, 1, static_cast<int>(limit.count())) != 1) {
+        // A signal is no answer: wait again (the C++ review of PR 370). The
+        // wait restarts with the whole limit, so a stream of signals can
+        // lengthen it; tests send none.
+        int polled = ::poll(&ready, 1, static_cast<int>(limit.count()));
+        while (polled < 0 && errno == EINTR) {
+            polled = ::poll(&ready, 1, static_cast<int>(limit.count()));
+        }
+        if (polled != 1) {
             peer_.reset();
             return "no reply";
         }
