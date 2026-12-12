@@ -1806,7 +1806,13 @@ know they are there, and any number may run.
   another boot, CLOCK_REALTIME now minus `written_time_ns`, only if the
   file has CLOCK_SYNCED, the clock is synchronised now, and the difference
   is not negative; otherwise the age is unknown. No clock measures age
-  reliably across a reboot without time synchronisation. Attach never
+  reliably across a reboot without time synchronisation. A file
+  `scada-tagd` wrote with the unknown stamp (all zero, no `boot_id`) gives
+  an unknown age in any boot: after a restart of `scada-tagd`, a value read
+  from a retired generation behind one an earlier run created (the stamp of
+  a value read from a retired region, above) can carry it into its owner's
+  file, or into a new owner's when the tag moved, so a tag with an age
+  bound then restores BAD (D-279). Attach never
   refuses a value on its age: refusing would lose the last decision on
   modes and authority. An owner may bound the age (the next item).
 - What a bound judges (1.2, #89, D-171): the time the owner's process was
