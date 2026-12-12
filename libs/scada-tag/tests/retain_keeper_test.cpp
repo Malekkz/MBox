@@ -1631,12 +1631,14 @@ TEST_F(LostTags, ANewOwnersWriteBeforeTheOldRegionIsReadStillWins) {
     ASSERT_EQ(value_in(io_file, "plant.level"), VALUE_7);
     // A restore now, before the purge, takes web's value.
     const Fd directory = scada::tag::testing::open_directory(retain());
-    const std::vector<WantedValue> wanted = {
-        {"plant.level", TagType::FLOAT64}};
+    const std::vector<WantedValue> wanted = {{"plant.level", TagType::FLOAT64}};
     const LoadedValues loaded =
         load_retained(directory.get(), uid(), "web", wanted);
-    ASSERT_TRUE(loaded.values.at(0).has_value());
-    EXPECT_EQ(loaded.values.at(0)->value, VALUE_9);
+    const std::optional<RetainedValue>& restored = loaded.values.at(0);
+    ASSERT_TRUE(restored.has_value());
+    if (restored.has_value()) {
+        EXPECT_EQ(restored->value, VALUE_9);
+    }
     EXPECT_TRUE(loaded.sources.at(0).own);
 }
 
