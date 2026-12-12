@@ -603,6 +603,85 @@ TEST_F(ModbusConformance,
     EXPECT_TRUE(stops());
 }
 
+// The time of the first request of each client in `out`, in client order.
+std::vector<std::int64_t> first_requests(const std::string& out) {
+    std::vector<std::int64_t> firsts;
+    int last_client = 0;
+    for (const Request& request : requests_in(out)) {
+        if (request.client > last_client) {
+            last_client = request.client;
+            firsts.push_back(request.time_ns);
+        }
+    }
+    return firsts;
+}
+
+// The time of the last `closed` line in `out`, or 0.
+std::int64_t last_close(const std::string& out) {
+    std::istringstream lines(out);
+    std::string line;
+    std::int64_t last = 0;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string kind;
+        std::int64_t time_ns = 0;
+        if (words >> kind >> time_ns && kind == "closed") {
+            last = time_ns;
+        }
+    }
+    return last;
+}
+
+// Test 16: the reconnect back-off resets after the first valid answer, not
+// after a connect (7.3). The channel reconnects within 100 ms to 5 s; its
+// devices time out after 200 ms and are never demoted here.
+// - While the gateway accepts connections but answers nothing, each
+//   connection is lost to time-outs and the gaps between connections grow:
+//   the seventh comes at least 1.6 s after the sixth (a back-off that reset
+//   at each connect would keep them near 100 ms plus the time-outs).
+// - Once a connection has answered, a close is followed by a connection
+//   within 2.5 s, where a back-off that did not reset would wait 5 s. This
+//   is one of the two upper bounds of the suite (D-281): its margin is 25
+//   times the 100 ms it expects.
+TEST_F(ModbusConformance, TheReconnectBackOffResetsOnlyAfterAnAnswer) {
+    constexpr std::string_view NEVER_DEMOTED =
+        "        timeout: 200ms\n"
+        "        retries: 0\n"
+        "        demote_after: 100\n";
+    constexpr std::size_t CONNECTIONS = 7;
+    constexpr std::int64_t GROWN_NS = 1'600'000'000;
+    constexpr std::int64_t RESET_WITHIN_NS = 2'500'000'000;
+    ASSERT_TRUE(run([NEVER_DEMOTED](std::uint16_t port) {
+        std::string text = two_units(port, NEVER_DEMOTED);
+        const std::string max = "max: 400ms";
+        text.replace(text.find(max), max.size(), "max: 5s");
+        return text;
+    }));
+    EXPECT_TRUE(good("d1.p", SIM_VALUE));
+    ASSERT_EQ(sim("listener gw silent"), "ok");
+    ASSERT_EQ(sim("listener gw close"), "ok");
+    ASSERT_TRUE(sim_says([](std::string_view out) {
+        return first_requests(std::string(out)).size() >= CONNECTIONS + 1;
+    })) << sim_out();
+    // Connections 2 to 8 are the silent ones; 1 answered before.
+    const std::vector<std::int64_t> firsts = first_requests(sim_out());
+    EXPECT_GE(firsts[CONNECTIONS] - firsts[CONNECTIONS - 1], GROWN_NS)
+        << sim_out();
+    // The connection open now answers from here: its first valid answer
+    // resets the back-off.
+    ASSERT_EQ(sim("listener gw answer"), "ok");
+    EXPECT_TRUE(good("d1.p", SIM_VALUE));
+    const std::size_t answered = first_requests(sim_out()).size();
+    ASSERT_EQ(sim("listener gw close"), "ok");
+    ASSERT_TRUE(sim_says([answered](std::string_view out) {
+        return first_requests(std::string(out)).size() > answered;
+    }));
+    const std::string out = sim_out();
+    EXPECT_LE(first_requests(out).back() - last_close(out), RESET_WITHIN_NS)
+        << out;
+    EXPECT_TRUE(stops());
+}
+
 // --- Failure handling behind a gateway (tests 15, 19, 35; slice e-2a-2b) --
 
 // A device that fails fast but whose first probe comes only 10 s after its
@@ -768,6 +847,30 @@ std::vector<std::string> gateway_tags(int units) {
     return tags;
 }
 
+// The poll period of the gateway's devices, and the window over which a
+// live unit's polls are counted: 20 periods (D-281).
+constexpr std::int64_t PERIOD_NS = 200'000'000;
+constexpr std::int64_t WINDOW_NS = 20 * PERIOD_NS;
+
+// The requests to `unit` in `out` from `from_ns` to `from_ns + WINDOW_NS`.
+std::size_t polls_in_window(const std::string& out, int unit,
+                            std::int64_t from_ns) {
+    std::size_t polls = 0;
+    for (const Request& request : requests_to(out, unit)) {
+        if (request.time_ns >= from_ns &&
+            request.time_ns < from_ns + WINDOW_NS) {
+            ++polls;
+        }
+    }
+    return polls;
+}
+
+// True when the requests in `out` reach `until_ns`.
+bool requests_reach(std::string_view out, std::int64_t until_ns) {
+    const std::vector<Request> requests = requests_in(std::string(out));
+    return !requests.empty() && requests.back().time_ns >= until_ns;
+}
+
 // True when every unit of 1 to `units` but `dead` has at least two more
 // requests in `out` than in `before`.
 bool live_units_read_again(std::string_view out, const std::string& before,
@@ -808,6 +911,36 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
+    // Over 20 periods from now, by the simulator's own times, each unit but
+    // `dead` gets at least half its 20 polls. One of the two upper bounds of
+    // the suites (D-281): a unit starved by the probes or by the dead unit's
+    // time-outs gets far fewer.
+    ::testing::AssertionResult live_units_keep_their_periods(int dead) {
+        const std::vector<Request> now = requests_in(sim_out());
+        if (now.empty()) {
+            return ::testing::AssertionFailure() << "no request yet";
+        }
+        const std::int64_t from_ns = now.back().time_ns;
+        if (!sim_says([from_ns](std::string_view out) {
+                return requests_reach(out, from_ns + WINDOW_NS);
+            })) {
+            return ::testing::AssertionFailure() << "no window";
+        }
+        const std::string window = sim_out();
+        constexpr auto LEAST =
+            static_cast<std::size_t>(WINDOW_NS / PERIOD_NS / 2);
+        for (int unit = 1; unit <= GetParam(); ++unit) {
+            if (unit != dead &&
+                polls_in_window(window, unit, from_ns) < LEAST) {
+                return ::testing::AssertionFailure()
+                       << "unit " << unit << ": "
+                       << polls_in_window(window, unit, from_ns)
+                       << " polls in the window";
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // Every unit but `dead` is RUNNING.
     ::testing::AssertionResult others_running(int dead) {
         for (int unit = 1; unit <= GetParam(); ++unit) {
@@ -834,6 +967,8 @@ TEST_P(ModbusGateway, OneDeadUnitIsDemotedAloneWithNoReconnect) {
     EXPECT_TRUE(sim_says([&](std::string_view out) {
         return live_units_read_again(out, at_demotion, GetParam(), DEAD_UNIT);
     }));
+    // Tests 12 and 35, "keep their periods" (D-281's rate bound).
+    EXPECT_TRUE(live_units_keep_their_periods(DEAD_UNIT));
     EXPECT_TRUE(others_good(DEAD_UNIT));
     EXPECT_TRUE(others_running(DEAD_UNIT));
     EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));

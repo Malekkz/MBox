@@ -7746,6 +7746,11 @@ Extended by slice e-2a-2b-1 (#105, 2026-12-12):
   - Two devices on one unit id share their failure count. The proof is a count, not a time: the time-outs the two devices counted equal the requests the simulator saw before the first probe, which their `backoff` of 10 s keeps out of the window. That is 2, where separate counts would need 4.
   - A sentinel-only answer and a health rule with `comm_fail: true`. A health rule is a device-level `health` list in the expanded tree, as the compiler reads it.
   - One silent unit of N = 5 and N = 20 is demoted alone, and no connection is closed before the driver's own stop. A silent gateway is reconnected. The suite `OfFiveAndTwenty/ModbusGateway` is parameterised by N and is a CTest test of its own.
+- **The reconnect back-off** (test 16): connections the gateway accepts but never answers each end in time-outs, and the gaps between them grow; a back-off reset at each connect would keep them near `min`. After a connection that answered, a close is followed by a new connection at about `min`.
+- **The two upper bounds of the suites (the lead's ruling, 2026-12-12).** "Keeps its period" and "resets" are claims about a rate and a reset, which no lower bound can show. These are the only exceptions to "lower bounds only", each with a wide margin:
+  - **The rate bound** (tests 12 and 35). Over a window of 20 poll periods after the demotion, measured by the simulator's own request times, each live unit gets at least half its nominal polls: 10 of 20 at 200 ms. It catches a live device starved by the dead unit's probes or time-outs.
+  - **The reset bound** (test 16). With `min` 100 ms and `max` 5 s, the first request on the new connection comes within 2.5 s of the close, 25 times the 100 ms expected. It catches a back-off that is not reset by the answer, which waits 5 s; with the reset removed from the engine, the test fails.
+  - Before the pull request, each ran 20 times under tsan with four busy loops, without a failure.
 
 ## D-275: No write limit on local I/O (#287, CS 0.22)
 
