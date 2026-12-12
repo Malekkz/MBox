@@ -193,6 +193,28 @@ TEST(EngineIdentity, AnUnreadableValueIsAMismatchAtItsDeadlineOnly) {
     EXPECT_EQ(rig.state(), DeviceStatus::MISMATCH);
 }
 
+TEST(EngineIdentity, ARefusedIdentityReadIsNoVerdictAndEndsRefusing) {
+    // The owner's ruling on #364, item 3 (DI 3.6, 7.4; D-278): an identity
+    // read refused, at 0 and 10 s, is "not yet read": no MISMATCH, even past
+    // the 30 s deadline of an unreadable value; the device INITIALISING,
+    // then REFUSING once the refusals span a full period (10 s). Once the
+    // device serves again, a probe checks it and it runs.
+    Rig rig(identity_channel(), identity_bus());
+    rig.bus.fault(1, SimBus::Fault::REFUSES_SERVICE);
+    rig.run_until(9 * SECOND);
+    EXPECT_EQ(rig.state(), DeviceStatus::INITIALISING);
+    EXPECT_EQ(rig.engine.identity_ok(0), std::nullopt);
+    rig.run_until(31 * SECOND);
+    EXPECT_EQ(rig.state(), DeviceStatus::REFUSING);
+    EXPECT_NE(rig.engine.identity_ok(0), std::optional<bool>{false});
+    // Probed, refused again: nothing of the data point is GOOD.
+    EXPECT_NE(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    rig.bus.fault(1, SimBus::Fault::NONE);
+    rig.run_until(45 * SECOND);
+    EXPECT_EQ(rig.state(), DeviceStatus::RUNNING);
+    EXPECT_EQ(rig.engine.identity_ok(0), std::optional<bool>{true});
+}
+
 TEST(EngineIdentity, ABusyIdentityReadIsReadAgainWithinItsRetries) {
     // Busy for ever: each cycle reads 1 + 2 retries, and the next cycle
     // comes a slow period (10 s) after the last started; no verdict.

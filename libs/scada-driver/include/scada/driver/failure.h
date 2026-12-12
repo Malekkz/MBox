@@ -290,7 +290,7 @@ private:
 
     // A probe recovered `device` at `now_ns`: INITIALISING, its check
     // pending, no longer demoted or refusing.
-    void recover(std::uint32_t device, std::int64_t now_ns) noexcept;
+    SCADA_RT void recover(std::uint32_t device, std::int64_t now_ns) noexcept;
 
     // An enabled `device` at a connect at `now_ns` (`connected`).
     void connect_device(std::uint32_t device, std::int64_t now_ns) noexcept;
