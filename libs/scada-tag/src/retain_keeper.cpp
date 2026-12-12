@@ -504,8 +504,16 @@ RetainStamp RetainKeeper::stamp_now() noexcept {
             .clock_synced = clock.clock_synced};
 }
 
-RetainStamp RetainKeeper::successor_stamp(int base_fd,
-                                          std::uint64_t generation) {
+void RetainKeeper::note_start(const RetainStamp& stamp) noexcept {
+    start_stamp_ = stamp;
+}
+
+void RetainKeeper::note_created(std::uint64_t created) noexcept {
+    created_at_start_ = created;
+}
+
+RetainStamp RetainKeeper::start_retired_stamp(int base_fd,
+                                              std::uint64_t generation) {
     std::string ignored;
     const Result<std::vector<std::string>> entries =
         list_directory(base_fd, ignored);
@@ -522,29 +530,10 @@ RetainStamp RetainKeeper::successor_stamp(int base_fd,
             successor = newer;
         }
     }
-    const RetainStamp now = stamp_now();
-    if (!successor.has_value()) {
-        return now;
+    if (!successor.has_value() || successor == created_at_start_) {
+        return start_stamp_;
     }
-    const Fd directory =
-        open_at(base_fd, generation_dir_name(*successor),
-                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    const Result<HeaderView> header =
-        directory.valid()
-            ? HeaderView::open(directory.get(), *successor, tagd_uid_, ignored)
-            : Result<HeaderView>(Status(StatusCode::NOT_FOUND, "gone"));
-    if (!header.ok()) {
-        return {};
-    }
-    const std::int64_t created = header.value().contents().created_time_ns;
-    // Not negative: a creation the wall clock puts after now is taken as
-    // now, and one that would come before the boot as the boot.
-    const std::int64_t since = std::clamp<std::int64_t>(
-        now.written_time_ns - created, 0, now.written_boottime_ns);
-    return {.written_time_ns = std::min(created, now.written_time_ns),
-            .written_boottime_ns = now.written_boottime_ns - since,
-            .boot_id = now.boot_id,
-            .clock_synced = now.clock_synced};
+    return {};
 }
 
 std::optional<GenerationState> RetainKeeper::watch_retired(
@@ -578,6 +567,26 @@ std::optional<GenerationState> RetainKeeper::watch_retired(
     return state;
 }
 
+void RetainKeeper::note_outranked(OwnerState& state,
+                                  const std::vector<WantedValue>& wanted,
+                                  const LoadedValues& loaded) {
+    if (!loaded.own.has_value()) {
+        return;
+    }
+    for (std::size_t i = 0; i < wanted.size() && i < loaded.values.size();
+         ++i) {
+        if (!loaded.values[i].has_value() || loaded.sources.at(i).own) {
+            continue;
+        }
+        const RetainedValue* const own =
+            find_retained(*loaded.own, wanted[i].name);
+        if (own != nullptr && own->type == wanted[i].type) {
+            state.outranked.insert_or_assign(
+                own->name, std::pair{*own, stamp_of(*loaded.own)});
+        }
+    }
+}
+
 void RetainKeeper::load_watched(const Watched& watched, OwnNames& own_names) {
     for (const WatchedOwner& owner : watched.owners) {
         std::vector<WantedValue> wanted;
@@ -597,6 +606,7 @@ void RetainKeeper::load_watched(const Watched& watched, OwnNames& own_names) {
                                                    loaded.sources.at(i).stamp);
             }
         }
+        note_outranked(state, wanted, loaded);
         if (loaded.own.has_value()) {
             state.has_file = true;
             state.written_time_on_disk = loaded.own->written_time_ns;
@@ -766,6 +776,15 @@ bool RetainKeeper::note_value(OwnerState& state, const RetainedTag& tag,
         return false;
     }
     const bool unchanged = known != state.values.end() && known->second == seen;
+    if (read_stamp != nullptr && known == state.values.end()) {
+        // Decision D-279, D2: the record of the owner's own file, which a
+        // later file outranked, keeps that file's stamp.
+        const auto outranked = state.outranked.find(tag.name);
+        if (outranked != state.outranked.end() &&
+            outranked->second.first == seen) {
+            read_stamp = &outranked->second.second;
+        }
+    }
     if (read_stamp == nullptr) {
         state.not_written.erase(tag.name);  // a write of the owner
     } else if (unchanged) {
@@ -1624,7 +1643,7 @@ void RetainKeeper::purge_lost_tags() {
 void RetainKeeper::finish_now(int base_fd, std::uint64_t generation,
                               std::int64_t now_mono_ns, CheckReport& report) {
     static_cast<void>(watch_retired(base_fd, generation, now_mono_ns,
-                                    successor_stamp(base_fd, generation)));
+                                    start_retired_stamp(base_fd, generation)));
     const std::unique_ptr<Watched> watched = std::move(retired_.back());
     retired_.pop_back();
     end_pass();

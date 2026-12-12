@@ -2215,6 +2215,78 @@ TagSet with_web_extra(TagSet set) {
     return set;
 }
 
+// The file system as it is, with a wall clock that steps back by
+// `step_back` while the boot time runs on, as at a first synchronisation
+// with a real-time clock that ran ahead.
+class SteppedClock final : public RetainFileOps {
+public:
+    int create(int dir_fd, const std::string& name,
+               std::unique_ptr<RetainWriteFile>& out) override {
+        return system_retain_file_ops().create(dir_fd, name, out);
+    }
+    int rename(int dir_fd, const std::string& from,
+               const std::string& target) noexcept override {
+        return system_retain_file_ops().rename(dir_fd, from, target);
+    }
+    int sync_directory(int dir_fd) noexcept override {
+        return system_retain_file_ops().sync_directory(dir_fd);
+    }
+    int unlink(int dir_fd, const std::string& name) noexcept override {
+        return system_retain_file_ops().unlink(dir_fd, name);
+    }
+    RetainClockSample clock_now() noexcept override {
+        RetainClockSample clock = system_retain_file_ops().clock_now();
+        clock.realtime_ns -= back_ns_.load();
+        return clock;
+    }
+
+    void step_back(std::int64_t ns) noexcept { back_ns_ += ns; }
+
+private:
+    std::atomic<std::int64_t> back_ns_{0};
+};
+
+constexpr std::int64_t AN_HOUR_NS = 3'600'000 * NS_PER_MS;
+
+// Decision D-279, D2 (the systems review of PR 373): after a restart of
+// scada-tagd, the generation that followed a retired one was created by the
+// run before, at a time only its header's wall-clock time tells. The wall
+// clock steps back between that creation and the read; the value io writes
+// in its retired generation must not then look later than web's write in
+// the newer one: its stamp is unknown, and web's own value is kept. The
+// restart brings a changed tag set, so that web's generation is retired
+// too and web's file keeps the stamp of web's write.
+TEST_F(LostTags, AWallClockStepBackBeforeARestartDoesNotMakeAnOldValueWin) {
+    SteppedClock clock;
+    const TagSet moved = level_to_web(retained_set());
+    start_host(retained_set(), &clock);
+    Attached former = attached("io");
+    ASSERT_NE(former, nullptr);
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
+    const std::int64_t now = scada::monotonic_ns();
+    ASSERT_EQ(round(now).retain_written.size(), 1U);
+    Attached web;
+    web_writes_after_the_move(now, web);
+    ASSERT_FALSE(HasFatalFailure());
+    web.reset();
+    drop_host();
+    // scada-tagd is down: io writes in its retired generation, every tag it
+    // has there (a file is as old as its oldest value), and the wall clock
+    // steps back before scada-tagd starts again on the same tag set.
+    write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_8);
+    write(*former, "plant.mode", SCADA_TYPE_INT64, 2);
+    clock.step_back(AN_HOUR_NS);
+    start_host(with_web_extra(moved), &clock);
+    former.reset();
+    const std::int64_t later = scada::monotonic_ns();
+    static_cast<void>(round(later));
+    static_cast<void>(round(later + INTERVAL_NS));
+    const RetainFile io_file = file_of("io");
+    ASSERT_TRUE(io_file.final);
+    ASSERT_EQ(value_in(io_file, "plant.level"), VALUE_8);
+    expect_web_restores(VALUE_9);
+}
+
 // Decision D-269 (the lead's review of PR 359): generation 1 has finished
 // its own removal of gone owners' files (there were none) before the
 // change; after it, the file of io, now a gone owner, is removed once web's

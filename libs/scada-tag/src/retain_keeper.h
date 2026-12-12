@@ -232,18 +232,23 @@ public:
     // The stamp of now, by the clocks a retain file is stamped with (D-59).
     [[nodiscard]] RetainStamp stamp_now() noexcept;
 
-    // The stamp values read from the retired generation `generation` take
-    // (decision D-279, D2): a time no write in a newer generation can
-    // precede. The creation of the next newer generation in the base
-    // directory open as `base_fd`, in this boot (the base directory does not
-    // outlive one), its boot time taken back from now by the wall clock's
-    // difference, at most now: only if the wall clock stepped back after
-    // that creation can it come out later. Now if there is no newer
-    // generation (one built later comes after it); the unknown stamp
-    // `RetainStamp{}`, which orders against nothing, if the newer one's
-    // header cannot be read.
-    [[nodiscard]] RetainStamp successor_stamp(int base_fd,
-                                              std::uint64_t generation);
+    // Records the start of scada-tagd: `stamp`, taken before the start
+    // creates a generation, and `created`, the generation it created, if it
+    // created one (decision D-279, D2).
+    void note_start(const RetainStamp& stamp) noexcept;
+    void note_created(std::uint64_t created) noexcept;
+
+    // The stamp values read from the retired generation `generation`, found
+    // at start, take (decision D-279, D2): a time no write in a newer
+    // generation can precede. The stamp of the start if the next newer
+    // generation in the base directory open as `base_fd` is the one this
+    // start created, or if there is none yet (the one the start creates
+    // comes after it). Otherwise the newer generation was created before
+    // this start, at a time only its header's wall-clock time tells, which a
+    // step of the clock makes unsafe: the unknown stamp `RetainStamp{}`,
+    // which is provably later than nothing (the systems review of PR 373).
+    [[nodiscard]] RetainStamp start_retired_stamp(int base_fd,
+                                                  std::uint64_t generation);
 
     // Stops watching the current generation: called when a new current
     // generation could not be watched, so that the one before it, now
@@ -404,11 +409,22 @@ private:
         // restored, with the stamp of the file they came from (decision
         // D-59); a write of the owner removes the entry.
         std::map<std::string, RetainStamp, std::less<>> not_written;
+        // The values of the owner's own file that a provably later file
+        // outranked at the load, with the own file's stamp (decision D-279,
+        // D2): the same record read again from a retired generation is that
+        // file's record, not a write of unknown age.
+        std::map<std::string, std::pair<RetainedValue, RetainStamp>, std::less<>>
+            outranked;
         // The written_time_ns of the owner's file on disk, as last read or
         // written; nothing if it has none known (review D4 of #93).
         std::optional<std::int64_t> written_time_on_disk;
     };
 
+    // Keeps in `state.outranked` each record of the owner's own file that
+    // `loaded` took from a provably later file instead (decision D-279, D2).
+    static void note_outranked(OwnerState& state,
+                               const std::vector<WantedValue>& wanted,
+                               const LoadedValues& loaded);
     // Fills `watched.owners` and `watched.processes` from its header.
     void describe(Watched& watched, bool retired,
                   std::int64_t now_mono_ns) const;
@@ -595,6 +611,9 @@ private:
 
     Fd directory_;  // the retain directory; invalid if none
     RetainFileOps& ops_;
+    // Decision D-279, D2: the start of scada-tagd, see `note_start`.
+    RetainStamp start_stamp_{};
+    std::optional<std::uint64_t> created_at_start_;
     // Decision D-171.
     AliveTable alive_;
     BootId alive_loaded_boot_{};  // of the alive file found at start

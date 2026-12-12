@@ -1099,6 +1099,7 @@ Status GenerationHost::Impl::open_generation(
         return created.status();
     }
     open_ = std::move(created).value();
+    keeper_->note_created(generation);
     if (old.has_value()) {
         retire(*old, notes_);
     }
@@ -1374,6 +1375,10 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::start(
     // bounds it (decision D-62).
     impl->keeper_->set_check_period(std::int64_t{tag_set.heartbeat_check_ms} *
                                     NANOSECONDS_PER_MS);
+    // Decision D-279, D2: before the start creates a generation, so that no
+    // write in it can come before this stamp, which values read from the
+    // generation it retires take.
+    impl->keeper_->note_start(impl->keeper_->stamp_now());
     if (const Status opened = impl->open_generation(tag_set, resolved.value(),
                                                     current.value(), detail);
         !opened.ok()) {
@@ -1631,7 +1636,7 @@ Status GenerationHost::Impl::watch_generations(std::string& detail) {
         }
         const std::optional<GenerationState> state = keeper_->watch_retired(
             base_.get(), *generation, now,
-            keeper_->successor_stamp(base_.get(), *generation));
+            keeper_->start_retired_stamp(base_.get(), *generation));
         if (state.has_value() && state != GenerationState::RETIRING) {
             // Left RUNNING by a scada-tagd that stopped between switching
             // `current` and retiring it.
