@@ -43,6 +43,9 @@ inline constexpr std::int64_t SLOW_HAL_CALL_NS = 1'000'000;
 struct FailSafeRead {
     TagReading mode{};
     ControlRead control = ControlRead::DOWN;
+    // The owner's `heartbeat_timeout_ms` from the same `scada_proc_status`
+    // call, in ns; 0: not known (D-276).
+    std::int64_t heartbeat_timeout_ns = 0;
 };
 
 // What the scan thread asks of its host for an order (D-265) and for the
