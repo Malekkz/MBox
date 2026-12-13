@@ -314,7 +314,9 @@ TEST(LinePerf, FiftyOfTwoHundredFiftyUnitsDieTogether) {
     // time-out (J2). Measured (D-283): COMM_FAIL by 55 s after the death; a
     // worst live gap of 1.0 s before it, 65.0 s after it until every dead
     // request is failing (at 288 s), 2.60 s then; all DEMOTED at 984 s,
-    // 2.03 s once they are. Before D-283: 102.8 s, DEMOTED at 587 s.
+    // 2.03 s once they are; the returned unit RUNNING 165 s after its return
+    // (a sample of its probe phase, as above). Before D-283: 102.8 s,
+    // DEMOTED at 587 s, returned in 231 s.
     const Figures figures = measure(250, 38'400, 2 * MINUTE);
     print("250 units, 50 die together at 2 min", figures);
     EXPECT_GT(figures.bad_ns, 0);
@@ -325,6 +327,8 @@ TEST(LinePerf, FiftyOfTwoHundredFiftyUnitsDieTogether) {
     EXPECT_LE(figures.all_failing_ns, 310 * SECOND);
     EXPECT_LE(figures.failing_gap_ns, 2800 * MILLISECOND);
     EXPECT_LE(figures.all_demoted_ns, 1060 * SECOND);
+    EXPECT_GE(figures.back_running_ns, 0);
+    EXPECT_LE(figures.back_running_ns, 180 * SECOND);
     EXPECT_LE(figures.live_gap_ns, 52 * SECOND);
     EXPECT_LE(figures.demoted_gap_ns, 2 * SECOND + 100 * MILLISECOND);
 }

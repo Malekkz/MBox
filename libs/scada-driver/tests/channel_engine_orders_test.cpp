@@ -1565,6 +1565,76 @@ TEST(EngineOrders, AnOrderToAWriteOnlyOutputOfADeadUnitIsHeld) {
     EXPECT_TRUE(rig.engine.scheduler().order_held(2));
 }
 
+// The held rig with output 2: it writes point 0 (register 0) and reads
+// back point 1 (register 150), its feedback.
+CompiledChannel feedback_rig_channel() {
+    CompiledChannel channel = held_rig_channel();
+    WriteList to_point = list_of_writes(1, 1);
+    to_point.steps[0].first = 0;
+    channel.devices[0].outputs.push_back(
+        CompiledOutput{.name = "d1.fb",
+                       .point = 0,
+                       .kind = OutputKind::SETPOINT,
+                       .value = to_point,
+                       .feedback_points = {1, 1},
+                       .feedback_count = 1});
+    return channel;
+}
+
+// Runs the feedback rig with registers `first` to `last` of unit 1 silent
+// until point `dead` is COMM_FAIL, then queues an order to output 2 and
+// watches it for 2 s: whether it was ever held, and whether it always was.
+struct FeedbackHeld {
+    bool comm_fail = false;
+    bool ever = false;
+    bool always = true;
+};
+
+FeedbackHeld feedback_held(std::uint32_t first, std::uint32_t last,
+                           std::uint32_t dead) {
+    FeedbackHeld out;
+    Rig rig(feedback_rig_channel());
+    rig.start();
+    rig.engine.add_order(held_rig_order(rig, 1, 0));  // starts the interval
+    if (!rig.run_until_writes(1, 2 * SECOND)) {
+        return out;
+    }
+    rig.bus.silent_from(1, first, last);
+    run_while(
+        rig,
+        [&rig, dead] {
+            return !rig.tags.has_flag(0, dead, tag::QualityFlag::COMM_FAIL);
+        },
+        10 * SECOND);
+    out.comm_fail = rig.tags.has_flag(0, dead, tag::QualityFlag::COMM_FAIL);
+    rig.engine.add_order(held_rig_order(rig, 2, 2));
+    // The hold is decided at the engine's next choice.
+    rig.run_until(rig.clock.monotonic_ns() + 110 * MILLISECOND);
+    const std::int64_t end = rig.clock.monotonic_ns() + 2 * SECOND;
+    while (rig.clock.monotonic_ns() < end &&
+           rig.engine.scheduler().pending_orders() > 0) {
+        const bool held = rig.engine.scheduler().order_held(2);
+        out.ever = out.ever || held;
+        out.always = out.always && held;
+        rig.run_until(rig.clock.monotonic_ns() + 10 * MILLISECOND);
+    }
+    return out;
+}
+
+TEST(EngineOrders, AnOrderIsHeldByItsFeedbackPointNotItsWrittenPoint) {
+    // D-283, DI 8.13.4: an output with feedback is held when its feedback
+    // point is COMM_FAIL, whatever its written point (the C++ review of
+    // PR 392: deciding from the written point survived the tests).
+    const FeedbackHeld dead_feedback = feedback_held(150, 150, 1);
+    ASSERT_TRUE(dead_feedback.comm_fail);
+    EXPECT_TRUE(dead_feedback.ever);
+    EXPECT_TRUE(dead_feedback.always);
+    // The reverse: the written point COMM_FAIL, the feedback point read.
+    const FeedbackHeld dead_written = feedback_held(0, 0, 0);
+    ASSERT_TRUE(dead_written.comm_fail);
+    EXPECT_FALSE(dead_written.ever);
+}
+
 TEST(EngineOrders, AWriteToADeadUnitsReadBackOutputGoesAtTheHeadOf3b) {
     // D-283, DI 8.13.4: a write (a fail-safe write is one for the engine)
     // to an output whose own point is COMM_FAIL is held, and goes at the

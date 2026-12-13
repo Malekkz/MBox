@@ -208,6 +208,34 @@ TEST(ChannelEngine, TimeOutsWithinStartupGraceDoNotCount) {
     EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
 }
 
+TEST(ChannelEngine, ATimeOutWithinStartupGraceLeavesItsRequestAnswering) {
+    // D-283: a request is failing (3b) only when 7.4 counts its failure.
+    // Within startup_grace no time-out counts, so the request stays in 3a
+    // (the C++ review of PR 392: marking it failing at every failed attempt
+    // survived the tests); the first counted one after the grace makes it
+    // failing.
+    FailureRules rules = quick_failure(0, 5);
+    rules.startup_grace_ns = SECOND;
+    Rig rig(channel_of(1, rules, TransportKind::SERIAL), 1);
+    rig.bus.fault(1, Fault::SILENT);
+    bool failing_in_grace = false;
+    while (rig.clock.monotonic_ns() < 900 * MILLISECOND) {
+        rig.run_until(rig.clock.monotonic_ns() + 10 * MILLISECOND);
+        failing_in_grace =
+            failing_in_grace || rig.engine.scheduler().failing(0, 0);
+    }
+    ASSERT_GT(requests_of(rig.bus, 1), 3U);  // time-outs, none counted
+    EXPECT_EQ(rig.engine.failures().failure_count(0), 0U);
+    EXPECT_FALSE(failing_in_grace);
+    bool failing_after = false;
+    while (!failing_after && rig.clock.monotonic_ns() < 2 * SECOND) {
+        rig.run_until(rig.clock.monotonic_ns() + 10 * MILLISECOND);
+        failing_after = rig.engine.scheduler().failing(0, 0);
+    }
+    EXPECT_TRUE(failing_after);
+    EXPECT_GT(rig.engine.failures().failure_count(0), 0U);
+}
+
 TEST(ChannelEngine, DevicesSharingAUnitIdShareTheirCount) {
     // Two slices of one dead unit, demote_after 2: two failed requests in
     // all, one of each slice, demote both.

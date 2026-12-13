@@ -451,8 +451,8 @@ public:
     [[nodiscard]] bool failing(std::uint32_t device,
                                std::uint32_t request) const noexcept {
         return device < devices_.size() &&
-               request < devices_[device].failing.size() &&
-               devices_[device].failing[request] != 0;
+               request < devices_[device].slot_count &&
+               slots_[devices_[device].first_slot + request].failing != 0;
     }
     // The request a pending retry of `device` is of, when `retry_pending`.
     [[nodiscard]] std::uint32_t retry_request(
@@ -468,6 +468,18 @@ public:
 private:
     static constexpr std::uint32_t NOBODY =
         std::numeric_limits<std::uint32_t>::max();
+
+    // One planned request's place in the 3b queue (D-283): whether it is
+    // failing and queued, its device and its links. Every request of the
+    // channel has one, in one array, so a generation allocates the queue
+    // once, not per device (the one-arena gate, D-261).
+    struct FailingSlot {
+        std::uint32_t device = 0;
+        std::uint32_t next = NOBODY;
+        std::uint32_t prev = NOBODY;
+        std::uint8_t failing = 0;
+        std::uint8_t queued = 0;
+    };
 
     // A poll group's cycle on one device.
     struct GroupState {
@@ -514,9 +526,9 @@ private:
         // All false: the identity cycle reads every request, a resting one
         // too, since a failure of it is no verdict (D-147).
         std::vector<bool> never_rests;
-        // Per request: failing (D-283), and waiting in the 3b queue.
-        std::vector<std::uint8_t> failing;
-        std::vector<std::uint8_t> queued;
+        // Its requests' slots in `slots_` (D-283): the first and how many.
+        std::uint32_t first_slot = 0;
+        std::uint32_t slot_count = 0;
         std::uint32_t unit = 0;         // index into units_
         std::uint32_t chain_group = 0;  // the group of a chain in progress
         std::uint32_t order_step = 0;
@@ -587,8 +599,9 @@ private:
     };
 
     // `take_over` of one kept device `index` from `before`, whose plan was
-    // `old_plan`.
+    // `old_plan` and whose requests' slots were `before_slots`.
     void take_device(std::size_t index, const DeviceRun& before,
+                     std::span<const FailingSlot> before_slots,
                      const ReadPlan& old_plan,
                      std::span<const std::uint32_t> group_from,
                      std::int64_t now_ns) noexcept;
@@ -719,7 +732,7 @@ private:
     // the channel, its links preallocated; constant time to add and remove.
     [[nodiscard]] std::uint32_t queue_index(
         std::uint32_t device, std::uint32_t request) const noexcept {
-        return request_base_[device] + request;
+        return devices_[device].first_slot + request;
     }
     void enqueue_failing(std::uint32_t device, std::uint32_t request,
                          bool at_head = false) noexcept;
@@ -769,13 +782,10 @@ private:
     bool probe_in_flight_ = false;
     // Until when no further probe past its floor goes (N1).
     std::int64_t floor_release_ns_ = 0;
-    // The 3b queue (D-283): per device its first index; per index its
-    // device and links; the ends. The per-request arrays are as long as the
-    // channel's requests, so they are mapped (D-240).
-    std::vector<std::uint32_t> request_base_;
-    LargeVector<std::uint32_t> queue_device_;
-    LargeVector<std::uint32_t> queue_next_;
-    LargeVector<std::uint32_t> queue_prev_;
+    // The 3b queue (D-283): a slot per planned request of the channel, and
+    // the ends. As long as the channel's requests, so mapped when large
+    // (D-240).
+    LargeVector<FailingSlot> slots_;
     std::uint32_t queue_head_ = NOBODY;
     std::uint32_t queue_tail_ = NOBODY;
     // The last failing attempt: when it was sent and its time-out.
