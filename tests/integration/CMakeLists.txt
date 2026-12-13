@@ -411,7 +411,8 @@ scada_add_test(scada-drv-modbus-process-integration-test KIND integration
     "SCADA_MODBUS_SIM_COMMAND=${modbus_sim_command}"
   # One CTest test per suite: the conformance tests against the simulator
   # (libs/scada-drv-modbus/conformance.md) run apart from the process tests.
-  SUITES ModbusProcess ModbusConformance ModbusScheduling)
+  SUITES ModbusProcess ModbusConformance ModbusScheduling
+    OfFiveAndTwenty/ModbusGateway)
 add_dependencies(scada-drv-modbus-process-integration-test
   scada-tagd scada-drv-modbus scada-modbus-sim)
 target_include_directories(scada-drv-modbus-process-integration-test PRIVATE
