@@ -17,11 +17,13 @@
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/driver.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
+#include "stop_budget_refusal.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -562,6 +564,38 @@ void digest_outputs(const Reader& reader, detail::Digester& digester,
     }
 }
 
+// The owner's ruling of 2026-12-13 (#105; D-286, amended): an enabled
+// channel of a frame protocol whose stop budget (`stop_budget_ns`, what
+// the driver waits for at a stop) exceeds STOP_BUDGET_LIMIT_NS is refused
+// at the channel, naming the units' lists of several writes and the
+// longest single write, so that an orderly stop ends within the installed
+// unit's stop time. A HAL's channels have no write list a stop completes.
+void refuse_stop_budgets(Reader& reader, NodeId root, const Binding& binding,
+                         const CompiledConfig& built) {
+    const FrameProtocol* protocol = binding.frame_protocol();
+    if (protocol == nullptr) {
+        return;
+    }
+    std::size_t index = 0;
+    for (const NodeId item : reader.items(root, "channels")) {
+        if (index >= built.channels.size()) {
+            return;
+        }
+        const CompiledChannel& channel = built.channels[index++];
+        if (!channel.enabled) {
+            continue;
+        }
+        const std::int64_t budget = stop_budget_ns(channel, *protocol);
+        if (budget <= STOP_BUDGET_LIMIT_NS) {
+            continue;
+        }
+        reader.refuse(
+            FRAMEWORK_REFUSAL_STOP_BUDGET, item,
+            detail::stop_budget_refusal(channel, budget,
+                                        stop_budget_parts(channel, *protocol)));
+    }
+}
+
 // The compile of `file` with the sources and zones of `settings` (whose
 // own `file` is not read). `owner`, when given, holds `file` and is freed
 // once nothing more is read from it, before the devices are planned, so
@@ -630,6 +664,7 @@ Status compile_all(const conf::ExpandedConfig& file,
     detail::compile_outputs(reader, outputs, file.authority, file.fail_safe,
                             binding, built);
     digest_outputs(reader, digester, root, outputs, file, built);
+    refuse_stop_budgets(reader, root, binding, built);
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }
@@ -707,5 +742,51 @@ Status compile_config(std::unique_ptr<conf::ExpandedConfig> file,
     const HalBinding binding(hal);
     return compile_owned(std::move(file), settings, binding, out, errors);
 }
+
+namespace detail {
+
+namespace {
+
+// Milliseconds of `nanos`, rounded up.
+std::string ms_of(std::int64_t nanos) {
+    constexpr std::int64_t NS_PER_MS = 1'000'000;
+    return std::to_string((nanos / NS_PER_MS) +
+                          (nanos % NS_PER_MS != 0 ? 1 : 0));
+}
+
+}  // namespace
+
+std::string stop_budget_refusal(const CompiledChannel& channel,
+                                std::int64_t budget_ns,
+                                std::span<const UnitBudget> parts) {
+    std::string several;
+    std::string single;
+    for (const UnitBudget& part : parts) {
+        if (part.device >= channel.devices.size()) {
+            continue;
+        }
+        const std::string named = channel.devices[part.device].name + " " +
+                                  ms_of(part.longest_ns) + " ms";
+        if (part.single) {
+            single = named;
+        } else {
+            several += several.empty() ? "" : ", ";
+            several += named;
+        }
+    }
+    std::string named_parts;
+    if (!several.empty()) {
+        named_parts = "lists of several writes: " + several;
+    }
+    if (!single.empty()) {
+        named_parts += named_parts.empty() ? "" : "; ";
+        named_parts += "longest single write: " + single;
+    }
+    return "channel " + channel.name + ": stop budget " + ms_of(budget_ns) +
+           " ms exceeds " + ms_of(STOP_BUDGET_LIMIT_NS) + " ms (" +
+           named_parts + ")";
+}
+
+}  // namespace detail
 
 }  // namespace scada::driver

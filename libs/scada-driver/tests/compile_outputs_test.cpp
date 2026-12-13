@@ -9,13 +9,17 @@
 #include "scada/driver/command_check.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/driver.h"
 #include "scada/driver/tag_value.h"
 #include "scada/driver/write_conversion.h"
 #include "scada/tag/types.h"
+#include "stop_budget_refusal.h"
 #include "test_protocol.h"
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -837,6 +841,131 @@ TEST(CompileOutputs, FailSafeKeysTheContractRefusesAreRefusedAgain) {
         "  - { name: o, area: a, safe_state: hold, kind: setpoint, target: "
         "d1.speed, no_feedback: true, refresh: 10s }\n"));
     EXPECT_TRUE(refreshed.status.ok()) << joined(refreshed.errors);
+}
+
+// Two devices on channel c1, units 1 and 2, each with a writable register
+// and a setpoint output on it, `write_timeout` `write_timeout_ms`; the
+// output of d<n> writes a list of `steps[n - 1]` steps (the test
+// protocol's `write: { steps: N }`).
+std::string two_units(int write_timeout_ms,
+                      const std::array<int, 2>& steps = {1, 1}) {
+    std::string text =
+        "channels:\n"
+        "  - protocol: modbus\n"
+        "    file: drivers/modbus/c1.yaml\n"
+        "    channel: { name: c1, type: tcp }\n"
+        "    devices:\n";
+    for (std::size_t unit = 1; unit <= steps.size(); ++unit) {
+        const int count = steps.at(unit - 1);
+        text += "      - name: d" + std::to_string(unit) +
+                "\n"
+                "        unit_id: " +
+                std::to_string(unit) +
+                "\n"
+                "        write_timeout: " +
+                std::to_string(write_timeout_ms) +
+                "ms\n"
+                "        points:\n"
+                "          - { name: sp, access: rw, storage: volatile, "
+                "address: { table: holding, register: 2, type: int16" +
+                (count > 1 ? ", write: { steps: " + std::to_string(count) + " }"
+                           : std::string()) +
+                " } }\n";
+    }
+    text += "outputs:\n";
+    for (std::size_t unit = 1; unit <= steps.size(); ++unit) {
+        text += "  - { name: o" + std::to_string(unit) +
+                ", area: a, safe_state: hold, kind: setpoint, target: d" +
+                std::to_string(unit) + ".sp, no_feedback: true }\n";
+    }
+    return text;
+}
+
+// The owner's amended ruling on #105 (D-286): a channel's stop budget, 2 s,
+// each unit's longest list of several writes and the channel's longest
+// single write, may be 62 s, not more. Two units of two-step lists of
+// `write_timeout` 14,980 ms take 15,000 ms a step on tcp (the margin of
+// 20 ms after the answer, 7.1), 30,000 ms a list: exactly 62 s.
+TEST(CompileOutputs, AChannelWhoseStopBudgetIsAtTheLimitIsAccepted) {
+    const Compiled compiled = compile_yaml(two_units(14'980, {2, 2}));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const TestProtocol protocol;
+    EXPECT_EQ(stop_budget_ns(compiled.config.channels.at(0), protocol),
+              STOP_BUDGET_LIMIT_NS);
+}
+
+TEST(CompileOutputs, AChannelPastTheStopBudgetLimitIsCF645) {
+    // One millisecond more on each step: 62,004 ms, refused at the channel,
+    // naming it, its units' lists and their parts.
+    const Compiled compiled = compile_yaml(two_units(14'981, {2, 2}));
+    EXPECT_TRUE(refused_with(compiled, "CF-645",
+                             "channel c1: stop budget 62004 ms exceeds "
+                             "62000 ms (lists of several writes: d1 30002 ms, "
+                             "d2 30002 ms)"))
+        << joined(compiled.errors);
+}
+
+TEST(CompileOutputs, TheLongestSingleWriteCountsOnceAfterTheLists) {
+    // d1's list of two steps of 20,020 ms and d2's single write of
+    // 20,020 ms: 2 s + 40,040 ms + 20,020 ms, 62,060 ms.
+    const Compiled compiled = compile_yaml(two_units(20'000, {2, 1}));
+    EXPECT_TRUE(refused_with(compiled, "CF-645",
+                             "channel c1: stop budget 62060 ms exceeds "
+                             "62000 ms (lists of several writes: d1 40040 ms; "
+                             "longest single write: d2 20020 ms)"))
+        << joined(compiled.errors);
+}
+
+TEST(CompileOutputs, AGatewayOfSingleWritesIsAccepted) {
+    // Two units whose single writes wait the most (60 s, each capped at the
+    // order's lifetime of 60 s): one write at most is in flight at a stop,
+    // so 62 s, not 122 s.
+    const Compiled compiled = compile_yaml(two_units(60'000));
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+    const TestProtocol protocol;
+    EXPECT_EQ(stop_budget_ns(compiled.config.channels.at(0), protocol),
+              STOP_BUDGET_LIMIT_NS);
+}
+
+TEST(CompileOutputs, AStopBudgetPastTheLimitByLessThanAMillisecondIsRoundedUp) {
+    // The C++ review of PR 399: the message rounds up, so that a budget
+    // just past 62 s never reads "62000 ms exceeds 62000 ms". Durations
+    // are whole milliseconds (CS 2.2), so only a serial line's frame times
+    // give such a budget; the message is taken directly.
+    CompiledChannel channel;
+    channel.name = "c1";
+    channel.devices.resize(2);
+    channel.devices[0].name = "d1";
+    channel.devices[1].name = "d2";
+    const std::vector<UnitBudget> parts{
+        {.device = 0, .longest_ns = 40'000'000'001, .single = false},
+        {.device = 1, .longest_ns = 19'999'999'999, .single = true}};
+    EXPECT_EQ(
+        detail::stop_budget_refusal(channel, STOP_BUDGET_LIMIT_NS + 1, parts),
+        "channel c1: stop budget 62001 ms exceeds 62000 ms (lists of "
+        "several writes: d1 40001 ms; longest single write: d2 20000 "
+        "ms)");
+}
+
+TEST(CompileOutputs, DevicesOfOneUnitCountOnceInTheStopBudget) {
+    // Both devices on unit 1, lists of two steps of 30,020 ms, each capped
+    // at 60 s: one list at a time, so 62 s (two units would be 122 s).
+    std::string one_unit = two_units(30'000, {2, 2});
+    const std::string second = "        unit_id: 2\n";
+    one_unit.replace(one_unit.find(second), second.size(),
+                     "        unit_id: 1\n");
+    const Compiled compiled = compile_yaml(one_unit);
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+}
+
+TEST(CompileOutputs, ADisabledChannelHasNoStopBudget) {
+    // Its workers never run, so nothing is completed at a stop.
+    std::string disabled = two_units(30'000, {2, 2});
+    const std::string keys = "{ name: c1, type: tcp }";
+    disabled.replace(disabled.find(keys), keys.size(),
+                     "{ name: c1, type: tcp, enabled: false }");
+    const Compiled compiled = compile_yaml(disabled);
+    ASSERT_TRUE(compiled.status.ok()) << joined(compiled.errors);
 }
 
 // A `{ raw }` safe or release value is written in the raw width of the

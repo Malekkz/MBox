@@ -408,7 +408,9 @@ function(expect_modbus_dropin dropin expected)
 endfunction()
 expect_modbus_dropin(restart
   "[Unit];StartLimitIntervalSec=600;StartLimitBurst=5;[Service];RestartSec=5s")
-expect_modbus_dropin(stop "[Service];TimeoutStopSec=15s;KillMode=mixed")
+# 65 s: the 60 s write_timeout cap and the stop's margin (D-257, the owner's
+# ruling of 2026-12-13 on #105).
+expect_modbus_dropin(stop "[Service];TimeoutStopSec=65s;KillMode=mixed")
 expect_modbus_dropin(memory "[Service];MemoryMax=768M")
 
 # Nothing may be installed outside the layout.

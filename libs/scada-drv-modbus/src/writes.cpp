@@ -1,9 +1,7 @@
 // The write lists of a Modbus output (configuration schemas contract annex
 // A.5; driver interface contract 8.3 to 8.5; decision D-242), compiled as
-// data: where each write goes and what it carries. Nothing here puts a
-// write on the wire: `encode` refuses every write until the write path
-// (slice f), and the driver refuses every command to a Modbus output until
-// then (D-244).
+// data: where each write goes and what it carries. `encode` puts them on
+// the wire (protocol.cpp; D-257).
 
 #include "binder.h"
 #include "scada/common/result.h"

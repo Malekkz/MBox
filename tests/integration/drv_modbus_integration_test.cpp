@@ -6,7 +6,6 @@
 #include "driver_fixture.h"
 #include "drv_modbus_fixture.h"
 #include "requester.h"
-#include "scada/drv_modbus/protocol.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/test/child_process.h"
 
@@ -14,9 +13,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -62,20 +64,6 @@ TEST_F(ModbusProcess, ATcpChannelRunsAndAnRtuChannelIsNotRun) {
         << driver->err();
 }
 
-::testing::AssertionResult rejected_not_supported(
-    const std::optional<scada_write_result>& result) {
-    if (!result.has_value()) {
-        return ::testing::AssertionFailure() << "no result";
-    }
-    if (result->status != SCADA_RESULT_REJECTED ||
-        result->protocol_error != NOT_SUPPORTED) {
-        return ::testing::AssertionFailure()
-               << "status " << int{result->status} << ", protocol_error "
-               << result->protocol_error;
-    }
-    return ::testing::AssertionSuccess();
-}
-
 // The Modbus write functions: write single coil, single register, multiple
 // coils, multiple registers.
 constexpr std::array<int, 4> WRITE_FUNCTIONS{5, 6, 15, 16};
@@ -103,50 +91,93 @@ std::size_t write_requests(const std::string& out) {
     return count;
 }
 
-// Every Modbus output is held until #105's write slice (D-257, D-258): the
-// start log lists it with the protocol's reason, a SELECT and an AUTO
-// DIRECT are refused REJECTED NOT_SUPPORTED at check 3, and nothing is
-// written.
-// The driver runs, and its start log names out1 held by the protocol, with
-// the reason.
-::testing::AssertionResult logs_out1_held(ChildProcess& driver) {
+// `result` is OK; `request_id` takes the id of the request it answers.
+::testing::AssertionResult answered_ok(
+    const std::optional<scada_write_result>& result,
+    std::uint64_t& request_id) {
+    if (!result.has_value()) {
+        return ::testing::AssertionFailure() << "no result";
+    }
+    if (result->status != SCADA_RESULT_OK) {
+        return ::testing::AssertionFailure()
+               << "status " << int{result->status} << ", protocol_error "
+               << result->protocol_error;
+    }
+    request_id = result->request_id;
+    return ::testing::AssertionSuccess();
+}
+
+// The driver runs, and its start log holds no output.
+::testing::AssertionResult runs_holding_nothing(ChildProcess& driver) {
     if (const ::testing::AssertionResult running =
             logs(driver, R"(MESSAGE_ID="driver-running")");
         !running) {
         return running;
     }
-    const std::string reason =
-        "REASON=\"" + std::string(scada::drv_modbus::HELD_UNTIL_WRITES.text()) +
-        "\"";
-    if (!has(driver.err(), R"(MESSAGE_ID="driver-output-held" OUTPUT="out1" )"
-                           R"(TARGET="d1.level" RULE="protocol")") ||
-        !has(driver.err(), reason)) {
+    if (has(driver.err(), R"(MESSAGE_ID="driver-output-held")")) {
         return ::testing::AssertionFailure() << driver.err();
     }
     return ::testing::AssertionSuccess();
 }
 
-// An operator's SELECT of the sbo output out1, and an AUTO DIRECT, which an
-// sbo output takes too: both reach the hold of check 3 and are refused
-// REJECTED NOT_SUPPORTED.
-::testing::AssertionResult refuses_select_and_direct(Requester& requester) {
-    constexpr std::uint64_t ANY_VALUE = 5;
-    const std::uint32_t level = requester.handle("d1.level");
-    if (::testing::AssertionResult select =
-            rejected_not_supported(post_and_answer(
-                requester, request_of(level, SCADA_OP_SELECT, ANY_VALUE)));
-        !select) {
-        return select << " (SELECT)";
+// The operator's SELECT of `value` on `target`, answered OK with no write
+// on the wire (`sim_out`, the simulator's lines), then its OPERATE,
+// answered OK, after which `reads_back` holds.
+::testing::AssertionResult selects_then_operates(
+    Requester& requester, std::uint32_t target, std::uint64_t value,
+    const std::function<std::string()>& sim_out,
+    const std::function<bool()>& reads_back) {
+    std::uint64_t selection = 0;
+    if (::testing::AssertionResult selected = answered_ok(
+            post_and_answer(requester,
+                            request_of(target, SCADA_OP_SELECT, value)),
+            selection);
+        !selected) {
+        return selected << " (SELECT)";
     }
-    scada_write_request automatic =
-        request_of(level, SCADA_OP_DIRECT, ANY_VALUE);
-    automatic.source = SCADA_SOURCE_AUTO;
-    automatic.user_id = 0;
-    return rejected_not_supported(post_and_answer(requester, automatic))
-           << " (AUTO DIRECT)";
+    if (write_requests(sim_out()) != 0) {
+        return ::testing::AssertionFailure() << "a write on SELECT\n"
+                                             << sim_out();
+    }
+    scada_write_request operate = request_of(target, SCADA_OP_OPERATE, value);
+    operate.select_request_id = selection;
+    std::uint64_t operation = 0;
+    if (::testing::AssertionResult operated =
+            answered_ok(post_and_answer(requester, operate), operation);
+        !operated) {
+        return operated << " (OPERATE)";
+    }
+    if (!reads_back()) {
+        return ::testing::AssertionFailure() << "not read back";
+    }
+    return ::testing::AssertionSuccess();
 }
 
-TEST_F(ModbusProcess, ACommandToAModbusOutputIsRefusedUntilTheWriteSlice) {
+// The value the test writes to d1.level.
+constexpr std::uint64_t LEVEL = 77;
+
+// d1.level holds LEVEL, GOOD.
+bool holds_the_level_written(const scada_value& value) {
+    return good_with(value, LEVEL);
+}
+
+// One write request in the simulator's lines `out`, and the simulator's
+// count of writes of the register, `counted`, is 1.
+::testing::AssertionResult wrote_once(const std::string& out,
+                                      const std::string& counted) {
+    if (write_requests(out) != 1U || counted != "writes 1") {
+        return ::testing::AssertionFailure()
+               << write_requests(out) << " write requests, " << counted << "\n"
+               << out;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The write slice (D-257): a Modbus output is not held by the protocol. The
+// operator's SELECT of the sbo setpoint out1 is answered OK with nothing
+// sent; its OPERATE is answered OK, the simulator receives one write of
+// holding register 2, and d1.level reads the value written.
+TEST_F(ModbusProcess, ASelectAndOperateOfAModbusOutputIsWrittenOnTheWire) {
     std::unique_ptr<Requester> requester = prepare_held_tree();
     ASSERT_NE(requester, nullptr);
     std::optional<ChildProcess> driver =
@@ -154,12 +185,230 @@ TEST_F(ModbusProcess, ACommandToAModbusOutputIsRefusedUntilTheWriteSlice) {
     if (!driver.has_value()) {
         FAIL() << "no driver";
     }
-    EXPECT_TRUE(logs_out1_held(*driver));
+    EXPECT_TRUE(runs_holding_nothing(*driver));
     observe();
-    EXPECT_TRUE(reads_the_simulator()) << driver->err();
-    EXPECT_TRUE(refuses_select_and_direct(*requester));
+    EXPECT_TRUE(reads_the_simulator());
+    EXPECT_TRUE(selects_then_operates(
+        *requester, requester->handle("d1.level"), LEVEL,
+        [this] { return sim_out(); },
+        [this] {
+            return eventually(handle("d1.level"), holds_the_level_written);
+        }));
     EXPECT_TRUE(stops_cleanly(*driver));
-    EXPECT_EQ(write_requests(sim_out()), 0U) << sim_out();
+    EXPECT_TRUE(wrote_once(sim_out(), sim("writes gw 1 holding 2")));
+}
+
+// `result` is TIMEOUT NO_RESPONSE (DI 8.8: 40 in the upper half).
+::testing::AssertionResult no_response(
+    const std::optional<scada_write_result>& result) {
+    constexpr std::int32_t NO_RESPONSE = 40 << 16;
+    if (!result.has_value()) {
+        return ::testing::AssertionFailure() << "no result";
+    }
+    if (result->status != SCADA_RESULT_TIMEOUT ||
+        result->protocol_error != NO_RESPONSE) {
+        return ::testing::AssertionFailure()
+               << "status " << int{result->status} << ", protocol_error "
+               << result->protocol_error;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The OPERATE of `value` on `target` after its SELECT, answered OK; the
+// OPERATE's result, or nothing (with a failure) when the SELECT failed.
+std::optional<scada_write_result> operate_selected(Requester& requester,
+                                                   std::uint32_t target,
+                                                   std::uint64_t value) {
+    std::uint64_t selection = 0;
+    if (const ::testing::AssertionResult selected = answered_ok(
+            post_and_answer(requester,
+                            request_of(target, SCADA_OP_SELECT, value)),
+            selection);
+        !selected) {
+        ADD_FAILURE() << selected.message() << " (SELECT)";
+        return std::nullopt;
+    }
+    scada_write_request operate = request_of(target, SCADA_OP_OPERATE, value);
+    operate.select_request_id = selection;
+    return post_and_answer(requester, operate);
+}
+
+// `result` is TIMEOUT NO_RESPONSE, and the driver logged the echo mismatch
+// of a write of LEVEL to holding register 2 echoed as register 3, and
+// closed the connection for a broken answer.
+::testing::AssertionResult no_response_and_logged(
+    const std::optional<scada_write_result>& result, ChildProcess& driver) {
+    if (const ::testing::AssertionResult timed_out = no_response(result);
+        !timed_out) {
+        return timed_out;
+    }
+    if (const ::testing::AssertionResult logged = logs(
+            driver, R"(MESSAGE_ID="driver-write-echo-mismatch" CHANNEL="c1" )"
+                    R"(DEVICE="d1" SENT="address 2 value 77 quantity 1" )"
+                    R"(ECHO="address 3 value 77 quantity 1" COUNT="1")");
+        !logged) {
+        return logged;
+    }
+    return logs(driver, R"(MESSAGE_ID="driver-connection-closed" )"
+                        R"(CHANNEL="c1" REASON="broken answer")");
+}
+
+// The owner's ruling on an echo that does not match (D-257, D-285): the
+// simulator applies the write and echoes another address. The OPERATE is
+// TIMEOUT NO_RESPONSE, the mismatch is logged with what was sent and
+// echoed, the connection is closed, and the write is never sent again.
+TEST_F(ModbusProcess, AWriteEchoOfAnotherAddressIsNoResponseAndLogged) {
+    std::unique_ptr<Requester> requester = prepare_held_tree();
+    ASSERT_NE(requester, nullptr);
+    std::optional<ChildProcess> driver =
+        start_driver({"--store", store().string()});
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    observe();
+    EXPECT_TRUE(reads_the_simulator());
+    ASSERT_EQ(sim("fault gw 1 echo_address function 6"), "ok");
+    EXPECT_TRUE(no_response_and_logged(
+        operate_selected(*requester, requester->handle("d1.level"), LEVEL),
+        *driver));
+    EXPECT_TRUE(stops_cleanly(*driver));
+    EXPECT_TRUE(wrote_once(sim_out(), sim("writes gw 1 holding 2")));
+}
+
+// The SELECT of `value` on `target` answered OK, then its OPERATE posted
+// without waiting for its result.
+::testing::AssertionResult operate_posted(Requester& requester,
+                                          std::uint32_t target,
+                                          std::uint64_t value) {
+    std::uint64_t selection = 0;
+    if (::testing::AssertionResult selected = answered_ok(
+            post_and_answer(requester,
+                            request_of(target, SCADA_OP_SELECT, value)),
+            selection);
+        !selected) {
+        return selected << " (SELECT)";
+    }
+    scada_write_request operate = request_of(target, SCADA_OP_OPERATE, value);
+    operate.select_request_id = selection;
+    if (const int posted = requester.post(0, operate); posted != SCADA_OK) {
+        return ::testing::AssertionFailure() << "OPERATE refused: " << posted;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The installed stop time (`TimeoutStopSec`, D-257): an orderly stop with a
+// write in flight ends within it.
+constexpr std::chrono::seconds STOP_TIME{65};
+
+// How long a look at the result queue waits: one slice of the requester.
+constexpr std::chrono::milliseconds A_LOOK{1};
+
+// SIGTERM to `driver` while the OPERATE of `requester` (source 0) waits
+// for its answer, proved by order, not by time (the systems review of PR
+// 399): the driver's stop record is on its standard error before the
+// result is posted. A result already there means the stop came after the
+// answer (a stall longer than the simulator's delay), and fails.
+::testing::AssertionResult stopping_before_the_result(ChildProcess& driver,
+                                                      Requester& requester) {
+    static_cast<void>(driver.send_signal(SIGTERM));
+    if (const ::testing::AssertionResult stopping =
+            logs(driver, R"(MESSAGE_ID="driver-stopping")");
+        !stopping) {
+        return stopping;
+    }
+    if (requester.result(0, A_LOOK).has_value()) {
+        return ::testing::AssertionFailure()
+               << "the OPERATE was answered before the driver's stop record";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The clean exit of `driver` within STOP_TIME of `stopping`.
+::testing::AssertionResult ended_within_the_stop_time(
+    ChildProcess& driver, std::chrono::steady_clock::time_point stopping) {
+    const std::optional<ChildEnding> ending = driver.wait_for_ending(STOP_TIME);
+    if (!ending.has_value()) {
+        return ::testing::AssertionFailure()
+               << "not ended within the stop time: " << driver.err();
+    }
+    if (ending->by_signal || ending->number != 0) {
+        return ::testing::AssertionFailure()
+               << "no clean exit: " << driver.err();
+    }
+    const auto took = std::chrono::steady_clock::now() - stopping;
+    if (took >= STOP_TIME) {
+        return ::testing::AssertionFailure()
+               << "the stop took "
+               << std::chrono::duration_cast<std::chrono::milliseconds>(took)
+                      .count()
+               << " ms";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The stop of `driver` with the OPERATE of `requester` waiting for its
+// answer, and its clean exit within the stop time.
+::testing::AssertionResult stops_with_the_write_pending(ChildProcess& driver,
+                                                        Requester& requester) {
+    const auto stopping = std::chrono::steady_clock::now();
+    if (const ::testing::AssertionResult overlap =
+            stopping_before_the_result(driver, requester);
+        !overlap) {
+        return overlap;
+    }
+    return ended_within_the_stop_time(driver, stopping);
+}
+
+// The OPERATE of d1.level to LEVEL posted by `requester` once `delayed`
+// (the simulator's delay fault) holds, and its write seen on the wire
+// (`write_seen`).
+::testing::AssertionResult a_write_in_flight(
+    Requester& requester, const std::function<bool()>& delayed,
+    const std::function<bool()>& write_seen) {
+    if (!delayed()) {
+        return ::testing::AssertionFailure() << "no delay fault";
+    }
+    if (const ::testing::AssertionResult posted =
+            operate_posted(requester, requester.handle("d1.level"), LEVEL);
+        !posted) {
+        return posted;
+    }
+    if (!write_seen()) {
+        return ::testing::AssertionFailure() << "no write on the wire";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The systems review of PR 399 (D-257, D-286): a stop that arrives while a
+// write is in flight completes it. The simulator answers function 6 2.5 s
+// late (within d1's `write_timeout` of 5 s); once it has the write, the
+// driver is stopped. Its stop record comes before the OPERATE's result
+// (the overlap, by order), it ends cleanly within the stop time, the
+// OPERATE is answered OK, and the write was applied once.
+TEST_F(ModbusProcess, AStopWithAWriteInFlightCompletesTheWrite) {
+    std::unique_ptr<Requester> requester =
+        prepare_held_tree("        write_timeout: 5s\n");
+    ASSERT_NE(requester, nullptr);
+    std::optional<ChildProcess> driver =
+        start_driver({"--store", store().string()});
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    observe();
+    EXPECT_TRUE(reads_the_simulator());
+    ASSERT_TRUE(a_write_in_flight(
+        *requester,
+        [this] { return sim("fault gw 1 delay 2500 function 6") == "ok"; },
+        [this] {
+            return sim_says([](std::string_view out) {
+                return write_requests(std::string(out)) == 1U;
+            });
+        }))
+        << sim_out();
+    EXPECT_TRUE(stops_with_the_write_pending(*driver, *requester));
+    std::uint64_t operation = 0;
+    EXPECT_TRUE(answered_ok(requester->result(0), operation));
+    EXPECT_TRUE(wrote_once(sim_out(), sim("writes gw 1 holding 2")));
 }
 
 // Channels c1 and c2, tcp at `ports` (two), each with device d<n> of unit 1

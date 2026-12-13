@@ -52,6 +52,27 @@ void shorten_echo(std::vector<std::byte>& frame) {
         std::to_integer<unsigned>(frame[LENGTH_LOW]) - 1U);
 }
 
+// Where a write's echo holds its address, and its value (5, 6) or
+// quantity (15, 16): after the header and the function.
+constexpr std::size_t ECHO_ADDRESS_AT = MBAP_BYTES + 1;
+constexpr std::size_t ECHO_VALUE_AT = MBAP_BYTES + 3;
+constexpr unsigned BYTE_BITS = 8;
+constexpr unsigned BYTE_MASK = 0xFFU;
+
+// Adds one to the big-endian 16-bit field of `frame` at `offset` (wrapping): an
+// echo of another address, value or quantity than the request's.
+void raise_echo_field(std::vector<std::byte>& frame, std::size_t offset) {
+    if (frame.size() < offset + 2) {
+        return;
+    }
+    const auto field = static_cast<std::uint16_t>(
+        (std::to_integer<unsigned>(frame[offset]) << BYTE_BITS) |
+        std::to_integer<unsigned>(frame[offset + 1]));
+    const auto raised = static_cast<std::uint16_t>(field + 1U);
+    frame[offset] = static_cast<std::byte>(raised >> BYTE_BITS);
+    frame[offset + 1] = static_cast<std::byte>(raised & BYTE_MASK);
+}
+
 // The table a write function writes: coils for 5 and 15, holding
 // registers for 6 and 16.
 Table written_table(std::uint8_t function) noexcept {
@@ -237,6 +258,8 @@ Reply Device::answer(const Request& request, const Fault* fault,
             case Fault::Kind::IGNORE:
             case Fault::Kind::CLAMP:
             case Fault::Kind::APPLY_LATE:
+            case Fault::Kind::ECHO_ADDRESS:
+            case Fault::Kind::ECHO_VALUE:
                 break;
         }
     }
@@ -338,6 +361,10 @@ Reply Device::answer_write(const Request& request, const Fault* fault,
     append_write_answer(reply.frame, echoed);
     if (kind == Fault::Kind::SHORT) {
         shorten_echo(reply.frame);
+    } else if (kind == Fault::Kind::ECHO_ADDRESS) {
+        raise_echo_field(reply.frame, ECHO_ADDRESS_AT);
+    } else if (kind == Fault::Kind::ECHO_VALUE) {
+        raise_echo_field(reply.frame, ECHO_VALUE_AT);
     }
     return reply;
 }
