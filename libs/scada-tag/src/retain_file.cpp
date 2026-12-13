@@ -496,7 +496,8 @@ Result<std::vector<std::byte>> read_owned_file(
         }
         struct stat info {};
         if (::fstat(file.get(), &info) != 0) {
-            detail = "cannot examine " + file_name + ": " + errno_text(errno);
+            const int error = errno;
+            detail = "cannot examine " + file_name + ": " + errno_text(error);
             return Status(StatusCode::IO_ERROR, "cannot examine the file");
         }
         if (!S_ISREG(info.st_mode) || info.st_size < 0 ||
