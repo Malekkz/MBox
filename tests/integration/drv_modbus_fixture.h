@@ -113,6 +113,40 @@ inline std::string held_tree(std::uint16_t port) {
            "setpoint, target: d1.level, no_feedback: true, sbo: true }\n";
 }
 
+// The SELECT of `value` on `target` by an operator, or with `operation`.
+inline scada_write_request request_of(std::uint32_t target,
+                                      std::uint8_t operation,
+                                      std::uint64_t value) {
+    scada_write_request request{};
+    request.target_handle = target;
+    request.operation = operation;
+    request.source = SCADA_SOURCE_OPERATOR;
+    request.value_type = SCADA_TYPE_INT64;
+    request.value = value;
+    request.user_id = 1;
+    return request;
+}
+
+// Posts `request` and returns its result. The requester attached before
+// the driver: until its library sees the driver's process up (TD 8.4), a
+// post is PEER_DOWN and nothing is queued.
+inline std::optional<scada_write_result> post_and_answer(
+    Requester& requester, const scada_write_request& request) {
+    constexpr std::chrono::milliseconds RESULT_WAIT{50};
+    int posted = requester.post(0, request);
+    const auto until = std::chrono::steady_clock::now() + WAIT_LIMIT;
+    while (posted == SCADA_E_PEER_DOWN &&
+           std::chrono::steady_clock::now() < until) {
+        (void)requester.result(0, RESULT_WAIT);
+        posted = requester.post(0, request);
+    }
+    if (posted != SCADA_OK) {
+        ADD_FAILURE() << "post refused: " << posted;
+        return std::nullopt;
+    }
+    return requester.result(0);
+}
+
 class ModbusProcess : public DriverProcess {
 protected:
     ModbusProcess() {

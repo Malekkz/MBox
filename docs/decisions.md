@@ -7752,6 +7752,15 @@ Extended by slice e-2a-2b-1 (#105, 2026-12-12):
   - **The reset bound** (test 16). With `min` 100 ms and `max` 5 s, the first request on the new connection comes within 2.5 s of the close, 25 times the 100 ms expected. It catches a back-off that is not reset by the answer, which waits 5 s; with the reset removed from the engine, the test fails.
   - Before the pull request, each ran 20 times under tsan with four busy loops, without a failure.
 
+Extended by slice e-2a-2b-2 (#105, 2026-12-13):
+- **Test 3 for Modbus.** `scada-drv-modbus-engine-alloc-test` counts every allocation of a channel engine running the Modbus protocol on a thread of its own over 10,000 rounds, as `scada-driver-alloc-test` does for the test protocol (`operator new`, the C library's allocator under `--wrap`, and every mapping). Each round starts on a new connection, because what a round leaves on its connection (points ABSENT, a merged read split) would stop the next round's reads. The transport answers from a fixed buffer, so it allocates nothing itself. It gives every answer a read can get more than 100 times. It is a unit test outside the sanitizer builds, like the framework's; with an allocation added to `decode`, it fails.
+- **Reads on the wire** (tests 10, 14, 20 and 39):
+  - Test 10: an `atomic` range is never split, where `max_values_per_request` would split it otherwise.
+  - Test 14: a `side_effect` range is read once per poll (a lower bound on the gap, 10 ms for delivery), and never by a probe or by the first request after the device answers again.
+  - Test 20: an uptime that goes back after the simulator's `restart` is a restart.
+  - Test 39: READ_NOW against a demoted device (a 60 s back-off keeps every other probe out of the test).
+  - The command helpers `request_of` and `post_and_answer` move to the process fixture, and `ModbusConformance` takes the command sources of its version.
+
 ## D-275: No write limit on local I/O (#287, CS 0.22)
 
 Date: 2026-12-09

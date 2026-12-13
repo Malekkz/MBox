@@ -11,6 +11,7 @@
 #include "drv_modbus_fixture.h"
 
 #include "driver_fixture.h"
+#include "requester.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/test/child_process.h"
 
@@ -21,6 +22,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <iterator>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -209,7 +212,7 @@ protected:
             ADD_FAILURE() << "no simulator";
             return false;
         }
-        activate(yaml_of(ports.front()));
+        activate(yaml_of(ports.front()), sources_);
         std::optional<ChildProcess> started =
             start_driver({"--store", store().string()});
         if (!started.has_value()) {
@@ -342,8 +345,14 @@ protected:
         return driver_.has_value() ? driver_->err() : std::string();
     }
 
+    // The command sources of the next `run`'s version (with a requester).
+    void use_sources(std::vector<std::string> sources) {
+        sources_ = std::move(sources);
+    }
+
 private:
     std::optional<ChildProcess> driver_;
+    std::vector<std::string> sources_;
 };
 
 // --- Read functions ---------------------------------------------------------
@@ -1256,6 +1265,235 @@ TEST_F(ModbusScheduling, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {
     EXPECT_TRUE(stops());
     EXPECT_TRUE(lost_read_not_tried_again(sim_out(), UNIT, 1, 1))
         << shapes(sim_out(), UNIT);
+}
+
+// --- Reads on the wire (tests 10, 14, 20, 39; slice e-2a-2b-2) ------------
+
+// Test 10: an `atomic` range is never split. d4 reads holding 4 to 7 with at
+// most two registers per request; without the range the plan would read
+// 4-5 and 6-7, splitting 5-6, which the simulator refuses (exception 03).
+// Every request that reads 5 or 6 reads both, and every point is GOOD.
+TEST_F(ModbusScheduling, AnAtomicRangeIsNeverSplitOnTheWire) {
+    constexpr int UNIT = 4;
+    ASSERT_TRUE(run(
+        [](std::uint16_t port) {
+            return tree(
+                port,
+                {device(
+                    "d4", UNIT,
+                    "        max_values_per_request: 2\n"
+                    "        read: { ranges: [ { kind: atomic, table: "
+                    "holding, first: 5, last: 6 } ] }\n",
+                    {point("a4", "holding", 4), point("a5", "holding", 5),
+                     point("a6", "holding", 6), point("a7", "holding", 7)})});
+        },
+        "device gw 4\nset gw 4 holding 4 4 5 6 7\n"
+        "range gw 4 atomic holding 5 6\n",
+        {"d4.a4", "d4.a5", "d4.a6", "d4.a7"}));
+    EXPECT_TRUE(
+        all_good({{"d4.a4", 4}, {"d4.a5", 5}, {"d4.a6", 6}, {"d4.a7", 7}}));
+    EXPECT_TRUE(counts("sys.dev.d4.requests", 9));
+    EXPECT_TRUE(stops());
+    const std::string out = sim_out();
+    const std::vector<Request> atomic = covering(out, UNIT, 5, 6);
+    EXPECT_FALSE(atomic.empty());
+    EXPECT_TRUE(std::ranges::all_of(atomic, [](const Request& request) {
+        return request.address <= 5 &&
+               request.address + request.quantity - 1 >= 6;
+    })) << shapes(out, UNIT);
+}
+
+// Every two of `requests` at least `gap_ns` apart.
+::testing::AssertionResult each_apart(const std::vector<Request>& requests,
+                                      std::int64_t gap_ns) {
+    for (std::size_t i = 1; i < requests.size(); ++i) {
+        if (requests[i].time_ns - requests[i - 1].time_ns < gap_ns) {
+            return ::testing::AssertionFailure()
+                   << "reads " << i - 1 << " and " << i << " "
+                   << requests[i].time_ns - requests[i - 1].time_ns
+                   << " ns apart";
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// No request to `unit` in `out` from the `from`th to the `until`th, both
+// included, reads `address`.
+::testing::AssertionResult probes_skip(const std::string& out, int unit,
+                                       std::size_t from, std::size_t until,
+                                       int address) {
+    const std::vector<Request> requests = requests_to(out, unit);
+    for (std::size_t index = from; index <= until && index < requests.size();
+         ++index) {
+        if (covers(requests[index], address, address)) {
+            return ::testing::AssertionFailure()
+                   << "request " << index << " reads " << address << "\n"
+                   << shapes(out, unit);
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// Test 14: a `side_effect` range is read once per poll, and never by a
+// probe or the check that follows the recovery. d5's range is holding 20,
+// polled every 200 ms with holding 1: no two reads of it are closer than
+// the period (10 ms allowed for delivery, D-281). While d5 is demoted, its
+// probes (at least two, 1 s apart) never read it, nor does the first
+// request after the fault is cleared.
+TEST_F(ModbusScheduling, ASideEffectRangeIsReadOncePerPollAndNeverByAProbe) {
+    constexpr int UNIT = 5;
+    constexpr std::int64_t ONE_POLL_NS = 190'000'000;
+    ASSERT_TRUE(run(
+        [](std::uint16_t port) {
+            return tree(port,
+                        {device("d5", UNIT,
+                                std::string(FAILS_FAST) +
+                                    "        read: { ranges: [ { kind: "
+                                    "side_effect, table: holding, first: 20, "
+                                    "last: 20 } ] }\n",
+                                {point("p", "holding", 1),
+                                 point("se", "holding", 20)})});
+        },
+        "device gw 5\nset gw 5 holding 1 51\nset gw 5 holding 20 520\n"
+        "range gw 5 side_effect holding 20 20\n",
+        {"d5.p", "d5.se"}));
+    EXPECT_TRUE(good("d5.p", 51));
+    EXPECT_TRUE(counts("sys.dev.d5.requests", 10));
+    const std::vector<Request> polls = covering(sim_out(), UNIT, 20, 20);
+    ASSERT_GE(polls.size(), 3U);
+    EXPECT_TRUE(each_apart(polls, ONE_POLL_NS)) << shapes(sim_out(), UNIT);
+    ASSERT_EQ(sim("fault gw 5 silent"), "ok");
+    EXPECT_TRUE(reaches("sys.dev.d5.state", DEMOTED));
+    const std::size_t demoted_at = unit_requests(sim_out(), UNIT);
+    EXPECT_TRUE(sim_says([demoted_at](std::string_view out) {
+        return unit_requests(std::string(out), UNIT) >= demoted_at + 2;
+    }));
+    const std::size_t cleared_at = unit_requests(sim_out(), UNIT);
+    ASSERT_EQ(sim("clear gw 5"), "ok");
+    EXPECT_TRUE(reaches("sys.dev.d5.state", RUNNING));
+    EXPECT_TRUE(stops());
+    EXPECT_TRUE(probes_skip(sim_out(), UNIT, demoted_at, cleared_at, 20));
+}
+
+// Test 20: a restart detected from a configured indication. d1's uptime
+// (holding 7) goes back from 100 to its first value, 5, after the
+// simulator's `restart` of unit 1: the restart is counted and logged, and
+// d1 reads again, RUNNING. The new identity check and the end of the
+// selections are the engine's tests (#104).
+TEST_F(ModbusConformance, AnUptimeThatGoesBackIsARestart) {
+    ASSERT_TRUE(run(
+        [](std::uint16_t port) {
+            return tree(
+                port,
+                {device(
+                    "d1", 1,
+                    std::string(FAILS_FAST) + "        restart_indication:\n"
+                                              "          - { point: up, rule: "
+                                              "decreases }\n",
+                    {point("p", "holding", 1), point("up", "holding", 7)})});
+        },
+        "set gw 1 holding 7 5\n", {"d1.p", "d1.up"}));
+    EXPECT_TRUE(good("d1.up", 5));
+    ASSERT_EQ(sim("set gw 1 holding 7 100"), "ok");
+    EXPECT_TRUE(good("d1.up", 100));
+    ASSERT_EQ(sim("restart gw 1 300"), "ok");
+    EXPECT_TRUE(counts("sys.dev.d1.restarts", 1));
+    EXPECT_TRUE(good("d1.up", 5));
+    EXPECT_TRUE(reaches("sys.dev.d1.state", RUNNING));
+    EXPECT_TRUE(good("d1.p", SIM_VALUE));
+    EXPECT_TRUE(stops());
+    EXPECT_GE(restart_counts(driver_err()), 1U) << driver_err();
+}
+
+// Test 39's tree: d1 (unit 1) with `level` (holding 2) and `se` (holding
+// 20, a side_effect range), each the target of an output; probed only
+// after 60 s, so that within the test's waits only a READ_NOW probes it;
+// d2 (unit 2) polled all along.
+std::string read_now_tree(std::uint16_t port) {
+    return tree(port,
+                {device("d1", 1,
+                        "        timeout: 200ms\n"
+                        "        retries: 0\n"
+                        "        demote_after: 2\n"
+                        "        backoff: 60s\n"
+                        "        read: { ranges: [ { kind: side_effect, "
+                        "table: holding, first: 20, last: 20 } ] }\n",
+                        {point("p", "holding", 1),
+                         "          - { name: level, access: rw, storage: "
+                         "volatile, poll_group: fast, address: { table: "
+                         "holding, register: 2, type: uint16 } }\n",
+                         "          - { name: se, access: rw, storage: "
+                         "volatile, poll_group: fast, address: { table: "
+                         "holding, register: 20, type: uint16 } }\n"}),
+                 device("d2", 2, FAILS_FAST, {point("p", "holding", 1)})}) +
+           "outputs:\n"
+           "  - { name: out1, area: a, safe_state: { value: 0 }, kind: "
+           "setpoint, target: d1.level, no_feedback: true }\n"
+           "  - { name: out2, area: a, safe_state: { value: 0 }, kind: "
+           "setpoint, target: d1.se, no_feedback: true }\n";
+}
+
+// The reason of a result is its protocol_error's upper 16 bits (DI 9.4).
+constexpr int REASON_SHIFT = 16;
+
+// The result of `result` is `status` with the reason `reason` (0: none).
+::testing::AssertionResult ended(
+    const std::optional<scada_write_result>& result, std::uint8_t status,
+    std::int32_t reason) {
+    if (!result.has_value()) {
+        return ::testing::AssertionFailure() << "no result";
+    }
+    if (result->status != status ||
+        (reason != 0 && result->protocol_error >> REASON_SHIFT != reason)) {
+        return ::testing::AssertionFailure()
+               << "status " << int{result->status} << ", protocol_error "
+               << result->protocol_error;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// Test 39 and test 14's READ_NOW: on a demoted device, a READ_NOW is a
+// probe: unanswered, it times out; a second within 10 s is refused BUSY.
+// After 10 s (by the simulator's clock, which d2's polls move on), a
+// READ_NOW of the device that answers again recovers it, long before its
+// 60 s back-off. A READ_NOW of a point in a side_effect range is refused
+// NOT_SUPPORTED, nothing sent.
+TEST_F(ModbusConformance, AReadNowProbesADemotedDeviceOnceIn10Seconds) {
+    constexpr std::int32_t BUSY = 19;
+    constexpr std::int32_t NOT_SUPPORTED_REASON = 24;
+    constexpr std::int64_t TEN_S_NS = 10'000'000'000;
+    with_requester({.sources = {"cmd"},
+                    .tags = {{"out1.mode", "int64"}, {"out2.mode", "int64"}}});
+    use_sources({"cmd"});
+    ASSERT_TRUE(run(read_now_tree, "set gw 1 holding 2 12\n",
+                    {"d1.p", "d1.level", "d1.se", "d2.p"}));
+    std::unique_ptr<Requester> requester =
+        Requester::attach(base().string(), {"cmd"}, "modbus");
+    ASSERT_NE(requester, nullptr);
+    const std::uint32_t level = requester->handle("d1.level");
+    EXPECT_TRUE(good("d1.level", 12));
+    ASSERT_EQ(sim("fault gw 1 silent"), "ok");
+    EXPECT_TRUE(reaches("sys.dev.d1.state", DEMOTED));
+    EXPECT_TRUE(ended(
+        post_and_answer(*requester, request_of(level, SCADA_OP_READ_NOW, 0)),
+        SCADA_RESULT_TIMEOUT, 0));
+    const std::int64_t probed_ns = requests_to(sim_out(), 1).back().time_ns;
+    EXPECT_TRUE(ended(
+        post_and_answer(*requester, request_of(level, SCADA_OP_READ_NOW, 0)),
+        SCADA_RESULT_REJECTED, BUSY));
+    ASSERT_EQ(sim("clear gw 1"), "ok");
+    ASSERT_TRUE(sim_says([probed_ns](std::string_view out) {
+        return requests_reach(out, probed_ns + TEN_S_NS);
+    }));
+    EXPECT_TRUE(ended(
+        post_and_answer(*requester, request_of(level, SCADA_OP_READ_NOW, 0)),
+        SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(reaches("sys.dev.d1.state", RUNNING));
+    EXPECT_TRUE(
+        ended(post_and_answer(*requester, request_of(requester->handle("d1.se"),
+                                                     SCADA_OP_READ_NOW, 0)),
+              SCADA_RESULT_REJECTED, NOT_SUPPORTED_REASON));
+    EXPECT_TRUE(stops());
 }
 
 }  // namespace
