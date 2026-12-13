@@ -74,15 +74,16 @@ inline ::testing::AssertionResult wrote_once(const std::string& out,
     return ::testing::AssertionSuccess();
 }
 
-// `result` is TIMEOUT NO_RESPONSE (DI 8.8: 40 in the upper half).
+// `result` is TIMEOUT NO_RESPONSE (DI 8.8: 40 in the upper half) with
+// `raw`, the device's exception code if it answered one, in the lower.
 inline ::testing::AssertionResult no_response(
-    const std::optional<scada_write_result>& result) {
+    const std::optional<scada_write_result>& result, std::int32_t raw = 0) {
     constexpr std::int32_t NO_RESPONSE = 40 << 16;
     if (!result.has_value()) {
         return ::testing::AssertionFailure() << "no result";
     }
     if (result->status != SCADA_RESULT_TIMEOUT ||
-        result->protocol_error != NO_RESPONSE) {
+        result->protocol_error != (NO_RESPONSE | raw)) {
         return ::testing::AssertionFailure()
                << "status " << int{result->status} << ", protocol_error "
                << result->protocol_error;

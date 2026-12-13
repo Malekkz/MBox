@@ -473,15 +473,15 @@ TEST(EngineOrders, AListRefusedPartWayIsPartialAndTheRestIsNotSent) {
 TEST(EngineOrders, AWriteIsNeverRetriedWhateverItsEnd) {
     // 8.9, conformance test 25: busy, refused, silent: one write each.
     const std::vector<std::pair<WriteAnswer, Answer>> cases{
-        {WriteAnswer::BUSY, of(SCADA_RESULT_REJECTED, Reason::BUSY)},
+        {WriteAnswer::BUSY, of(SCADA_RESULT_REJECTED, Reason::BUSY, BUSY_CODE)},
         {WriteAnswer::REFUSED,
          of(SCADA_RESULT_REJECTED, Reason::REJECTED_LOCAL, 22)},
         {WriteAnswer::SILENT, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE)},
         {WriteAnswer::GARBAGE, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE)},
         {WriteAnswer::UNREACHABLE,
-         of(SCADA_RESULT_REJECTED, Reason::COMM_FAIL)},
+         of(SCADA_RESULT_REJECTED, Reason::COMM_FAIL, UNREACHABLE_CODE)},
         {WriteAnswer::TARGET_SILENT,
-         of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE)},
+         of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE, TARGET_SILENT_CODE)},
         {WriteAnswer::ECHO_OTHER,
          of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE)},
     };
@@ -509,7 +509,8 @@ TEST(EngineOrders, AWriteAGatewayForwardedKeepsItsConnection) {
     rig.engine.add_order(rig.order(1, 0, 0x55));
     rig.run_until(3 * SECOND);
     ASSERT_EQ(rig.host.ends.size(), 1U);
-    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE,
+                                   TARGET_SILENT_CODE));
     EXPECT_TRUE(rig.end().sent);
     EXPECT_EQ(rig.writes().size(), 1U);
     EXPECT_EQ(rig.engine.counts().own_closes, 0U);

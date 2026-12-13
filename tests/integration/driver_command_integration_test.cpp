@@ -54,6 +54,11 @@ constexpr std::int32_t NO_RESPONSE = 40 << REASON_SHIFT;
 constexpr std::int32_t COMM_FAIL = 25 << REASON_SHIFT;
 constexpr std::int32_t LOCAL_AUTHORITY = 70 << REASON_SHIFT;
 constexpr std::int32_t REJECTED_INTERLOCK = 20 << REASON_SHIFT;
+// The test protocol's exception codes, kept in the result's lower half
+// (DI 8.8, R-4).
+constexpr std::int32_t BUSY_CODE = 0x06;
+constexpr std::int32_t UNREACHABLE_CODE = 0x0A;
+constexpr std::int32_t TARGET_SILENT_CODE = 0x0B;
 constexpr std::int32_t DEVICE_FAULT = 31 << REASON_SHIFT;
 constexpr std::int32_t NOT_SELECTED = 13 << REASON_SHIFT;
 constexpr std::uint32_t RESULTS = 1024;  // a result queue's records
@@ -1047,7 +1052,7 @@ TEST_F(Commands, AWriteAGatewayForwardedWithoutAnswerIsATimeOut) {
     Requester& requester = *running->requester;
     const std::uint32_t target = requester.handle("d1.v");
     EXPECT_TRUE(answered(requester, direct(target, 50), SCADA_RESULT_TIMEOUT,
-                         NO_RESPONSE))
+                         NO_RESPONSE | TARGET_SILENT_CODE))
         << running->driver.err();
     // The next write is answered: the same connection still serves it.
     EXPECT_TRUE(answered(requester, direct(target, 51), SCADA_RESULT_OK, 0));
@@ -1065,7 +1070,7 @@ TEST_F(Commands, AWriteAGatewayDidNotForwardIsCommFail) {
     }
     Requester& requester = *running->requester;
     EXPECT_TRUE(answered(requester, direct(requester.handle("d1.v"), 50),
-                         SCADA_RESULT_REJECTED, COMM_FAIL))
+                         SCADA_RESULT_REJECTED, COMM_FAIL | UNREACHABLE_CODE))
         << running->driver.err();
     EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
     EXPECT_TRUE(stops_cleanly(running->driver)) << running->driver.err();
@@ -1510,8 +1515,8 @@ TEST_F(Commands, ABusyDeviceIsRejectedBusyAndNotRetried) {
     }
     Requester& requester = *running->requester;
     const std::uint32_t target = requester.handle("d1.v");
-    EXPECT_TRUE(
-        answered(requester, direct(target, 50), SCADA_RESULT_REJECTED, BUSY));
+    EXPECT_TRUE(answered(requester, direct(target, 50), SCADA_RESULT_REJECTED,
+                         BUSY | BUSY_CODE));
     EXPECT_EQ(writes(running->sim, 1U), 1U) << running->sim.out();
     EXPECT_TRUE(answered(requester, direct(target, 51), SCADA_RESULT_OK, 0));
     EXPECT_EQ(writes(running->sim, 2U), 2U) << running->sim.out();

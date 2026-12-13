@@ -123,11 +123,16 @@ DecodeResult decode_write(DeviceState& state, const Request& request,
             return DecodeResult{.kind = Kind::ECHO_MISMATCH};
         }
         case AnswerStatus::BUSY:
-            return DecodeResult{.kind = Kind::BUSY};
+            return DecodeResult{
+                .kind = Kind::BUSY, .reason = 0, .raw = BUSY_CODE};
         case AnswerStatus::UNREACHABLE:
-            return DecodeResult{.kind = Kind::UNREACHABLE};
+            return DecodeResult{.kind = Kind::UNREACHABLE,
+                                .reason = 0,
+                                .raw = UNREACHABLE_CODE};
         case AnswerStatus::TARGET_SILENT:
-            return DecodeResult{.kind = Kind::TARGET_SILENT};
+            return DecodeResult{.kind = Kind::TARGET_SILENT,
+                                .reason = 0,
+                                .raw = TARGET_SILENT_CODE};
         case AnswerStatus::REFUSED:
             return DecodeResult{
                 .kind = Kind::REFUSED,
@@ -406,7 +411,8 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
         case AnswerStatus::ILLEGAL_ADDRESS:
             return DecodeResult{.kind = Kind::SPLIT};
         case AnswerStatus::BUSY:
-            return DecodeResult{.kind = Kind::BUSY};
+            return DecodeResult{
+                .kind = Kind::BUSY, .reason = 0, .raw = BUSY_CODE};
         case AnswerStatus::DEVICE_INVALID:
             return DecodeResult{.kind = Kind::DEVICE_INVALID};
         case AnswerStatus::REFUSES_SERVICE:
@@ -415,9 +421,13 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
         case AnswerStatus::ABSENT:
             return DecodeResult{.kind = Kind::ABSENT};
         case AnswerStatus::UNREACHABLE:
-            return DecodeResult{.kind = Kind::UNREACHABLE};
+            return DecodeResult{.kind = Kind::UNREACHABLE,
+                                .reason = 0,
+                                .raw = UNREACHABLE_CODE};
         case AnswerStatus::TARGET_SILENT:
-            return DecodeResult{.kind = Kind::TARGET_SILENT};
+            return DecodeResult{.kind = Kind::TARGET_SILENT,
+                                .reason = 0,
+                                .raw = TARGET_SILENT_CODE};
         case AnswerStatus::ECHO_MISMATCH:
             return DecodeResult{.kind = Kind::ECHO_MISMATCH};
         case AnswerStatus::REFUSED:
