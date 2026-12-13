@@ -4,6 +4,7 @@
 #include "scada/common/log.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
 #include "scada/driver/identity_run.h"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace scada::driver::detail {
@@ -22,6 +24,45 @@ namespace {
 
 // Decimal digits of the largest 64-bit unsigned value.
 constexpr std::size_t DIGITS = 20;
+
+// "address A value V quantity Q" of a write's echo record (D-285): one
+// field each for what was sent and what was echoed, within the record's
+// LOG_MAX_FIELDS.
+class Fields {
+public:
+    Fields(std::uint32_t address, std::uint32_t value,
+           std::uint32_t quantity) noexcept {
+        append("address ");
+        append(address);
+        append(" value ");
+        append(value);
+        append(" quantity ");
+        append(quantity);
+    }
+    [[nodiscard]] std::string_view view() const noexcept {
+        return {buffer_.data(), length_};
+    }
+
+private:
+    void append(std::string_view text) noexcept {
+        const std::size_t room = buffer_.size() - length_;
+        const std::size_t taken = std::min(text.size(), room);
+        std::copy_n(text.data(), taken, buffer_.data() + length_);
+        length_ += taken;
+    }
+    void append(std::uint32_t value) noexcept {
+        const auto result = std::to_chars(
+            buffer_.data() + length_, buffer_.data() + buffer_.size(), value);
+        if (result.ec == std::errc{}) {
+            length_ = static_cast<std::size_t>(result.ptr - buffer_.data());
+        }
+    }
+
+    // Three labels (26 bytes) and three numbers of at most 10 digits.
+    static constexpr std::size_t BYTES = 64;
+    std::array<char, BYTES> buffer_{};
+    std::size_t length_ = 0;
+};
 
 // `value` in decimal in `buffer`, without allocating.
 class Number {
@@ -232,6 +273,32 @@ bool EventLog::push_channel(ChannelEvent kind, const EventRecord& events,
     return true;  // no such kind: nothing to log
 }
 
+bool EventLog::push_echo_mismatch(std::string_view name,
+                                  const EventRecord& events, bool details,
+                                  std::int64_t wall_ns) noexcept {
+    constexpr std::string_view MESSAGE = "write echo mismatch";
+    const std::string_view channel = channel_->name;
+    const Number count(events.count);
+    if (!details) {
+        return queue_->push(LogLevel::WARNING, wall_ns, MESSAGE,
+                            {{"MESSAGE_ID", "driver-write-echo-mismatch"},
+                             {"CHANNEL", channel},
+                             {"DEVICE", name},
+                             {"COUNT", count.view()}});
+    }
+    const Fields sent(events.echo.sent_address, events.echo.sent_value,
+                      events.echo.sent_quantity);
+    const Fields echoed(events.echo.echo_address, events.echo.echo_value,
+                        events.echo.echo_quantity);
+    return queue_->push(LogLevel::WARNING, wall_ns, MESSAGE,
+                        {{"MESSAGE_ID", "driver-write-echo-mismatch"},
+                         {"CHANNEL", channel},
+                         {"DEVICE", name},
+                         {"SENT", sent.view()},
+                         {"ECHO", echoed.view()},
+                         {"COUNT", count.view()}});
+}
+
 bool EventLog::push_device(std::size_t device, DeviceEvent kind,
                            const EventRecord& events, bool details,
                            std::int64_t wall_ns) noexcept {
@@ -317,6 +384,8 @@ bool EventLog::push_device(std::size_t device, DeviceEvent kind,
                                  {"CHANNEL", channel},
                                  {"DEVICE", name},
                                  {"COUNT", count.view()}});
+        case DeviceEvent::ECHO_MISMATCH:
+            return push_echo_mismatch(name, events, details, wall_ns);
         case DeviceEvent::TEXT_OVER_BOUND: {
             // Once per device: the bound in BOUND (DI 5.1, D-238).
             const Number bound(events.check);

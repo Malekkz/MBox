@@ -216,8 +216,11 @@ enum class DeviceEvent : std::uint8_t {
     REFUSING,
     // A refusing device answered and is no longer REFUSING.
     SERVING,
+    // A write's answer echoed another address, value or quantity than the
+    // request's (DI 0.20, D-285); `echo` holds the last one's fields.
+    ECHO_MISMATCH,
 };
-inline constexpr std::size_t DEVICE_EVENTS = 9;
+inline constexpr std::size_t DEVICE_EVENTS = 10;
 
 // An event of the channel's connection, for the log (11.3; D-149).
 enum class ChannelEvent : std::uint8_t {
@@ -259,6 +262,8 @@ struct EventRecord {
     // MISMATCH: the check's value; MATCH: the identity text.
     std::array<char, TAG_STRING_MAX_BYTES> text{};
     std::size_t length = 0;
+    // ECHO_MISMATCH: what the write sent and what its answer echoed.
+    WriteEcho echo{};
     // The fields above (from `time_ns` on) hold an event's details. False
     // when none could be read: the record then gives only the count, and
     // the log leaves REASON, CHECK and VALUE out (PR 177 S4).
@@ -826,6 +831,9 @@ private:
                                   bool keep_not_init) noexcept;
     // Keeps the round's identity text as the device's (on a verdict).
     SCADA_RT void keep_identity_text(std::uint32_t device) noexcept;
+    // Counts an ECHO_MISMATCH of `device`, with `echo` as its details.
+    SCADA_RT void note_echo_mismatch(std::uint32_t device,
+                                     const WriteEcho& echo) noexcept;
     // Counts an event of `kind` of `device`, with `text` as its details.
     SCADA_RT void note_event(std::uint32_t device, DeviceEvent kind,
                              std::uint8_t reason, std::uint32_t check,

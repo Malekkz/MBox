@@ -474,6 +474,8 @@ TEST(EngineOrders, AWriteIsNeverRetriedWhateverItsEnd) {
          of(SCADA_RESULT_REJECTED, Reason::COMM_FAIL)},
         {WriteAnswer::TARGET_SILENT,
          of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE)},
+        {WriteAnswer::ECHO_OTHER,
+         of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE)},
     };
     for (const auto& [how, expected] : cases) {
         Rig rig;
@@ -1312,6 +1314,61 @@ TEST(EngineOrders, ABrokenWriteAnswerOnTcpClosesTheConnection) {
     rig.run_until(3 * SECOND);
     ASSERT_EQ(rig.host.ends.size(), 1U);
     EXPECT_EQ(rig.transport.abortive_closes(), 1);
+}
+
+// What a write answered `how` leaves: its answer, the closes, the broken
+// answers counted, the writes sent, the connects, and its ECHO_MISMATCH
+// record of device 0.
+struct AfterWrite {
+    Answer answer;
+    int abortive_closes = 0;
+    std::uint64_t broken = 0;
+    std::size_t writes = 0;
+    std::uint64_t connects = 0;
+    EventRecord echo;
+    bool echo_noted = false;
+};
+
+AfterWrite after_write_answered(WriteAnswer how) {
+    Rig rig;
+    rig.start();
+    rig.bus.script_writes(1, {{how, 0}});
+    rig.engine.add_order(rig.order(1));
+    rig.run_until(3 * SECOND);
+    AfterWrite after;
+    if (rig.host.ends.size() != 1U) {
+        ADD_FAILURE() << rig.host.ends.size() << " ends";
+        return after;
+    }
+    after.answer = rig.end().answer;
+    after.abortive_closes = rig.transport.abortive_closes();
+    after.broken = rig.engine.counts().broken;
+    after.writes = rig.writes().size();
+    after.connects = rig.engine.counts().connects;
+    after.echo_noted =
+        rig.engine.take_event(0, DeviceEvent::ECHO_MISMATCH, after.echo);
+    return after;
+}
+
+TEST(EngineOrders, AnEchoMismatchIsExactlyABrokenWriteAnswerWithItsRecord) {
+    // DI 0.20, D-285 (the owner's ruling on #105): TIMEOUT NO_RESPONSE, an
+    // abortive close, counted broken, never sent again, as a broken
+    // answer; and the record of what was sent and echoed.
+    const AfterWrite broken = after_write_answered(WriteAnswer::GARBAGE);
+    const AfterWrite mismatch = after_write_answered(WriteAnswer::ECHO_OTHER);
+    EXPECT_EQ(mismatch.answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_EQ(mismatch.answer, broken.answer);
+    EXPECT_EQ(mismatch.abortive_closes, 1);
+    EXPECT_EQ(mismatch.abortive_closes, broken.abortive_closes);
+    EXPECT_EQ(mismatch.broken, broken.broken);
+    EXPECT_EQ(mismatch.writes, 1U);
+    EXPECT_EQ(mismatch.connects, broken.connects);
+    EXPECT_FALSE(broken.echo_noted);
+    ASSERT_TRUE(mismatch.echo_noted);
+    EXPECT_EQ(mismatch.echo.count, 1U);
+    EXPECT_EQ(mismatch.echo.echo.echo_quantity,
+              mismatch.echo.echo.sent_quantity + 1);
+    EXPECT_EQ(mismatch.echo.echo.echo_address, mismatch.echo.echo.sent_address);
 }
 
 TEST(EngineOrders, AWriteTimeOutOnRtuOverTcpClosesTheConnection) {

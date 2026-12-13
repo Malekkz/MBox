@@ -922,6 +922,10 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
     SampleSink sink(sink_storage_, text_);
     decoded = protocol_->decode(device, run.protocol, request, sent,
                                 std::span(rx_).first(frame_bytes), sink);
+    if (decoded.kind == DecodeResult::Kind::ECHO_MISMATCH) {
+        // Not an answer a read has: a broken one (DI 0.20, D-285).
+        decoded.kind = DecodeResult::Kind::BROKEN;
+    }
     sink_count_ = sink.samples().size();
     check_text(run, std::span(rx_).first(frame_bytes), sink);
     count_answer(run, decoded);
@@ -1696,6 +1700,7 @@ void ChannelEngine::count_answer(DeviceRun& run,
             ++run.diag.exceptions;
             break;
         case DecodeResult::Kind::BROKEN:
+        case DecodeResult::Kind::ECHO_MISMATCH:
             return;  // counted with the other broken answers, in `failed`
     }
     ++run.diag.errors;
