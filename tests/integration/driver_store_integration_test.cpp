@@ -2056,7 +2056,9 @@ TEST_F(ReloadedStrings, AReloadThatGrowsTheLargestDeliveryWritesEveryString) {
             WAIT_LIMIT)) {
         return ::testing::AssertionSuccess();
     }
-    return ::testing::AssertionFailure() << sim.out();
+    return ::testing::AssertionFailure()
+           << "fewer than " << accepts
+           << " accepts within WAIT_LIMIT: " << sim.out();
 }
 
 class GenerationChange : public StoreStart {
@@ -2136,7 +2138,8 @@ protected:
     // The connection was not kept across the change, and opened again.
     ::testing::AssertionResult reopened() {
         if (has(driver().err(), "driver-connection-kept")) {
-            return ::testing::AssertionFailure() << driver().err();
+            return ::testing::AssertionFailure()
+                   << "driver-connection-kept: " << driver().err();
         }
         return took(sim(), 2);
     }
@@ -2206,7 +2209,17 @@ protected:
                         [state](const scada_value& value) {
                             return value.value == state;
                         })) {
-            return ::testing::AssertionFailure() << "no config_state " << state;
+            // The last pair read and the driver's log (#379): a state stuck
+            // at 0 is a change that never finished, 2 one that was refused.
+            const std::string err = driver().err();
+            constexpr std::size_t LOG_TAIL = 4096;
+            return ::testing::AssertionFailure()
+                   << "no config_state " << state << " (last config_state "
+                   << read(handle("sys.proc.drv-test.config_state")).value
+                   << ", config_id "
+                   << read(handle("sys.proc.drv-test.config_id")).value
+                   << "); the driver's log ends: "
+                   << err.substr(err.size() - std::min(err.size(), LOG_TAIL));
         }
         const std::uint64_t config_id =
             read(handle("sys.proc.drv-test.config_id")).value;
