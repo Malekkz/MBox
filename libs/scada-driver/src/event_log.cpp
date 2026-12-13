@@ -303,6 +303,20 @@ bool EventLog::push_device(std::size_t device, DeviceEvent kind,
                                  {"POINTS", points.view()},
                                  {"COUNT", count.view()}});
         }
+        case DeviceEvent::REFUSING:
+            return queue_->push(LogLevel::WARNING, wall_ns,
+                                "device refusing service",
+                                {{"MESSAGE_ID", "driver-device-refusing"},
+                                 {"CHANNEL", channel},
+                                 {"DEVICE", name},
+                                 {"COUNT", count.view()}});
+        case DeviceEvent::SERVING:
+            return queue_->push(LogLevel::NOTICE, wall_ns,
+                                "device serving again",
+                                {{"MESSAGE_ID", "driver-device-serving"},
+                                 {"CHANNEL", channel},
+                                 {"DEVICE", name},
+                                 {"COUNT", count.view()}});
         case DeviceEvent::TEXT_OVER_BOUND: {
             // Once per device: the bound in BOUND (DI 5.1, D-238).
             const Number bound(events.check);

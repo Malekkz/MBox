@@ -141,7 +141,9 @@ SCADA_RT ExpectedAnswer expected_for(const Request& request,
 
 // The decode result of an exception answer to a read (annex A), with the
 // exception code in `raw` on every result, so that 04 and the codes the
-// table does not name stay apart after decode (D-242).
+// table does not name stay apart after decode (D-242). 04 alone is marked
+// as a refusal of service (2.2, DI 0.19; D-278): a full poll period of it
+// makes the device REFUSING.
 SCADA_RT DecodeResult read_exception(std::uint8_t code) noexcept {
     DecodeResult result{
         .kind = DecodeResult::Kind::DEVICE_INVALID, .reason = 0, .raw = code};
@@ -163,6 +165,8 @@ SCADA_RT DecodeResult read_exception(std::uint8_t code) noexcept {
             result.kind = DecodeResult::Kind::TARGET_SILENT;
             break;
         case SERVER_FAILURE:
+            result.reason = driver::REFUSES_SERVICE;
+            break;
         default:
             break;
     }

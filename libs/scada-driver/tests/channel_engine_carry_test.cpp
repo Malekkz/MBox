@@ -618,6 +618,27 @@ TEST(EngineCarry, AFailureCountIsKeptLiveAndResetByAReset) {
     failure_count(true);
 }
 
+// DI 11.3 (0.19, D-278): a live reload keeps a refusing device REFUSING and
+// its episode open: no second "device refusing service" from the new
+// engine (the C++ review of PR 380).
+TEST(EngineCarry, ALiveReloadOfARefusingDeviceLogsNoSecondRefusal) {
+    Rig rig;
+    rig.start();
+    const std::uint32_t refusing = device_named(rig.old_channel(), "d1");
+    rig.bus.fault(1, SimBus::Fault::REFUSES_SERVICE);
+    (void)run_engine(*rig.old_engine, rig.clock, 13 * SECOND);
+    ASSERT_EQ(rig.old_engine->failures().state(refusing),
+              DeviceStatus::REFUSING);
+    EventRecord record;
+    ASSERT_TRUE(
+        rig.old_engine->take_event(refusing, DeviceEvent::REFUSING, record));
+    ChannelEngine& engine = rig.reload({.timeout = "300ms"});
+    ASSERT_TRUE(rig.taken);
+    rig.run_new_until(16 * SECOND);
+    EXPECT_EQ(engine.failures().state(refusing), DeviceStatus::REFUSING);
+    EXPECT_FALSE(engine.take_event(refusing, DeviceEvent::REFUSING, record));
+}
+
 // Reordered devices and points: each takes its own state by name.
 TEST(EngineCarry, ReorderedDevicesAndPointsKeepTheirOwnState) {
     Rig rig;

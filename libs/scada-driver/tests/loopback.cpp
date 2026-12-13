@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -26,6 +27,11 @@ constexpr std::uint64_t BYTE_MASK = 0xFFU;
 constexpr unsigned UNIT_BITS = 16;  // a register of the test protocol
 constexpr std::size_t TX_BYTES = 256;
 constexpr std::size_t SINK_SAMPLES = 256;
+// xorshift64's shifts (Marsaglia), and the per-mille scale of `lossy`.
+constexpr unsigned XORSHIFT_A = 13;
+constexpr unsigned XORSHIFT_B = 7;
+constexpr unsigned XORSHIFT_C = 17;
+constexpr std::uint64_t PER_MILLE = 1000;
 
 std::uint64_t get(std::span<const std::byte> bytes, std::size_t offset,
                   std::size_t width) {
@@ -89,6 +95,27 @@ AnswerStatus data_status(SimBus::Fault fault) noexcept {
     return AnswerStatus::OK;
 }
 
+// The status of a read answered as a whole on `fault`, with no data;
+// none when the fault does not answer so.
+std::optional<AnswerStatus> whole_status(SimBus::Fault fault) {
+    switch (fault) {
+        case SimBus::Fault::ABSENT:
+            return AnswerStatus::ABSENT;
+        case SimBus::Fault::DEVICE_INVALID:
+            return AnswerStatus::DEVICE_INVALID;
+        case SimBus::Fault::REFUSES_SERVICE:
+            return AnswerStatus::REFUSES_SERVICE;
+        case SimBus::Fault::BUSY:
+            return AnswerStatus::BUSY;
+        case SimBus::Fault::UNREACHABLE:
+            return AnswerStatus::UNREACHABLE;
+        case SimBus::Fault::TARGET_SILENT:
+            return AnswerStatus::TARGET_SILENT;
+        default:
+            return std::nullopt;
+    }
+}
+
 }  // namespace
 
 std::vector<std::byte> SimBus::answer(std::span<const std::byte> request,
@@ -124,8 +151,9 @@ std::vector<std::byte> SimBus::answer(std::span<const std::byte> request,
     if (busy != busy_at_.end() && busy->second == first) {
         now_fault = Fault::BUSY;
     }
+    // A lossy unit's draw comes first, so every read of it draws.
     const auto silent = silent_from_.find(unit_id);
-    if (now_fault == Fault::SILENT ||
+    if (lost(unit_id) || now_fault == Fault::SILENT ||
         (silent != silent_from_.end() && first >= silent->second.first &&
          first <= silent->second.second)) {
         return out;
@@ -139,20 +167,8 @@ std::vector<std::byte> SimBus::answer(std::span<const std::byte> request,
         append(out, 0, 2);
         return out;
     }
-    if (now_fault == Fault::BUSY || now_fault == Fault::UNREACHABLE ||
-        now_fault == Fault::ABSENT || now_fault == Fault::TARGET_SILENT ||
-        now_fault == Fault::DEVICE_INVALID) {
-        AnswerStatus status = AnswerStatus::ABSENT;
-        if (now_fault == Fault::DEVICE_INVALID) {
-            status = AnswerStatus::DEVICE_INVALID;
-        } else if (now_fault == Fault::BUSY) {
-            status = AnswerStatus::BUSY;
-        } else if (now_fault == Fault::UNREACHABLE) {
-            status = AnswerStatus::UNREACHABLE;
-        } else if (now_fault == Fault::TARGET_SILENT) {
-            status = AnswerStatus::TARGET_SILENT;
-        }
-        append(out, static_cast<std::uint8_t>(status), 1);
+    if (const std::optional<AnswerStatus> status = whole_status(now_fault)) {
+        append(out, static_cast<std::uint8_t>(*status), 1);
         append(out, 0, 2);
         return out;
     }
@@ -188,6 +204,17 @@ std::uint16_t SimBus::value(std::uint8_t unit_id, std::uint8_t space,
                             std::uint32_t address) const {
     const auto found = registers_.find(Key{key_of(unit_id, space), address});
     return found == registers_.end() ? 0 : found->second;
+}
+
+bool SimBus::lost(std::uint8_t unit_id) {
+    const auto lossy = lossy_.find(unit_id);
+    if (lossy == lossy_.end() || lossy->second == 0) {
+        return false;
+    }
+    noise_state_ ^= noise_state_ << XORSHIFT_A;
+    noise_state_ ^= noise_state_ >> XORSHIFT_B;
+    noise_state_ ^= noise_state_ << XORSHIFT_C;
+    return noise_state_ % PER_MILLE < lossy->second;
 }
 
 std::vector<std::byte> SimBus::answer_write(std::span<const std::byte> request,
@@ -226,6 +253,7 @@ std::vector<std::byte> SimBus::answer_write(std::span<const std::byte> request,
         case Fault::NO_VALUE:
         case Fault::VALUES_INVALID:
         case Fault::DEVICE_INVALID:
+        case Fault::REFUSES_SERVICE:
             break;
     }
     std::vector<std::byte> out;

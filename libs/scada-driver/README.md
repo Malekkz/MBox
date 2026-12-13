@@ -282,6 +282,12 @@ nothing.
 - The mode tag, the panel input and a first write's current value must be
   GOOD with no flag but LOCAL_TIME, which every owner's write without a
   device time carries (#197).
+- Right after a generation change, a command can be refused at check 5
+  (`NOT_AUTHORISED`, no reason) for up to about 1 s: the process that
+  writes the mode tag is new to the driver in the new generation, and the
+  driver reads the tag BAD with OWNER_DOWN until its library maps that
+  process's region, at its look once a second (TD 11.2). A requester may
+  repeat the command (#376).
 - Write limits are kept in memory per point. An order reserves its write
   at check 9; the reservation is given back if nothing is sent, ends at the
   request's expiry, and is counted when the first byte is. A write that was
@@ -700,11 +706,17 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
   mappings of their own, so a generation change's resident peak does not
   depend on where small heap blocks fall (D-240). One run pins a small
   block at each attach (`--pin-small-block-at-attach`, test-only).
-  `scada-drv-modbus-memory-perf-test.<gate>` runs ten of the gates
+  `scada-drv-modbus-memory-perf-test.<gate>` runs eleven of the gates
   against scada-drv-modbus (`SCADA_MEMORY_DRIVER_PROCESS=drv-modbus`,
-  each channel given a `host`), at the same limits; its one-arena gate
-  makes 15 changes and allows 128 KiB of growth after the first in all
-  (D-268).
+  each channel given a `host` and a port the test holds), at the same
+  limits; its one-arena gate makes 15 changes and allows 128 KiB of growth
+  after the first in all (D-268). Under the drivers' deployed allocator
+  environment the converting tree (30 changes) and the worst tree
+  (20 changes, `scada-drv-test-memory-settle-perf-test` and
+  `scada-drv-modbus-memory-settle-perf-test`, perf share 1) must settle:
+  the last changes add nothing over the earlier ones (D-282). A leak too
+  small for these gates is left to the 7-day soak of phase 10 ("no
+  leaks", reference 18.2).
 - The golden vectors are in `tests/golden/driver-vectors.txt`, a data file
   that the protocols and their simulators share (its header gives the
   format); `tests/golden_vectors_test.cpp` runs them. They compare value

@@ -118,6 +118,7 @@ void ChannelEngine::take_device(const ChannelEngine& old, std::uint32_t index,
     run.events = before.events;
     run.restarts = before.restarts;
     run.logged_demoted = before.logged_demoted;
+    run.logged_refusing = before.logged_refusing;
     // What is published stays published: `publish_states` writes changes.
     run.published = before.published;
     const CompiledDevice& compiled = channel_->devices[index];

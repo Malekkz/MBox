@@ -669,6 +669,37 @@ TEST_F(DriverProcess, AWholeAnswerDeviceInvalidIsBadWithoutCommFail) {
     EXPECT_TRUE(stops_cleanly(*driver));
 }
 
+// DI 3.5, 7.4 (0.19, D-278): a device that refuses service for a full poll
+// period (every group capped at 1 s) is REFUSING (6), its point BAD without
+// COMM_FAIL. Its recovery is the engine's test.
+TEST_F(DriverProcess, ADeviceRefusingServiceIsRefusingWithoutCommFail) {
+    start_tagd({{.name = "line1", .tags = {"d1.v"}}});
+    auto sim =
+        start_sim({"--set", "1", "0", "0", "5", "--refuse-service", "1"});
+    if (!sim.has_value()) {
+        FAIL() << "no simulator";
+    }
+    std::vector<std::string> channel = tcp_channel("line1", port_of(*sim));
+    channel.insert(channel.end(), {"--groups-at-most-ms", "1000"});
+    auto driver = start_driver(joined(channel, device("d1", 1, "0")));
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    observe();
+    EXPECT_TRUE(eventually(handle("sys.dev.d1.state"),
+                           [](const scada_value& value) {
+                               return value.quality == SCADA_QUALITY_GOOD &&
+                                      value.value == 6;
+                           }))
+        << driver->err();
+    // Never read, the point keeps NOT_INIT (D-131).
+    EXPECT_TRUE(eventually(handle("d1.v"), [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) == 0;
+    }));
+    EXPECT_TRUE(stops_cleanly(*driver));
+}
+
 // --- 11.1: the system tags --------------------------------------------------
 
 bool good(const scada_value& value) {

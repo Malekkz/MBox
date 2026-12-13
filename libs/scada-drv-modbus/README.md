@@ -42,8 +42,11 @@ ctest --preset dev -R 'scada-drv-modbus|frame_fuzz|configure_fuzz|decode_fuzz'
 The process test `scada-drv-modbus-process-integration-test` runs the
 executable against scada-tagd and scada-modbus-sim (D-257), one CTest test
 per suite: `ModbusProcess` (a generation change of two channels included)
-and `ModbusConformance`, the conformance tests of DI 15 that depend on the
-protocol, with the simulator driven through its control socket. Which DI 15
+`ModbusConformance`, the conformance tests of DI 15 that depend on the
+protocol, `ModbusScheduling`, the plan and the scheduler on the wire
+(tests 10, 12 to 14), and `OfFiveAndTwenty/ModbusGateway`, one dead unit
+and a silent gateway behind a gateway of 5 and of 20 units (test 35), with
+the simulator driven through its control socket. Which DI 15
 test runs where is in `conformance.md`, the conformance index, which
 `scada-drv-modbus-conformance-index` checks against DI 15 and the sources.
 `scada-drv-modbus-counted` is the driver with the counting operator new of

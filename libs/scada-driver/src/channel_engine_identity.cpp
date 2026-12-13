@@ -100,7 +100,12 @@ void ChannelEngine::identity_answered(const Choice& choice,
         }
     }
     run.attempts = 0;
-    if (decoded.kind != DecodeResult::Kind::BUSY) {
+    if (refuses_service(decoded)) {
+        // The identity is not yet read: no sample, no verdict, the device
+        // INITIALISING; a full period of refusals makes it REFUSING (the
+        // owner's ruling on #364; D-278).
+        (void)failures_.refused_service(device, now);
+    } else if (decoded.kind != DecodeResult::Kind::BUSY) {
         (void)failures_.identity_ended(device, RequestEnd::ANSWERED, now);
         const bool refused = decoded.kind == DecodeResult::Kind::SPLIT;
         if (refused && scheduler_.refused(device, choice.request)) {
