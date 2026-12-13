@@ -1,0 +1,65 @@
+# Diagnostic for #394 only: never merged, no pull request; the branch is
+# deleted afterwards. AliveRestart.Conformance30AKilledTagdLeavesItsLastWrite
+# about 500 times on the ARM64 release runner, with the first-check rewrite
+# of D-279 (m2) as on main and without it.
+name: diag-394
+on:
+  push:
+    branches: [diag/394-arm64-loop]
+permissions:
+  contents: read
+jobs:
+  loop:
+    name: loop (ARM64, m2 ${{ matrix.m2 }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        m2: ["on", "off"]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-machine
+      - name: Check the architecture
+        run: test "$(uname -m)" = aarch64
+      - name: Without m2
+        if: matrix.m2 == 'off'
+        run: |
+          sed -i 's/^        rewrite_at_first_check();$/        first_check_done_ = true;/' libs/scada-tag/src/retain_keeper.cpp
+          ! grep -n "^        rewrite_at_first_check();" libs/scada-tag/src/retain_keeper.cpp
+      - name: Build (release)
+        run: |
+          cmake --preset release
+          cmake --build --preset release --target scada-tagd scada-tag-test-retainer scada-tag-retain-integration-test
+      - name: Loop
+        run: |
+          ctest --test-dir build/release --show-only=json-v1 -R '^scada-tag-retain-integration-test$' > tests.json
+          python3 - > env.sh <<'PY'
+          import json, shlex
+          for t in json.load(open("tests.json"))["tests"]:
+              for p in t.get("properties", []):
+                  if p["name"] == "ENVIRONMENT":
+                      for e in p["value"]:
+                          k, v = e.split("=", 1)
+                          print(f"export {k}={shlex.quote(v)}")
+          PY
+          . ./env.sh
+          B=build/release/tests/integration/scada-tag-retain-integration-test
+          F='AliveRestart.Conformance30AKilledTagdLeavesItsLastWrite'
+          one() {
+            if out=$("$B" --gtest_filter="$F" 2>&1) && grep -q '^\[  PASSED  \] 1 test' <<<"$out"; then
+              echo P
+            else
+              echo F; { echo "---- $1"; cat <<<"$out"; } >> fail.txt
+            fi
+          }
+          # 250 runs one after another.
+          for i in $(seq 1 250); do one "seq $i"; done > seq.txt
+          # 250 runs over 4 workers, with the rest of the retain tests as load.
+          ( for i in 1 2 3; do "$B" --gtest_filter="-$F" > /dev/null 2>&1; done ) &
+          for w in 1 2 3 4; do ( for i in $(seq 1 63); do one "par $w.$i"; done > par$w.txt ) & done
+          wait
+          echo "m2 ${{ matrix.m2 }}: sequential $(sort seq.txt | uniq -c | tr '\n' ' '); parallel $(cat par*.txt | sort | uniq -c | tr '\n' ' ')"
+          if [ -f fail.txt ]; then grep -E -- '^----|attached|io.bin|Failure' fail.txt; fi
