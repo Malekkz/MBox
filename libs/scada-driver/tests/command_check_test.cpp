@@ -1106,6 +1106,24 @@ TEST(CommandCheck, Check8AReadNowOnADemotedDeviceIsAProbe) {
         rejected(Reason::CONFIG_MISMATCH));
 }
 
+TEST(CommandCheck, Check8AReadNowOnARefusingDeviceIsAProbe) {
+    // The owner's ruling on #364 (DI 0.19, D-278): READ_NOW may probe a
+    // refusing device at once; a write to it is still unavailable, and
+    // READ_NOW on an initialising one too.
+    Rig rig;
+    CheckTarget level = rig.target(rig.setpoint, DeviceStatus::REFUSING);
+    level.output = nullptr;
+    level.point = &rig.device.points[3];
+    EXPECT_TRUE(
+        check_request(with(SCADA_OP_READ_NOW, 0, 0), level, rig.reads, NOW)
+            .order);
+    level.state = DeviceStatus::INITIALISING;
+    EXPECT_EQ(
+        check_request(with(SCADA_OP_READ_NOW, 0, 0), level, rig.reads, NOW)
+            .answer,
+        rejected(Reason::DEVICE_UNAVAILABLE));
+}
+
 // --- Check 9: write limits (8.9) --------------------------------------------
 
 TEST(CommandCheck, Check9AWriteBeyondItsLimitsIsRateLimited) {

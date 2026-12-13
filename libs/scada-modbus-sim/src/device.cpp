@@ -41,6 +41,24 @@ bool bit_table(Table table) noexcept {
     return table == Table::COIL || table == Table::DISCRETE;
 }
 
+// Takes the last byte off a write's echo and lowers its header length to
+// match: a frame whole in itself, of the wrong size for its request.
+void shorten_echo(std::vector<std::byte>& frame) {
+    if (frame.size() <= MBAP_BYTES + 1) {
+        return;
+    }
+    frame.pop_back();
+    frame[LENGTH_LOW] = static_cast<std::byte>(
+        std::to_integer<unsigned>(frame[LENGTH_LOW]) - 1U);
+}
+
+// The table a write function writes: coils for 5 and 15, holding
+// registers for 6 and 16.
+Table written_table(std::uint8_t function) noexcept {
+    return function == WRITE_COIL || function == WRITE_COILS ? Table::COIL
+                                                             : Table::HOLDING;
+}
+
 }  // namespace
 
 void Device::set(Table table, std::uint16_t address,
@@ -73,6 +91,7 @@ void Device::restart(std::int64_t now_ms, std::uint32_t silent_ms) {
         values_.try_emplace(key, 0);
     }
     cleared_.clear();
+    late_.clear();
     silent_until_ms_ = now_ms + silent_ms;
 }
 
@@ -96,6 +115,10 @@ std::optional<Fault> Device::take_fault(const Request& request,
         if (fault->kind == Fault::Kind::MIN_INTERVAL &&
             (!last_request_ms_ ||
              now_ms - *last_request_ms_ >= std::int64_t{fault->value})) {
+            continue;
+        }
+        if (fault->after > 0) {
+            --fault->after;  // this one passes untouched
             continue;
         }
         Fault taken = *fault;
@@ -174,6 +197,9 @@ std::optional<std::uint8_t> Device::read(const Request& request,
 
 Reply Device::answer(const Request& request, const Fault* fault,
                      std::uint64_t client, std::int64_t now_ms) {
+    if (is_write(request.function)) {
+        return answer_write(request, fault, now_ms);
+    }
     Reply reply;
     Request echoed = request;
     if (fault != nullptr) {
@@ -208,6 +234,9 @@ Reply Device::answer(const Request& request, const Fault* fault,
             case Fault::Kind::SHORT:
             case Fault::Kind::SILENT:
             case Fault::Kind::CLOSE:
+            case Fault::Kind::IGNORE:
+            case Fault::Kind::CLAMP:
+            case Fault::Kind::APPLY_LATE:
                 break;
         }
     }
@@ -224,8 +253,114 @@ Reply Device::answer(const Request& request, const Fault* fault,
     return reply;
 }
 
+Reply Device::answer_write(const Request& request, const Fault* fault,
+                           std::int64_t now_ms) {
+    Reply reply;
+    Request echoed = request;
+    const Fault::Kind kind =
+        fault != nullptr ? fault->kind : Fault::Kind::SILENT;
+    if (fault != nullptr) {
+        switch (kind) {
+            case Fault::Kind::EXCEPTION:
+                append_exception(reply.frame, request,
+                                 static_cast<std::uint8_t>(fault->value));
+                return reply;
+            case Fault::Kind::MAX_QUANTITY:
+                append_exception(reply.frame, request, ILLEGAL_VALUE);
+                return reply;
+            case Fault::Kind::MIN_INTERVAL:
+                append_exception(reply.frame, request, SERVER_BUSY);
+                return reply;
+            case Fault::Kind::BROKEN:
+                append_exception(reply.frame, request, SERVER_BUSY);
+                reply.frame[PROTOCOL_LOW] = std::byte{1};  // protocol id 1
+                return reply;
+            case Fault::Kind::OVERSIZE:
+                reply.frame.assign(OVERSIZE_BYTES, std::byte{0});
+                reply.frame[LENGTH_LOW] = std::byte{OVERSIZE_LENGTH};
+                return reply;
+            case Fault::Kind::OTHER_TID:
+                ++echoed.transaction_id;
+                break;
+            case Fault::Kind::OTHER_UNIT:
+                ++echoed.unit_id;
+                break;
+            case Fault::Kind::DELAY:
+                reply.delay_ms = fault->value;
+                break;
+            default:
+                break;
+        }
+    }
+    std::optional<std::vector<std::uint16_t>> values = write_values(request);
+    if (!values) {
+        append_exception(reply.frame, echoed, ILLEGAL_VALUE);
+        return reply;
+    }
+    const Table table = written_table(request.function);
+    const std::uint32_t last =
+        std::uint32_t{request.address} + request.quantity - 1;
+    // A write of the wrong quantity (DI 14, item 6): it covers part of an
+    // atomic range.
+    for (const Range& range : ranges_) {
+        if (range.kind == Range::Kind::ATOMIC && range.table == table &&
+            request.address <= range.last && last >= range.first &&
+            (request.address > range.first || last < range.last)) {
+            append_exception(reply.frame, echoed, ILLEGAL_VALUE);
+            return reply;
+        }
+    }
+    for (std::uint32_t address = request.address; address <= last; ++address) {
+        const Key key{table, static_cast<std::uint16_t>(address)};
+        if (gap_ == Gap::ILLEGAL && !values_.contains(key) &&
+            !in_range(Range::Kind::WRITE_ONLY, table, key.second)) {
+            append_exception(reply.frame, echoed, ILLEGAL_ADDRESS);
+            return reply;
+        }
+    }
+    if (kind == Fault::Kind::CLAMP && !bit_table(table)) {
+        for (std::uint16_t& value : *values) {
+            value = static_cast<std::uint16_t>(
+                std::clamp<std::uint32_t>(value, fault->low, fault->value));
+        }
+    }
+    for (std::uint32_t address = request.address; address <= last; ++address) {
+        ++writes_[Key{table, static_cast<std::uint16_t>(address)}];
+    }
+    if (kind == Fault::Kind::APPLY_LATE) {
+        late_.push_back(LateWrite{.due_ms = now_ms + fault->value,
+                                  .table = table,
+                                  .address = request.address,
+                                  .values = std::move(*values)});
+    } else if (kind != Fault::Kind::IGNORE) {
+        set(table, request.address, *values);
+    }
+    append_write_answer(reply.frame, echoed);
+    if (kind == Fault::Kind::SHORT) {
+        shorten_echo(reply.frame);
+    }
+    return reply;
+}
+
+void Device::apply_due(std::int64_t now_ms) {
+    for (auto late = late_.begin(); late != late_.end();) {
+        if (late->due_ms <= now_ms) {
+            set(late->table, late->address, late->values);
+            late = late_.erase(late);
+        } else {
+            ++late;
+        }
+    }
+}
+
+std::uint32_t Device::writes(Table table, std::uint16_t address) const {
+    const auto found = writes_.find(Key{table, address});
+    return found == writes_.end() ? 0 : found->second;
+}
+
 Reply Device::reply(const Request& request, std::uint64_t client,
                     std::int64_t now_ms) {
+    apply_due(now_ms);
     if (now_ms < silent_until_ms_) {
         return Reply{.kind = Reply::Kind::SILENT, .delay_ms = 0, .frame = {}};
     }

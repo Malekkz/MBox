@@ -86,6 +86,54 @@ TEST(PointRules, AWritablePointNeedsStorage) {
                      "\"a\" is writable and needs storage: volatile or nvm"}));
 }
 
+// --- CF-623: no write limit on local I/O (D-275, CS 0.22) -----------------
+
+// A local (`io`) point refuses `write_limits`, given or as `storage: nvm`'s
+// default (the owner's ruling of 2026-12-09 on #287). `volatile` without a
+// limit is valid, an input is never written so its keys are not refused, a
+// `wo` output is refused as an `rw` one is, and a Modbus point keeps both (the
+// cap test below).
+TEST(PointRules, ALocalPointCannotHaveWriteLimits) {
+    const Lines found = only_errors(expand(
+        {{"templates/io_a.yaml",
+          "template: io_a\nprotocol: io\npoints:\n"
+          "  - { name: lamp, access: rw, storage: volatile, write_limits: { "
+          "max_per_day: 10 }, address: { line: 1, direction: output, "
+          "at_start: hold } }\n"
+          "  - { name: horn, access: rw, storage: nvm, address: { line: 2, "
+          "direction: output, at_start: hold } }\n"
+          "  - { name: bell, access: rw, storage: volatile, address: { line: "
+          "3, direction: output, at_start: hold } }\n"
+          "  - { name: knob, access: ro, storage: nvm, write_limits: { "
+          "max_per_day: 10 }, address: { line: 4, direction: input } }\n"
+          "  - { name: siren, access: wo, storage: volatile, write_limits: { "
+          "max_per_day: 10 }, address: { line: 5, direction: output, "
+          "at_start: hold } }\n"
+          "  - { name: valve, access: wo, storage: nvm, address: { line: 6, "
+          "direction: output, at_start: hold } }\n"},
+         {"drivers/io/local.yaml",
+          "channel: { name: local, backend: gpio, chip: gpiochip0 }\n"
+          "devices:\n  - { name: ps1.a, template: io_a }\n"}}));
+    // Each refusal at its own key, by file, line and column: the template's
+    // `write_limits` map or `storage` value (D-275, the C++ review of #371).
+    EXPECT_EQ(
+        found,
+        (Lines{"drivers/io/local.yaml:3:13: error CF-623: point \"lamp\" is "
+               "local I/O and cannot have write_limits\n"
+               "  from template templates/io_a.yaml:4:64 (point lamp)",
+               "drivers/io/local.yaml:3:13: error CF-623: point \"horn\" is "
+               "local I/O and cannot have storage: nvm, which gives it "
+               "write_limits\n"
+               "  from template templates/io_a.yaml:5:40 (point horn)",
+               "drivers/io/local.yaml:3:13: error CF-623: point \"siren\" is "
+               "local I/O and cannot have write_limits\n"
+               "  from template templates/io_a.yaml:8:65 (point siren)",
+               "drivers/io/local.yaml:3:13: error CF-623: point \"valve\" is "
+               "local I/O and cannot have storage: nvm, which gives it "
+               "write_limits\n"
+               "  from template templates/io_a.yaml:9:41 (point valve)"}));
+}
+
 // One cause at three instances is one error (D-114).
 TEST(PointRules, OneCauseAtManyInstancesIsOneError) {
     EXPECT_EQ(

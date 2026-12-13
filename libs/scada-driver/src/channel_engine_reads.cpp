@@ -240,7 +240,9 @@ ChannelEngine::ReadEnd ChannelEngine::read_answered(
     const DecodeResult& decoded, std::int64_t now_ns) noexcept {
     using Kind = DecodeResult::Kind;
     if (probe) {
-        failures_.probe_ended(device, true, now_ns);  // alive, busy or not
+        // Alive, busy or not; a refusal of service keeps a refusing device
+        // refusing (D-278).
+        failures_.probe_ended(device, true, now_ns, refuses_service(decoded));
         if (failures_.identity_pending(device)) {
             // Recovered with its identity to check: a swapped device's
             // value is never published GOOD (D-147; PR 219 B1).
@@ -289,11 +291,15 @@ void ChannelEngine::run_read_now(std::size_t index) noexcept {
     const std::uint32_t device = order.device;
     const std::int64_t now = clock_->monotonic_ns();
     // The gate at execution (the committee on 6b-3): RUNNING with the
-    // epoch check 8 read is a read, DEMOTED with it a probe; anything else
+    // epoch check 8 read is a read, DEMOTED or REFUSING with it a probe;
+    // anything else
     // is refused with nothing sent.
     const bool moved = host_->epoch(device) != order.epoch;
     const DeviceStatus state = failures_.state(device);
-    const bool probe = state == DeviceStatus::DEMOTED && !moved;
+    // A refusing device is probed as a demoted one is (D-278).
+    const bool probe =
+        (state == DeviceStatus::DEMOTED || state == DeviceStatus::REFUSING) &&
+        !moved;
     if (!probe) {
         if (const std::optional<Answer> refused =
                 refuse_at_execution(state, moved)) {

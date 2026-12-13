@@ -304,11 +304,45 @@ TEST_F(ScanFailSafeTest, AnOrderInTheSameCycleSupersedesTheSafeWrite) {
     EXPECT_EQ(safe_writes(), 0U);
     EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
     EXPECT_EQ(failsafe(), 0);
-    // The order is not undone while control stays lost.
-    clock_.advance(100 * SECOND_NS);
+    // The order is not undone within its hold: the longer of `after` (0)
+    // and the owner's heartbeat timeout, 3 s when the host does not know it
+    // (D-276).
+    clock_.advance(3 * SECOND_NS - 1);  // from the order's cycle
     engine().scan();
     EXPECT_EQ(safe_writes(), 0U);
     EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
+    // Then control lost starts again, with no newer order (D-276).
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 1U);
+    EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
+}
+
+// The owner's heartbeat timeout reaches the table through the host's read
+// (D-276; the C++ review of #374): a host that reports 500 ms bounds the
+// hold at 500 ms, not at the 3 s taken when it is not known, nor at
+// `after` (0 here).
+TEST_F(ScanFailSafeTest, TheHostsHeartbeatTimeoutBoundsTheHold) {
+    constexpr std::int64_t HEARTBEAT_NS = 500'000'000;  // 500 ms
+    seen_up();
+    host_.heartbeat_timeout(HEARTBEAT_NS);
+    host_.set(true, ControlRead::DOWN);
+    Order lamp_on = order(OrderList::ON, SCADA_SOURCE_OPERATOR);
+    ASSERT_TRUE(link_.admit(lamp_on));
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(lines_.lines[LAMP_LINE].writes, 1U);
+    EXPECT_EQ(safe_writes(), 0U);
+    // Past `after`, within the owner's timeout: still held.
+    clock_.advance(HEARTBEAT_NS - 1);  // from the order's cycle
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 0U);
+    EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
+    // At the owner's timeout, long before 3 s: control lost starts again.
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 1U);
+    EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
 }
 
 TEST_F(ScanFailSafeTest, ARefusedAutoOrderDoesNotSupersede) {

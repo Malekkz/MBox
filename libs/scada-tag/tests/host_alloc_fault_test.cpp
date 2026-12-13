@@ -719,19 +719,24 @@ void HostAllocRetain::sweep_flush(bool forever) {
     FAIL() << "more than " << MAX_ALLOCATIONS << " allocations";
 }
 
-TEST_F(HostAllocRetain, AStopBeforeTheFirstCheckWritesTheNewGeneration) {
+// The stop and check sweeps as a suite of their own, so that they are a
+// CTest test of their own (decision D-279, PR 373: the whole binary took
+// 69 s against its 60 s limit on a loaded host).
+class HostAllocStop : public HostAllocRetain {};
+
+TEST_F(HostAllocStop, AStopBeforeTheFirstCheckWritesTheNewGeneration) {
     sweep_flush(/*forever=*/false);
 }
 
-TEST_F(HostAllocRetain, AStopAfterMemoryRanOutWritesTheNewGeneration) {
+TEST_F(HostAllocStop, AStopAfterMemoryRanOutWritesTheNewGeneration) {
     sweep_flush(/*forever=*/true);
 }
 
-TEST_F(HostAllocRetain, ACheckOutOfMemoryReportsItAndThrowsNothing) {
+TEST_F(HostAllocStop, ACheckOutOfMemoryReportsItAndThrowsNothing) {
     sweep_check(/*forever=*/false);
 }
 
-TEST_F(HostAllocRetain, ACheckAfterMemoryRanOutThrowsNothing) {
+TEST_F(HostAllocStop, ACheckAfterMemoryRanOutThrowsNothing) {
     sweep_check(/*forever=*/true);
 }
 

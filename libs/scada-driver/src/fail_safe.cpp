@@ -158,7 +158,25 @@ bool FailSafeTable::control_lost(Row& row, std::int64_t now,
         return false;
     }
     if (row.superseded) {
-        return false;
+        // D-276 (the owner's ruling of 2026-12-09 on #287): a request holds
+        // control lost off for the longer of `after` and the owner's
+        // heartbeat timeout, then control lost may start again, unless a
+        // newer request was accepted (which moved `superseded_ns`). In AUTO
+        // the request comes from the controller judged down, so one stale
+        // request must not hold the fail-safe off while it stays dead.
+        const std::int64_t heartbeat = input.heartbeat_timeout_ns > 0
+                                           ? input.heartbeat_timeout_ns
+                                           : DEFAULT_SUPERSEDE_HEARTBEAT_NS;
+        const std::int64_t hold =
+            std::max(row.output->fail_safe.control_loss_after_ns, heartbeat);
+        if (now - row.superseded_ns < hold) {
+            return false;
+        }
+        // The hold has passed: `after` counts from the request, so control
+        // lost holds at once (hold >= after).
+        row.superseded = false;
+        row.lost_armed = true;
+        row.lost_since_ns = row.superseded_ns;
     }
     // Rule 3: the grace ends at the first UP after the attach, or after
     // `grace_ns`, whichever comes first.
@@ -306,6 +324,7 @@ void FailSafeTable::order_accepted(std::uint32_t row_index,
     // if neither holds now), so that a request accepted in the cycle in
     // which control is first lost is written and the fail-safe write is not.
     row.superseded = true;
+    row.superseded_ns = now;
     row.lost_armed = false;
     if (row.condition == FailSafeCondition::CONTROL_LOST) {
         enter(row_index, row, FailSafeCondition::NONE, now);

@@ -1140,6 +1140,86 @@ TEST(ChannelEngine, ADeviceWithoutAProbeRequestIsProbedByAWholePollCycle) {
     EXPECT_EQ(rig.tags.point(0, 0).value, 3);
 }
 
+TEST(ChannelEngine, AFullPeriodOfRefusalsIsRefusingProbedAndRecovered) {
+    // DI 3.5, 7.4 (0.19, the owner's ruling on #364, D-278): every read of
+    // a full poll period (the slow group's 10 s) refuses service: REFUSING,
+    // its point BAD (STALE, D-131) without COMM_FAIL, no more polls, a probe
+    // every back-off. A probe answered with values recovers it through
+    // INITIALISING to RUNNING.
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    rig.bus.set(1, 0, 0, 4);
+    rig.run_until(500 * MILLISECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::RUNNING);
+    rig.bus.fault(1, Fault::REFUSES_SERVICE);
+    rig.run_until(11 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::REFUSING);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+    EXPECT_FALSE(rig.tags.has_flag(0, 0, Flag::COMM_FAIL));
+    EXPECT_FALSE(rig.tags.has_flag(0, 0, Flag::NOT_INIT));
+    const std::size_t before = requests_of(rig.bus, 1);
+    rig.run_until(15 * SECOND);
+    // Probes only, at 1, 2 and 4 s of back-off: three at most in 4 s,
+    // against twenty polls of the fast group.
+    EXPECT_LE(requests_of(rig.bus, 1), before + 3);
+    EXPECT_GE(requests_of(rig.bus, 1), before + 1);
+    EXPECT_EQ(rig.state(0), DeviceStatus::REFUSING);
+    rig.bus.fault(1, Fault::NONE);
+    rig.run_until(25 * SECOND);
+    EXPECT_EQ(rig.state(0), DeviceStatus::RUNNING);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(rig.tags.point(0, 0).value, 4);
+}
+
+TEST(ChannelEngine, AnUnmarkedDeviceInvalidNeverMakesTheDeviceRefusing) {
+    // Only a refusal of service counts (2.2, D-278): a whole-answer
+    // DEVICE_INVALID without the mark, for six full periods, leaves the
+    // device RUNNING, its point BAD.
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    rig.bus.fault(1, Fault::DEVICE_INVALID);
+    rig.run_until(60 * SECOND);
+    EXPECT_EQ(rig.state(0), DeviceStatus::RUNNING);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+}
+
+TEST(ChannelEngine,
+     ADemotedDeviceWhoseProbeIsRefusedIsInitialisingThenRefusing) {
+    // The owner's ruling on #364: a refusal is an answer, so the probe
+    // recovers the demoted device to INITIALISING, not to REFUSING; a full
+    // period of refusals after that makes it REFUSING.
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    rig.bus.fault(1, Fault::SILENT);
+    rig.run_until(500 * MILLISECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    rig.bus.fault(1, Fault::REFUSES_SERVICE);
+    std::int64_t when = 500 * MILLISECOND;
+    while (rig.state(0) == DeviceStatus::DEMOTED && when < 5 * SECOND) {
+        when += 10 * MILLISECOND;
+        rig.run_until(when);
+    }
+    EXPECT_NE(rig.state(0), DeviceStatus::DEMOTED);
+    EXPECT_NE(rig.state(0), DeviceStatus::REFUSING);
+    rig.run_until(when + 11 * SECOND);
+    EXPECT_EQ(rig.state(0), DeviceStatus::REFUSING);
+}
+
+TEST(ChannelEngine, AProbeCycleAnsweredAbsentWritesItsPointsAbsent) {
+    // The review of PR 366: a whole poll cycle read as a probe (R8) and
+    // answered ABSENT writes its points ABSENT, as a poll's answer does,
+    // whatever the protocol left in the sink.
+    Rig rig(side_effect_only(TransportKind::SERIAL), 1);
+    rig.bus.fault(1, Fault::SILENT);
+    rig.run_until(500 * MILLISECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    rig.bus.fault(1, Fault::ABSENT);
+    std::int64_t when = 500 * MILLISECOND;
+    while (rig.state(0) == DeviceStatus::DEMOTED && when < 5 * SECOND) {
+        when += MILLISECOND;
+        rig.run_until(when);
+    }
+    ASSERT_NE(rig.state(0), DeviceStatus::DEMOTED);
+    EXPECT_EQ(rig.engine.points_absent(0), 1U);
+}
+
 TEST(ChannelEngine, BytesThatStartNoAnswerEndTheSecondStage) {
     // A serial unit sends three bytes 5 ms after the request and nothing
     // more: the answer is broken 20 ms (the margin) after its first byte,
@@ -2915,6 +2995,90 @@ TEST(EngineEvents, ADemotionAndItsRecoveryAreNotedOnceEach) {
     rig.run_until(15 * SECOND);
     ASSERT_EQ(rig.state(0), DeviceStatus::RUNNING);
     EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 1U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::DEMOTED), 0U);
+}
+
+TEST(EngineEvents, ARefusalOfServiceAndItsEndAreNotedOncePerEpisode) {
+    // DI 11.3 (0.19, D-278): entering REFUSING is noted once, not again for
+    // refused probes or after a reconnect; the answer that ends it is noted
+    // once; a second episode is noted again.
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    rig.bus.fault(1, Fault::REFUSES_SERVICE);
+    rig.run_until(11 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::REFUSING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::REFUSING), 1U);
+    rig.run_until(15 * SECOND);  // refused probes
+    rig.transport.close_by_peer();
+    rig.run_until(20 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::REFUSING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::REFUSING), 0U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::SERVING), 0U);
+    rig.bus.fault(1, Fault::NONE);
+    rig.run_until(30 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::RUNNING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::SERVING), 1U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::REFUSING), 0U);
+    // Neither a demotion nor a recovery.
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::DEMOTED), 0U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 0U);
+    rig.bus.fault(1, Fault::REFUSES_SERVICE);
+    rig.run_until(45 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::REFUSING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::REFUSING), 1U);
+}
+
+// Demotes device 0 (unit 1 silent), then has unit 1 refuse service and
+// runs until a probe has recovered it to INITIALISING; returns that time.
+std::int64_t refused_probe(Rig& rig) {
+    rig.bus.fault(1, Fault::SILENT);
+    rig.run_until(500 * MILLISECOND);
+    rig.bus.fault(1, Fault::REFUSES_SERVICE);
+    std::int64_t when = 500 * MILLISECOND;
+    while (rig.state(0) == DeviceStatus::DEMOTED && when < 5 * SECOND) {
+        when += 10 * MILLISECOND;
+        rig.run_until(when);
+    }
+    return when;
+}
+
+TEST(EngineEvents, ARefusedProbeIsNoRecoveryAndRefusingEndsTheDemotion) {
+    // The owner's ruling on #364 (11.3, D-278): demoted, then a probe
+    // answered with a refusal: INITIALISING but no "recovered"; a full
+    // period of refusals then logs "refusing service", which ends the
+    // demoted episode without a "recovered".
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    const std::int64_t when = refused_probe(rig);
+    ASSERT_EQ(rig.state(0), DeviceStatus::INITIALISING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::DEMOTED), 1U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 0U);
+    rig.run_until(when + 11 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::REFUSING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::REFUSING), 1U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 0U);
+    // Serving again ends the refusal only: the demotion was ended.
+    rig.bus.fault(1, Fault::NONE);
+    rig.run_until(when + 25 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::RUNNING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::SERVING), 1U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 0U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::DEMOTED), 0U);
+}
+
+TEST(EngineEvents, ARefusedProbeThenAnAnswerIsOneRecovery) {
+    // Demoted, a probe answered with a refusal (no "recovered"), then an
+    // answer with values: "recovered" once, and no "refusing service".
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    const std::int64_t when = refused_probe(rig);
+    ASSERT_EQ(rig.state(0), DeviceStatus::INITIALISING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::DEMOTED), 1U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 0U);
+    rig.bus.fault(1, Fault::NONE);
+    rig.run_until(when + 2 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::RUNNING);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 1U);
+    rig.run_until(when + 15 * SECOND);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::RECOVERED), 0U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::REFUSING), 0U);
     EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::DEMOTED), 0U);
 }
 

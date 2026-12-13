@@ -39,6 +39,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace scada::tag {
@@ -219,9 +221,34 @@ public:
     // first. Its owners are finished and it is removed by `check`. Returns
     // the state its header has, or nothing if it has no usable header; such
     // a generation is removed once no process holds a lock in it.
+    // `retired_at` is the stamp a value read from its regions takes
+    // (decision D-279, D2): a time no write in a newer generation can
+    // precede, or the unknown stamp `RetainStamp{}` where none is known.
     std::optional<GenerationState> watch_retired(int base_fd,
                                                  std::uint64_t generation,
-                                                 std::int64_t now_mono_ns);
+                                                 std::int64_t now_mono_ns,
+                                                 const RetainStamp& retired_at);
+
+    // The stamp of now, by the clocks a retain file is stamped with (D-59).
+    [[nodiscard]] RetainStamp stamp_now() noexcept;
+
+    // Records the start of scada-tagd: `stamp`, taken before the start
+    // creates a generation, and `created`, the generation it created, if it
+    // created one (decision D-279, D2).
+    void note_start(const RetainStamp& stamp) noexcept;
+    void note_created(std::uint64_t created) noexcept;
+
+    // The stamp values read from the retired generation `generation`, found
+    // at start, take (decision D-279, D2): a time no write in a newer
+    // generation can precede. The stamp of the start if the next newer
+    // generation in the base directory open as `base_fd` is the one this
+    // start created, or if there is none yet (the one the start creates
+    // comes after it). Otherwise the newer generation was created before
+    // this start, at a time only its header's wall-clock time tells, which a
+    // step of the clock makes unsafe: the unknown stamp `RetainStamp{}`,
+    // which is provably later than nothing (the systems review of PR 373).
+    [[nodiscard]] RetainStamp start_retired_stamp(int base_fd,
+                                                  std::uint64_t generation);
 
     // Stops watching the current generation: called when a new current
     // generation could not be watched, so that the one before it, now
@@ -330,6 +357,9 @@ private:
         std::vector<WatchedOwner> owners;
         std::vector<WatchedProcess> processes;
         std::int64_t retired_mono_ns = 0;
+        // Retired generations: the stamp a value read from their regions
+        // takes (decision D-279, D2).
+        RetainStamp retired_stamp;
         bool removal_reported = false;
     };
     struct OwnerState {
@@ -379,20 +409,33 @@ private:
         // restored, with the stamp of the file they came from (decision
         // D-59); a write of the owner removes the entry.
         std::map<std::string, RetainStamp, std::less<>> not_written;
+        // The values of the owner's own file that a provably later file
+        // outranked at the load, with the own file's stamp (decision D-279,
+        // D2): the same record read again from a retired generation is that
+        // file's record, not a write of unknown age.
+        std::map<std::string, std::pair<RetainedValue, RetainStamp>,
+                 std::less<>>
+            outranked;
         // The written_time_ns of the owner's file on disk, as last read or
         // written; nothing if it has none known (review D4 of #93).
         std::optional<std::int64_t> written_time_on_disk;
     };
 
+    // Keeps in `state.outranked` each record of the owner's own file that
+    // `loaded` took from a provably later file instead (decision D-279, D2).
+    static void note_outranked(OwnerState& state,
+                               const std::vector<WantedValue>& wanted,
+                               const LoadedValues& loaded);
     // Fills `watched.owners` and `watched.processes` from its header.
     void describe(Watched& watched, bool retired,
                   std::int64_t now_mono_ns) const;
     // Loads the values in each owner's own file for the owners of
     // `watched`; values of other owners' files are left to the adoption
-    // (decision D-269). Names of the owner's own file go to `own_names`.
-    void load_watched(const Watched& watched,
-                      std::map<std::string, std::vector<std::string>,
-                               std::less<>>& own_names);
+    // (decision D-269). Names of the owner's own file go to `own_names`,
+    // each once however many generations hold the owner (D-279, D1).
+    using OwnNames =
+        std::map<std::string, std::set<std::string, std::less<>>, std::less<>>;
+    void load_watched(const Watched& watched, OwnNames& own_names);
     // Whether `finish` writes nothing for `owner` from the retired
     // `watched`, which it has `left` or which `timed_out`: a newer
     // generation holds its values (D-59), or it never attached there
@@ -419,12 +462,17 @@ private:
     // What `read_owner` learns from `copy`, a record of `tag` that holds a
     // value or is BAD with RESTORED (contract 1.1, section 12): a change of
     // value, quality or flags makes the owner dirty; a write of the owner,
-    // unlike the restore, ends the stamp it came with. True for a restore of a
-    // value this keeper does not have as it is on file, which `note_restores`
-    // takes.
+    // unlike the restore, ends the stamp it came with. A value read from a
+    // retired generation is no write in this life: it takes `read_stamp`,
+    // the time that generation retired, or keeps an older stamp if the
+    // keeper had it already (decision D-279, D2);
+    // `read_stamp` is null for the current generation. True for a restore of
+    // a value this keeper does not have as it is on file, which
+    // `note_restores` takes.
     [[nodiscard]] static bool note_value(OwnerState& state,
                                          const RetainedTag& tag,
-                                         const RecordCopy& copy);
+                                         const RecordCopy& copy,
+                                         const RetainStamp* read_stamp);
     // Takes the restored records `copies` of `tags` of `owner` with the
     // value, quality, flags and stamp of the file they came from, marked
     // adopted when that file is another owner's (decision D-59, review B2,
@@ -531,11 +579,44 @@ private:
     [[nodiscard]] bool adopt_moved_values();
     // Removes the files of owners that are in no generation any more, once
     // `adopt_moved_values` ran and every owner of the current generation
-    // with values has its file on disk.
+    // with values has its file on disk; then, once per current generation,
+    // `purge_lost_tags`.
     void remove_files_of_gone_owners();
+    // Decision D-279: drops from each current owner's state, and so from its
+    // next file, the values of tags it does not own in the current
+    // generation. Called once their new owners' files are on disk, so that a
+    // value is never only in a file about to lose it.
+    void purge_lost_tags();
+    // Decision D-279 (the single pass): what `load_retained` gives for
+    // `wanted` of `owner`, served from one look at the directory for every
+    // owner this keeper watches, built at the first request of the pass;
+    // a request it does not cover is looked up on its own.
+    [[nodiscard]] LoadedValues loaded_for(std::string_view owner,
+                                          std::span<const WantedValue> wanted);
+    // Builds the pass of `loaded_for`.
+    void build_pass();
+    // Reports each file `loaded` rejected, once per file (FILE_REJECTED).
+    void report_rejected(const LoadedValues& loaded);
+    // Reports each ambiguous choice of `loaded`, a look for `owner` with
+    // the types of `wanted`, as AMBIGUOUS_RESTORE (decision D-279).
+    void report_ambiguous(const std::string& owner,
+                          std::span<const WantedValue> wanted,
+                          const LoadedValues& loaded);
+    // Decision D-279, migration (m2): at the first check of this keeper,
+    // marks every current owner with a file to be written again.
+    void rewrite_at_first_check();
+    // Ends the pass: the next request looks at the directory again. A check,
+    // a `load` and a `finish_now` are one pass each, so the files written
+    // since are seen.
+    void end_pass() noexcept { pass_.reset(); }
 
     Fd directory_;  // the retain directory; invalid if none
     RetainFileOps& ops_;
+    // Decision D-279, D2: the start of scada-tagd, see `note_start`.
+    RetainStamp start_stamp_{};
+    // Only the start's creation sets it, so after a live change it still
+    // names the generation the start created.
+    std::optional<std::uint64_t> created_at_start_;
     // Decision D-171.
     AliveTable alive_;
     BootId alive_loaded_boot_{};  // of the alive file found at start
@@ -564,6 +645,25 @@ private:
     std::set<std::string, std::less<>> rejected_seen_;
     std::vector<RetainProblem> pending_problems_;
     bool gone_owners_removed_ = false;
+    // Decision D-279, migration: the first check of this keeper writes the
+    // file of every current owner again, with its stamps.
+    bool first_check_done_ = false;
+    // Decision D-279: one look at the directory, per owner name the union of
+    // the RETAIN tags of every generation watched, and what it found.
+    struct PassOwner {
+        std::vector<std::string> names;   // the wanted names, owned here
+        std::vector<WantedValue> wanted;  // views of `names`
+        // Each wanted tag once, while the pass is built.
+        std::set<std::pair<std::string_view, TagType>> seen;
+        // Where each name is in `wanted`: one place per type it has.
+        std::unordered_map<std::string_view, std::vector<std::size_t>> at;
+        LoadedValues loaded;
+    };
+    struct Pass {
+        std::map<std::string, PassOwner, std::less<>> owners;
+        std::size_t files_read = 0;
+    };
+    std::optional<Pass> pass_;
     bool moved_values_adopted_ = false;
     bool adoption_reported_ = false;          // an incomplete look, logged once
     std::int64_t next_adoption_mono_ns_ = 0;  // the next look, if incomplete

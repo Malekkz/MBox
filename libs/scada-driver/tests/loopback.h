@@ -67,11 +67,21 @@ public:
         NO_VALUE,
         VALUES_INVALID,
         // A read answered as a whole that the device cannot serve its
-        // values now (AnswerStatus DEVICE_INVALID; a Modbus exception 04);
+        // values now (AnswerStatus DEVICE_INVALID; a Modbus exception 08);
         // a write as mapped.
         DEVICE_INVALID,
+        // A read answered as a whole that the device refuses service
+        // (AnswerStatus REFUSES_SERVICE; a Modbus exception 04, D-278); a
+        // write as mapped.
+        REFUSES_SERVICE,
     };
     void fault(std::uint8_t unit_id, Fault fault) { faults_[unit_id] = fault; }
+    // Serial noise on a live unit (#147): each read of `unit_id` gets no
+    // answer with a chance of `per_mille` in 1000, by a fixed pseudo-random
+    // sequence of the bus, so every run drops the same reads. 0 ends it.
+    void lossy(std::uint8_t unit_id, std::uint32_t per_mille) {
+        lossy_[unit_id] = per_mille;
+    }
     // Requests of `unit_id` that start at a register from `first` to `last`
     // get no answer: a device that answers one block and never another.
     void silent_from(std::uint8_t unit_id, std::uint32_t first,
@@ -130,8 +140,16 @@ private:
     std::map<std::uint8_t, std::pair<std::uint32_t, std::uint32_t>>
         silent_from_;
     std::map<std::uint8_t, std::uint32_t> busy_at_;
+    std::map<std::uint8_t, std::uint32_t> lossy_;  // per mille
+    // xorshift64 from a fixed seed (the golden ratio's bits): the same
+    // drops on every standard library.
+    static constexpr std::uint64_t NOISE_SEED = 0x9E3779B97F4A7C15ULL;
+    std::uint64_t noise_state_ = NOISE_SEED;
     std::map<std::uint8_t, std::vector<std::pair<WriteAnswer, std::uint16_t>>>
         write_script_;
+    // Whether `lossy` drops this read of `unit_id`; draws from the sequence
+    // only for a lossy unit.
+    bool lost(std::uint8_t unit_id);
     std::vector<std::byte> answer_write(std::span<const std::byte> request,
                                         std::uint8_t unit_id, Fault fault);
     std::vector<LoggedRequest> log_;

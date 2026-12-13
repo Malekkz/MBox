@@ -61,12 +61,13 @@ replaced; a socket in use, or any other file at the path, is refused
 | `device L U [gap illegal\|zero\|sentinel V]` | A device on unit U; what it answers for an address it does not map (6) |
 | `set L U TABLE ADDRESS VALUE...` | Values from ADDRESS on (1, 10) |
 | `ramp L U TABLE ADDRESS STEP PERIOD_MS` | A register counting STEP per PERIOD_MS (1) |
-| `range L U atomic TABLE FIRST LAST` | A read covering part of it is refused with 03 (6) |
+| `range L U atomic TABLE FIRST LAST` | A read or a write covering part of it is refused with 03: a value split, a write of the wrong quantity (6) |
 | `range L U side_effect TABLE FIRST LAST` | Read once per client, then 0 for that client until set again (7) |
-| `range L U write_only TABLE FIRST LAST` | Never read: 02 (7) |
-| `fault L U KIND [VALUE] [function F] [addresses FIRST LAST] [times N]` | Below; the first fault that matches decides (2, 4) |
+| `range L U write_only TABLE FIRST LAST` | Never read: 02; written as any other address (7) |
+| `fault L U KIND [VALUE] [function F] [addresses FIRST LAST] [after N] [times N]` | Below; the first fault that matches decides, after letting its first `after` matching requests pass untouched (2, 4, 8) |
 | `clear L U` | Removes the device's faults |
-| `restart L U MS` | Silent for MS ms, then the first values set again (2, 10) |
+| `restart L U MS` | Silent for MS ms, then the first values set again; writes still to be applied late are dropped (2, 10) |
+| `writes L U TABLE ADDRESS` | Answered `writes N`: the writes the device answered as done that covered the address, ignored ones included (8) |
 | `listener L refuse` / `accept` | Connections refused (the socket closed), and taken again on the same port (2) |
 | `listener L silent` / `answer` | Requests read and never answered, then answered again (2) |
 | `listener L close` | Every open connection closed now (2) |
@@ -79,13 +80,23 @@ Fault kinds: `delay MS` (answer late), `silent`, `exception CODE`,
 its byte count and length lowered to match), `other_tid`, `other_unit`,
 `oversize` (300 bytes that claim the longest length), `close`,
 `max_quantity N` (a read of more than N units: 03), `min_interval MS` (a
-request within MS ms of the device's last: busy, 06).
+request within MS ms of the device's last: busy, 06). For writes (item 8):
+`ignore` (answered as done, nothing applied), `clamp LOW HIGH` (each
+register written kept within LOW to HIGH), `apply_late MS` (answered at
+once, applied MS ms later, which a read shows); refuse, busy, unanswered and
+late are `exception CODE`, `min_interval` or `exception 6`, `silent` and
+`delay` with `function`, and a list applied in part is a fault with
+`after N`. `short` on a write takes the last byte off its echo.
 
 A second master (item 9) is any other connection to the same listener, or
 the test's own `set`. Every request is reported in order with its time
-(item 11). Writes (functions 5, 6, 15, 16) are answered "illegal function"
-until the write path (#105, slice g) adds them and the write faults of
-item 8.
+(item 11), a write's with its address and quantity. Writes (functions 5,
+6, 15 and 16) are applied to the coils and holding registers and answered
+with their echo: address and value (5, 6) or quantity (15, 16). A write of
+an address the device does not map (with `gap illegal`) is 02; a write
+whose byte count or length does not fit its function, of a quantity past
+the function's limit (1,968 coils, 123 registers) or a coil value other
+than 0xFF00 or 0x0000, is 03.
 
 ## How to test it
 

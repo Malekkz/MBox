@@ -170,13 +170,30 @@ public:
     SCADA_RT bool request_ended(std::uint32_t device, RequestEnd end,
                                 std::int64_t now_ns) noexcept;
 
-    // The end of a probe of a demoted `device` (7.4), for every demoted
-    // device of its unit: an answer recovers them to INITIALISING, with
-    // their identity check pending, and empties the count; a failure
-    // doubles their back-off, up to `backoff_max`. The back-off is reset
-    // only by a poll that answered.
+    // A polled or identity read of `device` was answered at `now_ns` with
+    // a refusal of service (2.2: a whole-answer DEVICE_INVALID marked
+    // REJECTED_MODE; Modbus exception 04). It is an answer: the unit's
+    // count empties, and an INITIALISING device stays so, its check not
+    // passed. Outside the grace it starts or continues the run of refusals;
+    // once the run has lasted a full poll period (every request of it
+    // refused) the device is REFUSING (3.5, 7.4; D-278): not polled, probed
+    // every `backoff` as a demoted device is. Returns true when the device
+    // entered REFUSING by this call.
+    SCADA_RT bool refused_service(std::uint32_t device,
+                                  std::int64_t now_ns) noexcept;
+
+    // The end of a probe of a demoted or refusing `device` (7.4). For a
+    // demoted one, for every demoted device of its unit: an answer, a
+    // refusal of service included, recovers them to INITIALISING, with
+    // their identity check pending, and empties the count (the owner's
+    // ruling on #364); a failure doubles their back-off, up to
+    // `backoff_max`. For a refusing one, that device alone: an answer that
+    // is not a refusal recovers it to INITIALISING likewise; a refusal or a
+    // failure doubles its back-off. The back-off is reset only by a poll
+    // that answered.
     SCADA_RT void probe_ended(std::uint32_t device, bool answered,
-                              std::int64_t now_ns) noexcept;
+                              std::int64_t now_ns,
+                              bool refused = false) noexcept;
 
     // The end of an identity read of `device` at `now_ns`, after its
     // retries (D-147; DI 7.3). It neither adds to the run of consecutive
@@ -221,6 +238,10 @@ public:
         std::uint32_t device) const noexcept;
 
     [[nodiscard]] DeviceStatus state(std::uint32_t device) const noexcept;
+    // False from a recovery that a probe answered by a refusal of service
+    // made, until an answer that is no refusal: the device left DEMOTED but
+    // has not served yet, so no "recovered" is logged (11.3; D-278).
+    [[nodiscard]] SCADA_RT bool served(std::uint32_t device) const noexcept;
     // The device's epoch: moved by every change of its state, a restart
     // (INITIALISING), a lost connection (CONNECTING) and every other, and
     // by nothing else; a close followed by a reconnect within
@@ -236,8 +257,9 @@ public:
     [[nodiscard]] std::uint32_t failures(std::uint32_t device) const noexcept;
     // The device is polled: INITIALISING or RUNNING.
     [[nodiscard]] bool polled(std::uint32_t device) const noexcept;
-    // The device is the demoted device that probes for its unit: the first
-    // demoted one of the unit, in device order.
+    // The device is probed: the demoted device that probes for its unit
+    // (the first demoted one of the unit, in device order), or a refusing
+    // device, which probes for itself.
     [[nodiscard]] bool probes_for_unit(std::uint32_t device) const noexcept;
 
 private:
@@ -246,7 +268,13 @@ private:
         std::int64_t grace_until_ns = 0;
         std::int64_t backoff_ns = 0;
         std::int64_t probe_due_ns = 0;
-        bool demoted = false;  // kept across a lost connection
+        bool demoted = false;   // kept across a lost connection
+        bool refusing = false;  // REFUSING, kept likewise (3.5; D-278)
+        bool served = true;     // see served()
+        // The start of the current run of answers that refuse service
+        // (2.2: DEVICE_INVALID marked REJECTED_MODE), at the earliest at the
+        // end of the grace; NO_REFUSAL when there is none.
+        std::int64_t refusing_since_ns = NO_REFUSAL;
         // Recovered by a probe, and no poll answered since (review G6).
         bool probe_recovered = false;
         bool identity_pending = false;  // D-147
@@ -262,6 +290,14 @@ private:
 
     static constexpr std::int64_t NO_RESTART =
         std::numeric_limits<std::int64_t>::min();
+    static constexpr std::int64_t NO_REFUSAL =
+        std::numeric_limits<std::int64_t>::min();
+
+    // A probe recovered `device` at `now_ns`: INITIALISING, its check
+    // pending, no longer demoted or refusing.
+    // `served`: by an answer that is no refusal.
+    SCADA_RT void recover(std::uint32_t device, std::int64_t now_ns,
+                          bool served) noexcept;
 
     // An enabled `device` at a connect at `now_ns` (`connected`).
     void connect_device(std::uint32_t device, std::int64_t now_ns) noexcept;

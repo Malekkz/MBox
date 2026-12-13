@@ -82,9 +82,10 @@ scada_add_test(scada-driver-unit-test KIND unit
     zone_table_test.cpp
   DEPENDS scada::driver scada::test-support
   # One CTest test for ChannelEngine, the longest suite (23 s of 37 s under
-  # TSan), and one for the others, so that each stays well within the 60 s
-  # limit under load (the review of PR 248).
-  SUITES ChannelEngine)
+  # TSan), one each for ZoneTable and TextPattern, the next longest (#375),
+  # and one for the others, so that each stays well within the 60 s limit
+  # under load (the review of PR 248).
+  SUITES ChannelEngine ZoneTable TextPattern)
 # The compile step's tests read the expanded files that scada-conf's corpus
 # pins (D-185).
 target_compile_definitions(scada-driver-unit-test PRIVATE
@@ -323,6 +324,7 @@ if(SCADA_SANITIZER STREQUAL "")
     GenerationChangeMemory.TheStringsTreeToTheStringsTreeAddsNoMemory
     GenerationChangeMemory.TheStringChannelsTreeToItselfAddsNoMemory
     GenerationChangeMemory.FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst
+    GenerationChangeMemory.ThirtyChangesOfTheConvertingTreeUnderTheDeployedEnvironmentSettle
     ReloadMemory.TheWorstShapeJustUnderTheBoundReloadsLiveWithinTheBudget
     ReloadMemory.TheConvertingTreeJustUnderTheBoundReloadsLiveWithinTheBudget
     ReloadMemory.TheWorstTreeReloadsThroughTheDetachWithinTheBudget
@@ -347,6 +349,32 @@ if(SCADA_SANITIZER STREQUAL "")
     TARGETS scada-driver-compile-memory-perf-test scada-tagd scada-drv-modbus
       scada-drv-modbus-counted
     TESTS ${modbus_memory_gate_tests})
+  # The worst tree's settle gate under the deployed environment (#365,
+  # D-282): about 190 s a driver, so its own CTest test per driver in perf
+  # share 1, and left out of the whole binary's run (GTEST_FILTER; the
+  # command-line filter of each test below wins over it).
+  set(worst_settle_gate
+    GenerationChangeMemory.TwentyChangesOfTheWorstTreeUnderTheDeployedEnvironmentSettle)
+  set_property(TEST scada-driver-compile-memory-perf-test APPEND PROPERTY
+    ENVIRONMENT "GTEST_FILTER=-${worst_settle_gate}")
+  add_test(NAME scada-drv-test-memory-settle-perf-test
+    COMMAND scada-driver-compile-memory-perf-test --gtest_filter=${worst_settle_gate})
+  add_test(NAME scada-drv-modbus-memory-settle-perf-test
+    COMMAND scada-driver-compile-memory-perf-test --gtest_filter=${worst_settle_gate})
+  set_tests_properties(scada-drv-test-memory-settle-perf-test
+    scada-drv-modbus-memory-settle-perf-test PROPERTIES
+    LABELS perf
+    TIMEOUT 600
+    RESOURCE_LOCK scada-check-user)
+  set_tests_properties(scada-drv-test-memory-settle-perf-test PROPERTIES
+    ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};SCADA_TAGD_COMMAND=${memory_tagd_command};SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-test>;SCADA_DRV_TEST_COUNTED_COMMAND=$<TARGET_FILE:scada-drv-test-counted>")
+  set_tests_properties(scada-drv-modbus-memory-settle-perf-test PROPERTIES
+    ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};SCADA_TAGD_COMMAND=${memory_tagd_command};SCADA_MEMORY_DRIVER_PROCESS=drv-modbus;SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-modbus>;SCADA_DRV_TEST_COUNTED_COMMAND=$<TARGET_FILE:scada-drv-modbus-counted>")
+  scada_perf_share(SHARE 1
+    TARGETS scada-driver-compile-memory-perf-test scada-tagd scada-drv-test
+      scada-drv-test-counted scada-drv-modbus scada-drv-modbus-counted
+    TESTS scada-drv-test-memory-settle-perf-test
+      scada-drv-modbus-memory-settle-perf-test)
 endif()
 
 # The link test of D-185 (the review of 8a-3, Q5): a driver executable
