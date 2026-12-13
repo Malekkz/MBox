@@ -520,9 +520,10 @@ TEST_F(ModbusWrites, AnOrderQueuedWhileNoReconnectComesIsCommFail) {
 // its 0A (no path) is REJECTED COMM_FAIL, sent once.
 TEST_F(ModbusWrites, AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection) {
     constexpr std::int32_t COMM_FAIL = 25;
+    constexpr std::int32_t TARGET_SILENT = 0x0B;
     ASSERT_TRUE(start_writing({}));
     ASSERT_EQ(sim("fault gw 1 exception 11 function 6"), "ok");
-    EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
+    EXPECT_TRUE(no_response(direct("d1.level", WRITTEN), TARGET_SILENT));
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
     ASSERT_EQ(sim("clear gw 1"), "ok");
     ASSERT_EQ(sim("fault gw 1 exception 10 function 6"), "ok");

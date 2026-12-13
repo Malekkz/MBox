@@ -42,11 +42,24 @@ Answer rejected(Reason reason) noexcept {
 // reached nothing, REJECTED COMM_FAIL, which may be retried; one it
 // forwarded and the unit did not answer (0x0B) may have been carried out,
 // TIMEOUT NO_RESPONSE, as a write sent and not answered. Neither closes the
-// connection: the stream is intact.
-Answer unreachable_write(bool forwarded) noexcept {
+// connection: the stream is intact. `raw` is the gateway's code (DI 8.8).
+Answer unreachable_write(bool forwarded, std::uint32_t raw) noexcept {
     return forwarded ? Answer{.status = SCADA_RESULT_TIMEOUT,
-                              .reason = Reason::NO_RESPONSE}
-                     : rejected(Reason::COMM_FAIL);
+                              .reason = Reason::NO_RESPONSE,
+                              .raw = raw}
+                     : Answer{.status = SCADA_RESULT_REJECTED,
+                              .reason = Reason::COMM_FAIL,
+                              .raw = raw};
+}
+
+// Whether `decoded` is an exception the device or its gateway answered,
+// whose code a result carries (DI 8.8, R-4: `raw` is the protocol's own
+// code; #406).
+bool exception_answer(const DecodeResult& decoded) noexcept {
+    using Kind = DecodeResult::Kind;
+    return decoded.kind == Kind::REFUSED || decoded.kind == Kind::BUSY ||
+           decoded.kind == Kind::UNREACHABLE ||
+           decoded.kind == Kind::TARGET_SILENT;
 }
 
 Answer partial(std::uint32_t raw) noexcept {
@@ -64,11 +77,13 @@ StepVerdict answered(std::uint32_t step, std::uint32_t steps,
             return step + 1 < steps ? StepVerdict{.next = true}
                                     : StepVerdict{.answer = Answer{}};
         case Kind::BUSY:
-            return StepVerdict{.answer = rejected(Reason::BUSY)};
+            return StepVerdict{.answer = Answer{.status = SCADA_RESULT_REJECTED,
+                                                .reason = Reason::BUSY,
+                                                .raw = decoded.raw}};
         case Kind::UNREACHABLE:
-            return StepVerdict{.answer = unreachable_write(false)};
+            return StepVerdict{.answer = unreachable_write(false, decoded.raw)};
         case Kind::TARGET_SILENT:
-            return StepVerdict{.answer = unreachable_write(true)};
+            return StepVerdict{.answer = unreachable_write(true, decoded.raw)};
         case Kind::REFUSED:
             if (device_reason(decoded.reason)) {
                 return StepVerdict{
@@ -131,9 +146,8 @@ StepVerdict judge_step(std::uint32_t step, std::uint32_t steps, StepEnd end,
             return step + 1 < steps ? StepVerdict{.next = true}
                                     : StepVerdict{.answer = Answer{}};
         }
-        const bool refused = end == StepEnd::ANSWERED &&
-                             decoded.kind == DecodeResult::Kind::REFUSED;
-        return StepVerdict{.answer = partial(refused ? decoded.raw : 0)};
+        const bool code = end == StepEnd::ANSWERED && exception_answer(decoded);
+        return StepVerdict{.answer = partial(code ? decoded.raw : 0)};
     }
     switch (end) {
         case StepEnd::ANSWERED:

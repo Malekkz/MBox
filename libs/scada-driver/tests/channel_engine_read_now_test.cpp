@@ -145,8 +145,8 @@ struct Rig {
 };
 // NOLINTEND(misc-non-private-member-variables-in-classes)
 
-Answer of(std::uint8_t status, Reason reason) {
-    return Answer{.status = status, .reason = reason};
+Answer of(std::uint8_t status, Reason reason, std::uint32_t raw = 0) {
+    return Answer{.status = status, .reason = reason, .raw = raw};
 }
 
 // Demotes device 0: unit 1 silent until three polls (with their retries)
@@ -242,7 +242,9 @@ TEST(EngineReadNow, ABusyDeviceIsRejectedBusy) {
     rig.engine.add_order(rig.read_now(1));
     rig.run_for(50 * MILLISECOND);
     ASSERT_EQ(rig.host.ends.size(), 1U);
-    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_REJECTED, Reason::BUSY));
+    // With the device's code (DI 8.8; #406).
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_REJECTED, Reason::BUSY, BUSY_CODE));
     // Busy is no failure (7.4): nothing toward demotion.
     EXPECT_EQ(rig.engine.failures().failures(0), 0U);
 }
@@ -592,7 +594,8 @@ TEST(EngineReadNow, ABusyProbeRecoversTheDeviceAndCountsNothing) {
     rig.engine.add_order(rig.read_now(1));
     rig.run_for(MILLISECOND * 10);
     ASSERT_EQ(rig.host.ends.size(), 1U);
-    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_REJECTED, Reason::BUSY));
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_REJECTED, Reason::BUSY, BUSY_CODE));
     EXPECT_TRUE(rig.end().sent);
     EXPECT_EQ(rig.engine.failures().state(0), DeviceStatus::INITIALISING);
     EXPECT_EQ(rig.engine.failures().failures(0), 0U);

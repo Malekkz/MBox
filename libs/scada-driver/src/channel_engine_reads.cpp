@@ -42,6 +42,14 @@ Answer rejected(Reason reason) noexcept {
     return Answer{.status = SCADA_RESULT_REJECTED, .reason = reason};
 }
 
+// A READ_NOW the device answered busy: REJECTED BUSY with the device's
+// code (DI 8.8, R-4; #406).
+Answer busy_answer(const DecodeResult& decoded) noexcept {
+    return Answer{.status = SCADA_RESULT_REJECTED,
+                  .reason = Reason::BUSY,
+                  .raw = decoded.raw};
+}
+
 // The answer of a READ_NOW whose read was COMM_FAIL (8.14).
 Answer no_response() noexcept {
     return Answer{.status = SCADA_RESULT_TIMEOUT,
@@ -249,7 +257,7 @@ ChannelEngine::ReadEnd ChannelEngine::read_answered(
             // value is never published GOOD (D-147; PR 219 B1).
             identity_after_probe(device, now_ns);
             return ReadEnd{.answer = decoded.kind == Kind::BUSY
-                                         ? rejected(Reason::BUSY)
+                                         ? busy_answer(decoded)
                                          : Answer{},
                            .sent = true};
         }
@@ -259,7 +267,7 @@ ChannelEngine::ReadEnd ChannelEngine::read_answered(
             (void)failures_.request_ended(device, RequestEnd::NOT_COUNTED,
                                           now_ns);
         }
-        return ReadEnd{.answer = rejected(Reason::BUSY), .sent = true};
+        return ReadEnd{.answer = busy_answer(decoded), .sent = true};
     }
     if (!probe) {
         (void)failures_.request_ended(device, RequestEnd::ANSWERED, now_ns);
