@@ -734,31 +734,81 @@ TEST_F(ModbusCommands, ARequestTakenByAKilledDriverIsNeverExecutedTwice) {
     EXPECT_EQ(write_requests(sim_out()), 2U) << sim_out();
 }
 
+// The CLOCK_MONOTONIC time (ns) of the simulator's answer to the last read
+// of unit 1's identity register (holding 100) in `out`, 0 when not yet
+// answered: the next `answer` line of its connection, which has one
+// request in flight at a time.
+std::int64_t identity_answered_ns(const std::string& out) {
+    std::istringstream lines(out);
+    std::string line;
+    std::string waiting;  // the connection of the read not yet answered
+    std::int64_t answered = 0;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string kind;
+        std::int64_t time = 0;
+        std::string name;
+        std::string client;
+        int unit = 0;
+        int function = 0;
+        int address = 0;
+        if (!(words >> kind >> time >> name >> client)) {
+            continue;
+        }
+        if (kind == "request" && words >> unit >> function >> address &&
+            unit == 1 && function == READ_HOLDING &&
+            address == IDENTITY_REGISTER) {
+            waiting = client;
+            answered = 0;
+        } else if (kind == "answer" && !waiting.empty() && client == waiting) {
+            answered = time;
+            waiting.clear();
+        }
+    }
+    return answered;
+}
+
+// The CLOCK_MONOTONIC time now (ns), the simulator's clock.
+std::int64_t monotonic_now_ns() {
+    constexpr std::int64_t NS_PER_S = 1'000'000'000;
+    timespec now{};
+    ::clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec * NS_PER_S) + now.tv_nsec;
+}
+
 // Test 43 (8.2 check 8, R-12): d1 has an identity check (holding 100
-// equals 9). Its reads are made silent until it is DEMOTED; once they are
-// answered again a probe recovers it to INITIALISING, and its identity
-// read is answered 1.5 s late. A DIRECT meanwhile is REJECTED
-// DEVICE_UNAVAILABLE, and nothing is written; d1 is then RUNNING.
+// equals 9). Its reads are refused (exception 04) until it is REFUSING;
+// once they are answered again a probe recovers it to INITIALISING (DI
+// 0.19), and its identity read is answered 4 s late, within its 5 s
+// time-out. A DIRECT meanwhile is REJECTED DEVICE_UNAVAILABLE and nothing
+// is written; d1 is then RUNNING. That the DIRECT came while the identity
+// read was pending is proved by order, not by time (the systems review of
+// PR 404): the post is stamped before the simulator's answer to the read.
 TEST_F(ModbusCommands, ACommandBeforeTheIdentityCheckIsUnavailable) {
     constexpr std::int32_t DEVICE_UNAVAILABLE = 27;
-    constexpr std::int64_t DEMOTED = 4;
+    constexpr std::int64_t REFUSING = 6;
     constexpr std::int64_t INITIALISING = 2;
     ASSERT_TRUE(start_writing(
-        {}, {.d1 = "        timeout: 2s\n"
-                   "        retries: 0\n"
-                   "        demote_after: 2\n"
+        {}, {.d1 = "        timeout: 5s\n"
                    "        backoff: 1s\n"
                    "        identify: [ { address: { table: holding, "
                    "register: 100, type: uint16 }, equals: 9 } ]\n",
              .map = "set gw 1 holding 100 9\n"}));
-    ASSERT_EQ(sim("fault gw 1 silent function 3"), "ok");
-    ASSERT_TRUE(holds_int("sys.dev.d1.state", DEMOTED));
+    ASSERT_EQ(sim("fault gw 1 exception 4 function 3"), "ok");
+    ASSERT_TRUE(holds_int("sys.dev.d1.state", REFUSING));
     ASSERT_EQ(sim("clear gw 1"), "ok");
-    ASSERT_EQ(sim("fault gw 1 delay 1500 function 3 addresses 100 100"), "ok");
+    ASSERT_EQ(sim("fault gw 1 delay 4000 function 3 addresses 100 100"), "ok");
     ASSERT_TRUE(holds_int("sys.dev.d1.state", INITIALISING));
+    const std::int64_t posted_ns = monotonic_now_ns();
     EXPECT_TRUE(ended(post("d1.level", SCADA_OP_DIRECT, WRITTEN),
                       SCADA_RESULT_REJECTED, DEVICE_UNAVAILABLE));
     EXPECT_TRUE(holds_int("sys.dev.d1.state", RUNNING));
+    ASSERT_TRUE(sim_says([](std::string_view out) {
+        return identity_answered_ns(std::string(out)) != 0;
+    })) << sim_out();
+    EXPECT_LT(posted_ns, identity_answered_ns(sim_out()))
+        << "the DIRECT was posted after the identity read was answered\n"
+        << sim_out();
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 0U) << sim_out();
 }
