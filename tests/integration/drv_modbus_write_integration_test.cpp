@@ -430,6 +430,37 @@ protected:
     }
 };
 
+// The simulator's read requests (function 3) of unit 1 that cover holding
+// register 2, before its first write request (or in all of `out`).
+std::size_t reads_of_register_2_before_the_write(const std::string& out) {
+    std::size_t reads = 0;
+    std::istringstream lines(out);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string kind;
+        std::string time;
+        std::string name;
+        int client = 0;
+        int unit = 0;
+        int function = 0;
+        int address = 0;
+        int quantity = 0;
+        if (!(words >> kind >> time >> name >> client >> unit >> function >>
+              address >> quantity) ||
+            kind != "request" || unit != 1) {
+            continue;
+        }
+        if (function == 6) {
+            break;
+        }
+        if (function == 3 && address <= 2 && 2 < address + quantity) {
+            ++reads;
+        }
+    }
+    return reads;
+}
+
 // Reasons of DI 9.4.
 constexpr std::int32_t UNKNOWN_TARGET = 10;
 constexpr std::int32_t WRONG_CONTROL_MODEL = 11;
@@ -550,6 +581,23 @@ TEST_F(ModbusCommands, ARateLimitCountsAtTheFirstByteAndRefusesEverySource) {
         ended(post("d1.level", SCADA_OP_DIRECT, QUEUED, SCADA_SOURCE_AUTO),
               SCADA_RESULT_REJECTED, RATE_LIMITED));
     EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+}
+
+// Test 26 (8.3, 8.4): d1.level, a whole register, is polled every 10 s
+// (`slow`). After its first poll, a DIRECT writes it: the simulator sees
+// no read of the register between that poll and the write, and one write
+// (function 6).
+TEST_F(ModbusCommands, AWholeWordCommandReadsNothingBeforeItsOneWrite) {
+    ASSERT_TRUE(start_writing({}, {.level = ", poll_group: slow"}));
+    ASSERT_TRUE(sim_says([](std::string_view out) {
+        return reads_of_register_2_before_the_write(std::string(out)) == 1U;
+    })) << sim_out();
+    std::uint64_t answered = 0;
+    EXPECT_TRUE(
+        answered_ok(post("d1.level", SCADA_OP_DIRECT, WRITTEN), answered));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(reads_of_register_2_before_the_write(sim_out()), 1U) << sim_out();
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }
 
