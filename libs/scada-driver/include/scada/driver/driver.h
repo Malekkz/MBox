@@ -37,6 +37,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace scada::driver {
 
@@ -72,16 +73,42 @@ inline constexpr std::int64_t MAX_HEARTBEAT_PERIOD_NS = 10'000'000'000;
 [[nodiscard]] std::int64_t stall_limit_ns(
     const CompiledChannel& channel, const FrameProtocol& protocol) noexcept;
 
-// The stop budget of a channel (DI 10; D-181): STOP_BUDGET_NS plus the
-// longest write list of each of its units, summed, since the stop
-// completes every order whose first step was sent, one unit's list in
-// turn with another's. A list's worst is each step's whole wait, as the
-// stall limit counts it with `write_timeout_per_value`, after the longest
-// pacing of the channel and the device, all within
-// SCADA_REQUEST_LIFETIME_MAX_MS: no step waits past its order's expiry
-// (8.7). Disabled devices count nothing. Saturates.
+// The stop budget of a channel (DI 10; D-181, D-286): what the worker can
+// take to finish at a stop the orders already sent. STOP_BUDGET_NS, plus
+// the longest write list of more than one step of each of its units,
+// summed, since the worker completes one unit's list in turn with
+// another's, plus the longest single write of the channel, since one step
+// is on the wire at a time (the owner's amended ruling of 2026-12-13). A
+// list's worst is each step's whole wait, as the stall limit counts it
+// with `write_timeout_per_value`, after the longest pacing of the channel
+// and the device, all within SCADA_REQUEST_LIFETIME_MAX_MS: no step waits
+// past its order's expiry (8.7). Disabled devices count nothing.
+// Saturates.
 [[nodiscard]] std::int64_t stop_budget_ns(
     const CompiledChannel& channel, const FrameProtocol& protocol) noexcept;
+
+// The largest stop budget a channel may have (the owner's ruling of
+// 2026-12-13 on #105; D-286): the installed unit's 65 s stop time
+// (`TimeoutStopSec`) less 3 s, so that an orderly stop, its fail-safe
+// writes included, ends before the service manager kills the process.
+// Validation refuses a channel above it (CF-645, the framework's compile).
+inline constexpr std::int64_t STOP_BUDGET_LIMIT_NS = 62'000'000'000;
+
+// One part of a channel's stop budget: a unit's longest list of more than
+// one step, by the index of its first device in the channel, or, `single`,
+// the channel's longest single write, by the index of its device.
+struct UnitBudget {
+    std::size_t device = 0;
+    std::int64_t longest_ns = 0;
+    bool single = false;
+};
+
+// The parts of `channel`'s stop budget, by the same walk as
+// `stop_budget_ns`, whose sum with STOP_BUDGET_NS that is: the units' lists
+// of several steps, then the longest single write, each only when not 0.
+// For the message of CF-645. Allocates; not for a worker.
+[[nodiscard]] std::vector<UnitBudget> stop_budget_parts(
+    const CompiledChannel& channel, const FrameProtocol& protocol);
 
 // The driver's own check of its outputs, before it attaches, beside the
 // validator's CF-702 and CF-708 (the lead's ruling on PR 214; D-181): an

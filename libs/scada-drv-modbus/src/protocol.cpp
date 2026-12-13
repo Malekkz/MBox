@@ -1,11 +1,13 @@
 // The Modbus protocol's calls other than `configure` (driver interface
-// contract 2.2, annex A; decision D-242): the caps, the plan, and the
-// worker's encode, frame test and decode of the read path over TCP.
+// contract 2.2, annex A; decisions D-242 and D-257): the caps, the plan,
+// and the worker's encode, frame test and decode of reads and writes over
+// TCP.
 
 #include "scada/drv_modbus/protocol.h"
 
 #include "scada/common/large_allocator.h"
 #include "scada/common/status.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/identity_setup.h"
@@ -90,6 +92,8 @@ constexpr std::int64_t LEAP_FEBRUARY = 29;
 // What `encode` records in the attempt for `frame_state` and `decode`
 // (exchange.h: copied in and out as bytes): the function sent.
 constexpr std::size_t FUNCTION_AT = 0;
+// A write's: the value 5 and 6 echo, big-endian.
+constexpr std::size_t ECHO_AT = 1;
 
 // The exception codes of annex A's table.
 constexpr std::uint8_t ILLEGAL_FUNCTION = 0x01;
@@ -99,6 +103,282 @@ constexpr std::uint8_t SERVER_FAILURE = 0x04;
 constexpr std::uint8_t SERVER_BUSY = 0x06;
 constexpr std::uint8_t GATEWAY_PATH = 0x0A;
 constexpr std::uint8_t GATEWAY_TARGET = 0x0B;
+
+// The 8.8 reasons of annex A's table for an exception answer to a write.
+constexpr auto reason(driver::Reason reason) noexcept {
+    return static_cast<std::uint16_t>(reason);
+}
+
+SCADA_RT bool has_function(const ModbusDevice& device,
+                           Function function) noexcept {
+    return (device.functions & (1U << static_cast<unsigned>(function))) != 0;
+}
+
+// The function a write of `count` units of `table` uses (CS A.5): the
+// point's `write.function`, else `auto`: 5 for a coil (15 where the device
+// lacks 5, as `configure` accepts it), 6 for one register (16 where the
+// device lacks 6), 16 for more. nullopt for a function the device lacks
+// with no substitution: the write is not sent.
+SCADA_RT std::optional<Function> write_function_for(
+    Table table, std::uint64_t count, const ModbusDevice& device,
+    const ModbusPoint& point) noexcept {
+    switch (point.write_function) {
+        case static_cast<std::uint8_t>(Function::WRITE_COIL):
+            return Function::WRITE_COIL;
+        case static_cast<std::uint8_t>(Function::WRITE_REGISTER):
+            return Function::WRITE_REGISTER;
+        case static_cast<std::uint8_t>(Function::WRITE_COILS):
+            return Function::WRITE_COILS;
+        case static_cast<std::uint8_t>(Function::WRITE_REGISTERS):
+            return Function::WRITE_REGISTERS;
+        case 0:
+            break;
+        default:
+            return std::nullopt;
+    }
+    if (table == Table::COIL) {
+        if (has_function(device, Function::WRITE_COIL)) {
+            return Function::WRITE_COIL;
+        }
+        if (has_function(device, Function::WRITE_COILS)) {
+            return Function::WRITE_COILS;
+        }
+        return std::nullopt;
+    }
+    if (count == 1 && has_function(device, Function::WRITE_REGISTER)) {
+        return Function::WRITE_REGISTER;
+    }
+    return Function::WRITE_REGISTERS;
+}
+
+// The registers of a write of `request`, `attempt.write_pattern` its value
+// `attempt.write_width` bits wide, most significant register first, then
+// 0 up to the request's count (`quantity`, CS A.5). At the point's own
+// registers the value is laid out as a read takes it (CS A.2): its
+// `word_order` and `byte_order` apply, so that a value read back is the
+// value written; an `on` or `off` there as well, since a read of the point
+// takes it so too (D-257, the SCADA review of PR 399). At another register
+// (an `on` or `off` elsewhere) it is in the protocol's own order. False for
+// a value that does not fit.
+SCADA_RT bool write_registers(const Request& request,
+                              const driver::Attempt& attempt,
+                              const ModbusPoint& point,
+                              WriteRequest& out) noexcept {
+    const std::size_t width = attempt.write_width;
+    const std::size_t used = (width + REGISTER_BITS - 1) / REGISTER_BITS;
+    // The registers written; an index past them is refused, not read (no
+    // `.at` in noexcept code, the C++ review of PR 399).
+    const std::span<std::uint16_t> values(out.values);
+    if (used == 0 || used > MAX_PATTERN_REGISTERS || used > request.count ||
+        used > values.size()) {
+        return false;
+    }
+    const bool own = point.table == Table::HOLDING && point.parts == 0 &&
+                     request.space == static_cast<std::uint32_t>(point.table) &&
+                     request.first == point.address;
+    const bool words_reversed = own && point.word_order == Order::LITTLE;
+    const bool bytes_swapped = own && point.byte_order == Order::LITTLE;
+    for (std::size_t word = 0; word < used; ++word) {
+        auto value = static_cast<std::uint16_t>(
+            (attempt.write_pattern >> (REGISTER_BITS * (used - 1 - word))) &
+            REGISTER_MASK);
+        if (bytes_swapped) {
+            value = static_cast<std::uint16_t>(
+                ((value & BYTE_MASK) << BYTE_BITS) | (value >> BYTE_BITS));
+        }
+        values[words_reversed ? used - 1 - word : word] = value;
+    }
+    return true;
+}
+
+// The write frame's fields for `request`: the same on every call, so that
+// encode, frame_state and decode agree. nullopt for a write this build
+// does not send.
+SCADA_RT std::optional<WriteRequest> write_request_for(
+    const driver::CompiledDevice& device, const Request& request,
+    const driver::Attempt& attempt) noexcept {
+    if (!device.protocol || request.points.size() != 1 ||
+        request.points[0] >= device.points.size() ||
+        !device.points[request.points[0]].protocol || request.space >= TABLES ||
+        request.first > MAX_ADDRESS_VALUE || request.count == 0 ||
+        request.count > MAX_WRITE_QUANTITY || request.unit_id > UNIT_ID_MAX) {
+        return std::nullopt;
+    }
+    const auto table = static_cast<Table>(request.space);
+    const auto& binding = driver::protocol_data<ModbusDevice>(*device.protocol);
+    const auto& point = driver::protocol_data<ModbusPoint>(
+        *device.points[request.points[0]].protocol);
+    const std::optional<Function> function =
+        write_function_for(table, request.count, binding, point);
+    if (!function) {
+        return std::nullopt;
+    }
+    const bool coil_function =
+        *function == Function::WRITE_COIL || *function == Function::WRITE_COILS;
+    if ((table == Table::COIL) != coil_function) {
+        return std::nullopt;
+    }
+    WriteRequest write{.transaction_id = static_cast<std::uint16_t>(
+                           attempt.transaction_id & TID_MASK),
+                       .unit_id = static_cast<std::uint8_t>(request.unit_id),
+                       .function = *function,
+                       .address = static_cast<std::uint16_t>(request.first),
+                       .quantity = static_cast<std::uint16_t>(request.count),
+                       .values = {}};
+    if (table == Table::COIL) {
+        if (attempt.write_width != 1 || request.count != 1) {
+            return std::nullopt;
+        }
+        // One coil: function 15 carries it as bit 0 (a write of several
+        // coils waits for the ruling on CS A.1's substitution).
+        const bool coil_on = (attempt.write_pattern & 1U) != 0;
+        if (*function == Function::WRITE_COILS) {
+            write.values[0] = coil_on ? 1U : 0U;
+        } else {
+            write.values[0] = coil_on ? COIL_ON : 0U;
+        }
+    } else if (table != Table::HOLDING ||
+               !write_registers(request, attempt, point, write)) {
+        return std::nullopt;
+    }
+    if (!valid_write(write)) {
+        return std::nullopt;
+    }
+    return write;
+}
+
+// The decode result of an exception answer to a write (annex A's table),
+// the code in `raw`. 0A and 0B have kinds of their own (R-19, D-182); a
+// code the table does not name is a refusal with no reason a device gives,
+// DEVICE_ERROR DEVICE_FAULT (D-180).
+SCADA_RT DecodeResult write_exception(std::uint8_t code) noexcept {
+    DecodeResult result{.kind = DecodeResult::Kind::REFUSED,
+                        .reason = reason(driver::Reason::DEVICE_FAULT),
+                        .raw = code};
+    switch (code) {
+        case ILLEGAL_FUNCTION:
+            result.reason = reason(driver::Reason::NOT_SUPPORTED);
+            break;
+        case ILLEGAL_ADDRESS:
+        case ILLEGAL_VALUE:
+            result.reason = reason(driver::Reason::INVALID_VALUE);
+            break;
+        case SERVER_FAILURE:
+            result.reason = reason(driver::Reason::REJECTED_MODE);
+            break;
+        case SERVER_BUSY:
+            result = {
+                .kind = DecodeResult::Kind::BUSY, .reason = 0, .raw = code};
+            break;
+        case GATEWAY_PATH:
+            result = {.kind = DecodeResult::Kind::UNREACHABLE,
+                      .reason = 0,
+                      .raw = code};
+            break;
+        case GATEWAY_TARGET:
+            result = {.kind = DecodeResult::Kind::TARGET_SILENT,
+                      .reason = 0,
+                      .raw = code};
+            break;
+        default:
+            break;
+    }
+    return result;
+}
+
+// Encodes the write `request` with a new transaction id (annex A); an
+// empty result, nothing sent, for a write this build does not send.
+SCADA_RT EncodeResult encode_write_request(const driver::CompiledDevice& device,
+                                           driver::ChannelState& channel,
+                                           const Request& request,
+                                           driver::Attempt& attempt,
+                                           driver::TxBuffer& out) noexcept {
+    if (attempt.framing != driver::Framing::STREAM ||
+        !write_request_for(device, request, attempt)) {
+        return EncodeResult{};
+    }
+    attempt.transaction_id = channel.take_transaction_id() & TID_MASK;
+    const std::optional<WriteRequest> write =
+        write_request_for(device, request, attempt);
+    if (!write) {
+        return EncodeResult{};
+    }
+    const std::size_t length = encode_write(*write, out.bytes);
+    if (length == 0) {
+        return EncodeResult{};
+    }
+    // What the answer echoes beyond the request's own fields: the value of
+    // 5 and 6 (15 and 16 echo the request's count).
+    attempt.protocol[FUNCTION_AT] = static_cast<std::byte>(write->function);
+    attempt.protocol[ECHO_AT] =
+        static_cast<std::byte>(write->values[0] >> BYTE_BITS);
+    attempt.protocol[ECHO_AT + 1] =
+        static_cast<std::byte>(write->values[0] & BYTE_MASK);
+    return EncodeResult{.kind = EncodeResult::Kind::OK,
+                        .length = length,
+                        .expected_max = WRITE_ANSWER_BYTES};
+}
+
+// The answer the write `request` expects, from what `encode` recorded in
+// `attempt`; not `valid` for a write that cannot have been sent.
+SCADA_RT ExpectedAnswer expected_write(
+    const Request& request, const driver::Attempt& attempt) noexcept {
+    if (request.first > MAX_ADDRESS_VALUE || request.count == 0 ||
+        request.count > MAX_WRITE_QUANTITY || request.unit_id > UNIT_ID_MAX) {
+        return ExpectedAnswer{};
+    }
+    WriteRequest write{
+        .transaction_id =
+            static_cast<std::uint16_t>(attempt.transaction_id & TID_MASK),
+        .unit_id = static_cast<std::uint8_t>(request.unit_id),
+        .function = static_cast<Function>(
+            std::to_integer<std::uint8_t>(attempt.protocol[FUNCTION_AT])),
+        .address = static_cast<std::uint16_t>(request.first),
+        .quantity = static_cast<std::uint16_t>(request.count),
+        .values = {}};
+    write.values[0] = static_cast<std::uint16_t>(
+        (std::to_integer<unsigned>(attempt.protocol[ECHO_AT]) << BYTE_BITS) |
+        std::to_integer<unsigned>(attempt.protocol[ECHO_AT + 1]));
+    return expected_answer(write);
+}
+
+// What a write of `expected` sent and its answer `answer` echoed (DI 0.20,
+// D-285): the address, the value of 5 and 6 (0 for 15 and 16, which echo
+// none) and the units (1 for 5 and 6, the quantity echoed for 15 and 16).
+SCADA_RT driver::WriteEcho echo_of(const ExpectedAnswer& expected,
+                                   const WriteAnswer& answer) noexcept {
+    const bool many =
+        expected.function == static_cast<std::uint8_t>(Function::WRITE_COILS) ||
+        expected.function ==
+            static_cast<std::uint8_t>(Function::WRITE_REGISTERS);
+    return driver::WriteEcho{.sent_address = expected.echo_address,
+                             .sent_value = many ? 0U : expected.echo_value,
+                             .sent_quantity = many ? expected.echo_value : 1U,
+                             .echo_address = answer.echo_address,
+                             .echo_value = many ? 0U : answer.echo_field,
+                             .echo_quantity = many ? answer.echo_field : 1U};
+}
+
+// The decode result of the answer to a write. An echo that does not match
+// is ECHO_MISMATCH, its fields in `state` (the owner's ruling, D-257,
+// D-285): the framework treats it as a broken answer and logs it.
+SCADA_RT DecodeResult decode_write(const ExpectedAnswer& expected,
+                                   driver::DeviceState& state,
+                                   std::span<const std::byte> frame) noexcept {
+    const WriteAnswer answer = parse_write_answer(expected, frame);
+    switch (answer.kind) {
+        case WriteAnswer::Kind::ACCEPTED:
+            return DecodeResult{.kind = DecodeResult::Kind::WRITE_OK};
+        case WriteAnswer::Kind::EXCEPTION:
+            return write_exception(answer.exception);
+        case WriteAnswer::Kind::MISMATCH:
+            state.echo = echo_of(expected, answer);
+            return DecodeResult{.kind = DecodeResult::Kind::ECHO_MISMATCH};
+        case WriteAnswer::Kind::BROKEN:
+            break;
+    }
+    return DecodeResult{.kind = DecodeResult::Kind::BROKEN};
+}
 
 // The function a read of `table` uses on `device`: the table's own, or 3
 // for 4 where the device's tables are the same (CS A.1).
@@ -800,6 +1080,9 @@ EncodeResult ModbusProtocol::encode(const driver::CompiledDevice& device,
                                     const Request& request,
                                     driver::Attempt& attempt,
                                     driver::TxBuffer& out) const noexcept {
+    if (request.kind == Request::Kind::WRITE) {
+        return encode_write_request(device, channel, request, attempt, out);
+    }
     if (request.kind != Request::Kind::READ ||
         attempt.framing != driver::Framing::STREAM || !device.protocol ||
         request.space >= TABLES || request.first > MAX_ADDRESS_VALUE ||
@@ -830,6 +1113,10 @@ EncodeResult ModbusProtocol::encode(const driver::CompiledDevice& device,
 FrameState ModbusProtocol::frame_state(
     const Request& request, const driver::Attempt& attempt,
     std::span<const std::byte> received) const noexcept {
+    if (request.kind == Request::Kind::WRITE &&
+        attempt.framing == driver::Framing::STREAM) {
+        return tcp_frame_state(expected_write(request, attempt), received);
+    }
     if (request.kind != Request::Kind::READ ||
         attempt.framing != driver::Framing::STREAM) {
         return FrameState{.kind = FrameState::Kind::BROKEN};
@@ -838,11 +1125,15 @@ FrameState ModbusProtocol::frame_state(
 }
 
 DecodeResult ModbusProtocol::decode(const driver::CompiledDevice& device,
-                                    driver::DeviceState& /*state*/,
+                                    driver::DeviceState& state,
                                     const Request& request,
                                     const driver::Attempt& attempt,
                                     std::span<const std::byte> frame,
                                     driver::SampleSink& out) const noexcept {
+    if (request.kind == Request::Kind::WRITE &&
+        attempt.framing == driver::Framing::STREAM) {
+        return decode_write(expected_write(request, attempt), state, frame);
+    }
     if (request.kind != Request::Kind::READ ||
         attempt.framing != driver::Framing::STREAM) {
         return DecodeResult{.kind = DecodeResult::Kind::BROKEN};

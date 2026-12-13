@@ -75,6 +75,10 @@ struct Fault {
         IGNORE,      // a write answered as done, nothing applied
         CLAMP,       // each value written kept within `low` to `value`
         APPLY_LATE,  // a write answered at once, applied `value` ms later
+        // A write applied, and its echo's address (ECHO_ADDRESS) or its
+        // value or quantity (ECHO_VALUE) plus one (D-285).
+        ECHO_ADDRESS,
+        ECHO_VALUE,
     };
     Kind kind = Kind::SILENT;
     std::uint32_t value = 0;

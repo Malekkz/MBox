@@ -86,7 +86,9 @@ register written kept within LOW to HIGH), `apply_late MS` (answered at
 once, applied MS ms later, which a read shows); refuse, busy, unanswered and
 late are `exception CODE`, `min_interval` or `exception 6`, `silent` and
 `delay` with `function`, and a list applied in part is a fault with
-`after N`. `short` on a write takes the last byte off its echo.
+`after N`. `short` on a write takes the last byte off its echo;
+`echo_address` and `echo_value` apply the write and echo its address, or
+its value (5, 6) or quantity (15, 16), plus one (D-285).
 
 A second master (item 9) is any other connection to the same listener, or
 the test's own `set`. Every request is reported in order with its time

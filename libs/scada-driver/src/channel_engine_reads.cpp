@@ -243,6 +243,7 @@ ChannelEngine::ReadEnd ChannelEngine::read_answered(
         // Alive, busy or not; a refusal of service keeps a refusing device
         // refusing (D-278).
         failures_.probe_ended(device, true, now_ns, refuses_service(decoded));
+        scheduler_.clear_failing(device);  // it answered (D-283)
         if (failures_.identity_pending(device)) {
             // Recovered with its identity to check: a swapped device's
             // value is never published GOOD (D-147; PR 219 B1).

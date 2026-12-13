@@ -259,17 +259,24 @@ Status check_writable_outputs(const CompiledConfig& config,
 
 namespace {
 
-// The worst a write list of `device` can take once begun (D-181): each
-// step's whole wait after the longest pacing that may hold it (6.4), the
+// The worst the write lists of `device` can take once begun (D-181): each
+// step's whole wait after the longest pacing that may hold it (6.4), a
 // list within the longest request lifetime, since no step waits past its
-// order's expiry (8.7). 0 for a disabled device.
-std::int64_t longest_list_ns(const CompiledChannel& channel,
-                             const CompiledDevice& device,
-                             const FrameProtocol& protocol) noexcept {
+// order's expiry (8.7). Its longest list of more than one step and its
+// longest single write apart (D-286); both 0 for a disabled device.
+struct DeviceLists {
+    std::int64_t several_ns = 0;
+    std::int64_t single_ns = 0;
+};
+
+DeviceLists device_lists(const CompiledChannel& channel,
+                         const CompiledDevice& device,
+                         const FrameProtocol& protocol) noexcept {
     constexpr std::int64_t LIFETIME_NS =
         std::int64_t{SCADA_REQUEST_LIFETIME_MAX_MS} * NS_PER_MS;
+    DeviceLists out;
     if (!device.enabled) {
-        return 0;
+        return out;
     }
     const std::size_t frame = protocol.device_caps(device).max_frame_bytes;
     const std::int64_t gap =
@@ -277,20 +284,22 @@ std::int64_t longest_list_ns(const CompiledChannel& channel,
                   channel.pacing.min_write_interval_ns,
                   device.pacing.min_request_interval_ns,
                   device.pacing.min_write_interval_ns, std::int64_t{0}});
-    std::int64_t longest = 0;
     for (const CompiledOutput& output : device.outputs) {
         for (const WriteList* list : {&output.value, &output.on, &output.off}) {
             std::int64_t total = 0;
+            std::size_t steps = 0;
             for (const WriteStep& step : steps_of(*list)) {
                 total = add(add(total, gap),
                             request_wait_ns(
                                 channel, frame,
                                 write_timeout_ns(device.failure, step.count)));
+                ++steps;
             }
+            std::int64_t& longest = steps > 1 ? out.several_ns : out.single_ns;
             longest = std::max(longest, std::min(total, LIFETIME_NS));
         }
     }
-    return longest;
+    return out;
 }
 
 // True when devices `one` and `other` are one unit on the wire (3.4).
@@ -301,13 +310,18 @@ bool same_unit(const CompiledDevice& one,
 
 }  // namespace
 
-std::int64_t stop_budget_ns(const CompiledChannel& channel,
-                            const FrameProtocol& protocol) noexcept {
-    // A unit has at most one list in progress, but the worker completes
-    // the lists of several units in turn (the committee's re-check of PR
-    // 214): the longest list of each unit, summed.
+namespace {
+
+// Calls `each(first, longest)` for every unit of `channel`, by the index
+// of its first device, with the longest write list of more than one step
+// of its devices. A unit has at most one list in progress, but the worker
+// completes the lists of several units in turn (the committee's re-check
+// of PR 214): those lists add up. One walk for `stop_budget_ns` and
+// `stop_budget_parts`, so that validation and the stop count alike (D-286).
+template <class Each>
+void for_each_unit(const CompiledChannel& channel,
+                   const FrameProtocol& protocol, const Each& each) {
     const std::span<const CompiledDevice> devices(channel.devices);
-    std::int64_t units = 0;
     for (std::size_t first = 0; first < devices.size(); ++first) {
         const CompiledDevice& device = devices[first];
         const auto before = devices.first(first);
@@ -320,13 +334,61 @@ std::int64_t stop_budget_ns(const CompiledChannel& channel,
         std::int64_t longest = 0;
         for (const CompiledDevice& other : devices.subspan(first)) {
             if (&other == &device || same_unit(device, other)) {
-                longest = std::max(longest,
-                                   longest_list_ns(channel, other, protocol));
+                longest = std::max(
+                    longest, device_lists(channel, other, protocol).several_ns);
             }
         }
-        units = add(units, longest);
+        each(first, longest);
     }
-    return add(units, STOP_BUDGET_NS);
+}
+
+// The device of `channel` with its longest single write, and that write
+// (the owner's amended ruling, D-286): a stop finishes only the orders
+// already sent, one step on the wire per channel, so of all the single
+// writes one at most is in flight. 0 when the channel has none.
+UnitBudget longest_single(const CompiledChannel& channel,
+                          const FrameProtocol& protocol) noexcept {
+    UnitBudget out{.device = 0, .longest_ns = 0, .single = true};
+    const std::span<const CompiledDevice> devices(channel.devices);
+    for (std::size_t index = 0; index < devices.size(); ++index) {
+        const std::int64_t single =
+            device_lists(channel, devices[index], protocol).single_ns;
+        if (single > out.longest_ns) {
+            out.device = index;
+            out.longest_ns = single;
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+std::int64_t stop_budget_ns(const CompiledChannel& channel,
+                            const FrameProtocol& protocol) noexcept {
+    std::int64_t units = 0;
+    for_each_unit(channel, protocol,
+                  [&units](std::size_t /*first*/, std::int64_t longest) {
+                      units = add(units, longest);
+                  });
+    return add(add(units, longest_single(channel, protocol).longest_ns),
+               STOP_BUDGET_NS);
+}
+
+std::vector<UnitBudget> stop_budget_parts(const CompiledChannel& channel,
+                                          const FrameProtocol& protocol) {
+    std::vector<UnitBudget> parts;
+    for_each_unit(
+        channel, protocol, [&](std::size_t first, std::int64_t longest) {
+            if (longest > 0) {
+                parts.push_back(UnitBudget{
+                    .device = first, .longest_ns = longest, .single = false});
+            }
+        });
+    if (const UnitBudget single = longest_single(channel, protocol);
+        single.longest_ns > 0) {
+        parts.push_back(single);
+    }
+    return parts;
 }
 
 Status block_stop_signals() noexcept {

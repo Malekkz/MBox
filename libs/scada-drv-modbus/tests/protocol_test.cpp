@@ -200,15 +200,12 @@ TEST(Encode, Function3ReadsTheInputTableOfADeviceWithout4) {
     EXPECT_EQ(exchange.test(answer).kind, FrameState::Kind::COMPLETE);
 }
 
-TEST(Encode, AWriteAndASerialFramingAreRefusedUntilTheirSlices) {
+// Writes: write_test.cpp.
+TEST(Encode, ASerialFramingIsRefusedUntilItsSlice) {
     const Compiled compiled =
         compile_ok(one_device(point("a", "table: holding, register: 1")));
     const driver::CompiledDevice* device = first_device(compiled);
     ASSERT_NE(device, nullptr);
-    Exchange exchange(*device);
-    Request write = request_of(*device, 0);
-    write.kind = Request::Kind::WRITE;
-    EXPECT_EQ(exchange.send(write).kind, driver::EncodeResult::Kind::REFUSED);
     const ModbusProtocol protocol;
     driver::ChannelState channel;
     driver::Attempt attempt{.framing = driver::Framing::SERIAL};

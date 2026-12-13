@@ -21,11 +21,10 @@ framework's to compile (D-245). A `string` has its `padding` (`nul` or
 text is a view of the
 frame, and `latin1`, `bytes` (lower-case hex) and a string in another
 order are written into the decode text buffer, for which the device
-declares twice its frame (DI 2.2; D-256). Not yet: the writes on the
-wire (slice f; until then every output is held, its commands refused
-NOT_SUPPORTED at check 3 with `HELD_UNTIL_WRITES` as the reason, DI 0.15,
-D-257, D-258; `encode` refuses every write); RTU framing
-(#106): an `rtu` or `rtu_over_tcp` channel is bound, then not run: the
+declares twice its frame (DI 2.2; D-256). `encode` sends the write lists
+with functions 5, 6, 15 (one coil) and 16, and `decode` maps each answer
+to annex A's outcome (D-257). Not yet: function 15 for several coils
+(none is compiled; #105, slice f); RTU framing (#106): an `rtu` or `rtu_over_tcp` channel is bound, then not run: the
 compile disables it and the driver logs `driver-channel-not-run` with the
 reason at each start (D-244, D-257).
 
@@ -44,7 +43,11 @@ executable against scada-tagd and scada-modbus-sim (D-257), one CTest test
 per suite: `ModbusProcess` (a generation change of two channels included)
 `ModbusConformance`, the conformance tests of DI 15 that depend on the
 protocol, `ModbusScheduling`, the plan and the scheduler on the wire
-(tests 10, 12 to 14), and `OfFiveAndTwenty/ModbusGateway`, one dead unit
+(tests 10, 12 to 14), `ModbusWrites`, a write on the wire that times out,
+loses its connection, waits behind a reconnect or meets a gateway's
+exception (tests 24, 25, 36, 41 and 46), `ModbusCommands`, the command
+path with Modbus outputs (tests 21 to 23, 26 to 28 and 43), and
+`OfFiveAndTwenty/ModbusGateway`, one dead unit
 and a silent gateway behind a gateway of 5 and of 20 units (test 35), with
 the simulator driven through its control socket. Which DI 15
 test runs where is in `conformance.md`, the conformance index, which

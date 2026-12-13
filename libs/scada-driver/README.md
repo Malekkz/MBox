@@ -559,15 +559,21 @@ longest group's period without a restart. When each rule is wrong:
 - **A list of writes holds its unit.** A list (8.5) is an exclusive
   sequence: 5 writes at a 10 s write interval hold the unit and the devices
   that share it for 40 s, with no poll and no keep-alive (D-136).
-- **The contract's order of service; dead devices are a known limit.**
-  Orders first, then a chain in progress, then priority, then due time; a
-  retry takes its turn in that order (DI 6.2). Until a dead device is
-  demoted, its attempts, each up to its time-out, take their turns like any
-  due request and delay the live devices of its priority and below; a dead
-  device of a faster group keeps the slower groups waiting. The figures are
-  in D-138 (`ctest --preset perf`); serving answering devices first is
-  #147. A device's state tag can show RUNNING for minutes after its points
-  are COMM_FAIL: refuse a write on the points' COMM_FAIL, not on DEMOTED.
+- **Answering requests first; failing requests in a share (DI 6.2 step
+  3, D-283).** Orders first, then a chain in progress, then the answering
+  requests by priority and due time. A request whose failure 7.4 counted,
+  after its retries, is failing: it is passed over in its cycle, so its
+  device's other requests go on, and waits in a round robin, the oldest
+  attempt first, that goes when nothing answering can be sent or once 4
+  time-outs passed since the last failing attempt ended (at most a fifth
+  of a busy line). Until each dead request has had its first counted
+  failure it takes its turns like any due request: on the 250-unit line
+  with 50 dead a live unit waited up to 65 s (103 s before D-283), and
+  2.6 s once all were failing. The cost: the dead are demoted later (864 s,
+  467 s before). An order to a failing target waits at the head of the
+  round robin (DI 8.13.4). Figures: D-283 (`ctest --preset perf`). A
+  device's state tag can show RUNNING for minutes after its points are
+  COMM_FAIL: refuse a write on the points' COMM_FAIL, not on DEMOTED.
 - **Probes use the windows between polls.** A probe goes when no request
   waits, its time-out ended before the next due poll if the window is at
   least 100 ms; one such probe per due time, and its time-out is no

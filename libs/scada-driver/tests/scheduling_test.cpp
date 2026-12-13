@@ -2671,6 +2671,428 @@ TEST(Scheduling, NoGroupCycleStartsInIdentity) {
     EXPECT_LT(scheduler.achieved_period_ns(FAST, now), SECOND);
 }
 
+// --- D-283 (#147): answering requests first, failing ones in a share ------
+
+// One choice of `served`: what was sent and when.
+struct Served {
+    Choice choice;
+    std::int64_t time_ns = 0;
+};
+
+// Steps `scheduler` from `now` to `until`: a choice takes 1 ms, except an
+// attempt at a failing request (or a held order), which waits its device's
+// time-out with no answer.
+std::vector<Served> serve(Scheduler& scheduler, const CompiledChannel& channel,
+                          std::int64_t now, std::int64_t until) {
+    std::vector<Served> out;
+    while (now < until) {
+        const Choice choice = scheduler.take(now);
+        if (choice.kind == Choice::Kind::WAIT) {
+            now = choice.wake_ns;
+            continue;
+        }
+        if (choice.kind == Choice::Kind::IDLE) {
+            break;
+        }
+        out.push_back({.choice = choice, .time_ns = now});
+        const bool failing = choice.kind == Choice::Kind::POLL &&
+                             scheduler.failing(choice.device, choice.request);
+        now += failing ? channel.devices[choice.device].failure.timeout_ns
+                       : MILLISECOND;
+    }
+    return out;
+}
+
+// `count` units of one point each in `group`, each a device, with time-out
+// `timeout_ns`.
+CompiledChannel units_of(std::uint8_t count, std::uint32_t group,
+                         std::int64_t timeout_ns) {
+    std::vector<DeviceSpec> specs;
+    for (std::uint8_t unit = 1; unit <= count; ++unit) {
+        specs.push_back({.name = "d" + std::to_string(unit),
+                         .unit_id = unit,
+                         .points = adjacent(0, 1, group)});
+    }
+    CompiledChannel channel = make_channel(specs, ReadRules{.max_units = 1});
+    for (CompiledDevice& device : channel.devices) {
+        device.failure.timeout_ns = timeout_ns;
+        device.failure.write_timeout_ns = timeout_ns;
+    }
+    return channel;
+}
+
+TEST(Scheduling, AFailingBlockIsPassedOverAndItsDevicesOtherBlockGoesOn) {
+    // PR 137's defect 4: d1 reads register 0 (failing) and register 100 in
+    // the 1 s group, d2 one point. Once the share is closed, d1's cycle
+    // goes on past its failing head: register 100 and d2 go first, and the
+    // failing request when nothing answering is due.
+    CompiledChannel channel = make_channel(
+        {{.name = "d1",
+          .unit_id = 1,
+          .points = {{.first = 0, .group = NORMAL},
+                     {.first = 100, .group = NORMAL}}},
+         {.name = "d2", .unit_id = 2, .points = adjacent(0, 1, NORMAL)}},
+        ReadRules{.max_units = 1});
+    for (CompiledDevice& device : channel.devices) {
+        device.failure.timeout_ns = 300 * MILLISECOND;
+    }
+    const ReadPlan& plan = channel.devices[0].plan;
+    ASSERT_EQ(plan.requests.size(), 2U);
+    const std::uint32_t dead = plan.requests[0].first == 0 ? 0 : 1;
+    Scheduler scheduler(channel, 4, 0);
+    scheduler.set_failing(0, dead, true);
+    const std::vector<Served> served = serve(scheduler, channel, 0, 2 * SECOND);
+    // The first period: the failing request first (no failing attempt yet),
+    // then the others. The second: the share (5 x 300 ms) is closed at 1 s,
+    // so register 100 and d2 go before it.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> second;
+    for (const Served& one : served) {
+        if (one.time_ns >= SECOND) {
+            second.emplace_back(one.choice.device, one.choice.request);
+        }
+    }
+    ASSERT_EQ(second.size(), 3U);
+    EXPECT_EQ(second[0], std::make_pair(0U, 1U - dead));
+    EXPECT_EQ(second[1], std::make_pair(1U, 0U));
+    EXPECT_EQ(second[2], std::make_pair(0U, dead));
+}
+
+// d1 reading registers 0, 20 and 40 in the 200 ms group, one request each,
+// time-outs `timeout_ns`.
+CompiledChannel three_blocks(std::int64_t timeout_ns) {
+    CompiledChannel channel =
+        make_channel({{.name = "d1",
+                       .unit_id = 1,
+                       .points = {{.first = 0, .group = FAST},
+                                  {.first = 20, .group = FAST},
+                                  {.first = 40, .group = FAST}}}},
+                     ReadRules{.max_units = 1});
+    channel.devices[0].failure.timeout_ns = timeout_ns;
+    return channel;
+}
+
+// The requests of `three_blocks`, by register / 20.
+std::array<std::uint32_t, 3> by_register(const ReadPlan& plan) {
+    std::array<std::uint32_t, 3> out{};
+    for (std::uint32_t request = 0;
+         request < plan.requests.size() && request < 3; ++request) {
+        out.at(plan.requests[request].first / 20) = request;
+    }
+    return out;
+}
+
+TEST(Scheduling, ACycleEndedByPassingOverStartsAgainAheadOfItsFailingTail) {
+    // d1 reads registers 0, 20 and 40 in the 200 ms group, 20 and 40
+    // failing, 40 resting (G8), time-outs 500 ms. The cycle goes past 20
+    // into 3b and skips 40; 40's rest ends during 20's attempt. At the next
+    // take 40 is passed over too, which ends the cycle, and the next one,
+    // due since 200 ms, starts at once: register 0 goes ahead of 40's
+    // failing attempt (3a before 3b). Ended only at the take after, the
+    // cycle left register 0 waiting behind 40's attempt too.
+    constexpr std::int64_t TIMEOUT = 500 * MILLISECOND;
+    const CompiledChannel channel = three_blocks(TIMEOUT);
+    ASSERT_EQ(channel.devices[0].plan.requests.size(), 3U);
+    const std::array<std::uint32_t, 3> by_first =
+        by_register(channel.devices[0].plan);
+    Scheduler scheduler(channel, 4, 0);
+    scheduler.set_failing(0, by_first[1], true);
+    scheduler.set_failing(0, by_first[2], true);
+    scheduler.rest(0, by_first[2], true);
+    const Choice live = scheduler.take(0);
+    ASSERT_EQ(live.kind, Choice::Kind::POLL);
+    ASSERT_EQ(live.request, by_first[0]);
+    const Choice failing = scheduler.take(MILLISECOND);
+    ASSERT_EQ(failing.kind, Choice::Kind::POLL);
+    ASSERT_EQ(failing.request, by_first[1]);
+    scheduler.rest(0, by_first[2], false);
+    const Choice next = scheduler.take(MILLISECOND + TIMEOUT);
+    ASSERT_EQ(next.kind, Choice::Kind::POLL);
+    EXPECT_EQ(next.request, by_first[0]);
+    EXPECT_TRUE(scheduler.failing(0, by_first[2]));
+}
+
+TEST(Scheduling, FailingRequestsTakeTurnsWhateverTheirTimeOuts) {
+    // PR 137's defect 2: two failing units in the 200 ms group, one with a
+    // 50 ms time-out and one with 1 s, and a live one. Round robin, oldest
+    // last attempt first: the short time-out does not starve the long.
+    CompiledChannel channel = units_of(3, FAST, 50 * MILLISECOND);
+    channel.devices[1].failure.timeout_ns = SECOND;
+    Scheduler scheduler(channel, 4, 0);
+    scheduler.set_failing(0, 0, true);
+    scheduler.set_failing(1, 0, true);
+    std::array<std::size_t, 3> attempts{};
+    std::int64_t last_live = 0;
+    std::int64_t live_gap = 0;
+    for (const Served& one : serve(scheduler, channel, 0, 30 * SECOND)) {
+        ++attempts.at(one.choice.device);
+        if (one.choice.device == 2) {
+            live_gap = std::max(live_gap, one.time_ns - last_live);
+            last_live = one.time_ns;
+        }
+    }
+    EXPECT_GE(attempts[1], 10U);
+    EXPECT_LE(attempts[0], attempts[1] + 1);
+    EXPECT_LE(attempts[1], attempts[0] + 1);
+    // The live unit within its bound: its period, plus the failing attempt
+    // already on the line (the largest failing time-out), plus exchanges.
+    EXPECT_LE(live_gap, FAST_PERIOD + SECOND + 3 * MILLISECOND);
+}
+
+TEST(Scheduling, OnABusyLineFailingRequestsGetTheirShare) {
+    // 300 live units of 1 ms each in the 200 ms group keep the line busy;
+    // one failing unit with a 100 ms time-out. A failing attempt goes once
+    // FAILING_SHARE time-outs have passed since the last one ended: every
+    // (1 + 4) x 100 ms, no sooner and, the line being busy, no later than
+    // one exchange after.
+    const CompiledChannel channel = units_of(201, FAST, 100 * MILLISECOND);
+    Scheduler scheduler(channel, 4, 0);
+    scheduler.set_failing(200, 0, true);
+    std::vector<std::int64_t> failing;
+    for (const Served& one : serve(scheduler, channel, 0, 10 * SECOND)) {
+        if (one.choice.device == 200) {
+            failing.push_back(one.time_ns);
+        }
+    }
+    ASSERT_GE(failing.size(), 10U);
+    for (std::size_t index = 1; index < failing.size(); ++index) {
+        const std::int64_t gap = failing[index] - failing[index - 1];
+        EXPECT_GE(gap, (1 + Scheduler::FAILING_SHARE) * 100 * MILLISECOND);
+        EXPECT_LE(gap, ((1 + Scheduler::FAILING_SHARE) * 100 * MILLISECOND) +
+                           2 * MILLISECOND);
+    }
+}
+
+// Where in `served` order `order` was, and the first failing poll (1 for
+// the first choice; 0 for none).
+struct HeldPlace {
+    std::size_t held_at = 0;
+    std::size_t first_failing = 0;
+};
+
+HeldPlace held_place(const Scheduler& scheduler,
+                     const std::vector<Served>& served, std::uint64_t order) {
+    HeldPlace out;
+    std::size_t index = 0;
+    for (const Served& one : served) {
+        ++index;
+        if (one.choice.kind == Choice::Kind::ORDER &&
+            one.choice.order == order) {
+            out.held_at = index;
+        }
+        if (one.choice.kind == Choice::Kind::POLL && out.first_failing == 0 &&
+            scheduler.failing(one.choice.device, one.choice.request)) {
+            out.first_failing = index;
+        }
+    }
+    return out;
+}
+
+TEST(Scheduling, AHeldOrderGoesAtTheHeadOfTheFailingRequests) {
+    // An order to a failing target is held (D-283, DI 8.13.4): not step 2,
+    // but ahead of the failing polls in 3b; an order that is not held is
+    // still step 2.
+    const CompiledChannel channel = units_of(3, NORMAL, 100 * MILLISECOND);
+    Scheduler scheduler(channel, 4, 0);
+    scheduler.set_failing(0, 0, true);
+    scheduler.set_failing(1, 0, true);
+    ASSERT_TRUE(scheduler.add_order(OrderTicket{.id = 7, .device = 1}));
+    scheduler.set_order_held(7, true, 0);
+    ASSERT_TRUE(scheduler.add_order(OrderTicket{.id = 8, .device = 2}));
+    // Step 2 first: the order that is not held.
+    const Choice first = scheduler.take(0);
+    ASSERT_EQ(first.kind, Choice::Kind::ORDER);
+    EXPECT_EQ(first.order, 8U);
+    // Then the held order, at the head of 3b: before either failing poll
+    // (here even before d3's poll, as the share is open before any failing
+    // attempt).
+    const std::vector<Served> served =
+        serve(scheduler, channel, MILLISECOND, 900 * MILLISECOND);
+    const HeldPlace place = held_place(scheduler, served, 7);
+    ASSERT_GT(place.held_at, 0U);
+    ASSERT_GT(place.first_failing, 0U);
+    EXPECT_LT(place.held_at, place.first_failing);
+}
+
+// What `drive_to` saw: per device, when it was sent; and whether the
+// scheduler ever spun (a WAIT not after the time asked) or was IDLE.
+struct ThreeGroups {
+    std::array<std::vector<std::int64_t>, 4> sent;
+    bool spun = false;
+    bool idle = false;
+};
+
+// Takes from `scheduler` up to `end_ns`: an attempt at device 0 waits
+// `timeout_ns`, any other choice 1 ms.
+ThreeGroups drive_to(Scheduler& scheduler, std::int64_t end_ns,
+                     std::int64_t timeout_ns) {
+    ThreeGroups out;
+    for (std::int64_t now = 0; now < end_ns;) {
+        const Choice choice = scheduler.take(now);
+        if (choice.kind == Choice::Kind::IDLE) {
+            out.idle = true;
+            return out;
+        }
+        if (choice.kind == Choice::Kind::WAIT) {
+            out.spun = out.spun || choice.wake_ns <= now;
+            now = std::max(choice.wake_ns, now + 1);
+            continue;
+        }
+        out.sent.at(choice.device).push_back(now);
+        now += choice.device == 0 ? timeout_ns : MILLISECOND;
+    }
+    return out;
+}
+
+// The longest gap between two of `times`.
+std::int64_t longest_gap(const std::vector<std::int64_t>& times) {
+    std::int64_t gap = 0;
+    for (std::size_t index = 1; index < times.size(); ++index) {
+        gap = std::max(gap, times[index] - times[index - 1]);
+    }
+    return gap;
+}
+
+// The live devices 1 to 3 of `driven` (200 ms, 1 s and 10 s groups) asked
+// at most twice, or with a gap above their period, the failing attempt on
+// the line and two exchanges.
+std::vector<std::string> slow_gaps(const ThreeGroups& driven,
+                                   std::int64_t timeout_ns) {
+    const std::array<std::int64_t, 4> period{0, FAST_PERIOD, SECOND,
+                                             SLOW_PERIOD};
+    std::vector<std::string> out;
+    for (std::uint32_t device = 1; device < 4; ++device) {
+        const std::vector<std::int64_t>& sent = driven.sent.at(device);
+        if (sent.size() < 2 || longest_gap(sent) > period.at(device) +
+                                                       timeout_ns +
+                                                       (2 * MILLISECOND)) {
+            out.push_back("d" + std::to_string(device + 1) + ": " +
+                          std::to_string(sent.size()) + " polls, a gap of " +
+                          std::to_string(longest_gap(sent) / MILLISECOND) +
+                          " ms");
+        }
+    }
+    return out;
+}
+
+TEST(Scheduling, ADeadUnitOfAFasterGroupLeavesTheSlowerGroupsTheirPeriods) {
+    // PR 137's defect 3: d1, failing, and d2 in the 200 ms group, d3 in the
+    // 1 s group and d4 in the 10 s group, time-outs 300 ms. Every live unit
+    // keeps its period plus the failing attempt on the line and two
+    // exchanges, d1 is asked, and nothing spins: every WAIT is for a later
+    // time and the scheduler is never IDLE with groups due.
+    constexpr std::int64_t TIMEOUT = 300 * MILLISECOND;
+    CompiledChannel channel = make_channel(
+        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 1, FAST)},
+         {.name = "d2", .unit_id = 2, .points = adjacent(0, 1, FAST)},
+         {.name = "d3", .unit_id = 3, .points = adjacent(0, 1, NORMAL)},
+         {.name = "d4", .unit_id = 4, .points = adjacent(0, 1, SLOW)}},
+        ReadRules{.max_units = 1});
+    for (CompiledDevice& device : channel.devices) {
+        device.failure.timeout_ns = TIMEOUT;
+    }
+    Scheduler scheduler(channel, 4, 0);
+    scheduler.set_failing(0, 0, true);
+    const ThreeGroups driven = drive_to(scheduler, 60 * SECOND, TIMEOUT);
+    EXPECT_FALSE(driven.spun);
+    EXPECT_FALSE(driven.idle);
+    EXPECT_EQ(slow_gaps(driven, TIMEOUT), std::vector<std::string>{});
+    // The failing unit gets its share: one attempt per (1 + R) time-outs
+    // at most apart, the line being nearly idle.
+    EXPECT_GE(driven.sent[0].size(),
+              static_cast<std::size_t>(
+                  60 * SECOND / ((1 + Scheduler::FAILING_SHARE) * TIMEOUT)));
+}
+
+TEST(Scheduling, AHeldOrderIsPromotedToStepTwoAtExactlyItsBound) {
+    // d1 failing (time-out 100 ms), its attempt at 0; an order to d2
+    // (time-out 1 s, write time-out 50 ms) held from 1 ms; d3 and d4 live,
+    // their polls always due. The share does not open before 100 ms +
+    // 4 x 1 s; the bound is 4 x 1 s + 50 ms: the order is not taken 1 ns
+    // before it, and is taken, as step 2, at it.
+    CompiledChannel channel = units_of(4, FAST, 100 * MILLISECOND);
+    channel.devices[1].failure.timeout_ns = SECOND;
+    channel.devices[1].failure.write_timeout_ns = 50 * MILLISECOND;
+    Scheduler scheduler(channel, 4, 0);
+    scheduler.set_failing(0, 0, true);
+    const Choice failing = scheduler.take(0);
+    ASSERT_EQ(failing.kind, Choice::Kind::POLL);
+    ASSERT_EQ(failing.device, 0U);
+    const OrderTicket order{.id = 9, .device = 1};
+    ASSERT_TRUE(scheduler.add_order(order));
+    scheduler.set_order_held(9, true, MILLISECOND);
+    const std::int64_t bound = scheduler.held_wait_ns(order);
+    ASSERT_EQ(bound, (Scheduler::FAILING_SHARE * SECOND) + 50 * MILLISECOND);
+    const Choice before = scheduler.take(MILLISECOND + bound - 1);
+    EXPECT_NE(before.kind, Choice::Kind::ORDER);
+    const Choice promoted = scheduler.take(MILLISECOND + bound);
+    ASSERT_EQ(promoted.kind, Choice::Kind::ORDER);
+    EXPECT_EQ(promoted.order, 9U);
+}
+
+TEST(Scheduling, AHeldOrderGoesAsStepTwoOnceItHasWaitedItsBound) {
+    // DI 8.13.4: a held order waits in 3b at most R times the largest
+    // failing timeout plus its own write timeout, then goes as step 2. Five
+    // held orders to five failing units on a line that 300 live units keep
+    // busy: all go by that bound and their own exchanges, not one per
+    // opening of the share (the 5th then at about 5 x 500 ms).
+    constexpr std::int64_t TIMEOUT = 100 * MILLISECOND;
+    const CompiledChannel channel = units_of(205, FAST, TIMEOUT);
+    Scheduler scheduler(channel, 8, 0);
+    for (std::uint32_t device = 200; device < 205; ++device) {
+        scheduler.set_failing(device, 0, true);
+        ASSERT_TRUE(
+            scheduler.add_order(OrderTicket{.id = device, .device = device}));
+        scheduler.set_order_held(device, true, 0);
+    }
+    const OrderTicket probe{.device = 200};
+    const std::int64_t bound = scheduler.held_wait_ns(probe);
+    EXPECT_EQ(bound, Scheduler::FAILING_SHARE * TIMEOUT + TIMEOUT);
+    std::int64_t last = -1;
+    std::size_t orders = 0;
+    for (const Served& one : serve(scheduler, channel, 0, 5 * SECOND)) {
+        if (one.choice.kind == Choice::Kind::ORDER) {
+            last = std::max(last, one.time_ns);
+            ++orders;
+        }
+    }
+    EXPECT_EQ(orders, 5U);
+    EXPECT_LE(last, bound + (5 * (TIMEOUT + MILLISECOND)));
+}
+
+TEST(Scheduling, AFailingChoiceNotSentGoesBackToTheHeadWithItsShare) {
+    // `not_sent` of a failing request puts it back at the head of 3b and
+    // the share as it was: the next take sends it again at once.
+    const CompiledChannel channel = units_of(2, NORMAL, 100 * MILLISECOND);
+    Scheduler scheduler(channel, 4, 0);
+    scheduler.set_failing(0, 0, true);
+    scheduler.set_failing(1, 0, true);
+    const Choice first = scheduler.take(0);
+    ASSERT_EQ(first.kind, Choice::Kind::POLL);
+    ASSERT_TRUE(scheduler.failing(first.device, first.request));
+    EXPECT_FALSE(scheduler.not_sent().has_value());
+    const Choice again = scheduler.take(0);
+    EXPECT_EQ(again.kind, Choice::Kind::POLL);
+    EXPECT_EQ(again.device, first.device);
+}
+
+TEST(Scheduling, AnAnswerOrAReconnectEmptiesTheFailingQueue) {
+    // A request that answers leaves 3b; a reconnect empties 3b but keeps
+    // which requests are failing (7.3: counts are kept).
+    const CompiledChannel channel = units_of(1, NORMAL, 100 * MILLISECOND);
+    Scheduler scheduler(channel, 4, 0);
+    scheduler.set_failing(0, 0, true);
+    ASSERT_EQ(scheduler.take(0).kind, Choice::Kind::POLL);
+    // Its next cycle passes it over into 3b; an answer then empties 3b.
+    EXPECT_EQ(scheduler.take(SECOND).kind, Choice::Kind::POLL);
+    scheduler.set_failing(0, 0, false);
+    EXPECT_FALSE(scheduler.failing(0, 0));
+    EXPECT_EQ(scheduler.take(SECOND + MILLISECOND).kind, Choice::Kind::WAIT);
+    scheduler.set_failing(0, 0, true);
+    (void)scheduler.reconnect();
+    EXPECT_TRUE(scheduler.failing(0, 0));
+    EXPECT_EQ(scheduler.take(2 * SECOND).kind, Choice::Kind::POLL);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace

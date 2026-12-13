@@ -240,6 +240,10 @@ TEST(SimCommand, WriteFaultsAndTheWritesQueryParse) {
         device_command("fault gw 1 ignore after 2 times 1");
     EXPECT_EQ(ignore.fault.kind, Fault::Kind::IGNORE);
     EXPECT_EQ(ignore.fault.after, 2U);
+    EXPECT_EQ(device_command("fault gw 1 echo_address").fault.kind,
+              Fault::Kind::ECHO_ADDRESS);
+    EXPECT_EQ(device_command("fault gw 1 echo_value function 6").fault.kind,
+              Fault::Kind::ECHO_VALUE);
     const DeviceCommand writes = device_command("writes gw 1 coil 7");
     EXPECT_EQ(writes.kind, DeviceCommand::Kind::WRITES);
     EXPECT_EQ(writes.table, Table::COIL);
@@ -532,6 +536,25 @@ TEST(SimDevice, WriteFaults) {
     EXPECT_EQ(device.reply(write_of(3, {3}), 1, 0).kind, Reply::Kind::SILENT);
     // A read is no write: the fault of function 16 leaves it alone.
     EXPECT_EQ(device.reply(holding(2, 1), 1, 0).kind, Reply::Kind::ANSWER);
+}
+
+// An echo of another address, or another value or quantity, than the
+// request's (D-285): the write is applied all the same.
+TEST(SimDevice, AnEchoOfAnotherAddressOrValue) {
+    Device device;
+    device.set_gap(Gap::ZERO, 0);
+    device.add_fault(fault(Fault::Kind::ECHO_ADDRESS, 0, 1));
+    EXPECT_EQ(answer_of(device, write_of(1, {9}, 6)),
+              bytes({0, 3, 0, 0, 0, 6, 1, 6, 0, 2, 0, 9}));
+    EXPECT_EQ(read_of(device, 1, 1).back(), std::byte{9});
+    device.add_fault(fault(Fault::Kind::ECHO_VALUE, 0, 1));
+    EXPECT_EQ(answer_of(device, write_of(1, {9}, 6)),
+              bytes({0, 3, 0, 0, 0, 6, 1, 6, 0, 1, 0, 10}));
+    device.add_fault(fault(Fault::Kind::ECHO_VALUE, 0, 1));
+    EXPECT_EQ(answer_of(device, write_of(1, {4, 5})),
+              bytes({0, 3, 0, 0, 0, 6, 1, 16, 0, 1, 0, 3}));
+    EXPECT_EQ(read_of(device, 1, 2),
+              bytes({0, 7, 0, 0, 0, 7, 1, 3, 4, 0, 4, 0, 5}));
 }
 
 // A restart drops the writes still to be applied late.
