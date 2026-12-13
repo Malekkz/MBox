@@ -486,6 +486,12 @@ StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
     SampleSink sink(sink_storage_);
     decoded = protocol_->decode(device, run.protocol, request, sent,
                                 std::span(rx_).first(frame_bytes), sink);
+    if (decoded.kind == DecodeResult::Kind::ECHO_MISMATCH) {
+        // Its record, then exactly a broken answer: TIMEOUT NO_RESPONSE, an
+        // abortive close, counted, never sent again (DI 0.20, D-285).
+        note_echo_mismatch(order.device, run.protocol.echo);
+        decoded.kind = DecodeResult::Kind::BROKEN;
+    }
     if (have > frame_bytes && channel_->transport != TransportKind::SERIAL) {
         std::copy(rx_.begin() + static_cast<std::ptrdiff_t>(frame_bytes),
                   rx_.begin() + static_cast<std::ptrdiff_t>(have), rx_.begin());

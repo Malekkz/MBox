@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.19 |
+| Contract version | 0.20 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -138,8 +138,17 @@ struct DecodeResult {
                   // out (8.8); counts toward that unit's demotion only (7.4)
     WRITE_OK,     // write: accepted
     REFUSED,      // write: refused; `reason` of 8.8 and `raw`
-    BROKEN        // a complete frame whose content is not valid; samples
+    BROKEN,       // a complete frame whose content is not valid; samples
                   // already delivered for it are dropped, not written
+    ECHO_MISMATCH // write: an answer of the normal form whose echo of the
+                  // request (address, value or quantity) differs; decode
+                  // puts what was sent and echoed in DeviceState::echo.
+                  // Treated exactly as BROKEN (TIMEOUT NO_RESPONSE, 8.8;
+                  // an abortive close on a stream, 7.3; counted as a broken
+                  // answer; never sent again, except the fail-safe repeat
+                  // of 8.13.4, as after a write time-out), and logged
+                  // (11.3). On
+                  // a read, as BROKEN with no record (0.20)
   };
   Kind kind = Kind::BROKEN;
   std::uint16_t reason = 0;          // a reason of 8.8, for REFUSED; for
@@ -155,6 +164,10 @@ struct DecodeResult {
 // The object holds no mutable state. It is called from the main thread and
 // from every channel worker at once; all mutable state lives in the
 // framework's objects: ChannelState (per connection) and DeviceState.
+// DeviceState holds, besides a protocol's session state, `echo`: what a
+// write sent and what its answer echoed (the first unit's address, the
+// value of one unit, the units), which decode fills before it returns
+// ECHO_MISMATCH and the framework reads at once for the record (0.20).
 class FrameProtocol {
 public:
   virtual ~FrameProtocol() = default;
@@ -2142,6 +2155,10 @@ log at configure), counts per exception code (the log).
   `REFUSING`), serving again (NOTICE, on leaving it), connection lost,
   connection refused, connection closed by the driver, identity mismatch, point absent (summary per connection),
   decoded text over the device's bound (once per device, 5.1),
+  write echo mismatch (WARNING, `driver-write-echo-mismatch`: a write's
+  answer decoded ECHO_MISMATCH, 2.2; SENT and ECHO give the address, value
+  and quantity sent and echoed, of the latest one, and COUNT the device's
+  mismatches the record stands for; 0.20),
   stall (with the channel, surviving the restart in the log), deadline
   overrun, reload refused, configuration loaded, output held (one per
   output whose commands check 3 refuses, at each start: the rules that
@@ -3044,6 +3061,7 @@ match, so these are no longer differences from the reference in force.
 | 0.17 | 2026-12-08 | Issue #308 (D-271), ruled by the product owner on 2026-12-08 ([#308](https://github.com/Malekkz/MBox/issues/308#issuecomment-7522489381)): a refused region counts as down, and each process publishes its refusal state as a system tag and logs when it rises. 11.1: an 8th process signal, `regions_refused` (UINT64), `refused_now` of TD 2.2, written when it changes and read at every heartbeat. 11.3: the record "regions refused" when it rises. Configuration schemas contract 0.21 generates the tag. **Migration:** a driver of this version refuses a tag set without the tag, as for any missing system tag of 11.1 (D-146). At the first start after the upgrade, `scada-conf --observe` commits the active configuration again with the new tags (CS 0.21, 13 step 3, origin `generated`). The drivers start once its generation change is applied, with no manual step. |
 | 0.18 | 2026-12-09 | The superseding limit (8.13.2, 8.13.3): an accepted request ends control lost and holds it off for the longer of `after` and the owner's `heartbeat_timeout_ms`, or until rule 1 or 2 stops holding; then control lost may start again with no newer accepted request. Before, the hold lasted until rule 1 or 2 stopped holding, so one stale AUTO request from a dead controller held the fail-safe action off indefinitely (the SCADA review of the 287-c2 plan). Ruled by the product owner on 2026-12-09 (#287; D-276). **Migration:** no key, default, code or `config_hash` changes. A local output whose controller stays down after an accepted request goes to its `on_control_loss` action once the hold has passed: at most the owner's heartbeat timeout (500 ms by default for a real-time process) after the request when `after` is shorter. `libscada-driver`'s fail-safe table takes the timeout from the host's `scada_proc_status` read, 3 s when it is not known. No remote output acts on control loss before phase 6. |
 | 0.19 | 2026-12-12 | Ruled by the product owner on 2026-12-12 (#364 part 2; D-278). 2.2: `reason` `REJECTED_MODE` on a read's whole-answer `DEVICE_INVALID` marks an answer that refuses service; only marked answers count toward `REFUSING`; Modbus marks exception 04 only (annex A). 3.5 and 7.4: a full poll period of refusals after `startup_grace` makes a device `REFUSING`; it is probed at `backoff` within the probe budget, as a demoted device; the first answer that is not a refusal recovers it to `INITIALISING` (identity check, `startup_grace`), never straight to `RUNNING`; a demoted device whose probe is refused recovers to `INITIALISING`; a lost connection keeps `REFUSING`. 3.6: a refusal on an identity read is no verdict, no `MISMATCH`. 8.2 check 8 and 8.14: a `READ_NOW` on a refusing device is a probe; every other command to it stays REJECTED `DEVICE_UNAVAILABLE`, and fail-safe writes stay PENDING (8.13). 11.3: the records "device refusing service" (WARNING, `driver-device-refusing`) and "device serving again" (NOTICE, `driver-device-serving`), once per episode as the demoted and recovered pair; a demoted device recovered by a refused probe logs "recovered" only at its first answer that is no refusal, and none if it becomes `REFUSING` first. **Migration:** none: no key, default, code or `config_hash` changes. A protocol that set `reason` on a read's `DEVICE_INVALID` must leave it 0 unless the answer refuses service; no protocol in the tree did. A device that refuses service for a full poll period, which before stayed `RUNNING` with BAD points, is now `REFUSING`, with the same tag qualities, and is probed instead of polled. |
+| 0.20 | 2026-12-13 | Ruled by the product owner on 2026-12-13 (#105, choice 2 of the Modbus write slice; D-285). 2.2: `DecodeResult::Kind::ECHO_MISMATCH`, a write's answer of the normal form whose echo of the request (address, value or quantity) differs, with what was sent and echoed in `DeviceState::echo`; the framework treats it exactly as `BROKEN`: TIMEOUT `NO_RESPONSE` (8.8), an abortive close on a stream (7.3), counted as a broken answer, never sent again, except the fail-safe repeat of 8.13.4, as after a write time-out; on a read it is `BROKEN` with no record. 11.3: the record `driver-write-echo-mismatch` (WARNING; SENT, ECHO and COUNT) under the per-device rate limit. No new tag. Migration: none for a protocol that never returns `ECHO_MISMATCH`; a protocol that compares a write's echo returns it, filling `DeviceState::echo`, in place of `BROKEN`. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |

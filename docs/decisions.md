@@ -7942,3 +7942,85 @@ Tests:
 - Mutants, each fails a test: a lost-only rise not logged; a record at every check with a count above 0; the ID of `regions refused`; the library reporting 0 failures (all four change sweeps fail).
 
 Consequences: an operator sees a generation change that ran short of memory in the journal, once per rise. The alarm service of a later phase may read the same counts, which D-262 put in `CheckReport`.
+
+## D-284: The sanitizer tests in two shares per sanitizer (#390)
+Date: 2026-12-13
+Phase / issue: 2, #390; follows D-220 and D-270
+Status: accepted for review (the lead's approval of the #390 plan)
+
+Context: `sanitizers (asan-ubsan)` reached its `timeout-minutes: 40` (D-220) and was cancelled on PR 388 (run 49050870085, first attempt), about 12 min building and 28 min testing, with every test passed so far. The tests of both sanitizer jobs run one after another; the test step equals the sum of the test times. From the CI logs:
+
+| Run | asan-ubsan build + tests | tsan build + tests |
+|---|---|---|
+| 49062717064 (main) | 589 s + 1532 s | 415 s + 1673 s |
+| 49030018888 (main) | 768 s + 1593 s | 402 s + 1573 s |
+| 49050870085 (PR 388, second attempt) | 435 s + 1251 s | 345 s + 1502 s |
+
+The test times by the label `integration` (68 tests in either preset), against every other test of the preset (141 under asan-ubsan, 137 under tsan):
+
+| Run | asan-ubsan integration / other | tsan integration / other |
+|---|---|---|
+| 49062717064 | 942 s / 590 s | 998 s / 675 s |
+| 49030018888 | 920 s / 673 s | 953 s / 619 s |
+| 49050870085 | 895 s / 356 s | 964 s / 538 s |
+
+The heaviest tests are the driver's process suites (Commands 100 s, DriverProcess 94 s, AutoAcrossAReload 65 s, IdleWorker 60 s, LiveReload 59 s) and `ModbusConformance` (60 s), all `integration`.
+
+Decision:
+- **Two shares per sanitizer, by the kind label.** Four jobs `sanitizers (<preset>, integration)` and `sanitizers (<preset>, unit)`. They run the test presets `<preset>-integration` (label `integration` taken in, `perf`, `model` and `root` left out, as `functional` does) and `<preset>-unit` (those and `integration` left out).
+  - Test presets, not `-L` and `-LE` on the command line: a command-line label filter replaces the preset's own. `ctest --preset asan-ubsan -N -LE '^integration$'` listed 239 tests, 30 of them `perf`, `model` or `root`.
+- **Coverage holds by construction, and each job checks it.** The two presets differ only in taking `integration` in or leaving it out, so no test is in both. Before its tests, each job counts with `ctest -N` and fails unless both shares are non-empty and their counts add up to the count of `<preset>`: 68 + 141 = 209 (asan-ubsan) and 68 + 137 = 205 (tsan) at this change. A unit share that left out the `sanitizer` tests (137 of 141) failed the check.
+- **Each share builds the whole preset.** The unit share needs nearly every library, so a per-share target (D-270) would save little.
+- **The tests still run one at a time in each job.** `ctest --parallel` would be cheaper, but the process suites are timing-sensitive under the sanitizers, which is a question of its own.
+- **The job `sanitizers`** passes only if all four share jobs passed. Like `perf` and `check`, it runs whatever they did and fails on a failed, cancelled or skipped share, except when the whole run was cancelled (D-273).
+- `timeout-minutes: 40`, the presets `asan-ubsan` and `tsan`, the tests and `SCADA_REQUIRE_SEPARATE_CORES` are unchanged.
+
+Reason: the lead's approval of the plan on #390. The worst share is the integration share under tsan: about 1,000 s of tests, plus a build of up to 13 min, is about 30 min against 40. The worst job before was 41 min.
+
+Consequences:
+- A pull request runs four sanitizer jobs instead of two. Each builds its preset, so the build is repeated.
+- The required check `sanitizers` replaces `sanitizers (asan-ubsan)` and `sanitizers (tsan)` (README, "Pipeline"). The protection rule of `main` is a repository setting that the owner changes.
+- If the integration share comes near its limit, the next step is a third share: the driver's process suites (about 550 s under either sanitizer) in a job of their own.
+- The share jobs' own times from this pull request's run are in the pull request.
+
+## D-285: A write answer whose echo does not match: ECHO_MISMATCH, handled as a broken answer and logged (#105, W3, DI 0.20)
+
+Date: 2026-12-13
+Phase / issue: 2, #105 (W3; the owner's ruling of 2026-12-13 on choice 2 of slice f, on the committee's recommendation; the lead's approval of this form)
+Status: ruled by the product owner on 2026-12-13 (#105); the DI text implementing it is covered by that ruling (the lead). Review by a person: command handling.
+
+Context: a Modbus write's answer echoes the request's address and its value (functions 5, 6) or quantity (15, 16). The owner ruled what an answer whose echo differs becomes: the outcome is unknown, TIMEOUT `NO_RESPONSE` (which triggers read-back); the connection is closed abortively; the write is never sent again (7.3, as a write time-out); it counts as a broken answer; and each mismatch is logged at WARNING with the sent and echoed address, value and quantity, counted per device. A broken answer already had every effect but the record, and `decode`, a `SCADA_RT` function, cannot log, nor can `DecodeResult` carry six fields.
+
+Decision (`libscada-driver`: `protocol.h`, `exchange.h`, `channel_engine.h`, `channel_engine.cpp`, `channel_engine_orders.cpp`, `channel_engine_identity.cpp`, `event_log.cpp`, `write_outcome.cpp`):
+- **`DecodeResult::Kind::ECHO_MISMATCH`** (DI 2.2): a write's answer of the normal form whose echo differs. Right after `decode`, the engine records it and then makes it `BROKEN`, so that everything after it is the broken answer's path, unchanged: `write_outcome`'s TIMEOUT `NO_RESPONSE`, `after_write`'s abortive close inside the write span (`CloseReason::BROKEN`), the channel's `broken` count and the device's failure count, no retry. "Never sent again" has the exception a write time-out has: the fail-safe repeat of 8.13.4 (the lead's ruling on the SCADA review of PR 396).
+- **"Counted per device"** is the record's per-device COUNT and the existing broken-answer counters (the lead's ruling on the SCADA review): no readable per-device mismatch counter, which would be a new interface item nobody asked for. On a read it is a protocol's error: `BROKEN`, with no record. `count_answer` and `write_outcome` list it beside `BROKEN`.
+- **`DeviceState::echo`** (`WriteEcho`): six `uint32` fields, the first unit's address, the value of one unit and the units, sent and echoed. `decode` fills them before it returns `ECHO_MISMATCH`; no allocation, so `decode` stays `SCADA_RT`. `DeviceState` is the framework's per-device object (2.2), written only by the channel's worker.
+- **`DeviceEvent::ECHO_MISMATCH`** (`DEVICE_EVENTS` 10): `note_echo_mismatch` counts it and keeps the latest fields in `EventRecord::echo`. The worker takes it as every device event, and the log writes **`driver-write-echo-mismatch`**, WARNING, with CHANNEL, DEVICE, SENT and ECHO ("address A value V quantity Q" each) and COUNT. SENT and ECHO are one field each, not six: a record holds at most `LOG_MAX_FIELDS` (8). COUNT is the device's mismatches the record stands for, as every device record counts; a summary of the rate limit (11.3) gives the count only.
+- **No new tag.** 11.2 puts counts per code in the log, and the device's `errors` and the channel's broken count already count the answer.
+- **The test protocol** compares a write's echoed count in `decode`, as a protocol compares its echo, not in `frame_state`: an OK with another count is `ECHO_MISMATCH`. The loopback bus answers `WriteAnswer::ECHO_OTHER` with the count plus 1.
+
+Consequences: unit tests `EngineOrders.AnEchoMismatchIsExactlyABrokenWriteAnswerWithItsRecord` (the same answer, abortive closes, broken count, writes and connects as a garbage answer, and the record's fields and count), `EngineOrders.AWriteIsNeverRetriedWhateverItsEnd` (with `ECHO_OTHER`), `Logged.AWriteEchoMismatchNamesWhatWasSentAndEchoed` (the record, and a summary without details). `ChannelEngine.AReadDecodedAsAnEchoMismatchIsABrokenAnswerWithNoRecord` (the C++ review of PR 396: a read the test protocol decodes `ECHO_MISMATCH`, the loopback's `Fault::ECHO_MISMATCH`, has the same broken count, closes, reconnects, losses, errors, state and quality as a garbage frame, and no record). Mutants: the mismatch accepted as `WRITE_OK` fails both write tests; the mismatch left as `ECHO_MISMATCH` (not made `BROKEN`) fails the first (no close, not counted broken); the read path's conversion removed fails the read test (no broken count, no close). The Modbus protocol returns `ECHO_MISMATCH` from slice f-2 (D-257), and its process test uses the simulator's `echo_other` fault.
+
+## D-287: A retain or alive file replaced between its open and its checks is opened again (#394, tag database 2.6)
+
+Date: 2026-12-13
+Phase / issue: 2, #394 (fix (a), approved by the product owner on 2026-12-13 through the lead)
+Status: approved by the product owner on 2026-12-13. **Review by a person**: restart behaviour (retained values).
+
+Context: `read_owned_file`, which reads every retain file and the alive file for the library and for `scada-tagd`, refused a file whose `st_nlink` was not 1, so that a hard link could not change a file under another name (D-45, contract 12). `scada-tagd` writes each of these files by renaming a new file over the name (contract 12). A rename that lands between the reader's `openat` and its `fstat` leaves the descriptor on an inode with no name: `st_nlink` 0. The check refused it as a file with another name. An attach that raced a write then restored nothing from that file (`io.bin`) or, for the alive file, judged ages by the retain file (`alive_unusable`). PR 373's first-check rewrite (D-279, m2) made the race common in `AliveRestart`: the next `scada-tagd`'s first check rewrites `io.bin` and then the alive file while the restorer reads both. ARM64 loops, release build, under load: 5 failures in 1,504 runs with m2, none in 1,504 without (#394).
+
+Decision (`libscada-tag`: `retain_file.h`, `retain_file.cpp`):
+- **`st_nlink` 0 is a replacement, not a second name.** The reader closes the file and opens the name again, then checks the newer file. It reads the newest whole file, never a file that is no longer there. A file removed after the open is looked for again and is NOT_FOUND, as a missing file is.
+- **At most 4 opens in all (`MAX_OWNED_FILE_OPENS`).** At the fourth replacement in a row the file is refused as a damaged one (DATA_CORRUPT, "was replaced at each of 4 opens"), as before 2.6. Why 4 is enough: a replacement needs a whole write by `scada-tagd`'s writer thread (create, write, `fsync`, rename) inside the reader's window of two system calls. That thread writes each file at most once per check (D-62) and the alive file at most once per period P, so a second replacement in a row already needs two writes of one file within microseconds. The bound keeps a reader from looping on a file that some other process keeps replacing.
+- **`st_nlink` above 1 is still refused** (D-45).
+- **A test seam:** `read_owned_file` takes an optional callback, called after each open and before the checks. Production callers pass none.
+- **Contract:** tag database 2.6, section 12, with a migration note. No layout, format, structure, function or return code changes.
+
+Nothing else in section 12 relies on the old reading:
+- `files_rejected` and `alive_unusable` count fewer races, which were never meant to count.
+- The precedence (D-279) compares files it has read, and the reader now reads the newer one.
+- The FINAL wait at attach looks again until the file is FINAL or the time runs out.
+- `scada-tagd`'s own loads read through the same function and benefit the same way.
+- The writer and the removal of gone owners' files do not change.
+
+Consequences: unit tests `RetainDirectory.AFileReplacedAfterItsOpenIsReadAgainFromItsName` (the seam renames a new file over the name after the first open; the reader returns the new file after 2 opens), `AFileReplacedAtEveryOpenIsRefusedAtTheBound` (4 opens, then DATA_CORRUPT with the new detail), `AFileRemovedAfterItsOpenIsNotFound`, and `AFileWithASecondNameIsStillRefused`. Without the fix, the first three fail ("ctl.bin has more than one name"). The integration test of #394 (`AliveRestart`), which failed 5 times in 1,504 runs, is the outward check.

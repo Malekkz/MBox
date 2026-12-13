@@ -74,6 +74,9 @@ public:
         // (AnswerStatus REFUSES_SERVICE; a Modbus exception 04, D-278); a
         // write as mapped.
         REFUSES_SERVICE,
+        // A read answered whole with a status the test protocol decodes as
+        // ECHO_MISMATCH (D-285); a write as mapped.
+        ECHO_MISMATCH,
     };
     void fault(std::uint8_t unit_id, Fault fault) { faults_[unit_id] = fault; }
     // Serial noise on a live unit (#147): each read of `unit_id` gets no
@@ -107,6 +110,9 @@ public:
         // The unit executes it, and a gateway answers that the unit did not
         // answer (R-19): the worst case of a forwarded write.
         TARGET_SILENT,
+        // The unit executes it and answers OK with another count than the
+        // request's: an echo that does not match (D-285).
+        ECHO_OTHER,
     };
     void script_writes(
         std::uint8_t unit_id,

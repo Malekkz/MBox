@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| Contract version | 2.5 |
+| Contract version | 2.6 |
 | Layout version | 2 |
-| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. 2.4 approved by the product owner on 2026-12-09 (issue #351, D-279): the precedence of retain files by provable recency, and an ambiguous restore made visible. 2.5 approved by the product owner on 2026-12-09 (issue #331, D-277): the log record of retain watches not made. |
+| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. 2.4 approved by the product owner on 2026-12-09 (issue #351, D-279): the precedence of retain files by provable recency, and an ambiguous restore made visible. 2.5 approved by the product owner on 2026-12-09 (issue #331, D-277): the log record of retain watches not made. 2.6 approved by the product owner on 2026-12-13 (issue #394, D-287): a retain or alive file replaced between its open and its checks is opened again. |
 | Implements | Reference architecture 1.1, section 5 |
 | Owners of this contract | `scada-tagd`, `libscada-tag` |
 
@@ -1651,7 +1651,12 @@ know they are there, and any number may run.
   file with one name (`st_nlink` 1; with `fs.protected_hardlinks` 1, section
   3, no other user can add a name to a file of `scada-tagd`), owned by the
   uid of `scada-tagd`, of at most 64 MiB, opened with `O_NOFOLLOW |
-  O_NONBLOCK` and read, not mapped.
+  O_NONBLOCK` and read, not mapped. A file with no name left (`st_nlink` 0)
+  when it is checked was replaced by the rename that ends every write
+  (below) after it was opened: the name is opened again and the newer file
+  checked, at most 4 opens in all; a file replaced at each of them is
+  refused as a damaged one (2.6, #394, D-287). A file with more than one
+  name is still refused.
 - The file is written atomically, by a thread of `scada-tagd` of its own,
   in exactly this order: `openat(".tmp.<owner>.bin.<pid>", O_WRONLY |
   O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`, `fchmod 0640`, `write` in a
@@ -2938,6 +2943,14 @@ Smaller points where this contract adds to or narrows the reference:
 | 2.3 | 2026-12-09 | Issue #344 (D-269), approved by the product owner on 2026-12-09. Section 12: the adoption of the values of tags that moved to an owner without a `tags` region runs once per current generation, after a start and after each change while running (11.3, D-228), not once per start; `scada-tagd` writes no FINAL file for an owner from a generation in which the owner never made its `tags` region; it reads the retired generations' owners from their own files only, as it does the owners of `current`. The precedence of a restore is unchanged (#351). Nothing else changes. |
 | 2.4 | 2026-12-09 | Issue #351 (D-279), approved by the product owner on 2026-12-09 on the committee's unanimous view. Section 12: the precedence of retain files by provable recency (one boot: a strictly later boot time; two boots: both CLOCK_SYNCED and more than 1 s later), over the own file and every other file that holds the tag, for attach and for `scada-tagd`'s adoption; the fallback (the own file, else the latest written time, a tie by name) and the ambiguous restore it records, also for a look that was incomplete; at most four values of other files kept per tag; the purge of tags an owner no longer owns from its file; the rewrite of every owner file at each start; a value read from a retired region keeps the time its generation retired as its stamp, or an unknown one where that time is not known; one read of each file per check. Section 13: `ambiguous_restores` and `ambiguous` in the reserved space of `scada_retain_status_t` and `scada_tag_retain_info_t`, both still 32 bytes. Section 3.4: the process that writes retain files runs in the host's time namespace. |
 | 2.5 | 2026-12-09 | Issue #331 (D-277), approved by the product owner on 2026-12-09. Section 11.3, step 4: `scada-tagd` logs `retain values not watched` (ERROR, its own MESSAGE_ID) at each check at which more retain watches have failed for want of memory since its start, or more could not be kept for a retry, than at its last such record (D-262). Nothing else changes. |
+| 2.6 | 2026-12-13 | Issue #394 (D-287), approved by the product owner on 2026-12-13. Section 12: a retain file or the alive file that has no name left when the reader checks it (`st_nlink` 0) was replaced by `scada-tagd`'s rename after the open; the name is opened again, at most 4 opens in all, and a file replaced at each of them is refused as before. Until 2.6 such a file was refused at once as one with another name, so an attach that raced a write restored nothing from that file, or judged ages by the retain file for want of the alive file. A file with more than one name is still refused. Nothing else changes. |
+
+Migration, 2.5 to 2.6: none for data or code. No structure, layout, file
+format, owner, mode, library function or return code changes, and the layout
+version stays 2. Only a read that raced a write of the same file behaves
+differently: it reads the newer file instead of refusing it, so
+`files_rejected`, `alive_unusable` and an empty restore no longer count such
+a race. A hard link is refused as before.
 
 Migration, 2.4 to 2.5: none for data or code. One log record is added
 (section 11.3, step 4): `retain values not watched`, ERROR, with its own
