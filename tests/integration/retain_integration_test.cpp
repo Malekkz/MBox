@@ -996,7 +996,8 @@ TEST_F(AliveRestart, Conformance30AKilledOwnerWithinTheBoundIsUncertain) {
     static_cast<void>(kill(*feeder));
     const std::string out = restored_after_boot(AN_HOUR_NS);
     EXPECT_TRUE(has(out, "quality=1 ")) << out;
-    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out;
+    EXPECT_TRUE(has(out, "judged=2 judged_known=1"))
+        << out << "at the restore: " << files_at_restore();
 }
 
 // The same owner whose entry is older than the bound restores BAD, its
@@ -1012,7 +1013,8 @@ TEST_F(AliveRestart, Conformance30AnEntryOlderThanTheBoundIsBad) {
     static_cast<void>(kill(*feeder));
     const std::string out = restored_after_boot(1);
     EXPECT_TRUE(has(out, "quality=2 ")) << out;
-    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out;
+    EXPECT_TRUE(has(out, "judged=2 judged_known=1"))
+        << out << "at the restore: " << files_at_restore();
     EXPECT_EQ(last_number(out, "attached value="), last);
 }
 
@@ -1059,7 +1061,8 @@ TEST_F(AliveRestart, Conformance30WithoutAnAliveFileTheRetainFileDecides) {
     std::filesystem::remove(std::filesystem::path(retain()) / ".alive");
     const std::string out = restored_after_boot(AN_HOUR_NS);
     EXPECT_TRUE(has(out, "quality=1 ")) << out;
-    EXPECT_TRUE(has(out, "judged=1 judged_known=1")) << out;
+    EXPECT_TRUE(has(out, "judged=1 judged_known=1"))
+        << out << "at the restore: " << files_at_restore();
 }
 
 // A stale file, as a scada-tagd that no longer writes it leaves it: the
@@ -1098,7 +1101,8 @@ TEST_F(AliveRestart, Conformance30AStaleFileGivesAnOlderAgeNeverAYoungerOne) {
     }
     const std::string out = restored_after_boot(A_SECOND_NS);
     EXPECT_TRUE(has(out, "quality=2 ")) << out;
-    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out;
+    EXPECT_TRUE(has(out, "judged=2 judged_known=1"))
+        << out << "at the restore: " << files_at_restore();
 }
 
 // The wait for the clock at the first start in a boot (contract 1.2,

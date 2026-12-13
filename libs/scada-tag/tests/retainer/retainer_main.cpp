@@ -14,7 +14,8 @@
 // alive_unusable=<a> ambiguous=<m>", what the tag held after attach, the
 // `judged_by`, `judged_age_known` and `origin` of its retain information and
 // the `alive_unusable` and `ambiguous_restores` of its retain status (which
-// path judged the age, #394), then " boottime=<ns> boot_id=<id>", its own
+// path judged the age, #394; " status=failed" in place of those two if the
+// status could not be read), then " boottime=<ns> boot_id=<id>", its own
 // CLOCK_BOOTTIME and boot id read just after the attach, against which an
 // alive entry's boot time can be compared (#394), and goes on counting from <v>
 // + 1. When its heartbeat reports RETIRING it stops writing, prints "leaving
@@ -119,16 +120,21 @@ bool attach(const scada_attach_opts& opts, const std::string& process,
     scada_tag_retain_info_t info{};
     static_cast<void>(scada_tag_retain_info(ctx, handle, &info));
     scada_retain_status_t status{};
-    static_cast<void>(scada_tag_retain_status(ctx, &status));
+    const bool status_read = scada_tag_retain_status(ctx, &status) == SCADA_OK;
     std::cout << "attached value=" << value
               << " quality=" << unsigned{read.quality}
               << " flags=" << read.quality_flags
               << " judged=" << unsigned{info.judged_by}
               << " judged_known=" << unsigned{info.judged_age_known}
-              << " origin=" << unsigned{info.origin}
-              << " alive_unusable=" << status.alive_unusable
-              << " ambiguous=" << status.ambiguous_restores
-              << " boottime=" << boottime_ns() << " boot_id=" << boot_id()
+              << " origin=" << unsigned{info.origin};
+    // Zeros that look like counts would mislead (the C++ review of PR 397).
+    if (status_read) {
+        std::cout << " alive_unusable=" << status.alive_unusable
+                  << " ambiguous=" << status.ambiguous_restores;
+    } else {
+        std::cout << " status=failed";
+    }
+    std::cout << " boottime=" << boottime_ns() << " boot_id=" << boot_id()
               << '\n'
               << std::flush;
     return true;
