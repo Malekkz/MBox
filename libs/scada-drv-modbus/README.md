@@ -45,7 +45,8 @@ per suite: `ModbusProcess` (a generation change of two channels included)
 protocol, `ModbusScheduling`, the plan and the scheduler on the wire
 (tests 10, 12 to 14), `ModbusWrites`, a write on the wire that times out,
 loses its connection, waits behind a reconnect or meets a gateway's
-exception (tests 24, 25, 36, 41 and 46), and
+exception (tests 24, 25, 36, 41 and 46), `ModbusCommands`, the command
+path with Modbus outputs (tests 21 to 23, 26 to 28 and 43), and
 `OfFiveAndTwenty/ModbusGateway`, one dead unit
 and a silent gateway behind a gateway of 5 and of 20 units (test 35), with
 the simulator driven through its control socket. Which DI 15

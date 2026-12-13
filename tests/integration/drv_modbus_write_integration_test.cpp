@@ -26,6 +26,8 @@
 #include <utility>
 #include <vector>
 
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGKILL is POSIX's, declared here, not in <csignal>
+
 namespace scada::test::driver_it {
 namespace {
 
@@ -51,6 +53,11 @@ struct Keys {
     std::string_view level{};
     // NOLINTNEXTLINE(readability-redundant-member-init): as above
     std::string_view out1{};
+    // To d1 alone, and lines added to the simulator's map.
+    // NOLINTNEXTLINE(readability-redundant-member-init): as above
+    std::string_view d1{};
+    // NOLINTNEXTLINE(readability-redundant-member-init): as above
+    std::string_view map{};
 };
 
 // Channel c1 at `port`, reconnecting within 100 to 400 ms: devices d1
@@ -73,6 +80,9 @@ std::string two_outputs(std::uint16_t port, const Keys& keys) {
         text += unit;
         text += "\n";
         text += keys.device;
+        if (unit == "1") {
+            text += keys.d1;
+        }
         text +=
             "        points:\n"
             "          - { name: p, address: { table: holding, "
@@ -190,19 +200,25 @@ protected:
         with_requester(
             {.sources = {"cmd"},
              .tags = {{"out1.mode", "int64"}, {"out2.mode", "int64"}}});
-        start_tagd(
-            {{.name = "c1", .tags = {"d1.p", "d1.level", "d2.p", "d2.level"}}});
+        // A device with `identify` has its identity tags (11.1).
+        std::vector<std::string> identified;
+        if (more.d1.find("identify") != std::string_view::npos) {
+            identified.emplace_back("d1");
+        }
+        start_tagd({{.name = "c1",
+                     .tags = {"d1.p", "d1.level", "d2.p", "d2.level"},
+                     .identified = identified}});
         const std::vector<std::uint16_t> ports =
             start_listeners({"gw"}, "device gw 2\nset gw 2 holding 1 " +
-                                        std::to_string(UNIT_2_VALUE) + " 0\n");
+                                        std::to_string(UNIT_2_VALUE) + " 0\n" +
+                                        std::string(more.map));
         if (ports.empty()) {
             ADD_FAILURE() << "no simulator";
             return false;
         }
-        activate(two_outputs(ports.front(), Keys{.device = device_keys,
-                                                 .level = more.level,
-                                                 .out1 = more.out1}),
-                 {"cmd"});
+        Keys keys = more;
+        keys.device = device_keys;
+        activate(two_outputs(ports.front(), keys), {"cmd"});
         requester_ = Requester::attach(base().string(), {"cmd"}, "modbus");
         if (requester_ == nullptr ||
             !requester_->write_int("out1.mode", MANUAL) ||
@@ -210,6 +226,20 @@ protected:
             ADD_FAILURE() << "no requester";
             return false;
         }
+        if (!driver_started()) {
+            return false;
+        }
+        observe();
+        if (!reads("d1.p", SIM_VALUE) || !reads("d2.p", UNIT_2_VALUE)) {
+            ADD_FAILURE() << "no reads: "
+                          << (driver_.has_value() ? driver_->err() : "");
+            return false;
+        }
+        return true;
+    }
+
+    // The driver started, kept in driver_. False (with a failure) if not.
+    bool driver_started() {
         std::optional<ChildProcess> started =
             start_driver({"--store", store().string()});
         if (!started.has_value()) {
@@ -217,12 +247,18 @@ protected:
             return false;
         }
         driver_.emplace(std::move(*started));
-        observe();
-        if (!reads("d1.p", SIM_VALUE) || !reads("d2.p", UNIT_2_VALUE)) {
-            ADD_FAILURE() << "no reads: " << driver_->err();
+        return true;
+    }
+
+    // The driver killed with SIGKILL, and its end seen.
+    bool killed() {
+        if (!driver_.has_value()) {
             return false;
         }
-        return true;
+        static_cast<void>(driver_->send_signal(SIGKILL));
+        const bool ended = driver_->wait_for_ending(WAIT_LIMIT).has_value();
+        driver_.reset();
+        return ended;
     }
 
     // `name` reads `value` GOOD.
@@ -609,6 +645,65 @@ TEST_F(ModbusCommands, AWholeWordCommandReadsNothingBeforeItsOneWrite) {
     EXPECT_TRUE(stops());
     EXPECT_EQ(reads_of_register_2_before_the_write(sim_out()), 1U) << sim_out();
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+}
+
+// Test 28 (TD conformance test 17, with a driver): d1's write is answered
+// 2 s late, and the driver is killed (SIGKILL) once the simulator has it.
+// Started again, the driver reads d1 again and executes a new DIRECT; the
+// request the dead driver took is never executed again: two writes in
+// all, the second of the new value. The claim behind it is the tag
+// library's and the framework's, whose tests break it
+// (`KilledWithRequests.*`).
+TEST_F(ModbusCommands, ARequestTakenByAKilledDriverIsNeverExecutedTwice) {
+    ASSERT_TRUE(start_writing("        write_timeout: 5s\n"));
+    ASSERT_EQ(sim("fault gw 1 delay 2000 function 6"), "ok");
+    ASSERT_EQ(requester().post(0, request_of(requester().handle("d1.level"),
+                                             SCADA_OP_DIRECT, WRITTEN)),
+              SCADA_OK);
+    ASSERT_TRUE(sim_says([](std::string_view out) {
+        return write_requests(std::string(out)) == 1U;
+    })) << sim_out();
+    ASSERT_TRUE(killed());
+    ASSERT_EQ(sim("clear gw 1"), "ok");
+    ASSERT_TRUE(driver_started());
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return read_again_on_a_second_connection(out, 1);
+    })) << sim_out();
+    std::uint64_t answered = 0;
+    EXPECT_TRUE(
+        answered_ok(post("d1.level", SCADA_OP_DIRECT, QUEUED), answered));
+    EXPECT_TRUE(reads("d1.level", static_cast<std::int64_t>(QUEUED)));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 2U) << sim_out();
+}
+
+// Test 43 (8.2 check 8, R-12): d1 has an identity check (holding 100
+// equals 9). Its reads are made silent until it is DEMOTED; once they are
+// answered again a probe recovers it to INITIALISING, and its identity
+// read is answered 1.5 s late. A DIRECT meanwhile is REJECTED
+// DEVICE_UNAVAILABLE, and nothing is written; d1 is then RUNNING.
+TEST_F(ModbusCommands, ACommandBeforeTheIdentityCheckIsUnavailable) {
+    constexpr std::int32_t DEVICE_UNAVAILABLE = 27;
+    constexpr std::int64_t DEMOTED = 4;
+    constexpr std::int64_t INITIALISING = 2;
+    ASSERT_TRUE(start_writing(
+        {}, {.d1 = "        timeout: 2s\n"
+                   "        retries: 0\n"
+                   "        demote_after: 2\n"
+                   "        backoff: 1s\n"
+                   "        identify: [ { address: { table: holding, "
+                   "register: 100, type: uint16 }, equals: 9 } ]\n",
+             .map = "set gw 1 holding 100 9\n"}));
+    ASSERT_EQ(sim("fault gw 1 silent function 3"), "ok");
+    ASSERT_TRUE(holds_int("sys.dev.d1.state", DEMOTED));
+    ASSERT_EQ(sim("clear gw 1"), "ok");
+    ASSERT_EQ(sim("fault gw 1 delay 1500 function 3 addresses 100 100"), "ok");
+    ASSERT_TRUE(holds_int("sys.dev.d1.state", INITIALISING));
+    EXPECT_TRUE(ended(post("d1.level", SCADA_OP_DIRECT, WRITTEN),
+                      SCADA_RESULT_REJECTED, DEVICE_UNAVAILABLE));
+    EXPECT_TRUE(holds_int("sys.dev.d1.state", RUNNING));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 0U) << sim_out();
 }
 
 }  // namespace
