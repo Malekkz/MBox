@@ -7914,7 +7914,7 @@ CI times of the first run (PR 372), per job: x86-64 share 1 13.5 min, share 2 17
 
 Consequences: a leak of the deployed drivers on a generation change is gated on the converting and the worst tree, not only on the strings tree of the one-arena gate. A leak smaller than these gates see (below the trim jitter on scada-drv-test's heap where VmPeak is not held, or a slow growth of mapped blocks under VmHWM's 1 MiB on the worst tree) is left to the 7-day soak of phase 10 ("no leaks", reference 18.2), as for D-268. Perf time per x86-64 job, from main's last runs and these figures: share 1 about 7.5 min plus about 2.5 min of build (the memory test and both drivers) and 6.5 min of the worst-tree runs, about 16.5 min; share 2 about 13 to 16 min plus 2 min, about 15 to 18 min. If a share passes 22 min on ARM64, it is split further, not shortened (the lead).
 
-## D-283: Answering requests first, failing requests in a share of the line (#147, DI 0.20)
+## D-283: Answering requests first, failing requests in a share of the line (#147, DI 0.21)
 
 Date: 2026-12-12
 Phase / issue: 2, #147; proposal and R table on #136 (comments 7658557908, 7659042153); the harness is PR A (PR 385)
