@@ -374,7 +374,9 @@ read. The retain directory must pass the checks of `scada-tagd` (opened
 with `O_NOFOLLOW`; owner, mode 2750, group of the base directory);
 otherwise nothing is restored and it is counted. A file is used only if it
 is a regular file with one name, owned by
-`scada-tagd`, and passes every check of its format (`src/retain_file.h`,
+`scada-tagd`, and passes every check of its format; a file that lost its
+name between the open and the checks was replaced by `scada-tagd`'s
+rename, and the name is opened again, at most 4 opens in all (D-287) (`src/retain_file.h`,
 fuzz target `retain_file_fuzz`); otherwise it is ignored and counted. If a
 RETIRING generation still in the base directory has an owner that held one
 of these tags, attach first waits, at most 2 s, looking every 20 ms, for

@@ -63,23 +63,50 @@ TEST(WriteOutcome, AFirstStepAcceptedBusyOrUnreachableEndsSo) {
     EXPECT_EQ(
         judge_step(0, 1, StepEnd::ANSWERED, decoded(Kind::WRITE_OK)).answer,
         of(SCADA_RESULT_OK, Reason::NONE));
-    EXPECT_EQ(judge_step(0, 1, StepEnd::ANSWERED, decoded(Kind::BUSY)).answer,
-              of(SCADA_RESULT_REJECTED, Reason::BUSY));
     EXPECT_EQ(
-        judge_step(0, 1, StepEnd::ANSWERED, decoded(Kind::UNREACHABLE)).answer,
-        of(SCADA_RESULT_REJECTED, Reason::COMM_FAIL));
+        judge_step(0, 1, StepEnd::ANSWERED, decoded(Kind::BUSY, 0, 6)).answer,
+        of(SCADA_RESULT_REJECTED, Reason::BUSY, 6));
+    EXPECT_EQ(
+        judge_step(0, 1, StepEnd::ANSWERED, decoded(Kind::UNREACHABLE, 0, 0x0A))
+            .answer,
+        of(SCADA_RESULT_REJECTED, Reason::COMM_FAIL, 0x0A));
+}
+
+TEST(WriteOutcome, AnExceptionAnswerKeepsItsCodeInTheResult) {
+    // DI 8.8 (R-4; #406): `raw` is the protocol's own code. A busy answer
+    // and a gateway's two answers carry it, as a refusal does, at a first
+    // step and in the PARTIAL of a later one; an answer that is no
+    // exception carries none.
+    using Kind = DecodeResult::Kind;
+    for (const Kind kind :
+         {Kind::BUSY, Kind::UNREACHABLE, Kind::TARGET_SILENT}) {
+        EXPECT_EQ(judge_step(0, 1, StepEnd::ANSWERED, decoded(kind, 0, 0x2A))
+                      .answer.raw,
+                  0x2AU);
+        EXPECT_EQ(
+            judge_step(1, 2, StepEnd::ANSWERED, decoded(kind, 0, 0x2A)).answer,
+            of(SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL, 0x2A));
+    }
+    EXPECT_EQ(
+        judge_step(1, 2, StepEnd::ANSWERED, decoded(Kind::BROKEN, 0, 7)).answer,
+        of(SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL));
+    EXPECT_EQ(
+        judge_step(0, 1, StepEnd::NO_ANSWER, decoded(Kind::BUSY, 0, 6)).answer,
+        of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
 }
 
 TEST(WriteOutcome, AWriteAGatewayForwardedAndGotNoAnswerForIsATimeOut) {
     // R-19 (D-182; DI 8.8, annex A 0x0B): the write may have been carried
     // out. 0x0A, not forwarded, stays REJECTED COMM_FAIL (above).
     using Kind = DecodeResult::Kind;
-    EXPECT_EQ(judge_step(0, 1, StepEnd::ANSWERED, decoded(Kind::TARGET_SILENT))
+    EXPECT_EQ(judge_step(0, 1, StepEnd::ANSWERED,
+                         decoded(Kind::TARGET_SILENT, 0, 0x0B))
                   .answer,
-              of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
-    EXPECT_EQ(judge_step(1, 2, StepEnd::ANSWERED, decoded(Kind::TARGET_SILENT))
+              of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE, 0x0B));
+    EXPECT_EQ(judge_step(1, 2, StepEnd::ANSWERED,
+                         decoded(Kind::TARGET_SILENT, 0, 0x0B))
                   .answer,
-              of(SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL));
+              of(SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL, 0x0B));
 }
 
 TEST(WriteOutcome, AFirstStepRefusedKeepsTheDevicesReasonAndCode) {

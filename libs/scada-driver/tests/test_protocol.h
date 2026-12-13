@@ -37,6 +37,12 @@ inline constexpr std::uint64_t MAX_UNITS = 64;
 inline constexpr std::uint64_t MAX_POINT_UNITS = 4;
 inline constexpr std::byte READ_KIND{'R'};
 inline constexpr std::byte WRITE_KIND{'W'};
+// The codes the test protocol gives a busy answer, a gateway's "no path"
+// and its "target silent" (as Modbus 06, 0A and 0B), which a command's
+// result carries (DI 8.8; #406).
+inline constexpr std::uint16_t BUSY_CODE = 0x06;
+inline constexpr std::uint16_t UNREACHABLE_CODE = 0x0A;
+inline constexpr std::uint16_t TARGET_SILENT_CODE = 0x0B;
 
 // The length of the request that starts with `header` (REQUEST_BYTES of
 // it): a write carries its data after the header.
