@@ -180,8 +180,8 @@ void note_failure(Failures& failures, const std::string& what, int code) {
 
 // The failure message: the count and the named calls and items.
 std::string failure_text(const Failures& failures) {
-    std::string text = std::to_string(failures.failed) +
-                       " calls did not return SCADA_OK";
+    std::string text =
+        std::to_string(failures.failed) + " calls did not return SCADA_OK";
     for (const std::string& line : failures.lines) {
         text += "\n  " + line;
     }
@@ -194,11 +194,11 @@ std::string failure_text(const Failures& failures) {
 // names them as `name` and their number; `items`, if set, is then called
 // with that number, outside the timing, to name the items of a call of
 // several tags.
-Figures time_calls(const std::string& name, std::size_t samples,
-                   const std::function<int(std::size_t)>& call,
-                   const std::function<void()>& beat, Failures& failures,
-                   const std::function<void(std::size_t, const std::string&)>&
-                       items = {}) {
+Figures time_calls(
+    const std::string& name, std::size_t samples,
+    const std::function<int(std::size_t)>& call,
+    const std::function<void()>& beat, Failures& failures,
+    const std::function<void(std::size_t, const std::string&)>& items = {}) {
     std::vector<std::int64_t> times(samples);
     for (std::size_t i = 0; i < samples; ++i) {
         if (i % CALLS_PER_BEAT == 0) {
