@@ -434,7 +434,7 @@ TEST_F(Logged, TheDeviceRecordsOfARefusalOfService) {
 }
 
 TEST_F(Logged, AWriteEchoMismatchNamesWhatWasSentAndEchoed) {
-    // DI 11.3 (0.21, D-285): the last mismatch's fields and the count; a
+    // DI 11.3 (0.20, D-285): the last mismatch's fields and the count; a
     // summary without details gives the count only.
     constexpr std::uint32_t SENT_ADDRESS = 100;
     constexpr std::uint32_t ECHOED_ADDRESS = 101;

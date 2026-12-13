@@ -6902,7 +6902,7 @@ Extended by slice f-2 (#105; the lead's ruling on the slice f plan: choices 3 to
 - **Choice 1, several coils on a device without 15** (the owner's ruling; CS A.1's "repeated 5 for 15"): `configure` plans them as a framework write list of single-coil steps, in address order. A failure part way through is `PARTIAL` under the 8.13 list rules: the rest is not sent, and read-back reads every member that has a feedback point; nothing is half-applied silently or sent twice. Because it is not atomic, `configure` warns for each such output ("sent as N single writes, not atomically"): a device that needs the coils set together must support 15, or the output must be split. **No encoding of CS A.5 writes several coils today**: a coil place is one coil, `quantity` writes registers only (CF-652 on a coil), and `on` and `off` each name one coil. So the rule has no case in f-2, and no warning is emitted; it applies when an encoding of several coils is added.
 - **The value on the wire.** `attempt.write_pattern`, `write_width` bits wide, takes `ceil(width / 16)` registers, most significant first, then 0 up to the step's count (`quantity`). At the point's own registers (its table, its address, no `parts`), its `word_order` and `byte_order` apply as on a read (CS A.2), so that a read-back shows the value written. An `on` or `off` register is not the point's: the protocol's order. A coil is 0xFF00 or 0x0000 with function 5, bit 0 with 15.
 - **Frame checks.** The answer must carry the request's transaction id, unit and function (or its exception form, length 3); a normal answer is 12 bytes, with no byte count. Its echo of the address and the value (5, 6) or quantity (15, 16) is compared by `parse_write_answer`, which reports a different echo as `MISMATCH`.
-- **Choice 2, an echo that does not match** (the owner's ruling): the outcome is unknown. It is TIMEOUT `NO_RESPONSE` ("read the feedback first"), which triggers read-back; the connection is closed abortively, the write is never sent again (7.3, as a write time-out), and it counts as a broken answer. `decode` returns `ECHO_MISMATCH` (DI 0.21, D-285) with what was sent and echoed in `DeviceState::echo`: the address, the value of 5 and 6 (0 for 15 and 16, which echo none) and the units (1 for 5 and 6, the quantity for 15 and 16). The framework treats it exactly as a broken answer (`write_outcome`, `after_write`: an abortive close inside the write span, `CloseReason::BROKEN`, the broken count) and logs `driver-write-echo-mismatch` at WARNING with SENT, ECHO and the device's COUNT.
+- **Choice 2, an echo that does not match** (the owner's ruling): the outcome is unknown. It is TIMEOUT `NO_RESPONSE` ("read the feedback first"), which triggers read-back; the connection is closed abortively, the write is never sent again (7.3, as a write time-out), and it counts as a broken answer. `decode` returns `ECHO_MISMATCH` (DI 0.20, D-285) with what was sent and echoed in `DeviceState::echo`: the address, the value of 5 and 6 (0 for 15 and 16, which echo none) and the units (1 for 5 and 6, the quantity for 15 and 16). The framework treats it exactly as a broken answer (`write_outcome`, `after_write`: an abortive close inside the write span, `CloseReason::BROKEN`, the broken count) and logs `driver-write-echo-mismatch` at WARNING with SENT, ECHO and the device's COUNT.
 - **Results** (annex A's table): 01 `REFUSED` NOT_SUPPORTED; 02 and 03 `REFUSED` INVALID_VALUE; 04 `REFUSED` REJECTED_MODE; 06 `BUSY`; 0A `UNREACHABLE` (REJECTED COMM_FAIL); 0B `TARGET_SILENT` (TIMEOUT NO_RESPONSE, R-19); any other code `REFUSED` with DEVICE_FAULT, which `write_outcome` makes DEVICE_ERROR DEVICE_FAULT; the code in `raw` on every result.
 - **What `encode` records.** The function at byte 0 of `Attempt::protocol` and the echoed value at bytes 1 and 2, so that `frame_state` and `decode` rebuild the expected answer without the device.
 - **Choice 3: select-before-operate.** Modbus has no device-side select in phase 2 (X-1 is room): SELECT and CANCEL send nothing, and only OPERATE sends the write. Check 3's rules are unchanged.
@@ -7932,7 +7932,76 @@ CI times of the first run (PR 372), per job: x86-64 share 1 13.5 min, share 2 17
 
 Consequences: a leak of the deployed drivers on a generation change is gated on the converting and the worst tree, not only on the strings tree of the one-arena gate. A leak smaller than these gates see (below the trim jitter on scada-drv-test's heap where VmPeak is not held, or a slow growth of mapped blocks under VmHWM's 1 MiB on the worst tree) is left to the 7-day soak of phase 10 ("no leaks", reference 18.2), as for D-268. Perf time per x86-64 job, from main's last runs and these figures: share 1 about 7.5 min plus about 2.5 min of build (the memory test and both drivers) and 6.5 min of the worst-tree runs, about 16.5 min; share 2 about 13 to 16 min plus 2 min, about 15 to 18 min. If a share passes 22 min on ARM64, it is split further, not shortened (the lead).
 
-## D-285: A write answer whose echo does not match: ECHO_MISMATCH, handled as a broken answer and logged (#105, W3, DI 0.21)
+## D-277: A log record for retain watches not made (#331)
+Date: 2026-12-09
+Phase / issue: 2, #331; follows D-262
+Status: accepted (the product owner's ruling on #331, option A, 2026-12-09; the lead's approval of the plan)
+
+Context: since D-262, a generation change that runs out of memory while it makes the retain watches keeps the change, keeps the failed watch for a retry at the next check, and counts it in `CheckReport` (`retain_watch_failures`, `retain_watch_failures_lost`). Nothing logged the counts. In that window, values written in the new generation reach the disk only once the watch is made, and a retired generation is finished late. A record of the tag database contract needed the owner's ruling. The ruling was option A: a new ERROR record, a minor contract version (2.5, after #351's 2.4) and a migration note.
+
+Decision:
+- **`retain values not watched`** (ERROR, MESSAGE_ID `253e2367744040eb8f46df84279d8a96`). Fields:
+  - FAILURES_TOTAL and LOST_TOTAL: the two counts since the start of `scada-tagd`, named as the other totals since start (`STARTS_TOTAL`, `LATE_BEATS_TOTAL`);
+  - GENERATION: the current generation.
+- **When:** at a check, or at the stop's flush, at which either count is higher than at the last such record. `scada-tagd` keeps the last logged counts (`WatchFailuresLogged`). Flat counts log nothing, so a pending retry that repeats at every check makes one record, not one per check.
+  - A rise of the lost count alone is a record too: a watch that could not be kept for a retry is the worse case.
+  - A restart of `scada-tagd` starts both the counts and what it logged at 0, so nothing is logged until a watch fails in the new process.
+- **ERROR:** the unit lacks memory, and values can be lost in a power loss while the watch is pending (D-262's window). The level is the same as `retain files not all read for moved tags`.
+- **Not real-time:** the record is written in `scada-tagd`'s loop, beside the other records of a check, and in no function of the library.
+- **Contract:** tag database 2.5, section 11.3, step 4, with a change-log row and a migration note. `libs/scada-tagd/README.md` lists the ID.
+
+Tests:
+- `ReportLog` (scada-tagd-unit-test):
+  - a rise logs one ERROR with its fields and ID, and the same counts log nothing;
+  - each rise is a record, including a rise of the lost count alone;
+  - after a restart (new counts and new state), nothing is logged until a real rise.
+  - `ReportLogIds.EveryMessageIdIsDistinct` includes the new ID.
+- End to end: the allocation-fault seam is the replaced `operator new` of `scada-tag-host-alloc-test`, which `scada-tagd`'s tests do not have, so `serve` is not driven under it. Instead, `HostAllocRetain`'s change sweeps now assert that some check report after a failed change counts a failed watch. That report is what `serve` hands to the record.
+- Mutants, each fails a test: a lost-only rise not logged; a record at every check with a count above 0; the ID of `regions refused`; the library reporting 0 failures (all four change sweeps fail).
+
+Consequences: an operator sees a generation change that ran short of memory in the journal, once per rise. The alarm service of a later phase may read the same counts, which D-262 put in `CheckReport`.
+
+## D-284: The sanitizer tests in two shares per sanitizer (#390)
+Date: 2026-12-13
+Phase / issue: 2, #390; follows D-220 and D-270
+Status: accepted for review (the lead's approval of the #390 plan)
+
+Context: `sanitizers (asan-ubsan)` reached its `timeout-minutes: 40` (D-220) and was cancelled on PR 388 (run 49050870085, first attempt), about 12 min building and 28 min testing, with every test passed so far. The tests of both sanitizer jobs run one after another; the test step equals the sum of the test times. From the CI logs:
+
+| Run | asan-ubsan build + tests | tsan build + tests |
+|---|---|---|
+| 49062717064 (main) | 589 s + 1532 s | 415 s + 1673 s |
+| 49030018888 (main) | 768 s + 1593 s | 402 s + 1573 s |
+| 49050870085 (PR 388, second attempt) | 435 s + 1251 s | 345 s + 1502 s |
+
+The test times by the label `integration` (68 tests in either preset), against every other test of the preset (141 under asan-ubsan, 137 under tsan):
+
+| Run | asan-ubsan integration / other | tsan integration / other |
+|---|---|---|
+| 49062717064 | 942 s / 590 s | 998 s / 675 s |
+| 49030018888 | 920 s / 673 s | 953 s / 619 s |
+| 49050870085 | 895 s / 356 s | 964 s / 538 s |
+
+The heaviest tests are the driver's process suites (Commands 100 s, DriverProcess 94 s, AutoAcrossAReload 65 s, IdleWorker 60 s, LiveReload 59 s) and `ModbusConformance` (60 s), all `integration`.
+
+Decision:
+- **Two shares per sanitizer, by the kind label.** Four jobs `sanitizers (<preset>, integration)` and `sanitizers (<preset>, unit)`. They run the test presets `<preset>-integration` (label `integration` taken in, `perf`, `model` and `root` left out, as `functional` does) and `<preset>-unit` (those and `integration` left out).
+  - Test presets, not `-L` and `-LE` on the command line: a command-line label filter replaces the preset's own. `ctest --preset asan-ubsan -N -LE '^integration$'` listed 239 tests, 30 of them `perf`, `model` or `root`.
+- **Coverage holds by construction, and each job checks it.** The two presets differ only in taking `integration` in or leaving it out, so no test is in both. Before its tests, each job counts with `ctest -N` and fails unless both shares are non-empty and their counts add up to the count of `<preset>`: 68 + 141 = 209 (asan-ubsan) and 68 + 137 = 205 (tsan) at this change. A unit share that left out the `sanitizer` tests (137 of 141) failed the check.
+- **Each share builds the whole preset.** The unit share needs nearly every library, so a per-share target (D-270) would save little.
+- **The tests still run one at a time in each job.** `ctest --parallel` would be cheaper, but the process suites are timing-sensitive under the sanitizers, which is a question of its own.
+- **The job `sanitizers`** passes only if all four share jobs passed. Like `perf` and `check`, it runs whatever they did and fails on a failed, cancelled or skipped share, except when the whole run was cancelled (D-273).
+- `timeout-minutes: 40`, the presets `asan-ubsan` and `tsan`, the tests and `SCADA_REQUIRE_SEPARATE_CORES` are unchanged.
+
+Reason: the lead's approval of the plan on #390. The worst share is the integration share under tsan: about 1,000 s of tests, plus a build of up to 13 min, is about 30 min against 40. The worst job before was 41 min.
+
+Consequences:
+- A pull request runs four sanitizer jobs instead of two. Each builds its preset, so the build is repeated.
+- The required check `sanitizers` replaces `sanitizers (asan-ubsan)` and `sanitizers (tsan)` (README, "Pipeline"). The protection rule of `main` is a repository setting that the owner changes.
+- If the integration share comes near its limit, the next step is a third share: the driver's process suites (about 550 s under either sanitizer) in a job of their own.
+- The share jobs' own times from this pull request's run are in the pull request.
+
+## D-285: A write answer whose echo does not match: ECHO_MISMATCH, handled as a broken answer and logged (#105, W3, DI 0.20)
 
 Date: 2026-12-13
 Phase / issue: 2, #105 (W3; the owner's ruling of 2026-12-13 on choice 2 of slice f, on the committee's recommendation; the lead's approval of this form)
@@ -7941,10 +8010,11 @@ Status: ruled by the product owner on 2026-12-13 (#105); the DI text implementin
 Context: a Modbus write's answer echoes the request's address and its value (functions 5, 6) or quantity (15, 16). The owner ruled what an answer whose echo differs becomes: the outcome is unknown, TIMEOUT `NO_RESPONSE` (which triggers read-back); the connection is closed abortively; the write is never sent again (7.3, as a write time-out); it counts as a broken answer; and each mismatch is logged at WARNING with the sent and echoed address, value and quantity, counted per device. A broken answer already had every effect but the record, and `decode`, a `SCADA_RT` function, cannot log, nor can `DecodeResult` carry six fields.
 
 Decision (`libscada-driver`: `protocol.h`, `exchange.h`, `channel_engine.h`, `channel_engine.cpp`, `channel_engine_orders.cpp`, `channel_engine_identity.cpp`, `event_log.cpp`, `write_outcome.cpp`):
-- **`DecodeResult::Kind::ECHO_MISMATCH`** (DI 2.2): a write's answer of the normal form whose echo differs. Right after `decode`, the engine records it and then makes it `BROKEN`, so that everything after it is the broken answer's path, unchanged: `write_outcome`'s TIMEOUT `NO_RESPONSE`, `after_write`'s abortive close inside the write span (`CloseReason::BROKEN`), the channel's `broken` count and the device's failure count, no retry. On a read it is a protocol's error: `BROKEN`, with no record. `count_answer` and `write_outcome` list it beside `BROKEN`.
+- **`DecodeResult::Kind::ECHO_MISMATCH`** (DI 2.2): a write's answer of the normal form whose echo differs. Right after `decode`, the engine records it and then makes it `BROKEN`, so that everything after it is the broken answer's path, unchanged: `write_outcome`'s TIMEOUT `NO_RESPONSE`, `after_write`'s abortive close inside the write span (`CloseReason::BROKEN`), the channel's `broken` count and the device's failure count, no retry. "Never sent again" has the exception a write time-out has: the fail-safe repeat of 8.13.4 (the lead's ruling on the SCADA review of PR 396).
+- **"Counted per device"** is the record's per-device COUNT and the existing broken-answer counters (the lead's ruling on the SCADA review): no readable per-device mismatch counter, which would be a new interface item nobody asked for. On a read it is a protocol's error: `BROKEN`, with no record. `count_answer` and `write_outcome` list it beside `BROKEN`.
 - **`DeviceState::echo`** (`WriteEcho`): six `uint32` fields, the first unit's address, the value of one unit and the units, sent and echoed. `decode` fills them before it returns `ECHO_MISMATCH`; no allocation, so `decode` stays `SCADA_RT`. `DeviceState` is the framework's per-device object (2.2), written only by the channel's worker.
 - **`DeviceEvent::ECHO_MISMATCH`** (`DEVICE_EVENTS` 10): `note_echo_mismatch` counts it and keeps the latest fields in `EventRecord::echo`. The worker takes it as every device event, and the log writes **`driver-write-echo-mismatch`**, WARNING, with CHANNEL, DEVICE, SENT and ECHO ("address A value V quantity Q" each) and COUNT. SENT and ECHO are one field each, not six: a record holds at most `LOG_MAX_FIELDS` (8). COUNT is the device's mismatches the record stands for, as every device record counts; a summary of the rate limit (11.3) gives the count only.
 - **No new tag.** 11.2 puts counts per code in the log, and the device's `errors` and the channel's broken count already count the answer.
 - **The test protocol** compares a write's echoed count in `decode`, as a protocol compares its echo, not in `frame_state`: an OK with another count is `ECHO_MISMATCH`. The loopback bus answers `WriteAnswer::ECHO_OTHER` with the count plus 1.
 
-Consequences: unit tests `EngineOrders.AnEchoMismatchIsExactlyABrokenWriteAnswerWithItsRecord` (the same answer, abortive closes, broken count, writes and connects as a garbage answer, and the record's fields and count), `EngineOrders.AWriteIsNeverRetriedWhateverItsEnd` (with `ECHO_OTHER`), `Logged.AWriteEchoMismatchNamesWhatWasSentAndEchoed` (the record, and a summary without details). Mutants: the mismatch accepted as `WRITE_OK` fails both engine tests; the mismatch left as `ECHO_MISMATCH` (not made `BROKEN`) fails the first (no close, not counted broken). The Modbus protocol returns `ECHO_MISMATCH` from slice f-2 (D-257), and its process test uses the simulator's `echo_other` fault.
+Consequences: unit tests `EngineOrders.AnEchoMismatchIsExactlyABrokenWriteAnswerWithItsRecord` (the same answer, abortive closes, broken count, writes and connects as a garbage answer, and the record's fields and count), `EngineOrders.AWriteIsNeverRetriedWhateverItsEnd` (with `ECHO_OTHER`), `Logged.AWriteEchoMismatchNamesWhatWasSentAndEchoed` (the record, and a summary without details). `ChannelEngine.AReadDecodedAsAnEchoMismatchIsABrokenAnswerWithNoRecord` (the C++ review of PR 396: a read the test protocol decodes `ECHO_MISMATCH`, the loopback's `Fault::ECHO_MISMATCH`, has the same broken count, closes, reconnects, losses, errors, state and quality as a garbage frame, and no record). Mutants: the mismatch accepted as `WRITE_OK` fails both write tests; the mismatch left as `ECHO_MISMATCH` (not made `BROKEN`) fails the first (no close, not counted broken); the read path's conversion removed fails the read test (no broken count, no close). The Modbus protocol returns `ECHO_MISMATCH` from slice f-2 (D-257), and its process test uses the simulator's `echo_other` fault.

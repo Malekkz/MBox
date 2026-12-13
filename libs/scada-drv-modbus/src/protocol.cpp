@@ -336,7 +336,7 @@ SCADA_RT ExpectedAnswer expected_write(
     return expected_answer(write);
 }
 
-// What a write of `expected` sent and its answer `answer` echoed (DI 0.21,
+// What a write of `expected` sent and its answer `answer` echoed (DI 0.20,
 // D-285): the address, the value of 5 and 6 (0 for 15 and 16, which echo
 // none) and the units (1 for 5 and 6, the quantity echoed for 15 and 16).
 SCADA_RT driver::WriteEcho echo_of(const ExpectedAnswer& expected,

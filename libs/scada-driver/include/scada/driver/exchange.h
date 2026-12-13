@@ -68,7 +68,7 @@ struct Attempt {
 };
 
 // What a write sent and what its answer echoed, for the record of an
-// echo that does not match (DecodeResult::Kind::ECHO_MISMATCH; DI 0.21,
+// echo that does not match (DecodeResult::Kind::ECHO_MISMATCH; DI 0.20,
 // D-285): the first unit's address, the value (one unit) and the units.
 struct WriteEcho {
     std::uint32_t sent_address = 0;

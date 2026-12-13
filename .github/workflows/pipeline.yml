@@ -403,8 +403,15 @@ jobs:
       - name: Every unit linted exactly once
         run: python3 tools/check/lint_shares.py verify "${RUNNER_TEMP}"/tidy-records/tidy-share-*.json
 
-  sanitizers:
-    name: ${{ needs.events.outputs.prefix }}sanitizers (${{ matrix.preset }})
+  # The sanitizer builds in two shares each (decision D-284): the test
+  # presets `<preset>-integration` and `<preset>-unit` run the tests labelled
+  # `integration` and every other test of `<preset>`, by the same label
+  # taken in and left out, so that no new test can fall between them. Before
+  # the tests, each job checks that the two shares together hold every test
+  # of `<preset>`. Each share builds the whole preset; the tests still run
+  # one at a time. The job `sanitizers` sums them up.
+  sanitizers-share:
+    name: ${{ needs.events.outputs.prefix }}sanitizers (${{ matrix.preset }}, ${{ matrix.share }})
     needs: events
     if: needs.events.outputs.run == 'true'
     runs-on: ubuntu-24.04
@@ -415,6 +422,7 @@ jobs:
       fail-fast: false
       matrix:
         preset: [asan-ubsan, tsan]
+        share: [integration, unit]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -424,8 +432,39 @@ jobs:
         run: |
           cmake --preset ${{ matrix.preset }}
           cmake --build --preset ${{ matrix.preset }}
-      - name: Test
-        run: ctest --preset ${{ matrix.preset }}
+      - name: Every test in exactly one share
+        env:
+          PRESET: ${{ matrix.preset }}
+        run: |
+          count() { ctest --preset "$1" -N | grep -c '^ *Test *#' || true; }
+          whole=$(count "${PRESET}")
+          integration=$(count "${PRESET}-integration")
+          unit=$(count "${PRESET}-unit")
+          echo "${PRESET}: ${whole} tests; integration ${integration}, unit ${unit}"
+          test "${integration}" -gt 0
+          test "${unit}" -gt 0
+          test $((integration + unit)) -eq "${whole}"
+      - name: Test (${{ matrix.share }} share)
+        run: ctest --preset ${{ matrix.preset }}-${{ matrix.share }} --no-tests=error
+
+  sanitizers:
+    name: ${{ needs.events.outputs.prefix }}sanitizers
+    needs: [events, sanitizers-share]
+    # As `perf`: always, so that a failed, cancelled or skipped share fails
+    # this job, except when the whole run was cancelled (#354, D-273).
+    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every sanitizer share passed
+        env:
+          EVENTS_RESULT: ${{ needs.events.result }}
+          SHARES_RESULT: ${{ needs.sanitizers-share.result }}
+        run: |
+          echo "events: ${EVENTS_RESULT}"
+          echo "sanitizer shares: ${SHARES_RESULT}"
+          test "${EVENTS_RESULT}" = success
+          test "${SHARES_RESULT}" = success
 
   fuzz:
     name: ${{ needs.events.outputs.prefix }}fuzz

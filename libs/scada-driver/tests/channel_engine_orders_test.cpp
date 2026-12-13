@@ -1351,7 +1351,7 @@ AfterWrite after_write_answered(WriteAnswer how) {
 }
 
 TEST(EngineOrders, AnEchoMismatchIsExactlyABrokenWriteAnswerWithItsRecord) {
-    // DI 0.21, D-285 (the owner's ruling on #105): TIMEOUT NO_RESPONSE, an
+    // DI 0.20, D-285 (the owner's ruling on #105): TIMEOUT NO_RESPONSE, an
     // abortive close, counted broken, never sent again, as a broken
     // answer; and the record of what was sent and echoed.
     const AfterWrite broken = after_write_answered(WriteAnswer::GARBAGE);

@@ -418,6 +418,8 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
             return DecodeResult{.kind = Kind::UNREACHABLE};
         case AnswerStatus::TARGET_SILENT:
             return DecodeResult{.kind = Kind::TARGET_SILENT};
+        case AnswerStatus::ECHO_MISMATCH:
+            return DecodeResult{.kind = Kind::ECHO_MISMATCH};
         case AnswerStatus::REFUSED:
         default:
             return DecodeResult{.kind = Kind::BROKEN};
