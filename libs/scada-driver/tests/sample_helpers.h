@@ -20,10 +20,12 @@ inline ProcessedSample processed(const PointRules& rules, PointState& state,
     return out;
 }
 
-// A point state prepared and reset as the framework does at attach.
-inline PointState fresh_state(const PointRules& rules) {
+// A point state prepared and reset as the framework does at attach. A
+// STRING point keeps its text in `room`, which must outlive the state.
+inline PointState fresh_state(const PointRules& rules,
+                              std::span<char> room = {}) {
     PointState state;
-    init_point_state(state, rules.tag_type);
+    init_point_state(state, rules.tag_type, room);
     reset_point_state(state, rules.tag_type, 0);
     return state;
 }

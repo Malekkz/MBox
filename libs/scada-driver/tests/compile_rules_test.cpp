@@ -620,7 +620,8 @@ TEST(CompileRules, AHealthRuleReusesAQualityCompanionsSlot) {
                            .raw = raw_unsigned(first, WIDTH)},
             CompanionInput{.outcome = Outcome::VALUE,
                            .raw = raw_unsigned(second, WIDTH)}};
-        PointState state = test::fresh_state(*rules);
+        std::array<char, TAG_STRING_MAX_BYTES> room{};
+        PointState state = test::fresh_state(*rules, room);
         return test::processed(
                    *rules, state,
                    RawSample{.outcome = Outcome::VALUE,

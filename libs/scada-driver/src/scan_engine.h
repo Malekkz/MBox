@@ -416,6 +416,8 @@ private:
 
     const Hal* hal_;
     const Clock* clock_;
+    // The text rooms of the STRING points' states: one block (#400).
+    TextRooms text_rooms_;
     std::vector<Channel> channels_;
     // Sized once in create() and never resized: atomics cannot move.
     std::vector<Counters> counters_;

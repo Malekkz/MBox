@@ -593,6 +593,46 @@ TEST(EngineAllocation, TheReadNowPathAllocatesNothing) {
     }
 }
 
+// A channel of one device with `count` STRING points of one unit each.
+CompiledChannel strings(std::uint32_t count) {
+    CompiledChannel channel = make_channel(
+        {{.name = "d1", .unit_id = 1, .points = adjacent(0, count, 0)}},
+        ReadRules{.max_units = 4});
+    for (CompiledPoint& point : channel.devices[0].points) {
+        point.rules.tag_type = tag::TagType::STRING;
+        point.rules.raw_kind = RawKind::STRING;
+    }
+    return channel;
+}
+
+// Allocations made while an engine of `channel` is built; freed after.
+std::uint64_t building(const CompiledChannel& channel) {
+    StepClock clock;
+    FixedTransport transport{clock};
+    NullTags tags;
+    TestProtocol protocol;
+    const std::uint64_t before = allocations.load();
+    armed.store(true);
+    auto engine = std::make_unique<ChannelEngine>(channel, protocol, transport,
+                                                  clock, tags);
+    armed.store(false);
+    const std::uint64_t counted = allocations.load() - before;
+    EXPECT_TRUE(engine->status().ok());
+    engine.reset();
+    return counted;
+}
+
+TEST(EngineAllocation, BuildingAnEngineTakesOneTextBlockForItsStrings) {
+    // #400: an engine's STRING points keep their text in rooms of one
+    // block (D-240), so building one takes as many allocations for 400
+    // such points as for 4; one malloc a point left the heap holes that
+    // moved the one-arena gate.
+    const std::uint64_t few = building(strings(4));
+    const std::uint64_t many = building(strings(400));
+    EXPECT_GT(few, 0U);
+    EXPECT_EQ(many, few);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers,misc-non-private-member-variables-in-classes)
 
 }  // namespace

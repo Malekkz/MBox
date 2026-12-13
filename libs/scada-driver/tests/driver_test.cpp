@@ -363,12 +363,13 @@ TEST(Driver, AStoredValueReadsBackAsTheTagValueItWasWrittenFrom) {
 }
 
 TEST(Driver, ASeededStringKeepsItsTextAndAnotherTypeIsIgnored) {
+    std::array<char, TAG_STRING_MAX_BYTES> room{};
     PointState state;
-    init_point_state(state, tag::TagType::STRING);
+    init_point_state(state, tag::TagType::STRING, room);
     reset_point_state(state, tag::TagType::STRING, 0);
     seed_point_state(state,
                      TagValue{.type = tag::TagType::STRING, .text = "kept"});
-    EXPECT_EQ(std::string_view(state.text.data(), state.text.size()), "kept");
+    EXPECT_EQ(state.text.view(), "kept");
     seed_point_state(state, int64_value(3));  // another type: ignored
     EXPECT_EQ(state.value.type, tag::TagType::STRING);
     EXPECT_EQ(state.quality, tag::Quality::BAD);  // the reset's quality stays

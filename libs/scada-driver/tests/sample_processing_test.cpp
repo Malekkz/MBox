@@ -98,7 +98,14 @@ bool has(std::uint16_t value, QualityFlag wanted) {
 class Point {
 public:
     explicit Point(PointRules point_rules)
-        : rules_(std::move(point_rules)), state_(test::fresh_state(rules_)) {}
+        : rules_(std::move(point_rules)),
+          state_(test::fresh_state(rules_, room_)) {}
+    // The state's text lives in room_, so a Point stays where it is built.
+    Point(const Point&) = delete;
+    Point& operator=(const Point&) = delete;
+    Point(Point&&) = delete;
+    Point& operator=(Point&&) = delete;
+    ~Point() = default;
 
     bool stale(std::int64_t now_mono_ns, ProcessedSample& out) {
         return check_stale(rules_, state_, now_mono_ns, out);
@@ -137,6 +144,7 @@ public:
 
 private:
     PointRules rules_;
+    std::array<char, TAG_STRING_MAX_BYTES> room_{};
     PointState state_;
 };
 
@@ -1878,6 +1886,48 @@ TEST(SampleProcessing, ASampleWithoutAValidValueGivesNoRuleValue) {
     Point marked(bad);
     EXPECT_FALSE(marked.value(-1, SECOND).rule_valid);
     EXPECT_TRUE(marked.value(4, 2 * SECOND).rule_valid);
+}
+
+// #400: a copied text lands in the target's own room, never the source's,
+// so a state carried from an engine about to be freed keeps its text.
+TEST(TextRoom, ACopyIsWrittenIntoItsOwnRoom) {
+    std::array<char, 8> first_room{};
+    std::array<char, 8> second_room{};
+    TextRoom first;
+    first.bind(first_room);
+    first.assign(std::string_view("abc"));
+    TextRoom second;
+    second.bind(second_room);
+    second = first;
+    first.assign(std::string_view("xyz"));
+    EXPECT_EQ(second.view(), "abc");
+    EXPECT_EQ(second.view().data(), second_room.data());
+    EXPECT_EQ(std::string_view(second_room.data(), 3), "abc");
+}
+
+TEST(TextRoom, AMoveTakesTheRoomAndATextIsCutToIt) {
+    std::array<char, 4> room{};
+    TextRoom first;
+    first.bind(room);
+    first.assign(std::string_view("abcdef"));
+    EXPECT_EQ(first.view(), "abcd");
+    TextRoom moved(std::move(first));
+    EXPECT_EQ(moved.view(), "abcd");
+    EXPECT_EQ(moved.view().data(), room.data());
+    EXPECT_EQ(first.capacity(), 0U);  // NOLINT(bugprone-use-after-move): emptied
+    TextRoom unbound;
+    unbound.assign(std::string_view("abc"));
+    EXPECT_TRUE(unbound.view().empty());
+}
+
+TEST(TextRooms, EachRoomIsItsOwnAndTheLastIsFollowedByNone) {
+    TextRooms rooms(2);
+    const std::span<char> first = rooms.take();
+    const std::span<char> second = rooms.take();
+    EXPECT_EQ(first.size(), TAG_STRING_MAX_BYTES);
+    EXPECT_EQ(second.size(), TAG_STRING_MAX_BYTES);
+    EXPECT_NE(second.data(), first.data());
+    EXPECT_TRUE(rooms.take().empty());
 }
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
