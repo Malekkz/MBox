@@ -46,6 +46,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -858,6 +859,40 @@ protected:
                                 : std::nullopt;
     }
 
+    // io.bin and the alive entry of io as they are on disk, for a failure
+    // message: which file the restore read, and what it held (#394).
+    [[nodiscard]] std::string io_files() const {
+        std::ostringstream text;
+        const scada::Fd directory(
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+            ::open(retain().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        std::string detail;
+        const scada::Result<scada::tag::RetainFile> file =
+            scada::tag::read_retain_file(directory.get(), "io.bin", ::geteuid(),
+                                         detail);
+        if (file.ok()) {
+            text << "io.bin final=" << file.value().final
+                 << " boottime=" << file.value().written_boottime_ns;
+            const scada::tag::RetainedValue* value =
+                scada::tag::find_retained(file.value(), "plant.count");
+            if (value != nullptr) {
+                text << " value=" << value->value
+                     << " adopted=" << value->adopted
+                     << " source_not_final=" << value->source_not_final;
+            }
+        } else {
+            text << "io.bin not read: " << detail;
+        }
+        const std::optional<scada::tag::AliveEntry> entry = io_entry();
+        if (entry.has_value()) {
+            text << "; alive io boottime=" << entry->stamp.written_boottime_ns
+                 << " tripped=" << entry->tripped;
+        } else {
+            text << "; no alive entry of io";
+        }
+        return text.str();
+    }
+
     // Waits until the alive file has an entry of io stamped later than
     // `after` (CLOCK_BOOTTIME), within WAIT_LIMIT.
     [[nodiscard]] bool io_stamped_after(std::int64_t after) const {
@@ -988,9 +1023,10 @@ TEST_F(AliveRestart, Conformance30AKilledTagdLeavesItsLastWrite) {
     static_cast<void>(kill(second->child));
     static_cast<void>(kill(*feeder));
     EXPECT_EQ(io_entry(), written);
+    const std::string files = io_files();
     const std::string out = restored_after_boot(AN_HOUR_NS);
-    EXPECT_TRUE(has(out, "quality=1 ")) << out;
-    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out;
+    EXPECT_TRUE(has(out, "quality=1 ")) << out << files;
+    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out << files;
 }
 
 // Without an alive file the age of the retain file decides: io.bin was
