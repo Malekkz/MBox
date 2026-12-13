@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        m2: ["on", "off"]
+        m2: ["on"]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -55,7 +55,7 @@ jobs:
               echo F; { echo "---- $1"; cat <<<"$out"; } >> fail.txt
             fi
           }
-          # Round 2: 1000 runs over 4 workers, with the rest of the retain
+          # Round 3, with the fix of D-287: 1000 runs over 4 workers, with the rest of the retain
           # tests as load for the whole time.
           touch seq.txt
           ( while [ ! -f done ]; do "$B" --gtest_filter="-$F" > /dev/null 2>&1; done ) &
