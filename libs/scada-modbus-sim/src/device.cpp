@@ -59,18 +59,18 @@ constexpr std::size_t ECHO_VALUE_AT = MBAP_BYTES + 3;
 constexpr unsigned BYTE_BITS = 8;
 constexpr unsigned BYTE_MASK = 0xFFU;
 
-// Adds one to the big-endian 16-bit field of `frame` at `at` (wrapping): an
+// Adds one to the big-endian 16-bit field of `frame` at `offset` (wrapping): an
 // echo of another address, value or quantity than the request's.
-void raise_echo_field(std::vector<std::byte>& frame, std::size_t at) {
-    if (frame.size() < at + 2) {
+void raise_echo_field(std::vector<std::byte>& frame, std::size_t offset) {
+    if (frame.size() < offset + 2) {
         return;
     }
     const auto field = static_cast<std::uint16_t>(
-        (std::to_integer<unsigned>(frame[at]) << BYTE_BITS) |
-        std::to_integer<unsigned>(frame[at + 1]));
+        (std::to_integer<unsigned>(frame[offset]) << BYTE_BITS) |
+        std::to_integer<unsigned>(frame[offset + 1]));
     const auto raised = static_cast<std::uint16_t>(field + 1U);
-    frame[at] = static_cast<std::byte>(raised >> BYTE_BITS);
-    frame[at + 1] = static_cast<std::byte>(raised & BYTE_MASK);
+    frame[offset] = static_cast<std::byte>(raised >> BYTE_BITS);
+    frame[offset + 1] = static_cast<std::byte>(raised & BYTE_MASK);
 }
 
 // The table a write function writes: coils for 5 and 15, holding

@@ -196,6 +196,83 @@ TEST_F(ModbusProcess, ASelectAndOperateOfAModbusOutputIsWrittenOnTheWire) {
     EXPECT_TRUE(wrote_once(sim_out(), sim("writes gw 1 holding 2")));
 }
 
+// `result` is TIMEOUT NO_RESPONSE (DI 8.8: 40 in the upper half).
+::testing::AssertionResult no_response(
+    const std::optional<scada_write_result>& result) {
+    constexpr std::int32_t NO_RESPONSE = 40 << 16;
+    if (!result.has_value()) {
+        return ::testing::AssertionFailure() << "no result";
+    }
+    if (result->status != SCADA_RESULT_TIMEOUT ||
+        result->protocol_error != NO_RESPONSE) {
+        return ::testing::AssertionFailure()
+               << "status " << int{result->status} << ", protocol_error "
+               << result->protocol_error;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The OPERATE of `value` on `target` after its SELECT, answered OK; the
+// OPERATE's result, or nothing (with a failure) when the SELECT failed.
+std::optional<scada_write_result> operate_selected(Requester& requester,
+                                                   std::uint32_t target,
+                                                   std::uint64_t value) {
+    std::uint64_t selection = 0;
+    if (const ::testing::AssertionResult selected = answered_ok(
+            post_and_answer(requester,
+                            request_of(target, SCADA_OP_SELECT, value)),
+            selection);
+        !selected) {
+        ADD_FAILURE() << selected.message() << " (SELECT)";
+        return std::nullopt;
+    }
+    scada_write_request operate = request_of(target, SCADA_OP_OPERATE, value);
+    operate.select_request_id = selection;
+    return post_and_answer(requester, operate);
+}
+
+// `result` is TIMEOUT NO_RESPONSE, and the driver logged the echo mismatch
+// of a write of LEVEL to holding register 2 echoed as register 3, and
+// closed the connection for a broken answer.
+::testing::AssertionResult no_response_and_logged(
+    const std::optional<scada_write_result>& result, ChildProcess& driver) {
+    if (const ::testing::AssertionResult timed_out = no_response(result);
+        !timed_out) {
+        return timed_out;
+    }
+    if (const ::testing::AssertionResult logged = logs(
+            driver, R"(MESSAGE_ID="driver-write-echo-mismatch" CHANNEL="c1" )"
+                    R"(DEVICE="d1" SENT="address 2 value 77 quantity 1" )"
+                    R"(ECHO="address 3 value 77 quantity 1" COUNT="1")");
+        !logged) {
+        return logged;
+    }
+    return logs(driver, R"(MESSAGE_ID="driver-connection-closed" )"
+                        R"(CHANNEL="c1" REASON="broken answer")");
+}
+
+// The owner's ruling on an echo that does not match (D-257, D-285): the
+// simulator applies the write and echoes another address. The OPERATE is
+// TIMEOUT NO_RESPONSE, the mismatch is logged with what was sent and
+// echoed, the connection is closed, and the write is never sent again.
+TEST_F(ModbusProcess, AWriteEchoOfAnotherAddressIsNoResponseAndLogged) {
+    std::unique_ptr<Requester> requester = prepare_held_tree();
+    ASSERT_NE(requester, nullptr);
+    std::optional<ChildProcess> driver =
+        start_driver({"--store", store().string()});
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    observe();
+    EXPECT_TRUE(reads_the_simulator());
+    ASSERT_EQ(sim("fault gw 1 echo_address function 6"), "ok");
+    EXPECT_TRUE(no_response_and_logged(
+        operate_selected(*requester, requester->handle("d1.level"), LEVEL),
+        *driver));
+    EXPECT_TRUE(stops_cleanly(*driver));
+    EXPECT_TRUE(wrote_once(sim_out(), sim("writes gw 1 holding 2")));
+}
+
 // Channels c1 and c2, tcp at `ports` (two), each with device d<n> of unit 1
 // and its point p on holding register 1.
 std::string two_channel_tree(const std::vector<std::uint16_t>& ports) {

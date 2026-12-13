@@ -103,12 +103,15 @@ public:
     }
 
     DecodeResult decode(std::span<const std::byte> frame) {
-        driver::DeviceState state;
+        state_ = driver::DeviceState{};
         std::array<driver::DeliveredSample, 1> storage{};
         driver::SampleSink sink{storage, {}};
-        return protocol_.decode(*device_, state, request_, attempt_, frame,
+        return protocol_.decode(*device_, state_, request_, attempt_, frame,
                                 sink);
     }
+
+    // The device state the last decode left.
+    [[nodiscard]] const driver::DeviceState& state() const { return state_; }
 
     // The normal answer: the first 12 bytes of the request echoed, the
     // length 6.
@@ -137,6 +140,7 @@ private:
     driver::ChannelState channel_;
     Request request_;
     driver::Attempt attempt_;
+    driver::DeviceState state_;
     std::array<std::byte, MAX_TCP_FRAME_BYTES> tx_bytes_{};
     driver::TxBuffer tx_{.bytes = tx_bytes_};
 };
@@ -431,6 +435,54 @@ TEST(DecodeWrite, EachExceptionCodeIsTheOutcomeOfAnnexA) {
              {0x80, refused, Reason::DEVICE_FAULT}}) {
         EXPECT_TRUE(decodes_to(exchange, row));
     }
+}
+
+// The owner's ruling (D-257, D-285): an echo of another address or value
+// is ECHO_MISMATCH, with what was sent and echoed for the record.
+TEST(DecodeWrite, AnEchoOfAnotherAddressOrValueIsAMismatchWithItsFields) {
+    const Compiled compiled =
+        compile_ok(with_outputs(point("sp", "table: holding, register: 100"),
+                                output("o", "setpoint", "sp")));
+    const driver::CompiledDevice* device = device_of(compiled);
+    ASSERT_NE(device, nullptr);
+    WriteExchange exchange(*device);
+    ASSERT_EQ(exchange.send(device->outputs[0].value, 5).kind,
+              EncodeResult::Kind::OK);
+    std::vector<std::byte> other_address = exchange.echo();
+    other_address[9] = std::byte{101};
+    EXPECT_EQ(exchange.test(other_address).kind, FrameState::Kind::COMPLETE);
+    EXPECT_EQ(exchange.decode(other_address).kind,
+              DecodeResult::Kind::ECHO_MISMATCH);
+    const driver::WriteEcho& echo = exchange.state().echo;
+    EXPECT_EQ(echo.sent_address, 100U);
+    EXPECT_EQ(echo.echo_address, 101U);
+    EXPECT_EQ(echo.sent_value, 5U);
+    EXPECT_EQ(echo.echo_value, 5U);
+    EXPECT_EQ(echo.sent_quantity, 1U);
+    EXPECT_EQ(echo.echo_quantity, 1U);
+    std::vector<std::byte> other_value = exchange.echo();
+    other_value[11] = std::byte{6};
+    EXPECT_EQ(exchange.decode(other_value).kind,
+              DecodeResult::Kind::ECHO_MISMATCH);
+    EXPECT_EQ(exchange.state().echo.echo_value, 6U);
+}
+
+// Function 16 echoes its quantity: another is a mismatch of the units.
+TEST(DecodeWrite, AnEchoOfAnotherQuantityIsAMismatch) {
+    const Compiled compiled = compile_ok(
+        with_outputs(point("sp", "table: holding, register: 100, type: int32"),
+                     output("o", "setpoint", "sp")));
+    const driver::CompiledDevice* device = device_of(compiled);
+    ASSERT_NE(device, nullptr);
+    WriteExchange exchange(*device);
+    ASSERT_EQ(exchange.send(device->outputs[0].value, 5).kind,
+              EncodeResult::Kind::OK);
+    std::vector<std::byte> one = exchange.echo();
+    one[11] = std::byte{1};
+    EXPECT_EQ(exchange.decode(one).kind, DecodeResult::Kind::ECHO_MISMATCH);
+    EXPECT_EQ(exchange.state().echo.sent_quantity, 2U);
+    EXPECT_EQ(exchange.state().echo.echo_quantity, 1U);
+    EXPECT_EQ(exchange.state().echo.sent_value, 0U);
 }
 
 TEST(DecodeWrite, AnAnswerToAnEarlierWriteIsStale) {

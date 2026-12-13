@@ -227,6 +227,10 @@ struct WriteAnswer {
     };
     Kind kind = Kind::BROKEN;
     std::uint8_t exception = 0;
+    // ACCEPTED and MISMATCH: the address echoed, and the value (5, 6) or
+    // quantity (15, 16) echoed.
+    std::uint16_t echo_address = 0;
+    std::uint16_t echo_field = 0;
 };
 
 // Parses `frame`, which must be exactly one frame, as the answer to the

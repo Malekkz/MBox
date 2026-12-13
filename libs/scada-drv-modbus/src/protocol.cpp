@@ -336,8 +336,28 @@ SCADA_RT ExpectedAnswer expected_write(
     return expected_answer(write);
 }
 
-// The decode result of the answer to a write.
+// What a write of `expected` sent and its answer `answer` echoed (DI 0.21,
+// D-285): the address, the value of 5 and 6 (0 for 15 and 16, which echo
+// none) and the units (1 for 5 and 6, the quantity echoed for 15 and 16).
+SCADA_RT driver::WriteEcho echo_of(const ExpectedAnswer& expected,
+                                   const WriteAnswer& answer) noexcept {
+    const bool many =
+        expected.function == static_cast<std::uint8_t>(Function::WRITE_COILS) ||
+        expected.function ==
+            static_cast<std::uint8_t>(Function::WRITE_REGISTERS);
+    return driver::WriteEcho{.sent_address = expected.echo_address,
+                             .sent_value = many ? 0U : expected.echo_value,
+                             .sent_quantity = many ? expected.echo_value : 1U,
+                             .echo_address = answer.echo_address,
+                             .echo_value = many ? 0U : answer.echo_field,
+                             .echo_quantity = many ? answer.echo_field : 1U};
+}
+
+// The decode result of the answer to a write. An echo that does not match
+// is ECHO_MISMATCH, its fields in `state` (the owner's ruling, D-257,
+// D-285): the framework treats it as a broken answer and logs it.
 SCADA_RT DecodeResult decode_write(const ExpectedAnswer& expected,
+                                   driver::DeviceState& state,
                                    std::span<const std::byte> frame) noexcept {
     const WriteAnswer answer = parse_write_answer(expected, frame);
     switch (answer.kind) {
@@ -345,10 +365,9 @@ SCADA_RT DecodeResult decode_write(const ExpectedAnswer& expected,
             return DecodeResult{.kind = DecodeResult::Kind::WRITE_OK};
         case WriteAnswer::Kind::EXCEPTION:
             return write_exception(answer.exception);
-        // PENDING the owner's ruling on choice 2 (#105, slice f): a
-        // mismatched echo is a broken answer here, which is the proposal;
-        // not to be pushed before the ruling.
         case WriteAnswer::Kind::MISMATCH:
+            state.echo = echo_of(expected, answer);
+            return DecodeResult{.kind = DecodeResult::Kind::ECHO_MISMATCH};
         case WriteAnswer::Kind::BROKEN:
             break;
     }
@@ -1100,14 +1119,14 @@ FrameState ModbusProtocol::frame_state(
 }
 
 DecodeResult ModbusProtocol::decode(const driver::CompiledDevice& device,
-                                    driver::DeviceState& /*state*/,
+                                    driver::DeviceState& state,
                                     const Request& request,
                                     const driver::Attempt& attempt,
                                     std::span<const std::byte> frame,
                                     driver::SampleSink& out) const noexcept {
     if (request.kind == Request::Kind::WRITE &&
         attempt.framing == driver::Framing::STREAM) {
-        return decode_write(expected_write(request, attempt), frame);
+        return decode_write(expected_write(request, attempt), state, frame);
     }
     if (request.kind != Request::Kind::READ ||
         attempt.framing != driver::Framing::STREAM) {

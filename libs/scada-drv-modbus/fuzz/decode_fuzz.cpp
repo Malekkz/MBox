@@ -233,7 +233,8 @@ bool write_result(driver::DecodeResult::Kind kind) {
     using Kind = driver::DecodeResult::Kind;
     return kind == Kind::WRITE_OK || kind == Kind::REFUSED ||
            kind == Kind::BUSY || kind == Kind::UNREACHABLE ||
-           kind == Kind::TARGET_SILENT || kind == Kind::BROKEN;
+           kind == Kind::TARGET_SILENT || kind == Kind::BROKEN ||
+           kind == Kind::ECHO_MISMATCH;
 }
 
 void check(const driver::CompiledDevice& device, const driver::Request& request,

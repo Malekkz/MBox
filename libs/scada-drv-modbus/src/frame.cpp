@@ -318,13 +318,19 @@ WriteAnswer parse_write_answer(const ExpectedAnswer& expected,
     }
     if (get8(frame, FUNCTION_AT) != expected.function) {
         return WriteAnswer{.kind = WriteAnswer::Kind::EXCEPTION,
-                           .exception = get8(frame, EXCEPTION_CODE_AT)};
+                           .exception = get8(frame, EXCEPTION_CODE_AT),
+                           .echo_address = 0,
+                           .echo_field = 0};
     }
-    if (get16(frame, ADDRESS_AT) != expected.echo_address ||
-        get16(frame, VALUE_AT) != expected.echo_value) {
-        return WriteAnswer{.kind = WriteAnswer::Kind::MISMATCH, .exception = 0};
-    }
-    return WriteAnswer{.kind = WriteAnswer::Kind::ACCEPTED, .exception = 0};
+    const std::uint16_t address = get16(frame, ADDRESS_AT);
+    const std::uint16_t field = get16(frame, VALUE_AT);
+    const bool same =
+        address == expected.echo_address && field == expected.echo_value;
+    return WriteAnswer{.kind = same ? WriteAnswer::Kind::ACCEPTED
+                                    : WriteAnswer::Kind::MISMATCH,
+                       .exception = 0,
+                       .echo_address = address,
+                       .echo_field = field};
 }
 
 std::uint16_t register_at(std::span<const std::byte> data,
