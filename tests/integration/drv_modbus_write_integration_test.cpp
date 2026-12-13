@@ -39,11 +39,22 @@ constexpr std::uint64_t QUEUED = 55;
 // A write that times out within half a second.
 constexpr std::string_view WRITE_TIMES_OUT = "        write_timeout: 500ms\n";
 
+// What a test adds to the tree of two_outputs(): to each device, to d1's
+// point level, and to out1.
+struct Keys {
+    // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
+    std::string_view device{};
+    // NOLINTNEXTLINE(readability-redundant-member-init): as above
+    std::string_view level{};
+    // NOLINTNEXTLINE(readability-redundant-member-init): as above
+    std::string_view out1{};
+};
+
 // Channel c1 at `port`, reconnecting within 100 to 400 ms: devices d1
-// (unit 1) and d2 (unit 2), each `device_keys`, each with p (holding 1)
-// and level (holding 2, written), and the direct setpoints out1 on
-// d1.level and out2 on d2.level.
-std::string two_outputs(std::uint16_t port, std::string_view device_keys) {
+// (unit 1) and d2 (unit 2), each with p (holding 1) and level (holding 2,
+// written), and the direct setpoints out1 on d1.level and out2 on
+// d2.level; `keys` added.
+std::string two_outputs(std::uint16_t port, const Keys& keys) {
     std::string text =
         "channels:\n"
         "  - protocol: modbus\n"
@@ -52,19 +63,23 @@ std::string two_outputs(std::uint16_t port, std::string_view device_keys) {
         std::to_string(port) +
         ", reconnect: { min: 100ms, max: 400ms } }\n"
         "    devices:\n";
-    for (const char* unit : {"1", "2"}) {
-        text += std::string("      - name: d") + unit +
-                "\n        unit_id: " + unit + "\n" + std::string(device_keys) +
+    for (const std::string unit : {"1", "2"}) {
+        text += "      - name: d" + unit + "\n        unit_id: " + unit + "\n" +
+                std::string(keys.device) +
                 "        points:\n"
                 "          - { name: p, address: { table: holding, "
                 "register: 1, type: uint16 } }\n"
-                "          - { name: level, access: rw, storage: volatile, "
-                "address: { table: holding, register: 2, type: uint16 } }\n";
+                "          - { name: level, access: rw, storage: volatile" +
+                (unit == "1" ? std::string(keys.level) : std::string()) +
+                ", address: { table: holding, register: 2, type: uint16 } "
+                "}\n";
     }
     text +=
         "outputs:\n"
         "  - { name: out1, area: a, safe_state: { value: 0 }, kind: "
-        "setpoint, target: d1.level, no_feedback: true }\n"
+        "setpoint, target: d1.level, no_feedback: true" +
+        std::string(keys.out1) +
+        " }\n"
         "  - { name: out2, area: a, safe_state: { value: 0 }, kind: "
         "setpoint, target: d2.level, no_feedback: true }\n";
     return text;
@@ -157,11 +172,12 @@ int write_connection(const std::string& out, int unit) {
 
 class ModbusWrites : public ModbusProcess {
 protected:
-    // The tree two_outputs() with `device_keys` active against the
+    // The tree two_outputs() with `device_keys`, and `more`'s keys of
+    // d1.level and out1, active against the
     // simulator (unit 2's register 1 UNIT_2_VALUE), out1 and out2 MANUAL,
     // the driver started, and d1.p and d2.p read GOOD. False (with a
     // failure) when any of it did not happen.
-    bool start_writing(std::string_view device_keys) {
+    bool start_writing(std::string_view device_keys, const Keys& more = {}) {
         with_requester(
             {.sources = {"cmd"},
              .tags = {{"out1.mode", "int64"}, {"out2.mode", "int64"}}});
@@ -174,7 +190,10 @@ protected:
             ADD_FAILURE() << "no simulator";
             return false;
         }
-        activate(two_outputs(ports.front(), device_keys), {"cmd"});
+        activate(two_outputs(ports.front(), Keys{.device = device_keys,
+                                                 .level = more.level,
+                                                 .out1 = more.out1}),
+                 {"cmd"});
         requester_ = Requester::attach(base().string(), {"cmd"}, "modbus");
         if (requester_ == nullptr ||
             !requester_->write_int("out1.mode", MANUAL) ||
@@ -385,6 +404,153 @@ TEST_F(ModbusWrites, AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection) {
     EXPECT_FALSE(read_again_on_a_second_connection(before_the_stop, 1));
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 2U) << sim_out();
+}
+
+// The command path with Modbus outputs (driver interface 15: 21, 22, 23
+// and 27; #105, slice f-3b): what the driver refuses never reaches the
+// simulator.
+class ModbusCommands : public ModbusWrites {
+protected:
+    // Sets out1's mode tag to `mode` (1 AUTO, 2 MANUAL, 3 REMOTE).
+    bool mode(std::int64_t value) {
+        return requester().write_int("out1.mode", value);
+    }
+
+    // The result of `operation` of `value` on `target` from `source`.
+    std::optional<scada_write_result> post(
+        const std::string& target, std::uint8_t operation, std::uint64_t value,
+        std::uint8_t source = SCADA_SOURCE_OPERATOR,
+        std::uint64_t selection = 0) {
+        scada_write_request request =
+            request_of(requester().handle(target), operation, value);
+        request.source = source;
+        request.user_id = source == SCADA_SOURCE_OPERATOR ? 1 : 0;
+        request.select_request_id = selection;
+        return post_and_answer(requester(), request);
+    }
+};
+
+// Reasons of DI 9.4.
+constexpr std::int32_t UNKNOWN_TARGET = 10;
+constexpr std::int32_t WRONG_CONTROL_MODEL = 11;
+constexpr std::int32_t INVALID_VALUE = 12;
+constexpr std::int32_t NOT_SELECTED = 13;
+constexpr std::int32_t ALREADY_SELECTED = 14;
+constexpr std::int32_t SELECTION_MISMATCH = 15;
+constexpr std::int32_t RATE_LIMITED = 18;
+constexpr std::int32_t EXPIRED_BEFORE_SEND = 50;
+// The mode tag's coding (DI 8.2, check 5).
+constexpr std::int64_t AUTO = 1;
+constexpr std::int64_t REMOTE = 3;
+// A value outside uint16, the raw type of d1.level.
+constexpr std::uint64_t PAST_UINT16 = 70'000;
+
+// Test 21 (8.2): a request that fails a check of the driver is answered
+// with its status and reason, and the simulator sees no write: check 2 (a
+// point with no output), 3 (a SELECT on a direct output), 4 (a value past
+// the raw type) and 5 (OPERATOR in AUTO; AUTO in MANUAL).
+TEST_F(ModbusCommands, EachCheckRefusesWithItsReasonAndTheDeviceSeesNothing) {
+    ASSERT_TRUE(start_writing({}));
+    EXPECT_TRUE(ended(post("d1.p", SCADA_OP_DIRECT, WRITTEN),
+                      SCADA_RESULT_REJECTED, UNKNOWN_TARGET));
+    EXPECT_TRUE(ended(post("d1.level", SCADA_OP_SELECT, WRITTEN),
+                      SCADA_RESULT_REJECTED, WRONG_CONTROL_MODEL));
+    EXPECT_TRUE(ended(post("d1.level", SCADA_OP_DIRECT, PAST_UINT16),
+                      SCADA_RESULT_REJECTED, INVALID_VALUE));
+    ASSERT_TRUE(mode(AUTO));
+    EXPECT_TRUE(ended(post("d1.level", SCADA_OP_DIRECT, WRITTEN),
+                      SCADA_RESULT_NOT_AUTHORISED, 0));
+    ASSERT_TRUE(mode(MANUAL));
+    EXPECT_TRUE(
+        ended(post("d1.level", SCADA_OP_DIRECT, WRITTEN, SCADA_SOURCE_AUTO),
+              SCADA_RESULT_NOT_AUTHORISED, 0));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 0U) << sim_out();
+}
+
+// Test 22 (8.6) on an sbo Modbus output: a second SELECT is
+// ALREADY_SELECTED; a change of the mode tag ends the selection, whose
+// OPERATE is then NOT_SELECTED; a new SELECT and its OPERATE write once;
+// an OPERATE of another value than its SELECT's is SELECTION_MISMATCH.
+// Only the one OPERATE reached the simulator.
+TEST_F(ModbusCommands, SelectionsFollowTheirRulesAndOnlyAnOperateWrites) {
+    ASSERT_TRUE(start_writing({}, {.out1 = ", sbo: true"}));
+    std::uint64_t first = 0;
+    ASSERT_TRUE(answered_ok(post("d1.level", SCADA_OP_SELECT, WRITTEN), first));
+    EXPECT_TRUE(ended(post("d1.level", SCADA_OP_SELECT, WRITTEN),
+                      SCADA_RESULT_REJECTED, ALREADY_SELECTED));
+    ASSERT_TRUE(mode(REMOTE));
+    ASSERT_TRUE(mode(MANUAL));
+    EXPECT_TRUE(ended(post("d1.level", SCADA_OP_OPERATE, WRITTEN,
+                           SCADA_SOURCE_OPERATOR, first),
+                      SCADA_RESULT_REJECTED, NOT_SELECTED));
+    std::uint64_t second = 0;
+    ASSERT_TRUE(
+        answered_ok(post("d1.level", SCADA_OP_SELECT, WRITTEN), second));
+    std::uint64_t operated = 0;
+    EXPECT_TRUE(answered_ok(post("d1.level", SCADA_OP_OPERATE, WRITTEN,
+                                 SCADA_SOURCE_OPERATOR, second),
+                            operated));
+    std::uint64_t third = 0;
+    ASSERT_TRUE(answered_ok(post("d1.level", SCADA_OP_SELECT, QUEUED), third));
+    EXPECT_TRUE(ended(post("d1.level", SCADA_OP_OPERATE, WRITTEN,
+                           SCADA_SOURCE_OPERATOR, third),
+                      SCADA_RESULT_REJECTED, SELECTION_MISMATCH));
+    EXPECT_TRUE(reads("d1.level", static_cast<std::int64_t>(WRITTEN)));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+}
+
+// Test 23 (8.7, check 11): d1's write is answered 1.5 s late; d2's order,
+// posted behind it with a lifetime of 500 ms, expires in the worker's
+// queue: EXPIRED EXPIRED_BEFORE_SEND, and never sent.
+TEST_F(ModbusCommands, AnOrderExpiringInTheQueueIsExpiredAndNotSent) {
+    constexpr std::chrono::milliseconds SHORT_LIFETIME{500};
+    ASSERT_TRUE(start_writing("        write_timeout: 3s\n"));
+    ASSERT_EQ(sim("fault gw 1 delay 1500 function 6"), "ok");
+    ASSERT_EQ(requester().post(0, request_of(requester().handle("d1.level"),
+                                             SCADA_OP_DIRECT, WRITTEN)),
+              SCADA_OK);
+    ASSERT_TRUE(sim_says([](std::string_view out) {
+        return write_requests(std::string(out)) == 1U;
+    })) << sim_out();
+    ASSERT_EQ(requester().post(0,
+                               request_of(requester().handle("d2.level"),
+                                          SCADA_OP_DIRECT, QUEUED),
+                               SHORT_LIFETIME),
+              SCADA_OK);
+    std::uint64_t answered = 0;
+    EXPECT_TRUE(answered_ok(requester().result(0), answered));
+    EXPECT_TRUE(ended(requester().result(0), SCADA_RESULT_EXPIRED,
+                      EXPIRED_BEFORE_SEND));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+    EXPECT_EQ(sim("writes gw 2 holding 2"), "writes 0");
+}
+
+// Test 27 (8.9): d1.level takes a write at most every 10 s. Its first
+// write is never answered, but its first byte was sent, so it counts: the
+// next DIRECT from OPERATOR, from REMOTE and from AUTO, each in its mode,
+// is REJECTED RATE_LIMITED, and only the first write reached the
+// simulator.
+TEST_F(ModbusCommands, ARateLimitCountsAtTheFirstByteAndRefusesEverySource) {
+    ASSERT_TRUE(start_writing(
+        WRITE_TIMES_OUT, {.level = ", write_limits: { min_interval: 10s }"}));
+    ASSERT_EQ(sim("fault gw 1 silent function 6"), "ok");
+    EXPECT_TRUE(no_response(post("d1.level", SCADA_OP_DIRECT, WRITTEN)));
+    ASSERT_EQ(sim("clear gw 1"), "ok");
+    EXPECT_TRUE(ended(post("d1.level", SCADA_OP_DIRECT, QUEUED),
+                      SCADA_RESULT_REJECTED, RATE_LIMITED));
+    ASSERT_TRUE(mode(REMOTE));
+    EXPECT_TRUE(
+        ended(post("d1.level", SCADA_OP_DIRECT, QUEUED, SCADA_SOURCE_REMOTE),
+              SCADA_RESULT_REJECTED, RATE_LIMITED));
+    ASSERT_TRUE(mode(AUTO));
+    EXPECT_TRUE(
+        ended(post("d1.level", SCADA_OP_DIRECT, QUEUED, SCADA_SOURCE_AUTO),
+              SCADA_RESULT_REJECTED, RATE_LIMITED));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }
 
 }  // namespace
