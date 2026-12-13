@@ -247,14 +247,16 @@ struct RetainFile {
     std::span<const std::byte> bytes, std::string& detail);
 
 // How many times `read_owned_file` opens a name whose file was replaced
-// between the open and its checks (decision D-287): scada-tagd writes a
-// file at most once per check, each write ends in an fsync and a rename,
-// and the window is two system calls, so a second replacement in a row is
-// already rare; at the fourth the reader gives up as for a damaged file.
+// between the open and its checks (decision D-287). Each replacement is a
+// whole write by scada-tagd (fsync, then rename), at most one per check of
+// period P, so four in a row need the reader descheduled for about P in
+// three windows running; it then gives up as for a damaged file, never
+// loops.
 inline constexpr int MAX_OWNED_FILE_OPENS = 4;
 
-// A test seam (#394): called after each open of a file by
+// A test seam (#394), for tests only: called after each open of a file by
 // `read_owned_file`, before its checks, with the directory and the name.
+// Production callers pass none.
 using AfterOwnedOpen = std::function<void(int dir_fd, const std::string&)>;
 
 // Reads the file `name` in the directory open as `dir_fd` with the checks
