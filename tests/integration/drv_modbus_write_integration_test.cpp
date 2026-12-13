@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cstddef>
@@ -31,9 +32,13 @@
 namespace scada::test::driver_it {
 namespace {
 
-// The Modbus functions read holding registers and write single register.
+// The Modbus functions read holding registers, write single coil, write
+// single register, write multiple coils and write multiple registers.
 constexpr int READ_HOLDING = 3;
+constexpr int WRITE_COIL = 5;
 constexpr int WRITE_REGISTER = 6;
+constexpr int WRITE_COILS = 15;
+constexpr int WRITE_REGISTERS = 16;
 // What the simulator holds at unit 2, holding register 1.
 constexpr std::int64_t UNIT_2_VALUE = 7;
 // The device state RUNNING (DI 3.5).
@@ -225,14 +230,15 @@ class ModbusWrites : public ModbusProcess {
 protected:
     // The tree two_outputs() with `device_keys`, and `more`'s keys of
     // d1.level and out1, active against the
-    // simulator (unit 2's register 1 UNIT_2_VALUE), out1 and out2 MANUAL,
+    // simulator (unit 2's register 1 UNIT_2_VALUE), out1 to out4 MANUAL,
     // the driver started, and d1.p and d2.p read GOOD. False (with a
     // failure) when any of it did not happen.
     bool start_writing(std::string_view device_keys, const Keys& more = {}) {
         with_requester({.sources = {"cmd"},
                         .tags = {{"out1.mode", "int64"},
                                  {"out2.mode", "int64"},
-                                 {"out3.mode", "int64"}}});
+                                 {"out3.mode", "int64"},
+                                 {"out4.mode", "int64"}}});
         // A device with `identify` has its identity tags (11.1): d2
         // always, d1 when its keys say so.
         std::vector<std::string> identified{"d2"};
@@ -259,7 +265,8 @@ protected:
         if (requester_ == nullptr ||
             !requester_->write_int("out1.mode", MANUAL) ||
             !requester_->write_int("out2.mode", MANUAL) ||
-            !requester_->write_int("out3.mode", MANUAL)) {
+            !requester_->write_int("out3.mode", MANUAL) ||
+            !requester_->write_int("out4.mode", MANUAL)) {
             ADD_FAILURE() << "no requester";
             return false;
         }
@@ -540,6 +547,33 @@ TEST_F(ModbusWrites, AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection) {
     EXPECT_EQ(write_requests(sim_out()), 2U) << sim_out();
 }
 
+// An exception the simulator answers to d1's write, and its outcome: the
+// result's reason, its code in the lower half when `raw` (DI 8.8), and the
+// write sent once (the `sent`th write in all).
+struct WriteException {
+    int code;
+    std::int32_t reason;
+    bool raw;
+};
+
+// The result of the DIRECT `each` was answered to, against `each`.
+::testing::AssertionResult answered_as(
+    const std::optional<scada_write_result>& result,
+    const WriteException& each) {
+    constexpr std::int32_t CODE_MASK = 0xFFFF;
+    if (const ::testing::AssertionResult reason =
+            ended(result, SCADA_RESULT_REJECTED, each.reason);
+        !reason) {
+        return reason;
+    }
+    const std::int32_t raw =
+        result.has_value() ? result->protocol_error & CODE_MASK : -1;
+    if (each.raw && raw != each.code) {
+        return ::testing::AssertionFailure() << "raw " << raw;
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // The command path with Modbus outputs (driver interface 15: 21, 22, 23
 // and 27; #105, slice f-3b): what the driver refuses never reaches the
 // simulator.
@@ -582,6 +616,27 @@ protected:
         request.select_request_id = from.selection;
         request.value_type = from.type;
         return post_and_answer(requester(), request);
+    }
+
+    // d1's write answered with `each` by the simulator: its outcome, and
+    // `sent` writes on the wire in all.
+    ::testing::AssertionResult refused_once(const WriteException& each,
+                                            std::size_t sent) {
+        if (sim("fault gw 1 exception " + std::to_string(each.code) +
+                " function 6") != "ok") {
+            return ::testing::AssertionFailure() << "no fault";
+        }
+        ::testing::AssertionResult answered =
+            answered_as(post("d1.level", SCADA_OP_DIRECT, WRITTEN), each);
+        if (write_requests(sim_out()) != sent) {
+            answered = ::testing::AssertionFailure()
+                       << write_requests(sim_out()) << " writes\n"
+                       << sim_out();
+        }
+        if (sim("clear gw 1") != "ok") {
+            return ::testing::AssertionFailure() << "not cleared";
+        }
+        return answered << " (exception " << each.code << ")";
     }
 
     // The driver logged `record`.
@@ -972,6 +1027,182 @@ TEST_F(ModbusCommands, AMaskCommandWritesExactlyItsMask) {
         post_as("d1.reset", SCADA_OP_DIRECT, 1, {.type = SCADA_TYPE_BOOL}),
         answered));
     EXPECT_TRUE(reads("d1.raw7", MASK));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+}
+
+// A request line of the simulator: its time, function, address and
+// quantity (`request TIME NAME CLIENT UNIT FUNCTION ADDRESS QUANTITY TID`).
+struct WriteSeen {
+    std::int64_t time_ns = 0;
+    int function = 0;
+    int address = 0;
+    int quantity = 0;
+};
+
+// The simulator's write requests (functions 5, 6, 15, 16) to unit 1.
+std::vector<WriteSeen> writes_to_unit_1(const std::string& out) {
+    std::vector<WriteSeen> seen;
+    std::istringstream lines(out);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string kind;
+        std::string name;
+        std::string client;
+        int unit = 0;
+        WriteSeen write;
+        if (words >> kind >> write.time_ns >> name >> client >> unit >>
+                write.function >> write.address >> write.quantity &&
+            kind == "request" && unit == 1 &&
+            std::ranges::find(WRITE_FUNCTIONS, write.function) !=
+                WRITE_FUNCTIONS.end()) {
+            seen.push_back(write);
+        }
+    }
+    return seen;
+}
+
+// `seen` holds exactly one write, of `function` at `address` for
+// `quantity` units.
+::testing::AssertionResult one_write(const std::vector<WriteSeen>& seen,
+                                     int function, int address, int quantity) {
+    if (seen.size() != 1 || seen[0].function != function ||
+        seen[0].address != address || seen[0].quantity != quantity) {
+        ::testing::AssertionResult failure = ::testing::AssertionFailure();
+        failure << seen.size() << " writes:";
+        for (const WriteSeen& write : seen) {
+            failure << " (function " << write.function << ", address "
+                    << write.address << ", quantity " << write.quantity << ")";
+        }
+        return failure;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// d1's coil c (coil 5) and its single command out3, and its 32-bit
+// setpoint w32 (holding 10 and 11) and out4.
+constexpr std::string_view COIL_AND_WIDE_POINTS =
+    "          - { name: c, access: rw, storage: volatile, address: { "
+    "table: coil, register: 5 } }\n"
+    "          - { name: w32, access: rw, storage: volatile, address: { "
+    "table: holding, register: 10, type: int32 } }\n";
+constexpr std::string_view COIL_AND_WIDE_OUTPUTS =
+    "  - { name: out3, area: a, safe_state: hold, kind: single, target: "
+    "d1.c, no_feedback: true }\n"
+    "  - { name: out4, area: a, safe_state: hold, kind: setpoint, target: "
+    "d1.w32, no_feedback: true }\n";
+constexpr std::string_view COIL_AND_WIDE_MAP =
+    "set gw 1 coil 5 0\nset gw 1 holding 10 0 0\n";
+
+// Acceptance of #105, each write function against the simulator (annex A,
+// CS A.5): a single command on coil 5 is function 5, and the coil reads
+// on; a 32-bit setpoint is function 16 of two registers, and reads the
+// value written. (Function 6 is every other write test's.)
+TEST_F(ModbusCommands, EachWriteFunctionIsWrittenOnTheWire) {
+    constexpr std::int64_t WIDE = 100'000;
+    ASSERT_TRUE(start_writing({}, {.map = COIL_AND_WIDE_MAP,
+                                   .points = COIL_AND_WIDE_POINTS,
+                                   .outputs = COIL_AND_WIDE_OUTPUTS,
+                                   .tags = {"d1.w32"},
+                                   .bool_tags = {"d1.c"}}));
+    std::uint64_t answered = 0;
+    ASSERT_TRUE(answered_ok(
+        post_as("d1.c", SCADA_OP_DIRECT, 1, {.type = SCADA_TYPE_BOOL}),
+        answered));
+    EXPECT_TRUE(one_write(writes_to_unit_1(sim_out()), WRITE_COIL, 5, 1))
+        << sim_out();
+    EXPECT_TRUE(reads("d1.c", 1));
+    ASSERT_TRUE(answered_ok(post("d1.w32", SCADA_OP_DIRECT, WIDE), answered));
+    EXPECT_TRUE(reads("d1.w32", WIDE));
+    EXPECT_TRUE(stops());
+    const std::vector<WriteSeen> seen = writes_to_unit_1(sim_out());
+    ASSERT_EQ(seen.size(), 2U) << sim_out();
+    EXPECT_TRUE(one_write({seen[1]}, WRITE_REGISTERS, 10, 2)) << sim_out();
+}
+
+// Function 15 (annex A.1): d1 lists no function 5, so its single command
+// on coil 5 is function 15 of one coil, and the coil reads on.
+TEST_F(ModbusCommands, ACoilOfADeviceWithoutFunction5IsWrittenWithFunction15) {
+    ASSERT_TRUE(
+        start_writing({}, {.d1 = "        functions: [1, 3, 6, 15, 16]\n",
+                           .map = COIL_AND_WIDE_MAP,
+                           .points = COIL_AND_WIDE_POINTS,
+                           .outputs = COIL_AND_WIDE_OUTPUTS,
+                           .tags = {"d1.w32"},
+                           .bool_tags = {"d1.c"}}));
+    std::uint64_t answered = 0;
+    ASSERT_TRUE(answered_ok(
+        post_as("d1.c", SCADA_OP_DIRECT, 1, {.type = SCADA_TYPE_BOOL}),
+        answered));
+    EXPECT_TRUE(reads("d1.c", 1));
+    EXPECT_TRUE(stops());
+    EXPECT_TRUE(one_write(writes_to_unit_1(sim_out()), WRITE_COILS, 5, 1))
+        << sim_out();
+}
+
+// Test 4 and acceptance of #105 for writes (annex A, DI 8.8): each
+// exception the simulator answers to d1's write gives its outcome, with
+// the code in the result's lower half, and the write was sent once: 01
+// REJECTED NOT_SUPPORTED, 02 and 03 REJECTED INVALID_VALUE, 04 REJECTED
+// REJECTED_MODE, 06 REJECTED BUSY.
+TEST_F(ModbusCommands, EachExceptionToAWriteIsItsOutcomeAndSentOnce) {
+    constexpr std::int32_t NOT_SUPPORTED_REASON = 24;
+    constexpr std::int32_t REJECTED_MODE = 23;
+    constexpr std::int32_t BUSY = 19;
+    // `raw` false: the framework gives a busy answer to a write without its
+    // code (write_outcome.cpp), a question put to the lead in slice f-4a.
+    constexpr std::array<WriteException, 5> CASES{
+        {{.code = 1, .reason = NOT_SUPPORTED_REASON, .raw = true},
+         {.code = 2, .reason = INVALID_VALUE, .raw = true},
+         {.code = 3, .reason = INVALID_VALUE, .raw = true},
+         {.code = 4, .reason = REJECTED_MODE, .raw = true},
+         {.code = 6, .reason = BUSY, .raw = false}}};
+    ASSERT_TRUE(start_writing({}));
+    std::size_t sent = 0;
+    for (const WriteException& each : CASES) {
+        EXPECT_TRUE(refused_once(each, ++sent));
+    }
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), sent) << sim_out();
+}
+
+// Test 12, writes (6.4): d1 takes a write at most every 500 ms. Two
+// DIRECTs posted at once, to out1 (holding 2) and out4 (holding 10 and
+// 11), are both written, at least 500 ms apart by the simulator's clock
+// (less 10 ms for delivery, as the read spacing allows).
+TEST_F(ModbusCommands, WritesToADeviceAreSpacedByItsWriteInterval) {
+    constexpr std::int64_t INTERVAL_NS = 500'000'000;
+    constexpr std::int64_t JITTER_NS = 10'000'000;
+    ASSERT_TRUE(start_writing({}, {.d1 = "        min_write_interval: 500ms\n",
+                                   .map = COIL_AND_WIDE_MAP,
+                                   .points = COIL_AND_WIDE_POINTS,
+                                   .outputs = COIL_AND_WIDE_OUTPUTS,
+                                   .tags = {"d1.w32"},
+                                   .bool_tags = {"d1.c"}}));
+    ASSERT_EQ(
+        requester().post_all(0, {request_of(requester().handle("d1.level"),
+                                            SCADA_OP_DIRECT, WRITTEN),
+                                 request_of(requester().handle("d1.w32"),
+                                            SCADA_OP_DIRECT, QUEUED)}),
+        SCADA_OK);
+    std::uint64_t answered = 0;
+    EXPECT_TRUE(answered_ok(requester().result(0), answered));
+    EXPECT_TRUE(answered_ok(requester().result(0), answered));
+    EXPECT_TRUE(stops());
+    const std::vector<WriteSeen> seen = writes_to_unit_1(sim_out());
+    ASSERT_EQ(seen.size(), 2U) << sim_out();
+    EXPECT_GE(seen[1].time_ns - seen[0].time_ns, INTERVAL_NS - JITTER_NS)
+        << sim_out();
+}
+
+// The transaction id (annex A): the simulator answers d1's write with
+// another transaction id. The answer is not taken for the write's: the
+// DIRECT is TIMEOUT NO_RESPONSE, never OK, and the write was sent once.
+TEST_F(ModbusCommands, AWriteAnswerWithAnotherTransactionIdIsNotTaken) {
+    ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
+    ASSERT_EQ(sim("fault gw 1 other_tid function 6"), "ok");
+    EXPECT_TRUE(no_response(post("d1.level", SCADA_OP_DIRECT, WRITTEN)));
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }
