@@ -359,6 +359,14 @@ void ChannelEngine::note_event(std::uint32_t device, DeviceEvent kind,
     std::copy_n(text.data(), record.length, record.text.data());
 }
 
+void ChannelEngine::note_echo_mismatch(std::uint32_t device,
+                                       const WriteEcho& echo) noexcept {
+    note_event(device, DeviceEvent::ECHO_MISMATCH, 0, 0, {});
+    detail::element(devices_[device].events,
+                    static_cast<std::size_t>(DeviceEvent::ECHO_MISMATCH))
+        .echo = echo;
+}
+
 bool ChannelEngine::take_event(std::uint32_t device, DeviceEvent kind,
                                EventRecord& out) noexcept {
     if (device >= devices_.size()) {

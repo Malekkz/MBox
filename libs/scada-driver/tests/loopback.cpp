@@ -267,10 +267,13 @@ std::vector<std::byte> SimBus::answer_write(std::span<const std::byte> request,
     if (how == WriteAnswer::TARGET_SILENT) {
         status = AnswerStatus::TARGET_SILENT;
         field = 0;
+    } else if (how == WriteAnswer::ECHO_OTHER) {
+        field = static_cast<std::uint16_t>(count + 1);
     }
     switch (how) {
         case WriteAnswer::OK:
         case WriteAnswer::TARGET_SILENT:
+        case WriteAnswer::ECHO_OTHER:
             for (std::uint32_t index = 0; index < count; ++index) {
                 registers_[Key{key_of(unit_id, space), first + index}] =
                     static_cast<std::uint16_t>(get(

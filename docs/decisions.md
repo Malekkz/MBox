@@ -7854,6 +7854,15 @@ Extended by slice e-2a-2b-1 (#105, 2026-12-12):
   - **The reset bound** (test 16). With `min` 100 ms and `max` 5 s, the first request on the new connection comes within 2.5 s of the close, 25 times the 100 ms expected. It catches a back-off that is not reset by the answer, which waits 5 s; with the reset removed from the engine, the test fails.
   - Before the pull request, each ran 20 times under tsan with four busy loops, without a failure.
 
+Extended by slice e-2a-2b-2 (#105, 2026-12-13):
+- **Test 3 for Modbus.** `scada-drv-modbus-engine-alloc-test` counts every allocation of a channel engine running the Modbus protocol on a thread of its own over 10,000 rounds, as `scada-driver-alloc-test` does for the test protocol (`operator new`, the C library's allocator under `--wrap`, and every mapping). Each round starts on a new connection, because what a round leaves on its connection (points ABSENT, a merged read split) would stop the next round's reads. The transport answers from a fixed buffer, so it allocates nothing itself. It gives every answer a read can get more than 100 times. It is a unit test outside the sanitizer builds, like the framework's; with an allocation added to `decode`, it fails.
+- **Reads on the wire** (tests 10, 14, 20 and 39):
+  - Test 10: an `atomic` range is never split, where `max_values_per_request` would split it otherwise.
+  - Test 14: a `side_effect` range is read once per poll (a lower bound on the gap of half the period, 100 ms), and never by a probe or by the first request after the device answers again. The bound was the period less 10 ms for delivery, as in the pacing test; under load (four busy loops) it failed 8 of 80 runs with gaps of 184.5 to 189.9 ms, each with one read of the range per poll: a read delivered late shortens the next gap by its delay, since the poll keeps its cadence. Half a period still separates a correct poll (about 200 ms) from a second read in one poll (a few ms). The lead's ruling on PR 388; the pacing test keeps its 10 ms.
+  - Test 20: an uptime that goes back after the simulator's `restart` is a restart.
+  - Test 39: READ_NOW against a demoted device (a 60 s back-off keeps every other probe out of the test).
+  - The command helpers `request_of` and `post_and_answer` move to the process fixture, and `ModbusConformance` takes the command sources of its version.
+
 ## D-275: No write limit on local I/O (#287, CS 0.22)
 
 Date: 2026-12-09
@@ -7922,3 +7931,20 @@ Decision:
 CI times of the first run (PR 372), per job: x86-64 share 1 13.5 min, share 2 17.0 min; ARM64 share 1 14.8 min, share 2 17.0 min, all under the 22-min line.
 
 Consequences: a leak of the deployed drivers on a generation change is gated on the converting and the worst tree, not only on the strings tree of the one-arena gate. A leak smaller than these gates see (below the trim jitter on scada-drv-test's heap where VmPeak is not held, or a slow growth of mapped blocks under VmHWM's 1 MiB on the worst tree) is left to the 7-day soak of phase 10 ("no leaks", reference 18.2), as for D-268. Perf time per x86-64 job, from main's last runs and these figures: share 1 about 7.5 min plus about 2.5 min of build (the memory test and both drivers) and 6.5 min of the worst-tree runs, about 16.5 min; share 2 about 13 to 16 min plus 2 min, about 15 to 18 min. If a share passes 22 min on ARM64, it is split further, not shortened (the lead).
+
+## D-285: A write answer whose echo does not match: ECHO_MISMATCH, handled as a broken answer and logged (#105, W3, DI 0.21)
+
+Date: 2026-12-13
+Phase / issue: 2, #105 (W3; the owner's ruling of 2026-12-13 on choice 2 of slice f, on the committee's recommendation; the lead's approval of this form)
+Status: ruled by the product owner on 2026-12-13 (#105); the DI text implementing it is covered by that ruling (the lead). Review by a person: command handling.
+
+Context: a Modbus write's answer echoes the request's address and its value (functions 5, 6) or quantity (15, 16). The owner ruled what an answer whose echo differs becomes: the outcome is unknown, TIMEOUT `NO_RESPONSE` (which triggers read-back); the connection is closed abortively; the write is never sent again (7.3, as a write time-out); it counts as a broken answer; and each mismatch is logged at WARNING with the sent and echoed address, value and quantity, counted per device. A broken answer already had every effect but the record, and `decode`, a `SCADA_RT` function, cannot log, nor can `DecodeResult` carry six fields.
+
+Decision (`libscada-driver`: `protocol.h`, `exchange.h`, `channel_engine.h`, `channel_engine.cpp`, `channel_engine_orders.cpp`, `channel_engine_identity.cpp`, `event_log.cpp`, `write_outcome.cpp`):
+- **`DecodeResult::Kind::ECHO_MISMATCH`** (DI 2.2): a write's answer of the normal form whose echo differs. Right after `decode`, the engine records it and then makes it `BROKEN`, so that everything after it is the broken answer's path, unchanged: `write_outcome`'s TIMEOUT `NO_RESPONSE`, `after_write`'s abortive close inside the write span (`CloseReason::BROKEN`), the channel's `broken` count and the device's failure count, no retry. On a read it is a protocol's error: `BROKEN`, with no record. `count_answer` and `write_outcome` list it beside `BROKEN`.
+- **`DeviceState::echo`** (`WriteEcho`): six `uint32` fields, the first unit's address, the value of one unit and the units, sent and echoed. `decode` fills them before it returns `ECHO_MISMATCH`; no allocation, so `decode` stays `SCADA_RT`. `DeviceState` is the framework's per-device object (2.2), written only by the channel's worker.
+- **`DeviceEvent::ECHO_MISMATCH`** (`DEVICE_EVENTS` 10): `note_echo_mismatch` counts it and keeps the latest fields in `EventRecord::echo`. The worker takes it as every device event, and the log writes **`driver-write-echo-mismatch`**, WARNING, with CHANNEL, DEVICE, SENT and ECHO ("address A value V quantity Q" each) and COUNT. SENT and ECHO are one field each, not six: a record holds at most `LOG_MAX_FIELDS` (8). COUNT is the device's mismatches the record stands for, as every device record counts; a summary of the rate limit (11.3) gives the count only.
+- **No new tag.** 11.2 puts counts per code in the log, and the device's `errors` and the channel's broken count already count the answer.
+- **The test protocol** compares a write's echoed count in `decode`, as a protocol compares its echo, not in `frame_state`: an OK with another count is `ECHO_MISMATCH`. The loopback bus answers `WriteAnswer::ECHO_OTHER` with the count plus 1.
+
+Consequences: unit tests `EngineOrders.AnEchoMismatchIsExactlyABrokenWriteAnswerWithItsRecord` (the same answer, abortive closes, broken count, writes and connects as a garbage answer, and the record's fields and count), `EngineOrders.AWriteIsNeverRetriedWhateverItsEnd` (with `ECHO_OTHER`), `Logged.AWriteEchoMismatchNamesWhatWasSentAndEchoed` (the record, and a summary without details). Mutants: the mismatch accepted as `WRITE_OK` fails both engine tests; the mismatch left as `ECHO_MISMATCH` (not made `BROKEN`) fails the first (no close, not counted broken). The Modbus protocol returns `ECHO_MISMATCH` from slice f-2 (D-257), and its process test uses the simulator's `echo_other` fault.

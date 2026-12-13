@@ -433,6 +433,35 @@ TEST_F(Logged, TheDeviceRecordsOfARefusalOfService) {
                   "CHANNEL=line1|DEVICE=d2|COUNT=1"}));
 }
 
+TEST_F(Logged, AWriteEchoMismatchNamesWhatWasSentAndEchoed) {
+    // DI 11.3 (0.21, D-285): the last mismatch's fields and the count; a
+    // summary without details gives the count only.
+    constexpr std::uint32_t SENT_ADDRESS = 100;
+    constexpr std::uint32_t ECHOED_ADDRESS = 101;
+    constexpr std::uint32_t VALUE = 5;
+    ASSERT_TRUE(start());
+    EventRecord mismatch;
+    mismatch.count = 2;
+    mismatch.has_details = true;
+    mismatch.echo = WriteEcho{.sent_address = SENT_ADDRESS,
+                              .sent_value = VALUE,
+                              .sent_quantity = 1,
+                              .echo_address = ECHOED_ADDRESS,
+                              .echo_value = VALUE,
+                              .echo_quantity = 1};
+    log().add(0, DeviceEvent::ECHO_MISMATCH, mismatch, 0, WALL);
+    EventRecord summary;
+    summary.count = 3;
+    log().add(1, DeviceEvent::ECHO_MISMATCH, summary, 0, WALL);
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{
+                  "write echo mismatch|MESSAGE_ID=driver-write-echo-mismatch|"
+                  "CHANNEL=line1|DEVICE=d1|SENT=address 100 value 5 "
+                  "quantity 1|ECHO=address 101 value 5 quantity 1|COUNT=2",
+                  "write echo mismatch|MESSAGE_ID=driver-write-echo-mismatch|"
+                  "CHANNEL=line1|DEVICE=d2|COUNT=3"}));
+}
+
 TEST_F(Logged, TheChannelRecordsOfTheConnection) {
     ASSERT_TRUE(start());
     EventRecord lost;

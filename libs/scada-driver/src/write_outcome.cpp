@@ -86,6 +86,7 @@ StepVerdict answered(std::uint32_t step, std::uint32_t steps,
         case Kind::ABSENT:
         case Kind::DEVICE_INVALID:
         case Kind::BROKEN:
+        case Kind::ECHO_MISMATCH:
             break;
     }
     // Not an answer a write has: whether it was executed is unknown.

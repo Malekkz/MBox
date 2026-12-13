@@ -41,6 +41,21 @@ if(NOT SCADA_SANITIZER)
     ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
 endif()
 
+# A channel engine running the Modbus protocol allocates nothing over
+# 10,000 rounds of every answer a read can get (DI 2.5, conformance test 3
+# for Modbus; #105, slice e-2a-2b-2): counted as the framework's
+# scada-driver-alloc-test counts, the C library's allocator and every
+# mapping included (D-236, D-240). Not in the sanitizer builds.
+if(NOT SCADA_SANITIZER)
+  scada_add_test(scada-drv-modbus-engine-alloc-test KIND unit
+    SOURCES engine_alloc_test.cpp
+    DEPENDS scada::drv-modbus scada::driver scada::conf)
+  target_include_directories(scada-drv-modbus-engine-alloc-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+  target_link_options(scada-drv-modbus-engine-alloc-test PRIVATE
+    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=mmap")
+endif()
+
 # scada-drv-modbus with a counting operator new (D-240): the memory gate's
 # guard that the large containers stay off the heap, for the real Modbus
 # driver (D-257). A test program; not in the sanitizer builds.
