@@ -21,6 +21,7 @@
 #include "scada/tag/types.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -401,6 +402,7 @@ std::int64_t ChannelEngine::step() noexcept {
     }
     // A read-back that is due goes to the scheduler as a read (8.10; B3).
     const std::int64_t read_back_due = finishing_ ? NEVER : hand_read_back(now);
+    hold_failing_orders();  // D-283: orders to a failing target wait in 3b
     const Choice choice =
         finishing_ ? scheduler_.take_started(now) : scheduler_.take(now);
     switch (choice.kind) {
@@ -1104,14 +1106,22 @@ void ChannelEngine::answered(const Choice& choice,
         identity_answered(choice, decoded);
         return;
     }
-    run.attempts = 0;
-    run.verdict_pending = false;
+    // An answer of another request does not end the attempts and verdict of
+    // a failing request whose retry waits in 3b (D-283): its device's other
+    // requests go meanwhile.
+    if (!scheduler_.retry_pending(device) ||
+        scheduler_.retry_request(device) == choice.request) {
+        run.attempts = 0;
+        run.verdict_pending = false;
+    }
     if (choice.kind == Choice::Kind::PROBE) {
         // The device answered, busy or not: it is alive (7.4). A probe
         // neither adds to the run of time-outs nor empties it, nor resets
         // the reconnect back-off (7.3; the lead's ruling R10).
         failures_.probe_ended(device, true, now, refuses_service(decoded));
         scheduler_.probe_done();
+        // The device answered: none of its requests is failing (D-283).
+        scheduler_.clear_failing(device);
         if (choice.identity_probe) {
             // A probe by the identity cycle (D-147, S4): the device is
             // alive, its samples are dropped, and the check that the
@@ -1145,6 +1155,8 @@ void ChannelEngine::answered(const Choice& choice,
     answered_since_connect_ = true;
     backoff_ns_ = channel_->connection.reconnect_min_ns;
     failures_.answer_seen();
+    // A valid answer, busy too, ends the request's failing (D-283).
+    scheduler_.set_failing(device, choice.request, false);
     if (decoded.kind == DecodeResult::Kind::BUSY) {
         // Busy never counts and is never retried (7.4, annex A, test 19;
         // the lead's ruling on D-12): the points keep their values, STALE
@@ -1310,8 +1322,13 @@ void ChannelEngine::failed(const Choice& choice, End end) noexcept {
         fail_points_of(device, request);
     }
     fail_request(choice);
+    // Whether 7.4 counts this failure: a request is failing only then
+    // (D-283; not within startup_grace, nor a time-out that loses the
+    // connection).
+    const std::uint32_t counted = failures_.failure_count(device);
     if (end == End::BROKEN) {
         (void)failures_.request_ended(device, RequestEnd::FAILED, now);
+        mark_failing(choice, counted);
         rest_if_dead_block(choice);
         return;
     }
@@ -1324,6 +1341,7 @@ void ChannelEngine::failed(const Choice& choice, End end) noexcept {
         backoff_ns_ = channel_->connection.reconnect_min_ns;
         failures_.answer_seen();
         (void)failures_.request_ended(device, RequestEnd::FAILED, now);
+        mark_failing(choice, counted);
         rest_if_dead_block(choice);
         return;
     }
@@ -1335,7 +1353,71 @@ void ChannelEngine::failed(const Choice& choice, End end) noexcept {
         close_own(now, true, CloseReason::TIMEOUTS);
         return;
     }
+    mark_failing(choice, counted);
     rest_if_dead_block(choice);
+}
+
+bool ChannelEngine::order_target_failing(
+    const EngineOrder& order) const noexcept {
+    // The order's own point: a READ_NOW's point, else the output's
+    // feedback point(s), else its written point (D-283, DI 8.13.4).
+    const CompiledDevice& compiled = channel_->devices[order.device];
+    std::uint32_t device = order.device;
+    std::array<std::uint32_t, 2> points{order.point, order.point};
+    std::size_t count = 1;
+    if (!order.read_now) {
+        if (order.output >= compiled.outputs.size()) {
+            return false;
+        }
+        const CompiledOutput& output = compiled.outputs[order.output];
+        if (output.feedback_count > 0) {
+            device = output.feedback_device.value_or(order.device);
+            points = output.feedback_points;
+            count = output.feedback_count;
+        } else {
+            points[0] = output.point;
+        }
+    }
+    bool read = false;
+    for (std::size_t index = 0; index < count; ++index) {
+        if (device >= devices_.size() ||
+            points.at(index) >= devices_[device].points.size()) {
+            continue;
+        }
+        const PointRun& point = devices_[device].points[points.at(index)];
+        if (!point.polled) {
+            continue;
+        }
+        read = true;
+        if ((point.state.flags &
+             static_cast<std::uint16_t>(tag::QualityFlag::COMM_FAIL)) != 0) {
+            return true;
+        }
+    }
+    // A point that is never read (a write-only output with no feedback)
+    // follows its unit's failure count (7.4).
+    return !read && failures_.failure_count(order.device) > 0;
+}
+
+void ChannelEngine::hold_failing_orders() noexcept {
+    const std::int64_t now = clock_->monotonic_ns();
+    for (const PendingOrder& pending : orders_) {
+        if (!pending.sent) {
+            scheduler_.set_order_held(pending.order.ticket,
+                                      order_target_failing(pending.order), now);
+        }
+    }
+}
+
+void ChannelEngine::mark_failing(const Choice& choice,
+                                 std::uint32_t counted_before) noexcept {
+    // A poll or keep-alive whose failure 7.4 counted, after its retries: it
+    // waits in 3b until it answers (D-283). The count only rises with it.
+    if ((choice.kind == Choice::Kind::POLL ||
+         choice.kind == Choice::Kind::KEEPALIVE) &&
+        failures_.failure_count(choice.device) > counted_before) {
+        scheduler_.set_failing(choice.device, choice.request, true);
+    }
 }
 
 void ChannelEngine::rest_if_dead_block(const Choice& choice) noexcept {

@@ -113,6 +113,61 @@ public:
     }
 };
 
+// An allocator that maps every block, whatever its size (D-283): for a
+// container made at every generation change whose size follows the
+// configuration, so that none of it lands on the malloc heap, whose layout
+// the generation-change gates hold equal from change to change (D-261).
+// Contract:
+// - page-granular: a block costs whole pages, at least one, and one
+//   mapping (VMA) of the process's vm.max_map_count; use it for a few
+//   blocks per channel, never per point or per request;
+// - allocate and deallocate only where an engine or a configuration is
+//   built or freed, never on the real-time path (both make system calls;
+//   SCADA_RT code must not call them);
+// - stateless: every instance compares equal.
+template <class T>
+class MappedAllocator {
+public:
+    // The names below are fixed by the allocator requirements.
+    using value_type = T;           // NOLINT(readability-identifier-naming)
+    using size_type = std::size_t;  // NOLINT(readability-identifier-naming)
+    using difference_type =         // NOLINT(readability-identifier-naming)
+        std::ptrdiff_t;
+    using propagate_on_container_move_assignment =  // NOLINT(readability-identifier-naming)
+        std::true_type;
+    using is_always_equal =  // NOLINT(readability-identifier-naming)
+        std::true_type;
+
+    static_assert(alignof(T) <= LARGE_MIN_PAGE_BYTES,
+                  "a mapping is aligned to the smallest page, not more");
+
+    constexpr MappedAllocator() noexcept = default;
+    template <class U>
+    // NOLINTNEXTLINE(google-explicit-constructor): rebinding is implicit by the allocator requirements
+    constexpr MappedAllocator(const MappedAllocator<U>& /*other*/) noexcept {}
+
+    // A mapping with room for `count` objects of T, zero-filled. Throws
+    // std::bad_alloc when the count overflows or the system refuses; never
+    // returns null.
+    [[nodiscard]] T* allocate(std::size_t count) {
+        if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+            throw std::bad_alloc();
+        }
+        return static_cast<T*>(large_detail::map_block(count * sizeof(T)));
+    }
+
+    // Frees what `allocate(count)` returned.
+    void deallocate(T* block, std::size_t count) noexcept {
+        large_detail::unmap_block(block, count * sizeof(T));
+    }
+
+    template <class U>
+    friend constexpr bool operator==(const MappedAllocator& /*left*/,
+                                     const MappedAllocator<U>& /*right*/) {
+        return true;
+    }
+};
+
 // The containers of the configuration that grow past the threshold. They
 // stay inside the code that owns them: across a library boundary they pass
 // as std::span or std::string_view (D-240).
@@ -120,5 +175,8 @@ template <class T>
 using LargeVector = std::vector<T, LargeAllocator<T>>;
 using LargeString =
     std::basic_string<char, std::char_traits<char>, LargeAllocator<char>>;
+// A container of a generation kept off the malloc heap at any size.
+template <class T>
+using MappedVector = std::vector<T, MappedAllocator<T>>;
 
 }  // namespace scada

@@ -4,8 +4,11 @@
 // The choice of a channel worker's next request (driver interface contract
 // 6.2 to 6.6): orders first, then due poll groups by priority and due time,
 // then keep-alive, within the pacing of each physical unit and of the
-// channel. Pure logic over an injected clock: the caller passes the
-// monotonic time, so the same inputs always give the same choices.
+// channel. Step 3 serves the requests that answer first (3a); a request
+// whose failure DI 7.4 counted waits in a round-robin of its own (3b) that
+// gets a share of the line (D-283, #147). Pure logic over an injected clock:
+// the caller passes the monotonic time, so the same inputs always give the same
+// choices.
 //
 // Failure handling (7.4) sets which devices are polled, asks for retries
 // and for probes of demoted devices (6.2, step 5); the orders' content
@@ -19,11 +22,13 @@
 // not answered, `add_order` refuses only when that rule was broken; the
 // worker then posts the order's outcome REJECTED, BUSY (8.8).
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/driver/carry_types.h"
 #include "scada/driver/compiled.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -60,6 +65,11 @@ struct OrderTicket {
     // holds its output's feedback (D-180).
     // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers may omit it (-Wmissing-field-initializers)
     std::optional<std::uint32_t> feedback_device{};
+    // To a failing target (D-283): its turn is at the head of 3b, under the
+    // share, not ahead of every poll, for at most `held_wait_ns`; then it
+    // is step 2 again. Set by `set_order_held`.
+    bool held = false;
+    std::int64_t held_since_ns = 0;  // when it became held
 };
 
 // What a device is read for (3.5, 3.6; D-147): nothing (DISABLED,
@@ -401,6 +411,55 @@ public:
     SCADA_RT void retry(std::uint32_t device, std::uint32_t request,
                         std::int64_t now_ns, bool keepalive = false) noexcept;
 
+    // The failing class's share of a busy line (DI 6.2 step 3b, D-283):
+    // a failing request goes when nothing answering can be sent, or once
+    // FAILING_SHARE times its own time-out has passed since the last
+    // failing attempt ended. While answering requests keep the line busy,
+    // the failing ones get at most and at least 1/(1 + FAILING_SHARE) of
+    // it. A contract constant, not a key.
+    static constexpr std::int64_t FAILING_SHARE = 4;
+
+    // Request `request` of `device` is failing (`failing`: DI 7.4 counted a
+    // failure for it, after its retries) or answered (D-283). A failing
+    // request is passed over in its cycle and waits in 3b, oldest last
+    // attempt first; one that answers leaves 3b. A retry of a failing
+    // request is failing too. Ignored for an unknown request. Never
+    // allocates.
+    SCADA_RT void set_failing(std::uint32_t device, std::uint32_t request,
+                              bool failing) noexcept;
+    // Order `order_id`, queued and not started, is to a failing target
+    // (`held`) or not (D-283, DI 8.13.4), at `now_ns`: a held order goes at
+    // the head of 3b, ahead of failing polls and under the share, and as
+    // step 2 once it has been held `held_wait_ns`. Unknown ids are
+    // ignored. Never allocates.
+    SCADA_RT void set_order_held(std::uint64_t order_id, bool held,
+                                 std::int64_t now_ns) noexcept;
+    // How long held order `order` waits in 3b at most before it goes as
+    // step 2 (DI 8.13.4): R times the largest timeout of a failing request,
+    // plus its own device's write timeout.
+    [[nodiscard]] SCADA_RT std::int64_t held_wait_ns(
+        const OrderTicket& order) const noexcept;
+    // Whether queued order `order_id` is held (false when not queued).
+    [[nodiscard]] bool order_held(std::uint64_t order_id) const noexcept {
+        return std::any_of(orders_.begin(), orders_.end(),
+                           [order_id](const OrderTicket& order) {
+                               return order.id == order_id && order.held;
+                           });
+    }
+    // Every request of `device` answers again: a probe answered (7.4).
+    SCADA_RT void clear_failing(std::uint32_t device) noexcept;
+    [[nodiscard]] bool failing(std::uint32_t device,
+                               std::uint32_t request) const noexcept {
+        return device < devices_.size() &&
+               request < devices_[device].slot_count &&
+               slots_[devices_[device].first_slot + request].failing != 0;
+    }
+    // The request a pending retry of `device` is of, when `retry_pending`.
+    [[nodiscard]] std::uint32_t retry_request(
+        std::uint32_t device) const noexcept {
+        return device < devices_.size() ? devices_[device].retry_request : 0;
+    }
+
     // Orders queued and not yet started.
     [[nodiscard]] std::size_t pending_orders() const noexcept {
         return orders_.size();
@@ -409,6 +468,18 @@ public:
 private:
     static constexpr std::uint32_t NOBODY =
         std::numeric_limits<std::uint32_t>::max();
+
+    // One planned request's place in the 3b queue (D-283): whether it is
+    // failing and queued, its device and its links. Every request of the
+    // channel has one, in one array, so a generation allocates the queue
+    // once, not per device (the one-arena gate, D-261).
+    struct FailingSlot {
+        std::uint32_t device = 0;
+        std::uint32_t next = NOBODY;
+        std::uint32_t prev = NOBODY;
+        std::uint8_t failing = 0;
+        std::uint8_t queued = 0;
+    };
 
     // A poll group's cycle on one device.
     struct GroupState {
@@ -455,6 +526,9 @@ private:
         // All false: the identity cycle reads every request, a resting one
         // too, since a failure of it is no verdict (D-147).
         std::vector<bool> never_rests;
+        // Its requests' slots in `slots_` (D-283): the first and how many.
+        std::uint32_t first_slot = 0;
+        std::uint32_t slot_count = 0;
         std::uint32_t unit = 0;         // index into units_
         std::uint32_t chain_group = 0;  // the group of a chain in progress
         std::uint32_t order_step = 0;
@@ -502,6 +576,9 @@ private:
         std::size_t identity_next_split = 0;
         std::int64_t identity_start_ns = 0;
         std::int64_t identity_cycle_due_ns = 0;
+        // The share before a failing request was taken (D-283).
+        std::int64_t failing_sent_ns = 0;
+        std::int64_t failing_timeout_ns = 0;
         Choice choice;
         UnitRun unit;
         GroupState group_state;
@@ -516,12 +593,15 @@ private:
         bool probe_in_flight = false;
         bool identity_cycle = false;
         bool identity_due = false;
+        bool failing_taken = false;  // the choice came from 3b
+        bool failing_sent = false;
         DeviceMode mode = DeviceMode::ALL;
     };
 
     // `take_over` of one kept device `index` from `before`, whose plan was
-    // `old_plan`.
+    // `old_plan` and whose requests' slots were `before_slots`.
     void take_device(std::size_t index, const DeviceRun& before,
+                     std::span<const FailingSlot> before_slots,
                      const ReadPlan& old_plan,
                      std::span<const std::uint32_t> group_from,
                      std::int64_t now_ns) noexcept;
@@ -648,6 +728,44 @@ private:
     [[nodiscard]] std::optional<std::uint32_t> first_group(
         std::uint32_t device) const noexcept;
     Choice take_retry(std::uint32_t device, std::int64_t now_ns) noexcept;
+    // The 3b queue (D-283): an intrusive list over every planned request of
+    // the channel, its links preallocated; constant time to add and remove.
+    [[nodiscard]] std::uint32_t queue_index(
+        std::uint32_t device, std::uint32_t request) const noexcept {
+        return devices_[device].first_slot + request;
+    }
+    void enqueue_failing(std::uint32_t device, std::uint32_t request,
+                         bool at_head = false) noexcept;
+    void dequeue_failing(std::uint32_t device, std::uint32_t request) noexcept;
+    void dequeue_device(std::uint32_t device) noexcept;
+    // Passes over the failing requests at the heads of `device`'s cycles
+    // into 3b, so that its other requests go on (PR 137's defect 4); true
+    // when it passed one over.
+    bool pass_over_failing(std::uint32_t device) noexcept;
+    // `start_due`, with the failing requests at the heads of the cycles
+    // passed over: a cycle whose last requests are failing ends when they
+    // are passed over, and its group's next cycle starts when due, ahead of
+    // them (3a before 3b).
+    void start_due_passing_over(std::int64_t now_ns) noexcept;
+    // Whether the share lets a failing request of `device` go now, ahead
+    // of answering requests.
+    [[nodiscard]] bool share_open(std::uint32_t device,
+                                  std::int64_t now_ns) const noexcept;
+    // Step 3b: the oldest failing request that may go now. `answering`:
+    // an answering request could go instead, so the share decides.
+    bool choose_failing(std::int64_t now_ns, bool answering, Choice& out,
+                        std::int64_t& wake) noexcept;
+    // The first held order that may go now, or `orders_.size()`.
+    [[nodiscard]] std::size_t held_order(std::int64_t now_ns,
+                                         std::int64_t& wake) const noexcept;
+    // Starts queued order `index`: its first step.
+    void start_order(std::size_t index, std::int64_t now_ns,
+                     Choice& out) noexcept;
+    // Takes a failing request or held order for 3b: notes the share and
+    // what `not_sent` restores.
+    void note_failing_taken(std::int64_t now_ns, std::int64_t timeout_ns,
+                            bool sent_before, std::int64_t sent_ns,
+                            std::int64_t previous_timeout_ns) noexcept;
 
     const CompiledChannel* channel_;
     Status status_;
@@ -664,6 +782,17 @@ private:
     bool probe_in_flight_ = false;
     // Until when no further probe past its floor goes (N1).
     std::int64_t floor_release_ns_ = 0;
+    // The 3b queue (D-283): a slot per planned request of the channel, and
+    // the ends. Made with each generation and sized by its plan, so mapped
+    // at any size: none of it on the malloc heap, whose layout the one-arena
+    // gate holds equal from change to change (D-261).
+    MappedVector<FailingSlot> slots_;
+    std::uint32_t queue_head_ = NOBODY;
+    std::uint32_t queue_tail_ = NOBODY;
+    // The last failing attempt: when it was sent and its time-out.
+    std::int64_t failing_sent_ns_ = 0;
+    std::int64_t failing_timeout_ns_ = 0;
+    bool failing_sent_ = false;
 };
 
 }  // namespace scada::driver

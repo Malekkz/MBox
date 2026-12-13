@@ -98,5 +98,50 @@ TEST(LargeAllocator, InstancesAreStatelessAndEqual) {
     second.deallocate(block, LARGE_BLOCK_BYTES / sizeof(int));
 }
 
+// Whether a block of `count` from MappedAllocator is a page-aligned,
+// zero-filled mapping whose last element is usable.
+bool mapped_block_ok(std::size_t count) {
+    MappedAllocator<int> allocator;
+    const std::span<int> block(allocator.allocate(count), count);
+    const bool aligned = page_aligned(block.data());
+    const bool zeroed = block.front() == 0;
+    block.back() = static_cast<int>(MARK);
+    const bool usable = block.back() == static_cast<int>(MARK);
+    allocator.deallocate(block.data(), block.size());
+    return aligned && zeroed && usable;
+}
+
+// True if MappedAllocator's allocate(count) throws std::bad_alloc.
+bool mapped_refused(std::size_t count) {
+    MappedAllocator<std::uint64_t> allocator;
+    try {
+        std::uint64_t* const block = allocator.allocate(count);
+        allocator.deallocate(block, count);
+        return false;
+    } catch (const std::bad_alloc&) {
+        return true;
+    }
+}
+
+TEST(MappedAllocator, EveryBlockIsAMappingWhateverItsSize) {
+    // D-283: a container made at every generation change stays off the
+    // malloc heap at any size, a single element too.
+    EXPECT_TRUE(mapped_block_ok(1));
+    EXPECT_TRUE(mapped_block_ok(100));
+    EXPECT_TRUE(mapped_block_ok(LARGE_BLOCK_BYTES / sizeof(int)));
+    MappedVector<std::uint32_t> values(3, MARK);
+    EXPECT_TRUE(page_aligned(values.data()));
+    EXPECT_EQ(values[2], MARK);
+}
+
+TEST(MappedAllocator, ARefusalIsBadAllocAndInstancesAreEqual) {
+    // The count overflows the size in bytes.
+    EXPECT_TRUE(mapped_refused(std::numeric_limits<std::size_t>::max() / 4));
+    static_assert(std::is_empty_v<MappedAllocator<int>>);
+    const MappedAllocator<int> one;
+    const MappedAllocator<double> other(one);
+    EXPECT_TRUE(one == other);
+}
+
 }  // namespace
 }  // namespace scada
