@@ -7943,6 +7943,46 @@ Tests:
 
 Consequences: an operator sees a generation change that ran short of memory in the journal, once per rise. The alarm service of a later phase may read the same counts, which D-262 put in `CheckReport`.
 
+## D-284: The sanitizer tests in two shares per sanitizer (#390)
+Date: 2026-12-13
+Phase / issue: 2, #390; follows D-220 and D-270
+Status: accepted for review (the lead's approval of the #390 plan)
+
+Context: `sanitizers (asan-ubsan)` reached its `timeout-minutes: 40` (D-220) and was cancelled on PR 388 (run 49050870085, first attempt), about 12 min building and 28 min testing, with every test passed so far. The tests of both sanitizer jobs run one after another; the test step equals the sum of the test times. From the CI logs:
+
+| Run | asan-ubsan build + tests | tsan build + tests |
+|---|---|---|
+| 49062717064 (main) | 589 s + 1532 s | 415 s + 1673 s |
+| 49030018888 (main) | 768 s + 1593 s | 402 s + 1573 s |
+| 49050870085 (PR 388, second attempt) | 435 s + 1251 s | 345 s + 1502 s |
+
+The test times by the label `integration` (68 tests in either preset), against every other test of the preset (141 under asan-ubsan, 137 under tsan):
+
+| Run | asan-ubsan integration / other | tsan integration / other |
+|---|---|---|
+| 49062717064 | 942 s / 590 s | 998 s / 675 s |
+| 49030018888 | 920 s / 673 s | 953 s / 619 s |
+| 49050870085 | 895 s / 356 s | 964 s / 538 s |
+
+The heaviest tests are the driver's process suites (Commands 100 s, DriverProcess 94 s, AutoAcrossAReload 65 s, IdleWorker 60 s, LiveReload 59 s) and `ModbusConformance` (60 s), all `integration`.
+
+Decision:
+- **Two shares per sanitizer, by the kind label.** Four jobs `sanitizers (<preset>, integration)` and `sanitizers (<preset>, unit)`. They run the test presets `<preset>-integration` (label `integration` taken in, `perf`, `model` and `root` left out, as `functional` does) and `<preset>-unit` (those and `integration` left out).
+  - Test presets, not `-L` and `-LE` on the command line: a command-line label filter replaces the preset's own. `ctest --preset asan-ubsan -N -LE '^integration$'` listed 239 tests, 30 of them `perf`, `model` or `root`.
+- **Coverage holds by construction, and each job checks it.** The two presets differ only in taking `integration` in or leaving it out, so no test is in both. Before its tests, each job counts with `ctest -N` and fails unless both shares are non-empty and their counts add up to the count of `<preset>`: 68 + 141 = 209 (asan-ubsan) and 68 + 137 = 205 (tsan) at this change. A unit share that left out the `sanitizer` tests (137 of 141) failed the check.
+- **Each share builds the whole preset.** The unit share needs nearly every library, so a per-share target (D-270) would save little.
+- **The tests still run one at a time in each job.** `ctest --parallel` would be cheaper, but the process suites are timing-sensitive under the sanitizers, which is a question of its own.
+- **The job `sanitizers`** passes only if all four share jobs passed. Like `perf` and `check`, it runs whatever they did and fails on a failed, cancelled or skipped share, except when the whole run was cancelled (D-273).
+- `timeout-minutes: 40`, the presets `asan-ubsan` and `tsan`, the tests and `SCADA_REQUIRE_SEPARATE_CORES` are unchanged.
+
+Reason: the lead's approval of the plan on #390. The worst share is the integration share under tsan: about 1,000 s of tests, plus a build of up to 13 min, is about 30 min against 40. The worst job before was 41 min.
+
+Consequences:
+- A pull request runs four sanitizer jobs instead of two. Each builds its preset, so the build is repeated.
+- The required check `sanitizers` replaces `sanitizers (asan-ubsan)` and `sanitizers (tsan)` (README, "Pipeline"). The protection rule of `main` is a repository setting that the owner changes.
+- If the integration share comes near its limit, the next step is a third share: the driver's process suites (about 550 s under either sanitizer) in a job of their own.
+- The share jobs' own times from this pull request's run are in the pull request.
+
 ## D-285: A write answer whose echo does not match: ECHO_MISMATCH, handled as a broken answer and logged (#105, W3, DI 0.21)
 
 Date: 2026-12-13

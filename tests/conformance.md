@@ -11,8 +11,9 @@ automated and listed here.
 A name is a GoogleTest test, `Suite.Name`, or a CTest test, `ctest:<name>`.
 "Pipeline" says where it runs: "both" is the `dev` and `release` tests of
 `build and test (x86-64)` and `build and test (ARM64)`; every test of the
-`dev` presets also runs in `sanitizers (asan-ubsan)` and `sanitizers
-(tsan)` on x86-64. `root` is `sudo ctest --preset root` in both `build and
+`dev` presets also runs under each sanitizer on x86-64, in one of the two
+jobs `sanitizers (asan-ubsan, integration)` and `sanitizers (asan-ubsan,
+unit)`, and the same for `tsan`, by its label (D-284). `root` is `sudo ctest --preset root` in both `build and
 test` jobs. `measurements` is the manual and weekly job of
 `.github/workflows/measurements.yml`.
 
@@ -32,7 +33,7 @@ test` jobs. `measurements` is the manual and weekly job of
 | 12 | both | `Attach.Conformance12AHeaderOfAnEarlierLayoutVersionIsRefused`, `Attach.Conformance12AHeaderOfALaterLayoutVersionIsRefused`, `CApi.Conformance12AnotherLayoutVersionRefusesToAttach`, `ReadHeader.Conformance12AnotherLayoutVersionIsRefused` |
 | 13 | both | `ChangeRingProcesses.Conformance13AFastConsumerSeesEveryEntryInOrder`, `Changes.Conformance13AConsumerJustInsideTheRingGetsNoGap`, `Changes.Conformance13AFastConsumerSeesEveryEntryInOrder`, `Changes.Conformance13ASlowConsumerGetsAGapExactlyWhenOverrun` |
 | 14 | both | `Changes.Conformance14AnAvalancheGivesNoGapToAConsumerThatKeepsUp` |
-| 15 | both; the race check: `sanitizers (tsan)`, x86-64 | `OwnerThreads.Conformance15OwnerThreadsWriteAndPostWithoutARace` |
+| 15 | both; the race check: `sanitizers (tsan, unit)`, x86-64 | `OwnerThreads.Conformance15OwnerThreadsWriteAndPostWithoutARace` |
 | 16 | both | `QueueProcesses.Conformance16RedeliveryAfterAConsumerIsKilled`, `Queues.EventsArriveInOrderOnceEachWithTheirPositionAsId`, `Queues.APostToAFullQueueIsRefusedUntilARecordIsAcknowledged`, `Queues.ARecordNotAcknowledgedBeforeARestartIsDeliveredAgain`, `Queues.APostIsRefusedWhileTheConsumerIsDown`, `Queues.AConsumerWithoutARegionIsDown`, `QueueProcesses.OneMillionRecordsWithoutLossDuplicationOrReordering` |
 | 17 | both | `QueueProcesses.Conformance17ARequestIsNeverExecutedTwice`, `Queues.ARequestTakenIsNeverDeliveredAgain`, `Queues.RequestsQueuedBeforeTheDriverAttachesAreAnsweredAborted`, `Queues.AnExpiredOrOverLongRequestIsAnsweredExpired` |
 | 18 | both | `Queues.IdsContinueAfterAProducerRestart`, `Queues.ACursorOutOfRangeIsRejectedOnBothSides`, `Queues.AWriteSeqTooFarAheadIsRejected` |

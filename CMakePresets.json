@@ -219,6 +219,52 @@
       "configurePreset": "tsan"
     },
     {
+      "name": "asan-ubsan-integration",
+      "inherits": "base",
+      "configurePreset": "asan-ubsan",
+      "filter": {
+        "include": {
+          "label": "^integration$"
+        },
+        "exclude": {
+          "label": "^(perf|model|root)$"
+        }
+      }
+    },
+    {
+      "name": "asan-ubsan-unit",
+      "inherits": "base",
+      "configurePreset": "asan-ubsan",
+      "filter": {
+        "exclude": {
+          "label": "^(perf|model|root|integration)$"
+        }
+      }
+    },
+    {
+      "name": "tsan-integration",
+      "inherits": "base",
+      "configurePreset": "tsan",
+      "filter": {
+        "include": {
+          "label": "^integration$"
+        },
+        "exclude": {
+          "label": "^(perf|model|root)$"
+        }
+      }
+    },
+    {
+      "name": "tsan-unit",
+      "inherits": "base",
+      "configurePreset": "tsan",
+      "filter": {
+        "exclude": {
+          "label": "^(perf|model|root|integration)$"
+        }
+      }
+    },
+    {
       "name": "fuzz",
       "inherits": "base",
       "configurePreset": "fuzz",
