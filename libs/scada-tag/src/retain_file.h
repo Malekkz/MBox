@@ -49,6 +49,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -245,15 +246,31 @@ struct RetainFile {
 [[nodiscard]] Result<RetainFile> decode_retain_file(
     std::span<const std::byte> bytes, std::string& detail);
 
+// How many times `read_owned_file` opens a name whose file was replaced
+// between the open and its checks (decision D-287): scada-tagd writes a
+// file at most once per check, each write ends in an fsync and a rename,
+// and the window is two system calls, so a second replacement in a row is
+// already rare; at the fourth the reader gives up as for a damaged file.
+inline constexpr int MAX_OWNED_FILE_OPENS = 4;
+
+// A test seam (#394): called after each open of a file by
+// `read_owned_file`, before its checks, with the directory and the name.
+using AfterOwnedOpen = std::function<void(int dir_fd, const std::string&)>;
+
 // Reads the file `name` in the directory open as `dir_fd` with the checks
 // of a retain file (section 12): opened without following a symbolic link
 // and without blocking, a regular file with one name, owned by `tagd_uid`,
-// at most `max_bytes`, read, not mapped. NOT_FOUND if there is no such
-// file, PERMISSION_DENIED for another owner, DATA_CORRUPT for a file that
-// is not regular, has another name or is too large, IO_ERROR otherwise.
+// at most `max_bytes`, read, not mapped. A file that has no name left when
+// it is checked was replaced by a rename since the open (scada-tagd writes
+// atomically): the name is opened again, at most MAX_OWNED_FILE_OPENS times
+// in all (decision D-287). NOT_FOUND if there is no such file,
+// PERMISSION_DENIED for another owner, DATA_CORRUPT for a file that is not
+// regular, has another name, is too large or was replaced at every open,
+// IO_ERROR otherwise. `after_open` is for tests only.
 [[nodiscard]] Result<std::vector<std::byte>> read_owned_file(
     int dir_fd, std::string_view name, std::uint32_t tagd_uid,
-    std::size_t max_bytes, std::string& detail);
+    std::size_t max_bytes, std::string& detail,
+    const AfterOwnedOpen& after_open = {});
 
 // Reads and parses the retain file `name` in the directory open as `dir_fd`
 // (section 12): opened without following a symbolic link, a regular file

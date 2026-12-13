@@ -430,50 +430,15 @@ Result<RetainFile> decode_retain_file(std::span<const std::byte> bytes,
     return file;
 }
 
-Result<std::vector<std::byte>> read_owned_file(int dir_fd,
-                                               std::string_view name,
-                                               std::uint32_t tagd_uid,
-                                               std::size_t max_bytes,
-                                               std::string& detail) {
-    const std::string file_name(name);
-    const Fd file = open_at(dir_fd, file_name,
-                            O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (!file.valid()) {
-        const int error = errno;
-        detail = "cannot open " + file_name + ": " + errno_text(error);
-        if (error == ENOENT) {
-            return Status(StatusCode::NOT_FOUND, "there is no such file");
-        }
-        if (error == ELOOP) {
-            return corrupt(detail, file_name + " is a symbolic link");
-        }
-        return Status(StatusCode::IO_ERROR, "cannot open the file");
-    }
-    struct stat info {};
-    if (::fstat(file.get(), &info) != 0) {
-        detail = "cannot examine " + file_name + ": " + errno_text(errno);
-        return Status(StatusCode::IO_ERROR, "cannot examine the file");
-    }
-    if (!S_ISREG(info.st_mode) || info.st_size < 0 ||
-        static_cast<std::uint64_t>(info.st_size) > max_bytes) {
-        return corrupt(detail, file_name +
-                                   " is not a regular file of at most " +
-                                   std::to_string(max_bytes) + " bytes");
-    }
-    // A second name is a hard link someone made; the file may then change
-    // under another name (decision D-45).
-    if (info.st_nlink != 1) {
-        return corrupt(detail, file_name + " has more than one name");
-    }
-    if (info.st_uid != tagd_uid) {
-        detail =
-            file_name + " is not owned by user " + std::to_string(tagd_uid);
-        return Status(StatusCode::PERMISSION_DENIED,
-                      "the file has the wrong owner");
-    }
+namespace {
+
+// The bytes of the open `file`, at most `max_bytes`.
+Result<std::vector<std::byte>> read_all(const Fd& file,
+                                        const std::string& file_name,
+                                        std::size_t size, std::size_t max_bytes,
+                                        std::string& detail) {
     std::vector<std::byte> bytes;
-    // In range: at most `max_bytes`, checked above.
-    bytes.reserve(static_cast<std::size_t>(info.st_size));
+    bytes.reserve(size);
     std::vector<std::byte> chunk(READ_CHUNK);
     for (;;) {
         ssize_t got = -1;
@@ -487,7 +452,7 @@ Result<std::vector<std::byte>> read_owned_file(int dir_fd,
             return Status(StatusCode::IO_ERROR, "cannot read the file");
         }
         if (got == 0) {
-            break;
+            return bytes;
         }
         // In range: read returns at most the size of the chunk.
         const auto part = std::span<const std::byte>(chunk).first(
@@ -498,7 +463,73 @@ Result<std::vector<std::byte>> read_owned_file(int dir_fd,
             return corrupt(detail, file_name + " is too large");
         }
     }
-    return bytes;
+}
+
+// The error of an open of `file_name` that failed with `error`.
+Status open_failed(const std::string& file_name, int error,
+                   std::string& detail) {
+    detail = "cannot open " + file_name + ": " + errno_text(error);
+    if (error == ENOENT) {
+        return Status(StatusCode::NOT_FOUND, "there is no such file");
+    }
+    if (error == ELOOP) {
+        return corrupt(detail, file_name + " is a symbolic link");
+    }
+    return Status(StatusCode::IO_ERROR, "cannot open the file");
+}
+
+}  // namespace
+
+Result<std::vector<std::byte>> read_owned_file(
+    int dir_fd, std::string_view name, std::uint32_t tagd_uid,
+    std::size_t max_bytes, std::string& detail,
+    const AfterOwnedOpen& after_open) {
+    const std::string file_name(name);
+    for (int opens = 1;; ++opens) {
+        const Fd file = open_at(dir_fd, file_name,
+                                O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (!file.valid()) {
+            return open_failed(file_name, errno, detail);
+        }
+        if (after_open) {
+            after_open(dir_fd, file_name);
+        }
+        struct stat info {};
+        if (::fstat(file.get(), &info) != 0) {
+            detail = "cannot examine " + file_name + ": " + errno_text(errno);
+            return Status(StatusCode::IO_ERROR, "cannot examine the file");
+        }
+        if (!S_ISREG(info.st_mode) || info.st_size < 0 ||
+            static_cast<std::uint64_t>(info.st_size) > max_bytes) {
+            return corrupt(detail, file_name +
+                                       " is not a regular file of at most " +
+                                       std::to_string(max_bytes) + " bytes");
+        }
+        // No name left: scada-tagd renamed a new file over this one after
+        // the open, as every write of it ends (section 12). The name holds
+        // the newer file; it is opened again (decision D-287, #394).
+        if (info.st_nlink == 0) {
+            if (opens < MAX_OWNED_FILE_OPENS) {
+                continue;
+            }
+            return corrupt(detail, file_name + " was replaced at each of " +
+                                       std::to_string(opens) + " opens");
+        }
+        // A second name is a hard link someone made; the file may then change
+        // under another name (decision D-45).
+        if (info.st_nlink != 1) {
+            return corrupt(detail, file_name + " has more than one name");
+        }
+        if (info.st_uid != tagd_uid) {
+            detail =
+                file_name + " is not owned by user " + std::to_string(tagd_uid);
+            return Status(StatusCode::PERMISSION_DENIED,
+                          "the file has the wrong owner");
+        }
+        // In range: at most `max_bytes`, checked above.
+        return read_all(file, file_name, static_cast<std::size_t>(info.st_size),
+                        max_bytes, detail);
+    }
 }
 
 Result<RetainFile> read_retain_file(int dir_fd, std::string_view name,

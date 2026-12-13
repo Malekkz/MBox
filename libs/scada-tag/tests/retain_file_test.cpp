@@ -14,6 +14,7 @@
 
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -702,6 +703,75 @@ TEST_F(RetainDirectory, ReadChecksOwnerTypeAndPresence) {
     }
     EXPECT_EQ(read_retain_file(dir(), "cut.bin", uid(), detail).status().code(),
               StatusCode::DATA_CORRUPT);
+}
+
+// #394 (decision D-287): scada-tagd renames a new file over the name while
+// a reader holds the old one open. The old file then has no name; the
+// reader opens the name again and reads the new file, where it used to
+// refuse the old one as a file with another name.
+TEST_F(RetainDirectory, AFileReplacedAfterItsOpenIsReadAgainFromItsName) {
+    write("ctl", sample());
+    RetainFile smaller = sample();
+    smaller.values.resize(1);
+    int opens = 0;
+    const auto replace_once = [&](int /*dir_fd*/, const std::string& name) {
+        EXPECT_EQ(name, "ctl.bin");
+        if (++opens == 1) {
+            write("ctl", smaller);
+        }
+    };
+    std::string detail;
+    const Result<std::vector<std::byte>> bytes = read_owned_file(
+        dir(), "ctl.bin", uid(), MAX_RETAIN_FILE_BYTES, detail, replace_once);
+    ASSERT_TRUE(bytes.ok()) << detail;
+    EXPECT_EQ(opens, 2);
+    const Result<RetainFile> read = decode_retain_file(bytes.value(), detail);
+    ASSERT_TRUE(read.ok()) << detail;
+    EXPECT_EQ(read.value().values.size(), 1U);
+}
+
+// The bound of D-287: a name replaced after every open is given up at the
+// MAX_OWNED_FILE_OPENS-th open, as a damaged file is.
+TEST_F(RetainDirectory, AFileReplacedAtEveryOpenIsRefusedAtTheBound) {
+    write("ctl", sample());
+    int opens = 0;
+    const auto replace_always = [&](int /*dir_fd*/, const std::string&) {
+        ++opens;
+        write("ctl", sample());
+    };
+    std::string detail;
+    const Result<std::vector<std::byte>> bytes = read_owned_file(
+        dir(), "ctl.bin", uid(), MAX_RETAIN_FILE_BYTES, detail, replace_always);
+    EXPECT_EQ(bytes.status().code(), StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(opens, MAX_OWNED_FILE_OPENS);
+    EXPECT_NE(detail.find("was replaced at each of 4 opens"), std::string::npos)
+        << detail;
+}
+
+// A file removed after its open (the removal of a gone owner's file) is
+// looked for again and is not there.
+TEST_F(RetainDirectory, AFileRemovedAfterItsOpenIsNotFound) {
+    write("ctl", sample());
+    const auto remove = [](int dir_fd, const std::string& name) {
+        EXPECT_EQ(::unlinkat(dir_fd, name.c_str(), 0), 0);
+    };
+    std::string detail;
+    EXPECT_EQ(read_owned_file(dir(), "ctl.bin", uid(), MAX_RETAIN_FILE_BYTES,
+                              detail, remove)
+                  .status()
+                  .code(),
+              StatusCode::NOT_FOUND);
+}
+
+// A hard link is still refused (decision D-45): only a file with no name
+// left is opened again.
+TEST_F(RetainDirectory, AFileWithASecondNameIsStillRefused) {
+    write("ctl", sample());
+    std::filesystem::create_hard_link(base() / "ctl.bin", base() / "copy");
+    std::string detail;
+    EXPECT_EQ(read_retain_file(dir(), "ctl.bin", uid(), detail).status().code(),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_NE(detail.find("more than one name"), std::string::npos) << detail;
 }
 
 TEST_F(RetainDirectory, StaleTemporariesAreRemovedAndNothingElse) {
