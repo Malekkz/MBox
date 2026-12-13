@@ -87,11 +87,11 @@ std::int64_t boottime_ns() {
 // The kernel's boot id as it spells it, or "unknown".
 std::string boot_id() {
     std::ifstream file("/proc/sys/kernel/random/boot_id");
-    std::string id;
-    if (!std::getline(file, id) || id.empty()) {
+    std::string text;
+    if (!std::getline(file, text) || text.empty()) {
         return "unknown";
     }
-    return id;
+    return text;
 }
 
 // Attaches, with `bound` on `tag` if it is above 0, resolves the tag and
