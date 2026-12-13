@@ -7943,7 +7943,7 @@ Tests:
 
 Consequences: an operator sees a generation change that ran short of memory in the journal, once per rise. The alarm service of a later phase may read the same counts, which D-262 put in `CheckReport`.
 
-## D-283: Answering requests first, failing requests in a share of the line (#147, DI 0.21)
+## D-283: Answering requests first, failing requests in a share of the line (#147, DI 0.22)
 
 Date: 2026-12-12
 Phase / issue: 2, #147; proposal and R table on #136 (comments 7658557908, 7659042153); the harness is PR A (PR 385)
