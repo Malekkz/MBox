@@ -289,6 +289,9 @@ TEST(LinePerf, FiftyDeadAmongTwoHundredFiftyUnits) {
     // failing (at 168 s), 2.60 s after; all DEMOTED at 864 s, 2.03 s once
     // they are; the returned unit RUNNING 45 s after its return. In the
     // order before D-283: 102.8 s, DEMOTED at 467 s, returned in 111 s.
+    // The return's time is the phase of the unit's probe cycle, set by its
+    // demotion (D-283: 1 to 485 s over the 50 dead units); its bound pins
+    // the schedule, so a change to probing or back-off shows here.
     const Figures figures = measure(250, 38'400);
     print("250 units, 50 dead", figures);
     EXPECT_GT(figures.bad_ns, 0);
