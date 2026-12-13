@@ -138,8 +138,15 @@ struct DecodeResult {
                   // out (8.8); counts toward that unit's demotion only (7.4)
     WRITE_OK,     // write: accepted
     REFUSED,      // write: refused; `reason` of 8.8 and `raw`
-    BROKEN        // a complete frame whose content is not valid; samples
+    BROKEN,       // a complete frame whose content is not valid; samples
                   // already delivered for it are dropped, not written
+    ECHO_MISMATCH // write: an answer of the normal form whose echo of the
+                  // request (address, value or quantity) differs; decode
+                  // puts what was sent and echoed in DeviceState::echo.
+                  // Treated exactly as BROKEN (TIMEOUT NO_RESPONSE, 8.8;
+                  // an abortive close on a stream, 7.3; counted as a broken
+                  // answer; never sent again, 8.9), and logged (11.3). On
+                  // a read, as BROKEN with no record (0.21)
   };
   Kind kind = Kind::BROKEN;
   std::uint16_t reason = 0;          // a reason of 8.8, for REFUSED; for
@@ -155,6 +162,10 @@ struct DecodeResult {
 // The object holds no mutable state. It is called from the main thread and
 // from every channel worker at once; all mutable state lives in the
 // framework's objects: ChannelState (per connection) and DeviceState.
+// DeviceState holds, besides a protocol's session state, `echo`: what a
+// write sent and what its answer echoed (the first unit's address, the
+// value of one unit, the units), which decode fills before it returns
+// ECHO_MISMATCH and the framework reads at once for the record (0.21).
 class FrameProtocol {
 public:
   virtual ~FrameProtocol() = default;
@@ -2142,6 +2153,10 @@ log at configure), counts per exception code (the log).
   `REFUSING`), serving again (NOTICE, on leaving it), connection lost,
   connection refused, connection closed by the driver, identity mismatch, point absent (summary per connection),
   decoded text over the device's bound (once per device, 5.1),
+  write echo mismatch (WARNING, `driver-write-echo-mismatch`: a write's
+  answer decoded ECHO_MISMATCH, 2.2; SENT and ECHO give the address, value
+  and quantity sent and echoed, of the latest one, and COUNT the device's
+  mismatches the record stands for; 0.21),
   stall (with the channel, surviving the restart in the log), deadline
   overrun, reload refused, configuration loaded, output held (one per
   output whose commands check 3 refuses, at each start: the rules that

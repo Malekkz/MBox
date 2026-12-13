@@ -107,6 +107,9 @@ public:
         // The unit executes it, and a gateway answers that the unit did not
         // answer (R-19): the worst case of a forwarded write.
         TARGET_SILENT,
+        // The unit executes it and answers OK with another count than the
+        // request's: an echo that does not match (D-285).
+        ECHO_OTHER,
     };
     void script_writes(
         std::uint8_t unit_id,

@@ -76,6 +76,11 @@ private:
                               std::int64_t wall_ns) noexcept;
     SCADA_RT bool push_channel(ChannelEvent kind, const EventRecord& events,
                                bool details, std::int64_t wall_ns) noexcept;
+    // `driver-write-echo-mismatch` of the device named `name` (DI 0.21,
+    // D-285): the last mismatch's sent and echoed fields when `details`.
+    SCADA_RT bool push_echo_mismatch(std::string_view name,
+                                     const EventRecord& events, bool details,
+                                     std::int64_t wall_ns) noexcept;
 
     const CompiledChannel* channel_;
     std::shared_ptr<LogQueue> queue_;

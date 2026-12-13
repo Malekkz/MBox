@@ -15,7 +15,8 @@
 // the value's low `16 * count` bits, high unit first. `status` is one of
 // AnswerStatus; any status but OK carries no data. The answer to a write
 // is OK with the count written and no data; REFUSED gives the device's
-// code in `count` (D-180).
+// code in `count` (D-180). An OK whose count is not the request's is an
+// echo that does not match: ECHO_MISMATCH (D-285).
 
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"

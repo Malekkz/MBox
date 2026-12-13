@@ -67,11 +67,26 @@ struct Attempt {
     std::uint8_t write_width = 0;
 };
 
+// What a write sent and what its answer echoed, for the record of an
+// echo that does not match (DecodeResult::Kind::ECHO_MISMATCH; DI 0.21,
+// D-285): the first unit's address, the value (one unit) and the units.
+struct WriteEcho {
+    std::uint32_t sent_address = 0;
+    std::uint32_t sent_value = 0;
+    std::uint32_t sent_quantity = 0;
+    std::uint32_t echo_address = 0;
+    std::uint32_t echo_value = 0;
+    std::uint32_t echo_quantity = 0;
+};
+
 // A device's mutable protocol state, owned by the framework's Device and
-// written only by the channel's worker (3.1). Phase 2 needs none beyond a
-// session flag; later protocols add room here.
+// written only by the channel's worker (3.1). Later protocols add room
+// here.
 struct DeviceState {
     bool session_open = false;
+    // Filled by `decode` before it returns ECHO_MISMATCH; read by the
+    // framework for the log record, at once.
+    WriteEcho echo{};
 };
 
 // The buffer encode writes a request into, sized by the framework at
