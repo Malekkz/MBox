@@ -3285,7 +3285,8 @@ TEST_F(GenerationChange, EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt) {
     ASSERT_TRUE(answered_across(*requester));
     fs::remove(gate);
     EXPECT_TRUE(nothing_answered_anew());
-    EXPECT_TRUE(runs_anew() && reopened());
+    EXPECT_TRUE(runs_anew());
+    EXPECT_TRUE(reopened());
     EXPECT_TRUE(stops_cleanly());
     EXPECT_EQ(writes(), 1U) << sim().out();
 }
