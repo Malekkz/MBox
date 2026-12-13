@@ -215,6 +215,40 @@ TEST(EngineReadNow, AReadNotAnsweredIsATimeOutAndIsNotRetried) {
     EXPECT_EQ(rig.engine.failures().failures(0), 1U);
 }
 
+TEST(EngineReadNow, AGatewaysNoPathIsATimeOutWithItsCode) {
+    // 8.14 and annex A: a gateway's "no path" (0A) to a read is COMM_FAIL
+    // for that unit, so the READ_NOW is TIMEOUT NO_RESPONSE, sent once and
+    // counted toward demotion, with the gateway's code (DI 8.8, R-4; #406).
+    Rig rig(channel_of(1));
+    rig.start();
+    rig.bus.fault(1, SimBus::Fault::UNREACHABLE);
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE, UNREACHABLE_CODE));
+    EXPECT_EQ(rig.requests_to(1, from), 1U);
+    EXPECT_EQ(rig.engine.failures().failures(0), 1U);
+}
+
+TEST(EngineReadNow, AGatewaysTargetSilentIsATimeOutWithItsCode) {
+    // As 0A: "target silent" (0B) to a read is COMM_FAIL for that unit,
+    // TIMEOUT NO_RESPONSE with the gateway's code (R-19 changes writes
+    // only).
+    Rig rig(channel_of(1));
+    rig.start();
+    rig.bus.fault(1, SimBus::Fault::TARGET_SILENT);
+    const std::size_t from = rig.bus.log().size();
+    rig.engine.add_order(rig.read_now(1));
+    rig.run_for(50 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE,
+                                   TARGET_SILENT_CODE));
+    EXPECT_EQ(rig.requests_to(1, from), 1U);
+    EXPECT_EQ(rig.engine.failures().failures(0), 1U);
+}
+
 TEST(EngineReadNow, AReadNowTimeOutIsNotInTheRunOfTimeOuts) {
     // The committee on 6b-3: never the run of consecutive time-outs (7.3).
     // A run of 2 closes the connection; with no retries, a READ_NOW's

@@ -13,6 +13,7 @@
 #include "scada/driver/identity_run.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
+#include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 #include "sim_transport.h"
 #include "test_protocol.h"
@@ -699,6 +700,36 @@ TEST(EngineIdentity, AReadNowProbeOfASwappedDeviceChecksItAndPublishesNothing) {
     EXPECT_EQ(host.ends[0].answer, Answer{});  // the device answered
     EXPECT_FALSE(written_good(rig.tags, 0, before));
     EXPECT_EQ(rig.state(), DeviceStatus::MISMATCH);
+}
+
+TEST(EngineIdentity, AReadNowProbeAnsweredBusyWithTheCheckPendingIsBusy) {
+    // A busy answer proves the device is there (7.4): the probe recovers
+    // it with its identity check pending, and the READ_NOW is REJECTED
+    // BUSY with the device's code (DI 8.8, R-4; #406), not OK.
+    CompiledChannel channel = identity_channel();
+    channel.devices[0].failure.backoff_ns = 60 * SECOND;
+    channel.devices[0].failure.backoff_max_ns = 60 * SECOND;
+    Rig rig(std::move(channel), identity_bus());
+    ReadNowHost host;
+    rig.engine.set_order_host(host);
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    rig.run_until(1'500 * MILLISECOND);
+    ASSERT_EQ(rig.state(), DeviceStatus::DEMOTED);
+    rig.bus.fault(1, SimBus::Fault::BUSY);
+    host.epochs[0] = rig.engine.failures().epoch(0);
+    const std::int64_t now = rig.clock.monotonic_ns();
+    rig.engine.add_order(EngineOrder{.ticket = 1,
+                                     .expiry_ns = now + 10 * SECOND,
+                                     .epoch = host.epochs[0],
+                                     .point = 0,
+                                     .read_now = true});
+    rig.run_until(now + 100 * MILLISECOND);
+    ASSERT_EQ(host.ends.size(), 1U);
+    EXPECT_EQ(host.ends[0].answer, (Answer{.status = SCADA_RESULT_REJECTED,
+                                           .reason = Reason::BUSY,
+                                           .raw = BUSY_CODE}));
+    EXPECT_TRUE(host.ends[0].sent);
+    EXPECT_NE(rig.state(), DeviceStatus::DEMOTED);  // recovered
 }
 
 TEST(EngineIdentity, AHotSwappedDeviceIsWithheldInMismatch) {

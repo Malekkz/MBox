@@ -221,6 +221,24 @@ int write_connection(const std::string& out, int unit) {
     return ::testing::AssertionSuccess();
 }
 
+// `result` is `status` with `reason` and the device's exception code `raw`
+// in the lower half (DI 8.8, R-4).
+::testing::AssertionResult ended_with_code(
+    const std::optional<scada_write_result>& result, std::uint8_t status,
+    std::int32_t reason, std::int32_t raw) {
+    constexpr int REASON_SHIFT = 16;
+    if (!result.has_value()) {
+        return ::testing::AssertionFailure() << "no result";
+    }
+    if (result->status != status ||
+        result->protocol_error != ((reason << REASON_SHIFT) | raw)) {
+        return ::testing::AssertionFailure()
+               << "status " << int{result->status} << ", protocol_error "
+               << result->protocol_error;
+    }
+    return ::testing::AssertionSuccess();
+}
+
 class ModbusWrites : public ModbusProcess {
 protected:
     // The tree two_outputs() with `device_keys`, and `more`'s keys of
@@ -520,6 +538,7 @@ TEST_F(ModbusWrites, AnOrderQueuedWhileNoReconnectComesIsCommFail) {
 // its 0A (no path) is REJECTED COMM_FAIL, sent once.
 TEST_F(ModbusWrites, AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection) {
     constexpr std::int32_t COMM_FAIL = 25;
+    constexpr std::int32_t UNREACHABLE = 0x0A;
     constexpr std::int32_t TARGET_SILENT = 0x0B;
     ASSERT_TRUE(start_writing({}));
     ASSERT_EQ(sim("fault gw 1 exception 11 function 6"), "ok");
@@ -527,8 +546,8 @@ TEST_F(ModbusWrites, AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection) {
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
     ASSERT_EQ(sim("clear gw 1"), "ok");
     ASSERT_EQ(sim("fault gw 1 exception 10 function 6"), "ok");
-    EXPECT_TRUE(
-        ended(direct("d1.level", WRITTEN), SCADA_RESULT_REJECTED, COMM_FAIL));
+    EXPECT_TRUE(ended_with_code(direct("d1.level", WRITTEN),
+                                SCADA_RESULT_REJECTED, COMM_FAIL, UNREACHABLE));
     // The connection kept: no close and no second connection before the
     // stop.
     const std::string before_the_stop = sim_out();

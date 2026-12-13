@@ -238,7 +238,11 @@ ChannelEngine::ReadEnd ChannelEngine::read_once(
     }
     if (end != End::ANSWER) {
         read_failed(device, sent, end, probe, now);
-        return ReadEnd{.answer = no_response(), .sent = true};
+        Answer answer = no_response();
+        if (end == End::UNREACHABLE) {
+            answer.raw = decoded.raw;  // the gateway's code (DI 8.8, R-4)
+        }
+        return ReadEnd{.answer = answer, .sent = true};
     }
     return read_answered(device, request, probe, decoded, now);
 }
