@@ -2459,6 +2459,24 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
+    // runs_anew() and reopened(), both checked; a failure names the half
+    // that failed and keeps its message (#379).
+    ::testing::AssertionResult runs_anew_and_reopened() {
+        const ::testing::AssertionResult anew = runs_anew();
+        const ::testing::AssertionResult again = reopened();
+        if (anew && again) {
+            return ::testing::AssertionSuccess();
+        }
+        ::testing::AssertionResult failure = ::testing::AssertionFailure();
+        if (!anew) {
+            failure << "runs_anew: " << anew.message() << '\n';
+        }
+        if (!again) {
+            failure << "reopened: " << again.message();
+        }
+        return failure;
+    }
+
     // `changes` records of `driver-generation-changed`, each with the same
     // LOG_QUEUES, above 0.
     ::testing::AssertionResult queues_flat(std::size_t changes) {
@@ -3285,8 +3303,7 @@ TEST_F(GenerationChange, EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt) {
     ASSERT_TRUE(answered_across(*requester));
     fs::remove(gate);
     EXPECT_TRUE(nothing_answered_anew());
-    EXPECT_TRUE(runs_anew());
-    EXPECT_TRUE(reopened());
+    EXPECT_TRUE(runs_anew_and_reopened());
     EXPECT_TRUE(stops_cleanly());
     EXPECT_EQ(writes(), 1U) << sim().out();
 }
