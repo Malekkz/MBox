@@ -8000,3 +8000,27 @@ Decision (`libscada-driver`: `protocol.h`, `exchange.h`, `channel_engine.h`, `ch
 - **The test protocol** compares a write's echoed count in `decode`, as a protocol compares its echo, not in `frame_state`: an OK with another count is `ECHO_MISMATCH`. The loopback bus answers `WriteAnswer::ECHO_OTHER` with the count plus 1.
 
 Consequences: unit tests `EngineOrders.AnEchoMismatchIsExactlyABrokenWriteAnswerWithItsRecord` (the same answer, abortive closes, broken count, writes and connects as a garbage answer, and the record's fields and count), `EngineOrders.AWriteIsNeverRetriedWhateverItsEnd` (with `ECHO_OTHER`), `Logged.AWriteEchoMismatchNamesWhatWasSentAndEchoed` (the record, and a summary without details). `ChannelEngine.AReadDecodedAsAnEchoMismatchIsABrokenAnswerWithNoRecord` (the C++ review of PR 396: a read the test protocol decodes `ECHO_MISMATCH`, the loopback's `Fault::ECHO_MISMATCH`, has the same broken count, closes, reconnects, losses, errors, state and quality as a garbage frame, and no record). Mutants: the mismatch accepted as `WRITE_OK` fails both write tests; the mismatch left as `ECHO_MISMATCH` (not made `BROKEN`) fails the first (no close, not counted broken); the read path's conversion removed fails the read test (no broken count, no close). The Modbus protocol returns `ECHO_MISMATCH` from slice f-2 (D-257), and its process test uses the simulator's `echo_other` fault.
+
+## D-287: A retain or alive file replaced between its open and its checks is opened again (#394, tag database 2.6)
+
+Date: 2026-12-13
+Phase / issue: 2, #394 (fix (a), approved by the product owner on 2026-12-13 through the lead)
+Status: approved by the product owner on 2026-12-13. **Review by a person**: restart behaviour (retained values).
+
+Context: `read_owned_file`, which reads every retain file and the alive file for the library and for `scada-tagd`, refused a file whose `st_nlink` was not 1, so that a hard link could not change a file under another name (D-45, contract 12). `scada-tagd` writes each of these files by renaming a new file over the name (contract 12). A rename that lands between the reader's `openat` and its `fstat` leaves the descriptor on an inode with no name: `st_nlink` 0. The check refused it as a file with another name. An attach that raced a write then restored nothing from that file (`io.bin`) or, for the alive file, judged ages by the retain file (`alive_unusable`). PR 373's first-check rewrite (D-279, m2) made the race common in `AliveRestart`: the next `scada-tagd`'s first check rewrites `io.bin` and then the alive file while the restorer reads both. ARM64 loops, release build, under load: 5 failures in 1,504 runs with m2, none in 1,504 without (#394).
+
+Decision (`libscada-tag`: `retain_file.h`, `retain_file.cpp`):
+- **`st_nlink` 0 is a replacement, not a second name.** The reader closes the file and opens the name again, then checks the newer file. It reads the newest whole file, never a file that is no longer there. A file removed after the open is looked for again and is NOT_FOUND, as a missing file is.
+- **At most 4 opens in all (`MAX_OWNED_FILE_OPENS`).** At the fourth replacement in a row the file is refused as a damaged one (DATA_CORRUPT, "was replaced at each of 4 opens"), as before 2.6. Why 4 is enough: a replacement needs a whole write by `scada-tagd`'s writer thread (create, write, `fsync`, rename) inside the reader's window of two system calls. That thread writes each file at most once per check (D-62) and the alive file at most once per period P, so a second replacement in a row already needs two writes of one file within microseconds. The bound keeps a reader from looping on a file that some other process keeps replacing.
+- **`st_nlink` above 1 is still refused** (D-45).
+- **A test seam:** `read_owned_file` takes an optional callback, called after each open and before the checks. Production callers pass none.
+- **Contract:** tag database 2.6, section 12, with a migration note. No layout, format, structure, function or return code changes.
+
+Nothing else in section 12 relies on the old reading:
+- `files_rejected` and `alive_unusable` count fewer races, which were never meant to count.
+- The precedence (D-279) compares files it has read, and the reader now reads the newer one.
+- The FINAL wait at attach looks again until the file is FINAL or the time runs out.
+- `scada-tagd`'s own loads read through the same function and benefit the same way.
+- The writer and the removal of gone owners' files do not change.
+
+Consequences: unit tests `RetainDirectory.AFileReplacedAfterItsOpenIsReadAgainFromItsName` (the seam renames a new file over the name after the first open; the reader returns the new file after 2 opens), `AFileReplacedAtEveryOpenIsRefusedAtTheBound` (4 opens, then DATA_CORRUPT with the new detail), `AFileRemovedAfterItsOpenIsNotFound`, and `AFileWithASecondNameIsStillRefused`. Without the fix, the first three fail ("ctl.bin has more than one name"). The integration test of #394 (`AliveRestart`), which failed 5 times in 1,504 runs, is the outward check.
