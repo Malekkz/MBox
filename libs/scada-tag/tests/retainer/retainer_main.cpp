@@ -10,12 +10,18 @@
 // The uid of scada-tagd is taken to be the user of the caller. With an age
 // bound it attaches with scada_tag_attach_retain and that bound on <tag>
 // (contract 1.2, section 12). At attach it prints "attached value=<v>
-// quality=<q> flags=<f> judged=<j> judged_known=<k>", what the tag held
-// after attach and the `judged_by` and `judged_age_known` of its retain
-// information, and goes on counting from <v> + 1. When its heartbeat reports
-// RETIRING it stops writing, prints "leaving last=<v>" with the last value
-// it wrote, detaches, attaches again to `current` (section 11.3, step 2),
-// resolves the tag again and prints the "attached" line anew.
+// quality=<q> flags=<f> judged=<j> judged_known=<k> origin=<o>
+// alive_unusable=<a> ambiguous=<m>", what the tag held after attach, the
+// `judged_by`, `judged_age_known` and `origin` of its retain information and
+// the `alive_unusable` and `ambiguous_restores` of its retain status (which
+// path judged the age, #394; " status=failed" in place of those two if the
+// status could not be read), then " boottime=<ns> boot_id=<id>", its own
+// CLOCK_BOOTTIME and boot id read just after the attach, against which an
+// alive entry's boot time can be compared (#394), and goes on counting from <v>
+// + 1. When its heartbeat reports RETIRING it stops writing, prints "leaving
+// last=<v>" with the last value it wrote, detaches, attaches again to `current`
+// (section 11.3, step 2), resolves the tag again and prints the "attached" line
+// anew.
 //
 // On SIGTERM it detaches, prints "stopped last=<v>" and exits with code 0. Exit
 // code 1: an error; 2: wrong arguments.
@@ -29,6 +35,7 @@
 #include <charconv>
 #include <cstdint>
 #include <ctime>
+#include <fstream>
 #include <iostream>
 #include <span>
 #include <string>
@@ -68,6 +75,26 @@ bool parse_bound(std::string_view text, std::int64_t& value) {
            parsed.ptr == text.data() + text.size() && value > 0;
 }
 
+// CLOCK_BOOTTIME in ns, or -1 if it cannot be read.
+std::int64_t boottime_ns() {
+    timespec now{};
+    if (::clock_gettime(CLOCK_BOOTTIME, &now) != 0) {
+        return -1;
+    }
+    constexpr std::int64_t NS_PER_S = 1'000'000'000;
+    return (std::int64_t{now.tv_sec} * NS_PER_S) + std::int64_t{now.tv_nsec};
+}
+
+// The kernel's boot id as it spells it, or "unknown".
+std::string boot_id() {
+    std::ifstream file("/proc/sys/kernel/random/boot_id");
+    std::string text;
+    if (!std::getline(file, text) || text.empty()) {
+        return "unknown";
+    }
+    return text;
+}
+
 // Attaches, with `bound` on `tag` if it is above 0, resolves the tag and
 // prints what it holds. False on an error.
 bool attach(const scada_attach_opts& opts, const std::string& process,
@@ -92,11 +119,23 @@ bool attach(const scada_attach_opts& opts, const std::string& process,
     value = static_cast<std::int64_t>(read.value);
     scada_tag_retain_info_t info{};
     static_cast<void>(scada_tag_retain_info(ctx, handle, &info));
+    scada_retain_status_t status{};
+    const bool status_read = scada_tag_retain_status(ctx, &status) == SCADA_OK;
     std::cout << "attached value=" << value
               << " quality=" << unsigned{read.quality}
               << " flags=" << read.quality_flags
               << " judged=" << unsigned{info.judged_by}
-              << " judged_known=" << unsigned{info.judged_age_known} << '\n'
+              << " judged_known=" << unsigned{info.judged_age_known}
+              << " origin=" << unsigned{info.origin};
+    // Zeros that look like counts would mislead (the C++ review of PR 397).
+    if (status_read) {
+        std::cout << " alive_unusable=" << status.alive_unusable
+                  << " ambiguous=" << status.ambiguous_restores;
+    } else {
+        std::cout << " status=failed";
+    }
+    std::cout << " boottime=" << boottime_ns() << " boot_id=" << boot_id()
+              << '\n'
               << std::flush;
     return true;
 }
