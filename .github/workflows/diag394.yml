@@ -55,11 +55,14 @@ jobs:
               echo F; { echo "---- $1"; cat <<<"$out"; } >> fail.txt
             fi
           }
-          # 250 runs one after another.
-          for i in $(seq 1 250); do one "seq $i"; done > seq.txt
-          # 250 runs over 4 workers, with the rest of the retain tests as load.
-          ( for i in 1 2 3; do "$B" --gtest_filter="-$F" > /dev/null 2>&1; done ) &
-          for w in 1 2 3 4; do ( for i in $(seq 1 63); do one "par $w.$i"; done > par$w.txt ) & done
+          # Round 2: 1000 runs over 4 workers, with the rest of the retain
+          # tests as load for the whole time.
+          touch seq.txt
+          ( while [ ! -f done ]; do "$B" --gtest_filter="-$F" > /dev/null 2>&1; done ) &
+          pids=()
+          for w in 1 2 3 4; do ( for i in $(seq 1 250); do one "par $w.$i"; done > par$w.txt ) & pids+=($!); done
+          wait "${pids[@]}"
+          touch done
           wait
-          echo "m2 ${{ matrix.m2 }}: sequential $(sort seq.txt | uniq -c | tr '\n' ' '); parallel $(cat par*.txt | sort | uniq -c | tr '\n' ' ')"
-          if [ -f fail.txt ]; then grep -E -- '^----|attached|io.bin|Failure' fail.txt; fi
+          echo "m2 ${{ matrix.m2 }}: parallel $(cat par*.txt | sort | uniq -c | tr '\n' ' ')"
+          if [ -f fail.txt ]; then grep -E -- '^----|attached|io.bin|Failure|at the restore|before the restore' fail.txt; fi
