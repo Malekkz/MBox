@@ -2,9 +2,10 @@
 #define SCADA_DRV_MODBUS_FRAME_H
 
 // The Modbus TCP frame (driver interface contract annex A, "Frame checks";
-// decision D-241): the encoding of a read request of functions 1 to 4, the
-// test of the bytes received so far that `frame_state` makes, and the parse
-// of a complete answer that `decode` makes. Pure functions over spans: no
+// decisions D-241 and D-257): the encoding of a read request of functions 1
+// to 4 and of a write of functions 5, 6 and 16, the test of the bytes
+// received so far that `frame_state` makes, and the parse of a complete
+// answer that `decode` makes. Pure functions over spans: no
 // allocation, no system call, no state.
 //
 // A Modbus TCP frame is a 7-byte header (MBAP: transaction id, protocol id,
@@ -14,6 +15,7 @@
 #include "scada/common/realtime.h"
 #include "scada/driver/protocol.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -41,16 +43,36 @@ inline constexpr std::uint8_t EXCEPTION_BIT = 0x80;
 // planning).
 inline constexpr std::uint16_t MAX_READ_BITS = 2000;
 inline constexpr std::uint16_t MAX_READ_REGISTERS = 125;
+// The largest quantity of one write of registers or coils (annex A, block
+// planning).
+inline constexpr std::uint16_t MAX_WRITE_QUANTITY = 123;
+inline constexpr std::uint16_t MAX_WRITE_BITS = 1968;
+// The request of a write of one coil or register (functions 5 and 6): the
+// header, the function, the address and the value. Its normal answer is
+// the same frame echoed; the normal answer of functions 15 and 16 has its
+// length too, with the quantity in place of the value.
+inline constexpr std::size_t WRITE_ONE_BYTES = MBAP_BYTES + 5;
+inline constexpr std::size_t WRITE_ANSWER_BYTES = WRITE_ONE_BYTES;
+// The bytes of a function 15 or 16 request before its values: the header,
+// the function, the address, the quantity and the byte count.
+inline constexpr std::size_t WRITE_MANY_HEAD = MBAP_BYTES + 6;
+// The value of function 5 that turns a coil on; 0x0000 turns it off.
+inline constexpr std::uint16_t COIL_ON = 0xFF00;
 // The number of addresses of a table: 0 to 65,535.
 inline constexpr std::uint32_t TABLE_ADDRESSES = 65'536;
 
-// The functions of the read path (annex A). The write functions 5, 6, 15
-// and 16 come with the write path (#105, slice f).
+// The functions of annex A this build sends. Function 15 for several
+// coils waits for the ruling on its substitution (CS A.1; #105, slice f);
+// the frame layer encodes any quantity.
 enum class Function : std::uint8_t {
     READ_COILS = 1,
     READ_DISCRETE_INPUTS = 2,
     READ_HOLDING_REGISTERS = 3,
     READ_INPUT_REGISTERS = 4,
+    WRITE_COIL = 5,
+    WRITE_REGISTER = 6,
+    WRITE_COILS = 15,
+    WRITE_REGISTERS = 16,
 };
 
 // True for a function whose answer carries bits (coils, discrete inputs),
@@ -90,6 +112,37 @@ SCADA_RT [[nodiscard]] std::size_t read_answer_bytes(
 SCADA_RT [[nodiscard]] std::size_t encode_read(
     const ReadRequest& request, std::span<std::byte> out) noexcept;
 
+// One write request: the frame's fields. `values` holds the registers
+// written, `quantity` of them; for function 5, `values[0]` is COIL_ON or 0;
+// for function 15, coil `i` is bit `i % 16` of `values[i / 16]`.
+struct WriteRequest {
+    std::uint16_t transaction_id = 0;
+    std::uint8_t unit_id = 0;
+    Function function = Function::WRITE_REGISTER;
+    std::uint16_t address = 0;   // protocol address, after `address_base`
+    std::uint16_t quantity = 1;  // 1 for functions 5 and 6
+    std::array<std::uint16_t, MAX_WRITE_QUANTITY> values{};
+};
+
+// True when `request` can be sent: function 5 with a quantity of 1 and a
+// value of COIL_ON or 0, function 6 with a quantity of 1, function 15 with
+// 1 to MAX_WRITE_BITS, or function 16 with 1 to MAX_WRITE_QUANTITY; and an
+// address range that ends within the table.
+SCADA_RT [[nodiscard]] bool valid_write(const WriteRequest& request) noexcept;
+
+// The length of the frame of a valid write: WRITE_ONE_BYTES for functions 5
+// and 6, WRITE_MANY_HEAD and one byte per eight coils for 15 or two bytes
+// per register for 16. At most 259.
+SCADA_RT [[nodiscard]] std::size_t write_request_bytes(
+    const WriteRequest& request) noexcept;
+
+// Writes the frame of `request` into the front of `out`. Returns its length
+// (`write_request_bytes`), or 0 when the request is not valid
+// (`valid_write`) or `out` is shorter than the frame; on 0, `out` is not
+// written.
+SCADA_RT [[nodiscard]] std::size_t encode_write(
+    const WriteRequest& request, std::span<std::byte> out) noexcept;
+
 // What a frame answering `request` must hold, beyond the header's own
 // rules: the transaction id, the unit id and function echoed, and the
 // normal answer's length and byte count. `valid` is false for a request
@@ -100,7 +153,13 @@ struct ExpectedAnswer {
     std::uint8_t unit_id = 0;
     std::uint8_t function = 0;
     std::size_t answer_bytes = 0;  // the normal answer's frame length
-    std::size_t data_bytes = 0;    // its byte count field
+    std::size_t data_bytes = 0;    // its byte count field (a read's)
+    // A write's answer has no byte count; it echoes the request's address
+    // and its value (5, 6) or quantity (15, 16), which `parse_write_answer`
+    // compares (annex A).
+    bool write = false;
+    std::uint16_t echo_address = 0;
+    std::uint16_t echo_value = 0;
 };
 
 // The answer `request` expects; not `valid` when the request is not
@@ -109,6 +168,11 @@ struct ExpectedAnswer {
 SCADA_RT [[nodiscard]] ExpectedAnswer expected_answer(
     const ReadRequest& request) noexcept;
 
+// The answer a write `request` expects; not `valid` when the request is not
+// (`valid_write`).
+SCADA_RT [[nodiscard]] ExpectedAnswer expected_answer(
+    const WriteRequest& request) noexcept;
+
 // Says what the bytes received so far are, for `frame_state` (annex A):
 //
 // - NEED_MORE until the header's length is known, then until the whole frame
@@ -116,9 +180,9 @@ SCADA_RT [[nodiscard]] ExpectedAnswer expected_answer(
 // - BROKEN at once when `expected` is not `valid`; for a protocol id other
 //   than 0, a length outside 2 to 254, or, in
 //   a frame with the expected transaction id, another unit id, another
-//   function than the request's or its exception form, a length or byte
-//   count other than the request implies, or an exception answer of another
-//   length than 3;
+//   function than the request's or its exception form, a length or (on a
+//   read) byte count other than the request implies, or an exception answer
+//   of another length than 3;
 // - STALE (with `length`) for a whole frame with valid header fields and
 //   another transaction id: an answer to an earlier request, to be dropped;
 // - COMPLETE (with `length`) for a whole frame that answers the request,
@@ -150,6 +214,25 @@ struct ReadAnswer {
 // DATA or EXCEPTION, and anything else as BROKEN. The padding bits after the
 // last coil or input are not checked (D-241).
 SCADA_RT [[nodiscard]] ReadAnswer parse_read_answer(
+    const ExpectedAnswer& expected, std::span<const std::byte> frame) noexcept;
+
+// A complete answer to a write, parsed.
+struct WriteAnswer {
+    enum class Kind : std::uint8_t {
+        ACCEPTED,   // the normal answer, its echo equal to the request's
+        EXCEPTION,  // an exception answer: `exception` holds its code
+        MISMATCH,   // the normal answer's form, with another address, value
+                    // or quantity echoed
+        BROKEN,     // not a valid answer to the request
+    };
+    Kind kind = Kind::BROKEN;
+    std::uint8_t exception = 0;
+};
+
+// Parses `frame`, which must be exactly one frame, as the answer to the
+// write `expected`. Makes every check of `tcp_frame_state` again, as
+// `parse_read_answer` does, then compares the echo.
+SCADA_RT [[nodiscard]] WriteAnswer parse_write_answer(
     const ExpectedAnswer& expected, std::span<const std::byte> frame) noexcept;
 
 // The register at `index` of a register answer's data (big-endian). An

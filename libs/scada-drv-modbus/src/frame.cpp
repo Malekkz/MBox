@@ -26,6 +26,11 @@ constexpr std::size_t QUANTITY_AT = 10;
 constexpr std::size_t BYTE_COUNT_AT = 8;
 constexpr std::size_t DATA_AT = 9;
 constexpr std::size_t EXCEPTION_CODE_AT = 8;
+// A write: the value of 5 and 6, or the quantity of 16, then 16's byte
+// count and values.
+constexpr std::size_t VALUE_AT = 10;
+constexpr std::size_t WRITE_BYTE_COUNT_AT = 12;
+constexpr std::size_t WRITE_VALUES_AT = 13;
 // The bytes of a read answer before its data: header, function, byte count.
 constexpr std::size_t READ_ANSWER_HEAD = DATA_AT;
 
@@ -106,6 +111,123 @@ std::size_t encode_read(const ReadRequest& request,
     return READ_REQUEST_BYTES;
 }
 
+bool valid_write(const WriteRequest& request) noexcept {
+    switch (request.function) {
+        case Function::WRITE_COIL:
+            if (request.quantity != 1 ||
+                (request.values[0] != COIL_ON && request.values[0] != 0)) {
+                return false;
+            }
+            break;
+        case Function::WRITE_REGISTER:
+            if (request.quantity != 1) {
+                return false;
+            }
+            break;
+        case Function::WRITE_COILS:
+            if (request.quantity < 1 || request.quantity > MAX_WRITE_BITS) {
+                return false;
+            }
+            break;
+        case Function::WRITE_REGISTERS:
+            if (request.quantity < 1 || request.quantity > MAX_WRITE_QUANTITY) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+    }
+    return std::uint32_t{request.address} + request.quantity <= TABLE_ADDRESSES;
+}
+
+namespace {
+
+// The values' bytes of a function 15 or 16 request.
+SCADA_RT std::size_t write_data_bytes(const WriteRequest& request) noexcept {
+    if (request.function == Function::WRITE_COILS) {
+        return (std::size_t{request.quantity} + BYTE_BITS - 1) / BYTE_BITS;
+    }
+    return std::size_t{2} * request.quantity;
+}
+
+// True for a write of several units: 15 and 16.
+SCADA_RT bool writes_many(Function function) noexcept {
+    return function == Function::WRITE_COILS ||
+           function == Function::WRITE_REGISTERS;
+}
+
+}  // namespace
+
+std::size_t write_request_bytes(const WriteRequest& request) noexcept {
+    if (writes_many(request.function)) {
+        return WRITE_MANY_HEAD + write_data_bytes(request);
+    }
+    return WRITE_ONE_BYTES;
+}
+
+std::size_t encode_write(const WriteRequest& request,
+                         std::span<std::byte> out) noexcept {
+    if (!valid_write(request)) {
+        return 0;
+    }
+    const std::size_t length = write_request_bytes(request);
+    if (out.size() < length) {
+        return 0;
+    }
+    put16(out, TID_AT, request.transaction_id);
+    put16(out, PROTOCOL_AT, 0);
+    put16(out, LENGTH_AT, static_cast<std::uint16_t>(length - MBAP_LENGTH_END));
+    out[UNIT_AT] = std::byte{request.unit_id};
+    out[FUNCTION_AT] = static_cast<std::byte>(request.function);
+    put16(out, ADDRESS_AT, request.address);
+    if (!writes_many(request.function)) {
+        put16(out, VALUE_AT, request.values[0]);
+        return length;
+    }
+    put16(out, QUANTITY_AT, request.quantity);
+    const std::size_t data = write_data_bytes(request);
+    out[WRITE_BYTE_COUNT_AT] = static_cast<std::byte>(data);
+    if (request.function == Function::WRITE_COILS) {
+        // Coil 0 in the least significant bit of the first byte.
+        for (std::size_t index = 0; index < data; ++index) {
+            const std::uint16_t word = request.values.at(index / 2);
+            out[WRITE_VALUES_AT + index] = static_cast<std::byte>(
+                (word >> (BYTE_BITS * (index % 2))) & BYTE_MASK);
+        }
+        // The bits past the last coil are sent 0.
+        const unsigned tail = request.quantity % BYTE_BITS;
+        if (tail != 0) {
+            out[WRITE_VALUES_AT + data - 1] &=
+                static_cast<std::byte>((1U << tail) - 1U);
+        }
+        return length;
+    }
+    const auto values = std::span(request.values).first(request.quantity);
+    std::size_t offset = WRITE_VALUES_AT;
+    for (const std::uint16_t value : values) {
+        put16(out, offset, value);
+        offset += 2;
+    }
+    return length;
+}
+
+ExpectedAnswer expected_answer(const WriteRequest& request) noexcept {
+    if (!valid_write(request)) {
+        return ExpectedAnswer{};
+    }
+    return ExpectedAnswer{
+        .valid = true,
+        .transaction_id = request.transaction_id,
+        .unit_id = request.unit_id,
+        .function = static_cast<std::uint8_t>(request.function),
+        .answer_bytes = WRITE_ANSWER_BYTES,
+        .data_bytes = 0,
+        .write = true,
+        .echo_address = request.address,
+        .echo_value = writes_many(request.function) ? request.quantity
+                                                    : request.values[0]};
+}
+
 ExpectedAnswer expected_answer(const ReadRequest& request) noexcept {
     if (!valid_read(request)) {
         return ExpectedAnswer{};
@@ -157,7 +279,7 @@ FrameState tcp_frame_state(const ExpectedAnswer& expected,
         if (total != expected.answer_bytes) {
             return broken();
         }
-        if (received.size() > BYTE_COUNT_AT &&
+        if (!expected.write && received.size() > BYTE_COUNT_AT &&
             get8(received, BYTE_COUNT_AT) != expected.data_bytes) {
             return broken();
         }
@@ -173,7 +295,7 @@ FrameState tcp_frame_state(const ExpectedAnswer& expected,
 ReadAnswer parse_read_answer(const ExpectedAnswer& expected,
                              std::span<const std::byte> frame) noexcept {
     const FrameState state = tcp_frame_state(expected, frame);
-    if (state.kind != FrameState::Kind::COMPLETE ||
+    if (expected.write || state.kind != FrameState::Kind::COMPLETE ||
         state.length != frame.size()) {
         return ReadAnswer{};
     }
@@ -185,6 +307,24 @@ ReadAnswer parse_read_answer(const ExpectedAnswer& expected,
     return ReadAnswer{.kind = ReadAnswer::Kind::DATA,
                       .exception = 0,
                       .data = frame.subspan(DATA_AT)};
+}
+
+WriteAnswer parse_write_answer(const ExpectedAnswer& expected,
+                               std::span<const std::byte> frame) noexcept {
+    const FrameState state = tcp_frame_state(expected, frame);
+    if (!expected.write || state.kind != FrameState::Kind::COMPLETE ||
+        state.length != frame.size()) {
+        return WriteAnswer{};
+    }
+    if (get8(frame, FUNCTION_AT) != expected.function) {
+        return WriteAnswer{.kind = WriteAnswer::Kind::EXCEPTION,
+                           .exception = get8(frame, EXCEPTION_CODE_AT)};
+    }
+    if (get16(frame, ADDRESS_AT) != expected.echo_address ||
+        get16(frame, VALUE_AT) != expected.echo_value) {
+        return WriteAnswer{.kind = WriteAnswer::Kind::MISMATCH, .exception = 0};
+    }
+    return WriteAnswer{.kind = WriteAnswer::Kind::ACCEPTED, .exception = 0};
 }
 
 std::uint16_t register_at(std::span<const std::byte> data,

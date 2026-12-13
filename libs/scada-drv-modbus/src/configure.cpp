@@ -1193,10 +1193,9 @@ void bind_device_and_points(Binder& binder, NodeId device_node,
         }
         points.bind(point_node, device.points[index++]);
     }
-    // The outputs the framework placed on the file's points (D-185). Their
-    // write lists are bound and checked, so that the check mode refuses a
-    // write a later build could not send, and each output is held until
-    // the write slice (D-257, D-258).
+    // The outputs the framework placed on the file's points (D-185): their
+    // write lists, bound and checked. Every list `configure` accepts is one
+    // `encode` sends, so no output is held by the protocol (D-257).
     for (driver::CompiledOutput& output : device.outputs) {
         if (output.point < point_nodes.size() &&
             output.point < device.points.size()) {
@@ -1204,7 +1203,6 @@ void bind_device_and_points(Binder& binder, NodeId device_node,
                                 device.points[output.point], *binding,
                                 view.base, output);
         }
-        output.held = HELD_UNTIL_WRITES;
     }
     const std::size_t first_identity = index;
     for (const NodeId check : binder.items(device_node, "identify")) {

@@ -1,14 +1,17 @@
 // Fuzz target of the Modbus protocol's `frame_state` and `decode` (driver
 // interface conformance test 33: "each protocol's `frame_state` and
-// `decode`"; D-242). Two devices are built in code, one of registers with a
-// point of every address shape, one of coils; the first input byte chooses
-// the request, the rest is what was received. Aborts when:
+// `decode`"; D-242, D-257). Two devices are built in code, one of registers
+// with a point of every address shape, one of coils; the first input byte
+// chooses the request, a read or (top bit) a write, the rest is what was
+// received. Aborts when:
 // - `decode` takes a frame `frame_state` did not call COMPLETE, or refuses
 //   one it did, other than by an exception's result;
 // - a sample names a point not in the request, is neither VALUE nor
 //   DEVICE_INVALID, or a VALUE has another kind than its point or a width
 //   outside 1 to 64;
-// - more samples are delivered than the request has points.
+// - more samples are delivered than the request has points;
+// - a write's decode delivers a sample, has a result a write cannot have,
+//   or takes a frame `frame_state` did not call COMPLETE.
 
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
@@ -48,6 +51,8 @@ constexpr std::uint8_t UNIT = 1;
 constexpr std::uint16_t REGISTERS = 40;
 constexpr std::uint16_t COILS = 20;
 constexpr std::size_t SINKS = 64;
+constexpr std::uint32_t WRITE_BIT = 0x80U;
+constexpr std::uint32_t SKIP_MASK = 0x0FU;
 
 void require(bool condition) {
     if (!condition) {
@@ -175,6 +180,23 @@ driver::Request request_of(const driver::CompiledDevice& device, Table table,
     return request;
 }
 
+// A write of `point` of `device` (functions 5, 6 and 16), as the engine
+// builds it from a step.
+driver::Request write_of(const driver::CompiledDevice& device,
+                         std::uint32_t point, Table table,
+                         std::uint16_t count) {
+    driver::Request request;
+    request.kind = driver::Request::Kind::WRITE;
+    request.space = static_cast<std::uint32_t>(table);
+    request.unit_id = UNIT;
+    request.first =
+        dynamic_cast<const ModbusPoint&>(*device.points.at(point).protocol)
+            .address;
+    request.count = count;
+    request.points.push_back(point);
+    return request;
+}
+
 // 10^(4 × count), the bound of a `mod10k` value of `count` registers.
 std::uint64_t mod10k_bound(std::uint16_t count) {
     constexpr std::uint64_t BASE = 10'000;
@@ -207,14 +229,24 @@ void check_sample(const driver::CompiledPoint& point,
     }
 }
 
+bool write_result(driver::DecodeResult::Kind kind) {
+    using Kind = driver::DecodeResult::Kind;
+    return kind == Kind::WRITE_OK || kind == Kind::REFUSED ||
+           kind == Kind::BUSY || kind == Kind::UNREACHABLE ||
+           kind == Kind::TARGET_SILENT || kind == Kind::BROKEN;
+}
+
 void check(const driver::CompiledDevice& device, const driver::Request& request,
-           std::span<const std::byte> received, std::uint32_t skip) {
+           std::span<const std::byte> received, std::uint32_t skip,
+           std::uint8_t width = 0) {
     const modbus::ModbusProtocol protocol;
     driver::ChannelState channel;
     for (std::uint32_t index = 0; index < skip; ++index) {
         (void)channel.take_transaction_id();
     }
     driver::Attempt attempt;
+    attempt.write_pattern = skip;
+    attempt.write_width = width;
     std::array<std::byte, modbus::MAX_TCP_FRAME_BYTES> sent{};
     driver::TxBuffer buffer{.bytes = sent};
     require(protocol.encode(device, channel, request, attempt, buffer).kind ==
@@ -233,6 +265,11 @@ void check(const driver::CompiledDevice& device, const driver::Request& request,
         protocol.decode(device, device_state, request, attempt, frame, sink);
     if (!complete) {
         require(result.kind == driver::DecodeResult::Kind::BROKEN);
+        require(sink.samples().empty());
+        return;
+    }
+    if (request.kind == driver::Request::Kind::WRITE) {
+        require(write_result(result.kind));
         require(sink.samples().empty());
         return;
     }
@@ -263,6 +300,20 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
         return 0;
     }
     const auto choice = std::to_integer<std::uint32_t>(bytes[0]);
+    // A write: the next two bits choose it (function 6, 16 of two
+    // registers in both orders, 5), the rest the transaction id taken and
+    // the value.
+    if ((choice & WRITE_BIT) != 0) {
+        static const std::array<driver::Request, 3> WRITES{
+            write_of(REGISTER_DEVICE, 0, Table::HOLDING, 1),
+            write_of(REGISTER_DEVICE, 2, Table::HOLDING, 2),
+            write_of(COIL_DEVICE, 0, Table::COIL, 1)};
+        constexpr std::array<std::uint8_t, 3> WIDTHS{16, 32, 1};
+        const std::uint32_t which = (choice >> 1U) % WRITES.size();
+        check(which == 2 ? COIL_DEVICE : REGISTER_DEVICE, WRITES.at(which),
+              bytes.subspan(1), (choice >> 3U) & SKIP_MASK, WIDTHS.at(which));
+        return 0;
+    }
     // The low bit chooses the device, the rest the transaction id taken.
     if ((choice & 1U) == 0) {
         check(REGISTER_DEVICE, REGISTER_READ, bytes.subspan(1), choice >> 1U);

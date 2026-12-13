@@ -25,15 +25,15 @@ suites `ModbusConformance`, `ModbusScheduling` and `ModbusProcess` of
 CTest test per suite), which run `scada-drv-modbus` against `scada-tagd`
 and `scada-modbus-sim`, driven through the simulator's control socket.
 
-Every Modbus output is held until #105's write slice (D-257, D-258), so the
-write tests are slice f's. Modbus RTU framing is #106's (D-244).
+Modbus writes are on the wire from #105's slice f-2 (D-257); the write
+tests on the wire are slice f-3's. Modbus RTU framing is #106's (D-244).
 
 | DI | Status | Tests | Gaps and notes |
 |----|--------|-------|----------------|
 | 1 | elsewhere | | The thread check is the framework's test protocol's (#104). |
 | 2 | elsewhere | | The stall watch is the framework's (#104). |
 | 3 | elsewhere | `ModbusAlloc.ConfigureAndPlanOfTheLargestDeviceTakeNoLargeHeapBlock` checks configure and plan, not the worker | The engine's worker half is #104's. A count of Modbus `encode`, `frame_state` and `decode` on a worker thread is #105, slice e-2a-2b. |
-| 4 | partial | `Decode.EachExceptionCodeIsTheDecodeResultOfAnnexA`; `ModbusConformance.IllegalFunctionAndIllegalValueAreAbsent`, `.ABusyAnswerNeverDemotes`, `.AGatewayWithoutARouteDemotesThatUnitOnly`, `.ASilentUnitIsDemotedProbedAtItsBackOffAndRecovers`, `.AServerFailureIsInvalidWithoutCommFail`, `.AFullPeriodOfServerFailuresIsRefusing`, `.AnotherExceptionCodeIsInvalidAndCounted` | Each answer of annex A to its outcome: 01 and 03 `ABSENT`, 04 and the other codes `DEVICE_INVALID` (BAD, no COMM_FAIL; D-278), 04 marked a refusal of service and `REFUSING` after a full poll period, recovered through `INITIALISING` (DI 0.19, D-278 part 2), 06 no sample, 0A and 0B and a time-out `COMM_FAIL` that counts. The outcomes themselves are #104's. |
+| 4 | partial | `Decode.EachExceptionCodeIsTheDecodeResultOfAnnexA`; `ModbusConformance.IllegalFunctionAndIllegalValueAreAbsent`, `.ABusyAnswerNeverDemotes`, `.AGatewayWithoutARouteDemotesThatUnitOnly`, `.ASilentUnitIsDemotedProbedAtItsBackOffAndRecovers`, `.AServerFailureIsInvalidWithoutCommFail`, `.AFullPeriodOfServerFailuresIsRefusing`, `.AnotherExceptionCodeIsInvalidAndCounted` | Each answer of annex A to its outcome: 01 and 03 `ABSENT`, 04 and the other codes `DEVICE_INVALID` (BAD, no COMM_FAIL; D-278), 04 marked a refusal of service and `REFUSING` after a full poll period, recovered through `INITIALISING` (DI 0.19, D-278 part 2), 06 no sample, 0A and 0B and a time-out `COMM_FAIL` that counts. On a write, each code's decode result (`DecodeWrite.EachExceptionCodeIsTheOutcomeOfAnnexA`); the outcomes on the wire are #105, slice f-3. The outcomes themselves are #104's. |
 | 5 | covered | `Golden.TheBytesOfEveryModbusVectorDecodeToItsRawValue`; `Decode.RegisterValuesInEachOrder`, `.BitsFieldsAndBytesOfARegister`, `.CoilsAreBitsLeastSignificantFirst`, `.PartsAreJoinedMostSignificantFirst` | The bytes half of the shared golden vectors (`libs/scada-driver/tests/golden/driver-vectors.txt`, D-243); the processing half is the framework's (#104). |
 | 6 | elsewhere | | Sample processing (#104). |
 | 7 | elsewhere | | Sample processing (#104). The Modbus time types are `Decode.AnEpochInItsResolution` and the tests after it. |
@@ -50,7 +50,7 @@ write tests are slice f's. Modbus RTU framing is #106's (D-244).
 | 18 | elsewhere | | The identity check (#104); a Modbus identity point is an ordinary point. |
 | 19 | covered | `ModbusConformance.AGatewayWithoutARouteDemotesThatUnitOnly`, `.ABusyAnswerNeverDemotes`, `.ASentinelOnlyAnswerNeverDemotes`, `.CachedValuesWithAHealthRuleAreCommFail` | Exceptions 0A and 0B demote that unit only and keep the connection; busy never demotes. A device whose every value is its invalid marker is BAD without COMM_FAIL, its sentinels counted, and stays RUNNING. A health rule with `comm_fail: true` whose status register says the device is lost makes its point BAD with COMM_FAIL, keeping the cached value, while the device, which answers, stays RUNNING. |
 | 20 | elsewhere | | A restart indication against the simulator's `restart` is #105, slice e-2a-2b. |
-| 21 | elsewhere | `ModbusProcess.ACommandToAModbusOutputIsRefusedUntilTheWriteSlice` shows check 3's hold | The checks of 8.2 with Modbus writes are #105, slice f. |
+| 21 | elsewhere | `ModbusProcess.ASelectAndOperateOfAModbusOutputIsWrittenOnTheWire` shows a SELECT and OPERATE written once | The checks of 8.2 with Modbus writes are #105, slice f-3. |
 | 22 | elsewhere | | Selections with Modbus writes: #105, slice f. |
 | 23 | elsewhere | | Expiry with Modbus writes: #105, slice f. |
 | 24 | elsewhere | | A write time-out: #105, slice f. |
@@ -62,7 +62,7 @@ write tests are slice f's. Modbus RTU framing is #106's (D-244).
 | 30 | partial | `ModbusProcess.AGenerationChangeOfTwoChannelsRunsTheNewGeneration` | The driver changes generation and reads again under the new version. The requests queued, taken and in flight across the change need Modbus writes (#105, slice f). |
 | 31 | elsewhere | | The reload rows of section 12 (#104). |
 | 32 | covered | `Configure.*`, `Types.*`, `Parts.*`, `Strings.*`, `DoublePoint.*`, `Writes.*` | Each refusal with its CS code, file and line; `Corpus.EveryPinnedModbusFileCompiles` compiles the corpus's Modbus files. |
-| 33 | partial | `fuzz:frame_fuzz`, `fuzz:decode_fuzz`, `fuzz:configure_fuzz` | Modbus TCP's `frame_state`, `decode` and `configure`. Modbus RTU's are #106's; the expanded file's loader is #104's. |
+| 33 | partial | `fuzz:frame_fuzz`, `fuzz:decode_fuzz`, `fuzz:configure_fuzz` | Modbus TCP's `frame_state`, `decode` and `configure`, of reads and of writes (functions 5, 6, 15 and 16). Modbus RTU's are #106's; the expanded file's loader is #104's. |
 | 34 | elsewhere | | The system tags (#104). |
 | 35 | covered | `ModbusGateway.OneDeadUnitIsDemotedAloneWithNoReconnect`, `.ASilentGatewayIsReconnected` (each for N = 5 and N = 20, the instantiation OfFiveAndTwenty); `ModbusConformance.AGatewayWithoutARouteDemotesThatUnitOnly` | One silent unit of N is demoted by its own count; every other unit stays GOOD and RUNNING and is read again after the demotion, with no connection closed. A silent gateway is reconnected. That the close comes once the run covers every live unit is shown by the two tests together (no close with one unit silent, a close with every unit silent); no single test checks the moment of the close. Every live unit keeps its period: at least half its polls over 20 periods, by the simulator's times (D-281's rate bound). A "no route" answer is test 19's row. |
 | 36 | elsewhere | | A write time-out's reconnect: #105, slice f. |

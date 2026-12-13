@@ -366,6 +366,158 @@ TEST(Frame, TheLowBitsOfTheTransactionIdAreCompared) {
               Kind::STALE);
 }
 
+// --- writes (D-257) ---------------------------------------------------------
+
+// Write register 2 of unit 17 to 0x0003, transaction 7 (the specification's
+// function 6 example).
+constexpr WriteRequest ONE_REGISTER{.transaction_id = 7,
+                                    .unit_id = 17,
+                                    .function = Function::WRITE_REGISTER,
+                                    .address = 1,
+                                    .quantity = 1,
+                                    .values = {0x0003}};
+
+TEST(FrameWrite, Functions5And6AreTheHeaderAndFiveBytes) {
+    std::array<std::byte, MAX_TCP_FRAME_BYTES> out{};
+    ASSERT_EQ(encode_write(ONE_REGISTER, out), WRITE_ONE_BYTES);
+    EXPECT_EQ(std::vector<std::byte>(out.begin(), out.begin() + 12),
+              bytes({0x00, 0x07, 0x00, 0x00, 0x00, 0x06, 17, 0x06, 0x00, 0x01,
+                     0x00, 0x03}));
+    WriteRequest coil = ONE_REGISTER;
+    coil.function = Function::WRITE_COIL;
+    coil.address = 172;
+    coil.values[0] = COIL_ON;
+    ASSERT_EQ(encode_write(coil, out), WRITE_ONE_BYTES);
+    EXPECT_EQ(std::vector<std::byte>(out.begin(), out.begin() + 12),
+              bytes({0x00, 0x07, 0x00, 0x00, 0x00, 0x06, 17, 0x05, 0x00, 0xAC,
+                     0xFF, 0x00}));
+}
+
+TEST(FrameWrite, Function16CarriesItsQuantityByteCountAndValues) {
+    WriteRequest request = ONE_REGISTER;
+    request.function = Function::WRITE_REGISTERS;
+    request.quantity = 2;
+    request.values[0] = 0x000A;
+    request.values[1] = 0x0102;
+    std::array<std::byte, MAX_TCP_FRAME_BYTES> out{};
+    ASSERT_EQ(encode_write(request, out), 17U);
+    EXPECT_EQ(std::vector<std::byte>(out.begin(), out.begin() + 17),
+              bytes({0x00, 0x07, 0x00, 0x00, 0x00, 0x0B, 17, 0x10, 0x00, 0x01,
+                     0x00, 0x02, 0x04, 0x00, 0x0A, 0x01, 0x02}));
+    request.quantity = MAX_WRITE_QUANTITY;
+    EXPECT_EQ(encode_write(request, out), 259U);
+}
+
+// The specification's function 15 example: ten coils from 20, 0xCD 0x01.
+TEST(FrameWrite, Function15CarriesItsCoilsLeastSignificantFirst) {
+    WriteRequest request = ONE_REGISTER;
+    request.function = Function::WRITE_COILS;
+    request.address = 19;
+    request.quantity = 10;
+    request.values[0] = 0x01CD;
+    std::array<std::byte, MAX_TCP_FRAME_BYTES> out{};
+    ASSERT_EQ(encode_write(request, out), 15U);
+    EXPECT_EQ(std::vector<std::byte>(out.begin(), out.begin() + 15),
+              bytes({0x00, 0x07, 0x00, 0x00, 0x00, 0x09, 17, 0x0F, 0x00, 0x13,
+                     0x00, 0x0A, 0x02, 0xCD, 0x01}));
+    // The bits past the last coil go out 0, whatever `values` holds.
+    request.values[0] = 0xFFFF;
+    ASSERT_EQ(encode_write(request, out), 15U);
+    EXPECT_EQ(out[14], std::byte{0x03});
+    request.quantity = MAX_WRITE_BITS;
+    EXPECT_EQ(encode_write(request, out), 259U);
+    request.quantity = MAX_WRITE_BITS + 1;
+    EXPECT_EQ(encode_write(request, out), 0U);
+    // The answer echoes the address and the quantity.
+    request.quantity = 10;
+    const std::vector<std::byte> echo = bytes(
+        {0x00, 0x07, 0x00, 0x00, 0x00, 0x06, 17, 0x0F, 0x00, 0x13, 0x00, 0x0A});
+    EXPECT_EQ(parse_write_answer(expected_answer(request), echo).kind,
+              WriteAnswer::Kind::ACCEPTED);
+}
+
+TEST(FrameWrite, AWriteOutsideItsLimitsIsNotEncoded) {
+    std::array<std::byte, MAX_TCP_FRAME_BYTES> out{};
+    WriteRequest request = ONE_REGISTER;
+    request.quantity = 2;  // function 6 writes one register
+    EXPECT_EQ(encode_write(request, out), 0U);
+    request.function = Function::WRITE_REGISTERS;
+    request.quantity = 0;
+    EXPECT_EQ(encode_write(request, out), 0U);
+    request.quantity = MAX_WRITE_QUANTITY + 1;
+    EXPECT_EQ(encode_write(request, out), 0U);
+    request.quantity = 2;
+    request.address = 0xFFFF;  // ends beyond the table
+    EXPECT_EQ(encode_write(request, out), 0U);
+    WriteRequest coil = ONE_REGISTER;
+    coil.function = Function::WRITE_COIL;
+    coil.values[0] = 0x0001;  // neither FF00 nor 0000
+    EXPECT_EQ(encode_write(coil, out), 0U);
+    request.function = Function::READ_COILS;
+    EXPECT_EQ(encode_write(request, out), 0U);
+    std::array<std::byte, WRITE_ONE_BYTES - 1> short_out{};
+    EXPECT_EQ(encode_write(ONE_REGISTER, short_out), 0U);
+}
+
+TEST(FrameWrite, TheEchoIsAcceptedAndAnotherIsAMismatch) {
+    const ExpectedAnswer expected = expected_answer(ONE_REGISTER);
+    const std::vector<std::byte> echo = bytes(
+        {0x00, 0x07, 0x00, 0x00, 0x00, 0x06, 17, 0x06, 0x00, 0x01, 0x00, 0x03});
+    EXPECT_EQ(tcp_frame_state(expected, echo).kind, Kind::COMPLETE);
+    EXPECT_EQ(parse_write_answer(expected, echo).kind,
+              WriteAnswer::Kind::ACCEPTED);
+    std::vector<std::byte> other_value = echo;
+    other_value[11] = std::byte{0x04};
+    EXPECT_EQ(tcp_frame_state(expected, other_value).kind, Kind::COMPLETE);
+    EXPECT_EQ(parse_write_answer(expected, other_value).kind,
+              WriteAnswer::Kind::MISMATCH);
+    std::vector<std::byte> other_address = echo;
+    other_address[9] = std::byte{0x02};
+    EXPECT_EQ(parse_write_answer(expected, other_address).kind,
+              WriteAnswer::Kind::MISMATCH);
+    // A write's answer is never a read's, nor the reverse.
+    EXPECT_EQ(parse_read_answer(expected, echo).kind, ReadAnswer::Kind::BROKEN);
+    EXPECT_EQ(
+        parse_write_answer(expected_answer(HOLDING), holding_answer()).kind,
+        WriteAnswer::Kind::BROKEN);
+}
+
+TEST(FrameWrite, Function16EchoesItsQuantity) {
+    WriteRequest request = ONE_REGISTER;
+    request.function = Function::WRITE_REGISTERS;
+    request.quantity = 2;
+    const ExpectedAnswer expected = expected_answer(request);
+    const std::vector<std::byte> echo = bytes(
+        {0x00, 0x07, 0x00, 0x00, 0x00, 0x06, 17, 0x10, 0x00, 0x01, 0x00, 0x02});
+    EXPECT_EQ(parse_write_answer(expected, echo).kind,
+              WriteAnswer::Kind::ACCEPTED);
+    std::vector<std::byte> one = echo;
+    one[11] = std::byte{0x01};
+    EXPECT_EQ(parse_write_answer(expected, one).kind,
+              WriteAnswer::Kind::MISMATCH);
+}
+
+TEST(FrameWrite, AnExceptionAndABrokenAnswer) {
+    const ExpectedAnswer expected = expected_answer(ONE_REGISTER);
+    const std::vector<std::byte> exception =
+        bytes({0x00, 0x07, 0x00, 0x00, 0x00, 0x03, 17, 0x86, 0x02});
+    EXPECT_EQ(tcp_frame_state(expected, exception).kind, Kind::COMPLETE);
+    const WriteAnswer answer = parse_write_answer(expected, exception);
+    EXPECT_EQ(answer.kind, WriteAnswer::Kind::EXCEPTION);
+    EXPECT_EQ(answer.exception, 0x02);
+    // A normal answer of another length than 12 bytes.
+    const std::vector<std::byte> longer =
+        bytes({0x00, 0x07, 0x00, 0x00, 0x00, 0x07, 17, 0x06, 0x00, 0x01, 0x00,
+               0x03, 0x00});
+    EXPECT_EQ(tcp_frame_state(expected, longer).kind, Kind::BROKEN);
+    EXPECT_EQ(parse_write_answer(expected, longer).kind,
+              WriteAnswer::Kind::BROKEN);
+    // Not valid: no frame answers it.
+    WriteRequest invalid = ONE_REGISTER;
+    invalid.quantity = 0;
+    EXPECT_FALSE(expected_answer(invalid).valid);
+}
+
 }  // namespace
 }  // namespace scada::drv_modbus
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

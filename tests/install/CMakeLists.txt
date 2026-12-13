@@ -43,6 +43,8 @@ set(rejected_cases
   "drivers-default-arenas|${unitdir}/scada-drv-.service.d/environment.conf|DELETE|^Environment=MALLOC_ARENA_MAX=1$"
   "drivers-second-arena-setting|${unitdir}/scada-drv-.service.d/environment.conf|APPEND|Environment=MALLOC_ARENA_MAX=8"
   "drivers-dynamic-mmap-threshold|${unitdir}/scada-drv-.service.d/environment.conf|DELETE|^Environment=MALLOC_MMAP_THRESHOLD_=65536$"
+  # The stop timeout covers a write in flight (D-257): a second, shorter one.
+  "modbus-stop-timeout-short|${unitdir}/scada-drv-modbus.service.d/stop.conf|APPEND|TimeoutStopSec=15s"
   # The drop-in must reach each driver unit, and one must be installed
   # (D-257, D-263): without the drop-in, and with no driver unit in UNITS.
   "drivers-dropin-removed|${unitdir}/scada-drv-.service.d/environment.conf|REMOVE|1"

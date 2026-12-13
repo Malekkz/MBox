@@ -8,7 +8,6 @@
 #include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
 #include "scada/drv_modbus/binding.h"
-#include "scada/drv_modbus/protocol.h"
 #include "scada/tag/types.h"
 
 #include <gtest/gtest.h>
@@ -360,10 +359,9 @@ TEST(Writes, ASetpointWritesItsRegistersWithTheOrdersValue) {
     EXPECT_EQ(out->on.size, 0U);
 }
 
-// Until #105's write slice every output is held (CompiledOutput::held; DI
-// 0.15, D-257, D-258): its commands are refused NOT_SUPPORTED at check 3,
-// and its write lists are still bound and checked.
-TEST(Writes, EveryOutputIsHeldUntilTheWriteSlice) {
+// The protocol holds no output (CompiledOutput::held; DI 0.15; D-257, which
+// ends D-258's hold): every write list `configure` accepts is sent.
+TEST(Writes, NoOutputIsHeldByTheProtocol) {
     const Compiled compiled = compile_ok(with_outputs(
         point("sp", "table: holding, register: 100, type: int32", RW_KEYS) +
             point("run", "table: coil, register: 12", RW_KEYS),
@@ -373,9 +371,8 @@ TEST(Writes, EveryOutputIsHeldUntilTheWriteSlice) {
     ASSERT_EQ(device->outputs.size(), 2U);
     EXPECT_TRUE(std::ranges::all_of(
         device->outputs, [](const driver::CompiledOutput& each) {
-            return each.held == HELD_UNTIL_WRITES && each.value.size == 1;
+            return each.held.empty() && each.value.size == 1;
         }));
-    EXPECT_NE(HELD_UNTIL_WRITES.text().find("#105"), std::string_view::npos);
 }
 
 TEST(Writes, ACoilSingleWritesOneBit) {
