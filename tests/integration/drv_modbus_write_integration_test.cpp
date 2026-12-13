@@ -568,12 +568,11 @@ TEST_F(ModbusWrites, AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection) {
 }
 
 // An exception the simulator answers to d1's write, and its outcome: the
-// result's reason, its code in the lower half when `raw` (DI 8.8), and the
+// result's reason, with the code in the lower half (DI 8.8, R-4), and the
 // write sent once (the `sent`th write in all).
 struct WriteException {
     int code;
     std::int32_t reason;
-    bool raw;
 };
 
 // The result of the DIRECT `each` was answered to, against `each`.
@@ -588,7 +587,7 @@ struct WriteException {
     }
     const std::int32_t raw =
         result.has_value() ? result->protocol_error & CODE_MASK : -1;
-    if (each.raw && raw != each.code) {
+    if (raw != each.code) {
         return ::testing::AssertionFailure() << "raw " << raw;
     }
     return ::testing::AssertionSuccess();
@@ -1165,19 +1164,18 @@ TEST_F(ModbusCommands, ACoilOfADeviceWithoutFunction5IsWrittenWithFunction15) {
 // exception the simulator answers to d1's write gives its outcome, with
 // the code in the result's lower half, and the write was sent once: 01
 // REJECTED NOT_SUPPORTED, 02 and 03 REJECTED INVALID_VALUE, 04 REJECTED
-// REJECTED_MODE, 06 REJECTED BUSY.
+// REJECTED_MODE, 06 REJECTED BUSY. A gateway's 0A and 0B, whose outcomes
+// differ, are AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection's.
 TEST_F(ModbusCommands, EachExceptionToAWriteIsItsOutcomeAndSentOnce) {
     constexpr std::int32_t NOT_SUPPORTED_REASON = 24;
     constexpr std::int32_t REJECTED_MODE = 23;
     constexpr std::int32_t BUSY = 19;
-    // `raw` false: the framework gives a busy answer to a write without its
-    // code (write_outcome.cpp), a question put to the lead in slice f-4a.
     constexpr std::array<WriteException, 5> CASES{
-        {{.code = 1, .reason = NOT_SUPPORTED_REASON, .raw = true},
-         {.code = 2, .reason = INVALID_VALUE, .raw = true},
-         {.code = 3, .reason = INVALID_VALUE, .raw = true},
-         {.code = 4, .reason = REJECTED_MODE, .raw = true},
-         {.code = 6, .reason = BUSY, .raw = false}}};
+        {{.code = 1, .reason = NOT_SUPPORTED_REASON},
+         {.code = 2, .reason = INVALID_VALUE},
+         {.code = 3, .reason = INVALID_VALUE},
+         {.code = 4, .reason = REJECTED_MODE},
+         {.code = 6, .reason = BUSY}}};
     ASSERT_TRUE(start_writing({}));
     std::size_t sent = 0;
     for (const WriteException& each : CASES) {
