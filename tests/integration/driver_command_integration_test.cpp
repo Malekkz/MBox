@@ -1116,10 +1116,10 @@ TEST_F(Commands, TheStopCompletesAListAlreadyStarted) {
 TEST_F(Commands, TheStopBudgetHoldsAWriteLongerThanItsFixedPart) {
     // DI 10, the committee's MUST 4 (D-181): the device's write time-out is
     // 6 s, and it answers a write 5 s after it came. The stop budget the
-    // driver logs at its start is 2 s plus the list's whole wait (6 s and
-    // the 20 ms margin of a stream). A write sent before SIGTERM is
-    // answered OK and the run stops cleanly, where a fixed 2 s budget
-    // would end it as an overrun with the write unanswered.
+    // driver logs at its start is 2 s plus the longest single write's whole
+    // wait (6 s and the 20 ms margin of a stream; D-286). A write sent before
+    // SIGTERM is answered OK and the run stops cleanly, where a fixed 2 s
+    // budget would end it as an overrun with the write unanswered.
     std::optional<Running> running =
         run({}, {}, RESULTS, "1000", {"--delay-writes", "1", "5000"},
             {"--timeout-ms", "6000"});

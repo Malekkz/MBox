@@ -92,8 +92,10 @@ inline std::string channel(std::string_view name, std::string_view keys,
 }
 
 // One tcp channel at `port`: d1.p on holding register 1 and the sbo
-// setpoint out1 on d1.level, holding register 2.
-inline std::string held_tree(std::uint16_t port) {
+// setpoint out1 on d1.level, holding register 2; `device_keys` (lines
+// indented by eight spaces) on d1.
+inline std::string held_tree(std::uint16_t port,
+                             std::string_view device_keys = {}) {
     return "channels:\n"
            "  - protocol: modbus\n"
            "    file: drivers/modbus/c1.yaml\n"
@@ -102,7 +104,8 @@ inline std::string held_tree(std::uint16_t port) {
            " }\n"
            "    devices:\n"
            "      - name: d1\n"
-           "        unit_id: 1\n"
+           "        unit_id: 1\n" +
+           std::string(device_keys) +
            "        points:\n"
            "          - { name: p, address: { table: holding, "
            "register: 1, type: uint16 } }\n"
@@ -316,7 +319,8 @@ protected:
     // The tag set with the requester `cmd`, scada-tagd, the simulator and
     // held_tree() active; then the requester of drv-modbus with out1 set to
     // MANUAL. Null (with a failure) if any of it did not happen.
-    std::unique_ptr<Requester> prepare_held_tree() {
+    std::unique_ptr<Requester> prepare_held_tree(
+        std::string_view device_keys = {}) {
         with_requester({.sources = {"cmd"}, .tags = {{"out1.mode", "int64"}}});
         start_tagd({{.name = "c1", .tags = {"d1.p", "d1.level"}}});
         const std::uint16_t port = start_modbus_sim();
@@ -324,7 +328,7 @@ protected:
             ADD_FAILURE() << "no simulator";
             return nullptr;
         }
-        activate(held_tree(port), {"cmd"});
+        activate(held_tree(port, device_keys), {"cmd"});
         std::unique_ptr<Requester> requester =
             Requester::attach(base().string(), {"cmd"}, "modbus");
         if (requester == nullptr ||

@@ -245,6 +245,48 @@ TEST_F(CheckMode, ARefusalIsExitOneInTheLineForm) {
     EXPECT_FALSE(error.location.file.empty());
 }
 
+// Two devices on channel c1, units 1 and 2, each a setpoint output on a
+// register written in a list of two steps (the test protocol's `write:
+// { steps: 2 }`), `write_timeout` 30 s: each list 60,040 ms, capped at
+// the order's lifetime of 60 s, a stop budget of 122,000 ms (D-286).
+std::string past_stop_budget() {
+    std::string text =
+        "channels:\n"
+        "  - protocol: modbus\n"
+        "    file: drivers/modbus/c1.yaml\n"
+        "    channel: { name: c1, type: tcp }\n"
+        "    devices:\n";
+    for (const char* unit : {"1", "2"}) {
+        text += std::string("      - name: d") + unit +
+                "\n        unit_id: " + unit +
+                "\n        write_timeout: 30s\n        points:\n"
+                "          - { name: sp, access: rw, storage: volatile, "
+                "address: { table: holding, register: 2, type: int16, write: "
+                "{ steps: 2 } } }\n";
+    }
+    text +=
+        "outputs:\n"
+        "  - { name: o1, area: a, safe_state: hold, kind: setpoint, target: "
+        "d1.sp, no_feedback: true }\n"
+        "  - { name: o2, area: a, safe_state: hold, kind: setpoint, target: "
+        "d2.sp, no_feedback: true }\n";
+    return text;
+}
+
+// The owner's ruling of 2026-12-13 (#105; D-286): validation, through the
+// check mode, refuses a channel whose stop budget exceeds 62 s: CF-645 at
+// the channel, exit 1.
+TEST_F(CheckMode, AChannelPastTheStopBudgetIsCf645) {
+    const Ran ran = run_text(expanded_text(past_stop_budget()));
+    ASSERT_EQ(ran.status, CHECK_REFUSED) << ran.err;
+    EXPECT_NE(ran.out.find("CF-645\t"), std::string::npos) << ran.out;
+    EXPECT_NE(ran.out.find("channel c1: stop budget 122000 ms exceeds "
+                           "62000 ms (lists of several writes: d1 60000 ms, "
+                           "d2 60000 ms)"),
+              std::string::npos)
+        << ran.out;
+}
+
 // An output only the framework's check of shapes refuses: CF-641 at its
 // target, exit 1 (the review of 8a-4, Q3).
 TEST_F(CheckMode, AnUnwritableTargetIsCf641AtTheTarget) {
@@ -438,6 +480,8 @@ std::vector<AgreementCase> agreement_cases() {
     cases.push_back({"unwritable target (CF-641)",
                      expanded_text(one_device(level) + setpoint),
                      &takes_drv_test, true});
+    cases.push_back({"stop budget (CF-645)", expanded_text(past_stop_budget()),
+                     &takes_drv_test, false});
     cases.push_back(
         {"read-only target (CF-641)",
          expanded_text(one_device(ONE_POINT) +
@@ -511,7 +555,7 @@ TEST_F(CheckMode, StartAndCheckAgreeOnEveryFixture) {
         EXPECT_EQ(agreement.failure, "") << one.name;
         refusals += agreement.refused ? 1 : 0;
     }
-    EXPECT_EQ(refusals, 4U);
+    EXPECT_EQ(refusals, 5U);  // CF-645 among them (D-286)
 }
 
 // The test protocol, with a `configure` that does one thing wrong after

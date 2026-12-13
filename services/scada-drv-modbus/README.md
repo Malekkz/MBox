@@ -4,10 +4,9 @@ The Modbus driver process, `drv-modbus` (issue #105, decision D-257): a
 thin executable that runs the Modbus protocol of `libscada-drv-modbus` in
 the framework's Driver of `libscada-driver`. It runs the active version of
 the version store and follows it (configuration schemas 13.5), attached to
-the tag database of scada-tagd. Today it reads over Modbus TCP. An `rtu`
-or `rtu_over_tcp` channel is logged and not run until #106 (D-244).
-Writes come with #105's write slice: until then every output is held,
-and a command to it is refused NOT_SUPPORTED with nothing sent (D-258).
+the tag database of scada-tagd. It reads and writes over Modbus TCP
+(D-257). An `rtu` or `rtu_over_tcp` channel is logged and not run until
+#106 (D-244).
 
 ## Running it
 
@@ -24,8 +23,19 @@ itself (D-227). Its drop-ins in `scada-drv-modbus.service.d/`:
 | Drop-in | Settings | Why |
 | --- | --- | --- |
 | `restart.conf` | restarts 5 s apart, at most 5 failed starts in 10 min | reference 14.4 |
-| `stop.conf` | `TimeoutStopSec=15s`, `KillMode=mixed` | the stop budget, 2 s without writes (DI 10) |
+| `stop.conf` | `TimeoutStopSec=65s`, `KillMode=mixed` | a write in flight completes: the 60 s `write_timeout` cap and 5 s for the stop's margin (DI 10, D-257); a stop with no write in flight takes under 2 s |
 | `memory.conf` | `MemoryMax=768M` | the 660 MiB memory gate and room; 537 MiB measured on the worst tree |
+
+**Shutdown time, for UPS hold-up sizing.** An orderly stop with no write
+in flight takes under 2 s. A stop that arrives while a write is in flight
+completes it first, each channel within its stop budget: 2 s, each unit's
+longest list of several writes and the channel's longest single write,
+each at most an order's lifetime of 60 s (D-286). A Modbus write is one
+step, so a channel's budget is at most 62 s however many units are behind
+it, and validation refuses any channel past 62 s (CF-645). An orderly
+shutdown of the driver, its fail-safe writes included, therefore ends
+within 65 s, the unit's `TimeoutStopSec`. Size the UPS hold-up time for the
+driver's 65 s, or lower `write_timeout` where that is too long.
 
 ## How to test it
 

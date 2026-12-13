@@ -59,7 +59,7 @@ struct FaultWord {
     bool valued;
 };
 
-constexpr std::array<FaultWord, 14> FAULTS{{
+constexpr std::array<FaultWord, 16> FAULTS{{
     {"delay", Fault::Kind::DELAY, true},
     {"silent", Fault::Kind::SILENT, false},
     {"exception", Fault::Kind::EXCEPTION, true},
@@ -74,6 +74,8 @@ constexpr std::array<FaultWord, 14> FAULTS{{
     {"ignore", Fault::Kind::IGNORE, false},
     {"clamp", Fault::Kind::CLAMP, true},  // LOW HIGH
     {"apply_late", Fault::Kind::APPLY_LATE, true},
+    {"echo_address", Fault::Kind::ECHO_ADDRESS, false},
+    {"echo_value", Fault::Kind::ECHO_VALUE, false},
 }};
 
 struct ListenerWord {
