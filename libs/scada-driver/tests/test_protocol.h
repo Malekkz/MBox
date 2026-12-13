@@ -64,6 +64,9 @@ enum class AnswerStatus : std::uint8_t {
     // The device refuses service (2.2: DEVICE_INVALID marked
     // REFUSES_SERVICE, as Modbus exception 04; DI 0.19, D-278).
     REFUSES_SERVICE = 10,
+    // A read decoded ECHO_MISMATCH: a protocol's error, which the framework
+    // takes as a broken answer with no record (2.2; D-285, the C++ review).
+    ECHO_MISMATCH = 11,
 };
 
 // The binding of a device: its unit id, and its decoded-text bound (2.8;

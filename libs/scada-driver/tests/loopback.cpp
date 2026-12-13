@@ -111,6 +111,8 @@ std::optional<AnswerStatus> whole_status(SimBus::Fault fault) {
             return AnswerStatus::UNREACHABLE;
         case SimBus::Fault::TARGET_SILENT:
             return AnswerStatus::TARGET_SILENT;
+        case SimBus::Fault::ECHO_MISMATCH:
+            return AnswerStatus::ECHO_MISMATCH;
         default:
             return std::nullopt;
     }
@@ -254,6 +256,7 @@ std::vector<std::byte> SimBus::answer_write(std::span<const std::byte> request,
         case Fault::VALUES_INVALID:
         case Fault::DEVICE_INVALID:
         case Fault::REFUSES_SERVICE:
+        case Fault::ECHO_MISMATCH:
             break;
     }
     std::vector<std::byte> out;

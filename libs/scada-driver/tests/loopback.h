@@ -74,6 +74,9 @@ public:
         // (AnswerStatus REFUSES_SERVICE; a Modbus exception 04, D-278); a
         // write as mapped.
         REFUSES_SERVICE,
+        // A read answered whole with a status the test protocol decodes as
+        // ECHO_MISMATCH (D-285); a write as mapped.
+        ECHO_MISMATCH,
     };
     void fault(std::uint8_t unit_id, Fault fault) { faults_[unit_id] = fault; }
     // Serial noise on a live unit (#147): each read of `unit_id` gets no
