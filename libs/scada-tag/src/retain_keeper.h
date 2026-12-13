@@ -614,6 +614,8 @@ private:
     RetainFileOps& ops_;
     // Decision D-279, D2: the start of scada-tagd, see `note_start`.
     RetainStamp start_stamp_{};
+    // Only the start's creation sets it, so after a live change it still
+    // names the generation the start created.
     std::optional<std::uint64_t> created_at_start_;
     // Decision D-171.
     AliveTable alive_;
