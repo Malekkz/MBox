@@ -17,7 +17,17 @@
 // It prints "running" once every reader has done a cycle. On SIGTERM it
 // stops the readers, prints one line of counts and exits with code 0:
 //   reads= busy= torn= backwards= down= errors= cycles= overruns=
-//   longest_cycle_us= realtime= timeout_ms=
+//   longest_cycle_us= realtime= timeout_ms= writes_peak_us=
+//   busy_<i>= wake_after_peak_us_<i>= (for each reader i)
+//
+// The phase figures explain the count of SCADA_E_BUSY (#336). scada-sim's
+// paced owners write at the start of each 1 ms tick and each reader wakes
+// every 10 ms, so where in the tick a reader wakes stays the same for the
+// whole run. A reader that wakes while the owners write preempts one in the
+// middle of a write at every cycle. writes_peak_us is where in the 1 ms
+// tick of CLOCK_REALTIME the owners write most, from the update times of a
+// sample of the values read; wake_after_peak_us_<i> is how long after the
+// peak, modulo 1 ms, reader i's cycles start, at the end of the run.
 // Exit code 1: an error; 2: wrong arguments.
 //
 // It cannot hang the machine. RLIMIT_RTTIME stops it, with SIGXCPU and
@@ -83,6 +93,17 @@ constexpr std::uint64_t MAX_OWNERS = 4096;
 constexpr std::uint64_t MAX_TAGS = 1'000'000;
 constexpr std::int64_t NS_PER_S = 1'000'000'000;
 constexpr std::int64_t NS_PER_US = 1000;
+// The tick of scada-sim's paced owners (scada-sim's writer.cpp), in us: the
+// period of the phase figures.
+constexpr std::int64_t TICK_US = 1000;
+constexpr std::int64_t TICK_NS = TICK_US * NS_PER_US;
+constexpr std::size_t TICK_SLOTS = TICK_US;
+// The width of the window that finds the peak of the owners' writes, in
+// us.
+constexpr std::size_t PEAK_US = 20;
+// One read in this many is sampled for the update time. A prime, so that
+// the tags sampled move from cycle to cycle.
+constexpr std::uint64_t SAMPLE_EVERY = 61;
 
 std::optional<std::uint64_t> parse_number(std::string_view text,
                                           std::uint64_t max) {
@@ -94,6 +115,17 @@ std::optional<std::uint64_t> parse_number(std::string_view text,
         return std::nullopt;
     }
     return value;
+}
+
+std::int64_t realtime_ns() {
+    timespec now{};
+    static_cast<void>(::clock_gettime(CLOCK_REALTIME, &now));
+    return (now.tv_sec * NS_PER_S) + now.tv_nsec;
+}
+
+// `time_ns` modulo `period_ns`, from 0 to `period_ns` - 1.
+std::int64_t phase_of(std::int64_t time_ns, std::int64_t period_ns) {
+    return ((time_ns % period_ns) + period_ns) % period_ns;
 }
 
 std::int64_t monotonic_ns() {
@@ -117,6 +149,14 @@ struct Counts {
     std::uint64_t errors = 0;
     std::uint64_t overruns = 0;
     std::int64_t longest_cycle_ns = 0;
+    // CLOCK_REALTIME of the start of the reader's last cycle, modulo
+    // TICK_NS.
+    std::int64_t wake_phase_ns = 0;
+    // CLOCK_REALTIME of the start of the reader's current cycle.
+    std::int64_t cycle_start_realtime_ns = 0;
+    // The update times of the first value of each batch read, modulo
+    // TICK_NS, counted per microsecond.
+    std::array<std::uint32_t, TICK_SLOTS> update_phase_us{};
     std::atomic<std::uint64_t> cycles{0};
 };
 
@@ -154,6 +194,26 @@ void judge(int status, const scada_value& value, std::uint64_t& last,
     last = value.value;
 }
 
+// Counts where in the owners' tick `value` was written, if the owners
+// wrote it while no reader ran: in the second half of the reader's 10 ms
+// cycle, long after its start, when the owners write on their own
+// schedule. A write the readers delayed lands after their cycles, wherever
+// the readers woke, and would make the peak follow the readers.
+void sample_update_time(int status, const scada_value& value, Counts& counts) {
+    // A value not yet written, before the owners start, has no update time
+    // of theirs.
+    if (status != SCADA_OK ||
+        (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0 ||
+        value.update_time_ns == 0 ||
+        phase_of(value.update_time_ns - counts.cycle_start_realtime_ns,
+                 CYCLE_NS) < CYCLE_NS / 2) {
+        return;
+    }
+    // In range: phase_of gives 0 to TICK_NS - 1.
+    ++counts.update_phase_us.at(static_cast<std::size_t>(
+        phase_of(value.update_time_ns, TICK_NS) / NS_PER_US));
+}
+
 // Reads SLICE tags of `handles` from `next` on, wrapping at the end, and
 // judges every value. Returns where the next slice begins.
 std::size_t read_slice(scada_ctx* ctx, std::span<const std::uint32_t> handles,
@@ -168,6 +228,9 @@ std::size_t read_slice(scada_ctx* ctx, std::span<const std::uint32_t> handles,
             scada_tag_read_many(ctx, handles.subspan(next, count).data(), count,
                                 values.data(), status.data()));
         for (std::size_t i = 0; i < count; ++i) {
+            if (counts.reads % SAMPLE_EVERY == 0) {
+                sample_update_time(status.at(i), values.at(i), counts);
+            }
             judge(status.at(i), values.at(i), last[next + i], counts);
         }
         done += count;
@@ -183,9 +246,16 @@ void read_cycles(scada_ctx* ctx, std::span<const std::uint32_t> handles,
                  const std::atomic<bool>& stop, Counts& counts) {
     std::vector<std::uint64_t> last(handles.size(), 0);
     std::size_t next = first % handles.size();
+    // CLOCK_REALTIME minus CLOCK_MONOTONIC, for the phase of a cycle start
+    // against the update times the owners write, which are of
+    // CLOCK_REALTIME.
+    const std::int64_t realtime_offset_ns = realtime_ns() - monotonic_ns();
     std::int64_t cycle_start = monotonic_ns();
     // Acquire: pairs with the release store of the main thread.
     while (!stop.load(std::memory_order_acquire) && cycle_start < end_ns) {
+        counts.cycle_start_realtime_ns = cycle_start + realtime_offset_ns;
+        counts.wake_phase_ns =
+            phase_of(counts.cycle_start_realtime_ns, TICK_NS);
         next = read_slice(ctx, handles, next, last, counts);
         const std::int64_t took = monotonic_ns() - cycle_start;
         counts.longest_cycle_ns = std::max(counts.longest_cycle_ns, took);
@@ -294,6 +364,32 @@ bool beat_until_stopped(scada_ctx* ctx, const sigset_t& signals,
     return true;
 }
 
+// The start of the PEAK_US wide window of the tick, in us, that holds the
+// most sampled update times of all readers; 0 without a sample.
+std::int64_t writes_peak_of(std::span<const Counts> counts) {
+    std::array<std::uint64_t, TICK_SLOTS> all{};
+    for (const Counts& count : counts) {
+        for (std::size_t us = 0; us < TICK_SLOTS; ++us) {
+            all.at(us) += count.update_phase_us.at(us);
+        }
+    }
+    std::uint64_t window = 0;
+    for (std::size_t us = 0; us < PEAK_US; ++us) {
+        window += all.at(us);
+    }
+    std::uint64_t most = window;
+    std::size_t peak = 0;
+    for (std::size_t us = 1; us < TICK_SLOTS; ++us) {
+        window -= all.at(us - 1);
+        window += all.at((us + PEAK_US - 1) % TICK_SLOTS);
+        if (window > most) {
+            most = window;
+            peak = us;
+        }
+    }
+    return static_cast<std::int64_t>(peak);
+}
+
 void print_counts(scada_ctx* ctx, std::span<const Counts> counts) {
     Counts all;
     std::uint64_t cycles = 0;
@@ -320,8 +416,17 @@ void print_counts(scada_ctx* ctx, std::span<const Counts> counts) {
               << " cycles=" << cycles << " overruns=" << all.overruns
               << " longest_cycle_us=" << all.longest_cycle_ns / NS_PER_US
               << " realtime=" << int{own.realtime}
-              << " timeout_ms=" << own.heartbeat_timeout_ms << "\n"
-              << std::flush;
+              << " timeout_ms=" << own.heartbeat_timeout_ms;
+    const std::int64_t peak_us = writes_peak_of(counts);
+    std::cout << " writes_peak_us=" << peak_us;
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        const Counts& count = counts[i];
+        std::cout << " busy_" << i << "=" << count.busy
+                  << " wake_after_peak_us_" << i << "="
+                  << phase_of((count.wake_phase_ns / NS_PER_US) - peak_us,
+                              TICK_US);
+    }
+    std::cout << "\n" << std::flush;
 }
 
 int run(std::span<const std::string_view> args) {
