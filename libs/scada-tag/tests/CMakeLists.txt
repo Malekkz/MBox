@@ -34,6 +34,9 @@ scada_add_test(scada-tag-unit-test KIND unit
     tag_set_test.cpp
     tagd_owner_test.cpp
     types_test.cpp
+  # The longest suites as CTest tests of their own: together the binary
+  # took 129 s against its 120 s limit on a loaded host (PR 373).
+  SUITES EveryPath/MoveSweep MovedKeeper Keeper
   DEPENDS scada::tag)
 # The count limits of a tag set: a time limit of their own, apart from the
 # unit tests above (#164).
@@ -48,8 +51,13 @@ target_include_directories(scada-tag-limits-test
 # observe_as_nobody runs a process as nobody, as libscada-confchild's tests
 # run their children: with RLIMIT_NPROC 1 on those children, never at the
 # same time (the systems review of PR 250).
-set_tests_properties(scada-tag-unit-test PROPERTIES TIMEOUT 120
-  RESOURCE_LOCK scada-check-user)
+# The same limit for each part as for the whole binary before the split.
+set_tests_properties(
+  scada-tag-unit-test.EveryPath/MoveSweep
+  scada-tag-unit-test.MovedKeeper
+  scada-tag-unit-test.Keeper
+  scada-tag-unit-test.others
+  PROPERTIES TIMEOUT 120 RESOURCE_LOCK scada-check-user)
 # The headers in src/ are private to the library.
 target_include_directories(scada-tag-unit-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
@@ -110,6 +118,15 @@ set_tests_properties(scada-tag-seqlock-bench-timings
 scada_perf_share(SHARE 2 TARGETS scada-tag-seqlock-bench
   TESTS scada-tag-seqlock-bench-timings scada-tag-seqlock-bench-load)
 
+# The time and memory of scada-tagd's single pass over the retain directory
+# at the reference load and at the bound of 1,023 other owners' files,
+# against the 5 s of a data-plane restart (decision D-279, #351).
+scada_add_test(scada-tag-retain-pass-perf-test KIND perf PERF_SHARE 2
+  SOURCES perf/retain_pass_perf_test.cpp
+  DEPENDS scada::tag)
+target_include_directories(scada-tag-retain-pass-perf-test
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+
 # One end of a reliable queue in the integration tests: posts, consumes,
 # holds a record, or drives a cmd queue. Not installed.
 add_executable(scada-tag-test-queue queue_peer/queue_peer_main.cpp)
@@ -134,6 +151,8 @@ scada_target_defaults(scada-tag-test-retainer)
 if(NOT SCADA_SANITIZER STREQUAL "fuzz")
   scada_add_test(scada-tag-host-alloc-test KIND unit
     SOURCES host_alloc_fault_test.cpp
+    # Each part under its 60 s limit on a loaded host (PR 373).
+    SUITES HostAllocRetain HostAllocStop
     DEPENDS scada::tag)
   target_include_directories(scada-tag-host-alloc-test
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
@@ -142,7 +161,9 @@ if(NOT SCADA_SANITIZER STREQUAL "fuzz")
     # by the replaced operator delete with free: a pair AddressSanitizer
     # reports as alloc-dealloc-mismatch, as it cannot see the replacement.
     # Off for this test only; the later value of the variable wins.
-    set_property(TEST scada-tag-host-alloc-test APPEND PROPERTY ENVIRONMENT
+    set_property(TEST scada-tag-host-alloc-test.HostAllocRetain
+      scada-tag-host-alloc-test.HostAllocStop scada-tag-host-alloc-test.others
+      APPEND PROPERTY ENVIRONMENT
       "ASAN_OPTIONS=detect_leaks=1:detect_stack_use_after_return=1:alloc_dealloc_mismatch=0")
   endif()
 endif()

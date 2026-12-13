@@ -34,7 +34,7 @@
 namespace scada::modbus_sim {
 
 // A command that names a device: `device`, `set`, `ramp`, `range`,
-// `fault`, `clear`, `restart`.
+// `fault`, `clear`, `restart`, and the query `writes`.
 struct DeviceCommand {
     enum class Kind : std::uint8_t {
         CREATE,
@@ -44,6 +44,7 @@ struct DeviceCommand {
         FAULT,
         CLEAR,
         RESTART,
+        WRITES,  // the count of writes of `table`'s `address`
     };
     Kind kind = Kind::CREATE;
     std::string listener;

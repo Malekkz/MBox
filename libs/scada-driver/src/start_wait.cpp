@@ -45,7 +45,8 @@ AttachVerdict attach_verdict(int code, int error_number) noexcept {
 
 LogLevel retained_log_level(const scada_retain_status_t& status) noexcept {
     return status.final_waits_expired > 0 || status.files_rejected > 0 ||
-                   status.directory_unusable > 0
+                   status.directory_unusable > 0 ||
+                   status.ambiguous_restores > 0
                ? LogLevel::WARNING
                : LogLevel::INFO;
 }

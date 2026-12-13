@@ -219,6 +219,39 @@ TEST(SimProcess, AReadIsAnsweredAndReported) {
         << sim->child().out();
 }
 
+// A write over the socket (DI 14, item 8): applied and echoed, reported in
+// the `request` line, read back, and counted per register by the `writes`
+// query on the control socket; a coil write too.
+TEST(SimProcess, AWriteIsAppliedEchoedAndCounted) {
+    std::unique_ptr<Sim> sim = Sim::start();
+    ASSERT_NE(sim, nullptr);
+    EXPECT_EQ(sim->command("device gw 1"), "ok");
+    EXPECT_EQ(sim->command("set gw 1 holding 100 0 0"), "ok");
+    EXPECT_EQ(sim->command("set gw 1 coil 7 0"), "ok");
+    const UniqueFd peer = sim->connect();
+    ASSERT_TRUE(peer.valid());
+    ASSERT_TRUE(send_all(peer, bytes({0, 4, 0, 0, 0, 11, 1, 16, 0, 100, 0, 2, 4,
+                                      0x12, 0x34, 0x56, 0x78})));
+    EXPECT_EQ(receive(peer, 12, WAIT),
+              bytes({0, 4, 0, 0, 0, 6, 1, 16, 0, 100, 0, 2}));
+    ASSERT_TRUE(send_all(peer, read_holding(5, 1, 100, 2)));
+    EXPECT_EQ(receive(peer, 13, WAIT),
+              bytes({0, 5, 0, 0, 0, 7, 1, 3, 4, 0x12, 0x34, 0x56, 0x78}));
+    ASSERT_TRUE(
+        send_all(peer, bytes({0, 6, 0, 0, 0, 6, 1, 5, 0, 7, 0xFF, 0x00})));
+    EXPECT_EQ(receive(peer, 12, WAIT),
+              bytes({0, 6, 0, 0, 0, 6, 1, 5, 0, 7, 0xFF, 0x00}));
+    EXPECT_EQ(sim->command("writes gw 1 holding 101"), "writes 1");
+    EXPECT_EQ(sim->command("writes gw 1 coil 7"), "writes 1");
+    EXPECT_EQ(sim->command("writes gw 1 holding 102"), "writes 0");
+    EXPECT_TRUE(sim->child().wait_for_output(
+        [](std::string_view out) {
+            return out.find(" gw 1 1 16 100 2 4\n") != std::string_view::npos;
+        },
+        WAIT))
+        << sim->child().out();
+}
+
 TEST(SimProcess, ACommandThatIsNotOneIsAnError) {
     std::unique_ptr<Sim> sim = Sim::start();
     ASSERT_NE(sim, nullptr);
