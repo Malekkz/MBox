@@ -166,6 +166,7 @@ the standard error stream.
 | `values unsaved at exit` | ERROR, once at the stop when values of owners are not on disk; when the writer is still busy (exit with code 3), `SUBJECT` is the owner whose file is being written | `SUBJECT`, `DETAIL`, `UNSAVED_COUNT`, `UNSAVED_OWNERS` (as many names as fit, then `...`), `KEPT_WRITTEN_TIME_NS` (the `written_time_ns` of the file of `SUBJECT` that stays, as `scada-tagd` last wrote or read it, not read at the stop; it is the oldest stamp of its values, which can be older than the write; `none` if none is known; `-` if no file was being written) |
 | `the retain directory is not usable` | CRITICAL, at the start, which then fails | `DIRECTORY`, `STATUS`, `DETAIL` |
 | `retain files not all read for moved tags` | ERROR, once per start: the retain directory could not be listed, or holds more than 1,023 other owners' files, so the values of tags that moved to an owner that has not attached cannot all be found. Files of owners that are gone are kept, and it is tried again at every check | `SUBJECT`, `DETAIL` |
+| `retain values not watched` | ERROR, at a check (or the stop's flush) at which more retain watches have failed for want of memory since the start than at the last such record, or more could not be kept for a retry (D-262, D-277). Values written in a generation whose watch is not made yet reach the retain files only once it is. Not repeated while the counts stay; a restart starts them at 0 | `FAILURES_TOTAL`, `LOST_TOTAL` (both since the start), `GENERATION` (the current one) |
 | `retain_now change reached the disk late` | WARNING, once per owner until a later change is on disk within 1 s: from the check before the one that saw a `retain_now` change to the end of the write that carried it took more than 1,000 ms. Causes: a slow write (with the writes queued before it, more than the 200 ms budget), or a check that came late or ran long. At risk: a power loss in that time restores the mode or control authority from before the change. A write that hangs in `fsync` is reported only when it ends (D-62) | `SUBJECT` (owner), `DETAIL` (the time) |
 | `retained value ambiguous` | WARNING, once per tag and generation: the value of a tag that moved to an owner that has not attached was taken where the retain files held it differently and none was provably later than every other (TD 12, D-279). The own file's value was kept, or without one the most recently written file's. Check the setpoint once | `SUBJECT` (owner), `TAG`, `KEPT_VALUE` and `OTHER_VALUE` (`<value> from <file>`), `KEPT_STAMP` and `OTHER_STAMP` (`written_time_ns/written_boottime_ns/boot_id/clock_synced`) |
 | `alive file not written` | WARNING, once until a write succeeds: the alive file could not be written; tried again 60 s later (D-171) | `SUBJECT` (`.alive`), `DETAIL` (with the failures since start) |
@@ -211,6 +212,7 @@ the text:
 | `queue file created anew; audit records may be lost`, `queue file created anew; records may be lost` | `330f9ce1bb0547c098562d406ce2f774` |
 | `queue write_seq fell; ids may repeat` | `d673f795274a49d1882153ae03003b15` |
 | `regions refused` | `e3a42dfe0ca849f693b22534e2a7115e` |
+| `retain values not watched` | `253e2367744040eb8f46df84279d8a96` |
 
 ```
 journalctl MESSAGE_ID=31aad0d613b645d39a83e7978c4531ec -o verbose
@@ -238,6 +240,15 @@ current and the retired generations; each counts once. The same count is the
 tag `sys.proc.tagd.regions_refused`, written at the first check and when it
 changes. A refused `proc` region counts as missing: its process stays or goes
 down, as for an absent region.
+
+`retain values not watched` (ERROR, D-277) is logged at a check at which
+more retain watches have failed for want of memory since the start than at
+the last such record, or more could not be kept for a retry (tag database
+11.3, step 4; D-262): FAILURES_TOTAL and LOST_TOTAL, the two counts since
+the start, and GENERATION, the current generation. Values written in a
+generation whose watch is not made yet reach the retain files only once it
+is; the record is not repeated while the counts stay, and a restart starts
+them at 0.
 
 A new generation starts with every other process down. The first check logs
 `process not attached` for each process that has no region yet. Each process
