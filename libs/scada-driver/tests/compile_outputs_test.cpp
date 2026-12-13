@@ -13,6 +13,7 @@
 #include "scada/driver/tag_value.h"
 #include "scada/driver/write_conversion.h"
 #include "scada/tag/types.h"
+#include "stop_budget_refusal.h"
 #include "test_protocol.h"
 
 #include <gtest/gtest.h>
@@ -924,6 +925,26 @@ TEST(CompileOutputs, AGatewayOfSingleWritesIsAccepted) {
     const TestProtocol protocol;
     EXPECT_EQ(stop_budget_ns(compiled.config.channels.at(0), protocol),
               STOP_BUDGET_LIMIT_NS);
+}
+
+TEST(CompileOutputs, AStopBudgetPastTheLimitByLessThanAMillisecondIsRoundedUp) {
+    // The C++ review of PR 399: the message rounds up, so that a budget
+    // just past 62 s never reads "62000 ms exceeds 62000 ms". Durations
+    // are whole milliseconds (CS 2.2), so only a serial line's frame times
+    // give such a budget; the message is taken directly.
+    CompiledChannel channel;
+    channel.name = "c1";
+    channel.devices.resize(2);
+    channel.devices[0].name = "d1";
+    channel.devices[1].name = "d2";
+    const std::vector<UnitBudget> parts{
+        {.device = 0, .longest_ns = 40'000'000'001, .single = false},
+        {.device = 1, .longest_ns = 19'999'999'999, .single = true}};
+    EXPECT_EQ(
+        detail::stop_budget_refusal(channel, STOP_BUDGET_LIMIT_NS + 1, parts),
+        "channel c1: stop budget 62001 ms exceeds 62000 ms (lists of "
+        "several writes: d1 40001 ms; longest single write: d2 20000 "
+        "ms)");
 }
 
 TEST(CompileOutputs, DevicesOfOneUnitCountOnceInTheStopBudget) {

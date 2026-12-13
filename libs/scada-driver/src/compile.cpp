@@ -23,6 +23,7 @@
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
+#include "stop_budget_refusal.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -563,44 +564,6 @@ void digest_outputs(const Reader& reader, detail::Digester& digester,
     }
 }
 
-// Milliseconds of `nanos`, rounded up, as the message of CF-645 gives them.
-std::string ms_of(std::int64_t nanos) {
-    constexpr std::int64_t NS_PER_MS = 1'000'000;
-    return std::to_string((nanos / NS_PER_MS) +
-                          (nanos % NS_PER_MS != 0 ? 1 : 0));
-}
-
-// The parts of `channel`'s stop budget as CF-645 names them: "lists of
-// several writes: d1 X ms, ..." and "longest single write: d3 Z ms",
-// separated by "; " when both are present.
-std::string budget_parts(const CompiledChannel& channel,
-                         const FrameProtocol& protocol) {
-    std::string several;
-    std::string single;
-    for (const UnitBudget& part : stop_budget_parts(channel, protocol)) {
-        if (part.device >= channel.devices.size()) {
-            continue;
-        }
-        const std::string named = channel.devices[part.device].name + " " +
-                                  ms_of(part.longest_ns) + " ms";
-        if (part.single) {
-            single = named;
-        } else {
-            several += several.empty() ? "" : ", ";
-            several += named;
-        }
-    }
-    std::string parts;
-    if (!several.empty()) {
-        parts = "lists of several writes: " + several;
-    }
-    if (!single.empty()) {
-        parts += parts.empty() ? "" : "; ";
-        parts += "longest single write: " + single;
-    }
-    return parts;
-}
-
 // The owner's ruling of 2026-12-13 (#105; D-286, amended): an enabled
 // channel of a frame protocol whose stop budget (`stop_budget_ns`, what
 // the driver waits for at a stop) exceeds STOP_BUDGET_LIMIT_NS is refused
@@ -626,11 +589,10 @@ void refuse_stop_budgets(Reader& reader, NodeId root, const Binding& binding,
         if (budget <= STOP_BUDGET_LIMIT_NS) {
             continue;
         }
-        reader.refuse(FRAMEWORK_REFUSAL_STOP_BUDGET, item,
-                      "channel " + channel.name + ": stop budget " +
-                          ms_of(budget) + " ms exceeds " +
-                          ms_of(STOP_BUDGET_LIMIT_NS) + " ms (" +
-                          budget_parts(channel, *protocol) + ")");
+        reader.refuse(
+            FRAMEWORK_REFUSAL_STOP_BUDGET, item,
+            detail::stop_budget_refusal(channel, budget,
+                                        stop_budget_parts(channel, *protocol)));
     }
 }
 
@@ -780,5 +742,51 @@ Status compile_config(std::unique_ptr<conf::ExpandedConfig> file,
     const HalBinding binding(hal);
     return compile_owned(std::move(file), settings, binding, out, errors);
 }
+
+namespace detail {
+
+namespace {
+
+// Milliseconds of `nanos`, rounded up.
+std::string ms_of(std::int64_t nanos) {
+    constexpr std::int64_t NS_PER_MS = 1'000'000;
+    return std::to_string((nanos / NS_PER_MS) +
+                          (nanos % NS_PER_MS != 0 ? 1 : 0));
+}
+
+}  // namespace
+
+std::string stop_budget_refusal(const CompiledChannel& channel,
+                                std::int64_t budget_ns,
+                                std::span<const UnitBudget> parts) {
+    std::string several;
+    std::string single;
+    for (const UnitBudget& part : parts) {
+        if (part.device >= channel.devices.size()) {
+            continue;
+        }
+        const std::string named = channel.devices[part.device].name + " " +
+                                  ms_of(part.longest_ns) + " ms";
+        if (part.single) {
+            single = named;
+        } else {
+            several += several.empty() ? "" : ", ";
+            several += named;
+        }
+    }
+    std::string named_parts;
+    if (!several.empty()) {
+        named_parts = "lists of several writes: " + several;
+    }
+    if (!single.empty()) {
+        named_parts += named_parts.empty() ? "" : "; ";
+        named_parts += "longest single write: " + single;
+    }
+    return "channel " + channel.name + ": stop budget " + ms_of(budget_ns) +
+           " ms exceeds " + ms_of(STOP_BUDGET_LIMIT_NS) + " ms (" +
+           named_parts + ")";
+}
+
+}  // namespace detail
 
 }  // namespace scada::driver

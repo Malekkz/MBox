@@ -167,10 +167,13 @@ TEST(Driver, TheStopBudgetSumsTheLongestListOfEachUnit) {
     const std::int64_t list = stop_budget_ns(only_b, protocol) - STOP_BUDGET_NS;
     EXPECT_EQ(list, 3 * (2 * SECOND + MIN_MARGIN_NS));
     EXPECT_EQ(stop_budget_ns(both, protocol), STOP_BUDGET_NS + (2 * list));
-    // One unit (3.4): the longer of the two lists, once.
+    // One unit (3.4): the longer of the two lists, once, whichever device
+    // has it (the C++ review of PR 399: not the unit's first device's).
     both.devices[0].unit = 7;
     both.devices[1].unit = 7;
+    both.devices[0].outputs[0].value.size = 2;  // `a`, the first: shorter
     EXPECT_EQ(stop_budget_ns(both, protocol), STOP_BUDGET_NS + list);
+    both.devices[0].outputs[0].value.size = 3;
     // A disabled device's lists count nothing.
     both.devices[0].unit = CompiledDevice::OWN_UNIT;
     both.devices[1].unit = CompiledDevice::OWN_UNIT;
