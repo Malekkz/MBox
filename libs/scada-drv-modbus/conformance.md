@@ -2,7 +2,7 @@
 
 Each test of driver interface section 15 (DI 15), with the tests that run it
 for the Modbus TCP driver against `scada-modbus-sim`, as of the index's date
-(2026-12-12; issue #105, slices e-2a-1 and e-2a-2a). DI 15 asks each phase 2 driver to
+(2026-12-13; issue #105, slices e-2a-1, e-2a-2a and f-3a). DI 15 asks each phase 2 driver to
 pass the tests against its simulator; a test that does not depend on the
 protocol is run by the framework with its test protocol, and its row here
 points to `libs/scada-driver/conformance.md` (#104). Keep it current: a pull
@@ -50,11 +50,11 @@ tests on the wire are slice f-3's. Modbus RTU framing is #106's (D-244).
 | 18 | elsewhere | | The identity check (#104); a Modbus identity point is an ordinary point. |
 | 19 | covered | `ModbusConformance.AGatewayWithoutARouteDemotesThatUnitOnly`, `.ABusyAnswerNeverDemotes`, `.ASentinelOnlyAnswerNeverDemotes`, `.CachedValuesWithAHealthRuleAreCommFail` | Exceptions 0A and 0B demote that unit only and keep the connection; busy never demotes. A device whose every value is its invalid marker is BAD without COMM_FAIL, its sentinels counted, and stays RUNNING. A health rule with `comm_fail: true` whose status register says the device is lost makes its point BAD with COMM_FAIL, keeping the cached value, while the device, which answers, stays RUNNING. |
 | 20 | partial | `ModbusConformance.AnUptimeThatGoesBackIsARestart` | An uptime register that goes back after the simulator's `restart` is a restart: counted (`restarts`) and logged (`driver-device-restart`), and the device reads again, RUNNING. Not yet with Modbus: the new identity check and the end of selections, which are the engine's tests (#104); selections need Modbus writes (#105, slice f). |
-| 21 | elsewhere | `ModbusProcess.ASelectAndOperateOfAModbusOutputIsWrittenOnTheWire` shows a SELECT and OPERATE written once | The checks of 8.2 with Modbus writes are #105, slice f-3. |
+| 21 | elsewhere | `ModbusProcess.ASelectAndOperateOfAModbusOutputIsWrittenOnTheWire` shows a SELECT and OPERATE written once; `ModbusProcess.AnOutputHeldByR22IsRefusedAndNothingIsWritten` shows check 3's R-22 refusal with nothing written | The other checks of 8.2 with Modbus writes are #105, slice f-3b. |
 | 22 | elsewhere | | Selections with Modbus writes: #105, slice f. |
 | 23 | elsewhere | | Expiry with Modbus writes: #105, slice f. |
-| 24 | elsewhere | | A write time-out: #105, slice f. |
-| 25 | elsewhere | | No retry of a write: #105, slice f. |
+| 24 | partial | `ModbusWrites.AWriteThatTimesOutIsResetAnsweredNoResponseAndNotResent` | The simulator never answers a write: after `write_timeout` the driver resets the connection (the simulator reads a reset, not an orderly close; logged `partial frame`, a write that may still arrive), the result is TIMEOUT `NO_RESPONSE`, the connection is reopened and read on, and the write was sent once. That the reset comes before the result is posted is the framework's test (`Commands.AWriteThatTimesOutIsResetBeforeItsResultAndNotSentAgain`). A frame the device's stack has acknowledged can still be executed late, which loopback does not show (as in the framework's row). |
+| 25 | partial | `ModbusWrites.AConnectionLostDuringAWriteIsNoResponseAndNotResent`, `.AWriteThatTimesOutIsResetAnsweredNoResponseAndNotResent`, `.AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection` | A write is sent once whether it times out, its connection is lost (the simulator's `close` on function 6) or the device answers an exception; nothing is sent after the reconnect. A write refused before any byte left (`COMM_FAIL`) is the framework's test (`EngineOrders.ASendThatFailsIsCommFailWithNothingSent`): a socket's send of a 12-byte frame does not fail on loopback. |
 | 26 | elsewhere | | A whole-word command: #105, slice f. |
 | 27 | elsewhere | | Rate limits with Modbus writes: #105, slice f. |
 | 28 | elsewhere | | A request taken by a killed driver: #105, slice f. |
@@ -65,14 +65,14 @@ tests on the wire are slice f-3's. Modbus RTU framing is #106's (D-244).
 | 33 | partial | `fuzz:frame_fuzz`, `fuzz:decode_fuzz`, `fuzz:configure_fuzz` | Modbus TCP's `frame_state`, `decode` and `configure`, of reads and of writes (functions 5, 6, 15 and 16). Modbus RTU's are #106's; the expanded file's loader is #104's. |
 | 34 | elsewhere | | The system tags (#104). |
 | 35 | covered | `ModbusGateway.OneDeadUnitIsDemotedAloneWithNoReconnect`, `.ASilentGatewayIsReconnected` (each for N = 5 and N = 20, the instantiation OfFiveAndTwenty); `ModbusConformance.AGatewayWithoutARouteDemotesThatUnitOnly` | One silent unit of N is demoted by its own count; every other unit stays GOOD and RUNNING and is read again after the demotion, with no connection closed. A silent gateway is reconnected. That the close comes once the run covers every live unit is shown by the two tests together (no close with one unit silent, a close with every unit silent); no single test checks the moment of the close. Every live unit keeps its period: at least half its polls over 20 periods, by the simulator's times (D-281's rate bound). A "no route" answer is test 19's row. |
-| 36 | elsewhere | | A write time-out's reconnect: #105, slice f. |
+| 36 | partial | `ModbusWrites.AWriteThatTimesOutIsResetAnsweredNoResponseAndNotResent` | After the reset and reconnect, d2 on the same connection is `RUNNING`, reads its value GOOD, and counted no error or time-out. That it is never COMM_FAIL at any moment of the reconnect is the framework's test (`EngineOrders.AWriteTimeOutsReconnectKeepsTheOtherDevices`), which samples every millisecond. |
 | 37 | elsewhere | | Fail-safe of `scada-io` (#104, #287); the remote half is phase 5. |
 | 38 | elsewhere | | Local outputs of `scada-io` (#104, #287). |
 | 39 | covered | `ModbusConformance.AReadNowProbesADemotedDeviceOnceIn10Seconds` | On a demoted device whose back-off is 60 s, a `READ_NOW` is a probe: unanswered, TIMEOUT; a second within 10 s, REJECTED `BUSY`; after 10 s by the simulator's clock, with the device answering again, OK and the device RUNNING, well before its back-off. A point in a `side_effect` range is refused `NOT_SUPPORTED`. |
 | 40 | elsewhere | | `keep_last` (#104). |
-| 41 | elsewhere | | An order across a reconnect: #105, slice f. |
+| 41 | covered | `ModbusWrites.AnOrderQueuedAcrossAReconnectIsWrittenOnceAfterIt`, `.AnOrderQueuedWhileNoReconnectComesIsCommFail` | d2's order is posted once d1's write is on the wire; it is written once, on the new connection, and answered OK. With new connections refused, it is REJECTED `COMM_FAIL` at its expiry with nothing sent. |
 | 42 | elsewhere | | `rtu_over_tcp` framing (#106). |
 | 43 | elsewhere | | A command before the identity check: #105, slice f. |
 | 44 | elsewhere | | Phase 5. |
 | 45 | elsewhere | | Phase 5. |
-| 46 | elsewhere | | A gateway's answer to a write: #105, slice f. |
+| 46 | covered | `ModbusWrites.AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection` | Exception 0B (target silent) to a write is TIMEOUT `NO_RESPONSE`, 0A (no path) REJECTED `COMM_FAIL` (annex A); each write sent once, and the connection neither closed nor reopened. |

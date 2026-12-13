@@ -5,23 +5,20 @@
 
 #include "driver_fixture.h"
 #include "drv_modbus_fixture.h"
+#include "drv_modbus_writes.h"
 #include "requester.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/test/child_process.h"
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
-#include <array>
 #include <chrono>
 #include <csignal>
-#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -62,49 +59,6 @@ TEST_F(ModbusProcess, ATcpChannelRunsAndAnRtuChannelIsNotRun) {
                     R"(REASON="RTU framing is not supported by this build )"
                     R"(until #106")"))
         << driver->err();
-}
-
-// The Modbus write functions: write single coil, single register, multiple
-// coils, multiple registers.
-constexpr std::array<int, 4> WRITE_FUNCTIONS{5, 6, 15, 16};
-
-// Requests of a Modbus write function the simulator read.
-std::size_t write_requests(const std::string& out) {
-    std::size_t count = 0;
-    std::istringstream lines(out);
-    std::string line;
-    while (std::getline(lines, line)) {
-        std::istringstream words(line);
-        std::string kind;
-        std::string time;
-        std::string name;
-        std::string client;
-        std::string unit;
-        int function = 0;
-        if (words >> kind >> time >> name >> client >> unit >> function &&
-            kind == "request" &&
-            std::ranges::find(WRITE_FUNCTIONS, function) !=
-                WRITE_FUNCTIONS.end()) {
-            ++count;
-        }
-    }
-    return count;
-}
-
-// `result` is OK; `request_id` takes the id of the request it answers.
-::testing::AssertionResult answered_ok(
-    const std::optional<scada_write_result>& result,
-    std::uint64_t& request_id) {
-    if (!result.has_value()) {
-        return ::testing::AssertionFailure() << "no result";
-    }
-    if (result->status != SCADA_RESULT_OK) {
-        return ::testing::AssertionFailure()
-               << "status " << int{result->status} << ", protocol_error "
-               << result->protocol_error;
-    }
-    request_id = result->request_id;
-    return ::testing::AssertionSuccess();
 }
 
 // The driver runs, and its start log holds no output.
@@ -161,18 +115,6 @@ bool holds_the_level_written(const scada_value& value) {
     return good_with(value, LEVEL);
 }
 
-// One write request in the simulator's lines `out`, and the simulator's
-// count of writes of the register, `counted`, is 1.
-::testing::AssertionResult wrote_once(const std::string& out,
-                                      const std::string& counted) {
-    if (write_requests(out) != 1U || counted != "writes 1") {
-        return ::testing::AssertionFailure()
-               << write_requests(out) << " write requests, " << counted << "\n"
-               << out;
-    }
-    return ::testing::AssertionSuccess();
-}
-
 // The write slice (D-257): a Modbus output is not held by the protocol. The
 // operator's SELECT of the sbo setpoint out1 is answered OK with nothing
 // sent; its OPERATE is answered OK, the simulator receives one write of
@@ -196,22 +138,6 @@ TEST_F(ModbusProcess, ASelectAndOperateOfAModbusOutputIsWrittenOnTheWire) {
         }));
     EXPECT_TRUE(stops_cleanly(*driver));
     EXPECT_TRUE(wrote_once(sim_out(), sim("writes gw 1 holding 2")));
-}
-
-// `result` is TIMEOUT NO_RESPONSE (DI 8.8: 40 in the upper half).
-::testing::AssertionResult no_response(
-    const std::optional<scada_write_result>& result) {
-    constexpr std::int32_t NO_RESPONSE = 40 << 16;
-    if (!result.has_value()) {
-        return ::testing::AssertionFailure() << "no result";
-    }
-    if (result->status != SCADA_RESULT_TIMEOUT ||
-        result->protocol_error != NO_RESPONSE) {
-        return ::testing::AssertionFailure()
-               << "status " << int{result->status} << ", protocol_error "
-               << result->protocol_error;
-    }
-    return ::testing::AssertionSuccess();
 }
 
 // The OPERATE of `value` on `target` after its SELECT, answered OK; the
@@ -411,21 +337,6 @@ TEST_F(ModbusProcess, AStopWithAWriteInFlightCompletesTheWrite) {
     EXPECT_TRUE(wrote_once(sim_out(), sim("writes gw 1 holding 2")));
 }
 
-// The result is REJECTED NOT_SUPPORTED: check 3 refused it.
-::testing::AssertionResult rejected_not_supported(
-    const std::optional<scada_write_result>& result) {
-    if (!result.has_value()) {
-        return ::testing::AssertionFailure() << "no result";
-    }
-    if (result->status != SCADA_RESULT_REJECTED ||
-        result->protocol_error != NOT_SUPPORTED) {
-        return ::testing::AssertionFailure()
-               << "status " << int{result->status} << ", protocol_error "
-               << result->protocol_error;
-    }
-    return ::testing::AssertionSuccess();
-}
-
 // The operator's SELECT of `target`, and an OPERATE of it, each refused
 // REJECTED NOT_SUPPORTED.
 ::testing::AssertionResult select_and_operate_refused(Requester& requester,
@@ -442,18 +353,6 @@ TEST_F(ModbusProcess, AStopWithAWriteInFlightCompletesTheWrite) {
             rejected_not_supported(post_and_answer(requester, request));
         !operated) {
         return operated << " (OPERATE)";
-    }
-    return ::testing::AssertionSuccess();
-}
-
-// No write request in the simulator's lines `out`, and the simulator's
-// count of writes of the register, `counted`, is 0.
-::testing::AssertionResult wrote_nothing(const std::string& out,
-                                         const std::string& counted) {
-    if (write_requests(out) != 0 || counted != "writes 0") {
-        return ::testing::AssertionFailure()
-               << write_requests(out) << " write requests, " << counted << "\n"
-               << out;
     }
     return ::testing::AssertionSuccess();
 }
