@@ -411,6 +411,80 @@ TEST_F(ModbusProcess, AStopWithAWriteInFlightCompletesTheWrite) {
     EXPECT_TRUE(wrote_once(sim_out(), sim("writes gw 1 holding 2")));
 }
 
+// The result is REJECTED NOT_SUPPORTED: check 3 refused it.
+::testing::AssertionResult rejected_not_supported(
+    const std::optional<scada_write_result>& result) {
+    if (!result.has_value()) {
+        return ::testing::AssertionFailure() << "no result";
+    }
+    if (result->status != SCADA_RESULT_REJECTED ||
+        result->protocol_error != NOT_SUPPORTED) {
+        return ::testing::AssertionFailure()
+               << "status " << int{result->status} << ", protocol_error "
+               << result->protocol_error;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The operator's SELECT of `target`, and an OPERATE of it, each refused
+// REJECTED NOT_SUPPORTED.
+::testing::AssertionResult select_and_operate_refused(Requester& requester,
+                                                      std::uint32_t target) {
+    scada_write_request request = request_of(target, SCADA_OP_SELECT, LEVEL);
+    if (::testing::AssertionResult selected =
+            rejected_not_supported(post_and_answer(requester, request));
+        !selected) {
+        return selected << " (SELECT)";
+    }
+    request.operation = SCADA_OP_OPERATE;
+    request.select_request_id = 1;
+    if (::testing::AssertionResult operated =
+            rejected_not_supported(post_and_answer(requester, request));
+        !operated) {
+        return operated << " (OPERATE)";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// No write request in the simulator's lines `out`, and the simulator's
+// count of writes of the register, `counted`, is 0.
+::testing::AssertionResult wrote_nothing(const std::string& out,
+                                         const std::string& counted) {
+    if (write_requests(out) != 0 || counted != "writes 0") {
+        return ::testing::AssertionFailure()
+               << write_requests(out) << " write requests, " << counted << "\n"
+               << out;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// SCADA note A on PR 399 (R-22, DI 8.2 check 3 and 8.13; D-257): with the
+// protocol's hold lifted, a Modbus output whose fail-safe action cannot be
+// carried out yet is still refused by the driver, and the device is never
+// asked. out1 has `on_shutdown: safe`: the start log names it under R-22,
+// its SELECT and OPERATE are refused REJECTED NOT_SUPPORTED, and once the
+// driver has stopped (no write can follow) the simulator saw no write.
+TEST_F(ModbusProcess, AnOutputHeldByR22IsRefusedAndNothingIsWritten) {
+    std::unique_ptr<Requester> requester =
+        prepare_held_tree({}, ", on_shutdown: safe");
+    ASSERT_NE(requester, nullptr);
+    std::optional<ChildProcess> driver =
+        start_driver({"--store", store().string()});
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    EXPECT_TRUE(logs(*driver,
+                     R"(MESSAGE_ID="driver-output-held" OUTPUT="out1" )"
+                     R"(TARGET="d1.level" RULE="on_shutdown" )"
+                     R"(ACTION="on_shutdown: safe")"));
+    observe();
+    EXPECT_TRUE(reads_the_simulator());
+    EXPECT_TRUE(
+        select_and_operate_refused(*requester, requester->handle("d1.level")));
+    EXPECT_TRUE(stops_cleanly(*driver));
+    EXPECT_TRUE(wrote_nothing(sim_out(), sim("writes gw 1 holding 2")));
+}
+
 // Channels c1 and c2, tcp at `ports` (two), each with device d<n> of unit 1
 // and its point p on holding register 1.
 std::string two_channel_tree(const std::vector<std::uint16_t>& ports) {
