@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| Contract version | 2.4 |
+| Contract version | 2.5 |
 | Layout version | 2 |
-| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. 2.4 approved by the product owner on 2026-12-09 (issue #351, D-279): the precedence of retain files by provable recency, and an ambiguous restore made visible. |
+| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. 2.4 approved by the product owner on 2026-12-09 (issue #351, D-279): the precedence of retain files by provable recency, and an ambiguous restore made visible. 2.5 approved by the product owner on 2026-12-09 (issue #331, D-277): the log record of retain watches not made. |
 | Implements | Reference architecture 1.1, section 5 |
 | Owners of this contract | `scada-tagd`, `libscada-tag` |
 
@@ -1529,6 +1529,18 @@ end the process with a signal.
      `scada_tag_status` (section 11.4).
    - At its start, `scada-tagd` writes the retain files of a generation in
      which no process is attached before it removes it (section 11.1, step 3).
+4. A change that cannot make the retain watch of the new or of a retired
+   generation for want of memory keeps the change, and `scada-tagd` tries
+   the watch again at each later check (D-262). Values written in that
+   generation reach its retain files only once the watch is made, so a power
+   loss before then loses them; a retired generation waiting for its watch is
+   finished late, not never. `scada-tagd` counts these failures since its
+   start, and the ones it could not even keep for a retry, and logs `retain
+   values not watched` (ERROR, MESSAGE_ID `253e2367744040eb8f46df84279d8a96`)
+   with FAILURES_TOTAL and LOST_TOTAL, the two counts, and GENERATION, the
+   current generation, at each check at which either count is higher than at
+   its last such record. It does not repeat the record while the counts stay.
+   Its counts start at 0 at each start.
 
 Generation numbers start at 1 after each boot, because `/dev/shm` is empty
 then. A generation number is unique only until the next boot; anything stored
@@ -2925,6 +2937,15 @@ Smaller points where this contract adds to or narrows the reference:
 | 2.2 | 2026-12-07 | Issue #117 (D-248), approved by the product owner on 2026-12-07. Section 13: `scada_tag_map_status` and `scada_map_status` (32 bytes), with the `SCADA_REGION_*` values: the count, error, region and time of the regions of other processes a context could not map, and how many are refused now. Section 3.3: such a region still reads as missing; the library counts the refusal and keeps the latest, which the call reports; what counts as a refusal; the safety note (#308). Nothing else changes. |
 | 2.3 | 2026-12-09 | Issue #344 (D-269), approved by the product owner on 2026-12-09. Section 12: the adoption of the values of tags that moved to an owner without a `tags` region runs once per current generation, after a start and after each change while running (11.3, D-228), not once per start; `scada-tagd` writes no FINAL file for an owner from a generation in which the owner never made its `tags` region; it reads the retired generations' owners from their own files only, as it does the owners of `current`. The precedence of a restore is unchanged (#351). Nothing else changes. |
 | 2.4 | 2026-12-09 | Issue #351 (D-279), approved by the product owner on 2026-12-09 on the committee's unanimous view. Section 12: the precedence of retain files by provable recency (one boot: a strictly later boot time; two boots: both CLOCK_SYNCED and more than 1 s later), over the own file and every other file that holds the tag, for attach and for `scada-tagd`'s adoption; the fallback (the own file, else the latest written time, a tie by name) and the ambiguous restore it records, also for a look that was incomplete; at most four values of other files kept per tag; the purge of tags an owner no longer owns from its file; the rewrite of every owner file at each start; a value read from a retired region keeps the time its generation retired as its stamp, or an unknown one where that time is not known; one read of each file per check. Section 13: `ambiguous_restores` and `ambiguous` in the reserved space of `scada_retain_status_t` and `scada_tag_retain_info_t`, both still 32 bytes. Section 3.4: the process that writes retain files runs in the host's time namespace. |
+| 2.5 | 2026-12-09 | Issue #331 (D-277), approved by the product owner on 2026-12-09. Section 11.3, step 4: `scada-tagd` logs `retain values not watched` (ERROR, its own MESSAGE_ID) at each check at which more retain watches have failed for want of memory since its start, or more could not be kept for a retry, than at its last such record (D-262). Nothing else changes. |
+
+Migration, 2.4 to 2.5: none for data or code. One log record is added
+(section 11.3, step 4): `retain values not watched`, ERROR, with its own
+MESSAGE_ID; no structure, layout, file format, owner, mode, library function
+or return code changes, and the layout version stays 2. A journal filter on
+`scada-tagd`'s retain records by MESSAGE_ID sees the new ID; one that alerts
+on every ERROR of `scada-tagd` now also alerts when a generation change ran
+short of memory.
 
 Migration, 2.3 to 2.4. No layout version and no file format changes: the
 retain file stays at version 2, and the stamps it already carries decide.
