@@ -28,11 +28,12 @@
 // same and a failure names its seed. Since #147 a second stream of each
 // seed adds units dead from the start, units that die together, and a unit
 // with serial noise for the whole run, whatever its mode: it loses
-// NOISE_PER_MILLE of its reads. Invariants 3 and 6 do not take the noisy
-// unit as their subject (its lost reads are counted failures, and with
-// `demote_after` 1 a demotion); invariants 1, 2 and 4 hold for it, and its
-// lost reads fit in the slack of the others' bounds (measured: a loss of
-// 500 per mille still does).
+// NOISE_PER_MILLE of its reads. Invariant 3 does not take the noisy unit
+// as its subject (its lost reads are counted failures, and with
+// `demote_after` 1 a demotion); invariant 6 bounds its value by the 3b
+// round once all of a request's attempts were lost (DI 6.2, D-283), and
+// counts its reads at their time-out in the others' bounds; invariants 1,
+// 2 and 4 hold for it.
 
 #include "channel_builder.h"
 #include "loopback.h"
@@ -351,6 +352,9 @@ struct Harness {
     // Per unit id: the sample times at which its device became DEMOTED or
     // stopped being so, in order (a request to it then is a probe).
     std::vector<std::vector<std::int64_t>> demoted_flips;
+    // Per request of the bus's log: whether it was failing (D-283, step 3b)
+    // at the start of its sample.
+    std::vector<std::uint8_t> failing_sent;
 };
 // NOLINTEND(misc-non-private-member-variables-in-classes)
 
@@ -434,8 +438,13 @@ struct UnitState {
     std::int64_t first_shared_ns = -1;
 };
 
+// What `ahead_ns` counts of the failing requests (D-283): each, at its
+// time-out, or their share of the line, 1/`R` of what goes ahead in 3a.
+enum class Failing : std::uint8_t { EACH, SHARE };
+
 std::int64_t ahead_ns(const Harness& run, std::uint8_t unit, std::uint8_t own,
-                      std::int64_t from_ns, std::int64_t to_ns);
+                      std::int64_t from_ns, std::int64_t to_ns,
+                      Failing failing = Failing::EACH);
 std::int64_t fault_slack(const Harness& run, std::int64_t from_ns,
                          std::int64_t to_ns);
 std::uint8_t unit_priority(const Harness& run, std::uint8_t unit);
@@ -612,9 +621,13 @@ std::int64_t fault_slack(const Harness& run, std::int64_t from_ns,
 // take before a request of `unit` at priority `own` in the contract's order
 // of service (DI 6.2 step 3): an unanswered request at most its time-out,
 // an answered one of the same or a higher priority, or of `unit` itself,
-// its exchange; each with the quiet time.
+// its exchange; each with the quiet time. With Failing::SHARE, the
+// contract's bound for an answering request (3a, D-283): a failing request
+// (3b) is not counted, but what goes ahead in 3a is, times (1 + 1/`R`).
+// A noisy unit's request is counted at its time-out: its loss is random.
 std::int64_t ahead_ns(const Harness& run, std::uint8_t unit, std::uint8_t own,
-                      std::int64_t from_ns, std::int64_t to_ns) {
+                      std::int64_t from_ns, std::int64_t to_ns,
+                      Failing failing) {
     std::int64_t ahead = 0;
     std::int64_t probes = 0;  // line time of the probes of demoted units
     // An answered request of the same priority goes before it only when due
@@ -632,6 +645,11 @@ std::int64_t ahead_ns(const Harness& run, std::uint8_t unit, std::uint8_t own,
         if (request.time_ns <= from_ns || request.time_ns >= to_ns) {
             continue;
         }
+        const auto index = static_cast<std::size_t>(it - log.begin());
+        if (failing == Failing::SHARE && index < run.failing_sent.size() &&
+            run.failing_sent[index] != 0) {
+            continue;  // 3b: in the share
+        }
         const std::uint32_t device = request.first == SHARED_REGISTER
                                          ? run.scenario.units
                                          : request.unit_id - 1U;
@@ -641,10 +659,12 @@ std::int64_t ahead_ns(const Harness& run, std::uint8_t unit, std::uint8_t own,
             priority_of(run, request.unit_id, request.first);
         const std::pair<std::uint8_t, std::uint32_t> key{request.unit_id,
                                                          request.first};
-        if (unanswered(mode, request.first) &&
-            demoted_at(run, request.unit_id, request.time_ns)) {
+        const bool lost = unanswered(mode, request.first) ||
+                          (failing == Failing::SHARE &&
+                           request.unit_id == run.scenario.noisy);
+        if (lost && demoted_at(run, request.unit_id, request.time_ns)) {
             probes += probe_timeout(run, device) + EXCHANGE_SLACK;
-        } else if (unanswered(mode, request.first)) {
+        } else if (lost) {
             ahead += run.scenario.channel.devices[device].failure.timeout_ns +
                      EXCHANGE_SLACK;
         } else if (request.unit_id == unit || priority < own ||
@@ -668,6 +688,9 @@ std::int64_t ahead_ns(const Harness& run, std::uint8_t unit, std::uint8_t own,
     }
     const std::int64_t rounds =
         2 + (to_ns - from_ns) / ((Scheduler::PROBE_FLOOR + 1) * shortest);
+    if (failing == Failing::SHARE) {
+        ahead += ahead / Scheduler::FAILING_SHARE;
+    }
     return ahead + std::min(probes, rounds * (longest + EXCHANGE_SLACK));
 }
 
@@ -679,8 +702,43 @@ std::int64_t live_gap_bound(const Harness& run, std::uint8_t unit,
     return period_of(run, unit - 1U, 0) + longest_timeout(run) +
            EXCHANGE_SLACK + SECOND +
            ahead_ns(run, unit, priority_of(run, unit, VALUE_REGISTER), from_ns,
-                    to_ns) +
+                    to_ns, Failing::SHARE) +
            fault_slack(run, from_ns, to_ns);
+}
+
+// The 3b round of DI 6.2 over the gap from `from_ns` to `to_ns` (D-283):
+// each request failing in it, its time-out and exchange, times (1 + R).
+std::int64_t failing_round_ns(const Harness& run, std::int64_t from_ns,
+                              std::int64_t to_ns) {
+    std::vector<std::pair<std::uint8_t, std::uint32_t>> seen;
+    std::int64_t round = 0;
+    const std::vector<LoggedRequest>& log = run.bus.log();
+    const auto begin =
+        std::upper_bound(log.begin(), log.end(), from_ns,
+                         [](std::int64_t time, const LoggedRequest& request) {
+                             return time < request.time_ns;
+                         });
+    for (auto index = static_cast<std::size_t>(begin - log.begin());
+         index < log.size() && index < run.failing_sent.size() &&
+         log[index].time_ns < to_ns;
+         ++index) {
+        const LoggedRequest& request = log[index];
+        if (run.failing_sent[index] == 0) {
+            continue;
+        }
+        const std::pair<std::uint8_t, std::uint32_t> key{request.unit_id,
+                                                         request.first};
+        if (std::find(seen.begin(), seen.end(), key) != seen.end()) {
+            continue;
+        }
+        seen.push_back(key);
+        const std::uint32_t device = request.first == SHARED_REGISTER
+                                         ? run.scenario.units
+                                         : request.unit_id - 1U;
+        round += run.scenario.channel.devices[device].failure.timeout_ns +
+                 EXCHANGE_SLACK;
+    }
+    return round * (1 + Scheduler::FAILING_SHARE);
 }
 
 // Invariant 2 over the whole run: the longest silence of the bus towards
@@ -754,11 +812,16 @@ void scan(const Harness& run, std::vector<UnitState>& units,
             continue;
         }
         std::int64_t& last = last_value[request.unit_id];
+        // The noisy unit (#147) answers but loses reads: when all of a
+        // request's attempts are lost it is failing and waits in 3b, its
+        // bound the 3b round (DI 6.2, D-283).
+        const bool noisy = request.unit_id == run.scenario.noisy;
         if (state.mode == Mode::ANSWERS &&
-            request.unit_id != run.scenario.noisy &&
             last >= state.since_ns + recover_bound(run, request.unit_id) &&
             request.time_ns - last >
-                live_gap_bound(run, request.unit_id, last, request.time_ns)) {
+                live_gap_bound(run, request.unit_id, last, request.time_ns) +
+                    (noisy ? failing_round_ns(run, last, request.time_ns)
+                           : 0)) {
             violations.push_back("unit " + std::to_string(request.unit_id) +
                                  " answering and its value not asked from " +
                                  std::to_string(last / MILLISECOND) + " to " +
@@ -833,6 +896,42 @@ std::size_t run_checked(Harness& run, std::int64_t end_ns,
     return steps;
 }
 
+// The requests failing now (D-283), as (unit id, first register).
+std::vector<std::pair<std::uint8_t, std::uint32_t>> failing_now(
+    const Harness& run) {
+    std::vector<std::pair<std::uint8_t, std::uint32_t>> out;
+    const CompiledChannel& channel = run.scenario.channel;
+    for (std::uint32_t device = 0; device < channel.devices.size(); ++device) {
+        const ReadPlan& plan = channel.devices[device].plan;
+        for (std::uint32_t request = 0; request < plan.requests.size();
+             ++request) {
+            if (run.engine.scheduler().failing(device, request)) {
+                out.emplace_back(
+                    static_cast<std::uint8_t>(channel.devices[device].unit),
+                    static_cast<std::uint32_t>(plan.requests[request].first));
+            }
+        }
+    }
+    return out;
+}
+
+// Notes for the requests of the bus's log from `logged` on whether they
+// were in `failing`, the requests failing at the start of their sample: a
+// failing request stays so until it is answered.
+void mark_failing(
+    Harness& run, std::size_t logged,
+    const std::vector<std::pair<std::uint8_t, std::uint32_t>>& failing) {
+    const std::vector<LoggedRequest>& log = run.bus.log();
+    run.failing_sent.resize(log.size(), 0);
+    for (std::size_t index = logged; index < log.size(); ++index) {
+        const std::pair<std::uint8_t, std::uint32_t> key{log[index].unit_id,
+                                                         log[index].first};
+        run.failing_sent[index] =
+            std::find(failing.begin(), failing.end(), key) != failing.end() ? 1
+                                                                            : 0;
+    }
+}
+
 // One seed: the engine's steps run, and every violation.
 std::pair<std::size_t, std::vector<std::string>> run_seed(std::uint64_t seed) {
     constexpr std::int64_t END = 120 * SECOND;
@@ -872,7 +971,11 @@ std::pair<std::size_t, std::vector<std::string>> run_seed(std::uint64_t seed) {
             }
             ++next_fault;
         }
+        const std::size_t logged = run.bus.log().size();
+        const std::vector<std::pair<std::uint8_t, std::uint32_t>> failing =
+            failing_now(run);
         const std::size_t taken = run_checked(run, now, violations);
+        mark_failing(run, logged, failing);
         steps += taken;
         busiest = std::max(busiest, taken);
         if (taken > SPIN_STEPS) {
@@ -920,6 +1023,144 @@ TEST(EngineRandom, TheInvariantsHoldForEverySeed) {
             << " violations, the first: " << violations.front();
     }
     EXPECT_GT(steps, 200'000U);
+}
+
+// --- D-283 (#147): a dead block at the head of a live block's cycle -----
+
+// One unit with 2 to 6 blocks of one point each in one group (registers 0,
+// 20, 40 and on), a contiguous run of them silent but not all, alone on
+// its line. From when every dead block has had its first counted failure,
+// each live block is asked within the contract's bound for an answering
+// request (DI 6.2 step 3): its period, the blocks ahead of it in 3a times
+// (1 + 1/R), and the failing attempt already on the line. Returns the
+// violations.
+// The registers of the pass-over case: block `b` reads register b x 20.
+constexpr std::uint32_t PASS_OVER_STRIDE = 20;
+
+// The blocks from `first` to `last` of the pass-over case, both included.
+struct DeadRun {
+    std::uint32_t first = 0;
+    std::uint32_t last = 0;
+};
+
+// Whether register `reg` is read by a block of `dead`.
+bool holds(const DeadRun& dead, std::uint64_t reg) {
+    return reg >= std::uint64_t{dead.first} * PASS_OVER_STRIDE &&
+           reg <= std::uint64_t{dead.last} * PASS_OVER_STRIDE;
+}
+
+// Runs the pass-over case until every request of `dead` has been failing
+// at a sample, up to `end_ns`; when that was, or -1.
+std::int64_t run_until_dead_failing(Harness& run, const DeadRun& dead,
+                                    std::int64_t end_ns,
+                                    std::vector<std::string>& violations) {
+    const ReadPlan& plan = run.scenario.channel.devices[0].plan;
+    std::vector<bool> seen(plan.requests.size(), false);
+    for (std::int64_t now = SAMPLE; now <= end_ns; now += SAMPLE) {
+        run_checked(run, now, violations);
+        bool all = true;
+        for (std::uint32_t request = 0; request < plan.requests.size();
+             ++request) {
+            if (holds(dead, plan.requests[request].first)) {
+                seen[request] =
+                    seen[request] || run.engine.scheduler().failing(0, request);
+                all = all && seen[request];
+            }
+        }
+        if (all) {
+            return run.clock.monotonic_ns();
+        }
+    }
+    return -1;
+}
+
+// Every gap from `warm_ns` on between two requests of a live block of the
+// pass-over case above `bound_ns`.
+void check_live_blocks(const Harness& run, std::uint32_t blocks,
+                       const DeadRun& dead, std::int64_t warm_ns,
+                       std::int64_t bound_ns,
+                       std::vector<std::string>& violations) {
+    for (std::uint32_t block = 0; block < blocks; ++block) {
+        const std::uint64_t reg = std::uint64_t{block} * PASS_OVER_STRIDE;
+        if (holds(dead, reg)) {
+            continue;
+        }
+        std::int64_t last = -1;
+        for (const LoggedRequest& request : run.bus.log()) {
+            if (request.first != reg) {
+                continue;
+            }
+            if (last >= warm_ns && request.time_ns - last > bound_ns) {
+                violations.push_back(
+                    "block " + std::to_string(block) + " not asked from " +
+                    std::to_string(last / MILLISECOND) + " to " +
+                    std::to_string(request.time_ns / MILLISECOND) +
+                    " ms (bound " + std::to_string(bound_ns / MILLISECOND) +
+                    " ms)");
+            }
+            last = request.time_ns;
+        }
+    }
+}
+
+std::vector<std::string> pass_over_seed(std::uint64_t seed) {
+    constexpr std::int64_t END = 120 * SECOND;
+    Random random(seed);
+    const auto blocks = static_cast<std::uint32_t>(pick(random, 2, 6));
+    const auto group = static_cast<std::uint32_t>(pick(random, 0, 1));
+    std::vector<PointSpec> points;
+    points.reserve(blocks);
+    for (std::uint32_t block = 0; block < blocks; ++block) {
+        points.push_back({.first = block * PASS_OVER_STRIDE, .group = group});
+    }
+    Scenario scenario;
+    scenario.units = 1;
+    scenario.latency_ns.push_back(pick(random, 1, 40) * MILLISECOND);
+    scenario.channel =
+        make_channel({{.name = "d1", .unit_id = 1, .points = points}},
+                     ReadRules{.max_units = 1});
+    scenario.channel.transport =
+        pick(random, 0, 1) == 0 ? TransportKind::SERIAL : TransportKind::TCP;
+    FailureRules& rules = scenario.channel.devices[0].failure;
+    rules.timeout_ns = pick(random, 1, 10) * 100 * MILLISECOND;
+    rules.retries = static_cast<std::uint8_t>(pick(random, 0, 3));
+    rules.demote_after = static_cast<std::uint8_t>(pick(random, 3, 10));
+    DeadRun dead;
+    dead.first = static_cast<std::uint32_t>(pick(random, 0, blocks - 1));
+    dead.last = static_cast<std::uint32_t>(
+        pick(random, dead.first, dead.first == 0 ? blocks - 2 : blocks - 1));
+    // The contract's bound for an answering request (DI 6.2 step 3): the
+    // period, the blocks ahead in 3a x (1 + 1/R), the failing attempt on
+    // the line.
+    const std::int64_t exchange = scenario.latency_ns[0] + EXCHANGE_SLACK;
+    const std::int64_t bound =
+        scenario.channel.poll_groups[group].period_ns + rules.timeout_ns +
+        (static_cast<std::int64_t>(blocks) * exchange *
+         (1 + Scheduler::FAILING_SHARE) / Scheduler::FAILING_SHARE) +
+        EXCHANGE_SLACK;
+    Harness run(std::move(scenario));
+    run.bus.silent_from(1, dead.first * PASS_OVER_STRIDE,
+                        dead.last * PASS_OVER_STRIDE);
+    std::vector<std::string> violations;
+    const std::int64_t warm =
+        run_until_dead_failing(run, dead, END, violations);
+    if (warm < 0) {
+        violations.emplace_back("a dead block never failing");
+        return violations;
+    }
+    run_checked(run, END, violations);
+    check_live_blocks(run, blocks, dead, warm, bound, violations);
+    return violations;
+}
+
+TEST(EngineRandom, ADeadBlockIsPassedOverAndTheLiveBlocksKeepTheirBound) {
+    constexpr std::uint64_t SEEDS = 50;
+    for (std::uint64_t seed = 1; seed <= SEEDS; ++seed) {
+        const std::vector<std::string> violations = pass_over_seed(seed);
+        EXPECT_TRUE(violations.empty())
+            << "seed " << seed << ": " << violations.size()
+            << " violations, the first: " << violations.front();
+    }
 }
 
 // --- D-238: every pending STRING write writes the text it was given -----

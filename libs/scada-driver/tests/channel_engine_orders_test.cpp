@@ -189,6 +189,14 @@ struct Rig {
           engine(channel, protocol, transport, clock, tags) {
         engine.set_order_host(host);
     }
+    // A rig on a channel the test built itself.
+    explicit Rig(CompiledChannel given)
+        : channel(std::move(given)),
+          bus(bus_of(static_cast<std::uint8_t>(channel.devices.size()))),
+          transport(bus, clock, LATENCY),
+          engine(channel, protocol, transport, clock, tags) {
+        engine.set_order_host(host);
+    }
     ~Rig() { host.expect_once_each(); }
     Rig(const Rig&) = delete;
     Rig& operator=(const Rig&) = delete;
@@ -1485,6 +1493,319 @@ TEST(EngineOrders, TheDeadlineIsTheWriteTimeOutPlusItsPerValuePart) {
     rig.run_until(6 * SECOND);
     ASSERT_EQ(rig.host.ends.size(), 2U);
     EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+}
+
+// --- D-283 (#147, DI 8.13.4): orders to a failing target wait in 3b -----
+
+// Unit 1 reads register 0 (point 0) and register 150 (point 1) in the
+// 200 ms group and has a write-only point 2 at register 60; output 0
+// writes point 0 (it reads itself back), output 1 the write-only point 2
+// (no feedback). On `kind`, with writes at least `write_interval_ns`
+// apart, so that an order waits in the queue while the test reads whether
+// it is held. With `neighbour`, a live unit 2 shares the line.
+CompiledChannel held_rig_channel(TransportKind kind = TransportKind::TCP,
+                                 std::int64_t write_interval_ns = 10 * SECOND,
+                                 bool neighbour = false) {
+    std::vector<DeviceSpec> specs{
+        {.name = "d1",
+         .unit_id = 1,
+         .points = {
+             {.first = 0, .group = 0},
+             {.first = 150, .group = 0},
+             {.first = 60, .group = std::nullopt, .access = Access::WO}}}};
+    if (neighbour) {
+        specs.push_back(
+            {.name = "d2", .unit_id = 2, .points = adjacent(0, 1, 0)});
+    }
+    CompiledChannel channel = make_channel(specs, ReadRules{.max_units = 1});
+    channel.transport = kind;
+    channel.connection.reconnect_min_ns = SECOND;
+    channel.connection.reconnect_max_ns = 8 * SECOND;
+    for (CompiledDevice& each : channel.devices) {
+        each.pacing.min_write_interval_ns = write_interval_ns;
+        each.failure = FailureRules{.timeout_ns = 100 * MILLISECOND,
+                                    .write_timeout_ns = 100 * MILLISECOND,
+                                    .retries = 2,
+                                    .demote_after = 200,
+                                    .backoff_ns = SECOND,
+                                    .backoff_max_ns = 4 * SECOND};
+    }
+    CompiledDevice& device = channel.devices[0];
+    WriteList to_point = list_of_writes(1, 1);
+    to_point.steps[0].first = 0;
+    WriteList to_wo = list_of_writes(1, 1);
+    to_wo.steps[0].first = 60;
+    device.outputs.push_back(CompiledOutput{.name = "d1.out",
+                                            .point = 0,
+                                            .kind = OutputKind::SETPOINT,
+                                            .value = to_point});
+    device.outputs.push_back(CompiledOutput{.name = "d1.wo",
+                                            .point = 2,
+                                            .kind = OutputKind::SETPOINT,
+                                            .value = to_wo});
+    return channel;
+}
+
+// An order to output `output` of the held rig's device.
+EngineOrder held_rig_order(const Rig& rig, std::uint64_t ticket,
+                           std::uint32_t output) {
+    EngineOrder order = rig.order(ticket, 0, 0x55);
+    order.output = output;
+    return order;
+}
+
+// Runs `rig` 10 ms at a time while `keep_on` holds, up to `limit_ns`.
+template <typename KeepOn>
+void run_while(Rig& rig, KeepOn keep_on, std::int64_t limit_ns) {
+    while (keep_on() && rig.clock.monotonic_ns() < limit_ns) {
+        rig.run_until(rig.clock.monotonic_ns() + 10 * MILLISECOND);
+    }
+}
+
+// What `watch_dead_block` saw over its run.
+struct DeadBlockSeen {
+    bool counted = false;  // the unit's failure count above 0
+    bool failing = false;  // request `dead` failing (3b)
+    bool held = false;     // order 2 held
+};
+
+// Runs the held rig for `for_ns`, 10 ms at a time, and notes what it saw.
+DeadBlockSeen watch_dead_block(Rig& rig, std::uint32_t dead,
+                               std::int64_t for_ns) {
+    DeadBlockSeen seen;
+    const std::int64_t end = rig.clock.monotonic_ns() + for_ns;
+    while (rig.clock.monotonic_ns() < end) {
+        rig.run_until(rig.clock.monotonic_ns() + 10 * MILLISECOND);
+        seen.counted =
+            seen.counted || rig.engine.failures().failure_count(0) > 0;
+        seen.failing = seen.failing || rig.engine.scheduler().failing(0, dead);
+        seen.held = seen.held || rig.engine.scheduler().order_held(2);
+    }
+    return seen;
+}
+
+TEST(EngineOrders, AnOrderToTheLiveBlockOfADeviceWithADeadBlockIsNotHeld) {
+    // D-283: a device with one dead block among live ones is not held. The
+    // unit's failure count rises at each counted failure of the dead block
+    // and falls at the next answer of the live one; the order's own point
+    // (register 0, read back) never goes COMM_FAIL, so it is never held,
+    // across the dead block's failures and retries.
+    Rig rig(held_rig_channel());
+    rig.start();
+    rig.engine.add_order(held_rig_order(rig, 1, 0));  // starts the interval
+    ASSERT_TRUE(rig.run_until_writes(1, 2 * SECOND));
+    rig.bus.silent_from(1, 150, 150);
+    rig.engine.add_order(held_rig_order(rig, 2, 0));
+    const ReadPlan& plan = rig.channel.devices[0].plan;
+    const std::uint32_t dead = plan.requests[0].first == 150 ? 0U : 1U;
+    const DeadBlockSeen seen = watch_dead_block(rig, dead, 8 * SECOND);
+    EXPECT_FALSE(seen.held);
+    EXPECT_TRUE(seen.counted);  // the window the count alone would have held
+    EXPECT_TRUE(seen.failing);
+    EXPECT_EQ(rig.engine.scheduler().pending_orders(), 1U);  // still waiting
+}
+
+TEST(EngineOrders, AnOrderToAWriteOnlyOutputOfADeadUnitIsHeld) {
+    // D-283: a point never read (a `wo` output with no feedback) follows
+    // its unit's failure count: above 0, the order waits in 3b.
+    Rig rig(held_rig_channel());
+    rig.start();
+    rig.engine.add_order(held_rig_order(rig, 1, 1));
+    ASSERT_TRUE(rig.run_until_writes(1, 2 * SECOND));
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    run_while(
+        rig, [&rig] { return rig.engine.failures().failure_count(0) == 0; },
+        10 * SECOND);
+    ASSERT_GT(rig.engine.failures().failure_count(0), 0U);
+    rig.engine.add_order(held_rig_order(rig, 2, 1));
+    rig.run_until(rig.clock.monotonic_ns() + 10 * MILLISECOND);
+    EXPECT_TRUE(rig.engine.scheduler().order_held(2));
+}
+
+// The held rig with output 2: it writes point 0 (register 0) and reads
+// back point 1 (register 150), its feedback.
+CompiledChannel feedback_rig_channel() {
+    CompiledChannel channel = held_rig_channel();
+    WriteList to_point = list_of_writes(1, 1);
+    to_point.steps[0].first = 0;
+    channel.devices[0].outputs.push_back(
+        CompiledOutput{.name = "d1.fb",
+                       .point = 0,
+                       .kind = OutputKind::SETPOINT,
+                       .value = to_point,
+                       .feedback_points = {1, 1},
+                       .feedback_count = 1});
+    return channel;
+}
+
+// Runs the feedback rig with registers `first` to `last` of unit 1 silent
+// until point `dead` is COMM_FAIL, then queues an order to output 2 and
+// watches it for 2 s: whether it was ever held, and whether it always was.
+struct FeedbackHeld {
+    bool comm_fail = false;
+    bool ever = false;
+    bool always = true;
+};
+
+FeedbackHeld feedback_held(std::uint32_t first, std::uint32_t last,
+                           std::uint32_t dead) {
+    FeedbackHeld out;
+    Rig rig(feedback_rig_channel());
+    rig.start();
+    rig.engine.add_order(held_rig_order(rig, 1, 0));  // starts the interval
+    if (!rig.run_until_writes(1, 2 * SECOND)) {
+        return out;
+    }
+    rig.bus.silent_from(1, first, last);
+    run_while(
+        rig,
+        [&rig, dead] {
+            return !rig.tags.has_flag(0, dead, tag::QualityFlag::COMM_FAIL);
+        },
+        10 * SECOND);
+    out.comm_fail = rig.tags.has_flag(0, dead, tag::QualityFlag::COMM_FAIL);
+    rig.engine.add_order(held_rig_order(rig, 2, 2));
+    // The hold is decided at the engine's next choice.
+    rig.run_until(rig.clock.monotonic_ns() + 110 * MILLISECOND);
+    const std::int64_t end = rig.clock.monotonic_ns() + 2 * SECOND;
+    while (rig.clock.monotonic_ns() < end &&
+           rig.engine.scheduler().pending_orders() > 0) {
+        const bool held = rig.engine.scheduler().order_held(2);
+        out.ever = out.ever || held;
+        out.always = out.always && held;
+        rig.run_until(rig.clock.monotonic_ns() + 10 * MILLISECOND);
+    }
+    return out;
+}
+
+TEST(EngineOrders, AnOrderIsHeldByItsFeedbackPointNotItsWrittenPoint) {
+    // D-283, DI 8.13.4: an output with feedback is held when its feedback
+    // point is COMM_FAIL, whatever its written point (the C++ review of
+    // PR 392: deciding from the written point survived the tests).
+    const FeedbackHeld dead_feedback = feedback_held(150, 150, 1);
+    ASSERT_TRUE(dead_feedback.comm_fail);
+    EXPECT_TRUE(dead_feedback.ever);
+    EXPECT_TRUE(dead_feedback.always);
+    // The reverse: the written point COMM_FAIL, the feedback point read.
+    const FeedbackHeld dead_written = feedback_held(0, 0, 0);
+    ASSERT_TRUE(dead_written.comm_fail);
+    EXPECT_FALSE(dead_written.ever);
+}
+
+TEST(EngineOrders, AWriteToADeadUnitsReadBackOutputGoesAtTheHeadOf3b) {
+    // D-283, DI 8.13.4: a write (a fail-safe write is one for the engine)
+    // to an output whose own point is COMM_FAIL is held, and goes at the
+    // head of 3b, ahead of the failing polls and within R x the largest
+    // failing time-out plus its own write time-out of when it could go
+    // (here 4 x 100 ms + 100 ms), while a live unit keeps the line busy.
+    // On a serial line, where a silent unit closes no connection.
+    constexpr std::int64_t INTERVAL = 2 * SECOND;
+    Rig rig(held_rig_channel(TransportKind::SERIAL, INTERVAL, true));
+    rig.start();
+    rig.engine.add_order(held_rig_order(rig, 1, 0));
+    ASSERT_TRUE(rig.run_until_writes(1, 2 * SECOND));
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    run_while(
+        rig,
+        [&rig] {
+            return !rig.tags.has_flag(0, 0, tag::QualityFlag::COMM_FAIL);
+        },
+        10 * SECOND);
+    ASSERT_TRUE(rig.tags.has_flag(0, 0, tag::QualityFlag::COMM_FAIL));
+    const std::int64_t first = rig.writes().front().time_ns;
+    ASSERT_LT(rig.clock.monotonic_ns(), first + INTERVAL);  // still paced
+    rig.engine.add_order(held_rig_order(rig, 2, 0));
+    // The hold is decided at the engine's next choice: after the request
+    // in flight, at most one time-out.
+    rig.run_until(rig.clock.monotonic_ns() + 110 * MILLISECOND);
+    EXPECT_TRUE(rig.engine.scheduler().order_held(2));
+    ASSERT_TRUE(rig.run_until_writes(2, first + INTERVAL + 2 * SECOND));
+    const std::int64_t sent = rig.writes().back().time_ns;
+    EXPECT_LE(
+        sent - (first + INTERVAL),
+        (Scheduler::FAILING_SHARE * 100 * MILLISECOND) + (100 * MILLISECOND));
+}
+
+// A write held in 3b to the silent unit of the held rig on TCP, kept
+// waiting by the 5 s write interval a first write started, until the unit's
+// time-outs close the connection (CONNECTING); `back` makes the unit answer
+// again then. The rig runs until the write ended, or 40 s.
+struct HeldAcrossAClose {
+    std::size_t writes_before = 0;
+    bool held = false;
+    bool connecting = false;
+};
+
+HeldAcrossAClose hold_across_a_close(Rig& rig, bool back) {
+    HeldAcrossAClose out;
+    rig.start();
+    rig.engine.add_order(held_rig_order(rig, 1, 0));  // starts the interval
+    if (!rig.run_until_writes(1, 2 * SECOND) || rig.host.ends.size() != 1) {
+        return out;
+    }
+    rig.bus.fault(1, SimBus::Fault::SILENT);
+    run_while(
+        rig,
+        [&rig] {
+            return !rig.tags.has_flag(0, 0, tag::QualityFlag::COMM_FAIL);
+        },
+        10 * SECOND);
+    out.writes_before = rig.writes().size();
+    EngineOrder order = rig.order(2, 0, 0x55, 30 * SECOND);
+    order.output = 0;
+    rig.engine.add_order(order);
+    rig.run_until(rig.clock.monotonic_ns() + 110 * MILLISECOND);
+    out.held = rig.engine.scheduler().order_held(2);
+    run_while(
+        rig,
+        [&rig] {
+            return rig.engine.failures().state(0) != DeviceStatus::CONNECTING &&
+                   rig.host.ends.size() == 1;
+        },
+        20 * SECOND);
+    out.connecting = rig.engine.failures().state(0) == DeviceStatus::CONNECTING;
+    if (back) {
+        rig.bus.fault(1, SimBus::Fault::NONE);
+    }
+    run_while(rig, [&rig] { return rig.host.ends.size() == 1; }, 40 * SECOND);
+    return out;
+}
+
+TEST(EngineOrders, AWriteHeldToADeadUnitIsSentOnceAfterItsReconnect) {
+    // D-283, DI 8.13.4: the 5 s bound holds on a connected line. A write
+    // held in 3b whose unit's time-outs close the TCP connection waits
+    // through CONNECTING under the reconnect and expiry rules as before
+    // (7.3, conformance test 41): when the unit answers again within the
+    // expiry, the write is sent once after the reconnect.
+    Rig rig(held_rig_channel(TransportKind::TCP, 5 * SECOND));
+    const HeldAcrossAClose run = hold_across_a_close(rig, true);
+    EXPECT_TRUE(run.held);
+    ASSERT_TRUE(run.connecting);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    EXPECT_EQ(rig.end().ticket, 2U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_OK, Reason::NONE));
+    EXPECT_EQ(rig.writes().size(), run.writes_before + 1);
+}
+
+TEST(EngineOrders, AWriteHeldToAUnitThatStaysDeadEndsUnsentAndIsReported) {
+    // The other half: the unit stays silent. The connection reopens (the
+    // peer accepts) but the device stays INITIALISING, which takes no
+    // write (D-147): at its turn the write ends REJECTED with
+    // DEVICE_UNAVAILABLE, unsent, before its expiry, and its issuer has the
+    // end (a fail-safe write is repeated by 8.13.4). With no connection
+    // before the expiry it ends COMM_FAIL at the expiry (conformance test
+    // 41, AnOrderQueuedWhileNoReconnectComesIsCommFailAtItsExpiry).
+    Rig rig(held_rig_channel(TransportKind::TCP, 5 * SECOND));
+    const HeldAcrossAClose run = hold_across_a_close(rig, false);
+    EXPECT_TRUE(run.held);
+    ASSERT_TRUE(run.connecting);
+    ASSERT_EQ(rig.host.ends.size(), 2U);
+    EXPECT_EQ(rig.end().ticket, 2U);
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_REJECTED, Reason::DEVICE_UNAVAILABLE));
+    EXPECT_FALSE(rig.end().sent);
+    EXPECT_EQ(rig.writes().size(), run.writes_before);
+    EXPECT_LT(rig.clock.monotonic_ns(), 30 * SECOND);  // before its expiry
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers,misc-non-private-member-variables-in-classes)
