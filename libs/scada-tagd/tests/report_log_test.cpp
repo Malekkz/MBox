@@ -729,8 +729,8 @@ TEST_F(ReportLog, AFailedRetainWatchIsOneErrorWithItsMessageId) {
     ASSERT_EQ(records.size(), 1U);
     EXPECT_TRUE(has(records[0], "MESSAGE=retain values not watched"));
     EXPECT_TRUE(has(records[0], "PRIORITY=3"));
-    EXPECT_TRUE(has(records[0], "FAILURES=1"));
-    EXPECT_TRUE(has(records[0], "LOST=0"));
+    EXPECT_TRUE(has(records[0], "FAILURES_TOTAL=1"));
+    EXPECT_TRUE(has(records[0], "LOST_TOTAL=0"));
     EXPECT_TRUE(has(records[0], "GENERATION=4"));
     EXPECT_TRUE(has(records[0], "MESSAGE_ID=253e2367744040eb8f46df84279d8a96"));
 
@@ -753,11 +753,11 @@ TEST_F(ReportLog, EachRiseOfARetainWatchCountIsARecord) {
     scada::tagd::log_watch_failures(logger(), report, 3, logged);
     const std::vector<std::string> records = delivered();
     ASSERT_EQ(records.size(), 3U);
-    EXPECT_TRUE(has(records[0], "FAILURES=2"));
-    EXPECT_TRUE(has(records[1], "FAILURES=3"));
-    EXPECT_TRUE(has(records[1], "LOST=0"));
-    EXPECT_TRUE(has(records[2], "FAILURES=3"));
-    EXPECT_TRUE(has(records[2], "LOST=1"));
+    EXPECT_TRUE(has(records[0], "FAILURES_TOTAL=2"));
+    EXPECT_TRUE(has(records[1], "FAILURES_TOTAL=3"));
+    EXPECT_TRUE(has(records[1], "LOST_TOTAL=0"));
+    EXPECT_TRUE(has(records[2], "FAILURES_TOTAL=3"));
+    EXPECT_TRUE(has(records[2], "LOST_TOTAL=1"));
     EXPECT_EQ(logged.failures, 3U);
     EXPECT_EQ(logged.lost, 1U);
 }
@@ -789,7 +789,7 @@ TEST_F(ReportLog, ARestartLogsNoRetainWatchRecordUntilARealRise) {
     scada::tagd::log_watch_failures(logger(), risen, GENERATION_RISEN, after);
     const std::vector<std::string> records = delivered();
     ASSERT_EQ(records.size(), 1U);
-    EXPECT_TRUE(has(records[0], "FAILURES=1"));
+    EXPECT_TRUE(has(records[0], "FAILURES_TOTAL=1"));
     EXPECT_TRUE(has(records[0], "GENERATION=8"));
 }
 

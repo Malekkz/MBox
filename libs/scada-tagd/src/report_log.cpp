@@ -340,8 +340,8 @@ void log_watch_failures(scada::Logger& logger,
     logged = {.failures = report.retain_watch_failures,
               .lost = report.retain_watch_failures_lost};
     logger.log(LogLevel::ERROR, "retain values not watched",
-               {{"FAILURES", std::to_string(logged.failures)},
-                {"LOST", std::to_string(logged.lost)},
+               {{"FAILURES_TOTAL", std::to_string(logged.failures)},
+                {"LOST_TOTAL", std::to_string(logged.lost)},
                 {"GENERATION", std::to_string(generation)},
                 {"MESSAGE_ID", MESSAGE_ID_RETAIN_NOT_WATCHED}});
 }

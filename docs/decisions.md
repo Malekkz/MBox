@@ -7914,7 +7914,7 @@ Context: since D-262, a generation change that runs out of memory while it makes
 
 Decision:
 - **`retain values not watched`** (ERROR, MESSAGE_ID `253e2367744040eb8f46df84279d8a96`). Fields:
-  - FAILURES and LOST: the two counts since the start of `scada-tagd`;
+  - FAILURES_TOTAL and LOST_TOTAL: the two counts since the start of `scada-tagd`, named as the other totals since start (`STARTS_TOTAL`, `LATE_BEATS_TOTAL`);
   - GENERATION: the current generation.
 - **When:** at a check, or at the stop's flush, at which either count is higher than at the last such record. `scada-tagd` keeps the last logged counts (`WatchFailuresLogged`). Flat counts log nothing, so a pending retry that repeats at every check makes one record, not one per check.
   - A rise of the lost count alone is a record too: a watch that could not be kept for a retry is the worse case.

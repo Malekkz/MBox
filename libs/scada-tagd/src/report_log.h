@@ -136,10 +136,10 @@ void log_regions_refused(scada::Logger& logger,
 
 // Logs, when `report` counts more failed retain watches, or more that could
 // not be kept for a retry, than `logged` holds (D-277): ERROR, `retain
-// values not watched`, with FAILURES and LOST (the totals since start) and
-// GENERATION (`generation`, the current one), then sets `logged` to the
-// counts. Nothing while neither rose: one record per rise, not one per
-// check.
+// values not watched`, with FAILURES_TOTAL and LOST_TOTAL (the totals since
+// start) and GENERATION (`generation`, the current one), then sets `logged`
+// to the counts. Nothing while neither rose: one record per rise, not one
+// per check.
 void log_watch_failures(scada::Logger& logger,
                         const scada::tag::CheckReport& report,
                         std::uint64_t generation, WatchFailuresLogged& logged);
