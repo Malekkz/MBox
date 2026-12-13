@@ -962,11 +962,24 @@ protected:
             return {};
         }
         EXPECT_TRUE(prints(*restored, "judged_known="));
+        // While the next scada-tagd runs, which may have written the alive
+        // file again since the restore read it; not after its stop, which
+        // stamps it once more (#394).
+        files_at_restore_ = io_files();
         const std::string out = restored->out();
         EXPECT_TRUE(stops_cleanly(*restored));
         stop(*next);
         return out;
     }
+
+    // io_files() as restored_after_boot found them once the restore had
+    // printed, for a failure message (#394).
+    [[nodiscard]] const std::string& files_at_restore() const {
+        return files_at_restore_;
+    }
+
+private:
+    std::string files_at_restore_;
 };
 
 // A clean stop of scada-tagd stamps the processes alive with the clocks of
@@ -1025,8 +1038,12 @@ TEST_F(AliveRestart, Conformance30AKilledTagdLeavesItsLastWrite) {
     EXPECT_EQ(io_entry(), written);
     const std::string files = io_files();
     const std::string out = restored_after_boot(AN_HOUR_NS);
-    EXPECT_TRUE(has(out, "quality=1 ")) << out << files;
-    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out << files;
+    EXPECT_TRUE(has(out, "quality=1 "))
+        << out << "before the restore: " << files
+        << "\nat the restore: " << files_at_restore();
+    EXPECT_TRUE(has(out, "judged=2 judged_known=1"))
+        << out << "before the restore: " << files
+        << "\nat the restore: " << files_at_restore();
 }
 
 // Without an alive file the age of the retain file decides: io.bin was
