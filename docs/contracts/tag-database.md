@@ -1534,13 +1534,13 @@ end the process with a signal.
    the watch again at each later check (D-262). Values written in that
    generation reach its retain files only once the watch is made, so a power
    loss before then loses them; a retired generation waiting for its watch is
-   finished late, not never. `scada-tagd` counts these
-   failures since its start, and the ones it could not even keep for a retry,
-   and logs `retain values not watched` (ERROR, MESSAGE_ID
-   `253e2367744040eb8f46df84279d8a96`) with FAILURES and LOST, the two counts,
-   and GENERATION, the current generation, at each check at which either
-   count is higher than at its last such record. It does not repeat the
-   record while the counts stay. Its counts start at 0 at each start.
+   finished late, not never. `scada-tagd` counts these failures since its
+   start, and the ones it could not even keep for a retry, and logs `retain
+   values not watched` (ERROR, MESSAGE_ID `253e2367744040eb8f46df84279d8a96`)
+   with FAILURES_TOTAL and LOST_TOTAL, the two counts, and GENERATION, the
+   current generation, at each check at which either count is higher than at
+   its last such record. It does not repeat the record while the counts stay.
+   Its counts start at 0 at each start.
 
 Generation numbers start at 1 after each boot, because `/dev/shm` is empty
 then. A generation number is unique only until the next boot; anything stored
