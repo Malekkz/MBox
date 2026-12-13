@@ -22,6 +22,7 @@
 // not answered, `add_order` refuses only when that rule was broken; the
 // worker then posts the order's outcome REJECTED, BUSY (8.8).
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/driver/carry_types.h"
@@ -769,11 +770,12 @@ private:
     // Until when no further probe past its floor goes (N1).
     std::int64_t floor_release_ns_ = 0;
     // The 3b queue (D-283): per device its first index; per index its
-    // device and links; the ends.
+    // device and links; the ends. The per-request arrays are as long as the
+    // channel's requests, so they are mapped (D-240).
     std::vector<std::uint32_t> request_base_;
-    std::vector<std::uint32_t> queue_device_;
-    std::vector<std::uint32_t> queue_next_;
-    std::vector<std::uint32_t> queue_prev_;
+    LargeVector<std::uint32_t> queue_device_;
+    LargeVector<std::uint32_t> queue_next_;
+    LargeVector<std::uint32_t> queue_prev_;
     std::uint32_t queue_head_ = NOBODY;
     std::uint32_t queue_tail_ = NOBODY;
     // The last failing attempt: when it was sent and its time-out.
