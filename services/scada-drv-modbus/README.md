@@ -26,6 +26,17 @@ itself (D-227). Its drop-ins in `scada-drv-modbus.service.d/`:
 | `stop.conf` | `TimeoutStopSec=65s`, `KillMode=mixed` | a write in flight completes: the 60 s `write_timeout` cap and 5 s for the stop's margin (DI 10, D-257); a stop with no write in flight takes under 2 s |
 | `memory.conf` | `MemoryMax=768M` | the 660 MiB memory gate and room; 537 MiB measured on the worst tree |
 
+**Shutdown time, for UPS hold-up sizing.** An orderly stop with no write
+in flight takes under 2 s. A stop that arrives while a write is in flight
+completes it first, each channel within its stop budget: 2 s, each unit's
+longest list of several writes and the channel's longest single write,
+each at most an order's lifetime of 60 s (D-286). A Modbus write is one
+step, so a channel's budget is at most 62 s however many units are behind
+it, and validation refuses any channel past 62 s (CF-645). An orderly
+shutdown of the driver, its fail-safe writes included, therefore ends
+within 65 s, the unit's `TimeoutStopSec`. Size the UPS hold-up time for the
+driver's 65 s, or lower `write_timeout` where that is too long.
+
 ## How to test it
 
 ```

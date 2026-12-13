@@ -156,8 +156,10 @@ SCADA_RT std::optional<Function> write_function_for(
 // 0 up to the request's count (`quantity`, CS A.5). At the point's own
 // registers the value is laid out as a read takes it (CS A.2): its
 // `word_order` and `byte_order` apply, so that a value read back is the
-// value written. Anywhere else (the register of an `on` or `off`) it is in
-// the protocol's own order. False for a value that does not fit.
+// value written; an `on` or `off` there as well, since a read of the point
+// takes it so too (D-257, the SCADA review of PR 399). At another register
+// (an `on` or `off` elsewhere) it is in the protocol's own order. False for
+// a value that does not fit.
 SCADA_RT bool write_registers(const Request& request,
                               const driver::Attempt& attempt,
                               const ModbusPoint& point,

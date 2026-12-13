@@ -17,6 +17,7 @@
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/driver.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/point_rules.h"
@@ -562,6 +563,77 @@ void digest_outputs(const Reader& reader, detail::Digester& digester,
     }
 }
 
+// Milliseconds of `nanos`, rounded up, as the message of CF-645 gives them.
+std::string ms_of(std::int64_t nanos) {
+    constexpr std::int64_t NS_PER_MS = 1'000'000;
+    return std::to_string((nanos / NS_PER_MS) +
+                          (nanos % NS_PER_MS != 0 ? 1 : 0));
+}
+
+// The parts of `channel`'s stop budget as CF-645 names them: "lists of
+// several writes: d1 X ms, ..." and "longest single write: d3 Z ms",
+// separated by "; " when both are present.
+std::string budget_parts(const CompiledChannel& channel,
+                         const FrameProtocol& protocol) {
+    std::string several;
+    std::string single;
+    for (const UnitBudget& part : stop_budget_parts(channel, protocol)) {
+        if (part.device >= channel.devices.size()) {
+            continue;
+        }
+        const std::string named = channel.devices[part.device].name + " " +
+                                  ms_of(part.longest_ns) + " ms";
+        if (part.single) {
+            single = named;
+        } else {
+            several += several.empty() ? "" : ", ";
+            several += named;
+        }
+    }
+    std::string parts;
+    if (!several.empty()) {
+        parts = "lists of several writes: " + several;
+    }
+    if (!single.empty()) {
+        parts += parts.empty() ? "" : "; ";
+        parts += "longest single write: " + single;
+    }
+    return parts;
+}
+
+// The owner's ruling of 2026-12-13 (#105; D-286, amended): an enabled
+// channel of a frame protocol whose stop budget (`stop_budget_ns`, what
+// the driver waits for at a stop) exceeds STOP_BUDGET_LIMIT_NS is refused
+// at the channel, naming the units' lists of several writes and the
+// longest single write, so that an orderly stop ends within the installed
+// unit's stop time. A HAL's channels have no write list a stop completes.
+void refuse_stop_budgets(Reader& reader, NodeId root, const Binding& binding,
+                         const CompiledConfig& built) {
+    const FrameProtocol* protocol = binding.frame_protocol();
+    if (protocol == nullptr) {
+        return;
+    }
+    std::size_t index = 0;
+    for (const NodeId item : reader.items(root, "channels")) {
+        if (index >= built.channels.size()) {
+            return;
+        }
+        const CompiledChannel& channel = built.channels[index++];
+        if (!channel.enabled) {
+            continue;
+        }
+        const std::int64_t budget = stop_budget_ns(channel, *protocol);
+        if (budget <= STOP_BUDGET_LIMIT_NS) {
+            continue;
+        }
+        reader.refuse(FRAMEWORK_REFUSAL_STOP_BUDGET, item,
+                      "channel " + channel.name + ": stop budget " +
+                          ms_of(budget) + " ms exceeds " +
+                          ms_of(STOP_BUDGET_LIMIT_NS) + " ms (" +
+                          budget_parts(channel, *protocol) + ")");
+    }
+}
+
 // The compile of `file` with the sources and zones of `settings` (whose
 // own `file` is not read). `owner`, when given, holds `file` and is freed
 // once nothing more is read from it, before the devices are planned, so
@@ -630,6 +702,7 @@ Status compile_all(const conf::ExpandedConfig& file,
     detail::compile_outputs(reader, outputs, file.authority, file.fail_safe,
                             binding, built);
     digest_outputs(reader, digester, root, outputs, file, built);
+    refuse_stop_budgets(reader, root, binding, built);
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }

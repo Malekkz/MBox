@@ -36,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <fcntl.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
@@ -177,6 +178,58 @@ TEST(Driver, TheStopBudgetSumsTheLongestListOfEachUnit) {
     EXPECT_EQ(stop_budget_ns(both, protocol), STOP_BUDGET_NS + list);
 }
 
+TEST(Driver, SingleWritesOfSeveralUnitsCountTheLongestOnce) {
+    // The owner's amended ruling on #105 (D-286): a stop completes only the
+    // orders already sent, one step on the wire per channel, so of the
+    // single writes of all units one at most is in flight. A gateway of two
+    // units whose single writes wait 60 s each stops within 62 s, not 122 s.
+    const TestProtocol protocol;
+    constexpr std::int64_t LIFETIME_NS =
+        std::int64_t{SCADA_REQUEST_LIFETIME_MAX_MS} * MILLISECOND;
+    CompiledChannel gateway = with_list(1, 1);
+    gateway.devices[0].outputs = gateway.devices[1].outputs;
+    gateway.devices[0].outputs[0].name = "a.out";
+    gateway.devices[0].failure.write_timeout_ns = 60 * SECOND;
+    gateway.devices[1].failure.write_timeout_ns = 60 * SECOND;
+    EXPECT_EQ(stop_budget_ns(gateway, protocol), STOP_BUDGET_NS + LIFETIME_NS);
+    EXPECT_EQ(stop_budget_ns(gateway, protocol), STOP_BUDGET_LIMIT_NS);
+    // The longest single write, not the first: `b`'s, once `a`'s is short.
+    gateway.devices[0].failure.write_timeout_ns = SECOND;
+    gateway.devices[1].failure.write_timeout_ns = 2 * SECOND;
+    const std::vector<UnitBudget> parts = stop_budget_parts(gateway, protocol);
+    ASSERT_EQ(parts.size(), 1U);
+    EXPECT_TRUE(parts[0].single);
+    EXPECT_EQ(parts[0].device, 1U);
+    EXPECT_EQ(parts[0].longest_ns, 2 * SECOND + MIN_MARGIN_NS);
+    EXPECT_EQ(stop_budget_ns(gateway, protocol),
+              STOP_BUDGET_NS + parts[0].longest_ns);
+}
+
+TEST(Driver, ListsOfSeveralWritesAddUpAndTheLongestSingleWriteAfterThem) {
+    // D-286: a unit's list of several writes in progress is completed by
+    // the worker in turn with the other units' lists, so those add up; the
+    // longest single write of the channel is counted once on top.
+    const TestProtocol protocol;
+    CompiledChannel channel = with_list(2, 1);  // `b`: two steps
+    channel.devices[1].failure.write_timeout_ns = 3 * SECOND;
+    CompiledOutput single = channel.devices[1].outputs[0];
+    single.name = "a.out";
+    single.value.size = 1;
+    channel.devices[0].outputs.push_back(single);  // `a`: one step
+    channel.devices[0].failure.write_timeout_ns = 5 * SECOND;
+    const std::int64_t list = 2 * (3 * SECOND + MIN_MARGIN_NS);
+    const std::int64_t write = 5 * SECOND + MIN_MARGIN_NS;
+    EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS + list + write);
+    const std::vector<UnitBudget> parts = stop_budget_parts(channel, protocol);
+    ASSERT_EQ(parts.size(), 2U);
+    EXPECT_FALSE(parts[0].single);
+    EXPECT_EQ(parts[0].device, 1U);
+    EXPECT_EQ(parts[0].longest_ns, list);
+    EXPECT_TRUE(parts[1].single);
+    EXPECT_EQ(parts[1].device, 0U);
+    EXPECT_EQ(parts[1].longest_ns, write);
+}
+
 TEST(Driver, AListLongerThanARequestsLifetimeIsBoundedByIt) {
     // No step waits past its order's expiry (8.7), and no request lives
     // longer than 60 s; a time-out without end saturates first.
@@ -189,6 +242,11 @@ TEST(Driver, AListLongerThanARequestsLifetimeIsBoundedByIt) {
     channel.devices[1].failure.write_timeout_ns =
         std::numeric_limits<std::int64_t>::max();
     EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS + LIFETIME_NS);
+    // A single write as well (D-286).
+    CompiledChannel single = with_list(1, 1);
+    single.devices[1].failure.write_timeout_ns =
+        std::numeric_limits<std::int64_t>::max();
+    EXPECT_EQ(stop_budget_ns(single, protocol), STOP_BUDGET_NS + LIFETIME_NS);
 }
 
 // One device whose point `p` is a bit of its register when `bit`, with

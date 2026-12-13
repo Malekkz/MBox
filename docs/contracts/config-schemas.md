@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.22 |
+| Contract version | 0.23 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -730,7 +730,7 @@ Framework keys of a device instance:
 | `params`, `defaults`, `overrides`, `disable`, `only`, `points` | | none | Sections 4.4, 4.5 |
 | `enabled` | bool | `true` | As for a channel |
 | `timeout` | duration, `10ms` to `60s` | `1s` | Section 4.11 |
-| `write_timeout` | duration, `10ms` to `60s` | `timeout` | Section 4.11 |
+| `write_timeout` | duration, `10ms` to `60s` | `timeout` | Section 4.11; the channel's stop budget, which it sets, is at most 62 s (CF-645) |
 | `write_timeout_per_value` | duration, `0s` to `10s` | `0s` | Added to `write_timeout` for each value written, for devices whose write time grows with the number of values |
 | `retries` | 0 to 10 | 2 | Retries of a failed read. A write is never retried |
 | `busy_retries` | 0 to 10 | 3 | Times a read answered "busy" is tried again at later turns before it counts as failed. Reads only: a write answered busy is refused `BUSY` and never sent again by the driver (driver interface contract) |
@@ -997,6 +997,20 @@ characters and 20 ms. On a TCP channel the line time is zero; on
 driver, so the `timeout` given must cover the gateway's time on its line.
 **`write_timeout`** is the same for a write, plus `write_timeout_per_value`
 for each value written.
+
+**The stop budget of a channel** (driver interface contract 10; D-286): at
+an orderly stop the driver completes the writes in flight. The budget is
+2 s, plus each unit's longest write list of more than one step (the units'
+lists are completed in turn), plus the channel's longest single write (one
+at most is on the wire), each step its whole wait as above after the
+channel's and the device's pacing, and each list or write at most the
+60 s lifetime of an order. A channel whose stop budget exceeds 62 s is
+refused (CF-645, the check mode of section 13.1, step 7), naming the
+channel, the parts and the budget: lower `write_timeout` or split the
+channel, so that an orderly shutdown ends within the driver unit's stop
+time of 65 s. A channel whose writes are all single steps, as every Modbus
+write is, stays within 62 s. A disabled channel, and an `io` channel, have
+no stop budget.
 
 Warning CW-608 is given when the requests of a poll group, with their line
 times and the pacing, cannot be served within the group's period
@@ -3989,6 +4003,7 @@ the reference finds it.
 | 0.20 | 2026-12-08 | The default `padding` of a Modbus `string` address (A.2): without `padding`, the NUL bytes at the end of the text are stripped, as with `padding: nul`; `padding: space` strips the spaces at the end only. Before, A.2 said only that `padding` (`nul`, `space`) is stripped, so a string without the key kept its trailing NULs, which an HMI shows and which break string comparisons (the SCADA review of PR 328). A `bytes` value is never stripped. Approved by the product owner on 2026-12-08 (#105; D-256). **Migration:** none: the Modbus driver refused every `string` address before this version (CF-641, D-242), so no configuration in use changes. |
 | 0.21 | 2026-12-08 | A generated tag `sys.proc.<process>.regions_refused` (12.5), UINT64, for every process of 12.2 and every driver process (its 8th process signal, driver interface contract 0.17, 11.1): the regions of other processes the process could not map at their latest look (tag database 3.3, `refused_now` of 2.2), so that a process that reads another as down because it cannot map its region is seen. Ruled by the product owner on 2026-12-08 ([#308](https://github.com/Malekkz/MBox/issues/308#issuecomment-7522489381): a refused region counts as down; each process publishes its refusal state as a system tag and logs when it rises; D-271). Also (D-271, ruled by the product owner on 2026-12-09, option A on #308): a third automatic commit of `scada-conf --observe` (13, step 3), for changed generated tags, origin `generated`, gated by the new per-version record `validator` (13.2), the validation child's file identity; its refusal is status 4 with an ERROR of its own `MESSAGE_ID`. **Migration:** no file changes: the tag is generated. Every tag set gains one tag per process, so every `config_hash` changes. The versions in the store have no `validator` record, so the first start after the upgrade validates the active tree with this build, finds the new tags and commits it again (origin `generated`). The drivers, which refuse a tag set without their tag (driver interface contract 11.1, D-146), start once that commit's generation change is applied. No manual commit is needed, and none could be made: a manual commit of the active tree is refused (D-210). That first start takes longer, by the validation: 9 s for a tree at the 65,536-point limit and about 90 s for the largest tree accepted (release build; D-271). The product owner ruled that start outside reference 15.2's 60 s target. Every later start skips the validation. `meta.json` stays format 1, and a build from before 0.21 reads every version, `validator` aside. |
 | 0.22 | 2026-12-09 | No write limit on local I/O (Annex B.2, CF-623): a writable point of an `io` channel refuses `write_limits`, and `storage: nvm`, which gives it the default limits of 7.2; an input point is not affected. After a crash, the stop step (B.4) could not write a limited output without the budget `scada-io` kept, so it would keep its pre-crash level while every other output goes to its safe level. Ruled by the product owner on 2026-12-09 (#287; D-275). **Migration:** a configuration that gives a writable point of an `io` channel `write_limits` or `storage: nvm` is refused at validation (CF-623); give it `storage: volatile` and no `write_limits`. No `io` driver ran before #107, so no running configuration changes, and every other protocol is unchanged. Until this version, the stop step of `libscada-driver` skipped a limited local output and logged it (D-274). |
+| 0.23 | 2026-12-13 | The stop budget of a channel (4.11; D-286; driver interface contract 0.22, 10): 2 s, plus each unit's longest write list of more than one step, plus the channel's longest single write, each at most the 60 s lifetime of an order. A channel whose stop budget exceeds 62 s is refused, CF-645 from the shared driver framework (the check mode, 13.1 step 7), naming the channel, the parts and the budget. Ruled by the product owner on 2026-12-13 (#105), and amended the same day to count single writes once per channel, so that an orderly shutdown, its fail-safe writes included, ends within the driver unit's 65 s stop time. **Migration:** a configuration with such a channel, accepted under 0.22, is refused from 0.23; lower `write_timeout` on its devices or split the channel. Only lists of several writes can reach it: a Modbus channel is never refused, and before #105's slice f-2 no Modbus output was written, so no running write changes. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

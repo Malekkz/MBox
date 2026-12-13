@@ -38,6 +38,11 @@ public:
     // Every output must come out of `configure` with an `at_start` (a
     // local output, 13.4): true for a HAL, false for a frame protocol.
     [[nodiscard]] virtual bool outputs_need_at_start() const noexcept = 0;
+    // The frame protocol whose workers complete write lists at a stop, for
+    // the stop-budget check (D-286); none for a HAL, whose writes are the
+    // scan's.
+    [[nodiscard]] virtual const FrameProtocol* frame_protocol()
+        const noexcept = 0;
 };
 
 // A frame protocol's binding: its configure, point_caps and plan.
@@ -61,6 +66,10 @@ public:
     }
     [[nodiscard]] bool outputs_need_at_start() const noexcept override {
         return false;
+    }
+    [[nodiscard]] const FrameProtocol* frame_protocol()
+        const noexcept override {
+        return protocol_;
     }
 
 private:
@@ -89,6 +98,10 @@ public:
     }
     [[nodiscard]] bool outputs_need_at_start() const noexcept override {
         return true;
+    }
+    [[nodiscard]] const FrameProtocol* frame_protocol()
+        const noexcept override {
+        return nullptr;
     }
 
 private:

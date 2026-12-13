@@ -211,6 +211,10 @@ public:
             }
             return;
         }
+        if (const std::optional<NodeId> steps = child(*write, "steps")) {
+            several_steps(*steps, *bound, unit, output);
+            return;
+        }
         if (child(*write, "type") &&
             !write_type(*write, *bound, unit, output)) {
             return;
@@ -255,6 +259,25 @@ private:
         refuse(write, "the test protocol writes no raw type \"" +
                           std::string(name) + "\" here");
         return false;
+    }
+
+    // `write: { steps: N }`, the test protocol's own: the order's value
+    // written N times at the point's units, a list of N steps (1 to
+    // WRITE_STEPS_MAX), for the stop budget's lists of several writes
+    // (D-286).
+    void several_steps(NodeId steps, const TestPoint& bound, std::uint32_t unit,
+                       CompiledOutput& output) {
+        const Result<std::uint64_t> read = conf::to_uint64(*document_, steps);
+        if (!read.ok() || read.value() < 1 || read.value() > WRITE_STEPS_MAX) {
+            refuse(steps, "steps is 1 to the most steps of a list");
+            return;
+        }
+        WriteList list = one_step(bound, unit, 0, false);
+        for (std::size_t step = 1; step < read.value(); ++step) {
+            list.steps.at(step) = list.steps[0];
+        }
+        list.size = static_cast<std::uint8_t>(read.value());
+        output.value = list;
     }
 
     // A list of one write at `place`: the order's value, or `fixed` as it

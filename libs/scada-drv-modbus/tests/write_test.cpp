@@ -302,7 +302,8 @@ TEST(EncodeWrite, AMaskIsWrittenWhole) {
                      0x00, 0x10}));
 }
 
-// An `on` or `off` register is not the point's own: the protocol's order.
+// An `on` or `off` at another register than the point's is in the
+// protocol's order (D-257).
 TEST(EncodeWrite, AnOnRegisterIsInTheProtocolsOrder) {
     const Compiled compiled = compile_ok(with_outputs(
         point("cb",
@@ -321,7 +322,35 @@ TEST(EncodeWrite, AnOnRegisterIsInTheProtocolsOrder) {
                      0xFF, 0x00}));
     const EncodeResult off = exchange.send(device->outputs[0].off);
     ASSERT_EQ(off.kind, EncodeResult::Kind::OK);
-    EXPECT_EQ(std::to_integer<unsigned>(exchange.sent(off.length)[9]), 0xF6U);
+    EXPECT_EQ(exchange.sent(off.length),  // the second transaction
+              bytes({0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x01, 0x06, 0x01, 0xF6,
+                     0xFF, 0x00}));
+}
+
+// The SCADA review of PR 399: an `on` or `off` at the point's own register
+// takes the point's `byte_order`, as a value written there does, so that
+// a read of the point shows it (D-257); one at another register does not.
+TEST(EncodeWrite, AnOffAtThePointsOwnRegisterIsInThePointsOrder) {
+    const Compiled compiled = compile_ok(with_outputs(
+        point("cb",
+              "table: holding, register: 500, type: bool, byte_order: "
+              "little, write: { "
+              "on: { table: holding, register: 501, value: 0x00FF }, off: { "
+              "table: holding, register: 500, value: 0x00FF } }"),
+        output("o", "single", "cb")));
+    const driver::CompiledDevice* device = device_of(compiled);
+    ASSERT_NE(device, nullptr);
+    WriteExchange exchange(*device);
+    const EncodeResult off = exchange.send(device->outputs[0].off);
+    ASSERT_EQ(off.kind, EncodeResult::Kind::OK);
+    EXPECT_EQ(exchange.sent(off.length),
+              bytes({0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x01, 0x06, 0x01, 0xF4,
+                     0xFF, 0x00}));
+    const EncodeResult switched_on = exchange.send(device->outputs[0].on);
+    ASSERT_EQ(switched_on.kind, EncodeResult::Kind::OK);
+    EXPECT_EQ(exchange.sent(switched_on.length),  // the second transaction
+              bytes({0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x01, 0x06, 0x01, 0xF5,
+                     0x00, 0xFF}));
 }
 
 TEST(EncodeWrite, AValueWiderThanTheStepIsNotSent) {
