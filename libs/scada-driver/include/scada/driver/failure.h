@@ -153,6 +153,14 @@ public:
     // the run (7.3).
     SCADA_RT void answer_seen() noexcept;
 
+    // The failure count of `device`'s unit (7.4): its failures counted since
+    // its last answer, shared by the devices of the unit. 0 for an unknown
+    // device.
+    [[nodiscard]] std::uint32_t failure_count(
+        std::uint32_t device) const noexcept {
+        return device < devices_.size() ? count_of(device) : 0;
+    }
+
     // The requests in the run of consecutive timeouts.
     [[nodiscard]] std::uint32_t timeout_run() const noexcept {
         return run_length_;

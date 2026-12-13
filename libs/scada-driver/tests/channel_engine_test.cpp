@@ -208,6 +208,34 @@ TEST(ChannelEngine, TimeOutsWithinStartupGraceDoNotCount) {
     EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
 }
 
+TEST(ChannelEngine, ATimeOutWithinStartupGraceLeavesItsRequestAnswering) {
+    // D-283: a request is failing (3b) only when 7.4 counts its failure.
+    // Within startup_grace no time-out counts, so the request stays in 3a
+    // (the C++ review of PR 392: marking it failing at every failed attempt
+    // survived the tests); the first counted one after the grace makes it
+    // failing.
+    FailureRules rules = quick_failure(0, 5);
+    rules.startup_grace_ns = SECOND;
+    Rig rig(channel_of(1, rules, TransportKind::SERIAL), 1);
+    rig.bus.fault(1, Fault::SILENT);
+    bool failing_in_grace = false;
+    while (rig.clock.monotonic_ns() < 900 * MILLISECOND) {
+        rig.run_until(rig.clock.monotonic_ns() + 10 * MILLISECOND);
+        failing_in_grace =
+            failing_in_grace || rig.engine.scheduler().failing(0, 0);
+    }
+    ASSERT_GT(requests_of(rig.bus, 1), 3U);  // time-outs, none counted
+    EXPECT_EQ(rig.engine.failures().failure_count(0), 0U);
+    EXPECT_FALSE(failing_in_grace);
+    bool failing_after = false;
+    while (!failing_after && rig.clock.monotonic_ns() < 2 * SECOND) {
+        rig.run_until(rig.clock.monotonic_ns() + 10 * MILLISECOND);
+        failing_after = rig.engine.scheduler().failing(0, 0);
+    }
+    EXPECT_TRUE(failing_after);
+    EXPECT_GT(rig.engine.failures().failure_count(0), 0U);
+}
+
 TEST(ChannelEngine, DevicesSharingAUnitIdShareTheirCount) {
     // Two slices of one dead unit, demote_after 2: two failed requests in
     // all, one of each slice, demote both.
@@ -1846,6 +1874,52 @@ TEST(ChannelEngine, AUnitSlowerThanTheProbeWindowIsStillRecovered) {
               DeviceStatus::RUNNING);
     EXPECT_EQ(slow_unit_after_its_return(TransportKind::TCP),
               DeviceStatus::RUNNING);
+}
+
+// What `slow_unit_among_failing` ends with: unit 2's state, and whether
+// units 3 to 5 were still failing (3b).
+struct AmongFailing {
+    DeviceStatus state = DeviceStatus::DISABLED;
+    bool others_failing = false;
+};
+
+// The run of `slow_unit_after_its_return` on `transport` with units 3 to 5
+// silent from 5 s on too and never demoted.
+AmongFailing slow_unit_among_failing(TransportKind transport) {
+    CompiledChannel channel = channel_of(5, FailureRules{}, transport);
+    channel.connection.lost_after_timeouts = 100;
+    for (std::uint32_t device = 2; device < 5; ++device) {
+        channel.devices[device].failure.demote_after = 255;
+    }
+    Rig rig(std::move(channel), 5);
+    rig.transport.latency(2, 300 * MILLISECOND);
+    rig.run_until(5 * SECOND);
+    for (std::uint8_t unit = 2; unit <= 5; ++unit) {
+        rig.bus.fault(unit, Fault::SILENT);
+    }
+    rig.run_until(60 * SECOND);
+    EXPECT_EQ(rig.state(1), DeviceStatus::DEMOTED);
+    rig.bus.fault(2, Fault::NONE);
+    rig.run_until(400 * SECOND);
+    AmongFailing out{.state = rig.state(1), .others_failing = true};
+    for (std::uint32_t device = 2; device < 5; ++device) {
+        out.others_failing =
+            out.others_failing && rig.engine.scheduler().failing(device, 0);
+    }
+    return out;
+}
+
+TEST(ChannelEngine, AUnitSlowerThanTheProbeWindowIsRecoveredAmongFailingUnits) {
+    // PR 137's defect 1 under D-283 (#147): the run above with units 3 to 5
+    // silent from 5 s on too and never demoted, so that their failing
+    // requests wait in 3b all along. The floor probe goes ahead of 3b, waits
+    // its whole time-out and finds unit 2.
+    for (const TransportKind transport :
+         {TransportKind::SERIAL, TransportKind::TCP}) {
+        const AmongFailing run = slow_unit_among_failing(transport);
+        EXPECT_EQ(run.state, DeviceStatus::RUNNING);
+        EXPECT_TRUE(run.others_failing);
+    }
 }
 
 // --- The C++ delta check: H1 to H7 ------------------------------------------
