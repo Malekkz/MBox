@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -210,6 +211,26 @@ protected:
         });
     }
 
+    // Whether `name` was stored anything but GOOD among the changes of the
+    // observed owner since the last drain(), up to now: each change of the
+    // ring, not only the last value (test 36).
+    bool left_good_since_drain(const std::string& name) {
+        const std::uint32_t tag = handle(name);
+        timespec now{};
+        ::clock_gettime(CLOCK_MONOTONIC, &now);
+        constexpr std::int64_t NS_PER_S = 1'000'000'000;
+        const std::int64_t until = (now.tv_sec * NS_PER_S) + now.tv_nsec;
+        bool left = false;
+        for (std::optional<scada_change> change =
+                 next_change(std::chrono::milliseconds{1});
+             change.has_value() && change->update_mono_ns <= until;
+             change = next_change(std::chrono::milliseconds{1})) {
+            left = left || (change->handle == tag &&
+                            change->quality != SCADA_QUALITY_GOOD);
+        }
+        return left;
+    }
+
     // A DIRECT of `value` to `target` by an operator, and its result.
     std::optional<scada_write_result> direct(const std::string& target,
                                              std::uint64_t value) {
@@ -252,6 +273,7 @@ private:
 // keeps RUNNING and its value, with no error or time-out counted.
 TEST_F(ModbusWrites, AWriteThatTimesOutIsResetAnsweredNoResponseAndNotResent) {
     ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
+    drain();
     ASSERT_EQ(sim("fault gw 1 silent function 6"), "ok");
     EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
     // A write that may still arrive closes the stream (7.3): "partial
@@ -266,6 +288,7 @@ TEST_F(ModbusWrites, AWriteThatTimesOutIsResetAnsweredNoResponseAndNotResent) {
     EXPECT_TRUE(holds_int("sys.dev.d2.errors", 0));
     EXPECT_TRUE(holds_int("sys.dev.d2.timeouts", 0));
     EXPECT_TRUE(reads("d2.p", UNIT_2_VALUE));
+    EXPECT_FALSE(left_good_since_drain("d2.p"));
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }
