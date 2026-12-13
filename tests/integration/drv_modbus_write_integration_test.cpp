@@ -29,6 +29,9 @@
 namespace scada::test::driver_it {
 namespace {
 
+// The Modbus functions read holding registers and write single register.
+constexpr int READ_HOLDING = 3;
+constexpr int WRITE_REGISTER = 6;
 // What the simulator holds at unit 2, holding register 1.
 constexpr std::int64_t UNIT_2_VALUE = 7;
 // The device state RUNNING (DI 3.5).
@@ -64,15 +67,21 @@ std::string two_outputs(std::uint16_t port, const Keys& keys) {
         ", reconnect: { min: 100ms, max: 400ms } }\n"
         "    devices:\n";
     for (const std::string unit : {"1", "2"}) {
-        text += "      - name: d" + unit + "\n        unit_id: " + unit + "\n" +
-                std::string(keys.device) +
-                "        points:\n"
-                "          - { name: p, address: { table: holding, "
-                "register: 1, type: uint16 } }\n"
-                "          - { name: level, access: rw, storage: volatile" +
-                (unit == "1" ? std::string(keys.level) : std::string()) +
-                ", address: { table: holding, register: 2, type: uint16 } "
-                "}\n";
+        text += "      - name: d";
+        text += unit;
+        text += "\n        unit_id: ";
+        text += unit;
+        text += "\n";
+        text += keys.device;
+        text +=
+            "        points:\n"
+            "          - { name: p, address: { table: holding, "
+            "register: 1, type: uint16 } }\n"
+            "          - { name: level, access: rw, storage: volatile";
+        if (unit == "1") {
+            text += keys.level;
+        }
+        text += ", address: { table: holding, register: 2, type: uint16 } }\n";
     }
     text +=
         "outputs:\n"
@@ -122,7 +131,7 @@ bool read_again_on_a_second_connection(std::string_view out, int unit) {
         if (words >> kind >> time >> name >> client >> request_unit >>
                 function >> address &&
             kind == "request" && name == "gw" && client >= 2 &&
-            request_unit == unit && function == 3 && address == 1) {
+            request_unit == unit && function == READ_HOLDING && address == 1) {
             return true;
         }
     }
@@ -451,10 +460,11 @@ std::size_t reads_of_register_2_before_the_write(const std::string& out) {
             kind != "request" || unit != 1) {
             continue;
         }
-        if (function == 6) {
+        if (function == WRITE_REGISTER) {
             break;
         }
-        if (function == 3 && address <= 2 && 2 < address + quantity) {
+        if (function == READ_HOLDING && address <= 2 &&
+            2 < address + quantity) {
             ++reads;
         }
     }
