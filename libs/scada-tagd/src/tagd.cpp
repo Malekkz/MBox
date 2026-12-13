@@ -680,6 +680,7 @@ int serve(GenerationHost& host, Notifier& notifier,
     std::int64_t next_feed = monotonic_ns();
     std::int64_t next = monotonic_ns();
     LateLog late_log;
+    WatchFailuresLogged watch_failures;
     for (;;) {
         const std::int64_t now = monotonic_ns();
         // The heartbeat, the check and the watchdog share this loop, so
@@ -687,6 +688,7 @@ int serve(GenerationHost& host, Notifier& notifier,
         host.heartbeat(now);
         const CheckReport report = host.check(now);
         log_report(logger, report, late_log, now);
+        log_watch_failures(logger, report, host.generation(), watch_failures);
         log_retained(logger, report);
         note_suspend(logger, suspend);
         if (following != nullptr &&
@@ -717,6 +719,8 @@ int serve(GenerationHost& host, Notifier& notifier,
             case Wake::STOP: {
                 // Section 12: the retained values on clean shutdown.
                 const CheckReport flushed = host.flush_retained();
+                log_watch_failures(logger, flushed, host.generation(),
+                                   watch_failures);
                 log_retained(logger, flushed);
                 // Late heartbeats held back by the rate limit are not lost.
                 log_late(logger, late_log.drain());

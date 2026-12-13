@@ -7836,6 +7836,15 @@ Extended by slice e-2a-2b-1 (#105, 2026-12-12):
   - **The reset bound** (test 16). With `min` 100 ms and `max` 5 s, the first request on the new connection comes within 2.5 s of the close, 25 times the 100 ms expected. It catches a back-off that is not reset by the answer, which waits 5 s; with the reset removed from the engine, the test fails.
   - Before the pull request, each ran 20 times under tsan with four busy loops, without a failure.
 
+Extended by slice e-2a-2b-2 (#105, 2026-12-13):
+- **Test 3 for Modbus.** `scada-drv-modbus-engine-alloc-test` counts every allocation of a channel engine running the Modbus protocol on a thread of its own over 10,000 rounds, as `scada-driver-alloc-test` does for the test protocol (`operator new`, the C library's allocator under `--wrap`, and every mapping). Each round starts on a new connection, because what a round leaves on its connection (points ABSENT, a merged read split) would stop the next round's reads. The transport answers from a fixed buffer, so it allocates nothing itself. It gives every answer a read can get more than 100 times. It is a unit test outside the sanitizer builds, like the framework's; with an allocation added to `decode`, it fails.
+- **Reads on the wire** (tests 10, 14, 20 and 39):
+  - Test 10: an `atomic` range is never split, where `max_values_per_request` would split it otherwise.
+  - Test 14: a `side_effect` range is read once per poll (a lower bound on the gap of half the period, 100 ms), and never by a probe or by the first request after the device answers again. The bound was the period less 10 ms for delivery, as in the pacing test; under load (four busy loops) it failed 8 of 80 runs with gaps of 184.5 to 189.9 ms, each with one read of the range per poll: a read delivered late shortens the next gap by its delay, since the poll keeps its cadence. Half a period still separates a correct poll (about 200 ms) from a second read in one poll (a few ms). The lead's ruling on PR 388; the pacing test keeps its 10 ms.
+  - Test 20: an uptime that goes back after the simulator's `restart` is a restart.
+  - Test 39: READ_NOW against a demoted device (a 60 s back-off keeps every other probe out of the test).
+  - The command helpers `request_of` and `post_and_answer` move to the process fixture, and `ModbusConformance` takes the command sources of its version.
+
 ## D-275: No write limit on local I/O (#287, CS 0.22)
 
 Date: 2026-12-09
@@ -7904,6 +7913,35 @@ Decision:
 CI times of the first run (PR 372), per job: x86-64 share 1 13.5 min, share 2 17.0 min; ARM64 share 1 14.8 min, share 2 17.0 min, all under the 22-min line.
 
 Consequences: a leak of the deployed drivers on a generation change is gated on the converting and the worst tree, not only on the strings tree of the one-arena gate. A leak smaller than these gates see (below the trim jitter on scada-drv-test's heap where VmPeak is not held, or a slow growth of mapped blocks under VmHWM's 1 MiB on the worst tree) is left to the 7-day soak of phase 10 ("no leaks", reference 18.2), as for D-268. Perf time per x86-64 job, from main's last runs and these figures: share 1 about 7.5 min plus about 2.5 min of build (the memory test and both drivers) and 6.5 min of the worst-tree runs, about 16.5 min; share 2 about 13 to 16 min plus 2 min, about 15 to 18 min. If a share passes 22 min on ARM64, it is split further, not shortened (the lead).
+
+## D-277: A log record for retain watches not made (#331)
+Date: 2026-12-09
+Phase / issue: 2, #331; follows D-262
+Status: accepted (the product owner's ruling on #331, option A, 2026-12-09; the lead's approval of the plan)
+
+Context: since D-262, a generation change that runs out of memory while it makes the retain watches keeps the change, keeps the failed watch for a retry at the next check, and counts it in `CheckReport` (`retain_watch_failures`, `retain_watch_failures_lost`). Nothing logged the counts. In that window, values written in the new generation reach the disk only once the watch is made, and a retired generation is finished late. A record of the tag database contract needed the owner's ruling. The ruling was option A: a new ERROR record, a minor contract version (2.5, after #351's 2.4) and a migration note.
+
+Decision:
+- **`retain values not watched`** (ERROR, MESSAGE_ID `253e2367744040eb8f46df84279d8a96`). Fields:
+  - FAILURES_TOTAL and LOST_TOTAL: the two counts since the start of `scada-tagd`, named as the other totals since start (`STARTS_TOTAL`, `LATE_BEATS_TOTAL`);
+  - GENERATION: the current generation.
+- **When:** at a check, or at the stop's flush, at which either count is higher than at the last such record. `scada-tagd` keeps the last logged counts (`WatchFailuresLogged`). Flat counts log nothing, so a pending retry that repeats at every check makes one record, not one per check.
+  - A rise of the lost count alone is a record too: a watch that could not be kept for a retry is the worse case.
+  - A restart of `scada-tagd` starts both the counts and what it logged at 0, so nothing is logged until a watch fails in the new process.
+- **ERROR:** the unit lacks memory, and values can be lost in a power loss while the watch is pending (D-262's window). The level is the same as `retain files not all read for moved tags`.
+- **Not real-time:** the record is written in `scada-tagd`'s loop, beside the other records of a check, and in no function of the library.
+- **Contract:** tag database 2.5, section 11.3, step 4, with a change-log row and a migration note. `libs/scada-tagd/README.md` lists the ID.
+
+Tests:
+- `ReportLog` (scada-tagd-unit-test):
+  - a rise logs one ERROR with its fields and ID, and the same counts log nothing;
+  - each rise is a record, including a rise of the lost count alone;
+  - after a restart (new counts and new state), nothing is logged until a real rise.
+  - `ReportLogIds.EveryMessageIdIsDistinct` includes the new ID.
+- End to end: the allocation-fault seam is the replaced `operator new` of `scada-tag-host-alloc-test`, which `scada-tagd`'s tests do not have, so `serve` is not driven under it. Instead, `HostAllocRetain`'s change sweeps now assert that some check report after a failed change counts a failed watch. That report is what `serve` hands to the record.
+- Mutants, each fails a test: a lost-only rise not logged; a record at every check with a count above 0; the ID of `regions refused`; the library reporting 0 failures (all four change sweeps fail).
+
+Consequences: an operator sees a generation change that ran short of memory in the journal, once per rise. The alarm service of a later phase may read the same counts, which D-262 put in `CheckReport`.
 
 ## D-284: The sanitizer tests in two shares per sanitizer (#390)
 Date: 2026-12-13

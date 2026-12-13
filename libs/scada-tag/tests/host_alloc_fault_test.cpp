@@ -32,6 +32,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -412,8 +413,12 @@ protected:
     }
 
     // A check, and the writes it started.
+    // One check and the write it starts; keeps the highest count of failed
+    // retain watches a report gave, which scada-tagd logs (D-277).
     void round(std::int64_t now) {
-        static_cast<void>(host().check(now));
+        const CheckReport report = host().check(now);
+        watch_failures_seen_ =
+            std::max(watch_failures_seen_, report.retain_watch_failures);
         static_cast<void>(host().wait_retained_written());
     }
 
@@ -490,8 +495,23 @@ protected:
     void sweep(bool forever, bool twice);
     void sweep_check(bool forever);
 
+    // At the end of a change sweep: some round failed after the switch, and
+    // a failed watch reached the check reports, where scada-tagd logs it
+    // (D-277).
+    [[nodiscard]] ::testing::AssertionResult faults_after_the_switch(
+        int after) const {
+        if (after == 0) {
+            return broken("no fault after the switch");
+        }
+        if (watch_failures_seen_ == 0) {
+            return broken("no check report counted a failed retain watch");
+        }
+        return ::testing::AssertionSuccess();
+    }
+
 private:
     std::filesystem::path retain_;
+    std::uint64_t watch_failures_seen_ = 0;
 };
 
 // One change with the fault after `passing` allocations, and with `twice`
@@ -606,7 +626,7 @@ void HostAllocRetain::sweep(bool forever, bool twice) {
         ASSERT_TRUE(done.verdict)
             << "fault after " << passing << " allocations";
         if (!done.reached) {
-            EXPECT_GT(after, 0) << "no fault after the switch";
+            EXPECT_TRUE(faults_after_the_switch(after));
             return;
         }
         after += done.before_switch ? 0 : 1;
