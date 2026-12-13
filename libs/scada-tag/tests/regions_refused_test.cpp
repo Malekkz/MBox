@@ -364,7 +364,10 @@ TEST_F(RegionsRefused, TheKeepersRefusedTagsRegionCounts) {
     CheckReport refused;
     {
         // The first check gave the writer files to write (#383): none may
-        // close while the descriptors are used up.
+        // close while the descriptors are used up. This holds only while
+        // the retain writer is the one thread that can close a descriptor
+        // in this window: a new thread of the host that opens or closes
+        // files would need a gate of its own.
         const GateClosed gate(files());
         ASSERT_TRUE(files().close_gate(WRITER_WAIT_LIMIT));
         const DescriptorsUsedUp used_up;
