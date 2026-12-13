@@ -488,7 +488,7 @@ StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
                                 std::span(rx_).first(frame_bytes), sink);
     if (decoded.kind == DecodeResult::Kind::ECHO_MISMATCH) {
         // Its record, then exactly a broken answer: TIMEOUT NO_RESPONSE, an
-        // abortive close, counted, never sent again (DI 0.21, D-285).
+        // abortive close, counted, never sent again (DI 0.20, D-285).
         note_echo_mismatch(order.device, run.protocol.echo);
         decoded.kind = DecodeResult::Kind::BROKEN;
     }

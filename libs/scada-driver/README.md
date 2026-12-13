@@ -409,7 +409,7 @@ included (`accepts_writes`; the owner's decision, D-147). The log has `driver-id
 when a device leaves MISMATCH, `driver-device-restart`, and
 `driver-write-echo-mismatch` (WARNING) when a write's answer echoes another
 address, value or quantity than was sent (SENT and ECHO, each "address A
-value V quantity Q"; the answer is otherwise a broken one; DI 0.21, D-285),
+value V quantity Q"; the answer is otherwise a broken one; DI 0.20, D-285),
 each with the COUNT since its last record: the first at once, then at most
 one summary per 10 s per device, without the details (see Logging).
 

@@ -964,7 +964,7 @@ AfterRead after_reads_answered(Fault fault) {
 }
 
 TEST(ChannelEngine, AReadDecodedAsAnEchoMismatchIsABrokenAnswerWithNoRecord) {
-    // 2.2 (DI 0.21, D-285; the C++ review of PR 396): ECHO_MISMATCH is a
+    // 2.2 (DI 0.20, D-285; the C++ review of PR 396): ECHO_MISMATCH is a
     // write's; on a read it is a protocol's error, taken exactly as a
     // broken answer (the same closes, counts and state as a garbage frame)
     // and with no echo record.

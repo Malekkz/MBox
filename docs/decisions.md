@@ -7983,7 +7983,7 @@ Consequences:
 - If the integration share comes near its limit, the next step is a third share: the driver's process suites (about 550 s under either sanitizer) in a job of their own.
 - The share jobs' own times from this pull request's run are in the pull request.
 
-## D-285: A write answer whose echo does not match: ECHO_MISMATCH, handled as a broken answer and logged (#105, W3, DI 0.21)
+## D-285: A write answer whose echo does not match: ECHO_MISMATCH, handled as a broken answer and logged (#105, W3, DI 0.20)
 
 Date: 2026-12-13
 Phase / issue: 2, #105 (W3; the owner's ruling of 2026-12-13 on choice 2 of slice f, on the committee's recommendation; the lead's approval of this form)

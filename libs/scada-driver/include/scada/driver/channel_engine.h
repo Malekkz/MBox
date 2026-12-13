@@ -217,7 +217,7 @@ enum class DeviceEvent : std::uint8_t {
     // A refusing device answered and is no longer REFUSING.
     SERVING,
     // A write's answer echoed another address, value or quantity than the
-    // request's (DI 0.21, D-285); `echo` holds the last one's fields.
+    // request's (DI 0.20, D-285); `echo` holds the last one's fields.
     ECHO_MISMATCH,
 };
 inline constexpr std::size_t DEVICE_EVENTS = 10;

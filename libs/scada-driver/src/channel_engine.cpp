@@ -923,7 +923,7 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
     decoded = protocol_->decode(device, run.protocol, request, sent,
                                 std::span(rx_).first(frame_bytes), sink);
     if (decoded.kind == DecodeResult::Kind::ECHO_MISMATCH) {
-        // Not an answer a read has: a broken one (DI 0.21, D-285).
+        // Not an answer a read has: a broken one (DI 0.20, D-285).
         decoded.kind = DecodeResult::Kind::BROKEN;
     }
     sink_count_ = sink.samples().size();
