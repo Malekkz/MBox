@@ -10,7 +10,9 @@
 // Each call is timed alone with CLOCK_MONOTONIC before and after it; the
 // time of one clock reading is printed beside the figures, so a reader can
 // tell the floor. The figures are printed as `key=value` lines and
-// recorded as properties of the test.
+// recorded as properties of the test. Every call must return SCADA_OK; the
+// failure message names each call that did not, with its code, and for
+// `read_many` each item that did not (#384).
 //
 // It fails on a target, each with its source (decision D-57):
 // - the scan of 5,000 tags: median below 0.5 ms (contract section 16, the
@@ -144,12 +146,59 @@ void report(const std::string& name, const Figures& figures) {
                                     std::to_string(figures.p999));
 }
 
+// The calls that did not return SCADA_OK, for the failure message (#384):
+// `failed` counts them, `lines` names the first MAX_FAILURE_LINES of them.
+struct Failures {
+    std::size_t failed = 0;
+    std::vector<std::string> lines;
+};
+
+// At most this many failed calls and items are named; the count is exact.
+constexpr std::size_t MAX_FAILURE_LINES = 20;
+
+// The name of the tag library's return code `code`.
+std::string code_name(int code) {
+    static constexpr std::array<const char*, 15> NAMES{
+        "SCADA_OK",           "SCADA_E_INVALID",   "SCADA_E_LAYOUT",
+        "SCADA_E_NOT_FOUND",  "SCADA_E_NOT_OWNER", "SCADA_E_TYPE",
+        "SCADA_E_FULL",       "SCADA_E_PEER_DOWN", "SCADA_E_GAP",
+        "SCADA_E_TIMEOUT",    "SCADA_E_RETIRING",  "SCADA_E_TAGD_DOWN",
+        "SCADA_E_PERMISSION", "SCADA_E_IO",        "SCADA_E_BUSY"};
+    const std::string name =
+        code >= 0 && static_cast<std::size_t>(code) < NAMES.size()
+            ? NAMES.at(static_cast<std::size_t>(code))
+            : "unknown";
+    return name + " (" + std::to_string(code) + ")";
+}
+
+// Records a line for `what` that gave `code`, while there is room.
+void note_failure(Failures& failures, const std::string& what, int code) {
+    if (failures.lines.size() < MAX_FAILURE_LINES) {
+        failures.lines.push_back(what + ": " + code_name(code));
+    }
+}
+
+// The failure message: the count and the named calls and items.
+std::string failure_text(const Failures& failures) {
+    std::string text = std::to_string(failures.failed) +
+                       " calls did not return SCADA_OK";
+    for (const std::string& line : failures.lines) {
+        text += "\n  " + line;
+    }
+    return text;
+}
+
 // Times `samples` calls of `call`, which is given the number of the call
 // and returns its code, and calls `beat` every CALLS_PER_BEAT calls,
-// outside the timing. Counts the calls that did not return SCADA_OK.
-Figures time_calls(std::size_t samples,
+// outside the timing. Counts the calls that did not return SCADA_OK and
+// names them as `name` and their number; `items`, if set, is then called
+// with that number, outside the timing, to name the items of a call of
+// several tags.
+Figures time_calls(const std::string& name, std::size_t samples,
                    const std::function<int(std::size_t)>& call,
-                   const std::function<void()>& beat, std::size_t& failed) {
+                   const std::function<void()>& beat, Failures& failures,
+                   const std::function<void(std::size_t, const std::string&)>&
+                       items = {}) {
     std::vector<std::int64_t> times(samples);
     for (std::size_t i = 0; i < samples; ++i) {
         if (i % CALLS_PER_BEAT == 0) {
@@ -158,7 +207,14 @@ Figures time_calls(std::size_t samples,
         const std::int64_t start = now_ns();
         const int code = call(i);
         times[i] = now_ns() - start;
-        failed += code == SCADA_OK ? 0 : 1;
+        if (code != SCADA_OK) {
+            ++failures.failed;
+            const std::string what = name + " call " + std::to_string(i);
+            note_failure(failures, what, code);
+            if (items) {
+                items(i, what);
+            }
+        }
     }
     return figures_of(times);
 }
@@ -367,7 +423,7 @@ protected:
     // by call name.
     [[nodiscard]] std::map<std::string, Figures> measure(scada_ctx* ctx) {
         std::map<std::string, Figures> all;
-        std::size_t failed = 0;
+        Failures failures;
         const auto beat = [ctx] {
             static_cast<void>(scada_tag_heartbeat(ctx));
             static_cast<void>(scada_tag_notify(ctx));
@@ -375,46 +431,56 @@ protected:
         std::array<scada_value, SCAN> values{};
         std::array<int, BATCH> status{};
         all["read"] = time_calls(
-            SINGLE_SAMPLES,
+            "read", SINGLE_SAMPLES,
             [&](std::size_t call) {
                 return scada_tag_read(
                     ctx, load_[(call * READ_STRIDE) % load_.size()],
                     values.data());
             },
-            beat, failed);
+            beat, failures);
         all["read_many_500"] = time_calls(
-            BATCH_SAMPLES,
+            "read_many_500", BATCH_SAMPLES,
             [&](std::size_t call) {
                 const std::size_t first = (call * BATCH) % load_.size();
                 return scada_tag_read_many(ctx, &load_[first], BATCH,
                                            values.data(), status.data());
             },
-            beat, failed);
+            beat, failures,
+            [&](std::size_t /*call*/, const std::string& what) {
+                for (std::size_t item = 0; item < BATCH; ++item) {
+                    if (status.at(item) != SCADA_OK) {
+                        note_failure(failures,
+                                     what + " item " + std::to_string(item),
+                                     status.at(item));
+                    }
+                }
+            });
         all["write"] = time_calls(
-            SINGLE_SAMPLES,
+            "write", SINGLE_SAMPLES,
             [&](std::size_t call) {
                 const scada_value value = bench_value(call, call % own_.size());
                 return scada_tag_write(ctx, own_[call % own_.size()], &value);
             },
-            beat, failed);
+            beat, failures);
         all["write_many_500"] = time_calls(
-            BATCH_SAMPLES,
+            "write_many_500", BATCH_SAMPLES,
             [&](std::size_t call) {
                 const std::size_t first = (call * BATCH) % own_.size();
                 fill(values, call, first, BATCH);
                 return scada_tag_write_many(ctx, &own_[first], BATCH,
                                             values.data());
             },
-            beat, failed);
+            beat, failures);
         all["write_many_5000"] = time_calls(
-            SCAN_SAMPLES,
+            "write_many_5000", SCAN_SAMPLES,
             [&](std::size_t call) {
                 fill(values, call, 0, SCAN);
                 return scada_tag_write_many(ctx, own_.data(), SCAN,
                                             values.data());
             },
-            beat, failed);
-        EXPECT_EQ(failed, 0U);
+            beat, failures);
+        const std::size_t failed = failures.failed;
+        EXPECT_EQ(failed, 0U) << failure_text(failures);
         return all;
     }
 
