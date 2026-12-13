@@ -62,6 +62,16 @@ struct Keys {
     std::string_view d1{};
     // NOLINTNEXTLINE(readability-redundant-member-init): as above
     std::string_view map{};
+    // Point lines added to d1, output lines added after out2, and their
+    // tags.
+    // NOLINTNEXTLINE(readability-redundant-member-init): as above
+    std::string_view points{};
+    // NOLINTNEXTLINE(readability-redundant-member-init): as above
+    std::string_view outputs{};
+    // NOLINTNEXTLINE(readability-redundant-member-init): as above
+    std::vector<std::string> tags{};
+    // NOLINTNEXTLINE(readability-redundant-member-init): as above
+    std::vector<std::string> bool_tags{};
 };
 
 // Channel c1 at `port`, reconnecting within 100 to 400 ms: devices d1
@@ -103,6 +113,9 @@ std::string two_outputs(std::uint16_t port, const Keys& keys) {
             text += keys.level;
         }
         text += ", address: { table: holding, register: 2, type: uint16 } }\n";
+        if (unit == "1") {
+            text += keys.points;
+        }
     }
     text +=
         "outputs:\n"
@@ -112,7 +125,15 @@ std::string two_outputs(std::uint16_t port, const Keys& keys) {
         " }\n"
         "  - { name: out2, area: a, safe_state: { value: 0 }, kind: "
         "setpoint, target: d2.level, no_feedback: true }\n";
+    text += keys.outputs;
     return text;
+}
+
+// The channel's tags: each device's p and level, and `keys`' own.
+std::vector<std::string> tags_of(const Keys& keys) {
+    std::vector<std::string> tags{"d1.p", "d1.level", "d2.p", "d2.level"};
+    tags.insert(tags.end(), keys.tags.begin(), keys.tags.end());
+    return tags;
 }
 
 // The simulator's `closed` lines of listener gw whose reason is `why`.
@@ -208,9 +229,10 @@ protected:
     // the driver started, and d1.p and d2.p read GOOD. False (with a
     // failure) when any of it did not happen.
     bool start_writing(std::string_view device_keys, const Keys& more = {}) {
-        with_requester(
-            {.sources = {"cmd"},
-             .tags = {{"out1.mode", "int64"}, {"out2.mode", "int64"}}});
+        with_requester({.sources = {"cmd"},
+                        .tags = {{"out1.mode", "int64"},
+                                 {"out2.mode", "int64"},
+                                 {"out3.mode", "int64"}}});
         // A device with `identify` has its identity tags (11.1): d2
         // always, d1 when its keys say so.
         std::vector<std::string> identified{"d2"};
@@ -218,8 +240,9 @@ protected:
             identified.emplace_back("d1");
         }
         start_tagd({{.name = "c1",
-                     .tags = {"d1.p", "d1.level", "d2.p", "d2.level"},
-                     .identified = identified}});
+                     .tags = tags_of(more),
+                     .identified = identified,
+                     .bool_tags = more.bool_tags}});
         const std::vector<std::uint16_t> ports = start_listeners(
             {"gw"},
             "device gw 2\nset gw 2 holding 1 " + std::to_string(UNIT_2_VALUE) +
@@ -235,7 +258,8 @@ protected:
         requester_ = Requester::attach(base().string(), {"cmd"}, "modbus");
         if (requester_ == nullptr ||
             !requester_->write_int("out1.mode", MANUAL) ||
-            !requester_->write_int("out2.mode", MANUAL)) {
+            !requester_->write_int("out2.mode", MANUAL) ||
+            !requester_->write_int("out3.mode", MANUAL)) {
             ADD_FAILURE() << "no requester";
             return false;
         }
@@ -335,6 +359,14 @@ protected:
         return logs(*driver_, R"(MESSAGE_ID="driver-connection-closed" )"
                               R"(CHANNEL="c1" REASON=")" +
                                   std::string(reason) + "\"");
+    }
+
+    // The driver logged `record`.
+    ::testing::AssertionResult driver_logs(std::string_view record) {
+        if (!driver_.has_value()) {
+            return ::testing::AssertionFailure() << "no driver";
+        }
+        return logs(*driver_, record);
     }
 
     // The driver stops cleanly; nothing can be sent after.
@@ -523,12 +555,38 @@ protected:
         const std::string& target, std::uint8_t operation, std::uint64_t value,
         std::uint8_t source = SCADA_SOURCE_OPERATOR,
         std::uint64_t selection = 0) {
+        return post_as(target, operation, value,
+                       {.source = source,
+                        .user = source == SCADA_SOURCE_OPERATOR ? 1U : 0U,
+                        .selection = selection,
+                        .type = SCADA_TYPE_INT64});
+    }
+
+    // Who posts a request, the selection it names, and its value's type.
+    struct From {
+        std::uint8_t source = SCADA_SOURCE_OPERATOR;
+        std::uint32_t user = 1;
+        std::uint64_t selection = 0;
+        std::uint8_t type = SCADA_TYPE_INT64;
+    };
+
+    // The result of `operation` of `value` on `target` posted as `from`.
+    std::optional<scada_write_result> post_as(const std::string& target,
+                                              std::uint8_t operation,
+                                              std::uint64_t value,
+                                              const From& from) {
         scada_write_request request =
             request_of(requester().handle(target), operation, value);
-        request.source = source;
-        request.user_id = source == SCADA_SOURCE_OPERATOR ? 1 : 0;
-        request.select_request_id = selection;
+        request.source = from.source;
+        request.user_id = from.user;
+        request.select_request_id = from.selection;
+        request.value_type = from.type;
         return post_and_answer(requester(), request);
+    }
+
+    // The driver logged `record`.
+    ::testing::AssertionResult logged(std::string_view record) {
+        return driver_logs(record);
     }
 };
 
@@ -734,6 +792,22 @@ TEST_F(ModbusCommands, ARequestTakenByAKilledDriverIsNeverExecutedTwice) {
     EXPECT_EQ(write_requests(sim_out()), 2U) << sim_out();
 }
 
+// Whether the simulator read a request stamped at or after `at_ns`
+// (CLOCK_MONOTONIC): time has passed by its clock, not by a sleep.
+bool a_request_at_or_after(std::string_view out, std::int64_t at_ns) {
+    std::istringstream lines{std::string(out)};
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string kind;
+        std::int64_t time = 0;
+        if (words >> kind >> time && kind == "request" && time >= at_ns) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The CLOCK_MONOTONIC time (ns) of the simulator's answer to the last read
 // of unit 1's identity register (holding 100) in `out`, 0 when not yet
 // answered: the next `answer` line of its connection, which has one
@@ -777,25 +851,30 @@ std::int64_t monotonic_now_ns() {
 }
 
 // Test 43 (8.2 check 8, R-12): d1 has an identity check (holding 100
-// equals 9). Its reads are refused (exception 04) until it is REFUSING;
-// once they are answered again a probe recovers it to INITIALISING (DI
-// 0.19), and its identity read is answered 4 s late, within its 5 s
-// time-out. A DIRECT meanwhile is REJECTED DEVICE_UNAVAILABLE and nothing
-// is written; d1 is then RUNNING. That the DIRECT came while the identity
-// read was pending is proved by order, not by time (the systems review of
-// PR 404): the post is stamped before the simulator's answer to the read.
+// equals 9). Its reads are made silent until it is DEMOTED, and a DIRECT
+// then is REJECTED DEVICE_UNAVAILABLE. Once its reads are answered again a
+// probe recovers it to INITIALISING, and its identity read is answered 4 s
+// late, within its 5 s time-out: a DIRECT meanwhile is REJECTED
+// DEVICE_UNAVAILABLE as well. Nothing is written; d1 is then RUNNING. That
+// the second DIRECT came while the identity read was pending is proved by
+// order, not by time (the systems review of PR 404): the post is stamped
+// before the simulator's answer to the read.
 TEST_F(ModbusCommands, ACommandBeforeTheIdentityCheckIsUnavailable) {
     constexpr std::int32_t DEVICE_UNAVAILABLE = 27;
-    constexpr std::int64_t REFUSING = 6;
+    constexpr std::int64_t DEMOTED = 4;
     constexpr std::int64_t INITIALISING = 2;
     ASSERT_TRUE(start_writing(
         {}, {.d1 = "        timeout: 5s\n"
+                   "        retries: 0\n"
+                   "        demote_after: 1\n"
                    "        backoff: 1s\n"
                    "        identify: [ { address: { table: holding, "
                    "register: 100, type: uint16 }, equals: 9 } ]\n",
              .map = "set gw 1 holding 100 9\n"}));
-    ASSERT_EQ(sim("fault gw 1 exception 4 function 3"), "ok");
-    ASSERT_TRUE(holds_int("sys.dev.d1.state", REFUSING));
+    ASSERT_EQ(sim("fault gw 1 silent function 3"), "ok");
+    ASSERT_TRUE(holds_int("sys.dev.d1.state", DEMOTED));
+    EXPECT_TRUE(ended(post("d1.level", SCADA_OP_DIRECT, WRITTEN),
+                      SCADA_RESULT_REJECTED, DEVICE_UNAVAILABLE));
     ASSERT_EQ(sim("clear gw 1"), "ok");
     ASSERT_EQ(sim("fault gw 1 delay 4000 function 3 addresses 100 100"), "ok");
     ASSERT_TRUE(holds_int("sys.dev.d1.state", INITIALISING));
@@ -811,6 +890,90 @@ TEST_F(ModbusCommands, ACommandBeforeTheIdentityCheckIsUnavailable) {
         << sim_out();
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 0U) << sim_out();
+}
+
+// Test 22, rules 4 and 6 and the end of a selection (8.6), on out1 with
+// `sbo` and a 1 s `select_timeout`: in REMOTE, a SELECT from REMOTE holds
+// it and a DIRECT from REMOTE is REJECTED SELECTED; in MANUAL, a DIRECT
+// from OPERATOR is WRONG_CONTROL_MODEL (check 3), an OPERATE
+// by another user than the SELECT's is SELECTION_MISMATCH; a CANCEL of
+// the selection is OK, and a second CANCEL OK NOTHING_TO_CANCEL; a
+// selection left alone ends at its time-out (logged), and its OPERATE is
+// then NOT_SELECTED. Nothing reaches the simulator.
+TEST_F(ModbusCommands, ASelectionRefusesADirectAndEndsByCancelOrTimeout) {
+    constexpr std::int32_t NOTHING_TO_CANCEL = 2;
+    constexpr std::int32_t SELECTED = 28;
+    constexpr std::uint32_t OTHER_USER = 2;
+    constexpr std::int64_t PAST_THE_TIMEOUT_NS = 1'200'000'000;
+    ASSERT_TRUE(start_writing({}, {.out1 = ", sbo: true, select_timeout: 1s"}));
+    ASSERT_TRUE(mode(REMOTE));
+    std::uint64_t remote = 0;
+    ASSERT_TRUE(answered_ok(
+        post("d1.level", SCADA_OP_SELECT, WRITTEN, SCADA_SOURCE_REMOTE),
+        remote));
+    EXPECT_TRUE(
+        ended(post("d1.level", SCADA_OP_DIRECT, WRITTEN, SCADA_SOURCE_REMOTE),
+              SCADA_RESULT_REJECTED, SELECTED));
+    ASSERT_TRUE(mode(MANUAL));
+    // Check 3: a DIRECT from OPERATOR on an sbo output.
+    EXPECT_TRUE(ended(post("d1.level", SCADA_OP_DIRECT, WRITTEN),
+                      SCADA_RESULT_REJECTED, WRONG_CONTROL_MODEL));
+    std::uint64_t first = 0;
+    ASSERT_TRUE(answered_ok(post("d1.level", SCADA_OP_SELECT, WRITTEN), first));
+    EXPECT_TRUE(ended(post_as("d1.level", SCADA_OP_OPERATE, WRITTEN,
+                              {.user = OTHER_USER, .selection = first}),
+                      SCADA_RESULT_REJECTED, SELECTION_MISMATCH));
+    std::uint64_t cancelled = 0;
+    EXPECT_TRUE(answered_ok(post("d1.level", SCADA_OP_CANCEL, WRITTEN,
+                                 SCADA_SOURCE_OPERATOR, first),
+                            cancelled));
+    EXPECT_TRUE(ended(post("d1.level", SCADA_OP_CANCEL, WRITTEN,
+                           SCADA_SOURCE_OPERATOR, first),
+                      SCADA_RESULT_OK, NOTHING_TO_CANCEL));
+    std::uint64_t second = 0;
+    ASSERT_TRUE(
+        answered_ok(post("d1.level", SCADA_OP_SELECT, WRITTEN), second));
+    const std::int64_t past_ns = monotonic_now_ns() + PAST_THE_TIMEOUT_NS;
+    ASSERT_TRUE(sim_says([past_ns](std::string_view out) {
+        return a_request_at_or_after(out, past_ns);
+    })) << sim_out();
+    EXPECT_TRUE(ended(post("d1.level", SCADA_OP_OPERATE, WRITTEN,
+                           SCADA_SOURCE_OPERATOR, second),
+                      SCADA_RESULT_REJECTED, NOT_SELECTED));
+    EXPECT_TRUE(logged(R"(MESSAGE_ID="driver-selection-ended" OUTPUT="out1" )"
+                       R"(REASON="timeout")"));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 0U) << sim_out();
+}
+
+// Test 26 with the rule annex A and CS A.5 state for a mask command: reset,
+// a single command on a bool point of holding 7 whose write is `{ mask:
+// 0x0010 }`, writes the mask alone. The simulator holds 0xFF00 in the
+// register; after the DIRECT, raw7 (the same register as a whole word)
+// reads exactly 0x0010: the other bits were not kept, as a read-modify-
+// write would keep them.
+TEST_F(ModbusCommands, AMaskCommandWritesExactlyItsMask) {
+    constexpr std::int64_t MASK = 0x0010;
+    ASSERT_TRUE(start_writing(
+        {},
+        {.map = "set gw 1 holding 7 65280\n",
+         .points = "          - { name: reset, access: rw, storage: volatile, "
+                   "address: { table: holding, register: 7, type: bool, "
+                   "write: { mask: 0x0010 } } }\n"
+                   "          - { name: raw7, address: { table: holding, "
+                   "register: 7, type: uint16 } }\n",
+         .outputs = "  - { name: out3, area: a, safe_state: hold, kind: "
+                    "single, target: d1.reset, no_feedback: true }\n",
+         .tags = {"d1.raw7"},
+         .bool_tags = {"d1.reset"}}));
+    EXPECT_TRUE(reads("d1.raw7", 0xFF00));
+    std::uint64_t answered = 0;
+    EXPECT_TRUE(answered_ok(
+        post_as("d1.reset", SCADA_OP_DIRECT, 1, {.type = SCADA_TYPE_BOOL}),
+        answered));
+    EXPECT_TRUE(reads("d1.raw7", MASK));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }
 
 }  // namespace
