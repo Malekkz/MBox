@@ -715,6 +715,18 @@ private:
     // its own back-off when it failed `demote_after` times in a row while
     // its device answered other requests in between (G8).
     void rest_if_dead_block(const Choice& choice) noexcept;
+    // `choice` failed and the failure count of its unit, `counted_before`
+    // before, rose: the request is failing (D-283).
+    void mark_failing(const Choice& choice,
+                      std::uint32_t counted_before) noexcept;
+    // Whether `order`'s own point is failing (D-283, DI 8.13.4): its
+    // feedback point, else its written point, COMM_FAIL; or, for a point
+    // never read, its unit's failure count above 0. COMM_FAIL on the
+    // device's other points does not hold it.
+    [[nodiscard]] bool order_target_failing(
+        const EngineOrder& order) const noexcept;
+    // Marks each queued order held or not before the scheduler chooses.
+    void hold_failing_orders() noexcept;
 
     // A busy part cut the chain of `device`: only the COMM_FAIL samples of
     // its failed parts are kept, and written at once unless `more` parts

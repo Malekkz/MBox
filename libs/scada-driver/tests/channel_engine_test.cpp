@@ -1796,6 +1796,52 @@ TEST(ChannelEngine, AUnitSlowerThanTheProbeWindowIsStillRecovered) {
               DeviceStatus::RUNNING);
 }
 
+// What `slow_unit_among_failing` ends with: unit 2's state, and whether
+// units 3 to 5 were still failing (3b).
+struct AmongFailing {
+    DeviceStatus state = DeviceStatus::DISABLED;
+    bool others_failing = false;
+};
+
+// The run of `slow_unit_after_its_return` on `transport` with units 3 to 5
+// silent from 5 s on too and never demoted.
+AmongFailing slow_unit_among_failing(TransportKind transport) {
+    CompiledChannel channel = channel_of(5, FailureRules{}, transport);
+    channel.connection.lost_after_timeouts = 100;
+    for (std::uint32_t device = 2; device < 5; ++device) {
+        channel.devices[device].failure.demote_after = 255;
+    }
+    Rig rig(std::move(channel), 5);
+    rig.transport.latency(2, 300 * MILLISECOND);
+    rig.run_until(5 * SECOND);
+    for (std::uint8_t unit = 2; unit <= 5; ++unit) {
+        rig.bus.fault(unit, Fault::SILENT);
+    }
+    rig.run_until(60 * SECOND);
+    EXPECT_EQ(rig.state(1), DeviceStatus::DEMOTED);
+    rig.bus.fault(2, Fault::NONE);
+    rig.run_until(400 * SECOND);
+    AmongFailing out{.state = rig.state(1), .others_failing = true};
+    for (std::uint32_t device = 2; device < 5; ++device) {
+        out.others_failing =
+            out.others_failing && rig.engine.scheduler().failing(device, 0);
+    }
+    return out;
+}
+
+TEST(ChannelEngine, AUnitSlowerThanTheProbeWindowIsRecoveredAmongFailingUnits) {
+    // PR 137's defect 1 under D-283 (#147): the run above with units 3 to 5
+    // silent from 5 s on too and never demoted, so that their failing
+    // requests wait in 3b all along. The floor probe goes ahead of 3b, waits
+    // its whole time-out and finds unit 2.
+    for (const TransportKind transport :
+         {TransportKind::SERIAL, TransportKind::TCP}) {
+        const AmongFailing run = slow_unit_among_failing(transport);
+        EXPECT_EQ(run.state, DeviceStatus::RUNNING);
+        EXPECT_TRUE(run.others_failing);
+    }
+}
+
 // --- The C++ delta check: H1 to H7 ------------------------------------------
 
 // A device with a chain: a value at 0 read with its companion at 100 (and

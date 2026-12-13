@@ -294,6 +294,25 @@ Scheduler::Scheduler(const CompiledChannel& channel,
         pacing.min_write_interval_ns = std::max(
             pacing.min_write_interval_ns, device.pacing.min_write_interval_ns);
     }
+    // The 3b queue's links, one per planned request (D-283).
+    std::uint32_t total = 0;
+    request_base_.reserve(channel.devices.size());
+    for (std::size_t index = 0; index < channel.devices.size(); ++index) {
+        const std::size_t requests =
+            channel.devices[index].plan.requests.size();
+        request_base_.push_back(total);
+        devices_[index].failing.assign(requests, 0);
+        devices_[index].queued.assign(requests, 0);
+        total += static_cast<std::uint32_t>(requests);
+    }
+    queue_device_.resize(total);
+    queue_next_.assign(total, NOBODY);
+    queue_prev_.assign(total, NOBODY);
+    for (std::size_t index = 0; index < channel.devices.size(); ++index) {
+        std::fill_n(queue_device_.begin() + request_base_[index],
+                    channel.devices[index].plan.requests.size(),
+                    static_cast<std::uint32_t>(index));
+    }
 }
 
 void Scheduler::take_over(const Scheduler& old,
@@ -362,6 +381,9 @@ void Scheduler::take_device(std::size_t index, const DeviceRun& before,
         run.split = before.split;
         run.absent = before.absent;
         run.resting = before.resting;
+        // Its requests stay failing with an unchanged plan; their places in
+        // 3b come again from their cycles (DI 3.2, 12; D-283).
+        run.failing = before.failing;
     }
     for (std::size_t group = 0;
          group < run.groups.size() && group < group_from.size(); ++group) {
@@ -730,6 +752,22 @@ bool Scheduler::choose_exclusive_step(std::int64_t now_ns, Choice& out,
     return false;
 }
 
+void Scheduler::start_order(std::size_t index, std::int64_t now_ns,
+                            Choice& out) noexcept {
+    const OrderTicket order = orders_[index];
+    DeviceRun& run = devices_[order.device];
+    orders_.erase(orders_.begin() + static_cast<std::ptrdiff_t>(index));
+    // A sequence of several steps holds its unit (6.6, D1); a one-step
+    // order ends with its step.
+    run.order = order;
+    run.order.exclusive = order.exclusive ||
+                          order.kind == OrderKind::SELECT_OPERATE ||
+                          order.kind == OrderKind::WRITE_LIST;
+    run.order_active = true;
+    run.order_step = 0;
+    out = take_order_step(order.device, now_ns);
+}
+
 bool Scheduler::choose_order(std::int64_t now_ns, Choice& out,
                              std::int64_t& wake) noexcept {
     for (std::uint32_t device = 0; device < devices_.size(); ++device) {
@@ -743,25 +781,293 @@ bool Scheduler::choose_order(std::int64_t now_ns, Choice& out,
         if (run.order_blocked) {
             continue;
         }
+        if (order.held) {
+            // Its turn is at the head of 3b (D-283) for at most
+            // `held_wait_ns`, then step 2 again, so that a stream of orders
+            // to failing targets keeps the bound of DI 8.13.4 and does not
+            // fill the order queue; the device's later orders wait behind
+            // it.
+            const std::int64_t until =
+                later(order.held_since_ns, held_wait_ns(order));
+            if (now_ns < until) {
+                wake = std::min(wake, until);
+                run.order_blocked = true;
+                continue;
+            }
+        }
         const std::int64_t from = step_allowed_from(order, 0);
         if (from > now_ns) {
             wake = std::min(wake, from);
             run.order_blocked = true;
             continue;
         }
-        orders_.erase(orders_.begin() + static_cast<std::ptrdiff_t>(index));
-        // A sequence of several steps holds its unit (6.6, D1); a one-step
-        // order ends with its step.
-        run.order = order;
-        run.order.exclusive = order.exclusive ||
-                              order.kind == OrderKind::SELECT_OPERATE ||
-                              order.kind == OrderKind::WRITE_LIST;
-        run.order_active = true;
-        run.order_step = 0;
-        out = take_order_step(order.device, now_ns);
+        start_order(index, now_ns, out);
         return true;
     }
     return false;
+}
+
+std::size_t Scheduler::held_order(std::int64_t now_ns,
+                                  std::int64_t& wake) const noexcept {
+    for (std::size_t index = 0; index < orders_.size(); ++index) {
+        const OrderTicket& order = orders_[index];
+        if (!order.held) {
+            continue;
+        }
+        const DeviceRun& run = devices_[order.device];
+        if (run.order_active || unit_exclusive(order.device)) {
+            continue;
+        }
+        // An earlier order of the same device goes first (arrival order).
+        const bool earlier =
+            std::any_of(orders_.begin(),
+                        orders_.begin() + static_cast<std::ptrdiff_t>(index),
+                        [&order](const OrderTicket& other) {
+                            return other.device == order.device;
+                        });
+        if (earlier) {
+            continue;
+        }
+        const std::int64_t from = step_allowed_from(order, 0);
+        if (from > now_ns) {
+            wake = std::min(wake, from);
+            continue;
+        }
+        return index;
+    }
+    return orders_.size();
+}
+
+void Scheduler::note_failing_taken(std::int64_t now_ns, std::int64_t timeout_ns,
+                                   bool sent_before, std::int64_t sent_ns,
+                                   std::int64_t previous_timeout_ns) noexcept {
+    undo_.failing_taken = true;
+    undo_.failing_sent = sent_before;
+    undo_.failing_sent_ns = sent_ns;
+    undo_.failing_timeout_ns = previous_timeout_ns;
+    failing_sent_ = true;
+    failing_sent_ns_ = now_ns;
+    failing_timeout_ns_ = timeout_ns;
+}
+
+void Scheduler::set_order_held(std::uint64_t order_id, bool held,
+                               std::int64_t now_ns) noexcept {
+    for (OrderTicket& order : orders_) {
+        if (order.id == order_id) {
+            if (held && !order.held) {
+                order.held_since_ns = now_ns;
+            }
+            order.held = held;
+            return;
+        }
+    }
+}
+
+std::int64_t Scheduler::held_wait_ns(const OrderTicket& order) const noexcept {
+    std::int64_t largest = channel_->devices[order.device].failure.timeout_ns;
+    for (std::uint32_t index = queue_head_; index != NOBODY;
+         index = queue_next_[index]) {
+        largest = std::max(
+            largest,
+            channel_->devices[queue_device_[index]].failure.timeout_ns);
+    }
+    constexpr std::int64_t MOST = NEVER / (2 * FAILING_SHARE);
+    const std::int64_t share =
+        largest > MOST ? NEVER / 2 : largest * FAILING_SHARE;
+    return later(share,
+                 channel_->devices[order.device].failure.write_timeout_ns);
+}
+
+void Scheduler::enqueue_failing(std::uint32_t device, std::uint32_t request,
+                                bool at_head) noexcept {
+    DeviceRun& run = devices_[device];
+    if (run.queued[request] != 0) {
+        return;  // one place per request: a cycle that comes again waits
+    }
+    run.queued[request] = 1;
+    const std::uint32_t index = queue_index(device, request);
+    if (queue_head_ == NOBODY) {
+        queue_head_ = index;
+        queue_tail_ = index;
+        queue_next_[index] = NOBODY;
+        queue_prev_[index] = NOBODY;
+    } else if (at_head) {
+        queue_prev_[queue_head_] = index;
+        queue_next_[index] = queue_head_;
+        queue_prev_[index] = NOBODY;
+        queue_head_ = index;
+    } else {
+        queue_next_[queue_tail_] = index;
+        queue_prev_[index] = queue_tail_;
+        queue_next_[index] = NOBODY;
+        queue_tail_ = index;
+    }
+}
+
+void Scheduler::dequeue_failing(std::uint32_t device,
+                                std::uint32_t request) noexcept {
+    DeviceRun& run = devices_[device];
+    if (run.queued[request] == 0) {
+        return;
+    }
+    run.queued[request] = 0;
+    const std::uint32_t index = queue_index(device, request);
+    const std::uint32_t next = queue_next_[index];
+    const std::uint32_t prev = queue_prev_[index];
+    if (prev == NOBODY) {
+        queue_head_ = next;
+    } else {
+        queue_next_[prev] = next;
+    }
+    if (next == NOBODY) {
+        queue_tail_ = prev;
+    } else {
+        queue_prev_[next] = prev;
+    }
+    queue_next_[index] = NOBODY;
+    queue_prev_[index] = NOBODY;
+}
+
+void Scheduler::dequeue_device(std::uint32_t device) noexcept {
+    for (std::uint32_t request = 0; request < devices_[device].queued.size();
+         ++request) {
+        dequeue_failing(device, request);
+    }
+}
+
+bool Scheduler::pass_over_failing(std::uint32_t device) noexcept {
+    DeviceRun& run = devices_[device];
+    if (run.chain) {
+        return false;  // a chain in progress goes on whole, failing parts too
+    }
+    const ReadPlan& plan = channel_->devices[device].plan;
+    bool passed = false;
+    for (std::uint32_t group = 0; group < run.groups.size(); ++group) {
+        std::uint32_t request = 0;
+        while (peek(device, group, request) && run.failing[request] != 0 &&
+               !plan.requests[request].chained) {
+            enqueue_failing(device, request);
+            advance(device, group);
+            passed = true;
+        }
+    }
+    return passed;
+}
+
+void Scheduler::start_due_passing_over(std::int64_t now_ns) noexcept {
+    const auto pass_over_all = [this]() noexcept {
+        bool passed = false;
+        for (std::uint32_t device = 0; device < devices_.size(); ++device) {
+            if (polls_allowed(device)) {
+                passed = pass_over_failing(device) || passed;
+            }
+        }
+        return passed;
+    };
+    start_due(now_ns);
+    if (!pass_over_all()) {
+        return;
+    }
+    // A cycle ended by passing over: its group's next cycle starts now when
+    // due, and its failing head is passed over in turn. One round more is
+    // enough: a cycle started now and ended by passing over is due a period
+    // on.
+    start_due(now_ns);
+    pass_over_all();
+}
+
+bool Scheduler::share_open(std::uint32_t device,
+                           std::int64_t now_ns) const noexcept {
+    if (!failing_sent_) {
+        return true;
+    }
+    const std::int64_t timeout = channel_->devices[device].failure.timeout_ns;
+    constexpr std::int64_t MOST = NEVER / FAILING_SHARE;
+    const std::int64_t credit =
+        timeout > MOST ? NEVER : timeout * FAILING_SHARE;
+    return now_ns >=
+           later(later(failing_sent_ns_, failing_timeout_ns_), credit);
+}
+
+bool Scheduler::choose_failing(std::int64_t now_ns, bool answering, Choice& out,
+                               std::int64_t& wake) noexcept {
+    const bool sent_before = failing_sent_;
+    const std::int64_t sent_ns = failing_sent_ns_;
+    const std::int64_t previous_ns = failing_timeout_ns_;
+    // An order to a failing target first, at the head of 3b (D-283).
+    const std::size_t held = held_order(now_ns, wake);
+    if (held < orders_.size()) {
+        const std::uint32_t device = orders_[held].device;
+        if (answering && !share_open(device, now_ns)) {
+            return false;
+        }
+        start_order(held, now_ns, out);
+        note_failing_taken(now_ns,
+                           channel_->devices[device].failure.write_timeout_ns,
+                           sent_before, sent_ns, previous_ns);
+        return true;
+    }
+    for (std::uint32_t index = queue_head_; index != NOBODY;
+         index = queue_next_[index]) {
+        const std::uint32_t device = queue_device_[index];
+        const std::uint32_t request = index - request_base_[device];
+        DeviceRun& run = devices_[device];
+        // Its device's own retry of another request, or a chain on its
+        // unit, goes first; the unit's other orders and chains too.
+        if (!polls_allowed(device) || run.chain ||
+            (run.retry && run.retry_request != request)) {
+            continue;
+        }
+        const std::int64_t from = allowed_from(device, false);
+        if (from > now_ns) {
+            wake = std::min(wake, from);
+            continue;
+        }
+        // The oldest that may go: the share decides whether it goes ahead
+        // of an answering request. No wait for the share: when nothing
+        // answering can go, it goes at once.
+        if (answering && !share_open(device, now_ns)) {
+            return false;
+        }
+        const std::uint32_t group =
+            channel_->devices[device].plan.requests[request].poll_group;
+        if (run.retry) {
+            out = take_retry(device, now_ns);
+        } else {
+            out = Choice{.kind = Choice::Kind::POLL,
+                         .device = device,
+                         .request = request};
+            save_undo(out, group);
+            record(device, false, now_ns);
+            run.groups[group].last_sent_ns = now_ns;
+        }
+        dequeue_failing(device, request);
+        note_failing_taken(now_ns, channel_->devices[device].failure.timeout_ns,
+                           sent_before, sent_ns, previous_ns);
+        return true;
+    }
+    return false;
+}
+
+void Scheduler::set_failing(std::uint32_t device, std::uint32_t request,
+                            bool failing) noexcept {
+    if (device >= devices_.size() ||
+        request >= devices_[device].failing.size()) {
+        return;
+    }
+    devices_[device].failing[request] = failing ? 1 : 0;
+    if (!failing) {
+        dequeue_failing(device, request);
+    }
+}
+
+void Scheduler::clear_failing(std::uint32_t device) noexcept {
+    if (device >= devices_.size()) {
+        return;
+    }
+    dequeue_device(device);
+    std::fill(devices_[device].failing.begin(), devices_[device].failing.end(),
+              0);
 }
 
 bool Scheduler::polls_allowed(std::uint32_t device) const noexcept {
@@ -848,7 +1154,12 @@ bool Scheduler::choose_poll(std::int64_t now_ns, Choice& out,
         if (!polls_allowed(device)) {
             continue;
         }
-        if (!run.retry) {
+        // 3a: the answering requests in the contract's order. A failing
+        // request at the head of a cycle waits in 3b and the cycle goes on
+        // (D-283); so does a failing request's retry, and meanwhile its
+        // device's other requests go (defect 4 of PR 137); passed over in
+        // `start_due_passing_over`.
+        if (!run.retry || run.queued[run.retry_request] != 0) {
             consider_groups(device, now_ns, wake, best_key, best, found);
             continue;
         }
@@ -862,6 +1173,11 @@ bool Scheduler::choose_poll(std::int64_t now_ns, Choice& out,
                                         .poll_group;
         consider(PollPick{.device = device, .group = group, .retry = true},
                  best_key, best, found);
+    }
+    // 3b: a failing request, when nothing answering can go or when the
+    // share lets it go first.
+    if (choose_failing(now_ns, found, out, wake)) {
+        return true;
     }
     if (!found) {
         return false;
@@ -1114,8 +1430,8 @@ bool Scheduler::drop_identity_chains(std::uint32_t device,
 }
 
 bool Scheduler::due_work_pending() const noexcept {
-    if (!orders_.empty()) {
-        return true;
+    if (!orders_.empty() || queue_head_ != NOBODY) {
+        return true;  // a failing request in 3b is due work (D-283)
     }
     for (std::uint32_t device = 0; device < devices_.size(); ++device) {
         const DeviceRun& run = devices_[device];
@@ -1368,7 +1684,7 @@ bool Scheduler::start_probe_cycle(std::uint32_t device, std::int64_t now_ns,
 
 Choice Scheduler::take(std::int64_t now_ns) noexcept {
     undo_.valid = false;
-    start_due(now_ns);
+    start_due_passing_over(now_ns);
     std::int64_t wake = NEVER;
     Choice out;
     // 1. The next step of an exclusive order in progress; 2. orders;
@@ -1408,6 +1724,16 @@ std::optional<std::uint64_t> Scheduler::not_sent() noexcept {
     undo_.valid = false;
     const Choice& choice = undo_.choice;
     DeviceRun& run = devices_[choice.device];
+    if (undo_.failing_taken) {
+        // Back at the head of 3b, and the share as it was (D-283). An order
+        // ends below, its outcome the worker's.
+        if (choice.kind != Choice::Kind::ORDER) {
+            enqueue_failing(choice.device, choice.request, true);
+        }
+        failing_sent_ = undo_.failing_sent;
+        failing_sent_ns_ = undo_.failing_sent_ns;
+        failing_timeout_ns_ = undo_.failing_timeout_ns;
+    }
     const std::uint32_t holder = units_[run.unit].holder;
     units_[run.unit] = undo_.unit;
     units_[run.unit].holder = holder;
@@ -1562,6 +1888,9 @@ std::size_t Scheduler::reconnect(std::span<std::uint64_t> ended) noexcept {
             end_order(device);
         }
         run.retry = false;
+        // Its failing requests stay failing; their places in 3b come again
+        // from their cycles (7.3: the failure counts are kept).
+        dequeue_device(device);
         for (GroupState& state : run.groups) {
             state.next_split = 0;
         }
@@ -1588,6 +1917,9 @@ void Scheduler::set_mode(std::uint32_t device, DeviceMode mode) noexcept {
     DeviceRun& run = devices_[device];
     const DeviceMode before = run.mode;
     drop_chain(device);
+    if (mode != DeviceMode::ALL) {
+        dequeue_device(device);  // not polled: nothing of it in 3b
+    }
     run.mode = mode;
     run.retry = false;
     run.identity_cycle = false;
@@ -1684,6 +2016,14 @@ void Scheduler::retry(std::uint32_t device, std::uint32_t request,
     devices_[device].retry = true;
     devices_[device].retry_request = request;
     devices_[device].retry_due_ns = now_ns;
+    // A retry of a failing request is failing: its turn is in 3b, behind
+    // the failing requests whose last attempt is older (D-283). A part of
+    // a chain is read on with its chain (6.2 step 3).
+    if (devices_[device].failing[request] != 0 &&
+        !channel_->devices[device].plan.requests[request].chained &&
+        devices_[device].mode == DeviceMode::ALL) {
+        enqueue_failing(device, request);
+    }
     devices_[device].retry_keepalive =
         keepalive && devices_[device].mode == DeviceMode::IDENTITY;
 }

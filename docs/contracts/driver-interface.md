@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.19 |
+| Contract version | 0.20 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -557,7 +557,8 @@ protocol writes (8.5).
 - Several devices share one channel, each with its own timeout, retries,
   demotion state and diagnostics. The worker serialises their requests: a
   timeout of one device delays the others by one request at most (survey
-  D-3).
+  D-3); a request that keeps failing takes at most its share of the line
+  (6.2 step 3b).
 - A lost connection fails every device of the channel at once (7.3).
 - **Ruled by the product owner on 2026-11-23 (X-3).** Main and backup
   connections: a channel owns a list of endpoints, one active (room; phase 2
@@ -901,8 +902,47 @@ At each transaction boundary the worker chooses the next request:
    operate) when its sequence is exclusive (6.6).
 2. A new order (write, select, operate, cancel, `READ_NOW`), in arrival
    order, when the device's write spacing allows (6.4).
-3. The next request of a due poll group, by priority, then by due time,
-   when the device's request spacing allows.
+3. A due poll request, in two classes (ruled by the product owner on
+   2026-12-12, #147; D-283). A planned read request is *failing* once
+   7.4 counts a failure for it, after its retries, until a valid answer
+   to it (busy included) or a probe that its device answers. A retry
+   stays in its request's class. Busy, `NO_VALUE`, `ABSENT`, refusals of
+   service and failures within `startup_grace` never make a request
+   failing; neither does a time-out that loses the connection (7.3).
+   - **3a. Answering requests**: the next request of a due poll group, by
+     priority, then by due time, when the device's request spacing
+     allows. A failing request at the head of its group's cycle is passed
+     over: it waits in 3b, and the device's other requests go on. A chain
+     of companions in progress goes on whole, failing parts included
+     (5.5).
+   - **3b. Failing requests**, round robin, the oldest last attempt
+     first, whatever their group or priority, when the device's request
+     spacing allows; ahead of them, orders to a failing target (8.13.4).
+     One goes when nothing in 3a can be sent, or once `R` times its own
+     timeout has passed since the last failing attempt ended, with `R` =
+     4, a contract constant. While 3a keeps the line busy, the failing
+     requests get at most and at least 1/(1 + `R`) of it, at most one
+     failing attempt in flight.
+
+   Bounds, with `T` the largest timeout of a failing request and `q` the
+   quiet time (7.2; 0 on TCP): an answering request is sent within its due
+   time plus the requests ahead of it in 3a times (1 + 1/`R`), plus `T` and
+   `q`. A failing request is attempted within the sum, over the failing
+   requests, of each one's timeout and `q`, times (1 + `R`), plus the orders
+   and chains ahead of it (about 250 s for 50 failing units of 250 at 38,400
+   bit/s with the defaults). This holds a live unit's request too once all
+   its attempts were lost: a unit losing 20 % of its frames among 50 dead
+   stays COMM_FAIL up to 115 s (101 s before). Until each failing request
+   has had its first counted failure it is in 3a: after a common death of
+   `D` units, a live unit's gap is at most its period plus `D` x (1 +
+   `retries`) x (`timeout` + `q`) x (1 + 1/`R`) (about 189 s for 50 of 250
+   units at 38,400 bit/s with the defaults; 65 s measured, 103 s before),
+   and once they are all failing it is its period plus its share's wait (2.6
+   s measured). The cost: dead units are demoted later (all 50 at 864 s, 467
+   s before); the probe and recovery bounds (7.4) are unchanged (a unit that
+   returns was `RUNNING` 45 s after, 111 s before). A site bounds the first
+   round with `max_age` on every point that matters, a `timeout` near the
+   line's real latency, and fewer units per line.
 4. A keep-alive request (6.5).
 5. A probe of a demoted device, within the probe budget (7.4).
 
@@ -1015,8 +1055,8 @@ Decision D-96. CS 4.11 defines the key; this is the behaviour.
 - CS warns (CW-608) when the requests of a poll group cannot fit its period
   at the channel's bit rate.
 - A read that times out is retried up to `retries` times, within its poll
-  group's turn, unless it touches a `side_effect` range (6.6). A write is
-  never retried (8.9).
+  group's turn (6.2 step 3a), or in 3b when the request is failing, unless
+  it touches a `side_effect` range (6.6). A write is never retried (8.9).
 - The bytes accepted for one answer are bounded by `max_frame_bytes`; more
   bytes close the connection (a TCP channel) or discard input and wait the
   quiet time (a serial channel), and count as `COMM_FAIL`.
@@ -1156,6 +1196,8 @@ were ruled by the product owner on 2026-11-23 (R-15, R-17).
 - What counts: a timeout, a broken answer, a gateway that cannot reach its
   device or whose device did not answer (annex A). What does not: busy, `NO_VALUE`, `ABSENT`, and any
   failure within `startup_grace` after connect or a detected restart.
+  A request whose failure counts is failing (6.2 step 3b) until it
+  answers.
 - Devices that share a unit id (3.4) share one failure count: a dead unit
   costs `demote_after` requests once, not once per slice.
 - A demoted device: tags BAD with COMM_FAIL; no polls; one probe request
@@ -1849,6 +1891,28 @@ exception to "no resend of a write" (8.9), for fail-safe actions only.
   the fail-safe write goes ahead), 10 (the order queue: a fail-safe write
   that finds the queue full is sent at the next interval), and the audit
   record before the action (8.13.5).
+- **Turn on the line** (ruled by the product owner on 2026-12-12, #147;
+  D-283). An order to a failing target, a fail-safe write included, goes
+  at the head of 6.2 step 3b, ahead of the failing polls and under its
+  share, not ahead of every poll (step 2). Its target is failing when the
+  order's own point (the output's feedback point, else its written point;
+  a `READ_NOW`'s point) is COMM_FAIL, or, for a point never read (a `wo`
+  output with no feedback), when its unit's failure count (7.4) is above
+  0. COMM_FAIL on the device's other points does not hold it: a device
+  with only a dead block among answering ones is not held. A held order
+  waits in 3b at most `R` times the largest timeout of a failing request
+  plus its own write timeout (5 s with the defaults), then goes as step 2.
+  This keeps the bound under a stream of orders to failing targets: on a
+  connected line each waits at most that much more than it would as step
+  2, and held orders do not fill the order queue (2.4). The bound does not hold while the
+  connection is closed. A held order whose unit's timeouts close a TCP connection
+  waits through `CONNECTING` under the reconnect and expiry rules, as
+  before this rule: it is sent after the reconnect once its device is
+  `RUNNING`; it ends `REJECTED` `DEVICE_UNAVAILABLE`, unsent, when its turn
+  comes while the device is `INITIALISING` (check 11; D-147), and
+  `REJECTED` `COMM_FAIL` at its expiry when no connection comes (7.3). A
+  fail-safe write that ends so is repeated by the rules below. Orders and
+  fail-safe writes to answering targets keep step 2.
 - **Repeats.** A write not answered OK is sent again after `failsafe_retry`
   (CS, default 5 s); after a timeout the interval doubles, up to 60 s; it
   is sent at once when the device or its connection returns (a probe or a
@@ -2185,7 +2249,8 @@ reference 5.5.
   swaps it as in 3.2. Only the
   compiled objects are swapped. The run-time objects, matched by name, are
   kept: the connection and the worker thread (the tag owner), demotion
-  counts and device states, STALE timers, a counter's previous value,
+  counts and device states, which requests are failing (6.2 step 3b; reset
+  for a device whose plan changed), STALE timers, a counter's previous value,
   `DeviceState` and `ChannelState`, diagnostic counters. The table below
   says what a change resets. A refusal
   leaves the running configuration in force and is logged at ERROR; since
@@ -3044,6 +3109,7 @@ match, so these are no longer differences from the reference in force.
 | 0.17 | 2026-12-08 | Issue #308 (D-271), ruled by the product owner on 2026-12-08 ([#308](https://github.com/Malekkz/MBox/issues/308#issuecomment-7522489381)): a refused region counts as down, and each process publishes its refusal state as a system tag and logs when it rises. 11.1: an 8th process signal, `regions_refused` (UINT64), `refused_now` of TD 2.2, written when it changes and read at every heartbeat. 11.3: the record "regions refused" when it rises. Configuration schemas contract 0.21 generates the tag. **Migration:** a driver of this version refuses a tag set without the tag, as for any missing system tag of 11.1 (D-146). At the first start after the upgrade, `scada-conf --observe` commits the active configuration again with the new tags (CS 0.21, 13 step 3, origin `generated`). The drivers start once its generation change is applied, with no manual step. |
 | 0.18 | 2026-12-09 | The superseding limit (8.13.2, 8.13.3): an accepted request ends control lost and holds it off for the longer of `after` and the owner's `heartbeat_timeout_ms`, or until rule 1 or 2 stops holding; then control lost may start again with no newer accepted request. Before, the hold lasted until rule 1 or 2 stopped holding, so one stale AUTO request from a dead controller held the fail-safe action off indefinitely (the SCADA review of the 287-c2 plan). Ruled by the product owner on 2026-12-09 (#287; D-276). **Migration:** no key, default, code or `config_hash` changes. A local output whose controller stays down after an accepted request goes to its `on_control_loss` action once the hold has passed: at most the owner's heartbeat timeout (500 ms by default for a real-time process) after the request when `after` is shorter. `libscada-driver`'s fail-safe table takes the timeout from the host's `scada_proc_status` read, 3 s when it is not known. No remote output acts on control loss before phase 6. |
 | 0.19 | 2026-12-12 | Ruled by the product owner on 2026-12-12 (#364 part 2; D-278). 2.2: `reason` `REJECTED_MODE` on a read's whole-answer `DEVICE_INVALID` marks an answer that refuses service; only marked answers count toward `REFUSING`; Modbus marks exception 04 only (annex A). 3.5 and 7.4: a full poll period of refusals after `startup_grace` makes a device `REFUSING`; it is probed at `backoff` within the probe budget, as a demoted device; the first answer that is not a refusal recovers it to `INITIALISING` (identity check, `startup_grace`), never straight to `RUNNING`; a demoted device whose probe is refused recovers to `INITIALISING`; a lost connection keeps `REFUSING`. 3.6: a refusal on an identity read is no verdict, no `MISMATCH`. 8.2 check 8 and 8.14: a `READ_NOW` on a refusing device is a probe; every other command to it stays REJECTED `DEVICE_UNAVAILABLE`, and fail-safe writes stay PENDING (8.13). 11.3: the records "device refusing service" (WARNING, `driver-device-refusing`) and "device serving again" (NOTICE, `driver-device-serving`), once per episode as the demoted and recovered pair; a demoted device recovered by a refused probe logs "recovered" only at its first answer that is no refusal, and none if it becomes `REFUSING` first. **Migration:** none: no key, default, code or `config_hash` changes. A protocol that set `reason` on a read's `DEVICE_INVALID` must leave it 0 unless the answer refuses service; no protocol in the tree did. A device that refuses service for a full poll period, which before stayed `RUNNING` with BAD points, is now `REFUSING`, with the same tag qualities, and is probed instead of polled. |
+| 0.20 | 2026-12-12 | Ruled by the product owner on 2026-12-12 (#147; D-283). 6.2 step 3 is split: 3a serves the answering requests in the order before; 3b serves failing requests (whose failure 7.4 counted, after their retries) round robin, oldest last attempt first, with a share of the line of at least and at most 1/(1 + `R`), `R` = 4, a contract constant. A failing request is passed over in its cycle and its device's other requests go on; a retry stays in its request's class (7.1). The bounds of an answering and a failing request, and of the first round after a common death, are stated. 8.13.4: an order to a failing target, fail-safe writes included, goes at the head of 3b, at most 5 s later with the defaults on a connected line; its target is failing when its own point is COMM_FAIL, or, for a point never read, when its unit's count is above 0. 3.4, 7.4, 12: as above. **Migration:** no key, default, code or `config_hash` changes. A dead unit holds at most a fifth of a busy line instead of all of it until it is demoted: a live unit's worst gap after a common death of 50 of 250 units falls from 102.8 s to 65 s, and to 2.6 s once their requests are failing; dead units are demoted later (864 s, 467 s before); a returned unit is `RUNNING` 45 s after its return (111 s before). A live unit with all the attempts of one poll lost waits its turn among the failing requests (20 % frame loss among 50 dead: COMM_FAIL up to 115 s, 101 s before). An order to a failing target waits up to 5 s more on a connected line, then goes as step 2; across a closed TCP connection it waits under the reconnect and expiry rules as before. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |

@@ -11,9 +11,11 @@
 #include "loopback.h"
 #include "scada/common/realtime.h"
 #include "scada/driver/channel_engine.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/plan.h"
+#include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 #include "sim_transport.h"
 #include "test_protocol.h"
@@ -87,6 +89,10 @@ struct Figures {
     std::int64_t live_gap_ns = 0;       // worst live gap after that
     std::int64_t demoted_gap_ns = 0;    // worst live gap once all are DEMOTED
     std::int64_t bad_ns = -1;  // death to COMM_FAIL, the slowest dead unit
+    // Every dead unit's request failing or DEMOTED (D-283), and the worst
+    // live gap from then until all are DEMOTED.
+    std::int64_t all_failing_ns = -1;
+    std::int64_t failing_gap_ns = 0;
     std::vector<double> dead_share;  // per minute: the line held by the dead
 };
 
@@ -97,6 +103,20 @@ std::vector<bool> every_fifth(std::uint8_t units) {
         dead[unit] = true;
     }
     return dead;
+}
+
+// Whether every dead unit's request is failing (3b, D-283) or its device
+// DEMOTED.
+bool all_failing(const Line& line, const std::vector<bool>& dead) {
+    for (std::size_t unit = 1; unit < dead.size(); ++unit) {
+        const auto device = static_cast<std::uint32_t>(unit - 1);
+        if (dead[unit] &&
+            line.engine.failures().state(device) != DeviceStatus::DEMOTED &&
+            !line.engine.scheduler().failing(device, 0)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // The dead units are all DEMOTED.
@@ -160,6 +180,10 @@ void run(Line& line, const std::vector<bool>& dead, std::uint8_t back,
         if (out.bad_ns < 0 && now > times.death_ns && all_bad(line, dead)) {
             out.bad_ns = line.clock.monotonic_ns() - died_ns;
         }
+        if (out.all_failing_ns < 0 && now > times.death_ns && now < back_ns &&
+            all_failing(line, dead)) {
+            out.all_failing_ns = line.clock.monotonic_ns();
+        }
         if (out.all_demoted_ns < 0 && now < back_ns &&
             all_demoted(line, dead)) {
             out.all_demoted_ns = line.clock.monotonic_ns();
@@ -201,6 +225,10 @@ void analyse(const Line& line, const std::vector<bool>& dead, std::uint8_t back,
         }
         // A gap belongs to the window its end falls in.
         const std::int64_t gap = request.time_ns - previous;
+        if (out.all_failing_ns > 0 && previous >= out.all_failing_ns &&
+            (out.all_demoted_ns < 0 || request.time_ns <= out.all_demoted_ns)) {
+            out.failing_gap_ns = std::max(out.failing_gap_ns, gap);
+        }
         if (out.all_demoted_ns > 0 && previous >= out.all_demoted_ns) {
             out.demoted_gap_ns = std::max(out.demoted_gap_ns, gap);
         }
@@ -237,11 +265,13 @@ void print(const char* name, const Figures& figures) {
         "{}: all dead COMM_FAIL {:.0f} s after their death, DEMOTED at "
         "{:.0f} s; the returned unit RUNNING {:.0f} s after its return; worst "
         "live gap {:.3f} s from 10 s to 2 min, {:.3f} s in the 2 min after "
-        "the death, {:.3f} s after, {:.3f} s once all are DEMOTED\n",
+        "the death, {:.3f} s after, {:.3f} s once all are DEMOTED; every dead "
+        "request failing at {:.0f} s, then a worst live gap of {:.3f} s\n",
         name, seconds(figures.bad_ns), seconds(figures.all_demoted_ns),
         seconds(figures.back_running_ns), seconds(figures.start_gap_ns),
         seconds(figures.death_gap_ns), seconds(figures.live_gap_ns),
-        seconds(figures.demoted_gap_ns));
+        seconds(figures.demoted_gap_ns), seconds(figures.all_failing_ns),
+        seconds(figures.failing_gap_ns));
     for (std::size_t minute = 0; minute < figures.dead_share.size();
          minute += 5) {
         std::cout << std::format(
@@ -253,60 +283,66 @@ void print(const char* name, const Figures& figures) {
 
 TEST(LinePerf, FiftyDeadAmongTwoHundredFiftyUnits) {
     // 250 units at 38,400 bit/s, every fifth dead; unit 5 returns at 30 min.
-    // In the contract's order the dead take their turns like any due
-    // request until they are demoted: a known limit (D-138, #147). Measured
-    // by the simulated clock: COMM_FAIL by 55 s (J2), all DEMOTED at 467 s,
-    // a worst live gap of 102.8 s, 2.03 s once all are DEMOTED (floor probes
-    // one in 11 probe time-outs, N1), the returned unit RUNNING 111 s after
-    // its return.
+    // Answering requests first, failing ones in a share of 1/(1 + R) (DI
+    // 6.2 step 3, D-283). Measured by the simulated clock: COMM_FAIL by
+    // 55 s (J2); a worst live gap of 65.0 s until every dead request is
+    // failing (at 168 s), 2.60 s after; all DEMOTED at 864 s, 2.03 s once
+    // they are; the returned unit RUNNING 45 s after its return. In the
+    // order before D-283: 102.8 s, DEMOTED at 467 s, returned in 111 s.
     const Figures figures = measure(250, 38'400);
     print("250 units, 50 dead", figures);
     EXPECT_GT(figures.bad_ns, 0);
     EXPECT_LE(figures.bad_ns, 60 * SECOND);
+    EXPECT_LE(figures.start_gap_ns, 70 * SECOND);
+    EXPECT_GT(figures.all_failing_ns, 0);
+    EXPECT_LE(figures.all_failing_ns, 180 * SECOND);
+    EXPECT_LE(figures.failing_gap_ns, 2800 * MILLISECOND);
     EXPECT_GT(figures.all_demoted_ns, 0);
-    EXPECT_LE(figures.all_demoted_ns, 10 * MINUTE);
-    EXPECT_LE(figures.start_gap_ns, 110 * SECOND);
-    EXPECT_LE(figures.live_gap_ns, 110 * SECOND);
+    EXPECT_LE(figures.all_demoted_ns, 930 * SECOND);
+    EXPECT_LE(figures.live_gap_ns, 52 * SECOND);
     EXPECT_LE(figures.demoted_gap_ns, 2 * SECOND + 100 * MILLISECOND);
     EXPECT_GE(figures.back_running_ns, 0);
-    EXPECT_LE(figures.back_running_ns, 5 * MINUTE + 30 * SECOND);
+    EXPECT_LE(figures.back_running_ns, 50 * SECOND);
 }
 
 TEST(LinePerf, FiftyOfTwoHundredFiftyUnitsDieTogether) {
     // J2, J4: the same line, all 250 answering until 2 min; then every
     // fifth dies. Each dead unit is COMM_FAIL one period after its own first
-    // time-out (J2); the dead hold the line until they are demoted, the
-    // known limit (measured: COMM_FAIL by 55 s after the death, all DEMOTED
-    // at 587 s, a worst live gap of 102.8 s after the death, 1.0 s before,
-    // 2.03 s once all are DEMOTED).
+    // time-out (J2). Measured (D-283): COMM_FAIL by 55 s after the death; a
+    // worst live gap of 1.0 s before it, 65.0 s after it until every dead
+    // request is failing (at 288 s), 2.60 s then; all DEMOTED at 984 s,
+    // 2.03 s once they are. Before D-283: 102.8 s, DEMOTED at 587 s.
     const Figures figures = measure(250, 38'400, 2 * MINUTE);
     print("250 units, 50 die together at 2 min", figures);
     EXPECT_GT(figures.bad_ns, 0);
     EXPECT_LE(figures.bad_ns, 60 * SECOND);
     EXPECT_LE(figures.start_gap_ns, 1 * SECOND + 100 * MILLISECOND);
-    EXPECT_LE(figures.death_gap_ns, 110 * SECOND);
-    EXPECT_LE(figures.live_gap_ns, 110 * SECOND);
+    EXPECT_LE(figures.death_gap_ns, 70 * SECOND);
+    EXPECT_GT(figures.all_failing_ns, 0);
+    EXPECT_LE(figures.all_failing_ns, 310 * SECOND);
+    EXPECT_LE(figures.failing_gap_ns, 2800 * MILLISECOND);
+    EXPECT_LE(figures.all_demoted_ns, 1060 * SECOND);
+    EXPECT_LE(figures.live_gap_ns, 52 * SECOND);
     EXPECT_LE(figures.demoted_gap_ns, 2 * SECOND + 100 * MILLISECOND);
 }
 
 TEST(LinePerf, FiftyDeadOfAFasterGroupAmongTwoHundredFiftyUnits) {
     // The first case with the dead units in the 200 ms group, of a higher
-    // priority than the live ones' 1 s group: by priority the dead go first
-    // until they are demoted, and after it their floor probes go one in 11
-    // probe time-outs (N1; before, they took the live units' turns as due
-    // polls of the faster group: 52.1 s). Measured: COMM_FAIL by 54 s, all
-    // DEMOTED at 463 s, a worst live gap of 2.03 s, the returned unit
-    // RUNNING 107 s after its return.
+    // priority than the live ones' 1 s group. A failing request goes by its
+    // share, whatever its priority (D-283; PR 137's defect 3). Measured:
+    // COMM_FAIL by 54 s, a worst live gap of 2.60 s, every dead request
+    // failing at 167 s, all DEMOTED at 862 s, the returned unit RUNNING 43 s
+    // after its return. Before D-283: DEMOTED at 463 s, returned in 107 s.
     const Figures figures = measure(250, 38'400, 0, FAST);
     print("250 units, 50 dead in the 200 ms group", figures);
     EXPECT_GT(figures.bad_ns, 0);
     EXPECT_LE(figures.bad_ns, 60 * SECOND);
     EXPECT_GT(figures.all_demoted_ns, 0);
-    EXPECT_LE(figures.all_demoted_ns, 10 * MINUTE);
-    EXPECT_LE(figures.live_gap_ns, 2 * SECOND + 100 * MILLISECOND);
+    EXPECT_LE(figures.all_demoted_ns, 930 * SECOND);
+    EXPECT_LE(figures.live_gap_ns, 2800 * MILLISECOND);
     EXPECT_LE(figures.demoted_gap_ns, 2 * SECOND + 100 * MILLISECOND);
     EXPECT_GE(figures.back_running_ns, 0);
-    EXPECT_LE(figures.back_running_ns, 5 * MINUTE + 30 * SECOND);
+    EXPECT_LE(figures.back_running_ns, 50 * SECOND);
 }
 
 TEST(LinePerf, FiveDeadAmongTwentyFiveUnits) {
@@ -314,37 +350,41 @@ TEST(LinePerf, FiveDeadAmongTwentyFiveUnits) {
     // unit 5 returns at 30 min. Probes go in the windows before the next
     // due poll, their time-out ended there (G7); a windowed probe that gets
     // no answer is no failure, so each back-off ends with a floor probe of
-    // the whole 1 s, which holds one poll at most (J1). Until the dead are
-    // demoted they take their turns like any due request (measured: a live
-    // gap of 10.3 s at the start, 1.90 s once all are DEMOTED).
+    // the whole 1 s, which holds one poll at most (J1). Measured (D-283): a
+    // live gap of 7.24 s at the start, 1.08 s once every dead request is
+    // failing (at 17 s), 1.81 s once all are DEMOTED (at 48 s); the returned
+    // unit RUNNING 177 s after its return.
     const Figures figures = measure(25, 19'200);
     print("25 units, 5 dead", figures);
-    EXPECT_LE(figures.start_gap_ns, 12 * SECOND);
+    EXPECT_LE(figures.start_gap_ns, 8 * SECOND);
     EXPECT_GT(figures.all_demoted_ns, 0);
-    EXPECT_LE(figures.all_demoted_ns, 4 * MINUTE);
+    EXPECT_LE(figures.all_demoted_ns, 52 * SECOND);
     EXPECT_LE(figures.bad_ns, 10 * SECOND);
     EXPECT_LE(figures.live_gap_ns, 2 * SECOND + 50 * MILLISECOND);
     EXPECT_GE(figures.back_running_ns, 0);
-    EXPECT_LE(figures.back_running_ns, 5 * MINUTE + 30 * SECOND);
+    EXPECT_LE(figures.back_running_ns, 190 * SECOND);
 }
 
 TEST(LinePerf, FiftyDeadOnASaturatedLine) {
     // The first case at 19,200 bit/s, where the live units need more than
-    // their 1 s period: the dead take their turns as on the faster line
-    // (measured: COMM_FAIL by 55 s, all DEMOTED at 469 s, a worst live gap
-    // of 103.1 s, 2.03 s once all are DEMOTED, the returned unit RUNNING
-    // 112 s after its return). One of the lines #147's
-    // share is measured on.
+    // their 1 s period. Measured (D-283): COMM_FAIL by 55 s, a worst live
+    // gap of 65.2 s until every dead request is failing (at 169 s), 2.62 s
+    // after; all DEMOTED at 883 s, 2.03 s once they are; the returned unit
+    // RUNNING 255 s after its return. Before D-283: 103.1 s, DEMOTED at
+    // 469 s, returned in 112 s.
     const Figures figures = measure(250, 19'200);
     print("250 units at 19,200 bit/s, 50 dead", figures);
     EXPECT_GT(figures.bad_ns, 0);
     EXPECT_LE(figures.bad_ns, 60 * SECOND);
     EXPECT_GT(figures.all_demoted_ns, 0);
-    EXPECT_LE(figures.all_demoted_ns, 500 * SECOND);
-    EXPECT_LE(figures.start_gap_ns, 110 * SECOND);
+    EXPECT_LE(figures.all_demoted_ns, 950 * SECOND);
+    EXPECT_LE(figures.start_gap_ns, 70 * SECOND);
+    EXPECT_GT(figures.all_failing_ns, 0);
+    EXPECT_LE(figures.all_failing_ns, 180 * SECOND);
+    EXPECT_LE(figures.failing_gap_ns, 2800 * MILLISECOND);
     EXPECT_LE(figures.demoted_gap_ns, 2 * SECOND + 100 * MILLISECOND);
     EXPECT_GE(figures.back_running_ns, 0);
-    EXPECT_LE(figures.back_running_ns, 120 * SECOND);
+    EXPECT_LE(figures.back_running_ns, 275 * SECOND);
 }
 
 // What a block of a live unit sees: unit 1 answers its block at register 0
@@ -414,33 +454,34 @@ BlockFigures dead_block(std::uint8_t units, std::uint32_t bit_rate) {
 }
 
 TEST(LinePerf, ADeadBlockOfALiveUnitAmongDeadUnits) {
-    // In the contract's order the live block waits like any live unit while
-    // the dead units take their turns, and its dead block rests after
-    // `demote_after` failures (G8). Measured: 18.6 s, 64.9 s and 157.6 s
-    // until the others are DEMOTED (at 56 s, 195 s and 476 s), 3.19 s,
-    // 4.53 s and 5.19 s after; the dead block at rest at 51 s, 174 s and
-    // 422 s. The known limit of #147.
+    // PR 137's defect 4 under D-283: the dead block is passed over in its
+    // cycle and waits in 3b, the live block goes on; the dead block rests
+    // after `demote_after` failures (G8). Measured: the live block's worst
+    // gap 7.24 s, 26.8 s and 65.0 s until the others are DEMOTED (at 58 s,
+    // 235 s and 880 s), 2.11 s, 2.27 s and 2.60 s after; the dead block at
+    // rest at 46 s, 155 s and 519 s. Before D-283: 18.6 s, 64.9 s and
+    // 157.6 s.
     const BlockFigures small = dead_block(25, 19'200);
-    EXPECT_LE(small.live_block_gap_ns, 20 * SECOND);
-    EXPECT_LE(small.demoted_gap_ns, 3500 * MILLISECOND);
+    EXPECT_LE(small.live_block_gap_ns, 8 * SECOND);
+    EXPECT_LE(small.demoted_gap_ns, 2300 * MILLISECOND);
     EXPECT_GT(small.rested_ns, 0);
-    EXPECT_LE(small.rested_ns, 55 * SECOND);
+    EXPECT_LE(small.rested_ns, 50 * SECOND);
     EXPECT_GT(small.all_demoted_ns, 0);
-    EXPECT_LE(small.all_demoted_ns, 60 * SECOND);
+    EXPECT_LE(small.all_demoted_ns, 62 * SECOND);
     const BlockFigures middle = dead_block(100, 38'400);
-    EXPECT_LE(middle.live_block_gap_ns, 70 * SECOND);
-    EXPECT_LE(middle.demoted_gap_ns, 5 * SECOND);
+    EXPECT_LE(middle.live_block_gap_ns, 29 * SECOND);
+    EXPECT_LE(middle.demoted_gap_ns, 2500 * MILLISECOND);
     EXPECT_GT(middle.rested_ns, 0);
-    EXPECT_LE(middle.rested_ns, 190 * SECOND);
+    EXPECT_LE(middle.rested_ns, 170 * SECOND);
     EXPECT_GT(middle.all_demoted_ns, 0);
-    EXPECT_LE(middle.all_demoted_ns, 210 * SECOND);
+    EXPECT_LE(middle.all_demoted_ns, 255 * SECOND);
     const BlockFigures large = dead_block(250, 38'400);
-    EXPECT_LE(large.live_block_gap_ns, 165 * SECOND);
-    EXPECT_LE(large.demoted_gap_ns, 5500 * MILLISECOND);
+    EXPECT_LE(large.live_block_gap_ns, 70 * SECOND);
+    EXPECT_LE(large.demoted_gap_ns, 2800 * MILLISECOND);
     EXPECT_GT(large.rested_ns, 0);
-    EXPECT_LE(large.rested_ns, 450 * SECOND);
+    EXPECT_LE(large.rested_ns, 560 * SECOND);
     EXPECT_GT(large.all_demoted_ns, 0);
-    EXPECT_LE(large.all_demoted_ns, 510 * SECOND);
+    EXPECT_LE(large.all_demoted_ns, 950 * SECOND);
 }
 
 // Live units with serial noise among the dead (#147, the committee's change
@@ -510,17 +551,17 @@ NoiseFigures noisy_line(std::uint8_t noisy, std::uint32_t per_mille) {
 TEST(LinePerf, NoisyLiveUnitsAmongFiftyDead) {
     // A lost read is retried within its request's turn; only when every
     // retry is lost does DI 7.4 count a failure and the point go COMM_FAIL
-    // until the next answer. Measured in the contract's order over 20 min:
-    // 10 units losing 2 %, a longest COMM_FAIL of 0.6 s (the other live
-    // units' worst gap 101.8 s); one unit losing 20 %, 100.8 s, which falls
-    // in the dead units' first round and lasts as long as a live unit's
-    // worst gap (102.8 s).
+    // until the next answer, and the request is then failing: it waits its
+    // turn in 3b (D-283). Measured over 20 min: 10 units losing 2 %, a
+    // longest COMM_FAIL of 1.6 s (0.6 s before D-283; the other live units'
+    // worst gap 65.0 s); one unit losing 20 %, 115.4 s (100.8 s before), a
+    // round of 3b among 50 dead (DI 6.2 bounds it at about 250 s).
     const NoiseFigures some = noisy_line(10, 20);
-    EXPECT_LE(some.noisy_bad_ns, 650 * MILLISECOND);
-    EXPECT_LE(some.live_gap_ns, 110 * SECOND);
+    EXPECT_LE(some.noisy_bad_ns, 1750 * MILLISECOND);
+    EXPECT_LE(some.live_gap_ns, 70 * SECOND);
     const NoiseFigures one = noisy_line(1, 200);
-    EXPECT_LE(one.noisy_bad_ns, 110 * SECOND);
-    EXPECT_LE(one.live_gap_ns, 110 * SECOND);
+    EXPECT_LE(one.noisy_bad_ns, 125 * SECOND);
+    EXPECT_LE(one.live_gap_ns, 72 * SECOND);
 }
 
 // Where orders end in the next case: when each first reached the wire.
@@ -542,6 +583,13 @@ public:
         if (end.ticket < first_sent_.size() && end.sent) {
             first_sent_[end.ticket] = end.first_sent_ns;
         }
+        if (end.answer.reason == Reason::BUSY) {
+            ++busy_;
+        }
+        if (end.answer.status == SCADA_RESULT_EXPIRED ||
+            end.answer.reason == Reason::EXPIRED_BEFORE_SEND) {
+            ++expired_;
+        }
     }
     // Room for tickets up to `count` - 1.
     void reserve(std::size_t count) { first_sent_.resize(count, -1); }
@@ -549,10 +597,16 @@ public:
     [[nodiscard]] std::int64_t first_sent(std::size_t ticket) const {
         return first_sent_[ticket];
     }
+    // The orders refused BUSY: the order queue was full (2.4).
+    [[nodiscard]] std::size_t busy() const { return busy_; }
+    // The orders that expired before they were sent (8.7).
+    [[nodiscard]] std::size_t expired() const { return expired_; }
 
 private:
     const ChannelEngine* engine_;
     std::vector<std::int64_t> first_sent_;  // by ticket
+    std::size_t busy_ = 0;
+    std::size_t expired_ = 0;
 };
 
 // The orders of the next case: one every 2 s to the next dead unit not yet
@@ -588,10 +642,12 @@ public:
         std::int64_t to_dead_ns = 0;
         std::int64_t to_live_ns = 0;
         std::size_t sent_dead = 0;
+        std::size_t busy = 0;     // refused: the order queue full
+        std::size_t expired = 0;  // expired before they were sent
     };
     // The worst wait from an order to its first byte.
     [[nodiscard]] Waits waits() const {
-        Waits out;
+        Waits out{.busy = host_.busy(), .expired = host_.expired()};
         for (std::size_t ticket = 1; ticket < added_.size(); ++ticket) {
             const std::int64_t sent = host_.first_sent(ticket);
             if (sent < 0) {
@@ -660,10 +716,14 @@ TEST(LinePerf, AnOrderToAFailingUnitOnABusyLine) {
     // poll, so in the contract's order it waits only for the exchange on
     // the line, and to a dead unit it then holds the line one time-out.
     // READ_NOW stands for any order here: a write takes the same turn (6.2
-    // step 2). Measured: the worst wait from the order to its first byte
-    // 0.02 s to a failing unit (126 orders sent), 1.05 s to a live one,
-    // behind an order to a failing unit and its time-out. D-283 puts an
-    // order to a failing unit at the head of 3b, at most 5 s later.
+    // step 2). Before D-283: the worst wait from the order to its first
+    // byte 0.02 s to a failing unit (126 orders sent), 1.05 s to a live
+    // one, behind an order to a failing unit and its time-out. With D-283
+    // an order to a failing unit waits at the head of 3b, and as step 2
+    // once it has waited R x 1 s + 1 s (DI 8.13.4): 5.19 s to a failing
+    // unit (108 sent), 2.07 s to a live one; none refused BUSY. Held under
+    // the share alone, orders arriving every 2 s outran it (59.9 s, and
+    // held orders filled the queue: orders to live units refused BUSY).
     OrderLoad load;
     load.run(600 * SECOND);
     const OrderLoad::Waits waits = load.waits();
@@ -672,8 +732,10 @@ TEST(LinePerf, AnOrderToAFailingUnitOnABusyLine) {
         "a failing unit ({} sent), {:.2f} s to a live unit\n",
         seconds(waits.to_dead_ns), waits.sent_dead, seconds(waits.to_live_ns));
     EXPECT_GT(waits.sent_dead, 50U);
-    EXPECT_LE(waits.to_dead_ns, 25 * MILLISECOND);
-    EXPECT_LE(waits.to_live_ns, 1100 * MILLISECOND);
+    EXPECT_EQ(waits.busy, 0U);
+    EXPECT_EQ(waits.expired, 0U);
+    EXPECT_LE(waits.to_dead_ns, 5500 * MILLISECOND);
+    EXPECT_LE(waits.to_live_ns, 2200 * MILLISECOND);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
