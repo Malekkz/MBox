@@ -300,10 +300,32 @@ TEST_F(ModbusProcess, AWriteEchoOfAnotherAddressIsNoResponseAndLogged) {
 // write in flight ends within it.
 constexpr std::chrono::seconds STOP_TIME{65};
 
-// SIGTERM to `driver` and its clean exit within STOP_TIME.
-::testing::AssertionResult stops_within_the_stop_time(ChildProcess& driver) {
-    const auto stopping = std::chrono::steady_clock::now();
+// How long a look at the result queue waits: one slice of the requester.
+constexpr std::chrono::milliseconds A_LOOK{1};
+
+// SIGTERM to `driver` while the OPERATE of `requester` (source 0) waits
+// for its answer, proved by order, not by time (the systems review of PR
+// 399): the driver's stop record is on its standard error before the
+// result is posted. A result already there means the stop came after the
+// answer (a stall longer than the simulator's delay), and fails.
+::testing::AssertionResult stopping_before_the_result(ChildProcess& driver,
+                                                      Requester& requester) {
     static_cast<void>(driver.send_signal(SIGTERM));
+    if (const ::testing::AssertionResult stopping =
+            logs(driver, R"(MESSAGE_ID="driver-stopping")");
+        !stopping) {
+        return stopping;
+    }
+    if (requester.result(0, A_LOOK).has_value()) {
+        return ::testing::AssertionFailure()
+               << "the OPERATE was answered before the driver's stop record";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The clean exit of `driver` within STOP_TIME of `stopping`.
+::testing::AssertionResult ended_within_the_stop_time(
+    ChildProcess& driver, std::chrono::steady_clock::time_point stopping) {
     const std::optional<ChildEnding> ending = driver.wait_for_ending(STOP_TIME);
     if (!ending.has_value()) {
         return ::testing::AssertionFailure()
@@ -322,6 +344,19 @@ constexpr std::chrono::seconds STOP_TIME{65};
                << " ms";
     }
     return ::testing::AssertionSuccess();
+}
+
+// The stop of `driver` with the OPERATE of `requester` waiting for its
+// answer, and its clean exit within the stop time.
+::testing::AssertionResult stops_with_the_write_pending(ChildProcess& driver,
+                                                        Requester& requester) {
+    const auto stopping = std::chrono::steady_clock::now();
+    if (const ::testing::AssertionResult overlap =
+            stopping_before_the_result(driver, requester);
+        !overlap) {
+        return overlap;
+    }
+    return ended_within_the_stop_time(driver, stopping);
 }
 
 // The OPERATE of d1.level to LEVEL posted by `requester` once `delayed`
@@ -345,13 +380,14 @@ constexpr std::chrono::seconds STOP_TIME{65};
 }
 
 // The systems review of PR 399 (D-257, D-286): a stop that arrives while a
-// write is in flight completes it. The simulator answers function 6 1.5 s
-// late (within d1's `write_timeout` of 3 s); once it has the write, the
-// driver is stopped: it ends cleanly within the stop time, the OPERATE is
-// answered OK, and the write was applied once.
+// write is in flight completes it. The simulator answers function 6 2.5 s
+// late (within d1's `write_timeout` of 5 s); once it has the write, the
+// driver is stopped. Its stop record comes before the OPERATE's result
+// (the overlap, by order), it ends cleanly within the stop time, the
+// OPERATE is answered OK, and the write was applied once.
 TEST_F(ModbusProcess, AStopWithAWriteInFlightCompletesTheWrite) {
     std::unique_ptr<Requester> requester =
-        prepare_held_tree("        write_timeout: 3s\n");
+        prepare_held_tree("        write_timeout: 5s\n");
     ASSERT_NE(requester, nullptr);
     std::optional<ChildProcess> driver =
         start_driver({"--store", store().string()});
@@ -362,14 +398,14 @@ TEST_F(ModbusProcess, AStopWithAWriteInFlightCompletesTheWrite) {
     EXPECT_TRUE(reads_the_simulator());
     ASSERT_TRUE(a_write_in_flight(
         *requester,
-        [this] { return sim("fault gw 1 delay 1500 function 6") == "ok"; },
+        [this] { return sim("fault gw 1 delay 2500 function 6") == "ok"; },
         [this] {
             return sim_says([](std::string_view out) {
                 return write_requests(std::string(out)) == 1U;
             });
         }))
         << sim_out();
-    EXPECT_TRUE(stops_within_the_stop_time(*driver));
+    EXPECT_TRUE(stops_with_the_write_pending(*driver, *requester));
     std::uint64_t operation = 0;
     EXPECT_TRUE(answered_ok(requester->result(0), operation));
     EXPECT_TRUE(wrote_once(sim_out(), sim("writes gw 1 holding 2")));
