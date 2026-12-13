@@ -783,9 +783,10 @@ private:
     // Until when no further probe past its floor goes (N1).
     std::int64_t floor_release_ns_ = 0;
     // The 3b queue (D-283): a slot per planned request of the channel, and
-    // the ends. As long as the channel's requests, so mapped when large
-    // (D-240).
-    LargeVector<FailingSlot> slots_;
+    // the ends. Made with each generation and sized by its plan, so mapped
+    // at any size: none of it on the malloc heap, whose layout the one-arena
+    // gate holds equal from change to change (D-261).
+    MappedVector<FailingSlot> slots_;
     std::uint32_t queue_head_ = NOBODY;
     std::uint32_t queue_tail_ = NOBODY;
     // The last failing attempt: when it was sent and its time-out.
