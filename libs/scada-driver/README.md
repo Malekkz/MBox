@@ -220,7 +220,9 @@ D-148). The main thread and each worker push records into a queue of their
 own (`LogQueue` of libscada-common), which never blocks, allocates or makes
 a system call; the logger's thread drains them at least every 20 ms. A
 worker logs its devices' identity mismatches, matches and restarts, their
-demotions and recoveries and absent points (once per connection), and its
+demotions and recoveries, absent points (once per connection) and write
+echo mismatches (`driver-write-echo-mismatch`, WARNING: SENT, ECHO and
+COUNT; D-285), and its
 connection's losses, failed connects and own closes (with REASON; D-149),
 through `LogLimit`:
 the first of a kind and device at once, then one summary per 10 s with the
@@ -404,9 +406,12 @@ period of the device's fastest group later, so a dead device is demoted as a
 polled one is. Only a RUNNING device takes writes, fail-safe writes
 included (`accepts_writes`; the owner's decision, D-147). The log has `driver-identity-mismatch` (REASON
 `value`, `absent` or `unreadable`, CHECK, VALUE), `driver-identity-matched`
-when a device leaves MISMATCH, and `driver-device-restart`, each with the
-COUNT since its last record: the first at once, then at most one summary
-per 10 s per device, without the details (see Logging).
+when a device leaves MISMATCH, `driver-device-restart`, and
+`driver-write-echo-mismatch` (WARNING) when a write's answer echoes another
+address, value or quantity than was sent (SENT and ECHO, each "address A
+value V quantity Q"; the answer is otherwise a broken one; DI 0.20, D-285),
+each with the COUNT since its last record: the first at once, then at most
+one summary per 10 s per device, without the details (see Logging).
 
 A restart rule that holds is a restart of the device's unit: every RUNNING
 device of it is checked again, and its points written NOT_INIT (9.1). Every

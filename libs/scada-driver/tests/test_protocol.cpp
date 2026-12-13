@@ -92,8 +92,13 @@ EncodeResult encode_write(const TestDevice& unit, ChannelState& channel,
                         .expected_max = ANSWER_HEADER_BYTES};
 }
 
-// The outcome of a write from its answer.
-DecodeResult decode_write(std::span<const std::byte> frame) noexcept {
+// The outcome of a write from its answer. An OK that echoes another count
+// than the request's is ECHO_MISMATCH, its fields in `state` (D-285): the
+// test protocol echoes only the count, so the address and value echoed are
+// the ones sent.
+DecodeResult decode_write(DeviceState& state, const Request& request,
+                          const Attempt& attempt,
+                          std::span<const std::byte> frame) noexcept {
     using Kind = DecodeResult::Kind;
     if (frame.size() != ANSWER_HEADER_BYTES) {
         return DecodeResult{.kind = Kind::BROKEN};
@@ -101,8 +106,22 @@ DecodeResult decode_write(std::span<const std::byte> frame) noexcept {
     const auto code =
         static_cast<std::uint16_t>(get(frame, ANSWER_COUNT_AT, 2));
     switch (static_cast<AnswerStatus>(get(frame, STATUS_AT, 1))) {
-        case AnswerStatus::OK:
-            return DecodeResult{.kind = Kind::WRITE_OK};
+        case AnswerStatus::OK: {
+            if (code == request.count) {
+                return DecodeResult{.kind = Kind::WRITE_OK};
+            }
+            const auto address = static_cast<std::uint32_t>(request.first);
+            const auto value =
+                static_cast<std::uint32_t>(attempt.write_pattern & UNIT_MASK);
+            state.echo = WriteEcho{
+                .sent_address = address,
+                .sent_value = value,
+                .sent_quantity = static_cast<std::uint32_t>(request.count),
+                .echo_address = address,
+                .echo_value = value,
+                .echo_quantity = code};
+            return DecodeResult{.kind = Kind::ECHO_MISMATCH};
+        }
         case AnswerStatus::BUSY:
             return DecodeResult{.kind = Kind::BUSY};
         case AnswerStatus::UNREACHABLE:
@@ -345,8 +364,10 @@ FrameState TestProtocol::frame_state(
     const bool other =
         get(received, UNIT_AT, 1) != request.unit_id ||
         get(received, TID_AT, 2) != (attempt.transaction_id & TID_MASK);
+    // A write's echoed count is compared by decode (ECHO_MISMATCH, D-285),
+    // as a protocol compares its echo; a read's count here.
     if (!other && (refused ? !write
-                           : (answered && count != request.count) ||
+                           : (answered && !write && count != request.count) ||
                                  (!answered && count != 0))) {
         return FrameState{.kind = FrameState::Kind::BROKEN};
     }
@@ -361,9 +382,8 @@ FrameState TestProtocol::frame_state(
 }
 
 DecodeResult TestProtocol::decode(const CompiledDevice& device,
-                                  DeviceState& /*state*/,
-                                  const Request& request,
-                                  const Attempt& /*attempt*/,
+                                  DeviceState& state, const Request& request,
+                                  const Attempt& attempt,
                                   std::span<const std::byte> frame,
                                   SampleSink& out) const noexcept {
     using Kind = DecodeResult::Kind;
@@ -371,7 +391,7 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
         return DecodeResult{.kind = Kind::BROKEN};
     }
     if (request.kind == Request::Kind::WRITE) {
-        return decode_write(frame);
+        return decode_write(state, request, attempt, frame);
     }
     Outcome outcome = Outcome::VALUE;
     switch (static_cast<AnswerStatus>(get(frame, STATUS_AT, 1))) {
@@ -398,6 +418,8 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
             return DecodeResult{.kind = Kind::UNREACHABLE};
         case AnswerStatus::TARGET_SILENT:
             return DecodeResult{.kind = Kind::TARGET_SILENT};
+        case AnswerStatus::ECHO_MISMATCH:
+            return DecodeResult{.kind = Kind::ECHO_MISMATCH};
         case AnswerStatus::REFUSED:
         default:
             return DecodeResult{.kind = Kind::BROKEN};

@@ -94,6 +94,7 @@ end of a run.
 | `ctest --preset model` | Model check of the sequence lock, the change ring and the repair after an owner restart (conformance test 4); needs herd7, see `tests/model/README.md`. Only this preset runs it. |
 | `ctest --preset asan-ubsan` | Unit and integration tests under AddressSanitizer with leak detection and UndefinedBehaviorSanitizer |
 | `ctest --preset tsan` | Unit and integration tests under ThreadSanitizer |
+| `ctest --preset asan-ubsan-integration`, `ctest --preset asan-ubsan-unit` (and the same for `tsan`) | The two shares of a sanitizer preset that the pipeline runs as separate jobs: the tests labelled `integration`, and every other test of the preset (decision D-284) |
 | `ctest --preset fuzz` | Every fuzz target for 60 s each; needs Clang. `cmake --build --preset fuzz` builds only the fuzz targets (`scada-fuzz-targets`, decision D-280), so the `fuzz` build has no other test |
 
 Each preset has its own build directory, so configure and build it first, for
@@ -160,23 +161,27 @@ else:
 | `perf (ARM64, share K of 2)` | The same, built and run natively | ARM64 |
 | `perf` | Passes only if all four perf shares passed | x86-64 |
 | `check` | Passes only if `check (format, banned, rt)` and every `check (tidy K of 6)` passed and the six shares together linted every selected translation unit exactly once; prints the totals and each share's seconds against its predicted ones | x86-64 |
-| `sanitizers (asan-ubsan)` | Build and tests of the `asan-ubsan` preset | x86-64 |
-| `sanitizers (tsan)` | Build and tests of the `tsan` preset | x86-64 |
+| `sanitizers (P, integration)` | For P `asan-ubsan` and `tsan`: builds the preset, checks that its shares `P-integration` and `P-unit` together hold every test of `P`, and runs the tests labelled `integration` (`ctest --preset P-integration`) | x86-64 |
+| `sanitizers (P, unit)` | The same, then every other test of `P` (`ctest --preset P-unit`) | x86-64 |
+| `sanitizers` | Passes only if all four sanitizer shares passed | x86-64 |
 | `fuzz` | `fuzz`: builds only the fuzz targets, checks that each fuzz test's executable was built (`tools/check/fuzz_targets.py`), and runs every fuzz target for 60 s | x86-64 |
 | `model check` | herd7 builds; `ctest --preset model` (conformance test 4) | x86-64 |
 
 A first job, `events`, decides whether the run tests anything; every other
 job needs it. `events` must not be a required check, because it succeeds in
-a run that tests nothing. The checks meant to be required are the nine of
-the table.
+a run that tests nothing. The checks meant to be required are these nine
+of the table: `build and test (x86-64)`, `build and test (ARM64)`,
+`release build and test (x86-64)`, `release build and test (ARM64)`,
+`perf`, `check`, `sanitizers`, `fuzz` and `model check`. The share jobs
+are not: their aggregate fails when any of them does not pass.
 
-`perf` and `check` run whatever their parts did, so that a failed,
+`perf`, `check` and `sanitizers` run whatever their parts did, so that a failed,
 cancelled or skipped part fails them, except when `events` itself was
 cancelled. That happens only when the whole run was cancelled, for example
 an edit's run that the next edit replaced (#354, D-273). They are then
-skipped. A skipped `perf` or `check` shows the name's template, never
-`perf` or `check`, so it never takes the place of the real check of the
-same commit. GitHub's own view counts a skipped required check as passed,
+skipped. A skipped `perf`, `check` or `sanitizers` shows the name's
+template, never the name itself, so it never takes the place of the real
+check of the same commit. GitHub's own view counts a skipped required check as passed,
 so read a skipped aggregate as "not run", not as a pass.
 
 The `check` target runs in five further jobs, which `check` sums up
@@ -247,9 +252,12 @@ tolerance catches a regression of a multiple, not of 10 %.
   ARM64 tag library compiles to the order of accesses the model check
   describes, and that edited copies of the sources, compiled with the
   runner's GCC, fail that check (`tests/model/README.md`).
-- All the checks of the table must be marked as required in the protection
-  rule of `main`. The jobs `check (format, banned, rt)` and `check (tidy K of
-  4)` need not be: `check` fails when any of them does not pass.
+- The nine required checks above must be marked as required in the
+  protection rule of `main`. The jobs `check (format, banned, rt)`, `check
+  (tidy K of 6)`, the perf shares and the sanitizer shares need not be: their
+  aggregate fails when any of them does not pass. Since D-284, the required
+  `sanitizers (asan-ubsan)` and `sanitizers (tsan)` are replaced by
+  `sanitizers`.
   GitHub cannot read this from the repository; it is a repository setting.
 
 ## Build order

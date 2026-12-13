@@ -958,6 +958,58 @@ TEST(ChannelEngine, AnOwnCloseNotBackWithinConnectTimeoutIsALoss) {
     EXPECT_TRUE(all_comm_failed(rig, 1));
 }
 
+// What reads answered with `fault` leave over two polls: the engine's and
+// the device's counts, the device's state, its point's quality, and
+// whether an ECHO_MISMATCH record was noted.
+struct AfterRead {
+    std::uint64_t broken = 0;
+    std::uint64_t own_closes = 0;
+    std::uint64_t resumed = 0;
+    std::uint64_t losses = 0;
+    std::uint64_t errors = 0;
+    DeviceStatus state = DeviceStatus::CONNECTING;
+    tag::Quality quality = tag::Quality::GOOD;
+    bool echo_noted = false;
+};
+
+AfterRead after_reads_answered(Fault fault) {
+    CompiledChannel channel =
+        channel_of(1, quick_failure(2, 10), TransportKind::TCP);
+    Rig rig(std::move(channel), 1);
+    rig.run_until(FAST_PERIOD - MILLISECOND);
+    rig.bus.fault(1, fault);
+    rig.run_until(2 * FAST_PERIOD + 100 * MILLISECOND);
+    EventRecord record;
+    return AfterRead{.broken = rig.engine.counts().broken,
+                     .own_closes = rig.engine.counts().own_closes,
+                     .resumed = rig.engine.counts().resumed,
+                     .losses = rig.engine.counts().losses,
+                     .errors = rig.engine.device_counts(0).errors,
+                     .state = rig.state(0),
+                     .quality = rig.tags.point(0, 0).quality,
+                     .echo_noted = rig.engine.take_event(
+                         0, DeviceEvent::ECHO_MISMATCH, record)};
+}
+
+TEST(ChannelEngine, AReadDecodedAsAnEchoMismatchIsABrokenAnswerWithNoRecord) {
+    // 2.2 (DI 0.20, D-285; the C++ review of PR 396): ECHO_MISMATCH is a
+    // write's; on a read it is a protocol's error, taken exactly as a
+    // broken answer (the same closes, counts and state as a garbage frame)
+    // and with no echo record.
+    const AfterRead broken = after_reads_answered(Fault::GARBAGE);
+    const AfterRead mismatch = after_reads_answered(Fault::ECHO_MISMATCH);
+    EXPECT_GT(mismatch.broken, 0U);
+    EXPECT_EQ(mismatch.broken, broken.broken);
+    EXPECT_GT(mismatch.own_closes, 0U);
+    EXPECT_EQ(mismatch.own_closes, broken.own_closes);
+    EXPECT_EQ(mismatch.resumed, broken.resumed);
+    EXPECT_EQ(mismatch.losses, broken.losses);
+    EXPECT_EQ(mismatch.errors, broken.errors);
+    EXPECT_EQ(mismatch.state, broken.state);
+    EXPECT_EQ(mismatch.quality, broken.quality);
+    EXPECT_FALSE(mismatch.echo_noted);
+}
+
 TEST(ChannelEngine, AReconnectKeepsADemotedDeviceDemoted) {
     // Q2: a demoted device is not polled again after a lost connection: no
     // burst of its retries after the reconnect.
