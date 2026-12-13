@@ -46,6 +46,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -858,6 +859,40 @@ protected:
                                 : std::nullopt;
     }
 
+    // io.bin and the alive entry of io as they are on disk, for a failure
+    // message: which file the restore read, and what it held (#394).
+    [[nodiscard]] std::string io_files() const {
+        std::ostringstream text;
+        const scada::Fd directory(
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+            ::open(retain().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        std::string detail;
+        const scada::Result<scada::tag::RetainFile> file =
+            scada::tag::read_retain_file(directory.get(), "io.bin", ::geteuid(),
+                                         detail);
+        if (file.ok()) {
+            text << "io.bin final=" << file.value().final
+                 << " boottime=" << file.value().written_boottime_ns;
+            const scada::tag::RetainedValue* value =
+                scada::tag::find_retained(file.value(), "plant.count");
+            if (value != nullptr) {
+                text << " value=" << value->value
+                     << " adopted=" << value->adopted
+                     << " source_not_final=" << value->source_not_final;
+            }
+        } else {
+            text << "io.bin not read: " << detail;
+        }
+        const std::optional<scada::tag::AliveEntry> entry = io_entry();
+        if (entry.has_value()) {
+            text << "; alive io boottime=" << entry->stamp.written_boottime_ns
+                 << " tripped=" << entry->tripped;
+        } else {
+            text << "; no alive entry of io";
+        }
+        return text.str();
+    }
+
     // Waits until the alive file has an entry of io stamped later than
     // `after` (CLOCK_BOOTTIME), within WAIT_LIMIT.
     [[nodiscard]] bool io_stamped_after(std::int64_t after) const {
@@ -927,11 +962,24 @@ protected:
             return {};
         }
         EXPECT_TRUE(prints(*restored, "judged_known="));
+        // While the next scada-tagd runs, which may have written the alive
+        // file again since the restore read it; not after its stop, which
+        // stamps it once more (#394).
+        files_at_restore_ = io_files();
         const std::string out = restored->out();
         EXPECT_TRUE(stops_cleanly(*restored));
         stop(*next);
         return out;
     }
+
+    // io_files() as restored_after_boot found them once the restore had
+    // printed, for a failure message (#394).
+    [[nodiscard]] const std::string& files_at_restore() const {
+        return files_at_restore_;
+    }
+
+private:
+    std::string files_at_restore_;
 };
 
 // A clean stop of scada-tagd stamps the processes alive with the clocks of
@@ -948,7 +996,8 @@ TEST_F(AliveRestart, Conformance30AKilledOwnerWithinTheBoundIsUncertain) {
     static_cast<void>(kill(*feeder));
     const std::string out = restored_after_boot(AN_HOUR_NS);
     EXPECT_TRUE(has(out, "quality=1 ")) << out;
-    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out;
+    EXPECT_TRUE(has(out, "judged=2 judged_known=1"))
+        << out << "at the restore: " << files_at_restore();
 }
 
 // The same owner whose entry is older than the bound restores BAD, its
@@ -964,7 +1013,8 @@ TEST_F(AliveRestart, Conformance30AnEntryOlderThanTheBoundIsBad) {
     static_cast<void>(kill(*feeder));
     const std::string out = restored_after_boot(1);
     EXPECT_TRUE(has(out, "quality=2 ")) << out;
-    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out;
+    EXPECT_TRUE(has(out, "judged=2 judged_known=1"))
+        << out << "at the restore: " << files_at_restore();
     EXPECT_EQ(last_number(out, "attached value="), last);
 }
 
@@ -988,9 +1038,14 @@ TEST_F(AliveRestart, Conformance30AKilledTagdLeavesItsLastWrite) {
     static_cast<void>(kill(second->child));
     static_cast<void>(kill(*feeder));
     EXPECT_EQ(io_entry(), written);
+    const std::string files = io_files();
     const std::string out = restored_after_boot(AN_HOUR_NS);
-    EXPECT_TRUE(has(out, "quality=1 ")) << out;
-    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out;
+    EXPECT_TRUE(has(out, "quality=1 "))
+        << out << "before the restore: " << files
+        << "\nat the restore: " << files_at_restore();
+    EXPECT_TRUE(has(out, "judged=2 judged_known=1"))
+        << out << "before the restore: " << files
+        << "\nat the restore: " << files_at_restore();
 }
 
 // Without an alive file the age of the retain file decides: io.bin was
@@ -1006,7 +1061,8 @@ TEST_F(AliveRestart, Conformance30WithoutAnAliveFileTheRetainFileDecides) {
     std::filesystem::remove(std::filesystem::path(retain()) / ".alive");
     const std::string out = restored_after_boot(AN_HOUR_NS);
     EXPECT_TRUE(has(out, "quality=1 ")) << out;
-    EXPECT_TRUE(has(out, "judged=1 judged_known=1")) << out;
+    EXPECT_TRUE(has(out, "judged=1 judged_known=1"))
+        << out << "at the restore: " << files_at_restore();
 }
 
 // A stale file, as a scada-tagd that no longer writes it leaves it: the
@@ -1045,7 +1101,8 @@ TEST_F(AliveRestart, Conformance30AStaleFileGivesAnOlderAgeNeverAYoungerOne) {
     }
     const std::string out = restored_after_boot(A_SECOND_NS);
     EXPECT_TRUE(has(out, "quality=2 ")) << out;
-    EXPECT_TRUE(has(out, "judged=2 judged_known=1")) << out;
+    EXPECT_TRUE(has(out, "judged=2 judged_known=1"))
+        << out << "at the restore: " << files_at_restore();
 }
 
 // The wait for the clock at the first start in a boot (contract 1.2,
