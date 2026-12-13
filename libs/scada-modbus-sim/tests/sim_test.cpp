@@ -66,10 +66,11 @@ TEST(SimFrame, AReadRequestParsesWhole) {
 }
 
 TEST(SimFrame, AnotherFunctionIsUnsupportedAndABadHeaderBroken) {
-    const std::vector<std::byte> write =
-        bytes({0, 1, 0, 0, 0, 6, 1, 6, 0, 1, 0, 3});
-    EXPECT_EQ(parse_request(write).kind, Parsed::Kind::UNSUPPORTED);
-    EXPECT_EQ(parse_request(write).length, write.size());
+    // Function 8 (diagnostics) is no function the simulator serves.
+    const std::vector<std::byte> other =
+        bytes({0, 1, 0, 0, 0, 6, 1, 8, 0, 1, 0, 3});
+    EXPECT_EQ(parse_request(other).kind, Parsed::Kind::UNSUPPORTED);
+    EXPECT_EQ(parse_request(other).length, other.size());
     EXPECT_EQ(parse_request(bytes({0, 1, 0, 1, 0, 6})).kind,
               Parsed::Kind::BROKEN);
     EXPECT_EQ(parse_request(bytes({0, 1, 0, 0, 0, 1})).kind,
@@ -97,6 +98,84 @@ TEST(SimFrame, AnswersOfBitsRegistersAndExceptions) {
 
 // The last address is 65,535: a read past it is a quantity the request
 // cannot have (03), however few units it asks for.
+// The four write functions parse whole, their values as written (DI 14,
+// item 8; the Modbus protocol's frames).
+TEST(SimFrame, AWriteOfEachFunctionParses) {
+    const std::vector<std::byte> coil =
+        bytes({0, 2, 0, 0, 0, 6, 1, 5, 0x00, 0x13, 0xFF, 0x00});
+    expect_prefixes_need_more(coil);
+    Parsed parsed = parse_request(coil);
+    ASSERT_EQ(parsed.kind, Parsed::Kind::WRITE);
+    EXPECT_EQ(parsed.request.address, 0x13);
+    EXPECT_EQ(write_values(parsed.request), (std::vector<std::uint16_t>{1}));
+    parsed = parse_request(bytes({0, 3, 0, 0, 0, 6, 1, 6, 0, 1, 0x12, 0x34}));
+    ASSERT_EQ(parsed.kind, Parsed::Kind::WRITE);
+    EXPECT_EQ(write_values(parsed.request),
+              (std::vector<std::uint16_t>{0x1234}));
+    // Ten coils from 19: 0xCD 0x01 is on, off, on, on, off, off, on, on, on,
+    // off.
+    const std::vector<std::byte> coils =
+        bytes({0, 4, 0, 0, 0, 9, 1, 15, 0x00, 0x13, 0x00, 0x0A, 2, 0xCD, 0x01});
+    expect_prefixes_need_more(coils);
+    parsed = parse_request(coils);
+    ASSERT_EQ(parsed.kind, Parsed::Kind::WRITE);
+    EXPECT_EQ(parsed.length, coils.size());
+    EXPECT_EQ(write_values(parsed.request),
+              (std::vector<std::uint16_t>{1, 0, 1, 1, 0, 0, 1, 1, 1, 0}));
+    parsed = parse_request(bytes(
+        {0, 5, 0, 0, 0, 11, 1, 16, 0, 1, 0, 2, 4, 0x00, 0x0A, 0x01, 0x02}));
+    ASSERT_EQ(parsed.kind, Parsed::Kind::WRITE);
+    EXPECT_EQ(parsed.request.quantity, 2);
+    EXPECT_EQ(write_values(parsed.request),
+              (std::vector<std::uint16_t>{0x000A, 0x0102}));
+}
+
+// A write whose shape does not fit its function has no values: the device
+// answers it "illegal value".
+TEST(SimFrame, AWriteOfTheWrongShapeHasNoValues) {
+    // Function 6 with a PDU of 7 bytes.
+    Parsed parsed =
+        parse_request(bytes({0, 1, 0, 0, 0, 8, 1, 6, 0, 1, 0, 3, 0, 0}));
+    ASSERT_EQ(parsed.kind, Parsed::Kind::WRITE);
+    EXPECT_TRUE(parsed.request.malformed);
+    EXPECT_FALSE(write_values(parsed.request).has_value());
+    // Function 16 whose byte count is not twice its quantity.
+    parsed = parse_request(
+        bytes({0, 1, 0, 0, 0, 9, 1, 16, 0, 1, 0, 2, 2, 0x00, 0x0A}));
+    ASSERT_EQ(parsed.kind, Parsed::Kind::WRITE);
+    EXPECT_FALSE(write_values(parsed.request).has_value());
+    // Function 5 with a value other than 0xFF00 and 0x0000.
+    parsed = parse_request(bytes({0, 1, 0, 0, 0, 6, 1, 5, 0, 1, 0x12, 0x34}));
+    EXPECT_FALSE(write_values(parsed.request).has_value());
+    // Function 16 of no register, and past the table's end.
+    const Request none{.function = 16, .address = 1, .quantity = 0};
+    EXPECT_FALSE(write_values(none).has_value());
+    const Request past{
+        .function = 16, .address = 0xFFFF, .quantity = 2, .byte_count = 4};
+    EXPECT_FALSE(write_values(past).has_value());
+}
+
+// The answer to a write echoes its address and its value (5, 6) or its
+// quantity (15, 16).
+TEST(SimFrame, AWriteAnswerEchoes) {
+    std::vector<std::byte> out;
+    append_write_answer(out, Request{.transaction_id = 9,
+                                     .unit_id = 1,
+                                     .function = 6,
+                                     .address = 1,
+                                     .quantity = 1,
+                                     .value = 0x1234});
+    EXPECT_EQ(out, bytes({0, 9, 0, 0, 0, 6, 1, 6, 0, 1, 0x12, 0x34}));
+    out.clear();
+    append_write_answer(out, Request{.transaction_id = 9,
+                                     .unit_id = 1,
+                                     .function = 16,
+                                     .address = 1,
+                                     .quantity = 2,
+                                     .value = 0});
+    EXPECT_EQ(out, bytes({0, 9, 0, 0, 0, 6, 1, 16, 0, 1, 0, 2}));
+}
+
 TEST(SimFrame, AReadPastTheLastAddressIsIllegal) {
     EXPECT_TRUE(quantity_allowed(holding(65535, 1)));
     EXPECT_FALSE(quantity_allowed(holding(65535, 2)));
@@ -133,6 +212,48 @@ TEST(SimCommand, EachCommandParses) {
     EXPECT_EQ(std::get<ListenerCommand>(stop).kind,
               ListenerCommand::Kind::STOP_READING);
     EXPECT_EQ(std::get<ListenerCommand>(stop).number, 2500U);
+}
+
+// The device command `line`, which must parse; a default one if not.
+DeviceCommand device_command(std::string_view line) {
+    const Command parsed = parse_command(line);
+    const auto* device = std::get_if<DeviceCommand>(&parsed);
+    if (device == nullptr) {
+        ADD_FAILURE() << line;
+        return {};
+    }
+    return *device;
+}
+
+// The write faults and the `writes` query (DI 14, item 8).
+TEST(SimCommand, WriteFaultsAndTheWritesQueryParse) {
+    const DeviceCommand clamp =
+        device_command("fault gw 1 clamp 10 100 function 16");
+    EXPECT_EQ(clamp.fault.kind, Fault::Kind::CLAMP);
+    EXPECT_EQ(clamp.fault.low, 10U);
+    EXPECT_EQ(clamp.fault.value, 100U);
+    EXPECT_EQ(clamp.fault.function, 16);
+    const DeviceCommand late = device_command("fault gw 1 apply_late 250");
+    EXPECT_EQ(late.fault.kind, Fault::Kind::APPLY_LATE);
+    EXPECT_EQ(late.fault.value, 250U);
+    const DeviceCommand ignore =
+        device_command("fault gw 1 ignore after 2 times 1");
+    EXPECT_EQ(ignore.fault.kind, Fault::Kind::IGNORE);
+    EXPECT_EQ(ignore.fault.after, 2U);
+    const DeviceCommand writes = device_command("writes gw 1 coil 7");
+    EXPECT_EQ(writes.kind, DeviceCommand::Kind::WRITES);
+    EXPECT_EQ(writes.table, Table::COIL);
+    EXPECT_EQ(writes.address, 7);
+}
+
+TEST(SimCommand, AWriteFaultOrQueryOfTheWrongShapeSaysWhy) {
+    for (const std::string_view line :
+         {"fault gw 1 clamp 100 10", "fault gw 1 clamp 10 65536",
+          "fault gw 1 clamp 10", "fault gw 1 ignore after",
+          "writes gw 1 holding", "writes gw 1 holding 1 2"}) {
+        const Command parsed = parse_command(line);
+        EXPECT_NE(std::get_if<CommandError>(&parsed), nullptr) << line;
+    }
 }
 
 TEST(SimCommand, WhatIsNotACommandSaysWhy) {
@@ -299,6 +420,130 @@ TEST(SimDevice, AnUnsupportedFunctionIsIllegal) {
 }
 
 // --- options -----------------------------------------------------------------
+
+// A function 16 write of `values` from `address`, or function 6 of one.
+Request write_of(std::uint16_t address,
+                 std::initializer_list<std::uint16_t> values,
+                 std::uint8_t function = 16) {
+    Request request{.transaction_id = 3,
+                    .unit_id = 1,
+                    .function = function,
+                    .address = address,
+                    .quantity = static_cast<std::uint16_t>(values.size())};
+    if (function == 6) {
+        request.value = *values.begin();
+        return request;
+    }
+    std::size_t next = 0;
+    for (const std::uint16_t value : values) {
+        request.data.at(next++) = static_cast<std::byte>(value >> 8U);
+        request.data.at(next++) = static_cast<std::byte>(value & 0xFFU);
+    }
+    request.byte_count = static_cast<std::uint8_t>(next);
+    return request;
+}
+
+// The values the device holds from `address`, `count` registers.
+std::vector<std::byte> read_of(Device& device, std::uint16_t address,
+                               std::uint16_t count, std::int64_t now_ms = 0) {
+    return answer_of(device, holding(address, count), 1, now_ms);
+}
+
+// A write is applied, answered with its echo and counted per register;
+// a coil write sets the coil.
+TEST(SimDevice, AWriteIsAppliedAnsweredAndCounted) {
+    Device device;
+    device.set_gap(Gap::ZERO, 0);
+    const std::vector<std::byte> answer =
+        answer_of(device, write_of(1, {0x000A, 0x0102}));
+    EXPECT_EQ(answer, bytes({0, 3, 0, 0, 0, 6, 1, 16, 0, 1, 0, 2}));
+    EXPECT_EQ(read_of(device, 1, 2),
+              bytes({0, 7, 0, 0, 0, 7, 1, 3, 4, 0x00, 0x0A, 0x01, 0x02}));
+    (void)answer_of(device, write_of(1, {7}, 6));
+    EXPECT_EQ(device.writes(Table::HOLDING, 1), 2U);
+    EXPECT_EQ(device.writes(Table::HOLDING, 2), 1U);
+    EXPECT_EQ(device.writes(Table::HOLDING, 3), 0U);
+    const Request coil{.transaction_id = 4,
+                       .unit_id = 1,
+                       .function = 5,
+                       .address = 4,
+                       .quantity = 1,
+                       .value = 0xFF00};
+    (void)answer_of(device, coil);
+    const Request read_coil{.transaction_id = 5,
+                            .unit_id = 1,
+                            .function = 1,
+                            .address = 4,
+                            .quantity = 1};
+    EXPECT_EQ(answer_of(device, read_coil).back(), std::byte{1});
+}
+
+// Where a write is refused: an address the device does not have (02), part
+// of an atomic range (03, the wrong quantity), a malformed write (03). A
+// write-only range is written, and never read.
+TEST(SimDevice, AWriteIsRefusedWhereTheDeviceHasNoPlaceForIt) {
+    Device device;
+    const std::array<std::uint16_t, 4> values{0, 0, 0, 0};
+    device.set(Table::HOLDING, 10, values);
+    EXPECT_EQ(answer_of(device, write_of(20, {1})).back(), std::byte{0x02});
+    device.add_range(Range{.kind = Range::Kind::ATOMIC,
+                           .table = Table::HOLDING,
+                           .first = 11,
+                           .last = 12});
+    EXPECT_EQ(answer_of(device, write_of(12, {1, 2})).back(), std::byte{0x03});
+    EXPECT_EQ(answer_of(device, write_of(11, {1, 2})).size(), 12U);
+    Request malformed = write_of(10, {1});
+    malformed.malformed = true;
+    EXPECT_EQ(answer_of(device, malformed).back(), std::byte{0x03});
+    device.add_range(Range{.kind = Range::Kind::WRITE_ONLY,
+                           .table = Table::HOLDING,
+                           .first = 30,
+                           .last = 30});
+    EXPECT_EQ(answer_of(device, write_of(30, {5})).size(), 12U);
+    EXPECT_EQ(read_of(device, 30, 1).back(), std::byte{0x02});
+}
+
+// The write faults of DI 14, item 8: ignore, clamp, apply late, refuse,
+// busy, and a list applied in part (`after`).
+TEST(SimDevice, WriteFaults) {
+    Device device;
+    device.set_gap(Gap::ZERO, 0);
+    device.add_fault(fault(Fault::Kind::IGNORE, 0, 1));
+    EXPECT_EQ(answer_of(device, write_of(1, {9})).size(), 12U);
+    EXPECT_EQ(read_of(device, 1, 1).back(), std::byte{0});
+    EXPECT_EQ(device.writes(Table::HOLDING, 1), 1U);  // counted all the same
+    Fault clamp = fault(Fault::Kind::CLAMP, 100, 1);
+    clamp.low = 10;
+    device.add_fault(clamp);
+    (void)answer_of(device, write_of(1, {500, 3}));
+    EXPECT_EQ(read_of(device, 1, 2),
+              bytes({0, 7, 0, 0, 0, 7, 1, 3, 4, 0, 100, 0, 10}));
+    device.add_fault(fault(Fault::Kind::APPLY_LATE, 50, 1));
+    (void)answer_of(device, write_of(1, {77}), 1, 1000);
+    EXPECT_EQ(read_of(device, 1, 1, 1049).back(), std::byte{100});
+    EXPECT_EQ(read_of(device, 1, 1, 1050).back(), std::byte{77});
+    device.add_fault(fault(Fault::Kind::EXCEPTION, 0x04, 1));
+    EXPECT_EQ(answer_of(device, write_of(1, {1})).back(), std::byte{0x04});
+    Fault silent_after = fault(Fault::Kind::SILENT);
+    silent_after.function = 16;
+    silent_after.after = 1;
+    device.add_fault(silent_after);
+    EXPECT_EQ(device.reply(write_of(2, {2}), 1, 0).kind, Reply::Kind::ANSWER);
+    EXPECT_EQ(device.reply(write_of(3, {3}), 1, 0).kind, Reply::Kind::SILENT);
+    // A read is no write: the fault of function 16 leaves it alone.
+    EXPECT_EQ(device.reply(holding(2, 1), 1, 0).kind, Reply::Kind::ANSWER);
+}
+
+// A restart drops the writes still to be applied late.
+TEST(SimDevice, ARestartDropsALateWrite) {
+    Device device;
+    const std::array<std::uint16_t, 1> first{5};
+    device.set(Table::HOLDING, 1, first);
+    device.add_fault(fault(Fault::Kind::APPLY_LATE, 100));
+    (void)answer_of(device, write_of(1, {9}), 1, 0);
+    device.restart(10, 0);
+    EXPECT_EQ(read_of(device, 1, 1, 200).back(), std::byte{5});
+}
 
 TEST(SimOptions, ListenersControlAndMap) {
     std::string why;

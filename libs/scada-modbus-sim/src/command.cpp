@@ -24,6 +24,8 @@ constexpr int HEX = 16;
 constexpr int DECIMAL = 10;
 // The words of the commands that take a fixed number of them.
 constexpr std::size_t WORDS_OF_GAP = 5;
+// `writes L U TABLE ADDRESS`.
+constexpr std::size_t WORDS_OF_WRITES = 5;
 constexpr std::size_t WORDS_OF_SENTINEL = 6;
 constexpr std::size_t WORDS_OF_RAMP = 7;
 constexpr std::size_t WORDS_OF_RANGE = 7;
@@ -57,7 +59,7 @@ struct FaultWord {
     bool valued;
 };
 
-constexpr std::array<FaultWord, 11> FAULTS{{
+constexpr std::array<FaultWord, 14> FAULTS{{
     {"delay", Fault::Kind::DELAY, true},
     {"silent", Fault::Kind::SILENT, false},
     {"exception", Fault::Kind::EXCEPTION, true},
@@ -69,6 +71,9 @@ constexpr std::array<FaultWord, 11> FAULTS{{
     {"close", Fault::Kind::CLOSE, false},
     {"max_quantity", Fault::Kind::MAX_QUANTITY, true},
     {"min_interval", Fault::Kind::MIN_INTERVAL, true},
+    {"ignore", Fault::Kind::IGNORE, false},
+    {"clamp", Fault::Kind::CLAMP, true},  // LOW HIGH
+    {"apply_late", Fault::Kind::APPLY_LATE, true},
 }};
 
 struct ListenerWord {
@@ -223,6 +228,14 @@ private:
             command.kind = DeviceCommand::Kind::CLEAR;
             return command;
         }
+        if (verb == "writes" && words_.size() == WORDS_OF_WRITES) {
+            command.kind = DeviceCommand::Kind::WRITES;
+            std::string why;
+            if (!place(command, 3, why)) {
+                return error(why);
+            }
+            return command;
+        }
         if (verb == "restart" && words_.size() == 4) {
             command.kind = DeviceCommand::Kind::RESTART;
             const std::optional<std::uint32_t> silent_ms =
@@ -365,6 +378,16 @@ private:
         }
         command.fault.kind = kind->kind;
         std::size_t index = 4;
+        if (kind->kind == Fault::Kind::CLAMP) {
+            // clamp LOW HIGH: the value kept within LOW to HIGH.
+            const std::optional<std::uint32_t> low =
+                has(index) ? number(words_[index], MAX_VALUE) : std::nullopt;
+            if (!low) {
+                return error("clamp takes LOW HIGH");
+            }
+            command.fault.low = *low;
+            ++index;
+        }
         if (kind->valued) {
             const std::uint32_t most =
                 kind->kind == Fault::Kind::EXCEPTION
@@ -379,10 +402,16 @@ private:
             command.fault.value = *value;
             ++index;
         }
+        if (kind->kind == Fault::Kind::CLAMP &&
+            (command.fault.value > MAX_VALUE ||
+             command.fault.value < command.fault.low)) {
+            return error("clamp takes LOW HIGH, LOW <= HIGH <= 65535");
+        }
         return fault_options(command, index);
     }
 
-    // `function F`, `addresses FIRST LAST`, `times N`, each at most once.
+    // `function F`, `addresses FIRST LAST`, `after N`, `times N`, each at
+    // most once.
     Command fault_options(DeviceCommand command, std::size_t index) {
         while (index < words_.size()) {
             const std::string_view option = words_[index];
@@ -407,6 +436,15 @@ private:
                     std::pair{static_cast<std::uint16_t>(*first),
                               static_cast<std::uint16_t>(*last)};
                 index += 3;
+            } else if (option == "after" && has(index + 1)) {
+                const std::optional<std::uint32_t> after =
+                    number(words_[index + 1],
+                           std::numeric_limits<std::uint32_t>::max());
+                if (!after) {
+                    return error("after takes a number");
+                }
+                command.fault.after = *after;
+                index += 2;
             } else if (option == "times" && has(index + 1)) {
                 const std::optional<std::uint32_t> times =
                     number(words_[index + 1],

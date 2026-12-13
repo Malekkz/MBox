@@ -282,6 +282,9 @@ private:
     Fd control_;
     std::string control_path_;
     std::vector<ControlClient> control_clients_;
+    // The answer of the control command being applied, when it is a query
+    // (`writes`); empty for the others, which answer "ok".
+    std::string answer_;
     std::uint64_t clients_ = 0;
     std::int64_t start_ns_ = monotonic_ns();
     std::vector<pollfd> poll_set_;
@@ -344,7 +347,8 @@ bool Server::State::serve(std::size_t index) {
         const std::int64_t now = now_ms();
         const std::int64_t received_ns = monotonic_ns();
         Reply reply =
-            parsed.kind == Parsed::Kind::READ
+            parsed.kind == Parsed::Kind::READ ||
+                    parsed.kind == Parsed::Kind::WRITE
                 ? device->second.reply(request, connection.client, now)
                 : device->second.unsupported(request, now);
         if (reply.kind == Reply::Kind::CLOSE) {
@@ -455,11 +459,14 @@ int Server::State::wait_ms(std::int64_t now) const noexcept {
 void Server::State::control_line(const ControlClient& client,
                                  std::string_view line) {
     std::string why;
+    answer_.clear();
     std::string reply = "ok\n";
     if (!apply(parse_command(line), why).ok()) {
         reply = "error ";
         reply += why;
         reply += '\n';
+    } else if (!answer_.empty()) {
+        reply = answer_ + "\n";  // a query's answer instead of "ok"
     }
     bool gone = false;
     // A control client that is gone is dropped at its next read.
@@ -604,6 +611,10 @@ Status Server::State::apply_device(const DeviceCommand& command,
             break;
         case DeviceCommand::Kind::RESTART:
             device.restart(now_ms(), command.number);
+            break;
+        case DeviceCommand::Kind::WRITES:
+            answer_ = "writes " + std::to_string(device.writes(
+                                      command.table, command.address));
             break;
         case DeviceCommand::Kind::CREATE:
             break;
