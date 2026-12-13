@@ -33,6 +33,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -252,9 +253,10 @@ protected:
     }
 
     // The retain writer's file calls, for a host started with them.
-    GatedFiles files_;
+    [[nodiscard]] GatedFiles& files() { return files_; }
 
 private:
+    GatedFiles files_;
     std::string base_dir_;
     scada_ctx* io_ = nullptr;
     scada_ctx* web_ = nullptr;
@@ -353,7 +355,7 @@ TEST_F(RegionsRefused, TheKeepersRefusedTagsRegionCounts) {
     ASSERT_EQ(::chmod(retain.c_str(), RETAIN_MODE), 0);
     use_retain_dir(retain.string());
     start_host(with_regions_refused(/*queues=*/false, /*retain=*/true),
-               &files_);
+               &files());
     attach_processes();
     ASSERT_TRUE(beat());
     static_cast<void>(host().check(scada::monotonic_ns()));
@@ -363,8 +365,8 @@ TEST_F(RegionsRefused, TheKeepersRefusedTagsRegionCounts) {
     {
         // The first check gave the writer files to write (#383): none may
         // close while the descriptors are used up.
-        const GateClosed gate(files_);
-        ASSERT_TRUE(files_.close_gate(WRITER_WAIT_LIMIT));
+        const GateClosed gate(files());
+        ASSERT_TRUE(files().close_gate(WRITER_WAIT_LIMIT));
         const DescriptorsUsedUp used_up;
         ASSERT_TRUE(used_up.used_up());
         refused = host().check(scada::monotonic_ns());
