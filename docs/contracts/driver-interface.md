@@ -145,7 +145,9 @@ struct DecodeResult {
                   // puts what was sent and echoed in DeviceState::echo.
                   // Treated exactly as BROKEN (TIMEOUT NO_RESPONSE, 8.8;
                   // an abortive close on a stream, 7.3; counted as a broken
-                  // answer; never sent again, 8.9), and logged (11.3). On
+                  // answer; never sent again, except the fail-safe repeat
+                  // of 8.13.4, as after a write time-out), and logged
+                  // (11.3). On
                   // a read, as BROKEN with no record (0.21)
   };
   Kind kind = Kind::BROKEN;

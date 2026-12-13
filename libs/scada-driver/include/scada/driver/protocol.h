@@ -80,8 +80,9 @@ struct DecodeResult {
         // write: an answer of the normal form whose echo of the request
         // (address, value or quantity) differs. The framework treats it
         // exactly as BROKEN (TIMEOUT NO_RESPONSE, an abortive close, counted
-        // broken, never sent again), and logs it with the sent and echoed
-        // fields that `decode` put in `DeviceState::echo` (DI 0.21, D-285).
+        // broken, never sent again but by the fail-safe repeat of 8.13.4),
+        // and logs it with the sent and echoed fields that `decode` put in
+        // `DeviceState::echo` (DI 0.21, D-285).
         // On a read, a protocol's error: as BROKEN, with no record.
         ECHO_MISMATCH
     };
