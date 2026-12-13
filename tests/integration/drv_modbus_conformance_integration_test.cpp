@@ -1337,12 +1337,14 @@ TEST_F(ModbusScheduling, AnAtomicRangeIsNeverSplitOnTheWire) {
 // Test 14: a `side_effect` range is read once per poll, and never by a
 // probe or the check that follows the recovery. d5's range is holding 20,
 // polled every 200 ms with holding 1: no two reads of it are closer than
-// the period (10 ms allowed for delivery, D-281). While d5 is demoted, its
-// probes (at least two, 1 s apart) never read it, nor does the first
-// request after the fault is cleared.
+// half the period. A second read in one poll would be a few ms after the
+// first; a read delivered late shortens the next gap by its delay, which
+// under load reached 15.5 ms (D-281). While d5 is demoted, its probes (at
+// least two, 1 s apart) never read it, nor does the first request after
+// the fault is cleared.
 TEST_F(ModbusScheduling, ASideEffectRangeIsReadOncePerPollAndNeverByAProbe) {
     constexpr int UNIT = 5;
-    constexpr std::int64_t ONE_POLL_NS = 190'000'000;
+    constexpr std::int64_t HALF_A_POLL_NS = 100'000'000;
     ASSERT_TRUE(run(
         [](std::uint16_t port) {
             return tree(port,
@@ -1361,7 +1363,7 @@ TEST_F(ModbusScheduling, ASideEffectRangeIsReadOncePerPollAndNeverByAProbe) {
     EXPECT_TRUE(counts("sys.dev.d5.requests", 10));
     const std::vector<Request> polls = covering(sim_out(), UNIT, 20, 20);
     ASSERT_GE(polls.size(), 3U);
-    EXPECT_TRUE(each_apart(polls, ONE_POLL_NS)) << shapes(sim_out(), UNIT);
+    EXPECT_TRUE(each_apart(polls, HALF_A_POLL_NS)) << shapes(sim_out(), UNIT);
     ASSERT_EQ(sim("fault gw 5 silent"), "ok");
     EXPECT_TRUE(reaches("sys.dev.d5.state", DEMOTED));
     const std::size_t demoted_at = unit_requests(sim_out(), UNIT);
