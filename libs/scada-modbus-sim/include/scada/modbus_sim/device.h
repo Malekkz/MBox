@@ -71,14 +71,22 @@ struct Fault {
         CLOSE,         // close the connection, no answer
         MAX_QUANTITY,  // a read of more than `value` units: exception 03
         MIN_INTERVAL,  // a request within `value` ms of the last: busy (06)
+        // Writes (DI 14, item 8):
+        IGNORE,      // a write answered as done, nothing applied
+        CLAMP,       // each value written kept within `low` to `value`
+        APPLY_LATE,  // a write answered at once, applied `value` ms later
     };
     Kind kind = Kind::SILENT;
     std::uint32_t value = 0;
+    std::uint32_t low = 0;  // CLAMP: the least value kept
     // Only for this function (0: any) and these addresses (a request that
     // reads any of them).
     std::uint8_t function = 0;
     std::optional<std::pair<std::uint16_t, std::uint16_t>> addresses;
     std::optional<std::uint32_t> times;
+    // The first `after` requests that match pass untouched: a list whose
+    // first steps are applied and the rest not (DI 14, item 8).
+    std::uint32_t after = 0;
 };
 
 // What the device does with one request.
@@ -126,6 +134,11 @@ public:
     [[nodiscard]] Reply reply(const Request& request, std::uint64_t client,
                               std::int64_t now_ms);
 
+    // The writes the device answered as done that covered `address` of
+    // `table`, ignored ones included (DI 14, item 8).
+    [[nodiscard]] std::uint32_t writes(Table table,
+                                       std::uint16_t address) const;
+
     // The reply to a request of a function the simulator does not serve.
     [[nodiscard]] Reply unsupported(const Request& request,
                                     std::int64_t now_ms) const;
@@ -149,6 +162,19 @@ private:
                                 std::uint16_t address) const noexcept;
     [[nodiscard]] Reply answer(const Request& request, const Fault* fault,
                                std::uint64_t client, std::int64_t now_ms);
+    // The answer to a write: applied as `fault` says, or refused.
+    [[nodiscard]] Reply answer_write(const Request& request, const Fault* fault,
+                                     std::int64_t now_ms);
+    // Applies the late writes due by `now_ms`.
+    void apply_due(std::int64_t now_ms);
+
+    // A write applied later (Fault::Kind::APPLY_LATE).
+    struct LateWrite {
+        std::int64_t due_ms = 0;
+        Table table = Table::HOLDING;
+        std::uint16_t address = 0;
+        std::vector<std::uint16_t> values;
+    };
 
     std::map<Key, std::uint16_t> values_;
     std::map<Key, std::uint16_t> first_values_;
@@ -156,6 +182,8 @@ private:
     std::set<std::pair<std::uint64_t, Key>> cleared_;
     std::vector<Range> ranges_;
     std::vector<Fault> faults_;
+    std::vector<LateWrite> late_;
+    std::map<Key, std::uint32_t> writes_;
     Gap gap_ = Gap::ILLEGAL;
     std::uint16_t sentinel_ = 0;
     std::int64_t silent_until_ms_ = 0;

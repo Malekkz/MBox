@@ -6395,9 +6395,25 @@ Decision:
 - **Item 6**: gaps as an exception, zeros or a sentinel (`device ... gap`); a read that covers part of an `atomic` range is refused with 03.
 - **Item 7, "per client"**: a `side_effect` address is returned once to each connection, then 0 to that connection until the test sets it again; another connection still reads it. A `write_only` address is refused with 02.
 - **Item 4**: `max_quantity N` refuses a read of more than N units with 03; `min_interval MS` answers busy (06) to a request within MS ms of the device's previous one.
-- **Not in this slice**: the write faults of item 8, and writes at all (functions 5, 6, 15 and 16 are answered 01), come with the write path (slice g); the RTU simulator is #106's.
+- **Not in this slice**: the write faults of item 8, and writes at all (functions 5, 6, 15 and 16 are answered 01), come with the write path (slice g, done as slice f-1 below); the RTU simulator is #106's.
 
 Consequences: unit tests `SimFrame.*`, `SimCommand.*`, `SimDevice.*`, `SimOptions.*`; process tests `SimProcess.*` (`scada-modbus-sim-process-test`, integration) over real sockets: a read answered and reported, each exception code, a late answer no earlier than its delay, a refused connection then accepted on its port, a fault that closes, a silent listener, a stop of reading, an idle close and a connection past the limit, a map file, and the exit on SIGTERM. Fuzz target `request_fuzz` for the request parse (each accepted request's answer is a whole frame) and the command parser. The driver's own process tests use the simulator from slice e on.
+
+Extended by slice f-1 (#105, 2026-12-13), writes:
+- **Functions 5, 6, 15 and 16** are applied to the coils and holding registers and answered with their echo: address and value for 5 and 6, address and quantity for 15 and 16. The parse is written apart from the driver's frame code, as the read side is.
+- **The refusals:**
+  - 03 for a write whose length or byte count does not fit its function, whose quantity is outside its limits (1,968 coils, 123 registers) or past the table's end, or that sets a coil to anything but 0xFF00 or 0x0000;
+  - 02 for an address the device does not map, with `gap illegal`;
+  - 03 for a write covering part of an `atomic` range: item 6's "a write of the wrong quantity".
+  - A `write_only` range is written as any other address.
+- **Item 8:**
+  - `ignore`, `clamp LOW HIGH` and `apply_late MS` are new fault kinds. A late write is applied at the device's next request at or after its time, which is when a read can see it. A restart drops late writes.
+  - Refuse, busy, unanswered and late are the existing `exception`, `min_interval`, `silent` and `delay`, limited to a write by `function`.
+  - "Apply part of a list" is any fault with the new option `after N`: its first N matching requests pass untouched.
+  - The control query `writes L U TABLE ADDRESS` answers `writes N`, the writes answered as done that covered the address, ignored ones included.
+- Item 9, a second master, is as before: any other connection.
+- Tests: `SimFrame.AWriteOfEachFunctionParses`, `.AWriteOfTheWrongShapeHasNoValues`, `.AWriteAnswerEchoes`; `SimCommand.WriteFaultsAndTheWritesQueryParse`; `SimDevice.AWriteIsAppliedAnsweredAndCounted`, `.AWriteIsRefusedWhereTheDeviceHasNoPlaceForIt`, `.WriteFaults`, `.ARestartDropsALateWrite`; `SimProcess.AWriteIsAppliedEchoedAndCounted` over a socket. `request_fuzz` answers writes too, with five write seeds in its corpus.
+- The driver still holds every Modbus output: slice f-2 adds its write path.
 
 ## D-244: A channel this build's protocol cannot run is disabled and logged (#105)
 

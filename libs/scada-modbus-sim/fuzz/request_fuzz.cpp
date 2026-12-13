@@ -40,8 +40,12 @@ void requests(std::span<const std::byte> bytes) {
         require(parsed.length >= scada::modbus_sim::MBAP_BYTES + 1);
         require(parsed.length <= bytes.size());
         require(parsed.length <= scada::modbus_sim::MAX_FRAME_BYTES);
+        if (parsed.kind == Parsed::Kind::WRITE) {
+            (void)scada::modbus_sim::write_values(parsed.request);
+        }
         const scada::modbus_sim::Reply reply =
-            parsed.kind == Parsed::Kind::READ
+            parsed.kind == Parsed::Kind::READ ||
+                    parsed.kind == Parsed::Kind::WRITE
                 ? device.reply(parsed.request, 1, 0)
                 : device.unsupported(parsed.request, 0);
         require(reply.frame.size() >= scada::modbus_sim::MBAP_BYTES + 2);

@@ -1,7 +1,9 @@
 #include "scada/modbus_sim/frame.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -22,6 +24,15 @@ constexpr std::uint16_t MAX_BITS = 2000;
 constexpr std::uint16_t MAX_REGISTERS = 125;
 constexpr std::uint32_t TABLE_ADDRESSES = 65'536;
 constexpr std::uint8_t EXCEPTION_BIT = 0x80;
+// Functions 5 and 6: unit id, function, address and value.
+constexpr std::uint16_t SINGLE_WRITE_LENGTH = 6;
+// Functions 15 and 16 before their data: unit id, function, address,
+// quantity and byte count.
+constexpr std::uint16_t MULTIPLE_WRITE_HEAD = 7;
+constexpr std::size_t BYTE_COUNT_AT = MBAP_BYTES + 5;
+constexpr std::uint16_t MAX_WRITE_BITS = 1968;
+constexpr std::uint16_t MAX_WRITE_REGISTERS = 123;
+constexpr std::uint16_t COIL_ON = 0xFF00;
 
 std::uint16_t get16(std::span<const std::byte> bytes, std::size_t offset) {
     return static_cast<std::uint16_t>(
@@ -42,6 +53,37 @@ void put_header(std::vector<std::byte>& out, const Request& request,
     out.push_back(std::byte{request.unit_id});
 }
 
+// The write of `request`, from the bytes of a whole frame of `length`.
+void parse_write(std::span<const std::byte> bytes, std::uint16_t length,
+                 Request& request) {
+    const bool single =
+        request.function == WRITE_COIL || request.function == WRITE_REGISTER;
+    if (single) {
+        if (length != SINGLE_WRITE_LENGTH) {
+            request.malformed = true;
+            return;
+        }
+        request.address = get16(bytes, MBAP_BYTES + 1);
+        request.value = get16(bytes, MBAP_BYTES + 3);
+        request.quantity = 1;
+        return;
+    }
+    if (length < MULTIPLE_WRITE_HEAD) {
+        request.malformed = true;
+        return;
+    }
+    request.address = get16(bytes, MBAP_BYTES + 1);
+    request.quantity = get16(bytes, MBAP_BYTES + 3);
+    request.byte_count = std::to_integer<std::uint8_t>(bytes[BYTE_COUNT_AT]);
+    if (length != MULTIPLE_WRITE_HEAD + request.byte_count ||
+        request.byte_count > MAX_WRITE_DATA) {
+        request.malformed = true;
+        return;
+    }
+    std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(BYTE_COUNT_AT + 1),
+                request.byte_count, request.data.begin());
+}
+
 }  // namespace
 
 Parsed parse_request(std::span<const std::byte> bytes) noexcept {
@@ -60,6 +102,11 @@ Parsed parse_request(std::span<const std::byte> bytes) noexcept {
         .transaction_id = get16(bytes, 0),
         .unit_id = std::to_integer<std::uint8_t>(bytes[UNIT_AT]),
         .function = std::to_integer<std::uint8_t>(bytes[FUNCTION_AT])};
+    if (is_write(request.function)) {
+        parse_write(bytes, length, request);
+        return Parsed{
+            .kind = Parsed::Kind::WRITE, .length = total, .request = request};
+    }
     if (request.function == 0 || request.function > LAST_READ ||
         length != READ_LENGTH) {
         return Parsed{.kind = Parsed::Kind::UNSUPPORTED,
@@ -102,6 +149,58 @@ void append_read_answer(std::vector<std::byte>& out, const Request& request,
         }
         out.push_back(static_cast<std::byte>(byte));
     }
+}
+
+std::optional<std::vector<std::uint16_t>> write_values(const Request& request) {
+    if (request.malformed || !is_write(request.function)) {
+        return std::nullopt;
+    }
+    std::vector<std::uint16_t> values;
+    if (request.function == WRITE_COIL) {
+        if (request.value != COIL_ON && request.value != 0) {
+            return std::nullopt;
+        }
+        values.push_back(request.value == COIL_ON ? 1 : 0);
+        return values;
+    }
+    if (request.function == WRITE_REGISTER) {
+        values.push_back(request.value);
+        return values;
+    }
+    const bool bits = request.function == WRITE_COILS;
+    const std::uint16_t most = bits ? MAX_WRITE_BITS : MAX_WRITE_REGISTERS;
+    const std::size_t bytes =
+        bits ? (std::size_t{request.quantity} + BYTE_BITS - 1) / BYTE_BITS
+             : 2 * std::size_t{request.quantity};
+    if (request.quantity < 1 || request.quantity > most ||
+        std::uint32_t{request.address} + request.quantity > TABLE_ADDRESSES ||
+        request.byte_count != bytes) {
+        return std::nullopt;
+    }
+    const std::span<const std::byte> data(request.data.data(),
+                                          request.byte_count);
+    values.reserve(request.quantity);
+    for (std::size_t index = 0; index < request.quantity; ++index) {
+        if (bits) {
+            const auto byte =
+                std::to_integer<unsigned>(data[index / BYTE_BITS]);
+            values.push_back(
+                static_cast<std::uint16_t>((byte >> (index % BYTE_BITS)) & 1U));
+        } else {
+            values.push_back(get16(data, 2 * index));
+        }
+    }
+    return values;
+}
+
+void append_write_answer(std::vector<std::byte>& out, const Request& request) {
+    constexpr std::size_t ECHO_PDU = 5;
+    put_header(out, request, ECHO_PDU);
+    out.push_back(std::byte{request.function});
+    put16(out, request.address);
+    const bool single =
+        request.function == WRITE_COIL || request.function == WRITE_REGISTER;
+    put16(out, single ? request.value : request.quantity);
 }
 
 void append_exception(std::vector<std::byte>& out, const Request& request,
