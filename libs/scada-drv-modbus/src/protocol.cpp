@@ -164,7 +164,11 @@ SCADA_RT bool write_registers(const Request& request,
                               WriteRequest& out) noexcept {
     const std::size_t width = attempt.write_width;
     const std::size_t used = (width + REGISTER_BITS - 1) / REGISTER_BITS;
-    if (used == 0 || used > MAX_PATTERN_REGISTERS || used > request.count) {
+    // The registers written; an index past them is refused, not read (no
+    // `.at` in noexcept code, the C++ review of PR 399).
+    const std::span<std::uint16_t> values(out.values);
+    if (used == 0 || used > MAX_PATTERN_REGISTERS || used > request.count ||
+        used > values.size()) {
         return false;
     }
     const bool own = point.table == Table::HOLDING && point.parts == 0 &&
@@ -180,7 +184,7 @@ SCADA_RT bool write_registers(const Request& request,
             value = static_cast<std::uint16_t>(
                 ((value & BYTE_MASK) << BYTE_BITS) | (value >> BYTE_BITS));
         }
-        out.values.at(words_reversed ? used - 1 - word : word) = value;
+        values[words_reversed ? used - 1 - word : word] = value;
     }
     return true;
 }

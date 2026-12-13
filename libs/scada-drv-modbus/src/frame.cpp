@@ -188,9 +188,16 @@ std::size_t encode_write(const WriteRequest& request,
     const std::size_t data = write_data_bytes(request);
     out[WRITE_BYTE_COUNT_AT] = static_cast<std::byte>(data);
     if (request.function == Function::WRITE_COILS) {
-        // Coil 0 in the least significant bit of the first byte.
+        // Coil 0 in the least significant bit of the first byte. Two bytes
+        // a word; `valid_write` bounds the quantity so that they fit, and an
+        // index past `values` is refused rather than read (no `.at` in
+        // noexcept code, the C++ review of PR 399).
+        const std::span<const std::uint16_t> words(request.values);
+        if ((data + 1) / 2 > words.size()) {
+            return 0;
+        }
         for (std::size_t index = 0; index < data; ++index) {
-            const std::uint16_t word = request.values.at(index / 2);
+            const std::uint16_t word = words[index / 2];
             out[WRITE_VALUES_AT + index] = static_cast<std::byte>(
                 (word >> (BYTE_BITS * (index % 2))) & BYTE_MASK);
         }

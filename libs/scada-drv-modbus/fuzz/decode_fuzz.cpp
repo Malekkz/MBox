@@ -166,6 +166,18 @@ driver::CompiledDevice coils() {
     return device;
 }
 
+// One coil on a device with functions 1 and 15 only: its write goes out as
+// function 15 of one coil (CS A.5, D-257).
+driver::CompiledDevice coil_without_5() {
+    driver::CompiledDevice device = with_unit();
+    auto& binding = dynamic_cast<modbus::ModbusDevice&>(*device.protocol);
+    binding.functions =
+        (1U << static_cast<unsigned>(modbus::Function::READ_COILS)) |
+        (1U << static_cast<unsigned>(modbus::Function::WRITE_COILS));
+    (void)add(device, Table::COIL, 0, 1, RawType::BOOL, RawKind::BOOL, 1);
+    return device;
+}
+
 driver::Request request_of(const driver::CompiledDevice& device, Table table,
                            std::uint16_t count) {
     driver::Request request;
@@ -291,6 +303,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
                                       std::size_t size) {
     static const driver::CompiledDevice REGISTER_DEVICE = registers();
     static const driver::CompiledDevice COIL_DEVICE = coils();
+    static const driver::CompiledDevice COIL_15_DEVICE = coil_without_5();
     static const driver::Request REGISTER_READ =
         request_of(REGISTER_DEVICE, Table::HOLDING, REGISTERS);
     static const driver::Request COIL_READ =
@@ -302,17 +315,20 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
     }
     const auto choice = std::to_integer<std::uint32_t>(bytes[0]);
     // A write: the next two bits choose it (function 6, 16 of two
-    // registers in both orders, 5), the rest the transaction id taken and
-    // the value.
+    // registers in both orders, 5, 15 of one coil), the rest the
+    // transaction id taken and the value.
     if ((choice & WRITE_BIT) != 0) {
-        static const std::array<driver::Request, 3> WRITES{
+        static const std::array<driver::Request, 4> WRITES{
             write_of(REGISTER_DEVICE, 0, Table::HOLDING, 1),
             write_of(REGISTER_DEVICE, 2, Table::HOLDING, 2),
-            write_of(COIL_DEVICE, 0, Table::COIL, 1)};
-        constexpr std::array<std::uint8_t, 3> WIDTHS{16, 32, 1};
+            write_of(COIL_DEVICE, 0, Table::COIL, 1),
+            write_of(COIL_15_DEVICE, 0, Table::COIL, 1)};
+        static const std::array<const driver::CompiledDevice*, 4> DEVICES{
+            &REGISTER_DEVICE, &REGISTER_DEVICE, &COIL_DEVICE, &COIL_15_DEVICE};
+        constexpr std::array<std::uint8_t, 4> WIDTHS{16, 32, 1, 1};
         const std::uint32_t which = (choice >> 1U) % WRITES.size();
-        check(which == 2 ? COIL_DEVICE : REGISTER_DEVICE, WRITES.at(which),
-              bytes.subspan(1), (choice >> 3U) & SKIP_MASK, WIDTHS.at(which));
+        check(*DEVICES.at(which), WRITES.at(which), bytes.subspan(1),
+              (choice >> 3U) & SKIP_MASK, WIDTHS.at(which));
         return 0;
     }
     // The low bit chooses the device, the rest the transaction id taken.

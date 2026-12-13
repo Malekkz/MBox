@@ -39,8 +39,9 @@ constexpr unsigned WRITE_BIT = 0x80U;
 // The last byte of the header: a write's quantity, coil state or (with the
 // byte before it) register value.
 constexpr std::size_t LAST_AT = HEADER - 1;
-constexpr std::array<Function, 3> WRITE_FUNCTIONS{
-    Function::WRITE_COIL, Function::WRITE_REGISTER, Function::WRITE_REGISTERS};
+constexpr std::array<Function, 4> WRITE_FUNCTIONS{
+    Function::WRITE_COIL, Function::WRITE_REGISTER, Function::WRITE_COILS,
+    Function::WRITE_REGISTERS};
 
 void require(bool condition) {
     if (!condition) {
@@ -128,6 +129,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
             .values = {}};
         if (write.function == Function::WRITE_REGISTERS) {
             write.quantity = std::to_integer<std::uint8_t>(input[LAST_AT]);
+        } else if (write.function == Function::WRITE_COILS) {
+            // Up to 255 coils, their bits from the byte before.
+            write.quantity = std::to_integer<std::uint8_t>(input[LAST_AT]);
+            write.values[0] = std::to_integer<std::uint8_t>(input[LAST_AT - 1]);
         } else if (write.function == Function::WRITE_COIL) {
             write.values[0] =
                 (std::to_integer<unsigned>(input[LAST_AT]) & 1U) != 0
