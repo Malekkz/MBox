@@ -781,17 +781,16 @@ std::int64_t silent_connection(std::uint8_t units, bool dead_fifth) {
 }
 
 TEST(LinePerf, SilentUnitsOnOneConnectionLoseItAfterTheirRetries) {
-    // #382: the run of time-outs (DI 7.3, R-15) counts a request once it
-    // has timed out after its retries, and a retry waits its turn behind
-    // the other due polls (D-138, Q1). So the attempts to silent units go
-    // round the line (1 + `retries`) times before the run spans every
-    // eligible unit: the loss comes after about (1 + retries) x E x
-    // timeout, up to (1 + 1/R) times that while failing requests share
-    // the line (6.2 step 3b). Measured with the defaults (retries 2,
-    // timeout 1 s, R = 4): 162 s for 50 units, 324 s for 100, 301 s for
-    // 100 with every fifth already dead (399 s before D-283). The bounds
-    // pin today's rule: a loss after one round of attempts, or later than
-    // the formula allows, fails here.
+    // #382 (DI 7.3, D-290): the run of time-outs (R-15) counts a request once
+    // it has timed out after its retries, and a retry waits its turn behind the
+    // other due polls (D-138, Q1). So the attempts to silent units go round the
+    // line (1 + `retries`) times before the run spans every eligible unit: the
+    // loss comes after about (1 + retries) x E x timeout, up to (1 + 1/R) times
+    // that while failing requests share the line (6.2 step 3b). Measured with
+    // the defaults (retries 2, timeout 1 s, R = 4): 162 s for 50 units, 324 s
+    // for 100, 301 s for 100 with every fifth already dead (399 s before
+    // D-283). The bounds pin today's rule: a loss after one round of attempts,
+    // or later than the formula allows, fails here.
     constexpr std::int64_t ROUNDS = 3;  // 1 + retries
     const std::int64_t fifty = silent_connection(50, false);
     const std::int64_t hundred = silent_connection(100, false);
