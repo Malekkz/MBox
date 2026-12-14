@@ -23,8 +23,9 @@ frame, and `latin1`, `bytes` (lower-case hex) and a string in another
 order are written into the decode text buffer, for which the device
 declares twice its frame (DI 2.2; D-256). `encode` sends the write lists
 with functions 5, 6, 15 (one coil) and 16, and `decode` maps each answer
-to annex A's outcome (D-257). Not yet: function 15 for several coils
-(none is compiled; #105, slice f); RTU framing (#106): an `rtu` or `rtu_over_tcp` channel is bound, then not run: the
+to annex A's outcome (D-257). No encoding of CS A.5 writes several coils,
+so function 15 is sent for one coil only (D-257, choice 1). Not yet: RTU
+framing (#106): an `rtu` or `rtu_over_tcp` channel is bound, then not run: the
 compile disables it and the driver logs `driver-channel-not-run` with the
 reason at each start (D-244, D-257).
 

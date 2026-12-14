@@ -263,10 +263,11 @@ protected:
         if (more.d1.find("identify") != std::string_view::npos) {
             identified.emplace_back("d1");
         }
-        start_tagd({{.name = "c1",
-                     .tags = tags_of(more),
-                     .identified = identified,
-                     .bool_tags = more.bool_tags}});
+        channels_ = {{.name = "c1",
+                      .tags = tags_of(more),
+                      .identified = identified,
+                      .bool_tags = more.bool_tags}};
+        start_tagd(channels_);
         const std::vector<std::uint16_t> ports = start_listeners(
             {"gw"},
             "device gw 2\nset gw 2 holding 1 " + std::to_string(UNIT_2_VALUE) +
@@ -278,14 +279,10 @@ protected:
         }
         Keys keys = more;
         keys.device = device_keys;
-        activate(two_outputs(ports.front(), keys), {"cmd"});
-        requester_ = Requester::attach(base().string(), {"cmd"}, "modbus");
-        if (requester_ == nullptr ||
-            !requester_->write_int("out1.mode", MANUAL) ||
-            !requester_->write_int("out2.mode", MANUAL) ||
-            !requester_->write_int("out3.mode", MANUAL) ||
-            !requester_->write_int("out4.mode", MANUAL)) {
-            ADD_FAILURE() << "no requester";
+        tree_ = two_outputs(ports.front(), keys);
+        activate(tree_, {"cmd"});
+        requester_ = attached_requester();
+        if (requester_ == nullptr) {
             return false;
         }
         if (!driver_started()) {
@@ -298,6 +295,32 @@ protected:
             return false;
         }
         return true;
+    }
+
+    // A requester of source `cmd` attached to the current generation, out1
+    // to out4 MANUAL; null, with a failure, if it cannot be had.
+    std::unique_ptr<Requester> attached_requester() {
+        std::unique_ptr<Requester> attached =
+            Requester::attach(base().string(), {"cmd"}, "modbus");
+        if (attached == nullptr || !attached->write_int("out1.mode", MANUAL) ||
+            !attached->write_int("out2.mode", MANUAL) ||
+            !attached->write_int("out3.mode", MANUAL) ||
+            !attached->write_int("out4.mode", MANUAL)) {
+            ADD_FAILURE() << "no requester";
+            return nullptr;
+        }
+        return attached;
+    }
+
+    // Generation 2 (DI 9.2, TD 11): one tag more, so another `config_hash`,
+    // the same tree made active as version 2, then scada-tagd started again
+    // on it, as an apply does. The requester of start_writing() stays
+    // attached to the old generation.
+    void change_generation() {
+        add_process_tag("drv-modbus.more");
+        prepare_tag_set(channels_);
+        activate(tree_, {"cmd"}, 2, CONFIG_ID_2);
+        restart_tagd();
     }
 
     // The driver started, kept in driver_. False (with a failure) if not.
@@ -406,6 +429,8 @@ protected:
     Requester& requester() { return *requester_; }
 
 private:
+    std::vector<ChannelTags> channels_;
+    std::string tree_;
     std::unique_ptr<Requester> requester_;
     std::optional<ChildProcess> driver_;
 };
@@ -571,8 +596,9 @@ TEST_F(ModbusWrites, AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection) {
 // result's reason, with the code in the lower half (DI 8.8, R-4), and the
 // write sent once (the `sent`th write in all).
 struct WriteException {
-    int code;
-    std::int32_t reason;
+    int code = 0;
+    std::int32_t reason = 0;
+    std::uint8_t status = SCADA_RESULT_REJECTED;
 };
 
 // The result of the DIRECT `each` was answered to, against `each`.
@@ -581,7 +607,7 @@ struct WriteException {
     const WriteException& each) {
     constexpr std::int32_t CODE_MASK = 0xFFFF;
     if (const ::testing::AssertionResult reason =
-            ended(result, SCADA_RESULT_REJECTED, each.reason);
+            ended(result, each.status, each.reason);
         !reason) {
         return reason;
     }
@@ -1116,8 +1142,10 @@ constexpr std::string_view COIL_AND_WIDE_MAP =
 
 // Acceptance of #105, each write function against the simulator (annex A,
 // CS A.5): a single command on coil 5 is function 5, and the coil reads
-// on; a 32-bit setpoint is function 16 of two registers, and reads the
-// value written. (Function 6 is every other write test's.)
+// on, then off after a second command (the simulator refuses any coil
+// value but 0xFF00 and 0x0000 with 03); a 32-bit setpoint is function 16
+// of two registers, and reads the value written. (Function 6 is every
+// other write test's.)
 TEST_F(ModbusCommands, EachWriteFunctionIsWrittenOnTheWire) {
     constexpr std::int64_t WIDE = 100'000;
     ASSERT_TRUE(start_writing({}, {.map = COIL_AND_WIDE_MAP,
@@ -1132,12 +1160,17 @@ TEST_F(ModbusCommands, EachWriteFunctionIsWrittenOnTheWire) {
     EXPECT_TRUE(one_write(writes_to_unit_1(sim_out()), WRITE_COIL, 5, 1))
         << sim_out();
     EXPECT_TRUE(reads("d1.c", 1));
+    ASSERT_TRUE(answered_ok(
+        post_as("d1.c", SCADA_OP_DIRECT, 0, {.type = SCADA_TYPE_BOOL}),
+        answered));
+    EXPECT_TRUE(reads("d1.c", 0));
     ASSERT_TRUE(answered_ok(post("d1.w32", SCADA_OP_DIRECT, WIDE), answered));
     EXPECT_TRUE(reads("d1.w32", WIDE));
     EXPECT_TRUE(stops());
     const std::vector<WriteSeen> seen = writes_to_unit_1(sim_out());
-    ASSERT_EQ(seen.size(), 2U) << sim_out();
-    EXPECT_TRUE(one_write({seen[1]}, WRITE_REGISTERS, 10, 2)) << sim_out();
+    ASSERT_EQ(seen.size(), 3U) << sim_out();
+    EXPECT_TRUE(one_write({seen[1]}, WRITE_COIL, 5, 1)) << sim_out();
+    EXPECT_TRUE(one_write({seen[2]}, WRITE_REGISTERS, 10, 2)) << sim_out();
 }
 
 // Function 15 (annex A.1): d1 lists no function 5, so its single command
@@ -1164,17 +1197,22 @@ TEST_F(ModbusCommands, ACoilOfADeviceWithoutFunction5IsWrittenWithFunction15) {
 // exception the simulator answers to d1's write gives its outcome, with
 // the code in the result's lower half, and the write was sent once: 01
 // REJECTED NOT_SUPPORTED, 02 and 03 REJECTED INVALID_VALUE, 04 REJECTED
-// REJECTED_MODE, 06 REJECTED BUSY. A gateway's 0A and 0B, whose outcomes
+// REJECTED_MODE, 06 REJECTED BUSY, and 05, a code annex A does not name,
+// DEVICE_ERROR DEVICE_FAULT. A gateway's 0A and 0B, whose outcomes
 // differ, are AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection's.
 TEST_F(ModbusCommands, EachExceptionToAWriteIsItsOutcomeAndSentOnce) {
     constexpr std::int32_t NOT_SUPPORTED_REASON = 24;
     constexpr std::int32_t REJECTED_MODE = 23;
     constexpr std::int32_t BUSY = 19;
-    constexpr std::array<WriteException, 5> CASES{
+    constexpr std::int32_t DEVICE_FAULT = 31;
+    constexpr std::array<WriteException, 6> CASES{
         {{.code = 1, .reason = NOT_SUPPORTED_REASON},
          {.code = 2, .reason = INVALID_VALUE},
          {.code = 3, .reason = INVALID_VALUE},
          {.code = 4, .reason = REJECTED_MODE},
+         {.code = 5,
+          .reason = DEVICE_FAULT,
+          .status = SCADA_RESULT_DEVICE_ERROR},
          {.code = 6, .reason = BUSY}}};
     ASSERT_TRUE(start_writing({}));
     std::size_t sent = 0;
@@ -1223,6 +1261,178 @@ TEST_F(ModbusCommands, AWriteAnswerWithAnotherTransactionIdIsNotTaken) {
     EXPECT_TRUE(no_response(post("d1.level", SCADA_OP_DIRECT, WRITTEN)));
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+}
+
+// The simulator's reads of unit 1's identity register (holding 100).
+std::size_t identity_reads(const std::string& out) {
+    std::size_t count = 0;
+    std::istringstream lines(out);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string kind;
+        std::string time;
+        std::string name;
+        std::string client;
+        int unit = 0;
+        int function = 0;
+        int address = 0;
+        if (words >> kind >> time >> name >> client >> unit >> function >>
+                address &&
+            kind == "request" && unit == 1 && function == READ_HOLDING &&
+            address == IDENTITY_REGISTER) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// d1's identity check (holding 100 equals 9), its time-out long enough for
+// an identity read answered 4 s late, and its restart indication: its
+// uptime `up` (holding 7) going back.
+constexpr std::string_view RESTARTS =
+    "        timeout: 5s\n"
+    "        identify: [ { address: { table: holding, register: 100, type: "
+    "uint16 }, equals: 9 } ]\n"
+    "        restart_indication:\n"
+    "          - { point: up, rule: decreases }\n";
+constexpr std::string_view UPTIME =
+    "          - { name: up, address: { table: holding, register: 7, type: "
+    "uint16 } }\n";
+
+// Test 20 (3.5, 8.6): d1 restarts, which its uptime going back from 100 to
+// its first value, 5, after the simulator's `restart` shows, while out1
+// (`sbo`) is selected. The restart is counted; d1 is INITIALISING while its
+// new identity read is answered 4 s late, then RUNNING, with two identity
+// reads in all, the start's and the restart's; the selection ended with the
+// restart (logged), so its OPERATE is NOT_SELECTED and nothing is written.
+TEST_F(ModbusCommands,
+       ARestartIsInitialisingChecksTheIdentityAndEndsASelection) {
+    constexpr std::int64_t INITIALISING = 2;
+    constexpr std::int64_t UP_BEFORE = 100;
+    ASSERT_TRUE(start_writing({}, {.out1 = ", sbo: true",
+                                   .d1 = RESTARTS,
+                                   .map = "set gw 1 holding 100 9\n"
+                                          "set gw 1 holding 7 5\n",
+                                   .points = UPTIME,
+                                   .tags = {"d1.up"}}));
+    ASSERT_TRUE(holds_int("sys.dev.d1.state", RUNNING));
+    ASSERT_EQ(sim("set gw 1 holding 7 " + std::to_string(UP_BEFORE)), "ok");
+    ASSERT_TRUE(reads("d1.up", UP_BEFORE));
+    std::uint64_t selection = 0;
+    ASSERT_TRUE(
+        answered_ok(post("d1.level", SCADA_OP_SELECT, WRITTEN), selection));
+    ASSERT_EQ(sim("fault gw 1 delay 4000 function 3 addresses 100 100"), "ok");
+    ASSERT_EQ(sim("restart gw 1 0"), "ok");
+    EXPECT_TRUE(holds_int("sys.dev.d1.state", INITIALISING));
+    EXPECT_TRUE(holds_int("sys.dev.d1.restarts", 1));
+    EXPECT_TRUE(holds_int("sys.dev.d1.state", RUNNING));
+    EXPECT_EQ(identity_reads(sim_out()), 2U) << sim_out();
+    EXPECT_TRUE(ended(post("d1.level", SCADA_OP_OPERATE, WRITTEN,
+                           SCADA_SOURCE_OPERATOR, selection),
+                      SCADA_RESULT_REJECTED, NOT_SELECTED));
+    EXPECT_TRUE(logged(R"(MESSAGE_ID="driver-selection-ended" OUTPUT="out1" )"
+                       R"(REASON="device restart")"));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 0U) << sim_out();
+}
+
+// How long a requester waits to see that no result comes.
+constexpr std::chrono::milliseconds NONE_WITHIN{500};
+// ABORTED's reason NOT_STARTED in a result's upper half (DI 9.4).
+constexpr std::int32_t NOT_STARTED = 60;
+
+// Test 30, the requests (DI 9.2, 8.8): d1's write is answered 5 s late,
+// and d2's order is taken behind it (the request after it, refused at once
+// since d1.p is no output's target, says so), when the generation changes.
+// The whole change (the new tag set, version 2 made active, scada-tagd
+// restarted, the driver seeing the retire) must end inside that hold; 5 s
+// leaves a loaded or sanitizer runner its margin (the C++ review of PR 411).
+// d2's order is answered ABORTED NOT_STARTED as the old generation retires,
+// and d1's write, still in flight then, is executed once and answered OK
+// after it, before the detach. Nothing more is answered to the old
+// requester, none to a requester of the new generation, and nothing more
+// reaches the simulator: one write, of d1, none of d2. The new generation
+// reads d1 again. A request still in the library's queue at the change,
+// ABORTED by the library, needs the command thread held from taking it, which
+// scada-drv-modbus has no switch for: the framework's
+// `GenerationChange.EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt`.
+TEST_F(ModbusCommands,
+       AGenerationChangeAnswersEachTakenWriteOnceAndActsOnNone) {
+    ASSERT_TRUE(start_writing("        write_timeout: 8s\n"));
+    ASSERT_EQ(sim("fault gw 1 delay 5000 function 6"), "ok");
+    ASSERT_EQ(requester().post(0, request_of(requester().handle("d1.level"),
+                                             SCADA_OP_DIRECT, WRITTEN)),
+              SCADA_OK);
+    ASSERT_TRUE(sim_says([](std::string_view out) {
+        return write_requests(std::string(out)) == 1U;
+    })) << sim_out();
+    ASSERT_EQ(requester().post(0, request_of(requester().handle("d2.level"),
+                                             SCADA_OP_DIRECT, QUEUED)),
+              SCADA_OK);
+    ASSERT_EQ(requester().post(0, request_of(requester().handle("d1.p"),
+                                             SCADA_OP_DIRECT, 1)),
+              SCADA_OK);
+    ASSERT_TRUE(
+        ended(requester().result(0), SCADA_RESULT_REJECTED, UNKNOWN_TARGET));
+    change_generation();
+    ASSERT_TRUE(logged(R"(MESSAGE_ID="driver-generation-retiring")"));
+    EXPECT_TRUE(
+        ended(requester().result(0), SCADA_RESULT_ABORTED, NOT_STARTED));
+    std::uint64_t answered = 0;
+    EXPECT_TRUE(answered_ok(requester().result(0), answered));
+    ASSERT_TRUE(logged(R"(MESSAGE_ID="driver-generation-changed")"));
+    EXPECT_FALSE(requester().result(0, NONE_WITHIN).has_value());
+    const std::unique_ptr<Requester> again = attached_requester();
+    ASSERT_NE(again, nullptr);
+    EXPECT_FALSE(again->result(0, NONE_WITHIN).has_value());
+    observe();
+    EXPECT_TRUE(reads("d1.p", SIM_VALUE));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+    EXPECT_EQ(sim("writes gw 1 holding 2"), "writes 1");
+    EXPECT_EQ(sim("writes gw 2 holding 2"), "writes 0");
+}
+
+// The OPERATE by `again` naming `selection` is REJECTED NOT_SELECTED.
+// Until the driver sees the new requester's out1.mode, at its library's
+// next look (at most 1 s, TD 11.2), check 5 refuses it NOT_AUTHORISED with
+// no reason, and it is asked again; any other answer ends it (#376).
+::testing::AssertionResult not_selected_in(Requester& again,
+                                           std::uint64_t selection) {
+    scada_write_request named =
+        request_of(again.handle("d1.level"), SCADA_OP_OPERATE, WRITTEN);
+    named.select_request_id = selection;
+    const auto until = std::chrono::steady_clock::now() + WAIT_LIMIT;
+    while (std::chrono::steady_clock::now() < until) {
+        const scada_write_result answer =
+            post_and_answer(again, named).value_or(scada_write_result{});
+        if (answer.status == SCADA_RESULT_NOT_AUTHORISED &&
+            answer.protocol_error == 0) {
+            continue;
+        }
+        return ended(answer, SCADA_RESULT_REJECTED, NOT_SELECTED);
+    }
+    return ::testing::AssertionFailure() << "check 5 refused it throughout";
+}
+
+// Test 30, the selection: out1 (`sbo`) is selected in the old generation;
+// in the new one, where request ids start again, an OPERATE naming the old
+// selection is NOT_SELECTED, and nothing is written.
+TEST_F(ModbusCommands, ASelectionOfTheOldGenerationCannotBeOperated) {
+    ASSERT_TRUE(start_writing({}, {.out1 = ", sbo: true"}));
+    std::uint64_t selection = 0;
+    ASSERT_TRUE(
+        answered_ok(post("d1.level", SCADA_OP_SELECT, WRITTEN), selection));
+    change_generation();
+    ASSERT_TRUE(logged(R"(MESSAGE_ID="driver-generation-changed")"));
+    const std::unique_ptr<Requester> again = attached_requester();
+    ASSERT_NE(again, nullptr);
+    observe();
+    ASSERT_TRUE(reads("d1.p", SIM_VALUE));
+    EXPECT_TRUE(not_selected_in(*again, selection));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 0U) << sim_out();
 }
 
 }  // namespace
