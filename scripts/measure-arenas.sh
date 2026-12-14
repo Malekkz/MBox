@@ -31,7 +31,8 @@ test_name='GenerationChangeMemory.TheStringChannelsTreeToItselfAddsNoMemory'
 
 # The test program and the environment CTest would give it.
 ctest --test-dir "${build}" --show-only=json-v1 \
-    -R '^scada-driver-compile-memory-perf-test$' > "${build}/arena-tests.json" ||
+    -R "^scada-driver-compile-memory-perf-test\\.${test_name//./\\.}\$" \
+    > "${build}/arena-tests.json" ||
   exit 2
 mapfile -t setup < <(python3 -I - "${build}/arena-tests.json" <<'EOF'
 import json, sys

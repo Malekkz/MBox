@@ -722,7 +722,9 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
 (no signal reloads, ruling O-13); every other signal has its default.
 
 - `scada-driver-compile-memory-perf-test` (`ctest --preset perf`, release
-  flags only) loads and compiles the worst valid tree, the most coil
+  flags only; one CTest test per gate,
+  `scada-driver-compile-memory-perf-test.<Suite.Test>`, and `.others` for
+  the quick cases, #426) loads and compiles the worst valid tree, the most coil
   points (444,437) the 4,000,000 nodes of CF-113 allow, their names padded
   to a 64 MiB file, in a child under RLIMIT_DATA 512 MiB, and fails above a
   peak of 480 MiB (D-185). The compile frees the file before
