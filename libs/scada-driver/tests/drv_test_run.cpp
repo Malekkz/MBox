@@ -9,6 +9,7 @@
 #include "drv_test_support.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/driver/check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
@@ -97,6 +98,40 @@ private:
     std::vector<std::jthread> threads_;
 };
 
+// The faults of the hold of the running file and of the start that the
+// options ask for (#301, D-292), each taken from its file.
+void set_hold_and_start_faults(scada::driver::test::DrvTestOptions& options) {
+    namespace driver = scada::driver;
+    if (!options.fault_holds.empty()) {
+        options.settings.hold_fault = [path = options.fault_holds,
+                                       kind = options.hold_fault_kind] {
+            return driver::test::take_fault(path)
+                       ? kind
+                       : driver::DriverSettings::HoldFault::NONE;
+        };
+    }
+    if (!options.fault_starts.empty()) {
+        options.settings.start_fault = [path = options.fault_starts,
+                                        memory = options.fault_starts_memory] {
+            if (!driver::test::take_fault(path)) {
+                return scada::Status{};
+            }
+            return memory ? scada::Status{scada::StatusCode::RESOURCE_EXHAUSTED,
+                                          "out of memory (test)"}
+                          : scada::Status{scada::StatusCode::UNAVAILABLE,
+                                          "a start fault (test)"};
+        };
+    }
+    if (options.park_at_starts) {
+        options.settings.start_fault = [fault = options.settings.start_fault,
+                                        parked =
+                                            std::make_shared<ParkedThreads>()] {
+            parked->park();
+            return fault ? fault() : scada::Status{};
+        };
+    }
+}
+
 // The loader's holds the options ask for, each on its FIFO.
 void set_holds(scada::driver::test::DrvTestOptions& options) {
     namespace driver = scada::driver;
@@ -137,27 +172,7 @@ void set_holds(scada::driver::test::DrvTestOptions& options) {
                 return driver::test::take_fault(path);
             };
     }
-    if (!options.fault_holds.empty()) {
-        options.settings.hold_fault = [path = options.fault_holds,
-                                       kind = options.hold_fault_kind] {
-            return driver::test::take_fault(path)
-                       ? kind
-                       : driver::DriverSettings::HoldFault::NONE;
-        };
-    }
-    if (!options.fault_starts.empty()) {
-        options.settings.start_fault = [path = options.fault_starts] {
-            return driver::test::take_fault(path);
-        };
-    }
-    if (options.park_at_starts) {
-        options.settings.start_fault = [fault = options.settings.start_fault,
-                                        parked =
-                                            std::make_shared<ParkedThreads>()] {
-            parked->park();
-            return fault && fault();
-        };
-    }
+    set_hold_and_start_faults(options);
     if (!options.gate_takes.empty()) {
         options.settings.take_gate = [path = options.gate_takes] {
             std::error_code error;

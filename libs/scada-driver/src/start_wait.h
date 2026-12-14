@@ -69,10 +69,14 @@ struct HoldVerdict {
 
 // The verdict from opening the store (`store`), holding the running
 // version's file (`file`, not looked at when the store failed) and whether
-// that file carries the running `config_id`. A store that cannot be opened,
-// memory that ran out and an I/O error on the file pass; a file that
-// cannot be held otherwise (missing, not a regular file), or one of
-// another `config_id`, refuses the reload (the owner's rulings 10A, 12A).
+// that file carries the running `config_id`. A store that cannot be opened
+// for an I/O error or exhaustion (ruling Q14, narrowing 10A), memory or
+// descriptors that ran out (RESOURCE_EXHAUSTED, whose message is
+// the reason) and an I/O error on the file (IO_ERROR) pass; a file that
+// cannot be held otherwise (missing, not a regular file, permissions), a
+// store that cannot be opened otherwise (denied, missing, not a
+// directory), or a file of another `config_id`, refuses the reload (the owner's
+// rulings 10A, 12A; `hold_open_status` gives the file's status from errno).
 [[nodiscard]] HoldVerdict hold_verdict(const Status& store, const Status& file,
                                        bool same_config_id) noexcept;
 

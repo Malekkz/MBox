@@ -187,8 +187,8 @@ struct HeldFile {
 
 // Opens `expanded/<process>.json` of version `number`, beneath its
 // directory and never through a link, to be held (D-223). The store's
-// errors; NOT_FOUND when the file cannot be opened; DATA_CORRUPT when it is
-// no regular file. May throw std::bad_alloc.
+// errors; an open or fstat that fails as `hold_open_status` says; DATA_CORRUPT
+// when it is no regular file. May throw std::bad_alloc.
 [[nodiscard]] Result<HeldFile> hold_version_file(
     const confstore::Store& store, confstore::VersionNumber number,
     std::string_view process);
@@ -289,6 +289,14 @@ struct OpenFailure {
     bool retry_once = false;
 };
 [[nodiscard]] OpenFailure open_failure(int error, std::string_view path);
+
+// The status of a hold (`hold_version_file`, `hold_active_file`) whose open
+// or fstat failed with errno `error`, classified as `open_failure` classifies
+// a load's (the review of PR 429; D-292, 12A): EIO is IO_ERROR and ENOMEM,
+// EMFILE and ENFILE are RESOURCE_EXHAUSTED, which pass; ENOENT is
+// NOT_FOUND, ELOOP DATA_CORRUPT, EACCES PERMISSION_DENIED and anything else
+// DATA_CORRUPT, which do not. The message is a literal.
+[[nodiscard]] Status hold_open_status(int error) noexcept;
 
 // What a generation change keeps of an output of the configuration it
 // leaves, which is freed before the new one loads (D-213).

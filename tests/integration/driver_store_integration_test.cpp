@@ -1070,13 +1070,17 @@ protected:
     // Version 1 running behind a memory bound of 1 byte, then version 2
     // made active with one hold fault of `kind` armed: true once the
     // driver logged the retry, with nothing stopped yet.
-    ::testing::AssertionResult hold_fails_once(std::string_view kind) {
+    ::testing::AssertionResult hold_fails_once(
+        std::string_view kind, const std::vector<std::string>& more = {}) {
         const fs::path faults = temp_dir() / "faults";
         start_tagd(channels());
         add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
         set_active(1);
-        if (!launch({"--reload-fallback-bytes", "1", "--fault-holds",
-                     std::string(kind), faults.string()})) {
+        std::vector<std::string> args{"--reload-fallback-bytes", "1",
+                                      "--fault-holds", std::string(kind),
+                                      faults.string()};
+        args.insert(args.end(), more.begin(), more.end());
+        if (!launch(args)) {
             return ::testing::AssertionFailure() << "not launched";
         }
         if (const ::testing::AssertionResult running =
@@ -1320,9 +1324,12 @@ TEST_F(LiveReload, APlanOutOfMemoryAtAReloadIsRetriedAndThenApplied) {
     unit_seven.replace(found, unit_one.size(), "unit_id: 7\n");
     add_version(2, ID_B, generation_hash(), unit_seven);
     set_active(2);
+    ASSERT_TRUE(receives(listener(), "READY=1")) << driver().err();
     ASSERT_TRUE(hold.release());  // version 2's load: out of memory
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-load-retrying")"));
     EXPECT_TRUE(has(driver().err(), "out of memory while loading"));
+    // `systemctl status` says so (the systems review of PR 429).
+    EXPECT_TRUE(receives(listener(), "STATUS=running; a reload is retrying"));
     // The retry's load is held: the state while it is retried is read.
     observe();
     EXPECT_TRUE(eventually(
@@ -1341,7 +1348,44 @@ TEST_F(LiveReload, APlanOutOfMemoryAtAReloadIsRetriedAndThenApplied) {
         handle("sys.proc.drv-test.config_state"),
         [](const scada_value& value) { return value.value == APPLIED; }));
     EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_B_TAG);
+    EXPECT_TRUE(receives(listener(), "STATUS=running"));
     EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-refused")"));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The review of PR 429 (D-292): the NOTICE `driver-load-retrying` is
+// logged once per reason, not once per try. Three loads that cannot read
+// their file (the first try and two back-off retries, 1 s and 2 s apart)
+// log it once; the fourth try, whose load passes and whose plan runs out
+// of memory, has another reason and logs it again.
+TEST_F(LiveReload, TheRetryRecordIsLoggedOncePerReason) {
+    const fs::path faults = temp_dir() / "faults";
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(
+        launch({"--fault-loads", faults.string(), "--fail-plan-allocation", "7",
+                "--fail-plan-allocations", "1"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    std::ofstream(faults) << "3\n";
+    std::string unit_seven = one_device(ONE_POINT);
+    const std::string unit_one = "unit_id: 1\n";
+    const std::size_t found = unit_seven.find(unit_one);
+    ASSERT_NE(found, std::string::npos);
+    unit_seven.replace(found, unit_one.size(), "unit_id: 7\n");
+    add_version(2, ID_B, generation_hash(), unit_seven);
+    set_active(2);
+    ASSERT_TRUE(logs_times_of(R"(MESSAGE_ID="driver-load-retrying")", 2));
+    const std::string err = driver().err();
+    EXPECT_EQ(count_of(err, R"(MESSAGE_ID="driver-load-retrying")"), 2U) << err;
+    EXPECT_EQ(count_of(err, "REASON=\"a file cannot be read now (test)\""), 1U)
+        << err;
+    EXPECT_TRUE(has(err, "out of memory while loading")) << err;
+    // Every load fault was taken: three tries with the first reason.
+    std::uint64_t left = 1;
+    std::ifstream(faults) >> left;
+    EXPECT_EQ(left, 0U);
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-refused")")) << err;
     EXPECT_TRUE(stops_cleanly());
 }
 
@@ -1406,10 +1450,21 @@ TEST_F(LiveReload, AnActiveThatMovesDuringTheBackOffDropsTheRetry) {
 // detach (D-223), a hold of the running file that fails because the store
 // cannot be opened or memory ran out passes: nothing has stopped, state
 // stays 0, and the retry holds the file and applies the reload through
-// the detach. One of another `config_id` is a refusal.
+// the detach. One of another `config_id` is a refusal. The store's open
+// failing with an I/O error, the case ruling Q14 keeps passing: held at the
+// retry, state 0 with the new `config_id`.
 TEST_F(LiveReload, AStoreNotOpenedForTheHoldIsRetried) {
-    ASSERT_TRUE(hold_fails_once("store"));
+    const fs::path gate = temp_dir() / "retries";
+    std::ofstream(gate).put('\n');
+    ASSERT_TRUE(hold_fails_once("store", {"--gate-retries", gate.string()}));
     EXPECT_TRUE(has(driver().err(), R"(REASON="the store cannot be opened")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, LOADING);
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-refused")"));
+    fs::remove(gate);
     EXPECT_TRUE(applied_through_the_detach(ID_B_TAG, 1));
     EXPECT_TRUE(stops_cleanly());
 }
@@ -1429,6 +1484,36 @@ TEST_F(LiveReload, AnIoErrorOnTheHeldFileIsRetried) {
         has(driver().err(),
             R"(REASON="the running configuration's file cannot be read now")"));
     EXPECT_TRUE(applied_through_the_detach(ID_B_TAG, 1));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The owner's ruling Q14 on #301, narrowing 10A: a store that cannot be
+// opened for the hold for a reason a retry does not mend (here a path that
+// does not exist, through the store's own open: NOT_FOUND) is a refusal:
+// state 2 with the new `config_id`, no retry, no detach. An I/O error there
+// still passes (AStoreNotOpenedForTheHoldIsRetried).
+TEST_F(LiveReload, AStoreMissingForTheHoldIsARefusal) {
+    const fs::path faults = temp_dir() / "faults";
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch({"--reload-fallback-bytes", "1", "--fault-holds",
+                        "store-missing", faults.string()}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    std::ofstream(faults) << "1\n";
+    add_version(2, ID_B, generation_hash(),
+                one_device(ONE_POINT, "        timeout: 2s\n"));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-refused")"));
+    const std::string err = driver().err();
+    EXPECT_TRUE(has(err, "a retry will not open it")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-load-retrying")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-fallback")")) << err;
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == REFUSED; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_B_TAG);
     EXPECT_TRUE(stops_cleanly());
 }
 
@@ -1963,6 +2048,60 @@ TEST_F(LiveReload, TheVersionNotAppliedIsPublishedAndWaitsForActiveToMove) {
     EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, LOADING);
     ASSERT_TRUE(hold.release());  // the running configuration's load
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-recovered")"));
+    const std::size_t looks =
+        count_of(driver().err(), R"(MESSAGE_ID="driver-store-look")");
+    set_active(2);
+    ASSERT_TRUE(logs_times_of(R"(MESSAGE_ID="driver-store-look")", looks + 1));
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="driver-reload-loading")"),
+              1U)
+        << driver().err();
+}
+
+// The review of PR 429 (D-292, 11B): a start behind the memory bound's
+// detach that fails as out of memory passes: state 0 with the new
+// `config_id` while the running configuration loads again, one NOTICE
+// `driver-reload-not-applied` with FALLBACK=1, no refusal, and no retry
+// until `active` moves. A start failing otherwise stays a refusal
+// (AStartFailingAfterAMemoryFallbackRecovers).
+TEST_F(LiveReload, AStartOutOfMemoryAfterTheDetachIsNotApplied) {
+    const HoldFifo hold(temp_dir() / "hold");
+    const fs::path faults = temp_dir() / "faults";
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch({"--reload-fallback-bytes", "1", "--fault-starts",
+                        faults.string(), "--fault-starts-memory", "--hold-load",
+                        hold.path()}));
+    ASSERT_TRUE(hold.release());  // the start's load
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    std::ofstream(faults) << "1\n";
+    add_version(2, ID_B, generation_hash(),
+                one_device(ONE_POINT, "        timeout: 2s\n"));
+    set_active(2);
+    ASSERT_TRUE(hold.release());  // version 2's load; its start fails
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-recovering")"));
+    // The running configuration's load is held: the state is readable.
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, LOADING);
+    ASSERT_TRUE(hold.release());  // the running configuration's load
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-recovered")"));
+    const std::string err = driver().err();
+    EXPECT_EQ(count_of(err, R"(MESSAGE_ID="driver-reload-not-applied")"), 1U)
+        << err;
+    EXPECT_TRUE(has(err, R"(FALLBACK="1")")) << err;
+    EXPECT_TRUE(has(err, "out of memory (test)")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-refused")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_A_TAG; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_state")).value, APPLIED);
+    // No retry: `active` renamed to the same version, once looked at,
+    // starts no reload.
     const std::size_t looks =
         count_of(driver().err(), R"(MESSAGE_ID="driver-store-look")");
     set_active(2);

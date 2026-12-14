@@ -5,6 +5,7 @@
 
 #include "scada/common/log.h"
 #include "scada/common/status.h"
+#include "scada/driver/load.h"
 #include "scada/tag/scada_tag.h"
 
 #include <gtest/gtest.h>
@@ -100,7 +101,7 @@ TEST(StartWait, OnlyOutOfMemoryAtAReloadPasses) {
 TEST(StartWait, AHoldThatFailsPassesForTheStoreMemoryOrAnIoError) {
     const Status store_opened{};
     const Status file_held{};
-    const Status store_down{StatusCode::UNAVAILABLE, "store"};
+    const Status store_down{StatusCode::IO_ERROR, "store"};
     const Status no_memory{StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
     const Status unreadable{StatusCode::IO_ERROR, "file"};
     const Status not_regular{StatusCode::DATA_CORRUPT, "not a regular file"};
@@ -134,6 +135,61 @@ TEST(StartWait, AHoldThatFailsPassesForTheStoreMemoryOrAnIoError) {
     EXPECT_FALSE(other.passes);
     EXPECT_EQ(other.reason,
               "the running configuration's file is of another config_id");
+}
+
+// The verdict on a store that failed to open with `code`, the running
+// file being held.
+HoldVerdict store_verdict(StatusCode code) {
+    return hold_verdict(Status{code, "store"}, Status{}, true);
+}
+
+// That verdict holds nothing, passes as `passes` says, and gives a reason.
+void expect_store_verdict(StatusCode code, bool passes) {
+    const HoldVerdict verdict = store_verdict(code);
+    EXPECT_FALSE(verdict.held) << to_string(code);
+    EXPECT_EQ(verdict.passes, passes) << to_string(code);
+    EXPECT_FALSE(verdict.reason.empty()) << to_string(code);
+}
+
+// The verdict on a hold whose open failed with `error`, the store opened,
+// holds nothing, passes as `passes` says, and gives a reason.
+void expect_errno_verdict(int error, bool passes) {
+    const HoldVerdict verdict =
+        hold_verdict(Status{}, hold_open_status(error), false);
+    EXPECT_FALSE(verdict.held) << error;
+    EXPECT_EQ(verdict.passes, passes) << error;
+    EXPECT_FALSE(verdict.reason.empty()) << error;
+}
+
+// The owner's ruling Q14 on #301, narrowing 10A: a store that cannot be
+// opened passes for an I/O error or exhaustion only, as the load's
+// passing(); denied, missing, not a directory or anything else refuses.
+TEST(StartWait, AStoreNotOpenedPassesOnlyForIoOrExhaustion) {
+    for (const StatusCode passing :
+         {StatusCode::IO_ERROR, StatusCode::RESOURCE_EXHAUSTED}) {
+        expect_store_verdict(passing, true);
+        EXPECT_EQ(store_verdict(passing).reason, "the store cannot be opened");
+    }
+    for (const StatusCode refusing :
+         {StatusCode::PERMISSION_DENIED, StatusCode::NOT_FOUND,
+          StatusCode::FAILED_PRECONDITION, StatusCode::UNAVAILABLE,
+          StatusCode::DATA_CORRUPT}) {
+        expect_store_verdict(refusing, false);
+    }
+}
+
+// The review of PR 429: the hold's errno reaches the verdict as the load's
+// does. EIO, ENOMEM, EMFILE and ENFILE pass; EACCES, ENOENT and ELOOP
+// refuse.
+TEST(StartWait, AHoldsErrnoPassesAsTheLoadsDoes) {
+    for (const int passing : {EIO, ENOMEM, EMFILE, ENFILE}) {
+        expect_errno_verdict(passing, true);
+    }
+    EXPECT_EQ(hold_verdict(Status{}, hold_open_status(ENFILE), false).reason,
+              "no file descriptor is free");
+    for (const int refusing : {EACCES, ENOENT, ELOOP}) {
+        expect_errno_verdict(refusing, false);
+    }
 }
 
 }  // namespace

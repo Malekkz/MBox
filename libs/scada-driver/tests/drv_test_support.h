@@ -86,6 +86,9 @@ struct DrvTestOptions {
     // `--fault-starts PATH`: as --fault-loads, for the start of a loaded
     // configuration (D-223).
     std::string fault_starts;
+    // `--fault-starts-memory`: such a start fails as out of memory, which
+    // passes (D-292, 11B), not with UNAVAILABLE, which does not.
+    bool fault_starts_memory = false;
     // `--park-at-starts`: each start of a loaded configuration first starts
     // a few threads that do nothing until the run ends. They hold the
     // stacks, and so the thread ids, of the threads that ended last, so

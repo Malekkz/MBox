@@ -133,10 +133,14 @@ constexpr std::string_view USAGE =
     "           [--fail-configure-allocation UNIT]\n"
     "           [--fail-plan-allocation UNIT [--fail-plan-allocations N]]\n"
     "           [--refuse-command-reloads PATH] [--gate-retries PATH]\n"
-    "           [--fault-holds (store | memory | io | other-id) PATH]\n"
+    "           [--fault-holds (store | store-missing | memory | io | "
+    "other-id)\n"
+    "               PATH]\n"
     "           [--offer-with-strings-pending] [--pin-small-block-at-attach]\n"
     "           [--gate-offers PATH] [--gate-release PATH]\n"
-    "           [--fault-loads PATH] [--fault-starts PATH] [--park-at-starts]\n"
+    "           [--fault-loads PATH] [--fault-starts PATH "
+    "[--fault-starts-memory]]\n"
+    "           [--park-at-starts]\n"
     "           [--reload-fallback-bytes N]\n"
     "           (--endpoint CHANNEL (tcp HOST PORT | serial PATH BAUD))...\n"
     "         | [--source S]...\n"
@@ -201,10 +205,11 @@ constexpr std::string_view USAGE =
     "the count; the reload is retried.\n"
     "--gate-retries holds a reload's retry that is due while PATH exists.\n"
     "--fault-holds does the same to the hold of the running configuration's\n"
-    "file at a reload through the detach: the store cannot be opened\n"
-    "(store), memory runs out (memory) or the file cannot be read (io),\n"
-    "each retried, or the file is of another config_id (other-id), a\n"
-    "refusal.\n"
+    "file at a reload through the detach: the store's open meets an I/O\n"
+    "error (store), memory runs out (memory) or the file cannot be read\n"
+    "(io), each retried, or the store is opened at a path that does not\n"
+    "exist (store-missing) or the file is of another config_id (other-id),\n"
+    "each a refusal.\n"
     "--reload-ignore-offers makes the workers never take a reload's\n"
     "hand-over, so that the reload ends as a stall (exit 4).\n"
     "--offer-with-strings-pending makes a running channel's worker take a\n"
@@ -219,7 +224,7 @@ constexpr std::string_view USAGE =
     "--fault-loads makes a load end as one of files not readable now while\n"
     "PATH holds a count above 0, and takes one from the count.\n"
     "--fault-starts does the same to the start of a loaded configuration,\n"
-    "which then fails.\n"
+    "which then fails; with --fault-starts-memory, as out of memory.\n"
     "--park-at-starts starts, at each start of a loaded configuration, a\n"
     "few threads that do nothing until the run ends, so that the command\n"
     "thread started next cannot reuse the id of the thread that ended last.\n"
@@ -383,7 +388,7 @@ public:
             !options_.gate_takes.empty() || !options_.gate_offers.empty() ||
             !options_.gate_release.empty() || options_.unreadable_loads != 0 ||
             !options_.fault_loads.empty() || !options_.fault_starts.empty() ||
-            options_.park_at_starts ||
+            options_.fault_starts_memory || options_.park_at_starts ||
             options_.settings.reload_fallback_bytes != RELOAD_FALLBACK_BYTES ||
             !options_.settings.zone_dir.empty() || options_.unwritable_shapes ||
             options_.not_run_rtu || options_.held_from.has_value() ||
@@ -399,6 +404,7 @@ public:
                      "--hold-written, --gate-takes, --gate-offers, "
                      "--gate-release, "
                      "--unreadable-loads, --fault-loads, --fault-starts, "
+                     "--fault-starts-memory, "
                      "--park-at-starts, "
                      "--reload-fallback-bytes, "
                      "--zone-dir, --unwritable-shapes, --not-run-rtu, "
@@ -447,6 +453,7 @@ private:
              &options_.settings.pin_small_block_at_attach},
             {"--unwritable-shapes", &options_.unwritable_shapes},
             {"--not-run-rtu", &options_.not_run_rtu},
+            {"--fault-starts-memory", &options_.fault_starts_memory},
         });
         const auto* const found = std::ranges::find_if(
             flags, [arg](const auto& entry) { return entry.first == arg; });
@@ -484,6 +491,8 @@ private:
             using Fault = DriverSettings::HoldFault;
             if (kind == "store") {
                 options_.hold_fault_kind = Fault::STORE;
+            } else if (kind == "store-missing") {
+                options_.hold_fault_kind = Fault::STORE_MISSING;
             } else if (kind == "memory") {
                 options_.hold_fault_kind = Fault::MEMORY;
             } else if (kind == "io") {

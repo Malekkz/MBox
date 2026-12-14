@@ -56,7 +56,9 @@ clock, settings, logger)` with `DriverSettings::store_dir`) loads it from
 the version store (D-207, amending D-142):
 
 - It tells the service manager READY=1 at once, with a status text, and
-  feeds its watchdog while it waits.
+  feeds its watchdog while it waits. Running, the text is `running`, or
+  `running; a reload is retrying` while a reload that failed for a reason
+  that passes waits for its retry (D-292).
 - It waits for the tag database (no base directory, no `current`, a
   generation not running, RETIRING) with a back-off of 1 to 10 s, and idles,
   trying again every 5 s, while the active version has no file of the
@@ -165,8 +167,9 @@ when refused (driver-reload-refused; the running configuration stays). A
 failure that passes is not a refusal (D-292): a load that could not run
 now, out of memory on the reload path, a loader that could not start, the
 command thread refusing an overlapping reload, or a running file not held
-because the store could not be opened, memory ran out or its read failed
-with an I/O error. The running
+because the store's open met an I/O error or ran out of memory or
+descriptors, memory ran out, or its read failed with an I/O error (a
+store denied, missing or not a directory is a refusal). The running
 configuration stays, `config_state` stays 0, `driver-load-retrying` is
 logged once per reason, and the reload is tried again after the back-off
 (1 s to 10 s), or dropped (`driver-load-dropped` with VERSION) when
@@ -190,11 +193,12 @@ and reattach too, with no load aside: the attach loads the new version.
 Before any such detach the running version's expanded file is opened and
 held; if the new configuration then fails (its load, compile or start),
 the running configuration is loaded again from the held file and runs
-again (driver-reload-recovered). A start that failed is a refusal (state 2,
-driver-reload-refused with `FALLBACK=1`); a load that failed for a reason
-that passes is not (D-292): the new `config_id` keeps state 0, one NOTICE
-driver-reload-not-applied, and no retry until `active` moves, since each
-retry would detach again. Only if that fails too is
+again (driver-reload-recovered). A load, or a start, that failed for a
+reason that passes (a start: out of memory) is not a refusal (D-292): the
+new `config_id` keeps state 0 until the running configuration's start
+writes its own with state 1, one NOTICE driver-reload-not-applied, and no
+retry until `active` moves, since each retry would detach again. Any other
+failure is a refusal (state 2, driver-reload-refused with `FALLBACK=1`). Only if that fails too is
 the driver left refused, retrying from the store with the back-off
 (driver-reload-recovery-failed), whether the second failure is a load or a
 start: it never exits. The bound counts the file of the configuration

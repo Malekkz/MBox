@@ -59,13 +59,22 @@ bool reload_failure_passes(const Status& status) noexcept {
 HoldVerdict hold_verdict(const Status& store, const Status& file,
                          bool same_config_id) noexcept {
     if (!store.ok()) {
+        // The owner's ruling Q14 on #301, narrowing 10A: as the load's
+        // passing(), only an I/O error or exhaustion passes; a store denied,
+        // missing or not a directory is a deployment fault a retry does
+        // not mend.
+        const bool passes = store.code() == StatusCode::IO_ERROR ||
+                            store.code() == StatusCode::RESOURCE_EXHAUSTED;
         return {.held = false,
-                .passes = true,
-                .reason = "the store cannot be opened"};
+                .passes = passes,
+                .reason = passes ? "the store cannot be opened"
+                                 : "the store cannot be opened, and a retry "
+                                   "will not open it"};
     }
     if (!file.ok()) {
         if (file.code() == StatusCode::RESOURCE_EXHAUSTED) {
-            return {.held = false, .passes = true, .reason = "out of memory"};
+            // Memory or a descriptor; the message is a literal.
+            return {.held = false, .passes = true, .reason = file.message()};
         }
         if (file.code() == StatusCode::IO_ERROR) {
             // The owner's ruling 12A on #301: as the load's I/O errors.
