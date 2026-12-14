@@ -1686,6 +1686,13 @@ TEST_F(ModbusRtuOverTcp, AnAnswerOfAnotherUnitIsDroppedAndCountsAgainstNone) {
     ASSERT_EQ(sim("fault gw 1 other_unit"), "ok");
     EXPECT_TRUE(failed_keeping("d1.p", SIM_VALUE));
     EXPECT_TRUE(reaches("sys.dev.d1.state", DEMOTED));
+    // The WARNING of 11.3 (DI 0.26, D-288): d1's, the unit it waited for
+    // and the one the frame carried.
+    EXPECT_TRUE(driver_logs(R"(MESSAGE_ID="driver-stale-frame" CHANNEL="c1" )"
+                            R"(DEVICE="d1" EXPECTED_UNIT="1" )"
+                            R"(RECEIVED_UNIT="2" COUNT=")"));
+    // d2's counts once the drops have happened: after the record, and after
+    // d1's second time-out, which waited through d2's turns.
     EXPECT_TRUE(counts("sys.dev.d1.timeouts", 2));
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(reaches("sys.dev.d2.state", RUNNING));
@@ -1693,11 +1700,6 @@ TEST_F(ModbusRtuOverTcp, AnAnswerOfAnotherUnitIsDroppedAndCountsAgainstNone) {
     EXPECT_TRUE(reaches("sys.dev.d2.timeouts", 0));
     EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_EQ(closes(sim_out()), 0U) << sim_out();
-    // The WARNING of 11.3 (DI 0.26, D-288): d1's, the unit it waited for
-    // and the one the frame carried.
-    EXPECT_TRUE(driver_logs(R"(MESSAGE_ID="driver-stale-frame" CHANNEL="c1" )"
-                            R"(DEVICE="d1" EXPECTED_UNIT="1" )"
-                            R"(RECEIVED_UNIT="2" COUNT=")"));
     EXPECT_TRUE(stops());
 }
 

@@ -1097,10 +1097,11 @@ Decision D-96. CS 4.11 defines the key; this is the behaviour.
   request to any device on the line: a late answer has no transaction id on
   RTU and would otherwise be read as the answer to the next request.
 - A complete, CRC-correct frame from another unit id than the request's is
-  dropped and counted, and the wait goes on to the deadline: a slow unit
-  never fails a live one. A late answer from the same unit with the same
-  shape cannot be told apart; the user's `timeout` must exceed the device's
-  worst latency (7.3, "what remains").
+  dropped, counted and logged (`driver-stale-frame`, 11.3), and the wait
+  goes on to the deadline: a slow unit never fails a live one. A late
+  answer from the same unit with the same shape cannot be told apart; the
+  user's `timeout` must exceed the device's worst latency (7.3, "what
+  remains").
 - `frame_state` ends the wait as `BROKEN` as soon as the first bytes cannot
   start the expected answer (a wrong function code, a noise byte), so that
   one noise byte on a slow dead line does not cost the frame time of the

@@ -1506,15 +1506,21 @@ TEST_F(ModbusRtuOverTcpWrites, ABadCrcOnAWriteAnswerIsNoResponseAndNotResent) {
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }
 
-// Test 42, the late answer of an abandoned write: d1's first write is
-// answered 1 s late, after its 500 ms time-out. It is TIMEOUT
-// NO_RESPONSE, and its late answer is not taken for the next write's: the
-// next write is answered OK by its own answer, and each reached the device
-// once.
-TEST_F(ModbusRtuOverTcpWrites, ALateWriteAnswerIsNotTakenForTheNextWrites) {
+// Test 42, the late answer of an abandoned write, as `rtu_over_tcp` meets
+// it: d1's first write is answered 1 s late, after its 500 ms time-out. It
+// is TIMEOUT NO_RESPONSE, and the time-out closes the connection, as on
+// `tcp`, so the late answer meets a closed socket and is never read. The
+// next write goes on a new connection and is answered OK by its own answer,
+// and each write reached the device once. That a late write answer read on
+// a kept line is not taken for the next write's is the unit test
+// `RtuFrameState.AWritesAnswerIsItsEightByteEchoAndChecked`.
+TEST_F(ModbusRtuOverTcpWrites,
+       AWriteAnsweredLateIsNoResponseAndTheNextIsAnsweredOnANewConnection) {
     ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
     ASSERT_EQ(sim("fault gw 1 delay 1000 function 6 times 1"), "ok");
     EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
+    EXPECT_TRUE(closed_for("write time-out"));
+    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 2));
     std::uint64_t answered = 0;
     EXPECT_TRUE(answered_ok(direct("d1.level", QUEUED), answered));
     EXPECT_TRUE(reads("d1.p", SIM_VALUE));

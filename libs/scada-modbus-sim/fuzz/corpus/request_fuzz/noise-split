@@ -1,0 +1,7 @@
+fault gw 1 noise 2 1 function 3
+fault gw 1 noise 1 256
+fault gw 1 noise 3
+fault gw 1 noise 257
+fault gw 1 split 2 10 function 3
+fault gw 1 split 0 10
+fault gw 1 split 1 60001
