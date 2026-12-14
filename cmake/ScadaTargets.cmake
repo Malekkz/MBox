@@ -92,6 +92,30 @@ function(scada_perf_share_targets)
   endforeach()
 endfunction()
 
+# scada_check_gtest_names(<test> TARGET <gtest executable>
+#                         NAMES <Suite.Test...>)
+#
+# Registers the unit test <test>, which lists the cases of <gtest
+# executable> and fails if one of NAMES is not among them
+# (`cmake/GtestNames.cmake`): for tests that run a case by its name, which
+# run nothing and pass once the case is renamed (#426).
+function(scada_check_gtest_names test)
+  cmake_parse_arguments(PARSE_ARGV 1 arg "" "TARGET" "NAMES")
+  if(arg_UNPARSED_ARGUMENTS OR NOT arg_TARGET OR NOT arg_NAMES)
+    message(FATAL_ERROR "scada_check_gtest_names(${test}): bad arguments")
+  endif()
+  list(JOIN arg_NAMES "|" names)
+  list(JOIN CMAKE_CROSSCOMPILING_EMULATOR "|" emulator)
+  add_test(NAME ${test}
+    COMMAND "${CMAKE_COMMAND}" "-DSCADA_PROGRAM=$<TARGET_FILE:${arg_TARGET}>"
+      "-DSCADA_NAMES=${names}" "-DSCADA_EMULATOR=${emulator}"
+      -P "${PROJECT_SOURCE_DIR}/cmake/GtestNames.cmake")
+  set_tests_properties(${test} PROPERTIES
+    LABELS unit
+    TIMEOUT 60
+    ENVIRONMENT "${SCADA_TEST_ENVIRONMENT}")
+endfunction()
+
 # scada_add_test(<name> KIND <unit|integration|perf> SOURCES <files...>
 #                [DEPENDS <targets...>] [ENVIRONMENT <NAME=value...>]
 #                [SUITES <suite...>] [GATES <Suite.Test...>]
@@ -116,6 +140,9 @@ endfunction()
 # whole suite would come near the kind's limit (#426). EXCLUDE names test
 # cases `<name>.others` leaves out because they are registered elsewhere
 # (with another environment, say). SUITES and GATES do not go together.
+# GATES adds the unit test `<name>.names` (scada_check_gtest_names): a
+# gate or an EXCLUDE name that matches no test case would run nothing, and
+# pass.
 #
 # PERF_SHARE, for KIND perf only, puts the test in that perf share
 # (SCADA_PERF_DEFAULT_SHARE if not given; decision D-270). Targets the test
@@ -177,6 +204,7 @@ function(scada_add_test name)
       LABELS "${labels}"
       TIMEOUT ${timeout}
       ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
+    scada_check_gtest_names(${name}.names TARGET ${name} NAMES ${named})
     return()
   endif()
   if(NOT arg_SUITES)

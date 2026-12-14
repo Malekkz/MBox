@@ -357,9 +357,13 @@ if(SCADA_SANITIZER STREQUAL "")
   list(TRANSFORM compile_memory_gates
     PREPEND "scada-driver-compile-memory-perf-test."
     OUTPUT_VARIABLE compile_memory_gate_tests)
+  # And a limit per gate (#426, the systems review of PR 428): 240 s, about
+  # 3.8 times the longest gate (63 s on ARM64), room for the 2.8 times slow
+  # runner of PR 424. The kind's 600 s was the whole binary's limit; given
+  # to each gate it would let one grow tenfold unseen.
   set_tests_properties(${compile_memory_gate_tests}
     scada-driver-compile-memory-perf-test.others
-    PROPERTIES RESOURCE_LOCK scada-check-user)
+    PROPERTIES RESOURCE_LOCK scada-check-user TIMEOUT 240)
   # The one-arena gate runs the driver with the environment of its unit's
   # drop-in (D-263, D-268), read from the file.
   target_compile_definitions(scada-driver-compile-memory-perf-test PRIVATE
@@ -393,6 +397,11 @@ if(SCADA_SANITIZER STREQUAL "")
   endforeach()
   add_dependencies(scada-driver-compile-memory-perf-test scada-drv-modbus
     scada-drv-modbus-counted)
+  # Each of those runs one case by its name: a renamed case would leave it
+  # running nothing (#426).
+  scada_check_gtest_names(scada-drv-modbus-memory-perf-test.names
+    TARGET scada-driver-compile-memory-perf-test
+    NAMES ${modbus_memory_gates})
   # Registered by hand, so each needs its perf share (D-270): share 2, which
   # builds the memory test already, with the drivers they run.
   list(TRANSFORM modbus_memory_gates PREPEND "scada-drv-modbus-memory-perf-test."
