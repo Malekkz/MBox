@@ -186,6 +186,17 @@ scada_add_test(scada-tag-full-shm-root-test KIND integration
 set_tests_properties(scada-tag-full-shm-root-test PROPERTIES LABELS root)
 add_dependencies(scada-tag-full-shm-root-test scada-tagd scada-tag-test-peer)
 
+# The network namespace of a test's own (D-293): unshare and the addresses
+# on `lo` need root, so it has the label `root`; where the kernel refuses a
+# namespace it is skipped, not passed.
+scada_add_test(scada-net-namespace-root-test
+  KIND integration
+  SOURCES net_namespace_root_integration_test.cpp
+  DEPENDS scada::test-support)
+set_tests_properties(scada-net-namespace-root-test PROPERTIES
+  LABELS root
+  SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
+
 # Conformance test 26, false trips: the reference load with real-time
 # readers under SCHED_FIFO beside the owners. SCHED_FIFO needs root, so it
 # has the label `root`. scada-tag-rt-reader runs the readers; it is not a

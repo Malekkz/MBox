@@ -35,6 +35,7 @@
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
 #include "scada/test/child_process.h"
+#include "scada/test/net_namespace.h"
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -44,6 +45,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -2160,31 +2162,72 @@ TEST_F(BootWithTagd, ATagSetRefusedAtBootIsSwitchedBackFromTheRealRecord) {
     EXPECT_EQ(tagd().report().config_state, confcommit::STATE_APPLIED);
 }
 
-// Tag database conformance test 21 end to end (decision D-266): a commit
-// that changes the tag set, through the real commit and its observer, with
-// the real scada-tagd following the store (D-228) and a real driver of two
-// channels. scada-drv-test runs as the Modbus driver's process on the
-// Modbus tree: its test protocol takes this subset of the Modbus
-// addresses (D-185). The 5 s are the product's own measures: the
-// observer's against `data_plane.generation_change_limit` (`applied`, not
-// `late`), and the driver's DURATION_MS from its RETIRING. Every wait is on
-// a condition with a time limit.
+// Tag database conformance test 21 end to end (decisions D-266, D-293): a
+// commit that changes the tag set, through the real commit and its
+// observer, with the real scada-tagd following the store (D-228) and the
+// real scada-drv-modbus on two channels, checked by its own `--check` in
+// stage 7 and polling scada-modbus-sim. Validation refuses a loopback host
+// (CF-622), so the channels name documentation addresses, and the test runs
+// in a network namespace of its own where those addresses are on `lo` and
+// the simulator listens on them: nothing in the product is pointed
+// elsewhere. The 5 s are the product's own measures: the observer's against
+// `data_plane.generation_change_limit` (`applied`, not `late`), and the
+// driver's DURATION_MS from its RETIRING. Every wait is on a condition with
+// a time limit.
 using test::ChildProcess;
 
 class EndToEndChange : public CommitProcess {
 protected:
     // The uid the driver runs as, in scada-tagd's group.
     static constexpr std::uint32_t DRIVER_USER = 65532;
-    // The value each simulator holds in holding register 1 of unit 1.
+    // The value the simulator holds in holding register 1 of unit 1 on
+    // each line.
     static constexpr std::uint16_t SIM_VALUE = 1234;
     // The driver's process in the tag set.
     static constexpr std::string_view DRIVER = "drv-modbus";
+    // The channels and the hosts they name (RFC 5737), one each.
+    static constexpr std::array<std::string_view, 2> CHANNELS{"line_a",
+                                                              "line_b"};
+    static constexpr std::array<std::string_view, 2> HOSTS{"192.0.2.10",
+                                                           "192.0.2.11"};
+
+    // Into the namespace before the fixture exists: its temporary
+    // directory starts a cleaner process, and every process inherits the
+    // namespace of the thread that starts it.
+    static void SetUpTestSuite() {
+        suite_network = std::make_unique<test::PrivateNetwork>(HOSTS);
+    }
+
+    // Out of it once the fixture and every process are gone; nothing may
+    // be left in it.
+    static void TearDownTestSuite() {
+        const bool entered =
+            suite_network->entry() == test::NetworkEntry::ENTERED;
+        const test::NamespaceId suite_id = suite_network->id();
+        suite_network.reset();
+        if (entered) {
+            EXPECT_FALSE(test::network_in_use(suite_id))
+                << "a process is left in the test's network namespace";
+        }
+    }
 
     void SetUp() override {
         // Validation gives each service a uid of its own (CF-1005): the
         // driver and scada-tagd run as two users, which needs root.
         ASSERT_EQ(::geteuid(), 0U) << "run with sudo ctest --preset root";
+        if (suite_network->entry() == test::NetworkEntry::NOT_PERMITTED) {
+            GTEST_SKIP() << "no network namespace here: "
+                         << suite_network->why();
+        }
+        ASSERT_EQ(suite_network->entry(), test::NetworkEntry::ENTERED)
+            << suite_network->why();
         CommitProcess::SetUp();
+        // Stage 7 runs the real driver's check mode (13.1), not the test
+        // checker.
+        const fs::path bin = context().driver_dir;
+        fs::copy_file(from_environment("SCADA_DRV_MODBUS_EXECUTABLE"),
+                      bin / "scada-drv-modbus",
+                      fs::copy_options::overwrite_existing);
         ASSERT_TRUE(tagd_.prepare(context(), store()));
         tagd_.set_user(context(), "scada-" + std::string(DRIVER), DRIVER_USER);
         tagd_.observe_with(context());
@@ -2192,29 +2235,41 @@ protected:
         ASSERT_TRUE(
             test::tagd::logs(tagd_.running(), "no active configuration"));
         ASSERT_TRUE(start_sim());
-        ASSERT_TRUE(start_sim());
     }
 
-    // One simulator more, serving SIM_VALUE; it has said its port.
+    // The simulator, a listener per channel on its host and port 502, each
+    // with unit 1 holding SIM_VALUE; it has said it is ready.
     ::testing::AssertionResult start_sim() {
-        std::optional<ChildProcess> sim =
-            ChildProcess::start(test::tagd::command_from(
-                "SCADA_DRIVER_TEST_SIM_COMMAND",
-                {"--tcp", "--map", "1", "3", "0", "3", "--set", "1", "3", "1",
-                 std::to_string(SIM_VALUE)}));
+        const fs::path map = store().parent_path() / "sim.map";
+        {
+            std::ofstream out(map);
+            for (const std::string_view line : CHANNELS) {
+                out << "device " << line << " 1\n"
+                    << "set " << line << " 1 holding 1 " << SIM_VALUE << "\n";
+            }
+        }
+        std::vector<std::string> args{"--map", map.string()};
+        for (std::size_t i = 0; i < CHANNELS.size(); ++i) {
+            args.insert(args.end(),
+                        {"--listen", std::string(CHANNELS.at(i)) + ":" +
+                                         std::string(HOSTS.at(i)) + ":502"});
+        }
+        std::optional<ChildProcess> sim = ChildProcess::start(
+            test::tagd::command_from("SCADA_MODBUS_SIM_COMMAND", args));
         if (!sim) {
             return ::testing::AssertionFailure()
                    << "the simulator did not start";
         }
         if (!sim->wait_for_output(
                 [](std::string_view out) {
-                    return out.find('\n') != std::string_view::npos;
+                    return out.find("ready\n") != std::string_view::npos;
                 },
                 test::tagd::WAIT_LIMIT)) {
             return ::testing::AssertionFailure()
-                   << "no port from the simulator";
+                   << "the simulator is not ready: " << sim->out()
+                   << sim->err();
         }
-        sims_.push_back(std::move(*sim));
+        sim_.emplace(std::move(*sim));
         return ::testing::AssertionSuccess();
     }
 
@@ -2222,18 +2277,19 @@ protected:
         if (driver_.has_value()) {
             static_cast<void>(driver_->send_signal(SIGKILL));
         }
-        for (ChildProcess& sim : sims_) {
-            static_cast<void>(sim.send_signal(SIGKILL));
+        if (sim_.has_value()) {
+            static_cast<void>(sim_->send_signal(SIGKILL));
         }
+        // Reaped here, before the suite leaves the namespace.
+        driver_.reset();
+        sim_.reset();
         tagd_.stop();
         CommitProcess::TearDown();
     }
 
-    // The tree: two Modbus TCP channels of one meter each, whose point
-    // `flow` is retained (the test checker stands for the protocol's check
-    // mode and accepts channels named `accept_...`); `extra` adds a manual tag,
-    // which changes the tag set. The hosts are documentation addresses: the
-    // driver is pointed at the simulators by --endpoint.
+    // The tree: two Modbus TCP channels of one meter each, at HOSTS on the
+    // default port 502, whose point `flow` is retained; `extra` adds a
+    // manual tag, which changes the tag set.
     static conf::Files tree(bool extra) {
         std::string tags =
             "tags:\n"
@@ -2261,29 +2317,22 @@ protected:
              "template: meter_t\nprotocol: modbus\npoints:\n"
              "  - { name: flow, address: { table: holding, register: 1, type: "
              "uint16 }, poll_group: fast, retain: true }\n"},
-            {"drivers/modbus/accept_a.yaml",
-             channel("accept_a", "192.0.2.10", "ps1.m1")},
-            {"drivers/modbus/accept_b.yaml",
-             channel("accept_b", "192.0.2.11", "ps1.m2")},
+            {"drivers/modbus/line_a.yaml",
+             channel(CHANNELS[0], HOSTS[0], "ps1.m1")},
+            {"drivers/modbus/line_b.yaml",
+             channel(CHANNELS[1], HOSTS[1], "ps1.m2")},
             {"tags/site.yaml", tags},
         };
     }
 
-    // scada-drv-test as the Modbus driver's process, its channels at the
-    // simulators, as DRIVER_USER in scada-tagd's group.
+    // The real scada-drv-modbus on the store, as DRIVER_USER in
+    // scada-tagd's group.
     ::testing::AssertionResult start_driver() {
-        std::vector<std::string> args{
+        const std::vector<std::string> args{
             "--store",      store().string(),
-            "--process",    std::string(DRIVER),
             "--base-dir",   tagd_.base().string(),
             "--retain-dir", tagd_.retain().string(),
             "--tagd-uid",   std::to_string(tagd_.uid())};
-        for (std::size_t i = 0; i < sims_.size(); ++i) {
-            args.insert(
-                args.end(),
-                {"--endpoint", std::string(i == 0 ? "accept_a" : "accept_b"),
-                 "tcp", "127.0.0.1", std::to_string(port_of(sims_[i]))});
-        }
         // As DRIVER_USER, which may not reach the build tree.
         const std::optional<std::vector<std::string>> command =
             test::tagd::with_copies_in(
@@ -2298,14 +2347,6 @@ protected:
         }
         driver_.emplace(std::move(*driver));
         return ::testing::AssertionSuccess();
-    }
-
-    static std::uint16_t port_of(const ChildProcess& sim) {
-        std::istringstream text(sim.out());
-        std::string word;
-        std::uint16_t port = 0;
-        text >> word >> port;
-        return word == "tcp" ? port : 0;
     }
 
     // The driver has logged `line` `times` times.
@@ -2343,8 +2384,11 @@ protected:
     }
 
 private:
+    // The suite's namespace; set in SetUpTestSuite, before any process.
+    // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): the suite's one namespace, from SetUpTestSuite to TearDownTestSuite
+    static inline std::unique_ptr<test::PrivateNetwork> suite_network;
     RealTagd tagd_;
-    std::vector<ChildProcess> sims_;
+    std::optional<ChildProcess> sim_;
     std::optional<ChildProcess> driver_;
 };
 

@@ -31,7 +31,14 @@ scada-modbus-sim --listen gw --listen meter:1502 --listen-rtu gwr \
 Each `--listen NAME[:PORT]` opens a Modbus TCP listener on 127.0.0.1 (no
 port or 0: any free port), each `--listen-rtu NAME[:PORT]` one in RTU
 framing (`rtu_over_tcp`), and each `--pty NAME` a pseudo-terminal in RTU
-framing. At least one is needed. Names are shared: a name is used once
+framing. `--listen NAME:ADDRESS:PORT` (and the same for `--listen-rtu`)
+binds the IPv4 ADDRESS instead of 127.0.0.1. The form is one argument:
+NAME ends at the first colon, PORT follows the last, and ADDRESS is what
+lies between, in dotted decimal; any other address, a missing port, a port
+over 65,535 or an empty name is a usage error (exit 2). A test that runs a
+driver against a host address validation accepts puts that address in a
+network namespace of its own and the simulator on it (decision D-293). It
+is a test option, never a product one. At least one is needed. Names are shared: a name is used once
 across all three. It prints, one line each, with the `CLOCK_MONOTONIC` time
 in nanoseconds where an event has one:
 

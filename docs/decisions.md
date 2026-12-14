@@ -7357,6 +7357,7 @@ Decision:
 - **G6 stays with #264 (the lead's ruling Q1 (a)).** The safe write of `hold` outputs past `generation_change_limit` is fail-safe behaviour for phase 5 (D-213's interim of DI 9.2 step 9); the driver logs a late change only. #102's acceptance does not name G6.
 - **#102 stays open until #344.** A live change that moves a retained tag to an owner that has not attached loses its value (#344, found by PR 343's sweep). Test 21's tree keeps each retained tag with its owner, so this test does not reach it; #102 closes with #344's fix (D-269).
 - **The queue part (the lead's ruling Q2).** The test driver produces no event queue, so the end-to-end test adds none. The library's drain does not depend on what starts RETIRING: a restart of `scada-tagd` and the run-time change of D-228 both set the old header RETIRING and the processes see it at their heartbeat (TD 11.3 step 2). The `RetiringQueues.Conformance21...` tests stay as they are.
+- Revised by D-293 (#345): the test runs the real `scada-drv-modbus` against `scada-modbus-sim` in a network namespace of its own, with the real `--check` in stage 7; the channels are `line_a` and `line_b`, and `--endpoint` and the test checker are no longer used. The asserts (i) to (v) are unchanged.
 
 Tests:
 - `libs/scada-confctl/tests/validate_process_test.cpp`: `EndToEndChange.Conformance21ACommitOfANewTagSetCompletesWithin5s` (label `root`).
@@ -8215,3 +8216,33 @@ Decision (the product owner's rulings of 2026-12-14, #357 comment 7690181853):
 - `scada-tagd` is unchanged: it names its refusals from its own copy of the header, as D-271 says.
 
 Consequences: no layout, structure, existing function or return code changes; migration none. Tests: `CApi.ARegionIsNamedWithTheProcessThatWritesIt` (every kind, an owner of a writer thread, the three kinds of queue by their producer, every INVALID case, an observer context, RETIRING), `CApi.ARegionInfoWithANullArgumentIsInvalid` and `CApi.TheRegionInfoStructureHasItsDocumentedLayout`; the root test `scada-driver-refused-root-test` now also expects `PROCESS="cmd"`, the requester that produces the refused queue, which the driver's record left empty before.
+
+## D-293: Conformance test 21 end to end on the real Modbus driver, in a network namespace of its own (#345)
+
+Date: 2026-12-14
+Phase / issue: 2, #345 (follow-up of #102 slice 102h); tag database contract 15 (test 21); configuration schemas 13.1, CF-622, CF-1005; driver interface contract 14; D-243, D-257, D-266
+Status: accepted (the lead's ruling (a) on #345, 2026-12-14; the one-argument form accepted the same day)
+
+Context: `EndToEndChange.Conformance21ACommitOfANewTagSetCompletesWithin5s` (D-266) stood in for the Modbus driver with `scada-drv-test` running as the process `drv-modbus`, pointed at `scada-driver-test-sim` by `--endpoint`, and used the test checker in stage 7. The real `scada-drv-modbus` (D-257) has landed. It has no `--endpoint`: it connects to the host and port its channel names. Validation refuses a loopback host (CF-622), so a channel cannot name the simulator's 127.0.0.1. #345 left open how the real executable reaches a simulator.
+
+Options: (a) a network namespace of the test's own, where the channels' documentation addresses exist and the simulator listens on them; (b) an `--endpoint` override in the product driver; (c) a test build of the driver with a different transport.
+
+Decision (the lead's ruling (a)):
+- **The namespace.** `scada::test::PrivateNetwork` (test support, `tests/support`) calls `unshare(CLONE_NEWNET)` on the calling thread, brings `lo` up, and puts each address on `lo` as a /32 alias (`lo:1`, `lo:2`, by `SIOCSIFADDR` and `SIOCSIFNETMASK`). Its destructor `setns`es back to the namespace it came from. A namespace has no name and no bind mount, so it is gone once the last process in it has ended. `network_in_use` looks for any thread still in it, through `/proc/*/task/*/ns/net`.
+- **Entered before any process, left after the last.** Every process inherits the namespace of the thread that starts it. `EndToEndChange` therefore enters in `SetUpTestSuite`, before the fixture exists, because the fixture's temporary directory starts a cleaner process. It leaves in `TearDownTestSuite`, after `TearDown` has killed and reaped the driver and the simulator, after `scada-tagd` has stopped, and after the fixture (and with it the cleaner) is gone. It then expects that no thread is left in the namespace.
+- **Skip, never pass.** If the kernel refuses the namespace (EPERM, EINVAL or ENOSYS from `unshare`: no CAP_SYS_ADMIN, a seccomp filter, or a kernel without network namespaces), `entry()` is NOT_PERMITTED and the test calls `GTEST_SKIP`. CTest reports it as skipped through `SKIP_REGULAR_EXPRESSION`. Any other failure, an address that cannot be added included, fails the test. Not being root still fails, as before (CF-1005).
+- **The simulator's address (one argument, the lead's ruling).** `scada-modbus-sim --listen NAME:ADDRESS:PORT` (and `--listen-rtu`) binds the IPv4 ADDRESS instead of 127.0.0.1; `--listen NAME` and `--listen NAME:PORT` are read as before. The ruling first spelled it `--listen NAME ADDRESS:PORT`; a second argument would change how every existing `--listen NAME` is read, so the address goes in the one argument, which the lead accepted as the simpler choice. The parse is unambiguous: NAME ends at the first colon, PORT follows the last, and ADDRESS is what lies between. ADDRESS is dotted-decimal IPv4 only for now; anything else, a missing port, a port over 65,535 or an empty name is refused with a reason that names the option and its value (exit 2). `listener L accept` listens again on the same address. It is a test tool's option; nothing in the product changes.
+- **The test.** Channels `line_a` and `line_b` at 192.0.2.10 and 192.0.2.11, port 502 (the default), unit 1, the retained `flow` at holding register 1. One `scada-modbus-sim` serves both, with a listener on each address, and its map file sets register 1 of unit 1 to 1234 on each. Stage 7 runs the real `scada-drv-modbus --check` (copied over the test checker in the fixture's `bin`). The driver runs as 65532 in `scada-tagd`'s group, with `--store`, `--base-dir`, `--retain-dir` and `--tagd-uid` only.
+- **The stand-in goes.** Every assertion of the `scada-drv-test` variant is carried by the new test, so the variant is replaced, not kept beside it. The PR lists the mapping: READY=1, `driver-running`, the first and second `driver-retained`, (i) to (v) of D-266, and the printed and recorded measures.
+
+Consequences: the driver interface, the configuration schemas and the product executables do not change. `scada-confctl-validate-test` no longer depends on `scada-drv-test` or `scada-driver-test-sim`; it depends on `scada-drv-modbus` and `scada-modbus-sim`. Measured locally on x86-64: 1,304 ms by the observer, 384 ms by the driver.
+
+Tests:
+- `tests/integration/net_namespace_root_integration_test.cpp` (`scada-net-namespace-root-test`, label `root`):
+  - the addresses bind inside and not after leaving;
+  - a process started inside is in the namespace until it ends, then no thread is;
+  - a caller without the capability gets NOT_PERMITTED and stays put;
+  - a bad address fails and goes back.
+- `libs/scada-modbus-sim/tests/sim_test.cpp`: `SimOptions.ListenersControlAndMap` (the address in host order, 127.0.0.1 by default), `SimOptions.WhatIsNotAValidCommandLine`, and `SimOptions.AListenAddressIsParsedOneWayOnly` (a missing port, a bad or non-IPv4 address, a port out of range and an empty name, each with its reason).
+- `libs/scada-modbus-sim/tests/sim_process_test.cpp`: `SimProcess.AListenerGivenAnAddressListensOnThatAddressOnly`. On 127.0.0.2 it answers a read, refuses 127.0.0.1, and listens on the same address again after `refuse` and `accept`.
+- `libs/scada-confctl/tests/validate_process_test.cpp`: `EndToEndChange.Conformance21ACommitOfANewTagSetCompletesWithin5s` (label `root`).

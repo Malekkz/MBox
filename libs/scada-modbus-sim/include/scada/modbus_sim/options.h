@@ -3,7 +3,8 @@
 
 // The command line of `scada-modbus-sim` (decision D-243), and its map file.
 //
-//   scada-modbus-sim [--listen NAME[:PORT]]... [--listen-rtu NAME[:PORT]]...
+//   scada-modbus-sim [--listen NAME[:[ADDRESS:]PORT]]...
+//                    [--listen-rtu NAME[:[ADDRESS:]PORT]]...
 //                    [--pty NAME]... [--control PATH] [--map FILE]
 //   scada-modbus-sim --help
 
@@ -26,7 +27,8 @@ struct Options {
 
 // The options of `arguments` (argv without argv[0]); nothing, with the
 // reason in `why`, when they are not valid: no listener, a name given
-// twice, a port outside 0 to 65,535, an unknown option.
+// twice, a port outside 0 to 65,535, an address that is not dotted IPv4, an
+// unknown option.
 [[nodiscard]] std::optional<Options> parse_options(
     std::span<const std::string_view> arguments, std::string& why);
 
