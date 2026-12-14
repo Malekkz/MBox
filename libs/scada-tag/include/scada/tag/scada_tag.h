@@ -571,7 +571,8 @@ typedef struct {
     uint16_t process_index;              /* its index in the process table */
     uint16_t index;                      /* the index asked for */
     uint8_t kind;                        /* the SCADA_REGION_* asked for */
-    uint8_t reserved[11];                /* 0 */
+    /* NOLINTNEXTLINE(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): size of a reserved field, fixed by the contract */
+    uint8_t reserved[11]; /* 0 */
 } scada_region_info_t; /* NOLINT(readability-identifier-naming): named like the other structures of section 13 */
 
 /*

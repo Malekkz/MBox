@@ -28,8 +28,7 @@ namespace {
 // Copies the validated name `text` into the C field `field`, NUL-padded.
 // A name of the header is at most MAX_SHORT_NAME_LENGTH bytes, so it fits
 // with its terminator.
-SCADA_RT void copy_name(std::span<char> field,
-                        std::string_view text) noexcept {
+SCADA_RT void copy_name(std::span<char> field, std::string_view text) noexcept {
     std::ranges::fill(field, '\0');
     const std::size_t length = std::min(text.size(), field.size() - 1);
     std::ranges::copy(text.substr(0, length), field.begin());
