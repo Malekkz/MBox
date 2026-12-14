@@ -236,10 +236,19 @@ if(NOT SCADA_SANITIZER)
   target_include_directories(scada-counting-allocator PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR})
   scada_target_defaults(scada-counting-allocator)
-  add_executable(scada-drv-test-counted drv_test_counted_main.cpp)
+  add_executable(scada-drv-test-counted drv_test_counted_main.cpp
+    heap_probe.cpp)
   target_link_libraries(scada-drv-test-counted PRIVATE scada-drv-test-support
     scada-counting-allocator)
   scada_target_defaults(scada-drv-test-counted)
+  # The heap probe's figures come from mallinfo2 (glibc 2.33 and later);
+  # without it the probe answers "unavailable" and the gate fails (D-261).
+  include(CheckSymbolExists)
+  check_symbol_exists(mallinfo2 "malloc.h" SCADA_HAVE_MALLINFO2)
+  if(SCADA_HAVE_MALLINFO2)
+    target_compile_definitions(scada-drv-test-counted PRIVATE
+      SCADA_HAVE_MALLINFO2=1)
+  endif()
 endif()
 
 # The order path allocates nothing (DI 2.5, conformance test 3; D-180): a
