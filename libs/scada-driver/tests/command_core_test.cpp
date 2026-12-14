@@ -321,6 +321,26 @@ TEST(CommandCore, AnOutcomeWithAByteSentCountsTheWrite) {
               code_of(Reason::RATE_LIMITED));
 }
 
+TEST(CommandCore, AWriteSentAndNotAnsweredCountsAgainstTheMinimumInterval) {
+    // The write is counted at its first byte, whatever its answer (#402): a
+    // write that timed out after a byte left may have executed. Within
+    // `min_interval` of that byte the next request is refused; after it,
+    // the next one goes.
+    Rig rig(1, WriteLimits{.min_interval_ns = 5 * SECOND});
+    rig.core.take(0, direct(1.0), NOW, WALL);
+    ASSERT_TRUE(
+        rig.answer_next(true, SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    rig.core.collect(NOW, WALL);
+    rig.core.take(0, direct(2.0), NOW + SECOND, WALL);
+    ASSERT_EQ(rig.results.posted.size(), 2U);
+    EXPECT_EQ(rig.results.posted[0].second.status, SCADA_RESULT_TIMEOUT);
+    EXPECT_EQ(rig.results.posted[1].second.protocol_error,
+              code_of(Reason::RATE_LIMITED));
+    EXPECT_EQ(rig.core.in_flight(), 0U);
+    rig.core.take(0, direct(2.0), NOW + (6 * SECOND), WALL);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+}
+
 // A source and the mode its requests need (check 5).
 struct SourceInMode {
     std::uint8_t source;

@@ -1,16 +1,21 @@
 #ifndef SCADA_DRV_MODBUS_FRAME_H
 #define SCADA_DRV_MODBUS_FRAME_H
 
-// The Modbus TCP frame (driver interface contract annex A, "Frame checks";
-// decisions D-241 and D-257): the encoding of a read request of functions 1
-// to 4 and of a write of functions 5, 6 and 16, the test of the bytes
-// received so far that `frame_state` makes, and the parse of a complete
-// answer that `decode` makes. Pure functions over spans: no
+// The Modbus TCP and RTU frames (driver interface contract annex A, "Frame
+// checks"; decisions D-241, D-257 and D-288): the encoding of a read request
+// of functions 1 to 4 and of a write of functions 5, 6, 15 and 16, the test
+// of the bytes received so far that `frame_state` makes, and the parse of a
+// complete answer that `decode` makes. Pure functions over spans: no
 // allocation, no system call, no state.
 //
 // A Modbus TCP frame is a 7-byte header (MBAP: transaction id, protocol id,
 // length, unit id) and a PDU (function code and data). Every number is
 // big-endian. The length counts the unit id and the PDU.
+//
+// A Modbus RTU frame (on a serial line, and on `rtu_over_tcp`) is the unit
+// id, the PDU and a CRC-16 sent low byte first: no transaction id, no
+// length. Its size follows from the function code and, for a read's answer,
+// the byte count.
 
 #include "scada/common/realtime.h"
 #include "scada/driver/protocol.h"
@@ -61,9 +66,37 @@ inline constexpr std::uint16_t COIL_ON = 0xFF00;
 // The number of addresses of a table: 0 to 65,535.
 inline constexpr std::uint32_t TABLE_ADDRESSES = 65'536;
 
-// The functions of annex A this build sends. Function 15 for several
-// coils waits for the ruling on its substitution (CS A.1; #105, slice f);
-// the frame layer encodes any quantity.
+// The framing of a frame: TCP's header, or RTU's unit id and CRC.
+enum class FrameKind : std::uint8_t { TCP = 1, RTU };
+
+// The largest Modbus RTU frame (annex A: "nothing beyond 256 bytes").
+inline constexpr std::size_t MAX_RTU_FRAME_BYTES = 256;
+// The bytes an RTU frame adds to its unit id and PDU: the CRC.
+inline constexpr std::size_t CRC_BYTES = 2;
+// The bytes a TCP frame adds to its unit id and PDU: the MBAP header before
+// the unit id.
+inline constexpr std::size_t TCP_EXTRA_BYTES = MBAP_LENGTH_END;
+
+// The bytes `kind` adds to a frame's unit id and PDU.
+SCADA_RT [[nodiscard]] constexpr std::size_t extra_bytes(
+    FrameKind kind) noexcept {
+    return kind == FrameKind::RTU ? CRC_BYTES : TCP_EXTRA_BYTES;
+}
+
+// The largest frame of `kind`.
+SCADA_RT [[nodiscard]] constexpr std::size_t max_frame_bytes(
+    FrameKind kind) noexcept {
+    return kind == FrameKind::RTU ? MAX_RTU_FRAME_BYTES : MAX_TCP_FRAME_BYTES;
+}
+
+// The CRC-16 of the Modbus serial line (polynomial 0xA001 reflected,
+// initial value 0xFFFF) over `bytes`, from a table built at compile time.
+// An RTU frame carries it low byte first.
+SCADA_RT [[nodiscard]] std::uint16_t crc16(
+    std::span<const std::byte> bytes) noexcept;
+
+// The functions of annex A this build sends. Function 15 is sent for one
+// coil only (D-257, choice 1); the frame layer encodes any quantity.
 enum class Function : std::uint8_t {
     READ_COILS = 1,
     READ_DISCRETE_INPUTS = 2,
@@ -82,8 +115,10 @@ enum class Function : std::uint8_t {
            function == Function::READ_DISCRETE_INPUTS;
 }
 
-// One read request: the frame's fields.
+// One read request: the frame's fields. On RTU the transaction id is not
+// sent.
 struct ReadRequest {
+    FrameKind framing = FrameKind::TCP;
     std::uint16_t transaction_id = 0;
     std::uint8_t unit_id = 0;
     Function function = Function::READ_HOLDING_REGISTERS;
@@ -101,14 +136,31 @@ SCADA_RT [[nodiscard]] bool valid_read(const ReadRequest& request) noexcept;
 SCADA_RT [[nodiscard]] std::size_t read_data_bytes(
     Function function, std::uint16_t quantity) noexcept;
 
-// The length of the normal answer to a valid read: the header, the
-// function, the byte count and the data. At most 255 bytes.
+// The length of the normal answer to a valid read in `kind`: the header,
+// the function, the byte count and the data (TCP), or the unit id, the
+// function, the byte count, the data and the CRC (RTU). At most 255 bytes.
 SCADA_RT [[nodiscard]] std::size_t read_answer_bytes(
-    Function function, std::uint16_t quantity) noexcept;
+    Function function, std::uint16_t quantity,
+    FrameKind kind = FrameKind::TCP) noexcept;
 
-// Writes the frame of `request` into the front of `out`. Returns its length,
-// READ_REQUEST_BYTES, or 0 when the request is not valid (`valid_read`) or
-// `out` is shorter than the frame; on 0, `out` is not written.
+// The length of a read request in `kind`: READ_REQUEST_BYTES on TCP, 8 on
+// RTU.
+SCADA_RT [[nodiscard]] constexpr std::size_t read_request_bytes(
+    FrameKind kind) noexcept {
+    return READ_REQUEST_BYTES - TCP_EXTRA_BYTES + extra_bytes(kind);
+}
+
+// The length of the normal answer to a write in `kind`:
+// WRITE_ANSWER_BYTES on TCP, 8 on RTU.
+SCADA_RT [[nodiscard]] constexpr std::size_t write_answer_bytes(
+    FrameKind kind) noexcept {
+    return WRITE_ANSWER_BYTES - TCP_EXTRA_BYTES + extra_bytes(kind);
+}
+
+// Writes the frame of `request` into the front of `out`, in its framing.
+// Returns its length (`read_request_bytes`), or 0 when the request is not
+// valid (`valid_read`) or `out` is shorter than the frame; on 0, `out` is
+// not written.
 SCADA_RT [[nodiscard]] std::size_t encode_read(
     const ReadRequest& request, std::span<std::byte> out) noexcept;
 
@@ -116,6 +168,7 @@ SCADA_RT [[nodiscard]] std::size_t encode_read(
 // written, `quantity` of them; for function 5, `values[0]` is COIL_ON or 0;
 // for function 15, coil `i` is bit `i % 16` of `values[i / 16]`.
 struct WriteRequest {
+    FrameKind framing = FrameKind::TCP;
     std::uint16_t transaction_id = 0;
     std::uint8_t unit_id = 0;
     Function function = Function::WRITE_REGISTER;
@@ -132,7 +185,7 @@ SCADA_RT [[nodiscard]] bool valid_write(const WriteRequest& request) noexcept;
 
 // The length of the frame of a valid write: WRITE_ONE_BYTES for functions 5
 // and 6, WRITE_MANY_HEAD and one byte per eight coils for 15 or two bytes
-// per register for 16. At most 259.
+// per register for 16, on TCP; on RTU, 4 bytes fewer. At most 259.
 SCADA_RT [[nodiscard]] std::size_t write_request_bytes(
     const WriteRequest& request) noexcept;
 
@@ -149,7 +202,8 @@ SCADA_RT [[nodiscard]] std::size_t encode_write(
 // that cannot be sent: no frame answers it.
 struct ExpectedAnswer {
     bool valid = false;
-    std::uint16_t transaction_id = 0;
+    FrameKind framing = FrameKind::TCP;
+    std::uint16_t transaction_id = 0;  // TCP only
     std::uint8_t unit_id = 0;
     std::uint8_t function = 0;
     std::size_t answer_bytes = 0;  // the normal answer's frame length
@@ -177,7 +231,8 @@ SCADA_RT [[nodiscard]] ExpectedAnswer expected_answer(
 //
 // - NEED_MORE until the header's length is known, then until the whole frame
 //   is there (`need` is the bytes still missing);
-// - BROKEN at once when `expected` is not `valid`; for a protocol id other
+// - BROKEN at once when `expected` is not `valid` or not TCP; for a
+//   protocol id other
 //   than 0, a length outside 2 to 254, or, in
 //   a frame with the expected transaction id, another unit id, another
 //   function than the request's or its exception form, a length or (on a
@@ -191,6 +246,34 @@ SCADA_RT [[nodiscard]] ExpectedAnswer expected_answer(
 // Reads only `received`, and of it at most the frame's length: bytes after a
 // complete frame are left to the caller. Linear in the bytes it reads.
 SCADA_RT [[nodiscard]] driver::FrameState tcp_frame_state(
+    const ExpectedAnswer& expected,
+    std::span<const std::byte> received) noexcept;
+
+// Says what the bytes received so far are on RTU (annex A, DI 7.2;
+// D-288). The unit id is checked first:
+//
+// - from the expected unit: BROKEN at once for another function than the
+//   request's or its exception form, or (a read) a byte count other than
+//   the request implies, at its third byte; NEED_MORE until the frame's
+//   length (5 for an exception, 8 for a write's answer, the byte count's
+//   for a read's) is there; then COMPLETE (with `length`) when its CRC is
+//   right, else BROKEN;
+// - from another unit: NEED_MORE until the length its own function code
+//   and byte count imply (functions 1 to 6, 15 and 16, and their exception
+//   form) is there, then STALE (with `length`) when its CRC is right, to be
+//   dropped and counted while the wait goes on; BROKEN for a function whose
+//   length is not known, a length past 256 bytes, or a wrong CRC.
+//
+// BROKEN at once when `expected` is not `valid` or not RTU. Reads only
+// `received`, and of it at most the frame's length. A damaged frame whose
+// CRC matches by chance (1 in 65,536) is taken: the residual risk D-288
+// records.
+SCADA_RT [[nodiscard]] driver::FrameState rtu_frame_state(
+    const ExpectedAnswer& expected,
+    std::span<const std::byte> received) noexcept;
+
+// `tcp_frame_state` or `rtu_frame_state`, by `expected.framing`.
+SCADA_RT [[nodiscard]] driver::FrameState answer_frame_state(
     const ExpectedAnswer& expected,
     std::span<const std::byte> received) noexcept;
 
@@ -209,8 +292,8 @@ struct ReadAnswer {
 };
 
 // Parses `frame`, which must be exactly one frame, as the answer to
-// `expected`. Makes every check of `tcp_frame_state` again, so that it never
-// trusts its caller: a frame that `tcp_frame_state` calls COMPLETE parses as
+// `expected`. Makes every check of `answer_frame_state` again, so that it
+// never trusts its caller: a frame that it calls COMPLETE parses as
 // DATA or EXCEPTION, and anything else as BROKEN. The padding bits after the
 // last coil or input are not checked (D-241).
 SCADA_RT [[nodiscard]] ReadAnswer parse_read_answer(
@@ -234,7 +317,7 @@ struct WriteAnswer {
 };
 
 // Parses `frame`, which must be exactly one frame, as the answer to the
-// write `expected`. Makes every check of `tcp_frame_state` again, as
+// write `expected`. Makes every check of `answer_frame_state` again, as
 // `parse_read_answer` does, then compares the echo.
 SCADA_RT [[nodiscard]] WriteAnswer parse_write_answer(
     const ExpectedAnswer& expected, std::span<const std::byte> frame) noexcept;

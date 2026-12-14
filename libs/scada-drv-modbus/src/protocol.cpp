@@ -49,6 +49,9 @@ constexpr std::uint32_t UNIT_ID_MAX = 255;
 // The most registers of one write (annex A, block planning).
 constexpr std::uint64_t MAX_WRITE_REGISTERS = 123;
 constexpr std::uint32_t TID_MASK = 0xFFFFU;
+// The unit ids of a device on a serial line (annex A): 0 is a broadcast.
+constexpr std::uint32_t SERIAL_UNIT_MIN = 1;
+constexpr std::uint32_t SERIAL_UNIT_MAX = 247;
 constexpr unsigned BYTE_BITS = 8;
 constexpr unsigned REGISTER_BITS = 16;
 constexpr std::uint64_t BYTE_MASK = 0xFFU;
@@ -88,6 +91,29 @@ constexpr unsigned NIBBLE_BITS = 4U;
 constexpr unsigned NIBBLE_MASK = 0x0FU;
 constexpr std::string_view HEX_DIGITS = "0123456789abcdef";
 constexpr std::int64_t LEAP_FEBRUARY = 29;
+
+// The frame of `framing`: TCP's on a stream, RTU's on a serial line and on
+// `rtu_over_tcp`; nullopt for a framing this protocol does not know.
+SCADA_RT std::optional<FrameKind> frame_kind(driver::Framing framing) noexcept {
+    switch (framing) {
+        case driver::Framing::STREAM:
+            return FrameKind::TCP;
+        case driver::Framing::SERIAL:
+        case driver::Framing::SERIAL_OVER_STREAM:
+            return FrameKind::RTU;
+    }
+    return std::nullopt;
+}
+
+// True when a request to `unit_id` can be sent in `framing`: any unit id of
+// annex A, but 1 to 247 on a serial line, where 0 is a broadcast (D-288).
+SCADA_RT bool sendable_unit(driver::Framing framing,
+                            std::uint32_t unit_id) noexcept {
+    if (framing == driver::Framing::SERIAL) {
+        return unit_id >= SERIAL_UNIT_MIN && unit_id <= SERIAL_UNIT_MAX;
+    }
+    return unit_id <= UNIT_ID_MAX;
+}
 
 // What `encode` records in the attempt for `frame_state` and `decode`
 // (exchange.h: copied in and out as bytes): the function sent.
@@ -218,7 +244,12 @@ SCADA_RT std::optional<WriteRequest> write_request_for(
     if ((table == Table::COIL) != coil_function) {
         return std::nullopt;
     }
-    WriteRequest write{.transaction_id = static_cast<std::uint16_t>(
+    const std::optional<FrameKind> kind = frame_kind(attempt.framing);
+    if (!kind) {
+        return std::nullopt;
+    }
+    WriteRequest write{.framing = *kind,
+                       .transaction_id = static_cast<std::uint16_t>(
                            attempt.transaction_id & TID_MASK),
                        .unit_id = static_cast<std::uint8_t>(request.unit_id),
                        .function = *function,
@@ -286,18 +317,22 @@ SCADA_RT DecodeResult write_exception(std::uint8_t code) noexcept {
     return result;
 }
 
-// Encodes the write `request` with a new transaction id (annex A); an
-// empty result, nothing sent, for a write this build does not send.
+// Encodes the write `request`, on TCP with a new transaction id (annex A);
+// an empty result, nothing sent, for a write this build does not send or to
+// a unit id the framing cannot address.
 SCADA_RT EncodeResult encode_write_request(const driver::CompiledDevice& device,
                                            driver::ChannelState& channel,
                                            const Request& request,
                                            driver::Attempt& attempt,
                                            driver::TxBuffer& out) noexcept {
-    if (attempt.framing != driver::Framing::STREAM ||
+    if (!sendable_unit(attempt.framing, request.unit_id) ||
         !write_request_for(device, request, attempt)) {
         return EncodeResult{};
     }
-    attempt.transaction_id = channel.take_transaction_id() & TID_MASK;
+    // RTU frames carry no transaction id.
+    attempt.transaction_id = attempt.framing == driver::Framing::STREAM
+                                 ? channel.take_transaction_id() & TID_MASK
+                                 : 0;
     const std::optional<WriteRequest> write =
         write_request_for(device, request, attempt);
     if (!write) {
@@ -316,18 +351,20 @@ SCADA_RT EncodeResult encode_write_request(const driver::CompiledDevice& device,
         static_cast<std::byte>(write->values[0] & BYTE_MASK);
     return EncodeResult{.kind = EncodeResult::Kind::OK,
                         .length = length,
-                        .expected_max = WRITE_ANSWER_BYTES};
+                        .expected_max = write_answer_bytes(write->framing)};
 }
 
 // The answer the write `request` expects, from what `encode` recorded in
 // `attempt`; not `valid` for a write that cannot have been sent.
 SCADA_RT ExpectedAnswer expected_write(
     const Request& request, const driver::Attempt& attempt) noexcept {
-    if (request.first > MAX_ADDRESS_VALUE || request.count == 0 ||
+    const std::optional<FrameKind> kind = frame_kind(attempt.framing);
+    if (!kind || request.first > MAX_ADDRESS_VALUE || request.count == 0 ||
         request.count > MAX_WRITE_QUANTITY || request.unit_id > UNIT_ID_MAX) {
         return ExpectedAnswer{};
     }
     WriteRequest write{
+        .framing = *kind,
         .transaction_id =
             static_cast<std::uint16_t>(attempt.transaction_id & TID_MASK),
         .unit_id = static_cast<std::uint8_t>(request.unit_id),
@@ -405,11 +442,13 @@ SCADA_RT Function function_for(Table table,
 // `valid` for a request that cannot have been sent (`expected_answer`).
 SCADA_RT ExpectedAnswer expected_for(const Request& request,
                                      const driver::Attempt& attempt) noexcept {
-    if (request.first > MAX_ADDRESS_VALUE || request.count > MAX_READ_BITS ||
-        request.unit_id > UNIT_ID_MAX) {
+    const std::optional<FrameKind> kind = frame_kind(attempt.framing);
+    if (!kind || request.first > MAX_ADDRESS_VALUE ||
+        request.count > MAX_READ_BITS || request.unit_id > UNIT_ID_MAX) {
         return ExpectedAnswer{};
     }
     return expected_answer(ReadRequest{
+        .framing = *kind,
         .transaction_id =
             static_cast<std::uint16_t>(attempt.transaction_id & TID_MASK),
         .unit_id = static_cast<std::uint8_t>(request.unit_id),
@@ -1023,11 +1062,13 @@ Status plan_points(const driver::CompiledDevice& device,
 driver::DeviceCaps ModbusProtocol::device_caps(
     const driver::CompiledDevice& device) const noexcept {
     std::uint64_t units = MAX_READ_REGISTERS;
+    FrameKind kind = FrameKind::TCP;
     if (device.protocol) {
         const auto& binding =
             driver::protocol_data<ModbusDevice>(*device.protocol);
         units =
             std::max<std::uint64_t>(binding.max_registers, binding.max_bits);
+        kind = binding.rtu ? FrameKind::RTU : FrameKind::TCP;
     }
     // Text that is no view of the frame (`latin1`, `bytes` as hex, a
     // string in another order) takes at most two bytes a byte of the
@@ -1043,11 +1084,12 @@ driver::DeviceCaps ModbusProtocol::device_caps(
                      (binding->encoding == Encoding::LATIN1 ||
                       reordered(*binding))));
         });
+    const std::size_t frame = max_frame_bytes(kind);
     return driver::DeviceCaps{
         .max_read_units = units,
         .max_write_units = MAX_WRITE_REGISTERS,
-        .max_frame_bytes = MAX_TCP_FRAME_BYTES,
-        .max_decoded_text_bytes = converts ? 2 * MAX_TCP_FRAME_BYTES : 0};
+        .max_frame_bytes = frame,
+        .max_decoded_text_bytes = converts ? 2 * frame : 0};
 }
 
 driver::PointCaps ModbusProtocol::point_caps(
@@ -1083,23 +1125,27 @@ EncodeResult ModbusProtocol::encode(const driver::CompiledDevice& device,
     if (request.kind == Request::Kind::WRITE) {
         return encode_write_request(device, channel, request, attempt, out);
     }
-    if (request.kind != Request::Kind::READ ||
-        attempt.framing != driver::Framing::STREAM || !device.protocol ||
+    const std::optional<FrameKind> kind = frame_kind(attempt.framing);
+    if (request.kind != Request::Kind::READ || !kind || !device.protocol ||
         request.space >= TABLES || request.first > MAX_ADDRESS_VALUE ||
-        request.count > MAX_READ_BITS || request.unit_id > UNIT_ID_MAX) {
+        request.count > MAX_READ_BITS ||
+        !sendable_unit(attempt.framing, request.unit_id)) {
         return EncodeResult{};
     }
     const auto& binding = driver::protocol_data<ModbusDevice>(*device.protocol);
     const ReadRequest read{
+        .framing = *kind,
         .transaction_id = 0,
         .unit_id = static_cast<std::uint8_t>(request.unit_id),
         .function = function_for(static_cast<Table>(request.space), binding),
         .address = static_cast<std::uint16_t>(request.first),
         .quantity = static_cast<std::uint16_t>(request.count)};
-    if (!valid_read(read) || out.bytes.size() < READ_REQUEST_BYTES) {
+    if (!valid_read(read) || out.bytes.size() < read_request_bytes(*kind)) {
         return EncodeResult{};
     }
-    attempt.transaction_id = channel.take_transaction_id() & TID_MASK;
+    // RTU frames carry no transaction id.
+    attempt.transaction_id =
+        *kind == FrameKind::TCP ? channel.take_transaction_id() & TID_MASK : 0;
     ReadRequest sent = read;
     sent.transaction_id = static_cast<std::uint16_t>(attempt.transaction_id);
     attempt.protocol[FUNCTION_AT] = static_cast<std::byte>(read.function);
@@ -1107,21 +1153,19 @@ EncodeResult ModbusProtocol::encode(const driver::CompiledDevice& device,
     return EncodeResult{
         .kind = EncodeResult::Kind::OK,
         .length = length,
-        .expected_max = read_answer_bytes(read.function, read.quantity)};
+        .expected_max = read_answer_bytes(read.function, read.quantity, *kind)};
 }
 
 FrameState ModbusProtocol::frame_state(
     const Request& request, const driver::Attempt& attempt,
     std::span<const std::byte> received) const noexcept {
-    if (request.kind == Request::Kind::WRITE &&
-        attempt.framing == driver::Framing::STREAM) {
-        return tcp_frame_state(expected_write(request, attempt), received);
+    if (request.kind == Request::Kind::WRITE) {
+        return answer_frame_state(expected_write(request, attempt), received);
     }
-    if (request.kind != Request::Kind::READ ||
-        attempt.framing != driver::Framing::STREAM) {
+    if (request.kind != Request::Kind::READ) {
         return FrameState{.kind = FrameState::Kind::BROKEN};
     }
-    return tcp_frame_state(expected_for(request, attempt), received);
+    return answer_frame_state(expected_for(request, attempt), received);
 }
 
 DecodeResult ModbusProtocol::decode(const driver::CompiledDevice& device,
@@ -1130,12 +1174,10 @@ DecodeResult ModbusProtocol::decode(const driver::CompiledDevice& device,
                                     const driver::Attempt& attempt,
                                     std::span<const std::byte> frame,
                                     driver::SampleSink& out) const noexcept {
-    if (request.kind == Request::Kind::WRITE &&
-        attempt.framing == driver::Framing::STREAM) {
+    if (request.kind == Request::Kind::WRITE) {
         return decode_write(expected_write(request, attempt), state, frame);
     }
-    if (request.kind != Request::Kind::READ ||
-        attempt.framing != driver::Framing::STREAM) {
+    if (request.kind != Request::Kind::READ) {
         return DecodeResult{.kind = DecodeResult::Kind::BROKEN};
     }
     const ReadAnswer answer =

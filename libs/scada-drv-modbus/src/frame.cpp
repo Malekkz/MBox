@@ -4,8 +4,10 @@
 
 #include "scada/driver/protocol.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace scada::drv_modbus {
@@ -16,23 +18,60 @@ using driver::FrameState;
 
 constexpr unsigned BYTE_BITS = 8;
 constexpr std::uint16_t BYTE_MASK = 0xFFU;
+// The MBAP header's fields (TCP).
 constexpr std::size_t TID_AT = 0;
 constexpr std::size_t PROTOCOL_AT = 2;
 constexpr std::size_t LENGTH_AT = 4;
-constexpr std::size_t UNIT_AT = 6;
-constexpr std::size_t FUNCTION_AT = 7;
-constexpr std::size_t ADDRESS_AT = 8;
-constexpr std::size_t QUANTITY_AT = 10;
-constexpr std::size_t BYTE_COUNT_AT = 8;
-constexpr std::size_t DATA_AT = 9;
-constexpr std::size_t EXCEPTION_CODE_AT = 8;
-// A write: the value of 5 and 6, or the quantity of 16, then 16's byte
-// count and values.
-constexpr std::size_t VALUE_AT = 10;
-constexpr std::size_t WRITE_BYTE_COUNT_AT = 12;
-constexpr std::size_t WRITE_VALUES_AT = 13;
-// The bytes of a read answer before its data: header, function, byte count.
-constexpr std::size_t READ_ANSWER_HEAD = DATA_AT;
+// The fields from the unit id on, counted from the unit id: they are at
+// these offsets plus the bytes before the unit id (6 on TCP, 0 on RTU).
+constexpr std::size_t UNIT = 0;
+constexpr std::size_t FUNCTION = 1;
+constexpr std::size_t ADDRESS = 2;
+constexpr std::size_t QUANTITY = 4;
+constexpr std::size_t BYTE_COUNT = 2;
+constexpr std::size_t DATA = 3;
+constexpr std::size_t EXCEPTION_CODE = 2;
+// A write: the value of 5 and 6, or the quantity of 15 and 16, then their
+// byte count and values.
+constexpr std::size_t VALUE = 4;
+constexpr std::size_t WRITE_BYTE_COUNT = 6;
+constexpr std::size_t WRITE_VALUES = 7;
+// TCP's absolute offsets of the fields its frame state reads.
+constexpr std::size_t UNIT_AT = TCP_EXTRA_BYTES + UNIT;
+constexpr std::size_t FUNCTION_AT = TCP_EXTRA_BYTES + FUNCTION;
+constexpr std::size_t BYTE_COUNT_AT = TCP_EXTRA_BYTES + BYTE_COUNT;
+// The unit id, the function and the byte count of a read's answer.
+constexpr std::size_t READ_ANSWER_CORE = DATA;
+// An RTU exception answer: unit id, function + 0x80, code, CRC.
+constexpr std::size_t RTU_EXCEPTION_BYTES = EXCEPTION_CODE + 1 + CRC_BYTES;
+
+// The bytes before the unit id in `kind`: the MBAP header up to it (TCP),
+// none (RTU).
+SCADA_RT constexpr std::size_t head(FrameKind kind) noexcept {
+    return kind == FrameKind::RTU ? 0 : TCP_EXTRA_BYTES;
+}
+
+// The table of the CRC-16, one entry per byte value, built at compile time
+// from the reflected polynomial 0xA001.
+constexpr std::uint16_t CRC_POLYNOMIAL = 0xA001;
+constexpr std::uint16_t CRC_INITIAL = 0xFFFF;
+constexpr std::size_t CRC_TABLE_SIZE = 256;
+
+consteval std::array<std::uint16_t, CRC_TABLE_SIZE> crc_table() {
+    std::array<std::uint16_t, CRC_TABLE_SIZE> table{};
+    for (std::size_t index = 0; index < CRC_TABLE_SIZE; ++index) {
+        auto crc = static_cast<std::uint16_t>(index);
+        for (unsigned bit = 0; bit < BYTE_BITS; ++bit) {
+            crc = (crc & 1U) != 0
+                      ? static_cast<std::uint16_t>((crc >> 1U) ^ CRC_POLYNOMIAL)
+                      : static_cast<std::uint16_t>(crc >> 1U);
+        }
+        table.at(index) = crc;
+    }
+    return table;
+}
+
+constexpr std::array<std::uint16_t, CRC_TABLE_SIZE> CRC_TABLE = crc_table();
 
 SCADA_RT std::uint16_t get16(std::span<const std::byte> bytes,
                              std::size_t offset) noexcept {
@@ -61,7 +100,57 @@ SCADA_RT FrameState broken() noexcept {
     return FrameState{.kind = FrameState::Kind::BROKEN};
 }
 
+// Writes the CRC of the `length - CRC_BYTES` bytes before it into the last
+// two bytes of the frame of `length` at the front of `out`, low byte first.
+SCADA_RT void put_crc(std::span<std::byte> out, std::size_t length) noexcept {
+    const std::uint16_t crc =
+        crc16(std::span<const std::byte>(out).first(length - CRC_BYTES));
+    out[length - CRC_BYTES] = static_cast<std::byte>(crc & BYTE_MASK);
+    out[length - 1] = static_cast<std::byte>(crc >> BYTE_BITS);
+}
+
+// True when the last two bytes of `frame` are the CRC of the rest.
+SCADA_RT bool crc_matches(std::span<const std::byte> frame) noexcept {
+    if (frame.size() < CRC_BYTES) {
+        return false;
+    }
+    const std::size_t body = frame.size() - CRC_BYTES;
+    const std::uint16_t crc = crc16(frame.first(body));
+    return get8(frame, body) == (crc & BYTE_MASK) &&
+           get8(frame, body + 1) == (crc >> BYTE_BITS);
+}
+
+// Writes the frame's framing around the unit id and PDU already at
+// `head(kind)` in `out`: the MBAP header (TCP) or the CRC (RTU).
+SCADA_RT void frame_up(FrameKind kind, std::uint16_t transaction_id,
+                       std::span<std::byte> out, std::size_t length) noexcept {
+    if (kind == FrameKind::RTU) {
+        put_crc(out, length);
+        return;
+    }
+    put16(out, TID_AT, transaction_id);
+    put16(out, PROTOCOL_AT, 0);
+    // The length counts the unit id and the PDU.
+    put16(out, LENGTH_AT, static_cast<std::uint16_t>(length - MBAP_LENGTH_END));
+}
+
+// True for a known framing.
+SCADA_RT bool known(FrameKind kind) noexcept {
+    return kind == FrameKind::TCP || kind == FrameKind::RTU;
+}
+
 }  // namespace
+
+std::uint16_t crc16(std::span<const std::byte> bytes) noexcept {
+    std::uint16_t crc = CRC_INITIAL;
+    for (const std::byte byte : bytes) {
+        const auto index = static_cast<std::size_t>(
+            (crc ^ std::to_integer<unsigned>(byte)) & BYTE_MASK);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index): index is masked to 0..255, the table's size
+        crc = static_cast<std::uint16_t>((crc >> BYTE_BITS) ^ CRC_TABLE[index]);
+    }
+    return crc;
+}
 
 bool valid_read(const ReadRequest& request) noexcept {
     std::uint16_t most = 0;
@@ -89,26 +178,26 @@ std::size_t read_data_bytes(Function function,
     return std::size_t{2} * quantity;
 }
 
-std::size_t read_answer_bytes(Function function,
-                              std::uint16_t quantity) noexcept {
-    return READ_ANSWER_HEAD + read_data_bytes(function, quantity);
+std::size_t read_answer_bytes(Function function, std::uint16_t quantity,
+                              FrameKind kind) noexcept {
+    return READ_ANSWER_CORE + read_data_bytes(function, quantity) +
+           extra_bytes(kind);
 }
 
 std::size_t encode_read(const ReadRequest& request,
                         std::span<std::byte> out) noexcept {
-    if (!valid_read(request) || out.size() < READ_REQUEST_BYTES) {
+    const std::size_t length = read_request_bytes(request.framing);
+    if (!known(request.framing) || !valid_read(request) ||
+        out.size() < length) {
         return 0;
     }
-    put16(out, TID_AT, request.transaction_id);
-    put16(out, PROTOCOL_AT, 0);
-    // The unit id, the function, the address and the quantity.
-    put16(out, LENGTH_AT,
-          static_cast<std::uint16_t>(READ_REQUEST_BYTES - MBAP_LENGTH_END));
-    out[UNIT_AT] = std::byte{request.unit_id};
-    out[FUNCTION_AT] = static_cast<std::byte>(request.function);
-    put16(out, ADDRESS_AT, request.address);
-    put16(out, QUANTITY_AT, request.quantity);
-    return READ_REQUEST_BYTES;
+    const std::size_t base = head(request.framing);
+    out[base + UNIT] = std::byte{request.unit_id};
+    out[base + FUNCTION] = static_cast<std::byte>(request.function);
+    put16(out, base + ADDRESS, request.address);
+    put16(out, base + QUANTITY, request.quantity);
+    frame_up(request.framing, request.transaction_id, out, length);
+    return length;
 }
 
 bool valid_write(const WriteRequest& request) noexcept {
@@ -159,34 +248,33 @@ SCADA_RT bool writes_many(Function function) noexcept {
 }  // namespace
 
 std::size_t write_request_bytes(const WriteRequest& request) noexcept {
-    if (writes_many(request.function)) {
-        return WRITE_MANY_HEAD + write_data_bytes(request);
-    }
-    return WRITE_ONE_BYTES;
+    const std::size_t tcp = writes_many(request.function)
+                                ? WRITE_MANY_HEAD + write_data_bytes(request)
+                                : WRITE_ONE_BYTES;
+    return tcp - TCP_EXTRA_BYTES + extra_bytes(request.framing);
 }
 
 std::size_t encode_write(const WriteRequest& request,
                          std::span<std::byte> out) noexcept {
-    if (!valid_write(request)) {
+    if (!known(request.framing) || !valid_write(request)) {
         return 0;
     }
     const std::size_t length = write_request_bytes(request);
     if (out.size() < length) {
         return 0;
     }
-    put16(out, TID_AT, request.transaction_id);
-    put16(out, PROTOCOL_AT, 0);
-    put16(out, LENGTH_AT, static_cast<std::uint16_t>(length - MBAP_LENGTH_END));
-    out[UNIT_AT] = std::byte{request.unit_id};
-    out[FUNCTION_AT] = static_cast<std::byte>(request.function);
-    put16(out, ADDRESS_AT, request.address);
+    const std::size_t base = head(request.framing);
+    out[base + UNIT] = std::byte{request.unit_id};
+    out[base + FUNCTION] = static_cast<std::byte>(request.function);
+    put16(out, base + ADDRESS, request.address);
     if (!writes_many(request.function)) {
-        put16(out, VALUE_AT, request.values[0]);
+        put16(out, base + VALUE, request.values[0]);
+        frame_up(request.framing, request.transaction_id, out, length);
         return length;
     }
-    put16(out, QUANTITY_AT, request.quantity);
+    put16(out, base + QUANTITY, request.quantity);
     const std::size_t data = write_data_bytes(request);
-    out[WRITE_BYTE_COUNT_AT] = static_cast<std::byte>(data);
+    out[base + WRITE_BYTE_COUNT] = static_cast<std::byte>(data);
     if (request.function == Function::WRITE_COILS) {
         // Coil 0 in the least significant bit of the first byte. Two bytes
         // a word; `valid_write` bounds the quantity so that they fit, and an
@@ -198,36 +286,39 @@ std::size_t encode_write(const WriteRequest& request,
         }
         for (std::size_t index = 0; index < data; ++index) {
             const std::uint16_t word = words[index / 2];
-            out[WRITE_VALUES_AT + index] = static_cast<std::byte>(
+            out[base + WRITE_VALUES + index] = static_cast<std::byte>(
                 (word >> (BYTE_BITS * (index % 2))) & BYTE_MASK);
         }
         // The bits past the last coil are sent 0.
         const unsigned tail = request.quantity % BYTE_BITS;
         if (tail != 0) {
-            out[WRITE_VALUES_AT + data - 1] &=
+            out[base + WRITE_VALUES + data - 1] &=
                 static_cast<std::byte>((1U << tail) - 1U);
         }
+        frame_up(request.framing, request.transaction_id, out, length);
         return length;
     }
     const auto values = std::span(request.values).first(request.quantity);
-    std::size_t offset = WRITE_VALUES_AT;
+    std::size_t offset = base + WRITE_VALUES;
     for (const std::uint16_t value : values) {
         put16(out, offset, value);
         offset += 2;
     }
+    frame_up(request.framing, request.transaction_id, out, length);
     return length;
 }
 
 ExpectedAnswer expected_answer(const WriteRequest& request) noexcept {
-    if (!valid_write(request)) {
+    if (!known(request.framing) || !valid_write(request)) {
         return ExpectedAnswer{};
     }
     return ExpectedAnswer{
         .valid = true,
+        .framing = request.framing,
         .transaction_id = request.transaction_id,
         .unit_id = request.unit_id,
         .function = static_cast<std::uint8_t>(request.function),
-        .answer_bytes = WRITE_ANSWER_BYTES,
+        .answer_bytes = write_answer_bytes(request.framing),
         .data_bytes = 0,
         .write = true,
         .echo_address = request.address,
@@ -236,21 +327,23 @@ ExpectedAnswer expected_answer(const WriteRequest& request) noexcept {
 }
 
 ExpectedAnswer expected_answer(const ReadRequest& request) noexcept {
-    if (!valid_read(request)) {
+    if (!known(request.framing) || !valid_read(request)) {
         return ExpectedAnswer{};
     }
     return ExpectedAnswer{
         .valid = true,
+        .framing = request.framing,
         .transaction_id = request.transaction_id,
         .unit_id = request.unit_id,
         .function = static_cast<std::uint8_t>(request.function),
-        .answer_bytes = read_answer_bytes(request.function, request.quantity),
+        .answer_bytes = read_answer_bytes(request.function, request.quantity,
+                                          request.framing),
         .data_bytes = read_data_bytes(request.function, request.quantity)};
 }
 
 FrameState tcp_frame_state(const ExpectedAnswer& expected,
                            std::span<const std::byte> received) noexcept {
-    if (!expected.valid) {
+    if (!expected.valid || expected.framing != FrameKind::TCP) {
         return broken();
     }
     if (received.size() < MBAP_LENGTH_END) {
@@ -299,38 +392,153 @@ FrameState tcp_frame_state(const ExpectedAnswer& expected,
     return FrameState{.kind = FrameState::Kind::COMPLETE, .length = total};
 }
 
+namespace {
+
+// The length of an RTU answer from another unit than the request's, from
+// its own function code and (a read's) byte count, once the bytes received
+// hold them; 0 while they do not; nullopt for a function whose answer's
+// length is not known.
+SCADA_RT std::optional<std::size_t> other_unit_length(
+    std::span<const std::byte> received) noexcept {
+    if (received.size() <= FUNCTION) {
+        return 0;
+    }
+    const std::uint8_t function = get8(received, FUNCTION);
+    if ((function & EXCEPTION_BIT) != 0) {
+        const auto normal =
+            static_cast<std::uint8_t>(function & ~EXCEPTION_BIT);
+        if (normal < static_cast<std::uint8_t>(Function::READ_COILS) ||
+            (normal > static_cast<std::uint8_t>(Function::WRITE_REGISTER) &&
+             normal != static_cast<std::uint8_t>(Function::WRITE_COILS) &&
+             normal != static_cast<std::uint8_t>(Function::WRITE_REGISTERS))) {
+            return std::nullopt;
+        }
+        return RTU_EXCEPTION_BYTES;
+    }
+    switch (static_cast<Function>(function)) {
+        case Function::READ_COILS:
+        case Function::READ_DISCRETE_INPUTS:
+        case Function::READ_HOLDING_REGISTERS:
+        case Function::READ_INPUT_REGISTERS:
+            if (received.size() <= BYTE_COUNT) {
+                return 0;
+            }
+            return READ_ANSWER_CORE + get8(received, BYTE_COUNT) + CRC_BYTES;
+        case Function::WRITE_COIL:
+        case Function::WRITE_REGISTER:
+        case Function::WRITE_COILS:
+        case Function::WRITE_REGISTERS:
+            return write_answer_bytes(FrameKind::RTU);
+    }
+    return std::nullopt;
+}
+
+// The state of a frame from another unit (DI 7.2): dropped once whole, with
+// its CRC right at its own length, while the wait goes on; anything else
+// from it is noise.
+SCADA_RT FrameState
+other_unit_state(std::span<const std::byte> received) noexcept {
+    const std::optional<std::size_t> total = other_unit_length(received);
+    if (!total || *total > MAX_RTU_FRAME_BYTES) {
+        return broken();
+    }
+    if (*total == 0) {
+        return need(received.size() + 1, received.size());
+    }
+    if (received.size() < *total) {
+        return need(*total, received.size());
+    }
+    if (!crc_matches(received.first(*total))) {
+        return broken();
+    }
+    return FrameState{.kind = FrameState::Kind::STALE, .length = *total};
+}
+
+}  // namespace
+
+FrameState rtu_frame_state(const ExpectedAnswer& expected,
+                           std::span<const std::byte> received) noexcept {
+    if (!expected.valid || expected.framing != FrameKind::RTU) {
+        return broken();
+    }
+    if (received.empty()) {
+        return need(1, 0);
+    }
+    if (get8(received, UNIT) != expected.unit_id) {
+        return other_unit_state(received);
+    }
+    if (received.size() <= FUNCTION) {
+        return need(FUNCTION + 1, received.size());
+    }
+    const std::uint8_t function = get8(received, FUNCTION);
+    std::size_t total = 0;
+    if (function ==
+        static_cast<std::uint8_t>(expected.function | EXCEPTION_BIT)) {
+        total = RTU_EXCEPTION_BYTES;
+    } else if (function == expected.function) {
+        total = expected.answer_bytes;
+        if (!expected.write) {
+            if (received.size() <= BYTE_COUNT) {
+                return need(BYTE_COUNT + 1, received.size());
+            }
+            if (get8(received, BYTE_COUNT) != expected.data_bytes) {
+                return broken();
+            }
+        }
+    } else {
+        return broken();
+    }
+    if (received.size() < total) {
+        return need(total, received.size());
+    }
+    if (!crc_matches(received.first(total))) {
+        return broken();
+    }
+    return FrameState{.kind = FrameState::Kind::COMPLETE, .length = total};
+}
+
+FrameState answer_frame_state(const ExpectedAnswer& expected,
+                              std::span<const std::byte> received) noexcept {
+    if (expected.framing == FrameKind::RTU) {
+        return rtu_frame_state(expected, received);
+    }
+    return tcp_frame_state(expected, received);
+}
+
 ReadAnswer parse_read_answer(const ExpectedAnswer& expected,
                              std::span<const std::byte> frame) noexcept {
-    const FrameState state = tcp_frame_state(expected, frame);
+    const FrameState state = answer_frame_state(expected, frame);
     if (expected.write || state.kind != FrameState::Kind::COMPLETE ||
         state.length != frame.size()) {
         return ReadAnswer{};
     }
-    if (get8(frame, FUNCTION_AT) != expected.function) {
+    const std::size_t base = head(expected.framing);
+    if (get8(frame, base + FUNCTION) != expected.function) {
         return ReadAnswer{.kind = ReadAnswer::Kind::EXCEPTION,
-                          .exception = get8(frame, EXCEPTION_CODE_AT),
+                          .exception = get8(frame, base + EXCEPTION_CODE),
                           .data = {}};
     }
     return ReadAnswer{.kind = ReadAnswer::Kind::DATA,
                       .exception = 0,
-                      .data = frame.subspan(DATA_AT)};
+                      .data = frame.subspan(base + DATA, expected.data_bytes)};
 }
 
 WriteAnswer parse_write_answer(const ExpectedAnswer& expected,
                                std::span<const std::byte> frame) noexcept {
-    const FrameState state = tcp_frame_state(expected, frame);
+    const FrameState state = answer_frame_state(expected, frame);
     if (!expected.write || state.kind != FrameState::Kind::COMPLETE ||
         state.length != frame.size()) {
         return WriteAnswer{};
     }
-    if (get8(frame, FUNCTION_AT) != expected.function) {
+    const std::size_t base = head(expected.framing);
+    if (get8(frame, base + FUNCTION) != expected.function) {
         return WriteAnswer{.kind = WriteAnswer::Kind::EXCEPTION,
-                           .exception = get8(frame, EXCEPTION_CODE_AT),
+                           .exception = get8(frame, base + EXCEPTION_CODE),
                            .echo_address = 0,
                            .echo_field = 0};
     }
-    const std::uint16_t address = get16(frame, ADDRESS_AT);
-    const std::uint16_t field = get16(frame, VALUE_AT);
+    const std::uint16_t address = get16(frame, base + ADDRESS);
+    const std::uint16_t field = get16(frame, base + VALUE);
     const bool same =
         address == expected.echo_address && field == expected.echo_value;
     return WriteAnswer{.kind = same ? WriteAnswer::Kind::ACCEPTED
