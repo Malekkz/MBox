@@ -462,6 +462,63 @@ TEST_F(Logged, AWriteEchoMismatchNamesWhatWasSentAndEchoed) {
                   "CHANNEL=line1|DEVICE=d2|COUNT=3"}));
 }
 
+TEST_F(Logged, AStaleFrameNamesTheExpectedAndTheReceivedUnit) {
+    // DI 11.3 (0.26, D-288): the last dropped frame's units and the
+    // count; without a received unit (a TCP answer of an older
+    // transaction) RECEIVED_UNIT is left out. (The summary, without
+    // details, is StaleFramesAreLimitedPerDevice's.)
+    constexpr std::uint32_t EXPECTED = 1;
+    constexpr std::uint32_t RECEIVED = 2;
+    constexpr std::uint64_t TWICE = 2;
+    ASSERT_TRUE(start());
+    EventRecord other_unit;
+    other_unit.count = TWICE;
+    other_unit.has_details = true;
+    other_unit.expected_unit = EXPECTED;
+    other_unit.received_unit = RECEIVED;
+    log().add(0, DeviceEvent::STALE_FRAME, other_unit, 0, WALL);
+    EventRecord older;
+    older.count = 1;
+    older.has_details = true;
+    older.expected_unit = EXPECTED;
+    log().add(1, DeviceEvent::STALE_FRAME, older, 0, WALL);
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{
+                  "stale frame dropped|MESSAGE_ID=driver-stale-frame|"
+                  "CHANNEL=line1|DEVICE=d1|EXPECTED_UNIT=1|RECEIVED_UNIT=2|"
+                  "COUNT=2",
+                  "stale frame dropped|MESSAGE_ID=driver-stale-frame|"
+                  "CHANNEL=line1|DEVICE=d2|EXPECTED_UNIT=1|COUNT=1"}));
+}
+
+TEST_F(Logged, StaleFramesAreLimitedPerDevice) {
+    // The per-device limit of 11.3 (D-148): a second record of d1 in the
+    // period is held and summed into a summary at its end, while d2's
+    // first one goes at once.
+    ASSERT_TRUE(start());
+    EventRecord stale;
+    stale.count = 1;
+    stale.has_details = true;
+    stale.expected_unit = 1;
+    stale.received_unit = 2;
+    log().add(0, DeviceEvent::STALE_FRAME, stale, 0, WALL);
+    log().add(0, DeviceEvent::STALE_FRAME, stale, 1, WALL);
+    log().add(1, DeviceEvent::STALE_FRAME, stale, 2, WALL);
+    log().due(PERIOD - 1, WALL);
+    EXPECT_EQ(lines().size(), 2U);
+    log().due(PERIOD, WALL);
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{
+                  "stale frame dropped|MESSAGE_ID=driver-stale-frame|"
+                  "CHANNEL=line1|DEVICE=d1|EXPECTED_UNIT=1|RECEIVED_UNIT=2|"
+                  "COUNT=1",
+                  "stale frame dropped|MESSAGE_ID=driver-stale-frame|"
+                  "CHANNEL=line1|DEVICE=d2|EXPECTED_UNIT=1|RECEIVED_UNIT=2|"
+                  "COUNT=1",
+                  "stale frame dropped|MESSAGE_ID=driver-stale-frame|"
+                  "CHANNEL=line1|DEVICE=d1|COUNT=1"}));
+}
+
 TEST_F(Logged, TheChannelRecordsOfTheConnection) {
     ASSERT_TRUE(start());
     EventRecord lost;

@@ -476,7 +476,7 @@ StepEnd ChannelEngine::send_step(PendingOrder& pending, std::uint32_t step,
     std::size_t have = 0;
     std::size_t frame_bytes = 0;
     const End end =
-        wait_answer(request, sent, encoded.length, encoded.expected_max,
+        wait_answer(order.device, request, sent, encoded.length, encoded.expected_max,
                     write_timeout_ns(device.failure, request.count), have,
                     frame_bytes, order.expiry_ns);
     switch (end) {

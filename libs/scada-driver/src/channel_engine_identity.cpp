@@ -359,6 +359,17 @@ void ChannelEngine::note_event(std::uint32_t device, DeviceEvent kind,
     std::copy_n(text.data(), record.length, record.text.data());
 }
 
+void ChannelEngine::note_stale_frame(
+    std::uint32_t device, std::uint32_t expected,
+    std::optional<std::uint32_t> received) noexcept {
+    note_event(device, DeviceEvent::STALE_FRAME, 0, 0, {});
+    EventRecord& record = detail::element(
+        devices_[device].events,
+        static_cast<std::size_t>(DeviceEvent::STALE_FRAME));
+    record.expected_unit = expected;
+    record.received_unit = received;
+}
+
 void ChannelEngine::note_echo_mismatch(std::uint32_t device,
                                        const WriteEcho& echo) noexcept {
     note_event(device, DeviceEvent::ECHO_MISMATCH, 0, 0, {});

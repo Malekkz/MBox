@@ -368,6 +368,12 @@ protected:
                                    : ::testing::AssertionFailure();
     }
 
+    // The driver logged `record`.
+    ::testing::AssertionResult driver_logs(std::string_view record) {
+        return driver_.has_value() ? logs(*driver_, record)
+                                   : ::testing::AssertionFailure();
+    }
+
     [[nodiscard]] std::string driver_err() const {
         return driver_.has_value() ? driver_->err() : std::string();
     }
@@ -1687,6 +1693,11 @@ TEST_F(ModbusRtuOverTcp, AnAnswerOfAnotherUnitIsDroppedAndCountsAgainstNone) {
     EXPECT_TRUE(reaches("sys.dev.d2.timeouts", 0));
     EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_EQ(closes(sim_out()), 0U) << sim_out();
+    // The WARNING of 11.3 (DI 0.26, D-288): d1's, the unit it waited for
+    // and the one the frame carried.
+    EXPECT_TRUE(driver_logs(R"(MESSAGE_ID="driver-stale-frame" CHANNEL="c1" )"
+                            R"(DEVICE="d1" EXPECTED_UNIT="1" )"
+                            R"(RECEIVED_UNIT="2" COUNT=")"));
     EXPECT_TRUE(stops());
 }
 

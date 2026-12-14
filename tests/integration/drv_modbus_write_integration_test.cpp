@@ -1289,10 +1289,14 @@ TEST_F(ModbusCommands, WritesToADeviceAreSpacedByItsWriteInterval) {
 // The transaction id (annex A): the simulator answers d1's write with
 // another transaction id. The answer is not taken for the write's: the
 // DIRECT is TIMEOUT NO_RESPONSE, never OK, and the write was sent once.
+// The dropped frame is logged (11.3; DI 0.26, D-288) without
+// RECEIVED_UNIT: a TCP frame's unit does not tell whose it is.
 TEST_F(ModbusCommands, AWriteAnswerWithAnotherTransactionIdIsNotTaken) {
     ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
     ASSERT_EQ(sim("fault gw 1 other_tid function 6"), "ok");
     EXPECT_TRUE(no_response(post("d1.level", SCADA_OP_DIRECT, WRITTEN)));
+    EXPECT_TRUE(driver_logs(R"(MESSAGE_ID="driver-stale-frame" CHANNEL="c1" )"
+                            R"(DEVICE="d1" EXPECTED_UNIT="1" COUNT=")"));
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }
