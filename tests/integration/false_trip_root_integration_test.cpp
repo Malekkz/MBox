@@ -238,6 +238,35 @@ bool busy_rate_gates() {
     return gate != nullptr && std::string_view(gate) == "1";
 }
 
+// Where each reader's cycles start against the owners' writes, from the
+// counts of scada-tag-rt-reader, as one line. scada-sim's owners write at
+// the start of each 1 ms tick and the readers wake every 10 ms, so the
+// phase is fixed for a run; a reader that wakes while the owners write
+// preempts one in the middle of a write at every cycle, and the count of
+// SCADA_E_BUSY of a run follows its phase (#336). The distance from the
+// peak is printed from -499 us to 500 us.
+std::string phase_text(const std::string& counts) {
+    constexpr std::int64_t TICK_US = 1000;
+    std::string text = "the owners' writes peak at " +
+                       std::to_string(field(counts, "writes_peak_us")) +
+                       " us of each 1 ms tick (CLOCK_REALTIME moved " +
+                       std::to_string(field(counts, "realtime_moved_us")) +
+                       " us during the run);";
+    for (std::size_t i = 0; i < RT_READERS; ++i) {
+        const std::string reader = std::to_string(i);
+        // In range: the reader prints 0 to TICK_US - 1.
+        auto after = static_cast<std::int64_t>(
+            field(counts, "wake_after_peak_us_" + reader));
+        if (after > TICK_US / 2) {
+            after -= TICK_US;
+        }
+        text += " reader " + reader + " wakes " + std::to_string(after) +
+                " us from the peak, busy " +
+                std::to_string(field(counts, "busy_" + reader)) + ";";
+    }
+    return text;
+}
+
 // The count of SCADA_E_BUSY of the real-time readers is consistent with
 // the criterion of contract section 16 (fewer than 1 in 1,000,000 reads),
 // in a build that gates on it; other builds only report it. The test is
@@ -258,13 +287,15 @@ void expect_busy_rate(const std::string& counts) {
     const double per_million =
         static_cast<double>(busy) * READS_PER_ALLOWED_BUSY /
         static_cast<double>(std::max<std::uint64_t>(reads, 1));
+    const std::string phase = phase_text(counts);
     std::cout << "busy=" << busy << " reads=" << reads << " bound=" << bound
               << " per_million=" << per_million
-              << (gates ? " (gated)" : " (reported only)") << "\n";
+              << (gates ? " (gated)" : " (reported only)") << "\n"
+              << phase << "\n";
     ::testing::Test::RecordProperty("busy_bound", std::to_string(bound));
     if (gates) {
         EXPECT_LE(busy, bound) << busy << " SCADA_E_BUSY in " << reads
-                               << " reads; bound " << bound;
+                               << " reads; bound " << bound << "; " << phase;
     }
 }
 
