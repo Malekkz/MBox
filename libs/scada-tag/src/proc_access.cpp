@@ -5,6 +5,7 @@
 #include "attachment.h"
 #include "header_view.h"
 #include "proc_region.h"
+#include "region_file.h"
 
 #include "scada/common/clock.h"
 #include "scada/tag/liveness.h"
@@ -17,6 +18,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace scada::tag {
@@ -26,8 +28,7 @@ namespace {
 // Copies the validated name `text` into the C field `field`, NUL-padded.
 // A name of the header is at most MAX_SHORT_NAME_LENGTH bytes, so it fits
 // with its terminator.
-SCADA_RT void copy_name(std::span<char, SCADA_OWNER_NAME_SIZE> field,
-                        std::string_view text) noexcept {
+SCADA_RT void copy_name(std::span<char> field, std::string_view text) noexcept {
     std::ranges::fill(field, '\0');
     const std::size_t length = std::min(text.size(), field.size() - 1);
     std::ranges::copy(text.substr(0, length), field.begin());
@@ -63,6 +64,61 @@ int Attachment::owner_info(std::uint16_t owner_index,
     info.change_ring_capacity = owner.change_ring_capacity;
     info.process_index = owner.process_index;
     info.owned = access_.at(owner_index).own ? 1 : 0;
+    out = info;
+    return SCADA_OK;
+}
+
+int Attachment::region_info(std::uint8_t kind, std::uint16_t index,
+                            scada_region_info_t& out) const {
+    const HeaderContents& contents = header_.contents();
+    std::string name;
+    std::uint16_t process_index = 0;
+    switch (kind) {
+        case SCADA_REGION_TAGS:
+        case SCADA_REGION_STRINGS:
+        case SCADA_REGION_CHANGES: {
+            if (index >= contents.owners.size()) {
+                return SCADA_E_INVALID;
+            }
+            const OwnerInfo& owner = contents.owners[index];
+            if (kind == SCADA_REGION_TAGS) {
+                name = tags_region_name(owner.name);
+            } else if (kind == SCADA_REGION_CHANGES) {
+                name = changes_region_name(owner.name);
+            } else if (owner.string_slots == 0) {
+                return SCADA_E_INVALID;  // never made (section 3)
+            } else {
+                name = strings_region_name(owner.name);
+            }
+            process_index = owner.process_index;
+            break;
+        }
+        case SCADA_REGION_QUEUE: {
+            if (index >= contents.queues.size()) {
+                return SCADA_E_INVALID;
+            }
+            const QueueInfo& queue = contents.queues[index];
+            name = queue.name;
+            process_index = queue.producer_process;
+            break;
+        }
+        case SCADA_REGION_PROC:
+            if (index >= contents.processes.size()) {
+                return SCADA_E_INVALID;
+            }
+            name = proc_region_name(contents.processes[index].name);
+            process_index = index;
+            break;
+        default:
+            return SCADA_E_INVALID;  // SCADA_REGION_NONE or no kind
+    }
+    // The header was validated: every process index is below the count.
+    scada_region_info_t info{};
+    copy_name(info.name, name);
+    copy_name(info.process, contents.processes.at(process_index).name);
+    info.process_index = process_index;
+    info.index = index;
+    info.kind = kind;
     out = info;
     return SCADA_OK;
 }
