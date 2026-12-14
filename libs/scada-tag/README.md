@@ -913,7 +913,9 @@ ctest --preset perf -R scada-tag-wake-perf-test
   26 runs with the readers' wakes swept across the owners' write tick
   (`SCADA_CONFORMANCE_PHASE=sweep`, the default, gated on the average), or
   held at the peak of the owners' writes (`held`, the worst phase, reported
-  only; the workflow `measurements` runs both; D-289).
+  only; the workflow `measurements` runs both; D-289). The sweep needs the
+  readers under SCHED_FIFO, which has no timer slack, and checks that
+  every 50 us bin of the tick gets its share of wakes within 10 %.
 - `Queues.*` covers the reliable queues in one process: order, ids, FULL,
   PEER_DOWN, redelivery before the ack and after a restart, the drain of
   the `cmd` queues at attach, expiry, the record checks at post and when a
