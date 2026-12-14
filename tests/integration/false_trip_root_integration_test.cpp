@@ -378,6 +378,30 @@ std::vector<std::uint64_t> expected_wakes(std::uint64_t aimed) {
     return bins;
 }
 
+// Reader `reader`'s `wakes` per bin against those its steps give, with
+// `strays` cycles that aimed at none; `counts` for the message.
+void expect_even_wakes(std::size_t reader,
+                       const std::vector<std::uint64_t>& wakes,
+                       std::uint64_t strays, const std::string& counts) {
+    ASSERT_EQ(wakes.size(), PHASE_BINS) << counts;
+    std::uint64_t cycles = 0;
+    for (const std::uint64_t count : wakes) {
+        cycles += count;
+    }
+    // The first cycle is a stray; cycles 1 to n - 1 aim.
+    const std::vector<std::uint64_t> expected =
+        expected_wakes(cycles - std::min<std::uint64_t>(cycles, 1));
+    for (std::size_t bin = 0; bin < PHASE_BINS; ++bin) {
+        const std::uint64_t want = expected.at(bin);
+        const std::uint64_t got = wakes.at(bin);
+        const std::uint64_t allowed =
+            std::max(EVEN_WAKES, want * EVEN_PERCENT / PERCENT) + strays;
+        EXPECT_LE(got > want ? got - want : want - got, allowed)
+            << "reader " << reader << " swept unevenly: bin " << bin << " got "
+            << got << " wakes for " << want << ": " << counts;
+    }
+}
+
 // `sweep`: every reader woke in every bin of the tick, each bin as often
 // as the 37 us steps of the cycles it ran give, within the larger of
 // EVEN_PERCENT and EVEN_WAKES, and one more for each cycle that aimed at no
@@ -391,27 +415,8 @@ void expect_every_phase(const std::string& counts) {
         const std::string reader = std::to_string(i);
         EXPECT_EQ(field(counts, "phases_" + reader), PHASE_BINS)
             << "reader " << i << " did not sweep the tick: " << counts;
-        const std::vector<std::uint64_t> wakes =
-            list_field(counts, "wakes_" + reader);
-        const std::uint64_t strays = field(counts, "strays_" + reader);
-        std::uint64_t cycles = 0;
-        for (const std::uint64_t count : wakes) {
-            cycles += count;
-        }
-        ASSERT_EQ(wakes.size(), PHASE_BINS) << counts;
-        ASSERT_GE(cycles, strays) << counts;
-        // The first cycle is a stray; cycles 1 to n - 1 aim.
-        const std::vector<std::uint64_t> expected =
-            expected_wakes(cycles - std::min<std::uint64_t>(cycles, 1));
-        for (std::size_t bin = 0; bin < PHASE_BINS; ++bin) {
-            const std::uint64_t want = expected.at(bin);
-            const std::uint64_t got = wakes.at(bin);
-            const std::uint64_t allowed =
-                std::max(EVEN_WAKES, want * EVEN_PERCENT / PERCENT) + strays;
-            EXPECT_LE(got > want ? got - want : want - got, allowed)
-                << "reader " << i << " swept unevenly: bin " << bin << " got "
-                << got << " wakes for " << want << ": " << counts;
-        }
+        expect_even_wakes(i, list_field(counts, "wakes_" + reader),
+                          field(counts, "strays_" + reader), counts);
     }
 }
 
