@@ -258,8 +258,7 @@ TEST(RtuFrameState, AnotherUnitsFrameIsStaleOnlyWithItsCrcAtItsLength) {
     EXPECT_EQ(stale.kind, Kind::STALE);
     EXPECT_EQ(stale.length, 7U);
     // Its unit, for the `driver-stale-frame` record (DI 0.26).
-    ASSERT_TRUE(stale.received_unit.has_value());
-    EXPECT_EQ(*stale.received_unit, 0x12U);
+    EXPECT_EQ(stale.received_unit, std::optional<std::uint32_t>{0x12});
     // With its CRC wrong it is noise.
     std::vector<std::byte> damaged = other;
     damaged[6] ^= std::byte{0x01};

@@ -277,7 +277,7 @@ struct EventRecord {
     // STALE_FRAME: the unit id of the request waited for, and that of the
     // frame dropped when the protocol gave one (FrameState).
     std::uint32_t expected_unit = 0;
-    std::optional<std::uint32_t> received_unit{};
+    std::optional<std::uint32_t> received_unit = std::nullopt;
     // The fields above (from `time_ns` on) hold an event's details. False
     // when none could be read: the record then gives only the count, and
     // the log leaves REASON, CHECK and VALUE out (PR 177 S4).
@@ -717,10 +717,9 @@ private:
     // `device`: the device the request is for, named by a stale frame's
     // record.
     End wait_answer(std::uint32_t device, const Request& request,
-                    const Attempt& sent,
-                    std::size_t request_bytes, std::size_t expected_max,
-                    std::int64_t timeout_ns, std::size_t& have,
-                    std::size_t& frame_bytes,
+                    const Attempt& sent, std::size_t request_bytes,
+                    std::size_t expected_max, std::int64_t timeout_ns,
+                    std::size_t& have, std::size_t& frame_bytes,
                     std::int64_t cap_ns = NEVER) noexcept;
     void exchange(const Choice& choice) noexcept;
     void answered(const Choice& choice, const DecodeResult& decoded) noexcept;
@@ -787,8 +786,8 @@ private:
     // time, or NEVER.
     SCADA_RT std::int64_t check_verdicts(std::int64_t now_ns) noexcept;
     SCADA_RT Scan scan(std::uint32_t device, const Request& request,
-                       const Attempt& sent,
-                       std::size_t& have, std::size_t& frame_bytes) noexcept;
+                       const Attempt& sent, std::size_t& have,
+                       std::size_t& frame_bytes) noexcept;
     SCADA_RT void deliver(const Choice& choice,
                           std::span<const DeliveredSample> samples) noexcept;
     SCADA_RT void process(std::uint32_t device,

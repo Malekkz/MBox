@@ -307,12 +307,12 @@ bool EventLog::push_stale_frame(std::string_view name,
                                 const EventRecord& events, bool details,
                                 std::int64_t wall_ns) noexcept {
     constexpr std::string_view MESSAGE = "stale frame dropped";
-    constexpr std::string_view ID = "driver-stale-frame";
+    constexpr std::string_view STALE_ID = "driver-stale-frame";
     const std::string_view channel = channel_->name;
     const Number count(events.count);
     if (!details) {
         return queue_->push(LogLevel::WARNING, wall_ns, MESSAGE,
-                            {{"MESSAGE_ID", ID},
+                            {{"MESSAGE_ID", STALE_ID},
                              {"CHANNEL", channel},
                              {"DEVICE", name},
                              {"COUNT", count.view()}});
@@ -320,7 +320,7 @@ bool EventLog::push_stale_frame(std::string_view name,
     const Number expected(events.expected_unit);
     if (!events.received_unit) {
         return queue_->push(LogLevel::WARNING, wall_ns, MESSAGE,
-                            {{"MESSAGE_ID", ID},
+                            {{"MESSAGE_ID", STALE_ID},
                              {"CHANNEL", channel},
                              {"DEVICE", name},
                              {"EXPECTED_UNIT", expected.view()},
@@ -328,7 +328,7 @@ bool EventLog::push_stale_frame(std::string_view name,
     }
     const Number received(*events.received_unit);
     return queue_->push(LogLevel::WARNING, wall_ns, MESSAGE,
-                        {{"MESSAGE_ID", ID},
+                        {{"MESSAGE_ID", STALE_ID},
                          {"CHANNEL", channel},
                          {"DEVICE", name},
                          {"EXPECTED_UNIT", expected.view()},

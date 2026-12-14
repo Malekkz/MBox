@@ -1125,8 +1125,7 @@ TEST(ChannelEngine, AFrameOfAnotherUnitIsNotedForTheDeviceWaitingWithItsUnit) {
     ASSERT_TRUE(rig.engine.take_event(1, DeviceEvent::STALE_FRAME, record));
     EXPECT_EQ(record.count, 1U);
     EXPECT_EQ(record.expected_unit, 2U);
-    ASSERT_TRUE(record.received_unit.has_value());
-    EXPECT_EQ(*record.received_unit, STRANGER);
+    EXPECT_EQ(record.received_unit, std::optional<std::uint32_t>{STRANGER});
 }
 
 // --- P6: the silence of a serial line -------------------------------------

@@ -58,7 +58,7 @@ struct FrameState {
     // it (a serial line's, or a gateway's, frame of another unit); none
     // when it does not (a TCP answer of an older transaction). For the
     // `driver-stale-frame` record (11.3; DI 0.26).
-    std::optional<std::uint32_t> received_unit{};
+    std::optional<std::uint32_t> received_unit = std::nullopt;
 };
 
 // What decode returns. For a read, the per-point outcomes of 5.2 go to the

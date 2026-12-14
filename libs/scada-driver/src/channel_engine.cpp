@@ -952,9 +952,10 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
 }
 
 ChannelEngine::End ChannelEngine::wait_answer(
-    std::uint32_t device, const Request& request, const Attempt& sent, std::size_t request_bytes,
-    std::size_t expected_max, std::int64_t timeout_ns, std::size_t& have,
-    std::size_t& frame_bytes, std::int64_t cap_ns) noexcept {
+    std::uint32_t device, const Request& request, const Attempt& sent,
+    std::size_t request_bytes, std::size_t expected_max,
+    std::int64_t timeout_ns, std::size_t& have, std::size_t& frame_bytes,
+    std::int64_t cap_ns) noexcept {
     const LineTiming& line = channel_->line;
     const std::int64_t first_deadline =
         std::min(first_byte_deadline_ns(line, clock_->monotonic_ns(),

@@ -368,9 +368,8 @@ FrameState TestProtocol::frame_state(
     // request waits on (the lead's ruling on D-12).
     const std::uint64_t unit = get(received, UNIT_AT, 1);
     const bool other_unit = unit != request.unit_id;
-    const bool other =
-        other_unit ||
-        get(received, TID_AT, 2) != (attempt.transaction_id & TID_MASK);
+    const bool other = other_unit || get(received, TID_AT, 2) !=
+                                         (attempt.transaction_id & TID_MASK);
     // A write's echoed count is compared by decode (ECHO_MISMATCH, D-285),
     // as a protocol compares its echo; a read's count here.
     if (!other && (refused ? !write
