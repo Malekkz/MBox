@@ -797,6 +797,26 @@ TEST(EngineOrders, APartialSendMayHaveArrived) {
     EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
     EXPECT_TRUE(rig.end().sent);
     EXPECT_EQ(rig.transport.abortive_closes(), 1);
+    EventRecord closed;
+    ASSERT_TRUE(rig.engine.take_channel_event(ChannelEvent::CLOSED, closed));
+    EXPECT_EQ(closed.reason, static_cast<std::uint8_t>(CloseReason::PARTIAL));
+}
+
+TEST(EngineOrders, AWriteNotAnsweredOnAStreamIsClosedForAWriteTimeOut) {
+    // #403: a silent device is not a cut frame; the close says which.
+    Rig rig;
+    rig.start();
+    rig.bus.script_writes(1, {{WriteAnswer::SILENT, 0}});
+    rig.engine.add_order(rig.order(1));
+    rig.run_until(3 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_EQ(rig.transport.abortive_closes(), 1);
+    EventRecord closed;
+    ASSERT_TRUE(rig.engine.take_channel_event(ChannelEvent::CLOSED, closed));
+    EXPECT_EQ(closed.count, 1U);
+    EXPECT_EQ(closed.reason,
+              static_cast<std::uint8_t>(CloseReason::WRITE_TIMEOUT));
 }
 
 TEST(EngineOrders, APeerThatClosedBeforeTheWriteGetsNothing) {

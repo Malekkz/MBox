@@ -107,6 +107,8 @@ std::string_view close_reason_text(CloseReason reason) noexcept {
             return "open failed";
         case CloseReason::RECONFIGURED:
             return "reconfigured";
+        case CloseReason::WRITE_TIMEOUT:
+            return "write time-out";
     }
     return "unknown";
 }
