@@ -13,8 +13,11 @@
 #include "scada/conf/node.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/protocol.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/tag_value.h"
 
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -53,6 +56,14 @@ void compile_outputs(Reader& reader, std::span<const OutputPlace> places,
                      std::span<const conf::OutputAuthority> authority,
                      std::span<const conf::FailSafeActions> fail_safe,
                      const Binding& binding, CompiledConfig& out);
+
+// The tag value a read of `raw` gives `point` (contract 5): a `{ raw }`
+// safe or release pattern is written as it stands, so the tag shows what
+// reading it back would show. Processed on a state of its own. None for a
+// STRING point, whose text would point into that state (#415); the compile
+// treats such an order as one that cannot be sent.
+std::optional<TagValue> read_back_value(const CompiledPoint& point,
+                                        const RawValue& raw);
 
 }  // namespace scada::driver::detail
 

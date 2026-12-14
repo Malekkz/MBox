@@ -1,6 +1,7 @@
 // The compile step's outputs (configuration schemas 7.1, 7.2, 13.3; D-185,
 // slice 8a-2c-1), on fixtures written as YAML.
 
+#include "compile_outputs.h"
 #include "compile_fixture.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
@@ -10,6 +11,7 @@
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/driver.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"
 #include "scada/driver/write_conversion.h"
 #include "scada/tag/types.h"
@@ -23,6 +25,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -1123,6 +1126,33 @@ TEST(CompileOutputs, TheAreaAuthorityPairsByName) {
     const std::string lines = joined(test::lines_of(refusals));
     EXPECT_NE(lines.find("authority table does not pair"), std::string::npos)
         << lines;
+}
+
+// --- read_back_value (#415) ---------------------------------------------
+
+TEST(CompileOutputs, AReadBackOfAStringPointIsRefused) {
+    // Its text would point into the read-back's own state, freed on
+    // return. The message reads the text: a value taken from the freed
+    // state fails here under the address sanitizer.
+    CompiledPoint point;
+    point.rules.tag_type = tag::TagType::STRING;
+    point.rules.raw_kind = RawKind::STRING;
+    const std::string text = "unit 7";
+    const std::optional<TagValue> back = detail::read_back_value(
+        point, raw_string(std::as_bytes(std::span(text))));
+    EXPECT_FALSE(back.has_value())
+        << "text: " << (back ? std::string(back->text) : std::string());
+}
+
+TEST(CompileOutputs, AReadBackOfANumericPointIsTheValueItsReadShows) {
+    CompiledPoint point;
+    point.rules.raw_width = 16;
+    const std::optional<TagValue> back =
+        detail::read_back_value(point, raw_unsigned(1234, 16));
+    ASSERT_TRUE(back.has_value());
+    const TagValue value = back.value_or(TagValue{});
+    EXPECT_EQ(value.type, tag::TagType::INT64);
+    EXPECT_EQ(value.i, 1234);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
