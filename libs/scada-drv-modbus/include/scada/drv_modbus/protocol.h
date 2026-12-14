@@ -53,8 +53,8 @@ public:
     // A read of functions 1 to 4, or a write of 5, 6, 15 or 16, in the
     // attempt's framing: TCP with a new transaction id, or RTU (a serial
     // line, `rtu_over_tcp`) with its CRC. REFUSED for a unit id outside 1 to
-    // 247 on a serial line (D-288), and for a write this build does not
-    // send.
+    // 247 in RTU framing (CS A.1, 0.24; D-288), and for a write this build
+    // does not send.
     SCADA_RT [[nodiscard]] driver::EncodeResult encode(
         const driver::CompiledDevice& device, driver::ChannelState& channel,
         const driver::Request& request, driver::Attempt& attempt,

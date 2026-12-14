@@ -297,16 +297,15 @@ std::uint32_t bind_functions(Binder& binder, NodeId device) {
     return functions;
 }
 
-// The unit ids a device, its points and its read ranges may name: 1 to 247
-// on a serial line, where 0 is a broadcast (CS A.1); 0 to 255 otherwise.
-// The owner ruled `rtu_over_tcp` to 1 to 247 too (#106, 2026-12-14); that
-// comes with its contract version in slice r-3.
+// The unit ids a device, its points and its read ranges may name (CS A.1,
+// 0.24): 1 to 247 on `rtu` and `rtu_over_tcp`, whose frames reach a serial
+// bus where 0 is a broadcast and 248 to 255 are reserved; 0 to 255 on `tcp`.
 std::int64_t lowest_unit(const ModbusDevice& device) noexcept {
-    return device.serial ? RTU_MIN_UNIT_ID : 0;
+    return device.rtu ? RTU_MIN_UNIT_ID : 0;
 }
 
 std::int64_t highest_unit(const ModbusDevice& device) noexcept {
-    return device.serial ? RTU_MAX_UNIT_ID : MAX_UNIT_ID;
+    return device.rtu ? RTU_MAX_UNIT_ID : MAX_UNIT_ID;
 }
 
 void bind_ranges(Binder& binder, NodeId read, const ModbusDevice& device,
@@ -364,7 +363,6 @@ std::unique_ptr<ModbusDevice> bind_device(Binder& binder, NodeId node,
                                           CompiledDevice& out) {
     auto binding = std::make_unique<ModbusDevice>();
     binding->rtu = channel != ChannelType::TCP;
-    binding->serial = channel == ChannelType::RTU;
     if (!binder.child(node, "unit_id")) {
         binder.missing(node, "unit_id");
     } else if (const std::optional<std::int64_t> unit =

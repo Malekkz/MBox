@@ -142,6 +142,15 @@ std::string rtu_range_of_unit(unsigned unit, std::string_view channel_keys) {
                       channel_keys);
 }
 
+// The tree of one device of unit `unit` with a point of the device's unit.
+std::string device_of_unit(unsigned unit, std::string_view channel_keys) {
+    std::string yaml =
+        one_device(point("p", "table: holding, register: 1"), {}, channel_keys);
+    yaml.replace(yaml.find("unit_id: 1"), 10,
+                 "unit_id: " + std::to_string(unit));
+    return yaml;
+}
+
 // True when `yaml` is refused with CF-641 for `unit_id: UNIT`.
 ::testing::AssertionResult refused_for_unit(const std::string& yaml,
                                             unsigned unit) {
@@ -177,19 +186,28 @@ TEST(Configure, ARtuPointOrRangeMayNameUnit247) {
     EXPECT_TRUE(compile_modbus(rtu_range_of_unit(247, RTU)).status.ok());
 }
 
-// On `rtu_over_tcp` they stay 0 to 255 until slice r-3 applies the owner's
-// ruling of 2026-12-14 (#106, (a)) with its contract version.
-TEST(Configure, ARtuOverTcpPointOrRangeMayNameAnyUnit) {
-    constexpr std::string_view GATEWAY =
-        "type: rtu_over_tcp, host: 192.0.2.7, port: 4001";
+// On `rtu_over_tcp` too (CS A.1, 0.24; the owner's ruling of 2026-12-14,
+// #106 (a)): the frames reach a serial bus behind the gateway.
+constexpr std::string_view GATEWAY =
+    "type: rtu_over_tcp, host: 192.0.2.7, port: 4001";
+
+TEST(Configure, ARtuOverTcpUnitIdOutsideOneTo247IsRefused) {
     for (const unsigned unit : {0U, 248U, 255U}) {
-        EXPECT_TRUE(
-            compile_modbus(rtu_point_of_unit(unit, GATEWAY)).status.ok())
-            << unit;
-        EXPECT_TRUE(
-            compile_modbus(rtu_range_of_unit(unit, GATEWAY)).status.ok())
-            << unit;
+        EXPECT_TRUE(refused_for_unit(rtu_point_of_unit(unit, GATEWAY), unit));
+        EXPECT_TRUE(refused_for_unit(rtu_range_of_unit(unit, GATEWAY), unit));
     }
+    EXPECT_TRUE(compile_modbus(rtu_point_of_unit(247, GATEWAY)).status.ok());
+    EXPECT_TRUE(compile_modbus(rtu_range_of_unit(247, GATEWAY)).status.ok());
+}
+
+TEST(Configure, ARtuOverTcpDeviceUnitIdOutsideOneTo247IsRefused) {
+    for (const unsigned unit : {0U, 248U, 255U}) {
+        EXPECT_TRUE(refused_for_unit(device_of_unit(unit, GATEWAY), unit));
+    }
+    const Compiled edge = compile_ok(device_of_unit(247, GATEWAY));
+    const driver::CompiledDevice* device = first_device(edge);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(device->unit, 247U);
 }
 
 TEST(Configure, UnitZeroIsAnOrdinaryUnitOnTcp) {
@@ -200,6 +218,16 @@ TEST(Configure, UnitZeroIsAnOrdinaryUnitOnTcp) {
     ASSERT_NE(device, nullptr);
     EXPECT_EQ(point_of(*device, 0).unit_id, 0);
     EXPECT_EQ(device->unit, 0U);
+}
+
+// A Modbus TCP gateway may answer for itself on unit 255 (CS A.1); the
+// 1-to-247 limit is only for frames that reach a serial bus.
+TEST(Configure, Unit255IsAllowedOnTcp) {
+    const Compiled compiled =
+        compile_ok(device_of_unit(255, "type: tcp, host: 192.0.2.1"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(device->unit, 255U);
 }
 
 TEST(Configure, AddressBaseOneMakesRegisterOneAddressZero) {

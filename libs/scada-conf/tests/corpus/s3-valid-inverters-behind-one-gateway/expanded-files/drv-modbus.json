@@ -1,0 +1,158 @@
+{
+"format":"scada-expanded",
+"format_version":"1",
+"writer":"*",
+"process":"drv-modbus",
+"config_id":"a702475c91020866eb1e492400ab643f0bab59d1bffe91fd814220c1bde789cb",
+"config_hash":null,
+"secrets":[],
+"counts":["633","2997","36","298"],
+"files":["drivers/modbus/gateway1.yaml","templates/inverter_a.yaml"],
+"instances":[["0","9","13"],["0","10","13"],["0","11","13"],["0","12","11"]],
+"fail_safe":[],
+"authority":[],
+"sources":["cmd"],
+"process_settings":{"generation_change_limit":"5s","control_attach_grace":"60s","cpus":[]},
+"root":[
+"mf0:1.1",
+"nP1.1 channels",
+[
+"s1.1",
+[
+"m1.1",
+"nP1.1 protocol",
+"sP1.1 modbus",
+"nP1.1 file",
+"sP1.1 drivers/modbus/gateway1.yaml",
+"nP1.1 channel",
+[
+"m2.3",
+"nP2.3 name",
+"sPv2.9 gateway1",
+"nP3.3 type",
+"sPv3.9 rtu_over_tcp",
+"nP4.3 host",
+"sPv4.9 192.0.2.20",
+"nP5.3 port",
+"iPv5.9 4001",
+"nP6.3 connect_timeout",
+"tPv6.20 2s",
+"nP7.3 min_request_interval",
+"tPv7.25 50ms"
+],
+"nP1.1 devices",
+[
+"s1.1",
+[
+"m9.5",
+"nPf1:i0:9.1 read",
+[
+"mf1:i0:9.7",
+"nP9.9 max_registers",
+"iPv9.24 60",
+"nP9.28 gap_policy",
+"sPv9.40 reads_zero",
+"nP9.52 max_gap",
+"iPv9.61 4"
+],
+"nPi0:9.7 name",
+"sPvi0:9.13 ps1.inv1",
+"nPi0:9.45 unit_id",
+"iPvi0:9.54 1",
+"nPi0:9.57 timeout",
+"tPvi0:9.66 800ms",
+"nPi0:9.5 points",
+[
+"s9.5",
+["mf1:i0:11.5","nP12.5 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP12.16 table","sPv12.23 input","nP12.30 register","iPv12.40 100","nP12.45 type","sPv12.51 int32"],"nP8.3 invalid_values",["s8.46","iPv8.47 0x80000000"],"nP11.5 name","sPv11.11 power","nP13.5 scale",["m13.12","nP13.14 gain","dPv13.20 0.1"],"nP14.5 unit","sPv14.11 kW","nP15.5 max_age","tPv15.14 15s"],
+["mf1:i0:16.5","nP17.5 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP17.16 table","sPv17.23 input","nP17.30 register","iPv17.40 102","nP17.45 type","sPv17.51 uint32"],"nP16.5 name","sPv16.11 energy","nP18.5 kind","sPv18.11 counter","nP19.5 counter",["m19.14","nP19.16 limit","iPv19.23 0xFFFFFFFF","nP19.35 at_limit","sPv19.45 wrap"],"nP20.5 unit","sPv20.11 kWh","nP21.5 logging","sPv21.14 counters"],
+["mf1:i0:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 200","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv1.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i0:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 202","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv2.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i0:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 204","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv3.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i0:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 206","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv4.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i0:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 208","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv5.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i0:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 210","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv6.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i0:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 212","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv7.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i0:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 214","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv8.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i0:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 216","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv9.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i0:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 218","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv10.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i0:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 220","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv11.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i0:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 222","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv12.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"]
+]
+],
+[
+"m10.5",
+"nPf1:i1:9.1 read",
+[
+"mf1:i1:9.7",
+"nP9.9 max_registers",
+"iPv9.24 60",
+"nP9.28 gap_policy",
+"sPv9.40 reads_zero",
+"nP9.52 max_gap",
+"iPv9.61 4"
+],
+"nPi1:10.7 name",
+"sPvi1:10.13 ps1.inv2",
+"nPi1:10.45 unit_id",
+"iPvi1:10.54 2",
+"nPi1:10.57 timeout",
+"tPvi1:10.66 800ms",
+"nPi1:10.5 points",
+[
+"s10.5",
+["mf1:i1:11.5","nP12.5 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP12.16 table","sPv12.23 input","nP12.30 register","iPv12.40 100","nP12.45 type","sPv12.51 int32"],"nP8.3 invalid_values",["s8.46","iPv8.47 0x80000000"],"nP11.5 name","sPv11.11 power","nP13.5 scale",["m13.12","nP13.14 gain","dPv13.20 0.1"],"nP14.5 unit","sPv14.11 kW","nP15.5 max_age","tPv15.14 15s"],
+["mf1:i1:16.5","nP17.5 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP17.16 table","sPv17.23 input","nP17.30 register","iPv17.40 102","nP17.45 type","sPv17.51 uint32"],"nP16.5 name","sPv16.11 energy","nP18.5 kind","sPv18.11 counter","nP19.5 counter",["m19.14","nP19.16 limit","iPv19.23 0xFFFFFFFF","nP19.35 at_limit","sPv19.45 wrap"],"nP20.5 unit","sPv20.11 kWh","nP21.5 logging","sPv21.14 counters"],
+["mf1:i1:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 200","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv1.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i1:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 202","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv2.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i1:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 204","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv3.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i1:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 206","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv4.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i1:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 208","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv5.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i1:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 210","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv6.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i1:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 212","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv7.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"],
+["mf1:i1:25.9","nP26.9 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP26.20 table","sPv26.27 input","nP26.34 register","iP26.44 214","nP26.65 type","sPv26.71 int16"],"nP25.9 name","sP25.15 pv8.voltage","nP27.9 scale",["m27.16","nP27.18 divide_by","iPv27.29 10"],"nP28.9 unit","sPv28.15 V"]
+]
+],
+[
+"m11.5",
+"nPf1:i2:9.1 read",
+[
+"mf1:i2:9.7",
+"nP9.9 max_registers",
+"iPv9.24 60",
+"nP9.28 gap_policy",
+"sPv9.40 reads_zero",
+"nP9.52 max_gap",
+"iPv9.61 4"
+],
+"nPi2:11.7 name",
+"sPvi2:11.13 ps1.inv3",
+"nPi2:11.45 unit_id",
+"iPvi2:11.54 3",
+"nPi2:11.57 timeout",
+"tPvi2:11.66 800ms",
+"nPi2:11.5 points",
+[
+"s11.5",
+["mf1:i2:11.5","nP12.5 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP12.16 table","sPv12.23 input","nP12.30 register","iPv12.40 100","nP12.45 type","sPv12.51 int32"],"nP8.3 invalid_values",["s8.46","iPv8.47 0x80000000"],"nP11.5 name","sPv11.11 power","nP13.5 scale",["m13.12","nP13.14 gain","dPv13.20 0.1"],"nP14.5 unit","sPv14.11 kW","nP15.5 max_age","tPv15.14 15s"],
+["mf1:i2:16.5","nP17.5 address",["m7.12","nP7.14 word_order","sPv7.26 big","nP17.16 table","sPv17.23 input","nP17.30 register","iPv17.40 102","nP17.45 type","sPv17.51 uint32"],"nP16.5 name","sPv16.11 energy","nP18.5 kind","sPv18.11 counter","nP19.5 counter",["m19.14","nP19.16 limit","iPv19.23 0xFFFFFFFF","nP19.35 at_limit","sPv19.45 wrap"],"nP20.5 unit","sPv20.11 kWh","nP21.5 logging","sPv21.14 counters"]
+]
+],
+[
+"m12.5",
+"nPi3:12.5 name",
+"sPvi3:12.11 ps1.gateway",
+"nPi3:13.5 unit_id",
+"iPvi3:13.14 247",
+"nPi3:12.5 points",
+[
+"s12.5",
+["mi3:15.9","nP15.11 name","sPv15.17 link_ok","nP15.26 address",["m15.35","nP15.37 table","sPv15.44 holding","nP15.53 register","iPv15.63 1","nP15.66 type","sPv15.72 uint16"]],
+["mi3:16.9","nP16.11 name","sPv16.17 serial_errors","nP16.32 address",["m16.41","nP16.43 table","sPv16.50 input","nP16.57 register","iPv16.67 9","nP16.70 type","sPv16.76 uint16","nP16.84 unit_id","iPv16.93 246"]]
+]
+]
+]
+]
+]
+]
+}
