@@ -3170,6 +3170,9 @@ protected:
         Keeper::TearDown();
     }
 
+    [[nodiscard]] StalledStorage& storage() { return storage_; }
+
+private:
     StalledStorage storage_;
 };
 
@@ -3177,11 +3180,11 @@ protected:
 // gave it, also past RETAIN_WAIT_LIMIT, and its report has neither the
 // bound nor a WRITER_BOUND problem once the write is done.
 TEST_F(StalledKeeper, ARoundWaitsForAWriteSlowerThanTheWriterBound) {
-    start_host(retained_set(), &storage_);
+    start_host(retained_set(), &storage());
     const Attached feeder = attached("io");
     ASSERT_NE(feeder, nullptr);
     write(*feeder, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
-    storage_.stall_next();
+    storage().stall_next();
     const CheckReport report = round(scada::monotonic_ns());
     EXPECT_TRUE(has_file("io"));
     EXPECT_EQ(value_in(file_of("io"), "plant.mode"), VALUE_5);
@@ -3199,11 +3202,11 @@ TEST_F(StalledKeeper, ARoundWaitsForAWriteSlowerThanTheWriterBound) {
 // a write that outlasts RETAIN_WAIT_LIMIT: the flag and the WRITER_BOUND
 // problem, before the file is there. A round used to drop the flag.
 TEST_F(StalledKeeper, ARoundWithOneWaitReportsTheWriterBound) {
-    start_host(retained_set(), &storage_);
+    start_host(retained_set(), &storage());
     const Attached feeder = attached("io");
     ASSERT_NE(feeder, nullptr);
     write(*feeder, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
-    storage_.stall_next();
+    storage().stall_next();
     const CheckReport report = round_with_one_wait(scada::monotonic_ns());
     EXPECT_TRUE(report.retain_writer_bound_reached);
     EXPECT_EQ(std::ranges::count(report.retain_problems,
