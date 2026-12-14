@@ -10,6 +10,16 @@ add_test(NAME scada-driver-conformance-index
 set_tests_properties(scada-driver-conformance-index PROPERTIES
   LABELS unit TIMEOUT 60)
 
+# The checker itself, on small indexes: a value-parameterised test named as
+# GoogleTest names it is checked, not taken for a path (#387).
+add_test(NAME scada-driver-conformance-index-check
+  COMMAND "${CMAKE_COMMAND}"
+    "-DCHECKER=${CMAKE_CURRENT_SOURCE_DIR}/conformance_index_check.cmake"
+    "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/conformance_index_check_test"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/conformance_index_check_test.cmake")
+set_tests_properties(scada-driver-conformance-index-check PROPERTIES
+  LABELS unit TIMEOUT 60)
+
 scada_add_test(scada-driver-unit-test KIND unit
   SOURCES
     compile_health_limit_test.cpp
