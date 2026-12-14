@@ -78,6 +78,12 @@ constexpr std::size_t MAP_STATUS_RESERVED0 = 21;
 constexpr std::size_t MAP_STATUS_LAST_INDEX = 22;
 constexpr std::size_t MAP_STATUS_REFUSED_NOW = 24;
 constexpr std::size_t MAP_STATUS_RESERVED1 = 28;
+constexpr std::size_t REGION_INFO = 96;  // decision D-291
+constexpr std::size_t REGION_INFO_PROCESS = 48;
+constexpr std::size_t REGION_INFO_PROCESS_INDEX = 80;
+constexpr std::size_t REGION_INFO_INDEX = 82;
+constexpr std::size_t REGION_INFO_KIND = 84;
+constexpr std::size_t REGION_INFO_RESERVED = 85;
 constexpr std::size_t PROC_STATUS = 88;
 constexpr std::size_t PROC_STATUS_RESERVED = 82;
 constexpr std::size_t QUEUE_STATS = 80;    // decision D-40
@@ -113,6 +119,19 @@ static_assert(offsetof(scada_map_status, reserved1) ==
 static_assert(scada::tag::MAX_OWNERS <= UINT16_MAX &&
               scada::tag::MAX_PROCESSES <= UINT16_MAX &&
               scada::tag::MAX_QUEUES <= UINT16_MAX);
+static_assert(sizeof(scada_region_info_t) == sizes::REGION_INFO);
+static_assert(offsetof(scada_region_info_t, name) == 0);
+static_assert(offsetof(scada_region_info_t, process) ==
+              sizes::REGION_INFO_PROCESS);
+static_assert(offsetof(scada_region_info_t, process_index) ==
+              sizes::REGION_INFO_PROCESS_INDEX);
+static_assert(offsetof(scada_region_info_t, index) == sizes::REGION_INFO_INDEX);
+static_assert(offsetof(scada_region_info_t, kind) == sizes::REGION_INFO_KIND);
+static_assert(offsetof(scada_region_info_t, reserved) ==
+              sizes::REGION_INFO_RESERVED);
+// The longest region name, "strings." and an owner name, fits with its NUL.
+static_assert(sizeof("strings.") - 1 + scada::tag::MAX_SHORT_NAME_LENGTH <
+              SCADA_REGION_NAME_SIZE);
 static_assert(sizeof(scada_proc_status_t) == sizes::PROC_STATUS);
 static_assert(offsetof(scada_proc_status_t, reserved) ==
               sizes::PROC_STATUS_RESERVED);
@@ -499,6 +518,19 @@ int scada_tag_map_status(scada_ctx* ctx, scada_map_status* out) {
         out->refused_now = refusals.refused_now;
         return SCADA_OK;
     });
+}
+
+int scada_region_info(scada_ctx* ctx, uint8_t kind, uint16_t index,
+                      scada_region_info_t* out) {
+    if (out == nullptr) {
+        return SCADA_E_INVALID;
+    }
+    *out = scada_region_info_t{};
+    if (ctx == nullptr) {
+        return SCADA_E_INVALID;
+    }
+    return guarded(
+        [&] { return ctx->attachment->region_info(kind, index, *out); });
 }
 
 SCADA_RT uint32_t scada_tag_handle(uint16_t owner_index, uint32_t slot) {

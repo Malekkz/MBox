@@ -3,7 +3,8 @@
 
 // The command line of `scada-modbus-sim` (decision D-243), and its map file.
 //
-//   scada-modbus-sim --listen NAME[:PORT]... [--control PATH] [--map FILE]
+//   scada-modbus-sim [--listen NAME[:PORT]]... [--listen-rtu NAME[:PORT]]...
+//                    [--pty NAME]... [--control PATH] [--map FILE]
 //   scada-modbus-sim --help
 
 #include "scada/common/status.h"

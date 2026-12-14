@@ -62,12 +62,15 @@ struct Fault {
         DELAY,         // answer `value` ms late
         SILENT,        // read the request, answer nothing
         EXCEPTION,     // answer exception `value`
-        BROKEN,        // answer a frame with a bad protocol id
+        BROKEN,        // answer a frame the driver must refuse: TCP, a bad
+                       // protocol id; RTU, both CRC bytes inverted
         SHORT,         // a read's answer one data byte short, its byte
                        // count and length agreeing with what is sent
         OTHER_TID,     // answer with the transaction id plus one
         OTHER_UNIT,    // answer as unit id plus one
-        OVERSIZE,      // answer 300 bytes that claim a 254-byte length
+        OVERSIZE,      // answer 300 bytes: TCP, claiming a 254-byte
+                       // length; RTU, the unit id, the function and a byte
+                       // count of 255
         CLOSE,         // close the connection, no answer
         MAX_QUANTITY,  // a read of more than `value` units: exception 03
         MIN_INTERVAL,  // a request within `value` ms of the last: busy (06)
@@ -79,10 +82,16 @@ struct Fault {
         // value or quantity (ECHO_VALUE) plus one (D-285).
         ECHO_ADDRESS,
         ECHO_VALUE,
+        // Delivery (D-288), any framing; the answer itself is the normal
+        // one:
+        NOISE,  // `value` bytes of 0x00 written just before the answer
+        SPLIT,  // the answer written `piece` bytes at a time, `value` ms
+                // apart
     };
     Kind kind = Kind::SILENT;
     std::uint32_t value = 0;
-    std::uint32_t low = 0;  // CLAMP: the least value kept
+    std::uint32_t low = 0;    // CLAMP: the least value kept
+    std::uint32_t piece = 0;  // SPLIT: the bytes of each write
     // Only for this function (0: any) and these addresses (a request that
     // reads any of them).
     std::uint8_t function = 0;
@@ -100,10 +109,24 @@ struct Reply {
         SILENT,  // write nothing
         CLOSE,   // close the connection
     };
+    // A frame wrong on purpose, which each framing makes its own way.
+    enum class Mark : std::uint8_t { NONE, BROKEN, OVERSIZE };
     Kind kind = Kind::ANSWER;
     std::uint32_t delay_ms = 0;
-    std::vector<std::byte> frame;
+    std::vector<std::byte> frame;  // in Modbus TCP framing
+    Mark mark = Mark::NONE;
+    std::uint32_t noise = 0;         // bytes of 0x00 before the answer
+    std::uint32_t piece = 0;         // bytes per write; 0: all at once
+    std::uint32_t piece_gap_ms = 0;  // between two pieces
 };
+
+// The bytes `reply` puts on the wire of `framing`, noise first: the TCP
+// frame as it is, or its RTU frame (to_rtu), the CRC inverted for a BROKEN
+// mark; an OVERSIZE mark on RTU is 300 bytes, `request`'s unit id and
+// function, a byte count of 255 and zeros.
+[[nodiscard]] std::vector<std::byte> wire_bytes(const Reply& reply,
+                                                const Request& request,
+                                                Framing framing);
 
 class Device {
 public:

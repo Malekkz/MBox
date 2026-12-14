@@ -1,7 +1,8 @@
-// Process tests of `scada-modbus-sim` (driver interface contract 14; D-243):
-// the executable over a real TCP socket, driven through its control socket,
-// with what it reports on standard output. No sleeps: every wait is for a
-// condition with a timeout; timing is checked as a lower bound only.
+// Process tests of `scada-modbus-sim` (driver interface contract 14; D-243,
+// D-288): the executable over a real TCP socket and a real pseudo-terminal,
+// driven through its control socket, with what it reports on standard
+// output. No sleeps: every wait is for a condition with a timeout; timing
+// is checked as a lower bound only.
 
 #include "scada/common/clock.h"
 #include "scada/test/child_process.h"
@@ -21,17 +22,22 @@
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <termios.h>
+#include <unistd.h>
 #include <csignal>
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the frames, ports and times are the test data, each beside the rule it checks
@@ -139,12 +145,13 @@ public:
         return control_.command(line, WAIT);
     }
 
-    // A TCP connection to the listener; invalid when refused.
-    [[nodiscard]] UniqueFd connect() const {
+    // A TCP connection to the listener `gw`, or to the port `port`;
+    // invalid when refused.
+    [[nodiscard]] UniqueFd connect(std::uint16_t port = 0) const {
         UniqueFd peer(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
         sockaddr_in address{};
         address.sin_family = AF_INET;
-        address.sin_port = htons(port_);
+        address.sin_port = htons(port != 0 ? port : port_);
         address.sin_addr.s_addr = htonl(LOOPBACK);
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,scada-banned): the sockets interface takes a sockaddr pointer
         if (::connect(peer.get(), reinterpret_cast<sockaddr*>(&address),
@@ -152,6 +159,19 @@ public:
             return {};
         }
         return peer;
+    }
+
+    // The rest of the first output line that starts with `head`: a pty's
+    // path (`pty NAME `) or a listener's port (`listening NAME `); empty
+    // when there is none.
+    std::string reported(std::string_view head) {
+        const std::string& out = child_.out();
+        const std::size_t found = out.find(head);
+        if (found == std::string::npos) {
+            return {};
+        }
+        const std::size_t start = found + head.size();
+        return out.substr(start, out.find('\n', start) - start);
     }
 
     ChildProcess& child() { return child_; }
@@ -172,6 +192,27 @@ bool send_all(const UniqueFd& peer, const std::vector<std::byte>& frame) {
            static_cast<ssize_t>(frame.size());
 }
 
+// The other end of a pty, opened as a driver opens it: never this process's
+// controlling terminal, its line raw.
+UniqueFd open_line(const std::string& path) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    UniqueFd line(::open(path.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC));
+    termios raw{};
+    if (!line.valid() || ::tcgetattr(line.get(), &raw) != 0) {
+        return {};
+    }
+    ::cfmakeraw(&raw);
+    if (::tcsetattr(line.get(), TCSANOW, &raw) != 0) {
+        return {};
+    }
+    return line;
+}
+
+bool write_all(const UniqueFd& line, const std::vector<std::byte>& frame) {
+    return ::write(line.get(), frame.data(), frame.size()) ==
+           static_cast<ssize_t>(frame.size());
+}
+
 // The bytes received within `timeout`, until `want` bytes or the peer
 // closed; `closed` says whether it did.
 std::vector<std::byte> receive(const UniqueFd& peer, std::size_t want,
@@ -188,7 +229,8 @@ std::vector<std::byte> receive(const UniqueFd& peer, std::size_t want,
             break;
         }
         std::array<std::byte, 512> chunk{};
-        const ssize_t read = ::recv(peer.get(), chunk.data(), chunk.size(), 0);
+        // read, not recv: a pty's line too.
+        const ssize_t read = ::read(peer.get(), chunk.data(), chunk.size());
         if (read <= 0) {
             if (closed != nullptr) {
                 *closed = true;
@@ -511,6 +553,305 @@ TEST(SimProcess, AControlPathThatIsNotASocketIsRefusedAndKept) {
     std::ifstream kept(plain);
     std::string text;
     EXPECT_TRUE(std::getline(kept, text) && text == "not a socket");
+}
+
+// --- RTU on a pseudo-terminal and over TCP (D-288) -------------------------
+
+// The time of the first `WORD TIME NAME ` line of `out`; nothing when none.
+std::optional<std::int64_t> time_of(std::string_view out, std::string_view word,
+                                    std::string_view name) {
+    std::size_t start = 0;
+    while (start < out.size()) {
+        const std::size_t end = std::min(out.find('\n', start), out.size());
+        const std::string_view line = out.substr(start, end - start);
+        start = end + 1;
+        if (!line.starts_with(std::string(word) + " ")) {
+            continue;
+        }
+        const std::size_t time_at = word.size() + 1;
+        const std::size_t space = line.find(' ', time_at);
+        if (space == std::string_view::npos ||
+            line.substr(space + 1, name.size() + 1) !=
+                std::string(name) + " ") {
+            continue;
+        }
+        return std::stoll(std::string(line.substr(time_at, space - time_at)));
+    }
+    return std::nullopt;
+}
+
+std::size_t count_of(std::string_view out, std::string_view what) {
+    std::size_t count = 0;
+    for (std::size_t at = out.find(what); at != std::string_view::npos;
+         at = out.find(what, at + 1)) {
+        ++count;
+    }
+    return count;
+}
+
+// The read of holding registers 100 and 101 of unit 1, and its answer with
+// 0x1234 and 0x5678, in RTU framing.
+std::vector<std::byte> rtu_read() {
+    return bytes({0x01, 0x03, 0x00, 0x64, 0x00, 0x02, 0x85, 0xD4});
+}
+
+std::vector<std::byte> rtu_answer() {
+    return bytes({0x01, 0x03, 0x04, 0x12, 0x34, 0x56, 0x78, 0x81, 0x07});
+}
+
+// The simulator with a pty `bus` (and the listener `gw`), unit 1 on the
+// bus holding 0x1234 and 0x5678 at 100.
+std::unique_ptr<Sim> start_bus(const std::vector<std::string>& extra = {}) {
+    std::vector<std::string> arguments{"--pty", "bus"};
+    arguments.insert(arguments.end(), extra.begin(), extra.end());
+    std::unique_ptr<Sim> sim = Sim::start(arguments);
+    if (sim == nullptr) {
+        return nullptr;
+    }
+    if (sim->command("device bus 1") != "ok" ||
+        sim->command("set bus 1 holding 100 0x1234 0x5678") != "ok") {
+        ADD_FAILURE() << "the bus device was not set up";
+        return nullptr;
+    }
+    return sim;
+}
+
+TEST(SimRtuProcess, AReadOnAPtyIsAnsweredInRtuWithItsTimes) {
+    std::unique_ptr<Sim> sim = start_bus();
+    ASSERT_NE(sim, nullptr);
+    const std::string path = sim->reported("pty bus ");
+    ASSERT_FALSE(path.empty()) << sim->child().out();
+    const UniqueFd line = open_line(path);
+    ASSERT_TRUE(line.valid()) << path;
+    const std::int64_t sent = monotonic_ns();
+    ASSERT_TRUE(write_all(line, rtu_read()));
+    EXPECT_EQ(receive(line, rtu_answer().size(), WAIT), rtu_answer());
+    const std::int64_t received = monotonic_ns();
+    ASSERT_TRUE(sim->child().wait_for_output(
+        [](std::string_view out) {
+            return out.find(" bus 1 1 3 100 2 0\n") != std::string_view::npos &&
+                   out.find("answer ") != std::string_view::npos;
+        },
+        WAIT))
+        << sim->child().out();
+    // The request's time is that of its first byte's arrival, the answer's
+    // that of just before its first byte was written: both within the
+    // exchange, the request's first (lower bounds of the gaps, D-288).
+    const std::optional<std::int64_t> request =
+        time_of(sim->child().out(), "request", "bus");
+    const std::optional<std::int64_t> answer =
+        time_of(sim->child().out(), "answer", "bus");
+    ASSERT_TRUE(request.has_value() && answer.has_value());
+    EXPECT_GE(request.value_or(0), sent);
+    EXPECT_LE(request.value_or(0), answer.value_or(0));
+    EXPECT_LE(answer.value_or(0), received);
+}
+
+TEST(SimRtuProcess, AUnitZeroRequestIsReportedAndNeverAnswered) {
+    std::unique_ptr<Sim> sim = start_bus();
+    ASSERT_NE(sim, nullptr);
+    EXPECT_EQ(sim->command("device bus 0"), "ok");
+    EXPECT_EQ(sim->command("set bus 0 holding 100 1 2"), "ok");
+    const UniqueFd line = open_line(sim->reported("pty bus "));
+    ASSERT_TRUE(line.valid());
+    ASSERT_TRUE(write_all(
+        line, bytes({0x00, 0x03, 0x00, 0x64, 0x00, 0x02, 0x84, 0x05})));
+    ASSERT_TRUE(sim->child().wait_for_output(
+        [](std::string_view out) {
+            return out.find(" bus 1 0 3 100 2 0\n") != std::string_view::npos;
+        },
+        WAIT))
+        << sim->child().out();
+    // Unit 1 after it: the one answer on the line is unit 1's.
+    ASSERT_TRUE(write_all(line, rtu_read()));
+    EXPECT_EQ(receive(line, rtu_answer().size() + 1, milliseconds{500}),
+              rtu_answer());
+    EXPECT_EQ(count_of(sim->child().out(), "answer "), 1U)
+        << sim->child().out();
+}
+
+TEST(SimRtuProcess, ABadCrcIsDiscardedUnansweredAndTheNextRequestAnswered) {
+    std::unique_ptr<Sim> sim = start_bus();
+    ASSERT_NE(sim, nullptr);
+    const UniqueFd line = open_line(sim->reported("pty bus "));
+    ASSERT_TRUE(line.valid());
+    std::vector<std::byte> damaged = rtu_read();
+    damaged.back() ^= std::byte{0x01};
+    ASSERT_TRUE(write_all(line, damaged));
+    ASSERT_TRUE(sim->child().wait_for_output(
+        [](std::string_view out) {
+            return out.find("discarded ") != std::string_view::npos;
+        },
+        WAIT))
+        << sim->child().out();
+    EXPECT_EQ(count_of(sim->child().out(), "request "), 0U);
+    ASSERT_TRUE(write_all(line, rtu_read()));
+    EXPECT_EQ(receive(line, rtu_answer().size(), WAIT), rtu_answer());
+}
+
+TEST(SimRtuProcess, TheMasterIsKeptOpenWhenTheLineClosesAndServesItsReopen) {
+    std::unique_ptr<Sim> sim = start_bus();
+    ASSERT_NE(sim, nullptr);
+    const std::string path = sim->reported("pty bus ");
+    {
+        const UniqueFd line = open_line(path);
+        ASSERT_TRUE(line.valid());
+        ASSERT_TRUE(write_all(line, rtu_read()));
+        EXPECT_EQ(receive(line, rtu_answer().size(), WAIT), rtu_answer());
+    }  // closed: the master reads EIO
+    ASSERT_TRUE(sim->child().wait_for_output(
+        [](std::string_view out) {
+            return out.find("hangup ") != std::string_view::npos;
+        },
+        WAIT))
+        << sim->child().out();
+    const UniqueFd again = open_line(path);
+    ASSERT_TRUE(again.valid()) << "the path is gone: " << path;
+    ASSERT_TRUE(write_all(again, rtu_read()));
+    EXPECT_EQ(receive(again, rtu_answer().size(), WAIT), rtu_answer());
+    EXPECT_NE(sim->child().out().find("opened "), std::string::npos)
+        << sim->child().out();
+}
+
+// The flags of the simulator's pty master, from /proc: its descriptor is the
+// one that links to the pty multiplexer.
+std::optional<int> master_flags(int pid) {
+    const std::string fds = "/proc/" + std::to_string(pid) + "/fd/";
+    for (int fd = 0; fd < 64; ++fd) {
+        std::array<char, 256> target{};
+        const ssize_t got = ::readlink((fds + std::to_string(fd)).c_str(),
+                                       target.data(), target.size() - 1);
+        if (got <= 0 || std::string_view(target.data()).find("ptmx") ==
+                            std::string_view::npos) {
+            continue;
+        }
+        std::ifstream info("/proc/" + std::to_string(pid) + "/fdinfo/" +
+                           std::to_string(fd));
+        std::string word;
+        while (info >> word) {
+            if (word == "flags:") {
+                std::string octal;
+                info >> octal;
+                return std::stoi(octal, nullptr, 8);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+TEST(SimRtuProcess, TheMasterIsNonBlockingCloseOnExecAndNoControllingTerminal) {
+    std::unique_ptr<Sim> sim = start_bus();
+    ASSERT_NE(sim, nullptr);
+    const std::optional<int> flags = master_flags(sim->child().pid());
+    ASSERT_TRUE(flags.has_value()) << "no pty master in /proc";
+    EXPECT_NE(flags.value_or(0) & O_NONBLOCK, 0);
+    EXPECT_NE(flags.value_or(0) & O_CLOEXEC, 0);
+    // tty_nr, the 7th field of /proc/PID/stat (the 5th after the name in
+    // parentheses), is not the pty's other end. Linux never makes a pty
+    // master a controlling terminal, so this holds there even without
+    // O_NOCTTY; the master is opened with it for systems that would.
+    std::ifstream stat_file("/proc/" + std::to_string(sim->child().pid()) +
+                            "/stat");
+    std::string stat_line;
+    std::getline(stat_file, stat_line);
+    std::istringstream fields(stat_line.substr(stat_line.rfind(')') + 2));
+    std::string state;
+    long long parent = 0;
+    long long group = 0;
+    long long session = 0;
+    long long tty = 0;
+    ASSERT_TRUE(fields >> state >> parent >> group >> session >> tty);
+    struct stat line {};
+    ASSERT_EQ(::stat(sim->reported("pty bus ").c_str(), &line), 0);
+    // The kernel's encoding of a device in tty_nr.
+    const unsigned long long major = ::major(line.st_rdev);
+    const unsigned long long minor = ::minor(line.st_rdev);
+    const unsigned long long encoded =
+        (minor & 0xFFU) | (major << 8U) | ((minor & ~0xFFULL) << 12U);
+    EXPECT_NE(static_cast<unsigned long long>(tty), encoded);
+}
+
+TEST(SimRtuProcess, ASplitAnswerComesInPiecesNoCloserThanItsGap) {
+    std::unique_ptr<Sim> sim = start_bus();
+    ASSERT_NE(sim, nullptr);
+    EXPECT_EQ(sim->command("fault bus 1 split 4 30 times 1"), "ok");
+    const UniqueFd line = open_line(sim->reported("pty bus "));
+    ASSERT_TRUE(line.valid());
+    // 9 bytes in pieces of 4, 4 and 1, 30 ms apart: the last is written at
+    // least two gaps after the first, which is after the request was sent.
+    // A lower bound whatever the load.
+    const std::int64_t sent = monotonic_ns();
+    ASSERT_TRUE(write_all(line, rtu_read()));
+    std::vector<std::byte> got = receive(line, 1, WAIT);
+    const std::int64_t first_arrived = monotonic_ns();
+    const std::vector<std::byte> rest =
+        receive(line, rtu_answer().size() - got.size(), WAIT);
+    got.insert(got.end(), rest.begin(), rest.end());
+    EXPECT_EQ(got, rtu_answer());
+    EXPECT_GE(monotonic_ns() - sent, 2 * 30 * 1'000'000);
+    ASSERT_TRUE(sim->child().wait_for_output(
+        [](std::string_view out) {
+            return out.find(" bus 1 9\n") != std::string_view::npos;
+        },
+        WAIT))
+        << sim->child().out();
+    // The answer is stamped before its first byte is written (D-288): no
+    // later than that byte's arrival here, about two gaps before its last.
+    const std::optional<std::int64_t> stamp =
+        time_of(sim->child().out(), "answer", "bus");
+    ASSERT_TRUE(stamp.has_value());
+    EXPECT_LE(stamp.value_or(0), first_arrived);
+}
+
+TEST(SimRtuProcess, NoiseComesJustBeforeTheAnswer) {
+    std::unique_ptr<Sim> sim = start_bus();
+    ASSERT_NE(sim, nullptr);
+    EXPECT_EQ(sim->command("fault bus 1 noise 2 times 1"), "ok");
+    const UniqueFd line = open_line(sim->reported("pty bus "));
+    ASSERT_TRUE(line.valid());
+    ASSERT_TRUE(write_all(line, rtu_read()));
+    std::vector<std::byte> expected{std::byte{0}, std::byte{0}};
+    const std::vector<std::byte> answer = rtu_answer();
+    expected.insert(expected.end(), answer.begin(), answer.end());
+    EXPECT_EQ(receive(line, expected.size(), WAIT), expected);
+}
+
+TEST(SimRtuProcess, RtuOverTcpAnswersInRtuAndKeepsTheConnectionAfterNoise) {
+    std::unique_ptr<Sim> sim = Sim::start({"--listen-rtu", "gwr"});
+    ASSERT_NE(sim, nullptr);
+    EXPECT_EQ(sim->command("device gwr 1"), "ok");
+    EXPECT_EQ(sim->command("set gwr 1 holding 100 0x1234 0x5678"), "ok");
+    const std::string port = sim->reported("listening gwr ");
+    ASSERT_FALSE(port.empty()) << sim->child().out();
+    const UniqueFd peer =
+        sim->connect(static_cast<std::uint16_t>(std::stoul(port)));
+    ASSERT_TRUE(peer.valid());
+    std::vector<std::byte> damaged = rtu_read();
+    damaged[3] ^= std::byte{0x01};
+    ASSERT_TRUE(send_all(peer, damaged));
+    ASSERT_TRUE(sim->child().wait_for_output(
+        [](std::string_view out) {
+            return out.find("discarded ") != std::string_view::npos;
+        },
+        WAIT))
+        << sim->child().out();
+    ASSERT_TRUE(send_all(peer, rtu_read()));
+    EXPECT_EQ(receive(peer, rtu_answer().size(), WAIT), rtu_answer());
+    EXPECT_EQ(sim->child().out().find("closed "), std::string::npos)
+        << sim->child().out();
+}
+
+TEST(SimRtuProcess, APtyTakesOnlyTheListenerCommandsThatFitALine) {
+    std::unique_ptr<Sim> sim = start_bus();
+    ASSERT_NE(sim, nullptr);
+    for (const char* const command :
+         {"listener bus close", "listener bus refuse", "listener bus accept",
+          "listener bus idle_close 100", "listener bus max_connections 1"}) {
+        EXPECT_EQ(sim->command(command).rfind("error ", 0), 0U) << command;
+    }
+    EXPECT_EQ(sim->command("listener bus silent"), "ok");
+    EXPECT_EQ(sim->command("listener bus answer"), "ok");
+    EXPECT_EQ(sim->command("listener bus stop_reading 10"), "ok");
 }
 
 }  // namespace

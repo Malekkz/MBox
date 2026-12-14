@@ -1,26 +1,45 @@
 #ifndef SCADA_MODBUS_SIM_SERVER_H
 #define SCADA_MODBUS_SIM_SERVER_H
 
-// The Modbus TCP simulator's server (driver interface contract 14; decision
-// D-243): TCP listeners on the loopback address, each serving the devices
-// of its unit ids, and a control socket the test drives. One thread, one
-// `poll` loop. It reports on standard output, one line per event, with the
-// monotonic time in nanoseconds (CLOCK_MONOTONIC, the clock the driver
-// uses), so that a test reads what was asked and answered, in order (item
-// 11):
+// The Modbus simulator's server (driver interface contract 14; decisions
+// D-243, D-288): listeners on the loopback address in Modbus TCP or RTU
+// framing (`rtu_over_tcp`), and pseudo-terminals in RTU framing, each
+// serving the devices of its unit ids, and a control socket the test
+// drives. One thread, one `poll` loop. It reports on standard output, one
+// line per event, with the monotonic time in nanoseconds (CLOCK_MONOTONIC,
+// the clock the driver uses), so that a test reads what was asked and
+// answered, in order (item 11):
 //
 //   listening NAME PORT        once a listener is open (port 0 binds any)
+//   pty NAME PATH              once a pseudo-terminal is open; PATH is the
+//                              end a driver opens
 //   control PATH               once the control socket is open
 //   accepted NAME CLIENT       a connection taken; CLIENT counts from 1
 //   refused NAME               a connection closed at once (max_connections)
 //   request TIME NAME CLIENT UNIT FUNCTION ADDRESS QUANTITY TID
+//                              TIME: when the read that brought the
+//                              request's first byte returned
 //   answer TIME NAME CLIENT BYTES
+//                              TIME: just before its first byte was
+//                              written; the line comes once all are
+//   discarded TIME NAME CLIENT BYTES
+//                              RTU: bytes that are no frame (a CRC that does
+//                              not match), dropped and not answered
 //   closed TIME NAME CLIENT WHY   peer, fault, broken, idle, command, error
+//   hangup TIME NAME / opened TIME NAME
+//                              a pty's other end is closed (the master is
+//                              kept open) / is open again
 //   stopped NAME / reading NAME   a stop of reading begins and ends
+//
+// A pty is one connection, its CLIENT given at the start; it is never
+// closed, so `refuse`, `accept`, `close`, `idle_close` and
+// `max_connections` do not apply to it, and a `close` fault answers
+// nothing.
 
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/modbus_sim/command.h"
+#include "scada/modbus_sim/frame.h"
 
 #include <cstdint>
 #include <functional>
@@ -35,6 +54,10 @@ struct ServerOptions {
     // The listeners, by name; each binds 127.0.0.1 on `ports[i]` (0: any).
     std::vector<std::string> listeners;
     std::vector<std::uint16_t> ports;
+    // Each listener's framing (missing: TCP); RTU is `rtu_over_tcp`.
+    std::vector<Framing> framings;
+    // The pseudo-terminals, by name, each served in RTU framing.
+    std::vector<std::string> ptys;
     // The path of the control socket (a Unix stream socket); empty: none.
     std::string control_path;
 };

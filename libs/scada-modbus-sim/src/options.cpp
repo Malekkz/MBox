@@ -2,6 +2,7 @@
 
 #include "scada/common/status.h"
 #include "scada/modbus_sim/command.h"
+#include "scada/modbus_sim/frame.h"
 #include "scada/modbus_sim/server.h"
 
 #include <algorithm>
@@ -35,7 +36,32 @@ bool good_name(std::string_view name) {
            });
 }
 
-bool add_listener(std::string_view text, Options& options, std::string& why) {
+// True when `name` names no listener or pty yet.
+bool unused(const Options& options, std::string_view name, std::string& why) {
+    const std::vector<std::string>& names = options.server.listeners;
+    const std::vector<std::string>& ptys = options.server.ptys;
+    if (std::find(names.begin(), names.end(), name) != names.end() ||
+        std::find(ptys.begin(), ptys.end(), name) != ptys.end()) {
+        why = "listener " + std::string(name) + " given twice";
+        return false;
+    }
+    return true;
+}
+
+bool add_pty(std::string_view name, Options& options, std::string& why) {
+    if (!good_name(name)) {
+        why = "not a listener name: " + std::string(name);
+        return false;
+    }
+    if (!unused(options, name, why)) {
+        return false;
+    }
+    options.server.ptys.emplace_back(name);
+    return true;
+}
+
+bool add_listener(std::string_view text, Framing framing, Options& options,
+                  std::string& why) {
     const std::size_t colon = text.find(':');
     const std::string_view name = text.substr(0, colon);
     std::uint32_t port = 0;
@@ -53,13 +79,12 @@ bool add_listener(std::string_view text, Options& options, std::string& why) {
         why = "not a listener name: " + std::string(name);
         return false;
     }
-    std::vector<std::string>& names = options.server.listeners;
-    if (std::find(names.begin(), names.end(), name) != names.end()) {
-        why = "listener " + std::string(name) + " given twice";
+    if (!unused(options, name, why)) {
         return false;
     }
-    names.emplace_back(name);
+    options.server.listeners.emplace_back(name);
     options.server.ports.push_back(static_cast<std::uint16_t>(port));
+    options.server.framings.push_back(framing);
     return true;
 }
 
@@ -75,8 +100,15 @@ std::optional<Options> parse_options(
             options.help = true;
             return options;
         }
-        if (argument == "--listen" && has_value) {
-            if (!add_listener(arguments[++index], options, why)) {
+        if ((argument == "--listen" || argument == "--listen-rtu") &&
+            has_value) {
+            const Framing framing =
+                argument == "--listen" ? Framing::TCP : Framing::RTU;
+            if (!add_listener(arguments[++index], framing, options, why)) {
+                return std::nullopt;
+            }
+        } else if (argument == "--pty" && has_value) {
+            if (!add_pty(arguments[++index], options, why)) {
                 return std::nullopt;
             }
         } else if (argument == "--control" && has_value) {
@@ -88,22 +120,29 @@ std::optional<Options> parse_options(
             return std::nullopt;
         }
     }
-    if (options.server.listeners.empty()) {
-        why = "no --listen given";
+    if (options.server.listeners.empty() && options.server.ptys.empty()) {
+        why = "no --listen, --listen-rtu or --pty given";
         return std::nullopt;
     }
     return options;
 }
 
 std::string usage() {
-    return "usage: scada-modbus-sim --listen NAME[:PORT]... [--control PATH] "
+    return "usage: scada-modbus-sim [--listen NAME[:PORT]]... "
+           "[--listen-rtu NAME[:PORT]]...\n"
+           "                        [--pty NAME]... [--control PATH] "
            "[--map FILE]\n"
            "       scada-modbus-sim --help\n"
            "\n"
-           "A Modbus TCP simulator for tests (driver interface contract 14). "
+           "A Modbus simulator for tests (driver interface contract 14). "
            "Each\n"
-           "--listen opens a listener on 127.0.0.1 (port 0 or none: any "
-           "port).\n"
+           "--listen opens a Modbus TCP listener on 127.0.0.1 (port 0 or "
+           "none:\n"
+           "any port), each --listen-rtu one in RTU framing (rtu_over_tcp), "
+           "and\n"
+           "each --pty a pseudo-terminal in RTU framing, whose path is "
+           "reported\n"
+           "as `pty NAME PATH`. At least one of the three is needed.\n"
            "--control opens a Unix socket that takes one command per line "
            "and\n"
            "answers `ok` or `error REASON`; --map applies a file of the same\n"
@@ -115,6 +154,7 @@ std::string usage() {
            "  range L U atomic|side_effect|write_only TABLE FIRST LAST\n"
            "  fault L U KIND [VALUE] [function F] [addresses FIRST LAST] "
            "[times N]\n"
+           "    (KIND includes noise BYTES and split BYTES MS)\n"
            "  clear L U | restart L U MS\n"
            "  listener L refuse|accept|silent|answer|close\n"
            "  listener L stop_reading MS | idle_close MS | max_connections N\n"

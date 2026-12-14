@@ -21,11 +21,13 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -134,18 +136,34 @@ protected:
         return passed;
     }
 
-    // The refusal in the tag, and in the record with the queue's name: the
-    // driver opened that queue by its name.
+    // The refusal in the tag, and in the record with the queue's name and
+    // its writer, the requester `cmd` (scada_region_info, TD 2.7; #357).
     ::testing::AssertionResult counted_and_named(std::uint32_t refused,
                                                  ChildProcess& driver) {
         if (!eventually(refused, at_least_one)) {
             return ::testing::AssertionFailure()
                    << "regions_refused stayed 0: " << driver.err();
         }
-        if (!logs(driver, R"(MESSAGE_ID="driver-regions-refused")") ||
-            !logs(driver, R"(REGION="cmd.test.cmd")")) {
+        constexpr std::string_view RECORD =
+            R"(MESSAGE_ID="driver-regions-refused")";
+        if (!logs(driver, RECORD)) {
             return ::testing::AssertionFailure()
-                   << "no named record: " << driver.err();
+                   << "no record: " << driver.err();
+        }
+        // REGION and PROCESS of the same record, its one line.
+        const std::string err = driver.err();
+        const std::size_t found = err.find(RECORD);
+        const std::size_t newline = err.rfind('\n', found);
+        const std::size_t begin =
+            newline == std::string::npos ? 0 : newline + 1;
+        const std::size_t end = err.find('\n', found);
+        const std::string line = err.substr(
+            begin, end == std::string::npos ? std::string::npos : end - begin);
+        if (!has(line, R"(REGION="cmd.test.cmd")") ||
+            !has(line, R"(PROCESS="cmd")")) {
+            return ::testing::AssertionFailure()
+                   << "the record does not name the queue and its writer: "
+                   << line;
         }
         return ::testing::AssertionSuccess();
     }

@@ -13,9 +13,11 @@
 #include "scada/common/mapped_region.h"
 #include "scada/common/result.h"
 #include "scada/tag/generation_host.h"
+#include "scada/tag/types.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -24,6 +26,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -145,6 +148,157 @@ TEST_F(CApi, TheConfigHashIsTheHeaders) {
     EXPECT_EQ(hash, expected.value());
     EXPECT_EQ(scada_tag_config_hash(nullptr, hash.data()), SCADA_E_INVALID);
     EXPECT_EQ(scada_tag_config_hash(feeder.get(), nullptr), SCADA_E_INVALID);
+}
+
+// The owner index of `name`, found through scada_owner_info.
+std::uint16_t owner_index(scada_ctx* ctx, std::string_view name) {
+    for (std::uint16_t index = 0;; ++index) {
+        scada_owner_info_t owner{};
+        if (scada_owner_info(ctx, index, &owner) != SCADA_OK) {
+            ADD_FAILURE() << "no owner " << name;
+            return 0;
+        }
+        if (std::string_view(std::data(owner.name)) == name) {
+            return index;
+        }
+    }
+}
+
+// What scada_region_info gives for `kind` and `index`, as "name by
+// process@index", or the code it returned.
+std::string region_of(scada_ctx* ctx, std::uint8_t kind, std::uint16_t index) {
+    scada_region_info_t info{};
+    const int code = scada_region_info(ctx, kind, index, &info);
+    if (code != SCADA_OK) {
+        return "code " + std::to_string(code);
+    }
+    EXPECT_EQ(info.kind, kind);
+    EXPECT_EQ(info.index, index);
+    EXPECT_TRUE(std::ranges::all_of(
+        info.reserved, [](std::uint8_t byte) { return byte == 0; }));
+    return std::string(std::data(info.name)) + " by " +
+           std::data(info.process) + "@" + std::to_string(info.process_index);
+}
+
+// One question to scada_region_info and its answer.
+struct RegionCase {
+    std::uint8_t kind = SCADA_REGION_NONE;
+    std::uint16_t index = 0;
+    std::string expected;
+};
+
+// Adds to `set` a second owner of `web`, a writer thread, with no string
+// tags.
+void add_a_writer_thread(scada::tag::TagSet& set) {
+    set.owners.push_back(
+        {.name = "web.panel",
+         .process = "web",
+         .change_ring_capacity = scada::tag::MIN_CHANGE_RING_CAPACITY});
+    set.tags.push_back({.name = "panel.lamp",
+                        .owner = "web.panel",
+                        .type = scada::tag::TagType::BOOL});
+}
+
+// The answers for the owners `plant` (`io`, with strings) and `panel`
+// (`web.panel`, without), the three queues and two processes.
+std::vector<RegionCase> named_regions(std::uint16_t plant,
+                                      std::uint16_t panel) {
+    using scada::tag::testing::PROCESS_GUEST;
+    using scada::tag::testing::PROCESS_WEB;
+    using scada::tag::testing::QUEUE_EVENTS;
+    const std::string by_io = " by io@" + std::to_string(PROCESS_IO);
+    const std::string by_web = " by web@" + std::to_string(PROCESS_WEB);
+    constexpr std::uint16_t QUEUE_RESULT = 2;
+    return {
+        {SCADA_REGION_TAGS, plant, "tags.io" + by_io},
+        {SCADA_REGION_STRINGS, plant, "strings.io" + by_io},
+        {SCADA_REGION_CHANGES, plant, "changes.io" + by_io},
+        {SCADA_REGION_TAGS, panel, "tags.web.panel" + by_web},
+        {SCADA_REGION_CHANGES, panel, "changes.web.panel" + by_web},
+        // A queue is written by its producer.
+        {SCADA_REGION_QUEUE, QUEUE_CMD, "cmd.io.web" + by_web},
+        {SCADA_REGION_QUEUE, QUEUE_EVENTS, "events.io" + by_io},
+        {SCADA_REGION_QUEUE, QUEUE_RESULT, "result.io.web" + by_io},
+        {SCADA_REGION_PROC, PROCESS_IO, "proc.io" + by_io},
+        {SCADA_REGION_PROC, PROCESS_GUEST,
+         "proc.guest by guest@" + std::to_string(PROCESS_GUEST)},
+    };
+}
+
+// The questions about regions that do not exist.
+std::vector<RegionCase> missing_regions(std::uint16_t panel) {
+    const std::string invalid = "code " + std::to_string(SCADA_E_INVALID);
+    constexpr std::uint16_t OWNERS = 2;
+    constexpr std::uint16_t QUEUES = 3;
+    constexpr std::uint16_t PROCESSES = 4;
+    constexpr std::uint8_t NO_KIND = SCADA_REGION_PROC + 1;
+    return {
+        // An owner with no string slots has no `strings` region (section 3).
+        {SCADA_REGION_STRINGS, panel, invalid},
+        // An index beyond its table, by kind.
+        {SCADA_REGION_TAGS, OWNERS, invalid},
+        {SCADA_REGION_CHANGES, OWNERS, invalid},
+        {SCADA_REGION_QUEUE, QUEUES, invalid},
+        {SCADA_REGION_PROC, PROCESSES, invalid},
+        {SCADA_REGION_PROC, UINT16_MAX, invalid},
+        // No kind.
+        {SCADA_REGION_NONE, 0, invalid},
+        {NO_KIND, 0, invalid},
+    };
+}
+
+// Each of `cases` answered by `ctx` as the case expects.
+void expect_answers(scada_ctx* ctx, const std::vector<RegionCase>& cases) {
+    for (const RegionCase& question : cases) {
+        EXPECT_EQ(region_of(ctx, question.kind, question.index),
+                  question.expected);
+    }
+}
+
+// Every region by its kind and index (contract 2.7, #357; D-291): its file
+// name and the process that writes it, for a process and an observer
+// alike, and the same once the generation is RETIRING.
+TEST_F(CApi, ARegionIsNamedWithTheProcessThatWritesIt) {
+    scada::tag::TagSet set = tag_set();
+    add_a_writer_thread(set);
+    start_host(set);
+    Context feeder;
+    ASSERT_EQ(attach("io", feeder), SCADA_OK);
+    Context observer;
+    const scada_attach_opts options = opts();
+    ASSERT_EQ(scada_tag_observe_opts(&options, observer.out()), SCADA_OK);
+    const std::uint16_t plant = owner_index(feeder.get(), "io");
+    const std::uint16_t panel = owner_index(feeder.get(), "web.panel");
+    std::vector<RegionCase> cases = named_regions(plant, panel);
+    std::ranges::copy(missing_regions(panel), std::back_inserter(cases));
+    expect_answers(feeder.get(), cases);
+    expect_answers(observer.get(), cases);
+    // The header does not change while the generation lives.
+    set_generation_state(GenerationState::RETIRING);
+    expect_answers(feeder.get(), cases);
+}
+
+// NULL arguments, and `*out` zeroed whatever the outcome.
+TEST_F(CApi, ARegionInfoWithANullArgumentIsInvalid) {
+    start_host();
+    Context feeder;
+    ASSERT_EQ(attach("io", feeder), SCADA_OK);
+    scada_region_info_t info{};
+    info.kind = SCADA_REGION_PROC;
+    EXPECT_EQ(scada_region_info(nullptr, SCADA_REGION_PROC, 0, &info),
+              SCADA_E_INVALID);
+    EXPECT_EQ(info.kind, SCADA_REGION_NONE);
+    EXPECT_EQ(scada_region_info(feeder.get(), SCADA_REGION_PROC, 0, nullptr),
+              SCADA_E_INVALID);
+}
+
+TEST_F(CApi, TheRegionInfoStructureHasItsDocumentedLayout) {
+    EXPECT_EQ(sizeof(scada_region_info_t), 96U);
+    EXPECT_EQ(offsetof(scada_region_info_t, process), 48U);
+    EXPECT_EQ(offsetof(scada_region_info_t, process_index), 80U);
+    EXPECT_EQ(offsetof(scada_region_info_t, index), 82U);
+    EXPECT_EQ(offsetof(scada_region_info_t, kind), 84U);
+    EXPECT_EQ(SCADA_REGION_NAME_SIZE, 48);
 }
 
 TEST_F(CApi, TheStatusStructureHasItsDocumentedSize) {

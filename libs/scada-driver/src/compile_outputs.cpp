@@ -798,7 +798,11 @@ private:
         if (!written) {
             return std::nullopt;
         }
-        shown = read_back(point, *written);
+        const std::optional<TagValue> back = read_back_value(point, *written);
+        if (!back) {
+            return std::nullopt;
+        }
+        shown = *back;
         return OrderChoice{
             .list = OrderList::VALUE, .pattern = *pattern, .width = width};
     }
@@ -816,20 +820,6 @@ private:
         }
         shown = *after;
         return choice;
-    }
-
-    // The tag value a read of `raw` gives the point (5): a `{ raw }`
-    // pattern is written as it stands, so the tag shows what reading it
-    // back would show. Processed on a state of its own.
-    static TagValue read_back(const CompiledPoint& point, const RawValue& raw) {
-        PointState state;
-        init_point_state(state, point.rules.tag_type);
-        reset_point_state(state, point.rules.tag_type, 0);
-        ProcessedSample processed{};
-        process_sample(point.rules, state,
-                       RawSample{.outcome = Outcome::VALUE, .raw = raw}, {},
-                       SampleTimes{}, processed);
-        return processed.tag.value;
     }
 
     // A raw pattern (CS 2.3) that fits `width`: 0 to 2^w - 1, or a negative
@@ -868,6 +858,23 @@ private:
 };
 
 }  // namespace
+
+std::optional<TagValue> read_back_value(const CompiledPoint& point,
+                                        const RawValue& raw) {
+    // A STRING value's text would live in this function's own state,
+    // freed on return (#415).
+    if (point.rules.tag_type == tag::TagType::STRING) {
+        return std::nullopt;
+    }
+    PointState state;
+    init_point_state(state, point.rules.tag_type);
+    reset_point_state(state, point.rules.tag_type, 0);
+    ProcessedSample processed{};
+    process_sample(point.rules, state,
+                   RawSample{.outcome = Outcome::VALUE, .raw = raw}, {},
+                   SampleTimes{}, processed);
+    return processed.tag.value;
+}
 
 std::vector<OutputPlace> place_outputs(Reader& reader, conf::NodeId root,
                                        CompiledConfig& out) {
