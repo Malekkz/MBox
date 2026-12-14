@@ -249,7 +249,9 @@ std::string phase_text(const std::string& counts) {
     constexpr std::int64_t TICK_US = 1000;
     std::string text = "the owners' writes peak at " +
                        std::to_string(field(counts, "writes_peak_us")) +
-                       " us of each 1 ms tick;";
+                       " us of each 1 ms tick (CLOCK_REALTIME moved " +
+                       std::to_string(field(counts, "realtime_moved_us")) +
+                       " us during the run);";
     for (std::size_t i = 0; i < RT_READERS; ++i) {
         const std::string reader = std::to_string(i);
         // In range: the reader prints 0 to TICK_US - 1.

@@ -17,7 +17,7 @@
 // It prints "running" once every reader has done a cycle. On SIGTERM it
 // stops the readers, prints one line of counts and exits with code 0:
 //   reads= busy= torn= backwards= down= errors= cycles= overruns=
-//   longest_cycle_us= realtime= timeout_ms= writes_peak_us=
+//   longest_cycle_us= realtime= timeout_ms= writes_peak_us= realtime_moved_us=
 //   busy_<i>= wake_after_peak_us_<i>= (for each reader i)
 //
 // The phase figures explain the count of SCADA_E_BUSY (#336). scada-sim's
@@ -28,6 +28,10 @@
 // tick of CLOCK_REALTIME the owners write most, from the update times of a
 // sample of the values read; wake_after_peak_us_<i> is how long after the
 // peak, modulo 1 ms, reader i's cycles start, at the end of the run.
+// realtime_moved_us is how far CLOCK_REALTIME moved against CLOCK_MONOTONIC
+// during the run, at most over the readers: a step of time synchronisation
+// in the middle of a run shows there, and the phase figures of that run are
+// not to be trusted beyond it.
 // Exit code 1: an error; 2: wrong arguments.
 //
 // It cannot hang the machine. RLIMIT_RTTIME stops it, with SIGXCPU and
@@ -154,6 +158,10 @@ struct Counts {
     std::int64_t wake_phase_ns = 0;
     // CLOCK_REALTIME of the start of the reader's current cycle.
     std::int64_t cycle_start_realtime_ns = 0;
+    // The least and the greatest CLOCK_REALTIME minus CLOCK_MONOTONIC seen
+    // at a cycle start: how far time synchronisation moved the clock.
+    std::int64_t offset_min_ns = 0;
+    std::int64_t offset_max_ns = 0;
     // The update times of the first value of each batch read, modulo
     // TICK_NS, counted per microsecond.
     std::array<std::uint32_t, TICK_SLOTS> update_phase_us{};
@@ -246,14 +254,22 @@ void read_cycles(scada_ctx* ctx, std::span<const std::uint32_t> handles,
                  const std::atomic<bool>& stop, Counts& counts) {
     std::vector<std::uint64_t> last(handles.size(), 0);
     std::size_t next = first % handles.size();
-    // CLOCK_REALTIME minus CLOCK_MONOTONIC, for the phase of a cycle start
-    // against the update times the owners write, which are of
-    // CLOCK_REALTIME.
-    const std::int64_t realtime_offset_ns = realtime_ns() - monotonic_ns();
     std::int64_t cycle_start = monotonic_ns();
+    bool first_cycle = true;
     // Acquire: pairs with the release store of the main thread.
     while (!stop.load(std::memory_order_acquire) && cycle_start < end_ns) {
-        counts.cycle_start_realtime_ns = cycle_start + realtime_offset_ns;
+        // CLOCK_REALTIME minus CLOCK_MONOTONIC, for the phase of the cycle
+        // start against the update times the owners write, which are of
+        // CLOCK_REALTIME. Taken again at every cycle: time synchronisation
+        // slews CLOCK_REALTIME during a run (at 10 ppm, 6 ms in a 600 s
+        // run, far more than the phase figures resolve) or steps it.
+        const std::int64_t offset_ns = realtime_ns() - monotonic_ns();
+        counts.offset_min_ns =
+            first_cycle ? offset_ns : std::min(counts.offset_min_ns, offset_ns);
+        counts.offset_max_ns =
+            first_cycle ? offset_ns : std::max(counts.offset_max_ns, offset_ns);
+        first_cycle = false;
+        counts.cycle_start_realtime_ns = cycle_start + offset_ns;
         counts.wake_phase_ns =
             phase_of(counts.cycle_start_realtime_ns, TICK_NS);
         next = read_slice(ctx, handles, next, last, counts);
@@ -418,7 +434,13 @@ void print_counts(scada_ctx* ctx, std::span<const Counts> counts) {
               << " realtime=" << int{own.realtime}
               << " timeout_ms=" << own.heartbeat_timeout_ms;
     const std::int64_t peak_us = writes_peak_of(counts);
-    std::cout << " writes_peak_us=" << peak_us;
+    std::int64_t offset_moved_ns = 0;
+    for (const Counts& count : counts) {
+        offset_moved_ns = std::max(offset_moved_ns,
+                                   count.offset_max_ns - count.offset_min_ns);
+    }
+    std::cout << " writes_peak_us=" << peak_us
+              << " realtime_moved_us=" << offset_moved_ns / NS_PER_US;
     for (std::size_t i = 0; i < counts.size(); ++i) {
         const Counts& count = counts[i];
         std::cout << " busy_" << i << "=" << count.busy
