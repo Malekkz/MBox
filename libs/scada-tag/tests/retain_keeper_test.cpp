@@ -254,11 +254,51 @@ protected:
         return retain_;
     }
 
+    // How long `round` waits for the writer thread to finish the files a
+    // check gave it, over as many of its bounded waits as that takes (#434).
+    // A hang guard, not a performance target: a write is not expected to
+    // take seconds, but a loaded runner's disk can stall one for longer
+    // than the product's bound of RETAIN_WAIT_LIMIT (5 s), and the tests ask
+    // what was written, not how fast.
+    static constexpr std::chrono::seconds ROUND_HANG_GUARD{60};
+
     // One check at `now`, then the files the writer thread finished for it,
-    // as one report: the writes of a check are reported at once.
+    // as one report: the writes of a check are reported at once. It waits
+    // until the writer has finished them, also when a write takes longer
+    // than RETAIN_WAIT_LIMIT: a WRITER_BOUND problem of a wait that a later
+    // wait got past is left out. Only past ROUND_HANG_GUARD does the report
+    // keep it, and `retain_writer_bound_reached`.
     [[nodiscard]] CheckReport round(std::int64_t now) {
         CheckReport report = host().check(now);
-        const CheckReport written = host().wait_retained_written();
+        const auto guard = std::chrono::steady_clock::now() + ROUND_HANG_GUARD;
+        for (;;) {
+            CheckReport written = host().wait_retained_written();
+            if (!written.retain_writer_bound_reached ||
+                std::chrono::steady_clock::now() >= guard) {
+                add_written(report, written);
+                return report;
+            }
+            std::erase_if(
+                written.retain_problems, [](const RetainProblem& problem) {
+                    return problem.kind == RetainProblemKind::WRITER_BOUND;
+                });
+            written.retain_writer_bound_reached = false;
+            add_written(report, written);
+        }
+    }
+
+    // One check at `now` and one bounded wait for the writer, as the loop
+    // of scada-tagd makes them: a write longer than RETAIN_WAIT_LIMIT gives
+    // a report with `retain_writer_bound_reached` and a WRITER_BOUND
+    // problem.
+    [[nodiscard]] CheckReport round_with_one_wait(std::int64_t now) {
+        CheckReport report = host().check(now);
+        add_written(report, host().wait_retained_written());
+        return report;
+    }
+
+    // Adds to `report` what a wait for the writer reported.
+    static void add_written(CheckReport& report, const CheckReport& written) {
         report.retain_written.insert(report.retain_written.end(),
                                      written.retain_written.begin(),
                                      written.retain_written.end());
@@ -268,7 +308,9 @@ protected:
         report.retain_files_removed.insert(report.retain_files_removed.end(),
                                            written.retain_files_removed.begin(),
                                            written.retain_files_removed.end());
-        return report;
+        report.retain_writer_bound_reached =
+            report.retain_writer_bound_reached ||
+            written.retain_writer_bound_reached;
     }
 
     // Two rounds, at `now` and 1 ns later: a generation whose owners left is
@@ -3085,6 +3127,93 @@ private:
     bool held_ = false;       // guarded by mutex_
     std::atomic<std::int64_t> added_{0};
 };
+
+// Storage whose next file takes longer to create than the writer's bound of
+// RETAIN_WAIT_LIMIT, as on a runner whose disk stalls (#434).
+class StalledStorage final : public RetainFileOps {
+public:
+    int create(int dir_fd, const std::string& name,
+               std::unique_ptr<RetainWriteFile>& out) override {
+        if (stall_next_.exchange(false)) {
+            std::this_thread::sleep_for(STALL);
+        }
+        return system_retain_file_ops().create(dir_fd, name, out);
+    }
+    int rename(int dir_fd, const std::string& from,
+               const std::string& target) noexcept override {
+        return system_retain_file_ops().rename(dir_fd, from, target);
+    }
+    int sync_directory(int dir_fd) noexcept override {
+        return system_retain_file_ops().sync_directory(dir_fd);
+    }
+    int unlink(int dir_fd, const std::string& name) noexcept override {
+        return system_retain_file_ops().unlink(dir_fd, name);
+    }
+
+    void stall_next() { stall_next_ = true; }
+
+    static constexpr std::chrono::milliseconds STALL =
+        RETAIN_WAIT_LIMIT + std::chrono::milliseconds(500);
+
+private:
+    std::atomic<bool> stall_next_{false};
+};
+
+// A keeper on StalledStorage. The host, and its writer thread, end in
+// TearDown, before the storage they use: a test that fails while a write
+// is still stalled then fails, rather than leaving the thread on a storage
+// that is gone.
+class StalledKeeper : public Keeper {
+protected:
+    void TearDown() override {
+        drop_host();
+        Keeper::TearDown();
+    }
+
+    StalledStorage storage_;
+};
+
+// #434: a round waits until the writer has finished the files its check
+// gave it, also past RETAIN_WAIT_LIMIT, and its report has neither the
+// bound nor a WRITER_BOUND problem once the write is done.
+TEST_F(StalledKeeper, ARoundWaitsForAWriteSlowerThanTheWriterBound) {
+    start_host(retained_set(), &storage_);
+    const Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    write(*feeder, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
+    storage_.stall_next();
+    const CheckReport report = round(scada::monotonic_ns());
+    EXPECT_TRUE(has_file("io"));
+    EXPECT_EQ(value_in(file_of("io"), "plant.mode"), VALUE_5);
+    EXPECT_FALSE(report.retain_writer_bound_reached);
+    EXPECT_EQ(std::ranges::count(report.retain_problems,
+                                 RetainProblemKind::WRITER_BOUND,
+                                 &RetainProblem::kind),
+              0);
+    EXPECT_TRUE(std::ranges::any_of(
+        report.retain_written,
+        [](const RetainWrite& written) { return written.owner == "io"; }));
+}
+
+// #434: one check and one bounded wait, as scada-tagd makes them, report
+// a write that outlasts RETAIN_WAIT_LIMIT: the flag and the WRITER_BOUND
+// problem, before the file is there. A round used to drop the flag.
+TEST_F(StalledKeeper, ARoundWithOneWaitReportsTheWriterBound) {
+    start_host(retained_set(), &storage_);
+    const Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    write(*feeder, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
+    storage_.stall_next();
+    const CheckReport report = round_with_one_wait(scada::monotonic_ns());
+    EXPECT_TRUE(report.retain_writer_bound_reached);
+    EXPECT_EQ(std::ranges::count(report.retain_problems,
+                                 RetainProblemKind::WRITER_BOUND,
+                                 &RetainProblem::kind),
+              1);
+    EXPECT_FALSE(has_file("io"));
+    static_cast<void>(host().wait_retained_written());
+    EXPECT_TRUE(has_file("io"));
+}
 
 // F1 of the review of #111: at K = 1 (P = 400 ms) a write can still be in
 // flight when the next is handed over. Each is measured from its own change
