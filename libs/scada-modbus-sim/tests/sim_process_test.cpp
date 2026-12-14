@@ -747,7 +747,9 @@ TEST(SimRtuProcess, TheMasterIsNonBlockingCloseOnExecAndNoControllingTerminal) {
     EXPECT_NE(flags.value_or(0) & O_NONBLOCK, 0);
     EXPECT_NE(flags.value_or(0) & O_CLOEXEC, 0);
     // tty_nr, the 7th field of /proc/PID/stat (the 5th after the name in
-    // parentheses), is not the pty's other end.
+    // parentheses), is not the pty's other end. Linux never makes a pty
+    // master a controlling terminal, so this holds there even without
+    // O_NOCTTY; the master is opened with it for systems that would.
     std::ifstream stat_file("/proc/" + std::to_string(sim->child().pid()) +
                             "/stat");
     std::string stat_line;
