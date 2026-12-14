@@ -110,7 +110,7 @@ std::unique_ptr<driver::Transport> make_transport(
     const driver::CompiledChannel& channel, const driver::Clock& clock) {
     const auto* keys =
         dynamic_cast<const ModbusChannel*>(channel.protocol.get());
-    if (keys == nullptr || keys->type != ChannelType::TCP) {
+    if (keys == nullptr || keys->type == ChannelType::RTU) {
         return nullptr;
     }
     return std::make_unique<driver::TcpTransport>(

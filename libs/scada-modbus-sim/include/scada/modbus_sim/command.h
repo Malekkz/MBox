@@ -22,8 +22,8 @@
 // one of coil, discrete, input, holding. KIND is one of delay MS, silent,
 // exception CODE, broken, other_tid, other_unit, oversize, close,
 // max_quantity N, min_interval MS, and for writes ignore, clamp LOW HIGH,
-// apply_late MS, echo_address, echo_value; noise BYTES and split BYTES MS
-// in any framing (device.h, Fault).
+// apply_late MS, echo_address, echo_value; noise BYTES [VALUE] and split
+// BYTES MS in any framing (device.h, Fault).
 
 #include "scada/modbus_sim/device.h"
 

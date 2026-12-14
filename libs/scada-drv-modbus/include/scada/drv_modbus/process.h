@@ -48,11 +48,12 @@ struct ProcessOptions {
 // The usage text, for `--help` and for a malformed command line.
 [[nodiscard]] std::string_view usage() noexcept;
 
-// The transport of `channel`: a TCP connection to its `host` and `port`
-// (CS A.1), with the socket's user timeout of DI 7.3. Null for a channel
-// this build does not run (`rtu`, `rtu_over_tcp` until #106), which the
-// framework never asks for since the compile disables it (D-244). The clock
-// must outlive the transport.
+// The transport of `channel`: for `tcp` and `rtu_over_tcp`, a TCP
+// connection to its `host` and `port` (CS A.1), with the socket's user
+// timeout of DI 7.3; the framing is the channel's transport kind. Null for
+// a channel this build does not run (`rtu` until #106), which the framework
+// never asks for since the compile disables it (D-244). The clock must
+// outlive the transport.
 [[nodiscard]] std::unique_ptr<driver::Transport> make_transport(
     const driver::CompiledChannel& channel, const driver::Clock& clock);
 

@@ -219,8 +219,12 @@ enum class DeviceEvent : std::uint8_t {
     // A write's answer echoed another address, value or quantity than the
     // request's (DI 0.20, D-285); `echo` holds the last one's fields.
     ECHO_MISMATCH,
+    // A whole frame that answers no request of the device was dropped
+    // (STALE, 7.2; DI 0.26): `expected_unit` and `received_unit` hold the
+    // last one's.
+    STALE_FRAME,
 };
-inline constexpr std::size_t DEVICE_EVENTS = 10;
+inline constexpr std::size_t DEVICE_EVENTS = 11;
 
 // An event of the channel's connection, for the log (11.3; D-149).
 enum class ChannelEvent : std::uint8_t {
@@ -270,6 +274,10 @@ struct EventRecord {
     std::size_t length = 0;
     // ECHO_MISMATCH: what the write sent and what its answer echoed.
     WriteEcho echo{};
+    // STALE_FRAME: the unit id of the request waited for, and that of the
+    // frame dropped when the protocol gave one (FrameState).
+    std::uint32_t expected_unit = 0;
+    std::optional<std::uint32_t> received_unit = std::nullopt;
     // The fields above (from `time_ns` on) hold an event's details. False
     // when none could be read: the record then gives only the count, and
     // the log leaves REASON, CHECK and VALUE out (PR 177 S4).
@@ -706,10 +714,12 @@ private:
     void next_connect_after_backoff(std::int64_t now_ns) noexcept;
     End attempt(const Choice& choice, DecodeResult& decoded) noexcept;
     // `cap_ns`: no deadline of the wait is later (a write's expiry, 8.7).
-    End wait_answer(const Request& request, const Attempt& sent,
-                    std::size_t request_bytes, std::size_t expected_max,
-                    std::int64_t timeout_ns, std::size_t& have,
-                    std::size_t& frame_bytes,
+    // `device`: the device the request is for, named by a stale frame's
+    // record.
+    End wait_answer(std::uint32_t device, const Request& request,
+                    const Attempt& sent, std::size_t request_bytes,
+                    std::size_t expected_max, std::int64_t timeout_ns,
+                    std::size_t& have, std::size_t& frame_bytes,
                     std::int64_t cap_ns = NEVER) noexcept;
     void exchange(const Choice& choice) noexcept;
     void answered(const Choice& choice, const DecodeResult& decoded) noexcept;
@@ -775,8 +785,9 @@ private:
     // for their turn when its verdict falls due (J2); returns the next such
     // time, or NEVER.
     SCADA_RT std::int64_t check_verdicts(std::int64_t now_ns) noexcept;
-    SCADA_RT Scan scan(const Request& request, const Attempt& sent,
-                       std::size_t& have, std::size_t& frame_bytes) noexcept;
+    SCADA_RT Scan scan(std::uint32_t device, const Request& request,
+                       const Attempt& sent, std::size_t& have,
+                       std::size_t& frame_bytes) noexcept;
     SCADA_RT void deliver(const Choice& choice,
                           std::span<const DeliveredSample> samples) noexcept;
     SCADA_RT void process(std::uint32_t device,
@@ -849,6 +860,11 @@ private:
                                   bool keep_not_init) noexcept;
     // Keeps the round's identity text as the device's (on a verdict).
     SCADA_RT void keep_identity_text(std::uint32_t device) noexcept;
+    // Counts a STALE_FRAME of `device`: a frame of `received` dropped while
+    // its request to `expected` waited.
+    SCADA_RT void note_stale_frame(
+        std::uint32_t device, std::uint32_t expected,
+        std::optional<std::uint32_t> received) noexcept;
     // Counts an ECHO_MISMATCH of `device`, with `echo` as its details.
     SCADA_RT void note_echo_mismatch(std::uint32_t device,
                                      const WriteEcho& echo) noexcept;

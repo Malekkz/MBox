@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -256,6 +257,8 @@ TEST(RtuFrameState, AnotherUnitsFrameIsStaleOnlyWithItsCrcAtItsLength) {
     const FrameState stale = rtu_frame_state(expected, other);
     EXPECT_EQ(stale.kind, Kind::STALE);
     EXPECT_EQ(stale.length, 7U);
+    // Its unit, for the `driver-stale-frame` record (DI 0.26).
+    EXPECT_EQ(stale.received_unit, std::optional<std::uint32_t>{0x12});
     // With its CRC wrong it is noise.
     std::vector<std::byte> damaged = other;
     damaged[6] ^= std::byte{0x01};
@@ -269,6 +272,7 @@ TEST(RtuFrameState, AnotherUnitsExceptionAndEchoAreStaleAtTheirFixedLengths) {
     const FrameState state = rtu_frame_state(expected, exception);
     EXPECT_EQ(state.kind, Kind::STALE);
     EXPECT_EQ(state.length, 5U);
+    EXPECT_EQ(state.received_unit, std::optional<std::uint32_t>{0x12});
     const std::vector<std::byte> echo =
         with_crc(bytes({0x12, 0x06, 0x00, 0x01, 0x00, 0x03}));
     EXPECT_EQ(rtu_frame_state(expected, echo).kind, Kind::STALE);

@@ -263,6 +263,17 @@ TEST(SimRtuWire, NoiseComesBeforeTheAnswerInEitherFraming) {
     EXPECT_EQ(tcp[2 + 6], std::byte{0x01});  // the unit id after the noise
 }
 
+// `noise BYTES VALUE` writes VALUE: the requested unit's id before its
+// answer reads as that unit with a wrong function (#106, r-3b).
+TEST(SimRtuWire, NoiseOfAGivenByteWritesThatByte) {
+    Device device = device_with_values();
+    Fault noise = fault_of(Fault::Kind::NOISE, 1);
+    noise.noise_byte = 0x01;
+    device.add_fault(noise);
+    EXPECT_EQ(rtu_wire(device), bytes({0x01, 0x01, 0x03, 0x04, 0x12, 0x34, 0x56,
+                                       0x78, 0x81, 0x07}));
+}
+
 TEST(SimRtuWire, ASplitFaultSetsThePiecesAndLeavesTheFrame) {
     Device device = device_with_values();
     Fault split = fault_of(Fault::Kind::SPLIT, 20);
@@ -289,6 +300,12 @@ TEST(SimRtuCommand, NoiseAndSplitParse) {
     EXPECT_EQ(noise.fault.kind, Fault::Kind::NOISE);
     EXPECT_EQ(noise.fault.value, 4U);
     EXPECT_EQ(noise.fault.times, 2U);
+    EXPECT_EQ(noise.fault.noise_byte, 0U);
+    const DeviceCommand valued =
+        device_command("fault bus 1 noise 1 7 function 3");
+    EXPECT_EQ(valued.fault.value, 1U);
+    EXPECT_EQ(valued.fault.noise_byte, 7U);
+    EXPECT_EQ(valued.fault.function, 3U);
     const DeviceCommand split = device_command("fault bus 1 split 3 20");
     EXPECT_EQ(split.fault.kind, Fault::Kind::SPLIT);
     EXPECT_EQ(split.fault.piece, 3U);
@@ -297,7 +314,8 @@ TEST(SimRtuCommand, NoiseAndSplitParse) {
 
 TEST(SimRtuCommand, NoiseOrSplitOfTheWrongShapeSaysWhy) {
     for (const std::string_view line :
-         {"fault bus 1 noise", "fault bus 1 noise 257", "fault bus 1 split 3",
+         {"fault bus 1 noise", "fault bus 1 noise 257",
+          "fault bus 1 noise 1 256", "fault bus 1 split 3",
           "fault bus 1 split 0 20", "fault bus 1 split 257 20",
           "fault bus 1 split 3 60001"}) {
         const Command parsed = parse_command(line);

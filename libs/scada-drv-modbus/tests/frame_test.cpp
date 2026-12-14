@@ -220,6 +220,8 @@ TEST(Frame, AnotherTransactionIdIsStaleOnceWhole) {
     const FrameState state = tcp_frame_state(expected, frame);
     EXPECT_EQ(state.kind, Kind::STALE);
     EXPECT_EQ(state.length, frame.size());
+    // No unit for the record (DI 0.26): a TCP frame's unit names no device.
+    EXPECT_FALSE(state.received_unit.has_value());
     EXPECT_EQ(parse_read_answer(expected, frame).kind,
               ReadAnswer::Kind::BROKEN);
 }

@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace scada::conf {
@@ -45,13 +46,19 @@ struct FrameState {
         NEED_MORE,  // incomplete; `need` more bytes at least (1 if unknown)
         COMPLETE,   // a whole answer of `length` bytes for this request
         STALE,      // a whole frame of `length` bytes answering an earlier
-                    // request (an older transaction id): discard, keep waiting
+                    // request (an older transaction id), or another unit:
+                    // discard, keep waiting
         BROKEN      // not a valid answer: the framework discards input (7.1),
                     // and on `tcp` closes the connection (7.3)
     };
     Kind kind = Kind::NEED_MORE;
     std::size_t need = 1;
     std::size_t length = 0;
+    // STALE: the unit id the dropped frame carries, when the frame tells
+    // it (a serial line's, or a gateway's, frame of another unit); none
+    // when it does not (a TCP answer of an older transaction). For the
+    // `driver-stale-frame` record (11.3; DI 0.26).
+    std::optional<std::uint32_t> received_unit = std::nullopt;
 };
 
 // What decode returns. For a read, the per-point outcomes of 5.2 go to the

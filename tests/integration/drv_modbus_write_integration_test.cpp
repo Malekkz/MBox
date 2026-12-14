@@ -79,17 +79,18 @@ struct Keys {
     std::vector<std::string> bool_tags{};
 };
 
-// Channel c1 at `port`, reconnecting within 100 to 400 ms: devices d1
+// Channel c1 of `type` at `port`, reconnecting within 100 to 400 ms: devices d1
 // (unit 1) and d2 (unit 2), each with p (holding 1) and level (holding 2,
 // written), d2 with an identity check of holding 100, and the direct
 // setpoints out1 on d1.level and out2 on d2.level; `keys` added.
-std::string two_outputs(std::uint16_t port, const Keys& keys) {
+std::string two_outputs(std::uint16_t port, const Keys& keys,
+                        std::string_view type) {
     std::string text =
         "channels:\n"
         "  - protocol: modbus\n"
         "    file: drivers/modbus/c1.yaml\n"
-        "    channel: { name: c1, type: tcp, host: 127.0.0.1, port: " +
-        std::to_string(port) +
+        "    channel: { name: c1, type: " +
+        std::string(type) + ", host: 127.0.0.1, port: " + std::to_string(port) +
         ", reconnect: { min: 100ms, max: 400ms } }\n"
         "    devices:\n";
     for (const std::string unit : {"1", "2"}) {
@@ -279,7 +280,7 @@ protected:
         }
         Keys keys = more;
         keys.device = device_keys;
-        tree_ = two_outputs(ports.front(), keys);
+        tree_ = two_outputs(ports.front(), keys, channel_type());
         activate(tree_, {"cmd"});
         requester_ = attached_requester();
         if (requester_ == nullptr) {
@@ -689,6 +690,15 @@ protected:
     ::testing::AssertionResult logged(std::string_view record) {
         return driver_logs(record);
     }
+
+    // The bodies of EachWriteFunctionIsWrittenOnTheWire and
+    // ACoilOfADeviceWithoutFunction5IsWrittenWithFunction15, in the
+    // channel_type()'s framing (#106, r-3b: the round trip of each write
+    // function), defined below with the helpers they use.
+    void writes_each_function();
+    void writes_coil_5_on_then_off(std::uint64_t& answered);
+    void writes_the_wide_setpoint(std::uint64_t& answered);
+    void writes_a_coil_with_function_15();
 };
 
 // The simulator's read requests (function 3) of unit 1 that cover holding
@@ -1147,14 +1157,23 @@ constexpr std::string_view COIL_AND_WIDE_MAP =
 // value but 0xFF00 and 0x0000 with 03); a 32-bit setpoint is function 16
 // of two registers, and reads the value written. (Function 6 is every
 // other write test's.)
-TEST_F(ModbusCommands, EachWriteFunctionIsWrittenOnTheWire) {
-    constexpr std::int64_t WIDE = 100'000;
+void ModbusCommands::writes_each_function() {
     ASSERT_TRUE(start_writing({}, {.map = COIL_AND_WIDE_MAP,
                                    .points = COIL_AND_WIDE_POINTS,
                                    .outputs = COIL_AND_WIDE_OUTPUTS,
                                    .tags = {"d1.w32"},
                                    .bool_tags = {"d1.c"}}));
     std::uint64_t answered = 0;
+    writes_coil_5_on_then_off(answered);
+    if (HasFatalFailure()) {
+        return;
+    }
+    writes_the_wide_setpoint(answered);
+}
+
+// Split from writes_each_function to keep each part readable: the coil
+// part, function 5 on then off.
+void ModbusCommands::writes_coil_5_on_then_off(std::uint64_t& answered) {
     ASSERT_TRUE(answered_ok(
         post_as("d1.c", SCADA_OP_DIRECT, 1, {.type = SCADA_TYPE_BOOL}),
         answered));
@@ -1165,6 +1184,12 @@ TEST_F(ModbusCommands, EachWriteFunctionIsWrittenOnTheWire) {
         post_as("d1.c", SCADA_OP_DIRECT, 0, {.type = SCADA_TYPE_BOOL}),
         answered));
     EXPECT_TRUE(reads("d1.c", 0));
+}
+
+// The setpoint part, function 16 of two registers, then the three writes
+// on the wire.
+void ModbusCommands::writes_the_wide_setpoint(std::uint64_t& answered) {
+    constexpr std::int64_t WIDE = 100'000;
     ASSERT_TRUE(answered_ok(post("d1.w32", SCADA_OP_DIRECT, WIDE), answered));
     EXPECT_TRUE(reads("d1.w32", WIDE));
     EXPECT_TRUE(stops());
@@ -1174,9 +1199,13 @@ TEST_F(ModbusCommands, EachWriteFunctionIsWrittenOnTheWire) {
     EXPECT_TRUE(one_write({seen[2]}, WRITE_REGISTERS, 10, 2)) << sim_out();
 }
 
+TEST_F(ModbusCommands, EachWriteFunctionIsWrittenOnTheWire) {
+    writes_each_function();
+}
+
 // Function 15 (annex A.1): d1 lists no function 5, so its single command
 // on coil 5 is function 15 of one coil, and the coil reads on.
-TEST_F(ModbusCommands, ACoilOfADeviceWithoutFunction5IsWrittenWithFunction15) {
+void ModbusCommands::writes_a_coil_with_function_15() {
     ASSERT_TRUE(
         start_writing({}, {.d1 = "        functions: [1, 3, 6, 15, 16]\n",
                            .map = COIL_AND_WIDE_MAP,
@@ -1192,6 +1221,10 @@ TEST_F(ModbusCommands, ACoilOfADeviceWithoutFunction5IsWrittenWithFunction15) {
     EXPECT_TRUE(stops());
     EXPECT_TRUE(one_write(writes_to_unit_1(sim_out()), WRITE_COILS, 5, 1))
         << sim_out();
+}
+
+TEST_F(ModbusCommands, ACoilOfADeviceWithoutFunction5IsWrittenWithFunction15) {
+    writes_a_coil_with_function_15();
 }
 
 // Test 4 and acceptance of #105 for writes (annex A, DI 8.8): each
@@ -1256,10 +1289,14 @@ TEST_F(ModbusCommands, WritesToADeviceAreSpacedByItsWriteInterval) {
 // The transaction id (annex A): the simulator answers d1's write with
 // another transaction id. The answer is not taken for the write's: the
 // DIRECT is TIMEOUT NO_RESPONSE, never OK, and the write was sent once.
+// The dropped frame is logged (11.3; DI 0.26, D-288) without
+// RECEIVED_UNIT: a TCP frame's unit does not tell whose it is.
 TEST_F(ModbusCommands, AWriteAnswerWithAnotherTransactionIdIsNotTaken) {
     ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
     ASSERT_EQ(sim("fault gw 1 other_tid function 6"), "ok");
     EXPECT_TRUE(no_response(post("d1.level", SCADA_OP_DIRECT, WRITTEN)));
+    EXPECT_TRUE(driver_logs(R"(MESSAGE_ID="driver-stale-frame" CHANNEL="c1" )"
+                            R"(DEVICE="d1" EXPECTED_UNIT="1" COUNT=")"));
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }
@@ -1434,6 +1471,80 @@ TEST_F(ModbusCommands, ASelectionOfTheOldGenerationCannotBeOperated) {
     EXPECT_TRUE(not_selected_in(*again, selection));
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 0U) << sim_out();
+}
+
+// --- rtu_over_tcp (#106, slice r-3b) ---------------------------------------
+
+class ModbusRtuOverTcpWrites : public ModbusWrites {
+protected:
+    ModbusRtuOverTcpWrites() { use_rtu_over_tcp(); }
+};
+
+// DI 7.3 and 8.9 on `rtu_over_tcp`: the gateway never answers d1's write.
+// The DIRECT is TIMEOUT NO_RESPONSE, the connection is closed abortively
+// for the write time-out, as on `tcp`, d1 is read again on a new
+// connection, and the write was sent once: a write is never retried.
+TEST_F(ModbusRtuOverTcpWrites, AWriteTimeOutIsNoResponseClosesAndIsNotResent) {
+    ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
+    ASSERT_EQ(sim("fault gw 1 silent function 6"), "ok");
+    EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
+    EXPECT_TRUE(closed_for("write time-out"));
+    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 2));
+    EXPECT_TRUE(reads("d1.p", SIM_VALUE));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+}
+
+// Acceptance item 2 for a write: an answer with a wrong CRC is TIMEOUT
+// NO_RESPONSE too (the driver cannot tell whether the write was applied),
+// and is never sent again.
+TEST_F(ModbusRtuOverTcpWrites, ABadCrcOnAWriteAnswerIsNoResponseAndNotResent) {
+    ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
+    ASSERT_EQ(sim("fault gw 1 broken function 6"), "ok");
+    EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+}
+
+// Test 42, the late answer of an abandoned write, as `rtu_over_tcp` meets
+// it: d1's first write is answered 1 s late, after its 500 ms time-out. It
+// is TIMEOUT NO_RESPONSE, and the time-out closes the connection, as on
+// `tcp`, so the late answer meets a closed socket and is never read. The
+// next write goes on a new connection and is answered OK by its own answer,
+// and each write reached the device once. That a late write answer read on
+// a kept line is not taken for the next write's is the unit test
+// `RtuFrameState.AWritesAnswerIsItsEightByteEchoAndChecked`.
+TEST_F(ModbusRtuOverTcpWrites,
+       AWriteAnsweredLateIsNoResponseAndTheNextIsAnsweredOnANewConnection) {
+    ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
+    ASSERT_EQ(sim("fault gw 1 delay 1000 function 6 times 1"), "ok");
+    EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
+    EXPECT_TRUE(closed_for("write time-out"));
+    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 2));
+    std::uint64_t answered = 0;
+    EXPECT_TRUE(answered_ok(direct("d1.level", QUEUED), answered));
+    EXPECT_TRUE(reads("d1.p", SIM_VALUE));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 2U) << sim_out();
+    EXPECT_EQ(sim("writes gw 1 holding 2"), "writes 2");
+}
+
+class ModbusRtuOverTcpCommands : public ModbusCommands {
+protected:
+    ModbusRtuOverTcpCommands() { use_rtu_over_tcp(); }
+};
+
+// The round trip of each write function over `rtu_over_tcp` (#106, r-3b):
+// the driver's RTU request, the simulator's parse and echo, the driver's
+// check of the echo. Functions 5 and 16 here, 15 below, and 6 in every
+// test of ModbusRtuOverTcpWrites.
+TEST_F(ModbusRtuOverTcpCommands, EachWriteFunctionIsWrittenOnTheWire) {
+    writes_each_function();
+}
+
+TEST_F(ModbusRtuOverTcpCommands,
+       ACoilOfADeviceWithoutFunction5IsWrittenWithFunction15) {
+    writes_a_coil_with_function_15();
 }
 
 }  // namespace

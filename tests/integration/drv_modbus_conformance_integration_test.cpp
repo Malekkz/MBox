@@ -78,16 +78,16 @@ std::string device(std::string_view name, int unit, std::string_view keys,
     return text;
 }
 
-// The tcp channel c1 at `port`, reconnecting within 100 to 400 ms, with
-// `devices` (device() texts).
-std::string tree(std::uint16_t port,
-                 std::initializer_list<std::string> devices) {
+// The channel c1 of `type` at `port`, reconnecting within 100 to 400 ms,
+// with `devices` (device() texts).
+std::string tree(std::uint16_t port, std::initializer_list<std::string> devices,
+                 std::string_view type = "tcp") {
     std::string text =
         "channels:\n"
         "  - protocol: modbus\n"
         "    file: drivers/modbus/c1.yaml\n"
-        "    channel: { name: c1, type: tcp, host: 127.0.0.1, port: " +
-        std::to_string(port) +
+        "    channel: { name: c1, type: " +
+        std::string(type) + ", host: 127.0.0.1, port: " + std::to_string(port) +
         ", reconnect: { min: 100ms, max: 400ms } }\n"
         "    devices:\n";
     for (const std::string& one : devices) {
@@ -335,9 +335,42 @@ protected:
         return step ? reaches("sys.dev.d2.state", RUNNING) : step;
     }
 
+    // Functions 1 to 4 read their tables: a coil, a discrete input, a
+    // holding and an input register of one device, each GOOD with the
+    // simulator's value and each read by its own function, in the
+    // channel_type()'s framing.
+    void reads_each_table() {
+        constexpr std::int64_t INPUT_VALUE = 1234;
+        ASSERT_TRUE(run(
+            [this](std::uint16_t port) {
+                return tree(
+                    port,
+                    {device(
+                        "d1", 1, "",
+                        {point("c", "coil", 5), point("d", "discrete", 6),
+                         point("p", "holding", 1), point("i", "input", 7)})},
+                    channel_type());
+            },
+            "set gw 1 coil 5 1\nset gw 1 discrete 6 1\nset gw 1 input 7 1234\n",
+            {"d1.p", "d1.i"}, {"d1.c", "d1.d"}));
+        EXPECT_TRUE(all_good({{"d1.p", SIM_VALUE},
+                              {"d1.i", INPUT_VALUE},
+                              {"d1.c", 1},
+                              {"d1.d", 1}}));
+        EXPECT_TRUE(stops());
+        EXPECT_EQ(functions_of(sim_out(), 1), (std::vector<int>{1, 2, 3, 4}))
+            << sim_out();
+    }
+
     // Stops the driver: a clean exit.
     ::testing::AssertionResult stops() {
         return driver_.has_value() ? stops_cleanly(*driver_)
+                                   : ::testing::AssertionFailure();
+    }
+
+    // The driver logged `record`.
+    ::testing::AssertionResult driver_logs(std::string_view record) {
+        return driver_.has_value() ? logs(*driver_, record)
                                    : ::testing::AssertionFailure();
     }
 
@@ -361,24 +394,7 @@ private:
 // and an input register of one device, each GOOD with the simulator's value
 // and each read by its own function (DI annex A, issue #105).
 TEST_F(ModbusConformance, EachReadFunctionReadsItsTable) {
-    constexpr std::int64_t INPUT_VALUE = 1234;
-    ASSERT_TRUE(run(
-        [](std::uint16_t port) {
-            return tree(
-                port,
-                {device("d1", 1, "",
-                        {point("c", "coil", 5), point("d", "discrete", 6),
-                         point("p", "holding", 1), point("i", "input", 7)})});
-        },
-        "set gw 1 coil 5 1\nset gw 1 discrete 6 1\nset gw 1 input 7 1234\n",
-        {"d1.p", "d1.i"}, {"d1.c", "d1.d"}));
-    EXPECT_TRUE(all_good({{"d1.p", SIM_VALUE},
-                          {"d1.i", INPUT_VALUE},
-                          {"d1.c", 1},
-                          {"d1.d", 1}}));
-    EXPECT_TRUE(stops());
-    EXPECT_EQ(functions_of(sim_out(), 1), (std::vector<int>{1, 2, 3, 4}))
-        << sim_out();
+    reads_each_table();
 }
 
 // --- Exception codes of a read (DI annex A) ---------------------------------
@@ -1493,6 +1509,197 @@ TEST_F(ModbusConformance, AReadNowProbesADemotedDeviceOnceIn10Seconds) {
         ended(post_and_answer(*requester, request_of(requester->handle("d1.se"),
                                                      SCADA_OP_READ_NOW, 0)),
               SCADA_RESULT_REJECTED, NOT_SUPPORTED_REASON));
+    EXPECT_TRUE(stops());
+}
+
+// --- rtu_over_tcp (#106, slice r-3b) ---------------------------------------
+
+// The connections the simulator saw closed, by either side.
+std::size_t closes(const std::string& out) {
+    std::istringstream lines(out);
+    std::string line;
+    std::size_t count = 0;
+    while (std::getline(lines, line)) {
+        if (line.starts_with("closed ")) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// The keys of a device that fails slowly enough to count its requests: a
+// 200 ms time-out, one retry, demoted after 2 failures and probed only
+// after 30 s.
+constexpr std::string_view RETRIES_ONCE =
+    "        timeout: 200ms\n"
+    "        retries: 1\n"
+    "        demote_after: 2\n"
+    "        backoff: 30s\n";
+
+// d1 (unit 1) and d2 (unit 2) behind an RTU-over-TCP gateway, each with
+// the keys `keys`.
+std::string two_units_over_rtu(std::uint16_t port, std::string_view keys) {
+    return tree(port,
+                {device("d1", 1, keys, {point("p", "holding", 1)}),
+                 device("d2", 2, keys, {point("p", "holding", 1)})},
+                "rtu_over_tcp");
+}
+
+class ModbusRtuOverTcp : public ModbusConformance {
+protected:
+    ModbusRtuOverTcp() { use_rtu_over_tcp(); }
+
+    // After the control command `fault` on unit 2's answers, d2 is
+    // retried within `retries` and demoted COMM_FAIL: at least 4 requests
+    // to unit 2 from the fault to its demotion (2 failures of 1 + 1
+    // retry), the probe being 30 s away. d1 stays GOOD, and the one
+    // connection is never closed.
+    ::testing::AssertionResult retried_then_comm_fail(
+        const std::string& fault) {
+        const std::size_t before = unit_requests(sim_out(), 2);
+        if (const std::string reply = sim(fault); reply != "ok") {
+            return ::testing::AssertionFailure() << fault << ": " << reply;
+        }
+        ::testing::AssertionResult step = reaches("sys.dev.d2.state", DEMOTED);
+        const std::size_t sent = unit_requests(sim_out(), 2) - before;
+        if (step) {
+            step = failed_keeping("d2.p", UNIT_2_VALUE);
+        }
+        if (step) {
+            step = good("d1.p", SIM_VALUE);
+        }
+        if (step && sent < 4U) {
+            step = ::testing::AssertionFailure()
+                   << sent << " requests to unit 2 before its demotion";
+        }
+        if (step && closes(sim_out()) != 0U) {
+            step = ::testing::AssertionFailure() << "a connection closed";
+        }
+        return step ? reaches("sys.drv.c1.connects", 1) : step << sim_out();
+    }
+};
+
+// Both units read GOOD through the gateway, in RTU framing on one TCP
+// connection: the simulator's listener parses nothing else.
+TEST_F(ModbusRtuOverTcp, TwoUnitsReadThroughTheGatewayInRtuFraming) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        return two_units_over_rtu(port, FAILS_FAST);
+    }));
+    EXPECT_TRUE(all_good({{"d1.p", SIM_VALUE}, {"d2.p", UNIT_2_VALUE}}));
+    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
+    EXPECT_EQ(closes(sim_out()), 0U) << sim_out();
+    EXPECT_TRUE(stops());
+}
+
+// Acceptance item 2 (DI 7.1, annex A "Timeout, broken frame"): an answer
+// with a wrong CRC is a broken answer. It is retried within `retries`,
+// then the request fails: COMM_FAIL, counted toward demotion. Unlike on
+// `tcp`, the connection stays open: RTU frames have a boundary to return
+// to.
+TEST_F(ModbusRtuOverTcp, ABadCrcIsRetriedThenCommFailWithoutAClose) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        return two_units_over_rtu(port, RETRIES_ONCE);
+    }));
+    EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
+    EXPECT_TRUE(retried_then_comm_fail("fault gw 2 broken"));
+    EXPECT_TRUE(stops());
+}
+
+// The same for a noise byte before the answer: the frame that follows is
+// no answer of unit 2's.
+TEST_F(ModbusRtuOverTcp, ANoiseByteIsRetriedThenCommFailWithoutAClose) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        return two_units_over_rtu(port, RETRIES_ONCE);
+    }));
+    EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
+    EXPECT_TRUE(retried_then_comm_fail("fault gw 2 noise 1"));
+    EXPECT_TRUE(stops());
+}
+
+// The round trip of each read function (#106, r-3b): the driver's RTU
+// request, the simulator's parse and answer, the driver's decode, for
+// functions 1 to 4.
+TEST_F(ModbusRtuOverTcp, EachReadFunctionReadsItsTable) {
+    reads_each_table();
+}
+
+// A noise byte of unit 2's own id: the line reads unit 2 with a wrong
+// function (annex A, "wrong function" for the request's unit), a broken
+// answer, retried and then COMM_FAIL in the same way. The rest of the line
+// fails its CRC as well, so which check broke it is the unit test's
+// (RtuFrameState.AnotherFunctionFromTheUnitIsBrokenAtItsSecondByte).
+TEST_F(ModbusRtuOverTcp, TheRequestedUnitWithAWrongFunctionIsABrokenAnswer) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        return two_units_over_rtu(port, RETRIES_ONCE);
+    }));
+    EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
+    EXPECT_TRUE(retried_then_comm_fail("fault gw 2 noise 1 2"));
+    EXPECT_TRUE(stops());
+}
+
+// A time-out is the same: retried, then COMM_FAIL and demoted.
+TEST_F(ModbusRtuOverTcp, ATimeOutIsRetriedThenCommFailWithoutAClose) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        return two_units_over_rtu(port, RETRIES_ONCE);
+    }));
+    EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
+    EXPECT_TRUE(retried_then_comm_fail("fault gw 2 silent"));
+    EXPECT_TRUE(stops());
+}
+
+// Test 42, the read time-out (DI 7.3): with the whole gateway silent, both
+// units time out far past the run that closes a `tcp` connection (3), yet
+// the connection is kept. Once the gateway answers again both read GOOD on
+// it.
+TEST_F(ModbusRtuOverTcp, ReadTimeOutsNeverCloseTheConnection) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        return two_units_over_rtu(port, FAILS_FAST);
+    }));
+    EXPECT_TRUE(all_good({{"d1.p", SIM_VALUE}, {"d2.p", UNIT_2_VALUE}}));
+    const std::size_t before =
+        unit_requests(sim_out(), 1) + unit_requests(sim_out(), 2);
+    ASSERT_EQ(sim("listener gw silent"), "ok");
+    EXPECT_TRUE(failed_keeping("d1.p", SIM_VALUE));
+    EXPECT_TRUE(failed_keeping("d2.p", UNIT_2_VALUE));
+    // Six unanswered requests, twice the default `lost_after_timeouts`.
+    EXPECT_TRUE(sim_says([before](std::string_view out) {
+        const std::string text(out);
+        return unit_requests(text, 1) + unit_requests(text, 2) >= before + 6;
+    })) << sim_out();
+    ASSERT_EQ(sim("listener gw answer"), "ok");
+    EXPECT_TRUE(all_good({{"d1.p", SIM_VALUE}, {"d2.p", UNIT_2_VALUE}}));
+    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
+    EXPECT_EQ(closes(sim_out()), 0U) << sim_out();
+    EXPECT_TRUE(stops());
+}
+
+// Test 42, another unit's answer (DI 7.3): every answer to unit 1 names
+// unit 2. It is dropped, not taken for d1's and not a broken answer: d1
+// times out and goes COMM_FAIL. It counts against no unit: d2 stays
+// RUNNING and GOOD with no error and no time-out, and the connection is
+// kept.
+TEST_F(ModbusRtuOverTcp, AnAnswerOfAnotherUnitIsDroppedAndCountsAgainstNone) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        return two_units_over_rtu(port, FAILS_FAST);
+    }));
+    EXPECT_TRUE(all_good({{"d1.p", SIM_VALUE}, {"d2.p", UNIT_2_VALUE}}));
+    ASSERT_EQ(sim("fault gw 1 other_unit"), "ok");
+    EXPECT_TRUE(failed_keeping("d1.p", SIM_VALUE));
+    EXPECT_TRUE(reaches("sys.dev.d1.state", DEMOTED));
+    // The WARNING of 11.3 (DI 0.26, D-288): d1's, the unit it waited for
+    // and the one the frame carried.
+    EXPECT_TRUE(driver_logs(R"(MESSAGE_ID="driver-stale-frame" CHANNEL="c1" )"
+                            R"(DEVICE="d1" EXPECTED_UNIT="1" )"
+                            R"(RECEIVED_UNIT="2" COUNT=")"));
+    // d2's counts once the drops have happened: after the record, and after
+    // d1's second time-out, which waited through d2's turns.
+    EXPECT_TRUE(counts("sys.dev.d1.timeouts", 2));
+    EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
+    EXPECT_TRUE(reaches("sys.dev.d2.state", RUNNING));
+    EXPECT_TRUE(reaches("sys.dev.d2.errors", 0));
+    EXPECT_TRUE(reaches("sys.dev.d2.timeouts", 0));
+    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
+    EXPECT_EQ(closes(sim_out()), 0U) << sim_out();
     EXPECT_TRUE(stops());
 }
 
