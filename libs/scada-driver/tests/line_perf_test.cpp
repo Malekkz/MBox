@@ -751,7 +751,17 @@ TEST(LinePerf, AnOrderToAFailingUnitOnABusyLine) {
 // R-15), by the simulated clock. With `dead_fifth`, every fifth unit never
 // answers, so its requests are failing (6.2 step 3b, D-283) when the
 // others fall silent. -1 when no loss comes within 30 min.
-std::int64_t silent_connection(std::uint8_t units, bool dead_fifth) {
+struct Silence {
+    std::int64_t lost_ns = -1;  // the silence to the loss; -1 if none
+    // The silence to COMM_FAIL of the units that answered until then:
+    // the first, the median and the last of them; -1 if one never was.
+    std::int64_t first_bad_ns = -1;
+    std::int64_t median_bad_ns = -1;
+    std::int64_t last_bad_ns = -1;
+    std::int64_t attempt_ns = 0;  // the line time of one attempt, on average
+};
+
+Silence silent_connection(std::uint8_t units, bool dead_fifth) {
     std::vector<DeviceSpec> specs;
     for (std::uint8_t unit = 1; unit <= units; ++unit) {
         specs.push_back({.name = "d" + std::to_string(unit),
@@ -765,19 +775,57 @@ std::int64_t silent_connection(std::uint8_t units, bool dead_fifth) {
         line.bus.fault(unit, Fault::SILENT);
     }
     constexpr std::int64_t SILENCE = 80 * SECOND;
+    const auto bad = [&line](std::uint8_t unit) {
+        return line.tags.has_flag(static_cast<std::uint32_t>(unit - 1), 0,
+                                  tag::QualityFlag::COMM_FAIL);
+    };
+    // By unit id: -1 for a unit already COMM_FAIL at the silence (dead from
+    // the start), else 0 until it is COMM_FAIL, then the time since.
+    std::vector<std::int64_t> bad_ns(units + 1U, 0);
+    Silence out;
+    std::size_t sent_before = 0;
     for (std::int64_t now = SECOND; now <= 30 * MINUTE; now += SECOND) {
         if (now == SILENCE) {
             EXPECT_EQ(line.engine.counts().losses, 0U);
+            sent_before = line.bus.log().size();
             for (std::uint8_t unit = 1; unit <= units; ++unit) {
+                bad_ns[unit] = bad(unit) ? -1 : 0;
                 line.bus.fault(unit, Fault::SILENT);
             }
         }
         (void)run_engine(line.engine, line.clock, now);
+        if (now < SILENCE) {
+            continue;
+        }
+        for (std::uint8_t unit = 1; unit <= units; ++unit) {
+            if (bad_ns[unit] == 0 && bad(unit)) {
+                bad_ns[unit] = line.clock.monotonic_ns() - SILENCE;
+            }
+        }
         if (line.engine.counts().losses > 0) {
-            return line.clock.monotonic_ns() - SILENCE;
+            out.lost_ns = line.clock.monotonic_ns() - SILENCE;
+            const std::size_t sent = line.bus.log().size() - sent_before;
+            out.attempt_ns =
+                sent == 0 ? 0 : out.lost_ns / static_cast<std::int64_t>(sent);
+            break;
         }
     }
-    return -1;
+    std::vector<std::int64_t> times;
+    for (std::uint8_t unit = 1; unit <= units; ++unit) {
+        if (bad_ns[unit] == 0) {
+            return out;  // one never went COMM_FAIL: the bounds below fail
+        }
+        if (bad_ns[unit] > 0) {
+            times.push_back(bad_ns[unit]);
+        }
+    }
+    std::ranges::sort(times);
+    if (!times.empty()) {
+        out.first_bad_ns = times.front();
+        out.median_bad_ns = times[times.size() / 2];
+        out.last_bad_ns = times.back();
+    }
+    return out;
 }
 
 TEST(LinePerf, SilentUnitsOnOneConnectionLoseItAfterTheirRetries) {
@@ -789,25 +837,47 @@ TEST(LinePerf, SilentUnitsOnOneConnectionLoseItAfterTheirRetries) {
     // that while failing requests share the line (6.2 step 3b). Measured with
     // the defaults (retries 2, timeout 1 s, R = 4): 162 s for 50 units, 324 s
     // for 100, 301 s for 100 with every fifth already dead (399 s before
-    // D-283). The bounds pin today's rule: a loss after one round of attempts,
-    // or later than the formula allows, fails here.
+    // D-283). The 8 % above 3 x E x 1 s is not the time-out's margin (an
+    // attempt holds the line 0.997 s): it is attempts beyond the third,
+    // 25 of 325 for 100 units, by units whose request has failed and that
+    // take the failing share of 6.2 step 3b in the last round. The points
+    // go COMM_FAIL in the first round (D-140, J2): the first after 3 s,
+    // the last after 52 s and 102 s for 50 and 100 units. The bounds pin
+    // today's rule: a loss after one round of attempts, or later than the
+    // formula allows, fails here; and every unit is COMM_FAIL within
+    // E x (1 s + 2 s) of the silence, long before the loss.
     constexpr std::int64_t ROUNDS = 3;  // 1 + retries
-    const std::int64_t fifty = silent_connection(50, false);
-    const std::int64_t hundred = silent_connection(100, false);
-    const std::int64_t mixed = silent_connection(100, true);
-    std::cout << std::format(
-        "units on one tcp connection, all silent: the connection lost after "
-        "{:.0f} s (50 units), {:.0f} s (100 units), {:.0f} s (100 units, 20 "
-        "of them failing already)\n",
-        seconds(fifty), seconds(hundred), seconds(mixed));
-    EXPECT_GE(fifty, ROUNDS * 50 * SECOND);
-    EXPECT_LE(fifty, ROUNDS * 50 * SECOND * 115 / 100);
-    EXPECT_GE(hundred, ROUNDS * 100 * SECOND);
-    EXPECT_LE(hundred, ROUNDS * 100 * SECOND * 115 / 100);
+    const Silence fifty = silent_connection(50, false);
+    const Silence hundred = silent_connection(100, false);
+    const Silence mixed = silent_connection(100, true);
+    for (const auto& [label, figures] :
+         {std::pair{"50 units", fifty}, std::pair{"100 units", hundred},
+          std::pair{"100 units, 20 failing already", mixed}}) {
+        std::cout << std::format(
+            "{} on one tcp connection, all silent: COMM_FAIL after {:.0f} s "
+            "(first), {:.0f} s (median), {:.0f} s (last); the connection "
+            "lost after {:.0f} s; {:.3f} s of line per attempt\n",
+            label, seconds(figures.first_bad_ns),
+            seconds(figures.median_bad_ns), seconds(figures.last_bad_ns),
+            seconds(figures.lost_ns), seconds(figures.attempt_ns));
+    }
+    // COMM_FAIL in the first round: within the round and the 2 s of J2
+    // (retries x timeout) for the last unit asked.
+    for (const auto& [units, figures] :
+         {std::pair{50, fifty}, std::pair{100, hundred},
+          std::pair{100, mixed}}) {
+        EXPECT_GT(figures.last_bad_ns, 0) << units;
+        EXPECT_LE(figures.last_bad_ns, units * SECOND + 3 * SECOND) << units;
+        EXPECT_LT(figures.last_bad_ns, figures.lost_ns / 2) << units;
+    }
+    EXPECT_GE(fifty.lost_ns, ROUNDS * 50 * SECOND);
+    EXPECT_LE(fifty.lost_ns, ROUNDS * 50 * SECOND * 115 / 100);
+    EXPECT_GE(hundred.lost_ns, ROUNDS * 100 * SECOND);
+    EXPECT_LE(hundred.lost_ns, ROUNDS * 100 * SECOND * 115 / 100);
     // The 80 answering units go round three times; the 20 failing ones
     // add at most their share, 1/R of the line (6.2 step 3b).
-    EXPECT_GE(mixed, ROUNDS * 80 * SECOND);
-    EXPECT_LE(mixed, ROUNDS * 100 * SECOND * 125 / 100);
+    EXPECT_GE(mixed.lost_ns, ROUNDS * 80 * SECOND);
+    EXPECT_LE(mixed.lost_ns, ROUNDS * 100 * SECOND * 125 / 100);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

@@ -31,6 +31,24 @@ reason at each start (D-244, D-257).
 
 The code is written in-house; it uses no third-party Modbus library.
 
+## A gateway whose serial side died
+
+When a gateway keeps its TCP connection but none of its `E` units answers
+any more, the driver asks each unit in turn, one time-out each, and a
+retry waits behind the other units' polls (DI 6.2, D-138). So:
+
+- Each unit's points go COMM_FAIL within `retries` x `timeout` of its own
+  first time-out (D-140), which comes in the first round: the last unit's
+  about `E` x `timeout` after the failure. With the defaults (time-out
+  1 s, retries 2) and 100 units on one connection: the first after 3 s,
+  the median after 53 s, the last after 102 s.
+- The connection is closed by the run of time-outs (DI 7.3) after about
+  (1 + `retries`) x `E` x `timeout`: 324 s for 100 units.
+- Until a point is COMM_FAIL it keeps its last value. `max_age` makes it
+  STALE sooner. A site bounds these times with `max_age` on every point
+  that matters, a `timeout` near the gateway's real latency, and fewer
+  units per connection (D-138, D-290).
+
 ## How to test it
 
 ```
