@@ -2585,7 +2585,6 @@ private:
 // restart path, after a second change before the first check, and with
 // the new owner attaching at each point; io gone or keeping its other
 // tags.
-// NOLINTNEXTLINE(scada-banned): the `new` is inside the framework's macro
 TEST_P(MoveSweep, AMovedValueIsOnFileAfterEveryCheckAndEndsInTheNewOwners) {
     run(GetParam());
 }
@@ -2622,7 +2621,6 @@ std::string case_name(const ::testing::TestParamInfo<MoveCase>& info) {
     return name;
 }
 
-// NOLINTNEXTLINE(scada-banned): the `new` is inside the framework's macro
 INSTANTIATE_TEST_SUITE_P(EveryPath, MoveSweep,
                          ::testing::ValuesIn(move_cases()), case_name);
 
