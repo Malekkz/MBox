@@ -58,6 +58,11 @@ endfunction()
 set(SCADA_PERF_SHARES 2)
 set(SCADA_PERF_DEFAULT_SHARE 2)
 
+# What googletest prints when its filter selects no test case (#426): a
+# test that runs one case by its name fails on it, so that a renamed case
+# cannot leave it passing with nothing run.
+set(SCADA_NO_TEST_RUN "Running 0 tests")
+
 # scada_perf_share(SHARE <n> TARGETS <targets...> TESTS <tests...>)
 #
 # Puts the tests, which carry the label `perf` and were registered by hand,
@@ -94,7 +99,8 @@ endfunction()
 
 # scada_add_test(<name> KIND <unit|integration|perf> SOURCES <files...>
 #                [DEPENDS <targets...>] [ENVIRONMENT <NAME=value...>]
-#                [SUITES <suite...>] [PERF_SHARE <n>])
+#                [SUITES <suite...>] [GATES <Suite.Test...>]
+#                [EXCLUDE <Suite.Test...>] [PERF_SHARE <n>])
 #
 # Creates a GoogleTest executable and registers it with CTest as one test,
 # labelled with its kind. It is not installed. The framework supplies main().
@@ -109,14 +115,27 @@ endfunction()
 # the kind's own limit: for an executable whose suites together take most
 # of it (decision D-185, the committee on #233).
 #
+# GATES does the same for single test cases: `<name>.<Suite.Test>` running
+# `--gtest_filter=<Suite.Test>`, and `<name>.others` running every test not
+# named, for an executable whose test cases each take long enough that a
+# whole suite would come near the kind's limit (#426). EXCLUDE names test
+# cases `<name>.others` leaves out because they are registered elsewhere
+# (with another environment, say). SUITES and GATES do not go together.
+# A gate that matches no test case, after a rename, would run nothing and
+# pass: each gate test fails when googletest reports "Running 0 tests"
+# (SCADA_NO_TEST_RUN; FAIL_REGULAR_EXPRESSION keeps the exit status's
+# verdict too). A gate is one exact name: a pattern (`*`, `?`, `-`, `:`)
+# is refused at configure time.
+#
 # PERF_SHARE, for KIND perf only, puts the test in that perf share
 # (SCADA_PERF_DEFAULT_SHARE if not given; decision D-270). Targets the test
 # runs besides its own executable (add_dependencies of the caller) are built
 # with it, as `scada-perf-share-<n>` depends on the executable.
 function(scada_add_test name)
   cmake_parse_arguments(PARSE_ARGV 1 arg "" "KIND;PERF_SHARE"
-    "SOURCES;DEPENDS;ENVIRONMENT;SUITES")
-  if(arg_UNPARSED_ARGUMENTS OR NOT arg_SOURCES)
+    "SOURCES;DEPENDS;ENVIRONMENT;SUITES;GATES;EXCLUDE")
+  if(arg_UNPARSED_ARGUMENTS OR NOT arg_SOURCES OR (arg_SUITES AND arg_GATES)
+     OR (arg_EXCLUDE AND NOT arg_GATES))
     message(FATAL_ERROR "scada_add_test(${name}): bad arguments")
   endif()
   if(arg_PERF_SHARE AND NOT arg_KIND STREQUAL "perf")
@@ -151,6 +170,30 @@ function(scada_add_test name)
   add_executable(${name} ${arg_SOURCES})
   target_link_libraries(${name} PRIVATE ${arg_DEPENDS} GTest::gtest_main)
   scada_target_defaults(${name})
+  if(arg_GATES)
+    set(named "")
+    foreach(gate IN LISTS arg_GATES)
+      if(gate MATCHES "[*?:-]")
+        message(FATAL_ERROR
+          "scada_add_test(${name}): GATES entry ${gate} is a pattern")
+      endif()
+      add_test(NAME ${name}.${gate} COMMAND ${name} --gtest_filter=${gate})
+      set_tests_properties(${name}.${gate} PROPERTIES
+        LABELS "${labels}"
+        TIMEOUT ${timeout}
+        FAIL_REGULAR_EXPRESSION "${SCADA_NO_TEST_RUN}"
+        ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
+      list(APPEND named "${gate}")
+    endforeach()
+    list(APPEND named ${arg_EXCLUDE})
+    list(JOIN named ":" excluded)
+    add_test(NAME ${name}.others COMMAND ${name} --gtest_filter=-${excluded})
+    set_tests_properties(${name}.others PROPERTIES
+      LABELS "${labels}"
+      TIMEOUT ${timeout}
+      ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
+    return()
+  endif()
   if(NOT arg_SUITES)
     add_test(NAME ${name} COMMAND ${name})
     set_tests_properties(${name} PROPERTIES

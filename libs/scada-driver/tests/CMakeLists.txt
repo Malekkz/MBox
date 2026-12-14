@@ -303,7 +303,36 @@ if(SCADA_SANITIZER STREQUAL "")
       test_protocol.cpp
       test_protocol_configure.cpp
     DEPENDS scada::driver scada::test-support)
+  # One CTest test per gate (#426): the gates together take about 375 s
+  # on an ordinary runner (PR 424's base), too near the 600 s limit of one
+  # test, the longest gate about 63 s. Quick cases (the drop-in reader's)
+  # run in `.others`. The worst tree's settle gate is registered below, per
+  # driver, and left out of `.others`.
+  set(worst_settle_gate
+    GenerationChangeMemory.TwentyChangesOfTheWorstTreeUnderTheDeployedEnvironmentSettle)
+  set(compile_memory_gates
+    CompileMemory.TheWorstValidTreeFitsTheCheckModesLimit
+    CompileMemory.TheStringsTreeFitsTheCheckModesLimit
+    CompileMemory.TheStringChannelsTreeFitsTheStartBudget
+    CompileMemory.TheConvertingStringChannelsTreeFitsTheStartBudget
+    CompileMemory.TheHealthTreeFitsTheCheckModesLimit
+    CompileMemory.TheOutputDenseTreeFitsTheCheckModesLimit
+    GenerationChangeMemory.TheWorstTreeToTheWorstTreeAddsNoMemory
+    GenerationChangeMemory.TheConvertingTreeToTheConvertingTreeAddsNoMemory
+    GenerationChangeMemory.FiveChangesOfTheConvertingTreeAddNothingAfterTheFirst
+    GenerationChangeMemory.ThirtyChangesOfTheConvertingTreeUnderTheDeployedEnvironmentSettle
+    GenerationChangeMemory.AWorstTreeChangeWithASmallBlockPinnedAtAttachAddsNoMemory
+    GenerationChangeMemory.TheStringsTreeToTheStringsTreeAddsNoMemory
+    GenerationChangeMemory.TheStringChannelsTreeToItselfAddsNoMemory
+    GenerationChangeMemory.FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst
+    ReloadMemory.TheBoundKeepsALiveReloadOfEveryShapeWithinTheBudget
+    ReloadMemory.TheWorstShapeJustUnderTheBoundReloadsLiveWithinTheBudget
+    ReloadMemory.TheConvertingTreeJustUnderTheBoundReloadsLiveWithinTheBudget
+    ReloadMemory.TheWorstTreeReloadsThroughTheDetachWithinTheBudget
+    ReloadMemory.AnEnableFallbackUnderTheBoundIsWithinTheBudget)
   scada_add_test(scada-driver-compile-memory-perf-test KIND perf
+    GATES ${compile_memory_gates}
+    EXCLUDE ${worst_settle_gate}
     SOURCES
       compile_memory_perf_test.cpp
       loopback.cpp
@@ -325,8 +354,16 @@ if(SCADA_SANITIZER STREQUAL "")
   # The real check child takes the host lock of the check user, as every
   # test that starts one does (the review of PR 260): run alone, it never
   # times out on the lock.
-  set_tests_properties(scada-driver-compile-memory-perf-test
-    PROPERTIES RESOURCE_LOCK scada-check-user)
+  list(TRANSFORM compile_memory_gates
+    PREPEND "scada-driver-compile-memory-perf-test."
+    OUTPUT_VARIABLE compile_memory_gate_tests)
+  # And a limit per gate (#426, the systems review of PR 428): 240 s, about
+  # 3.8 times the longest gate (63 s on ARM64), room for the 2.8 times slow
+  # runner of PR 424. The kind's 600 s was the whole binary's limit; given
+  # to each gate it would let one grow tenfold unseen.
+  set_tests_properties(${compile_memory_gate_tests}
+    scada-driver-compile-memory-perf-test.others
+    PROPERTIES RESOURCE_LOCK scada-check-user TIMEOUT 240)
   # The one-arena gate runs the driver with the environment of its unit's
   # drop-in (D-263, D-268), read from the file.
   target_compile_definitions(scada-driver-compile-memory-perf-test PRIVATE
@@ -352,9 +389,11 @@ if(SCADA_SANITIZER STREQUAL "")
     set(gate_test "scada-drv-modbus-memory-perf-test.${gate}")
     add_test(NAME ${gate_test}
       COMMAND scada-driver-compile-memory-perf-test --gtest_filter=${gate})
+    # Fails, too, if its name matches no case (#426).
     set_tests_properties(${gate_test} PROPERTIES
       LABELS perf
       TIMEOUT 600
+      FAIL_REGULAR_EXPRESSION "${SCADA_NO_TEST_RUN}"
       RESOURCE_LOCK scada-check-user
       ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};SCADA_TAGD_COMMAND=${memory_tagd_command};SCADA_MEMORY_DRIVER_PROCESS=drv-modbus;SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-modbus>;SCADA_DRV_TEST_COUNTED_COMMAND=$<TARGET_FILE:scada-drv-modbus-counted>")
   endforeach()
@@ -370,12 +409,8 @@ if(SCADA_SANITIZER STREQUAL "")
     TESTS ${modbus_memory_gate_tests})
   # The worst tree's settle gate under the deployed environment (#365,
   # D-282): about 190 s a driver, so its own CTest test per driver in perf
-  # share 1, and left out of the whole binary's run (GTEST_FILTER; the
-  # command-line filter of each test below wins over it).
-  set(worst_settle_gate
-    GenerationChangeMemory.TwentyChangesOfTheWorstTreeUnderTheDeployedEnvironmentSettle)
-  set_property(TEST scada-driver-compile-memory-perf-test APPEND PROPERTY
-    ENVIRONMENT "GTEST_FILTER=-${worst_settle_gate}")
+  # share 1, and left out of `scada-driver-compile-memory-perf-test.others`
+  # (EXCLUDE above).
   add_test(NAME scada-drv-test-memory-settle-perf-test
     COMMAND scada-driver-compile-memory-perf-test --gtest_filter=${worst_settle_gate})
   add_test(NAME scada-drv-modbus-memory-settle-perf-test
@@ -384,6 +419,7 @@ if(SCADA_SANITIZER STREQUAL "")
     scada-drv-modbus-memory-settle-perf-test PROPERTIES
     LABELS perf
     TIMEOUT 600
+    FAIL_REGULAR_EXPRESSION "${SCADA_NO_TEST_RUN}"
     RESOURCE_LOCK scada-check-user)
   set_tests_properties(scada-drv-test-memory-settle-perf-test PROPERTIES
     ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};SCADA_TAGD_COMMAND=${memory_tagd_command};SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-test>;SCADA_DRV_TEST_COUNTED_COMMAND=$<TARGET_FILE:scada-drv-test-counted>")
