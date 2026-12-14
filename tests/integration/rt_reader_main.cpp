@@ -124,9 +124,10 @@ constexpr std::size_t TICK_SLOTS = TICK_US;
 // us.
 constexpr std::size_t PEAK_US = 20;
 // How far each cycle's start moves on in the tick in `sweep`, in ns: a
-// cycle is then 10.037 ms, still a 10 ms task. 37 us and the 1 ms tick
-// have no common factor, so the wake visits every microsecond of the tick
-// in 1,000 cycles and every PHASE_BIN_US of it in 27.
+// cycle is then 10.037 ms, still a 10 ms task. The k-th cycle aims at
+// k x 37 us of the tick, whatever came before (an overrun included). 37 us and
+// the 1 ms tick have no common factor, so the wake visits every microsecond of
+// the tick in 1,000 cycles and every PHASE_BIN_US of it in 27.
 constexpr std::int64_t SWEEP_STEP_NS = 37'000;
 // The width of the bins of the phases a reader woke at, in us.
 constexpr std::int64_t PHASE_BIN_US = 50;
@@ -329,14 +330,21 @@ std::int64_t next_cycle_start(std::int64_t cycle_start, std::int64_t offset_ns,
         counts.holding = true;
         counts.held_peak_ns = writes_peak_of(std::span(&counts, 1)) * NS_PER_US;
     }
-    if (!counts.holding) {
-        return next + SWEEP_STEP_NS;
-    }
+    // Sweeping, the k-th cycle aims at k x SWEEP_STEP_NS of the tick, so an
+    // overrun, which starts a cycle at once, costs one wake out of step and
+    // the sequence goes on (#336, the review of PR 423): without overruns
+    // it is SWEEP_STEP_NS on from the cycle before, 10 ms being whole ticks.
+    // In range: the count of cycles of a run is far below 2^63 / 37,000.
+    const std::int64_t target =
+        counts.holding ? counts.held_peak_ns
+                       : static_cast<std::int64_t>(
+                             counts.cycles.load(std::memory_order_relaxed) %
+                             static_cast<std::uint64_t>(TICK_US)) *
+                             SWEEP_STEP_NS % TICK_NS;
     // The first instant from `next` on whose phase in CLOCK_REALTIME's tick
-    // is the peak.
+    // is the target.
     return next +
-           phase_of(counts.held_peak_ns - phase_of(next + offset_ns, TICK_NS),
-                    TICK_NS);
+           phase_of(target - phase_of(next + offset_ns, TICK_NS), TICK_NS);
 }
 
 // One reader: a control task that reads SLICE tags every CYCLE_NS, its
