@@ -85,6 +85,7 @@ private:
     void fail(NetworkEntry entry, std::string_view what, int number);
 
     Fd before_;              // the earlier namespace's file
+    int open_error_;         // errno of opening it, taken before anything else
     NamespaceId before_id_;  // and its identity
     bool left_ = false;
     NetworkEntry entry_ = NetworkEntry::FAILED;
@@ -92,9 +93,12 @@ private:
     NamespaceId id_;
 };
 
-// If `network` is NOT_PERMITTED, writes why to standard error and ends the
-// program with SKIP_EXIT_STATUS; otherwise returns. Called once, before any
-// test runs, so that a skip can never hide a failure.
+// If `network` is NOT_PERMITTED and no test of this program has run yet,
+// writes why to standard error and ends the program with SKIP_EXIT_STATUS,
+// so that a skip can never hide a failure. If a test has already run, the
+// skip would discard its result, so it records a failure with the same
+// reason instead and returns. Otherwise returns. Called from
+// SetUpTestSuite.
 void exit_as_skipped_if_not_permitted(const PrivateNetwork& network);
 
 }  // namespace scada::test

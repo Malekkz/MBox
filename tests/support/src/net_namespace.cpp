@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <gtest/gtest.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sched.h>
@@ -33,6 +34,25 @@ int open_this_thread_network() {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,hicpp-vararg): open has no other form
     return ::open(THIS_THREAD, O_RDONLY | O_CLOEXEC);
 }
+
+// Whether a test of this program has started. A test that has not run yet
+// counts as passed in gtest's totals, so its start time is what tells.
+bool any_test_started() {
+    const ::testing::UnitTest& tests = *::testing::UnitTest::GetInstance();
+    for (int suite_index = 0; suite_index < tests.total_test_suite_count();
+         ++suite_index) {
+        const ::testing::TestSuite& suite = *tests.GetTestSuite(suite_index);
+        for (int test_index = 0; test_index < suite.total_test_count();
+             ++test_index) {
+            if (suite.GetTestInfo(test_index)->result()->start_timestamp() !=
+                0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 constexpr std::string_view LOOPBACK = "lo";
 // NOLINTBEGIN(misc-include-cleaner): reached through <sys/ioctl.h>
 constexpr unsigned long GET_FLAGS = SIOCGIFFLAGS;
@@ -97,9 +117,12 @@ bool network_in_use(NamespaceId wanted) {
 }
 
 PrivateNetwork::PrivateNetwork(std::span<const std::string_view> addresses)
-    : before_(open_this_thread_network()), before_id_(this_thread_network()) {
+    : before_(open_this_thread_network()),
+      open_error_(before_.valid() ? 0 : errno),
+      before_id_(this_thread_network()) {
     if (!before_.valid()) {
-        fail(NetworkEntry::FAILED, "cannot open the current namespace", errno);
+        fail(NetworkEntry::FAILED, "cannot open the current namespace",
+             open_error_);
         return;
     }
     if (::unshare(CLONE_NEWNET) != 0) {
@@ -192,6 +215,11 @@ PrivateNetwork::~PrivateNetwork() {
 
 void exit_as_skipped_if_not_permitted(const PrivateNetwork& network) {
     if (network.entry() != NetworkEntry::NOT_PERMITTED) {
+        return;
+    }
+    if (any_test_started()) {
+        ADD_FAILURE() << "no network namespace here: " << network.why()
+                      << " (not skipped: a test of this program already ran)";
         return;
     }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,hicpp-vararg): the one way to write to stderr before _Exit
