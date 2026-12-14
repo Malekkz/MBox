@@ -696,6 +696,8 @@ protected:
     // channel_type()'s framing (#106, r-3b: the round trip of each write
     // function), defined below with the helpers they use.
     void writes_each_function();
+    void writes_coil_5_on_then_off(std::uint64_t& answered);
+    void writes_the_wide_setpoint(std::uint64_t& answered);
     void writes_a_coil_with_function_15();
 };
 
@@ -1156,13 +1158,22 @@ constexpr std::string_view COIL_AND_WIDE_MAP =
 // of two registers, and reads the value written. (Function 6 is every
 // other write test's.)
 void ModbusCommands::writes_each_function() {
-    constexpr std::int64_t WIDE = 100'000;
     ASSERT_TRUE(start_writing({}, {.map = COIL_AND_WIDE_MAP,
                                    .points = COIL_AND_WIDE_POINTS,
                                    .outputs = COIL_AND_WIDE_OUTPUTS,
                                    .tags = {"d1.w32"},
                                    .bool_tags = {"d1.c"}}));
     std::uint64_t answered = 0;
+    writes_coil_5_on_then_off(answered);
+    if (HasFatalFailure()) {
+        return;
+    }
+    writes_the_wide_setpoint(answered);
+}
+
+// Split from writes_each_function to keep each part readable: the coil
+// part, function 5 on then off.
+void ModbusCommands::writes_coil_5_on_then_off(std::uint64_t& answered) {
     ASSERT_TRUE(answered_ok(
         post_as("d1.c", SCADA_OP_DIRECT, 1, {.type = SCADA_TYPE_BOOL}),
         answered));
@@ -1173,6 +1184,12 @@ void ModbusCommands::writes_each_function() {
         post_as("d1.c", SCADA_OP_DIRECT, 0, {.type = SCADA_TYPE_BOOL}),
         answered));
     EXPECT_TRUE(reads("d1.c", 0));
+}
+
+// The setpoint part, function 16 of two registers, then the three writes
+// on the wire.
+void ModbusCommands::writes_the_wide_setpoint(std::uint64_t& answered) {
+    constexpr std::int64_t WIDE = 100'000;
     ASSERT_TRUE(answered_ok(post("d1.w32", SCADA_OP_DIRECT, WIDE), answered));
     EXPECT_TRUE(reads("d1.w32", WIDE));
     EXPECT_TRUE(stops());
