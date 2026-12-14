@@ -672,6 +672,8 @@ unit test `scada-driver-conformance-index` checks it against section 15
 and the sources (D-236): `ctest --preset unit -R conformance-index`.
 Its checker, `tests/conformance_index_check.cmake`, also checks each
 protocol driver's index (`libs/scada-drv-modbus/conformance.md`).
+`scada-driver-conformance-index-check` tests the checker itself on small
+indexes, value-parameterised names among them (#387).
 
 ```
 cmake --build --preset dev --target scada-driver-unit-test \
