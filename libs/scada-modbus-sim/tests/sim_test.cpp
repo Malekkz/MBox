@@ -615,6 +615,41 @@ TEST(SimOptions, WhatIsNotAValidCommandLine) {
     }
 }
 
+// Every refusal of an option starts with the option and its value, the
+// older ones included; a missing value names the option, and an unknown
+// option is named.
+TEST(SimOptions, ARefusalNamesTheOptionAndItsValue) {
+    struct Refused {
+        std::vector<std::string_view> arguments;
+        std::string_view reason;
+    };
+    for (const Refused& bad : {
+             Refused{{"--listen", "a b"},
+                     "--listen a b: not a listener name: a b"},
+             Refused{{"--listen-rtu", "a b:502"},
+                     "--listen-rtu a b:502: not a listener name: a b"},
+             Refused{{"--pty", "a b"}, "--pty a b: not a listener name: a b"},
+             Refused{{"--listen", "a", "--listen", "a:502"},
+                     "--listen a:502: listener a given twice"},
+             Refused{{"--listen", "a", "--pty", "a"},
+                     "--pty a: listener a given twice"},
+             Refused{{"--listen"}, "--listen: no value after it"},
+             Refused{{"--listen", "a", "--listen-rtu"},
+                     "--listen-rtu: no value after it"},
+             Refused{{"--listen", "a", "--pty"}, "--pty: no value after it"},
+             Refused{{"--listen", "a", "--control"},
+                     "--control: no value after it"},
+             Refused{{"--listen", "a", "--map"}, "--map: no value after it"},
+             Refused{{"--listen", "a", "--frobnicate"},
+                     "unknown option: --frobnicate"},
+         }) {
+        std::string why;
+        EXPECT_FALSE(parse_options(bad.arguments, why).has_value())
+            << bad.reason;
+        EXPECT_EQ(why, bad.reason);
+    }
+}
+
 // A `--listen`-style option the parser must refuse, and the part of the
 // reason that says why.
 struct BadListen {
@@ -660,6 +695,10 @@ TEST(SimOptions, AListenAddressIsParsedOneWayOnly) {
              // An empty name.
              BadListen{"--listen", ":192.0.2.10:502", "no listener name"},
              BadListen{"--listen", ":502", "no listener name"},
+             // A NUL in the host, which would end the text inet_pton
+             // reads at 192.0.2.10.
+             BadListen{"--listen", std::string_view("a:192.0.2.10\0x:502", 18),
+                       "not an IPv4 address"},
          }) {
         expect_refused(bad);
     }

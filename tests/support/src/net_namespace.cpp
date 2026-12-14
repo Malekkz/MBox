@@ -8,13 +8,14 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -96,8 +97,8 @@ bool network_in_use(NamespaceId wanted) {
 }
 
 PrivateNetwork::PrivateNetwork(std::span<const std::string_view> addresses)
-    : before_(open_this_thread_network()) {
-    if (before_ < 0) {
+    : before_(open_this_thread_network()), before_id_(this_thread_network()) {
+    if (!before_.valid()) {
         fail(NetworkEntry::FAILED, "cannot open the current namespace", errno);
         return;
     }
@@ -112,12 +113,13 @@ PrivateNetwork::PrivateNetwork(std::span<const std::string_view> addresses)
         return;
     }
     left_ = true;
-    const int socket_fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (socket_fd < 0) {
+    const Fd requests(::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0));
+    if (!requests.valid()) {
         fail(NetworkEntry::FAILED, "socket", errno);
         return;
     }
-    // One request at a time on the one socket; closed on every path.
+    const int socket_fd = requests.get();
+    // One request at a time on the one socket.
     const auto configure = [&]() -> bool {
         ifreq flags = request_for(LOOPBACK);
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): ioctl has no other form
@@ -161,9 +163,7 @@ PrivateNetwork::PrivateNetwork(std::span<const std::string_view> addresses)
         }
         return true;
     };
-    const bool configured = configure();
-    ::close(socket_fd);
-    if (!configured) {
+    if (!configure()) {
         return;
     }
     id_ = this_thread_network();
@@ -171,12 +171,35 @@ PrivateNetwork::PrivateNetwork(std::span<const std::string_view> addresses)
 }
 
 PrivateNetwork::~PrivateNetwork() {
-    if (left_) {
-        static_cast<void>(::setns(before_, CLONE_NEWNET));
+    if (!left_) {
+        return;
     }
-    if (before_ >= 0) {
-        ::close(before_);
+    const int back = ::setns(before_.get(), CLONE_NEWNET);
+    const int number = errno;
+    if (back != 0 || this_thread_network() != before_id_) {
+        // Every process started from here on would be in the private
+        // namespace, and a test would pass or fail for the wrong reason.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,hicpp-vararg): the one way to write to stderr before abort
+        static_cast<void>(std::fprintf(
+            stderr,
+            "PrivateNetwork: cannot go back to the earlier network "
+            "namespace: %s\n",
+            back != 0 ? std::generic_category().message(number).c_str()
+                      : "setns left the thread elsewhere"));
+        std::abort();
     }
+}
+
+void exit_as_skipped_if_not_permitted(const PrivateNetwork& network) {
+    if (network.entry() != NetworkEntry::NOT_PERMITTED) {
+        return;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,hicpp-vararg): the one way to write to stderr before _Exit
+    static_cast<void>(std::fprintf(stderr,
+                                   "skipped: no network namespace here: %s\n",
+                                   network.why().c_str()));
+    static_cast<void>(std::fflush(stdout));
+    std::_Exit(SKIP_EXIT_STATUS);
 }
 
 void PrivateNetwork::fail(NetworkEntry entry, std::string_view what,
@@ -187,7 +210,7 @@ void PrivateNetwork::fail(NetworkEntry entry, std::string_view what,
         why_ += ": " + std::generic_category().message(number);
     }
     if (left_) {
-        if (::setns(before_, CLONE_NEWNET) == 0) {
+        if (::setns(before_.get(), CLONE_NEWNET) == 0) {
             left_ = false;
         } else {
             // Still in the new namespace: a test fails, never skips.

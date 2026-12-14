@@ -61,10 +61,11 @@ if(SCADA_SANITIZER STREQUAL "")
   # scada-tagd and the driver run as users of their own, and a network
   # namespace of its own for the channels' hosts (D-293): as root only
   # (sudo ctest --preset root, on both architectures; D-266). Where the
-  # kernel refuses a namespace it is skipped, not passed.
+  # kernel refuses root a namespace the program exits 77 before any test
+  # and is reported as skipped; a skip line in the output is never read
+  # as one, so it cannot hide a failure.
   set_tests_properties(scada-confctl-validate-test.EndToEndChange
-    PROPERTIES LABELS root
-      SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
+    PROPERTIES LABELS root SKIP_RETURN_CODE 77)
   set_tests_properties(scada-confctl-validate-test.RollbackPowerCut
     scada-confctl-validate-test.EndToEndChange
     scada-confctl-validate-test.others

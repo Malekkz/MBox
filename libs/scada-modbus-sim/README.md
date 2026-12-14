@@ -34,8 +34,11 @@ framing (`rtu_over_tcp`), and each `--pty NAME` a pseudo-terminal in RTU
 framing. `--listen NAME:ADDRESS:PORT` (and the same for `--listen-rtu`)
 binds the IPv4 ADDRESS instead of 127.0.0.1. The form is one argument:
 NAME ends at the first colon, PORT follows the last, and ADDRESS is what
-lies between, in dotted decimal; any other address, a missing port, a port
-over 65,535 or an empty name is a usage error (exit 2). A test that runs a
+lies between, in dotted decimal; any other address (one with a NUL
+included), a missing port, a port over 65,535 or an empty name is a usage
+error (exit 2). Every usage error starts with the option and its value,
+such as `--listen a:192.0.2:502: not an IPv4 address: 192.0.2`; an option
+without its value is `--listen: no value after it`. A test that runs a
 driver against a host address validation accepts puts that address in a
 network namespace of its own and the simulator on it (decision D-293). It
 is a test option, never a product one. At least one is needed. Names are shared: a name is used once
@@ -140,11 +143,12 @@ than 0xFF00 or 0x0000, is 03.
 ## How to test it
 
 ```
-cmake --build --preset dev --target scada-modbus-sim-unit-test scada-modbus-sim-process-test request_fuzz rtu_request_fuzz scada-modbus-sim
-ctest --preset dev -R 'scada-modbus-sim|request_fuzz'
+cmake --build --preset dev --target scada-modbus-sim-unit-test scada-modbus-sim-process-test request_fuzz rtu_request_fuzz modbus_sim_options_fuzz scada-modbus-sim
+ctest --preset dev -R 'scada-modbus-sim|request_fuzz|modbus_sim_options_fuzz'
 ```
 
 `scada-modbus-sim-process-test` runs the executable over real sockets and
 a real pseudo-terminal. `request_fuzz` fuzzes the TCP request and command
-parsers, `rtu_request_fuzz` the RTU request parse, in the `fuzz` build; both
-replay their corpus elsewhere.
+parsers, `rtu_request_fuzz` the RTU request parse, and
+`modbus_sim_options_fuzz` the command line, in the `fuzz` build; each
+replays its corpus elsewhere.

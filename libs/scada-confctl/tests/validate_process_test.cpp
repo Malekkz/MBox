@@ -32,6 +32,7 @@
 #include "scada/confstore/lock.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
+#include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
 #include "scada/test/child_process.h"
@@ -2180,9 +2181,13 @@ class EndToEndChange : public CommitProcess {
 protected:
     // The uid the driver runs as, in scada-tagd's group.
     static constexpr std::uint32_t DRIVER_USER = 65532;
-    // The value the simulator holds in holding register 1 of unit 1 on
-    // each line.
-    static constexpr std::uint16_t SIM_VALUE = 1234;
+    // The values the simulator holds in holding register 1 of unit 1, one
+    // per line and each different, so a channel that read the other's
+    // device would show.
+    static constexpr std::array<std::uint16_t, 2> SIM_VALUES{1234, 4321};
+    // The tag of each line's point `flow`.
+    static constexpr std::array<std::string_view, 2> FLOWS{"ps1.m1.flow",
+                                                           "ps1.m2.flow"};
     // The driver's process in the tag set.
     static constexpr std::string_view DRIVER = "drv-modbus";
     // The channels and the hosts they name (RFC 5737), one each.
@@ -2193,14 +2198,22 @@ protected:
 
     // Into the namespace before the fixture exists: its temporary
     // directory starts a cleaner process, and every process inherits the
-    // namespace of the thread that starts it.
+    // namespace of the thread that starts it. A kernel that refuses root
+    // a namespace ends the program as skipped here, before any test, so a
+    // skip never hides a failure. Without root SetUp fails.
     static void SetUpTestSuite() {
-        suite_network = std::make_unique<test::PrivateNetwork>(HOSTS);
+        if (::geteuid() == 0) {
+            suite_network = std::make_unique<test::PrivateNetwork>(HOSTS);
+            test::exit_as_skipped_if_not_permitted(*suite_network);
+        }
     }
 
     // Out of it once the fixture and every process are gone; nothing may
     // be left in it.
     static void TearDownTestSuite() {
+        if (!suite_network) {
+            return;
+        }
         const bool entered =
             suite_network->entry() == test::NetworkEntry::ENTERED;
         const test::NamespaceId suite_id = suite_network->id();
@@ -2214,13 +2227,7 @@ protected:
     void SetUp() override {
         // Validation gives each service a uid of its own (CF-1005): the
         // driver and scada-tagd run as two users, which needs root.
-        ASSERT_EQ(::geteuid(), 0U) << "run with sudo ctest --preset root";
-        if (suite_network->entry() == test::NetworkEntry::NOT_PERMITTED) {
-            GTEST_SKIP() << "no network namespace here: "
-                         << suite_network->why();
-        }
-        ASSERT_EQ(suite_network->entry(), test::NetworkEntry::ENTERED)
-            << suite_network->why();
+        ASSERT_TRUE(in_the_suite_network());
         CommitProcess::SetUp();
         // Stage 7 runs the real driver's check mode (13.1), not the test
         // checker.
@@ -2238,14 +2245,15 @@ protected:
     }
 
     // The simulator, a listener per channel on its host and port 502, each
-    // with unit 1 holding SIM_VALUE; it has said it is ready.
+    // with unit 1 holding its SIM_VALUES; it has said it is ready.
     ::testing::AssertionResult start_sim() {
         const fs::path map = store().parent_path() / "sim.map";
         {
             std::ofstream out(map);
-            for (const std::string_view line : CHANNELS) {
-                out << "device " << line << " 1\n"
-                    << "set " << line << " 1 holding 1 " << SIM_VALUE << "\n";
+            for (std::size_t i = 0; i < CHANNELS.size(); ++i) {
+                out << "device " << CHANNELS.at(i) << " 1\n"
+                    << "set " << CHANNELS.at(i) << " 1 holding 1 "
+                    << SIM_VALUES.at(i) << "\n";
             }
         }
         std::vector<std::string> args{"--map", map.string()};
@@ -2375,6 +2383,82 @@ protected:
     }
     [[nodiscard]] RealTagd& real_tagd() { return tagd_; }
 
+    // As root, in the suite's namespace, which it entered.
+    static ::testing::AssertionResult in_the_suite_network() {
+        if (::geteuid() != 0) {
+            return ::testing::AssertionFailure()
+                   << "run with sudo ctest --preset root";
+        }
+        if (!suite_network) {
+            return ::testing::AssertionFailure() << "no suite namespace";
+        }
+        if (suite_network->entry() != test::NetworkEntry::ENTERED) {
+            return ::testing::AssertionFailure() << suite_network->why();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Each line's point reads its own line's value, GOOD.
+    [[nodiscard]] ::testing::AssertionResult each_line_reads_its_own() const {
+        for (std::size_t i = 0; i < FLOWS.size(); ++i) {
+            const ::testing::AssertionResult read =
+                reads_good(FLOWS.at(i), SIM_VALUES.at(i));
+            if (!read) {
+                return read;
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Whether `tag` reads GOOD, not stale, with `expected` before the wait
+    // limit, through an observer context of the test; each wait between
+    // reads is for the driver's next change, at most 50 ms.
+    [[nodiscard]] ::testing::AssertionResult reads_good(
+        std::string_view tag, std::uint64_t expected) const {
+        const std::string base = tagd_.base().string();
+        const scada_attach_opts options{.base_dir = base.c_str(),
+                                        .retain_dir = nullptr,
+                                        .tagd_uid = std::int64_t{tagd_.uid()}};
+        scada_ctx* raw_ctx = nullptr;
+        if (scada_tag_observe_opts(&options, &raw_ctx) != SCADA_OK) {
+            return ::testing::AssertionFailure() << "cannot observe";
+        }
+        const std::unique_ptr<scada_ctx, decltype(&scada_tag_detach)> ctx(
+            raw_ctx, &scada_tag_detach);
+        const std::string name(tag);
+        std::uint32_t handle = SCADA_INVALID_HANDLE;
+        if (scada_tag_resolve(ctx.get(), name.c_str(), &handle) != SCADA_OK) {
+            return ::testing::AssertionFailure() << "no tag " << name;
+        }
+        scada_sub* raw_sub = nullptr;
+        const std::string owner(DRIVER);
+        if (scada_sub_open(ctx.get(), owner.c_str(), &raw_sub) != SCADA_OK) {
+            return ::testing::AssertionFailure() << "cannot subscribe";
+        }
+        const std::unique_ptr<scada_sub, decltype(&scada_sub_close)> sub(
+            raw_sub, &scada_sub_close);
+        constexpr int CHANGE_WAIT_MS = 50;
+        scada_value value{};
+        const auto end =
+            std::chrono::steady_clock::now() + test::tagd::WAIT_LIMIT;
+        while (std::chrono::steady_clock::now() < end) {
+            // A busy read (the owner mid-write) is no answer: wait for the
+            // next change.
+            if (scada_tag_read(ctx.get(), handle, &value) == SCADA_OK &&
+                value.quality == SCADA_QUALITY_GOOD &&
+                (value.quality_flags & SCADA_FLAG_STALE) == 0 &&
+                value.value == expected) {
+                return ::testing::AssertionSuccess();
+            }
+            scada_change change{};
+            static_cast<void>(
+                scada_sub_next(sub.get(), &change, CHANGE_WAIT_MS));
+        }
+        return ::testing::AssertionFailure()
+               << name << " is not GOOD with " << expected << ": quality "
+               << int{value.quality} << ", value " << value.value;
+    }
+
     // `process`'s report, as the observer reads it.
     [[nodiscard]] confcommit::ProcessReading report_of(
         std::string_view process) const {
@@ -2496,6 +2580,9 @@ TEST_F(EndToEndChange, Conformance21ACommitOfANewTagSetCompletesWithin5s) {
     // (v) scada-tagd removes the generation left.
     EXPECT_TRUE(
         test::tagd::logs(real_tagd().running(), "retired generation removed"));
+    // Each channel reads its own device: the two lines hold different
+    // values, and each point reads its own line's.
+    EXPECT_TRUE(each_line_reads_its_own());
 }
 
 }  // namespace

@@ -6,6 +6,8 @@
 
 #include "scada/test/net_namespace.h"
 
+#include "scada/common/fd.h"
+
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
@@ -33,8 +35,8 @@ constexpr std::uint16_t MODBUS_PORT = 502;
 // The errno of binding a TCP socket to `host` (host order) and `port`; 0
 // if it bound.
 int bind_error(std::uint32_t host, std::uint16_t port) {
-    const int socket_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (socket_fd < 0) {
+    const Fd socket(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (!socket.valid()) {
         return errno;
     }
     sockaddr_in address{};
@@ -42,9 +44,7 @@ int bind_error(std::uint32_t host, std::uint16_t port) {
     address.sin_port = htons(port);
     address.sin_addr.s_addr = htonl(host);
     const auto any = std::bit_cast<sockaddr>(address);
-    const int result = ::bind(socket_fd, &any, sizeof any) == 0 ? 0 : errno;
-    ::close(socket_fd);
-    return result;
+    return ::bind(socket.get(), &any, sizeof any) == 0 ? 0 : errno;
 }
 
 // Expects binding each test address on the Modbus port to end in
@@ -55,12 +55,17 @@ void expect_binds_end_in(int expected) {
     }
 }
 
-// A child's body: waits until the test closes the write end of `hold`,
-// then ends; status 0 on end of file, 1 if the read failed.
-[[noreturn]] void hold_until_closed(const std::array<int, 2>& hold) {
-    ::close(hold[1]);
+// A child's body: closes its copy of `write_end` and waits until the test
+// closes its own, then ends; status 0 on end of file, 1 otherwise.
+[[noreturn]] void hold_until_closed(const Fd& read_end, Fd& write_end) {
+    write_end.reset();
     char byte = 0;
-    const ssize_t got = ::read(hold[0], &byte, 1);
+    ssize_t got = ::read(read_end.get(), &byte, 1);
+    while (got < 0 && errno == EINTR) {
+        got = ::read(read_end.get(), &byte, 1);
+    }
+    // End of file is the test closing its end; a byte or an error is a
+    // broken hold, which the test's exit check reports.
     ::_exit(got == 0 ? 0 : 1);
 }
 
@@ -74,12 +79,6 @@ void expect_inside(const PrivateNetwork& network, NamespaceId host) {
     EXPECT_EQ(bind_error(0x7F00'0001U, 0), 0);
 }
 
-// Closes both ends of `hold`.
-void close_both(const std::array<int, 2>& hold) {
-    ::close(hold[0]);
-    ::close(hold[1]);
-}
-
 // Expects `child` to end with exit status 0.
 void expect_ends_cleanly(pid_t child) {
     int status = 0;
@@ -89,10 +88,18 @@ void expect_ends_cleanly(pid_t child) {
 
 class NetNamespace : public ::testing::Test {
 protected:
-    void SetUp() override {
-        if (::geteuid() != 0) {
-            GTEST_SKIP() << "run with sudo ctest --preset root";
+    // A kernel that refuses root a namespace ends the program with
+    // SKIP_EXIT_STATUS here, before any test, so a skip never hides a
+    // failure; every other outcome is the tests' own.
+    static void SetUpTestSuite() {
+        if (::geteuid() == 0) {
+            const PrivateNetwork probe({});
+            exit_as_skipped_if_not_permitted(probe);
         }
+    }
+
+    void SetUp() override {
+        ASSERT_EQ(::geteuid(), 0U) << "run with sudo ctest --preset root";
     }
 };
 
@@ -102,9 +109,6 @@ TEST_F(NetNamespace, ItsAddressesExistInItAndNowhereElse) {
     NamespaceId entered;
     {
         const PrivateNetwork network(ADDRESSES);
-        if (network.entry() == NetworkEntry::NOT_PERMITTED) {
-            GTEST_SKIP() << network.why();
-        }
         ASSERT_EQ(network.entry(), NetworkEntry::ENTERED) << network.why();
         entered = network.id();
         expect_inside(network, host);
@@ -117,33 +121,32 @@ TEST_F(NetNamespace, ItsAddressesExistInItAndNowhereElse) {
 // A process started from inside is in the namespace, which lasts while the
 // process does and is gone once it has ended and the object is destroyed.
 TEST_F(NetNamespace, AProcessStartedInsideIsInItUntilItEnds) {
-    std::array<int, 2> hold{-1, -1};
-    ASSERT_EQ(::pipe2(hold.data(), O_CLOEXEC), 0);
+    std::array<int, 2> ends{-1, -1};
+    ASSERT_EQ(::pipe2(ends.data(), O_CLOEXEC), 0);
+    Fd read_end(ends[0]);
+    Fd write_end(ends[1]);
     NamespaceId entered;
     pid_t child = -1;
     {
         const PrivateNetwork network(ADDRESSES);
-        if (network.entry() == NetworkEntry::NOT_PERMITTED) {
-            close_both(hold);
-            GTEST_SKIP() << network.why();
-        }
         ASSERT_EQ(network.entry(), NetworkEntry::ENTERED) << network.why();
         entered = network.id();
         child = ::fork();
         ASSERT_GE(child, 0);
         if (child == 0) {
-            hold_until_closed(hold);
+            hold_until_closed(read_end, write_end);
         }
     }
-    ::close(hold[0]);
+    read_end.reset();
     EXPECT_TRUE(network_in_use(entered));
-    ::close(hold[1]);
+    write_end.reset();
     expect_ends_cleanly(child);
     EXPECT_FALSE(network_in_use(entered));
 }
 
 // Without CAP_SYS_ADMIN the kernel refuses: NOT_PERMITTED, which a test
-// turns into a skip, and the caller stays where it was.
+// program turns into a skip before any test, and the caller stays where it
+// was.
 TEST_F(NetNamespace, ACallerTheKernelRefusesIsToldSoAndStaysPut) {
     constexpr uid_t NOBODY = 65534;
     const pid_t child = ::fork();
@@ -166,15 +169,12 @@ TEST_F(NetNamespace, ACallerTheKernelRefusesIsToldSoAndStaysPut) {
     EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
-// An address that is not one fails, never skips, and leaves the caller
+// An address that is not one fails, and leaves the caller
 // where it was; the namespace made for it is gone.
 TEST_F(NetNamespace, AnAddressThatIsNotOneFailsAndGoesBack) {
     const NamespaceId host = this_thread_network();
     constexpr std::array<std::string_view, 1> BAD{"192.0.2"};
     const PrivateNetwork network(BAD);
-    if (network.entry() == NetworkEntry::NOT_PERMITTED) {
-        GTEST_SKIP() << network.why();
-    }
     EXPECT_EQ(network.entry(), NetworkEntry::FAILED);
     EXPECT_NE(network.why().find("192.0.2"), std::string::npos)
         << network.why();

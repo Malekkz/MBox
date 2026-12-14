@@ -12,6 +12,8 @@
 // that starts it, so a test enters the namespace before it starts any
 // process and leaves it after the last one has ended.
 
+#include "scada/common/fd.h"
+
 #include <cstdint>
 #include <span>
 #include <string>
@@ -39,6 +41,11 @@ enum class NetworkEntry : std::uint8_t {
     FAILED
 };
 
+// The exit status CTest takes as "skipped" (SKIP_RETURN_CODE 77): a test
+// program that cannot have a network namespace here ends with it before any
+// test runs, so that no other outcome is ever read as a skip.
+inline constexpr int SKIP_EXIT_STATUS = 77;
+
 // The network namespace of the calling thread; device and inode 0 if it
 // cannot be read.
 [[nodiscard]] NamespaceId this_thread_network();
@@ -56,7 +63,9 @@ public:
     // `addresses` (IPv4, dotted decimal) on it as a /32. `entry()` says
     // how it went; on anything but ENTERED the thread is where it was.
     explicit PrivateNetwork(std::span<const std::string_view> addresses);
-    // Puts the calling thread back in the namespace it was in before.
+    // Puts the calling thread back in the namespace it was in before. If it
+    // cannot, every process started afterwards would be in the private
+    // namespace, so it writes the reason to standard error and aborts.
     ~PrivateNetwork();
     PrivateNetwork(const PrivateNetwork&) = delete;
     PrivateNetwork& operator=(const PrivateNetwork&) = delete;
@@ -75,12 +84,18 @@ private:
     // to the earlier namespace if it had left it.
     void fail(NetworkEntry entry, std::string_view what, int number);
 
-    int before_ = -1;  // the earlier namespace's file, open
+    Fd before_;              // the earlier namespace's file
+    NamespaceId before_id_;  // and its identity
     bool left_ = false;
     NetworkEntry entry_ = NetworkEntry::FAILED;
     std::string why_;
     NamespaceId id_;
 };
+
+// If `network` is NOT_PERMITTED, writes why to standard error and ends the
+// program with SKIP_EXIT_STATUS; otherwise returns. Called once, before any
+// test runs, so that a skip can never hide a failure.
+void exit_as_skipped_if_not_permitted(const PrivateNetwork& network);
 
 }  // namespace scada::test
 
