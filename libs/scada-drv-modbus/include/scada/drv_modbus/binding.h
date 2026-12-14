@@ -68,6 +68,9 @@ struct ModbusDevice final : driver::ProtocolData {
     // True on an `rtu` or `rtu_over_tcp` channel: RTU frames, at most 256
     // bytes (annex A).
     bool rtu = false;
+    // True on an `rtu` channel, a serial line: the device's, its points' and
+    // its read ranges' unit ids are 1 to 247 (CS A.1; 0 is a broadcast).
+    bool serial = false;
     // Bit `f` set: function `f` (1 to 16) is supported. All eight when the
     // device gives no `functions`.
     std::uint32_t functions = 0;
