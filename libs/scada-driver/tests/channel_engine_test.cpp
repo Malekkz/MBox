@@ -1083,6 +1083,51 @@ TEST(ChannelEngine, AFrameWithAnotherTransactionIdIsDroppedAndTheAnswerTaken) {
     EXPECT_EQ(rig.tags.point(0, 0).value, 7);
 }
 
+// --- DI 0.26: the record of a stale frame ---------------------------------
+
+// A frame of `unit` with transaction id 0x7FFF, which no request has: OK, 1
+// unit, value 99.
+std::vector<std::byte> stray_frame(std::uint8_t unit) {
+    return {std::byte{0x7F}, std::byte{0xFF}, std::byte{unit}, std::byte{0},
+            std::byte{0},    std::byte{1},    std::byte{0},    std::byte{99}};
+}
+
+TEST(ChannelEngine, AFrameOfAnEarlierTransactionIsNotedWithoutAReceivedUnit) {
+    // 11.3 (DI 0.26, D-288): the frame carries d1's unit but another
+    // transaction, as a TCP answer of an earlier request: STALE_FRAME of
+    // d1, expected unit 1, no received unit.
+    Rig rig(channel_of(1, quick_failure(2, 10), TransportKind::TCP), 1);
+    rig.transport.latency(1, 5 * MILLISECOND);
+    rig.transport.inject(stray_frame(1), MILLISECOND);
+    rig.run_until(FAST_PERIOD - MILLISECOND);
+    EventRecord record;
+    ASSERT_TRUE(rig.engine.take_event(0, DeviceEvent::STALE_FRAME, record));
+    EXPECT_EQ(record.count, 1U);
+    EXPECT_TRUE(record.has_details);
+    EXPECT_EQ(record.expected_unit, 1U);
+    EXPECT_FALSE(record.received_unit.has_value());
+}
+
+TEST(ChannelEngine, AFrameOfAnotherUnitIsNotedForTheDeviceWaitingWithItsUnit) {
+    // 11.3 (DI 0.26, D-288): d1 is answered at 5 ms, then d2 is asked; a
+    // frame of unit 3 arrives while d2 waits. The record is d2's, with
+    // the unit it waited for (2) and the one received (3); d1 has none.
+    Rig rig(channel_of(2, quick_failure(2, 10), TransportKind::RTU_OVER_TCP),
+            2);
+    rig.transport.latency(1, 5 * MILLISECOND);
+    rig.transport.latency(2, 5 * MILLISECOND);
+    constexpr std::uint8_t STRANGER = 3;
+    rig.transport.inject(stray_frame(STRANGER), 7 * MILLISECOND);
+    rig.run_until(FAST_PERIOD - MILLISECOND);
+    EXPECT_EQ(rig.engine.counts().stale_frames, 1U);
+    EventRecord record;
+    EXPECT_FALSE(rig.engine.take_event(0, DeviceEvent::STALE_FRAME, record));
+    ASSERT_TRUE(rig.engine.take_event(1, DeviceEvent::STALE_FRAME, record));
+    EXPECT_EQ(record.count, 1U);
+    EXPECT_EQ(record.expected_unit, 2U);
+    EXPECT_EQ(record.received_unit, std::optional<std::uint32_t>{STRANGER});
+}
+
 // --- P6: the silence of a serial line -------------------------------------
 
 TEST(ChannelEngine, ASerialLineKeepsThreeAndAHalfCharactersAfterAGoodAnswer) {

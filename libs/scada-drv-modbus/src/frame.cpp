@@ -451,7 +451,10 @@ other_unit_state(std::span<const std::byte> received) noexcept {
     if (!crc_matches(received.first(*total))) {
         return broken();
     }
-    return FrameState{.kind = FrameState::Kind::STALE, .length = *total};
+    // The unit it carries, for the `driver-stale-frame` record (DI 0.26).
+    return FrameState{.kind = FrameState::Kind::STALE,
+                      .length = *total,
+                      .received_unit = get8(received, UNIT)};
 }
 
 }  // namespace

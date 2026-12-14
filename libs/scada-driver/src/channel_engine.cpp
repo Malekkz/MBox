@@ -908,8 +908,8 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
     std::size_t have = 0;
     std::size_t frame_bytes = 0;
     const End end =
-        wait_answer(request, sent, encoded.length, encoded.expected_max,
-                    timeout, have, frame_bytes);
+        wait_answer(choice.device, request, sent, encoded.length,
+                    encoded.expected_max, timeout, have, frame_bytes);
     if (end != End::ANSWER) {
         return end;
     }
@@ -952,9 +952,10 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
 }
 
 ChannelEngine::End ChannelEngine::wait_answer(
-    const Request& request, const Attempt& sent, std::size_t request_bytes,
-    std::size_t expected_max, std::int64_t timeout_ns, std::size_t& have,
-    std::size_t& frame_bytes, std::int64_t cap_ns) noexcept {
+    std::uint32_t device, const Request& request, const Attempt& sent,
+    std::size_t request_bytes, std::size_t expected_max,
+    std::int64_t timeout_ns, std::size_t& have, std::size_t& frame_bytes,
+    std::int64_t cap_ns) noexcept {
     const LineTiming& line = channel_->line;
     const std::int64_t first_deadline =
         std::min(first_byte_deadline_ns(line, clock_->monotonic_ns(),
@@ -972,7 +973,7 @@ ChannelEngine::End ChannelEngine::wait_answer(
     first_byte_ns_ = clock_->monotonic_ns();
     for (;;) {
         if (have > 0) {
-            switch (scan(request, sent, have, frame_bytes)) {
+            switch (scan(device, request, sent, have, frame_bytes)) {
                 case Scan::COMPLETE:
                     exchange_open_ = false;
                     return End::ANSWER;
@@ -1019,7 +1020,8 @@ ChannelEngine::End ChannelEngine::wait_answer(
     }
 }
 
-ChannelEngine::Scan ChannelEngine::scan(const Request& request,
+ChannelEngine::Scan ChannelEngine::scan(std::uint32_t device,
+                                        const Request& request,
                                         const Attempt& sent, std::size_t& have,
                                         std::size_t& frame_bytes) noexcept {
     while (have > 0) {
@@ -1037,8 +1039,9 @@ ChannelEngine::Scan ChannelEngine::scan(const Request& request,
             return Scan::COMPLETE;
         }
         // STALE: an answer to an earlier request; drop it and wait on to the
-        // same deadline (7.2, 7.3).
+        // same deadline (7.2, 7.3), noted for the log (11.3; DI 0.26).
         ++counts_.stale_frames;
+        note_stale_frame(device, request.unit_id, state.received_unit);
         std::copy(rx_.begin() + static_cast<std::ptrdiff_t>(state.length),
                   rx_.begin() + static_cast<std::ptrdiff_t>(have), rx_.begin());
         have -= state.length;

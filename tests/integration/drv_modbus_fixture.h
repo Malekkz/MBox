@@ -249,10 +249,20 @@ protected:
         return ports.empty() ? 0 : ports.front();
     }
 
+    // From now on, the trees of the fixture are of `rtu_over_tcp` channels
+    // and the simulator listens in RTU framing (#106, r-3b).
+    void use_rtu_over_tcp() { channel_type_ = "rtu_over_tcp"; }
+
+    // The `type` of the fixture's channels: `tcp` unless use_rtu_over_tcp().
+    [[nodiscard]] std::string_view channel_type() const {
+        return channel_type_;
+    }
+
     // scada-modbus-sim with a listener of each name, each with unit 1's
     // holding registers 1 (SIM_VALUE) and 2 (0), then the map lines `more`;
-    // its control socket open for sim(). Their ports in that order, or
-    // nothing when it did not start.
+    // its control socket open for sim(). The listeners frame as
+    // channel_type() does. Their ports in that order, or nothing when it
+    // did not start.
     std::vector<std::uint16_t> start_listeners(
         const std::vector<std::string>& names, std::string_view more = {}) {
         const fs::path map = temp_dir() / "devices.txt";
@@ -263,7 +273,10 @@ protected:
             for (const std::string& name : names) {
                 lines << "device " << name << " 1\nset " << name
                       << " 1 holding 1 " << SIM_VALUE << " 0\n";
-                args.insert(args.end(), {"--listen", name});
+                args.insert(
+                    args.end(),
+                    {channel_type_ == "tcp" ? "--listen" : "--listen-rtu",
+                     name});
             }
             lines << more;
         }
@@ -392,6 +405,7 @@ protected:
 
 private:
     fs::path store_;
+    std::string_view channel_type_ = "tcp";
     std::optional<ChildProcess> sim_;
     std::optional<LineClient> control_;
 };

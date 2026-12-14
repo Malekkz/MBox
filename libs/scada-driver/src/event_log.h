@@ -81,6 +81,11 @@ private:
     SCADA_RT bool push_echo_mismatch(std::string_view name,
                                      const EventRecord& events, bool details,
                                      std::int64_t wall_ns) noexcept;
+    // `driver-stale-frame` of the device named `name` (DI 0.26): the last
+    // dropped frame's expected and received unit ids when `details`.
+    SCADA_RT bool push_stale_frame(std::string_view name,
+                                   const EventRecord& events, bool details,
+                                   std::int64_t wall_ns) noexcept;
 
     const CompiledChannel* channel_;
     std::shared_ptr<LogQueue> queue_;

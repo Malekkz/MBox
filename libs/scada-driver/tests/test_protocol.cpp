@@ -383,9 +383,10 @@ FrameState TestProtocol::frame_state(
                                    : ANSWER_HEADER_BYTES + (2 * count);
     // Another unit's frame, or an earlier request's: stale, dropped, and the
     // request waits on (the lead's ruling on D-12).
-    const bool other =
-        get(received, UNIT_AT, 1) != request.unit_id ||
-        get(received, TID_AT, 2) != (attempt.transaction_id & TID_MASK);
+    const std::uint64_t unit = get(received, UNIT_AT, 1);
+    const bool other_unit = unit != request.unit_id;
+    const bool other = other_unit || get(received, TID_AT, 2) !=
+                                         (attempt.transaction_id & TID_MASK);
     // A write's echoed count is compared by decode (ECHO_MISMATCH, D-285),
     // as a protocol compares its echo; a read's count here.
     if (!other && (refused ? !write
@@ -398,7 +399,13 @@ FrameState TestProtocol::frame_state(
                           .need = length - received.size()};
     }
     if (other) {
-        return FrameState{.kind = FrameState::Kind::STALE, .length = length};
+        // The unit it carries when it is another unit's; none for an
+        // earlier request of this unit, as a TCP transaction (DI 0.26).
+        FrameState stale{.kind = FrameState::Kind::STALE, .length = length};
+        if (other_unit) {
+            stale.received_unit = static_cast<std::uint32_t>(unit);
+        }
+        return stale;
     }
     return FrameState{.kind = FrameState::Kind::COMPLETE, .length = length};
 }

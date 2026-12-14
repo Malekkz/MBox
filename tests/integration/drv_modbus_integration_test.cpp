@@ -1,7 +1,8 @@
 // The Modbus driver process (issue #105, slice e-1; decision D-257):
 // scada-drv-modbus --store against scada-tagd and scada-modbus-sim, with a
-// store written as scada-conf writes it. A `tcp` channel runs; an
-// `rtu_over_tcp` channel is bound but not run until #106 (D-244).
+// store written as scada-conf writes it. `tcp` and `rtu_over_tcp`
+// channels run; an `rtu` channel is bound but not run until #106's slice
+// r-3c (D-244).
 
 #include "driver_fixture.h"
 #include "drv_modbus_fixture.h"
@@ -27,24 +28,20 @@ namespace scada::test::driver_it {
 namespace {
 
 // The executable runs its configuration from the store: the `tcp` channel
-// reads the simulator, and the `rtu_over_tcp` channel is disabled with the
-// protocol's reason (D-244): BAD with NOT_INIT, never connected, one
-// WARNING record at the start. A stop ends it with exit 0.
-TEST_F(ModbusProcess, ATcpChannelRunsAndAnRtuChannelIsNotRun) {
+// reads the simulator, and the `rtu` channel is disabled with the
+// protocol's reason (D-244): BAD with NOT_INIT, never opened, one WARNING
+// record at the start. A stop ends it with exit 0.
+TEST_F(ModbusProcess, ATcpChannelRunsAndASerialRtuChannelIsNotRun) {
     start_tagd(
         {{.name = "c1", .tags = {"d1.p"}}, {.name = "c2", .tags = {"d2.p"}}});
     const std::uint16_t port = start_modbus_sim();
     ASSERT_NE(port, 0);
-    const LocalPort unused(false);  // nothing listens: it must not connect
     activate(
         "channels:\n" +
         channel("c1",
                 "type: tcp, host: 127.0.0.1, port: " + std::to_string(port),
                 "d1") +
-        channel("c2",
-                "type: rtu_over_tcp, host: 127.0.0.1, port: " +
-                    std::to_string(unused.port()),
-                "d2"));
+        channel("c2", "type: rtu, device: /dev/scada-test-no-such-line", "d2"));
     std::optional<ChildProcess> driver =
         start_driver({"--store", store().string()});
     if (!driver.has_value()) {
@@ -56,8 +53,8 @@ TEST_F(ModbusProcess, ATcpChannelRunsAndAnRtuChannelIsNotRun) {
     EXPECT_TRUE(stops_cleanly(*driver));
     EXPECT_TRUE(has(driver->err(),
                     R"(MESSAGE_ID="driver-channel-not-run" CHANNEL="c2" )"
-                    R"(REASON="RTU framing is not supported by this build )"
-                    R"(until #106")"))
+                    R"(REASON="RTU on a serial line is not supported by )"
+                    R"(this build until #106")"))
         << driver->err();
 }
 

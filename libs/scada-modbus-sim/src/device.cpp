@@ -256,6 +256,7 @@ Reply Device::answer(const Request& request, const Fault* fault,
                 return reply;
             case Fault::Kind::NOISE:
                 reply.noise = fault->value;
+                reply.noise_byte = fault->noise_byte;
                 break;
             case Fault::Kind::SPLIT:
                 reply.piece = fault->piece;
@@ -324,6 +325,7 @@ Reply Device::answer_write(const Request& request, const Fault* fault,
                 return reply;
             case Fault::Kind::NOISE:
                 reply.noise = fault->value;
+                reply.noise_byte = fault->noise_byte;
                 break;
             case Fault::Kind::SPLIT:
                 reply.piece = fault->piece;
@@ -440,7 +442,7 @@ Reply Device::unsupported(const Request& request, std::int64_t now_ms) const {
 
 std::vector<std::byte> wire_bytes(const Reply& reply, const Request& request,
                                   Framing framing) {
-    std::vector<std::byte> out(reply.noise, std::byte{0});
+    std::vector<std::byte> out(reply.noise, std::byte{reply.noise_byte});
     if (framing == Framing::TCP) {
         out.insert(out.end(), reply.frame.begin(), reply.frame.end());
         return out;

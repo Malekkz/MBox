@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.25 |
+| Contract version | 0.26 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -108,13 +108,18 @@ struct FrameState {
     NEED_MORE,   // incomplete; `need` more bytes at least (1 if unknown)
     COMPLETE,    // a whole answer of `length` bytes for this request
     STALE,       // a whole frame of `length` bytes that answers an earlier
-                 // request (an older transaction id): discard it, keep waiting
+                 // request (an older transaction id), or another unit:
+                 // discard it, keep waiting
     BROKEN       // not a valid answer: the framework discards input (7.1),
                  // and on `tcp` closes the connection (7.3)
   };
   Kind kind = Kind::NEED_MORE;
   std::size_t need = 1;
   std::size_t length = 0;
+  // STALE: the unit id the frame carries when it tells whose it is (a
+  // frame of another unit); none when it does not (a TCP answer of an
+  // older transaction). For the record of 11.3 (0.26).
+  std::optional<std::uint32_t> received_unit;
 };
 
 // What decode returns. For a read, the per-point outcomes of 5.2 go to the
@@ -242,8 +247,9 @@ public:
   override of `encode`, `frame_state` and `decode` repeats the annotation,
   and the `check` target reports an override that does not (#104 adds the
   rule).
-- An answer that `frame_state` calls `STALE` is discarded and counted
-  (annex A); the request keeps waiting until its deadline.
+- An answer that `frame_state` calls `STALE` is discarded, counted and
+  logged (`driver-stale-frame`, 11.3; annex A); the request keeps waiting
+  until its deadline.
 
 **Decode text buffer.** A protocol that turns the bytes of an answer into
 text that is not a view of the frame (another encoding converted to UTF-8,
@@ -1092,10 +1098,11 @@ Decision D-96. CS 4.11 defines the key; this is the behaviour.
   request to any device on the line: a late answer has no transaction id on
   RTU and would otherwise be read as the answer to the next request.
 - A complete, CRC-correct frame from another unit id than the request's is
-  dropped and counted, and the wait goes on to the deadline: a slow unit
-  never fails a live one. A late answer from the same unit with the same
-  shape cannot be told apart; the user's `timeout` must exceed the device's
-  worst latency (7.3, "what remains").
+  dropped, counted and logged (`driver-stale-frame`, 11.3), and the wait
+  goes on to the deadline: a slow unit never fails a live one. A late
+  answer from the same unit with the same shape cannot be told apart; the
+  user's `timeout` must exceed the device's worst latency (7.3, "what
+  remains").
 - `frame_state` ends the wait as `BROKEN` as soon as the first bytes cannot
   start the expected answer (a wrong function code, a noise byte), so that
   one noise byte on a slow dead line does not cost the frame time of the
@@ -2288,6 +2295,12 @@ log at configure), counts per exception code (the log).
   answer decoded ECHO_MISMATCH, 2.2; SENT and ECHO give the address, value
   and quantity sent and echoed, of the latest one, and COUNT the device's
   mismatches the record stands for; 0.20),
+  stale frame dropped (WARNING, `driver-stale-frame`: a frame
+  `frame_state` called STALE, 2.2, dropped while a request of DEVICE
+  waited; EXPECTED_UNIT is the unit id of that request, RECEIVED_UNIT
+  the frame's `received_unit`, left out when it has none, of the latest
+  one, and COUNT the device's dropped frames the record stands for, under
+  the per-device rate limit; 0.26),
   stall (with the channel, surviving the restart in the log), deadline
   overrun, reload refused, configuration loaded, output held (one per
   output whose commands check 3 refuses, at each start: the rules that
@@ -3200,6 +3213,7 @@ match, so these are no longer differences from the reference in force.
 | 0.23 | 2026-12-14 | Ruled by the product owner on 2026-12-14 (#382; D-290). 7.3: how long the run of consecutive timeouts takes when every unit of a connection falls silent, about (1 + `retries`) x `E` x (`timeout` + `q`), up to (1 + 1/`R`) more with the share of 6.2 step 3b, pinned by a performance test, and that the points go COMM_FAIL in the first round, by D-140's J2, long before the close; the lost connection by the run applies the rules of a lost connection at once, as D-139 and the code do, and is taken out of the closes that keep tags and states. **Migration:** none; no behaviour, key, default, code or `config_hash` changes: the text now says what the driver does. |
 | 0.24 | 2026-12-14 | Ruled by the product owner on 2026-12-14 (#106, item (a); D-288), with configuration schemas contract 0.24. Annex A and B-10: the unit ids of an `rtu_over_tcp` channel are 1 to 247, as on RTU; before, 0 to 255. Its frames reach a serial bus behind the gateway, where 0 is a broadcast and 248 to 255 are reserved. The Modbus driver's `configure` refuses such a unit id (CF-641) and its `encode` refuses to send one in RTU framing. **Migration:** as CS 0.24: give such a device the unit id its gateway serves, from 1 to 247. No `rtu_over_tcp` channel has run before #106 (D-244), so no running configuration changes. |
 | 0.25 | 2026-12-14 | Ruled by the product owner on 2026-12-14 (#301; D-292). 10: a failure that passes is not a refusal, at the start and at a reload alike: the load's failures that pass (I/O, memory, descriptors, a file changed while read, RESOURCE_EXHAUSTED from `configure` or `plan`), the framework's allocation failures on the reload path, a loader that cannot be started, the command thread's refusal of an overlapping reload (D-217), and a running file not held because the store's open met an I/O error or exhaustion (any other store-open failure is a refusal), memory or descriptors ran out, or its open or read met an I/O error keep `config_state` 0 with the new `config_id`, log one `driver-load-retrying` per reason, and are retried after the back-off; at a reload the running configuration stays and `active` moving drops the retry. Behind the detach of a reload through the memory bound such a failure (a load, or a start out of memory) is not retried: the running configuration is loaded again, state 0 stays with the new `config_id` until the running configuration's start writes its own `config_id` with state 1, one NOTICE `driver-reload-not-applied`, and the version waits for `active` to move; a start failing there for another reason is a refusal. `config_state` 2 stays for a real refusal, at the first try or a retry. 2.2 and 12 follow: an allocation failure in `configure` or `plan` at a reload is retried, no longer a refused reload. **Migration:** none for a protocol; `scada-conf` reports `incomplete` (CS 13.6) instead of `failed` for a driver whose load keeps failing for a reason that passes, and a log reader that took `driver-config-refused` with `CASE="unreadable"` or `driver-reload-refused` for such a failure now finds `driver-load-retrying` (NOTICE, with CONFIG_ID and REASON), and one that took `driver-reload-refused` FALLBACK=1 for a load failure behind the memory bound's detach now finds `driver-reload-not-applied`. |
+| 0.26 | 2026-12-14 | Ruled by the product owner on 2026-12-14 (#106, the stale-frame WARNING of slice r-3b; D-288). 0.25 is held by #301. 2.2: `FrameState::received_unit`, the unit id a STALE frame carries, or none; the protocol fills it on STALE when the frame tells its unit (Modbus RTU framing, on a serial line or through a gateway), and leaves it none when it does not (a Modbus TCP answer of an older transaction id). 7.2 and 11.3: each STALE frame is logged, the record `driver-stale-frame` (WARNING; CHANNEL, DEVICE the device whose request waited, EXPECTED_UNIT that request's unit id, RECEIVED_UNIT when the frame has one, and COUNT) under the per-device rate limit; before, a STALE frame was dropped and counted (`stale_frames`) only. No new tag. **Migration:** a protocol that leaves `received_unit` unset is unchanged but for the record, which then has no RECEIVED_UNIT; a protocol whose STALE frames carry a unit id fills it. A Modbus TCP channel whose peer answers late now logs the record, at most one a period per device. No key, default or `config_hash` changes. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |
