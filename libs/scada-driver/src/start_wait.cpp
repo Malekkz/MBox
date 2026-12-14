@@ -3,6 +3,7 @@
 #include "start_wait.h"
 
 #include "scada/common/log.h"
+#include "scada/common/status.h"
 #include "scada/tag/scada_tag.h"
 
 #include <algorithm>
@@ -49,6 +50,43 @@ LogLevel retained_log_level(const scada_retain_status_t& status) noexcept {
                    status.ambiguous_restores > 0
                ? LogLevel::WARNING
                : LogLevel::INFO;
+}
+
+bool reload_failure_passes(const Status& status) noexcept {
+    return status.code() == StatusCode::RESOURCE_EXHAUSTED;
+}
+
+HoldVerdict hold_verdict(const Status& store, const Status& file,
+                         bool same_config_id) noexcept {
+    if (!store.ok()) {
+        return {.held = false,
+                .passes = true,
+                .reason = "the store cannot be opened"};
+    }
+    if (!file.ok()) {
+        if (file.code() == StatusCode::RESOURCE_EXHAUSTED) {
+            return {.held = false, .passes = true, .reason = "out of memory"};
+        }
+        if (file.code() == StatusCode::IO_ERROR) {
+            // The owner's ruling 12A on #301: as the load's I/O errors.
+            return {.held = false,
+                    .passes = true,
+                    .reason =
+                        "the running configuration's file cannot be "
+                        "read now"};
+        }
+        return {.held = false,
+                .passes = false,
+                .reason = "the running configuration cannot be held"};
+    }
+    if (!same_config_id) {
+        return {.held = false,
+                .passes = false,
+                .reason =
+                    "the running configuration's file is of another "
+                    "config_id"};
+    }
+    return {.held = true, .passes = false, .reason = {}};
 }
 
 }  // namespace scada::driver::detail

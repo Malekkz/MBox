@@ -5136,6 +5136,8 @@ Consequences:
     | In-process start child, VmPeak with engines | 572.9 MiB | 572.0 MiB |
 - #84 stays open: keeping connections (#263) and the safe write past the limit (#264) remain.
 
+Amended by D-292 (#301): an UNREADABLE load at the start writes `config_state` 0, not 2, with one `driver-load-retrying` (NOTICE, CONFIG_ID, VERSION, REASON) per reason in place of `driver-config-refused` CASE `unreadable`; it is still retried with the back-off. A failure that passes is not a refusal, at the start and at a reload alike.
+
 ## D-214: The plan of a reload
 
 Context: issue #104, slice 10a. DI 12 lists which changes a reload applies live and what each resets, and 3.2 says run-time objects are kept and matched by name. Neither says how a driver tells which row a change falls under. A protocol's keys are opaque to the framework (CS 4.1), and the expanded file keeps every scalar as written (CS 13.3). The lead's rulings on the plan are on #104 (comment 7364310158): all or nothing (Q1), a structural change refused (Q2), conservative classification as a phase-2 deviation (Q4), NOT_INIT for a disabled device (Q6), and three PRs (Q7).
@@ -5532,6 +5534,8 @@ Consequences:
   - a plan leaving a device or output without a place accepted.
 - 10b-3 wires both sides into the driver: inotify, the epoch acknowledgement, the freeing, test 31.
 
+Amended by D-292 (#301): `offer_reload` returning false is no longer a refused reload. It is a failure that passes: `config_state` 0, one `driver-load-retrying` naming the command thread, and the reload is tried again after the back-off.
+
 
 ## D-218: The driver's live reload
 
@@ -5776,6 +5780,8 @@ Consequences:
   - `ReloadMemory.TheWorstShapeJustUnderTheBoundReloadsLiveWithinTheBudget`: two unpadded files of 27.93 MiB (both 55.87 MiB, under B) reload live; VmHWM 297.1 MiB after the start and 548.6 MiB after the reload, 2,542 ms.
   - `ReloadMemory.AnEnableFallbackUnderTheBoundIsWithinTheBudget`: the same pair with the channel disabled by version 2, through the enable fallback (`REASON="a channel enabled or disabled"`): VmHWM 296.9 MiB after the start and 504.2 MiB after the reload, 2,947 ms.
   - `ReloadMemory.TheWorstTreeReloadsThroughTheDetachWithinTheBudget`: the worst tree (63.85 MiB, both 127.7 MiB, past B) reloads through the detach; VmHWM 539.9 MiB after the start and 540.0 MiB after the reload, 4,000 ms. A live reload of the same tree measured about 900 MiB (the lead's rulings on slice 10).
+
+Amended by D-292 (#301, ruling 11B): a load that fails after the detach for a reason that passes is no longer a refusal. The running configuration is still loaded again from its held file, but the new `config_id` keeps state 0 (not 2) and the record is the NOTICE `driver-reload-not-applied` (FALLBACK=1); it is not retried until `active` moves. A start that fails after the detach stays a refusal.
 
 ## D-224: A switch back at boot skips versions refused at boot (configuration schemas 0.17)
 
@@ -6560,6 +6566,8 @@ Tests:
 - `PlanAllocation.NoMemoryIsAStatusAndAnEmptyPlan` (`scada-driver-room-alloc-test`, whose `operator new` refuses on demand): `plan_blocks` returns RESOURCE_EXHAUSTED and an empty plan, then plans the same point with memory. A `static_assert` in the plan tests checks it is `noexcept`. That program replaces the global allocator, so it is not built in the sanitizer jobs (whose runtime replaces it), and `plan_blocks`' catch is covered by the dev and release builds only; the sanitizer jobs cover the `TestProtocol` hooks' path, which allocates through the mapping no system grants.
 - Process tests: `StoreStart.APlanOutOfMemoryAtTheStartIsRetried` and `StoreStart.AConfigureOutOfMemoryAtTheStartIsRetried` (`driver-load-retrying`, "out of memory while loading", no wait for a change, a clean stop); `LiveReload.APlanOutOfMemoryRefusesTheReloadAndTheRunningOneGoesOn` (`driver-reload-refused` with the reason, `config_state` 2 for the new `config_id`, requests go on, a clean stop).
 - Mutants checked: without the catch in the test protocol's `plan`, the unit test and both process tests that use it terminate or fail; without the catch in `configure`, its unit test terminates; without the catch in `plan_blocks`, its test terminates; with `plan_devices` treating RESOURCE_EXHAUSTED as a refusal, the compile ends INVALID_ARGUMENT and the plan test fails.
+
+Amended by D-292 (#301): at a reload, a compile out of memory is no longer a refused reload. It is a failure that passes, as at the start: `config_state` 0 with the new `config_id`, one `driver-load-retrying`, retried after the back-off, the running configuration going on. The process test is now `LiveReload.APlanOutOfMemoryAtAReloadIsRetriedAndThenApplied`.
 
 ## D-251: The HAL interface of `libscada-driver` and the compile with a HAL (#287, slice a)
 
@@ -8213,3 +8221,37 @@ Decision (the product owner's rulings of 2026-12-14, #357 comment 7690181853):
 - `scada-tagd` is unchanged: it names its refusals from its own copy of the header, as D-271 says.
 
 Consequences: no layout, structure, existing function or return code changes; migration none. Tests: `CApi.ARegionIsNamedWithTheProcessThatWritesIt` (every kind, an owner of a writer thread, the three kinds of queue by their producer, every INVALID case, an observer context, RETIRING), `CApi.ARegionInfoWithANullArgumentIsInvalid` and `CApi.TheRegionInfoStructureHasItsDocumentedLayout`; the root test `scada-driver-refused-root-test` now also expects `PROCESS="cmd"`, the requester that produces the refused queue, which the driver's record left empty before.
+
+## D-292: A failure that passes is not a refusal, at the start and at a reload (#301, DI 0.25)
+
+Context: #301, found on #299 (D-250). At a reload, every load that did not end LOADED refused the reload (DI 12): `config_state` 2 for the new `config_id`, `driver-reload-refused`, no retry until `active` moved. That included failures that pass, such as running out of memory while compiling, so `scada-conf` reported `failed` (CS 13.6) for a configuration that is fine. At the start, the same failure was retried with the back-off but still wrote state 2 meanwhile (D-213), so a transient failure at a restart was reported `failed` too. DI 2.2 (0.12) wrote the reload behaviour into the contract, and DI 10 says state 2 is "for a real refusal".
+
+Decision (the product owner's rulings of 2026-12-14: option 1 and the answers 9A and 10A in #301 comment 7701347514; 11B and 12A in comment 7707893173):
+- **A failure that passes is not a refusal, at a reload and at the start alike.** The running configuration stays; `config_state` stays 0 (loading) with the `config_id` being loaded; one NOTICE `driver-load-retrying` is logged per reason (CONFIG_ID, REASON; at a reload also RUNNING_CONFIG_ID, at the start VERSION); the load is retried with the start's back-off (1 s, doubled up to 10 s). A real refusal (REFUSED, DAMAGED, NO_MATCH, a reload the plan refuses) still gives state 2, at the first try or at a retry.
+- **What passes:**
+  - the loader's UNREADABLE outcomes: I/O errors, out of memory or descriptors, a file that changed while read, RESOURCE_EXHAUSTED from `configure` or `plan` (D-250);
+  - the framework's own allocation failures on the reload path: `begin_reload`, `reload_plan`, `build_reload`, the enable fallback's hand-over of the loaded configuration;
+  - a loader that could not be started;
+  - the command thread's refusal of an overlapping reload (an earlier one not yet taken back, or a stop or a generation change in progress; D-217), the owner's ruling 2;
+  - a running configuration that cannot be held for a reload through the detach (D-223) because the store cannot be opened or memory ran out (ruling 10A), or because reading the held file failed with an I/O error (ruling 12A, as the load's own I/O errors). A held file that is missing or not a regular file, or one of another `config_id`, stays a refusal.
+- **The retry at a reload.** The version tried and the time it is due are kept (`ReloadRetry`); the main loop wakes for it. When it is due and `active` is unchanged, the reload starts again, logged no more (no second `driver-reload-loading`). When `active` has moved, the retry is dropped with `driver-load-dropped` (VERSION, the version it was for) and the new active version is reloaded at once, with a back-off and records of its own. A generation change drops it too (its next generation loads its own). The back-off and the once-per-reason record start again at each reload that is not a retry.
+- **The start.** An UNREADABLE load writes `config_state` 0 with its `config_id` and logs `driver-load-retrying` with its REASON, no longer `driver-config-refused` CASE `unreadable` at ERROR (D-213 revised). The retry is unchanged.
+- **What `scada-conf` sees.** No outcome until the retry applies (state 1) or refuses (state 2): `incomplete` after 30 s, naming the driver with state 0, rather than `failed`. CS 13.6 already defines `incomplete` for a process that does not report, so the configuration schemas do not change.
+
+Reason: a refusal says the configuration is wrong, and the operator acts on it; a failure that passes says nothing about the configuration. Retrying at a reload costs nothing: the running configuration stays in force meanwhile, and the back-off bounds the work at one load per 10 s.
+
+Consequences:
+- DI 0.25: 2.2, 10 and 12. Migration note in its history row: none for a protocol; a log reader that took `driver-config-refused` CASE `unreadable` or `driver-reload-refused` for such a failure now finds `driver-load-retrying`.
+- Test hooks (`DriverSettings`, `scada-drv-test`): `command_reload_fault` (`--refuse-command-reloads PATH`), `hold_fault` (`--fault-holds store|memory|io|other-id PATH`), `retry_gate` (`--gate-retries PATH`), and `--fail-plan-allocations N` for the plan fault of #299.
+- Tests:
+  - `StartWait.OnlyOutOfMemoryAtAReloadPasses` and `StartWait.AHoldThatFailsPassesForTheStoreMemoryOrAnIoError`;
+  - `StoreStart.AnUnreadableLoadIsRetriedAndThenRuns` (state 0 held at the retry, no `driver-config-refused`);
+  - `LiveReload.APlanOutOfMemoryAtAReloadIsRetriedAndThenApplied` (state 0 with the new `config_id` held at the retry, the device still polled, then applied);
+  - `LiveReload.ARefusalAtTheRetryIsStillARefusal`;
+  - `LiveReload.AnActiveThatMovesDuringTheBackOffDropsTheRetry`;
+  - `LiveReloadCommands.AReloadTheCommandThreadRefusesIsRetried`;
+  - `LiveReload.AStoreNotOpenedForTheHoldIsRetried`, `LiveReload.MemoryRunOutForTheHoldIsRetried`, `LiveReload.AnIoErrorOnTheHeldFileIsRetried` and `LiveReload.AHeldFileOfAnotherConfigIdIsARefusal`;
+  - `LiveReload.ANewConfigurationThatFailsAfterTheDetachRecovers` (one `driver-reload-not-applied`, no `driver-reload-refused`) and `LiveReload.TheVersionNotAppliedIsPublishedAndWaitsForActiveToMove` (state 0 with the new `config_id` while the running one loads again, and no reload until `active` moves), rewritten from D-223's refusal.
+- **A failure that passes after the memory bound's detach (ruling 11B).** There the new file is loaded only after the detach (D-223), so a retry would detach and reattach again at every back-off, ending selections and restarting every channel each time. Such a failure is not a refusal and is not retried: the running configuration is loaded again from its held file (as before); `config_state` stays 0 with the new `config_id` until the running one's start writes its own pair, so the observer reports `incomplete`; one NOTICE `driver-reload-not-applied` (CONFIG_ID, RUNNING_CONFIG_ID, REASON, FALLBACK=1) for each occurrence, none while nothing changes; the version is tried again only when `active` moves, or at the next start. A start that fails after the detach stays a refusal (state 2, `driver-reload-refused` FALLBACK=1), as before.
+- Mutants, each caught: a passing failure at a reload refused again (the plan out-of-memory and refusal-at-retry tests); the start writing state 2 again (the start test); the command thread's refusal refused (the command test); a hold's passing failure refused (both hold tests); a retry kept when `active` moves (the active-move test); the failure behind the detach refused again (`LiveReload.ANewConfigurationThatFailsAfterTheDetachRecovers` and `LiveReload.TheVersionNotAppliedIsPublishedAndWaitsForActiveToMove`); an I/O error on the held file refused (`StartWait.AHoldThatFailsPassesForTheStoreMemoryOrAnIoError` and `LiveReload.AnIoErrorOnTheHeldFileIsRetried`).
+

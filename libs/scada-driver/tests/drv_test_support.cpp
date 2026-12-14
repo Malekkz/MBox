@@ -131,7 +131,9 @@ constexpr std::string_view USAGE =
     "           [--held-from REGISTER]\n"
     "           [--reload-ignore-offers]\n"
     "           [--fail-configure-allocation UNIT]\n"
-    "           [--fail-plan-allocation UNIT]\n"
+    "           [--fail-plan-allocation UNIT [--fail-plan-allocations N]]\n"
+    "           [--refuse-command-reloads PATH] [--gate-retries PATH]\n"
+    "           [--fault-holds (store | memory | io | other-id) PATH]\n"
     "           [--offer-with-strings-pending] [--pin-small-block-at-attach]\n"
     "           [--gate-offers PATH] [--gate-release PATH]\n"
     "           [--fault-loads PATH] [--fault-starts PATH] [--park-at-starts]\n"
@@ -192,6 +194,17 @@ constexpr std::string_view USAGE =
     "--fail-configure-allocation and --fail-plan-allocation make the\n"
     "protocol's configure or plan of the device of unit UNIT ask for a\n"
     "block no system grants: the load ends out of memory and is retried.\n"
+    "--fail-plan-allocations makes that plan fault fire only the first N\n"
+    "times.\n"
+    "--refuse-command-reloads makes the command thread refuse a reload\n"
+    "offered to it while PATH holds a count above 0, and takes one from\n"
+    "the count; the reload is retried.\n"
+    "--gate-retries holds a reload's retry that is due while PATH exists.\n"
+    "--fault-holds does the same to the hold of the running configuration's\n"
+    "file at a reload through the detach: the store cannot be opened\n"
+    "(store), memory runs out (memory) or the file cannot be read (io),\n"
+    "each retried, or the file is of another config_id (other-id), a\n"
+    "refusal.\n"
     "--reload-ignore-offers makes the workers never take a reload's\n"
     "hand-over, so that the reload ends as a stall (exit 4).\n"
     "--offer-with-strings-pending makes a running channel's worker take a\n"
@@ -376,6 +389,9 @@ public:
             options_.not_run_rtu || options_.held_from.has_value() ||
             options_.fail_configure_unit.has_value() ||
             options_.fail_plan_unit.has_value() ||
+            options_.fail_plan_times.has_value() ||
+            !options_.refuse_command_reloads.empty() ||
+            !options_.gate_retries.empty() || !options_.fault_holds.empty() ||
             options_.settings.offer_with_strings_pending ||
             options_.settings.pin_small_block_at_attach) {
             *err_ << "scada-drv-test: --base-dir and a --channel are "
@@ -388,6 +404,9 @@ public:
                      "--zone-dir, --unwritable-shapes, --not-run-rtu, "
                      "--held-from, "
                      "--fail-configure-allocation, --fail-plan-allocation, "
+                     "--fail-plan-allocations, --refuse-command-reloads, "
+                     "--gate-retries, "
+                     "--fault-holds, "
                      "--offer-with-strings-pending and "
                      "--pin-small-block-at-attach only with --store\n"
                   << USAGE;
@@ -450,6 +469,44 @@ private:
 
     // An option of the store mode (8a-3b; D-213): whether it was valid, or
     // nothing if `arg` is none of them.
+    // The options of the reload's failures that pass (#301, D-292).
+    std::optional<bool> reload_fault_option(std::string_view arg) {
+        if (arg == "--gate-retries") {
+            options_.gate_retries = next();
+            return !options_.gate_retries.empty();
+        }
+        if (arg == "--refuse-command-reloads") {
+            options_.refuse_command_reloads = next();
+            return !options_.refuse_command_reloads.empty();
+        }
+        if (arg == "--fault-holds") {
+            const std::string_view kind = next();
+            using Fault = DriverSettings::HoldFault;
+            if (kind == "store") {
+                options_.hold_fault_kind = Fault::STORE;
+            } else if (kind == "memory") {
+                options_.hold_fault_kind = Fault::MEMORY;
+            } else if (kind == "io") {
+                options_.hold_fault_kind = Fault::IO;
+            } else if (kind == "other-id") {
+                options_.hold_fault_kind = Fault::OTHER_ID;
+            } else {
+                return false;
+            }
+            options_.fault_holds = next();
+            return !options_.fault_holds.empty();
+        }
+        if (arg == "--fail-plan-allocations") {
+            std::uint32_t times = 0;
+            if (!take(times, MAX_UNREADABLE_LOADS) || times == 0) {
+                return false;
+            }
+            options_.fail_plan_times = times;
+            return true;
+        }
+        return std::nullopt;
+    }
+
     std::optional<bool> store_option(std::string_view arg) {
         if (store_flag(arg)) {
             return true;
@@ -478,6 +535,9 @@ private:
         if (arg == "--fault-loads") {
             options_.fault_loads = next();
             return !options_.fault_loads.empty();
+        }
+        if (const std::optional<bool> taken = reload_fault_option(arg)) {
+            return taken;
         }
         if (arg == "--fault-starts") {
             options_.fault_starts = next();

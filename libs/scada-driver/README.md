@@ -82,9 +82,10 @@ the version store (D-207, amending D-142):
   the tags left NOT_INIT, and `active` read again every 5 s.
 - A load that fails in a way that passes (an I/O error, no memory or
   descriptor, a file that changed while read, a zone file not readable
-  now) is retried with the back-off, `config_state` 2 meanwhile; EACCES is
+  now) is not a refusal: it is retried with the back-off, `config_state`
+  0 meanwhile, logged once per reason (`driver-load-retrying`); EACCES is
   a damaged version ("permissions"), and a missing file is tried once more
-  before it is (D-213).
+  before it is (D-213, D-292).
 - Running, `active` is looked at when the store's directory reports a
   rename of it (an inotify watch, D-222) and every 5 s besides: a version
   of another hash sets `config_state` 3. Without the watch
@@ -161,6 +162,15 @@ compiles the new version aside, builds both sides, holds the command
 thread, hands each worker its new engine at a boundary, then releases the
 command thread. `config_state` is 0 while it loads, 1 once applied, and 2
 when refused (driver-reload-refused; the running configuration stays). A
+failure that passes is not a refusal (D-292): a load that could not run
+now, out of memory on the reload path, a loader that could not start, the
+command thread refusing an overlapping reload, or a running file not held
+because the store could not be opened, memory ran out or its read failed
+with an I/O error. The running
+configuration stays, `config_state` stays 0, `driver-load-retrying` is
+logged once per reason, and the reload is tried again after the back-off
+(1 s to 10 s), or dropped (`driver-load-dropped` with VERSION) when
+`active` moves first. A
 thread that does not acknowledge in time is a stall (driver-reload-stalled,
 exit 4); the restart loads the new configuration. driver-reload-loading
 names what started it (`TRIGGER`: watch, poll or after-reload).
@@ -179,9 +189,12 @@ A reload whose two expanded files together reach 56 MiB
 and reattach too, with no load aside: the attach loads the new version.
 Before any such detach the running version's expanded file is opened and
 held; if the new configuration then fails (its load, compile or start),
-its `config_id` is refused (state 2, driver-reload-refused with
-`FALLBACK=1`) and the running configuration is loaded again from the held
-file and runs again (driver-reload-recovered). Only if that fails too is
+the running configuration is loaded again from the held file and runs
+again (driver-reload-recovered). A start that failed is a refusal (state 2,
+driver-reload-refused with `FALLBACK=1`); a load that failed for a reason
+that passes is not (D-292): the new `config_id` keeps state 0, one NOTICE
+driver-reload-not-applied, and no retry until `active` moves, since each
+retry would detach again. Only if that fails too is
 the driver left refused, retrying from the store with the back-off
 (driver-reload-recovery-failed), whether the second failure is a load or a
 start: it never exits. The bound counts the file of the configuration

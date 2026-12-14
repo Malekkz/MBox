@@ -7,9 +7,11 @@
 // with a poll.
 
 #include "scada/common/log.h"
+#include "scada/common/status.h"
 #include "scada/tag/scada_tag.h"
 
 #include <cstdint>
+#include <string_view>
 
 namespace scada::driver::detail {
 
@@ -51,6 +53,28 @@ enum class AttachVerdict : std::uint8_t {
 // be older or missing; INFO otherwise.
 [[nodiscard]] LogLevel retained_log_level(
     const scada_retain_status_t& status) noexcept;
+
+// Whether a step of a reload that ended with `status` failed for a reason
+// that passes (D-292): out of memory does, and the reload is retried with
+// the back-off; any other failure refuses the new configuration (DI 12).
+[[nodiscard]] bool reload_failure_passes(const Status& status) noexcept;
+
+// Whether the running configuration's file could be held for a reload
+// through the detach (D-223), and if not, whether that passes (D-292).
+struct HoldVerdict {
+    bool held = false;
+    bool passes = false;
+    std::string_view reason;  // empty when held
+};
+
+// The verdict from opening the store (`store`), holding the running
+// version's file (`file`, not looked at when the store failed) and whether
+// that file carries the running `config_id`. A store that cannot be opened,
+// memory that ran out and an I/O error on the file pass; a file that
+// cannot be held otherwise (missing, not a regular file), or one of
+// another `config_id`, refuses the reload (the owner's rulings 10A, 12A).
+[[nodiscard]] HoldVerdict hold_verdict(const Status& store, const Status& file,
+                                       bool same_config_id) noexcept;
 
 }  // namespace scada::driver::detail
 

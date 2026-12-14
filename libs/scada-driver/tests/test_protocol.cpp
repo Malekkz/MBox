@@ -13,9 +13,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <new>
 #include <numeric>
 #include <optional>
@@ -244,6 +246,21 @@ PointCaps TestProtocol::point_caps(const CompiledPoint& point) const noexcept {
                                        binding != nullptr && !binding->bit};
 }
 
+namespace {
+
+// One firing of a fault counted in `left`: always with no count.
+bool take_one(const std::shared_ptr<std::atomic<std::uint32_t>>& left) {
+    if (left == nullptr) {
+        return true;
+    }
+    std::uint32_t now = left->load();
+    while (now > 0 && !left->compare_exchange_weak(now, now - 1)) {
+    }
+    return now > 0;
+}
+
+}  // namespace
+
 void allocate_what_no_system_grants() {
     LargeVector<std::byte> block;
     block.reserve(static_cast<std::size_t>(
@@ -264,7 +281,7 @@ Status TestProtocol::plan_throwing(const CompiledDevice& device,
                                    const ReadRules& read_rules,
                                    ReadPlan& out) const {
     const auto& unit = protocol_data<TestDevice>(*device.protocol);
-    if (faults_.plan_unit == unit.unit_id) {
+    if (faults_.plan_unit == unit.unit_id && take_one(faults_.plan_left)) {
         allocate_what_no_system_grants();
     }
     // Clusters: a point and every companion it names share one, the lowest

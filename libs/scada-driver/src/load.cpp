@@ -892,7 +892,8 @@ std::vector<StartRecord> refused_records(const Loaded& loaded) {
     } else if (loaded.outcome == LoadOutcome::REFUSED) {
         which = "compile_refused";
     } else if (loaded.outcome == LoadOutcome::UNREADABLE) {
-        // Retried by the driver, `config_state` 2 meanwhile (D-213).
+        // Not a refusal: the driver retries it with `config_state` 0 and
+        // logs `driver-load-retrying`, not these records (D-292).
         which = "unreadable";
     }
     constexpr std::string_view PREFIX = "configuration refused: ";

@@ -74,6 +74,9 @@ struct DrvTestOptions {
     // exists (conformance test 30).
     std::string gate_takes;
     std::string gate_offers;
+    // `--gate-retries PATH`: a reload's retry that is due waits while PATH
+    // exists (DriverSettings::retry_gate; D-292).
+    std::string gate_retries;
     std::string gate_release;
     // `--unreadable-loads N`: the first N loads end UNREADABLE (D-213).
     std::uint32_t unreadable_loads = 0;
@@ -102,6 +105,18 @@ struct DrvTestOptions {
     // allocation no system grants (AllocationFaults; #299, D-250).
     std::optional<std::uint8_t> fail_configure_unit;
     std::optional<std::uint8_t> fail_plan_unit;
+    // `--fail-plan-allocations N`: the plan fault fires the first N times
+    // only (#301, D-292); empty: every time.
+    std::optional<std::uint32_t> fail_plan_times;
+    // `--refuse-command-reloads PATH`: while PATH holds a count above 0,
+    // the command thread is taken to refuse a reload offered to it, an
+    // overlapping one (D-217, D-292), and the count goes down by one.
+    std::string refuse_command_reloads;
+    // `--fault-holds KIND PATH`: as --fault-loads, for the hold of the
+    // running configuration's file at a reload through the detach; KIND
+    // `store`, `memory`, `io` or `other-id` (D-223, D-292).
+    std::string fault_holds;
+    DriverSettings::HoldFault hold_fault_kind = DriverSettings::HoldFault::NONE;
     bool help = false;        // `--help`: print the usage, exit 0
     bool refuse_log = false;  // `--refuse-log MS`: see refusing_sink
     std::int64_t refuse_log_ms = 0;

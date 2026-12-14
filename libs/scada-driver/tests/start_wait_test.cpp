@@ -4,6 +4,7 @@
 #include "../src/start_wait.h"
 
 #include "scada/common/log.h"
+#include "scada/common/status.h"
 #include "scada/tag/scada_tag.h"
 
 #include <gtest/gtest.h>
@@ -77,6 +78,61 @@ TEST(StartWait, TheRetainedRecordIsAWarningForEachKindOfTrouble) {
     scada_retain_status_t ambiguous{};
     ambiguous.ambiguous_restores = 1;
     EXPECT_EQ(retained_log_level(ambiguous), LogLevel::WARNING);
+}
+
+// D-292: out of memory at a reload passes and is retried; any other
+// failure refuses the new configuration.
+TEST(StartWait, OnlyOutOfMemoryAtAReloadPasses) {
+    EXPECT_TRUE(reload_failure_passes(
+        Status{StatusCode::RESOURCE_EXHAUSTED, "out of memory"}));
+    EXPECT_FALSE(reload_failure_passes(
+        Status{StatusCode::INVALID_ARGUMENT, "a plan the reload refuses"}));
+    EXPECT_FALSE(reload_failure_passes(
+        Status{StatusCode::FAILED_PRECONDITION, "not built"}));
+    EXPECT_FALSE(
+        reload_failure_passes(Status{StatusCode::UNAVAILABLE, "unavailable"}));
+}
+
+// The owner's rulings 10A and 12A on #301 (D-292): a store that cannot be
+// opened, memory that ran out and an I/O error on the file pass; a file of
+// another `config_id`, or one that cannot be held otherwise, refuses the
+// reload.
+TEST(StartWait, AHoldThatFailsPassesForTheStoreMemoryOrAnIoError) {
+    const Status fine{};
+    const Status store_down{StatusCode::UNAVAILABLE, "store"};
+    const Status no_memory{StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    const Status unreadable{StatusCode::IO_ERROR, "file"};
+    const Status not_regular{StatusCode::DATA_CORRUPT, "not a regular file"};
+
+    const HoldVerdict held = hold_verdict(fine, fine, true);
+    EXPECT_TRUE(held.held);
+    EXPECT_TRUE(held.reason.empty());
+
+    const HoldVerdict store = hold_verdict(store_down, fine, true);
+    EXPECT_FALSE(store.held);
+    EXPECT_TRUE(store.passes);
+    EXPECT_EQ(store.reason, "the store cannot be opened");
+
+    const HoldVerdict memory = hold_verdict(fine, no_memory, false);
+    EXPECT_FALSE(memory.held);
+    EXPECT_TRUE(memory.passes);
+    EXPECT_EQ(memory.reason, "out of memory");
+
+    const HoldVerdict file = hold_verdict(fine, unreadable, false);
+    EXPECT_FALSE(file.held);
+    EXPECT_TRUE(file.passes);
+    EXPECT_EQ(file.reason,
+              "the running configuration's file cannot be read now");
+
+    const HoldVerdict damaged = hold_verdict(fine, not_regular, false);
+    EXPECT_FALSE(damaged.held);
+    EXPECT_FALSE(damaged.passes);
+
+    const HoldVerdict other = hold_verdict(fine, fine, false);
+    EXPECT_FALSE(other.held);
+    EXPECT_FALSE(other.passes);
+    EXPECT_EQ(other.reason,
+              "the running configuration's file is of another config_id");
 }
 
 }  // namespace

@@ -621,6 +621,9 @@ private:
     void log_retained() noexcept;
     void waiting_for(std::string_view text, LogLevel level,
                      std::string_view message_id) noexcept;
+    // The service manager's status text, once it changed; nothing logged.
+    // True if it changed.
+    bool status_text(std::string_view text) noexcept;
     // B1, then the attach, then the main thread's owner and the writers'
     // 9.1 (B3). FAULT sets `failure`.
     detail::AttachVerdict connect(Status& failure) noexcept;
@@ -660,13 +663,20 @@ private:
         const noexcept;
     // What made the driver look at `active` while running (D-222): the
     // watch, the 5 s poll, or the look after a reload that deferred a move.
-    enum class Trigger : std::uint8_t { WATCH, POLL, AFTER_RELOAD };
+    // RETRY: the back-off of a reload whose load failed for a reason that
+    // passes ran out (D-292).
+    enum class Trigger : std::uint8_t { WATCH, POLL, AFTER_RELOAD, RETRY };
     [[nodiscard]] static std::string_view trigger_name(
         Trigger trigger) noexcept;
     // At a look while running: `config_state` 3 for an `active` of
     // another hash, 1 for one of the `config_id` running (DI 10), a reload
     // for one of the same hash and another `config_id` (DI 12).
     void poll_running(Trigger trigger) noexcept;
+    // At such a look, a reload's retry (D-292): false while it waits out
+    // its back-off for this `active`; true otherwise, with `trigger` RETRY
+    // when it is due, and the retry dropped when `active` moved.
+    [[nodiscard]] bool take_reload_retry(confstore::VersionNumber active,
+                                         Trigger& trigger) noexcept;
     // The watch of `active` (D-222), set up once for a driver run from the
     // store; without it the 5 s poll alone serves, logged once.
     void open_watch() noexcept;
@@ -765,8 +775,9 @@ private:
                                const std::string& config_id, Trigger trigger,
                                std::uint64_t bytes) noexcept;
     // Opens the running version's expanded file and holds it until the
-    // reload through the detach has ended (D-223); false if it cannot be.
-    [[nodiscard]] bool hold_running() noexcept;
+    // reload through the detach has ended (D-223); if it cannot be, why
+    // and whether that passes (D-292).
+    [[nodiscard]] detail::HoldVerdict hold_running() noexcept;
     // Whether a failure of the new configuration after the detach goes
     // back to the held running one.
     [[nodiscard]] bool recovery_armed() const noexcept {
@@ -775,13 +786,26 @@ private:
     // The new configuration failed after the detach (`why`): its
     // `config_id` refused (state 2, FALLBACK=1), and the held running
     // configuration loaded again; attached.
-    void start_recovery(std::string_view why) noexcept;
+    // `passes`: the failure passes (D-292, ruling 11B): state 0 and a
+    // NOTICE in place of the refusal; never retried until `active` moves.
+    void start_recovery(std::string_view why, bool passes) noexcept;
     // The load of the held running configuration on the loader thread.
     [[nodiscard]] Status begin_held_load() noexcept;
     // After a start: the recovery's record, and the held file let go.
     void reload_settled() noexcept;
     void reload_loaded(detail::LoadResult result) noexcept;
     void refuse_reload(std::string_view reason) noexcept;
+    // A reload of `active` (`config_id`) that failed for a reason that
+    // passes (D-292): not a refusal. The running configuration stays,
+    // `config_state` 0 with the new `config_id`, one `driver-load-retrying`
+    // per reason, and the load is tried again after the back-off unless
+    // `active` moves.
+    void pass_reload(confstore::VersionNumber active,
+                     const std::string& config_id,
+                     std::string_view reason) noexcept;
+    // The reload in progress failed with `status`: passed if it passes,
+    // otherwise refused.
+    void pass_or_refuse_reload(const Status& status) noexcept;
     [[nodiscard]] Status build_reload() noexcept;
     // May throw std::bad_alloc (caught by `build_reload`).
     [[nodiscard]] Status build_handover(std::size_t channel);
@@ -1025,6 +1049,17 @@ private:
     LoadContext running_context_;
     // The last unreadable load's reason, logged once until it changes.
     std::string unreadable_;
+    // A reload whose load failed for a reason that passes (D-292): the
+    // version, tried again at `due_ns` unless `active` moves first.
+    struct ReloadRetry {
+        confstore::VersionNumber active = 0;
+        std::int64_t due_ns = 0;
+    };
+    std::optional<ReloadRetry> reload_retry_;
+    // The reload's back-off (the start's, `next_backoff_ns`) and the last
+    // passing reason logged; both start again at a reload not a retry.
+    std::int64_t reload_backoff_ = 0;
+    std::string reload_passing_;
     // The counts of the command threads of earlier generations, so that
     // `answers_dropped` and `stale_outcomes` never go back (D-213).
     std::uint64_t answers_base_ = 0;
@@ -2587,8 +2622,14 @@ void Driver::Impl::log_retained() noexcept {
 
 void Driver::Impl::waiting_for(std::string_view text, LogLevel level,
                                std::string_view message_id) noexcept {
+    if (status_text(text)) {
+        log(level, text, {{"MESSAGE_ID", message_id}});
+    }
+}
+
+bool Driver::Impl::status_text(std::string_view text) noexcept {
     if (text == waiting_for_) {
-        return;
+        return false;
     }
     try {
         waiting_for_ = std::string(text);
@@ -2599,7 +2640,7 @@ void Driver::Impl::waiting_for(std::string_view text, LogLevel level,
         // Best effort: the text is for a person.
         (void)notifier_->set_status_text(text);
     }
-    log(level, text, {{"MESSAGE_ID", message_id}});
+    return true;
 }
 
 std::optional<confstore::VersionNumber> Driver::Impl::active_number()
@@ -2719,6 +2760,7 @@ Status Driver::Impl::begin_load() noexcept {
                           "cannot be read");
     }
     active_at_load_ = active_number();
+    reload_retry_.reset();  // a load of the store's own: no reload to retry
     waiting_for("loading the configuration", LogLevel::INFO, "driver-loading");
     try {
         detail::LoadRequest request{
@@ -2801,6 +2843,25 @@ void Driver::Impl::refuse(const detail::LoadResult& result) noexcept {
     // version's or the file's, or none for no matching version.
     const std::uint64_t config_id =
         config_id_tag(result.loaded.config_id).value_or(0);
+    if (result.loaded.outcome == LoadOutcome::UNREADABLE) {
+        // A failure that passes is not a refusal (D-292, revising D-213):
+        // state 0 with its `config_id`, one record naming the reason, and
+        // retried with the back-off, not waiting for a change.
+        if (process_tags_.has_value() &&
+            process_tags_->configuration(config_id,
+                                         detail::ConfigState::LOADING)) {
+            (void)scada_tag_notify(ctx_);
+        }
+        constexpr std::string_view RETRYING =
+            "the configuration cannot be read now: retrying";
+        (void)status_text(RETRYING);
+        log(LogLevel::NOTICE, RETRYING,
+            {{"MESSAGE_ID", "driver-load-retrying"},
+             {"CONFIG_ID", result.loaded.config_id},
+             {"VERSION", std::to_string(result.loaded.version)},
+             {"REASON", result.loaded.reason}});
+        return;
+    }
     if (process_tags_.has_value() &&
         process_tags_->configuration(config_id, detail::ConfigState::REFUSED)) {
         // A refused notify only delays the readers to their next wake.
@@ -2814,18 +2875,10 @@ void Driver::Impl::refuse(const detail::LoadResult& result) noexcept {
         log(LogLevel::ERROR, "configuration refused",
             {{"MESSAGE_ID", "driver-config-refused"}});
     }
-    if (result.loaded.outcome == LoadOutcome::UNREADABLE) {
-        // Retried with the back-off, not waiting for a change (D-213).
-        waiting_for("the configuration cannot be read now: retrying",
-                    LogLevel::NOTICE, "driver-load-retrying");
-        return;
-    }
-    if (result.loaded.outcome != LoadOutcome::UNREADABLE) {
-        // A refused new generation drives no output: each one left gets
-        // its record of `on_shutdown` (8.13.1). An empty configuration
-        // allocates nothing.
-        log_removed(CompiledConfig{});
-    }
+    // A refused new generation drives no output: each one left gets its
+    // record of `on_shutdown` (8.13.1). An empty configuration allocates
+    // nothing.
+    log_removed(CompiledConfig{});
     waiting_for("refused: waiting for a change of the configuration",
                 LogLevel::NOTICE, "driver-waiting-change");
 }
@@ -2968,6 +3021,11 @@ constexpr std::int64_t COMMAND_RELOAD_LIMIT_NS = 3'000'000'000;
 void Driver::Impl::begin_reload(confstore::VersionNumber active,
                                 const std::string& config_id,
                                 Trigger trigger) noexcept {
+    if (trigger != Trigger::RETRY) {
+        // A reload, not a retry: its back-off and records start again.
+        reload_backoff_ = 0;
+        reload_passing_.clear();
+    }
     try {
         reload_ = std::make_unique<LiveReload>();
         reload_->active = active;
@@ -2982,11 +3040,15 @@ void Driver::Impl::begin_reload(confstore::VersionNumber active,
                                          running_state_)) {
             (void)scada_tag_notify(ctx_);
         }
-        log(LogLevel::NOTICE, "reloading the configuration",
-            {{"MESSAGE_ID", "driver-reload-loading"},
-             {"CONFIG_ID", config_id},
-             {"RUNNING_CONFIG_ID", running_id_},
-             {"TRIGGER", std::string(trigger_name(trigger))}});
+        if (trigger != Trigger::RETRY) {
+            // A retry is not logged again: `driver-load-retrying` said it
+            // once (D-292).
+            log(LogLevel::NOTICE, "reloading the configuration",
+                {{"MESSAGE_ID", "driver-reload-loading"},
+                 {"CONFIG_ID", config_id},
+                 {"RUNNING_CONFIG_ID", running_id_},
+                 {"TRIGGER", std::string(trigger_name(trigger))}});
+        }
         detail::LoadRequest request{
             .store_dir = settings_.store_dir,
             .process = settings_.process,
@@ -2998,10 +3060,55 @@ void Driver::Impl::begin_reload(confstore::VersionNumber active,
             .hold = settings_.load_hold,
             .fault = settings_.load_fault};
         if (!loader_.begin(std::move(request)).ok()) {
-            refuse_reload("the load could not be started");
+            pass_reload(active, config_id, "the load could not be started");
         }
     } catch (const std::bad_alloc&) {
-        refuse_reload("out of memory");
+        pass_reload(active, config_id, "out of memory");
+    }
+}
+
+void Driver::Impl::pass_reload(confstore::VersionNumber active,
+                               const std::string& config_id,
+                               std::string_view reason) noexcept {
+    // Not a refusal (D-292; DI 12): the running configuration stays, and
+    // `config_state` stays 0 with the new `config_id` (R1), so that the
+    // observer counts no outcome; written again, since a reload through
+    // the detach has not written it yet.
+    running_state_ = detail::ConfigState::LOADING;
+    if (process_tags_.has_value() &&
+        process_tags_->configuration(config_id_tag(config_id).value_or(0),
+                                     running_state_)) {
+        (void)scada_tag_notify(ctx_);
+    }
+    if (reason != reload_passing_) {
+        log(LogLevel::NOTICE,
+            "reload not applied now; retrying, the running configuration "
+            "stays",
+            {{"MESSAGE_ID", "driver-load-retrying"},
+             {"CONFIG_ID", config_id},
+             {"RUNNING_CONFIG_ID", running_id_},
+             {"REASON", std::string(reason)}});
+        try {
+            reload_passing_ = std::string(reason);
+        } catch (const std::bad_alloc&) {
+            reload_passing_.clear();
+        }
+    }
+    reload_backoff_ = detail::next_backoff_ns(reload_backoff_);
+    reload_retry_ =
+        ReloadRetry{.active = active,
+                    .due_ns = add(scada::monotonic_ns(), reload_backoff_)};
+    // Not loaded again at the next look: only once the back-off ran out,
+    // or for another `active`.
+    active_at_load_ = active;
+    reload_.reset();  // last: `config_id` may be the reload's own
+}
+
+void Driver::Impl::pass_or_refuse_reload(const Status& status) noexcept {
+    if (detail::reload_failure_passes(status)) {
+        pass_reload(reload_->active, reload_->config_id, status.message());
+    } else {
+        refuse_reload(status.message());
     }
 }
 
@@ -3035,10 +3142,17 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
         reload_.reset();
         return;
     }
+    const std::string_view reason =
+        result.loaded.reason.empty() ? std::string_view("the load failed")
+                                     : std::string_view(result.loaded.reason);
+    if (result.loaded.outcome == LoadOutcome::UNREADABLE) {
+        // A failure that passes (D-213, D-292): tried again.
+        pass_reload(reload_->active, reload_->config_id, reason);
+        return;
+    }
     if (result.loaded.outcome != LoadOutcome::LOADED ||
         result.loaded.config == nullptr) {
-        refuse_reload(result.loaded.reason.empty() ? "the load failed"
-                                                   : result.loaded.reason);
+        refuse_reload(reason);
         return;
     }
     reload_->loaded_ns = scada::monotonic_ns();
@@ -3048,7 +3162,7 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
     reload_->context = std::move(result.context);
     Result<ReloadPlan> plan = reload_plan(*config_, *reload_->config);
     if (!plan.ok()) {
-        refuse_reload(plan.status().message());
+        pass_or_refuse_reload(plan.status());
         return;
     }
     reload_->plan = std::move(plan).value();
@@ -3065,16 +3179,20 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
     }
     const Status built = build_reload();
     if (!built.ok()) {
-        refuse_reload(built.message());
+        pass_or_refuse_reload(built);
         return;
     }
     const std::int64_t now = scada::monotonic_ns();
     reload_->built_ns = now;
     if (command_ && reload_->command) {
-        if (!command_->offer_reload(reload_->command)) {
+        const bool faulted =
+            settings_.command_reload_fault && settings_.command_reload_fault();
+        if (faulted || !command_->offer_reload(reload_->command)) {
             // An earlier reload not yet taken back, or a stop or a
-            // generation change in progress (D-217).
-            refuse_reload("the command thread refused the reload");
+            // generation change in progress (D-217): a failure that passes
+            // (D-292), tried again after the back-off.
+            pass_reload(reload_->active, reload_->config_id,
+                        "the command thread refused the reload");
             return;
         }
         reload_->step = LiveReload::Step::HOLDING;
@@ -3474,6 +3592,7 @@ void Driver::Impl::withdraw_command_reload() noexcept {
 }
 
 void Driver::Impl::drop_reload() noexcept {
+    reload_retry_.reset();  // the next generation loads its own
     if (reload_ == nullptr) {
         return;
     }
@@ -3497,8 +3616,12 @@ std::optional<std::string_view> Driver::Impl::fallback_reason(
 }
 
 void Driver::Impl::begin_fallback(std::string_view reason) noexcept {
-    if (!hold_running()) {
-        refuse_reload("the running configuration cannot be held");
+    if (const detail::HoldVerdict hold = hold_running(); !hold.held) {
+        if (hold.passes) {
+            pass_reload(reload_->active, reload_->config_id, hold.reason);
+        } else {
+            refuse_reload(hold.reason);
+        }
         return;
     }
     LiveReload& reload = *reload_;
@@ -3509,7 +3632,8 @@ void Driver::Impl::begin_fallback(std::string_view reason) noexcept {
         fallback_id_ = result.loaded.config_id;
         fallback_ = std::move(result);
     } catch (const std::bad_alloc&) {
-        refuse_reload("out of memory");
+        held_running_.reset();  // nothing goes through the detach
+        pass_reload(reload.active, reload.config_id, "out of memory");
         return;
     }
     fallback_started_ns_ = reload.started_ns;
@@ -3621,12 +3745,21 @@ void Driver::Impl::begin_memory_fallback(confstore::VersionNumber active,
                                          Trigger trigger,
                                          std::uint64_t bytes) noexcept {
     active_at_load_ = active;
-    log(LogLevel::NOTICE, "reloading the configuration",
-        {{"MESSAGE_ID", "driver-reload-loading"},
-         {"CONFIG_ID", config_id},
-         {"RUNNING_CONFIG_ID", running_id_},
-         {"TRIGGER", std::string(trigger_name(trigger))}});
-    if (!hold_running()) {
+    if (trigger != Trigger::RETRY) {
+        reload_backoff_ = 0;
+        reload_passing_.clear();
+        log(LogLevel::NOTICE, "reloading the configuration",
+            {{"MESSAGE_ID", "driver-reload-loading"},
+             {"CONFIG_ID", config_id},
+             {"RUNNING_CONFIG_ID", running_id_},
+             {"TRIGGER", std::string(trigger_name(trigger))}});
+    }
+    if (const detail::HoldVerdict hold = hold_running(); !hold.held) {
+        if (hold.passes) {
+            // Before anything stops: tried again after the back-off.
+            pass_reload(active, config_id, hold.reason);
+            return;
+        }
         // Refused before anything stops: the running configuration stays.
         running_state_ = detail::ConfigState::REFUSED;
         if (process_tags_.has_value() &&
@@ -3638,7 +3771,7 @@ void Driver::Impl::begin_memory_fallback(confstore::VersionNumber active,
             {{"MESSAGE_ID", "driver-reload-refused"},
              {"CONFIG_ID", config_id},
              {"RUNNING_CONFIG_ID", running_id_},
-             {"REASON", "the running configuration cannot be held"}});
+             {"REASON", std::string(hold.reason)}});
         return;
     }
     try {
@@ -3660,42 +3793,83 @@ void Driver::Impl::begin_memory_fallback(confstore::VersionNumber active,
          {"BOUND_BYTES", std::to_string(settings_.reload_fallback_bytes)}});
 }
 
-bool Driver::Impl::hold_running() noexcept {
+detail::HoldVerdict Driver::Impl::hold_running() noexcept {
+    using Fault = DriverSettings::HoldFault;
+    const Fault fault =
+        settings_.hold_fault ? settings_.hold_fault() : Fault::NONE;
+    const Status out_of_memory{StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    if (fault == Fault::MEMORY) {
+        return detail::hold_verdict(Status{}, out_of_memory, false);
+    }
+    if (fault == Fault::IO) {
+        return detail::hold_verdict(
+            Status{}, Status{StatusCode::IO_ERROR, "I/O error (test)"}, false);
+    }
     try {
         const Result<confstore::Store> store =
-            confstore::Store::open(settings_.store_dir);
+            fault == Fault::STORE
+                ? Result<confstore::Store>(
+                      Status{StatusCode::UNAVAILABLE, "store fault (test)"})
+                : confstore::Store::open(settings_.store_dir);
         if (!store.ok()) {
-            return false;
+            return detail::hold_verdict(store.status(), Status{}, false);
         }
         Result<HeldFile> held = hold_version_file(
             store.value(), running_context_.version, settings_.process);
-        if (!held.ok() || held.value().config_id != running_id_) {
-            return false;
+        if (!held.ok()) {
+            return detail::hold_verdict(Status{}, held.status(), false);
+        }
+        const detail::HoldVerdict verdict = detail::hold_verdict(
+            Status{}, Status{},
+            fault != Fault::OTHER_ID && held.value().config_id == running_id_);
+        if (!verdict.held) {
+            return verdict;
         }
         held_running_ =
             std::make_shared<const HeldFile>(std::move(held).value());
         recovering_ = false;
-        return true;
+        return verdict;
     } catch (const std::bad_alloc&) {
-        return false;
+        return detail::hold_verdict(Status{}, out_of_memory, false);
     }
 }
 
-void Driver::Impl::start_recovery(std::string_view why) noexcept {
+void Driver::Impl::start_recovery(std::string_view why, bool passes) noexcept {
     const std::string refused_id = fallback_id_;
     recovering_ = true;
     fallback_started_ns_ = 0;
-    if (process_tags_.has_value() &&
-        process_tags_->configuration(config_id_tag(refused_id).value_or(0),
-                                     detail::ConfigState::REFUSED)) {
-        (void)scada_tag_notify(ctx_);
+    if (passes) {
+        // The owner's ruling 11B on #301 (D-292): a failure that passes
+        // behind the memory bound's detach is not a refusal, and is not
+        // retried, which would detach again at every back-off. State 0
+        // with the new `config_id`, one NOTICE, the running configuration
+        // again; tried again when `active` moves or at the next start.
+        if (process_tags_.has_value() &&
+            process_tags_->configuration(config_id_tag(refused_id).value_or(0),
+                                         detail::ConfigState::LOADING)) {
+            (void)scada_tag_notify(ctx_);
+        }
+        log(LogLevel::NOTICE,
+            "reload not applied after the detach; tried again when the "
+            "active version moves",
+            {{"MESSAGE_ID", "driver-reload-not-applied"},
+             {"CONFIG_ID", refused_id},
+             {"RUNNING_CONFIG_ID", held_running_->config_id},
+             {"REASON", std::string(why)},
+             {"FALLBACK", "1"}});
+    } else {
+        if (process_tags_.has_value() &&
+            process_tags_->configuration(config_id_tag(refused_id).value_or(0),
+                                         detail::ConfigState::REFUSED)) {
+            (void)scada_tag_notify(ctx_);
+        }
+        log(LogLevel::ERROR, "reload refused after the detach",
+            {{"MESSAGE_ID", "driver-reload-refused"},
+             {"CONFIG_ID", refused_id},
+             {"RUNNING_CONFIG_ID", held_running_->config_id},
+             {"REASON", std::string(why)},
+             {"FALLBACK", "1"}});
     }
-    log(LogLevel::ERROR, "reload refused after the detach",
-        {{"MESSAGE_ID", "driver-reload-refused"},
-         {"CONFIG_ID", refused_id},
-         {"RUNNING_CONFIG_ID", held_running_->config_id},
-         {"REASON", std::string(why)},
-         {"FALLBACK", "1"}});
     log(LogLevel::NOTICE, "loading the running configuration again",
         {{"MESSAGE_ID", "driver-reload-recovering"},
          {"CONFIG_ID", held_running_->config_id}});
@@ -3755,6 +3929,8 @@ std::string_view Driver::Impl::trigger_name(Trigger trigger) noexcept {
             return "poll";
         case Trigger::AFTER_RELOAD:
             return "after-reload";
+        case Trigger::RETRY:
+            return "retry";
     }
     return "poll";
 }
@@ -3766,6 +3942,8 @@ std::optional<Driver::Impl::LoopEnd> Driver::Impl::between_beats(
             end.has_value()) {
             return LoopEnd{.end = end};
         }
+    } else if (reload_retry_.has_value() && now >= reload_retry_->due_ns) {
+        poll_running(Trigger::RETRY);
     }
     if (fallback_or_look()) {
         return LoopEnd{};
@@ -3829,13 +4007,43 @@ void Driver::Impl::watch_lost() noexcept {
          {"REASON", "the watch could not be set up again"}});
 }
 
+bool Driver::Impl::take_reload_retry(confstore::VersionNumber active,
+                                     Trigger& trigger) noexcept {
+    if (reload_ != nullptr || !reload_retry_.has_value()) {
+        return true;
+    }
+    // A reload whose load failed for a reason that passes (D-292).
+    if (active == reload_retry_->active) {
+        if (scada::monotonic_ns() < reload_retry_->due_ns ||
+            (settings_.retry_gate && !settings_.retry_gate())) {
+            return false;
+        }
+        active_at_load_.reset();  // due: loaded again
+        trigger = Trigger::RETRY;
+    } else {
+        // Another version is active: it is loaded now, as a reload of its
+        // own, and the one tried is not tried again (B2).
+        log(LogLevel::NOTICE, "retry dropped: the active version moved",
+            {{"MESSAGE_ID", "driver-load-dropped"},
+             {"VERSION", std::to_string(reload_retry_->active)}});
+    }
+    reload_retry_.reset();
+    return true;
+}
+
 void Driver::Impl::poll_running(Trigger trigger) noexcept {
     // DI 10, Q2: an `active` of another hash is the next generation's:
     // `config_state` 3, the old `config_id` kept; one of the `config_id`
     // running (the link switched back) is 1 again. One of the same hash
     // under another `config_id` is a reload (D-218, D-222).
     const std::optional<confstore::VersionNumber> active = active_number();
-    if (!active.has_value() || active == active_at_load_) {
+    if (!active.has_value()) {
+        return;
+    }
+    if (!take_reload_retry(*active, trigger)) {
+        return;  // a retry not due yet
+    }
+    if (active == active_at_load_) {
         return;
     }
     if (reload_ != nullptr) {
@@ -4113,7 +4321,7 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
     }
     store_phase_ = StorePhase::LOADING;
     if (std::exchange(recover_after_attach_, false)) {
-        start_recovery(recovery_reason_);
+        start_recovery(recovery_reason_, false);  // a start that failed
         return std::nullopt;
     }
     if (std::exchange(retry_after_attach_, false)) {
@@ -4266,7 +4474,8 @@ std::optional<RunEnd> Driver::Impl::loading_step(std::int64_t now,
         // The new configuration failed after the detach: back to the
         // running one (D-223).
         start_recovery(result->loaded.reason.empty() ? "the load failed"
-                                                     : result->loaded.reason);
+                                                     : result->loaded.reason,
+                       result->loaded.outcome == LoadOutcome::UNREADABLE);
         return std::nullopt;
     }
     if (result->loaded.outcome != LoadOutcome::LOADED && recovering_) {
@@ -4495,8 +4704,12 @@ RunEnd Driver::Impl::run(Status& failure) noexcept {
 std::int64_t Driver::Impl::next_wake(std::int64_t next_beat) const noexcept {
     // A reload in progress is looked at often: its hand-over waits for
     // threads that answer within a boundary.
-    return reload_ != nullptr && reload_->step != LiveReload::Step::LOADING
-               ? std::min(next_beat, add(scada::monotonic_ns(), RELOAD_STEP_NS))
+    if (reload_ != nullptr && reload_->step != LiveReload::Step::LOADING) {
+        return std::min(next_beat, add(scada::monotonic_ns(), RELOAD_STEP_NS));
+    }
+    // A reload retried at the end of its back-off (D-292).
+    return reload_ == nullptr && reload_retry_.has_value()
+               ? std::min(next_beat, reload_retry_->due_ns)
                : next_beat;
 }
 

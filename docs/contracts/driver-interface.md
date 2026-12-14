@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.23 |
+| Contract version | 0.25 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -230,9 +230,10 @@ public:
 - `configure` and `plan` allocate. An allocation failure in either is
   returned as RESOURCE_EXHAUSTED, never thrown: the protocol catches
   `std::bad_alloc` at its own call site. The framework treats that status
-  as out of memory, never as a refusal of the file: at the start the load
-  is retried after the back-off (10), and at a reload the reload is
-  refused and the running configuration stays (12; see #301). Any other failing
+  as out of memory, never as a refusal of the file: at the start and at a
+  reload alike the load is retried after the back-off, `config_state` 0
+  meanwhile, and at a reload the running configuration stays (10, 12;
+  #301). Any other failing
   status of `plan` refuses the file at its device. The framework's block
   planner `plan_blocks`, which a protocol may call from `plan`, is
   `noexcept` and returns RESOURCE_EXHAUSTED with an empty plan when out of
@@ -2118,6 +2119,30 @@ a power cut, is CS 13; this section states the driver's part.
     nothing else.
   `config_state` 2 (refused) is for a real refusal of a file whose hash
   matches, never for a hash that belongs to the next generation.
+- **A failure that passes is not a refusal** (#301), at the start and at a
+  reload alike: a load that could not run now (an I/O error, no memory or
+  no descriptor, a file that changed while it was read, out of memory in
+  `configure` or `plan`), the framework's own allocation failures on the
+  reload path, a loader that could not be started, a reload the command
+  thread refuses because an earlier one is not yet taken back or a stop or
+  a generation change is in progress, and a running file that cannot be
+  held because the store cannot be opened, memory ran out or its read met
+  an I/O error. The driver
+  keeps `config_state` 0 with the `config_id` it loads, logs one NOTICE
+  `driver-load-retrying` per reason, and tries the load again after the
+  back-off (1 s, doubled up to 10 s); at a reload the running
+  configuration stays meanwhile, and the retry is dropped when `active`
+  moves (the new active version is loaded at once). So `scada-conf` sees
+  no outcome and reports `incomplete` after 30 s, naming the driver, not
+  `failed` (CS 13.6). A real refusal (a file the compile refuses, a damaged
+  version, no matching version, a reload the plan refuses, a held running
+  file of another `config_id`) is state 2, at the first try or a retry.
+  One case is not retried: a failure that passes after the detach of a
+  reload through the memory bound, where a retry would detach again at
+  every back-off. The running configuration is loaded again from its held
+  file, the new `config_id` keeps state 0, one NOTICE
+  `driver-reload-not-applied` is logged, and the version is tried again
+  only when `active` moves or at the next start.
 - **At attach** the driver loads the expanded file whose `config_hash`
   equals the generation's header: the active version's when it matches,
   otherwise the newest version not newer than the active one that carries
@@ -2306,7 +2331,9 @@ reference 5.5.
   says what a change resets. A refusal
   leaves the running configuration in force and is logged at ERROR; since
   `scada-conf` ran the same `configure` through the check mode at
-  validation, it is a fault.
+  validation, it is a fault. A failure that passes is not a refusal: the
+  running configuration stays, `config_state` stays 0, and the reload is
+  tried again after the back-off (10).
 - Reload completes within 2 s (reference 15.2, conformance test 31).
 
 | Change | Applied | Effect |
@@ -3165,6 +3192,7 @@ match, so these are no longer differences from the reference in force.
 | 0.21 | 2026-12-13 | Ruled by the product owner on 2026-12-13 (#105, the systems review of PR 399; D-286, amended the same day). 10: the stop budget of a frame protocol's channel is 2 s, plus each unit's longest write list of more than one step, plus the channel's longest single-step write, each at most the 60 s request lifetime (8.7); before, it was 2 s plus each unit's longest list, single writes included (D-181), so that a gateway of two units of 60 s single writes needed 122 s for one write in flight. The stop budget must not exceed 62 s, which validation enforces with CF-645. 17.1: CF-645. **Migration:** no key, default or `config_hash` changes. A channel whose stop budget exceeds 62 s, accepted before, is refused at validation (CF-645, CS 0.23): lower `write_timeout` or split the channel. A channel with single writes on several units logs a lower `STOP_BUDGET_MS` at start; its stop waits no longer than the write that can be in flight. A Modbus channel, whose writes are single steps, is never refused. |
 | 0.22 | 2026-12-12 | Ruled by the product owner on 2026-12-12 (#147; D-283). 6.2 step 3 is split: 3a serves the answering requests in the order before; 3b serves failing requests (whose failure 7.4 counted, after their retries) round robin, oldest last attempt first, with a share of the line of at least and at most 1/(1 + `R`), `R` = 4, a contract constant. A failing request is passed over in its cycle and its device's other requests go on; a retry stays in its request's class (7.1). The bounds of an answering and a failing request, and of the first round after a common death, are stated. 8.13.4: an order to a failing target, fail-safe writes included, goes at the head of 3b, at most 5 s later with the defaults on a connected line; its target is failing when its own point is COMM_FAIL, or, for a point never read, when its unit's count is above 0. 3.4, 7.4, 12: as above. **Migration:** no key, default, code or `config_hash` changes. A dead unit holds at most a fifth of a busy line instead of all of it until it is demoted: a live unit's worst gap after a common death of 50 of 250 units falls from 102.8 s to 65 s, and to 2.6 s once their requests are failing; dead units are demoted later (864 s, 467 s before); the probe and recovery bounds of 7.4 are unchanged. A live unit with all the attempts of one poll lost waits its turn among the failing requests (20 % frame loss among 50 dead: COMM_FAIL up to 115 s, 101 s before). An order to a failing target waits up to 5 s more on a connected line, then goes as step 2; across a closed TCP connection it waits under the reconnect and expiry rules as before. |
 | 0.23 | 2026-12-14 | Ruled by the product owner on 2026-12-14 (#382; D-290). 7.3: how long the run of consecutive timeouts takes when every unit of a connection falls silent, about (1 + `retries`) x `E` x (`timeout` + `q`), up to (1 + 1/`R`) more with the share of 6.2 step 3b, pinned by a performance test, and that the points go COMM_FAIL in the first round, by D-140's J2, long before the close; the lost connection by the run applies the rules of a lost connection at once, as D-139 and the code do, and is taken out of the closes that keep tags and states. **Migration:** none; no behaviour, key, default, code or `config_hash` changes: the text now says what the driver does. |
+| 0.25 | 2026-12-14 | Ruled by the product owner on 2026-12-14 (#301; D-292). 10: a failure that passes is not a refusal, at the start and at a reload alike: the load's failures that pass (I/O, memory, descriptors, a file changed while read, RESOURCE_EXHAUSTED from `configure` or `plan`), the framework's allocation failures on the reload path, a loader that cannot be started, the command thread's refusal of an overlapping reload (D-217), and a running file not held because the store cannot be opened, memory ran out or its read met an I/O error keep `config_state` 0 with the new `config_id`, log one `driver-load-retrying` per reason, and are retried after the back-off; at a reload the running configuration stays and `active` moving drops the retry. Behind the detach of a reload through the memory bound such a failure is not retried: the running configuration is loaded again, state 0 stays with the new `config_id`, one NOTICE `driver-reload-not-applied`, and the version waits for `active` to move. `config_state` 2 stays for a real refusal, at the first try or a retry. 2.2 and 12 follow: an allocation failure in `configure` or `plan` at a reload is retried, no longer a refused reload. **Migration:** none for a protocol; `scada-conf` reports `incomplete` (CS 13.6) instead of `failed` for a driver whose load keeps failing for a reason that passes, and a log reader that took `driver-config-refused` with `CASE="unreadable"` or `driver-reload-refused` for such a failure now finds `driver-load-retrying` (NOTICE, with CONFIG_ID and REASON), and one that took `driver-reload-refused` FALLBACK=1 for a load failure behind the memory bound's detach now finds `driver-reload-not-applied`. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |

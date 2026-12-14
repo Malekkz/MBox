@@ -94,7 +94,8 @@ enum class LoadOutcome : std::uint8_t {
     // (the lead's ruling on slice 9, Q6; D-213): EIO, no memory, no
     // descriptor (ENOMEM, EMFILE, ENFILE), a file that changed while it
     // was read, a zone file not readable now. The driver retries it with
-    // its back-off, `config_state` 2 meanwhile. EACCES is DAMAGED
+    // its back-off, `config_state` 0 meanwhile: not a refusal, at the
+    // start and at a reload alike (D-292). EACCES is DAMAGED
     // ("permissions"); ENOENT is retried once inside the load (a version
     // removed by retention under it), then DAMAGED.
     UNREADABLE,
