@@ -3,7 +3,7 @@
 // installed.
 //
 // Usage: scada-tag-rt-reader <base dir> <process> <prefix> <owners> <tags>
-//            <readers> <max seconds>
+//            <readers> <max seconds> <phase>
 //
 // Attaches as <process>, which the tag set marks REALTIME, resolves the
 // <tags> tags of the simulation <prefix> with <owners> owners in one
@@ -14,21 +14,38 @@
 // waits for the start of its next cycle. The main thread, also under
 // SCHED_FIFO, writes the heartbeat every BEAT.
 //
+// <phase> is where in the owners' 1 ms tick the readers wake (#336, D-289):
+// `sweep` moves each reader's wake SWEEP_STEP_NS on at every cycle, so one
+// run covers every phase, as CI gates it; `held` sweeps for HOLD_AFTER
+// cycles, then wakes each reader at the peak of the owners' writes it
+// sampled, the worst phase, and counts its reads and SCADA_E_BUSY from
+// then on apart (held_reads=, held_busy=), as the 600 s measurement runs
+// report it.
+//
 // It prints "running" once every reader has done a cycle. On SIGTERM it
 // stops the readers, prints one line of counts and exits with code 0:
 //   reads= busy= torn= backwards= down= errors= cycles= overruns=
 //   longest_cycle_us= realtime= timeout_ms= writes_peak_us= realtime_moved_us=
-//   busy_<i>= wake_after_peak_us_<i>= (for each reader i)
+//   held_reads= held_busy=
+//   busy_<i>= wake_after_peak_us_<i>= phases_<i>= strays_<i>=
+//   wakes_<i>=<20 counts> (for each reader i)
 //
 // The phase figures explain the count of SCADA_E_BUSY (#336). scada-sim's
-// paced owners write at the start of each 1 ms tick and each reader wakes
-// every 10 ms, so where in the tick a reader wakes stays the same for the
-// whole run. A reader that wakes while the owners write preempts one in the
-// middle of a write at every cycle. writes_peak_us is where in the 1 ms
-// tick of CLOCK_REALTIME the owners write most, from the update times of a
-// sample of the values read; wake_after_peak_us_<i> is how long after the
-// peak, modulo 1 ms, reader i's cycles start, at the end of the run.
-// realtime_moved_us is how far CLOCK_REALTIME moved against CLOCK_MONOTONIC
+// paced owners write at the start of each 1 ms tick, and a reader that
+// wakes while the owners write preempts one in the middle of a write. With
+// a wake every 10 ms exactly, that phase would stay the same for a whole
+// run and decide its count; hence the two phases above. writes_peak_us is
+// where in the 1 ms tick of CLOCK_REALTIME the owners write most, from the
+// update times of a sample of the values read; wake_after_peak_us_<i> is
+// how long after the peak, modulo 1 ms, reader i's last cycle started;
+// phases_<i> is in how many of the 20 bins of 50 us of the tick its cycles
+// started; wakes_<i> how many cycles started in each of those bins, and
+// strays_<i> how many aimed at no phase (the first, and each that followed
+// an overrun at once). The sweep's 37 us
+// steps hold because the readers run under SCHED_FIFO, whose sleeps have no
+// timer slack; a normal thread's 50 us of slack would blur them. Without
+// SCHED_FIFO the helper does not run (exit code 1), so no run sweeps without
+// it. realtime_moved_us is how far CLOCK_REALTIME moved against CLOCK_MONOTONIC
 // during the run, at most over the readers: a step of time synchronisation
 // in the middle of a run shows there, and the phase figures of that run are
 // not to be trusted beyond it.
@@ -72,7 +89,8 @@ namespace {
 
 constexpr int EXIT_FAILED = 1;
 constexpr int EXIT_USAGE = 2;
-constexpr std::size_t ARGUMENTS = 8;
+constexpr std::size_t ARGUMENTS = 9;
+constexpr std::size_t PHASE_ARGUMENT = 8;  // the index of <phase>
 // A fast task (reference 15.2: 10 ms).
 constexpr std::int64_t CYCLE_NS = 10'000'000;
 // Tags one reader reads in one cycle, READ_BATCH at a time: with 4 readers
@@ -105,9 +123,23 @@ constexpr std::size_t TICK_SLOTS = TICK_US;
 // The width of the window that finds the peak of the owners' writes, in
 // us.
 constexpr std::size_t PEAK_US = 20;
+// How far each cycle's start moves on in the tick in `sweep`, in ns: a
+// cycle is then 10.037 ms, still a 10 ms task. The k-th cycle aims at
+// k x 37 us of the tick, whatever came before (an overrun included). 37 us and
+// the 1 ms tick have no common factor, so the wake visits every microsecond of
+// the tick in 1,000 cycles and every PHASE_BIN_US of it in 27.
+constexpr std::int64_t SWEEP_STEP_NS = 37'000;
+// The width of the bins of the phases a reader woke at, in us.
+constexpr std::int64_t PHASE_BIN_US = 50;
+constexpr std::size_t PHASE_BINS = TICK_US / PHASE_BIN_US;
+// Cycles swept in `held` before the readers hold at the peak: 2 s, enough
+// samples to find it.
+constexpr std::uint64_t HOLD_AFTER = 200;
 // One read in this many is sampled for the update time. A prime, so that
 // the tags sampled move from cycle to cycle.
 constexpr std::uint64_t SAMPLE_EVERY = 61;
+
+enum class Phase : std::uint8_t { SWEEP, HELD };
 
 std::optional<std::uint64_t> parse_number(std::string_view text,
                                           std::uint64_t max) {
@@ -165,6 +197,18 @@ struct Counts {
     // The update times of the first value of each batch read, modulo
     // TICK_NS, counted per microsecond.
     std::array<std::uint32_t, TICK_SLOTS> update_phase_us{};
+    // The cycles that started in each PHASE_BIN_US of the tick.
+    std::array<std::uint64_t, PHASE_BINS> wake_bins{};
+    // The cycles that aimed at no phase: the first, and each that followed
+    // an overrun at once.
+    std::uint64_t strays = 0;
+    // What the next cycle aims at in the tick, in ns; -1 for none.
+    std::int64_t aim_ns = -1;
+    // Reads and SCADA_E_BUSY once the reader holds at the peak (`held`).
+    bool holding = false;
+    std::int64_t held_peak_ns = 0;  // where in the tick it holds
+    std::uint64_t held_reads = 0;
+    std::uint64_t held_busy = 0;
     std::atomic<std::uint64_t> cycles{0};
 };
 
@@ -185,8 +229,14 @@ bool make_real_time(int priority, int cpu) {
 void judge(int status, const scada_value& value, std::uint64_t& last,
            Counts& counts) {
     ++counts.reads;
+    if (counts.holding) {
+        ++counts.held_reads;
+    }
     if (status != SCADA_OK) {
         ++(status == SCADA_E_BUSY ? counts.busy : counts.errors);
+        if (status == SCADA_E_BUSY && counts.holding) {
+            ++counts.held_busy;
+        }
         return;
     }
     if ((value.quality_flags & SCADA_FLAG_OWNER_DOWN) != 0) {
@@ -247,10 +297,67 @@ std::size_t read_slice(scada_ctx* ctx, std::span<const std::uint32_t> handles,
     return next;
 }
 
-// One reader: a control task that reads SLICE tags every CYCLE_NS, from
-// tag `first` on, until `stop` is set or `end_ns` passes.
+// The start of the PEAK_US wide window of the tick, in us, that holds the
+// most sampled update times of all readers; 0 without a sample.
+std::int64_t writes_peak_of(std::span<const Counts> counts) {
+    std::array<std::uint64_t, TICK_SLOTS> all{};
+    for (const Counts& count : counts) {
+        for (std::size_t us = 0; us < TICK_SLOTS; ++us) {
+            all.at(us) += count.update_phase_us.at(us);
+        }
+    }
+    std::uint64_t window = 0;
+    for (std::size_t us = 0; us < PEAK_US; ++us) {
+        window += all.at(us);
+    }
+    std::uint64_t most = window;
+    std::size_t peak = 0;
+    for (std::size_t us = 1; us < TICK_SLOTS; ++us) {
+        window -= all.at(us - 1);
+        window += all.at((us + PEAK_US - 1) % TICK_SLOTS);
+        if (window > most) {
+            most = window;
+            peak = us;
+        }
+    }
+    return static_cast<std::int64_t>(peak);
+}
+
+// The start of the cycle after the one that started at `cycle_start`, by
+// `phase` (see the top of this file), with `offset_ns` CLOCK_REALTIME
+// minus CLOCK_MONOTONIC. Starts holding at the peak in `held` once
+// HOLD_AFTER cycles were swept.
+std::int64_t next_cycle_start(std::int64_t cycle_start, std::int64_t offset_ns,
+                              Phase phase, Counts& counts) {
+    const std::int64_t next = cycle_start + CYCLE_NS;
+    if (phase == Phase::HELD && !counts.holding &&
+        counts.cycles.load(std::memory_order_relaxed) >= HOLD_AFTER) {
+        counts.holding = true;
+        counts.held_peak_ns = writes_peak_of(std::span(&counts, 1)) * NS_PER_US;
+    }
+    // Sweeping, the k-th cycle aims at k x SWEEP_STEP_NS of the tick, so an
+    // overrun, which starts a cycle at once, costs one wake out of step and
+    // the sequence goes on (#336, the review of PR 423): without overruns
+    // it is SWEEP_STEP_NS on from the cycle before, 10 ms being whole ticks.
+    // In range: the count of cycles of a run is far below 2^63 / 37,000.
+    const std::int64_t target =
+        counts.holding ? counts.held_peak_ns
+                       : static_cast<std::int64_t>(
+                             counts.cycles.load(std::memory_order_relaxed) %
+                             static_cast<std::uint64_t>(TICK_US)) *
+                             SWEEP_STEP_NS % TICK_NS;
+    counts.aim_ns = target;
+    // The first instant from `next` on whose phase in CLOCK_REALTIME's tick
+    // is the target.
+    return next +
+           phase_of(target - phase_of(next + offset_ns, TICK_NS), TICK_NS);
+}
+
+// One reader: a control task that reads SLICE tags every CYCLE_NS, its
+// wake moved in the tick by `phase`, from tag `first` on, until `stop` is
+// set or `end_ns` passes.
 void read_cycles(scada_ctx* ctx, std::span<const std::uint32_t> handles,
-                 std::size_t first, std::int64_t end_ns,
+                 std::size_t first, std::int64_t end_ns, Phase phase,
                  const std::atomic<bool>& stop, Counts& counts) {
     std::vector<std::uint64_t> last(handles.size(), 0);
     std::size_t next = first % handles.size();
@@ -272,15 +379,23 @@ void read_cycles(scada_ctx* ctx, std::span<const std::uint32_t> handles,
         counts.cycle_start_realtime_ns = cycle_start + offset_ns;
         counts.wake_phase_ns =
             phase_of(counts.cycle_start_realtime_ns, TICK_NS);
+        // In range: phase_of gives 0 to TICK_NS - 1.
+        constexpr std::int64_t BIN_NS = PHASE_BIN_US * NS_PER_US;
+        ++counts.wake_bins.at(
+            static_cast<std::size_t>(counts.wake_phase_ns / BIN_NS));
+        if (counts.aim_ns < 0) {
+            ++counts.strays;
+        }
         next = read_slice(ctx, handles, next, last, counts);
         const std::int64_t took = monotonic_ns() - cycle_start;
         counts.longest_cycle_ns = std::max(counts.longest_cycle_ns, took);
         // Relaxed: the main thread only waits for the count to grow.
         counts.cycles.fetch_add(1, std::memory_order_relaxed);
-        cycle_start += CYCLE_NS;
+        cycle_start = next_cycle_start(cycle_start, offset_ns, phase, counts);
         if (monotonic_ns() > cycle_start) {
             // The cycle overran its period: start the next one now.
             ++counts.overruns;
+            counts.aim_ns = -1;
             cycle_start = monotonic_ns();
             continue;
         }
@@ -320,6 +435,7 @@ struct Arguments {
     scada::sim::Layout layout;
     std::size_t readers = 0;
     std::uint64_t max_seconds = 0;
+    Phase phase = Phase::SWEEP;
 };
 
 std::optional<Arguments> parse(std::span<const std::string_view> args) {
@@ -334,7 +450,8 @@ std::optional<Arguments> parse(std::span<const std::string_view> args) {
     const std::optional<std::uint64_t> seconds =
         parse_number(args[7], MAX_SECONDS);
     if (!owners || !tags || !readers || !seconds || *owners == 0 ||
-        *tags < *owners || *readers == 0 || *seconds == 0) {
+        *tags < *owners || *readers == 0 || *seconds == 0 ||
+        (args[PHASE_ARGUMENT] != "sweep" && args[PHASE_ARGUMENT] != "held")) {
         return std::nullopt;
     }
     Arguments parsed;
@@ -348,6 +465,7 @@ std::optional<Arguments> parse(std::span<const std::string_view> args) {
                      .patterns = {scada::sim::Pattern::CHECK}};
     parsed.readers = *readers;
     parsed.max_seconds = *seconds;
+    parsed.phase = args[PHASE_ARGUMENT] == "held" ? Phase::HELD : Phase::SWEEP;
     return parsed;
 }
 
@@ -380,30 +498,13 @@ bool beat_until_stopped(scada_ctx* ctx, const sigset_t& signals,
     return true;
 }
 
-// The start of the PEAK_US wide window of the tick, in us, that holds the
-// most sampled update times of all readers; 0 without a sample.
-std::int64_t writes_peak_of(std::span<const Counts> counts) {
-    std::array<std::uint64_t, TICK_SLOTS> all{};
-    for (const Counts& count : counts) {
-        for (std::size_t us = 0; us < TICK_SLOTS; ++us) {
-            all.at(us) += count.update_phase_us.at(us);
-        }
+// `counts` as "a,b,c".
+std::string joined(std::span<const std::uint64_t> counts) {
+    std::string text;
+    for (const std::uint64_t count : counts) {
+        text += (text.empty() ? "" : ",") + std::to_string(count);
     }
-    std::uint64_t window = 0;
-    for (std::size_t us = 0; us < PEAK_US; ++us) {
-        window += all.at(us);
-    }
-    std::uint64_t most = window;
-    std::size_t peak = 0;
-    for (std::size_t us = 1; us < TICK_SLOTS; ++us) {
-        window -= all.at(us - 1);
-        window += all.at((us + PEAK_US - 1) % TICK_SLOTS);
-        if (window > most) {
-            most = window;
-            peak = us;
-        }
-    }
-    return static_cast<std::int64_t>(peak);
+    return text;
 }
 
 void print_counts(scada_ctx* ctx, std::span<const Counts> counts) {
@@ -417,6 +518,8 @@ void print_counts(scada_ctx* ctx, std::span<const Counts> counts) {
         all.down += count.down;
         all.errors += count.errors;
         all.overruns += count.overruns;
+        all.held_reads += count.held_reads;
+        all.held_busy += count.held_busy;
         all.longest_cycle_ns =
             std::max(all.longest_cycle_ns, count.longest_cycle_ns);
         cycles += count.cycles.load(std::memory_order_relaxed);
@@ -440,13 +543,21 @@ void print_counts(scada_ctx* ctx, std::span<const Counts> counts) {
                                    count.offset_max_ns - count.offset_min_ns);
     }
     std::cout << " writes_peak_us=" << peak_us
-              << " realtime_moved_us=" << offset_moved_ns / NS_PER_US;
+              << " realtime_moved_us=" << offset_moved_ns / NS_PER_US
+              << " held_reads=" << all.held_reads
+              << " held_busy=" << all.held_busy;
     for (std::size_t i = 0; i < counts.size(); ++i) {
         const Counts& count = counts[i];
         std::cout << " busy_" << i << "=" << count.busy
                   << " wake_after_peak_us_" << i << "="
                   << phase_of((count.wake_phase_ns / NS_PER_US) - peak_us,
-                              TICK_US);
+                              TICK_US)
+                  << " phases_" << i << "="
+                  << std::ranges::count_if(
+                         count.wake_bins,
+                         [](std::uint64_t started) { return started != 0; })
+                  << " strays_" << i << "=" << count.strays << " wakes_" << i
+                  << "=" << joined(count.wake_bins);
     }
     std::cout << "\n" << std::flush;
 }
@@ -455,7 +566,7 @@ int run(std::span<const std::string_view> args) {
     const std::optional<Arguments> parsed = parse(args);
     if (!parsed.has_value()) {
         std::cerr << "usage: scada-tag-rt-reader <base dir> <process> <prefix> "
-                     "<owners> <tags> <readers> <max seconds>\n";
+                     "<owners> <tags> <readers> <max seconds> sweep|held\n";
         return EXIT_USAGE;
     }
     // The watchdog of a real-time thread that does not block.
@@ -510,12 +621,13 @@ int run(std::span<const std::string_view> args) {
             const int cpu = cpus.at(i % cpus.size());
             const std::size_t first = i * (handles->size() / parsed->readers);
             readers.emplace_back([ctx, &handles, first, end_ns, cpu, &stop,
-                                  &failed, &count = counts.at(i)] {
+                                  &failed, phase = parsed->phase,
+                                  &count = counts.at(i)] {
                 if (!make_real_time(READER_PRIORITY, cpu)) {
                     failed.fetch_add(1);
                     return;
                 }
-                read_cycles(ctx, *handles, first, end_ns, stop, count);
+                read_cycles(ctx, *handles, first, end_ns, phase, stop, count);
             });
         }
         good = beat_until_stopped(ctx, signals, end_ns, counts);
