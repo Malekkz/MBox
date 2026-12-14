@@ -10,7 +10,7 @@ devices:
   - { name: ps1.inv2, template: inverter_a, unit_id: 2, timeout: 800ms }
   - { name: ps1.inv3, template: inverter_a, unit_id: 3, timeout: 800ms, disable: ["pv*.voltage"] }
   - name: ps1.gateway
-    unit_id: 255
+    unit_id: 247
     points:
       - { name: link_ok, address: { table: holding, register: 1, type: uint16 } }
-      - { name: serial_errors, address: { table: input, register: 9, type: uint16, unit_id: 254 } }
+      - { name: serial_errors, address: { table: input, register: 9, type: uint16, unit_id: 246 } }

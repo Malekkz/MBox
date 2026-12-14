@@ -273,7 +273,7 @@ TEST(Encode, OnRtuOverTcpTheFrameIsRtuAndCarriesNoTransactionId) {
               FrameState::Kind::COMPLETE);
 }
 
-TEST(Encode, OnASerialLineOnlyUnits1To247AreSent) {
+TEST(Encode, InRtuFramingOnlyUnits1To247AreSent) {
     const Compiled compiled = compile_ok(
         one_device(point("a", "table: holding, register: 1"), {}, RTU_CHANNEL));
     const driver::CompiledDevice* device = first_device(compiled);
@@ -290,11 +290,16 @@ TEST(Encode, OnASerialLineOnlyUnits1To247AreSent) {
           Case{247, driver::Framing::SERIAL, OK},
           Case{248, driver::Framing::SERIAL, REFUSED},
           Case{255, driver::Framing::SERIAL, REFUSED},
-          // `rtu_over_tcp` keeps annex A's 0 to 255 until the owner's
-          // ruling (#106).
-          Case{0, driver::Framing::SERIAL_OVER_STREAM, OK},
-          Case{255, driver::Framing::SERIAL_OVER_STREAM, OK},
-          Case{256, driver::Framing::SERIAL_OVER_STREAM, REFUSED}}) {
+          // `rtu_over_tcp` too (CS A.1, 0.24; the owner's ruling on #106).
+          Case{0, driver::Framing::SERIAL_OVER_STREAM, REFUSED},
+          Case{1, driver::Framing::SERIAL_OVER_STREAM, OK},
+          Case{247, driver::Framing::SERIAL_OVER_STREAM, OK},
+          Case{248, driver::Framing::SERIAL_OVER_STREAM, REFUSED},
+          Case{255, driver::Framing::SERIAL_OVER_STREAM, REFUSED},
+          // TCP keeps annex A's 0 to 255.
+          Case{0, driver::Framing::STREAM, OK},
+          Case{255, driver::Framing::STREAM, OK},
+          Case{256, driver::Framing::STREAM, REFUSED}}) {
         Request request = request_of(*device, 0);
         request.unit_id = each.unit;
         Exchange exchange(*device);

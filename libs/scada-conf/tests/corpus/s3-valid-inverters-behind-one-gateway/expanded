@@ -30,6 +30,6 @@ ps1.inv2.pv8.voltage: {address: {word_order: big, table: input, register: 214, t
 ps1.inv3: {read: {max_registers: 60, gap_policy: reads_zero, max_gap: 4}, unit_id: 3, timeout: 800ms}
 ps1.inv3.power: {address: {word_order: big, table: input, register: 100, type: int32}, invalid_values: [0x80000000], scale: {gain: 0.1}, unit: kW, max_age: 15s}
 ps1.inv3.energy: {address: {word_order: big, table: input, register: 102, type: uint32}, kind: counter, counter: {limit: 0xFFFFFFFF, at_limit: wrap}, unit: kWh, logging: counters}
-ps1.gateway: {unit_id: 255}
+ps1.gateway: {unit_id: 247}
 ps1.gateway.link_ok: {address: {table: holding, register: 1, type: uint16}}
-ps1.gateway.serial_errors: {address: {table: input, register: 9, type: uint16, unit_id: 254}}
+ps1.gateway.serial_errors: {address: {table: input, register: 9, type: uint16, unit_id: 246}}

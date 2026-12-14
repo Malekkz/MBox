@@ -10,7 +10,7 @@
                "float32", "float64", "string", "bytes", "mod10k", "epoch", "datetime"]
     },
     "unit_id": {
-      "description": "0 to 255 on tcp and rtu_over_tcp; 1 to 247 on rtu",
+      "description": "0 to 255 on tcp; 1 to 247 on rtu and rtu_over_tcp",
       "type": "integer", "x-scada-type": "integer", "minimum": 0, "maximum": 255
     },
     "register": {

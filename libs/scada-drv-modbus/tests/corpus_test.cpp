@@ -53,9 +53,9 @@ std::string all_errors(conf::Diagnostics& errors) {
 
 TEST(Corpus, EveryPinnedModbusFileCompiles) {
     for (const char* name :
-         {"s3-valid-power-meter", "s5-valid-contract-examples",
-          "s5-valid-enums-from-file", "s5-valid-fail-safe-defaults",
-          "s5-valid-process-settings"}) {
+         {"s3-valid-power-meter", "s3-valid-inverters-behind-one-gateway",
+          "s5-valid-contract-examples", "s5-valid-enums-from-file",
+          "s5-valid-fail-safe-defaults", "s5-valid-process-settings"}) {
         Result<conf::ExpandedConfig> file =
             conf::load_expanded_config(corpus_file(name), "drv-modbus");
         ASSERT_TRUE(file.ok()) << name << ": " << file.status().message();

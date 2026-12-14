@@ -177,19 +177,22 @@ TEST(Configure, ARtuPointOrRangeMayNameUnit247) {
     EXPECT_TRUE(compile_modbus(rtu_range_of_unit(247, RTU)).status.ok());
 }
 
-// On `rtu_over_tcp` they stay 0 to 255 until slice r-3 applies the owner's
-// ruling of 2026-12-14 (#106, (a)) with its contract version.
-TEST(Configure, ARtuOverTcpPointOrRangeMayNameAnyUnit) {
+// On `rtu_over_tcp` too (CS A.1, 0.24; the owner's ruling of 2026-12-14,
+// #106 (a)): the frames reach a serial bus behind the gateway.
+TEST(Configure, ARtuOverTcpUnitIdOutsideOneTo247IsRefused) {
     constexpr std::string_view GATEWAY =
         "type: rtu_over_tcp, host: 192.0.2.7, port: 4001";
     for (const unsigned unit : {0U, 248U, 255U}) {
-        EXPECT_TRUE(
-            compile_modbus(rtu_point_of_unit(unit, GATEWAY)).status.ok())
-            << unit;
-        EXPECT_TRUE(
-            compile_modbus(rtu_range_of_unit(unit, GATEWAY)).status.ok())
-            << unit;
+        EXPECT_TRUE(refused_for_unit(rtu_point_of_unit(unit, GATEWAY), unit));
+        EXPECT_TRUE(refused_for_unit(rtu_range_of_unit(unit, GATEWAY), unit));
     }
+    std::string device_of_unit_0 =
+        one_device(point("p", "table: holding, register: 1"), {}, GATEWAY);
+    device_of_unit_0.replace(device_of_unit_0.find("unit_id: 1"), 10,
+                             "unit_id: 0");
+    EXPECT_TRUE(refused_for_unit(device_of_unit_0, 0));
+    EXPECT_TRUE(compile_modbus(rtu_point_of_unit(247, GATEWAY)).status.ok());
+    EXPECT_TRUE(compile_modbus(rtu_range_of_unit(247, GATEWAY)).status.ok());
 }
 
 TEST(Configure, UnitZeroIsAnOrdinaryUnitOnTcp) {
