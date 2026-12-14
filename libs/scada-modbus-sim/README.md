@@ -47,6 +47,7 @@ in nanoseconds where an event has one:
 | `answer TIME NAME CLIENT BYTES` | an answer was written; TIME is just before its first byte was |
 | `discarded TIME NAME CLIENT BYTES` | RTU: bytes that are no frame (a wrong CRC) were dropped, unanswered |
 | `hangup TIME NAME`, `opened TIME NAME` | a pty's other end was closed (the master is kept open), and is open again |
+| `vanished TIME NAME`, `vanish failed NAME` | a `close` fault hung the pty's line up, or could not |
 | `closed TIME NAME CLIENT WHY` | `peer`, `fault`, `broken`, `idle`, `command` or `error` |
 | `stopped NAME`, `reading NAME` | a stop of reading begins, and ends |
 
@@ -59,7 +60,17 @@ non-blocking, closed on exec and never the simulator's controlling terminal.
 When the driver closes its end, the master is kept open and the path stays
 the same for the driver's reopen. A pty takes `listener L silent`,
 `answer` and `stop_reading`; `refuse`, `accept`, `close`, `idle_close` and
-`max_connections` are refused, and a `close` fault answers nothing.
+`max_connections` are refused. A `close` fault hangs the line up instead
+(#106, r-3c): `TIOCVHANGUP` on the pty's other end, so that the driver's
+open port reads end of file and fails to write, as a USB adapter pulled
+out does, while the master and the path stay. It needs root
+(CAP_SYS_ADMIN) and says `vanished TIME NAME`, or `vanish failed NAME`.
+
+`--pty-owner UID` gives each pty's other end to the user UID, mode 0600,
+before its `pty` line is written, so that a driver run as that user opens
+it (#106, r-3c; the root tests). It needs the right to change the owner:
+root, or UID the simulator's own user. Without it, the pty is the
+simulator's user's.
 
 On RTU a frame is split by its length and CRC, as a driver splits its
 answers: a read and a write of functions 5 and 6 are 8 bytes, a write of 15

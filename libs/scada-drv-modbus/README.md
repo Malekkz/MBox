@@ -32,9 +32,10 @@ byte count and the CRC; another unit's CRC-correct frame is STALE. On both
 channel types unit ids are 1 to 247 (CS A.1, 0.24): `configure` refuses any
 other, and none is sent in RTU framing. An `rtu_over_tcp` channel runs
 over a TCP connection to its `host` and `port` (slice r-3b). An `rtu`
-channel is bound, then not run: the compile disables it and the driver
-logs `driver-channel-not-run` with the reason at each start (D-244,
-D-257), until slice r-3c gives it its transport.
+channel runs on the serial port `device` with its `baud`, `parity` and
+`stop_bits` (slice r-3c; `SerialTransport`, DI 7.2). A port the driver's
+user may not open is logged as `driver-connection-refused` with the reason
+`no access (install option SCADA_SERIAL_GROUP)` (docs/install.md).
 
 The code is written in-house; it uses no third-party Modbus library.
 
