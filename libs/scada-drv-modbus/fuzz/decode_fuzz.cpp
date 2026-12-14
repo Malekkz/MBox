@@ -1,8 +1,9 @@
 // Fuzz target of the Modbus protocol's `frame_state` and `decode` (driver
 // interface conformance test 33: "each protocol's `frame_state` and
-// `decode`"; D-242, D-257). Two devices are built in code, one of registers
-// with a point of every address shape, one of coils; the first input byte
-// chooses the request, a read or (top bit) a write, the rest is what was
+// `decode`"; D-242, D-257, D-288). Two devices are built in code, one of
+// registers with a point of every address shape, one of coils; the first
+// input byte chooses the request, a read or (top bit) a write, and the
+// framing, TCP or (bit 6) RTU on a serial line; the rest is what was
 // received. Aborts when:
 // - `decode` takes a frame `frame_state` did not call COMPLETE, or refuses
 //   one it did, other than by an exception's result;
@@ -52,7 +53,11 @@ constexpr std::uint16_t REGISTERS = 40;
 constexpr std::uint16_t COILS = 20;
 constexpr std::size_t SINKS = 64;
 constexpr std::uint32_t WRITE_BIT = 0x80U;
-constexpr std::uint32_t SKIP_MASK = 0x0FU;
+constexpr std::uint32_t RTU_BIT = 0x40U;
+// The bits left to the transaction ids skipped: of a write, bits 3 to 5;
+// of a read, bits 1 to 5.
+constexpr std::uint32_t SKIP_MASK = 0x07U;
+constexpr std::uint32_t READ_SKIP_MASK = 0x1FU;
 
 void require(bool condition) {
     if (!condition) {
@@ -251,13 +256,14 @@ bool write_result(driver::DecodeResult::Kind kind) {
 
 void check(const driver::CompiledDevice& device, const driver::Request& request,
            std::span<const std::byte> received, std::uint32_t skip,
-           std::uint8_t width = 0) {
+           driver::Framing framing, std::uint8_t width = 0) {
     const modbus::ModbusProtocol protocol;
     driver::ChannelState channel;
     for (std::uint32_t index = 0; index < skip; ++index) {
         (void)channel.take_transaction_id();
     }
     driver::Attempt attempt;
+    attempt.framing = framing;
     attempt.write_pattern = skip;
     attempt.write_width = width;
     std::array<std::byte, modbus::MAX_TCP_FRAME_BYTES> sent{};
@@ -314,6 +320,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
         return 0;
     }
     const auto choice = std::to_integer<std::uint32_t>(bytes[0]);
+    const driver::Framing framing = (choice & RTU_BIT) != 0
+                                        ? driver::Framing::SERIAL
+                                        : driver::Framing::STREAM;
     // A write: the next two bits choose it (function 6, 16 of two
     // registers in both orders, 5, 15 of one coil), the rest the
     // transaction id taken and the value.
@@ -328,14 +337,15 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
         constexpr std::array<std::uint8_t, 4> WIDTHS{16, 32, 1, 1};
         const std::uint32_t which = (choice >> 1U) % WRITES.size();
         check(*DEVICES.at(which), WRITES.at(which), bytes.subspan(1),
-              (choice >> 3U) & SKIP_MASK, WIDTHS.at(which));
+              (choice >> 3U) & SKIP_MASK, framing, WIDTHS.at(which));
         return 0;
     }
     // The low bit chooses the device, the rest the transaction id taken.
+    const std::uint32_t skip = (choice >> 1U) & READ_SKIP_MASK;
     if ((choice & 1U) == 0) {
-        check(REGISTER_DEVICE, REGISTER_READ, bytes.subspan(1), choice >> 1U);
+        check(REGISTER_DEVICE, REGISTER_READ, bytes.subspan(1), skip, framing);
     } else {
-        check(COIL_DEVICE, COIL_READ, bytes.subspan(1), choice >> 1U);
+        check(COIL_DEVICE, COIL_READ, bytes.subspan(1), skip, framing);
     }
     return 0;
 }

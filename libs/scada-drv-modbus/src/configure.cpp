@@ -350,6 +350,7 @@ std::unique_ptr<ModbusDevice> bind_device(Binder& binder, NodeId node,
                                           ChannelType channel,
                                           CompiledDevice& out) {
     auto binding = std::make_unique<ModbusDevice>();
+    binding->rtu = channel != ChannelType::TCP;
     const bool rtu = channel == ChannelType::RTU;
     if (!binder.child(node, "unit_id")) {
         binder.missing(node, "unit_id");
