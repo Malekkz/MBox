@@ -65,14 +65,15 @@ jobs:
     env:
       SECONDS_OF_LOAD: ${{ inputs.seconds || '600' }}
     steps:
-      # Tests 2 and 26 and the ring gap each run for SECONDS_OF_LOAD; more
-      # than 1,500 s would not fit in the time limit of the job.
+      # Tests 2 and 26 (twice: swept and held, D-289) and the ring gap
+      # each run for SECONDS_OF_LOAD; more than 1,100 s would not fit in
+      # the time limit of the job.
       - name: Check the inputs
         shell: bash
         run: |
           if ! [[ "${SECONDS_OF_LOAD}" =~ ^[0-9]+$ ]] ||
-             (( SECONDS_OF_LOAD < 1 || SECONDS_OF_LOAD > 1500 )); then
-            echo "seconds must be an integer from 1 to 1500" >&2
+             (( SECONDS_OF_LOAD < 1 || SECONDS_OF_LOAD > 1100 )); then
+            echo "seconds must be an integer from 1 to 1100" >&2
             exit 1
           fi
       - uses: actions/checkout@v5
@@ -110,6 +111,15 @@ jobs:
           sudo env "PATH=${PATH}" bash scripts/run-ctest-test.sh \
             build/measure scada-tag-false-trip-root-test \
             "SCADA_CONFORMANCE_SECONDS=${SECONDS_OF_LOAD}" | tee conformance26.txt
+      # The worst phase of test 26: the readers held at the peak of the
+      # owners' writes; reported, not gated (D-289).
+      - name: Conformance test 26, worst phase (as root)
+        shell: bash
+        run: |
+          sudo env "PATH=${PATH}" bash scripts/run-ctest-test.sh \
+            build/measure scada-tag-false-trip-root-test \
+            "SCADA_CONFORMANCE_SECONDS=${SECONDS_OF_LOAD}" \
+            "SCADA_CONFORMANCE_PHASE=held" | tee conformance26-held.txt
       # The gap half of contract 16, "default change ring capacity", at the
       # reference load (decision D-64).
       - name: Ring gap at the reference load
@@ -138,6 +148,7 @@ jobs:
             machine.txt
             measurements.txt
             conformance26.txt
+            conformance26-held.txt
             ring-gap.txt
             huge-pages.txt
             perf.txt

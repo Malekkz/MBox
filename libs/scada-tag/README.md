@@ -909,7 +909,11 @@ ctest --preset perf -R scada-tag-wake-perf-test
 - `scada-tag-full-shm-root-test` and `scada-tag-false-trip-root-test` (in
   `tests/integration/`, label `root`) are conformance tests 11 (attach to
   a full file system) and 26 (real-time readers under SCHED_FIFO beside
-  the reference load; no false trip, and the rate of `SCADA_E_BUSY`).
+  the reference load; no false trip, and the rate of `SCADA_E_BUSY`). Test
+  26 runs with the readers' wakes swept across the owners' write tick
+  (`SCADA_CONFORMANCE_PHASE=sweep`, the default, gated on the average), or
+  held at the peak of the owners' writes (`held`, the worst phase, reported
+  only; the workflow `measurements` runs both; D-289).
 - `Queues.*` covers the reliable queues in one process: order, ids, FULL,
   PEER_DOWN, redelivery before the ack and after a restart, the drain of
   the `cmd` queues at attach, expiry, the record checks at post and when a
