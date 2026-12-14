@@ -85,8 +85,10 @@ constexpr std::uint64_t MILLISECONDS_PER_SECOND = 1000;
 // The criterion of contract section 16 for the read retry limit: fewer
 // than 1 SCADA_E_BUSY in this many reads.
 constexpr double READS_PER_ALLOWED_BUSY = 1'000'000.0;
-// Bins of 50 us in the 1 ms tick: a sweeping reader wakes in every one.
+// Bins of 50 us in the 1 ms tick: a sweeping reader wakes in every one,
+// each within EVEN_PERCENT of the mean count of wakes per bin.
 constexpr std::uint64_t PHASE_BINS = 20;
+constexpr std::uint64_t EVEN_PERCENT = 10;
 // The run fails when its count of SCADA_E_BUSY is above this quantile of
 // the count a true rate of exactly the criterion would give over its reads
 // (decision D-57).
@@ -325,12 +327,27 @@ void expect_busy_rate(const std::string& counts) {
     }
 }
 
-// `sweep`: every reader woke in every bin of the tick, so the count above
-// is an average over the phases (D-289).
+// `sweep`: every reader woke in every bin of the tick, and evenly: the
+// fewest and the most wakes in one bin within EVEN_PERCENT of the mean, so
+// the count above is an even average over the phases (D-289), and a change
+// of the step or of the cycle that skews it fails here. The steps hold
+// because the readers run under SCHED_FIFO, without timer slack; the
+// helper does not run without it.
 void expect_every_phase(const std::string& counts) {
     for (std::size_t i = 0; i < RT_READERS; ++i) {
-        EXPECT_EQ(field(counts, "phases_" + std::to_string(i)), PHASE_BINS)
+        const std::string reader = std::to_string(i);
+        EXPECT_EQ(field(counts, "phases_" + reader), PHASE_BINS)
             << "reader " << i << " did not sweep the tick: " << counts;
+        // The mean is total / PHASE_BINS; compared in whole numbers as
+        // least x PHASE_BINS x 100 against total x (100 - EVEN_PERCENT).
+        const std::uint64_t least = field(counts, "bin_least_" + reader);
+        const std::uint64_t most = field(counts, "bin_most_" + reader);
+        const std::uint64_t total = field(counts, "bin_total_" + reader);
+        EXPECT_GE(least * PHASE_BINS * PERCENT,
+                  total * (PERCENT - EVEN_PERCENT))
+            << "reader " << i << " swept unevenly: " << counts;
+        EXPECT_LE(most * PHASE_BINS * PERCENT, total * (PERCENT + EVEN_PERCENT))
+            << "reader " << i << " swept unevenly: " << counts;
     }
 }
 

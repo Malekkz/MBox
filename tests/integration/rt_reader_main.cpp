@@ -27,7 +27,8 @@
 //   reads= busy= torn= backwards= down= errors= cycles= overruns=
 //   longest_cycle_us= realtime= timeout_ms= writes_peak_us= realtime_moved_us=
 //   held_reads= held_busy=
-//   busy_<i>= wake_after_peak_us_<i>= phases_<i>= (for each reader i)
+//   busy_<i>= wake_after_peak_us_<i>= phases_<i>= bin_least_<i>=
+//   bin_most_<i>= bin_total_<i>= (for each reader i)
 //
 // The phase figures explain the count of SCADA_E_BUSY (#336). scada-sim's
 // paced owners write at the start of each 1 ms tick, and a reader that
@@ -38,8 +39,12 @@
 // update times of a sample of the values read; wake_after_peak_us_<i> is
 // how long after the peak, modulo 1 ms, reader i's last cycle started;
 // phases_<i> is in how many of the 20 bins of 50 us of the tick its cycles
-// started.
-// realtime_moved_us is how far CLOCK_REALTIME moved against CLOCK_MONOTONIC
+// started, and bin_least_<i> and bin_most_<i> the fewest and the most
+// cycles that started in one bin, of bin_total_<i> in all. The sweep's 37 us
+// steps hold because the readers run under SCHED_FIFO, whose sleeps have no
+// timer slack; a normal thread's 50 us of slack would blur them. Without
+// SCHED_FIFO the helper does not run (exit code 1), so no run sweeps without
+// it. realtime_moved_us is how far CLOCK_REALTIME moved against CLOCK_MONOTONIC
 // during the run, at most over the readers: a step of time synchronisation
 // in the middle of a run shows there, and the phase figures of that run are
 // not to be trusted beyond it.
@@ -71,6 +76,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -521,7 +527,13 @@ void print_counts(scada_ctx* ctx, std::span<const Counts> counts) {
                   << " phases_" << i << "="
                   << std::ranges::count_if(
                          count.wake_bins,
-                         [](std::uint64_t started) { return started != 0; });
+                         [](std::uint64_t started) { return started != 0; })
+                  << " bin_least_" << i << "="
+                  << std::ranges::min(count.wake_bins) << " bin_most_" << i
+                  << "=" << std::ranges::max(count.wake_bins) << " bin_total_"
+                  << i << "="
+                  << std::accumulate(count.wake_bins.begin(),
+                                     count.wake_bins.end(), std::uint64_t{0});
     }
     std::cout << "\n" << std::flush;
 }
