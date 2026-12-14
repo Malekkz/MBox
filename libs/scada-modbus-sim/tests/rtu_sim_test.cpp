@@ -106,6 +106,11 @@ TEST(SimRtuFrame, AReadParsesWholeOnlyWithItsCrc) {
     EXPECT_EQ(parsed.request.address, 0x6B);
     EXPECT_EQ(parsed.request.quantity, 3);
     EXPECT_EQ(parsed.request.transaction_id, 0);
+}
+
+TEST(SimRtuFrame, AReadWithAByteChangedIsBroken) {
+    const std::vector<std::byte> read =
+        bytes({0x11, 0x03, 0x00, 0x6B, 0x00, 0x03, 0x76, 0x87});
     for (const std::size_t place :
          {std::size_t{4}, std::size_t{6}, std::size_t{7}}) {
         std::vector<std::byte> damaged = read;
@@ -288,6 +293,9 @@ TEST(SimRtuCommand, NoiseAndSplitParse) {
     EXPECT_EQ(split.fault.kind, Fault::Kind::SPLIT);
     EXPECT_EQ(split.fault.piece, 3U);
     EXPECT_EQ(split.fault.value, 20U);
+}
+
+TEST(SimRtuCommand, NoiseOrSplitOfTheWrongShapeSaysWhy) {
     for (const std::string_view line :
          {"fault bus 1 noise", "fault bus 1 noise 257", "fault bus 1 split 3",
           "fault bus 1 split 0 20", "fault bus 1 split 257 20",

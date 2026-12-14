@@ -443,7 +443,7 @@ bool Server::State::serve(std::size_t index) {
         }
         const std::int64_t now = now_ms();
         const std::int64_t received_ns = monotonic_ns();
-        Reply reply =
+        const Reply reply =
             parsed.kind == Parsed::Kind::READ ||
                     parsed.kind == Parsed::Kind::WRITE
                 ? device->second.reply(request, connection.client, now)

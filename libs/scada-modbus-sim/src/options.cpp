@@ -2,6 +2,7 @@
 
 #include "scada/common/status.h"
 #include "scada/modbus_sim/command.h"
+#include "scada/modbus_sim/frame.h"
 #include "scada/modbus_sim/server.h"
 
 #include <algorithm>

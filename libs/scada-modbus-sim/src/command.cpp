@@ -385,26 +385,9 @@ private:
         }
         command.fault.kind = kind->kind;
         std::size_t index = 4;
-        if (kind->kind == Fault::Kind::CLAMP) {
-            // clamp LOW HIGH: the value kept within LOW to HIGH.
-            const std::optional<std::uint32_t> low =
-                has(index) ? number(words_[index], MAX_VALUE) : std::nullopt;
-            if (!low) {
-                return error("clamp takes LOW HIGH");
-            }
-            command.fault.low = *low;
-            ++index;
-        }
-        if (kind->kind == Fault::Kind::SPLIT) {
-            // split BYTES MS: the answer written BYTES at a time, MS apart.
-            const std::optional<std::uint32_t> piece =
-                has(index) ? number(words_[index], MAX_RTU_BYTES)
-                           : std::nullopt;
-            if (!piece || *piece == 0) {
-                return error("split takes BYTES MS, BYTES 1 to 256");
-            }
-            command.fault.piece = *piece;
-            ++index;
+        if (const std::optional<std::string> why =
+                leading_number(command.fault, index)) {
+            return error(*why);
         }
         if (kind->valued) {
             const std::uint32_t most =
@@ -420,20 +403,56 @@ private:
             command.fault.value = *value;
             ++index;
         }
-        if ((kind->kind == Fault::Kind::NOISE &&
-             command.fault.value > MAX_RTU_BYTES) ||
-            (kind->kind == Fault::Kind::SPLIT &&
-             command.fault.value > MAX_PIECE_GAP_MS)) {
-            return error(
-                "noise takes BYTES up to 256; split takes MS up to "
-                "60000");
-        }
-        if (kind->kind == Fault::Kind::CLAMP &&
-            (command.fault.value > MAX_VALUE ||
-             command.fault.value < command.fault.low)) {
-            return error("clamp takes LOW HIGH, LOW <= HIGH <= 65535");
+        if (const std::optional<std::string> why =
+                out_of_range(command.fault)) {
+            return error(*why);
         }
         return fault_options(command, index);
+    }
+
+    // The number before a fault's value: clamp's LOW, split's BYTES, read
+    // into `fault` at `index`, which moves past it. Why not, when it is
+    // missing or out of range.
+    std::optional<std::string> leading_number(Fault& fault,
+                                              std::size_t& index) const {
+        if (fault.kind == Fault::Kind::CLAMP) {
+            // clamp LOW HIGH: the value kept within LOW to HIGH.
+            const std::optional<std::uint32_t> low =
+                has(index) ? number(words_[index], MAX_VALUE) : std::nullopt;
+            if (!low) {
+                return "clamp takes LOW HIGH";
+            }
+            fault.low = *low;
+            ++index;
+        } else if (fault.kind == Fault::Kind::SPLIT) {
+            // split BYTES MS: the answer written BYTES at a time, MS apart.
+            const std::optional<std::uint32_t> piece =
+                has(index) ? number(words_[index], MAX_RTU_BYTES)
+                           : std::nullopt;
+            if (!piece || *piece == 0) {
+                return "split takes BYTES MS, BYTES 1 to 256";
+            }
+            fault.piece = *piece;
+            ++index;
+        }
+        return std::nullopt;
+    }
+
+    // Why `fault`'s value is out of its kind's range; nothing when it is
+    // not.
+    static std::optional<std::string> out_of_range(const Fault& fault) {
+        if (fault.kind == Fault::Kind::NOISE && fault.value > MAX_RTU_BYTES) {
+            return "noise takes BYTES up to 256";
+        }
+        if (fault.kind == Fault::Kind::SPLIT &&
+            fault.value > MAX_PIECE_GAP_MS) {
+            return "split takes MS up to 60000";
+        }
+        if (fault.kind == Fault::Kind::CLAMP &&
+            (fault.value > MAX_VALUE || fault.value < fault.low)) {
+            return "clamp takes LOW HIGH, LOW <= HIGH <= 65535";
+        }
+        return std::nullopt;
     }
 
     // `function F`, `addresses FIRST LAST`, `after N`, `times N`, each at

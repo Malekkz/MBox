@@ -560,12 +560,12 @@ TEST(SimProcess, AControlPathThatIsNotASocketIsRefusedAndKept) {
 // The time of the first `WORD TIME NAME ` line of `out`; nothing when none.
 std::optional<std::int64_t> time_of(std::string_view out, std::string_view word,
                                     std::string_view name) {
-    std::size_t at = 0;
-    while (at < out.size()) {
-        const std::size_t end = std::min(out.find('\n', at), out.size());
-        const std::string_view line = out.substr(at, end - at);
-        at = end + 1;
-        if (line.rfind(std::string(word) + " ", 0) != 0) {
+    std::size_t start = 0;
+    while (start < out.size()) {
+        const std::size_t end = std::min(out.find('\n', start), out.size());
+        const std::string_view line = out.substr(start, end - start);
+        start = end + 1;
+        if (!line.starts_with(std::string(word) + " ")) {
             continue;
         }
         const std::size_t time_at = word.size() + 1;
@@ -591,10 +591,13 @@ std::size_t count_of(std::string_view out, std::string_view what) {
 
 // The read of holding registers 100 and 101 of unit 1, and its answer with
 // 0x1234 and 0x5678, in RTU framing.
-const std::vector<std::byte> RTU_READ =
-    bytes({0x01, 0x03, 0x00, 0x64, 0x00, 0x02, 0x85, 0xD4});
-const std::vector<std::byte> RTU_ANSWER =
-    bytes({0x01, 0x03, 0x04, 0x12, 0x34, 0x56, 0x78, 0x81, 0x07});
+std::vector<std::byte> rtu_read() {
+    return bytes({0x01, 0x03, 0x00, 0x64, 0x00, 0x02, 0x85, 0xD4});
+}
+
+std::vector<std::byte> rtu_answer() {
+    return bytes({0x01, 0x03, 0x04, 0x12, 0x34, 0x56, 0x78, 0x81, 0x07});
+}
 
 // The simulator with a pty `bus` (and the listener `gw`), unit 1 on the
 // bus holding 0x1234 and 0x5678 at 100.
@@ -621,8 +624,8 @@ TEST(SimRtuProcess, AReadOnAPtyIsAnsweredInRtuWithItsTimes) {
     const UniqueFd line = open_line(path);
     ASSERT_TRUE(line.valid()) << path;
     const std::int64_t sent = monotonic_ns();
-    ASSERT_TRUE(write_all(line, RTU_READ));
-    EXPECT_EQ(receive(line, RTU_ANSWER.size(), WAIT), RTU_ANSWER);
+    ASSERT_TRUE(write_all(line, rtu_read()));
+    EXPECT_EQ(receive(line, rtu_answer().size(), WAIT), rtu_answer());
     const std::int64_t received = monotonic_ns();
     ASSERT_TRUE(sim->child().wait_for_output(
         [](std::string_view out) {
@@ -639,9 +642,9 @@ TEST(SimRtuProcess, AReadOnAPtyIsAnsweredInRtuWithItsTimes) {
     const std::optional<std::int64_t> answer =
         time_of(sim->child().out(), "answer", "bus");
     ASSERT_TRUE(request.has_value() && answer.has_value());
-    EXPECT_GE(*request, sent);
-    EXPECT_LE(*request, *answer);
-    EXPECT_LE(*answer, received);
+    EXPECT_GE(request.value_or(0), sent);
+    EXPECT_LE(request.value_or(0), answer.value_or(0));
+    EXPECT_LE(answer.value_or(0), received);
 }
 
 TEST(SimRtuProcess, AUnitZeroRequestIsReportedAndNeverAnswered) {
@@ -660,9 +663,9 @@ TEST(SimRtuProcess, AUnitZeroRequestIsReportedAndNeverAnswered) {
         WAIT))
         << sim->child().out();
     // Unit 1 after it: the one answer on the line is unit 1's.
-    ASSERT_TRUE(write_all(line, RTU_READ));
-    EXPECT_EQ(receive(line, RTU_ANSWER.size() + 1, milliseconds{500}),
-              RTU_ANSWER);
+    ASSERT_TRUE(write_all(line, rtu_read()));
+    EXPECT_EQ(receive(line, rtu_answer().size() + 1, milliseconds{500}),
+              rtu_answer());
     EXPECT_EQ(count_of(sim->child().out(), "answer "), 1U)
         << sim->child().out();
 }
@@ -672,7 +675,7 @@ TEST(SimRtuProcess, ABadCrcIsDiscardedUnansweredAndTheNextRequestAnswered) {
     ASSERT_NE(sim, nullptr);
     const UniqueFd line = open_line(sim->reported("pty bus "));
     ASSERT_TRUE(line.valid());
-    std::vector<std::byte> damaged = RTU_READ;
+    std::vector<std::byte> damaged = rtu_read();
     damaged.back() ^= std::byte{0x01};
     ASSERT_TRUE(write_all(line, damaged));
     ASSERT_TRUE(sim->child().wait_for_output(
@@ -682,8 +685,8 @@ TEST(SimRtuProcess, ABadCrcIsDiscardedUnansweredAndTheNextRequestAnswered) {
         WAIT))
         << sim->child().out();
     EXPECT_EQ(count_of(sim->child().out(), "request "), 0U);
-    ASSERT_TRUE(write_all(line, RTU_READ));
-    EXPECT_EQ(receive(line, RTU_ANSWER.size(), WAIT), RTU_ANSWER);
+    ASSERT_TRUE(write_all(line, rtu_read()));
+    EXPECT_EQ(receive(line, rtu_answer().size(), WAIT), rtu_answer());
 }
 
 TEST(SimRtuProcess, TheMasterIsKeptOpenWhenTheLineClosesAndServesItsReopen) {
@@ -693,8 +696,8 @@ TEST(SimRtuProcess, TheMasterIsKeptOpenWhenTheLineClosesAndServesItsReopen) {
     {
         const UniqueFd line = open_line(path);
         ASSERT_TRUE(line.valid());
-        ASSERT_TRUE(write_all(line, RTU_READ));
-        EXPECT_EQ(receive(line, RTU_ANSWER.size(), WAIT), RTU_ANSWER);
+        ASSERT_TRUE(write_all(line, rtu_read()));
+        EXPECT_EQ(receive(line, rtu_answer().size(), WAIT), rtu_answer());
     }  // closed: the master reads EIO
     ASSERT_TRUE(sim->child().wait_for_output(
         [](std::string_view out) {
@@ -704,8 +707,8 @@ TEST(SimRtuProcess, TheMasterIsKeptOpenWhenTheLineClosesAndServesItsReopen) {
         << sim->child().out();
     const UniqueFd again = open_line(path);
     ASSERT_TRUE(again.valid()) << "the path is gone: " << path;
-    ASSERT_TRUE(write_all(again, RTU_READ));
-    EXPECT_EQ(receive(again, RTU_ANSWER.size(), WAIT), RTU_ANSWER);
+    ASSERT_TRUE(write_all(again, rtu_read()));
+    EXPECT_EQ(receive(again, rtu_answer().size(), WAIT), rtu_answer());
     EXPECT_NE(sim->child().out().find("opened "), std::string::npos)
         << sim->child().out();
 }
@@ -741,8 +744,8 @@ TEST(SimRtuProcess, TheMasterIsNonBlockingCloseOnExecAndNoControllingTerminal) {
     ASSERT_NE(sim, nullptr);
     const std::optional<int> flags = master_flags(sim->child().pid());
     ASSERT_TRUE(flags.has_value()) << "no pty master in /proc";
-    EXPECT_NE(*flags & O_NONBLOCK, 0);
-    EXPECT_NE(*flags & O_CLOEXEC, 0);
+    EXPECT_NE(flags.value_or(0) & O_NONBLOCK, 0);
+    EXPECT_NE(flags.value_or(0) & O_CLOEXEC, 0);
     // tty_nr, the 7th field of /proc/PID/stat (the 5th after the name in
     // parentheses), is not the pty's other end.
     std::ifstream stat_file("/proc/" + std::to_string(sim->child().pid()) +
@@ -776,8 +779,13 @@ TEST(SimRtuProcess, ASplitAnswerComesInPiecesNoCloserThanItsGap) {
     // least two gaps after the first, which is after the request was sent.
     // A lower bound whatever the load.
     const std::int64_t sent = monotonic_ns();
-    ASSERT_TRUE(write_all(line, RTU_READ));
-    EXPECT_EQ(receive(line, RTU_ANSWER.size(), WAIT), RTU_ANSWER);
+    ASSERT_TRUE(write_all(line, rtu_read()));
+    std::vector<std::byte> got = receive(line, 1, WAIT);
+    const std::int64_t first_arrived = monotonic_ns();
+    const std::vector<std::byte> rest =
+        receive(line, rtu_answer().size() - got.size(), WAIT);
+    got.insert(got.end(), rest.begin(), rest.end());
+    EXPECT_EQ(got, rtu_answer());
     EXPECT_GE(monotonic_ns() - sent, 2 * 30 * 1'000'000);
     ASSERT_TRUE(sim->child().wait_for_output(
         [](std::string_view out) {
@@ -785,6 +793,12 @@ TEST(SimRtuProcess, ASplitAnswerComesInPiecesNoCloserThanItsGap) {
         },
         WAIT))
         << sim->child().out();
+    // The answer is stamped before its first byte is written (D-288): no
+    // later than that byte's arrival here, about two gaps before its last.
+    const std::optional<std::int64_t> stamp =
+        time_of(sim->child().out(), "answer", "bus");
+    ASSERT_TRUE(stamp.has_value());
+    EXPECT_LE(stamp.value_or(0), first_arrived);
 }
 
 TEST(SimRtuProcess, NoiseComesJustBeforeTheAnswer) {
@@ -793,9 +807,10 @@ TEST(SimRtuProcess, NoiseComesJustBeforeTheAnswer) {
     EXPECT_EQ(sim->command("fault bus 1 noise 2 times 1"), "ok");
     const UniqueFd line = open_line(sim->reported("pty bus "));
     ASSERT_TRUE(line.valid());
-    ASSERT_TRUE(write_all(line, RTU_READ));
+    ASSERT_TRUE(write_all(line, rtu_read()));
     std::vector<std::byte> expected{std::byte{0}, std::byte{0}};
-    expected.insert(expected.end(), RTU_ANSWER.begin(), RTU_ANSWER.end());
+    const std::vector<std::byte> answer = rtu_answer();
+    expected.insert(expected.end(), answer.begin(), answer.end());
     EXPECT_EQ(receive(line, expected.size(), WAIT), expected);
 }
 
@@ -809,7 +824,7 @@ TEST(SimRtuProcess, RtuOverTcpAnswersInRtuAndKeepsTheConnectionAfterNoise) {
     const UniqueFd peer =
         sim->connect(static_cast<std::uint16_t>(std::stoul(port)));
     ASSERT_TRUE(peer.valid());
-    std::vector<std::byte> damaged = RTU_READ;
+    std::vector<std::byte> damaged = rtu_read();
     damaged[3] ^= std::byte{0x01};
     ASSERT_TRUE(send_all(peer, damaged));
     ASSERT_TRUE(sim->child().wait_for_output(
@@ -818,8 +833,8 @@ TEST(SimRtuProcess, RtuOverTcpAnswersInRtuAndKeepsTheConnectionAfterNoise) {
         },
         WAIT))
         << sim->child().out();
-    ASSERT_TRUE(send_all(peer, RTU_READ));
-    EXPECT_EQ(receive(peer, RTU_ANSWER.size(), WAIT), RTU_ANSWER);
+    ASSERT_TRUE(send_all(peer, rtu_read()));
+    EXPECT_EQ(receive(peer, rtu_answer().size(), WAIT), rtu_answer());
     EXPECT_EQ(sim->child().out().find("closed "), std::string::npos)
         << sim->child().out();
 }
