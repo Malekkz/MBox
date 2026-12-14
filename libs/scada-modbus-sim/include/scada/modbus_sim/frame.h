@@ -1,11 +1,12 @@
 #ifndef SCADA_MODBUS_SIM_FRAME_H
 #define SCADA_MODBUS_SIM_FRAME_H
 
-// The server side of the Modbus TCP frame, for the simulator (driver
-// interface contract 14; decision D-243): the parse of a request a driver
-// sends, and the answers the simulator writes. Written apart from the
-// driver's own frame code (libscada-drv-modbus), so that a mistake in one
-// is not mirrored in the other.
+// The server side of the Modbus frames, for the simulator (driver interface
+// contract 14; decisions D-243, D-288): the parse of a request a driver
+// sends, in Modbus TCP or RTU framing, and the answers the simulator
+// writes. Written apart from the driver's own frame code
+// (libscada-drv-modbus), so that a mistake in one is not mirrored in the
+// other: the CRC here is computed bit by bit, the driver's from a table.
 
 #include <array>
 #include <cstddef>
@@ -20,6 +21,13 @@ namespace scada::modbus_sim {
 inline constexpr std::size_t MBAP_BYTES = 7;
 // The largest legal Modbus TCP frame.
 inline constexpr std::size_t MAX_FRAME_BYTES = 260;
+// The largest legal RTU frame: unit id, a PDU of at most 253 bytes, CRC.
+inline constexpr std::size_t MAX_RTU_FRAME_BYTES = 256;
+inline constexpr std::size_t RTU_CRC_BYTES = 2;
+
+// What a listener speaks (D-288): Modbus TCP, or RTU (unit id, PDU, CRC
+// low byte first) on a pseudo-terminal or over TCP (`rtu_over_tcp`).
+enum class Framing : std::uint8_t { TCP, RTU };
 // The exception codes the simulator gives (the Modbus protocol).
 inline constexpr std::uint8_t ILLEGAL_FUNCTION = 0x01;
 inline constexpr std::uint8_t ILLEGAL_ADDRESS = 0x02;
@@ -56,7 +64,10 @@ struct Parsed {
         UNSUPPORTED,  // a whole frame of another function, or a read whose
                       // PDU is not 5 bytes: answered "illegal function"
                       // with `request`'s transaction id, unit and function
-        BROKEN,       // not a Modbus TCP frame: the connection is closed
+        BROKEN,       // TCP: not a Modbus TCP frame, the connection is
+                      // closed. RTU: a CRC that does not match, or a
+                      // frame longer than 256 bytes: every byte received
+                      // is dropped, and nothing answered
     };
     Kind kind = Kind::NEED_MORE;
     std::size_t length = 0;  // the frame's bytes, for READ and UNSUPPORTED
@@ -66,6 +77,31 @@ struct Parsed {
 // Parses the frame at the start of `bytes`: a protocol id other than 0, or
 // a length outside 2 to 254, is BROKEN. Reads only `bytes`.
 [[nodiscard]] Parsed parse_request(std::span<const std::byte> bytes) noexcept;
+
+// The CRC-16 of an RTU frame's bytes before its CRC (polynomial 0xA001
+// reflected, initial value 0xFFFF).
+[[nodiscard]] std::uint16_t rtu_crc(std::span<const std::byte> bytes) noexcept;
+
+// Parses the RTU frame at the start of `bytes`, split by length and CRC as
+// the driver splits its answers, not by silences. A read of functions 1 to
+// 4 and a write of 5 or 6 are 8 bytes; a write of 15 or 16 is 9 bytes and
+// its byte count. Another function has no length the simulator knows: the
+// frame is the shortest run of at least 4 bytes whose last two are the CRC
+// of the rest, UNSUPPORTED. A CRC that does not match, or no such run
+// within 256 bytes, is BROKEN. The request's transaction id is 0. Reads
+// only `bytes`.
+[[nodiscard]] Parsed parse_rtu_request(
+    std::span<const std::byte> bytes) noexcept;
+
+// The parse of `framing`.
+[[nodiscard]] Parsed parse_request(Framing framing,
+                                   std::span<const std::byte> bytes) noexcept;
+
+// The RTU frame of the Modbus TCP frame `tcp_frame`: its unit id and PDU,
+// then their CRC; with `bad_crc`, both CRC bytes inverted. Nothing when
+// `tcp_frame` is shorter than its header and a function code.
+[[nodiscard]] std::vector<std::byte> to_rtu(
+    std::span<const std::byte> tcp_frame, bool bad_crc);
 
 // The write functions.
 inline constexpr std::uint8_t WRITE_COIL = 5;

@@ -1,5 +1,5 @@
 scada_add_test(scada-modbus-sim-unit-test KIND unit
-  SOURCES sim_test.cpp
+  SOURCES sim_test.cpp rtu_sim_test.cpp
   DEPENDS scada::modbus-sim)
 
 # The executable over real sockets (DI 14), as the driver's tests will use it.

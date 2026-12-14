@@ -24,12 +24,15 @@
 #include <variant>
 #include <vector>
 
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stdlib.h>  // NOLINT(modernize-deprecated-headers): posix_openpt, grantpt, unlockpt and ptsname_r are POSIX, declared here
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <unistd.h>
 
 namespace scada::modbus_sim {
@@ -46,6 +49,10 @@ constexpr std::size_t MAX_CONTROL_LINE = 4096;
 constexpr mode_t OWNER_ONLY = 0600;
 constexpr int MAX_WAIT_MS = 1000;
 constexpr std::uint32_t LOOPBACK = 0x7F00'0001U;  // 127.0.0.1
+// A pseudo-terminal whose other end is closed reports a hang-up at every
+// poll: it is looked at again this often, not at once (D-288).
+constexpr std::int64_t HANGUP_RECHECK_NS = 10 * NS_PER_MS;
+constexpr std::size_t PTY_PATH_BYTES = 128;
 // NOLINTBEGIN(misc-include-cleaner): reached through <sys/socket.h>
 constexpr int SOCKET_LEVEL = SOL_SOCKET;
 constexpr int REUSE_ADDRESS = SO_REUSEADDR;
@@ -55,20 +62,36 @@ constexpr int REUSE_ADDRESS = SO_REUSEADDR;
 // never cut short by rounding to milliseconds.
 struct Pending {
     std::int64_t due_ns = 0;
-    std::vector<std::byte> bytes;
+    std::vector<std::byte> bytes;  // what is left to write
+    std::size_t total = 0;         // the answer's bytes
+    std::uint32_t piece = 0;       // bytes per write (split); 0: all
+    std::int64_t piece_gap_ns = 0;
+    // When its first byte was about to be written; 0 until then. The
+    // answer line carries this time (the committee's lower-bound rule,
+    // D-288).
+    std::int64_t stamp_ns = 0;
 };
 
 struct Connection {
-    Fd socket;
+    Fd socket;  // a pseudo-terminal's master for a pty listener
     std::size_t listener = 0;
     std::uint64_t client = 0;
     std::vector<std::byte> received;
+    // When the read that brought `received`'s first byte returned: the
+    // request line's time.
+    std::int64_t first_byte_ns = 0;
     std::deque<Pending> answers;
     std::int64_t last_activity_ms = 0;
+    // A pty whose other end is closed (EIO): kept open, looked at again
+    // from `recheck_ns` on.
+    bool hung = false;
+    std::int64_t recheck_ns = 0;
 };
 
 struct Listener {
     std::string name;
+    Framing framing = Framing::TCP;
+    bool pty = false;  // a pseudo-terminal, served as one connection
     std::uint16_t port = 0;
     Fd socket;
     bool refusing = false;
@@ -190,12 +213,40 @@ Result<Fd> listen_unix(const std::string& path) {
     return socket_fd;
 }
 
-// Writes `bytes` without blocking; returns the bytes left unwritten, or 0
-// with `gone` when the peer is gone.
+// A pseudo-terminal's master (D-288): non-blocking, closed on exec, never
+// the simulator's controlling terminal, its line raw until the driver sets
+// its own. `path` is set to the other end's path.
+Result<Fd> open_pty(std::string& path) {
+    Fd master(::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC));
+    std::array<char, PTY_PATH_BYTES> name{};
+    if (!master.valid() || ::grantpt(master.get()) != 0 ||
+        ::unlockpt(master.get()) != 0 ||
+        ::ptsname_r(master.get(), name.data(), name.size()) != 0) {
+        return Status(StatusCode::IO_ERROR, "pseudo-terminal failed");
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+    const int flags = ::fcntl(master.get(), F_GETFL);
+    termios raw{};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+    if (flags < 0 || ::fcntl(master.get(), F_SETFL, flags | O_NONBLOCK) != 0 ||
+        ::tcgetattr(master.get(), &raw) != 0) {
+        return Status(StatusCode::IO_ERROR, "pseudo-terminal setup failed");
+    }
+    ::cfmakeraw(&raw);
+    if (::tcsetattr(master.get(), TCSANOW, &raw) != 0) {
+        return Status(StatusCode::IO_ERROR, "pseudo-terminal setup failed");
+    }
+    path = name.data();
+    return master;
+}
+
+// Writes `bytes` without blocking, to a socket or a pty's master; returns
+// the bytes left unwritten, or 0 with `gone` when the peer is gone.
 std::size_t send_some(int socket_fd, std::span<const std::byte> bytes,
-                      bool& gone) {
+                      bool& gone, bool pty = false) {
     const ssize_t sent =
-        ::send(socket_fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+        pty ? ::write(socket_fd, bytes.data(), bytes.size())
+            : ::send(socket_fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
     if (sent < 0) {
         gone = errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
         return gone ? 0 : bytes.size();
@@ -262,6 +313,24 @@ private:
                           }));
     }
 
+    // The pty of `index` (D-288): what was received and not yet answered is
+    // dropped, and the master kept open for the driver's next open.
+    void hang_up(std::size_t index) {
+        Connection& connection = connections_[index];
+        connection.received.clear();
+        connection.answers.clear();
+        connection.recheck_ns = monotonic_ns() + HANGUP_RECHECK_NS;
+        if (!connection.hung) {
+            connection.hung = true;
+            say_("hangup " + time_text() + " " +
+                 listeners_[connection.listener].name);
+        }
+    }
+
+    [[nodiscard]] bool on_pty(const Connection& connection) const noexcept {
+        return listeners_[connection.listener].pty;
+    }
+
     void accept_on(std::size_t index);
     bool serve(std::size_t index);
     bool read_from(std::size_t index);
@@ -272,6 +341,17 @@ private:
     bool read_control(std::size_t index);
     void accept_control();
     void build_poll_set(std::int64_t now, int stop_fd);
+    // True when poll-set entry `entry` is a pty looked at after a hang-up.
+    [[nodiscard]] bool probing(std::size_t entry) const {
+        if (watched_[entry].first != Watched::CONNECTION) {
+            return false;
+        }
+        const std::uint64_t key = watched_[entry].second;
+        return std::any_of(connections_.begin(), connections_.end(),
+                           [key](const Connection& each) {
+                               return each.client == key && each.hung;
+                           });
+    }
     void handle(Watched kind, std::uint64_t key, short revents);
     Status apply_listener(const ListenerCommand& command, std::string& why);
     Status apply_device(const DeviceCommand& command, std::string& why);
@@ -309,18 +389,33 @@ void Server::State::accept_on(std::size_t index) {
                                           .listener = index,
                                           .client = clients_,
                                           .received = {},
+                                          .first_byte_ns = 0,
                                           .answers = {},
-                                          .last_activity_ms = now_ms()});
+                                          .last_activity_ms = now_ms(),
+                                          .hung = false,
+                                          .recheck_ns = 0});
     }
 }
 
 bool Server::State::serve(std::size_t index) {
     Connection& connection = connections_[index];
     Listener& listener = listeners_[connection.listener];
+    const Framing framing = listener.framing;
     while (true) {
-        const Parsed parsed = parse_request(connection.received);
+        const Parsed parsed = parse_request(framing, connection.received);
         if (parsed.kind == Parsed::Kind::NEED_MORE &&
             connection.received.size() <= MAX_PENDING_BYTES) {
+            return true;
+        }
+        if ((parsed.kind == Parsed::Kind::NEED_MORE ||
+             parsed.kind == Parsed::Kind::BROKEN) &&
+            framing == Framing::RTU) {
+            // A device on a line drops what it cannot frame and waits for
+            // the next request; nothing is answered (D-288).
+            say_("discarded " + time_text() + " " + listener.name + " " +
+                 std::to_string(connection.client) + " " +
+                 std::to_string(connection.received.size()));
+            connection.received.clear();
             return true;
         }
         if (parsed.kind == Parsed::Kind::NEED_MORE ||
@@ -333,15 +428,17 @@ bool Server::State::serve(std::size_t index) {
             connection.received.begin(),
             connection.received.begin() +
                 static_cast<std::ptrdiff_t>(parsed.length));
-        say_("request " + time_text() + " " + listener.name + " " +
-             std::to_string(connection.client) + " " +
+        say_("request " + std::to_string(connection.first_byte_ns) + " " +
+             listener.name + " " + std::to_string(connection.client) + " " +
              std::to_string(request.unit_id) + " " +
              std::to_string(request.function) + " " +
              std::to_string(request.address) + " " +
              std::to_string(request.quantity) + " " +
              std::to_string(request.transaction_id));
         const auto device = listener.devices.find(request.unit_id);
-        if (listener.silent || device == listener.devices.end()) {
+        // On RTU unit 0 is a broadcast, which no device answers (D-288).
+        const bool broadcast = framing == Framing::RTU && request.unit_id == 0;
+        if (listener.silent || device == listener.devices.end() || broadcast) {
             continue;  // read, never answered
         }
         const std::int64_t now = now_ms();
@@ -351,15 +448,21 @@ bool Server::State::serve(std::size_t index) {
                     parsed.kind == Parsed::Kind::WRITE
                 ? device->second.reply(request, connection.client, now)
                 : device->second.unsupported(request, now);
-        if (reply.kind == Reply::Kind::CLOSE) {
+        if (reply.kind == Reply::Kind::CLOSE && !listener.pty) {
             close_connection(index, "fault");
             return false;
         }
         if (reply.kind == Reply::Kind::ANSWER) {
+            std::vector<std::byte> bytes = wire_bytes(reply, request, framing);
+            const std::size_t total = bytes.size();
             connection.answers.push_back(Pending{
                 .due_ns =
                     received_ns + (std::int64_t{reply.delay_ms} * NS_PER_MS),
-                .bytes = std::move(reply.frame)});
+                .bytes = std::move(bytes),
+                .total = total,
+                .piece = reply.piece,
+                .piece_gap_ns = std::int64_t{reply.piece_gap_ms} * NS_PER_MS,
+                .stamp_ns = 0});
         }
     }
 }
@@ -367,18 +470,29 @@ bool Server::State::serve(std::size_t index) {
 bool Server::State::read_from(std::size_t index) {
     Connection& connection = connections_[index];
     std::array<std::byte, READ_CHUNK> chunk{};
-    const ssize_t got = ::recv(connection.socket.get(), chunk.data(),
-                               chunk.size(), MSG_DONTWAIT);
+    const bool pty = on_pty(connection);
+    const ssize_t got =
+        pty ? ::read(connection.socket.get(), chunk.data(), chunk.size())
+            : ::recv(connection.socket.get(), chunk.data(), chunk.size(),
+                     MSG_DONTWAIT);
+    if (got < 0 &&
+        (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        return true;
+    }
+    if (got <= 0 && pty) {
+        hang_up(index);  // EIO: the other end is closed
+        return true;
+    }
     if (got == 0) {
         close_connection(index, "peer");
         return false;
     }
     if (got < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-            return true;
-        }
         close_connection(index, "error");
         return false;
+    }
+    if (connection.received.empty()) {
+        connection.first_byte_ns = monotonic_ns();
     }
     connection.last_activity_ms = now_ms();
     connection.received.insert(connection.received.end(), chunk.begin(),
@@ -388,27 +502,43 @@ bool Server::State::read_from(std::size_t index) {
 
 bool Server::State::write_due(std::size_t index, std::int64_t now_ns) {
     Connection& connection = connections_[index];
-    while (!connection.answers.empty() &&
+    const bool pty = on_pty(connection);
+    while (!connection.hung && !connection.answers.empty() &&
            connection.answers.front().due_ns <= now_ns) {
         Pending& answer = connection.answers.front();
+        if (answer.stamp_ns == 0) {
+            answer.stamp_ns = monotonic_ns();
+        }
+        const std::size_t size =
+            answer.piece == 0
+                ? answer.bytes.size()
+                : std::min<std::size_t>(answer.piece, answer.bytes.size());
         bool gone = false;
         const std::size_t left =
-            send_some(connection.socket.get(), answer.bytes, gone);
+            send_some(connection.socket.get(),
+                      std::span(answer.bytes).first(size), gone, pty);
+        if (gone && pty) {
+            hang_up(index);
+            return true;
+        }
         if (gone) {
             close_connection(index, "peer");
             return false;
         }
-        if (left > 0) {
-            // The socket is full: the rest later.
-            answer.bytes.erase(
-                answer.bytes.begin(),
-                answer.bytes.end() - static_cast<std::ptrdiff_t>(left));
-            return true;
+        answer.bytes.erase(
+            answer.bytes.begin(),
+            answer.bytes.begin() + static_cast<std::ptrdiff_t>(size - left));
+        if (!answer.bytes.empty()) {
+            if (left == 0) {
+                // A piece written whole: the next one after its gap.
+                answer.due_ns = monotonic_ns() + answer.piece_gap_ns;
+            }
+            return true;  // otherwise the socket is full: the rest later
         }
-        say_("answer " + time_text() + " " +
+        say_("answer " + std::to_string(answer.stamp_ns) + " " +
              listeners_[connection.listener].name + " " +
              std::to_string(connection.client) + " " +
-             std::to_string(answer.bytes.size()));
+             std::to_string(answer.total));
         connection.answers.pop_front();
         connection.last_activity_ms = now_ms();
     }
@@ -436,6 +566,11 @@ void Server::State::housekeeping(std::int64_t now) {
 int Server::State::wait_ms(std::int64_t now) const noexcept {
     std::int64_t wait = MAX_WAIT_MS;
     for (const Connection& connection : connections_) {
+        if (connection.hung) {
+            const std::int64_t left_ns = connection.recheck_ns - monotonic_ns();
+            wait = std::min(wait, (left_ns + NS_PER_MS - 1) / NS_PER_MS);
+            continue;
+        }
         if (!connection.answers.empty()) {
             // Rounded up: waking early only loops once more.
             const std::int64_t left_ns =
@@ -530,6 +665,13 @@ Status Server::State::apply_listener(const ListenerCommand& command,
         return {StatusCode::NOT_FOUND, "no such listener"};
     }
     const auto index = static_cast<std::size_t>(listener - listeners_.data());
+    if (listener->pty && command.kind != ListenerCommand::Kind::SILENT &&
+        command.kind != ListenerCommand::Kind::ANSWER &&
+        command.kind != ListenerCommand::Kind::STOP_READING) {
+        why = "listener " + command.listener +
+              " is a pty: only silent, answer and stop_reading apply";
+        return {StatusCode::INVALID_ARGUMENT, "not on a pty"};
+    }
     switch (command.kind) {
         case ListenerCommand::Kind::REFUSE:
             // A closed listening socket: a connect is refused (RST).
@@ -638,13 +780,17 @@ void Server::State::build_poll_set(std::int64_t now, int stop_fd) {
                   index);
         }
     }
+    const std::int64_t now_ns = monotonic_ns();
     for (const Connection& connection : connections_) {
+        if (connection.hung && now_ns < connection.recheck_ns) {
+            continue;  // looked at again later (HANGUP_RECHECK_NS)
+        }
         short events = 0;
         if (reading(listeners_[connection.listener], now)) {
             events = static_cast<short>(events | POLLIN);
         }
         if (!connection.answers.empty() &&
-            connection.answers.front().due_ns <= monotonic_ns()) {
+            connection.answers.front().due_ns <= now_ns) {
             events = static_cast<short>(events | POLLOUT);
         }
         // Connections are found again by client id: a close moves them.
@@ -681,6 +827,14 @@ void Server::State::handle(Watched kind, std::uint64_t key, short revents) {
     const auto found = std::find_if(
         connections_.begin(), connections_.end(),
         [key](const Connection& each) { return each.client == key; });
+    if (found != connections_.end() && found->hung) {
+        if ((revents & POLLHUP) != 0) {
+            found->recheck_ns = monotonic_ns() + HANGUP_RECHECK_NS;
+            return;  // still closed at the other end
+        }
+        found->hung = false;
+        say_("opened " + time_text() + " " + listeners_[found->listener].name);
+    }
     if (found != connections_.end() &&
         (revents & (POLLIN | POLLHUP | POLLERR)) != 0 &&
         reading(listeners_[found->listener], now_ms())) {
@@ -709,7 +863,9 @@ Status Server::State::run(int stop_fd) {
         // In reverse, so that a close does not move the entries not yet
         // handled.
         for (std::size_t entry = watched_.size(); entry-- > 1;) {
-            if (poll_set_[entry].revents != 0) {
+            // A pty looked at again after a hang-up is handled whatever
+            // its events: none means its other end is open again.
+            if (poll_set_[entry].revents != 0 || probing(entry)) {
                 handle(watched_[entry].first, watched_[entry].second,
                        poll_set_[entry].revents);
             }
@@ -727,9 +883,36 @@ Status Server::State::open(const ServerOptions& options) {
         }
         Listener listener;
         listener.name = options.listeners[index];
+        listener.framing = index < options.framings.size()
+                               ? options.framings[index]
+                               : Framing::TCP;
         listener.port = port;
         listener.socket = std::move(opened).value();
         listeners_.push_back(std::move(listener));
+    }
+    std::vector<std::string> paths;
+    for (const std::string& name : options.ptys) {
+        std::string path;
+        Result<Fd> opened = open_pty(path);
+        if (!opened.ok()) {
+            return opened.status();
+        }
+        Listener listener;
+        listener.name = name;
+        listener.framing = Framing::RTU;
+        listener.pty = true;
+        listeners_.push_back(std::move(listener));
+        ++clients_;
+        connections_.push_back(Connection{.socket = std::move(opened).value(),
+                                          .listener = listeners_.size() - 1,
+                                          .client = clients_,
+                                          .received = {},
+                                          .first_byte_ns = 0,
+                                          .answers = {},
+                                          .last_activity_ms = now_ms(),
+                                          .hung = false,
+                                          .recheck_ns = 0});
+        paths.push_back(std::move(path));
     }
     if (!options.control_path.empty()) {
         Result<Fd> opened = listen_unix(options.control_path);
@@ -739,9 +922,16 @@ Status Server::State::open(const ServerOptions& options) {
         control_ = std::move(opened).value();
         control_path_ = options.control_path;
     }
+    // The TCP listeners first, then the ptys: a test reads the listening
+    // lines in order.
     for (const Listener& listener : listeners_) {
-        say_("listening " + listener.name + " " +
-             std::to_string(listener.port));
+        if (!listener.pty) {
+            say_("listening " + listener.name + " " +
+                 std::to_string(listener.port));
+        }
+    }
+    for (std::size_t index = 0; index < paths.size(); ++index) {
+        say_("pty " + options.ptys[index] + " " + paths[index]);
     }
     if (control_.valid()) {
         say_("control " + control_path_);

@@ -33,6 +33,9 @@ constexpr std::size_t FIRST_VALUE = 5;
 constexpr std::uint32_t MAX_UNIT = 255;
 constexpr std::uint32_t MAX_VALUE = 0xFFFF;
 constexpr std::uint32_t MAX_CODE = 0xFF;
+// `noise` and `split`: at most a whole RTU frame of bytes, a minute apart.
+constexpr std::uint32_t MAX_RTU_BYTES = 256;
+constexpr std::uint32_t MAX_PIECE_GAP_MS = 60'000;
 
 struct Word {
     std::string_view name;
@@ -59,7 +62,7 @@ struct FaultWord {
     bool valued;
 };
 
-constexpr std::array<FaultWord, 16> FAULTS{{
+constexpr std::array<FaultWord, 18> FAULTS{{
     {"delay", Fault::Kind::DELAY, true},
     {"silent", Fault::Kind::SILENT, false},
     {"exception", Fault::Kind::EXCEPTION, true},
@@ -76,6 +79,8 @@ constexpr std::array<FaultWord, 16> FAULTS{{
     {"apply_late", Fault::Kind::APPLY_LATE, true},
     {"echo_address", Fault::Kind::ECHO_ADDRESS, false},
     {"echo_value", Fault::Kind::ECHO_VALUE, false},
+    {"noise", Fault::Kind::NOISE, true},
+    {"split", Fault::Kind::SPLIT, true},  // BYTES MS
 }};
 
 struct ListenerWord {
@@ -390,6 +395,17 @@ private:
             command.fault.low = *low;
             ++index;
         }
+        if (kind->kind == Fault::Kind::SPLIT) {
+            // split BYTES MS: the answer written BYTES at a time, MS apart.
+            const std::optional<std::uint32_t> piece =
+                has(index) ? number(words_[index], MAX_RTU_BYTES)
+                           : std::nullopt;
+            if (!piece || *piece == 0) {
+                return error("split takes BYTES MS, BYTES 1 to 256");
+            }
+            command.fault.piece = *piece;
+            ++index;
+        }
         if (kind->valued) {
             const std::uint32_t most =
                 kind->kind == Fault::Kind::EXCEPTION
@@ -403,6 +419,14 @@ private:
             }
             command.fault.value = *value;
             ++index;
+        }
+        if ((kind->kind == Fault::Kind::NOISE &&
+             command.fault.value > MAX_RTU_BYTES) ||
+            (kind->kind == Fault::Kind::SPLIT &&
+             command.fault.value > MAX_PIECE_GAP_MS)) {
+            return error(
+                "noise takes BYTES up to 256; split takes MS up to "
+                "60000");
         }
         if (kind->kind == Fault::Kind::CLAMP &&
             (command.fault.value > MAX_VALUE ||
