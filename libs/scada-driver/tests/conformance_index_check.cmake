@@ -18,18 +18,23 @@
 # - a test the row names is no GoogleTest test (TEST, TEST_F or TEST_P in a
 #   .cpp file), or a `fuzz:<name>` is no fuzz target
 #   (scada_add_fuzz_target in a CMakeLists.txt),
-# - a value-parameterised name `Prefix/Suite.Name` or `Prefix/Suite.Name/*`
-#   has no INSTANTIATE_TEST_SUITE_P(Prefix, Suite, ...) or no
-#   TEST_P(Suite, Name), or names one parameter (`.../<n>`), which the
-#   sources cannot confirm (#387).
+# - a value-parameterised name `Prefix/Suite.Name/*` has no
+#   INSTANTIATE_TEST_SUITE_P(Prefix, Suite, ...) or no TEST_P(Suite, Name)
+#   (a TEST or TEST_F of that name does not count), names one parameter
+#   (`.../<n>`), which the sources cannot confirm, or names none
+#   (`Prefix/Suite.Name`), which no test is called (#387).
 #
 # The names checked are those in backticks in the Tests column that have a
 # test's shape: `Suite.Name`, `Suite.Prefix*` or `Suite.*`; `.Name` or
 # `Prefix*` for another test of the suite named before it in the row; and
 # GoogleTest's form of a value-parameterised test, `Prefix/Suite.Name`
-# followed by nothing, `/*` or `/<n>`. Other names in backticks (files,
-# programs, symbols) are text: a path is not of that form, as it holds a
-# character no identifier holds or more than two slashes.
+# followed by nothing, `/*` or `/<n>`, and `Prefix/Suite.*` or
+# `Prefix/Suite.Name*`. Other names in backticks (files, programs, symbols)
+# are text. A name with a slash is a file, not a test, when it is a file
+# under the source directory or ends in a file extension (`.cpp`, `.md`,
+# ...: `file_extensions` below); otherwise most paths are not of a test's
+# form, as they hold a character no identifier holds or more than two
+# slashes.
 
 cmake_minimum_required(VERSION 3.21)
 
@@ -122,6 +127,10 @@ foreach(source IN LISTS sources)
   endforeach()
 endforeach()
 
+# The extensions that make a name with a slash a file even when it is not
+# in the sources (`tests/Fixture.cpp`, `docs/README.md`).
+set(file_extensions "c|cc|cpp|cxx|h|hh|hpp|cmake|txt|md|json|py|sh|yaml|yml|toml|conf|service|in")
+
 # True in `out` when a test of `tests` (gtests by default) is `name`, or
 # starts with `name` before its `*`.
 function(test_exists name out)
@@ -195,6 +204,9 @@ foreach(row IN LISTS rows)
         problem("index: test ${number}: no fuzz target ${CMAKE_MATCH_1}")
       endif()
       continue()
+    elseif(name MATCHES "/" AND (EXISTS "${SOURCE_DIR}/${name}" OR
+        name MATCHES "\\.(${file_extensions})$"))
+      continue()  # a file of the sources, or a file by its extension
     elseif(name MATCHES
         "^([A-Za-z_][A-Za-z0-9_]*)/([A-Z][A-Za-z0-9_]*)\\.([A-Za-z0-9_]+\\*?|\\*)(/[^/]*)?$")
       # A value-parameterised test as GoogleTest names it: its
@@ -204,7 +216,13 @@ foreach(row IN LISTS rows)
       set(test "${CMAKE_MATCH_2}.${CMAKE_MATCH_3}")
       set(parameter "${CMAKE_MATCH_4}")
       math(EXPR checked "${checked} + 1")
-      if(NOT parameter STREQUAL "" AND NOT parameter STREQUAL "/*")
+      if(parameter STREQUAL "" AND NOT test MATCHES "\\*$")
+        # GoogleTest names every instance `.../<n>`: a bare name runs none.
+        string(CONCAT why "index: test ${number}: `${name}` names no "
+          "parameter, so no test has that name: name "
+          "`${prefix}/${test}/*` instead")
+        problem("${why}")
+      elseif(NOT parameter STREQUAL "" AND NOT parameter STREQUAL "/*")
         string(CONCAT why "index: test ${number}: `${name}` names one "
           "parameter, which the sources cannot confirm: name "
           "`${prefix}/${test}/*` instead")

@@ -7,9 +7,10 @@
 #         -P conformance_index_check_test.cmake
 #
 # Each case writes a contract with one test in section 15, a source with a
-# TEST_P and its instantiation, a TEST_F, and an index whose one row names
-# the case's tests; then runs the checker and compares its result and its
-# message with what the case expects. Each refused case names `Plain.Runs`
+# TEST_P and its instantiation, a TEST_F, an instantiated suite whose test
+# is a TEST_F, and an index whose one row names the case's tests; then runs
+# the checker and compares its result and its message with what the case
+# expects. Each refused case names `Plain.Runs`
 # too, as a real row names other tests: before #387 the checker took a
 # name with a slash for a path and passed such a row.
 
@@ -29,7 +30,11 @@ file(WRITE "${WORK_DIR}/libs/fixture/fixture_test.cpp"
   "TEST_P(Gateway, Reads) {}\n"
   "TEST_P(Gateway, Writes) {}\n"
   "INSTANTIATE_TEST_SUITE_P(OfTwo, Gateway, ::testing::Values(1, 2));\n"
-  "TEST_F(Plain, Runs) {}\n")
+  "TEST_F(Plain, Runs) {}\n"
+  "TEST_F(Fixed, Runs) {}\n"
+  "INSTANTIATE_TEST_SUITE_P(OfTwo, Fixed, ::testing::Values(1, 2));\n")
+# A file whose name has a test's shape and no known extension.
+file(WRITE "${WORK_DIR}/libs/Fixture.Check" "")
 
 set(failures "")
 
@@ -61,10 +66,14 @@ function(check_case label tests expect pattern)
   endif()
 endfunction()
 
-# What exists passes: every test, a prefix of the suite, and a path, which
-# is text.
+# What exists passes: every test, a prefix of a test or of the suite.
 check_case(existing
-  "`OfTwo/Gateway.Reads/*`, `OfTwo/Gateway.Writes`, `OfTwo/Gateway.*`, `Plain.Runs`, `libs/fixture/fixture_test.cpp`"
+  "`OfTwo/Gateway.Reads/*`, `OfTwo/Gateway.Wri*`, `OfTwo/Gateway.*`, `Plain.Runs`"
+  PASS "")
+# Paths are text, even with one slash and a capital: a file of the sources,
+# or a name with a file's extension.
+check_case(paths
+  "`Plain.Runs`, `libs/fixture/fixture_test.cpp`, `libs/Fixture.Check`, `tests/Fixture.cpp`, `docs/README.md`"
   PASS "")
 # The case of the issue: an instantiation that does not exist.
 check_case(no_instantiation "`Plain.Runs`, `Missing/Gateway.Reads/*`" FAIL
@@ -73,8 +82,13 @@ check_case(no_instantiation "`Plain.Runs`, `Missing/Gateway.Reads/*`" FAIL
 check_case(no_test_p "`Plain.Runs`, `OfTwo/Gateway.Deletes/*`" FAIL
   "no value-parameterised GoogleTest test \\(TEST_P\\) Gateway.Deletes")
 # A TEST_F is no value-parameterised test, whatever is instantiated.
-check_case(test_f "`Plain.Runs`, `OfTwo/Plain.Runs`" FAIL
+check_case(test_f "`Plain.Runs`, `OfTwo/Plain.Runs/*`" FAIL
   "no instantiation OfTwo of Plain")
+check_case(test_f_instantiated "`Plain.Runs`, `OfTwo/Fixed.Runs/*`" FAIL
+  "no value-parameterised GoogleTest test \\(TEST_P\\) Fixed.Runs")
+# No parameter: GoogleTest calls no test that.
+check_case(no_parameter "`Plain.Runs`, `OfTwo/Gateway.Writes`" FAIL
+  "names no parameter")
 # One parameter: the sources cannot say how many there are.
 check_case(one_parameter "`Plain.Runs`, `OfTwo/Gateway.Reads/0`" FAIL
   "names one parameter")
@@ -82,4 +96,4 @@ check_case(one_parameter "`Plain.Runs`, `OfTwo/Gateway.Reads/0`" FAIL
 if(failures)
   message(FATAL_ERROR "conformance_index_check.cmake:${failures}")
 endif()
-message(STATUS "conformance_index_check.cmake: 5 cases as expected")
+message(STATUS "conformance_index_check.cmake: 8 cases as expected")

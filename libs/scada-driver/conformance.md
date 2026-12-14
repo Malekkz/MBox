@@ -9,7 +9,10 @@ removes a conformance test updates its row. `scada-driver-conformance-index`
 A value-parameterised test is named by its TEST_P, `Suite.Name`, or as
 GoogleTest names its runs, `Prefix/Suite.Name/*`; the checker finds the
 TEST_P and the INSTANTIATE_TEST_SUITE_P of each. A single run,
-`Prefix/Suite.Name/<n>`, is refused: the sources cannot confirm it (#387).
+`Prefix/Suite.Name/<n>`, is refused: the sources cannot confirm it; so is
+`Prefix/Suite.Name` with no parameter, which names no run (#387). A path
+with a slash is text when it is a file of the sources or ends in a file
+extension (`.cpp`, `.md`, ...).
 
 Status:
 
