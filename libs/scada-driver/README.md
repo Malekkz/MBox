@@ -244,13 +244,11 @@ the one before is a rise. The 1 s log pass that follows, in the same loop
 turn, logs WARNING `regions refused` once for the rises since the last
 record: MESSAGE_ID `driver-regions-refused`; NOW, the count at the latest
 rise; RISES; COUNT, refused looks since the attach; the KIND, INDEX and
-ERRNO of that rise's latest refusal; and its REGION and PROCESS where the
-driver can name them. A `proc` region is named by its process
-(`scada_proc_status`), an owner's region by the owner's name and process
-(`scada_owner_info`), and a queue the driver opened by the queue's name. A
-queue the driver did not open keeps its number alone, with REGION and
-PROCESS empty (#357). So a rise and fall within one second, 0 to 1 to 0,
-is still logged. A region that
+ERRNO of that rise's latest refusal; and its REGION, the region's file
+name, and PROCESS, the process that writes it, from `scada_region_info`
+(TD 2.7, D-291): an owner's regions by the owner's process, a queue by its
+producer, a `proc` region by its process. So a rise and fall within one
+second, 0 to 1 to 0, is still logged. A region that
 stays refused is looked at again once a second and adds to COUNT, not to
 the records.
 
@@ -723,7 +721,11 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
   against scada-drv-modbus (`SCADA_MEMORY_DRIVER_PROCESS=drv-modbus`,
   each channel given a `host` and a port the test holds), at the same
   limits; its one-arena gate makes 15 changes and allows 128 KiB of growth
-  after the first in all (D-268). Under the drivers' deployed allocator
+  after the first in all (D-268). Against scada-drv-test the one-arena
+  gate makes 9 changes and measures the bytes in use (`uordblks`, from
+  the test-only counted driver on SIGUSR2): changes 3 to 9 at most
+  32 KiB above change 2, VmPeak at most 128 KiB above change 1 (D-261,
+  "#400"). Under the drivers' deployed allocator
   environment the converting tree (30 changes) and the worst tree
   (20 changes, `scada-drv-test-memory-settle-perf-test` and
   `scada-drv-modbus-memory-settle-perf-test`, perf share 1) must settle:
