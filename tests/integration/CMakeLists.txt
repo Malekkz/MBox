@@ -418,5 +418,23 @@ scada_add_test(scada-drv-modbus-process-integration-test KIND integration
     ModbusRtuCommands)
 add_dependencies(scada-drv-modbus-process-integration-test
   scada-tagd scada-drv-modbus scada-modbus-sim)
+# The Modbus driver on a pty given to its user (#106, slice r-3c): it runs
+# the driver and an open as another user, so it must run as root, with the
+# label `root`, never beside the other tests of the users 65533 and 65534.
+scada_add_test(scada-drv-modbus-serial-root-test KIND integration
+  SOURCES drv_modbus_serial_root_integration_test.cpp
+  DEPENDS scada::tagd scada::tag scada::service scada::test-support
+    scada::driver scada::drv-modbus scada::conf scada::confstore
+  ENVIRONMENT
+    "SCADA_TAGD_COMMAND=${tagd_command}"
+    "SCADA_DRV_MODBUS_COMMAND=${drv_modbus_command}"
+    "SCADA_MODBUS_SIM_COMMAND=${modbus_sim_command}"
+    "SCADA_TEST_AS_USER_COMMAND=${as_user_command}")
+set_tests_properties(scada-drv-modbus-serial-root-test PROPERTIES
+  LABELS root RESOURCE_LOCK scada-check-user)
+add_dependencies(scada-drv-modbus-serial-root-test
+  scada-tagd scada-drv-modbus scada-modbus-sim scada-test-as-user)
+target_include_directories(scada-drv-modbus-serial-root-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
 target_include_directories(scada-drv-modbus-process-integration-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)

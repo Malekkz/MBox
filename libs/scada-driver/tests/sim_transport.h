@@ -58,6 +58,11 @@ public:
     // The next `count` connects fail at once (no route, a port that will
     // not open): FAILED.
     void fail_connects(int count) noexcept { failures_ = count; }
+    // The connects that fail fail for want of permission (`denied`).
+    void deny_access(bool denied) noexcept { denying_ = denied; }
+    [[nodiscard]] bool denied() const noexcept override {
+        return denying_ && last_failed_;
+    }
     // Each connect takes `delay_ns`: past its deadline it is a TIMEOUT.
     void connect_delay(std::int64_t delay_ns) noexcept {
         connect_delay_ns_ = delay_ns;
@@ -182,6 +187,8 @@ private:
     int closing_connects_ = 0;
     int partial_sends_ = 0;
     int failures_ = 0;
+    bool denying_ = false;
+    bool last_failed_ = false;
     int failed_sends_ = 0;
     int connects_ = 0;
     int abortive_closes_ = 0;

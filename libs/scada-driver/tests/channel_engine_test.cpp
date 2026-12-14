@@ -3311,6 +3311,20 @@ TEST(EngineEvents, EachFailedConnectIsNotedWithItsReason) {
         failed_connect_reason(TransportKind::SERIAL,
                               [](Rig& rig) { rig.transport.fail_connects(1); }),
         CloseReason::OPEN_FAILED);
+    // A port the driver may not open: its own reason, which names the
+    // install option (#106, r-3c). A stream is never denied.
+    EXPECT_EQ(failed_connect_reason(TransportKind::SERIAL,
+                                    [](Rig& rig) {
+                                        rig.transport.fail_connects(1);
+                                        rig.transport.deny_access(true);
+                                    }),
+              CloseReason::NO_ACCESS);
+    EXPECT_EQ(failed_connect_reason(TransportKind::TCP,
+                                    [](Rig& rig) {
+                                        rig.transport.fail_connects(1);
+                                        rig.transport.deny_access(true);
+                                    }),
+              CloseReason::UNREACHABLE);
 }
 
 TEST(EngineEvents, APartialFrameIsAnOwnCloseWithItsReason) {

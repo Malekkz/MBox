@@ -23,6 +23,7 @@ IoStatus SimTransport::connect(std::int64_t deadline_ns) noexcept {
     }
     ++connects_;
     connect_times_.push_back(clock_->monotonic_ns());
+    last_failed_ = failures_ > 0;
     if (failures_ > 0) {
         --failures_;
         return IoStatus::FAILED;

@@ -259,6 +259,10 @@ enum class CloseReason : std::uint8_t {
     // on a stream so that it cannot arrive late (7.3; #403). Last, so that
     // the values above keep their numbers.
     WRITE_TIMEOUT,
+    // A serial port that would not open for want of permission (EACCES,
+    // EPERM): its text names the install option that gives the driver
+    // units the port's group (#106, r-3c; D-288).
+    NO_ACCESS,
 };
 
 // The events of one kind since they were last taken: how many, and the last

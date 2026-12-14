@@ -109,6 +109,10 @@ public:
     // later are not affected.
     virtual bool discard_input() noexcept = 0;
 
+    // True when the last connect failed for want of permission to open
+    // the endpoint (a serial port's EACCES or EPERM); a stream never does.
+    [[nodiscard]] virtual bool denied() const noexcept { return false; }
+
 private:
     int wake_ = -1;
 };

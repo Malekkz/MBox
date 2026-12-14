@@ -897,6 +897,15 @@ Status Server::State::open(const ServerOptions& options) {
         if (!opened.ok()) {
             return opened.status();
         }
+        // The other end given away before it is reported: the driver never
+        // finds it with the wrong owner.
+        if (options.pty_owner.has_value() &&
+            (::chown(path.c_str(), *options.pty_owner,
+                     static_cast<gid_t>(-1)) != 0 ||
+             ::chmod(path.c_str(), S_IRUSR | S_IWUSR) != 0)) {
+            return Status(StatusCode::IO_ERROR,
+                          "cannot give the pseudo-terminal to --pty-owner");
+        }
         Listener listener;
         listener.name = name;
         listener.framing = Framing::RTU;

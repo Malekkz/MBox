@@ -577,9 +577,11 @@ CloseReason ChannelEngine::connect_failure(IoStatus status) const noexcept {
         case IoStatus::TIMEOUT:
             return CloseReason::TIMED_OUT;
         default:
-            return channel_->transport == TransportKind::SERIAL
-                       ? CloseReason::OPEN_FAILED
-                       : CloseReason::UNREACHABLE;
+            if (channel_->transport != TransportKind::SERIAL) {
+                return CloseReason::UNREACHABLE;
+            }
+            return transport_->denied() ? CloseReason::NO_ACCESS
+                                        : CloseReason::OPEN_FAILED;
     }
 }
 

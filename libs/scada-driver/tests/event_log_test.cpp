@@ -604,6 +604,8 @@ TEST(EventLog, EveryCloseReasonHasItsText) {
     EXPECT_EQ(close_reason_text(CloseReason::UNREACHABLE), "unreachable");
     EXPECT_EQ(close_reason_text(CloseReason::OPEN_FAILED), "open failed");
     EXPECT_EQ(close_reason_text(CloseReason::RECONFIGURED), "reconfigured");
+    EXPECT_EQ(close_reason_text(CloseReason::NO_ACCESS),
+              "no access (install option SCADA_SERIAL_GROUP)");
 }
 
 TEST(EventLog, AnEventOfNoDeviceOrNoQueueIsIgnored) {

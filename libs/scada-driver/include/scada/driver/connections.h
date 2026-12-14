@@ -181,6 +181,9 @@ public:
     IoStatus receive(std::span<std::byte> into, std::int64_t deadline_ns,
                      std::size_t& received) noexcept override;
     bool discard_input() noexcept override;
+    [[nodiscard]] bool denied() const noexcept override {
+        return error_ == ConnectError::ACCESS;
+    }
 
     // As TcpTransport's: why the last connect failed (NONE after OK), and
     // the `errno` of the last failed system call since the last connect, 0

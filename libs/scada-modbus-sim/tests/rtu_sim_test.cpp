@@ -353,6 +353,35 @@ TEST(SimRtuOptions, ANameIsUsedOnceAcrossListenersAndPtys) {
     }
 }
 
+// `--pty-owner UID` (#106, r-3c): a user id from 0 to 2^32 - 2, with at
+// least one --pty.
+TEST(SimRtuOptions, APtyOwnerIsAUserIdWithAPty) {
+    std::string why;
+    const std::vector<std::string_view> owned{"--pty", "bus", "--pty-owner",
+                                              "65534"};
+    const std::optional<Options> options = parse_options(owned, why);
+    ASSERT_TRUE(options.has_value()) << why;
+    EXPECT_EQ(options.value_or(Options{}).server.pty_owner,
+              std::optional<std::uint32_t>{65534});
+    const std::vector<std::string_view> highest{"--pty", "bus", "--pty-owner",
+                                                "4294967294"};
+    EXPECT_TRUE(parse_options(highest, why).has_value()) << why;
+    const std::vector<std::string_view> unowned{"--pty", "bus"};
+    EXPECT_FALSE(
+        parse_options(unowned, why).value_or(Options{}).server.pty_owner);
+    for (const std::vector<std::string_view>& bad :
+         {std::vector<std::string_view>{"--pty", "a", "--pty-owner",
+                                        "4294967295"},
+          std::vector<std::string_view>{"--pty", "a", "--pty-owner", "-1"},
+          std::vector<std::string_view>{"--pty", "a", "--pty-owner", "x"},
+          std::vector<std::string_view>{"--pty", "a", "--pty-owner", ""},
+          std::vector<std::string_view>{"--pty", "a", "--pty-owner"},
+          std::vector<std::string_view>{"--listen", "a", "--pty-owner",
+                                        "1"}}) {
+        EXPECT_FALSE(parse_options(bad, why).has_value()) << bad.back();
+    }
+}
+
 }  // namespace
 }  // namespace scada::modbus_sim
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

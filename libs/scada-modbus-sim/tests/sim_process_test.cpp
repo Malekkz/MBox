@@ -771,6 +771,20 @@ TEST(SimRtuProcess, TheMasterIsNonBlockingCloseOnExecAndNoControllingTerminal) {
     EXPECT_NE(static_cast<unsigned long long>(tty), encoded);
 }
 
+// `--pty-owner` (#106, r-3c): the pty's other end is the given user's,
+// mode 0600, when it is reported. Here the user is the test's own, which
+// needs no privilege (and a pty's default mode depends on how devpts is
+// mounted); the root test gives it to another user, who then opens it.
+TEST(SimRtuProcess, APtyOwnerGetsThePtyBeforeItIsReported) {
+    std::unique_ptr<Sim> sim =
+        start_bus({"--pty-owner", std::to_string(::getuid())});
+    ASSERT_NE(sim, nullptr);
+    struct stat line {};
+    ASSERT_EQ(::stat(sim->reported("pty bus ").c_str(), &line), 0);
+    EXPECT_EQ(line.st_uid, ::getuid());
+    EXPECT_EQ(line.st_mode & 0777U, 0600U);
+}
+
 TEST(SimRtuProcess, ASplitAnswerComesInPiecesNoCloserThanItsGap) {
     std::unique_ptr<Sim> sim = start_bus();
     ASSERT_NE(sim, nullptr);

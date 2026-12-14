@@ -268,6 +268,10 @@ protected:
         serial_line_ = std::move(line);
     }
 
+    // From now on, the simulator gives its ptys to the user `uid` before it
+    // reports them (`--pty-owner`; #106, r-3c), for a driver run as `uid`.
+    void give_ptys_to(std::uint32_t uid) { pty_owner_ = uid; }
+
     // The `type` of the fixture's channels: `tcp` unless use_rtu_over_tcp()
     // or use_rtu().
     [[nodiscard]] std::string_view channel_type() const {
@@ -294,6 +298,10 @@ protected:
             lines << more;
         }
         args.insert(args.end(), {"--map", map.string()});
+        if (pty_owner_.has_value()) {
+            args.insert(args.end(),
+                        {"--pty-owner", std::to_string(*pty_owner_)});
+        }
         control_.emplace(control.string());
         std::optional<ChildProcess> sim =
             ChildProcess::start(command_from("SCADA_MODBUS_SIM_COMMAND", args));
@@ -443,6 +451,7 @@ private:
     std::string_view channel_type_ = "tcp";
     std::string serial_line_;
     std::vector<std::string> pty_paths_;
+    std::optional<std::uint32_t> pty_owner_;
     std::optional<ChildProcess> sim_;
     std::optional<LineClient> control_;
 };
