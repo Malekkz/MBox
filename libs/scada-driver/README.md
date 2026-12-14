@@ -236,6 +236,23 @@ drain's, not the records' times. The main thread's queue holds 1024
 records; a worker's, two per device of its channel and at least 64, unless
 `DriverSettings::worker_log_queue` sets it (below 64 for tests only).
 
+The REASON of `driver-connection-closed`, a close the driver made itself
+(DI 7.3; D-149), and what it points to:
+
+- `time-outs`: a run of time-outs over every live unit of the connection;
+  devices silent or the link down. Also logged as a loss.
+- `write time-out`: a write sent whole and not answered within its
+  `write_timeout`; a device silent or slow on writes. The write is not
+  sent again (#403).
+- `partial frame`: a send cut off mid-frame, or a read's answer that
+  stopped part-way; the link or the wiring.
+- `broken answer`: an answer that is not one, a write's answer cut off
+  part-way, or a write's echo that does not match; framing, a wrong unit or
+  noise on the line.
+- `side-effect read`: a read of a side-effect range that failed; it is not
+  read again on that connection.
+- `reconfigured`: a reload changed the channel's endpoint (DI 12).
+
 The main thread writes `sys.proc.<process>.regions_refused`, the
 `refused_now` of `scada_tag_map_status` (TD 2.2): the regions of other
 processes it could not map at their latest look, read at every heartbeat

@@ -471,9 +471,9 @@ TEST_F(ModbusWrites, AWriteThatTimesOutIsResetAnsweredNoResponseAndNotResent) {
     drain();
     ASSERT_EQ(sim("fault gw 1 silent function 6"), "ok");
     EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
-    // A write that may still arrive closes the stream (7.3): "partial
-    // frame", as for a write cut off mid-frame.
-    EXPECT_TRUE(closed_for("partial frame"));
+    // A write that may still arrive closes the stream (7.3), with its own
+    // reason: not "partial frame", which is a write cut off mid-frame (#403).
+    EXPECT_TRUE(closed_for("write time-out"));
     EXPECT_TRUE(sim_says([](std::string_view out) {
         // Unit 2's re-read can come a poll after unit 1's (#421).
         return closes_for(std::string(out), "error") == 1U &&

@@ -239,7 +239,9 @@ enum class CloseReason : std::uint8_t {
     TIMEOUTS,     // a run of time-outs spanning every live unit
     NOT_RESUMED,  // the driver's own close was not followed by a reconnect
                   // in time
-    PARTIAL,      // a frame not taken whole
+    PARTIAL,      // a frame not taken whole: a send cut off mid-frame, or
+                  // a read's answer that stopped part-way (a write's is
+                  // BROKEN)
     BROKEN,       // a broken answer on a stream
     SIDE_EFFECT,  // a side-effect read that failed
     // A connect that failed (REFUSED events).
@@ -249,6 +251,10 @@ enum class CloseReason : std::uint8_t {
     OPEN_FAILED,  // a serial port that would not open
     // A reload changed the channel's endpoint (DI 12; D-216).
     RECONFIGURED,
+    // A write sent whole and not answered within its `write_timeout`, closed
+    // on a stream so that it cannot arrive late (7.3; #403). Last, so that
+    // the values above keep their numbers.
+    WRITE_TIMEOUT,
 };
 
 // The events of one kind since they were last taken: how many, and the last

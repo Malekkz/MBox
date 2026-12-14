@@ -16,6 +16,15 @@
 // or SCADA_CONFORMANCE_SECONDS (600 for the 10 minutes of the contract,
 // which the workflow `measurements` runs).
 //
+// Where in the owners' 1 ms write tick the readers wake decides much of
+// the count of SCADA_E_BUSY (#336). The test measures both phases the
+// product owner ruled (contract 2.8, D-289), by SCADA_CONFORMANCE_PHASE:
+// `sweep` (the default, and what CI runs) moves each reader's wake on at
+// every cycle, so one run covers every phase, and the criterion below
+// applies to that average; `held` holds the readers at the peak of the
+// owners' writes, the worst phase, and reports its rate without a gate
+// (the 600 s measurement runs, and the target board, #41).
+//
 // Every build fails on a false trip: a read that gives OWNER_DOWN while
 // the owner runs, a stale or late heartbeat, a torn, backwards or failed
 // read. The criterion for SCADA_E_BUSY gates only in an optimised build
@@ -76,6 +85,16 @@ constexpr std::uint64_t MILLISECONDS_PER_SECOND = 1000;
 // The criterion of contract section 16 for the read retry limit: fewer
 // than 1 SCADA_E_BUSY in this many reads.
 constexpr double READS_PER_ALLOWED_BUSY = 1'000'000.0;
+// The sweep of scada-tag-rt-reader (D-289): the k-th cycle aims at k x
+// SWEEP_STEP_US of the 1 ms tick; a sweeping reader wakes in every one of
+// its PHASE_BINS bins of BIN_US, each as often as the steps give, within
+// the larger of EVEN_PERCENT and EVEN_WAKES.
+constexpr std::uint64_t SWEEP_STEP_US = 37;
+constexpr std::uint64_t TICK_US = 1000;
+constexpr std::uint64_t BIN_US = 50;
+constexpr std::uint64_t PHASE_BINS = TICK_US / BIN_US;
+constexpr std::uint64_t EVEN_PERCENT = 10;
+constexpr std::uint64_t EVEN_WAKES = 2;
 // The run fails when its count of SCADA_E_BUSY is above this quantile of
 // the count a true rate of exactly the criterion would give over its reads
 // (decision D-57).
@@ -107,6 +126,20 @@ std::size_t occurrences(std::string_view text, std::string_view part) {
 
 // SCADA_CONFORMANCE_SECONDS if it is set to 1 to MAX_SECONDS, otherwise
 // DEFAULT_SECONDS.
+// The phase of the readers' wakes, from SCADA_CONFORMANCE_PHASE: `sweep`
+// or `held`; `sweep` when it is not set.
+std::string load_phase() {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* const text = std::getenv("SCADA_CONFORMANCE_PHASE");
+    if (text == nullptr) {
+        return "sweep";
+    }
+    const std::string phase(text);
+    EXPECT_TRUE(phase == "sweep" || phase == "held")
+        << "SCADA_CONFORMANCE_PHASE=" << phase;
+    return phase;
+}
+
 std::uint64_t load_seconds() {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
     const char* const text = std::getenv("SCADA_CONFORMANCE_SECONDS");
@@ -167,13 +200,13 @@ protected:
     // Starts scada-tag-rt-reader on the reference load, for at most
     // `limit`.
     [[nodiscard]] std::optional<ChildProcess> start_rt_readers(
-        std::chrono::seconds limit) const {
+        std::chrono::seconds limit, const std::string& phase) const {
         const scada::sim::Layout layout = load_layout();
         return start_helper(
             "SCADA_TAG_RT_READER_COMMAND",
             {base(), RT_PROCESS, layout.prefix, std::to_string(layout.owners),
              std::to_string(layout.tags), std::to_string(RT_READERS),
-             std::to_string(limit.count())});
+             std::to_string(limit.count()), phase});
     }
 };
 
@@ -239,14 +272,13 @@ bool busy_rate_gates() {
 }
 
 // Where each reader's cycles start against the owners' writes, from the
-// counts of scada-tag-rt-reader, as one line. scada-sim's owners write at
-// the start of each 1 ms tick and the readers wake every 10 ms, so the
-// phase is fixed for a run; a reader that wakes while the owners write
-// preempts one in the middle of a write at every cycle, and the count of
-// SCADA_E_BUSY of a run follows its phase (#336). The distance from the
-// peak is printed from -499 us to 500 us.
+// counts of scada-tag-rt-reader, as one line: the distance of its last
+// cycle start from the peak, printed from -499 us to 500 us, and in how
+// many of the 20 bins of 50 us of the tick its cycles started. A reader
+// that wakes while the owners write preempts one in the middle of a write
+// (#336).
 std::string phase_text(const std::string& counts) {
-    constexpr std::int64_t TICK_US = 1000;
+    constexpr auto TICK = static_cast<std::int64_t>(TICK_US);
     std::string text = "the owners' writes peak at " +
                        std::to_string(field(counts, "writes_peak_us")) +
                        " us of each 1 ms tick (CLOCK_REALTIME moved " +
@@ -257,11 +289,13 @@ std::string phase_text(const std::string& counts) {
         // In range: the reader prints 0 to TICK_US - 1.
         auto after = static_cast<std::int64_t>(
             field(counts, "wake_after_peak_us_" + reader));
-        if (after > TICK_US / 2) {
-            after -= TICK_US;
+        if (after > TICK / 2) {
+            after -= TICK;
         }
         text += " reader " + reader + " wakes " + std::to_string(after) +
-                " us from the peak, busy " +
+                " us from the peak, in " +
+                std::to_string(field(counts, "phases_" + reader)) +
+                " bins of the tick, busy " +
                 std::to_string(field(counts, "busy_" + reader)) + ";";
     }
     return text;
@@ -297,6 +331,108 @@ void expect_busy_rate(const std::string& counts) {
         EXPECT_LE(busy, bound) << busy << " SCADA_E_BUSY in " << reads
                                << " reads; bound " << bound << "; " << phase;
     }
+}
+
+// The numbers after ` <key>=` in `counts`, separated by commas; empty with
+// a failed expectation if the key is missing.
+std::vector<std::uint64_t> list_field(const std::string& counts,
+                                      const std::string& key) {
+    std::vector<std::uint64_t> values;
+    const std::string marker = " " + key + "=";
+    const std::size_t found = counts.find(marker);
+    if (found == std::string::npos) {
+        ADD_FAILURE() << key << " in: " << counts;
+        return values;
+    }
+    std::string_view rest =
+        std::string_view(counts).substr(found + marker.size());
+    rest = rest.substr(0, rest.find_first_of(" \n"));
+    while (!rest.empty()) {
+        std::uint64_t value = 0;
+        const std::from_chars_result parsed =
+            std::from_chars(rest.data(), rest.data() + rest.size(), value);
+        if (parsed.ec != std::errc{}) {
+            ADD_FAILURE() << key << " is no list of numbers: " << counts;
+            return {};
+        }
+        values.push_back(value);
+        rest.remove_prefix(static_cast<std::size_t>(parsed.ptr - rest.data()));
+        if (!rest.empty() && rest.front() == ',') {
+            rest.remove_prefix(1);
+        }
+    }
+    return values;
+}
+
+// How many of the cycles 1 to `aimed` of a sweep aim at each bin of the
+// tick: the k-th at k x SWEEP_STEP_US (the reader's rule, D-289), computed
+// here and not taken from the reader, so that a reader that sweeps by
+// another step fails.
+std::vector<std::uint64_t> expected_wakes(std::uint64_t aimed) {
+    std::vector<std::uint64_t> bins(PHASE_BINS, 0);
+    for (std::uint64_t k = 1; k <= aimed; ++k) {
+        // In range: below TICK_US / BIN_US = PHASE_BINS.
+        ++bins.at(
+            static_cast<std::size_t>(((k * SWEEP_STEP_US) % TICK_US) / BIN_US));
+    }
+    return bins;
+}
+
+// Reader `reader`'s `wakes` per bin against those its steps give, with
+// `strays` cycles that aimed at none; `counts` for the message.
+void expect_even_wakes(std::size_t reader,
+                       const std::vector<std::uint64_t>& wakes,
+                       std::uint64_t strays, const std::string& counts) {
+    ASSERT_EQ(wakes.size(), PHASE_BINS) << counts;
+    std::uint64_t cycles = 0;
+    for (const std::uint64_t count : wakes) {
+        cycles += count;
+    }
+    // The first cycle is a stray; cycles 1 to n - 1 aim.
+    const std::vector<std::uint64_t> expected =
+        expected_wakes(cycles - std::min<std::uint64_t>(cycles, 1));
+    for (std::size_t bin = 0; bin < PHASE_BINS; ++bin) {
+        const std::uint64_t want = expected.at(bin);
+        const std::uint64_t got = wakes.at(bin);
+        const std::uint64_t allowed =
+            std::max(EVEN_WAKES, want * EVEN_PERCENT / PERCENT) + strays;
+        EXPECT_LE(got > want ? got - want : want - got, allowed)
+            << "reader " << reader << " swept unevenly: bin " << bin << " got "
+            << got << " wakes for " << want << ": " << counts;
+    }
+}
+
+// `sweep`: every reader woke in every bin of the tick, each bin as often
+// as the 37 us steps of the cycles it ran give, within the larger of
+// EVEN_PERCENT and EVEN_WAKES, and one more for each cycle that aimed at no
+// phase (a stray moves at most one wake from one bin to another). So the
+// count above is an even average over the phases (D-289), for a run of any
+// length, and a change of the step or of the cycle that skews it fails
+// here. The steps hold because the readers run under SCHED_FIFO, without
+// timer slack; the helper does not run without it.
+void expect_every_phase(const std::string& counts) {
+    for (std::size_t i = 0; i < RT_READERS; ++i) {
+        const std::string reader = std::to_string(i);
+        EXPECT_EQ(field(counts, "phases_" + reader), PHASE_BINS)
+            << "reader " << i << " did not sweep the tick: " << counts;
+        expect_even_wakes(i, list_field(counts, "wakes_" + reader),
+                          field(counts, "strays_" + reader), counts);
+    }
+}
+
+// `held`: the rate of SCADA_E_BUSY with the readers held at the peak of
+// the owners' writes, the worst phase, reported and not gated (D-289).
+void report_held_rate(const std::string& counts) {
+    const std::uint64_t reads = field(counts, "held_reads");
+    const std::uint64_t busy = field(counts, "held_busy");
+    EXPECT_GT(reads, 0U) << "the readers never held at the peak: " << counts;
+    const double per_million =
+        static_cast<double>(busy) * READS_PER_ALLOWED_BUSY /
+        static_cast<double>(std::max<std::uint64_t>(reads, 1));
+    std::cout << "held at the peak: busy=" << busy << " reads=" << reads
+              << " per_million=" << per_million << " (reported only)\n";
+    ::testing::Test::RecordProperty("held_busy", std::to_string(busy));
+    ::testing::Test::RecordProperty("held_reads", std::to_string(reads));
 }
 
 // scada-tagd reported no process down, nor a heartbeat late enough for
@@ -344,13 +480,16 @@ void run_beside(ChildProcess& writer, ChildProcess& readers,
 
 TEST_F(FalseTrips, Conformance26RealTimeReadersBesideTheOwnersTripNothing) {
     const std::uint64_t seconds = load_seconds();
+    const std::string phase = load_phase();
     // In range: at most MAX_SECONDS.
     const std::chrono::seconds limit(static_cast<std::int64_t>(seconds * 4) +
                                      WAIT_LIMIT.count());
     const std::size_t cpus = scada::test::allowed_cpus().size();
-    std::cout << "cpus=" << cpus << " seconds=" << seconds << "\n";
+    std::cout << "cpus=" << cpus << " seconds=" << seconds << " phase=" << phase
+              << "\n";
     RecordProperty("cpus", std::to_string(cpus));
     RecordProperty("seconds", std::to_string(seconds));
+    RecordProperty("phase", phase);
 
     write_tag_set();
     std::optional<RunningTagd> tagd = ready_tagd();
@@ -363,7 +502,7 @@ TEST_F(FalseTrips, Conformance26RealTimeReadersBesideTheOwnersTripNothing) {
     if (!writer.has_value() || !prints(*writer, "ready\n")) {
         return;
     }
-    std::optional<ChildProcess> readers = start_rt_readers(limit);
+    std::optional<ChildProcess> readers = start_rt_readers(limit, phase);
     if (!readers.has_value() || !prints(*readers, "running\n")) {
         return;
     }
@@ -374,7 +513,12 @@ TEST_F(FalseTrips, Conformance26RealTimeReadersBesideTheOwnersTripNothing) {
     const std::string counts = counts_line(readers->out());
     std::cout << counts;
     expect_reader_counts(counts);
-    expect_busy_rate(counts);
+    if (phase == "held") {
+        report_held_rate(counts);
+    } else {
+        expect_every_phase(counts);
+        expect_busy_rate(counts);
+    }
     expect_no_trip_in(tagd->child.err());
     expect_reference_rate(writer->out(), seconds);
 }
