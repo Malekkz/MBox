@@ -24,10 +24,15 @@ order are written into the decode text buffer, for which the device
 declares twice its frame (DI 2.2; D-256). `encode` sends the write lists
 with functions 5, 6, 15 (one coil) and 16, and `decode` maps each answer
 to annex A's outcome (D-257). No encoding of CS A.5 writes several coils,
-so function 15 is sent for one coil only (D-257, choice 1). Not yet: RTU
-framing (#106): an `rtu` or `rtu_over_tcp` channel is bound, then not run: the
-compile disables it and the driver logs `driver-channel-not-run` with the
-reason at each start (D-244, D-257).
+so function 15 is sent for one coil only (D-257, choice 1). The protocol
+frames RTU too (#106, slice r-1; D-288): on an `rtu` or `rtu_over_tcp`
+channel a request is the unit id, the PDU and the CRC, with no transaction
+id, and `frame_state` checks the unit id first, the function, a read's
+byte count and the CRC; another unit's CRC-correct frame is STALE. Unit ids
+outside 1 to 247 are not sent on a serial line. Not yet: such a channel is
+bound, then not run: the compile disables it and the driver logs
+`driver-channel-not-run` with the reason at each start (D-244, D-257),
+until slice r-3 gives it its transport.
 
 The code is written in-house; it uses no third-party Modbus library.
 

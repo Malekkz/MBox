@@ -126,6 +126,72 @@ TEST(Configure, ARtuUnitIdOutsideOneTo247IsRefused) {
         << joined(compiled.errors);
 }
 
+// The tree of one `rtu` device of unit 1 with a point, or a read range,
+// naming unit `unit`.
+std::string rtu_point_of_unit(unsigned unit, std::string_view channel_keys) {
+    return one_device(point("p", "unit_id: " + std::to_string(unit) +
+                                     ", table: holding, register: 1"),
+                      {}, channel_keys);
+}
+
+std::string rtu_range_of_unit(unsigned unit, std::string_view channel_keys) {
+    return one_device(point("p", "table: holding, register: 1"),
+                      "        read: { ranges: [ { kind: atomic, table: "
+                      "holding, unit_id: " +
+                          std::to_string(unit) + ", first: 1, last: 2 } ] }\n",
+                      channel_keys);
+}
+
+// True when `yaml` is refused with CF-641 for `unit_id: UNIT`.
+::testing::AssertionResult refused_for_unit(const std::string& yaml,
+                                            unsigned unit) {
+    const Compiled compiled = compile_modbus(yaml);
+    if (compiled.status.ok() ||
+        !has_error(compiled, "CF-641",
+                   "unit_id: " + std::to_string(unit) + " is not allowed")) {
+        return ::testing::AssertionFailure()
+               << "unit " << unit << ": " << joined(compiled.errors);
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// A point's and a read range's unit id follow the device's range (CS A.1):
+// 1 to 247 on a serial line, where 0 is a broadcast; refused at
+// configuration, not left for the encoder to fail at run time.
+TEST(Configure, ARtuPointOrRangeUnitIdOutsideOneTo247IsRefused) {
+    constexpr std::string_view RTU = "type: rtu, device: /dev/ttyS0";
+    for (unsigned unit = 248; unit <= 255; ++unit) {
+        EXPECT_TRUE(refused_for_unit(rtu_point_of_unit(unit, RTU), unit));
+        EXPECT_TRUE(refused_for_unit(rtu_range_of_unit(unit, RTU), unit));
+    }
+    EXPECT_TRUE(refused_for_unit(rtu_point_of_unit(0, RTU), 0));
+    EXPECT_TRUE(refused_for_unit(rtu_range_of_unit(0, RTU), 0));
+}
+
+TEST(Configure, ARtuPointOrRangeMayNameUnit247) {
+    constexpr std::string_view RTU = "type: rtu, device: /dev/ttyS0";
+    const Compiled edge = compile_ok(rtu_point_of_unit(247, RTU));
+    const driver::CompiledDevice* device = first_device(edge);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(point_of(*device, 0).unit_id, 247);
+    EXPECT_TRUE(compile_modbus(rtu_range_of_unit(247, RTU)).status.ok());
+}
+
+// On `rtu_over_tcp` they stay 0 to 255 until slice r-3 applies the owner's
+// ruling of 2026-12-14 (#106, (a)) with its contract version.
+TEST(Configure, ARtuOverTcpPointOrRangeMayNameAnyUnit) {
+    constexpr std::string_view GATEWAY =
+        "type: rtu_over_tcp, host: 192.0.2.7, port: 4001";
+    for (const unsigned unit : {0U, 248U, 255U}) {
+        EXPECT_TRUE(
+            compile_modbus(rtu_point_of_unit(unit, GATEWAY)).status.ok())
+            << unit;
+        EXPECT_TRUE(
+            compile_modbus(rtu_range_of_unit(unit, GATEWAY)).status.ok())
+            << unit;
+    }
+}
+
 TEST(Configure, UnitZeroIsAnOrdinaryUnitOnTcp) {
     std::string yaml = one_device(point("p", "table: holding, register: 1"));
     yaml.replace(yaml.find("unit_id: 1"), 10, "unit_id: 0");

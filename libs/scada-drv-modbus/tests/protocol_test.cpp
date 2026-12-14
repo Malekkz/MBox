@@ -51,9 +51,11 @@ public:
         : device_(&device),
           sink_{storage_, std::span(text_).first(text_bytes)} {}
 
-    driver::EncodeResult send(const Request& request) {
+    driver::EncodeResult send(
+        const Request& request,
+        driver::Framing framing = driver::Framing::STREAM) {
         request_ = request;
-        attempt_ = driver::Attempt{};
+        attempt_ = driver::Attempt{.framing = framing};
         return protocol_.encode(*device_, channel_, request_, attempt_, tx_);
     }
 
@@ -201,21 +203,135 @@ TEST(Encode, Function3ReadsTheInputTableOfADeviceWithout4) {
 }
 
 // Writes: write_test.cpp.
-TEST(Encode, ASerialFramingIsRefusedUntilItsSlice) {
+
+// An `rtu` channel's device: unit 1, one holding register at 1.
+constexpr std::string_view RTU_CHANNEL = "type: rtu, device: /dev/ttyS1";
+
+std::vector<std::byte> with_crc(std::initializer_list<unsigned> values) {
+    std::vector<std::byte> frame;
+    for (const unsigned value : values) {
+        frame.push_back(static_cast<std::byte>(value));
+    }
+    const std::uint16_t crc = crc16(frame);
+    frame.push_back(static_cast<std::byte>(crc & 0xFFU));
+    frame.push_back(static_cast<std::byte>(crc >> 8U));
+    return frame;
+}
+
+TEST(Encode, OnASerialLineAReadIsAnRtuFrameWithNoTransactionId) {
+    const Compiled compiled = compile_ok(
+        one_device(point("a", "table: holding, register: 1"), {}, RTU_CHANNEL));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    Exchange exchange(*device);
+    const driver::EncodeResult result =
+        exchange.send(request_of(*device, 0), driver::Framing::SERIAL);
+    ASSERT_EQ(result.kind, driver::EncodeResult::Kind::OK);
+    EXPECT_EQ(std::vector<std::byte>(exchange.sent(result.length).begin(),
+                                     exchange.sent(result.length).end()),
+              with_crc({0x01, 0x03, 0x00, 0x01, 0x00, 0x01}));
+    // The longest answer: unit, function, byte count, one register, CRC.
+    EXPECT_EQ(result.expected_max, 7U);
+    EXPECT_EQ(exchange.attempt().transaction_id, 0U);
+    // No transaction id was taken from the channel.
+    EXPECT_EQ(exchange.channel().take_transaction_id(), 0U);
+    // The answer, decoded as on TCP.
+    const std::vector<std::byte> answer =
+        with_crc({0x01, 0x03, 0x02, 0x01, 0x2C});
+    const FrameState state = exchange.test(answer);
+    EXPECT_EQ(state.kind, FrameState::Kind::COMPLETE);
+    EXPECT_EQ(state.length, answer.size());
+    EXPECT_EQ(exchange.decode(answer).kind, DecodeResult::Kind::SAMPLES);
+    ASSERT_EQ(exchange.samples().size(), 1U);
+    // An exception answer is the read's outcome of annex A.
+    EXPECT_EQ(exchange.decode(with_crc({0x01, 0x83, 0x02})).kind,
+              DecodeResult::Kind::SPLIT);
+    // Another unit's answer is dropped; a damaged one is broken.
+    EXPECT_EQ(exchange.test(with_crc({0x02, 0x03, 0x02, 0x00, 0x07})).kind,
+              FrameState::Kind::STALE);
+    std::vector<std::byte> damaged = answer;
+    damaged.back() ^= std::byte{0x01};
+    EXPECT_EQ(exchange.test(damaged).kind, FrameState::Kind::BROKEN);
+    EXPECT_EQ(exchange.decode(damaged).kind, DecodeResult::Kind::BROKEN);
+}
+
+TEST(Encode, OnRtuOverTcpTheFrameIsRtuAndCarriesNoTransactionId) {
+    const Compiled compiled =
+        compile_ok(one_device(point("a", "table: holding, register: 1"), {},
+                              "type: rtu_over_tcp, host: 192.0.2.1"));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    Exchange exchange(*device);
+    const driver::EncodeResult result = exchange.send(
+        request_of(*device, 0), driver::Framing::SERIAL_OVER_STREAM);
+    ASSERT_EQ(result.kind, driver::EncodeResult::Kind::OK);
+    EXPECT_EQ(std::vector<std::byte>(exchange.sent(result.length).begin(),
+                                     exchange.sent(result.length).end()),
+              with_crc({0x01, 0x03, 0x00, 0x01, 0x00, 0x01}));
+    EXPECT_EQ(exchange.attempt().transaction_id, 0U);
+    EXPECT_EQ(exchange.test(with_crc({0x01, 0x03, 0x02, 0x01, 0x2C})).kind,
+              FrameState::Kind::COMPLETE);
+}
+
+TEST(Encode, OnASerialLineOnlyUnits1To247AreSent) {
+    const Compiled compiled = compile_ok(
+        one_device(point("a", "table: holding, register: 1"), {}, RTU_CHANNEL));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    struct Case {
+        std::uint32_t unit;
+        driver::Framing framing;
+        driver::EncodeResult::Kind kind;
+    };
+    using enum driver::EncodeResult::Kind;
+    for (const Case& each :
+         {Case{0, driver::Framing::SERIAL, REFUSED},
+          Case{1, driver::Framing::SERIAL, OK},
+          Case{247, driver::Framing::SERIAL, OK},
+          Case{248, driver::Framing::SERIAL, REFUSED},
+          Case{255, driver::Framing::SERIAL, REFUSED},
+          // `rtu_over_tcp` keeps annex A's 0 to 255 until the owner's
+          // ruling (#106).
+          Case{0, driver::Framing::SERIAL_OVER_STREAM, OK},
+          Case{255, driver::Framing::SERIAL_OVER_STREAM, OK},
+          Case{256, driver::Framing::SERIAL_OVER_STREAM, REFUSED}}) {
+        Request request = request_of(*device, 0);
+        request.unit_id = each.unit;
+        Exchange exchange(*device);
+        EXPECT_EQ(exchange.send(request, each.framing).kind, each.kind)
+            << each.unit << " " << static_cast<int>(each.framing);
+    }
+}
+
+TEST(Encode, AFramingThisProtocolDoesNotKnowIsRefused) {
     const Compiled compiled =
         compile_ok(one_device(point("a", "table: holding, register: 1")));
     const driver::CompiledDevice* device = first_device(compiled);
     ASSERT_NE(device, nullptr);
+    Exchange exchange(*device);
+    EXPECT_EQ(exchange.send(request_of(*device, 0), driver::Framing{}).kind,
+              driver::EncodeResult::Kind::REFUSED);
+    EXPECT_EQ(exchange.test(with_crc({0x01, 0x03, 0x02, 0x01, 0x2C})).kind,
+              FrameState::Kind::BROKEN);
+}
+
+TEST(DeviceCaps, AnRtuFrameIsAtMost256BytesAndATcpFrame260) {
     const ModbusProtocol protocol;
-    driver::ChannelState channel;
-    driver::Attempt attempt{.framing = driver::Framing::SERIAL};
-    std::array<std::byte, MAX_TCP_FRAME_BYTES> bytes{};
-    driver::TxBuffer buffer{.bytes = bytes};
-    EXPECT_EQ(
-        protocol
-            .encode(*device, channel, request_of(*device, 0), attempt, buffer)
-            .kind,
-        driver::EncodeResult::Kind::REFUSED);
+    for (const std::string_view channel :
+         {RTU_CHANNEL,
+          std::string_view("type: rtu_over_tcp, host: 192.0.2.1")}) {
+        const Compiled compiled = compile_ok(
+            one_device(point("a", "table: holding, register: 1"), {}, channel));
+        const driver::CompiledDevice* device = first_device(compiled);
+        ASSERT_NE(device, nullptr);
+        EXPECT_EQ(protocol.device_caps(*device).max_frame_bytes, 256U)
+            << channel;
+    }
+    const Compiled compiled =
+        compile_ok(one_device(point("a", "table: holding, register: 1")));
+    const driver::CompiledDevice* device = first_device(compiled);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(protocol.device_caps(*device).max_frame_bytes, 260U);
 }
 
 TEST(FrameState, TheAnswerMustCarryTheAttemptsTransactionId) {
