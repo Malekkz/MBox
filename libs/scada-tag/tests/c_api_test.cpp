@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -145,6 +146,122 @@ TEST_F(CApi, TheConfigHashIsTheHeaders) {
     EXPECT_EQ(hash, expected.value());
     EXPECT_EQ(scada_tag_config_hash(nullptr, hash.data()), SCADA_E_INVALID);
     EXPECT_EQ(scada_tag_config_hash(feeder.get(), nullptr), SCADA_E_INVALID);
+}
+
+// The owner index of `name`, found through scada_owner_info.
+std::uint16_t owner_index(scada_ctx* ctx, std::string_view name) {
+    for (std::uint16_t index = 0;; ++index) {
+        scada_owner_info_t owner{};
+        if (scada_owner_info(ctx, index, &owner) != SCADA_OK) {
+            ADD_FAILURE() << "no owner " << name;
+            return 0;
+        }
+        if (std::string_view(owner.name) == name) {
+            return index;
+        }
+    }
+}
+
+// What scada_region_info gives for `kind` and `index`, as "name by
+// process@index", or the code it returned.
+std::string region_of(scada_ctx* ctx, std::uint8_t kind,
+                      std::uint16_t index) {
+    scada_region_info_t info{};
+    const int code = scada_region_info(ctx, kind, index, &info);
+    if (code != SCADA_OK) {
+        return "code " + std::to_string(code);
+    }
+    EXPECT_EQ(info.kind, kind);
+    EXPECT_EQ(info.index, index);
+    EXPECT_TRUE(std::ranges::all_of(info.reserved,
+                                    [](std::uint8_t byte) { return byte == 0; }));
+    return std::string(info.name) + " by " + info.process + "@" +
+           std::to_string(info.process_index);
+}
+
+// Every region by its kind and index (contract 2.7, #357; D-291): its file
+// name and the process that writes it, for a process and an observer
+// alike, and the same once the generation is RETIRING.
+TEST_F(CApi, ARegionIsNamedWithTheProcessThatWritesIt) {
+    scada::tag::TagSet set = tag_set();
+    // A second owner of `web`, a writer thread, with no string tags.
+    set.owners.push_back({.name = "web.panel",
+                          .process = "web",
+                          .change_ring_capacity =
+                              scada::tag::MIN_CHANGE_RING_CAPACITY});
+    set.tags.push_back({.name = "panel.lamp",
+                        .owner = "web.panel",
+                        .type = scada::tag::TagType::BOOL});
+    start_host(set);
+    Context feeder;
+    ASSERT_EQ(attach("io", feeder), SCADA_OK);
+    Context observer;
+    const scada_attach_opts options = opts();
+    ASSERT_EQ(scada_tag_observe_opts(&options, observer.out()), SCADA_OK);
+    const std::uint16_t io = owner_index(feeder.get(), "io");
+    const std::uint16_t panel = owner_index(feeder.get(), "web.panel");
+    const std::string io_at = " by io@" + std::to_string(PROCESS_IO);
+    const std::string web_at =
+        " by web@" + std::to_string(scada::tag::testing::PROCESS_WEB);
+    for (scada_ctx* ctx : {feeder.get(), observer.get()}) {
+        EXPECT_EQ(region_of(ctx, SCADA_REGION_TAGS, io), "tags.io" + io_at);
+        EXPECT_EQ(region_of(ctx, SCADA_REGION_STRINGS, io),
+                  "strings.io" + io_at);
+        EXPECT_EQ(region_of(ctx, SCADA_REGION_CHANGES, io),
+                  "changes.io" + io_at);
+        EXPECT_EQ(region_of(ctx, SCADA_REGION_TAGS, panel),
+                  "tags.web.panel" + web_at);
+        EXPECT_EQ(region_of(ctx, SCADA_REGION_CHANGES, panel),
+                  "changes.web.panel" + web_at);
+        // A queue is written by its producer.
+        EXPECT_EQ(region_of(ctx, SCADA_REGION_QUEUE, QUEUE_CMD),
+                  "cmd.io.web" + web_at);
+        EXPECT_EQ(region_of(ctx, SCADA_REGION_QUEUE,
+                            scada::tag::testing::QUEUE_EVENTS),
+                  "events.io" + io_at);
+        EXPECT_EQ(region_of(ctx, SCADA_REGION_QUEUE, 2), "result.io.web" + io_at);
+        EXPECT_EQ(region_of(ctx, SCADA_REGION_PROC, PROCESS_IO),
+                  "proc.io" + io_at);
+        EXPECT_EQ(region_of(ctx, SCADA_REGION_PROC,
+                            scada::tag::testing::PROCESS_GUEST),
+                  "proc.guest by guest@" +
+                      std::to_string(scada::tag::testing::PROCESS_GUEST));
+    }
+    const std::string invalid = "code " + std::to_string(SCADA_E_INVALID);
+    // A region that does not exist: an owner with no string slots has no
+    // `strings` region (section 3).
+    EXPECT_EQ(region_of(feeder.get(), SCADA_REGION_STRINGS, panel), invalid);
+    // An index beyond its table, by kind.
+    EXPECT_EQ(region_of(feeder.get(), SCADA_REGION_TAGS, 2), invalid);
+    EXPECT_EQ(region_of(feeder.get(), SCADA_REGION_CHANGES, 2), invalid);
+    EXPECT_EQ(region_of(feeder.get(), SCADA_REGION_QUEUE, 3), invalid);
+    EXPECT_EQ(region_of(feeder.get(), SCADA_REGION_PROC, 4), invalid);
+    EXPECT_EQ(region_of(feeder.get(), SCADA_REGION_PROC, UINT16_MAX), invalid);
+    // No kind.
+    EXPECT_EQ(region_of(feeder.get(), SCADA_REGION_NONE, 0), invalid);
+    EXPECT_EQ(region_of(feeder.get(), SCADA_REGION_PROC + 1, 0), invalid);
+    // NULL, and `*out` zeroed whatever the outcome.
+    scada_region_info_t info{};
+    info.kind = SCADA_REGION_PROC;
+    EXPECT_EQ(scada_region_info(nullptr, SCADA_REGION_PROC, 0, &info),
+              SCADA_E_INVALID);
+    EXPECT_EQ(info.kind, SCADA_REGION_NONE);
+    EXPECT_EQ(scada_region_info(feeder.get(), SCADA_REGION_PROC, 0, nullptr),
+              SCADA_E_INVALID);
+    // The header does not change while the generation lives.
+    set_generation_state(GenerationState::RETIRING);
+    EXPECT_EQ(region_of(feeder.get(), SCADA_REGION_TAGS, io), "tags.io" + io_at);
+    EXPECT_EQ(region_of(observer.get(), SCADA_REGION_QUEUE, QUEUE_CMD),
+              "cmd.io.web" + web_at);
+}
+
+TEST_F(CApi, TheRegionInfoStructureHasItsDocumentedLayout) {
+    EXPECT_EQ(sizeof(scada_region_info_t), 96U);
+    EXPECT_EQ(offsetof(scada_region_info_t, process), 48U);
+    EXPECT_EQ(offsetof(scada_region_info_t, process_index), 80U);
+    EXPECT_EQ(offsetof(scada_region_info_t, index), 82U);
+    EXPECT_EQ(offsetof(scada_region_info_t, kind), 84U);
+    EXPECT_EQ(SCADA_REGION_NAME_SIZE, 48);
 }
 
 TEST_F(CApi, TheStatusStructureHasItsDocumentedSize) {

@@ -244,13 +244,11 @@ the one before is a rise. The 1 s log pass that follows, in the same loop
 turn, logs WARNING `regions refused` once for the rises since the last
 record: MESSAGE_ID `driver-regions-refused`; NOW, the count at the latest
 rise; RISES; COUNT, refused looks since the attach; the KIND, INDEX and
-ERRNO of that rise's latest refusal; and its REGION and PROCESS where the
-driver can name them. A `proc` region is named by its process
-(`scada_proc_status`), an owner's region by the owner's name and process
-(`scada_owner_info`), and a queue the driver opened by the queue's name. A
-queue the driver did not open keeps its number alone, with REGION and
-PROCESS empty (#357). So a rise and fall within one second, 0 to 1 to 0,
-is still logged. A region that
+ERRNO of that rise's latest refusal; and its REGION, the region's file
+name, and PROCESS, the process that writes it, from `scada_region_info`
+(TD 2.7, D-291): an owner's regions by the owner's process, a queue by its
+producer, a `proc` region by its process. So a rise and fall within one
+second, 0 to 1 to 0, is still logged. A region that
 stays refused is looked at again once a second and adds to COUNT, not to
 the records.
 

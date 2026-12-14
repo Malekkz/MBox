@@ -2370,46 +2370,20 @@ void Driver::Impl::log_map_refusals() noexcept {
     const scada_map_status& rose = rose_status_;
     const std::uint64_t rises = unlogged_rises_;
     unlogged_rises_ = 0;
-    // The region by name where this process can tell it (the lead's
-    // ruling on PR 355): a `proc` region by its process
-    // (scada_proc_status), an owner's regions through scada_owner_info, a
-    // queue this driver opened by its name. A queue it did not open keeps
-    // its number alone; REGION and PROCESS are then empty (#357).
+    // The region by its file name and the process that writes it, from
+    // the header (TD 2.7, scada_region_info; D-291): every kind, a queue
+    // this driver never opened included. Empty only when the library
+    // cannot name it (no refusal yet, or a kind it does not know).
+    scada_region_info_t info{};
     std::string region;
     std::string process;
-    const auto text_of = [](std::span<const char> field) {
-        return std::string(field.begin(), std::ranges::find(field, '\0'));
-    };
-    switch (rose.last_kind) {
-        case SCADA_REGION_PROC: {
-            scada_proc_status_t status{};
-            if (scada_proc_status(ctx_, rose.last_index, &status) == SCADA_OK) {
-                process = text_of(status.name);
-                region = "proc." + process;
-            }
-            break;
-        }
-        case SCADA_REGION_TAGS:
-        case SCADA_REGION_STRINGS:
-        case SCADA_REGION_CHANGES: {
-            scada_owner_info_t owner{};
-            if (scada_owner_info(ctx_, rose.last_index, &owner) == SCADA_OK) {
-                region = text_of(owner.name);
-                // An owner is named `<process>` or `<process>.<writer>`.
-                process = region.substr(0, region.find('.'));
-            }
-            break;
-        }
-        case SCADA_REGION_QUEUE:
-            if (command_ != nullptr) {
-                if (const std::string* name =
-                        command_->queue_name(rose.last_index)) {
-                    region = *name;
-                }
-            }
-            break;
-        default:
-            break;
+    if (scada_region_info(ctx_, rose.last_kind, rose.last_index, &info) ==
+        SCADA_OK) {
+        const auto text_of = [](std::span<const char> field) {
+            return std::string(field.begin(), std::ranges::find(field, '\0'));
+        };
+        region = text_of(info.name);
+        process = text_of(info.process);
     }
     log(LogLevel::WARNING, "regions refused",
         {{"MESSAGE_ID", "driver-regions-refused"},

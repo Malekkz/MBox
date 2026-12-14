@@ -401,7 +401,8 @@ enum {
     SCADA_TAG_NAME_MAX = 127,
     SCADA_STRING_MAX = 250,
     SCADA_TAG_NAME_SIZE = 128,
-    SCADA_OWNER_NAME_SIZE = 32
+    SCADA_OWNER_NAME_SIZE = 32,
+    SCADA_REGION_NAME_SIZE = 48 /* scada_region_info_t.name (contract 2.7) */
 };
 
 /* Values of scada_value.type (section 6). */
@@ -554,6 +555,45 @@ typedef struct {
  * Contract 2.2, section 13.
  */
 int scada_tag_map_status(scada_ctx* ctx, scada_map_status* out);
+
+/* A region of the generation by its kind and index: its file name and the
+ * process that writes it (section 13, contract 2.7). 96 bytes. */
+/* NOLINTNEXTLINE(modernize-use-using): C interface */
+typedef struct {
+    char name[SCADA_REGION_NAME_SIZE];   /* the file name in the generation
+                                            directory, NUL-terminated:
+                                            proc.<process>, tags.<owner>,
+                                            strings.<owner>,
+                                            changes.<owner> or the queue's
+                                            name; at most 39 bytes */
+    char process[SCADA_OWNER_NAME_SIZE]; /* the process that writes the
+                                            region, NUL-terminated */
+    uint16_t process_index;              /* its index in the process table */
+    uint16_t index;                      /* the index asked for */
+    uint8_t kind;                        /* the SCADA_REGION_* asked for */
+    uint8_t reserved[11];                /* 0 */
+} scada_region_info_t; /* NOLINT(readability-identifier-naming): named like the other structures of section 13 */
+
+/*
+ * Fills `*out` with the file name and the writing process of the region
+ * of kind `kind` (SCADA_REGION_*) and index `index`, read as
+ * scada_map_status gives them: an owner index for TAGS, STRINGS and
+ * CHANGES, a queue id for QUEUE, a process index for PROC. The writer of
+ * an owner's regions is the owner's process, of a queue its producer, of
+ * a `proc` region the process itself. It reads the context's copy of the
+ * header, which does not change while the generation lives: no system
+ * call, no lock, the same answer once the generation is RETIRING; for a
+ * process and an observer context alike. `*out` is zeroed first whenever
+ * `out` is not NULL.
+ *
+ * SCADA_E_INVALID: an argument is NULL, `kind` is SCADA_REGION_NONE or no
+ * kind, `index` is beyond its table, or the region does not exist (the
+ * STRINGS region of an owner with no string slots).
+ *
+ * Not real-time. Contract 2.7, section 13.
+ */
+int scada_region_info(scada_ctx* ctx, uint8_t kind, uint16_t index,
+                      scada_region_info_t* out);
 
 /*
  * The handle of the tag in slot `slot` of owner `owner_index` (section

@@ -353,6 +353,11 @@ public:
     [[nodiscard]] int owner_info(std::uint16_t owner_index,
                                  scada_owner_info_t& out) const;
 
+    // The file name and writing process of the region `kind`, `index`
+    // (contract 2.7, section 13). Not real-time.
+    [[nodiscard]] int region_info(std::uint8_t kind, std::uint16_t index,
+                                  scada_region_info_t& out) const;
+
     // The index of the process `name`; asks for its `proc` region unless it
     // is the attached process. Not real-time.
     [[nodiscard]] int proc_resolve(std::string_view name, std::uint16_t& index);

@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| Contract version | 2.6 |
+| Contract version | 2.7 |
 | Layout version | 2 |
-| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. 2.4 approved by the product owner on 2026-12-09 (issue #351, D-279): the precedence of retain files by provable recency, and an ambiguous restore made visible. 2.5 approved by the product owner on 2026-12-09 (issue #331, D-277): the log record of retain watches not made. 2.6 approved by the product owner on 2026-12-13 (issue #394, D-287): a retain or alive file replaced between its open and its checks is opened again. |
+| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. 2.4 approved by the product owner on 2026-12-09 (issue #351, D-279): the precedence of retain files by provable recency, and an ambiguous restore made visible. 2.5 approved by the product owner on 2026-12-09 (issue #331, D-277): the log record of retain watches not made. 2.6 approved by the product owner on 2026-12-13 (issue #394, D-287): a retain or alive file replaced between its open and its checks is opened again. 2.7 approved by the product owner on 2026-12-14 (issue #357, D-291): `scada_region_info`, the file name and writer of a region. |
 | Implements | Reference architecture 1.1, section 5 |
 | Owners of this contract | `scada-tagd`, `libscada-tag` |
 
@@ -243,8 +243,9 @@ accepted for layout version 1:
   (`EMFILE`, `ENFILE`), `LimitMEMLOCK` under `mlockall` (`EAGAIN` from
   `mmap`), or memory (`ENOMEM`). The library counts each such refusal and
   keeps the error and the region of the latest one, which
-  `scada_tag_map_status` reports (section 13, 2.2). `docs/install.md`
-  sizes the limits.
+  `scada_tag_map_status` reports (section 13, 2.2); `scada_region_info`
+  names that region and the process that writes it (section 13, 2.7).
+  `docs/install.md` sizes the limits.
   - A refusal is one of these errors for a region whose name the look
     found: `open` with `EMFILE`, `ENFILE`, `EACCES` or `ENOMEM`; `mmap`
     with `ENOMEM`, `EAGAIN` or `EACCES`; the pre-fault (`madvise`) with
@@ -2135,6 +2136,8 @@ int  scada_proc_resolve(scada_ctx *ctx, const char *process_name, uint16_t *inde
 int  scada_proc_status(scada_ctx *ctx, uint16_t index, scada_proc_status_t *out);        /* RT-safe */
 int  scada_owner_info(scada_ctx *ctx, uint16_t owner_index, scada_owner_info_t *out);
 int  scada_tag_map_status(scada_ctx *ctx, scada_map_status *out);                     /* 2.2; not RT-safe */
+int  scada_region_info(scada_ctx *ctx, uint8_t kind, uint16_t index,
+                       scada_region_info_t *out);                                      /* 2.7; not RT-safe */
 uint32_t scada_tag_handle(uint16_t owner_index, uint32_t slot);                          /* RT-safe; no context */
 
 /* Tags */
@@ -2379,6 +2382,19 @@ typedef struct {
 } scada_map_status;              /* 32 bytes; offsets 0, 8, 16, 20, 21, 22,
                                     24, 28 */
 
+/* A region by its kind and index: its file name and its writer (2.7). */
+enum { SCADA_REGION_NAME_SIZE = 48 };
+typedef struct {
+  char     name[48];             /* file name in the generation directory,
+                                    NUL-terminated; at most 39 bytes */
+  char     process[32];          /* the process that writes the region,
+                                    NUL-terminated */
+  uint16_t process_index;        /* its index in the process table */
+  uint16_t index;                /* the index asked for */
+  uint8_t  kind;                 /* the SCADA_REGION_* asked for */
+  uint8_t  reserved[11];         /* 0 */
+} scada_region_info_t;           /* 96 bytes; offsets 0, 48, 80, 82, 84, 85 */
+
 typedef struct {
   char     name[32];             /* NUL-terminated */
   uint64_t heartbeat;            /* 0 if the region is missing */
@@ -2449,6 +2465,33 @@ in its cycle. It returns `SCADA_E_INVALID` when `ctx` or `out` is NULL, and
 `SCADA_OK` otherwise; it is not affected by RETIRING. The counts belong to
 the context and start at 0 in a new one (a new generation is a new attach,
 section 11.3).
+
+`scada_region_info` (2.7) fills `scada_region_info_t` with the file name
+and the writing process of the region of kind `kind` (`SCADA_REGION_*`)
+and index `index`, read as `scada_map_status` gives them: an owner index
+for `TAGS`, `STRINGS` and `CHANGES`, a queue id for `QUEUE`, a process
+index for `PROC`. A process can so name every region a refusal names,
+including a queue it never opened.
+
+- `name` is the region's file name in the generation directory (section
+  3): `proc.<process>`, `tags.<owner>`, `strings.<owner>`,
+  `changes.<owner>`, or the queue's name. With names of at most 31 bytes
+  (section 1) it is at most 39 bytes, NUL-terminated.
+- `process` and `process_index` are the process that writes the region:
+  the owner's process for `TAGS`, `STRINGS` and `CHANGES`, the queue's
+  producer for `QUEUE`, the process itself for `PROC`.
+- `index` and `kind` echo the arguments; `reserved` is 0.
+- It reads the context's copy of the header (section 5), which does not
+  change while the generation lives: no system call, no lock, no write,
+  and the same answer once the generation is RETIRING. It works for a
+  process context and an observer context alike (section 11.4).
+- It returns `SCADA_E_INVALID` when `ctx` or `out` is NULL, when `kind` is
+  `SCADA_REGION_NONE` or no kind, when `index` is at or beyond its table's
+  count, and for a region that does not exist: the `STRINGS` region of an
+  owner with no string slots (section 3; the owner's ruling, D-291).
+  Otherwise `SCADA_OK`. `*out` is zeroed first whenever `out` is not NULL.
+- It is not real-time: it has no need to be, and a high-priority thread
+  has no use for it.
 
 Return codes of `scada_tag_attach`:
 
@@ -2944,6 +2987,7 @@ Smaller points where this contract adds to or narrows the reference:
 | 2.4 | 2026-12-09 | Issue #351 (D-279), approved by the product owner on 2026-12-09 on the committee's unanimous view. Section 12: the precedence of retain files by provable recency (one boot: a strictly later boot time; two boots: both CLOCK_SYNCED and more than 1 s later), over the own file and every other file that holds the tag, for attach and for `scada-tagd`'s adoption; the fallback (the own file, else the latest written time, a tie by name) and the ambiguous restore it records, also for a look that was incomplete; at most four values of other files kept per tag; the purge of tags an owner no longer owns from its file; the rewrite of every owner file at each start; a value read from a retired region keeps the time its generation retired as its stamp, or an unknown one where that time is not known; one read of each file per check. Section 13: `ambiguous_restores` and `ambiguous` in the reserved space of `scada_retain_status_t` and `scada_tag_retain_info_t`, both still 32 bytes. Section 3.4: the process that writes retain files runs in the host's time namespace. |
 | 2.5 | 2026-12-09 | Issue #331 (D-277), approved by the product owner on 2026-12-09. Section 11.3, step 4: `scada-tagd` logs `retain values not watched` (ERROR, its own MESSAGE_ID) at each check at which more retain watches have failed for want of memory since its start, or more could not be kept for a retry, than at its last such record (D-262). Nothing else changes. |
 | 2.6 | 2026-12-13 | Issue #394 (D-287), approved by the product owner on 2026-12-13. Section 12: a retain file or the alive file that has no name left when the reader checks it (`st_nlink` 0) was replaced by `scada-tagd`'s rename after the open; the name is opened again, at most 4 opens in all, and a file replaced at each of them is refused as before. Until 2.6 such a file was refused at once as one with another name, so an attach that raced a write restored nothing from that file, or judged ages by the retain file for want of the alive file. A file with more than one name is still refused. Nothing else changes. |
+| 2.7 | 2026-12-14 | Issue #357 (D-291), approved by the product owner on 2026-12-14. Section 13: `scada_region_info` and `scada_region_info_t` (96 bytes, `SCADA_REGION_NAME_SIZE` 48): the file name and the writing process of a region by its kind and index, as `scada_map_status` gives them; `SCADA_E_INVALID` for a region that does not exist, such as the `STRINGS` region of an owner with no string slots. Section 3.3 cites it. **Migration:** none; an added function, no layout, structure, function or return code changes. Nothing else changes. |
 
 Migration, 2.5 to 2.6: none for data or code. No structure, layout, file
 format, owner, mode, library function or return code changes, and the layout

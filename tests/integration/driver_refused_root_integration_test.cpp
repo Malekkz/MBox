@@ -134,8 +134,8 @@ protected:
         return passed;
     }
 
-    // The refusal in the tag, and in the record with the queue's name: the
-    // driver opened that queue by its name.
+    // The refusal in the tag, and in the record with the queue's name and
+    // its writer, the requester `cmd` (scada_region_info, TD 2.7; #357).
     ::testing::AssertionResult counted_and_named(std::uint32_t refused,
                                                  ChildProcess& driver) {
         if (!eventually(refused, at_least_one)) {
@@ -143,7 +143,8 @@ protected:
                    << "regions_refused stayed 0: " << driver.err();
         }
         if (!logs(driver, R"(MESSAGE_ID="driver-regions-refused")") ||
-            !logs(driver, R"(REGION="cmd.test.cmd")")) {
+            !logs(driver, R"(REGION="cmd.test.cmd")") ||
+            !logs(driver, R"(PROCESS="cmd")")) {
             return ::testing::AssertionFailure()
                    << "no named record: " << driver.err();
         }
