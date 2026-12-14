@@ -11,7 +11,7 @@
 // asks for; a linker wrap of malloc, as scada-driver-alloc-test has
 // (D-236), would see nothing more. Test code; not in the sanitizer builds,
 // whose runtime replaces operator new itself. Each SIGUSR2 is answered
-// with what the malloc heap holds (HeapProbe, #400, D-261), for the
+// with the bytes in use in the malloc heap (HeapProbe, #400, D-261), for the
 // generation-change memory gates.
 
 #include "counting_allocator.h"

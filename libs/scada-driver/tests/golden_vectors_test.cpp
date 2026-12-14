@@ -15,7 +15,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <charconv>
 #include <cstddef>
@@ -538,8 +537,7 @@ std::vector<std::optional<RawValue>> raws_of(
 ProcessedSample last_result(const PointRules& rules,
                             const std::vector<std::optional<RawValue>>& raws,
                             const std::vector<CompanionInput>& companions) {
-    std::array<char, TAG_STRING_MAX_BYTES> room{};
-    PointState state = test::fresh_state(rules, room);
+    PointState state = test::fresh_state(rules);
     ProcessedSample out;
     for (std::size_t index = 0; index < raws.size(); ++index) {
         const auto offset = static_cast<std::int64_t>(index) * NS_PER_S;

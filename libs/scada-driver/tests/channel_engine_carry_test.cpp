@@ -80,7 +80,6 @@ struct Change {
     // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it
     std::string max_age{};               // of every point: live
     bool counter = false;                // d1.p1 counts, holding a decrease
-    bool d1_p1_string = false;           // d1.p1 a STRING of 2 bytes
     std::string d1_divide = "10";        // d1.p0's gain: d1_sp's own row
     std::string d1_p1_register = "1";    // an address: d1's reset row
     std::string d1_p1_group = "normal";  // a poll group: a re-plan, live
@@ -117,9 +116,7 @@ std::string device_of(const Change& change, const std::string& name, int unit) {
     const std::string second_point =
         "          - { name: p1, address: { table: holding, register: " +
         (first ? change.d1_p1_register : std::string("1")) +
-        (first && change.d1_p1_string ? ", type: string, length: 2 }"
-                                      : ", type: uint16 }") +
-        ", poll_group: " +
+        ", type: uint16 }, poll_group: " +
         (first ? change.d1_p1_group : std::string("normal")) + age +
         (first && change.counter
              ? ", kind: counter, counter: { limit: 65535, on_decrease: hold }"
@@ -489,28 +486,6 @@ void counter_kept(bool swap) {
         EXPECT_EQ(rig.tags.point(0, index).value, 100)  // held, not 50
             << (swap ? "swapped" : "in order");
     }
-}
-
-// A STRING point's text is copied into the new engine's own room (#400):
-// published again after the old engine is gone, it is the text read before
-// the swap, not an empty one or the freed block of the old engine.
-TEST(EngineCarry, AStringsTextIsCopiedIntoTheNewEngine) {
-    const Change texts{.d1_p1_string = true};
-    Rig rig(texts);
-    rig.bus.set(1, HOLDING, 1, 0x4142);  // "AB"
-    rig.start();
-    ASSERT_EQ(rig.tags.text(0, 1), "AB");
-    Change slower = texts;
-    slower.timeout = "300ms";
-    rig.reload(slower);
-    ASSERT_TRUE(rig.taken);
-    rig.old_engine.reset();
-    const int writes = rig.tags.point(0, 1).writes;
-    rig.transport.latency(1, 10 * SECOND);  // d1 answers no more
-    rig.run_new_until(rig.clock.monotonic_ns() + 10 * SECOND);
-    ASSERT_GT(rig.tags.point(0, 1).writes, writes);
-    EXPECT_EQ(rig.tags.point(0, 1).quality, tag::Quality::BAD);
-    EXPECT_EQ(rig.tags.text(0, 1), "AB");
 }
 
 // A reset device keeps no point state (the committee's E3 on PR 267): its

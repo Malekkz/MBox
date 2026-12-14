@@ -1,9 +1,9 @@
 // The heap probe of scada-drv-test-counted (#400, D-261). The one-arena
 // memory gate held the size of the brk mapping equal change to change; with
 // the drop-in's MALLOC_TOP_PAD_ and MALLOC_TRIM_THRESHOLD_ the C library
-// keeps up to 128 KiB free at the heap's top untrimmed, so that size moves
-// within that band once no block in use sits near the top. The probe gives
-// the heap up to its last block in use, which does not.
+// keeps up to 128 KiB free at the heap's top untrimmed, so that size can
+// move within that band with nothing more in use. The probe gives the
+// bytes in use, which do not.
 
 #include "heap_probe.h"
 
@@ -78,13 +78,13 @@ void answer() noexcept {
     line.text(HEAP_PROBE_PREFIX);
     if constexpr (HAS_MALLINFO2) {
         const struct mallinfo2 figures = ::mallinfo2();
+        line.number(figures.uordblks);
+        line.text(" B, held ");
         line.number(figures.arena - figures.keepcost);
         line.text(" B, arena ");
         line.number(figures.arena);
         line.text(" B, free top ");
         line.number(figures.keepcost);
-        line.text(" B, in use ");
-        line.number(figures.uordblks);
         line.text(" B, free ");
         line.number(figures.fordblks);
         line.text(" B\n");

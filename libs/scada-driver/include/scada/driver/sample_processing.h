@@ -10,18 +10,15 @@
 // the times). Floating-point contraction is off for this code (decision
 // D-98), so both architectures give the same bits.
 
-#include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/types.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
-#include <string_view>
 #include <vector>
 
 namespace scada::driver {
@@ -48,100 +45,6 @@ struct CompanionInput {
     // True when the companion's own tag is older than its `max_age`; a
     // health point that is stale counts as not good (CS 4.9).
     bool stale = false;
-};
-
-// The text of a STRING point's state: a room in a block its owner holds
-// (one block per engine, #400; D-240) and the length used. It allocates
-// nothing. Copy and move assignment copy the text into this room, within
-// its capacity, so that a state carried to a new engine (contract 3.2)
-// never points into the old engine's block. A move construction takes the
-// room over (a vector of states that grows). No copy construction: a copy
-// would share the room.
-class TextRoom {
-public:
-    TextRoom() noexcept = default;
-    TextRoom(const TextRoom&) = delete;
-    TextRoom(TextRoom&& other) noexcept
-        : room_(other.room_), length_(other.length_) {
-        other.room_ = {};
-        other.length_ = 0;
-    }
-    TextRoom& operator=(const TextRoom& other) noexcept {
-        if (this != &other) {
-            assign(other.view());
-        }
-        return *this;
-    }
-    TextRoom& operator=(TextRoom&& other) noexcept {
-        if (this != &other) {
-            assign(other.view());
-        }
-        return *this;
-    }
-    ~TextRoom() = default;
-
-    // Takes `room` as this text's room, empty.
-    void bind(std::span<char> room) noexcept {
-        room_ = room;
-        length_ = 0;
-    }
-    // The text, as long as the room allows: the rest is cut.
-    SCADA_RT void assign(std::string_view text) noexcept {
-        length_ = std::min(text.size(), room_.size());
-        std::copy_n(text.data(), length_, room_.data());
-    }
-    // The same from the bytes of a sample.
-    SCADA_RT void assign(std::span<const std::byte> bytes) noexcept {
-        length_ = std::min(bytes.size(), room_.size());
-        const std::span<const std::byte> kept = bytes.first(length_);
-        std::transform(kept.begin(), kept.end(), room_.begin(),
-                       [](std::byte byte) { return static_cast<char>(byte); });
-    }
-    SCADA_RT void clear() noexcept { length_ = 0; }
-    [[nodiscard]] std::string_view view() const noexcept {
-        return {room_.data(), length_};
-    }
-    [[nodiscard]] std::size_t size() const noexcept { return length_; }
-    [[nodiscard]] std::size_t capacity() const noexcept { return room_.size(); }
-
-private:
-    std::span<char> room_;
-    std::size_t length_ = 0;
-};
-
-// The rooms of an owner's STRING points, one block for all (#400): an
-// engine takes a room of TAG_STRING_MAX_BYTES for each of its STRING
-// states, so that building a generation's engines makes one allocation
-// for their texts, not one per point. The block is mapped whatever its
-// size (MappedAllocator), so the malloc heap no longer depends on the order
-// in which worker threads build engines (D-240). Built outside every cycle.
-class TextRooms {
-public:
-    TextRooms() = default;
-    // Rooms for `count` STRING states. Allocates once.
-    explicit TextRooms(std::size_t count)
-        : bytes_(count * TAG_STRING_MAX_BYTES) {}
-
-    // The next room, or an empty one once all `count` are taken.
-    [[nodiscard]] std::span<char> take() noexcept {
-        if (given_ + TAG_STRING_MAX_BYTES > bytes_.size()) {
-            return {};
-        }
-        const std::span<char> room =
-            std::span(bytes_).subspan(given_, TAG_STRING_MAX_BYTES);
-        given_ += TAG_STRING_MAX_BYTES;
-        return room;
-    }
-
-    // The room for a state of `type`: the next one (take) for STRING, none
-    // for another type.
-    [[nodiscard]] std::span<char> take_for(tag::TagType type) noexcept {
-        return type == tag::TagType::STRING ? take() : std::span<char>{};
-    }
-
-private:
-    MappedVector<char> bytes_;
-    std::size_t given_ = 0;
 };
 
 // The run-time state of one point that its samples depend on (contract
@@ -183,16 +86,14 @@ struct PointState {
     TagValue counter_held{};
     // The bits' last values, bit n of `bits` for bit rule n.
     std::uint64_t bit_values = 0;
-    // STRING points: the last text written, in the room init_point_state
-    // gave it; it never grows.
-    TextRoom text;
+    // STRING points: the last text written; its capacity is reserved by
+    // init_point_state and never grows.
+    std::vector<char> text;
 };
 
-// Prepares `state` for a point of `type`, outside every cycle: a STRING
-// point takes `room` (TAG_STRING_MAX_BYTES, from its owner's TextRooms) for
-// its text; a shorter room cuts the text. Allocates nothing.
-void init_point_state(PointState& state, tag::TagType type,
-                      std::span<char> room = {}) noexcept;
+// Prepares `state` for a point of `type`, outside every cycle: reserves the
+// text of a STRING point. Allocates.
+void init_point_state(PointState& state, tag::TagType type);
 
 // Resets `state` for a new attach (contract 9.1): no value, NOT_INIT, the
 // staleness timers start at `now_mono_ns`. Keeps the reserved text.

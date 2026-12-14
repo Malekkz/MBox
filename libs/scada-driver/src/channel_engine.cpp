@@ -238,24 +238,6 @@ bool inside(std::span<const std::byte> part,
            part.size() <= static_cast<std::size_t>(end - first);
 }
 
-// The STRING states an engine of `channel` holds: one per STRING point,
-// and one more for each in a device with identity checks or a restart
-// indication (its scratch states, `set_up_identity`).
-std::size_t string_states(const CompiledChannel& channel) {
-    std::size_t count = 0;
-    for (const CompiledDevice& device : channel.devices) {
-        const auto strings = static_cast<std::size_t>(std::count_if(
-            device.points.begin(), device.points.end(),
-            [](const CompiledPoint& point) {
-                return point.rules.tag_type == tag::TagType::STRING;
-            }));
-        const bool scratch =
-            !device.identify.empty() || !device.restart_indication.empty();
-        count += scratch ? 2 * strings : strings;
-    }
-    return count;
-}
-
 std::vector<DeviceCaps> caps_of(const CompiledChannel& channel,
                                 const FrameProtocol& protocol) {
     std::vector<DeviceCaps> caps;
@@ -286,7 +268,6 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
       // One more than the writes: the read-back handed to it (B3).
       scheduler_(channel, channel.max_pending_writes + 1, clock.monotonic_ns()),
       failures_(tracked_devices(channel), lost_after(channel)),
-      text_rooms_(string_states(channel)),
       devices_(channel.devices.size()),
       backoff_ns_(channel.connection.reconnect_min_ns) {
     status_ = scheduler_.status();
@@ -322,8 +303,7 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
         for (std::size_t point = 0; point < device.points.size(); ++point) {
             const CompiledPoint& compiled = device.points[point];
             PointRun& point_run = run.points[point];
-            init_point_state(point_run.state, compiled.rules.tag_type,
-                             text_rooms_.take_for(compiled.rules.tag_type));
+            init_point_state(point_run.state, compiled.rules.tag_type);
             reset_point_state(point_run.state, compiled.rules.tag_type, now);
             point_run.polled = compiled.poll_group.has_value();
             companions = std::max(companions, compiled.rules.companions.size());
@@ -1546,9 +1526,8 @@ void ChannelEngine::set_up_identity(std::uint32_t device_index,
         // round, apart from the points' own states (ruling item 2).
         run.scratch.resize(device.points.size());
         for (std::size_t point = 0; point < device.points.size(); ++point) {
-            const tag::TagType type = device.points[point].rules.tag_type;
-            init_point_state(run.scratch[point], type,
-                             text_rooms_.take_for(type));
+            init_point_state(run.scratch[point],
+                             device.points[point].rules.tag_type);
             reset_point_state(run.scratch[point],
                               device.points[point].rules.tag_type, now_ns);
         }

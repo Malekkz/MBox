@@ -874,9 +874,6 @@ private:
     std::array<EventRecord, CHANNEL_EVENTS> channel_events_{};  // D-149
     FailureTracker failures_;
     ChannelState channel_state_;
-    // The text rooms of the STRING points' states and of the identity
-    // scratch states: one block for the engine (#400).
-    TextRooms text_rooms_;
     std::vector<DeviceRun> devices_;
     std::vector<std::byte> tx_;
     std::vector<std::byte> rx_;

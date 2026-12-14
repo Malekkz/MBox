@@ -864,7 +864,8 @@ void fill_writes(const PointRules& rules, const PointState& state,
     out.write_tag = rules.has_tag;
     out.tag.value = state.value;
     if (state.value.type == TagType::STRING) {
-        out.tag.value.text = state.text.view();
+        out.tag.value.text =
+            std::string_view(state.text.data(), state.text.size());
     }
     out.tag.quality = state.quality;
     out.tag.flags = state.flags;
@@ -874,16 +875,22 @@ void fill_writes(const PointRules& rules, const PointState& state,
 }
 
 void store_text(PointState& state, std::span<const std::byte> text) noexcept {
-    // Within the room init_point_state gave the state (#400): never
-    // allocates, never writes beyond it.
-    state.text.assign(text.first(std::min(text.size(), TAG_STRING_MAX_BYTES)));
+    // The capacity was reserved by init_point_state: this never allocates
+    // for a prepared state, and never writes beyond what was reserved.
+    const std::size_t length =
+        std::min({text.size(), TAG_STRING_MAX_BYTES, state.text.capacity()});
+    state.text.clear();
+    for (std::size_t index = 0; index < length; ++index) {
+        state.text.push_back(static_cast<char>(text[index]));
+    }
 }
 
 }  // namespace
 
-void init_point_state(PointState& state, TagType type,
-                      std::span<char> room) noexcept {
-    state.text.bind(type == TagType::STRING ? room : std::span<char>{});
+void init_point_state(PointState& state, TagType type) {
+    if (type == TagType::STRING) {
+        state.text.reserve(TAG_STRING_MAX_BYTES);
+    }
 }
 
 void reset_point_state(PointState& state, TagType type,

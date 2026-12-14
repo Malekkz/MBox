@@ -584,9 +584,8 @@ void check_read_back(const scada::driver::WriteRules& write,
     if (!scada::driver::validate_point_rules(read).ok()) {
         return;  // the compile step refuses these rules
     }
-    std::array<char, scada::driver::TAG_STRING_MAX_BYTES> room{};
     PointState state;
-    scada::driver::init_point_state(state, read.tag_type, room);
+    scada::driver::init_point_state(state, read.tag_type);
     scada::driver::reset_point_state(state, read.tag_type, 0);
     ProcessedSample out;
     scada::driver::process_sample(
@@ -662,13 +661,11 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
             marker.substitute = other_substitute(rules.tag_type);
         }
     }
-    std::array<char, scada::driver::TAG_STRING_MAX_BYTES> room{};
     PointState state;
-    scada::driver::init_point_state(state, rules.tag_type, room);
+    scada::driver::init_point_state(state, rules.tag_type);
     scada::driver::reset_point_state(state, rules.tag_type, 0);
-    std::array<char, scada::driver::TAG_STRING_MAX_BYTES> other_room{};
     PointState other_state;
-    scada::driver::init_point_state(other_state, rules.tag_type, other_room);
+    scada::driver::init_point_state(other_state, rules.tag_type);
     scada::driver::reset_point_state(other_state, rules.tag_type, 0);
     ProcessedSample out;
     ProcessedSample other;

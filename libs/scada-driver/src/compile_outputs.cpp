@@ -23,7 +23,6 @@
 #include "scada/tag/types.h"
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -823,9 +822,8 @@ private:
     // pattern is written as it stands, so the tag shows what reading it
     // back would show. Processed on a state of its own.
     static TagValue read_back(const CompiledPoint& point, const RawValue& raw) {
-        std::array<char, TAG_STRING_MAX_BYTES> room{};
         PointState state;
-        init_point_state(state, point.rules.tag_type, room);
+        init_point_state(state, point.rules.tag_type);
         reset_point_state(state, point.rules.tag_type, 0);
         ProcessedSample processed{};
         process_sample(point.rules, state,

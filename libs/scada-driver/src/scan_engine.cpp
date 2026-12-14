@@ -112,20 +112,6 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
         std::size_t largest = 0;
         // The outputs of the fail-safe rows, in row order (D-272).
         std::vector<const CompiledOutput*> row_outputs;
-        std::size_t strings = 0;
-        for (const ScanChannel& served : channels) {
-            if (served.compiled == nullptr) {
-                continue;
-            }
-            for (const CompiledDevice& each : served.compiled->devices) {
-                strings += static_cast<std::size_t>(std::count_if(
-                    each.points.begin(), each.points.end(),
-                    [](const CompiledPoint& point) {
-                        return point.rules.tag_type == tag::TagType::STRING;
-                    }));
-            }
-        }
-        engine->text_rooms_ = TextRooms(strings);
         engine->channels_.reserve(channels.size());
         engine->counters_ = std::vector<Counters>(channels.size());
         for (const ScanChannel& served : channels) {
@@ -164,8 +150,7 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
                     channel.delivered_in.push_back(0);
                     PointState& state = channel.states.emplace_back();
                     const tag::TagType type = each.points[point].rules.tag_type;
-                    init_point_state(state, type,
-                                     engine->text_rooms_.take_for(type));
+                    init_point_state(state, type);
                     reset_point_state(state, type, now);
                 }
             }
