@@ -56,12 +56,12 @@ void expect_binds_end_in(int expected) {
 }
 
 // A child's body: waits until the test closes the write end of `hold`,
-// then ends.
+// then ends; status 0 on end of file, 1 if the read failed.
 [[noreturn]] void hold_until_closed(const std::array<int, 2>& hold) {
     ::close(hold[1]);
     char byte = 0;
-    static_cast<void>(::read(hold[0], &byte, 1));
-    ::_exit(0);
+    const ssize_t got = ::read(hold[0], &byte, 1);
+    ::_exit(got == 0 ? 0 : 1);
 }
 
 // Expects the calling thread to be in `network`, not in `host`, with the
