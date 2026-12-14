@@ -12,6 +12,8 @@
 #include "scada/tag/liveness.h"
 #include "scada/tag/scada_tag.h"
 
+#include "scada/test/socket_path.h"
+
 #include <gtest/gtest.h>
 
 #include <sys/socket.h>
@@ -75,7 +77,10 @@ public:
         path_ = directory_ + "/socket";
         sockaddr_un address{};
         address.sun_family = AF_UNIX;
-        if (path_.size() >= sizeof(address.sun_path)) {
+        if (const std::optional<std::string> problem =
+                scada::test::unix_socket_path_problem(path_);
+            problem.has_value()) {
+            ADD_FAILURE() << *problem;
             return;
         }
         std::copy(path_.begin(), path_.end(), std::begin(address.sun_path));

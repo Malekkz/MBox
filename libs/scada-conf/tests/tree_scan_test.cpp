@@ -9,6 +9,8 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include "scada/test/socket_path.h"
+
 #include <gtest/gtest.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -499,7 +501,11 @@ TEST_F(TreeScan, ASocketIsRefused) {
     ASSERT_GE(socket_fd, 0);
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
-    ASSERT_LT(path.size(), sizeof(address.sun_path));
+    {
+        const std::optional<std::string> problem =
+            scada::test::unix_socket_path_problem(path);
+        ASSERT_FALSE(problem.has_value()) << *problem;
+    }
     path.copy(static_cast<char*>(address.sun_path), path.size());
     const int bound =
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,scada-banned): the socket interface takes every address type through a sockaddr pointer

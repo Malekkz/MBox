@@ -44,6 +44,13 @@ struct ChildEnding {
     int number = 0;
 };
 
+// How to start a child process, beyond its command.
+struct ChildOptions {
+    // The child's working directory; empty to inherit the test's. A child
+    // that cannot enter it does not start.
+    std::string working_directory;
+};
+
 // A child process whose standard output and standard error are captured.
 // Its standard input is empty. Its output pipes are grown to 1 MiB where the
 // system allows, so that a child writing while the test is busy elsewhere
@@ -67,6 +74,9 @@ public:
     // test process.
     [[nodiscard]] static std::optional<ChildProcess> start(
         std::span<const std::string> command);
+    // The same, with `options`.
+    [[nodiscard]] static std::optional<ChildProcess> start(
+        std::span<const std::string> command, const ChildOptions& options);
 
     ~ChildProcess();
     ChildProcess(ChildProcess&& other) noexcept;
