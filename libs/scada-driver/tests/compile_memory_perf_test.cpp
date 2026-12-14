@@ -24,6 +24,7 @@
 
 #include "compile_fixture.h"
 #include "driver_fixture.h"
+#include "heap_probe.h"
 #include "loopback.h"
 #include "pending_texts.h"
 #include "reference_load.h"
@@ -2226,6 +2227,11 @@ struct ChangesFigures {
     std::vector<std::int64_t> peak_kib;
     std::vector<std::int64_t> hwm_kib;
     std::vector<std::int64_t> heap_kib;
+    // Per change, what the heap holds (HeapProbe: its size up to the last
+    // block in use, #400, D-261), and the probe's whole line; empty for a
+    // driver without the probe (scada-drv-modbus-counted, D-268).
+    std::vector<std::int64_t> held_bytes;
+    std::vector<std::string> probe_lines;
     std::int64_t large_allocations = -1;
 };
 
@@ -2252,6 +2258,48 @@ std::int64_t heap_kib_of(int pid) {
     return 0;
 }
 
+// The `number`th answer of the driver's heap probe (HeapProbe) in its
+// stderr, after asking for it with SIGUSR2: the line, and in `held` the
+// bytes the heap holds; a failure without an answer, or when the probe has
+// no mallinfo2 (the gate fails, never passes, without the figure).
+std::string probe_heap(scada::test::ChildProcess& driver, std::size_t number,
+                       std::int64_t& held, std::string& line) {
+    const std::string_view prefix = scada::driver::test::HEAP_PROBE_PREFIX;
+    if (!driver.send_signal(SIGUSR2)) {
+        return "the heap probe could not be asked";
+    }
+    std::size_t place = std::string_view::npos;
+    const bool answered = driver.wait_for_error(
+        [&](std::string_view err) {
+            std::size_t count = 0;
+            for (std::size_t found = err.find(prefix);
+                 found != std::string_view::npos;
+                 found = err.find(prefix, found + 1)) {
+                if (++count == number &&
+                    err.find('\n', found) != std::string_view::npos) {
+                    place = found;
+                    return true;
+                }
+            }
+            return false;
+        },
+        CHANGE_WAIT);
+    if (!answered) {
+        return "no answer " + std::to_string(number) + " of the heap probe";
+    }
+    const std::string err = driver.err();
+    const std::size_t end = err.find('\n', place);
+    line = err.substr(place, end - place);
+    const std::string_view figures =
+        std::string_view(line).substr(prefix.size());
+    const std::from_chars_result read =
+        std::from_chars(figures.data(), figures.data() + figures.size(), held);
+    if (read.ec != std::errc{} || held <= 0) {
+        return "the heap probe gave no figure: " + line;
+    }
+    return "";
+}
+
 // A `config_id` of its own for each version, so that no change reuses the
 // configuration kept from the one before (D-213).
 std::string config_id_of(std::size_t number) {
@@ -2266,8 +2314,11 @@ std::string config_id_of(std::size_t number) {
 // `changes` generation changes, the tag set alternating between the first
 // and the second (A, B, A, ...); the figures after each change. The driver
 // runs with `environment` (NAME=value) added to its own.
+// `probe`: ask the driver's heap probe after each change (HeapProbe; only
+// scada-drv-test-counted has one, and SIGUSR2 would end another driver).
 ChangesFigures run_changes(std::string (*make)(), std::size_t changes,
-                           const std::vector<std::string>& environment = {}) {
+                           const std::vector<std::string>& environment = {},
+                           bool probe = false) {
     namespace fs = std::filesystem;
     ChangesFigures figures;
     // A store of its own: an earlier test's damaged version 3 (a directory
@@ -2331,6 +2382,17 @@ ChangesFigures run_changes(std::string (*make)(), std::size_t changes,
         figures.peak_kib.push_back(status_kib_of(driver->pid(), "VmPeak"));
         figures.hwm_kib.push_back(status_kib_of(driver->pid(), "VmHWM"));
         figures.heap_kib.push_back(heap_kib_of(driver->pid()));
+        if (probe) {
+            std::int64_t held = -1;
+            std::string line;
+            std::string probed = probe_heap(*driver, change, held, line);
+            if (!probed.empty()) {
+                failed(std::move(probed));
+                break;
+            }
+            figures.held_bytes.push_back(held);
+            figures.probe_lines.push_back(std::move(line));
+        }
     }
     (void)driver->send_signal(SIGTERM);
     (void)driver->wait_for_ending(CHANGE_WAIT);
@@ -2362,6 +2424,12 @@ void report_changes(const ChangesFigures& figures, std::string_view tree) {
                   << figures.peak_kib[index] << " KiB, VmHWM "
                   << figures.hwm_kib[index] << " KiB, heap "
                   << figures.heap_kib[index] << " KiB\n";
+        if (index < figures.held_bytes.size()) {
+            ::testing::Test::RecordProperty(
+                "change_" + number + "_heap_held_bytes",
+                std::to_string(figures.held_bytes[index]));
+            std::cout << "    " << figures.probe_lines[index] << "\n";
+        }
     }
 }
 
@@ -2403,6 +2471,20 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
     EXPECT_EQ(figures.large_allocations, 0);
 }
 
+// The heap held (HeapProbe), for scada-drv-test's one-arena gate (#400,
+// D-261, the owner's rulings of 2026-12-13): with the texts of the STRING
+// points no longer on the malloc heap, nothing in use pins its top, so the
+// brk mapping's size (and with it VmPeak) moves within the 128 KiB that the
+// drop-in's MALLOC_TOP_PAD_ and MALLOC_TRIM_THRESHOLD_ leave untrimmed, and
+// the heap up to its last block in use settles once, by about 105 KiB, at
+// the second change, then moves by up to about 10 KiB with where the last
+// block in use lands.
+// Every change after `baseline` holds at most `growth_bytes` more than it.
+struct HeldRule {
+    std::size_t baseline = 0;  // index: 1 is change 2
+    std::int64_t growth_bytes = 0;
+};
+
 // Each change has its three figures, each read (above 0).
 ::testing::AssertionResult every_sample_read(const ChangesFigures& figures) {
     if (figures.hwm_kib.size() != figures.peak_kib.size() ||
@@ -2412,9 +2494,16 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
                << figures.hwm_kib.size() << " and " << figures.heap_kib.size()
                << " changes";
     }
+    if (!figures.held_bytes.empty() &&
+        figures.held_bytes.size() != figures.peak_kib.size()) {
+        return ::testing::AssertionFailure()
+               << "heap probe answers for " << figures.held_bytes.size()
+               << " of " << figures.peak_kib.size() << " changes";
+    }
     for (std::size_t change = 0; change < figures.peak_kib.size(); ++change) {
         if (figures.peak_kib[change] <= 0 || figures.hwm_kib[change] <= 0 ||
-            figures.heap_kib[change] <= 0) {
+            figures.heap_kib[change] <= 0 ||
+            (!figures.held_bytes.empty() && figures.held_bytes[change] <= 0)) {
             return ::testing::AssertionFailure()
                    << "change " << change + 1 << " not read: VmPeak "
                    << figures.peak_kib[change] << ", VmHWM "
@@ -2431,16 +2520,45 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
 // systems review of PR 335). VmHWM's tolerance is four times the drift
 // measured over four changes without a leak (224 KiB). D-261.
 // `growth_kib`: how far VmPeak and the heap may rise in all after the first
-// change; 0, as every gate but one has it, holds them exactly (the heap
-// equal). The one-arena gate of scada-drv-modbus takes 128 KiB (D-268).
+// change; 0, as every gate but the one-arena gate has it, holds them exactly
+// (the heap equal). The one-arena gate takes 128 KiB (D-268, D-261).
+// `held`: the heap held instead of the brk mapping's size (HeldRule); then
+// `growth_kib` bounds VmPeak only.
+// Change `change`'s heap held within `held` (HeldRule).
+bool held_within(const ChangesFigures& figures, std::size_t change,
+                 const HeldRule& held) {
+    return change <= held.baseline ||
+           figures.held_bytes[change] <=
+               figures.held_bytes[held.baseline] + held.growth_bytes;
+}
+
+// Change `change`'s brk mapping against the first: equal, or at most
+// `growth_kib` above it.
+bool mapping_within(const ChangesFigures& figures, std::size_t change,
+                    std::int64_t growth_kib) {
+    if (growth_kib == 0) {
+        return figures.heap_kib[change] == figures.heap_kib[0];
+    }
+    return figures.heap_kib[change] <= figures.heap_kib[0] + growth_kib;
+}
+
 ::testing::AssertionResult later_changes_add_nothing(
-    const ChangesFigures& figures, std::int64_t growth_kib = 0) {
+    const ChangesFigures& figures, std::int64_t growth_kib = 0,
+    const HeldRule* held = nullptr) {
     constexpr std::int64_t HWM_DRIFT_KIB = 1024;
     // Every sample read: one that failed (-1, or a heap of 0) would pass the
     // checks below (the C++ review of PR 362).
     if (const ::testing::AssertionResult read = every_sample_read(figures);
         !read) {
         return read;
+    }
+    if (held != nullptr &&
+        (figures.held_bytes.size() != figures.peak_kib.size() ||
+         held->baseline >= figures.held_bytes.size())) {
+        return ::testing::AssertionFailure()
+               << "the heap held of " << figures.held_bytes.size() << " of "
+               << figures.peak_kib.size() << " changes, baseline change "
+               << held->baseline + 1;
     }
     ::testing::AssertionResult result = ::testing::AssertionSuccess();
     bool failed = false;
@@ -2449,10 +2567,9 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
             figures.peak_kib[change] <= figures.peak_kib[0] + growth_kib;
         const bool hwm =
             figures.hwm_kib[change] <= figures.hwm_kib[0] + HWM_DRIFT_KIB;
-        const bool heap =
-            growth_kib == 0
-                ? figures.heap_kib[change] == figures.heap_kib[0]
-                : figures.heap_kib[change] <= figures.heap_kib[0] + growth_kib;
+        const bool heap = held != nullptr
+                              ? held_within(figures, change, *held)
+                              : mapping_within(figures, change, growth_kib);
         if (!peak || !hwm || !heap) {
             if (!failed) {
                 result = ::testing::AssertionFailure();
@@ -2462,9 +2579,18 @@ TEST(GenerationChangeMemory, TheConvertingTreeToTheConvertingTreeAddsNoMemory) {
                    << figures.peak_kib[change] << " KiB (change 1 "
                    << figures.peak_kib[0] << " + " << growth_kib << "), VmHWM "
                    << figures.hwm_kib[change] << " KiB (change 1 "
-                   << figures.hwm_kib[0] << " + " << HWM_DRIFT_KIB << "), heap "
-                   << figures.heap_kib[change] << " KiB (change 1 "
-                   << figures.heap_kib[0] << " + " << growth_kib << ")\n";
+                   << figures.hwm_kib[0] << " + " << HWM_DRIFT_KIB << "), ";
+            if (held != nullptr) {
+                result << "heap held " << figures.held_bytes[change]
+                       << " B (change " << held->baseline + 1 << " "
+                       << figures.held_bytes[held->baseline] << " + "
+                       << held->growth_bytes << "; brk mapping "
+                       << figures.heap_kib[change] << " KiB)\n";
+            } else {
+                result << "heap " << figures.heap_kib[change]
+                       << " KiB (change 1 " << figures.heap_kib[0] << " + "
+                       << growth_kib << ")\n";
+            }
         }
     }
     return result;
@@ -2720,23 +2846,50 @@ TEST(DeployedDriverEnvironment, QuotesSpacesAndSeveralAssignmentsAreRefused) {
 // 128 KiB or more at a random later change; with the pinned pad a step is
 // at most 64 KiB and a block under 64 KiB. A leak of about 9 KiB or more
 // at each change passes the allowance, and VmHWM keeps its 1 MiB.
+// Against scada-drv-test (#400, D-261, the owner's rulings of 2026-12-13):
+// nine changes, and the heap is what it holds (HeapProbe), not its
+// mapping's size, which is printed: changes 3 to 9 at most 32 KiB above
+// change 2, where it settles (the drift without a leak reached 10 KiB).
+// That fails a step of 68 KiB and a leak of about 5 KiB or more at each
+// change; a smaller leak is below the gate's resolution, and #400's layout
+// is guarded by
+// EngineAllocation.BuildingAnEngineTakesOneTextBlockForItsStrings. VmPeak
+// follows the brk top, which floats in the 128 KiB trim band, and may rise
+// within it as for scada-drv-modbus. The name keeps "Five" for the history that
+// names the gate.
 TEST(GenerationChangeMemory,
      FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst) {
     const bool modbus = driver_process() == "drv-modbus";
-    constexpr std::size_t DRV_TEST_CHANGES = 5;
+    constexpr std::size_t DRV_TEST_CHANGES = 9;
+    constexpr HeldRule DRV_TEST_HELD{.baseline = 1,
+                                     .growth_bytes = std::int64_t{32} * 1024};
     constexpr std::size_t MODBUS_CHANGES = 15;
-    constexpr std::int64_t MODBUS_GROWTH_KIB = 128;
+    // The trim band (MALLOC_TRIM_THRESHOLD_): VmPeak for both, and the
+    // heap mapping for scada-drv-modbus.
+    constexpr std::int64_t TRIM_BAND_KIB = 128;
     const std::size_t changes = modbus ? MODBUS_CHANGES : DRV_TEST_CHANGES;
     const DriverEnvironment environment = deployed_driver_environment();
     ASSERT_EQ(environment.error, "");
-    const ChangesFigures figures =
-        run_changes(string_channels_file, changes, environment.assignments);
+    const ChangesFigures figures = run_changes(
+        string_channels_file, changes, environment.assignments, !modbus);
     ASSERT_EQ(figures.failure, "");
     report_changes(figures, "the string channels tree, one arena");
     ASSERT_EQ(figures.peak_kib.size(), changes);
+    if (!modbus && figures.held_bytes.size() == changes) {
+        const std::int64_t baseline =
+            figures.held_bytes[DRV_TEST_HELD.baseline];
+        const std::int64_t highest = *std::max_element(
+            figures.held_bytes.begin() +
+                static_cast<std::ptrdiff_t>(DRV_TEST_HELD.baseline),
+            figures.held_bytes.end());
+        ::testing::Test::RecordProperty("heap_held_drift_bytes",
+                                        std::to_string(highest - baseline));
+        std::cout << "  heap held after change 2: at most "
+                  << highest - baseline << " B above it\n";
+    }
     // Every sample read, then the bounds (later_changes_add_nothing).
-    EXPECT_TRUE(
-        later_changes_add_nothing(figures, modbus ? MODBUS_GROWTH_KIB : 0));
+    EXPECT_TRUE(later_changes_add_nothing(figures, TRIM_BAND_KIB,
+                                          modbus ? nullptr : &DRV_TEST_HELD));
     // No large container went back to the heap (D-240).
     EXPECT_EQ(figures.large_allocations, 0);
 }

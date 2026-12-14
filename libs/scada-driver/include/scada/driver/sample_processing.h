@@ -102,9 +102,7 @@ public:
         return {room_.data(), length_};
     }
     [[nodiscard]] std::size_t size() const noexcept { return length_; }
-    [[nodiscard]] std::size_t capacity() const noexcept {
-        return room_.size();
-    }
+    [[nodiscard]] std::size_t capacity() const noexcept { return room_.size(); }
 
 private:
     std::span<char> room_;
@@ -133,6 +131,12 @@ public:
             std::span(bytes_).subspan(given_, TAG_STRING_MAX_BYTES);
         given_ += TAG_STRING_MAX_BYTES;
         return room;
+    }
+
+    // The room for a state of `type`: the next one (take) for STRING, none
+    // for another type.
+    [[nodiscard]] std::span<char> take_for(tag::TagType type) noexcept {
+        return type == tag::TagType::STRING ? take() : std::span<char>{};
     }
 
 private:

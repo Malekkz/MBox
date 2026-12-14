@@ -21,8 +21,10 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/plan.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
+#include "scada/tag/types.h"
 #include "test_protocol.h"
 
 #include <gtest/gtest.h>
@@ -610,7 +612,7 @@ std::uint64_t building(const CompiledChannel& channel) {
     StepClock clock;
     FixedTransport transport{clock};
     NullTags tags;
-    TestProtocol protocol;
+    const TestProtocol protocol;
     const std::uint64_t before = allocations.load();
     armed.store(true);
     auto engine = std::make_unique<ChannelEngine>(channel, protocol, transport,

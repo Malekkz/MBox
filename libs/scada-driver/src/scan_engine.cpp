@@ -165,9 +165,7 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
                     PointState& state = channel.states.emplace_back();
                     const tag::TagType type = each.points[point].rules.tag_type;
                     init_point_state(state, type,
-                                     type == tag::TagType::STRING
-                                         ? engine->text_rooms_.take()
-                                         : std::span<char>{});
+                                     engine->text_rooms_.take_for(type));
                     reset_point_state(state, type, now);
                 }
             }

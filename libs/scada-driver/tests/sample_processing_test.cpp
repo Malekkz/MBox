@@ -1911,10 +1911,12 @@ TEST(TextRoom, AMoveTakesTheRoomAndATextIsCutToIt) {
     first.bind(room);
     first.assign(std::string_view("abcdef"));
     EXPECT_EQ(first.view(), "abcd");
-    TextRoom moved(std::move(first));
+    const TextRoom moved(std::move(first));
     EXPECT_EQ(moved.view(), "abcd");
     EXPECT_EQ(moved.view().data(), room.data());
-    EXPECT_EQ(first.capacity(), 0U);  // NOLINT(bugprone-use-after-move): emptied
+    // A move empties the room it leaves.
+    // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+    EXPECT_EQ(first.capacity(), 0U);
     TextRoom unbound;
     unbound.assign(std::string_view("abc"));
     EXPECT_TRUE(unbound.view().empty());

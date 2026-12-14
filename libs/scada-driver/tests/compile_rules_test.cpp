@@ -15,6 +15,7 @@
 #include "scada/driver/point_rules.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
+#include "scada/driver/tag_value.h"
 #include "scada/driver/zone_table.h"
 #include "scada/tag/types.h"
 #include "test_protocol.h"

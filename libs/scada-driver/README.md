@@ -721,7 +721,11 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
   against scada-drv-modbus (`SCADA_MEMORY_DRIVER_PROCESS=drv-modbus`,
   each channel given a `host` and a port the test holds), at the same
   limits; its one-arena gate makes 15 changes and allows 128 KiB of growth
-  after the first in all (D-268). Under the drivers' deployed allocator
+  after the first in all (D-268). Against scada-drv-test the one-arena
+  gate makes 9 changes and measures the heap held (`arena − keepcost`,
+  from the test-only counted driver on SIGUSR2): changes 3 to 9 at most
+  32 KiB above change 2, VmPeak at most 128 KiB above change 1 (D-261,
+  "#400"). Under the drivers' deployed allocator
   environment the converting tree (30 changes) and the worst tree
   (20 changes, `scada-drv-test-memory-settle-perf-test` and
   `scada-drv-modbus-memory-settle-perf-test`, perf share 1) must settle:

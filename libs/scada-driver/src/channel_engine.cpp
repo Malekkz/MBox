@@ -323,9 +323,7 @@ ChannelEngine::ChannelEngine(const CompiledChannel& channel,
             const CompiledPoint& compiled = device.points[point];
             PointRun& point_run = run.points[point];
             init_point_state(point_run.state, compiled.rules.tag_type,
-                             compiled.rules.tag_type == tag::TagType::STRING
-                                 ? text_rooms_.take()
-                                 : std::span<char>{});
+                             text_rooms_.take_for(compiled.rules.tag_type));
             reset_point_state(point_run.state, compiled.rules.tag_type, now);
             point_run.polled = compiled.poll_group.has_value();
             companions = std::max(companions, compiled.rules.companions.size());
@@ -1550,9 +1548,7 @@ void ChannelEngine::set_up_identity(std::uint32_t device_index,
         for (std::size_t point = 0; point < device.points.size(); ++point) {
             const tag::TagType type = device.points[point].rules.tag_type;
             init_point_state(run.scratch[point], type,
-                             type == tag::TagType::STRING
-                                 ? text_rooms_.take()
-                                 : std::span<char>{});
+                             text_rooms_.take_for(type));
             reset_point_state(run.scratch[point],
                               device.points[point].rules.tag_type, now_ns);
         }
