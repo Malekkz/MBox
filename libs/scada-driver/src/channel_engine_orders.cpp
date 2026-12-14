@@ -83,6 +83,28 @@ Framing framing_for(TransportKind transport) noexcept {
     return Framing::SERIAL;
 }
 
+// The reason of an own close after a write step that left the stream
+// unclean (7.3): a technician reads a silent device and a cut frame as
+// different faults (#403).
+CloseReason write_close_reason(StepEnd end) noexcept {
+    switch (end) {
+        case StepEnd::NO_ANSWER:
+            return CloseReason::WRITE_TIMEOUT;
+        case StepEnd::BROKEN:
+            return CloseReason::BROKEN;
+        case StepEnd::SEND_PARTIAL:
+        case StepEnd::ANSWERED:
+        case StepEnd::SEND_FAILED:
+        case StepEnd::CLOSED:
+        case StepEnd::EXPIRED:
+        case StepEnd::NOT_ENCODED:
+        case StepEnd::RECONNECT:
+        case StepEnd::CLAIM_LOST:
+            break;
+    }
+    return CloseReason::PARTIAL;  // a send cut off mid-frame
+}
+
 }  // namespace
 
 void ChannelEngine::build_writes() noexcept {
@@ -283,9 +305,7 @@ void ChannelEngine::after_write(StepEnd end, bool lost,
             if (lost) {
                 close_own(now_ns, true, CloseReason::TIMEOUTS);
             } else {
-                close_own(now_ns, false,
-                          end == StepEnd::BROKEN ? CloseReason::BROKEN
-                                                 : CloseReason::PARTIAL);
+                close_own(now_ns, false, write_close_reason(end));
             }
             return;
         case StepEnd::ANSWERED:

@@ -49,7 +49,7 @@ constexpr std::uint32_t UNIT_ID_MAX = 255;
 // The most registers of one write (annex A, block planning).
 constexpr std::uint64_t MAX_WRITE_REGISTERS = 123;
 constexpr std::uint32_t TID_MASK = 0xFFFFU;
-// The unit ids of a device on a serial line (annex A): 0 is a broadcast.
+// The unit ids of a device in RTU framing (annex A): 0 is a broadcast.
 constexpr std::uint32_t SERIAL_UNIT_MIN = 1;
 constexpr std::uint32_t SERIAL_UNIT_MAX = 247;
 constexpr unsigned BYTE_BITS = 8;
@@ -106,10 +106,12 @@ SCADA_RT std::optional<FrameKind> frame_kind(driver::Framing framing) noexcept {
 }
 
 // True when a request to `unit_id` can be sent in `framing`: any unit id of
-// annex A, but 1 to 247 on a serial line, where 0 is a broadcast (D-288).
+// annex A on TCP, but 1 to 247 in an RTU frame, on a serial line or through
+// a gateway to one, where 0 is a broadcast (CS A.1, 0.24; D-288).
 SCADA_RT bool sendable_unit(driver::Framing framing,
                             std::uint32_t unit_id) noexcept {
-    if (framing == driver::Framing::SERIAL) {
+    if (framing == driver::Framing::SERIAL ||
+        framing == driver::Framing::SERIAL_OVER_STREAM) {
         return unit_id >= SERIAL_UNIT_MIN && unit_id <= SERIAL_UNIT_MAX;
     }
     return unit_id <= UNIT_ID_MAX;
