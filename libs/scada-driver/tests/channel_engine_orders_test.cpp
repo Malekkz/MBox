@@ -1477,29 +1477,33 @@ TEST(EngineOrders, AnOrderQueuedAcrossAReconnectRunsOnceAfterIt) {
 
 // #402: a list on unit 1 has sent its first write (a write interval of
 // 100 ms holds the rest) when a write on unit 2 times out and the driver
-// closes the connection; an order for unit 3 is queued. Runs the rig of
-// three units and three-step lists through the close and the reconnect;
-// returns whether the scheduler still held the list when it ended.
-std::optional<bool> run_a_list_through_an_own_close(Rig& rig) {
+// closes the connection; an order for unit 3, added with unit 2's, waits
+// behind it in the queue. Runs the rig of three units and three-step lists
+// through the close and the reconnect.
+struct OwnCloseRun {
+    // When the list ended: whether the scheduler still held it, and how
+    // many orders it had queued.
     std::optional<bool> active_at_its_end;
+    std::optional<std::size_t> queued_at_its_end;
+};
+OwnCloseRun run_a_list_through_an_own_close(Rig& rig) {
+    OwnCloseRun run;
     rig.start();
     rig.bus.script_writes(2, {{WriteAnswer::SILENT, 0}});
-    rig.host.on_end = [&rig, &active_at_its_end](const OrderEnd& end) {
+    rig.host.on_end = [&rig, &run](const OrderEnd& end) {
         if (end.ticket == 1) {
-            active_at_its_end = rig.engine.scheduler().order_active(0);
+            run.active_at_its_end = rig.engine.scheduler().order_active(0);
+            run.queued_at_its_end = rig.engine.scheduler().pending_orders();
         }
     };
     rig.engine.add_order(rig.order(1, 0, 0x11));
     if (!rig.run_until_writes(1, 2 * SECOND)) {
-        return std::nullopt;
+        return run;
     }
     rig.engine.add_order(rig.order(2, 1));
-    if (!rig.run_until_writes(2, 2 * SECOND)) {
-        return std::nullopt;
-    }
     rig.engine.add_order(rig.order(3, 2, 0x0777));
     rig.run_until(rig.clock.monotonic_ns() + (5 * SECOND));
-    return active_at_its_end;
+    return run;
 }
 
 // The writes the bus logged to `unit`.
@@ -1526,9 +1530,9 @@ TEST(EngineOrders, AListEndedAtAnOwnCloseIsNoLongerHeldByTheScheduler) {
     // At the close the list ends, and the scheduler holds it no longer,
     // though its own `reconnect` comes only at the next connect.
     Rig rig(3, 3, TransportKind::TCP, 100 * MILLISECOND);
-    const std::optional<bool> active = run_a_list_through_an_own_close(rig);
+    const OwnCloseRun run = run_a_list_through_an_own_close(rig);
     EXPECT_EQ(rig.engine.counts().own_closes, 1U);
-    EXPECT_EQ(active, std::optional<bool>{false});
+    EXPECT_EQ(run.active_at_its_end, std::optional<bool>{false});
     EXPECT_FALSE(rig.engine.scheduler().order_active(0));
 }
 
@@ -1536,7 +1540,9 @@ TEST(EngineOrders, AListEndedAtACloseSendsNoMoreAndAQueuedOrderRunsOnce) {
     // The list's other writes are never sent; the queued order runs exactly
     // once after the reconnect (conformance test 41).
     Rig rig(3, 3, TransportKind::TCP, 100 * MILLISECOND);
-    (void)run_a_list_through_an_own_close(rig);
+    const OwnCloseRun run = run_a_list_through_an_own_close(rig);
+    // Unit 3's order was queued, not started, when the close ended the list.
+    ASSERT_EQ(run.queued_at_its_end, std::optional<std::size_t>{1});
     ASSERT_EQ(rig.host.ends.size(), 3U);
     EXPECT_EQ(end_of(rig, 1).value_or(OrderEnd{}).answer,
               of(SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL));

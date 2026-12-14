@@ -465,7 +465,8 @@ public:
         return orders_.size();
     }
     // Whether `device` has an order in progress: its first step taken and
-    // the order not yet ended. For diagnostics and tests (#402).
+    // the order not yet ended. For diagnostics and tests (#402); not used
+    // for any scheduling decision.
     [[nodiscard]] bool order_active(std::uint32_t device) const noexcept {
         return device < devices_.size() && devices_[device].order_active;
     }
