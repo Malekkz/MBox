@@ -745,6 +745,72 @@ TEST(LinePerf, AnOrderToAFailingUnitOnABusyLine) {
     EXPECT_LE(waits.to_live_ns, 2200 * MILLISECOND);
 }
 
+// When `units` units on one `tcp` connection, each with one point in the
+// 1 s group and the default failure keys, all fall silent at 80 s: the
+// time from then to the connection lost by the run of time-outs (DI 7.3,
+// R-15), by the simulated clock. With `dead_fifth`, every fifth unit never
+// answers, so its requests are failing (6.2 step 3b, D-283) when the
+// others fall silent. -1 when no loss comes within 30 min.
+std::int64_t silent_connection(std::uint8_t units, bool dead_fifth) {
+    std::vector<DeviceSpec> specs;
+    for (std::uint8_t unit = 1; unit <= units; ++unit) {
+        specs.push_back({.name = "d" + std::to_string(unit),
+                         .unit_id = unit,
+                         .points = adjacent(0, 1, NORMAL)});
+    }
+    CompiledChannel channel = make_channel(specs, ReadRules{.max_units = 64});
+    channel.transport = TransportKind::TCP;
+    Line line(std::move(channel), units);
+    for (std::uint8_t unit = 5; dead_fifth && unit <= units; unit += 5) {
+        line.bus.fault(unit, Fault::SILENT);
+    }
+    constexpr std::int64_t SILENCE = 80 * SECOND;
+    for (std::int64_t now = SECOND; now <= 30 * MINUTE; now += SECOND) {
+        if (now == SILENCE) {
+            EXPECT_EQ(line.engine.counts().losses, 0U);
+            for (std::uint8_t unit = 1; unit <= units; ++unit) {
+                line.bus.fault(unit, Fault::SILENT);
+            }
+        }
+        (void)run_engine(line.engine, line.clock, now);
+        if (line.engine.counts().losses > 0) {
+            return line.clock.monotonic_ns() - SILENCE;
+        }
+    }
+    return -1;
+}
+
+TEST(LinePerf, SilentUnitsOnOneConnectionLoseItAfterTheirRetries) {
+    // #382: the run of time-outs (DI 7.3, R-15) counts a request once it
+    // has timed out after its retries, and a retry waits its turn behind
+    // the other due polls (D-138, Q1). So the attempts to silent units go
+    // round the line (1 + `retries`) times before the run spans every
+    // eligible unit: the loss comes after about (1 + retries) x E x
+    // timeout, up to (1 + 1/R) times that while failing requests share
+    // the line (6.2 step 3b). Measured with the defaults (retries 2,
+    // timeout 1 s, R = 4): 162 s for 50 units, 324 s for 100, 301 s for
+    // 100 with every fifth already dead (399 s before D-283). The bounds
+    // pin today's rule: a loss after one round of attempts, or later than
+    // the formula allows, fails here.
+    constexpr std::int64_t ROUNDS = 3;  // 1 + retries
+    const std::int64_t fifty = silent_connection(50, false);
+    const std::int64_t hundred = silent_connection(100, false);
+    const std::int64_t mixed = silent_connection(100, true);
+    std::cout << std::format(
+        "units on one tcp connection, all silent: the connection lost after "
+        "{:.0f} s (50 units), {:.0f} s (100 units), {:.0f} s (100 units, 20 "
+        "of them failing already)\n",
+        seconds(fifty), seconds(hundred), seconds(mixed));
+    EXPECT_GE(fifty, ROUNDS * 50 * SECOND);
+    EXPECT_LE(fifty, ROUNDS * 50 * SECOND * 115 / 100);
+    EXPECT_GE(hundred, ROUNDS * 100 * SECOND);
+    EXPECT_LE(hundred, ROUNDS * 100 * SECOND * 115 / 100);
+    // The 80 answering units go round three times; the 20 failing ones
+    // add at most their share, 1/R of the line (6.2 step 3b).
+    EXPECT_GE(mixed, ROUNDS * 80 * SECOND);
+    EXPECT_LE(mixed, ROUNDS * 100 * SECOND * 125 / 100);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace
