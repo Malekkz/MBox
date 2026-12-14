@@ -389,19 +389,16 @@ if(SCADA_SANITIZER STREQUAL "")
     set(gate_test "scada-drv-modbus-memory-perf-test.${gate}")
     add_test(NAME ${gate_test}
       COMMAND scada-driver-compile-memory-perf-test --gtest_filter=${gate})
+    # Fails, too, if its name matches no case (#426).
     set_tests_properties(${gate_test} PROPERTIES
       LABELS perf
       TIMEOUT 600
+      FAIL_REGULAR_EXPRESSION "${SCADA_NO_TEST_RUN}"
       RESOURCE_LOCK scada-check-user
       ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};SCADA_TAGD_COMMAND=${memory_tagd_command};SCADA_MEMORY_DRIVER_PROCESS=drv-modbus;SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-modbus>;SCADA_DRV_TEST_COUNTED_COMMAND=$<TARGET_FILE:scada-drv-modbus-counted>")
   endforeach()
   add_dependencies(scada-driver-compile-memory-perf-test scada-drv-modbus
     scada-drv-modbus-counted)
-  # Each of those runs one case by its name: a renamed case would leave it
-  # running nothing (#426).
-  scada_check_gtest_names(scada-drv-modbus-memory-perf-test.names
-    TARGET scada-driver-compile-memory-perf-test
-    NAMES ${modbus_memory_gates})
   # Registered by hand, so each needs its perf share (D-270): share 2, which
   # builds the memory test already, with the drivers they run.
   list(TRANSFORM modbus_memory_gates PREPEND "scada-drv-modbus-memory-perf-test."
@@ -422,6 +419,7 @@ if(SCADA_SANITIZER STREQUAL "")
     scada-drv-modbus-memory-settle-perf-test PROPERTIES
     LABELS perf
     TIMEOUT 600
+    FAIL_REGULAR_EXPRESSION "${SCADA_NO_TEST_RUN}"
     RESOURCE_LOCK scada-check-user)
   set_tests_properties(scada-drv-test-memory-settle-perf-test PROPERTIES
     ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};SCADA_TAGD_COMMAND=${memory_tagd_command};SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-test>;SCADA_DRV_TEST_COUNTED_COMMAND=$<TARGET_FILE:scada-drv-test-counted>")
