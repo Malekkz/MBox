@@ -1,9 +1,11 @@
 # libscada-modbus-sim
 
-The Modbus TCP simulator of the driver interface contract, section 14
-(issue #105, decision D-243): a separate process that serves simulated
-devices over real TCP sockets on the loopback address, driven by the test
-through a control socket, never by the driver under test. The executable is
+The Modbus simulator of the driver interface contract, section 14 (issues
+#105 and #106, decisions D-243 and D-288): a separate process that serves
+simulated devices in Modbus TCP over real TCP sockets on the loopback
+address, and in Modbus RTU over a pseudo-terminal or TCP (`rtu_over_tcp`),
+driven by the test through a control socket, never by the driver under
+test. The executable is
 `scada-modbus-sim` (`services/scada-modbus-sim`); this library holds all of
 it. It is a test tool, never part of the product image.
 
@@ -16,30 +18,54 @@ it. It is a test tool, never part of the product image.
 | The command line and the executable's life | `scada/modbus_sim/options.h` |
 
 The frame code is written apart from the driver's (`libscada-drv-modbus`),
-so that a mistake in one is not mirrored in the other.
+so that a mistake in one is not mirrored in the other: the RTU CRC here is
+computed bit by bit, the driver's from a table.
 
 ## Running it
 
 ```
-scada-modbus-sim --listen gw --listen meter:1502 --control /tmp/sim.sock \
-    --map devices.txt
+scada-modbus-sim --listen gw --listen meter:1502 --listen-rtu gwr \
+    --pty bus --control /tmp/sim.sock --map devices.txt
 ```
 
-Each `--listen NAME[:PORT]` opens a listener on 127.0.0.1 (no port or 0:
-any free port). It prints, one line each, with the `CLOCK_MONOTONIC` time in
-nanoseconds where an event has one:
+Each `--listen NAME[:PORT]` opens a Modbus TCP listener on 127.0.0.1 (no
+port or 0: any free port), each `--listen-rtu NAME[:PORT]` one in RTU
+framing (`rtu_over_tcp`), and each `--pty NAME` a pseudo-terminal in RTU
+framing. At least one is needed. Names are shared: a name is used once
+across all three. It prints, one line each, with the `CLOCK_MONOTONIC` time
+in nanoseconds where an event has one:
 
 | Line | When |
 | --- | --- |
 | `listening NAME PORT` | a listener is open |
+| `pty NAME PATH` | a pseudo-terminal is open; PATH is the end a driver opens |
 | `control PATH` | the control socket is open |
 | `ready` | the map is applied; requests are served |
 | `accepted NAME CLIENT` | a connection is taken; CLIENT counts from 1 |
 | `refused NAME` | a connection past `max_connections` is closed at once |
-| `request TIME NAME CLIENT UNIT FUNCTION ADDRESS QUANTITY TID` | a whole request was read |
-| `answer TIME NAME CLIENT BYTES` | an answer was written |
+| `request TIME NAME CLIENT UNIT FUNCTION ADDRESS QUANTITY TID` | a whole request was read; TIME is when its first byte was read; TID is 0 on RTU |
+| `answer TIME NAME CLIENT BYTES` | an answer was written; TIME is just before its first byte was |
+| `discarded TIME NAME CLIENT BYTES` | RTU: bytes that are no frame (a wrong CRC) were dropped, unanswered |
+| `hangup TIME NAME`, `opened TIME NAME` | a pty's other end was closed (the master is kept open), and is open again |
 | `closed TIME NAME CLIENT WHY` | `peer`, `fault`, `broken`, `idle`, `command` or `error` |
 | `stopped NAME`, `reading NAME` | a stop of reading begins, and ends |
+
+From an answer's time to the next request's, a test measures the gap on
+the line plus the simulator's own read and write times: assert lower bounds
+only (D-288).
+
+A pty is served as one connection with its own CLIENT number. Its master is
+non-blocking, closed on exec and never the simulator's controlling terminal.
+When the driver closes its end, the master is kept open and the path stays
+the same for the driver's reopen. A pty takes `listener L silent`,
+`answer` and `stop_reading`; `refuse`, `accept`, `close`, `idle_close` and
+`max_connections` are refused, and a `close` fault answers nothing.
+
+On RTU a frame is split by its length and CRC, as a driver splits its
+answers: a read and a write of functions 5 and 6 are 8 bytes, a write of 15
+or 16 is 9 bytes and its byte count, another function the shortest run that
+ends in its CRC (answered "illegal function"). A unit 0 request is a
+broadcast: reported, never answered.
 
 SIGTERM, SIGINT or SIGHUP end it with status 0; it exits 1 when it cannot
 serve and 2 for a usage error or a map line that is not carried out.
@@ -76,9 +102,11 @@ replaced; a socket in use, or any other file at the path, is refused
 | `listener L max_connections N` | A connection past N open ones is closed at once (5) |
 
 Fault kinds: `delay MS` (answer late), `silent`, `exception CODE`,
-`broken` (protocol id 1), `short` (a read's answer one data byte short,
-its byte count and length lowered to match), `other_tid`, `other_unit`,
-`oversize` (300 bytes that claim the longest length), `close`,
+`broken` (TCP: protocol id 1; RTU: both CRC bytes inverted), `short` (a
+read's answer one data byte short, its byte count and length lowered to
+match), `other_tid` (no effect on RTU, which has no transaction id),
+`other_unit`, `oversize` (300 bytes: TCP, claiming the longest length;
+RTU, the unit id, the function and a byte count of 255), `close`,
 `max_quantity N` (a read of more than N units: 03), `min_interval MS` (a
 request within MS ms of the device's last: busy, 06). For writes (item 8):
 `ignore` (answered as done, nothing applied), `clamp LOW HIGH` (each
@@ -88,7 +116,9 @@ late are `exception CODE`, `min_interval` or `exception 6`, `silent` and
 `delay` with `function`, and a list applied in part is a fault with
 `after N`. `short` on a write takes the last byte off its echo;
 `echo_address` and `echo_value` apply the write and echo its address, or
-its value (5, 6) or quantity (15, 16), plus one (D-285).
+its value (5, 6) or quantity (15, 16), plus one (D-285). In any framing
+(D-288): `noise BYTES` (that many 0x00 bytes just before the answer) and
+`split BYTES MS` (the answer written BYTES at a time, MS ms apart).
 
 A second master (item 9) is any other connection to the same listener, or
 the test's own `set`. Every request is reported in order with its time
@@ -103,10 +133,11 @@ than 0xFF00 or 0x0000, is 03.
 ## How to test it
 
 ```
-cmake --build --preset dev --target scada-modbus-sim-unit-test scada-modbus-sim-process-test request_fuzz scada-modbus-sim
+cmake --build --preset dev --target scada-modbus-sim-unit-test scada-modbus-sim-process-test request_fuzz rtu_request_fuzz scada-modbus-sim
 ctest --preset dev -R 'scada-modbus-sim|request_fuzz'
 ```
 
-`scada-modbus-sim-process-test` runs the executable over real sockets.
-`request_fuzz` fuzzes the request and command parsers in the `fuzz` build
-and replays its corpus elsewhere.
+`scada-modbus-sim-process-test` runs the executable over real sockets and
+a real pseudo-terminal. `request_fuzz` fuzzes the TCP request and command
+parsers, `rtu_request_fuzz` the RTU request parse, in the `fuzz` build; both
+replay their corpus elsewhere.

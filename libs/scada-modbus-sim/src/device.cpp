@@ -16,6 +16,8 @@ namespace {
 
 constexpr std::size_t OVERSIZE_BYTES = 300;
 constexpr std::uint8_t OVERSIZE_LENGTH = 254;
+// RTU: a byte count past any answer's (D-288).
+constexpr std::uint8_t OVERSIZE_COUNT = 255;
 constexpr std::uint16_t VALUE_MASK = 0xFFFFU;
 // The low bytes of the header's protocol id and length.
 constexpr std::size_t PROTOCOL_LOW = 3;
@@ -35,6 +37,13 @@ void shorten(std::vector<std::byte>& frame) {
         std::to_integer<unsigned>(frame[BYTE_COUNT_AT]) - 1U);
     frame[LENGTH_LOW] = static_cast<std::byte>(
         std::to_integer<unsigned>(frame[LENGTH_LOW]) - 1U);
+}
+
+// A reply that writes no frame.
+Reply nothing(Reply::Kind kind) {
+    Reply reply;
+    reply.kind = kind;
+    return reply;
 }
 
 bool bit_table(Table table) noexcept {
@@ -238,11 +247,20 @@ Reply Device::answer(const Request& request, const Fault* fault,
             case Fault::Kind::BROKEN:
                 append_exception(reply.frame, request, SERVER_BUSY);
                 reply.frame[PROTOCOL_LOW] = std::byte{1};  // protocol id 1
+                reply.mark = Reply::Mark::BROKEN;
                 return reply;
             case Fault::Kind::OVERSIZE:
                 reply.frame.assign(OVERSIZE_BYTES, std::byte{0});
                 reply.frame[LENGTH_LOW] = std::byte{OVERSIZE_LENGTH};
+                reply.mark = Reply::Mark::OVERSIZE;
                 return reply;
+            case Fault::Kind::NOISE:
+                reply.noise = fault->value;
+                break;
+            case Fault::Kind::SPLIT:
+                reply.piece = fault->piece;
+                reply.piece_gap_ms = fault->value;
+                break;
             case Fault::Kind::OTHER_TID:
                 ++echoed.transaction_id;
                 break;
@@ -297,11 +315,20 @@ Reply Device::answer_write(const Request& request, const Fault* fault,
             case Fault::Kind::BROKEN:
                 append_exception(reply.frame, request, SERVER_BUSY);
                 reply.frame[PROTOCOL_LOW] = std::byte{1};  // protocol id 1
+                reply.mark = Reply::Mark::BROKEN;
                 return reply;
             case Fault::Kind::OVERSIZE:
                 reply.frame.assign(OVERSIZE_BYTES, std::byte{0});
                 reply.frame[LENGTH_LOW] = std::byte{OVERSIZE_LENGTH};
+                reply.mark = Reply::Mark::OVERSIZE;
                 return reply;
+            case Fault::Kind::NOISE:
+                reply.noise = fault->value;
+                break;
+            case Fault::Kind::SPLIT:
+                reply.piece = fault->piece;
+                reply.piece_gap_ms = fault->value;
+                break;
             case Fault::Kind::OTHER_TID:
                 ++echoed.transaction_id;
                 break;
@@ -389,26 +416,46 @@ Reply Device::reply(const Request& request, std::uint64_t client,
                     std::int64_t now_ms) {
     apply_due(now_ms);
     if (now_ms < silent_until_ms_) {
-        return Reply{.kind = Reply::Kind::SILENT, .delay_ms = 0, .frame = {}};
+        return nothing(Reply::Kind::SILENT);
     }
     const std::optional<Fault> fault = take_fault(request, now_ms);
     last_request_ms_ = now_ms;
     if (fault && fault->kind == Fault::Kind::SILENT) {
-        return Reply{.kind = Reply::Kind::SILENT, .delay_ms = 0, .frame = {}};
+        return nothing(Reply::Kind::SILENT);
     }
     if (fault && fault->kind == Fault::Kind::CLOSE) {
-        return Reply{.kind = Reply::Kind::CLOSE, .delay_ms = 0, .frame = {}};
+        return nothing(Reply::Kind::CLOSE);
     }
     return answer(request, fault ? &*fault : nullptr, client, now_ms);
 }
 
 Reply Device::unsupported(const Request& request, std::int64_t now_ms) const {
     if (now_ms < silent_until_ms_) {
-        return Reply{.kind = Reply::Kind::SILENT, .delay_ms = 0, .frame = {}};
+        return nothing(Reply::Kind::SILENT);
     }
     Reply reply;
     append_exception(reply.frame, request, ILLEGAL_FUNCTION);
     return reply;
+}
+
+std::vector<std::byte> wire_bytes(const Reply& reply, const Request& request,
+                                  Framing framing) {
+    std::vector<std::byte> out(reply.noise, std::byte{0});
+    if (framing == Framing::TCP) {
+        out.insert(out.end(), reply.frame.begin(), reply.frame.end());
+        return out;
+    }
+    if (reply.mark == Reply::Mark::OVERSIZE) {
+        out.push_back(std::byte{request.unit_id});
+        out.push_back(std::byte{request.function});
+        out.push_back(std::byte{OVERSIZE_COUNT});
+        out.resize(reply.noise + OVERSIZE_BYTES, std::byte{0});
+        return out;
+    }
+    const std::vector<std::byte> frame =
+        to_rtu(reply.frame, reply.mark == Reply::Mark::BROKEN);
+    out.insert(out.end(), frame.begin(), frame.end());
+    return out;
 }
 
 }  // namespace scada::modbus_sim
