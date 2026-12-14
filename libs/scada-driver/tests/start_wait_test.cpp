@@ -98,37 +98,38 @@ TEST(StartWait, OnlyOutOfMemoryAtAReloadPasses) {
 // another `config_id`, or one that cannot be held otherwise, refuses the
 // reload.
 TEST(StartWait, AHoldThatFailsPassesForTheStoreMemoryOrAnIoError) {
-    const Status fine{};
+    const Status store_opened{};
+    const Status file_held{};
     const Status store_down{StatusCode::UNAVAILABLE, "store"};
     const Status no_memory{StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
     const Status unreadable{StatusCode::IO_ERROR, "file"};
     const Status not_regular{StatusCode::DATA_CORRUPT, "not a regular file"};
 
-    const HoldVerdict held = hold_verdict(fine, fine, true);
+    const HoldVerdict held = hold_verdict(store_opened, file_held, true);
     EXPECT_TRUE(held.held);
     EXPECT_TRUE(held.reason.empty());
 
-    const HoldVerdict store = hold_verdict(store_down, fine, true);
+    const HoldVerdict store = hold_verdict(store_down, file_held, true);
     EXPECT_FALSE(store.held);
     EXPECT_TRUE(store.passes);
     EXPECT_EQ(store.reason, "the store cannot be opened");
 
-    const HoldVerdict memory = hold_verdict(fine, no_memory, false);
+    const HoldVerdict memory = hold_verdict(store_opened, no_memory, false);
     EXPECT_FALSE(memory.held);
     EXPECT_TRUE(memory.passes);
     EXPECT_EQ(memory.reason, "out of memory");
 
-    const HoldVerdict file = hold_verdict(fine, unreadable, false);
+    const HoldVerdict file = hold_verdict(store_opened, unreadable, false);
     EXPECT_FALSE(file.held);
     EXPECT_TRUE(file.passes);
     EXPECT_EQ(file.reason,
               "the running configuration's file cannot be read now");
 
-    const HoldVerdict damaged = hold_verdict(fine, not_regular, false);
+    const HoldVerdict damaged = hold_verdict(store_opened, not_regular, false);
     EXPECT_FALSE(damaged.held);
     EXPECT_FALSE(damaged.passes);
 
-    const HoldVerdict other = hold_verdict(fine, fine, false);
+    const HoldVerdict other = hold_verdict(store_opened, file_held, false);
     EXPECT_FALSE(other.held);
     EXPECT_FALSE(other.passes);
     EXPECT_EQ(other.reason,

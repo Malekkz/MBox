@@ -233,7 +233,7 @@ int scada::driver::test::drv_test_run(int argc, char** argv,
             times.has_value()) {
             plan_left = std::make_shared<std::atomic<std::uint32_t>>(*times);
         }
-        driver::test::TestProtocol& protocol =
+        const driver::test::TestProtocol& protocol =
             plain.emplace(options->unwritable_shapes,
                           driver::test::AllocationFaults{
                               .configure_unit = options->fail_configure_unit,
