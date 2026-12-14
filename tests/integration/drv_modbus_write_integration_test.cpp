@@ -475,10 +475,11 @@ TEST_F(ModbusWrites, AWriteThatTimesOutIsResetAnsweredNoResponseAndNotResent) {
     // frame", as for a write cut off mid-frame.
     EXPECT_TRUE(closed_for("partial frame"));
     EXPECT_TRUE(sim_says([](std::string_view out) {
+        // Unit 2's re-read can come a poll after unit 1's (#421).
         return closes_for(std::string(out), "error") == 1U &&
-               read_again_on_a_second_connection(out, 1);
+               read_again_on_a_second_connection(out, 1) &&
+               read_again_on_a_second_connection(out, 2);
     })) << sim_out();
-    EXPECT_TRUE(read_again_on_a_second_connection(sim_out(), 2));
     EXPECT_TRUE(holds_int("sys.dev.d2.state", RUNNING));
     EXPECT_TRUE(holds_int("sys.dev.d2.errors", 0));
     EXPECT_TRUE(holds_int("sys.dev.d2.timeouts", 0));
