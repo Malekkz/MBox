@@ -189,6 +189,10 @@ public:
     [[nodiscard]] int last_errno() const noexcept { return errno_; }
     // True when the last connect set the port's low-latency mode.
     [[nodiscard]] bool low_latency() const noexcept { return low_latency_; }
+    // The port and the character format the transport opens with.
+    [[nodiscard]] const SerialSettings& settings() const noexcept {
+        return settings_;
+    }
 
 private:
     IoStatus fail_connect(ConnectError error, int number) noexcept;

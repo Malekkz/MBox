@@ -10,12 +10,14 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <initializer_list>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::drv_modbus::test {
@@ -96,9 +98,7 @@ TEST(Process, HelpNeedsNoStore) {
     EXPECT_NE(usage().find("--store DIR"), std::string_view::npos);
 }
 
-// A `tcp` and an `rtu_over_tcp` channel get a TCP connection; an `rtu`
-// one, which the compile disables until #106's slice r-3c, gets none
-// (D-244).
+// A `tcp` and an `rtu_over_tcp` channel get a TCP connection.
 TEST(Process, TcpAndRtuOverTcpChannelsGetATcpTransport) {
     const driver::SystemClock clock;
     constexpr std::string_view POINT =
@@ -113,10 +113,33 @@ TEST(Process, TcpAndRtuOverTcpChannelsGetATcpTransport) {
         EXPECT_NE(dynamic_cast<driver::TcpTransport*>(made.get()), nullptr)
             << keys;
     }
-    const Compiled serial = compile_ok(
-        one_device(POINT, {}, "type: rtu, device: /dev/serial/by-id/x"));
-    ASSERT_FALSE(serial.config.channels.empty());
-    EXPECT_EQ(make_transport(serial.config.channels.front(), clock), nullptr);
+}
+
+// An `rtu` channel's port is opened with its path and its character
+// format: each parity, and the rate and stop bits given.
+TEST(Process, ASerialChannelGetsItsPortWithItsFormat) {
+    const driver::SystemClock clock;
+    constexpr std::string_view POINT =
+        "        - { name: p, address: { table: holding, register: 1 } }\n";
+    const std::array<std::pair<std::string_view, driver::Parity>, 3> parities{
+        {{"none", driver::Parity::NONE},
+         {"even", driver::Parity::EVEN},
+         {"odd", driver::Parity::ODD}}};
+    for (const auto& [word, parity] : parities) {
+        const std::string keys =
+            "type: rtu, device: /dev/serial/by-id/x, baud: 9600, parity: " +
+            std::string(word) + ", stop_bits: 2";
+        const Compiled serial = compile_ok(one_device(POINT, {}, keys));
+        ASSERT_FALSE(serial.config.channels.empty()) << keys;
+        const std::unique_ptr<driver::Transport> made =
+            make_transport(serial.config.channels.front(), clock);
+        const auto* port = dynamic_cast<driver::SerialTransport*>(made.get());
+        ASSERT_NE(port, nullptr) << keys;
+        EXPECT_EQ(port->settings().device, "/dev/serial/by-id/x");
+        EXPECT_EQ(port->settings().baud, 9600U);
+        EXPECT_EQ(port->settings().parity, parity) << word;
+        EXPECT_EQ(port->settings().stop_bits, 2U);
+    }
 }
 
 }  // namespace

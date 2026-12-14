@@ -72,34 +72,13 @@ TEST(Configure, ARtuChannelHasItsPortAndCharacterFormat) {
     EXPECT_EQ(keys.parity, LineParity::NONE);
 }
 
-// Until #106's slice r-3c, an `rtu` channel is bound but not run: the
-// compile disables it with the protocol's reason, which the driver logs at
-// each start; `tcp` and `rtu_over_tcp` channels run (D-244).
-// The channel of `keys` compiled, disabled with a reason naming #106, its
-// device and point bound.
-::testing::AssertionResult not_run_until_106(std::string_view keys) {
-    const Compiled compiled = compile_ok(
-        one_device(point("p", "table: holding, register: 1"), {}, keys));
-    if (compiled.config.channels.empty()) {
-        return ::testing::AssertionFailure() << "no channel";
-    }
-    const driver::CompiledChannel& channel = compiled.config.channels.front();
-    if (channel.enabled || channel.not_run.find("#106") == std::string::npos) {
-        return ::testing::AssertionFailure() << "enabled " << channel.enabled
-                                             << ", reason " << channel.not_run;
-    }
-    if (channel.devices.size() != 1 ||
-        channel.devices.front().points.size() != 1) {
-        return ::testing::AssertionFailure() << "the device is not bound";
-    }
-    return ::testing::AssertionSuccess();
-}
-
-TEST(Configure, ASerialRtuChannelIsNotRunUntilIssue106) {
-    EXPECT_TRUE(not_run_until_106("type: rtu, device: /dev/serial/by-id/x"));
+// Every framing runs (#106, slice r-3c): no channel is disabled with a
+// protocol's reason (D-244), an `rtu` one included.
+TEST(Configure, EveryChannelTypeRuns) {
     for (const std::string_view keys :
          {"type: tcp, host: 192.0.2.1",
-          "type: rtu_over_tcp, host: 192.0.2.7, port: 4001"}) {
+          "type: rtu_over_tcp, host: 192.0.2.7, port: 4001",
+          "type: rtu, device: /dev/serial/by-id/x"}) {
         const Compiled runs = compile_ok(
             one_device(point("p", "table: holding, register: 1"), {}, keys));
         ASSERT_FALSE(runs.config.channels.empty()) << keys;

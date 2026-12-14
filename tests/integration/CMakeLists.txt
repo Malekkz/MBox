@@ -414,7 +414,8 @@ scada_add_test(scada-drv-modbus-process-integration-test KIND integration
   # (libs/scada-drv-modbus/conformance.md) run apart from the process tests.
   SUITES ModbusProcess ModbusConformance ModbusScheduling ModbusWrites
     ModbusCommands OfFiveAndTwenty/ModbusGateway ModbusRtuOverTcp
-    ModbusRtuOverTcpWrites ModbusRtuOverTcpCommands)
+    ModbusRtuOverTcpWrites ModbusRtuOverTcpCommands ModbusRtu ModbusRtuWrites
+    ModbusRtuCommands)
 add_dependencies(scada-drv-modbus-process-integration-test
   scada-tagd scada-drv-modbus scada-modbus-sim)
 target_include_directories(scada-drv-modbus-process-integration-test PRIVATE

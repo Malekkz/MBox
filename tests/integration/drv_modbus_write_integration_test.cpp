@@ -1547,5 +1547,50 @@ TEST_F(ModbusRtuOverTcpCommands,
     writes_a_coil_with_function_15();
 }
 
+// --- rtu on a serial line (#106, slice r-3c) ------------------------------
+
+class ModbusRtuWrites : public ModbusWrites {
+protected:
+    ModbusRtuWrites() { use_rtu(); }
+};
+
+// DI 7.3 and 8.9 on the line: d1's write is never answered. The DIRECT is
+// TIMEOUT NO_RESPONSE, d1 is read again on the same port (a line has no
+// connection to reset), and the write was sent once.
+TEST_F(ModbusRtuWrites, AWriteTimeOutIsNoResponseAndIsNotResent) {
+    ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
+    ASSERT_EQ(sim("fault gw 1 silent function 6 times 1"), "ok");
+    EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
+    EXPECT_TRUE(reads("d1.p", SIM_VALUE));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+}
+
+// Acceptance item 2 for a write on the line: a wrong CRC on its answer is
+// TIMEOUT NO_RESPONSE, and the write is never sent again.
+TEST_F(ModbusRtuWrites, ABadCrcOnAWriteAnswerIsNoResponseAndNotResent) {
+    ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
+    ASSERT_EQ(sim("fault gw 1 broken function 6"), "ok");
+    EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+}
+
+class ModbusRtuCommands : public ModbusCommands {
+protected:
+    ModbusRtuCommands() { use_rtu(); }
+};
+
+// The round trip of each write function on the line: functions 5 and 16
+// here, 15 below, and 6 in each test of ModbusRtuWrites.
+TEST_F(ModbusRtuCommands, EachWriteFunctionIsWrittenOnTheWire) {
+    writes_each_function();
+}
+
+TEST_F(ModbusRtuCommands,
+       ACoilOfADeviceWithoutFunction5IsWrittenWithFunction15) {
+    writes_a_coil_with_function_15();
+}
+
 }  // namespace
 }  // namespace scada::test::driver_it
