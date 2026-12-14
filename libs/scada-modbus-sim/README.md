@@ -117,7 +117,9 @@ late are `exception CODE`, `min_interval` or `exception 6`, `silent` and
 `after N`. `short` on a write takes the last byte off its echo;
 `echo_address` and `echo_value` apply the write and echo its address, or
 its value (5, 6) or quantity (15, 16), plus one (D-285). In any framing
-(D-288): `noise BYTES` (that many 0x00 bytes just before the answer) and
+(D-288): `noise BYTES [VALUE]` (that many bytes of VALUE, 0x00 by default,
+just before the answer; a unit id as VALUE gives "requested unit, wrong
+function" on the line) and
 `split BYTES MS` (the answer written BYTES at a time, MS ms apart).
 
 A second master (item 9) is any other connection to the same listener, or

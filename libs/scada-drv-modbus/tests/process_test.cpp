@@ -96,27 +96,27 @@ TEST(Process, HelpNeedsNoStore) {
     EXPECT_NE(usage().find("--store DIR"), std::string_view::npos);
 }
 
-// A `tcp` channel gets a TCP connection; an `rtu` or `rtu_over_tcp` one,
-// which the compile disables until #106, gets none (D-244).
-TEST(Process, OnlyATcpChannelGetsATransport) {
+// A `tcp` and an `rtu_over_tcp` channel get a TCP connection; an `rtu`
+// one, which the compile disables until #106's slice r-3c, gets none
+// (D-244).
+TEST(Process, TcpAndRtuOverTcpChannelsGetATcpTransport) {
     const driver::SystemClock clock;
-    const Compiled tcp = compile_ok(one_device(
-        "        - { name: p, address: { table: holding, register: 1 } }\n", {},
-        "type: tcp, host: 127.0.0.1, port: 1502"));
-    ASSERT_FALSE(tcp.config.channels.empty());
-    const std::unique_ptr<driver::Transport> made =
-        make_transport(tcp.config.channels.front(), clock);
-    EXPECT_NE(dynamic_cast<driver::TcpTransport*>(made.get()), nullptr);
+    constexpr std::string_view POINT =
+        "        - { name: p, address: { table: holding, register: 1 } }\n";
     for (const std::string_view keys :
-         {"type: rtu, device: /dev/serial/by-id/x",
+         {"type: tcp, host: 127.0.0.1, port: 1502",
           "type: rtu_over_tcp, host: 127.0.0.1, port: 4001"}) {
-        const Compiled other = compile_ok(one_device(
-            "        - { name: p, address: { table: holding, register: 1 } }\n",
-            {}, keys));
-        ASSERT_FALSE(other.config.channels.empty());
-        EXPECT_EQ(make_transport(other.config.channels.front(), clock), nullptr)
+        const Compiled runs = compile_ok(one_device(POINT, {}, keys));
+        ASSERT_FALSE(runs.config.channels.empty()) << keys;
+        const std::unique_ptr<driver::Transport> made =
+            make_transport(runs.config.channels.front(), clock);
+        EXPECT_NE(dynamic_cast<driver::TcpTransport*>(made.get()), nullptr)
             << keys;
     }
+    const Compiled serial = compile_ok(
+        one_device(POINT, {}, "type: rtu, device: /dev/serial/by-id/x"));
+    ASSERT_FALSE(serial.config.channels.empty());
+    EXPECT_EQ(make_transport(serial.config.channels.front(), clock), nullptr);
 }
 
 }  // namespace

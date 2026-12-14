@@ -84,7 +84,8 @@ struct Fault {
         ECHO_VALUE,
         // Delivery (D-288), any framing; the answer itself is the normal
         // one:
-        NOISE,  // `value` bytes of 0x00 written just before the answer
+        NOISE,  // `value` bytes of `noise_byte` written just before the
+                // answer
         SPLIT,  // the answer written `piece` bytes at a time, `value` ms
                 // apart
     };
@@ -92,6 +93,10 @@ struct Fault {
     std::uint32_t value = 0;
     std::uint32_t low = 0;    // CLAMP: the least value kept
     std::uint32_t piece = 0;  // SPLIT: the bytes of each write
+    // NOISE: the byte written, 0x00 unless the command gives one (#106,
+    // r-3b): a unit id's, so that the line reads "requested unit, wrong
+    // function".
+    std::uint8_t noise_byte = 0;
     // Only for this function (0: any) and these addresses (a request that
     // reads any of them).
     std::uint8_t function = 0;
@@ -115,7 +120,8 @@ struct Reply {
     std::uint32_t delay_ms = 0;
     std::vector<std::byte> frame;  // in Modbus TCP framing
     Mark mark = Mark::NONE;
-    std::uint32_t noise = 0;         // bytes of 0x00 before the answer
+    std::uint32_t noise = 0;  // bytes of `noise_byte` before it
+    std::uint8_t noise_byte = 0;
     std::uint32_t piece = 0;         // bytes per write; 0: all at once
     std::uint32_t piece_gap_ms = 0;  // between two pieces
 };

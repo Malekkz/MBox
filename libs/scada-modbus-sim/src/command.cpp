@@ -403,6 +403,14 @@ private:
             command.fault.value = *value;
             ++index;
         }
+        // noise BYTES VALUE: the byte written, when a number follows.
+        if (kind->kind == Fault::Kind::NOISE && has(index)) {
+            if (const std::optional<std::uint32_t> byte =
+                    number(words_[index], MAX_CODE)) {
+                command.fault.noise_byte = static_cast<std::uint8_t>(*byte);
+                ++index;
+            }
+        }
         if (const std::optional<std::string> why =
                 out_of_range(command.fault)) {
             return error(*why);
