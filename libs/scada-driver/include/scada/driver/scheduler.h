@@ -464,6 +464,11 @@ public:
     [[nodiscard]] std::size_t pending_orders() const noexcept {
         return orders_.size();
     }
+    // Whether `device` has an order in progress: its first step taken and
+    // the order not yet ended. For diagnostics and tests (#402).
+    [[nodiscard]] bool order_active(std::uint32_t device) const noexcept {
+        return device < devices_.size() && devices_[device].order_active;
+    }
 
 private:
     static constexpr std::uint32_t NOBODY =
