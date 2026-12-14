@@ -539,12 +539,14 @@ TEST(EventLog, EveryCloseReasonHasItsText) {
     EXPECT_EQ(close_reason_text(CloseReason::TIMEOUTS), "time-outs");
     EXPECT_EQ(close_reason_text(CloseReason::NOT_RESUMED), "not resumed");
     EXPECT_EQ(close_reason_text(CloseReason::PARTIAL), "partial frame");
+    EXPECT_EQ(close_reason_text(CloseReason::WRITE_TIMEOUT), "write time-out");
     EXPECT_EQ(close_reason_text(CloseReason::BROKEN), "broken answer");
     EXPECT_EQ(close_reason_text(CloseReason::SIDE_EFFECT), "side-effect read");
     EXPECT_EQ(close_reason_text(CloseReason::REFUSED), "refused");
     EXPECT_EQ(close_reason_text(CloseReason::TIMED_OUT), "timed out");
     EXPECT_EQ(close_reason_text(CloseReason::UNREACHABLE), "unreachable");
     EXPECT_EQ(close_reason_text(CloseReason::OPEN_FAILED), "open failed");
+    EXPECT_EQ(close_reason_text(CloseReason::RECONFIGURED), "reconfigured");
 }
 
 TEST(EventLog, AnEventOfNoDeviceOrNoQueueIsIgnored) {
