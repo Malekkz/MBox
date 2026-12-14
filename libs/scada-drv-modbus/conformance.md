@@ -12,6 +12,8 @@ against DI 15 and the sources with the framework's checker
 (`libs/scada-driver/tests/conformance_index_check.cmake`): it fails on a
 test of DI 15 without a row, a row for a test DI 15 does not have, two rows
 for one test, an unknown status, or a named test that does not exist.
+A value-parameterised test is named `Suite.Name` or `Prefix/Suite.Name/*`,
+as in the framework's index (#387).
 
 Status, as in the framework's index:
 

@@ -17,12 +17,19 @@
 #   phase (`phase <number>`),
 # - a test the row names is no GoogleTest test (TEST, TEST_F or TEST_P in a
 #   .cpp file), or a `fuzz:<name>` is no fuzz target
-#   (scada_add_fuzz_target in a CMakeLists.txt).
+#   (scada_add_fuzz_target in a CMakeLists.txt),
+# - a value-parameterised name `Prefix/Suite.Name` or `Prefix/Suite.Name/*`
+#   has no INSTANTIATE_TEST_SUITE_P(Prefix, Suite, ...) or no
+#   TEST_P(Suite, Name), or names one parameter (`.../<n>`), which the
+#   sources cannot confirm (#387).
 #
 # The names checked are those in backticks in the Tests column that have a
-# test's shape: `Suite.Name`, `Suite.Prefix*` or `Suite.*`, and `.Name` or
-# `Prefix*` for another test of the suite named before it in the row. Other
-# names in backticks (files, programs, symbols) are text.
+# test's shape: `Suite.Name`, `Suite.Prefix*` or `Suite.*`; `.Name` or
+# `Prefix*` for another test of the suite named before it in the row; and
+# GoogleTest's form of a value-parameterised test, `Prefix/Suite.Name`
+# followed by nothing, `/*` or `/<n>`. Other names in backticks (files,
+# programs, symbols) are text: a path is not of that form, as it holds a
+# character no identifier holds or more than two slashes.
 
 cmake_minimum_required(VERSION 3.21)
 
@@ -74,13 +81,36 @@ foreach(listfile IN LISTS listfiles)
   endforeach()
 endforeach()
 
-# Every GoogleTest test of the sources, as `Suite.Name`.
+# Every GoogleTest test of the sources, as `Suite.Name`; the
+# value-parameterised ones (TEST_P) also in `ptests`, and every
+# instantiation of a value-parameterised suite as `Prefix/Suite` in
+# `instantiations`.
 file(GLOB_RECURSE sources
   "${SOURCE_DIR}/libs/*.cpp" "${SOURCE_DIR}/services/*.cpp"
   "${SOURCE_DIR}/tests/*.cpp")
 set(gtests "")
+set(ptests "")
+set(instantiations "")
 foreach(source IN LISTS sources)
   file(READ "${source}" text)
+  string(REGEX MATCHALL
+    "TEST_P\\([ \t\r\n]*[A-Za-z0-9_]+[ \t\r\n]*,[ \t\r\n]*[A-Za-z0-9_]+"
+    found "${text}")
+  foreach(match IN LISTS found)
+    string(REGEX REPLACE "^TEST_P\\(" "" match "${match}")
+    string(REGEX REPLACE "[ \t\r\n]" "" match "${match}")
+    string(REPLACE "," "." match "${match}")
+    list(APPEND ptests "${match}")
+  endforeach()
+  string(REGEX MATCHALL
+    "INSTANTIATE_TEST_SUITE_P\\([ \t\r\n]*[A-Za-z0-9_]+[ \t\r\n]*,[ \t\r\n]*[A-Za-z0-9_]+"
+    found "${text}")
+  foreach(match IN LISTS found)
+    string(REGEX REPLACE "^INSTANTIATE_TEST_SUITE_P\\(" "" match "${match}")
+    string(REGEX REPLACE "[ \t\r\n]" "" match "${match}")
+    string(REPLACE "," "/" match "${match}")
+    list(APPEND instantiations "${match}")
+  endforeach()
   string(REGEX MATCHALL
     "TEST(_F|_P)?\\([ \t\r\n]*[A-Za-z0-9_]+[ \t\r\n]*,[ \t\r\n]*[A-Za-z0-9_]+"
     found "${text}")
@@ -92,12 +122,16 @@ foreach(source IN LISTS sources)
   endforeach()
 endforeach()
 
-# True in `out` when a GoogleTest test is `name`, or starts with `name`
-# before its `*`.
+# True in `out` when a test of `tests` (gtests by default) is `name`, or
+# starts with `name` before its `*`.
 function(test_exists name out)
+  set(tests "${gtests}")
+  if(ARGC GREATER 2)
+    set(tests "${ARGV2}")
+  endif()
   if(name MATCHES "^(.*)\\*$")
     string(LENGTH "${CMAKE_MATCH_1}" prefix_length)
-    foreach(test IN LISTS gtests)
+    foreach(test IN LISTS tests)
       string(SUBSTRING "${test}" 0 ${prefix_length} head)
       if(head STREQUAL CMAKE_MATCH_1)
         set(${out} TRUE PARENT_SCOPE)
@@ -105,7 +139,7 @@ function(test_exists name out)
       endif()
     endforeach()
     set(${out} FALSE PARENT_SCOPE)
-  elseif(name IN_LIST gtests)
+  elseif(name IN_LIST tests)
     set(${out} TRUE PARENT_SCOPE)
   else()
     set(${out} FALSE PARENT_SCOPE)
@@ -159,6 +193,33 @@ foreach(row IN LISTS rows)
       math(EXPR checked "${checked} + 1")
       if(NOT CMAKE_MATCH_1 IN_LIST fuzzers)
         problem("index: test ${number}: no fuzz target ${CMAKE_MATCH_1}")
+      endif()
+      continue()
+    elseif(name MATCHES
+        "^([A-Za-z_][A-Za-z0-9_]*)/([A-Z][A-Za-z0-9_]*)\\.([A-Za-z0-9_]+\\*?|\\*)(/[^/]*)?$")
+      # A value-parameterised test as GoogleTest names it: its
+      # instantiation and its TEST_P are checked, each on its own.
+      set(prefix "${CMAKE_MATCH_1}")
+      set(suite "${CMAKE_MATCH_2}")
+      set(test "${CMAKE_MATCH_2}.${CMAKE_MATCH_3}")
+      set(parameter "${CMAKE_MATCH_4}")
+      math(EXPR checked "${checked} + 1")
+      if(NOT parameter STREQUAL "" AND NOT parameter STREQUAL "/*")
+        string(CONCAT why "index: test ${number}: `${name}` names one "
+          "parameter, which the sources cannot confirm: name "
+          "`${prefix}/${test}/*` instead")
+        problem("${why}")
+      endif()
+      if(NOT "${prefix}/${suite}" IN_LIST instantiations)
+        string(CONCAT why "index: test ${number}: no instantiation "
+          "${prefix} of ${suite} (INSTANTIATE_TEST_SUITE_P) for `${name}`")
+        problem("${why}")
+      endif()
+      test_exists("${test}" found "${ptests}")
+      if(NOT found)
+        string(CONCAT why "index: test ${number}: no value-parameterised "
+          "GoogleTest test (TEST_P) ${test} for `${name}`")
+        problem("${why}")
       endif()
       continue()
     elseif(name MATCHES "^([A-Z][A-Za-z0-9_]*)\\.([A-Za-z0-9_]+\\*?|\\*)$")

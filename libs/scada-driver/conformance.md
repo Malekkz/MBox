@@ -6,6 +6,11 @@ for `libscada-driver` and its test protocol, as of the index's date
 removes a conformance test updates its row. `scada-driver-conformance-index`
 (a unit CTest test) checks the rows against DI 15 and the sources.
 
+A value-parameterised test is named by its TEST_P, `Suite.Name`, or as
+GoogleTest names its runs, `Prefix/Suite.Name/*`; the checker finds the
+TEST_P and the INSTANTIATE_TEST_SUITE_P of each. A single run,
+`Prefix/Suite.Name/<n>`, is refused: the sources cannot confirm it (#387).
+
 Status:
 
 - **covered**: every clause of the DI text has a test.
