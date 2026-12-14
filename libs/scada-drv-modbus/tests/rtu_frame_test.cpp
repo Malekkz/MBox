@@ -275,6 +275,22 @@ TEST(RtuFrameState, AnotherUnitsExceptionAndEchoAreStaleAtTheirFixedLengths) {
     EXPECT_EQ(rtu_frame_state(expected, echo).length, 8U);
 }
 
+// Another unit's read answer whose byte count implies more than 256 bytes
+// is noise, known at its third byte; at exactly 256 it is waited for.
+TEST(RtuFrameState, AnotherUnitsFrameLongerThan256BytesIsBroken) {
+    const ExpectedAnswer expected = expected_answer(HOLDING);
+    // 3 + 252 + 2 = 257 bytes.
+    EXPECT_EQ(rtu_frame_state(expected, bytes({0x12, 0x03, 252})).kind,
+              Kind::BROKEN);
+    EXPECT_EQ(rtu_frame_state(expected, bytes({0x12, 0x03, 0xFF})).kind,
+              Kind::BROKEN);
+    // 3 + 251 + 2 = 256 bytes.
+    const FrameState longest =
+        rtu_frame_state(expected, bytes({0x12, 0x03, 251}));
+    EXPECT_EQ(longest.kind, Kind::NEED_MORE);
+    EXPECT_EQ(longest.need, 253U);  // the rest of the 256
+}
+
 TEST(RtuFrameState, AnotherUnitsFunctionOfNoKnownLengthIsBroken) {
     const ExpectedAnswer expected = expected_answer(HOLDING);
     for (const unsigned function : {0x00U, 0x07U, 0x2BU, 0x80U, 0x87U}) {
