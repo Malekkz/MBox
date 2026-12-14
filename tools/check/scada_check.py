@@ -92,11 +92,13 @@ _RT = _ANY + ', hasAncestor(functionDecl(hasAttr("attr::Annotate")))'
 
 _ALLOCATION = ("malloc", "calloc", "realloc", "free", "aligned_alloc")
 
-# GoogleTest registers each test with a `new` written in the body of this
-# macro, which TEST and TEST_F expand to. The expression is the framework's
+# GoogleTest registers each test with a `new` written in the body of a
+# macro: GTEST_TEST_, which TEST and TEST_F expand to, and TEST_P itself
+# for a value-parameterised test (#387). The expression is the framework's
 # code, not ours, but it is expanded in our files, so _ANY does not cover it.
 # A `new` in an argument of the macro, or in the test body, is still reported.
-_FRAMEWORK_NEW = 'unless(isExpandedFromMacro("GTEST_TEST_"))'
+_FRAMEWORK_NEW = ('unless(isExpandedFromMacro("GTEST_TEST_")), '
+                  'unless(isExpandedFromMacro("TEST_P"))')
 
 # Coding standard, section 12. One rule per table row where possible; the
 # message names the replacement the table gives.

@@ -966,7 +966,6 @@ protected:
 // demoted by its own count; every other unit stays GOOD and RUNNING and is
 // read again after the demotion, and no connection is closed before the
 // driver's own stop.
-// NOLINTNEXTLINE(scada-banned): the `new` is inside the framework's macro
 TEST_P(ModbusGateway, OneDeadUnitIsDemotedAloneWithNoReconnect) {
     ASSERT_TRUE(run_gateway());
     EXPECT_TRUE(others_good(0));
@@ -988,7 +987,6 @@ TEST_P(ModbusGateway, OneDeadUnitIsDemotedAloneWithNoReconnect) {
 
 // Test 35: a silent gateway. No unit answers: the time-outs soon cover
 // every live unit and the connection is closed and made again.
-// NOLINTNEXTLINE(scada-banned): the `new` is inside the framework's macro
 TEST_P(ModbusGateway, ASilentGatewayIsReconnected) {
     ASSERT_TRUE(run_gateway());
     EXPECT_TRUE(others_good(0));
