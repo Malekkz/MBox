@@ -3214,6 +3214,27 @@ TEST_F(StalledKeeper, ARoundWaitsForAWriteSlowerThanTheWriterBound) {
         [](const RetainWrite& written) { return written.owner == "io"; }));
 }
 
+// The report of a round that waited past the bound while io's file failed:
+// io's WRITE_FAILED once, and neither WRITER_BOUND nor the flag.
+::testing::AssertionResult keeps_io_failure_only(const CheckReport& report) {
+    const auto io_failed = [](const RetainProblem& problem) {
+        return problem.kind == RetainProblemKind::WRITE_FAILED &&
+               problem.subject.find("io") != std::string::npos;
+    };
+    const auto bound = [](const RetainProblem& problem) {
+        return problem.kind == RetainProblemKind::WRITER_BOUND;
+    };
+    const auto failures =
+        std::ranges::count_if(report.retain_problems, io_failed);
+    const auto bounds = std::ranges::count_if(report.retain_problems, bound);
+    if (failures != 1 || bounds != 0 || report.retain_writer_bound_reached) {
+        return ::testing::AssertionFailure()
+               << failures << " failures of io.bin, " << bounds
+               << " WRITER_BOUND, flag " << report.retain_writer_bound_reached;
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // #434: a round that waits past the bound keeps every other problem of its
 // earlier waits: here io's file fails while web's stalls, so the first wait
 // reports io's failure and reaches the bound; the round's report has that
@@ -3222,23 +3243,12 @@ TEST_F(StalledKeeper, ARoundKeepsTheOtherProblemsOfItsEarlierWaits) {
     storage().fail("io.bin");
     storage().stall_first("web.bin");
     start_host(level_moved_to_web(retained_set()), &storage());
-    const Attached io = attached("io");
-    const Attached web = attached("web");
-    ASSERT_NE(io, nullptr);
-    ASSERT_NE(web, nullptr);
-    write(*io, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
-    write(*web, "plant.level", SCADA_TYPE_FLOAT64, VALUE_6);
-    const CheckReport report = round(scada::monotonic_ns());
-    const auto failed = [](const RetainProblem& problem) {
-        return problem.kind == RetainProblemKind::WRITE_FAILED &&
-               problem.subject.find("io") != std::string::npos;
-    };
-    EXPECT_EQ(std::ranges::count_if(report.retain_problems, failed), 1);
-    EXPECT_EQ(std::ranges::count(report.retain_problems,
-                                 RetainProblemKind::WRITER_BOUND,
-                                 &RetainProblem::kind),
-              0);
-    EXPECT_FALSE(report.retain_writer_bound_reached);
+    const Attached io_owner = attached("io");
+    const Attached web_owner = attached("web");
+    ASSERT_TRUE(io_owner != nullptr && web_owner != nullptr);
+    write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
+    write(*web_owner, "plant.level", SCADA_TYPE_FLOAT64, VALUE_6);
+    EXPECT_TRUE(keeps_io_failure_only(round(scada::monotonic_ns())));
     EXPECT_TRUE(has_file("web"));
     EXPECT_FALSE(has_file("io"));
 }
