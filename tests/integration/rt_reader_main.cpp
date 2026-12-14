@@ -27,8 +27,8 @@
 //   reads= busy= torn= backwards= down= errors= cycles= overruns=
 //   longest_cycle_us= realtime= timeout_ms= writes_peak_us= realtime_moved_us=
 //   held_reads= held_busy=
-//   busy_<i>= wake_after_peak_us_<i>= phases_<i>= bin_least_<i>=
-//   bin_most_<i>= bin_total_<i>= (for each reader i)
+//   busy_<i>= wake_after_peak_us_<i>= phases_<i>= strays_<i>=
+//   wakes_<i>=<20 counts> (for each reader i)
 //
 // The phase figures explain the count of SCADA_E_BUSY (#336). scada-sim's
 // paced owners write at the start of each 1 ms tick, and a reader that
@@ -39,8 +39,9 @@
 // update times of a sample of the values read; wake_after_peak_us_<i> is
 // how long after the peak, modulo 1 ms, reader i's last cycle started;
 // phases_<i> is in how many of the 20 bins of 50 us of the tick its cycles
-// started, and bin_least_<i> and bin_most_<i> the fewest and the most
-// cycles that started in one bin, of bin_total_<i> in all. The sweep's 37 us
+// started; wakes_<i> how many cycles started in each of those bins, and
+// strays_<i> how many aimed at no phase (the first, and each that followed
+// an overrun at once). The sweep's 37 us
 // steps hold because the readers run under SCHED_FIFO, whose sleeps have no
 // timer slack; a normal thread's 50 us of slack would blur them. Without
 // SCHED_FIFO the helper does not run (exit code 1), so no run sweeps without
@@ -76,7 +77,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
-#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -199,6 +199,11 @@ struct Counts {
     std::array<std::uint32_t, TICK_SLOTS> update_phase_us{};
     // The cycles that started in each PHASE_BIN_US of the tick.
     std::array<std::uint64_t, PHASE_BINS> wake_bins{};
+    // The cycles that aimed at no phase: the first, and each that followed
+    // an overrun at once.
+    std::uint64_t strays = 0;
+    // What the next cycle aims at in the tick, in ns; -1 for none.
+    std::int64_t aim_ns = -1;
     // Reads and SCADA_E_BUSY once the reader holds at the peak (`held`).
     bool holding = false;
     std::int64_t held_peak_ns = 0;  // where in the tick it holds
@@ -341,6 +346,7 @@ std::int64_t next_cycle_start(std::int64_t cycle_start, std::int64_t offset_ns,
                              counts.cycles.load(std::memory_order_relaxed) %
                              static_cast<std::uint64_t>(TICK_US)) *
                              SWEEP_STEP_NS % TICK_NS;
+    counts.aim_ns = target;
     // The first instant from `next` on whose phase in CLOCK_REALTIME's tick
     // is the target.
     return next +
@@ -374,8 +380,12 @@ void read_cycles(scada_ctx* ctx, std::span<const std::uint32_t> handles,
         counts.wake_phase_ns =
             phase_of(counts.cycle_start_realtime_ns, TICK_NS);
         // In range: phase_of gives 0 to TICK_NS - 1.
-        ++counts.wake_bins.at(static_cast<std::size_t>(
-            counts.wake_phase_ns / (PHASE_BIN_US * NS_PER_US)));
+        constexpr std::int64_t BIN_NS = PHASE_BIN_US * NS_PER_US;
+        ++counts.wake_bins.at(
+            static_cast<std::size_t>(counts.wake_phase_ns / BIN_NS));
+        if (counts.aim_ns < 0) {
+            ++counts.strays;
+        }
         next = read_slice(ctx, handles, next, last, counts);
         const std::int64_t took = monotonic_ns() - cycle_start;
         counts.longest_cycle_ns = std::max(counts.longest_cycle_ns, took);
@@ -385,6 +395,7 @@ void read_cycles(scada_ctx* ctx, std::span<const std::uint32_t> handles,
         if (monotonic_ns() > cycle_start) {
             // The cycle overran its period: start the next one now.
             ++counts.overruns;
+            counts.aim_ns = -1;
             cycle_start = monotonic_ns();
             continue;
         }
@@ -487,6 +498,15 @@ bool beat_until_stopped(scada_ctx* ctx, const sigset_t& signals,
     return true;
 }
 
+// `counts` as "a,b,c".
+std::string joined(std::span<const std::uint64_t> counts) {
+    std::string text;
+    for (const std::uint64_t count : counts) {
+        text += (text.empty() ? "" : ",") + std::to_string(count);
+    }
+    return text;
+}
+
 void print_counts(scada_ctx* ctx, std::span<const Counts> counts) {
     Counts all;
     std::uint64_t cycles = 0;
@@ -536,12 +556,8 @@ void print_counts(scada_ctx* ctx, std::span<const Counts> counts) {
                   << std::ranges::count_if(
                          count.wake_bins,
                          [](std::uint64_t started) { return started != 0; })
-                  << " bin_least_" << i << "="
-                  << std::ranges::min(count.wake_bins) << " bin_most_" << i
-                  << "=" << std::ranges::max(count.wake_bins) << " bin_total_"
-                  << i << "="
-                  << std::accumulate(count.wake_bins.begin(),
-                                     count.wake_bins.end(), std::uint64_t{0});
+                  << " strays_" << i << "=" << count.strays << " wakes_" << i
+                  << "=" << joined(count.wake_bins);
     }
     std::cout << "\n" << std::flush;
 }

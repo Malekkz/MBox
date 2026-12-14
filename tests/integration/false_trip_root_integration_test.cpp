@@ -85,10 +85,16 @@ constexpr std::uint64_t MILLISECONDS_PER_SECOND = 1000;
 // The criterion of contract section 16 for the read retry limit: fewer
 // than 1 SCADA_E_BUSY in this many reads.
 constexpr double READS_PER_ALLOWED_BUSY = 1'000'000.0;
-// Bins of 50 us in the 1 ms tick: a sweeping reader wakes in every one,
-// each within EVEN_PERCENT of the mean count of wakes per bin.
-constexpr std::uint64_t PHASE_BINS = 20;
+// The sweep of scada-tag-rt-reader (D-289): the k-th cycle aims at k x
+// SWEEP_STEP_US of the 1 ms tick; a sweeping reader wakes in every one of
+// its PHASE_BINS bins of BIN_US, each as often as the steps give, within
+// the larger of EVEN_PERCENT and EVEN_WAKES.
+constexpr std::uint64_t SWEEP_STEP_US = 37;
+constexpr std::uint64_t TICK_US = 1000;
+constexpr std::uint64_t BIN_US = 50;
+constexpr std::uint64_t PHASE_BINS = TICK_US / BIN_US;
 constexpr std::uint64_t EVEN_PERCENT = 10;
+constexpr std::uint64_t EVEN_WAKES = 2;
 // The run fails when its count of SCADA_E_BUSY is above this quantile of
 // the count a true rate of exactly the criterion would give over its reads
 // (decision D-57).
@@ -272,7 +278,7 @@ bool busy_rate_gates() {
 // that wakes while the owners write preempts one in the middle of a write
 // (#336).
 std::string phase_text(const std::string& counts) {
-    constexpr std::int64_t TICK_US = 1000;
+    constexpr auto TICK = static_cast<std::int64_t>(TICK_US);
     std::string text = "the owners' writes peak at " +
                        std::to_string(field(counts, "writes_peak_us")) +
                        " us of each 1 ms tick (CLOCK_REALTIME moved " +
@@ -283,8 +289,8 @@ std::string phase_text(const std::string& counts) {
         // In range: the reader prints 0 to TICK_US - 1.
         auto after = static_cast<std::int64_t>(
             field(counts, "wake_after_peak_us_" + reader));
-        if (after > TICK_US / 2) {
-            after -= TICK_US;
+        if (after > TICK / 2) {
+            after -= TICK;
         }
         text += " reader " + reader + " wakes " + std::to_string(after) +
                 " us from the peak, in " +
@@ -327,27 +333,85 @@ void expect_busy_rate(const std::string& counts) {
     }
 }
 
-// `sweep`: every reader woke in every bin of the tick, and evenly: the
-// fewest and the most wakes in one bin within EVEN_PERCENT of the mean, so
-// the count above is an even average over the phases (D-289), and a change
-// of the step or of the cycle that skews it fails here. The steps hold
-// because the readers run under SCHED_FIFO, without timer slack; the
-// helper does not run without it.
+// The numbers after ` <key>=` in `counts`, separated by commas; empty with
+// a failed expectation if the key is missing.
+std::vector<std::uint64_t> list_field(const std::string& counts,
+                                      const std::string& key) {
+    std::vector<std::uint64_t> values;
+    const std::string marker = " " + key + "=";
+    const std::size_t found = counts.find(marker);
+    if (found == std::string::npos) {
+        ADD_FAILURE() << key << " in: " << counts;
+        return values;
+    }
+    std::string_view rest =
+        std::string_view(counts).substr(found + marker.size());
+    rest = rest.substr(0, rest.find_first_of(" \n"));
+    while (!rest.empty()) {
+        std::uint64_t value = 0;
+        const std::from_chars_result parsed =
+            std::from_chars(rest.data(), rest.data() + rest.size(), value);
+        if (parsed.ec != std::errc{}) {
+            ADD_FAILURE() << key << " is no list of numbers: " << counts;
+            return {};
+        }
+        values.push_back(value);
+        rest.remove_prefix(static_cast<std::size_t>(parsed.ptr - rest.data()));
+        if (!rest.empty() && rest.front() == ',') {
+            rest.remove_prefix(1);
+        }
+    }
+    return values;
+}
+
+// How many of the cycles 1 to `aimed` of a sweep aim at each bin of the
+// tick: the k-th at k x SWEEP_STEP_US (the reader's rule, D-289), computed
+// here and not taken from the reader, so that a reader that sweeps by
+// another step fails.
+std::vector<std::uint64_t> expected_wakes(std::uint64_t aimed) {
+    std::vector<std::uint64_t> bins(PHASE_BINS, 0);
+    for (std::uint64_t k = 1; k <= aimed; ++k) {
+        // In range: below TICK_US / BIN_US = PHASE_BINS.
+        ++bins.at(
+            static_cast<std::size_t>(((k * SWEEP_STEP_US) % TICK_US) / BIN_US));
+    }
+    return bins;
+}
+
+// `sweep`: every reader woke in every bin of the tick, each bin as often
+// as the 37 us steps of the cycles it ran give, within the larger of
+// EVEN_PERCENT and EVEN_WAKES, and one more for each cycle that aimed at no
+// phase (a stray moves at most one wake from one bin to another). So the
+// count above is an even average over the phases (D-289), for a run of any
+// length, and a change of the step or of the cycle that skews it fails
+// here. The steps hold because the readers run under SCHED_FIFO, without
+// timer slack; the helper does not run without it.
 void expect_every_phase(const std::string& counts) {
     for (std::size_t i = 0; i < RT_READERS; ++i) {
         const std::string reader = std::to_string(i);
         EXPECT_EQ(field(counts, "phases_" + reader), PHASE_BINS)
             << "reader " << i << " did not sweep the tick: " << counts;
-        // The mean is total / PHASE_BINS; compared in whole numbers as
-        // least x PHASE_BINS x 100 against total x (100 - EVEN_PERCENT).
-        const std::uint64_t least = field(counts, "bin_least_" + reader);
-        const std::uint64_t most = field(counts, "bin_most_" + reader);
-        const std::uint64_t total = field(counts, "bin_total_" + reader);
-        EXPECT_GE(least * PHASE_BINS * PERCENT,
-                  total * (PERCENT - EVEN_PERCENT))
-            << "reader " << i << " swept unevenly: " << counts;
-        EXPECT_LE(most * PHASE_BINS * PERCENT, total * (PERCENT + EVEN_PERCENT))
-            << "reader " << i << " swept unevenly: " << counts;
+        const std::vector<std::uint64_t> wakes =
+            list_field(counts, "wakes_" + reader);
+        const std::uint64_t strays = field(counts, "strays_" + reader);
+        std::uint64_t cycles = 0;
+        for (const std::uint64_t count : wakes) {
+            cycles += count;
+        }
+        ASSERT_EQ(wakes.size(), PHASE_BINS) << counts;
+        ASSERT_GE(cycles, strays) << counts;
+        // The first cycle is a stray; cycles 1 to n - 1 aim.
+        const std::vector<std::uint64_t> expected =
+            expected_wakes(cycles - std::min<std::uint64_t>(cycles, 1));
+        for (std::size_t bin = 0; bin < PHASE_BINS; ++bin) {
+            const std::uint64_t want = expected.at(bin);
+            const std::uint64_t got = wakes.at(bin);
+            const std::uint64_t allowed =
+                std::max(EVEN_WAKES, want * EVEN_PERCENT / PERCENT) + strays;
+            EXPECT_LE(got > want ? got - want : want - got, allowed)
+                << "reader " << i << " swept unevenly: bin " << bin << " got "
+                << got << " wakes for " << want << ": " << counts;
+        }
     }
 }
 
