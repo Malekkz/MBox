@@ -1342,9 +1342,12 @@ constexpr std::chrono::milliseconds NONE_WITHIN{500};
 // ABORTED's reason NOT_STARTED in a result's upper half (DI 9.4).
 constexpr std::int32_t NOT_STARTED = 60;
 
-// Test 30, the requests (DI 9.2, 8.8): d1's write is answered 3 s late,
+// Test 30, the requests (DI 9.2, 8.8): d1's write is answered 5 s late,
 // and d2's order is taken behind it (the request after it, refused at once
 // since d1.p is no output's target, says so), when the generation changes.
+// The whole change (the new tag set, version 2 made active, scada-tagd
+// restarted, the driver seeing the retire) must end inside that hold; 5 s
+// leaves a loaded or sanitizer runner its margin (the C++ review of PR 411).
 // d2's order is answered ABORTED NOT_STARTED as the old generation retires,
 // and d1's write, still in flight then, is executed once and answered OK
 // after it, before the detach. Nothing more is answered to the old
@@ -1356,8 +1359,8 @@ constexpr std::int32_t NOT_STARTED = 60;
 // `GenerationChange.EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt`.
 TEST_F(ModbusCommands,
        AGenerationChangeAnswersEachTakenWriteOnceAndActsOnNone) {
-    ASSERT_TRUE(start_writing("        write_timeout: 5s\n"));
-    ASSERT_EQ(sim("fault gw 1 delay 3000 function 6"), "ok");
+    ASSERT_TRUE(start_writing("        write_timeout: 8s\n"));
+    ASSERT_EQ(sim("fault gw 1 delay 5000 function 6"), "ok");
     ASSERT_EQ(requester().post(0, request_of(requester().handle("d1.level"),
                                              SCADA_OP_DIRECT, WRITTEN)),
               SCADA_OK);
