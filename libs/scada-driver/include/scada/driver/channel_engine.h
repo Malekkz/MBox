@@ -240,7 +240,8 @@ enum class CloseReason : std::uint8_t {
     NOT_RESUMED,  // the driver's own close was not followed by a reconnect
                   // in time
     PARTIAL,      // a frame not taken whole: a send cut off mid-frame, or
-                  // an answer that stopped part-way
+                  // a read's answer that stopped part-way (a write's is
+                  // BROKEN)
     BROKEN,       // a broken answer on a stream
     SIDE_EFFECT,  // a side-effect read that failed
     // A connect that failed (REFUSED events).
