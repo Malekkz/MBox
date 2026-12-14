@@ -27,7 +27,10 @@
 #include <cstdint>
 #include <format>
 #include <iostream>
+#include <memory>
+#include <ranges>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -761,7 +764,9 @@ struct Silence {
     std::int64_t attempt_ns = 0;  // the line time of one attempt, on average
 };
 
-Silence silent_connection(std::uint8_t units, bool dead_fifth) {
+// A line of `units` units with one point each in the 1 s group, on `tcp`,
+// with every fifth silent from the start when `dead_fifth`.
+std::unique_ptr<Line> tcp_line(std::uint8_t units, bool dead_fifth) {
     std::vector<DeviceSpec> specs;
     for (std::uint8_t unit = 1; unit <= units; ++unit) {
         specs.push_back({.name = "d" + std::to_string(unit),
@@ -770,53 +775,24 @@ Silence silent_connection(std::uint8_t units, bool dead_fifth) {
     }
     CompiledChannel channel = make_channel(specs, ReadRules{.max_units = 64});
     channel.transport = TransportKind::TCP;
-    Line line(std::move(channel), units);
+    auto line = std::make_unique<Line>(std::move(channel), units);
     for (std::uint8_t unit = 5; dead_fifth && unit <= units; unit += 5) {
-        line.bus.fault(unit, Fault::SILENT);
+        line->bus.fault(unit, Fault::SILENT);
     }
-    constexpr std::int64_t SILENCE = 80 * SECOND;
-    const auto bad = [&line](std::uint8_t unit) {
-        return line.tags.has_flag(static_cast<std::uint32_t>(unit - 1), 0,
-                                  tag::QualityFlag::COMM_FAIL);
-    };
-    // By unit id: -1 for a unit already COMM_FAIL at the silence (dead from
-    // the start), else 0 until it is COMM_FAIL, then the time since.
-    std::vector<std::int64_t> bad_ns(units + 1U, 0);
-    Silence out;
-    std::size_t sent_before = 0;
-    for (std::int64_t now = SECOND; now <= 30 * MINUTE; now += SECOND) {
-        if (now == SILENCE) {
-            EXPECT_EQ(line.engine.counts().losses, 0U);
-            sent_before = line.bus.log().size();
-            for (std::uint8_t unit = 1; unit <= units; ++unit) {
-                bad_ns[unit] = bad(unit) ? -1 : 0;
-                line.bus.fault(unit, Fault::SILENT);
-            }
-        }
-        (void)run_engine(line.engine, line.clock, now);
-        if (now < SILENCE) {
-            continue;
-        }
-        for (std::uint8_t unit = 1; unit <= units; ++unit) {
-            if (bad_ns[unit] == 0 && bad(unit)) {
-                bad_ns[unit] = line.clock.monotonic_ns() - SILENCE;
-            }
-        }
-        if (line.engine.counts().losses > 0) {
-            out.lost_ns = line.clock.monotonic_ns() - SILENCE;
-            const std::size_t sent = line.bus.log().size() - sent_before;
-            out.attempt_ns =
-                sent == 0 ? 0 : out.lost_ns / static_cast<std::int64_t>(sent);
-            break;
-        }
-    }
+    return line;
+}
+
+// The first, median and last of `bad_ns` (by unit id: -1 for a unit that
+// was COMM_FAIL already, 0 for one that never was), into `out`; all left
+// at -1 if a unit never was COMM_FAIL.
+void spread(const std::vector<std::int64_t>& bad_ns, Silence& out) {
     std::vector<std::int64_t> times;
-    for (std::uint8_t unit = 1; unit <= units; ++unit) {
-        if (bad_ns[unit] == 0) {
-            return out;  // one never went COMM_FAIL: the bounds below fail
+    for (const std::int64_t time : bad_ns | std::views::drop(1)) {
+        if (time == 0) {
+            return;
         }
-        if (bad_ns[unit] > 0) {
-            times.push_back(bad_ns[unit]);
+        if (time > 0) {
+            times.push_back(time);
         }
     }
     std::ranges::sort(times);
@@ -825,7 +801,64 @@ Silence silent_connection(std::uint8_t units, bool dead_fifth) {
         out.median_bad_ns = times[times.size() / 2];
         out.last_bad_ns = times.back();
     }
+}
+
+Silence silent_connection(std::uint8_t units, bool dead_fifth) {
+    const std::unique_ptr<Line> owned = tcp_line(units, dead_fifth);
+    Line& line = *owned;
+    constexpr std::int64_t SILENCE = 80 * SECOND;
+    (void)run_engine(line.engine, line.clock, SILENCE - SECOND);
+    EXPECT_EQ(line.engine.counts().losses, 0U);
+    const std::size_t sent_before = line.bus.log().size();
+    // By unit id: -1 for a unit already COMM_FAIL at the silence (dead from
+    // the start), else 0 until it is COMM_FAIL, then the time since.
+    std::vector<std::int64_t> bad_ns(units + 1U, 0);
+    for (std::uint8_t unit = 1; unit <= units; ++unit) {
+        bad_ns[unit] =
+            line.tags.has_flag(unit - 1U, 0, tag::QualityFlag::COMM_FAIL) ? -1
+                                                                          : 0;
+        line.bus.fault(unit, Fault::SILENT);
+    }
+    Silence out;
+    for (std::int64_t now = SILENCE; now <= 30 * MINUTE && out.lost_ns < 0;
+         now += SECOND) {
+        (void)run_engine(line.engine, line.clock, now);
+        const std::int64_t since = line.clock.monotonic_ns() - SILENCE;
+        for (std::uint8_t unit = 1; unit <= units; ++unit) {
+            if (bad_ns[unit] == 0 &&
+                line.tags.has_flag(unit - 1U, 0, tag::QualityFlag::COMM_FAIL)) {
+                bad_ns[unit] = since;
+            }
+        }
+        if (line.engine.counts().losses > 0) {
+            out.lost_ns = since;
+        }
+    }
+    const auto sent =
+        static_cast<std::int64_t>(line.bus.log().size() - sent_before);
+    out.attempt_ns = sent == 0 ? 0 : out.lost_ns / sent;
+    spread(bad_ns, out);
     return out;
+}
+
+// Prints the figures of `units` units, `what`.
+void report(std::string_view what, const Silence& figures) {
+    std::cout << std::format(
+        "{} on one tcp connection, all silent: COMM_FAIL after {:.0f} s "
+        "(first), {:.0f} s (median), {:.0f} s (last); the connection lost "
+        "after {:.0f} s; {:.3f} s of line per attempt\n",
+        what, seconds(figures.first_bad_ns), seconds(figures.median_bad_ns),
+        seconds(figures.last_bad_ns), seconds(figures.lost_ns),
+        seconds(figures.attempt_ns));
+}
+
+// COMM_FAIL in the first round: within the round of `asked` units and the
+// 2 s of J2 (retries x timeout) for the last unit asked, and before half
+// the time to the loss.
+void expect_bad_in_the_first_round(std::int64_t asked, const Silence& figures) {
+    EXPECT_GT(figures.last_bad_ns, 0) << asked;
+    EXPECT_LE(figures.last_bad_ns, (asked + 3) * SECOND) << asked;
+    EXPECT_LT(figures.last_bad_ns, figures.lost_ns / 2) << asked;
 }
 
 TEST(LinePerf, SilentUnitsOnOneConnectionLoseItAfterTheirRetries) {
@@ -845,31 +878,17 @@ TEST(LinePerf, SilentUnitsOnOneConnectionLoseItAfterTheirRetries) {
     // the last after 52 s and 102 s for 50 and 100 units. The bounds pin
     // today's rule: a loss after one round of attempts, or later than the
     // formula allows, fails here; and every unit is COMM_FAIL within
-    // E x (1 s + 2 s) of the silence, long before the loss.
+    // E x 1 s + 3 s of the silence, before half the time to the loss.
     constexpr std::int64_t ROUNDS = 3;  // 1 + retries
     const Silence fifty = silent_connection(50, false);
     const Silence hundred = silent_connection(100, false);
     const Silence mixed = silent_connection(100, true);
-    for (const auto& [label, figures] :
-         {std::pair{"50 units", fifty}, std::pair{"100 units", hundred},
-          std::pair{"100 units, 20 failing already", mixed}}) {
-        std::cout << std::format(
-            "{} on one tcp connection, all silent: COMM_FAIL after {:.0f} s "
-            "(first), {:.0f} s (median), {:.0f} s (last); the connection "
-            "lost after {:.0f} s; {:.3f} s of line per attempt\n",
-            label, seconds(figures.first_bad_ns),
-            seconds(figures.median_bad_ns), seconds(figures.last_bad_ns),
-            seconds(figures.lost_ns), seconds(figures.attempt_ns));
-    }
-    // COMM_FAIL in the first round: within the round and the 2 s of J2
-    // (retries x timeout) for the last unit asked.
-    for (const auto& [units, figures] :
-         {std::pair{50, fifty}, std::pair{100, hundred},
-          std::pair{100, mixed}}) {
-        EXPECT_GT(figures.last_bad_ns, 0) << units;
-        EXPECT_LE(figures.last_bad_ns, units * SECOND + 3 * SECOND) << units;
-        EXPECT_LT(figures.last_bad_ns, figures.lost_ns / 2) << units;
-    }
+    report("50 units", fifty);
+    report("100 units", hundred);
+    report("100 units, 20 failing already,", mixed);
+    expect_bad_in_the_first_round(50, fifty);
+    expect_bad_in_the_first_round(100, hundred);
+    expect_bad_in_the_first_round(100, mixed);
     EXPECT_GE(fifty.lost_ns, ROUNDS * 50 * SECOND);
     EXPECT_LE(fifty.lost_ns, ROUNDS * 50 * SECOND * 115 / 100);
     EXPECT_GE(hundred.lost_ns, ROUNDS * 100 * SECOND);
