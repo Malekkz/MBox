@@ -58,7 +58,8 @@ the version store (D-207, amending D-142):
 - It tells the service manager READY=1 at once, with a status text, and
   feeds its watchdog while it waits. Running, the text is `running`, or
   `running; a reload is retrying` while a reload that failed for a reason
-  that passes waits for its retry (D-292).
+  that passes waits for its retry, and `running` again as soon as it
+  applies (D-292).
 - It waits for the tag database (no base directory, no `current`, a
   generation not running, RETIRING) with a back-off of 1 to 10 s, and idles,
   trying again every 5 s, while the active version has no file of the

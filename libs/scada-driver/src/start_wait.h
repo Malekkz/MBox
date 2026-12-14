@@ -11,6 +11,7 @@
 #include "scada/tag/scada_tag.h"
 
 #include <cstdint>
+#include <new>
 #include <string_view>
 
 namespace scada::driver::detail {
@@ -79,6 +80,29 @@ struct HoldVerdict {
 // rulings 10A, 12A; `hold_open_status` gives the file's status from errno).
 [[nodiscard]] HoldVerdict hold_verdict(const Status& store, const Status& file,
                                        bool same_config_id) noexcept;
+
+// The reason the recovery from a start that failed with `message` logs
+// (D-292, 11B): "the start failed: " and the message, built in `out`; the
+// message alone, a literal that needs no memory, or "the start failed" when
+// it is empty, if `out` cannot get the memory. Never empty. The view is of
+// `out` or of a literal; `out` must outlive it unchanged. A template for the
+// string's allocator, so that the fallback can be tested.
+template <class String>
+[[nodiscard]] std::string_view start_failed_reason(
+    String& out, std::string_view message) noexcept {
+    constexpr std::string_view START_FAILED = "the start failed";
+    try {
+        out.assign(START_FAILED);
+        if (!message.empty()) {
+            out.append(": ");
+            out.append(message);
+        }
+        return {out.data(), out.size()};
+    } catch (const std::bad_alloc&) {
+        out.clear();
+        return message.empty() ? START_FAILED : message;
+    }
+}
 
 }  // namespace scada::driver::detail
 

@@ -677,6 +677,9 @@ private:
     // At a look while running: `config_state` 3 for an `active` of
     // another hash, 1 for one of the `config_id` running (DI 10), a reload
     // for one of the same hash and another `config_id` (DI 12).
+    // `systemctl status` says "running" again once no reload is under way
+    // and none is to be retried (the systems review of PR 429).
+    void show_running_when_settled() noexcept;
     void poll_running(Trigger trigger) noexcept;
     // At such a look, a reload's retry (D-292): false while it waits out
     // its back-off for this `active`; true otherwise, with `trigger` RETRY
@@ -1145,6 +1148,9 @@ private:
     std::shared_ptr<const HeldFile> held_running_;
     std::uint64_t running_bytes_ = 0;
     std::string recovery_reason_;
+    // The reason that recovery logs: a view of `recovery_reason_`, or of the
+    // failure's literal when there was no memory to build it.
+    std::string_view recovery_why_;
     // Per worker: the progress last seen and when it last moved.
     // After the settings, whose period it takes once they are valid.
     detail::StallWatch watch_{settings_status_.ok()
@@ -3560,6 +3566,9 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
     }
     log_applied(now);
     reload_.reset();
+    // At once, not at the next poll up to 5 s later (the C++ review of
+    // PR 429).
+    show_running_when_settled();
     // An active that moved during the hand-over was not recorded: it is
     // looked at now, as by the next poll (the committee on PR 271). The
     // state just written is this `config_id`'s own; the poll writes the
@@ -4053,10 +4062,14 @@ bool Driver::Impl::take_reload_retry(confstore::VersionNumber active,
     return true;
 }
 
-void Driver::Impl::poll_running(Trigger trigger) noexcept {
+void Driver::Impl::show_running_when_settled() noexcept {
     if (reload_ == nullptr && !reload_retry_.has_value()) {
         (void)status_text(RUNNING_STATUS);  // a retried reload has ended
     }
+}
+
+void Driver::Impl::poll_running(Trigger trigger) noexcept {
+    show_running_when_settled();
     // DI 10, Q2: an `active` of another hash is the next generation's:
     // `config_state` 3, the old `config_id` kept; one of the `config_id`
     // running (the link switched back) is 1 again. One of the same hash
@@ -4347,7 +4360,7 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
     store_phase_ = StorePhase::LOADING;
     if (std::exchange(recover_after_attach_, false)) {
         // A start that failed: a refusal unless its failure passes.
-        start_recovery(recovery_reason_,
+        start_recovery(recovery_why_,
                        std::exchange(recovery_passes_, false));
         return std::nullopt;
     }
@@ -4580,12 +4593,10 @@ std::optional<RunEnd> Driver::Impl::run_loaded(std::int64_t now,
         // again, and the running one loaded at the attach (D-223). Out of
         // memory passes, as at a load (the review of PR 429, 11B).
         recovery_passes_ = detail::reload_failure_passes(failure);
-        try {
-            recovery_reason_ =
-                "the start failed: " + std::string(failure.message());
-        } catch (const std::bad_alloc&) {
-            recovery_reason_.clear();
-        }
+        // Never empty, out of memory most of all: the case 11B logs it for
+        // (the C++ review of PR 429).
+        recovery_why_ =
+            detail::start_failed_reason(recovery_reason_, failure.message());
         recover_after_attach_ = true;
         failure = {};
         return reconnect(now, failure);

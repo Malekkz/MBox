@@ -11,7 +11,11 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
+#include <new>
+#include <string>
+#include <string_view>
 
 namespace scada::driver::detail {
 namespace {
@@ -190,6 +194,43 @@ TEST(StartWait, AHoldsErrnoPassesAsTheLoadsDoes) {
     for (const int refusing : {EACCES, ENOENT, ELOOP}) {
         expect_errno_verdict(refusing, false);
     }
+}
+
+// An allocator with no memory, as at the start that failed out of memory.
+template <class T>
+struct NoMemory {
+    using value_type = T;
+    NoMemory() = default;
+    template <class U>
+    explicit NoMemory(const NoMemory<U>& /*other*/) noexcept {}
+    [[noreturn]] static T* allocate(std::size_t /*count*/) {
+        throw std::bad_alloc();
+    }
+    static void deallocate(T* /*pointer*/, std::size_t /*count*/) noexcept {}
+    friend bool operator==(const NoMemory& /*a*/,
+                           const NoMemory& /*b*/) noexcept {
+        return true;
+    }
+};
+
+using NoMemoryString =
+    std::basic_string<char, std::char_traits<char>, NoMemory<char>>;
+
+// The C++ review of PR 429: the recovery's REASON is never empty, out of
+// memory least of all, the case 11B logs it for.
+TEST(StartWait, TheStartFailedReasonIsTheMessageWithThePrefix) {
+    std::string out;
+    EXPECT_EQ(start_failed_reason(out, "out of memory"),
+              "the start failed: out of memory");
+    EXPECT_EQ(start_failed_reason(out, ""), "the start failed");
+}
+
+TEST(StartWait, TheStartFailedReasonWithoutMemoryIsTheMessage) {
+    NoMemoryString out;
+    EXPECT_EQ(start_failed_reason(out, "out of memory (test)"),
+              "out of memory (test)");
+    EXPECT_EQ(start_failed_reason(out, ""), "the start failed");
+    EXPECT_TRUE(out.empty());
 }
 
 }  // namespace
