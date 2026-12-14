@@ -12,6 +12,8 @@
 
 #include <gtest/gtest.h>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -1572,6 +1574,35 @@ TEST_F(ModbusRtuWrites, ABadCrcOnAWriteAnswerIsNoResponseAndNotResent) {
     ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
     ASSERT_EQ(sim("fault gw 1 broken function 6"), "ok");
     EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+}
+
+// A port that vanishes during a write (#106, r-3c): the simulator hangs
+// the line up when d1's write arrives, as an adapter pulled out does,
+// which needs root (TIOCVHANGUP): the CTest label `root`. The DIRECT is
+// TIMEOUT NO_RESPONSE (the driver cannot tell whether it was applied), the
+// write is never sent again, and the port is opened again by its path:
+// d1 reads GOOD on the second open.
+class ModbusRtuPortVanish : public ModbusRtuWrites {
+protected:
+    void SetUp() override {
+        ASSERT_EQ(::geteuid(), 0U)
+            << "this test hangs up a pty and must run as root: sudo ctest "
+               "--preset root";
+        ModbusRtuWrites::SetUp();
+    }
+};
+
+TEST_F(ModbusRtuPortVanish, AWriteWhosePortVanishesIsNoResponseAndReopened) {
+    ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
+    ASSERT_EQ(sim("fault gw 1 close function 6 times 1"), "ok");
+    EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return out.find("vanished ") != std::string_view::npos;
+    })) << sim_out();
+    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 2));
+    EXPECT_TRUE(reads("d1.p", SIM_VALUE));
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }

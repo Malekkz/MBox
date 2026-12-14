@@ -1,0 +1,8 @@
+# Installed only when the build sets SCADA_SERIAL_GROUP (#106; the owner's
+# ruling (b), D-288): systemd applies the drop-ins of scada-drv-.service.d
+# to each unit scada-drv-<protocol>.service, which so gets the group that
+# owns the serial devices, besides its own groups. Do not edit the
+# installed file: build with another SCADA_SERIAL_GROUP, or add a drop-in
+# under /etc/systemd/system/scada-drv-.service.d/.
+[Service]
+SupplementaryGroups=@SCADA_SERIAL_GROUP@

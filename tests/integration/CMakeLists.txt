@@ -415,9 +415,14 @@ scada_add_test(scada-drv-modbus-process-integration-test KIND integration
   SUITES ModbusProcess ModbusConformance ModbusScheduling ModbusWrites
     ModbusCommands OfFiveAndTwenty/ModbusGateway ModbusRtuOverTcp
     ModbusRtuOverTcpWrites ModbusRtuOverTcpCommands ModbusRtu ModbusRtuWrites
-    ModbusRtuCommands)
+    ModbusRtuCommands ModbusRtuPortVanish)
 add_dependencies(scada-drv-modbus-process-integration-test
   scada-tagd scada-drv-modbus scada-modbus-sim)
+# A port that vanishes during a write (#106, r-3c): the simulator hangs up
+# its pty, which needs root (`sudo ctest --preset root`).
+set_tests_properties(
+  scada-drv-modbus-process-integration-test.ModbusRtuPortVanish
+  PROPERTIES LABELS root)
 # The Modbus driver on a pty given to its user (#106, slice r-3c): it runs
 # the driver and an open as another user, so it must run as root, with the
 # label `root`, never beside the other tests of the users 65533 and 65534.
