@@ -199,7 +199,7 @@ TEST(StartWait, AHoldsErrnoPassesAsTheLoadsDoes) {
 // An allocator with no memory, as at the start that failed out of memory.
 template <class T>
 struct NoMemory {
-    using value_type = T;
+    using value_type = T;  // NOLINT(readability-identifier-naming)
     NoMemory() = default;
     template <class U>
     explicit NoMemory(const NoMemory<U>& /*other*/) noexcept {}
