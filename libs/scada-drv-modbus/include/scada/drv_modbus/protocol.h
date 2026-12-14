@@ -34,7 +34,8 @@ public:
         const driver::DriverConfig& config, driver::CompiledConfig& out,
         driver::ConfigErrors& errors) const noexcept override;
 
-    // A Modbus TCP frame of at most 260 bytes (RTU's 256 come with #106).
+    // A frame of at most 260 bytes on `tcp`, 256 on `rtu` and `rtu_over_tcp`
+    // (annex A).
     [[nodiscard]] driver::DeviceCaps device_caps(
         const driver::CompiledDevice& device) const noexcept override;
     // The raw shape of a bit or a field of a register is not writable
@@ -49,15 +50,18 @@ public:
                               const driver::ReadRules& rules,
                               driver::ReadPlan& out) const noexcept override;
 
-    // A read of functions 1 to 4 over TCP. REFUSED for a write, and for the
-    // serial framings (RTU, #106).
+    // A read of functions 1 to 4, or a write of 5, 6, 15 or 16, in the
+    // attempt's framing: TCP with a new transaction id, or RTU (a serial
+    // line, `rtu_over_tcp`) with its CRC. REFUSED for a unit id outside 1 to
+    // 247 on a serial line (D-288), and for a write this build does not
+    // send.
     SCADA_RT [[nodiscard]] driver::EncodeResult encode(
         const driver::CompiledDevice& device, driver::ChannelState& channel,
         const driver::Request& request, driver::Attempt& attempt,
         driver::TxBuffer& out) const noexcept override;
 
-    // The frame checks of annex A over TCP (`tcp_frame_state`); BROKEN on
-    // the serial framings until #106.
+    // The frame checks of annex A in the attempt's framing
+    // (`tcp_frame_state`, `rtu_frame_state`).
     SCADA_RT [[nodiscard]] driver::FrameState frame_state(
         const driver::Request& request, const driver::Attempt& attempt,
         std::span<const std::byte> received) const noexcept override;
@@ -65,8 +69,9 @@ public:
     // A read's answer: the exception codes of annex A's table as decode
     // results, each with the code in `raw`, or a raw sample of every point
     // of the request (CS A.2: byte
-    // and word order, bit, field, byte). BROKEN for a frame
-    // `parse_read_answer` refuses, and for writes and serial framings.
+    // and word order, bit, field, byte). A write's answer: its outcome
+    // (8.8), ECHO_MISMATCH for another echo. BROKEN for a frame
+    // `parse_read_answer` or `parse_write_answer` refuses.
     SCADA_RT [[nodiscard]] driver::DecodeResult decode(
         const driver::CompiledDevice& device, driver::DeviceState& state,
         const driver::Request& request, const driver::Attempt& attempt,

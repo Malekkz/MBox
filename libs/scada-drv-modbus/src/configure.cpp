@@ -297,6 +297,18 @@ std::uint32_t bind_functions(Binder& binder, NodeId device) {
     return functions;
 }
 
+// The unit ids a device, its points and its read ranges may name: 1 to 247
+// on a serial line, where 0 is a broadcast (CS A.1); 0 to 255 otherwise.
+// The owner ruled `rtu_over_tcp` to 1 to 247 too (#106, 2026-12-14); that
+// comes with its contract version in slice r-3.
+std::int64_t lowest_unit(const ModbusDevice& device) noexcept {
+    return device.serial ? RTU_MIN_UNIT_ID : 0;
+}
+
+std::int64_t highest_unit(const ModbusDevice& device) noexcept {
+    return device.serial ? RTU_MAX_UNIT_ID : MAX_UNIT_ID;
+}
+
 void bind_ranges(Binder& binder, NodeId read, const ModbusDevice& device,
                  std::uint8_t base, driver::ReadRules& rules) {
     for (const NodeId item : binder.items(read, "ranges")) {
@@ -318,8 +330,9 @@ void bind_ranges(Binder& binder, NodeId read, const ModbusDevice& device,
             address_of(binder, *first_node, "first", base);
         const std::optional<std::uint16_t> last =
             address_of(binder, *last_node, "last", base);
-        const std::optional<std::int64_t> unit = binder.integer(
-            item, "unit_id", 0, MAX_UNIT_ID, std::int64_t{device.unit_id});
+        const std::optional<std::int64_t> unit =
+            binder.integer(item, "unit_id", lowest_unit(device),
+                           highest_unit(device), std::int64_t{device.unit_id});
         if (!first || !last || !unit) {
             continue;
         }
@@ -350,12 +363,13 @@ std::unique_ptr<ModbusDevice> bind_device(Binder& binder, NodeId node,
                                           ChannelType channel,
                                           CompiledDevice& out) {
     auto binding = std::make_unique<ModbusDevice>();
-    const bool rtu = channel == ChannelType::RTU;
+    binding->rtu = channel != ChannelType::TCP;
+    binding->serial = channel == ChannelType::RTU;
     if (!binder.child(node, "unit_id")) {
         binder.missing(node, "unit_id");
-    } else if (const std::optional<std::int64_t> unit = binder.integer(
-                   node, "unit_id", rtu ? RTU_MIN_UNIT_ID : 0,
-                   rtu ? RTU_MAX_UNIT_ID : MAX_UNIT_ID, std::nullopt)) {
+    } else if (const std::optional<std::int64_t> unit =
+                   binder.integer(node, "unit_id", lowest_unit(*binding),
+                                  highest_unit(*binding), std::nullopt)) {
         binding->unit_id = static_cast<std::uint8_t>(*unit);
     }
     out.unit = binding->unit_id;
@@ -458,9 +472,10 @@ public:
 private:
     void bind_address(NodeId address, CompiledPoint& point,
                       ModbusPoint& binding) {
-        const std::optional<std::int64_t> unit =
-            binder_->integer(address, "unit_id", 0, MAX_UNIT_ID,
-                             std::int64_t{view_.binding->unit_id});
+        // A point's unit id follows its device's range (CS A.1).
+        const std::optional<std::int64_t> unit = binder_->integer(
+            address, "unit_id", lowest_unit(*view_.binding),
+            highest_unit(*view_.binding), std::int64_t{view_.binding->unit_id});
         if (!unit) {
             return;
         }
