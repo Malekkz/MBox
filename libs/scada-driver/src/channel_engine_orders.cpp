@@ -524,6 +524,9 @@ void ChannelEngine::end_in_progress() noexcept {
             continue;
         }
         // In progress: its first step was sent, the rest is not (8.5).
+        // `Scheduler::reconnect` ends it too, but after an own close only at
+        // the next connect: until then the scheduler holds no order the
+        // engine has ended (#402).
         scheduler_.abort_order(pending.order.device);
         finish_order(index, judge_step(1, pending.steps, StepEnd::RECONNECT,
                                        DecodeResult{})

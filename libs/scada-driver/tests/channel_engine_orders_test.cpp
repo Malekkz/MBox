@@ -11,6 +11,7 @@
 #include "scada/common/realtime.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
@@ -560,6 +561,25 @@ TEST(EngineOrders, AnOrderExpiredInTheQueueSendsNothing) {
               of(SCADA_RESULT_EXPIRED, Reason::EXPIRED_BEFORE_SEND));
     EXPECT_FALSE(rig.end().sent);
     EXPECT_TRUE(rig.writes().empty());
+}
+
+TEST(EngineOrders, AnOrderExpiredBeforeItsEncodingIsNeverEncoded) {
+    // Check 11 comes before the encoding (#402): an order already expired
+    // takes no transaction id. Without it the last-byte check ends the order
+    // the same way, after an encoding whose id never goes out. Each id
+    // taken on this one connection went out in a frame.
+    Rig rig;
+    rig.start();
+    rig.engine.add_order(rig.order(5, 0, 0, -1));
+    rig.run_until(2 * SECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer,
+              of(SCADA_RESULT_EXPIRED, Reason::EXPIRED_BEFORE_SEND));
+    EXPECT_TRUE(rig.writes().empty());
+    ASSERT_EQ(rig.engine.counts().connects, 1U);
+    ChannelState next = rig.engine.channel_state();  // a copy
+    EXPECT_EQ(std::uint64_t{next.take_transaction_id()},
+              rig.engine.counts().requests);
 }
 
 TEST(EngineOrders, AListThatExpiresPartWayIsPartial) {
@@ -1453,6 +1473,84 @@ TEST(EngineOrders, AnOrderQueuedAcrossAReconnectRunsOnceAfterIt) {
                                 return request.unit_id == 2;
                             }),
               1);
+}
+
+// #402: a list on unit 1 has sent its first write (a write interval of
+// 100 ms holds the rest) when a write on unit 2 times out and the driver
+// closes the connection; an order for unit 3, added with unit 2's, waits
+// behind it in the queue. Runs the rig of three units and three-step lists
+// through the close and the reconnect.
+struct OwnCloseRun {
+    // When the list ended: whether the scheduler still held it, and how
+    // many orders it had queued.
+    std::optional<bool> active_at_its_end;
+    std::optional<std::size_t> queued_at_its_end;
+};
+OwnCloseRun run_a_list_through_an_own_close(Rig& rig) {
+    OwnCloseRun run;
+    rig.start();
+    rig.bus.script_writes(2, {{WriteAnswer::SILENT, 0}});
+    rig.host.on_end = [&rig, &run](const OrderEnd& end) {
+        if (end.ticket == 1) {
+            run.active_at_its_end = rig.engine.scheduler().order_active(0);
+            run.queued_at_its_end = rig.engine.scheduler().pending_orders();
+        }
+    };
+    rig.engine.add_order(rig.order(1, 0, 0x11));
+    if (!rig.run_until_writes(1, 2 * SECOND)) {
+        return run;
+    }
+    rig.engine.add_order(rig.order(2, 1));
+    rig.engine.add_order(rig.order(3, 2, 0x0777));
+    rig.run_until(rig.clock.monotonic_ns() + (5 * SECOND));
+    return run;
+}
+
+// The writes the bus logged to `unit`.
+std::ptrdiff_t writes_to(const Rig& rig, std::uint8_t unit) {
+    const auto writes = rig.writes();
+    return std::count_if(writes.begin(), writes.end(),
+                         [unit](const LoggedRequest& request) {
+                             return request.unit_id == unit;
+                         });
+}
+
+// The end of order `ticket`, or none.
+std::optional<OrderEnd> end_of(const Rig& rig, std::uint64_t ticket) {
+    const auto found = std::find_if(
+        rig.host.ends.begin(), rig.host.ends.end(),
+        [ticket](const OrderEnd& end) { return end.ticket == ticket; });
+    if (found == rig.host.ends.end()) {
+        return std::nullopt;
+    }
+    return *found;
+}
+
+TEST(EngineOrders, AListEndedAtAnOwnCloseIsNoLongerHeldByTheScheduler) {
+    // At the close the list ends, and the scheduler holds it no longer,
+    // though its own `reconnect` comes only at the next connect.
+    Rig rig(3, 3, TransportKind::TCP, 100 * MILLISECOND);
+    const OwnCloseRun run = run_a_list_through_an_own_close(rig);
+    EXPECT_EQ(rig.engine.counts().own_closes, 1U);
+    EXPECT_EQ(run.active_at_its_end, std::optional<bool>{false});
+    EXPECT_FALSE(rig.engine.scheduler().order_active(0));
+}
+
+TEST(EngineOrders, AListEndedAtACloseSendsNoMoreAndAQueuedOrderRunsOnce) {
+    // The list's other writes are never sent; the queued order runs exactly
+    // once after the reconnect (conformance test 41).
+    Rig rig(3, 3, TransportKind::TCP, 100 * MILLISECOND);
+    const OwnCloseRun run = run_a_list_through_an_own_close(rig);
+    // Unit 3's order was queued, not started, when the close ended the list.
+    ASSERT_EQ(run.queued_at_its_end, std::optional<std::size_t>{1});
+    ASSERT_EQ(rig.host.ends.size(), 3U);
+    EXPECT_EQ(end_of(rig, 1).value_or(OrderEnd{}).answer,
+              of(SCADA_RESULT_DEVICE_ERROR, Reason::PARTIAL));
+    EXPECT_EQ(end_of(rig, 3).value_or(OrderEnd{}).answer,
+              of(SCADA_RESULT_OK, Reason::NONE));
+    EXPECT_EQ(rig.bus.value(3, 0, TARGET), 0x0777U);
+    EXPECT_EQ(writes_to(rig, 1), 1);  // the list's first write alone
+    EXPECT_EQ(writes_to(rig, 3), 3);  // the queued list's three writes, once
 }
 
 TEST(EngineOrders, AnOrderQueuedWhileNoReconnectComesIsCommFailAtItsExpiry) {
