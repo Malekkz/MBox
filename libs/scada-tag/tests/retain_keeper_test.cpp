@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -3128,13 +3129,19 @@ private:
     std::atomic<std::int64_t> added_{0};
 };
 
-// Storage whose next file takes longer to create than the writer's bound of
-// RETAIN_WAIT_LIMIT, as on a runner whose disk stalls (#434).
+// Storage whose next file, or the next file of one owner, takes longer to
+// create than the writer's bound of RETAIN_WAIT_LIMIT, as on a runner whose
+// disk stalls (#434); and that can refuse to create one owner's files.
 class StalledStorage final : public RetainFileOps {
 public:
     int create(int dir_fd, const std::string& name,
                std::unique_ptr<RetainWriteFile>& out) override {
-        if (stall_next_.exchange(false)) {
+        if (!failing_.empty() && name.find(failing_) != std::string::npos) {
+            return EIO;
+        }
+        if (stall_next_.exchange(false) ||
+            (!stalling_.empty() && name.find(stalling_) != std::string::npos &&
+             !stalled_once_.exchange(true))) {
             std::this_thread::sleep_for(STALL);
         }
         return system_retain_file_ops().create(dir_fd, name, out);
@@ -3151,12 +3158,21 @@ public:
     }
 
     void stall_next() { stall_next_ = true; }
+    // The first file whose name holds `file`, such as "web.bin", stalls; set
+    // before the host writes.
+    void stall_first(std::string file) { stalling_ = std::move(file); }
+    // Every file whose name holds `file` fails with EIO; set before the
+    // host writes.
+    void fail(std::string file) { failing_ = std::move(file); }
 
     static constexpr std::chrono::milliseconds STALL =
         RETAIN_WAIT_LIMIT + std::chrono::milliseconds(500);
 
 private:
     std::atomic<bool> stall_next_{false};
+    std::atomic<bool> stalled_once_{false};
+    std::string stalling_;  // set before the writer thread reads it
+    std::string failing_;   // set before the writer thread reads it
 };
 
 // A keeper on StalledStorage. The host, and its writer thread, end in
@@ -3196,6 +3212,35 @@ TEST_F(StalledKeeper, ARoundWaitsForAWriteSlowerThanTheWriterBound) {
     EXPECT_TRUE(std::ranges::any_of(
         report.retain_written,
         [](const RetainWrite& written) { return written.owner == "io"; }));
+}
+
+// #434: a round that waits past the bound keeps every other problem of its
+// earlier waits: here io's file fails while web's stalls, so the first wait
+// reports io's failure and reaches the bound; the round's report has that
+// failure, web's write and no WRITER_BOUND (the review of PR 436).
+TEST_F(StalledKeeper, ARoundKeepsTheOtherProblemsOfItsEarlierWaits) {
+    storage().fail("io.bin");
+    storage().stall_first("web.bin");
+    start_host(level_moved_to_web(retained_set()), &storage());
+    const Attached io = attached("io");
+    const Attached web = attached("web");
+    ASSERT_NE(io, nullptr);
+    ASSERT_NE(web, nullptr);
+    write(*io, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
+    write(*web, "plant.level", SCADA_TYPE_FLOAT64, VALUE_6);
+    const CheckReport report = round(scada::monotonic_ns());
+    const auto failed = [](const RetainProblem& problem) {
+        return problem.kind == RetainProblemKind::WRITE_FAILED &&
+               problem.subject.find("io") != std::string::npos;
+    };
+    EXPECT_EQ(std::ranges::count_if(report.retain_problems, failed), 1);
+    EXPECT_EQ(std::ranges::count(report.retain_problems,
+                                 RetainProblemKind::WRITER_BOUND,
+                                 &RetainProblem::kind),
+              0);
+    EXPECT_FALSE(report.retain_writer_bound_reached);
+    EXPECT_TRUE(has_file("web"));
+    EXPECT_FALSE(has_file("io"));
 }
 
 // #434: one check and one bounded wait, as scada-tagd makes them, report
