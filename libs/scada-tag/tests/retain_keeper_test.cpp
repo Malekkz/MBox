@@ -2485,9 +2485,17 @@ private:
             return ::testing::AssertionFailure() << "io did not attach";
         }
         write(*former, "plant.level", SCADA_TYPE_FLOAT64, VALUE_7);
-        static_cast<void>(round(now));
+        const CheckReport first = round(now);
         if (!has_file("io")) {
-            return ::testing::AssertionFailure() << "no io.bin";
+            ::testing::AssertionResult failed = ::testing::AssertionFailure();
+            failed << "no io.bin; written " << first.retain_written.size()
+                   << ", writer bound " << first.retain_writer_bound_reached
+                   << ", problems";
+            for (const RetainProblem& problem : first.retain_problems) {
+                failed << " [" << static_cast<int>(problem.kind) << " "
+                       << problem.subject << ": " << problem.detail << "]";
+            }
+            return failed;
         }
         const TagSet target = move.io_stays ? level_moved_to_web(retained_set())
                                             : moved_to_web(retained_set());
