@@ -166,12 +166,17 @@ herd7 is part of herdtools7 (CeCILL-B, allowed for scope `build` and
 `test` only; `aarch64.cat` is BSD-3-Clause, Arm Ltd), at the version and
 commit listed in `third-party/dependencies.json`. It needs OCaml 4.08 or
 newer, dune, menhir and zarith. `opam install herdtools7` installs it;
-`.github/actions/setup-build-machine/action.yml` (input `herd7`) builds it
-from the tag instead, with the OCaml packages of the runner, checks the
-commit, and keeps the build in the Actions cache under the commit, the
-runner image and a hash of `action.yml`, which holds the recipe. Built or
+`.github/actions/herd7/action.yml` (through the input `herd7` of
+`setup-build-machine`) builds it from the tag instead, with the OCaml
+packages of the runner, checks the commit, and keeps the build in the
+Actions cache under the commit, the runner's operating system and machine,
+the install prefix (built into the binary) and a hash of that file, which
+holds the recipe (D-298). Built or
 restored, the binary must report the version and commit of the list
-(`herd7 -version`: `7.58, Rev: <commit>`). herd7 only runs on the build machine; nothing of it is
+(`herd7 -version`: `7.58, Rev: <commit>`) and have `aarch64.cat`. A
+restored binary that fails is built again, with a warning, and the new
+build becomes the entry the next runs restore. The job's summary says
+which happened. herd7 only runs on the build machine; nothing of it is
 linked or shipped.
 
 ## Changing the protocol

@@ -1,0 +1,198 @@
+# herd7 for the model check (conformance test 4, decision D-37), built from
+# source and kept in the Actions cache. The recipe is this file alone: the
+# packages, the build commands, the layout and the checks. Its hash is part
+# of the cache key, so an edit here builds herd7 again and an edit of any
+# other file does not (decision D-298).
+name: herd7
+description: >
+  Puts herd7 of herdtools7 on PATH, at the version and commit of
+  third-party/dependencies.json: restored from the cache when the restored
+  binary passes its check, built from source otherwise. Expects the apt
+  sources that setup-build-machine leaves.
+
+runs:
+  using: composite
+  steps:
+    # herd7 is not packaged by the distribution. It is built from the tag of
+    # the version in third-party/dependencies.json, checked against the
+    # commit listed there, with the OCaml tools of the distribution, and
+    # installed with the layout `make install` of herdtools7 gives (bin/,
+    # share/herdtools7/), which is where the binary looks for its models.
+    #
+    # The key holds the commit, the runner's operating system and machine,
+    # the install prefix and the hash of this file; not the runner image's
+    # version, which
+    # changes far more often than anything herd7 depends on (issue #85). An
+    # image that breaks the restored binary is caught by its check, below.
+    - name: Find the herdtools7 version
+      id: herdtools
+      shell: bash
+      run: |
+        set -euo pipefail
+        listed="$(python3 - <<'PY'
+        import json
+        with open("third-party/dependencies.json", encoding="utf-8") as f:
+            entries = json.load(f)["dependencies"]
+        (entry,) = [e for e in entries if e["name"] == "herdtools7"]
+        print(f"version={entry['version']}")
+        print(f"commit={entry['commit']}")
+        PY
+        )"
+        echo "${listed}" >> "${GITHUB_OUTPUT}"
+        commit="$(echo "${listed}" | sed -n 's/^commit=//p')"
+        # Never empty: the steps below remove this directory.
+        prefix="${RUNNER_TEMP:?}/herdtools7"
+        echo "prefix=${prefix}" >> "${GITHUB_OUTPUT}"
+        recipe="$(sha256sum "${GITHUB_ACTION_PATH}/action.yml" | cut -c1-16)"
+        # The prefix is in the key: version-gen.sh builds it into the binary
+        # as the directory of its models, so a binary restored under another
+        # prefix would read models that are not there (D-298).
+        place="$(printf '%s' "${prefix}" | tr -c 'A-Za-z0-9._' '_')"
+        echo "key=herd7-${commit}-${ImageOS:-unknown}-$(uname -m)-${place}-${recipe}" \
+          >> "${GITHUB_OUTPUT}"
+
+    # Entries are saved as `<key>-<run id>-<attempt>` and never under the key
+    # itself, so the restore always goes by the prefix and takes the newest
+    # entry. A binary built after a restored one failed its check is saved
+    # as a newer entry, and the next runs restore that one: a broken entry
+    # does not make every run build herd7 until the recipe changes.
+    - name: Restore herd7 from the cache
+      id: herd7-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.herdtools.outputs.prefix }}
+        key: ${{ steps.herdtools.outputs.key }}
+        restore-keys: ${{ steps.herdtools.outputs.key }}-
+
+    # The check of D-55 on what the cache gave, without failing the job: a
+    # restored binary that does not run, runs over 30 s, reports another
+    # version or commit, or lacks the AArch64 model is removed and built
+    # again.
+    - name: Check the restored herd7
+      id: restored
+      shell: bash
+      env:
+        HERDTOOLS_VERSION: ${{ steps.herdtools.outputs.version }}
+        HERDTOOLS_COMMIT: ${{ steps.herdtools.outputs.commit }}
+        PREFIX: ${{ steps.herdtools.outputs.prefix }}
+        MATCHED: ${{ steps.herd7-cache.outputs.cache-matched-key }}
+      run: |
+        set -euo pipefail
+        reason=""
+        if [ -z "${MATCHED}" ]; then
+          reason="no cache entry"
+        elif [ ! -x "${PREFIX}/bin/herd7" ]; then
+          reason="no executable ${PREFIX}/bin/herd7"
+        elif ! reported="$(timeout 30 "${PREFIX}/bin/herd7" -version 2>&1)"; then
+          # A binary that hangs is built again too, not waited for.
+          reason="herd7 -version failed or ran over 30 s: ${reported}"
+        elif [ "${reported}" != "${HERDTOOLS_VERSION}, Rev: ${HERDTOOLS_COMMIT}" ]; then
+          reason="herd7 reports '${reported}', expected '${HERDTOOLS_VERSION}, Rev: ${HERDTOOLS_COMMIT}'"
+        elif [ ! -f "${PREFIX}/share/herdtools7/herd/aarch64.cat" ]; then
+          reason="no aarch64.cat"
+        fi
+        if [ -z "${reason}" ]; then
+          echo "ok=true" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+        # One line: a step output is one line, and a failing binary's
+        # message may hold several.
+        reason="$(printf '%s' "${reason}" | tr '\n' ' ')"
+        echo "ok=false" >> "${GITHUB_OUTPUT}"
+        echo "reason=${reason}" >> "${GITHUB_OUTPUT}"
+        if [ -n "${MATCHED}" ]; then
+          echo "::warning title=herd7::the restored herd7 (${MATCHED}) failed its check: ${reason}; building it again"
+        fi
+        # The build copies into the prefix; a tree left from a failed
+        # restore would put the models one directory too deep.
+        rm -rf "${PREFIX:?}"
+
+    - name: Build herd7
+      if: steps.restored.outputs.ok != 'true'
+      shell: bash
+      env:
+        HERDTOOLS_VERSION: ${{ steps.herdtools.outputs.version }}
+        HERDTOOLS_COMMIT: ${{ steps.herdtools.outputs.commit }}
+        PREFIX: ${{ steps.herdtools.outputs.prefix }}
+      run: |
+        set -euo pipefail
+        for attempt in 1 2 3 4; do
+          if sudo apt-get -o Acquire::Retries=3 install --yes --quiet \
+               --no-install-recommends ocaml-nox ocaml-dune menhir \
+               libmenhir-ocaml-dev libzarith-ocaml-dev; then
+            break
+          fi
+          if [ "${attempt}" = 4 ]; then
+            echo "cannot install the OCaml packages" >&2
+            exit 1
+          fi
+          sleep $((attempt * 10))
+          sudo apt-get -o Acquire::Retries=3 update --quiet || true
+        done
+        src="${RUNNER_TEMP}/herdtools7-src"
+        # The fetch is retried: a failed fetch of a third-party host must
+        # not fail the model check on its first try.
+        for attempt in 1 2 3 4; do
+          rm -rf "${src}"
+          if git clone --quiet --depth 1 --branch "${HERDTOOLS_VERSION}" \
+              https://github.com/herd/herdtools7 "${src}"; then
+            break
+          fi
+          if [ "${attempt}" = 4 ]; then
+            echo "cannot fetch herdtools7 ${HERDTOOLS_VERSION}" >&2
+            exit 1
+          fi
+          sleep $((attempt * 10))
+        done
+        fetched="$(git -C "${src}" rev-parse HEAD)"
+        test "${fetched}" = "${HERDTOOLS_COMMIT}" || {
+          echo "herdtools7 ${HERDTOOLS_VERSION} is at ${fetched}, expected ${HERDTOOLS_COMMIT}" >&2
+          exit 1
+        }
+        cd "${src}"
+        sh ./version-gen.sh "${PREFIX}"
+        dune build --profile release herd/herd.exe
+        mkdir -p "${PREFIX}/bin" "${PREFIX}/share/herdtools7"
+        cp _build/default/herd/herd.exe "${PREFIX}/bin/herd7"
+        cp -R herd/libdir "${PREFIX}/share/herdtools7/herd"
+
+    # The check of D-55 again, now fatal, on the binary the model check will
+    # run, built or restored. It names in the job's summary what happened.
+    - name: Check herd7 and put it on PATH
+      shell: bash
+      env:
+        HERDTOOLS_VERSION: ${{ steps.herdtools.outputs.version }}
+        HERDTOOLS_COMMIT: ${{ steps.herdtools.outputs.commit }}
+        PREFIX: ${{ steps.herdtools.outputs.prefix }}
+        KEY: ${{ steps.herdtools.outputs.key }}
+        MATCHED: ${{ steps.herd7-cache.outputs.cache-matched-key }}
+        RESTORED_OK: ${{ steps.restored.outputs.ok }}
+        REASON: ${{ steps.restored.outputs.reason }}
+      run: |
+        set -euo pipefail
+        reported="$("${PREFIX}/bin/herd7" -version)"
+        expected="${HERDTOOLS_VERSION}, Rev: ${HERDTOOLS_COMMIT}"
+        if [ "${reported}" != "${expected}" ]; then
+          echo "herd7 reports '${reported}', expected '${expected}'" >&2
+          exit 1
+        fi
+        test -f "${PREFIX}/share/herdtools7/herd/aarch64.cat"
+        if [ "${RESTORED_OK}" = "true" ]; then
+          line="herd7: restored ${MATCHED} and passed its check"
+        elif [ -z "${MATCHED}" ]; then
+          line="herd7: built, no cache entry for ${KEY}-"
+        else
+          line="herd7: built, the restored binary (${MATCHED}) failed: ${REASON}"
+        fi
+        echo "${line}"
+        echo "${line}" >> "${GITHUB_STEP_SUMMARY}"
+        echo "${PREFIX}/bin" >> "${GITHUB_PATH}"
+
+    # Only a binary this job built, and that passed the check above, is
+    # saved; a restored one is already in the cache.
+    - name: Save herd7 in the cache
+      if: steps.restored.outputs.ok != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.herdtools.outputs.prefix }}
+        key: ${{ steps.herdtools.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}

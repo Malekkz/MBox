@@ -13,8 +13,9 @@ inputs:
     default: "18"
   herd7:
     description: >
-      "true" also builds herd7 of herdtools7 from source, for the model check
-      (tests/model/README.md, decision D-37).
+      "true" also puts herd7 of herdtools7 on PATH, for the model check
+      (tests/model/README.md, decisions D-37 and D-298): the action
+      .github/actions/herd7.
     default: "false"
 
 runs:
@@ -85,111 +86,12 @@ runs:
         echo "${bin}" >> "${GITHUB_PATH}"
         echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "${GITHUB_ENV}"
 
-    # herd7 is not packaged by the distribution. It is built from the tag of
-    # the version in third-party/dependencies.json, checked against the
-    # commit listed there, with the OCaml tools of the distribution, and
-    # installed with the layout `make install` of herdtools7 gives (bin/,
-    # share/herdtools7/), which is where the binary looks for its models.
-    # The build is cached under the commit, the runner image and a hash of
-    # this file, which holds the recipe, so it runs again when one of the
-    # three changes (issues #50 and #63). The binary, built or restored, is
-    # checked against the version and commit it reports.
-    - name: Find the herdtools7 version
-      id: herdtools
+    # herd7 has an action of its own, whose file alone is its recipe and
+    # its cache key's hash: an edit of this file does not build it again
+    # (decision D-298, issue #85).
+    - name: herd7
       if: inputs.herd7 == 'true'
-      shell: bash
-      run: |
-        python3 - <<'PY' >> "${GITHUB_OUTPUT}"
-        import json
-        with open("third-party/dependencies.json", encoding="utf-8") as f:
-            entries = json.load(f)["dependencies"]
-        (entry,) = [e for e in entries if e["name"] == "herdtools7"]
-        print(f"version={entry['version']}")
-        print(f"commit={entry['commit']}")
-        PY
-        echo "prefix=${RUNNER_TEMP}/herdtools7" >> "${GITHUB_OUTPUT}"
-        # ImageOS and ImageVersion name the runner image: a new image can
-        # bring other OCaml libraries, so it builds herd7 again.
-        echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}-$(uname -m)" \
-          >> "${GITHUB_OUTPUT}"
-        # Any change of this file builds herd7 again: the packages, the
-        # build commands and the layout are all written here.
-        echo "recipe=$(sha256sum "${GITHUB_ACTION_PATH}/action.yml" | cut -c1-16)" \
-          >> "${GITHUB_OUTPUT}"
-
-    - name: Restore herd7 from the cache
-      id: herd7-cache
-      if: inputs.herd7 == 'true'
-      uses: actions/cache@v4
-      with:
-        path: ${{ steps.herdtools.outputs.prefix }}
-        key: herd7-${{ steps.herdtools.outputs.commit }}-${{ steps.herdtools.outputs.image }}-${{ steps.herdtools.outputs.recipe }}
-
-    - name: Build herd7
-      if: inputs.herd7 == 'true' && steps.herd7-cache.outputs.cache-hit != 'true'
-      shell: bash
-      env:
-        HERDTOOLS_VERSION: ${{ steps.herdtools.outputs.version }}
-        HERDTOOLS_COMMIT: ${{ steps.herdtools.outputs.commit }}
-        PREFIX: ${{ steps.herdtools.outputs.prefix }}
-      run: |
-        for attempt in 1 2 3 4; do
-          if sudo apt-get -o Acquire::Retries=3 install --yes --quiet \
-               --no-install-recommends ocaml-nox ocaml-dune menhir \
-               libmenhir-ocaml-dev libzarith-ocaml-dev; then
-            break
-          fi
-          if [ "${attempt}" = 4 ]; then
-            echo "cannot install the OCaml packages" >&2
-            exit 1
-          fi
-          sleep $((attempt * 10))
-          sudo apt-get -o Acquire::Retries=3 update --quiet || true
-        done
-        src="${RUNNER_TEMP}/herdtools7-src"
-        # The fetch is retried: a failed fetch of a third-party host must
-        # not fail the model check on its first try.
-        for attempt in 1 2 3 4; do
-          rm -rf "${src}"
-          if git clone --quiet --depth 1 --branch "${HERDTOOLS_VERSION}" \
-              https://github.com/herd/herdtools7 "${src}"; then
-            break
-          fi
-          if [ "${attempt}" = 4 ]; then
-            echo "cannot fetch herdtools7 ${HERDTOOLS_VERSION}" >&2
-            exit 1
-          fi
-          sleep $((attempt * 10))
-        done
-        test "$(git -C "${src}" rev-parse HEAD)" = "${HERDTOOLS_COMMIT}"
-        cd "${src}"
-        sh ./version-gen.sh "${PREFIX}"
-        dune build --profile release herd/herd.exe
-        mkdir -p "${PREFIX}/bin" "${PREFIX}/share/herdtools7"
-        cp _build/default/herd/herd.exe "${PREFIX}/bin/herd7"
-        cp -R herd/libdir "${PREFIX}/share/herdtools7/herd"
-
-    # Also after a cache hit, which skips the check of the source commit
-    # above: `herd7 -version` prints the version and the commit it was
-    # built from (version-gen.sh of herdtools7).
-    - name: Check herd7 and put it on PATH
-      if: inputs.herd7 == 'true'
-      shell: bash
-      env:
-        HERDTOOLS_VERSION: ${{ steps.herdtools.outputs.version }}
-        HERDTOOLS_COMMIT: ${{ steps.herdtools.outputs.commit }}
-        PREFIX: ${{ steps.herdtools.outputs.prefix }}
-        CACHE_HIT: ${{ steps.herd7-cache.outputs.cache-hit }}
-      run: |
-        echo "herd7 from the cache: ${CACHE_HIT:-false}"
-        reported="$("${PREFIX}/bin/herd7" -version)"
-        expected="${HERDTOOLS_VERSION}, Rev: ${HERDTOOLS_COMMIT}"
-        if [ "${reported}" != "${expected}" ]; then
-          echo "herd7 reports '${reported}', expected '${expected}'" >&2
-          exit 1
-        fi
-        test -f "${PREFIX}/share/herdtools7/herd/aarch64.cat"
-        echo "${PREFIX}/bin" >> "${GITHUB_PATH}"
+      uses: ./.github/actions/herd7
 
     # The archives the configure downloads, googletest's (docs/decisions.md,
     # D-206; issue #247), kept between runs under a key of the files that
