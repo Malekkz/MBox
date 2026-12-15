@@ -7864,7 +7864,7 @@ Coverage: the fuzz run is unchanged. The same 34 tests run, each for `SCADA_FUZZ
 What is lost: the `fuzz` job was the pipeline's only build of the whole tree with Clang. Both sanitizer jobs and every build-and-test job use GCC 13.3, as their CI logs show ("The CXX compiler identification is GNU 13.3.0"). From now on, the remaining Clang coverage is:
 - the 216 units of the fuzz targets, compiled with Clang and `-Werror`;
 - clang-tidy, which runs Clang's front end with the project's flags on every unit the `check` job selects, with `--warnings-as-errors=*`, so Clang's compiler warnings on changed code still fail it.
-A Clang-only warning in a unit that neither covers is no longer caught.
+A Clang-only warning in a unit that neither covers is no longer caught (revised by D-295: the `clang build` jobs build the whole tree with Clang in every run).
 
 Reason: the lead's approval of the plan on #367. The build was the part that varied (675–1231 s) and grew; building only what the job runs removes three quarters of it. Raising the limit or shortening the time per target would have hidden the growth or weakened the fuzzing.
 
@@ -8343,3 +8343,56 @@ Amendment (#439, 2026-12-15, the lead's rulings on the #439 survey): the other r
 - **The survey.** Besides conformance test 3, two test cases skipped with `GTEST_SKIP` in a test body, both in `libs/scada-driver/tests/transport_integration_test.cpp`; CTest reported them as passed. No other `GTEST_SKIP` or `SKIP_REGULAR_EXPRESSION` is left in the tree. The tests that branch on root (`check_run_process_test`, `observer_test`, `compile_memory_perf_test`, `validate_process_test`) test something on either branch and skip nothing.
 - **T5, an IPv6 literal** (`TcpTransportIpv6.AnIpv6LiteralConnects`): a suite of its own, whose `SetUpTestSuite` skips the program with `skip_program_if` when no socket binds to `::1`. Its CTest test `scada-driver-transport-test.TcpTransportIpv6` (the `SUITES` of `scada_add_test`, so `.others` leaves it out) has `SKIP_RETURN_CODE 77`. **`SCADA_REQUIRE_IPV6=1`**, set in every pipeline job that sets `SCADA_REQUIRE_SEPARATE_CORES`, turns the skip off: on a runner without `::1` the test fails, as conformance test 3 does without separate processors.
 - **T4, TIOCEXCL** (`SerialTransport.AnotherOpenOfTheConnectedPortIsRefused`): no skip at all. The second open is made by a forked child without `CAP_SYS_ADMIN`. As root, the child drops to nobody (`setgroups`, then `setgid`, then `setuid`, each checked), after the terminal is given to nobody so that its mode cannot refuse the open first, and checks with `capget` that `CAP_SYS_ADMIN` is gone. It reports by its exit status; the test wants EBUSY. It runs the same for every caller.
+
+## D-295: The whole tree built with Clang in every pipeline run, with the dev and the release flags (#369)
+
+Date: 2026-12-15
+Phase / issue: 2, #369; revises a consequence of D-280; follows D-273 (aggregates) and D-284 (shares)
+Status: accepted (the lead's ruling on #369, 2026-12-15: option (a), both shares)
+
+Context: since D-280 the `fuzz` job builds only the fuzz targets, and every other build of the pipeline uses GCC 13.3. clang-tidy covers only the units a change could affect. A warning that only Clang gives could reach main unseen, unless its code was in a fuzz target or a selected unit.
+
+Measured: a clean build of the whole tree with Clang 18.1.3 on main 95514f78, 4 processors, with the project's flags (`-Wall -Wextra -Wpedantic -Werror` from `cmake/ScadaCompileOptions.cmake` plus each preset's own):
+
+| Preset | Configure | Build | Units | Warnings |
+|---|---|---|---|---|
+| `dev` with Clang | 5 s | 348 s | 637 | 0 |
+| `release` with Clang | 6 s | 444 s | 637 | 0 |
+
+PR 368 measured the old whole-tree Clang build of the `fuzz` job at 811 s locally and 675–1231 s on CI, so a CI share was expected to take about 9 and 11 min, against a limit of 30.
+
+CI, the run of this pull request on 8e177dce (run 49526552698, x86-64):
+
+| Share | Build step | Whole job |
+|---|---|---|
+| `clang build (clang-dev)` | 339 s | 371 s (6 min 11 s) |
+| `clang build (clang-release)` | 453 s | 467 s (7 min 47 s) |
+
+Both have 0 warnings, and each finishes in well under half of its 30-min limit. The preset check takes 0–1 s, and the aggregate `clang build` takes 4 s.
+
+Options considered:
+- (a) A job in every pipeline run, in two shares. It catches a Clang-only warning before the merge. It costs about 20 runner-minutes a run.
+- (a') The same with the `release` flags only. Code compiled only without `NDEBUG` would go unchecked.
+- (b) A scheduled build of main that opens an issue when it fails. It needs `issues: write`, finds a warning up to a day after it lands, and needs a rule against an issue a day.
+
+Decision: (a).
+- **Two presets that pick the compiler and nothing else:** `clang-dev` inherits `dev` and `clang-release` inherits `release`. Each sets only `CMAKE_CXX_COMPILER` to `clang++` (the project's only language is C++), with a build preset of the same name that builds every target. Every flag comes from the inherited preset and `ScadaCompileOptions.cmake`, as for GCC.
+- **The rule is checked, not only written:** `tools/check/clang_presets.py verify --presets CMakePresets.json` fails closed if:
+  - there is no `clang-*` configure preset;
+  - `clang-<P>` inherits anything but exactly `<P>`, which must exist: `clang-dev` inherits `dev` and `clang-release` inherits `release`. A GCC job builds those parents, so a flag weakened there weakens GCC too, and no hidden preset in between (for example `dev` plus `-w`) can silence Clang (C++ review of PR 447);
+  - one has a key other than `name`, `displayName`, `description`, `inherits` and `cacheVariables`, so no `environment` or toolchain;
+  - its `cacheVariables` hold anything but `CMAKE_C_COMPILER` and `CMAKE_CXX_COMPILER`, or the compiler is not `clang++` (`clang`);
+  - its build preset is missing, names another configure preset, or has any other key, such as `targets`;
+  - a `clang-*` build preset has no configure preset.
+  The job runs it before the build. Its self-test is `scada-check-clang-presets-test` (label `unit`), on made-up preset files and on the project's own.
+- **The jobs:** `clang build (clang-dev)` and `clang build (clang-release)` each configure and build their preset, x86-64, `timeout-minutes: 30`, after `events` and with the same machine set-up as the other jobs. They build only: the tests run in the GCC jobs. The job `clang build` passes only if both shares passed, and runs as `sanitizers` does (D-273). The workflow's permissions stay `contents: read`.
+
+Consequences:
+- A Clang-only warning anywhere in the tree fails the pull request that adds it.
+- Whether `clang build` is a required check of main is the owner's setting.
+- A new `clang-*` preset must follow the same rule, or the check fails.
+
+Tests:
+- `scada-check-clang-presets-test`: 22 cases, one for each way of breaking the rule (among them a hidden `lax` parent, another project preset as the parent, `clang-release` on `dev`, an unknown parent, `cacheVariables` that is not an object, a wrong C compiler and a build preset that inherits), the sound file, and `CMakePresets.json`.
+- A mutant, run by hand and reverted: a class with a private field that is never used builds with GCC `dev` and fails `clang-dev` with `-Wunused-private-field` under `-Werror`. The run is in the pull request.
+

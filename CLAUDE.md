@@ -163,8 +163,9 @@ ctest --preset model        # model check, conformance test 4 (needs herd7)
 cmake --install build/dev --prefix stage   # staged install tree
 ```
 
-Replace `dev` with `release` for the build with the release flags, or with `dev-arm64` or
-`release-arm64` to cross-compile for ARM64 (see `README.md`, "Building").
+Replace `dev` with `release` for the build with the release flags, with `dev-arm64` or
+`release-arm64` to cross-compile for ARM64, or with `clang-dev` or `clang-release` to build
+with Clang and the same flags (D-295; configure and build only) (see `README.md`, "Building").
 
 Replace `dev` with `asan-ubsan`, `tsan` or `fuzz` for the sanitizer and fuzz
 builds (see `README.md`, "Testing"). `perf`, `asan-ubsan`, `tsan` and `fuzz`
