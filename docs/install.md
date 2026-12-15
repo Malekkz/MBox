@@ -432,3 +432,67 @@ groupdel scada
 
 The tar listing is used so that only files that came from the tree are
 removed. `rm -rf /var/lib/scada` deletes all runtime data.
+
+## 10. Upgrade or roll back
+
+Every service carries its own copy of `libscada-tag`, and a service of one
+build cannot share a generation with `scada-tagd` of a build of another
+layout version (tag database contract, migration to 2.0). An upgrade or a
+rollback therefore replaces every service together with `scada-tagd`, and
+this step is required.
+
+It is a planned outage. With every unit stopped there is no control:
+outputs of `scada-io` go to their `on_shutdown` action, remote devices
+fall back to their own behaviour on loss of communication, and commands
+and alarms stop until the units run again. Check the `on_shutdown` of the
+outputs and the devices' own settings before the upgrade (configuration
+schemas 7.4).
+
+1. Record the scada units that run now, so that step 4 starts the same
+   ones, then stop every scada unit, in one command, before replacing any
+   file:
+
+   ```
+   systemctl list-units --type=service --no-legend --plain \
+       --state=active,activating,deactivating,reloading 'scada-*' \
+       | awk '{ print $1 }' > /root/scada-units
+   systemctl stop 'scada-*.service'
+   systemctl list-units --state=active,activating,deactivating,reloading 'scada-*'
+   ```
+
+   The last command must list no unit. With one `systemctl stop` the stop
+   jobs are queued together, so every service stops before `scada-tagd`
+   (decision D-297) and its last write of retained values follows theirs.
+2. Replace the files (sections 1 and 2).
+3. `systemctl daemon-reload`.
+4. Start the recorded units again, in one command, so that their start
+   jobs are queued together and run in the order of their units
+   (`scada-conf-recover` first, then `scada-tagd` and
+   `scada-conf-observe`, then the services):
+
+   ```
+   systemctl start $(cat /root/scada-units)
+   rm /root/scada-units
+   ```
+
+A reboot after step 3 is the clean alternative to step 4: it starts every
+enabled unit.
+
+If step 1 was skipped, a service of the old build keeps running on the old
+generation: `scada-tagd` of the new build cannot set it RETIRING (#234).
+Until that process is stopped, its outputs are out of reach of the new
+generation's commands and of its control-lost rule. `scada-tagd` then logs,
+at its first check and for each such process, the CRITICAL record `process
+attached to a generation of another layout version` with GENERATION,
+LAYOUT_VERSION and PROCESS (decision D-300):
+
+```
+journalctl -u scada-tagd.service MESSAGE_ID=e884dc873bdd4145a04eff5acdaebb72
+```
+
+Restart the unit of every reported process, `scada-<PROCESS>.service`,
+`scada-control` included. A restart is a normal stop and start: the outputs
+take their `on_shutdown` action, then `at_start` and the grace of
+`control_attach_grace` in the new generation, as at any start. On a serial
+line the old driver holds the port until it stops, so the outputs on that
+line have no writer in the new generation until then.

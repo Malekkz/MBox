@@ -852,6 +852,10 @@ private:
     // map, into `report.regions_refused` and, when it changed, into
     // `sys.proc.tagd.regions_refused` (D-271).
     void note_regions_refused(CheckReport& report);
+    // The processes attached to a generation of another layout version,
+    // into `report.foreign_attached` (#234, D-300). Reads only the first 12
+    // bytes of each such header and probes its `proc` locks.
+    void note_foreign_attached(CheckReport& report);
     // Applies the range rule of section 9.2 to `queue` and adds to
     // `report` a change of its state. Called after every `proc` region was
     // observed in this check.
@@ -876,6 +880,9 @@ private:
     std::optional<OwnTag> regions_refused_tag_;
     std::uint64_t regions_refused_ = 0;
     bool regions_refused_written_ = false;
+    // The (generation, process) pairs the previous check found attached
+    // to a generation of another layout version (D-300).
+    std::set<std::pair<std::uint64_t, std::string>> foreign_seen_;
     // HostOptions::after_config_write.
     std::function<void(std::uint32_t)> after_config_write_;
     bool reused_ = false;
@@ -1695,6 +1702,10 @@ CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
     }
     sweep(report);
     retry_watches();
+    // Before the keeper, which may remove a retired generation in this
+    // check: a process left on one of another layout version is reported
+    // at least once before its directory goes (D-300).
+    note_foreign_attached(report);
     keeper_->check(base_.get(), now_mono_ns, report, sample, alive);
     note_regions_refused(report);
     if (!start_report_.retain_written.empty() ||
@@ -1725,6 +1736,45 @@ CheckReport GenerationHost::Impl::flush_retained() {
     keeper_->flush(report);
     note_watch_failures(report);
     return report;
+}
+
+void GenerationHost::Impl::note_foreign_attached(CheckReport& report) {
+    std::string ignored;
+    const Result<std::vector<std::string>> entries =
+        list_directory(base_.get(), ignored);
+    if (!entries.ok()) {
+        return;  // the next check looks again
+    }
+    std::set<std::pair<std::uint64_t, std::string>> seen;
+    for (const std::string& entry : entries.value()) {
+        const std::optional<std::uint64_t> generation =
+            parse_generation_dir_name(entry);
+        if (!generation.has_value() || *generation == open_.generation) {
+            continue;
+        }
+        const std::uint64_t number = *generation;
+        const Fd directory = open_directory_at(base_.get(), entry);
+        if (!directory.valid()) {
+            continue;
+        }
+        const std::optional<std::uint32_t> version =
+            header_layout_version(directory.get(), tagd_uid_);
+        if (!version.has_value() || *version == LAYOUT_VERSION) {
+            continue;
+        }
+        const std::uint32_t layout = *version;
+        for (std::string& process : live_processes(directory.get())) {
+            const bool first_seen = !foreign_seen_.contains({number, process});
+            seen.emplace(number, process);
+            report.foreign_attached.push_back({.generation = number,
+                                               .layout_version = layout,
+                                               .process = std::move(process),
+                                               .first_seen = first_seen});
+        }
+    }
+    // A pair no longer found is forgotten, so that it is reported again if
+    // it comes back.
+    foreign_seen_ = std::move(seen);
 }
 
 void GenerationHost::Impl::note_regions_refused(CheckReport& report) {

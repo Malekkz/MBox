@@ -249,6 +249,22 @@ void remove_stale_temporaries(int dir_fd, std::string_view name,
 // has a live process (decision D-27).
 [[nodiscard]] bool has_live_process(int base_fd, const std::string& name);
 
+// The layout version of the generation directory open as `dir_fd`, from
+// the first 12 bytes of its `header`: `RegionHeader.magic` and
+// `layout_version`, at the offsets that layout versions 1 and 2 share. Read
+// with one pread, never mapped, so a header of another layout version is
+// read as safely as one of this version (decision D-300). Nothing if the
+// header is not a regular file owned by `owner_uid`, is shorter than 12
+// bytes, cannot be read, or does not start with REGION_MAGIC.
+[[nodiscard]] std::optional<std::uint32_t> header_layout_version(
+    int dir_fd, std::uint32_t owner_uid) noexcept;
+
+// The processes that hold the lock on their `proc` region in the generation
+// directory open as `dir_fd`: the names after `proc.`, sorted, each once.
+// A lock that cannot be tried counts as held (proc_lock_held). Names found
+// in the directory: outside input, to be logged, never opened by name.
+[[nodiscard]] std::vector<std::string> live_processes(int dir_fd);
+
 // Removes the generation directory `name` of the base directory open as
 // `base_fd` with what is in it. Best effort (section 3.3): false if
 // something stays. It allocates nothing through operator new, so that it
