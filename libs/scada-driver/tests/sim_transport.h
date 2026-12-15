@@ -20,6 +20,7 @@
 #include <map>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -59,6 +60,15 @@ public:
     // not open): FAILED.
     void fail_connects(int count) noexcept { failures_ = count; }
     // The connects that fail fail for want of permission (`denied`).
+    // The RS-485 settings and the port's path a connect reports (0.27).
+    void report_rs485(Rs485 rs485, std::string port) {
+        rs485_ = rs485;
+        port_ = std::move(port);
+    }
+    [[nodiscard]] Rs485 rs485() const noexcept override { return rs485_; }
+    [[nodiscard]] std::string_view port() const noexcept override {
+        return port_;
+    }
     void deny_access(bool denied) noexcept { denying_ = denied; }
     [[nodiscard]] bool denied() const noexcept override {
         return denying_ && last_failed_;
@@ -187,6 +197,8 @@ private:
     int closing_connects_ = 0;
     int partial_sends_ = 0;
     int failures_ = 0;
+    Rs485 rs485_{};
+    std::string port_;
     bool denying_ = false;
     bool last_failed_ = false;
     int failed_sends_ = 0;

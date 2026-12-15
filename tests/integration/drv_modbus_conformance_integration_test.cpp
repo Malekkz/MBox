@@ -1831,6 +1831,21 @@ TEST_F(ModbusRtu, ATimeOutIsRetriedThenCommFail) {
     EXPECT_TRUE(stops());
 }
 
+// DI 11.3, 0.27: the open of the port logs its RS-485 settings, which a
+// pty does not have: RS485 "not supported", with the errno's text.
+TEST_F(ModbusRtu, AnOpenOfThePortLogsItsRs485Settings) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        return two_units_on_the_line(port, FAILS_FAST);
+    }));
+    EXPECT_TRUE(all_good({{"d1.p", SIM_VALUE}, {"d2.p", UNIT_2_VALUE}}));
+    EXPECT_TRUE(driver_logs(
+        R"(MESSAGE_ID="driver-serial-rs485" CHANNEL="c1" PORT=")" +
+        pty_path(1) +
+        R"(" RS485="not supported" )"
+        R"(ERRNO="ENOTTY: inappropriate ioctl for device" COUNT="1")"));
+    EXPECT_TRUE(stops());
+}
+
 // Another unit's answer on the line: every answer to unit 1 names unit 2.
 // It is dropped and logged (DI 0.26), d1 times out and is demoted, and d2
 // stays RUNNING and GOOD with no error and no time-out.

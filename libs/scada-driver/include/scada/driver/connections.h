@@ -133,6 +133,9 @@ private:
 // `stop_bits`; `data_bits` is 8 on RTU).
 enum class Parity : std::uint8_t { NONE = 1, EVEN, ODD };
 
+// The longest path of a serial port, in bytes (CS A.1 `device`).
+inline constexpr std::size_t SERIAL_PATH_MAX_BYTES = 255;
+
 struct SerialSettings {
     std::string device;  // the port's path under /dev/
     std::uint32_t baud = 0;
@@ -144,6 +147,15 @@ struct SerialSettings {
 // rates of the terminal interface from 300 to 4,000,000 bit/s (D-141). Any
 // other rate of CS's range is refused at connect with ConnectError::RATE.
 [[nodiscard]] bool is_standard_baud(std::uint32_t baud) noexcept;
+
+// The RS-485 settings of a TIOCGRS485 request: `read` true with the
+// kernel's `flags` and delays when it succeeded, else false with its
+// `error`. The mapping of the record `driver-serial-rs485` (DI 11.3, 0.27):
+// a pure function, so that the settings a pseudo-terminal cannot report
+// are tested through it.
+[[nodiscard]] Rs485 rs485_of(bool read, int error, std::uint32_t flags,
+                             std::uint32_t delay_before_ms,
+                             std::uint32_t delay_after_ms) noexcept;
 
 // A serial port (7.2). `connect` opens the port by its configured path,
 // non-blocking, without a controlling terminal, and exclusively (`flock`,
@@ -192,6 +204,12 @@ public:
     [[nodiscard]] int last_errno() const noexcept { return errno_; }
     // True when the last connect set the port's low-latency mode.
     [[nodiscard]] bool low_latency() const noexcept { return low_latency_; }
+    // The RS-485 settings the last successful connect read (TIOCGRS485),
+    // and the port's path.
+    [[nodiscard]] Rs485 rs485() const noexcept override { return rs485_; }
+    [[nodiscard]] std::string_view port() const noexcept override {
+        return settings_.device;
+    }
     // The port and the character format the transport opens with.
     [[nodiscard]] const SerialSettings& settings() const noexcept {
         return settings_;
@@ -207,6 +225,7 @@ private:
     ConnectError error_ = ConnectError::NONE;
     int errno_ = 0;
     bool low_latency_ = false;
+    Rs485 rs485_{};
 };
 
 }  // namespace scada::driver

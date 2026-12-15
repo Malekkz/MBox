@@ -428,6 +428,11 @@ protected:
         return stops_cleanly(*driver_);
     }
 
+    // What the driver wrote to standard error so far: its log.
+    [[nodiscard]] std::string driver_err() const {
+        return driver_.has_value() ? driver_->err() : std::string();
+    }
+
     // The requester start_writing() attached.
     Requester& requester() { return *requester_; }
 
@@ -1702,6 +1707,16 @@ TEST_F(ModbusRtuPortVanish, AWriteWhosePortVanishesIsNoResponseAndReopened) {
     EXPECT_TRUE(reads("d1.p", SIM_VALUE));
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+    // DI 11.3, 0.27: each open logs the port's RS-485 settings, a pty's
+    // "not supported": the first open at once, the reopen within the rate
+    // limit's period in its summary, which the stop logged, with the
+    // latest open's fields.
+    const std::string record =
+        R"(MESSAGE_ID="driver-serial-rs485" CHANNEL="c1" PORT=")" +
+        pty_path(1) +
+        R"(" RS485="not supported" )"
+        R"(ERRNO="ENOTTY: inappropriate ioctl for device" COUNT="1")";
+    EXPECT_EQ(count_of(driver_err(), record), 2U) << driver_err();
 }
 
 class ModbusRtuCommands : public ModbusCommands {

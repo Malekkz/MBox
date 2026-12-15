@@ -96,8 +96,7 @@ bool speed_of(std::uint32_t baud, speed_t& out) noexcept {
 // the transport takes nothing on trust (CLAUDE.md).
 bool valid_path(std::string_view path) noexcept {
     constexpr std::string_view PREFIX = "/dev/";
-    constexpr std::size_t MAX_PATH_BYTES = 255;
-    if (path.size() <= PREFIX.size() || path.size() > MAX_PATH_BYTES ||
+    if (path.size() <= PREFIX.size() || path.size() > SERIAL_PATH_MAX_BYTES ||
         !path.starts_with(PREFIX) ||
         path.find('\0') != std::string_view::npos) {
         return false;
@@ -156,10 +155,38 @@ constexpr unsigned long NOT_EXCLUSIVE = TIOCNXCL;
 constexpr unsigned long GET_SERIAL = TIOCGSERIAL;
 constexpr unsigned long SET_SERIAL = TIOCSSERIAL;
 constexpr unsigned int LOW_LATENCY = ASYNC_LOW_LATENCY;
+constexpr unsigned long GET_RS485 = TIOCGRS485;
+// The kernel's flags, as rs485_of() reads them.
+static_assert(SER_RS485_ENABLED == 1U << 0U &&
+              SER_RS485_RTS_ON_SEND == 1U << 1U &&
+              SER_RS485_RTS_AFTER_SEND == 1U << 2U);
 #endif
 // NOLINTEND(misc-include-cleaner)
 
 }  // namespace
+
+Rs485 rs485_of(bool read, int error, std::uint32_t flags,
+               std::uint32_t delay_before_ms,
+               std::uint32_t delay_after_ms) noexcept {
+    // The bits of `struct serial_rs485`'s flags (linux/serial.h).
+    constexpr std::uint32_t ENABLED = 1U << 0U;
+    constexpr std::uint32_t RTS_ON_SEND = 1U << 1U;
+    constexpr std::uint32_t RTS_AFTER_SEND = 1U << 2U;
+    if (!read) {
+        return Rs485{.state = error == ENOTTY || error == EINVAL
+                                  ? Rs485::State::NOT_SUPPORTED
+                                  : Rs485::State::UNREADABLE,
+                     .error = error};
+    }
+    if ((flags & ENABLED) == 0) {
+        return Rs485{.state = Rs485::State::OFF};
+    }
+    return Rs485{.state = Rs485::State::ON,
+                 .rts_on_send = (flags & RTS_ON_SEND) != 0,
+                 .rts_after_send = (flags & RTS_AFTER_SEND) != 0,
+                 .delay_before_ms = delay_before_ms,
+                 .delay_after_ms = delay_after_ms};
+}
 
 bool is_standard_baud(std::uint32_t baud) noexcept {
     speed_t unused = 0;
@@ -256,6 +283,7 @@ IoStatus SerialTransport::connect(std::int64_t /*deadline_ns*/) noexcept {
     error_ = ConnectError::NONE;
     errno_ = 0;
     low_latency_ = false;
+    rs485_ = Rs485{};
     if (!valid_path(settings_.device)) {
         return fail_connect(ConnectError::PATH, 0);
     }
@@ -309,6 +337,14 @@ IoStatus SerialTransport::connect(std::int64_t /*deadline_ns*/) noexcept {
         low_latency_ = ::ioctl(fd_.get(), SET_SERIAL, &info) == 0;
     }
     // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+    // The RS-485 settings, read and never set (DI 7.2, 11.3; 0.27).
+    serial_rs485 rs485{};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): ioctl has no other form
+    const bool read = ::ioctl(fd_.get(), GET_RS485, &rs485) == 0;
+    rs485_ = rs485_of(read, read ? 0 : errno, rs485.flags,
+                      rs485.delay_rts_before_send, rs485.delay_rts_after_send);
+#else
+    rs485_ = rs485_of(false, ENOTTY, 0, 0, 0);
 #endif
     // Nothing queued before this connect belongs to an exchange of it.
     (void)::tcflush(fd_.get(), TCIOFLUSH);

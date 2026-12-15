@@ -484,6 +484,9 @@ std::int64_t ChannelEngine::try_connect(std::int64_t now_ns) noexcept {
             failures_.connected(now);  // keeps counts and demotion
         }
         ++counts_.connects;
+        if (channel_->transport == TransportKind::SERIAL) {
+            note_serial_opened();  // each open (11.3; 0.27)
+        }
         begin_connection();
         return now;
     }
