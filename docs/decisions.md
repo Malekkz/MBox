@@ -8448,3 +8448,36 @@ Tests:
 - `libs/scada-conf/tests/expression_differential_test.cpp`: `ExpressionDifferential.FuzzCorpus` (the 54 seeds of `expression_fuzz`), `EveryScalarOfTheConformanceCorpus` (over 1,000 distinct scalars of `tests/corpus` and `tests/corpus_broken`, keys included), `TheGateTreesExpressions` (the gate trees' own generators, now in `tests/gate_tree_texts.h`, at small counts), `GeneratedTexts` (fixed seed: 40,000 token sequences over every operator and near-miss, mixed-case and dotted words, every literal form at its range, blanks beyond ASCII, a tab and broken UTF-8; and 20,000 expressions from the grammar) and `TheLimitsEdges` (depth 30 to 34 by parentheses, unary minus, `**` and calls; length 4,095 to 4,097 bytes). A changed message, a column off by one and a word table one byte short each make it fail.
 - `libs/scada-conf/fuzz/expression_differential_fuzz.cpp`, seeded as `expression_fuzz`.
 - Unchanged and passing: `expression_test`, `expression_types_test`, `expression_limits_test`, `runtime_expressions_test`, `config_eval_test`, the conformance corpus (`scada-conf-corpus-test`) and `expression_fuzz` with its independent oracle.
+
+## D-298: The herd7 cache: a key without the image version, an action of its own, and a rebuild when the restored binary fails its check (#85)
+
+Date: 2026-12-15
+Phase / issue: 1 tooling, #85; follows D-55 (point 6), D-39 and D-37
+Status: accepted (the lead's rulings on the #85 plan, 2026-12-15)
+
+Context: D-55 cached the herd7 build under `herd7-<commit>-<ImageOS>-<ImageVersion>-<machine>-<recipe>`, the recipe being a hash of the whole `setup-build-machine/action.yml`. In mid-November, when #85 was written, runners on the same day carried different image builds, the key seldom hit, and each run built herd7 (about 90 s). Measured for this decision on the model-check jobs of the pipeline:
+- Logs read in full, of every model-check job of the 40 runs before 15 December 15:00 (28 jobs) and of every tenth run back to 29 November (42 jobs): all 70 restored herd7 from the cache. Since 3 December every one used the image 20261129.29.1. The hit path and its `herd7 -version` check, which D-55 had not yet seen in a pipeline run, ran in each.
+- The duration of the setup step of all 495 model-check jobs from 29 November to 15 December: 464 took under 30 s (a hit takes about 10 s), 22 took 30 to 60 s, and 9 took over 60 s, which is a build. So at most 31 of 495 missed, and most likely 9.
+- The misses came from two causes. On 1 December #249 changed `action.yml` for the googletest download cache, which has nothing to do with herd7, and the hash of the whole file built herd7 again (4 jobs). On 8 December 3 jobs missed with no change on `main`, most likely a branch that changed the file. Around 3 December the image changed from 20261122.23.1 to 20261129.29.1, and for a day runners on both images restored their own entries.
+
+Decision (the lead's rulings on #85):
+- **An action of its own.** The herd7 steps move to `.github/actions/herd7/action.yml`: the packages, the build, the layout and both checks. `setup-build-machine` calls it when its input `herd7` is `"true"`, so the pipeline is unchanged. The recipe hash is of that file alone: an edit of it builds herd7 again, an edit of `setup-build-machine` no longer does. The package list stays inside the hash, which was D-55's reason against a separate script.
+- **The key** is `herd7-<commit>-<ImageOS>-<machine>-<recipe>`, without `ImageVersion`.
+- **Entries are saved as `<key>-<run id>-<attempt>`**, never under the key itself, and only by a job that built herd7. The restore goes by the prefix `<key>-` and gets the newest entry (`actions/cache/restore`, `restore-keys`).
+- **A restored binary is checked before it is used.** "Check the restored herd7" runs the check of D-55 (`herd7 -version` gives `<version>, Rev: <commit>` of `third-party/dependencies.json`, `aarch64.cat` is installed), and also checks that the binary is executable and that `-version` succeeds. It does not fail the job. When it fails it writes a `::warning::` with its reason and removes the restored tree, and "Build herd7" runs, as it does on a miss. The rebuilt binary is saved as a newer entry, so the runs after it restore that one: a broken entry costs one build, not a build in every run until the recipe changes.
+- **The final check is fatal**, on whatever the model check will run, and writes one line to the job's step summary and log:
+  - `herd7: restored <entry> and passed its check`;
+  - `herd7: built, no cache entry for <key>-`;
+  - `herd7: built, the restored binary (<entry>) failed: <reason>`.
+
+Reason: the image version changes far more often than anything herd7 depends on, and an image that does break the binary is caught by its check and repaired by one build. Hashing only herd7's own file stops unrelated edits from building it again.
+
+Consequences:
+- The first run of each branch that changes `.github/actions/herd7/action.yml` builds herd7 (about 90 s); all other runs restore it.
+- Old entries under D-55's key are no longer read; GitHub evicts them when unused.
+- The rebuild path is shown on this change's own branch (below). A temporary commit added two steps to the model-check job, before the setup action: they saved an empty `herd7` under the key prefix as `<key>-0-broken`. The cache restores the newest entry of a prefix, so the action restored that one. The next commit reverted them.
+
+Shown in the pipeline (PR of #85):
+RUN_LINES_PLACEHOLDER
+
+Tests: the action's scripts were run locally against fake installations. Each of these gives the reason written in the step output and the warning, and leaves no tree behind: a good restore; no entry; an empty binary; a binary reporting another commit; no `aarch64.cat`; a binary that is not executable; and a binary whose `-version` fails with two lines of output, which are folded into one. The final check gives each of the three summary lines, and exits 1 on a binary that reports something else. The pipeline runs above show the real paths.
