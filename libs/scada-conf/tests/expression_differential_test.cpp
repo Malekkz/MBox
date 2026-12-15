@@ -25,13 +25,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
+#include <ios>
 #include <optional>
 #include <random>
 #include <set>
-#include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace scada::conf {
@@ -123,9 +123,10 @@ std::optional<std::string> difference(std::string_view text,
 // Checks `text` in every kind, and the two word tables on it.
 void expect_same(std::string_view text) {
     for (const ExpressionKind kind : KINDS) {
-        const std::optional<std::string> found = difference(text, kind);
-        EXPECT_FALSE(found.has_value())
-            << kind_name(kind) << " " << quote_text(text) << ": " << *found;
+        if (const std::optional<std::string> found = difference(text, kind)) {
+            ADD_FAILURE() << kind_name(kind) << " " << quote_text(text) << ": "
+                          << *found;
+        }
     }
     EXPECT_EQ(is_reserved_word(text), reference::is_reserved_word(text))
         << quote_text(text);
@@ -144,10 +145,21 @@ std::string first_lines(const std::string& text, std::size_t count) {
     return end == std::string::npos ? text : text.substr(0, end + 1);
 }
 
+// The bytes of the file at `path`, or "" if it cannot be read. Read by its
+// size: an istreambuf_iterator gives GCC 13 a false -Wnull-dereference at
+// -O2 (as in corpus_test.cpp).
 std::string read_file(const fs::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(in),
-            std::istreambuf_iterator<char>()};
+    std::error_code error;
+    const std::uintmax_t size = fs::file_size(path, error);
+    if (error) {
+        return {};
+    }
+    std::string text(static_cast<std::size_t>(size), '\0');
+    std::ifstream input(path, std::ios::binary);
+    input.read(text.data(), static_cast<std::streamsize>(text.size()));
+    return input.gcount() == static_cast<std::streamsize>(text.size())
+               ? text
+               : std::string();
 }
 
 // Every scalar of `content` parsed as YAML, keys among them, into `out`.
@@ -377,26 +389,38 @@ constexpr auto LEAVES =
     std::to_array<std::string_view>({"1", "2.5", "T#5s", "'s'", "TRUE", "BAD",
                                      "a", "a.b", "x_1", "0x10", "n", "GOOD"});
 
+// The shapes `grammar` picks from; a binary operator twice as often.
+enum Shape : std::uint8_t {
+    LEAF,
+    PARENTHESES,
+    UNARY,
+    CALL,
+    IN_RANGE,
+    BINARY_OPERATOR,
+    BINARY_AGAIN,
+    SHAPES,
+};
+
 // A random expression from the grammar, accepted unless a kind refuses
 // one of its parts.
 // NOLINTNEXTLINE(misc-no-recursion): bounded by `depth`
 std::string grammar(std::mt19937_64& random, int depth) {
-    const std::uint64_t pick = random() % (depth > 0 ? 7 : 1);
+    const std::uint64_t pick = depth > 0 ? random() % SHAPES : LEAF;
     switch (pick) {
-        case 1:
+        case PARENTHESES:
             return "(" + grammar(random, depth - 1) + ")";
-        case 2:
+        case UNARY:
             return std::string(random() % 2 == 0 ? "-" : "NOT ") +
                    grammar(random, depth - 1);
-        case 3:
+        case CALL:
             return "max(" + grammar(random, depth - 1) + ", " +
                    grammar(random, depth - 1) + ")";
-        case 4:
+        case IN_RANGE:
             return grammar(random, depth - 1) + " IN " +
                    grammar(random, depth - 1) + ".." +
                    grammar(random, depth - 1);
-        case 5:
-        case 6:
+        case BINARY_OPERATOR:
+        case BINARY_AGAIN:
             return grammar(random, depth - 1) +
                    std::string(BINARY.at(random() % BINARY.size())) +
                    grammar(random, depth - 1);
@@ -410,6 +434,7 @@ TEST(ExpressionDifferential, GeneratedTexts) {
     constexpr int SOUPS = 40000;
     constexpr int TREES = 20000;
     constexpr int TREE_DEPTH = 6;
+    // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): a fixed seed, so that the test is deterministic
     std::mt19937_64 random(SEED);
     for (int i = 0; i < SOUPS; ++i) {
         expect_same(soup(random));

@@ -13,7 +13,6 @@
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"
-#include "scada/conf/expression.h"
 #include "scada/conf/tag_set.h"
 #include "scada/conf/tree.h"
 #include "scada/conf/validation_child.h"
