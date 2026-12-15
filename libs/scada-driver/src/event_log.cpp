@@ -6,9 +6,11 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/identity_run.h"
+#include "scada/driver/transport.h"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -154,6 +156,9 @@ void EventLog::add_channel(ChannelEvent kind, const EventRecord& events,
     if (events.count == 0) {
         return;
     }
+    if (kind == ChannelEvent::SERIAL_OPENED) {
+        latest_open_ = events;  // what a summary of the period shows
+    }
     const std::size_t which = DEVICE_EVENTS + static_cast<std::size_t>(kind);
     const std::size_t key = channel_->devices.size();
     if (limit_.admit(which, key, now_ns, events.count) &&
@@ -259,6 +264,13 @@ bool EventLog::push_channel(ChannelEvent kind, const EventRecord& events,
                                  {"CHANNEL", channel},
                                  {"REASON", reason},
                                  {"COUNT", count.view()}});
+        case ChannelEvent::SERIAL_OPENED: {
+            // A summary carries the latest open's fields, with the count of
+            // the opens it stands for (0.27).
+            EventRecord shown = latest_open_;
+            shown.count = events.count;
+            return push_serial_rs485(details ? events : shown, wall_ns);
+        }
         case ChannelEvent::CLOSED:
             if (!details) {
                 return queue_->push(LogLevel::WARNING, wall_ns,
@@ -335,6 +347,120 @@ bool EventLog::push_stale_frame(std::string_view name,
                          {"DEVICE", name},
                          {"EXPECTED_UNIT", expected.view()},
                          {"RECEIVED_UNIT", received.view()},
+                         {"COUNT", count.view()}});
+}
+
+namespace {
+
+// The RS485 field of `driver-serial-rs485` (DI 0.27).
+std::string_view rs485_state_text(Rs485::State state) noexcept {
+    switch (state) {
+        case Rs485::State::ON:
+            return "on";
+        case Rs485::State::OFF:
+            return "off";
+        case Rs485::State::NOT_SUPPORTED:
+            return "not supported";
+        case Rs485::State::UNREADABLE:
+        case Rs485::State::NOT_READ:
+            break;
+    }
+    return "unknown";
+}
+
+// The DELAYS field of `driver-serial-rs485`: "before <n> ms, after <m>
+// ms", the two delays folded into one field, as a record holds at most
+// LOG_MAX_FIELDS (the lead's correction on #106, D-15).
+class Delays {
+public:
+    Delays(std::uint32_t before_ms, std::uint32_t after_ms) noexcept {
+        append("before ");
+        append_number(before_ms);
+        append(" ms, after ");
+        append_number(after_ms);
+        append(" ms");
+    }
+    [[nodiscard]] std::string_view view() const noexcept {
+        return {buffer_.data(), length_};
+    }
+
+private:
+    void append(std::string_view text) noexcept {
+        const std::size_t room = buffer_.size() - length_;
+        const std::size_t taken = std::min(room, text.size());
+        std::copy_n(text.begin(), taken, buffer_.begin() + length_);
+        length_ += taken;
+    }
+    void append_number(std::uint32_t value) noexcept {
+        char* const begin = buffer_.data() + length_;
+        const auto result =
+            std::to_chars(begin, buffer_.data() + buffer_.size(), value);
+        length_ += static_cast<std::size_t>(result.ptr - begin);
+    }
+
+    // "before 4294967295 ms, after 4294967295 ms" is 41 characters.
+    static constexpr std::size_t SIZE = 48;
+    std::array<char, SIZE> buffer_{};
+    std::size_t length_ = 0;
+};
+
+// The errno text of a refused TIOCGRS485 request: the two the ruling
+// names; empty for any other, which the record gives as a number.
+std::string_view rs485_errno_text(int error) noexcept {
+    switch (error) {
+        case ENOTTY:
+            return "ENOTTY: inappropriate ioctl for device";
+        case EINVAL:
+            return "EINVAL: invalid argument";
+        default:
+            return {};
+    }
+}
+
+}  // namespace
+
+bool EventLog::push_serial_rs485(const EventRecord& events,
+                                 std::int64_t wall_ns) noexcept {
+    static constexpr std::string_view MESSAGE = "serial port opened";
+    static constexpr std::string_view RS485_ID = "driver-serial-rs485";
+    const std::string_view channel = channel_->name;
+    const std::string_view port(events.text.data(),
+                                std::min(events.length, events.text.size()));
+    const Number count(events.count);
+    const Rs485& rs485 = events.rs485;
+    const std::string_view state = rs485_state_text(rs485.state);
+    if (rs485.state == Rs485::State::ON) {
+        // Eight fields, LOG_MAX_FIELDS: the two delays are one.
+        const Delays delays(rs485.delay_before_ms, rs485.delay_after_ms);
+        return queue_->push(
+            LogLevel::NOTICE, wall_ns, MESSAGE,
+            {{"MESSAGE_ID", RS485_ID},
+             {"CHANNEL", channel},
+             {"PORT", port},
+             {"RS485", state},
+             {"RTS_ON_SEND", rs485.rts_on_send ? "1" : "0"},
+             {"RTS_AFTER_SEND", rs485.rts_after_send ? "1" : "0"},
+             {"DELAYS", delays.view()},
+             {"COUNT", count.view()}});
+    }
+    if (rs485.state == Rs485::State::OFF) {
+        return queue_->push(LogLevel::NOTICE, wall_ns, MESSAGE,
+                            {{"MESSAGE_ID", RS485_ID},
+                             {"CHANNEL", channel},
+                             {"PORT", port},
+                             {"RS485", state},
+                             {"COUNT", count.view()}});
+    }
+    // Not supported (ENOTTY, EINVAL), or a request that failed otherwise:
+    // its errno, named or as a number.
+    const Number number(static_cast<std::uint64_t>(rs485.error));
+    const std::string_view named = rs485_errno_text(rs485.error);
+    return queue_->push(LogLevel::NOTICE, wall_ns, MESSAGE,
+                        {{"MESSAGE_ID", RS485_ID},
+                         {"CHANNEL", channel},
+                         {"PORT", port},
+                         {"RS485", state},
+                         {"ERRNO", named.empty() ? number.view() : named},
                          {"COUNT", count.view()}});
 }
 

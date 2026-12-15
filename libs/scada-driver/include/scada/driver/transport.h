@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 
 namespace scada::driver {
 
@@ -27,6 +28,27 @@ enum class IoStatus : std::uint8_t {
     // wait was given up, nothing more was read (a stop abandons a read in
     // flight, DI 10, R-14). A connect given up leaves the transport closed.
     ABANDONED,
+};
+
+// The RS-485 settings of a serial port as read at its open with
+// TIOCGRS485, which the driver only reads and logs, never sets (DI 7.2,
+// 11.3; 0.27, the owner's ruling on #106 Q15).
+struct Rs485 {
+    enum class State : std::uint8_t {
+        NOT_READ = 0,   // not a serial port, or not opened yet
+        OFF,            // read: RS-485 mode off
+        ON,             // read: RS-485 mode on, with the fields below
+        NOT_SUPPORTED,  // the port refused the request: ENOTTY or EINVAL
+        UNREADABLE,     // the request failed with another `error`
+    };
+    State state = State::NOT_READ;
+    bool rts_on_send = false;           // ON: RTS's logical level while sending
+    bool rts_after_send = false;        // ON: RTS's logical level after sending
+    std::uint32_t delay_before_ms = 0;  // ON: RTS before a send, in ms
+    std::uint32_t delay_after_ms = 0;   // ON: RTS after a send, in ms
+    int error = 0;  // NOT_SUPPORTED, UNREADABLE: the request's errno
+
+    friend bool operator==(const Rs485&, const Rs485&) = default;
 };
 
 // One connection of a channel: a TCP socket or a serial port, opened
@@ -112,6 +134,13 @@ public:
     // True when the last connect failed for want of permission to open
     // the endpoint (a serial port's EACCES or EPERM); a stream never does.
     [[nodiscard]] virtual bool denied() const noexcept { return false; }
+
+    // A serial port's RS-485 settings as its last successful connect read
+    // them; NOT_READ for a stream.
+    [[nodiscard]] virtual Rs485 rs485() const noexcept { return {}; }
+
+    // The path of a serial port, for its records; empty for a stream.
+    [[nodiscard]] virtual std::string_view port() const noexcept { return {}; }
 
 private:
     int wake_ = -1;

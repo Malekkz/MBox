@@ -868,6 +868,46 @@ TEST(SerialTransport, ThePortIsRawEightBitWithoutFlowControl) {
     EXPECT_NE(::fcntl(transport.poll_fd(), F_GETFL) & O_NONBLOCK, 0);
 }
 
+// DI 7.2, 11.3; 0.27: a pseudo-terminal has no RS-485 mode, so each open
+// reads it as not supported (ENOTTY), and the transport names its port.
+TEST(SerialTransport, APseudoTerminalReadsAsNoRs485Mode) {
+    const Pty pty = Pty::open();
+    const SystemClock clock;
+    SerialTransport transport(port(pty.path), clock);
+    EXPECT_EQ(transport.rs485().state, Rs485::State::NOT_READ);
+    ASSERT_EQ(transport.connect(0), IoStatus::OK);
+    EXPECT_EQ(transport.rs485(),
+              (Rs485{.state = Rs485::State::NOT_SUPPORTED, .error = ENOTTY}));
+    EXPECT_EQ(transport.port(), pty.path);
+}
+
+// The mapping of a TIOCGRS485 request (0.27): on with RTS's levels and the
+// delays, off, not supported for ENOTTY and EINVAL, unreadable for any
+// other errno. The seam for what a pseudo-terminal cannot report.
+TEST(Rs485Mapping, EachRequestResultIsItsState) {
+    constexpr std::uint32_t ENABLED = 1U << 0U;
+    constexpr std::uint32_t RTS_ON_SEND = 1U << 1U;
+    constexpr std::uint32_t RTS_AFTER_SEND = 1U << 2U;
+    EXPECT_EQ(rs485_of(true, 0, ENABLED | RTS_ON_SEND, 2, 3),
+              (Rs485{.state = Rs485::State::ON,
+                     .rts_on_send = true,
+                     .delay_before_ms = 2,
+                     .delay_after_ms = 3}));
+    EXPECT_EQ(rs485_of(true, 0, ENABLED | RTS_AFTER_SEND, 0, 9),
+              (Rs485{.state = Rs485::State::ON,
+                     .rts_after_send = true,
+                     .delay_after_ms = 9}));
+    // Off: the levels and delays of a port in RS-232 mode are not shown.
+    EXPECT_EQ(rs485_of(true, 0, RTS_ON_SEND, 2, 3),
+              (Rs485{.state = Rs485::State::OFF}));
+    EXPECT_EQ(rs485_of(false, ENOTTY, 0, 0, 0),
+              (Rs485{.state = Rs485::State::NOT_SUPPORTED, .error = ENOTTY}));
+    EXPECT_EQ(rs485_of(false, EINVAL, 0, 0, 0),
+              (Rs485{.state = Rs485::State::NOT_SUPPORTED, .error = EINVAL}));
+    EXPECT_EQ(rs485_of(false, EIO, 0, 0, 0),
+              (Rs485{.state = Rs485::State::UNREADABLE, .error = EIO}));
+}
+
 TEST(SerialTransport, ASecondOpenOfThePortIsBusy) {
     // Run without CAP_SYS_ADMIN (the pipeline's user), the reopen after the
     // close also checks that the close cleared TIOCEXCL, which the master

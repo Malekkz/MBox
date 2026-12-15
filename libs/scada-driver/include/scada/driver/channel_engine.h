@@ -233,8 +233,11 @@ enum class ChannelEvent : std::uint8_t {
     // would not open, with its reason (the lead's interim ruling, D-149).
     REFUSED,
     CLOSED,  // the driver closed the connection itself (7.3)
+    // A serial port opened, with its RS-485 settings and its path: the
+    // record `driver-serial-rs485` (11.3; 0.27).
+    SERIAL_OPENED,
 };
-inline constexpr std::size_t CHANNEL_EVENTS = 3;
+inline constexpr std::size_t CHANNEL_EVENTS = 4;
 
 // Why a connection was lost or closed, or a connect failed:
 // `EventRecord::reason` of a LOST, CLOSED or REFUSED event (D-149).
@@ -282,6 +285,8 @@ struct EventRecord {
     // frame dropped when the protocol gave one (FrameState).
     std::uint32_t expected_unit = 0;
     std::optional<std::uint32_t> received_unit = std::nullopt;
+    // SERIAL_OPENED: the port's RS-485 settings, its path in `text`.
+    Rs485 rs485{};
     // The fields above (from `time_ns` on) hold an event's details. False
     // when none could be read: the record then gives only the count, and
     // the log leaves REASON, CHECK and VALUE out (PR 177 S4).
@@ -889,6 +894,9 @@ private:
     // Counts an event of the channel's connection, with its reason.
     SCADA_RT void note_channel_event(ChannelEvent kind,
                                      CloseReason reason) noexcept;
+    // Counts an open of the serial port, with the RS-485 settings the
+    // transport read and the port's path (11.3; 0.27).
+    void note_serial_opened() noexcept;
 
     const CompiledChannel* channel_;
     const FrameProtocol* protocol_;

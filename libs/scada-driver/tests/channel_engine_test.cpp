@@ -18,6 +18,7 @@
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
 #include "scada/driver/timing.h"
+#include "scada/driver/transport.h"
 #include "scada/tag/types.h"
 #include "sim_transport.h"
 #include "test_protocol.h"
@@ -3286,6 +3287,38 @@ TEST(EngineEvents, AReconnectIsNoNewDemotionAndALossIsNoted) {
     EXPECT_TRUE(lost.has_details);
     EXPECT_EQ(lost.reason, static_cast<std::uint8_t>(CloseReason::PEER));
     EXPECT_EQ(taken(rig.engine, ChannelEvent::CLOSED), 0U);
+}
+
+// DI 11.3, 0.27: each open of a serial port is noted with the RS-485
+// settings its transport read and the port's path, the first open and a
+// reopen after the port was lost alike; a stream's connect is not.
+TEST(EngineEvents, EachOpenOfASerialPortIsNotedWithItsRs485Settings) {
+    Rig rig(channel_of(1, quick_failure(2, 10), TransportKind::SERIAL), 1);
+    const Rs485 rs485_on{.state = Rs485::State::ON,
+                         .rts_on_send = true,
+                         .delay_before_ms = 2,
+                         .delay_after_ms = 3};
+    rig.transport.report_rs485(rs485_on, "/dev/ttyS1");
+    rig.run_until(FAST_PERIOD - MILLISECOND);
+    EventRecord opened;
+    EXPECT_EQ(taken(rig.engine, ChannelEvent::SERIAL_OPENED, &opened), 1U);
+    EXPECT_TRUE(opened.has_details);
+    EXPECT_EQ(opened.rs485, rs485_on);
+    EXPECT_EQ(std::string_view(opened.text.data(), opened.length),
+              "/dev/ttyS1");
+    // Lost and opened again: noted again, with what this open read.
+    const Rs485 off{.state = Rs485::State::OFF};
+    rig.transport.report_rs485(off, "/dev/ttyS1");
+    rig.transport.failed_sends(1);
+    rig.run_until(2 * SECOND);
+    EXPECT_EQ(taken(rig.engine, ChannelEvent::SERIAL_OPENED, &opened), 1U);
+    EXPECT_EQ(opened.rs485, off);
+}
+
+TEST(EngineEvents, AStreamsConnectNotesNoSerialOpen) {
+    Rig rig(channel_of(1, quick_failure(2, 10), TransportKind::TCP), 1);
+    rig.run_until(FAST_PERIOD - MILLISECOND);
+    EXPECT_EQ(taken(rig.engine, ChannelEvent::SERIAL_OPENED), 0U);
 }
 
 TEST(EngineEvents, EachRefusedConnectIsNoted) {

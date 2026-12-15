@@ -403,6 +403,18 @@ void ChannelEngine::note_channel_event(ChannelEvent kind,
     record.reason = static_cast<std::uint8_t>(reason);
 }
 
+void ChannelEngine::note_serial_opened() noexcept {
+    EventRecord& record = detail::element(
+        channel_events_, static_cast<std::size_t>(ChannelEvent::SERIAL_OPENED));
+    ++record.count;
+    record.has_details = true;
+    record.time_ns = clock_->realtime_ns();
+    record.rs485 = transport_->rs485();
+    const std::string_view port = transport_->port();
+    record.length = std::min(port.size(), record.text.size());
+    std::copy_n(port.begin(), record.length, record.text.begin());
+}
+
 bool ChannelEngine::take_channel_event(ChannelEvent kind,
                                        EventRecord& out) noexcept {
     const auto index = static_cast<std::size_t>(kind);

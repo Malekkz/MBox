@@ -87,9 +87,18 @@ private:
                                    const EventRecord& events, bool details,
                                    std::int64_t wall_ns) noexcept;
 
+    // `driver-serial-rs485` (DI 0.27): the RS-485 settings and the port of
+    // `events`, and their COUNT of opens.
+    SCADA_RT bool push_serial_rs485(const EventRecord& events,
+                                    std::int64_t wall_ns) noexcept;
+
     const CompiledChannel* channel_;
     std::shared_ptr<LogQueue> queue_;
     LogLimit limit_;
+    // The latest open of the channel's serial port: the one record whose
+    // summary carries fields, the latest open's (11.3; 0.27). One record
+    // per channel, fixed.
+    EventRecord latest_open_{};
 };
 
 // A worker's stop (PR 182 M2): flushes `log` while its queue has room,

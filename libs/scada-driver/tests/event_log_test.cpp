@@ -10,13 +10,16 @@
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/connections.h"
 #include "scada/driver/identity_run.h"
 #include "scada/driver/plan.h"
+#include "scada/driver/transport.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -589,6 +592,132 @@ TEST_F(Logged, ARefusedChannelRecordsCountGoesInTheNextSummary) {
                         "connection lost|MESSAGE_ID=driver-connection-lost|"
                         "CHANNEL=line1|COUNT=1"),
               got.end());
+}
+
+// A serial port's open, with `rs485` read at it (DI 11.3, 0.27).
+EventRecord serial_open(const Rs485& rs485) {
+    constexpr std::string_view PORT = "/dev/ttyS1";
+    EventRecord record;
+    record.count = 1;
+    record.has_details = true;
+    record.rs485 = rs485;
+    record.length = PORT.size();
+    std::copy(PORT.begin(), PORT.end(), record.text.begin());
+    return record;
+}
+
+constexpr std::string_view OPENED =
+    "serial port opened|MESSAGE_ID=driver-serial-rs485|CHANNEL=line1|"
+    "PORT=/dev/ttyS1|";
+
+// The fields of each state of RS-485 mode, through the mapping of a
+// TIOCGRS485 request (the seam a pseudo-terminal cannot report through):
+// on with RTS's levels and the delays, off, not supported with the errno's
+// text, and a request that failed otherwise with its errno's number. Each
+// open in a period of its own, so that each is a record.
+TEST_F(Logged, ASerialOpenGivesItsRs485SettingsInEachState) {
+    ASSERT_TRUE(start());
+    // Each open in a period of its own, two periods apart.
+    constexpr std::int64_t APART = 2 * PERIOD;
+    constexpr std::uint32_t RTS_ON_SEND = 1U << 1U;
+    constexpr std::uint32_t ENABLED = 1U << 0U;
+    log().add_channel(
+        ChannelEvent::SERIAL_OPENED,
+        serial_open(rs485_of(true, 0, ENABLED | RTS_ON_SEND, 2, 3)), 0, WALL);
+    log().add_channel(ChannelEvent::SERIAL_OPENED,
+                      serial_open(rs485_of(true, 0, 0, 0, 0)), APART, WALL);
+    log().add_channel(ChannelEvent::SERIAL_OPENED,
+                      serial_open(rs485_of(false, ENOTTY, 0, 0, 0)), 2 * APART,
+                      WALL);
+    log().add_channel(ChannelEvent::SERIAL_OPENED,
+                      serial_open(rs485_of(false, EIO, 0, 0, 0)), 3 * APART,
+                      WALL);
+    const std::string opened(OPENED);
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{
+                  opened + "RS485=on|RTS_ON_SEND=1|RTS_AFTER_SEND=0|"
+                           "DELAYS=before 2 ms, after 3 ms|COUNT=1",
+                  opened + "RS485=off|COUNT=1",
+                  opened + "RS485=not supported|ERRNO=ENOTTY: inappropriate "
+                           "ioctl for device|COUNT=1",
+                  opened + "RS485=unknown|ERRNO=5|COUNT=1"}));
+}
+
+// Under the rate limit, the one record whose summary carries fields: a
+// quick reopen, twice, gives at the period's end a summary of COUNT 2
+// with the latest open's settings, so that a changed setting shows within
+// the period.
+TEST_F(Logged, QuickReopensGiveASummaryWithTheLatestOpensSettings) {
+    ASSERT_TRUE(start());
+    const Rs485 first{
+        .state = Rs485::State::ON, .delay_before_ms = 2, .delay_after_ms = 3};
+    const Rs485 latest{.state = Rs485::State::ON,
+                       .rts_after_send = true,
+                       .delay_before_ms = 5,
+                       .delay_after_ms = 6};
+    log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(first), 0, WALL);
+    log().add_channel(ChannelEvent::SERIAL_OPENED,
+                      serial_open(Rs485{.state = Rs485::State::OFF}), 1, WALL);
+    log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(latest), 2,
+                      WALL);
+    log().due(PERIOD, WALL);
+    const std::string opened(OPENED);
+    EXPECT_EQ(lines(), (std::vector<std::string>{
+                           opened + "RS485=on|RTS_ON_SEND=0|RTS_AFTER_SEND=0|"
+                                    "DELAYS=before 2 ms, after 3 ms|COUNT=1",
+                           opened + "RS485=on|RTS_ON_SEND=0|RTS_AFTER_SEND=1|"
+                                    "DELAYS=before 5 ms, after 6 ms|COUNT=2"}));
+}
+
+// `line` (the message, then one `|KEY=value` per field) has exactly
+// LOG_MAX_FIELDS fields, the delays at their largest, and COUNT last:
+// nothing was dropped.
+::testing::AssertionResult fills_the_field_limit(const std::string& line) {
+    const auto fields =
+        static_cast<std::size_t>(std::count(line.begin(), line.end(), '|'));
+    if (fields != LOG_MAX_FIELDS ||
+        line.find("|DELAYS=before 4294967295 ms, after 4294967295 ms|") ==
+            std::string::npos ||
+        line.rfind("|COUNT=") == std::string::npos) {
+        return ::testing::AssertionFailure() << fields << " fields: " << line;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The record with RS-485 on, and its summary, are the longest: each fits
+// LOG_MAX_FIELDS with nothing dropped, COUNT last, the delays at their
+// largest (the lead's correction on #106, D-15).
+TEST_F(Logged, TheLongestSerialRecordAndItsSummaryFitTheFieldLimit) {
+    ASSERT_TRUE(start());
+    constexpr std::uint32_t LARGEST = 4'294'967'295U;
+    const Rs485 rs485_on{.state = Rs485::State::ON,
+                         .rts_on_send = true,
+                         .rts_after_send = true,
+                         .delay_before_ms = LARGEST,
+                         .delay_after_ms = LARGEST};
+    log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(rs485_on), 0,
+                      WALL);
+    log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(rs485_on), 1,
+                      WALL);
+    log().due(PERIOD, WALL);
+    const std::vector<std::string> got = lines();
+    ASSERT_EQ(got.size(), 2U);
+    EXPECT_TRUE(fills_the_field_limit(got.front()));
+    EXPECT_TRUE(fills_the_field_limit(got.back()));
+}
+
+// A setting changed by the next open (a replugged adapter, RS-485 now
+// off) shows in the next summary.
+TEST_F(Logged, AChangedSettingShowsInTheNextSummary) {
+    ASSERT_TRUE(start());
+    log().add_channel(ChannelEvent::SERIAL_OPENED,
+                      serial_open(Rs485{.state = Rs485::State::ON}), 0, WALL);
+    log().add_channel(ChannelEvent::SERIAL_OPENED,
+                      serial_open(Rs485{.state = Rs485::State::OFF}), 1, WALL);
+    log().due(PERIOD, WALL);
+    const std::vector<std::string> got = lines();
+    ASSERT_EQ(got.size(), 2U);
+    EXPECT_EQ(got.back(), std::string(OPENED) + "RS485=off|COUNT=1");
 }
 
 TEST(EventLog, EveryCloseReasonHasItsText) {
