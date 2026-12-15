@@ -405,7 +405,8 @@ enum Shape : std::uint8_t {
 // one of its parts.
 // NOLINTNEXTLINE(misc-no-recursion): bounded by `depth`
 std::string grammar(std::mt19937_64& random, int depth) {
-    const std::uint64_t pick = depth > 0 ? random() % SHAPES : LEAF;
+    const std::uint64_t pick =
+        depth > 0 ? random() % SHAPES : std::uint64_t{LEAF};
     switch (pick) {
         case PARENTHESES:
             return "(" + grammar(random, depth - 1) + ")";
