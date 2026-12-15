@@ -360,6 +360,20 @@ struct RegionsRefused {
     RegionRefusal example;
 };
 
+// A process that holds the lock on its `proc` region in a generation whose
+// header has another layout version (#234, decision D-300). scada-tagd
+// cannot set such a generation RETIRING, so the process keeps running
+// there, outputs included, until it is stopped: the upgrade step that stops
+// every service was skipped.
+struct ForeignAttached {
+    std::uint64_t generation = 0;
+    std::uint32_t layout_version = 0;
+    // Its name from the directory entry `proc.<name>`: outside input.
+    std::string process;
+    // Not found at the previous check: this check is the first to see it.
+    bool first_seen = false;
+};
+
 struct CheckReport {
     std::vector<ProcessChange> changes;
     std::vector<SweptEntry> swept;
@@ -394,6 +408,9 @@ struct CheckReport {
     std::uint64_t retain_watch_failures = 0;
     std::uint64_t retain_watch_failures_lost = 0;
     RegionsRefused regions_refused;
+    // Every process attached to a generation of another layout version at
+    // this check, by generation and name (D-300).
+    std::vector<ForeignAttached> foreign_attached;
 };
 
 // One running generation, as scada-tagd holds it. Move-only. Destroying it

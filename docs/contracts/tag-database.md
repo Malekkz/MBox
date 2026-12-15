@@ -2996,6 +2996,7 @@ Smaller points where this contract adds to or narrows the reference:
 | 2.6 | 2026-12-13 | Issue #394 (D-287), approved by the product owner on 2026-12-13. Section 12: a retain file or the alive file that has no name left when the reader checks it (`st_nlink` 0) was replaced by `scada-tagd`'s rename after the open; the name is opened again, at most 4 opens in all, and a file replaced at each of them is refused as before. Until 2.6 such a file was refused at once as one with another name, so an attach that raced a write restored nothing from that file, or judged ages by the retain file for want of the alive file. A file with more than one name is still refused. Nothing else changes. |
 | 2.7 | 2026-12-14 | Issue #357 (D-291), approved by the product owner on 2026-12-14. Section 13: `scada_region_info` and `scada_region_info_t` (96 bytes, `SCADA_REGION_NAME_SIZE` 48): the file name and the writing process of a region by its kind and index, as `scada_map_status` gives them; `SCADA_E_INVALID` for a region that does not exist, such as the `STRINGS` region of an owner with no string slots. Section 3.3 cites it. **Migration:** none; it adds a function and a structure, and no layout, existing structure, existing function or return code changes. A known change outside this contract: libscada-driver's `regions refused` record now gives REGION as the region's file name (`tags.<owner>`, where it gave the bare owner name) and PROCESS for a queue (its producer, where it was empty). Nothing else changes. |
 | 2.8 | 2026-12-14 | Issue #336 (D-289), approved by the product owner on 2026-12-14. Section 15, test 26: two phases of the readers' wakes against the owners' writes. Swept: each reader's wake moves on at every cycle and one run covers every phase; the criterion of section 16 applies to that average, and CI gates on it. Held: the readers wake at the peak of the owners' writes; its rate is measured and reported, not gated, in the 10-minute measurement runs and on the target board (#41). Section 16: the retry-limit row says which figures were of which kind. **Migration:** none for implementations; a measurement before 2.8 is of one fixed phase per run and is comparable with neither figure. Nothing else changes. |
+| 2.8.1 | 2026-12-15 | Editorial (#234, D-300): the migration note of 2.0 points at the upgrade step in `docs/install.md` and at `scada-tagd`'s record of a process attached to a generation of another layout version, where it said that nothing enforces the step. No rule changes. |
 
 Migration, 2.5 to 2.6: none for data or code. No structure, layout, file
 format, owner, mode, library function or return code changes, and the layout
@@ -3067,8 +3068,12 @@ and seen to expire. The layout version is what keeps them apart:
 - Required step: stop every scada service, or reboot, before installing,
   and before a rollback alike. The upgrade replaces, together, every
   service that links `libscada-tag` (the library is static), with
-  `scada-tagd`. A reboot is the clean path. Nothing enforces the step yet:
-  enforcement is for #234 or the installer.
+  `scada-tagd`. A reboot is the clean path. The step is written out in
+  `docs/install.md`, "Upgrade or roll back". Nothing enforces it, but
+  `scada-tagd` reports a skipped step: a process attached to a generation
+  of another layout version gives the CRITICAL record `process attached to
+  a generation of another layout version` (README of libscada-tagd;
+  D-300). Setting such a generation RETIRING is open in #234.
 - A library of either version refuses to attach to a region of the other
   with `SCADA_E_LAYOUT` (conformance test 12); a service of the old build
   that starts after the install fails at attach and exits.

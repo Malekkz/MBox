@@ -15,6 +15,8 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -22,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -314,6 +317,69 @@ TEST_F(RegionFile, OpenRejectsWhatIsNotARegularFileWithoutBlocking) {
     std::filesystem::create_directory(base() / "proc.dir");
     EXPECT_EQ(open_code("proc.dir", identity()), StatusCode::DATA_CORRUPT);
     EXPECT_EQ(open_code("proc.none", identity()), StatusCode::NOT_FOUND);
+}
+
+// Decision D-300: the layout version of a header of any version, from its
+// first 12 bytes; nothing for what is not a header of ours.
+TEST_F(RegionFile, HeaderLayoutVersionReadsOnlyMagicAndVersion) {
+    EXPECT_EQ(header_layout_version(directory(), uid()), std::nullopt);
+    publish(HEADER_REGION_NAME, identity());
+    EXPECT_EQ(header_layout_version(directory(), uid()), LAYOUT_VERSION);
+    std::string detail;
+    Result<OpenedRegion> region =
+        open_region(directory(), HEADER_REGION_NAME, identity(),
+                    MapAccess::READ_WRITE, detail);
+    ASSERT_TRUE(region.ok()) << detail;
+    auto& header = shared_at<RegionHeader>(region.value().memory.bytes(), 0);
+    header.layout_version = 1;
+    // Nothing else is read: a header that no other check would accept.
+    constexpr std::uint32_t NO_KIND = 0xFFU;
+    header.kind = NO_KIND;
+    store_shared(header.ready, 0U, std::memory_order_release);
+    EXPECT_EQ(header_layout_version(directory(), uid()), 1U);
+    // Another owner, another magic.
+    EXPECT_EQ(header_layout_version(directory(), other_uid()), std::nullopt);
+    header.magic = ~REGION_MAGIC;
+    EXPECT_EQ(header_layout_version(directory(), uid()), std::nullopt);
+}
+
+TEST_F(RegionFile, HeaderLayoutVersionRefusesAShortOrIrregularHeader) {
+    {
+        const Fd file =
+            open_at(directory(), std::string(HEADER_REGION_NAME),
+                    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, REGION_FILE_MODE);
+        ASSERT_TRUE(file.valid());
+        // The magic and three bytes of the version: one byte short.
+        constexpr std::size_t SHORT = 11;
+        std::array<std::byte, SHORT> bytes{};
+        const auto magic =
+            std::bit_cast<std::array<std::byte, sizeof(REGION_MAGIC)>>(
+                REGION_MAGIC);
+        std::ranges::copy(magic, bytes.begin());
+        ASSERT_EQ(::write(file.get(), bytes.data(), bytes.size()),
+                  static_cast<ssize_t>(SHORT));
+    }
+    EXPECT_EQ(header_layout_version(directory(), uid()), std::nullopt);
+    std::filesystem::remove(base() / HEADER_REGION_NAME);
+    // A FIFO is not opened for reading in a way that blocks.
+    ASSERT_EQ(::mkfifo((base() / HEADER_REGION_NAME).c_str(), REGION_FILE_MODE),
+              0);
+    EXPECT_EQ(header_layout_version(directory(), uid()), std::nullopt);
+}
+
+// The processes holding their `proc` lock, by name; nothing for a free lock
+// or for what is not a `proc` region.
+TEST_F(RegionFile, LiveProcessesAreTheHoldersOfProcLocks) {
+    publish("proc.io", identity());
+    publish("proc.cmd", identity());
+    touch(base() / ".tmp.proc.alarm.12");
+    touch(base() / "proc.");
+    EXPECT_TRUE(live_processes(directory()).empty());
+    const Fd held =
+        open_at(directory(), "proc.io", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    ASSERT_TRUE(held.valid());
+    ASSERT_EQ(::flock(held.get(), LOCK_EX | LOCK_NB), 0);
+    EXPECT_EQ(live_processes(directory()), std::vector<std::string>{"io"});
 }
 
 TEST_F(RegionFile, StaleTemporariesOfTheRegionAndUserAreRemoved) {
