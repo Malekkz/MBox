@@ -70,6 +70,9 @@ jobs:
     # skipping (decision D-57).
     env:
       SCADA_REQUIRE_SEPARATE_CORES: "1"
+      # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
+      # (D-294, amended for #439).
+      SCADA_REQUIRE_IPV6: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -119,6 +122,9 @@ jobs:
     # skipping (decision D-57).
     env:
       SCADA_REQUIRE_SEPARATE_CORES: "1"
+      # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
+      # (D-294, amended for #439).
+      SCADA_REQUIRE_IPV6: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -204,6 +210,9 @@ jobs:
     # on separate processors (decision D-57).
     env:
       SCADA_REQUIRE_SEPARATE_CORES: "1"
+      # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
+      # (D-294, amended for #439).
+      SCADA_REQUIRE_IPV6: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -466,6 +475,9 @@ jobs:
     timeout-minutes: 40  # D-220
     env:
       SCADA_REQUIRE_SEPARATE_CORES: "1"
+      # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
+      # (D-294, amended for #439).
+      SCADA_REQUIRE_IPV6: "1"
     strategy:
       fail-fast: false
       matrix:

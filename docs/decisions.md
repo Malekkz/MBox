@@ -8335,6 +8335,11 @@ Tests:
 - `tests/integration/tag_access_integration_test.cpp`: `TagAccessSeparateCores.Conformance03MaximumWriteRateWithFourReaders` (CTest test `scada-tag-separate-cores-integration-test`, label `integration`).
 - `tests/integration/net_namespace_root_integration_test.cpp` and `EndToEndChange` (label `root`) go through the helper unchanged in behaviour.
 
+Amendment (#439, 2026-12-15, the lead's rulings on the #439 survey): the other run-time skips.
+- **The survey.** Besides conformance test 3, two test cases skipped with `GTEST_SKIP` in a test body, both in `libs/scada-driver/tests/transport_integration_test.cpp`; CTest reported them as passed. No other `GTEST_SKIP` or `SKIP_REGULAR_EXPRESSION` is left in the tree. The tests that branch on root (`check_run_process_test`, `observer_test`, `compile_memory_perf_test`, `validate_process_test`) test something on either branch and skip nothing.
+- **T5, an IPv6 literal** (`TcpTransportIpv6.AnIpv6LiteralConnects`): a suite of its own, whose `SetUpTestSuite` skips the program with `skip_program_if` when no socket binds to `::1`. Its CTest test `scada-driver-transport-test.TcpTransportIpv6` (the `SUITES` of `scada_add_test`, so `.others` leaves it out) has `SKIP_RETURN_CODE 77`. **`SCADA_REQUIRE_IPV6=1`**, set in every pipeline job that sets `SCADA_REQUIRE_SEPARATE_CORES`, turns the skip off: on a runner without `::1` the test fails, as conformance test 3 does without separate processors.
+- **T4, TIOCEXCL** (`SerialTransport.AnotherOpenOfTheConnectedPortIsRefused`): no skip at all. The second open is made by a forked child without `CAP_SYS_ADMIN`. As root, the child drops to nobody (`setgroups`, then `setgid`, then `setuid`, each checked), after the terminal is given to nobody so that its mode cannot refuse the open first, and checks with `capget` that `CAP_SYS_ADMIN` is gone. It reports by its exit status; the test wants EBUSY. It runs the same for every caller.
+
 ## D-295: The whole tree built with Clang in every pipeline run, with the dev and the release flags (#369)
 
 Date: 2026-12-15
