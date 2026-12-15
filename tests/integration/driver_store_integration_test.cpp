@@ -655,6 +655,43 @@ TEST_F(StoreStart, ADamagedActiveIsRefused) {
     EXPECT_TRUE(stops_cleanly());
 }
 
+// #437: a store that cannot be reached as configured (here a link loop)
+// idles at the start, as before #301: the store is opened before the
+// attach (B1), so the driver never attaches, writes no `config_state`, and
+// no load is tried or retried. The idle record says the store cannot be
+// opened, not that there is no active version. Making it a refusal (state
+// 2) is the owner's to rule.
+TEST_F(StoreStart, AStoreThroughALinkLoopIdlesAndIsNotRetried) {
+    start_tagd(channels());
+    fs::remove_all(store());
+    fs::create_symlink(temp_dir() / "loop", store());
+    fs::create_symlink(store(), temp_dir() / "loop");
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-watch-unavailable")"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-idle-no-version")"));
+    EXPECT_TRUE(has(driver().err(),
+                    "idle: the store cannot be opened: FAILED_PRECONDITION"))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), "idle: no active version"));
+    // Two back-off periods (1 s, then 2 s; D-213): no load is retried.
+    constexpr std::chrono::seconds TWO_BACKOFFS{3};
+    EXPECT_FALSE(driver().wait_for_error(
+        [](std::string_view err) {
+            return err.find("driver-load-retrying") != std::string_view::npos;
+        },
+        TWO_BACKOFFS))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-config-refused")"));
+    observe();
+    // Never attached: the read marks the owner down, and nothing was
+    // written.
+    const scada_value state = read(handle("sys.proc.drv-test.config_state"));
+    EXPECT_EQ(state.quality, SCADA_QUALITY_BAD);
+    EXPECT_NE(state.quality_flags & SCADA_FLAG_OWNER_DOWN, 0U);
+    EXPECT_EQ(count_of(sim().out(), "request "), 0U);
+    EXPECT_TRUE(stops_cleanly());
+}
+
 // The review of PR 254, item 5: a write of 9.1 refused on a store start
 // fails it, as in the flag mode (D-142): the tag would keep the previous
 // life's value.

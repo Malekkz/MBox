@@ -2692,6 +2692,17 @@ detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
             // scada-conf reports it refused (item 4 of the review of PR
             // 254).
             damaged_ = std::string(has.status().message());
+        } else if (!store.ok()) {
+            // Not "no active version": the store itself cannot be opened
+            // (a link loop, too long a path, no permission). Idle, not
+            // refused, as before #301; made visible as state 2 is the
+            // owner's to rule (#437, D-292).
+            // The reason is the status's code: its message is the store's
+            // own "the version store cannot be opened".
+            waiting_for("idle: the store cannot be opened: " +
+                            std::string(to_string(store.status().code())),
+                        LogLevel::NOTICE, "driver-idle-no-version");
+            return detail::AttachVerdict::IDLE;
         } else if (!has.ok()) {
             waiting_for("idle: no active version", LogLevel::NOTICE,
                         "driver-idle-no-version");

@@ -4,6 +4,7 @@ scada_add_test(scada-confstore-unit-test
     layout_test.cpp
     lock_test.cpp
     records_test.cpp
+    status_of_test.cpp
     store_test.cpp
   DEPENDS scada::confstore scada::test-support)
 

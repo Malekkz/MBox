@@ -2,9 +2,11 @@
 
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
+#include "scada/common/static_string.h"
 #include "scada/common/status.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/records.h"
+#include "status_of.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -29,7 +31,40 @@
 
 namespace scada::confstore {
 
+namespace detail {
+
+Status status_of(int error, StaticString what) noexcept {
+    switch (error) {
+        case ENOENT:
+            return {StatusCode::NOT_FOUND, what};
+        case EACCES:
+        case EPERM:
+            return {StatusCode::PERMISSION_DENIED, what};
+        case ENOMEM:
+        case EMFILE:
+        case ENFILE:
+            return {StatusCode::RESOURCE_EXHAUSTED, what};
+        // A store that cannot be reached as configured: a link loop, too
+        // long a path, a part of it not a directory, a device that is not
+        // there. A retry does not fix it, so it does not pass as an I/O
+        // error would (#437; Q14 of D-292).
+        case ELOOP:
+        case ENAMETOOLONG:
+        case ENOTDIR:
+        case ENXIO:
+        case ENODEV:
+            return {StatusCode::FAILED_PRECONDITION, what};
+        // EIO and the rest: storage trouble a retry may outlast (D-292).
+        default:
+            return {StatusCode::IO_ERROR, what};
+    }
+}
+
+}  // namespace detail
+
 namespace {
+
+using detail::status_of;
 
 constexpr Status NO_MEMORY{StatusCode::RESOURCE_EXHAUSTED,
                            "no memory to read the version store"};
@@ -42,23 +77,6 @@ constexpr Status META_MISMATCH{StatusCode::DATA_CORRUPT,
 
 // `versions/<18 digits>` fits; a longer target is not one the store wrote.
 constexpr std::size_t LINK_BUFFER = 64;
-
-// The status of a failed open or read, from its errno.
-Status status_of(int error, StaticString what) noexcept {
-    switch (error) {
-        case ENOENT:
-            return {StatusCode::NOT_FOUND, what};
-        case EACCES:
-        case EPERM:
-            return {StatusCode::PERMISSION_DENIED, what};
-        case ENOMEM:
-        case EMFILE:
-        case ENFILE:
-            return {StatusCode::RESOURCE_EXHAUSTED, what};
-        default:
-            return {StatusCode::IO_ERROR, what};
-    }
-}
 
 // Opens the directory `name` in `dir`, not following a link.
 Result<Fd> open_directory_at(int dir, const std::string& name) {
