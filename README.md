@@ -82,8 +82,8 @@ emulator is given at configure time with
 ## Testing
 
 Every test has one kind label: `unit`, `integration`, `perf`, `model`,
-`sanitizer` or `fuzz`; a perf test also has its share's, `perf-share-1` or
-`perf-share-2` (decision D-270). `ctest` prints the time per label at the
+`sanitizer` or `fuzz`; a perf test also has its share's, `perf-share-1`,
+`perf-share-2` or `perf-share-3` (decisions D-270 and D-303). `ctest` prints the time per label at the
 end of a run.
 
 | Command | Runs |
@@ -160,8 +160,8 @@ else:
 | `build and test (A)` | Passes only if the three `build and test (A, S)` shares passed | x86-64 |
 | `release build and test (A, S)` | The same for `release`; the `unit` share then runs conformance test 26 with sudo and makes the staged install tree and the licence report | A, natively |
 | `release build and test (A)` | Passes only if the three `release build and test (A, S)` shares passed | x86-64 |
-| `perf (x86-64, share K of 2)` | `perf`: builds what share K's tests run (`scada-perf-share-K`), checks that every perf test is in exactly one share, and runs the tests labelled `perf-share-K` | x86-64 |
-| `perf (ARM64, share K of 2)` | The same, built and run natively | ARM64 |
+| `perf (x86-64, share K of 3)` | `perf`: builds what share K's tests run (`scada-perf-share-K`), checks that every perf test is in exactly one share, and runs the tests labelled `perf-share-K` | x86-64 |
+| `perf (ARM64, share K of 3)` | The same, built and run natively | ARM64 |
 | `perf` | Passes only if all four perf shares passed | x86-64 |
 | `check` | Passes only if `check (format, banned, rt)` and every `check (tidy K of 6)` passed and the six shares together linted every selected translation unit exactly once; prints the totals and each share's seconds against its predicted ones | x86-64 |
 | `sanitizers (P, S)` | For P `asan-ubsan` and `tsan`, S `unit`, `drivers` and `integration`: builds the preset, checks that its three shares hold every test of P once, and runs share S (`ctest --preset P-share-S`) | x86-64 |
@@ -209,9 +209,10 @@ wall time instead of 38 min 17 s (run 45023188297).
 A failing command fails its check: a compiler warning, a failing test, a
 finding of the `check` target, a sanitizer report or a fuzzing crash. Nothing
 is skipped or allowed to fail. The perf jobs run `ctest --preset perf` in
-two shares per architecture (decisions D-57 and D-270; D-57 replaces the
-line of D-13 that kept performance tests out of the pipeline). Share 1 is
-the validation child's memory tests and share 2 every other perf test; each
+three shares per architecture (decisions D-57, D-270 and D-303; D-57
+replaces the line of D-13 that kept performance tests out of the pipeline).
+Share 1 is the validation child's memory tests, share 3 the driver's
+compile-memory gates and share 2 every other perf test; each
 perf test carries exactly one label `perf-share-<n>`, and
 `tools/check/perf_shares.py verify` fails a job if one does not. The gate
 fails on a

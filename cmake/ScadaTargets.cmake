@@ -52,10 +52,10 @@ function(scada_add_executable name)
 endfunction()
 
 # The perf tests run in this many shares, one CI job each per architecture
-# (decision D-270). Every perf test carries exactly one label
+# (decision D-270; three since D-303). Every perf test carries exactly one label
 # `perf-share-<n>`, 1 to SCADA_PERF_SHARES, and the target
 # `scada-perf-share-<n>` builds what the tests of share n run.
-set(SCADA_PERF_SHARES 2)
+set(SCADA_PERF_SHARES 3)
 set(SCADA_PERF_DEFAULT_SHARE 2)
 
 # What googletest prints when its filter selects no test case (#426): a

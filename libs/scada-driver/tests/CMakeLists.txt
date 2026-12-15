@@ -335,7 +335,10 @@ if(SCADA_SANITIZER STREQUAL "")
     ReloadMemory.TheConvertingTreeJustUnderTheBoundReloadsLiveWithinTheBudget
     ReloadMemory.TheWorstTreeReloadsThroughTheDetachWithinTheBudget
     ReloadMemory.AnEnableFallbackUnderTheBoundIsWithinTheBudget)
+  # Perf share 3 (D-303): its gates take about 384 s, as much as every
+  # other test of share 2 together.
   scada_add_test(scada-driver-compile-memory-perf-test KIND perf
+    PERF_SHARE 3
     GATES ${compile_memory_gates}
     EXCLUDE ${worst_settle_gate}
     SOURCES
