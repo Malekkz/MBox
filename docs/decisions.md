@@ -8404,3 +8404,47 @@ Tests:
 - `scada-check-clang-presets-test`: 22 cases, one for each way of breaking the rule (among them a hidden `lax` parent, another project preset as the parent, `clang-release` on `dev`, an unknown parent, `cacheVariables` that is not an object, a wrong C compiler and a build preset that inherits), the sound file, and `CMakePresets.json`.
 - A mutant, run by hand and reverted: a class with a private field that is never used builds with GCC `dev` and fails `clang-dev` with `-Wunused-private-field` under `-Werror`. The run is in the pull request.
 
+## D-296: The expression lexer recognises tokens once; the gain is 1.33× and 1.22–1.28×, not 2× (#253)
+
+Date: 2026-12-15
+Phase / issue: 2, #253; D-205 (the validation child's limits), D-114, D-117; follow-up #446
+Status: accepted (the lead approved the plan on #253, 2026-12-15, then ruled for option B and to stop there; acceptance amended per answer (a))
+
+Context: validating a tree with much expression text costs most of the validation child's CPU, and that CPU sets D-205's RLIMIT_CPU. The profile (perf preset, x86-64, DWARF call graphs of the real child under the gate test) on main at 5e63e42:
+- `parse_expression` is 83.7 % of the child's CPU on the most-accepted-text tree and 56.4 % on the every-budget tree.
+- Each virtual tag's expression is parsed three times, in three passes of about equal cost: the schema's type check (`Validator::type_expression`), `Checker::collect_named` and `check_run_time_expressions`.
+- Inside the parse, on the text tree: `memcmp` 14.8 points (the lexer tried 15 operator prefixes per operator token; `reserved_word` compared against 12 words); `reserved_word` with `toupper`, `strlen` and copies 9.0 (it built and upper-cased a `std::string` per name, again at every level that checks a word); building nodes through a temporary vector 8.4; the descent's own functions about 28.
+- The rest of the every-budget tree: expansion 12.7 %, `matches_name_pattern` 10.8 % (the run-time pattern budget), evaluation 6.3 %, YAML 3.4 %. Even a parser that cost nothing would make that tree at most 2.29× faster, so #253's 2× cannot be met there by the lexer and parser alone.
+
+Decision:
+- **What changes, inside `src/expression.cpp` only.** No public type, no grammar, no diagnostic and no limit changes.
+  - A lexeme views the expression's text instead of owning a copy. A string's decoded value (`''` is one quote) is held by the lexer, and the lexeme views it.
+  - An operator token is recognised by a switch on its first two bytes and carries an enum; `is_operator` compares the enum.
+  - A one-segment name's reserved word is found once, in the lexer, by ASCII folding into a fixed buffer, and carries an enum; `is_word` compares the enum. `is_reserved_word` uses the same table. ASCII folding equals what `toupper` did: no process of the system sets a locale, so it ran in the C locale.
+  - Nodes are built in place, with their children given as a list.
+  - The lexer reads each token into the parser's current lexeme in place.
+- **Tried and not kept.**
+  - Reserving the node vector from a bound (a node per token at most, a token per byte at least: 4,096 nodes × 88 bytes, 352 KiB per parse at most, about 0.03 % of D-205's 1,280 MiB data limit) and shrinking it before the tree is returned. Against the same code without it, back to back, it gave no gain beyond the run-to-run variation (about ±5 % here). It raised the every-budget child's peak from 709.8 to 719.1 MiB (726,836 to 736,316 KiB).
+  - Copying only the text a leaf needs: every leaf already holds its text, which the expanded output carries.
+  - Not proposed: precedence climbing instead of a function per level (the order of diagnostics and the depth count of D-109 follow the descent), and parsing each expression once instead of three times (holding the trees would need several GB, against D-205's "parsed when needed and not held"). Both belong to #446 with the cost of `matches_name_pattern`, should D-205's margin need them, each with its own ruling.
+- **The reference copy.** `libs/scada-conf/reference/` holds the parser as it was at 5e63e42, verbatim apart from its namespace and header comment, test only and not installed. `tests/expression_differential_test.cpp` (`scada-conf-expression-differential-test`) and `fuzz/expression_differential_fuzz.cpp` compare the library's parser with it: every field of every node (`real` bit for bit), the root, and the error's code, column and message, in each of the three kinds, and the two word tables. **The pull request that next changes the grammar of 5.6 deletes `reference/`, the test and the fuzz target**, since the two parsers are then meant to differ.
+- **The amended acceptance** (answer (a)): the gain measured below replaces #253's 2×. D-205's limits do not change.
+
+Measured: perf preset (release flags, debug info), x86-64, 4 cores, this container; child CPU from the gate test `scada-conf-validation-child-memory-perf-test`, the original binary (5e63e42) and the new one run back to back, alternating on the text tree. The gain is the slowest run before over the slowest after, as D-205 sets its limit from the slowest run; the mean is given beside it.
+
+| Gate tree | Before | After | Gain |
+| --- | --- | --- | --- |
+| Most accepted text (3 runs each, alternating) | 54.3 / 55.3 / 59.8 s | 44.8 / 40.4 / 40.4 s | 1.33× (mean 1.35×) |
+| Every budget (3 runs each) | 78.5 / 73.1 / 78.0 s | 61.3 / 59.9 / 58.6 s | 1.28× (mean 1.28×) |
+| Every budget, the systems reviewer's own pair (3 runs each) | 68.1 / 70.5 / 71.5 s | 58.7 / 57.2 / 58.5 s | 1.22× (mean 1.20×) |
+
+The two every-budget pairs differ by about the run-to-run spread named above (±5 %); both are recorded, and the amended acceptance is the lower, 1.22×.
+
+The child's peak is unchanged: 664.0 and 710.1 MiB before, 664.0 and 709.9 MiB after (`ru_maxrss`). The expanded output of both trees is identical byte for byte, before and after. After the change `parse_expression` is 75.4 % of the text tree's child CPU; `memcmp`, `toupper` and copies are about 1 point of it, and the rest is the descent, the lexer and the nodes.
+
+Consequences: `scadactl config validate` and a commit of a tree with much expression text take a fifth to a quarter less CPU (1/1.22 to 1/1.33). D-205's RLIMIT_CPU keeps its margin and its value; whether to lower it is a separate decision on measured numbers. The fuzz job runs one more target, which costs a whole round of 60 s, not the quarter of one that D-280's rule of thumb gives: "Fuzz every target" went from 552 s to 612 s, and the job from 12 min 50 s to 13 min 42 s, about 16 minutes under its limit of 30.
+
+Tests:
+- `libs/scada-conf/tests/expression_differential_test.cpp`: `ExpressionDifferential.FuzzCorpus` (the 54 seeds of `expression_fuzz`), `EveryScalarOfTheConformanceCorpus` (over 1,000 distinct scalars of `tests/corpus` and `tests/corpus_broken`, keys included), `TheGateTreesExpressions` (the gate trees' own generators, now in `tests/gate_tree_texts.h`, at small counts), `GeneratedTexts` (fixed seed: 40,000 token sequences over every operator and near-miss, mixed-case and dotted words, every literal form at its range, blanks beyond ASCII, a tab and broken UTF-8; and 20,000 expressions from the grammar) and `TheLimitsEdges` (depth 30 to 34 by parentheses, unary minus, `**` and calls; length 4,095 to 4,097 bytes). A changed message, a column off by one and a word table one byte short each make it fail.
+- `libs/scada-conf/fuzz/expression_differential_fuzz.cpp`, seeded as `expression_fuzz`.
+- Unchanged and passing: `expression_test`, `expression_types_test`, `expression_limits_test`, `runtime_expressions_test`, `config_eval_test`, the conformance corpus (`scada-conf-corpus-test`) and `expression_fuzz` with its independent oracle.

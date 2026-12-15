@@ -63,6 +63,17 @@ target_compile_definitions(scada-conf-corpus-test PRIVATE
 # tag_set_cases.h: the fixed uid table and the text form of a tag set.
 target_include_directories(scada-conf-corpus-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+# The expression parser against its copy from before #253 (D-296), over the
+# fuzz corpus, the conformance corpus, the gate trees' expressions and
+# generated texts. Delete it with ../reference when the grammar of 5.6 next
+# changes.
+scada_add_test(scada-conf-expression-differential-test KIND unit
+  SOURCES expression_differential_test.cpp
+  DEPENDS scada::conf scada::conf-expression-reference scada::test-support)
+target_compile_definitions(scada-conf-expression-differential-test PRIVATE
+  "SCADA_CONF_EXPRESSION_FUZZ_CORPUS=\"${CMAKE_CURRENT_SOURCE_DIR}/../fuzz/corpus/expression_fuzz\""
+  "SCADA_CONF_CORPUS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/corpus\""
+  "SCADA_CONF_CORPUS_BROKEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/corpus_broken\"")
 # expression_types.h: the type checker, not part of the public interface.
 target_include_directories(scada-conf-unit-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")

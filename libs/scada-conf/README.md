@@ -674,6 +674,12 @@ ctest --preset dev -R 'scada-conf|_fuzz-corpus'
 - `tests/`: unit tests. `tree_scan_test.cpp` builds trees in a temporary
   directory, for what git cannot hold (links, FIFOs, sockets, large files,
   20,000 entries).
+- `reference/` (test only, not installed): the expression parser as it
+  was before #253 (D-296). `tests/expression_differential_test.cpp` and
+  `fuzz/expression_differential_fuzz.cpp` check that the library's parser
+  gives the same tree, or the same error to the byte, for every input.
+  Delete all three in the pull request that next changes the grammar of
+  5.6.
 - `tests/corpus/`: the conformance corpus of contract section 14, run by
   `corpus_test.cpp` in an executable of its own (`scada-conf-corpus-test`),
   with its own time limit; its README gives the format.
@@ -691,6 +697,8 @@ ctest --preset dev -R 'scada-conf|_fuzz-corpus'
   it with its own lexer: both must accept the same texts, refuse with the
   same code and column, and build the same tree; its seeds are the cases
   of conformance test 11 and the limits),
+  `expression_differential_fuzz` (the parser against its copy from
+  before #253; seeded as `expression_fuzz`),
   `scalar_fuzz` (the scalar forms against a second writing of their
   grammars), `tree_fuzz` (`validate_tree` over small trees seeded with
   the corpus) and `validation_stream_fuzz` (root's receiver of the
