@@ -148,4 +148,12 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz_targets_test.py")
   set_tests_properties(scada-check-fuzz-targets-test PROPERTIES
     LABELS unit TIMEOUT 60)
+  # The Clang presets pick the compiler and nothing else (D-295), on
+  # made-up preset files and on the project's own. Under a second.
+  add_test(NAME scada-check-clang-presets-test
+    COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/clang_presets_test.py"
+      --presets "${PROJECT_SOURCE_DIR}/CMakePresets.json")
+  set_tests_properties(scada-check-clang-presets-test PROPERTIES
+    LABELS unit TIMEOUT 60)
 endif()

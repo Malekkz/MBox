@@ -240,3 +240,22 @@ It fails if a perf test has no share label or two, if a share label is
 outside 1 to 2 or is on a test that is not `perf`, or if a share selects no
 test. `perf_shares.py list --build-dir build/perf` prints every perf test
 with its share. Its self-test is `scada-check-perf-shares-test`.
+
+## Clang presets
+
+The pipeline builds the whole tree with Clang through the presets
+`clang-dev` and `clang-release` (decision D-295). They are `dev` and
+`release` with another compiler, nothing else. Before the build, each
+`clang build` job runs:
+
+```
+python3 tools/check/clang_presets.py verify --presets CMakePresets.json
+```
+
+It fails if there is no `clang-*` configure preset, or if `clang-<P>`
+inherits anything but exactly `<P>` (`clang-dev` inherits `dev`), has a key other
+than `name`, `displayName`, `description`, `inherits` and `cacheVariables`,
+sets a cache variable other than `CMAKE_C_COMPILER` and `CMAKE_CXX_COMPILER`,
+or names a compiler other than `clang++` (`clang`). Each needs a build
+preset of the same name that builds every target. Its self-test is
+`scada-check-clang-presets-test`.
