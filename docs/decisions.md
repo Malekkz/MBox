@@ -8687,7 +8687,7 @@ Decision:
 - **(a) A third perf share per architecture,** the step D-270 named. `scada-driver-compile-memory-perf-test` and its 20 gate tests move to share 3 (`PERF_SHARE 3`, `SCADA_PERF_SHARES` 3).
   - The jobs become `perf (<arch>, share K of 3)` and `perf_shares.py verify --shares 3`.
   - The job `perf`, the required check, keeps its name and needs every share on both architectures.
-  - Share 2 keeps the Modbus memory gates. They run the same executable, so shares 2 and 3 both build it, each with only the drivers its tests run.
+  - Share 2 keeps the Modbus memory gates. They run the same executable, so shares 2 and 3 both build it. The two Modbus drivers are dependencies of share 2's target, no longer of the executable, so share 3 builds only `scada-drv-test` and its counted build (the review of PR 465).
   - Projected x86-64 worst: share 2 about 575 s of tests plus its build, about 15 min; share 3 about 467 s plus its build, about 13 min. Both are at least 15 min under 30.
 - **(b) Eight tidy shares,** and `tidy_costs.json` refreshed from a local full lint. Projected on the worst seen: the step at 6/8 of 30.9 min, about 23 min, and the job about 24 min, 16 min under 40. Seven shares would leave 13 min, but the shares grow with the code.
 - **(c) The banned and rt checks in two shares,** split as the tidy shares are and weighted by the tidy cost as a stand-in for the parse. Format and the self-tests stay in a job of their own. The required name `check` is unchanged.

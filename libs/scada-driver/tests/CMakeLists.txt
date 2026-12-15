@@ -405,10 +405,11 @@ if(SCADA_SANITIZER STREQUAL "")
       RESOURCE_LOCK scada-check-user
       ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};SCADA_TAGD_COMMAND=${memory_tagd_command};SCADA_MEMORY_DRIVER_PROCESS=drv-modbus;SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-modbus>;SCADA_DRV_TEST_COUNTED_COMMAND=$<TARGET_FILE:scada-drv-modbus-counted>")
   endforeach()
-  add_dependencies(scada-driver-compile-memory-perf-test scada-drv-modbus
-    scada-drv-modbus-counted)
   # Registered by hand, so each needs its perf share (D-270): share 2, which
-  # builds the memory test already, with the drivers they run.
+  # builds the memory test already, with the drivers they run. The drivers
+  # hang on the share, not on the test executable, so that share 3, which
+  # runs the executable against scada-drv-test only, does not build them
+  # (D-303).
   list(TRANSFORM modbus_memory_gates PREPEND "scada-drv-modbus-memory-perf-test."
     OUTPUT_VARIABLE modbus_memory_gate_tests)
   scada_perf_share(SHARE 2
