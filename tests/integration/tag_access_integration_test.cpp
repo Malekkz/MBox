@@ -14,6 +14,7 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/test/child_process.h"
 #include "scada/test/cpu_affinity.h"
+#include "scada/test/skip.h"
 
 #include <gtest/gtest.h>
 
@@ -560,22 +561,33 @@ TEST_F(TagAccessProcesses, Conformance02ReferenceLoadWithFourReaders) {
 
 // Conformance test 3 with real processes: the simulator at its maximum
 // rate, with the writer and the readers on separate processors. A machine
-// with one processor skips it, unless SCADA_REQUIRE_SEPARATE_CORES=1 (the
-// pipeline), which makes that a failure.
-TEST_F(TagAccessProcesses, Conformance03MaximumWriteRateWithFourReaders) {
+// with one processor skips the program before any test runs (exit status
+// 77, which CTest reports as skipped), unless
+// SCADA_REQUIRE_SEPARATE_CORES=1 (the pipeline), which makes that a
+// failure. A suite of its own, so that the check runs once, before its
+// test.
+class TagAccessSeparateCores : public TagAccessProcesses {
+public:
+    static void SetUpTestSuite() {
+        const std::vector<int> cpus = scada::test::allowed_cpus();
+        scada::test::skip_program_if(
+            !separate_cores(cpus).has_value() && !separate_cores_required(),
+            "writer and readers need separate processors; this thread may "
+            "use " +
+                std::to_string(cpus.size()));
+    }
+};
+
+TEST_F(TagAccessSeparateCores, Conformance03MaximumWriteRateWithFourReaders) {
     const std::vector<int> cpus = scada::test::allowed_cpus();
     std::cout << "cpus=" << cpus.size() << "\n";
     RecordProperty("cpus", std::to_string(cpus.size()));
     const std::optional<Placement> placement = separate_cores(cpus);
     if (!placement.has_value()) {
-        if (separate_cores_required()) {
-            FAIL() << "SCADA_REQUIRE_SEPARATE_CORES=1, but this thread may "
-                      "use "
-                   << cpus.size() << " processor(s)";
-        }
-        GTEST_SKIP() << "writer and readers need separate processors; this "
-                        "thread may use "
-                     << cpus.size();
+        // Only with SCADA_REQUIRE_SEPARATE_CORES=1: otherwise the suite
+        // has skipped.
+        FAIL() << "SCADA_REQUIRE_SEPARATE_CORES=1, but this thread may use "
+               << cpus.size() << " processor(s)";
     }
     const std::optional<std::uint64_t> elapsed_ms =
         run_load(0, MAX_RATE_ROUNDS, WAIT_LIMIT * 4, &placement.value());

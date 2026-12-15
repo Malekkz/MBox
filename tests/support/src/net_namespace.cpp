@@ -1,8 +1,9 @@
 #include "scada/test/net_namespace.h"
 
+#include "scada/test/skip.h"
+
 #include <arpa/inet.h>
 #include <fcntl.h>
-#include <gtest/gtest.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sched.h>
@@ -33,24 +34,6 @@ constexpr const char* THIS_THREAD = "/proc/thread-self/ns/net";
 int open_this_thread_network() {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,hicpp-vararg): open has no other form
     return ::open(THIS_THREAD, O_RDONLY | O_CLOEXEC);
-}
-
-// Whether a test of this program has started. A test that has not run yet
-// counts as passed in gtest's totals, so its start time is what tells.
-bool any_test_started() {
-    const ::testing::UnitTest& tests = *::testing::UnitTest::GetInstance();
-    for (int suite_index = 0; suite_index < tests.total_test_suite_count();
-         ++suite_index) {
-        const ::testing::TestSuite& suite = *tests.GetTestSuite(suite_index);
-        for (int test_index = 0; test_index < suite.total_test_count();
-             ++test_index) {
-            if (suite.GetTestInfo(test_index)->result()->start_timestamp() !=
-                0) {
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 constexpr std::string_view LOOPBACK = "lo";
@@ -214,20 +197,8 @@ PrivateNetwork::~PrivateNetwork() {
 }
 
 void exit_as_skipped_if_not_permitted(const PrivateNetwork& network) {
-    if (network.entry() != NetworkEntry::NOT_PERMITTED) {
-        return;
-    }
-    if (any_test_started()) {
-        ADD_FAILURE() << "no network namespace here: " << network.why()
-                      << " (not skipped: a test of this program already ran)";
-        return;
-    }
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,hicpp-vararg): the one way to write to stderr before _Exit
-    static_cast<void>(std::fprintf(stderr,
-                                   "skipped: no network namespace here: %s\n",
-                                   network.why().c_str()));
-    static_cast<void>(std::fflush(stdout));
-    std::_Exit(SKIP_EXIT_STATUS);
+    skip_program_if(network.entry() == NetworkEntry::NOT_PERMITTED,
+                    "no network namespace here: " + network.why());
 }
 
 void PrivateNetwork::fail(NetworkEntry entry, std::string_view what,

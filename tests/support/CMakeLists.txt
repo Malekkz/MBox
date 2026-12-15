@@ -6,8 +6,8 @@
 # namespace of its own.
 scada_add_library(scada-test-support
   SOURCES src/child_process.cpp src/cpu_affinity.cpp src/exec.cpp
-          src/line_client.cpp src/net_namespace.cpp src/syscall_trace.cpp
-          src/temp_directory.cpp
+          src/line_client.cpp src/net_namespace.cpp src/skip.cpp
+          src/syscall_trace.cpp src/temp_directory.cpp
   DEPENDS scada::common GTest::gtest)
 
 # The cleaner of TempDirectory. The library starts it by the command below:
