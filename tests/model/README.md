@@ -170,7 +170,8 @@ newer, dune, menhir and zarith. `opam install herdtools7` installs it;
 `setup-build-machine`) builds it from the tag instead, with the OCaml
 packages of the runner, checks the commit, and keeps the build in the
 Actions cache under the commit, the runner's operating system and machine,
-and a hash of that file, which holds the recipe (D-298). Built or
+the install prefix (built into the binary) and a hash of that file, which
+holds the recipe (D-298). Built or
 restored, the binary must report the version and commit of the list
 (`herd7 -version`: `7.58, Rev: <commit>`) and have `aarch64.cat`. A
 restored binary that fails is built again, with a warning, and the new

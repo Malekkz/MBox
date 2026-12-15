@@ -1194,6 +1194,7 @@ Consequences:
 - Results on this change: the self-test has 42 tests and passes; `code_shape.py` passes on the GCC 13.3 `release-arm64` library of main `cd393c9` (cross compiler `aarch64-linux-gnu-g++`); with those commands the three sources pass and all 25 edits are rejected; two of the three new edits (in `read_record` and `read_change`) passed the check of D-39. herd7 7.58 built with the recipe of `action.yml` prints `7.58, Rev: 1ca343e16a2038e406d1ac674e7e3a1b722b36c7`.
 - The first pipeline run after this change builds herd7 again (new key).
 - D-37 and D-39: the reader rule, the `[clone .cold]` walk, the edit count and the cache key are as written here.
+- Point 6's cache key, and the hit path of its check, are superseded by D-298 (#85): herd7 has an action of its own, the key drops `ImageVersion`, and a restored binary that fails its check is built again.
 
 ## D-56: Tests that failed under extreme overload: each cause, and the load the suite is expected to pass under
 Date: 2026-11-16
@@ -8462,13 +8463,15 @@ Context: D-55 cached the herd7 build under `herd7-<commit>-<ImageOS>-<ImageVersi
 
 Decision (the lead's rulings on #85):
 - **An action of its own.** The herd7 steps move to `.github/actions/herd7/action.yml`: the packages, the build, the layout and both checks. `setup-build-machine` calls it when its input `herd7` is `"true"`, so the pipeline is unchanged. The recipe hash is of that file alone: an edit of it builds herd7 again, an edit of `setup-build-machine` no longer does. The package list stays inside the hash, which was D-55's reason against a separate script.
-- **The key** is `herd7-<commit>-<ImageOS>-<machine>-<recipe>`, without `ImageVersion`.
+- **The key** is `herd7-<commit>-<ImageOS>-<machine>-<prefix>-<recipe>`, without `ImageVersion`. `<prefix>` is the install directory, `${RUNNER_TEMP}/herdtools7`, with each character other than a letter, a digit, `.` and `_` written as `_`. `version-gen.sh` builds that directory into the binary as the place of its models, so a binary restored on a runner whose `RUNNER_TEMP` moved would read models that are not there; a different key builds it instead (the systems review of PR 453). That is simpler than proving the models by running a litmus test after each restore.
 - **Entries are saved as `<key>-<run id>-<attempt>`**, never under the key itself, and only by a job that built herd7. The restore goes by the prefix `<key>-` and gets the newest entry (`actions/cache/restore`, `restore-keys`).
-- **A restored binary is checked before it is used.** "Check the restored herd7" runs the check of D-55 (`herd7 -version` gives `<version>, Rev: <commit>` of `third-party/dependencies.json`, `aarch64.cat` is installed), and also checks that the binary is executable and that `-version` succeeds. It does not fail the job. When it fails it writes a `::warning::` with its reason and removes the restored tree, and "Build herd7" runs, as it does on a miss. The rebuilt binary is saved as a newer entry, so the runs after it restore that one: a broken entry costs one build, not a build in every run until the recipe changes.
+- **A restored binary is checked before it is used.** "Check the restored herd7" runs the check of D-55 (`herd7 -version` gives `<version>, Rev: <commit>` of `third-party/dependencies.json`, `aarch64.cat` is installed), and also checks that the binary is executable and that `-version` succeeds within 30 s (`timeout 30`), so a binary that hangs is built again instead of holding the job. It does not fail the job. When it fails it writes a `::warning::` with its reason and removes the restored tree, and "Build herd7" runs, as it does on a miss. The rebuilt binary is saved as a newer entry, so the runs after it restore that one: a broken entry costs one build, not a build in every run until the recipe changes.
 - **The final check is fatal**, on whatever the model check will run, and writes one line to the job's step summary and log:
   - `herd7: restored <entry> and passed its check`;
   - `herd7: built, no cache entry for <key>-`;
   - `herd7: built, the restored binary (<entry>) failed: <reason>`.
+
+- **Each script stands on its own:** it starts with `set -euo pipefail`. The prefix is `${RUNNER_TEMP:?}/herdtools7`, and the removal is `rm -rf "${PREFIX:?}"`, so neither an unset nor an empty variable can make it remove `/herdtools7`. The build's commit check fails with `herdtools7 <version> is at <sha>, expected <sha>`, as its other failures do.
 
 Reason: the image version changes far more often than anything herd7 depends on, and an image that does break the binary is caught by its check and repaired by one build. Hashing only herd7's own file stops unrelated edits from building it again.
 
@@ -8497,6 +8500,6 @@ Shown in the pipeline (PR of #85):
    Cache restored from key: herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-49576438675-1
    herd7: restored herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-49576438675-1 and passed its check
    ```
-All three `model check` jobs passed. The commits of runs 1 and 2 were superseded, which cancelled the rest of their runs (D-273).
+All three `model check` jobs passed. The commits of runs 1 and 2 were superseded, which cancelled the rest of their runs (D-273). These runs predate the prefix in the key and the other points of the review of PR 453, which change the key and the file's hash: the first run after them builds herd7 again, under the new key.
 
-Tests: the action's scripts were run locally against fake installations. Each of these gives the reason written in the step output and the warning, and leaves no tree behind: a good restore; no entry; an empty binary; a binary reporting another commit; no `aarch64.cat`; a binary that is not executable; and a binary whose `-version` fails with two lines of output, which are folded into one. The final check gives each of the three summary lines, and exits 1 on a binary that reports something else. The pipeline runs above show the real paths.
+Tests: the action's scripts were run locally against fake installations. Each of these gives the reason written in the step output and the warning, and leaves no tree behind: a good restore; no entry; an empty binary; a binary reporting another commit; no `aarch64.cat`; a binary that is not executable; a binary whose `-version` fails with two lines of output, which are folded into one; and a binary that hangs, rebuilt after 30 s. An unset `RUNNER_TEMP` stops the first step, and an empty `PREFIX` stops the check before it removes anything. The final check gives each of the three summary lines, and exits 1 on a binary that reports something else. The pipeline runs above show the real paths.
