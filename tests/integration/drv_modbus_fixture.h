@@ -22,6 +22,8 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -169,6 +171,7 @@ protected:
     void TearDown() override {
         control_.reset();
         sim_.reset();
+        temp_dir_fd_.reset();
         DriverProcess::TearDown();
     }
 
@@ -266,8 +269,18 @@ protected:
     std::vector<std::uint16_t> start_listeners(
         const std::vector<std::string>& names, std::string_view more = {}) {
         const fs::path map = temp_dir() / "devices.txt";
-        const fs::path control = temp_dir() / "sim.sock";
-        std::vector<std::string> args{"--control", control.string()};
+        // The control socket is named relative to the simulator's working
+        // directory, the test's temporary one, and reached through this
+        // process's descriptor of that directory: a Unix socket's path holds
+        // at most 107 bytes, which a long TMPDIR would exceed (#435).
+        if (!temp_dir_fd_.valid()) {
+            temp_dir_fd_ = open_path(temp_dir());
+        }
+        if (!temp_dir_fd_.valid()) {
+            ADD_FAILURE() << "cannot open " << temp_dir();
+            return {};
+        }
+        std::vector<std::string> args{"--control", std::string(CONTROL_NAME)};
         {
             std::ofstream lines(map);
             for (const std::string& name : names) {
@@ -281,10 +294,13 @@ protected:
             lines << more;
         }
         args.insert(args.end(), {"--map", map.string()});
-        control_.emplace(control.string());
+        control_.emplace("/proc/self/fd/" + std::to_string(temp_dir_fd_.get()) +
+                         "/" + std::string(CONTROL_NAME));
         std::optional<ChildProcess> sim =
-            ChildProcess::start(command_from("SCADA_MODBUS_SIM_COMMAND", args));
+            ChildProcess::start(command_from("SCADA_MODBUS_SIM_COMMAND", args),
+                                {.working_directory = temp_dir().string()});
         if (!sim.has_value()) {
+            ADD_FAILURE() << "the simulator could not be started";
             return {};
         }
         ChildProcess& child = *sim;
@@ -293,6 +309,7 @@ protected:
                     return out.find("ready\n") != std::string_view::npos;
                 },
                 WAIT_LIMIT)) {
+            ADD_FAILURE() << "the simulator is not ready: " << not_ready(child);
             return {};
         }
         std::vector<std::uint16_t> ports;
@@ -404,10 +421,44 @@ protected:
     }
 
 private:
+    // The name of the simulator's control socket in the test's temporary
+    // directory.
+    static constexpr std::string_view CONTROL_NAME = "sim.sock";
+
+    // A descriptor of the directory `path` that only names it (O_PATH),
+    // closed on exec; invalid when it cannot be opened.
+    [[nodiscard]] static UniqueFd open_path(const fs::path& path) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+        return UniqueFd(::open(path.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+    }
+
+    // Why `child` did not print "ready": how it ended, or that it still
+    // runs, and the end of its standard error, at most ERROR_TAIL bytes.
+    [[nodiscard]] static std::string not_ready(ChildProcess& child) {
+        constexpr std::size_t ERROR_TAIL = 2000;
+        const std::optional<ChildEnding> ending =
+            child.wait_for_ending(std::chrono::milliseconds(0));
+        std::string text = "still running";
+        if (ending.has_value()) {
+            text = ending->by_signal
+                       ? "ended by signal " + std::to_string(ending->number)
+                       : "exited with " + std::to_string(ending->number);
+        }
+        const std::string& err = child.err();
+        text += "; standard error ";
+        text += err.size() > ERROR_TAIL
+                    ? "ends: " + err.substr(err.size() - ERROR_TAIL)
+                    : "is: " + err;
+        return text;
+    }
+
     fs::path store_;
     std::string_view channel_type_ = "tcp";
     std::optional<ChildProcess> sim_;
     std::optional<LineClient> control_;
+    // The test's temporary directory, open for the whole test, which the
+    // control socket's path goes through.
+    UniqueFd temp_dir_fd_;
 };
 
 }  // namespace scada::test::driver_it

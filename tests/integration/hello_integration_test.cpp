@@ -5,6 +5,8 @@
 #include "scada/hello/hello.h"
 #include "scada/service/notify_listener.h"
 #include "scada/test/child_process.h"
+#include "scada/test/socket_path.h"
+#include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
 
@@ -14,6 +16,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -265,6 +268,79 @@ TEST(ChildProcess, ReportsAProgramThatCannotBeStarted) {
         constexpr int EXEC_FAILED = 127;
         EXPECT_EQ(child->wait_for_exit(WAIT_LIMIT), EXEC_FAILED);
     }
+}
+
+// The child runs in the working directory it was given (#435): the
+// simulator's control socket is named relative to it, so that its path does
+// not grow with TMPDIR.
+TEST(ChildProcess, StartsInTheGivenWorkingDirectory) {
+    std::optional<scada::test::TempDirectory> directory =
+        scada::test::TempDirectory::create("scada-child-cwd-");
+    if (!directory.has_value()) {
+        FAIL() << "no temporary directory";
+    }
+    const std::string path = directory->path().string();
+    const std::vector<std::string> command{"pwd"};
+    std::optional<ChildProcess> child =
+        ChildProcess::start(command, {.working_directory = path});
+    if (!child.has_value()) {
+        FAIL() << "could not start pwd in " << path;
+    }
+    EXPECT_EQ(child->wait_for_exit(WAIT_LIMIT), 0);
+    // A TMPDIR through a symbolic link: pwd prints the directory itself.
+    EXPECT_EQ(child->out(), std::filesystem::canonical(path).string() + "\n");
+}
+
+// A relative program path is taken from the test's working directory, not
+// from the child's (#435): the program runs from another directory.
+TEST(ChildProcess, ARelativeProgramIsFoundFromTheTestsDirectory) {
+    std::vector<std::string> command = hello_command();
+    ASSERT_FALSE(command.empty()) << "SCADA_HELLO_COMMAND is not set";
+    std::optional<scada::test::TempDirectory> directory =
+        scada::test::TempDirectory::create("scada-child-relative-");
+    if (!directory.has_value()) {
+        FAIL() << "no temporary directory";
+    }
+    // The program the child executes, the emulator of a cross build if
+    // any, by a path relative to this process's directory, with a '/'.
+    std::filesystem::path relative = std::filesystem::relative(
+        command.front(), std::filesystem::current_path());
+    if (relative.parent_path().empty()) {
+        relative = std::filesystem::path(".") / relative;
+    }
+    command.front() = relative.string();
+    std::optional<ChildProcess> child = ChildProcess::start(
+        command, {.working_directory = directory->path().string()});
+    if (!child.has_value()) {
+        FAIL() << "could not start " << command.front();
+    }
+    EXPECT_TRUE(child->wait_for_output(contains_greeting, WAIT_LIMIT));
+    EXPECT_EQ(child->wait_for_exit(WAIT_LIMIT), scada::hello::EXIT_OK);
+}
+
+// A working directory the child cannot enter: it does not start. The child
+// enters it before exec, so this holds under a user-mode emulator too.
+TEST(ChildProcess, DoesNotStartInADirectoryItCannotEnter) {
+    const std::vector<std::string> command{"pwd"};
+    EXPECT_FALSE(ChildProcess::start(
+                     command, {.working_directory =
+                                   "/nonexistent/scada-no-such-directory"})
+                     .has_value());
+}
+
+// A path of 107 bytes fits a Unix socket address; one of 108 does not, and
+// the message names it, its length and the limit (#435).
+TEST(UnixSocketPath, AMessageNamesAPathThatDoesNotFit) {
+    EXPECT_EQ(scada::test::UNIX_SOCKET_PATH_MAX, 107U);
+    const std::string fits(scada::test::UNIX_SOCKET_PATH_MAX, 'a');
+    EXPECT_FALSE(scada::test::unix_socket_path_problem(fits).has_value());
+    const std::string too_long = fits + "b";
+    const std::optional<std::string> problem =
+        scada::test::unix_socket_path_problem(too_long);
+    EXPECT_EQ(problem.value_or(std::string()),
+              too_long +
+                  " is 108 bytes; a Unix socket path holds at most "
+                  "107; use a shorter TMPDIR");
 }
 
 }  // namespace
