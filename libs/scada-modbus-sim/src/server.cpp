@@ -928,8 +928,8 @@ Status Server::State::open(const ServerOptions& options) {
             (::chown(path.c_str(), *options.pty_owner,
                      static_cast<gid_t>(-1)) != 0 ||
              ::chmod(path.c_str(), S_IRUSR | S_IWUSR) != 0)) {
-            return Status(StatusCode::IO_ERROR,
-                          "cannot give the pseudo-terminal to --pty-owner");
+            return {StatusCode::IO_ERROR,
+                    "cannot give the pseudo-terminal to --pty-owner"};
         }
         Listener listener;
         listener.name = name;

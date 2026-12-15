@@ -386,6 +386,27 @@ protected:
         return requester;
     }
 
+    // The device `device` of the channel `channel` waits for a port that
+    // is not there: CONNECTING (1), its point `point` BAD, and the channel
+    // never connected.
+    ::testing::AssertionResult waits_for_its_port(const std::string& channel,
+                                                  const std::string& device,
+                                                  const std::string& point) {
+        if (!eventually(handle("sys.dev." + device + ".state"),
+                        [](const scada_value& value) {
+                            return holds_value(value, SCADA_QUALITY_GOOD, 1);
+                        })) {
+            return ::testing::AssertionFailure() << device << " not CONNECTING";
+        }
+        if (read(handle("sys.drv." + channel + ".connects")).value != 0U) {
+            return ::testing::AssertionFailure() << channel << " connected";
+        }
+        if (read(handle(point)).quality != SCADA_QUALITY_BAD) {
+            return ::testing::AssertionFailure() << point << " is not BAD";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // d1.p reads the simulator's value GOOD.
     bool reads_the_simulator() {
         return eventually(handle("d1.p"), [](const scada_value& value) {

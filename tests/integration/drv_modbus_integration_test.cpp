@@ -26,6 +26,21 @@
 namespace scada::test::driver_it {
 namespace {
 
+// The driver logs each failed open of c2's port as `open failed`, and
+// never that c2 is not run (D-244 ended for Modbus).
+::testing::AssertionResult logs_each_failed_open_of_c2(ChildProcess& driver) {
+    if (const ::testing::AssertionResult logged =
+            logs(driver, R"(MESSAGE_ID="driver-connection-refused" )"
+                         R"(CHANNEL="c2" REASON="open failed")");
+        !logged) {
+        return logged;
+    }
+    if (has(driver.err(), R"(MESSAGE_ID="driver-channel-not-run")")) {
+        return ::testing::AssertionFailure() << driver.err();
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // The executable runs its configuration from the store: the `tcp` channel
 // reads the simulator, and the `rtu` channel, whose port is not there, is
 // run and never opened: connecting, its point BAD, each failed open logged
@@ -48,22 +63,11 @@ TEST_F(ModbusProcess, ATcpChannelRunsAndASerialChannelWithoutItsPortWaits) {
     }
     ASSERT_TRUE(receives(listener(), "READY=1")) << driver->err();
     observe();
-    EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
-        return good_with(value, SIM_VALUE);
-    }));
-    EXPECT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-connection-refused" )"
-                              R"(CHANNEL="c2" REASON="open failed")"));
-    // c2 runs: its device is CONNECTING (1) and the channel never
-    // connected.
-    EXPECT_TRUE(
-        eventually(handle("sys.dev.d2.state"), [](const scada_value& value) {
-            return holds_value(value, SCADA_QUALITY_GOOD, 1);
-        }));
-    EXPECT_EQ(read(handle("sys.drv.c2.connects")).value, 0U);
-    EXPECT_EQ(read(handle("d2.p")).quality, SCADA_QUALITY_BAD);
+    EXPECT_TRUE(reads_the_simulator());
+    EXPECT_TRUE(logs_each_failed_open_of_c2(*driver));
+    // c2 runs, and waits for its port.
+    EXPECT_TRUE(waits_for_its_port("c2", "d2", "d2.p"));
     EXPECT_TRUE(stops_cleanly(*driver));
-    EXPECT_FALSE(has(driver->err(), R"(MESSAGE_ID="driver-channel-not-run")"))
-        << driver->err();
 }
 
 // The driver runs, and its start log holds no output.

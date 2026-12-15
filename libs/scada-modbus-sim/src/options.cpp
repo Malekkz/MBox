@@ -90,55 +90,85 @@ bool add_listener(std::string_view text, Framing framing, Options& options,
     return true;
 }
 
+// `--pty-owner DIGITS`: a user id up to MAX_UID; false, with `why`, for
+// anything else.
+bool set_pty_owner(std::string_view digits, Options& options,
+                   std::string& why) {
+    std::uint32_t uid = 0;
+    const auto [end, error] =
+        std::from_chars(digits.data(), digits.data() + digits.size(), uid);
+    if (digits.empty() || error != std::errc{} ||
+        end != digits.data() + digits.size() || uid > MAX_UID) {
+        why = "not a user id: " + std::string(digits);
+        return false;
+    }
+    options.server.pty_owner = uid;
+    return true;
+}
+
+// The options as a whole: something to serve, and no --pty-owner without
+// a pty; false, with `why`, otherwise.
+bool complete(const Options& options, std::string& why) {
+    if (options.server.listeners.empty() && options.server.ptys.empty()) {
+        why = "no --listen, --listen-rtu or --pty given";
+        return false;
+    }
+    if (options.server.pty_owner.has_value() && options.server.ptys.empty()) {
+        why = "--pty-owner without a --pty";
+        return false;
+    }
+    return true;
+}
+
+// The option at `index` and its value, which moves `index` to the value;
+// false, with `why`, for an unknown option, one without its value, or a
+// bad value.
+bool take_option(std::span<const std::string_view> arguments,
+                 std::size_t& index, Options& options, std::string& why) {
+    const std::string_view argument = arguments[index];
+    if (index + 1 >= arguments.size()) {
+        why = "unknown or incomplete option: " + std::string(argument);
+        return false;
+    }
+    const std::string_view value = arguments[++index];
+    if (argument == "--listen" || argument == "--listen-rtu") {
+        return add_listener(
+            value, argument == "--listen" ? Framing::TCP : Framing::RTU,
+            options, why);
+    }
+    if (argument == "--pty") {
+        return add_pty(value, options, why);
+    }
+    if (argument == "--pty-owner") {
+        return set_pty_owner(value, options, why);
+    }
+    if (argument == "--control") {
+        options.server.control_path = std::string(value);
+        return true;
+    }
+    if (argument == "--map") {
+        options.map_file = std::string(value);
+        return true;
+    }
+    why = "unknown or incomplete option: " + std::string(argument);
+    return false;
+}
+
 }  // namespace
 
 std::optional<Options> parse_options(
     std::span<const std::string_view> arguments, std::string& why) {
     Options options;
     for (std::size_t index = 0; index < arguments.size(); ++index) {
-        const std::string_view argument = arguments[index];
-        const bool has_value = index + 1 < arguments.size();
-        if (argument == "--help") {
+        if (arguments[index] == "--help") {
             options.help = true;
             return options;
         }
-        if ((argument == "--listen" || argument == "--listen-rtu") &&
-            has_value) {
-            const Framing framing =
-                argument == "--listen" ? Framing::TCP : Framing::RTU;
-            if (!add_listener(arguments[++index], framing, options, why)) {
-                return std::nullopt;
-            }
-        } else if (argument == "--pty" && has_value) {
-            if (!add_pty(arguments[++index], options, why)) {
-                return std::nullopt;
-            }
-        } else if (argument == "--pty-owner" && has_value) {
-            const std::string_view digits = arguments[++index];
-            std::uint32_t uid = 0;
-            const auto [end, error] = std::from_chars(
-                digits.data(), digits.data() + digits.size(), uid);
-            if (digits.empty() || error != std::errc{} ||
-                end != digits.data() + digits.size() || uid > MAX_UID) {
-                why = "not a user id: " + std::string(digits);
-                return std::nullopt;
-            }
-            options.server.pty_owner = uid;
-        } else if (argument == "--control" && has_value) {
-            options.server.control_path = std::string(arguments[++index]);
-        } else if (argument == "--map" && has_value) {
-            options.map_file = std::string(arguments[++index]);
-        } else {
-            why = "unknown or incomplete option: " + std::string(argument);
+        if (!take_option(arguments, index, options, why)) {
             return std::nullopt;
         }
     }
-    if (options.server.listeners.empty() && options.server.ptys.empty()) {
-        why = "no --listen, --listen-rtu or --pty given";
-        return std::nullopt;
-    }
-    if (options.server.pty_owner.has_value() && options.server.ptys.empty()) {
-        why = "--pty-owner without a --pty";
+    if (!complete(options, why)) {
         return std::nullopt;
     }
     return options;
