@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -286,7 +287,35 @@ TEST(ChildProcess, StartsInTheGivenWorkingDirectory) {
         FAIL() << "could not start pwd in " << path;
     }
     EXPECT_EQ(child->wait_for_exit(WAIT_LIMIT), 0);
-    EXPECT_EQ(child->out(), path + "\n");
+    // A TMPDIR through a symbolic link: pwd prints the directory itself.
+    EXPECT_EQ(child->out(), std::filesystem::canonical(path).string() + "\n");
+}
+
+// A relative program path is taken from the test's working directory, not
+// from the child's (#435): the program runs from another directory.
+TEST(ChildProcess, ARelativeProgramIsFoundFromTheTestsDirectory) {
+    std::vector<std::string> command = hello_command();
+    ASSERT_FALSE(command.empty()) << "SCADA_HELLO_COMMAND is not set";
+    std::optional<scada::test::TempDirectory> directory =
+        scada::test::TempDirectory::create("scada-child-relative-");
+    if (!directory.has_value()) {
+        FAIL() << "no temporary directory";
+    }
+    // The program the child executes, the emulator of a cross build if
+    // any, by a path relative to this process's directory, with a '/'.
+    std::filesystem::path relative = std::filesystem::relative(
+        command.front(), std::filesystem::current_path());
+    if (relative.parent_path().empty()) {
+        relative = std::filesystem::path(".") / relative;
+    }
+    command.front() = relative.string();
+    std::optional<ChildProcess> child = ChildProcess::start(
+        command, {.working_directory = directory->path().string()});
+    if (!child.has_value()) {
+        FAIL() << "could not start " << command.front();
+    }
+    EXPECT_TRUE(child->wait_for_output(contains_greeting, WAIT_LIMIT));
+    EXPECT_EQ(child->wait_for_exit(WAIT_LIMIT), scada::hello::EXIT_OK);
 }
 
 // A working directory the child cannot enter: it does not start. The child

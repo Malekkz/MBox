@@ -47,7 +47,9 @@ struct ChildEnding {
 // How to start a child process, beyond its command.
 struct ChildOptions {
     // The child's working directory; empty to inherit the test's. A child
-    // that cannot enter it does not start.
+    // that cannot enter it does not start. A relative path of the program,
+    // given or found on PATH, is taken from the test's working directory,
+    // not from this one.
     std::string working_directory;
 };
 

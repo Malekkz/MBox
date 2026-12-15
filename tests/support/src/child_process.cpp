@@ -16,11 +16,13 @@
 #include <chrono>
 #include <csignal>
 #include <cstddef>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace scada::test {
@@ -167,10 +169,20 @@ std::optional<ChildProcess> ChildProcess::start(
     if (command.empty()) {
         return std::nullopt;
     }
-    const std::optional<std::string> program =
-        detail::find_program(command.front());
+    std::optional<std::string> program = detail::find_program(command.front());
     if (!program.has_value()) {
         return std::nullopt;
+    }
+    // Before the child enters another directory: a relative program path
+    // names a file from the test's working directory (#435).
+    if (!options.working_directory.empty() && !program->starts_with('/')) {
+        std::error_code failed;
+        const std::filesystem::path absolute =
+            std::filesystem::absolute(*program, failed);
+        if (failed) {
+            return std::nullopt;
+        }
+        program = absolute.string();
     }
 
     std::optional<Pipe> out_pipe = make_pipe();

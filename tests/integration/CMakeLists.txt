@@ -455,4 +455,6 @@ set_tests_properties(scada-drv-modbus-process-integration-test.LongTmpdir
   PROPERTIES
     LABELS "${long_tmpdir_labels}"
     TIMEOUT ${long_tmpdir_timeout}
+    # A suite renamed away would match no test and pass.
+    FAIL_REGULAR_EXPRESSION "${SCADA_NO_TEST_RUN}"
     ENVIRONMENT "${long_tmpdir_environment};TMPDIR=${long_tmpdir}")
