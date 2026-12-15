@@ -8357,6 +8357,15 @@ Measured: a clean build of the whole tree with Clang 18.1.3 on main 95514f78, 4 
 
 PR 368 measured the old whole-tree Clang build of the `fuzz` job at 811 s locally and 675–1231 s on CI, so a CI share was expected to take about 9 and 11 min, against a limit of 30.
 
+CI, the run of this pull request on 8e177dce (run 49526552698, x86-64):
+
+| Share | Build step | Whole job |
+|---|---|---|
+| `clang build (clang-dev)` | 339 s | 371 s (6 min 11 s) |
+| `clang build (clang-release)` | 453 s | 467 s (7 min 47 s) |
+
+Both have 0 warnings, and each finishes in well under half of its 30-min limit. The preset check takes 0–1 s, and the aggregate `clang build` takes 4 s.
+
 Options considered:
 - (a) A job in every pipeline run, in two shares. It catches a Clang-only warning before the merge. It costs about 20 runner-minutes a run.
 - (a') The same with the `release` flags only. Code compiled only without `NDEBUG` would go unchecked.
