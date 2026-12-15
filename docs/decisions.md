@@ -8355,7 +8355,7 @@ Measured: a clean build of the whole tree with Clang 18.1.3 on main 95514f78, 4 
 | `dev` with Clang | 5 s | 348 s | 637 | 0 |
 | `release` with Clang | 6 s | 444 s | 637 | 0 |
 
-PR 368 measured the old whole-tree Clang build of the `fuzz` job at 811 s locally and 675–1231 s on CI, so a CI share was expected to take about 9 and 11 min, against a limit of 30. The CI times of this pull request's own run are below.
+PR 368 measured the old whole-tree Clang build of the `fuzz` job at 811 s locally and 675–1231 s on CI, so a CI share was expected to take about 9 and 11 min, against a limit of 30.
 
 Options considered:
 - (a) A job in every pipeline run, in two shares. It catches a Clang-only warning before the merge. It costs about 20 runner-minutes a run.
