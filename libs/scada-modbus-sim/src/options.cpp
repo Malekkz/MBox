@@ -5,7 +5,12 @@
 #include "scada/modbus_sim/frame.h"
 #include "scada/modbus_sim/server.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -36,56 +41,108 @@ bool good_name(std::string_view name) {
            });
 }
 
-// True when `name` names no listener or pty yet.
-bool unused(const Options& options, std::string_view name, std::string& why) {
+// True when `name` names no listener or pty yet; `given` is the option and
+// its value, which a reason starts with.
+bool unused(const Options& options, std::string_view name,
+            const std::string& given, std::string& why) {
     const std::vector<std::string>& names = options.server.listeners;
     const std::vector<std::string>& ptys = options.server.ptys;
     if (std::find(names.begin(), names.end(), name) != names.end() ||
         std::find(ptys.begin(), ptys.end(), name) != ptys.end()) {
-        why = "listener " + std::string(name) + " given twice";
+        why = given + ": listener " + std::string(name) + " given twice";
         return false;
     }
     return true;
 }
 
 bool add_pty(std::string_view name, Options& options, std::string& why) {
+    const std::string given = "--pty " + std::string(name);
     if (!good_name(name)) {
-        why = "not a listener name: " + std::string(name);
+        why = given + ": not a listener name: " + std::string(name);
         return false;
     }
-    if (!unused(options, name, why)) {
+    if (!unused(options, name, given, why)) {
         return false;
     }
     options.server.ptys.emplace_back(name);
     return true;
 }
 
-bool add_listener(std::string_view text, Framing framing, Options& options,
-                  std::string& why) {
-    const std::size_t colon = text.find(':');
-    const std::string_view name = text.substr(0, colon);
+// The IPv4 address `text` (dotted decimal), in host order. A NUL would end
+// the text inet_pton reads early, so text with one is no address.
+std::optional<std::uint32_t> ipv4_of(std::string_view text) {
+    if (text.find('\0') != std::string_view::npos) {
+        return std::nullopt;
+    }
+    const std::string copy(text);
+    in_addr parsed{};
+    if (::inet_pton(AF_INET, copy.c_str(), &parsed) != 1) {
+        return std::nullopt;
+    }
+    return ntohl(parsed.s_addr);
+}
+
+// `NAME`, `NAME:PORT` or `NAME:ADDRESS:PORT` (D-293): NAME ends at the
+// first colon, PORT starts after the last one, and ADDRESS is what lies
+// between, IPv4 only. `option` names the option in a reason.
+bool add_listener(std::string_view text, std::string_view option,
+                  Framing framing, Options& options, std::string& why) {
+    const std::size_t first = text.find(':');
+    const std::size_t last = text.rfind(':');
+    const std::string_view name = text.substr(0, first);
+    const std::string given = std::string(option) + " " + std::string(text);
+    if (!good_name(name)) {
+        why = name.empty()
+                  ? given + ": no listener name before the colon"
+                  : given + ": not a listener name: " + std::string(name);
+        return false;
+    }
     std::uint32_t port = 0;
-    if (colon != std::string_view::npos) {
-        const std::string_view digits = text.substr(colon + 1);
+    std::uint32_t address = LOOPBACK_ADDRESS;
+    if (first != std::string_view::npos) {
+        const std::string_view digits = text.substr(last + 1);
+        if (first != last) {
+            const std::string_view host =
+                text.substr(first + 1, last - first - 1);
+            const std::optional<std::uint32_t> bound = ipv4_of(host);
+            if (!bound) {
+                why = given + ": not an IPv4 address: " + std::string(host) +
+                      " (only dotted IPv4 is taken)";
+                return false;
+            }
+            address = *bound;
+            if (digits.empty()) {
+                why = given + ": no port after the address";
+                return false;
+            }
+        } else if (digits.find('.') != std::string_view::npos) {
+            why = given + ": an address needs a port, as NAME:ADDRESS:PORT";
+            return false;
+        }
         const auto [end, error] =
             std::from_chars(digits.data(), digits.data() + digits.size(), port);
         if (digits.empty() || error != std::errc{} ||
             end != digits.data() + digits.size() || port > MAX_PORT) {
-            why = "not a port: " + std::string(digits);
+            why = given + ": not a port (0 to 65,535): " + std::string(digits);
             return false;
         }
     }
-    if (!good_name(name)) {
-        why = "not a listener name: " + std::string(name);
-        return false;
-    }
-    if (!unused(options, name, why)) {
+    if (!unused(options, name, given, why)) {
         return false;
     }
     options.server.listeners.emplace_back(name);
     options.server.ports.push_back(static_cast<std::uint16_t>(port));
+    options.server.addresses.push_back(address);
     options.server.framings.push_back(framing);
     return true;
+}
+
+// True for an option that takes a value.
+bool takes_value(std::string_view option) {
+    constexpr std::array<std::string_view, 5> WITH_VALUE{
+        "--listen", "--listen-rtu", "--pty", "--control", "--map"};
+    return std::find(WITH_VALUE.begin(), WITH_VALUE.end(), option) !=
+           WITH_VALUE.end();
 }
 
 }  // namespace
@@ -100,24 +157,29 @@ std::optional<Options> parse_options(
             options.help = true;
             return options;
         }
-        if ((argument == "--listen" || argument == "--listen-rtu") &&
-            has_value) {
+        if (!takes_value(argument)) {
+            why = "unknown option: " + std::string(argument);
+            return std::nullopt;
+        }
+        if (!has_value) {
+            why = std::string(argument) + ": no value after it";
+            return std::nullopt;
+        }
+        const std::string_view value = arguments[++index];
+        if (argument == "--listen" || argument == "--listen-rtu") {
             const Framing framing =
                 argument == "--listen" ? Framing::TCP : Framing::RTU;
-            if (!add_listener(arguments[++index], framing, options, why)) {
+            if (!add_listener(value, argument, framing, options, why)) {
                 return std::nullopt;
             }
-        } else if (argument == "--pty" && has_value) {
-            if (!add_pty(arguments[++index], options, why)) {
+        } else if (argument == "--pty") {
+            if (!add_pty(value, options, why)) {
                 return std::nullopt;
             }
-        } else if (argument == "--control" && has_value) {
-            options.server.control_path = std::string(arguments[++index]);
-        } else if (argument == "--map" && has_value) {
-            options.map_file = std::string(arguments[++index]);
+        } else if (argument == "--control") {
+            options.server.control_path = std::string(value);
         } else {
-            why = "unknown or incomplete option: " + std::string(argument);
-            return std::nullopt;
+            options.map_file = std::string(value);
         }
     }
     if (options.server.listeners.empty() && options.server.ptys.empty()) {
@@ -128,21 +190,28 @@ std::optional<Options> parse_options(
 }
 
 std::string usage() {
-    return "usage: scada-modbus-sim [--listen NAME[:PORT]]... "
-           "[--listen-rtu NAME[:PORT]]...\n"
+    return "usage: scada-modbus-sim [--listen NAME[:[ADDRESS:]PORT]]...\n"
+           "                        [--listen-rtu NAME[:[ADDRESS:]PORT]]...\n"
            "                        [--pty NAME]... [--control PATH] "
            "[--map FILE]\n"
            "       scada-modbus-sim --help\n"
            "\n"
            "A Modbus simulator for tests (driver interface contract 14). "
            "Each\n"
-           "--listen opens a Modbus TCP listener on 127.0.0.1 (port 0 or "
-           "none:\n"
-           "any port), each --listen-rtu one in RTU framing (rtu_over_tcp), "
-           "and\n"
-           "each --pty a pseudo-terminal in RTU framing, whose path is "
-           "reported\n"
-           "as `pty NAME PATH`. At least one of the three is needed.\n"
+           "--listen opens a Modbus TCP listener, each --listen-rtu one in "
+           "RTU\n"
+           "framing (rtu_over_tcp). NAME alone or NAME:PORT listens on "
+           "127.0.0.1;\n"
+           "NAME:ADDRESS:PORT on the IPv4 ADDRESS (dotted decimal only): "
+           "NAME\n"
+           "ends at the first colon, PORT follows the last. PORT 0 or none: "
+           "any\n"
+           "port. A test gives an ADDRESS only in a network namespace of its "
+           "own.\n"
+           "Each --pty opens a pseudo-terminal in RTU framing, whose path "
+           "is\n"
+           "reported as `pty NAME PATH`. At least one of the three is "
+           "needed.\n"
            "--control opens a Unix socket that takes one command per line "
            "and\n"
            "answers `ok` or `error REASON`; --map applies a file of the same\n"

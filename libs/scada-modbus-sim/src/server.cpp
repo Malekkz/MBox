@@ -48,7 +48,6 @@ constexpr std::size_t MAX_PENDING_BYTES = 2 * MAX_FRAME_BYTES;
 constexpr std::size_t MAX_CONTROL_LINE = 4096;
 constexpr mode_t OWNER_ONLY = 0600;
 constexpr int MAX_WAIT_MS = 1000;
-constexpr std::uint32_t LOOPBACK = 0x7F00'0001U;  // 127.0.0.1
 // A pseudo-terminal whose other end is closed reports a hang-up at every
 // poll: it is looked at again this often, not at once (D-288).
 constexpr std::int64_t HANGUP_RECHECK_NS = 10 * NS_PER_MS;
@@ -93,6 +92,7 @@ struct Listener {
     Framing framing = Framing::TCP;
     bool pty = false;  // a pseudo-terminal, served as one connection
     std::uint16_t port = 0;
+    std::uint32_t address = LOOPBACK_ADDRESS;  // IPv4, host order
     Fd socket;
     bool refusing = false;
     bool silent = false;
@@ -117,9 +117,9 @@ enum class Watched : std::uint8_t {
     CLIENT
 };
 
-// A listening TCP socket on 127.0.0.1:`port`; the port bound is written
-// back (0 asks for any).
-Result<Fd> listen_tcp(std::uint16_t& port) {
+// A listening TCP socket on `host` (IPv4, host order) and `port`; the port
+// bound is written back (0 asks for any).
+Result<Fd> listen_tcp(std::uint32_t host, std::uint16_t& port) {
     Fd socket_fd(
         ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (!socket_fd.valid()) {
@@ -133,7 +133,7 @@ Result<Fd> listen_tcp(std::uint16_t& port) {
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
-    address.sin_addr.s_addr = htonl(LOOPBACK);
+    address.sin_addr.s_addr = htonl(host);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,scada-banned): the sockets interface takes a sockaddr pointer
     if (::bind(socket_fd.get(), reinterpret_cast<const sockaddr*>(&address),
                sizeof address) != 0 ||
@@ -681,7 +681,7 @@ Status Server::State::apply_listener(const ListenerCommand& command,
         case ListenerCommand::Kind::ACCEPT:
             if (listener->refusing) {
                 std::uint16_t port = listener->port;
-                Result<Fd> opened = listen_tcp(port);
+                Result<Fd> opened = listen_tcp(listener->address, port);
                 if (!opened.ok()) {
                     why = "cannot listen again on port " +
                           std::to_string(listener->port);
@@ -877,7 +877,10 @@ Status Server::State::open(const ServerOptions& options) {
     for (std::size_t index = 0; index < options.listeners.size(); ++index) {
         std::uint16_t port =
             index < options.ports.size() ? options.ports[index] : 0;
-        Result<Fd> opened = listen_tcp(port);
+        const std::uint32_t address = index < options.addresses.size()
+                                          ? options.addresses[index]
+                                          : LOOPBACK_ADDRESS;
+        Result<Fd> opened = listen_tcp(address, port);
         if (!opened.ok()) {
             return opened.status();
         }
@@ -887,6 +890,7 @@ Status Server::State::open(const ServerOptions& options) {
                                ? options.framings[index]
                                : Framing::TCP;
         listener.port = port;
+        listener.address = address;
         listener.socket = std::move(opened).value();
         listeners_.push_back(std::move(listener));
     }
