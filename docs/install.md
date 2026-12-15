@@ -267,6 +267,10 @@ These follow from the tag database contract (sections 1, 3.4 and 12):
   include /usr/share/scada/time-client/scada.conf
   ```
 
+  If that configuration has an `rtcfile` directive, remove it: `rtcsync`
+  takes its place, and the time client refuses to start with both. Then
+  restart the time client and check that it starts and synchronises.
+
   Without it, every first start of `scada-tagd` in a boot waits the whole
   clock wait (30 s), and every retained value with an age bound restores
   BAD after a reboot. Retained setpoints and modes are among those values.
@@ -274,10 +278,13 @@ These follow from the tag database contract (sections 1, 3.4 and 12):
   from their defaults. To check it, start `scada-tagd` after a reboot once
   the time client has synchronised: the journal of that boot must not hold
   `scada-tagd`'s record `clock not synchronised at start`
-  (`libs/scada-tagd/README.md`), so this prints nothing:
+  (`libs/scada-tagd/README.md`). As root, or as a member of the group
+  `systemd-journal`, run this; empty output means it passed (`-q` drops
+  the "No entries" line; without those rights the command sees only your
+  own journal and passes falsely):
 
   ```
-  journalctl -b MESSAGE_ID=06d76e7575f84222a2addbc95ee1fae9
+  journalctl -q -b MESSAGE_ID=06d76e7575f84222a2addbc95ee1fae9
   ```
 - `/dev/shm/scada` may be a tmpfs of its own, for a size limit apart from
   the rest of `/dev/shm`. Mount it before `scada-tagd` starts, with owner
