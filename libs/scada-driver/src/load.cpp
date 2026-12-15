@@ -466,6 +466,34 @@ OpenFailure open_failure(int error, std::string_view path) {
             .retry_once = false};
 }
 
+Status hold_open_status(int error) noexcept {
+    switch (error) {
+        case ENOENT:
+            return Status{StatusCode::NOT_FOUND,
+                          "the version has no expanded file of the process"};
+        case ELOOP:
+            // O_NOFOLLOW met a link: no regular file (active_has_file's case).
+            return Status{StatusCode::DATA_CORRUPT,
+                          "the version's expanded file is not a regular file"};
+        case EACCES:
+            return Status{StatusCode::PERMISSION_DENIED,
+                          "permissions: the version's expanded file cannot be "
+                          "opened"};
+        case EIO:
+            return Status{StatusCode::IO_ERROR,
+                          "the version's expanded file cannot be read now"};
+        case ENOMEM:
+            return Status{StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+        case EMFILE:
+        case ENFILE:
+            return Status{StatusCode::RESOURCE_EXHAUSTED,
+                          "no file descriptor is free"};
+        default:
+            return Status{StatusCode::DATA_CORRUPT,
+                          "the version's expanded file cannot be opened"};
+    }
+}
+
 std::vector<OutputShutdown> output_shutdowns(const CompiledConfig& config) {
     std::vector<OutputShutdown> out;
     for (const CompiledChannel& channel : config.channels) {
@@ -729,11 +757,14 @@ Result<HeldFile> hold_in(const confstore::Version& version,
                          std::string_view process, int& error) {
     Fd opened = open_file(version, process, error);
     if (!opened.valid()) {
-        return Status{StatusCode::NOT_FOUND,
-                      "the version's expanded file cannot be opened"};
+        return hold_open_status(error);
     }
     struct stat about {};
-    if (::fstat(opened.get(), &about) != 0 || !S_ISREG(about.st_mode)) {
+    if (::fstat(opened.get(), &about) != 0) {
+        error = errno;
+        return hold_open_status(error);
+    }
+    if (!S_ISREG(about.st_mode)) {
         return Status{StatusCode::DATA_CORRUPT,
                       "the version's expanded file is not a regular file"};
     }
@@ -761,12 +792,6 @@ Result<std::optional<HeldFile>> hold_active_file(const confstore::Store& store,
     }
     if (held.status().code() == StatusCode::NOT_FOUND && error == ENOENT) {
         return std::optional<HeldFile>();  // no file of the process
-    }
-    if (held.status().code() == StatusCode::NOT_FOUND && error == ELOOP) {
-        // O_NOFOLLOW met a link: no regular file (active_has_file's case).
-        return Status{StatusCode::DATA_CORRUPT,
-                      "the expanded file of the active version is not a "
-                      "regular file"};
     }
     return held.status();
 }
@@ -892,7 +917,8 @@ std::vector<StartRecord> refused_records(const Loaded& loaded) {
     } else if (loaded.outcome == LoadOutcome::REFUSED) {
         which = "compile_refused";
     } else if (loaded.outcome == LoadOutcome::UNREADABLE) {
-        // Retried by the driver, `config_state` 2 meanwhile (D-213).
+        // Not a refusal: the driver retries it with `config_state` 0 and
+        // logs `driver-load-retrying`, not these records (D-292).
         which = "unreadable";
     }
     constexpr std::string_view PREFIX = "configuration refused: ";

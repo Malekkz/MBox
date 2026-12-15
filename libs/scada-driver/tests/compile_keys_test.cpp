@@ -1004,7 +1004,8 @@ TEST(CompileKeys, NoOwnedFileIsRefused) {
 TEST(CompileOutOfMemory, APlanOutOfMemoryEndsTheCompileAndRefusesNothing) {
     const TestProtocol protocol(
         false,
-        AllocationFaults{.configure_unit = std::nullopt, .plan_unit = 1});
+        AllocationFaults{
+            .configure_unit = std::nullopt, .plan_unit = 1, .plan_left = {}});
     const Compiled compiled =
         compile_yaml(tree("", "", point_with("value_type: float64")), nullptr,
                      conf::MAX_HEALTH_PATTERN_WORK, {}, protocol);
@@ -1016,7 +1017,8 @@ TEST(CompileOutOfMemory, APlanOutOfMemoryEndsTheCompileAndRefusesNothing) {
 TEST(CompileOutOfMemory, AConfigureOutOfMemoryEndsTheCompileTheSameWay) {
     const TestProtocol protocol(
         false,
-        AllocationFaults{.configure_unit = 1, .plan_unit = std::nullopt});
+        AllocationFaults{
+            .configure_unit = 1, .plan_unit = std::nullopt, .plan_left = {}});
     const Compiled compiled =
         compile_yaml(tree("", "", point_with("value_type: float64")), nullptr,
                      conf::MAX_HEALTH_PATTERN_WORK, {}, protocol);
@@ -1028,7 +1030,8 @@ TEST(CompileOutOfMemory, AConfigureOutOfMemoryEndsTheCompileTheSameWay) {
 // The hook names one unit: the device of another unit compiles.
 TEST(CompileOutOfMemory, TheHookOfAnotherUnitChangesNothing) {
     const TestProtocol protocol(
-        false, AllocationFaults{.configure_unit = 2, .plan_unit = 2});
+        false,
+        AllocationFaults{.configure_unit = 2, .plan_unit = 2, .plan_left = {}});
     const Compiled compiled =
         compile_yaml(tree("", "", point_with("value_type: float64")), nullptr,
                      conf::MAX_HEALTH_PATTERN_WORK, {}, protocol);

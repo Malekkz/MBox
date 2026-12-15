@@ -9,6 +9,7 @@
 #include "drv_test_support.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/driver/check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
@@ -97,6 +98,40 @@ private:
     std::vector<std::jthread> threads_;
 };
 
+// The faults of the hold of the running file and of the start that the
+// options ask for (#301, D-292), each taken from its file.
+void set_hold_and_start_faults(scada::driver::test::DrvTestOptions& options) {
+    namespace driver = scada::driver;
+    if (!options.fault_holds.empty()) {
+        options.settings.hold_fault = [path = options.fault_holds,
+                                       kind = options.hold_fault_kind] {
+            return driver::test::take_fault(path)
+                       ? kind
+                       : driver::DriverSettings::HoldFault::NONE;
+        };
+    }
+    if (!options.fault_starts.empty()) {
+        options.settings.start_fault = [path = options.fault_starts,
+                                        memory = options.fault_starts_memory] {
+            if (!driver::test::take_fault(path)) {
+                return scada::Status{};
+            }
+            return memory ? scada::Status{scada::StatusCode::RESOURCE_EXHAUSTED,
+                                          "out of memory (test)"}
+                          : scada::Status{scada::StatusCode::UNAVAILABLE,
+                                          "a start fault (test)"};
+        };
+    }
+    if (options.park_at_starts) {
+        options.settings.start_fault = [fault = options.settings.start_fault,
+                                        parked =
+                                            std::make_shared<ParkedThreads>()] {
+            parked->park();
+            return fault ? fault() : scada::Status{};
+        };
+    }
+}
+
 // The loader's holds the options ask for, each on its FIFO.
 void set_holds(scada::driver::test::DrvTestOptions& options) {
     namespace driver = scada::driver;
@@ -125,19 +160,19 @@ void set_holds(scada::driver::test::DrvTestOptions& options) {
             return driver::test::take_fault(path);
         };
     }
-    if (!options.fault_starts.empty()) {
-        options.settings.start_fault = [path = options.fault_starts] {
-            return driver::test::take_fault(path);
+    if (!options.gate_retries.empty()) {
+        options.settings.retry_gate = [path = options.gate_retries] {
+            std::error_code error;
+            return !std::filesystem::exists(path, error);
         };
     }
-    if (options.park_at_starts) {
-        options.settings.start_fault = [fault = options.settings.start_fault,
-                                        parked =
-                                            std::make_shared<ParkedThreads>()] {
-            parked->park();
-            return fault && fault();
-        };
+    if (!options.refuse_command_reloads.empty()) {
+        options.settings.command_reload_fault =
+            [path = options.refuse_command_reloads] {
+                return driver::test::take_fault(path);
+            };
     }
+    set_hold_and_start_faults(options);
     if (!options.gate_takes.empty()) {
         options.settings.take_gate = [path = options.gate_takes] {
             std::error_code error;
@@ -208,11 +243,18 @@ int scada::driver::test::drv_test_run(int argc, char** argv,
     if (options->from_store) {
         // The compile runs on the loader thread (DI 10): the protocol is
         // not thread-checked in this mode.
-        plain.emplace(options->unwritable_shapes,
-                      driver::test::AllocationFaults{
-                          .configure_unit = options->fail_configure_unit,
-                          .plan_unit = options->fail_plan_unit},
-                      options->not_run_rtu, options->held_from);
+        std::shared_ptr<std::atomic<std::uint32_t>> plan_left;
+        if (const std::optional<std::uint32_t> times = options->fail_plan_times;
+            times.has_value()) {
+            plan_left = std::make_shared<std::atomic<std::uint32_t>>(*times);
+        }
+        const driver::test::TestProtocol& protocol =
+            plain.emplace(options->unwritable_shapes,
+                          driver::test::AllocationFaults{
+                              .configure_unit = options->fail_configure_unit,
+                              .plan_unit = options->fail_plan_unit,
+                              .plan_left = std::move(plan_left)},
+                          options->not_run_rtu, options->held_from);
         set_holds(*options);
         const auto& named = options->named_endpoints;
         auto transports = [&named](const driver::CompiledChannel& channel,
@@ -226,7 +268,7 @@ int scada::driver::test::drv_test_run(int argc, char** argv,
             }
             return nullptr;  // no --endpoint: the start fails
         };
-        process.emplace(*plain, transports, clock, options->settings,
+        process.emplace(protocol, transports, clock, options->settings,
                         &logger.value());
     } else {
         checked.emplace(options->config);

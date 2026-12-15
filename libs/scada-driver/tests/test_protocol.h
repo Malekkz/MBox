@@ -24,10 +24,13 @@
 #include "scada/driver/plan.h"
 #include "scada/driver/protocol.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 
 namespace scada::driver::test {
 
@@ -120,6 +123,10 @@ inline constexpr HeldReason HELD_REASON =
 struct AllocationFaults {
     std::optional<std::uint8_t> configure_unit;  // in `configure`
     std::optional<std::uint8_t> plan_unit;       // in `plan`
+    // How many more times the plan fault fires, shared by the copies of
+    // the protocol and taken on the loader thread; null: every time
+    // (`--fail-plan-allocations N`; #301, D-292).
+    std::shared_ptr<std::atomic<std::uint32_t>> plan_left;
 };
 
 // Asks for a block of half the address space, which no system maps:
@@ -145,7 +152,7 @@ public:
                           bool not_run_rtu = false,
                           std::optional<std::uint32_t> held_from = {}) noexcept
         : unwritable_shapes_(unwritable_shapes),
-          faults_(faults),
+          faults_(std::move(faults)),
           not_run_rtu_(not_run_rtu),
           held_from_(held_from) {}
     // Binds the Modbus addresses of a subset of Annex A
