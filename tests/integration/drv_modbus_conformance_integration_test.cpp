@@ -18,9 +18,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <memory>
@@ -1709,9 +1711,69 @@ TEST_F(ModbusRtuOverTcp, AnAnswerOfAnotherUnitIsDroppedAndCountsAgainstNone) {
 // opens as its serial port (SerialTransport): the same checks as through a
 // gateway, where the line has no connection to close.
 
+// A `request` or `answer` line of the simulator, in the order written: its
+// time (ns, CLOCK_MONOTONIC), the unit of a request, the bytes of an answer.
+struct LineEvent {
+    bool answer = false;
+    std::int64_t time_ns = 0;
+    int unit = 0;
+    int bytes = 0;
+};
+
+std::vector<LineEvent> line_events(const std::string& out) {
+    std::vector<LineEvent> found;
+    std::istringstream lines(out);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string kind;
+        std::string name;
+        int client = 0;
+        LineEvent event;
+        if (!(words >> kind >> event.time_ns >> name >> client)) {
+            continue;
+        }
+        if (kind == "request" && words >> event.unit) {
+            found.push_back(event);
+        } else if (kind == "answer" && words >> event.bytes) {
+            event.answer = true;
+            found.push_back(event);
+        }
+    }
+    return found;
+}
+
+// The silences from an answer to the request that follows it directly.
+// The answer's time is taken before its first byte is written and the
+// request's after its first byte is read, so each is at least the silence
+// the driver kept from the last byte it received: a lower bound that load
+// can only lengthen (D-288).
+std::vector<std::int64_t> silences_after_answers(
+    const std::vector<LineEvent>& events) {
+    std::vector<std::int64_t> silences;
+    for (std::size_t i = 1; i < events.size(); ++i) {
+        if (events[i - 1].answer && !events[i].answer) {
+            silences.push_back(events[i].time_ns - events[i - 1].time_ns);
+        }
+    }
+    return silences;
+}
+
 class ModbusRtu : public ModbusRtuOverTcp {
 protected:
     ModbusRtu() { use_rtu(); }
+
+    // A silence of the simulator's lines that `found` finds in them, once
+    // it does; -1 if none is found within the wait.
+    std::int64_t silence_once(const std::function<std::optional<std::int64_t>(
+                                  const std::vector<LineEvent>&)>& found) {
+        if (!sim_says([&found](std::string_view out) {
+                return found(line_events(std::string(out))).has_value();
+            })) {
+            return -1;
+        }
+        return found(line_events(sim_out())).value_or(-1);
+    }
 };
 
 // d1 and d2 on the line, with `keys`.
@@ -1787,6 +1849,257 @@ TEST_F(ModbusRtu, AnAnswerOfAnotherUnitIsDroppedAndCountsAgainstNone) {
     EXPECT_TRUE(reaches("sys.dev.d2.state", RUNNING));
     EXPECT_TRUE(reaches("sys.dev.d2.errors", 0));
     EXPECT_TRUE(reaches("sys.dev.d2.timeouts", 0));
+    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
+    EXPECT_TRUE(stops());
+}
+
+// --- The line's timing (#106, slice r-3d) ----------------------------------
+
+// A line's format and the least silences the driver must keep on it,
+// written out here from DI 7.1 and 7.2, apart from timing.h, rounded down:
+// the inter-frame gap (3.5 characters, at least 1.75 ms above 19,200
+// bit/s, plus `turnaround`) and the quiet time after a time-out or a
+// broken answer (the 3.5 characters with a floor of 20 ms, and never less
+// than the gap).
+struct LineCase {
+    const char* name;
+    std::uint32_t baud;
+    int stop_bits;
+    int turnaround_ms;
+    std::int64_t gap_ns;
+    std::int64_t quiet_ns;
+};
+
+// Acceptance item 3: 1,200, 9,600, 19,200 and 115,200 bit/s, each in 8N1
+// (10 bits a character) and 8N2 (11), and 9,600 8N1 with a turnaround of
+// 50 ms.
+constexpr std::array<LineCase, 9> LINE_CASES{{
+    {"At1200In8N1", 1'200, 1, 0, 29'166'666, 29'166'666},
+    {"At1200In8N2", 1'200, 2, 0, 32'083'333, 32'083'333},
+    {"At9600In8N1", 9'600, 1, 0, 3'645'833, 20'000'000},
+    {"At9600In8N2", 9'600, 2, 0, 4'010'416, 20'000'000},
+    {"At19200In8N1", 19'200, 1, 0, 1'822'916, 20'000'000},
+    {"At19200In8N2", 19'200, 2, 0, 2'005'208, 20'000'000},
+    {"At115200In8N1", 115'200, 1, 0, 1'750'000, 20'000'000},
+    {"At115200In8N2", 115'200, 2, 0, 1'750'000, 20'000'000},
+    {"At9600In8N1WithATurnaroundOf50Ms", 9'600, 1, 50, 53'645'833, 53'645'833},
+}};
+
+// The time `bytes` characters take on the line of `line`, rounded down.
+std::int64_t chars_ns(const LineCase& line, std::int64_t bytes) {
+    constexpr std::int64_t NS_PER_SECOND = 1'000'000'000;
+    const std::int64_t bits = 1 + 8 + line.stop_bits;
+    return bytes * bits * NS_PER_SECOND / line.baud;
+}
+
+// Fails fast enough for a fault to show, and never demotes in these tests.
+constexpr std::string_view ON_THE_LINE =
+    "        timeout: 200ms\n"
+    "        retries: 0\n"
+    "        demote_after: 3\n"
+    "        backoff: 1s\n";
+constexpr std::int64_t ON_THE_LINE_TIMEOUT_NS = 200'000'000;
+
+// The holding register of q, and what the simulator holds there.
+constexpr int Q_REGISTER = 200;
+constexpr std::int64_t Q_VALUE = 77;
+// The simulator's map line of q's value.
+std::string q_map() {
+    return "set gw 1 holding " + std::to_string(Q_REGISTER) + " " +
+           std::to_string(Q_VALUE) + "\n";
+}
+
+// d1 with p (holding 1) and q (holding 200), which are read apart (125
+// registers at most a read), and d2 with p, all in the 200 ms group: three
+// requests a cycle, each after an answer, so that the silence the driver
+// keeps decides when each is sent.
+std::string three_reads_on_the_line(std::uint16_t port) {
+    return tree(
+        port,
+        {device("d1", 1, ON_THE_LINE,
+                {point("p", "holding", 1), point("q", "holding", Q_REGISTER)}),
+         device("d2", 2, ON_THE_LINE, {point("p", "holding", 1)})},
+        "rtu");
+}
+
+// The shortest silence after an answer in `seen`, once there are at least
+// 30 of them.
+std::optional<std::int64_t> least_of_30_silences(
+    const std::vector<LineEvent>& seen) {
+    constexpr std::size_t SILENCES = 30;
+    const std::vector<std::int64_t> silences = silences_after_answers(seen);
+    if (silences.size() < SILENCES) {
+        return std::nullopt;
+    }
+    return *std::min_element(silences.begin(), silences.end());
+}
+
+// The silence after the answer with a noise byte (8 bytes: unit, function,
+// count, 2 data bytes, CRC and the noise) to the request after it.
+std::optional<std::int64_t> silence_after_the_noisy_answer(
+    const std::vector<LineEvent>& seen) {
+    constexpr int NOISY_BYTES = 8;
+    for (std::size_t i = 0; i + 1 < seen.size(); ++i) {
+        if (seen[i].answer && seen[i].bytes == NOISY_BYTES &&
+            !seen[i + 1].answer) {
+            return seen[i + 1].time_ns - seen[i].time_ns;
+        }
+    }
+    return std::nullopt;
+}
+
+// The silence from the answer before an unanswered request to the request
+// after it.
+std::optional<std::int64_t> silence_around_the_unanswered(
+    const std::vector<LineEvent>& seen) {
+    for (std::size_t i = 1; i + 1 < seen.size(); ++i) {
+        if (!seen[i].answer && !seen[i + 1].answer && seen[i - 1].answer) {
+            return seen[i + 1].time_ns - seen[i - 1].time_ns;
+        }
+    }
+    return std::nullopt;
+}
+
+class ModbusRtuLine : public ModbusRtu,
+                      public ::testing::WithParamInterface<LineCase> {
+protected:
+    // The driver on the line of GetParam() with three_reads_on_the_line(),
+    // every point read GOOD.
+    bool run_on_the_line() {
+        const LineCase& line = GetParam();
+        std::string keys =
+            "baud: " + std::to_string(line.baud) +
+            ", parity: none, stop_bits: " + std::to_string(line.stop_bits);
+        if (line.turnaround_ms != 0) {
+            keys +=
+                ", turnaround: " + std::to_string(line.turnaround_ms) + "ms";
+        }
+        use_rtu(keys);
+        return run(three_reads_on_the_line, q_map(),
+                   {"d1.p", "d1.q", "d2.p"}) &&
+               all_good({{"d1.p", SIM_VALUE},
+                         {"d1.q", Q_VALUE},
+                         {"d2.p", UNIT_2_VALUE}});
+    }
+};
+
+// Acceptance item 3 (DI 7.2): at every rate and format, each request that
+// follows an answer comes at least the inter-frame gap after it, over 30
+// such silences.
+TEST_P(ModbusRtuLine, EachRequestKeepsTheGapAfterTheAnswerBeforeIt) {
+    ASSERT_TRUE(run_on_the_line());
+    EXPECT_GE(silence_once(least_of_30_silences), GetParam().gap_ns)
+        << sim_out();
+    EXPECT_TRUE(stops());
+}
+
+// After a broken answer (DI 7.2): a noise byte before d2's answer, which
+// the simulator reports as one byte longer. The next request on the line,
+// to any unit, comes at least the quiet time after it.
+TEST_P(ModbusRtuLine, ABrokenAnswerIsFollowedByTheQuietTime) {
+    ASSERT_TRUE(run_on_the_line());
+    ASSERT_EQ(sim("fault gw 2 noise 1 times 1"), "ok");
+    EXPECT_GE(silence_once(silence_after_the_noisy_answer), GetParam().quiet_ns)
+        << sim_out();
+    EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
+    EXPECT_TRUE(stops());
+}
+
+// After a time-out (DI 7.1, 7.2): d2 does not answer once. Its request
+// came at least the gap after the answer before it; it times out the
+// request's 8 characters on the line plus `timeout` after it was sent, and
+// the next request on the line comes at least the quiet time after that.
+TEST_P(ModbusRtuLine, ATimeOutIsFollowedByTheQuietTime) {
+    ASSERT_TRUE(run_on_the_line());
+    const LineCase& line = GetParam();
+    ASSERT_EQ(sim("fault gw 2 silent times 1"), "ok");
+    constexpr std::int64_t REQUEST_BYTES = 8;
+    EXPECT_GE(silence_once(silence_around_the_unanswered),
+              line.gap_ns + chars_ns(line, REQUEST_BYTES) +
+                  ON_THE_LINE_TIMEOUT_NS + line.quiet_ns)
+        << sim_out();
+    EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
+    EXPECT_TRUE(stops());
+}
+
+INSTANTIATE_TEST_SUITE_P(Rates, ModbusRtuLine, ::testing::ValuesIn(LINE_CASES),
+                         [](const ::testing::TestParamInfo<LineCase>& line) {
+                             return std::string(line.param.name);
+                         });
+
+// The line of ModbusRtuLateAnswer: 115,200 bit/s 8N1 and a turnaround of
+// 500 ms, so that the quiet time after a time-out lasts 501.75 ms and an
+// answer 350 ms late falls well inside it, whatever the load.
+constexpr std::string_view LATE_LINE =
+    "baud: 115200, parity: none, stop_bits: 1, turnaround: 500ms";
+
+// In `seen`, an answer at least 300 ms after the request just before it,
+// followed by a request and then 5 more requests: the silence from the
+// late answer to the next request, once all that is there.
+std::optional<std::int64_t> silence_after_a_late_answer_and_6_requests(
+    const std::vector<LineEvent>& seen) {
+    constexpr std::int64_t LATE_NS = 300'000'000;
+    constexpr std::ptrdiff_t AFTER = 6;
+    for (std::size_t i = 1; i + 1 < seen.size(); ++i) {
+        if (!seen[i].answer || seen[i - 1].answer ||
+            seen[i].time_ns - seen[i - 1].time_ns < LATE_NS) {
+            continue;
+        }
+        const auto later = seen.begin() + static_cast<std::ptrdiff_t>(i) + 1;
+        if (later->answer ||
+            std::count_if(later, seen.end(), [](const LineEvent& event) {
+                return !event.answer;
+            }) < AFTER) {
+            return std::nullopt;
+        }
+        return later->time_ns - seen[i].time_ns;
+    }
+    return std::nullopt;
+}
+
+class ModbusRtuLateAnswer : public ModbusRtu {
+protected:
+    ModbusRtuLateAnswer() { use_rtu(std::string(LATE_LINE)); }
+
+    // `name` reads GOOD with `value` now, without waiting. STALE may be
+    // set: the 500 ms turnaround reads each point about once a second,
+    // longer than its default `max_age` of 600 ms (3 periods), and the
+    // age is not what this test is about.
+    ::testing::AssertionResult now_good(const std::string& name,
+                                        std::int64_t value) {
+        const scada_value now = read(handle(name));
+        if (now.quality == SCADA_QUALITY_GOOD && as_int(now) == value) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure()
+               << name << " is " << as_int(now) << ", quality "
+               << int{now.quality} << ", flags " << now.quality_flags;
+    }
+};
+
+// A late answer after a time-out on the line (DI 7.2): d1.p's request is
+// answered 350 ms late, after its 200 ms time-out, while the line keeps
+// its quiet time, so the answer comes before the next request: what the
+// test is about. The answer is discarded, not read as the answer of the
+// next request of the same shape (d1.q's or d1.p's own), so both points
+// keep their own values on six later reads, on the same port.
+TEST_F(ModbusRtuLateAnswer, ALateAnswerAfterATimeOutIsDiscarded) {
+    ASSERT_TRUE(run(
+        [](std::uint16_t port) {
+            return tree(port,
+                        {device("d1", 1, ON_THE_LINE,
+                                {point("p", "holding", 1),
+                                 point("q", "holding", Q_REGISTER)})},
+                        "rtu");
+        },
+        q_map(), {"d1.p", "d1.q"}));
+    ASSERT_TRUE(all_good({{"d1.p", SIM_VALUE}, {"d1.q", Q_VALUE}}));
+    ASSERT_EQ(sim("fault gw 1 delay 350 addresses 1 1 times 1"), "ok");
+    ASSERT_GT(silence_once(silence_after_a_late_answer_and_6_requests), 0)
+        << sim_out();
+    EXPECT_TRUE(now_good("d1.p", SIM_VALUE));
+    EXPECT_TRUE(now_good("d1.q", Q_VALUE));
+    EXPECT_TRUE(reaches("sys.dev.d1.timeouts", 1));
     EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_TRUE(stops());
 }

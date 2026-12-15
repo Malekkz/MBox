@@ -1578,6 +1578,97 @@ TEST_F(ModbusRtuWrites, ABadCrcOnAWriteAnswerIsNoResponseAndNotResent) {
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }
 
+// In the simulator's output `out`: an answer written at least 600 ms after
+// the first write request (function 6) was read and before the second
+// was.
+bool late_echo_before_the_next_write(const std::string& out) {
+    constexpr int WRITE_FUNCTION = 6;
+    constexpr std::int64_t LATE_NS = 600'000'000;
+    std::vector<std::int64_t> writes;
+    std::vector<std::int64_t> answers;
+    std::istringstream lines(out);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string kind;
+        std::int64_t time_ns = 0;
+        std::string name;
+        int client = 0;
+        int unit = 0;
+        int function = 0;
+        if (!(words >> kind >> time_ns >> name >> client)) {
+            continue;
+        }
+        if (kind == "answer") {
+            answers.push_back(time_ns);
+        } else if (kind == "request" && words >> unit >> function &&
+                   function == WRITE_FUNCTION) {
+            writes.push_back(time_ns);
+        }
+    }
+    return writes.size() == 2 &&
+           std::any_of(
+               answers.begin(), answers.end(), [&writes](std::int64_t answer) {
+                   return answer >= writes[0] + LATE_NS && answer < writes[1];
+               });
+}
+
+// A late answer to a write after its time-out, on the line (#106, r-3d;
+// DI 7.2, annex A): with a turnaround of 500 ms the quiet time after the
+// 500 ms write time-out lasts 501.75 ms, and d1's write is answered 650 ms
+// after it was read, inside that quiet time. The first DIRECT is TIMEOUT
+// NO_RESPONSE; the late echo is discarded, so the next write, of another
+// value, is answered OK by its own echo, never taken for the late one's
+// (which would be a mismatch); the port is kept, and each write was sent
+// once.
+TEST_F(ModbusRtuWrites, ALateAnswerToAWriteIsDiscardedAndTheNextIsItsOwn) {
+    use_rtu("baud: 115200, parity: none, stop_bits: 1, turnaround: 500ms");
+    ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
+    ASSERT_EQ(sim("fault gw 1 delay 650 function 6 times 1"), "ok");
+    EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
+    std::uint64_t answered = 0;
+    EXPECT_TRUE(answered_ok(direct("d1.level", QUEUED), answered));
+    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 1));
+    EXPECT_TRUE(reads("d1.p", SIM_VALUE));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(write_requests(sim_out()), 2U) << sim_out();
+    EXPECT_EQ(sim("writes gw 1 holding 2"), "writes 2");
+    // The late echo was written before the second write was read: inside
+    // the quiet time, which is what this test is about.
+    EXPECT_TRUE(late_echo_before_the_next_write(sim_out())) << sim_out();
+}
+
+// The simulator stops reading its pty (DI 14 item 3; #106, r-3d, the
+// lead's ruling A): d1's write, 8 bytes, waits in the pty, far below what
+// any kernel's pty buffer holds, so the frame is taken whole. The DIRECT
+// is TIMEOUT NO_RESPONSE after `write_timeout`, the port is kept (a line
+// has no connection to reset), and the write was sent once. The simulator
+// reads it when it reads again, and applies it: a frame on the line can
+// still be executed after its time-out, as row 24 says of a frame a
+// device's TCP stack acknowledged. A frame taken in part is a time-out
+// too (ChannelEngine.APartialSendOnASerialLineIsATimeOut); a line that
+// takes nothing reopens the port
+// (ChannelEngine.ASendThatTakesNothingOnASerialLineReopensThePort).
+TEST_F(ModbusRtuWrites, AWriteToALineNotReadIsNoResponseAndReadLate) {
+    ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
+    ASSERT_EQ(sim("listener gw stop_reading 5000"), "ok");
+    EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
+    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 1));
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return out.find("reading gw") != std::string_view::npos;
+    }));
+    EXPECT_TRUE(reads("d1.p", SIM_VALUE));
+    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 1));
+    EXPECT_TRUE(stops());
+    const std::string out = sim_out();
+    EXPECT_EQ(write_requests(out), 1U) << out;
+    EXPECT_EQ(sim("writes gw 1 holding 2"), "writes 1");
+    // Read late: only after the simulator read again.
+    const std::size_t resumed = out.find("reading gw");
+    ASSERT_NE(resumed, std::string::npos) << out;
+    EXPECT_EQ(write_requests(out.substr(0, resumed)), 0U) << out;
+}
+
 // A port that vanishes during a write (#106, r-3c): the simulator hangs
 // the line up when d1's write arrives, as an adapter pulled out does,
 // which needs root (TIOCVHANGUP): the CTest label `root`. The DIRECT is

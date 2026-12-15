@@ -83,6 +83,18 @@ failed open as `driver-connection-refused` with
 `REASON="no access (install option SCADA_SERIAL_GROUP)"`, and the
 channel's devices stay CONNECTING.
 
+A USB serial adapter holds the bytes it receives until its buffer fills or
+its latency timer runs out; on an FTDI adapter the timer is 16 ms by
+default. At each open the driver asks the port for low latency
+(`ASYNC_LOW_LATENCY`), which the Linux FTDI driver takes as a 1 ms timer;
+an adapter whose kernel driver has no such setting keeps its own timer.
+Each answer's deadline has a margin of at least 20 ms for this buffering
+(driver interface contract 7.1), so a 16 ms timer fails no answer, but it
+delays every answer and with it the poll cycle. While the driver runs,
+`/sys/bus/usb-serial/devices/<port>/latency_timer` (for example
+`ttyUSB0`) reads 1 when the setting was taken. An adapter that keeps a
+longer timer is set on the target, outside this build.
+
 ## 2. Copy it to the test machine
 
 ```
