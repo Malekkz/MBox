@@ -8588,7 +8588,7 @@ Decision (the lead's rulings on the #460 plan):
   - `integration`: every other test labelled `integration`, the Modbus process suite among them.
   
   They are the test presets `<preset>-share-unit`, `-share-drivers` and `-share-integration` of `dev`, `release`, `asan-ubsan` and `tsan`. The presets `unit` and `integration` of `dev`, which developers use, and D-284's `<preset>-unit` and `<preset>-integration` are unchanged.
-- **Each share job checks the coverage** before its tests, with `ctest -N`: none of the three shares is empty and their counts add up to the count of `<preset>`. The filters differ only in what they take in and leave out, so no test is in two shares; the sum means none is left out. At this change: `dev` and `release` 150 + 19 + 80 = 249, `asan-ubsan` 147 + 19 + 74 = 240, `tsan` 143 + 19 + 74 = 236.
+- **Each share job checks the coverage** before its tests, with `ctest --show-only=json-v1`, not its text output: none of the three shares is empty and their counts add up to the count of `<preset>`. The filters differ only in what they take in and leave out, so no test is in two shares; the sum means none is left out. At this change: `dev` and `release` 150 + 19 + 80 = 249, `asan-ubsan` 147 + 19 + 74 = 240, `tsan` 143 + 19 + 74 = 236.
 - **The steps are in a local composite action**, `.github/actions/test-share` (preset, share, machine): the check of the architecture, the build, the coverage check and the share's tests. The dev `unit` share then runs the `root` tests with sudo. The release `unit` share runs conformance test 26 as root, makes the staged install tree, uploads it and prints and uploads the licence report.
 - **Per-architecture share jobs** (`build-test-x86-64-share`, `build-test-arm64-share` and the same for release), each a matrix of the three shares, and an aggregate job per architecture under the name of the required check: `build and test (x86-64)`, `build and test (ARM64)`, `release build and test (x86-64)`, `release build and test (ARM64)`. Not one matrix of architecture and share: an aggregate that needs a matrix job sees only the result of all its legs, so an ARM64 failure would turn the x86-64 check red, and reading each leg through the jobs API would make a required check depend on an API call.
 - **The aggregates** run as `sanitizers` does (D-273): always, so that a failed, cancelled or skipped share fails them, and skipped only when `events` was cancelled.
@@ -8604,4 +8604,12 @@ Consequences:
 - **Out of scope**, within 10 min of their limits on the same runs, in an issue of their own: `check (tidy K of 6)` (worst 31.2 of 40), `perf (x86-64, share 2 of 2)` (22.4 of 30) and `check (format, banned, rt)` (14.0 of 20).
 
 Measured on this change's own run:
-SHARE_TIMES_PLACEHOLDER
+Run 49646464198 of the pull request (head 42381135), each share job's whole time, every share passed:
+
+| Share | x86-64 dev | ARM64 dev | x86-64 release | ARM64 release | asan-ubsan | tsan |
+|---|---|---|---|---|---|---|
+| `unit` | 16.0 min | 8.5 min | 11.5 min | 11.5 min | 17.8 min | 17.8 min |
+| `drivers` | 19.0 min | 15.8 min | 17.8 min | 13.9 min | 22.4 min | 15.2 min |
+| `integration` | 16.1 min | 13.7 min | 14.7 min | 15.3 min | 22.4 min | 17.1 min |
+
+The worst share is 22.4 min, `sanitizers (asan-ubsan, drivers)` and `sanitizers (asan-ubsan, integration)`: asan-ubsan is the closest to the limit, 17.6 min under it. Every share is at least 15 min under its 40. The dev `unit` share includes the `root` tests; the release `unit` share includes conformance test 26 as root, the staged install tree and the licence report.
