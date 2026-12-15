@@ -28,6 +28,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <stdlib.h>  // NOLINT(modernize-deprecated-headers): posix_openpt, grantpt, unlockpt and ptsname_r are POSIX, declared here
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -91,6 +92,7 @@ struct Listener {
     std::string name;
     Framing framing = Framing::TCP;
     bool pty = false;  // a pseudo-terminal, served as one connection
+    std::string path;  // a pty's other end
     std::uint16_t port = 0;
     std::uint32_t address = LOOPBACK_ADDRESS;  // IPv4, host order
     Fd socket;
@@ -327,6 +329,25 @@ private:
         }
     }
 
+    // The `close` fault on a pty (#106, r-3c): the line is hung up
+    // (TIOCVHANGUP on its other end), so that every descriptor the driver
+    // holds on it reads end of file and fails to write, as a USB adapter
+    // pulled out does, while the master stays open and the path the driver
+    // reopens stays the same. It needs CAP_SYS_ADMIN (the root tests); it
+    // says `vanished` or `vanish failed`.
+    void vanish(const Listener& listener) {
+        bool done = false;
+#ifdef TIOCVHANGUP
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+        const Fd line(::open(listener.path.c_str(),
+                             O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC));
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): ioctl has no other form
+        done = line.valid() && ::ioctl(line.get(), TIOCVHANGUP, 0) == 0;
+#endif
+        say_((done ? "vanished " + time_text() + " " : "vanish failed ") +
+             listener.name);
+    }
+
     [[nodiscard]] bool on_pty(const Connection& connection) const noexcept {
         return listeners_[connection.listener].pty;
     }
@@ -448,9 +469,13 @@ bool Server::State::serve(std::size_t index) {
                     parsed.kind == Parsed::Kind::WRITE
                 ? device->second.reply(request, connection.client, now)
                 : device->second.unsupported(request, now);
-        if (reply.kind == Reply::Kind::CLOSE && !listener.pty) {
-            close_connection(index, "fault");
-            return false;
+        if (reply.kind == Reply::Kind::CLOSE) {
+            if (!listener.pty) {
+                close_connection(index, "fault");
+                return false;
+            }
+            vanish(listener);  // a port that goes away, its path kept
+            continue;
         }
         if (reply.kind == Reply::Kind::ANSWER) {
             std::vector<std::byte> bytes = wire_bytes(reply, request, framing);
@@ -901,10 +926,20 @@ Status Server::State::open(const ServerOptions& options) {
         if (!opened.ok()) {
             return opened.status();
         }
+        // The other end given away before it is reported: the driver never
+        // finds it with the wrong owner.
+        if (options.pty_owner.has_value() &&
+            (::chown(path.c_str(), *options.pty_owner,
+                     static_cast<gid_t>(-1)) != 0 ||
+             ::chmod(path.c_str(), S_IRUSR | S_IWUSR) != 0)) {
+            return {StatusCode::IO_ERROR,
+                    "cannot give the pseudo-terminal to --pty-owner"};
+        }
         Listener listener;
         listener.name = name;
         listener.framing = Framing::RTU;
         listener.pty = true;
+        listener.path = path;
         listeners_.push_back(std::move(listener));
         ++clients_;
         connections_.push_back(Connection{.socket = std::move(opened).value(),

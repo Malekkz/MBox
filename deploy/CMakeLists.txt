@@ -7,6 +7,18 @@ install(FILES sysusers.d/scada.conf sysusers.d/scada-check.conf
 # applies to each unit named scada-drv-<protocol>.service.
 install(FILES systemd/scada-drv-.service.d/environment.conf
   DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}/scada-drv-.service.d")
+# The serial device group of the driver units (#106; D-288), only when
+# the build names one: the default tree has no such drop-in.
+include(ScadaSerialGroup)
+set(SCADA_SERIAL_GROUP "" CACHE STRING
+  "Group that owns the target's serial devices, given to every driver unit (empty: none)")
+if(NOT SCADA_SERIAL_GROUP STREQUAL "")
+  scada_serial_group_dropin("${SCADA_SERIAL_GROUP}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/systemd/scada-drv-.service.d/serial.conf.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/serial.conf")
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/serial.conf"
+    DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}/scada-drv-.service.d")
+endif()
 # /run/scada, made at every boot (configuration schemas 13.2), for the
 # host lock of the configuration checks (13.1) among others.
 install(FILES tmpfiles.d/scada.conf DESTINATION "${SCADA_INSTALL_TMPFILESDIR}")

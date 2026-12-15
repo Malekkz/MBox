@@ -20,6 +20,7 @@ add_test(NAME install-layout
     -DTMPFILESDIR=${SCADA_INSTALL_TMPFILESDIR}
     -DLIBEXECDIR=${SCADA_INSTALL_LIBEXECDIR}
     -DPRESETDIR=${SCADA_INSTALL_SYSTEMD_PRESETDIR}
+    "-DSERIAL_GROUP=${SCADA_SERIAL_GROUP}"
     "-DUNITS=${units}"
     "-DONESHOT_UNITS=${oneshot_units}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/check_layout.cmake")
@@ -67,6 +68,7 @@ foreach(case IN LISTS rejected_cases)
       -DTMPFILESDIR=${SCADA_INSTALL_TMPFILESDIR}
       -DLIBEXECDIR=${SCADA_INSTALL_LIBEXECDIR}
       -DPRESETDIR=${SCADA_INSTALL_SYSTEMD_PRESETDIR}
+      "-DSERIAL_GROUP=${SCADA_SERIAL_GROUP}"
       "-DUNITS=${units}"
       "-DONESHOT_UNITS=${oneshot_units}"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/check_layout_rejects.cmake")
@@ -76,6 +78,32 @@ foreach(case IN LISTS rejected_cases)
     TIMEOUT 300
     ENVIRONMENT "${SCADA_TEST_ENVIRONMENT}")
 endforeach()
+
+# The serial device group option (#106; D-288), in script mode on a copy
+# of the staged tree: the name check, and the layout check of a tree with
+# the drop-in rendered for a test group, with each wrong form rejected.
+# CI builds no tree with the option set; this is its test.
+add_test(NAME install-serial-group
+  COMMAND "${CMAKE_COMMAND}"
+    -DSTAGE=${stage}
+    -DCOPY=${CMAKE_CURRENT_BINARY_DIR}/serial-group
+    -DMODULE=${PROJECT_SOURCE_DIR}/cmake/ScadaSerialGroup.cmake
+    -DTEMPLATE=${PROJECT_SOURCE_DIR}/deploy/systemd/scada-drv-.service.d/serial.conf.in
+    -DBINDIR=${SCADA_INSTALL_BINDIR}
+    -DUNITDIR=${SCADA_INSTALL_SYSTEMD_UNITDIR}
+    -DSYSUSERSDIR=${SCADA_INSTALL_SYSUSERSDIR}
+    -DTMPFILESDIR=${SCADA_INSTALL_TMPFILESDIR}
+    -DLIBEXECDIR=${SCADA_INSTALL_LIBEXECDIR}
+    -DPRESETDIR=${SCADA_INSTALL_SYSTEMD_PRESETDIR}
+    "-DSERIAL_GROUP=${SCADA_SERIAL_GROUP}"
+    "-DUNITS=${units}"
+    "-DONESHOT_UNITS=${oneshot_units}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/serial_group_test.cmake")
+set_tests_properties(install-serial-group PROPERTIES
+  FIXTURES_REQUIRED staged-tree
+  LABELS integration
+  TIMEOUT 300
+  ENVIRONMENT "${SCADA_TEST_ENVIRONMENT}")
 
 # systemd-analyze is needed to run this test. Without it the test fails; it
 # is not skipped, because an unchecked unit must not pass for a checked one.

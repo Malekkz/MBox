@@ -1536,13 +1536,14 @@ constexpr std::string_view RETRIES_ONCE =
     "        demote_after: 2\n"
     "        backoff: 30s\n";
 
-// d1 (unit 1) and d2 (unit 2) behind an RTU-over-TCP gateway, each with
-// the keys `keys`.
-std::string two_units_over_rtu(std::uint16_t port, std::string_view keys) {
+// d1 (unit 1) and d2 (unit 2) behind an RTU-over-TCP gateway, or on a
+// serial line with `type` `rtu`, each with the keys `keys`.
+std::string two_units_over_rtu(std::uint16_t port, std::string_view keys,
+                               std::string_view type = "rtu_over_tcp") {
     return tree(port,
                 {device("d1", 1, keys, {point("p", "holding", 1)}),
                  device("d2", 2, keys, {point("p", "holding", 1)})},
-                "rtu_over_tcp");
+                type);
 }
 
 class ModbusRtuOverTcp : public ModbusConformance {
@@ -1700,6 +1701,93 @@ TEST_F(ModbusRtuOverTcp, AnAnswerOfAnotherUnitIsDroppedAndCountsAgainstNone) {
     EXPECT_TRUE(reaches("sys.dev.d2.timeouts", 0));
     EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_EQ(closes(sim_out()), 0U) << sim_out();
+    EXPECT_TRUE(stops());
+}
+
+// --- rtu on a serial line (#106, slice r-3c) ------------------------------
+// The simulator serves the line on a pseudo-terminal, which the driver
+// opens as its serial port (SerialTransport): the same checks as through a
+// gateway, where the line has no connection to close.
+
+class ModbusRtu : public ModbusRtuOverTcp {
+protected:
+    ModbusRtu() { use_rtu(); }
+};
+
+// d1 and d2 on the line, with `keys`.
+std::string two_units_on_the_line(std::uint16_t port, std::string_view keys) {
+    return two_units_over_rtu(port, keys, "rtu");
+}
+
+// Both units read GOOD on one line, opened once.
+TEST_F(ModbusRtu, TwoUnitsReadOnTheLine) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        return two_units_on_the_line(port, FAILS_FAST);
+    }));
+    EXPECT_TRUE(all_good({{"d1.p", SIM_VALUE}, {"d2.p", UNIT_2_VALUE}}));
+    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
+    EXPECT_TRUE(stops());
+}
+
+// Functions 1 to 4 on the line: the driver's request, the simulator's
+// parse and answer, the driver's decode.
+TEST_F(ModbusRtu, EachReadFunctionReadsItsTable) {
+    reads_each_table();
+}
+
+// Acceptance item 2 on the line: a wrong CRC is a broken answer, retried
+// within `retries`, then COMM_FAIL and counted toward demotion; the port
+// stays open.
+TEST_F(ModbusRtu, ABadCrcIsRetriedThenCommFail) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        return two_units_on_the_line(port, RETRIES_ONCE);
+    }));
+    EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
+    EXPECT_TRUE(retried_then_comm_fail("fault gw 2 broken"));
+    EXPECT_TRUE(stops());
+}
+
+// A noise byte before the answer: the same.
+TEST_F(ModbusRtu, ANoiseByteIsRetriedThenCommFail) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        return two_units_on_the_line(port, RETRIES_ONCE);
+    }));
+    EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
+    EXPECT_TRUE(retried_then_comm_fail("fault gw 2 noise 1"));
+    EXPECT_TRUE(stops());
+}
+
+// A time-out: the same.
+TEST_F(ModbusRtu, ATimeOutIsRetriedThenCommFail) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        return two_units_on_the_line(port, RETRIES_ONCE);
+    }));
+    EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
+    EXPECT_TRUE(retried_then_comm_fail("fault gw 2 silent"));
+    EXPECT_TRUE(stops());
+}
+
+// Another unit's answer on the line: every answer to unit 1 names unit 2.
+// It is dropped and logged (DI 0.26), d1 times out and is demoted, and d2
+// stays RUNNING and GOOD with no error and no time-out.
+TEST_F(ModbusRtu, AnAnswerOfAnotherUnitIsDroppedAndCountsAgainstNone) {
+    ASSERT_TRUE(run([](std::uint16_t port) {
+        return two_units_on_the_line(port, FAILS_FAST);
+    }));
+    EXPECT_TRUE(all_good({{"d1.p", SIM_VALUE}, {"d2.p", UNIT_2_VALUE}}));
+    ASSERT_EQ(sim("fault gw 1 other_unit"), "ok");
+    EXPECT_TRUE(failed_keeping("d1.p", SIM_VALUE));
+    EXPECT_TRUE(reaches("sys.dev.d1.state", DEMOTED));
+    EXPECT_TRUE(driver_logs(R"(MESSAGE_ID="driver-stale-frame" CHANNEL="c1" )"
+                            R"(DEVICE="d1" EXPECTED_UNIT="1" )"
+                            R"(RECEIVED_UNIT="2" COUNT=")"));
+    // d2's counts once the drops have happened.
+    EXPECT_TRUE(counts("sys.dev.d1.timeouts", 2));
+    EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
+    EXPECT_TRUE(reaches("sys.dev.d2.state", RUNNING));
+    EXPECT_TRUE(reaches("sys.dev.d2.errors", 0));
+    EXPECT_TRUE(reaches("sys.dev.d2.timeouts", 0));
+    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_TRUE(stops());
 }
 

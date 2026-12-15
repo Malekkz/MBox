@@ -35,6 +35,7 @@
 #include <ios>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -57,6 +58,10 @@ constexpr std::int64_t SOME_TIME_MS = 1'700'000'000'000;
 constexpr std::uint64_t APPLIED = 1;
 // What the simulator holds at unit 1, holding register 1.
 constexpr std::int64_t SIM_VALUE = 42;
+// The line of an `rtu` channel on use_rtu(): 115,200 bit/s 8N1, a gap of
+// 1.75 ms, so that the tests of a pty take no longer than over TCP.
+constexpr std::string_view RTU_LINE =
+    "baud: 115200, parity: none, stop_bits: 1";
 // An output's mode MANUAL, and the reason NOT_SUPPORTED of a result (DI
 // 9.4: the reason in the upper 16 bits).
 constexpr std::int64_t MANUAL = 2;
@@ -215,7 +220,8 @@ protected:
         ASSERT_TRUE(text.ok());
         std::ofstream(dir / "meta.json") << text.value();
         std::optional<scada::conf::ExpandedConfig> file =
-            scada::driver::test::expanded_of(yaml);
+            scada::driver::test::expanded_of(
+                channel_type_ == "rtu" ? serial_keys(yaml) : std::string(yaml));
         if (!file.has_value()) {
             FAIL() << "no file";
         }
@@ -256,7 +262,21 @@ protected:
     // and the simulator listens in RTU framing (#106, r-3b).
     void use_rtu_over_tcp() { channel_type_ = "rtu_over_tcp"; }
 
-    // The `type` of the fixture's channels: `tcp` unless use_rtu_over_tcp().
+    // From now on, the trees of the fixture are of `rtu` channels on a
+    // serial line, the simulator serves each listener on a pseudo-terminal
+    // (#106, r-3c), and a channel's `host` and `port` stand for the line
+    // `line`: activate() writes the pty's path and `line` in their place.
+    void use_rtu(std::string line = std::string(RTU_LINE)) {
+        channel_type_ = "rtu";
+        serial_line_ = std::move(line);
+    }
+
+    // From now on, the simulator gives its ptys to the user `uid` before it
+    // reports them (`--pty-owner`; #106, r-3c), for a driver run as `uid`.
+    void give_ptys_to(std::uint32_t uid) { pty_owner_ = uid; }
+
+    // The `type` of the fixture's channels: `tcp` unless use_rtu_over_tcp()
+    // or use_rtu().
     [[nodiscard]] std::string_view channel_type() const {
         return channel_type_;
     }
@@ -286,14 +306,15 @@ protected:
             for (const std::string& name : names) {
                 lines << "device " << name << " 1\nset " << name
                       << " 1 holding 1 " << SIM_VALUE << " 0\n";
-                args.insert(
-                    args.end(),
-                    {channel_type_ == "tcp" ? "--listen" : "--listen-rtu",
-                     name});
+                args.insert(args.end(), {listen_option(), name});
             }
             lines << more;
         }
         args.insert(args.end(), {"--map", map.string()});
+        if (pty_owner_.has_value()) {
+            args.insert(args.end(),
+                        {"--pty-owner", std::to_string(*pty_owner_)});
+        }
         control_.emplace("/proc/self/fd/" + std::to_string(temp_dir_fd_.get()) +
                          "/" + std::string(CONTROL_NAME));
         std::optional<ChildProcess> sim =
@@ -316,10 +337,22 @@ protected:
         std::istringstream out(child.out());
         std::string word;
         std::string name;
-        std::uint16_t port = 0;
-        while (ports.size() < names.size() && out >> word >> name >> port &&
-               word == "listening") {
-            ports.push_back(port);
+        if (channel_type_ == "rtu") {
+            // `pty NAME PATH`, one per listener: the "ports" are their
+            // numbers from 1, which activate() turns into the paths.
+            pty_paths_.clear();
+            std::string path;
+            while (pty_paths_.size() < names.size() &&
+                   out >> word >> name >> path && word == "pty") {
+                pty_paths_.push_back(path);
+                ports.push_back(static_cast<std::uint16_t>(pty_paths_.size()));
+            }
+        } else {
+            std::uint16_t port = 0;
+            while (ports.size() < names.size() && out >> word >> name >> port &&
+                   word == "listening") {
+                ports.push_back(port);
+            }
         }
         sim_.emplace(std::move(child));
         return ports.size() == names.size() ? ports
@@ -370,6 +403,27 @@ protected:
         return requester;
     }
 
+    // The device `device` of the channel `channel` waits for a port that
+    // is not there: CONNECTING (1), its point `point` BAD, and the channel
+    // never connected.
+    ::testing::AssertionResult waits_for_its_port(const std::string& channel,
+                                                  const std::string& device,
+                                                  const std::string& point) {
+        if (!eventually(handle("sys.dev." + device + ".state"),
+                        [](const scada_value& value) {
+                            return holds_value(value, SCADA_QUALITY_GOOD, 1);
+                        })) {
+            return ::testing::AssertionFailure() << device << " not CONNECTING";
+        }
+        if (read(handle("sys.drv." + channel + ".connects")).value != 0U) {
+            return ::testing::AssertionFailure() << channel << " connected";
+        }
+        if (read(handle(point)).quality != SCADA_QUALITY_BAD) {
+            return ::testing::AssertionFailure() << point << " is not BAD";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // d1.p reads the simulator's value GOOD.
     bool reads_the_simulator() {
         return eventually(handle("d1.p"), [](const scada_value& value) {
@@ -377,31 +431,6 @@ protected:
         });
     }
 
-    // d1.p reads the simulator GOOD; d2.p, of the channel not run, is BAD
-    // with NOT_INIT and c2 never connected; the configuration is applied.
-    ::testing::AssertionResult runs_c1_and_not_c2() {
-        if (!eventually(handle("d1.p"), [](const scada_value& value) {
-                return good_with(value, SIM_VALUE);
-            })) {
-            return ::testing::AssertionFailure() << "d1.p is not GOOD";
-        }
-        if (!eventually(handle("d2.p"), [](const scada_value& value) {
-                return holds(value, SCADA_QUALITY_BAD,
-                             SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME, 0);
-            })) {
-            return ::testing::AssertionFailure() << "d2.p is not NOT_INIT";
-        }
-        if (const ::testing::AssertionResult never = never_connected("c2");
-            !never) {
-            return never;
-        }
-        if (read(handle("sys.proc.drv-modbus.config_id")).value !=
-                CONFIG_ID_TAG ||
-            read(handle("sys.proc.drv-modbus.config_state")).value != APPLIED) {
-            return ::testing::AssertionFailure() << "not applied";
-        }
-        return ::testing::AssertionSuccess();
-    }
     // Sends the control command `line` to the simulator; its reply, `ok`
     // when carried out.
     std::string sim(const std::string& line) {
@@ -420,7 +449,42 @@ protected:
         return sim_.has_value() ? sim_->out() : std::string();
     }
 
+    // The pty of the simulator's listener `number` (from 1), on use_rtu().
+    [[nodiscard]] std::string pty_path(std::size_t number) const {
+        return number >= 1 && number <= pty_paths_.size()
+                   ? pty_paths_[number - 1]
+                   : std::string();
+    }
+
 private:
+    [[nodiscard]] const char* listen_option() const {
+        if (channel_type_ == "tcp") {
+            return "--listen";
+        }
+        return channel_type_ == "rtu" ? "--pty" : "--listen-rtu";
+    }
+
+    // `yaml` with each `type: rtu, host: 127.0.0.1, port: N` of a channel
+    // given the path of pty N and the line keys of use_rtu() instead.
+    [[nodiscard]] std::string serial_keys(std::string_view yaml) const {
+        static const std::regex STAND_IN(
+            R"(type: rtu, host: 127\.0\.0\.1, port: ([0-9]+))");
+        const std::string text(yaml);
+        std::string out;
+        auto copied = text.cbegin();
+        for (std::sregex_iterator match(text.cbegin(), text.cend(), STAND_IN),
+             end;
+             match != end; ++match) {
+            out.append(copied, (*match)[0].first);
+            out += "type: rtu, device: " +
+                   pty_path(std::stoul((*match)[1].str())) + ", " +
+                   serial_line_;
+            copied = (*match)[0].second;
+        }
+        out.append(copied, text.cend());
+        return out;
+    }
+
     // The name of the simulator's control socket in the test's temporary
     // directory.
     static constexpr std::string_view CONTROL_NAME = "sim.sock";
@@ -454,6 +518,9 @@ private:
 
     fs::path store_;
     std::string_view channel_type_ = "tcp";
+    std::string serial_line_;
+    std::vector<std::string> pty_paths_;
+    std::optional<std::uint32_t> pty_owner_;
     std::optional<ChildProcess> sim_;
     std::optional<LineClient> control_;
     // The test's temporary directory, open for the whole test, which the

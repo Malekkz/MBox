@@ -1,8 +1,8 @@
 // Fuzz target for the command line of scada-modbus-sim, which is input from
 // outside the process. The input is split at NUL bytes into arguments. A
 // command line that parses must give one port, address and framing per
-// listener, and a refused one must say why; anything else aborts, so the
-// fuzzer reports it.
+// listener, and a pty owner only with a pty; a refused one must say why;
+// anything else aborts, so the fuzzer reports it.
 
 #include "scada/modbus_sim/options.h"
 #include "scada/modbus_sim/server.h"
@@ -62,5 +62,6 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
     require(server.addresses.size() == server.listeners.size());
     require(server.framings.size() == server.listeners.size());
     require(!server.listeners.empty() || !server.ptys.empty());
+    require(!server.pty_owner.has_value() || !server.ptys.empty());
     return 0;
 }

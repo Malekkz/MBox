@@ -1,8 +1,7 @@
 // The Modbus driver process (issue #105, slice e-1; decision D-257):
 // scada-drv-modbus --store against scada-tagd and scada-modbus-sim, with a
-// store written as scada-conf writes it. `tcp` and `rtu_over_tcp`
-// channels run; an `rtu` channel is bound but not run until #106's slice
-// r-3c (D-244).
+// store written as scada-conf writes it. Every channel type runs (#106,
+// slice r-3c).
 
 #include "driver_fixture.h"
 #include "drv_modbus_fixture.h"
@@ -27,11 +26,26 @@
 namespace scada::test::driver_it {
 namespace {
 
+// The driver logs each failed open of c2's port as `open failed`, and
+// never that c2 is not run (D-244 ended for Modbus).
+::testing::AssertionResult logs_each_failed_open_of_c2(ChildProcess& driver) {
+    if (const ::testing::AssertionResult logged =
+            logs(driver, R"(MESSAGE_ID="driver-connection-refused" )"
+                         R"(CHANNEL="c2" REASON="open failed")");
+        !logged) {
+        return logged;
+    }
+    if (has(driver.err(), R"(MESSAGE_ID="driver-channel-not-run")")) {
+        return ::testing::AssertionFailure() << driver.err();
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // The executable runs its configuration from the store: the `tcp` channel
-// reads the simulator, and the `rtu` channel is disabled with the
-// protocol's reason (D-244): BAD with NOT_INIT, never opened, one WARNING
-// record at the start. A stop ends it with exit 0.
-TEST_F(ModbusProcess, ATcpChannelRunsAndASerialRtuChannelIsNotRun) {
+// reads the simulator, and the `rtu` channel, whose port is not there, is
+// run and never opened: connecting, its point BAD, each failed open logged
+// with the reason `open failed`, never connected. A stop ends it with exit 0.
+TEST_F(ModbusProcess, ATcpChannelRunsAndASerialChannelWithoutItsPortWaits) {
     start_tagd(
         {{.name = "c1", .tags = {"d1.p"}}, {.name = "c2", .tags = {"d2.p"}}});
     const std::uint16_t port = start_modbus_sim();
@@ -49,13 +63,11 @@ TEST_F(ModbusProcess, ATcpChannelRunsAndASerialRtuChannelIsNotRun) {
     }
     ASSERT_TRUE(receives(listener(), "READY=1")) << driver->err();
     observe();
-    EXPECT_TRUE(runs_c1_and_not_c2()) << driver->err();
+    EXPECT_TRUE(reads_the_simulator());
+    EXPECT_TRUE(logs_each_failed_open_of_c2(*driver));
+    // c2 runs, and waits for its port.
+    EXPECT_TRUE(waits_for_its_port("c2", "d2", "d2.p"));
     EXPECT_TRUE(stops_cleanly(*driver));
-    EXPECT_TRUE(has(driver->err(),
-                    R"(MESSAGE_ID="driver-channel-not-run" CHANNEL="c2" )"
-                    R"(REASON="RTU on a serial line is not supported by )"
-                    R"(this build until #106")"))
-        << driver->err();
 }
 
 // The driver runs, and its start log holds no output.

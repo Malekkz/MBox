@@ -109,6 +109,8 @@ std::string_view close_reason_text(CloseReason reason) noexcept {
             return "reconfigured";
         case CloseReason::WRITE_TIMEOUT:
             return "write time-out";
+        case CloseReason::NO_ACCESS:
+            return "no access (install option SCADA_SERIAL_GROUP)";
     }
     return "unknown";
 }

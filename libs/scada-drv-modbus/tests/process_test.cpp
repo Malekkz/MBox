@@ -10,12 +10,15 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::drv_modbus::test {
@@ -96,9 +99,7 @@ TEST(Process, HelpNeedsNoStore) {
     EXPECT_NE(usage().find("--store DIR"), std::string_view::npos);
 }
 
-// A `tcp` and an `rtu_over_tcp` channel get a TCP connection; an `rtu`
-// one, which the compile disables until #106's slice r-3c, gets none
-// (D-244).
+// A `tcp` and an `rtu_over_tcp` channel get a TCP connection.
 TEST(Process, TcpAndRtuOverTcpChannelsGetATcpTransport) {
     const driver::SystemClock clock;
     constexpr std::string_view POINT =
@@ -113,10 +114,50 @@ TEST(Process, TcpAndRtuOverTcpChannelsGetATcpTransport) {
         EXPECT_NE(dynamic_cast<driver::TcpTransport*>(made.get()), nullptr)
             << keys;
     }
-    const Compiled serial = compile_ok(
-        one_device(POINT, {}, "type: rtu, device: /dev/serial/by-id/x"));
-    ASSERT_FALSE(serial.config.channels.empty());
-    EXPECT_EQ(make_transport(serial.config.channels.front(), clock), nullptr);
+}
+
+// The `rtu` channel of `keys` gets a serial port on /dev/serial/by-id/x
+// at 9,600 bit/s with 2 stop bits and `parity`.
+::testing::AssertionResult serial_port_with(const std::string& keys,
+                                            driver::Parity parity) {
+    const driver::SystemClock clock;
+    constexpr std::string_view POINT =
+        "        - { name: p, address: { table: holding, register: 1 } }\n";
+    const Compiled serial = compile_ok(one_device(POINT, {}, keys));
+    if (serial.config.channels.empty()) {
+        return ::testing::AssertionFailure() << "no channel: " << keys;
+    }
+    const std::unique_ptr<driver::Transport> made =
+        make_transport(serial.config.channels.front(), clock);
+    const auto* port = dynamic_cast<driver::SerialTransport*>(made.get());
+    if (port == nullptr) {
+        return ::testing::AssertionFailure() << "no serial port: " << keys;
+    }
+    const driver::SerialSettings& settings = port->settings();
+    constexpr std::uint32_t BAUD = 9'600;
+    if (settings.device != "/dev/serial/by-id/x" || settings.baud != BAUD ||
+        settings.parity != parity || settings.stop_bits != 2U) {
+        return ::testing::AssertionFailure()
+               << keys << ": " << settings.device << " " << settings.baud << " "
+               << static_cast<int>(settings.parity) << " "
+               << int{settings.stop_bits};
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// An `rtu` channel's port is opened with its path and its character
+// format: each parity, and the rate and stop bits given.
+TEST(Process, ASerialChannelGetsItsPortWithItsFormat) {
+    const std::array<std::pair<std::string_view, driver::Parity>, 3> parities{
+        {{"none", driver::Parity::NONE},
+         {"even", driver::Parity::EVEN},
+         {"odd", driver::Parity::ODD}}};
+    for (const auto& [word, parity] : parities) {
+        EXPECT_TRUE(serial_port_with(
+            "type: rtu, device: /dev/serial/by-id/x, baud: 9600, parity: " +
+                std::string(word) + ", stop_bits: 2",
+            parity));
+    }
 }
 
 }  // namespace

@@ -106,12 +106,37 @@ std::optional<ProcessOptions> parse_options(std::span<const char* const> argv,
     return options;
 }
 
+namespace {
+
+// CS A.1's `parity` as the serial transport takes it.
+driver::Parity parity_of(LineParity parity) noexcept {
+    switch (parity) {
+        case LineParity::NONE:
+            return driver::Parity::NONE;
+        case LineParity::ODD:
+            return driver::Parity::ODD;
+        case LineParity::EVEN:
+            break;
+    }
+    return driver::Parity::EVEN;
+}
+
+}  // namespace
+
 std::unique_ptr<driver::Transport> make_transport(
     const driver::CompiledChannel& channel, const driver::Clock& clock) {
     const auto* keys =
         dynamic_cast<const ModbusChannel*>(channel.protocol.get());
-    if (keys == nullptr || keys->type == ChannelType::RTU) {
+    if (keys == nullptr) {
         return nullptr;
+    }
+    if (keys->type == ChannelType::RTU) {
+        return std::make_unique<driver::SerialTransport>(
+            driver::SerialSettings{.device = keys->device,
+                                   .baud = keys->baud,
+                                   .parity = parity_of(keys->parity),
+                                   .stop_bits = keys->stop_bits},
+            clock);
     }
     return std::make_unique<driver::TcpTransport>(
         driver::TcpEndpoint{

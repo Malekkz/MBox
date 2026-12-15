@@ -5,8 +5,10 @@ thin executable that runs the Modbus protocol of `libscada-drv-modbus` in
 the framework's Driver of `libscada-driver`. It runs the active version of
 the version store and follows it (configuration schemas 13.5), attached to
 the tag database of scada-tagd. It reads and writes over Modbus TCP
-(D-257). An `rtu` or `rtu_over_tcp` channel is logged and not run until
-#106 (D-244).
+(D-257), Modbus RTU through a TCP gateway (`rtu_over_tcp`) and Modbus RTU
+on a serial port (`rtu`; #106, D-288). For a serial port, the unit's user
+needs the port's group: the install option `SCADA_SERIAL_GROUP`
+(docs/install.md, "Serial ports of the drivers").
 
 ## Running it
 

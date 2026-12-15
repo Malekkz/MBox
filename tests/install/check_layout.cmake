@@ -1,5 +1,6 @@
 # Checks the staged tree at STAGE against the directory layout of reference
 # 4.4. BINDIR, UNITDIR, SYSUSERSDIR and TMPFILESDIR are relative to STAGE;
+# SERIAL_GROUP is the build's SCADA_SERIAL_GROUP (empty: none);
 # UNITS is the list of service units, ONESHOT_UNITS that of the boot
 # oneshots; LIBEXECDIR and PRESETDIR are relative to STAGE too.
 
@@ -312,6 +313,24 @@ if(EXISTS "${STAGE}/${UNITDIR}/scada-drv-.service.d/environment.conf")
     "Environment=MALLOC_TRIM_THRESHOLD_=131072")
   if(NOT driver_environment STREQUAL expected_environment)
     message(SEND_ERROR "the drivers' drop-in is not ${expected_environment}: ${driver_environment}")
+  endif()
+endif()
+
+# The serial device group (#106; D-288): the drop-in serial.conf beside
+# environment.conf, so that it reaches the same units, exactly when the
+# build names a group (SERIAL_GROUP), holding that group and nothing else.
+set(serial_dropin "${STAGE}/${UNITDIR}/scada-drv-.service.d/serial.conf")
+if("${SERIAL_GROUP}" STREQUAL "")
+  if(EXISTS "${serial_dropin}")
+    message(SEND_ERROR "a serial group drop-in in a tree built without SCADA_SERIAL_GROUP")
+  endif()
+elseif(NOT EXISTS "${serial_dropin}")
+  message(SEND_ERROR "no serial group drop-in for SCADA_SERIAL_GROUP=${SERIAL_GROUP}")
+else()
+  file(STRINGS "${serial_dropin}" serial_settings REGEX "^[^#]")
+  set(expected_serial "[Service]" "SupplementaryGroups=${SERIAL_GROUP}")
+  if(NOT serial_settings STREQUAL expected_serial)
+    message(SEND_ERROR "the serial group drop-in is not ${expected_serial}: ${serial_settings}")
   endif()
 endif()
 

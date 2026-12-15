@@ -29,6 +29,8 @@ namespace {
 
 constexpr std::uint32_t MAX_PORT = 65'535;
 constexpr std::size_t MAX_NAME_BYTES = 64;
+// The largest user id: (uid_t)-1 means "no change" to chown(2).
+constexpr std::uint32_t MAX_UID = 4'294'967'294;
 
 // A listener's name: 1 to 64 letters, digits, `-` and `_`.
 bool good_name(std::string_view name) {
@@ -137,10 +139,68 @@ bool add_listener(std::string_view text, std::string_view option,
     return true;
 }
 
+// `--pty-owner DIGITS` (#106, r-3c): a user id up to MAX_UID, given once.
+bool set_pty_owner(std::string_view digits, Options& options,
+                   std::string& why) {
+    const std::string given = "--pty-owner " + std::string(digits);
+    if (options.server.pty_owner.has_value()) {
+        why = given + ": --pty-owner given twice";
+        return false;
+    }
+    std::uint32_t uid = 0;
+    const auto [end, error] =
+        std::from_chars(digits.data(), digits.data() + digits.size(), uid);
+    if (digits.empty() || error != std::errc{} ||
+        end != digits.data() + digits.size() || uid > MAX_UID) {
+        why = given + ": not a user id";
+        return false;
+    }
+    options.server.pty_owner = uid;
+    return true;
+}
+
+// The option `option` with its `value`; false, with `why`, for a bad
+// value. `option` is one takes_value() names.
+bool take_value(std::string_view option, std::string_view value,
+                Options& options, std::string& why) {
+    if (option == "--listen" || option == "--listen-rtu") {
+        const Framing framing =
+            option == "--listen" ? Framing::TCP : Framing::RTU;
+        return add_listener(value, option, framing, options, why);
+    }
+    if (option == "--pty") {
+        return add_pty(value, options, why);
+    }
+    if (option == "--pty-owner") {
+        return set_pty_owner(value, options, why);
+    }
+    if (option == "--control") {
+        options.server.control_path = std::string(value);
+    } else {
+        options.map_file = std::string(value);
+    }
+    return true;
+}
+
+// The options as a whole: something to serve, and no --pty-owner without
+// a pty; false, with `why`, otherwise.
+bool complete(const Options& options, std::string& why) {
+    if (options.server.listeners.empty() && options.server.ptys.empty()) {
+        why = "no --listen, --listen-rtu or --pty given";
+        return false;
+    }
+    if (options.server.pty_owner.has_value() && options.server.ptys.empty()) {
+        why = "--pty-owner without a --pty";
+        return false;
+    }
+    return true;
+}
+
 // True for an option that takes a value.
 bool takes_value(std::string_view option) {
-    constexpr std::array<std::string_view, 5> WITH_VALUE{
-        "--listen", "--listen-rtu", "--pty", "--control", "--map"};
+    constexpr std::array<std::string_view, 6> WITH_VALUE{
+        "--listen",    "--listen-rtu", "--pty",
+        "--pty-owner", "--control",    "--map"};
     return std::find(WITH_VALUE.begin(), WITH_VALUE.end(), option) !=
            WITH_VALUE.end();
 }
@@ -165,25 +225,11 @@ std::optional<Options> parse_options(
             why = std::string(argument) + ": no value after it";
             return std::nullopt;
         }
-        const std::string_view value = arguments[++index];
-        if (argument == "--listen" || argument == "--listen-rtu") {
-            const Framing framing =
-                argument == "--listen" ? Framing::TCP : Framing::RTU;
-            if (!add_listener(value, argument, framing, options, why)) {
-                return std::nullopt;
-            }
-        } else if (argument == "--pty") {
-            if (!add_pty(value, options, why)) {
-                return std::nullopt;
-            }
-        } else if (argument == "--control") {
-            options.server.control_path = std::string(value);
-        } else {
-            options.map_file = std::string(value);
+        if (!take_value(argument, arguments[++index], options, why)) {
+            return std::nullopt;
         }
     }
-    if (options.server.listeners.empty() && options.server.ptys.empty()) {
-        why = "no --listen, --listen-rtu or --pty given";
+    if (!complete(options, why)) {
         return std::nullopt;
     }
     return options;
@@ -192,8 +238,9 @@ std::optional<Options> parse_options(
 std::string usage() {
     return "usage: scada-modbus-sim [--listen NAME[:[ADDRESS:]PORT]]...\n"
            "                        [--listen-rtu NAME[:[ADDRESS:]PORT]]...\n"
-           "                        [--pty NAME]... [--control PATH] "
-           "[--map FILE]\n"
+           "                        [--pty NAME]... [--pty-owner UID] "
+           "[--control PATH]\n"
+           "                        [--map FILE]\n"
            "       scada-modbus-sim --help\n"
            "\n"
            "A Modbus simulator for tests (driver interface contract 14). "
@@ -212,6 +259,9 @@ std::string usage() {
            "is\n"
            "reported as `pty NAME PATH`. At least one of the three is "
            "needed.\n"
+           "--pty-owner gives each pty's other end to the user UID, mode "
+           "0600,\n"
+           "before it is reported (needs the right to chown, as root).\n"
            "--control opens a Unix socket that takes one command per line "
            "and\n"
            "answers `ok` or `error REASON`; --map applies a file of the same\n"

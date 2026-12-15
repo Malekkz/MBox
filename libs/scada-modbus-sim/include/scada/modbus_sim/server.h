@@ -45,6 +45,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -64,6 +65,10 @@ struct ServerOptions {
     std::vector<Framing> framings;
     // The pseudo-terminals, by name, each served in RTU framing.
     std::vector<std::string> ptys;
+    // `--pty-owner`: the user each pty's other end is given to, mode 0600,
+    // before it is reported, so that a driver run as that user opens it
+    // (#106, r-3c); none: the pty stays the simulator's user's.
+    std::optional<std::uint32_t> pty_owner;
     // The path of the control socket (a Unix stream socket); empty: none.
     std::string control_path;
 };

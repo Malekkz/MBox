@@ -181,6 +181,9 @@ public:
     IoStatus receive(std::span<std::byte> into, std::int64_t deadline_ns,
                      std::size_t& received) noexcept override;
     bool discard_input() noexcept override;
+    [[nodiscard]] bool denied() const noexcept override {
+        return error_ == ConnectError::ACCESS;
+    }
 
     // As TcpTransport's: why the last connect failed (NONE after OK), and
     // the `errno` of the last failed system call since the last connect, 0
@@ -189,6 +192,10 @@ public:
     [[nodiscard]] int last_errno() const noexcept { return errno_; }
     // True when the last connect set the port's low-latency mode.
     [[nodiscard]] bool low_latency() const noexcept { return low_latency_; }
+    // The port and the character format the transport opens with.
+    [[nodiscard]] const SerialSettings& settings() const noexcept {
+        return settings_;
+    }
 
 private:
     IoStatus fail_connect(ConnectError error, int number) noexcept;

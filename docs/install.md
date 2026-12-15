@@ -47,6 +47,42 @@ configuration store, `/var/lib/scada/conf`: `/run/scada` and
 `/var/lib/scada/conf` from `usr/lib/tmpfiles.d/scada.conf`,
 `/dev/shm/scada` from `usr/lib/tmpfiles.d/scada-tagd.conf`.
 
+### Serial ports of the drivers
+
+A driver opens a serial port (a Modbus `rtu` channel) as its own user,
+which is in no group that owns serial devices. Name the group that owns
+the target's serial ports at configure time:
+
+```
+cmake --preset release -DSCADA_SERIAL_GROUP=<group>
+```
+
+`<group>` is the group of the device files, as `ls -l /dev/<port>` shows it
+on the target. The build then installs
+`usr/lib/systemd/system/scada-drv-.service.d/serial.conf`, which gives that
+group to every unit `scada-drv-<protocol>.service` besides its own groups.
+The name must be 1 to 31 characters: lower-case letters, digits, `_` and
+`-`, not starting with a digit or `-`; configure fails on anything else.
+The option is empty by default, and the tree then has no such file.
+
+The group must already exist on the target: the build does not create
+it, and a unit whose `SupplementaryGroups=` names a group the target
+cannot resolve does not start (systemd exit status 216/GROUP), so every
+driver would stay down.
+
+A supplementary group gives the drivers every device that group owns, not
+only the ports they use. Name a group that owns the serial ports and
+nothing else; where the target's serial group also owns other devices
+(modems, consoles), create a group for the drivers' ports and give it the
+ports with a udev rule of the site, one port or more, before naming it
+here.
+
+After step 4, `systemctl show -p SupplementaryGroups scada-drv-modbus`
+lists `scada` and the group. A driver that may not open its port logs each
+failed open as `driver-connection-refused` with
+`REASON="no access (install option SCADA_SERIAL_GROUP)"`, and the
+channel's devices stay CONNECTING.
+
 ## 2. Copy it to the test machine
 
 ```
