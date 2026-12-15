@@ -528,6 +528,25 @@ private:
         return std::nullopt;
     }
 
+    // The --gate-* options of the store mode, each a PATH that holds its
+    // step while it exists.
+    std::optional<bool> gate_option(std::string_view arg) {
+        std::string* path = nullptr;
+        if (arg == "--gate-release") {
+            path = &options_.gate_release;
+        } else if (arg == "--gate-offers") {
+            path = &options_.gate_offers;
+        } else if (arg == "--gate-stop") {
+            path = &options_.gate_stop;
+        } else if (arg == "--gate-takes") {
+            path = &options_.gate_takes;
+        } else {
+            return std::nullopt;
+        }
+        *path = next();
+        return !path->empty();
+    }
+
     std::optional<bool> store_option(std::string_view arg) {
         if (store_flag(arg)) {
             return true;
@@ -581,21 +600,8 @@ private:
             options_.settings.zone_dir = next();
             return !options_.settings.zone_dir.empty();
         }
-        if (arg == "--gate-release") {
-            options_.gate_release = next();
-            return !options_.gate_release.empty();
-        }
-        if (arg == "--gate-offers") {
-            options_.gate_offers = next();
-            return !options_.gate_offers.empty();
-        }
-        if (arg == "--gate-stop") {
-            options_.gate_stop = next();
-            return !options_.gate_stop.empty();
-        }
-        if (arg == "--gate-takes") {
-            options_.gate_takes = next();
-            return !options_.gate_takes.empty();
+        if (const std::optional<bool> taken = gate_option(arg)) {
+            return taken;
         }
         if (arg == "--fail-configure-allocation" ||
             arg == "--fail-plan-allocation") {

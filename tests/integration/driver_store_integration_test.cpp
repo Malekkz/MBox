@@ -2901,6 +2901,33 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
+    // #379: the change began and the drain answered what was queued, while
+    // `stop_gate` holds the workers' stop; then the held write's answer and
+    // its result come, the gate goes, and the change ends.
+    ::testing::AssertionResult answered_during_drain(
+        Requester& requester, const fs::path& stop_gate) {
+        if (!logs(driver(), R"(MESSAGE_ID="driver-generation-retiring")")) {
+            return ::testing::AssertionFailure() << "no change";
+        }
+        if (const ::testing::AssertionResult aborted = two_aborted(requester);
+            !aborted) {
+            return aborted;
+        }
+        if (!sim().send_signal(SIGUSR1)) {
+            return ::testing::AssertionFailure() << sim().out();
+        }
+        if (const ::testing::AssertionResult done =
+                is(requester.result(0), SCADA_RESULT_OK, 0);
+            !done) {
+            return done;
+        }
+        fs::remove(stop_gate);
+        if (!logs(driver(), R"(MESSAGE_ID="driver-generation-changed")")) {
+            return ::testing::AssertionFailure() << "the change did not end";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // The late test's records: one RETIRING, one late WARNING naming out1,
     // and DURATION_MS from the first RETIRING, past the limit.
     ::testing::AssertionResult late_once() {
@@ -3836,14 +3863,9 @@ TEST_F(GenerationChange, AWriteAnsweredDuringTheDrainClosesItsConnection) {
     }
     ASSERT_TRUE(three_requests(*requester, gate));
     change_to(2, quiet_output_yaml(), {"cmd"});
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-retiring")"));
-    // The drain answered what was queued; the workers are not asked to
-    // stop while the stop gate is there. The held answer comes now.
-    ASSERT_TRUE(two_aborted(*requester));
-    ASSERT_TRUE(sim().send_signal(SIGUSR1)) << sim().out();
-    ASSERT_TRUE(is(requester->result(0), SCADA_RESULT_OK, 0));
-    fs::remove(stop_gate);
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    // The drain answers what was queued; the workers are not asked to stop
+    // while the stop gate is there, and the held answer comes then.
+    ASSERT_TRUE(answered_during_drain(*requester, stop_gate));
     fs::remove(gate);
     EXPECT_TRUE(reopened());
     EXPECT_TRUE(stops_cleanly());
