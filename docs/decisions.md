@@ -8616,3 +8616,65 @@ Consequences:
 - Until `scada-sys` exists, the include line is an installation step. A unit without it behaves as before this decision, and the record above shows it.
 
 Tests: `install-layout` on the staged tree, and the nine rejected trees `install-layout-rejects-time-client-*`.
+
+## D-302: The build-and-test, release and sanitizer jobs in three shares each (#460)
+
+Date: 2026-12-15
+Phase / issue: 2, #460; follows D-198, D-221, D-273 and D-284
+Status: accepted for review (the lead's approval of the #460 plan, 2026-12-15)
+
+Context: `build and test (x86-64)` took 2,296 s (38.3 min) of its 40 on PR 458's run 49636915799: a build of 567 s, a test step of 1,641 s and the root tests in 69 s. The tests of each job run one after another, so each new integration test adds its whole time.
+
+The jobs of the last 12 runs on `main` and PR 458's run, in minutes:
+
+| Job | Limit | Worst | Mean | Margin |
+|---|---|---|---|---|
+| build and test (x86-64) | 40 | 38.3 | 32.2 | 1.7 |
+| build and test (ARM64) | 40 | 32.9 | 31.0 | 7.1 |
+| release build and test (x86-64) | 40 | 32.4 | 28.7 | 7.6 |
+| release build and test (ARM64) | 40 | 29.1 | 27.4 | 10.9 |
+| sanitizers (asan-ubsan, integration) | 40 | 33.6 | 29.4 | 6.4 |
+| sanitizers (tsan, integration) | 40 | 31.3 | 28.2 | 8.7 |
+| sanitizers (tsan, unit) | 40 | 25.0 | 19.5 | 15.0 |
+| sanitizers (asan-ubsan, unit) | 40 | 21.3 | 18.3 | 18.7 |
+
+The worst builds were 567 s (dev, x86-64), 393 s (dev, ARM64), 714 s (release, x86-64), 497 s (release, ARM64), 778 s (asan-ubsan) and 575 s (tsan).
+
+From eight job logs, the weight of each test step is in two executables, in every build:
+- `scada-driver-process-integration-test`: 549 to 590 s (its suites Commands 95 s, DriverProcess 86 s, LiveReload 79 s, AutoAcrossAReload 65 s and IdleWorker 60 s among them);
+- `scada-drv-modbus-process-integration-test`: 288 to 389 s. It grew by about 90 s with PR 458's RTU tests.
+
+A unit share and an integration share alone would not do: the dev integration share would take about 567 s of build and 1,290 s of tests, 31 min, still within 10 of the limit.
+
+Decision (the lead's rulings on the #460 plan):
+- **Three shares, the same in every one of these builds:**
+  - `unit`: every test not labelled `integration` (the filter of D-284's unit share);
+  - `drivers`: the tests of `scada-driver-process-integration-test`;
+  - `integration`: every other test labelled `integration`, the Modbus process suite among them.
+  
+  They are the test presets `<preset>-share-unit`, `-share-drivers` and `-share-integration` of `dev`, `release`, `asan-ubsan` and `tsan`. The presets `unit` and `integration` of `dev`, which developers use, and D-284's `<preset>-unit` and `<preset>-integration` are unchanged.
+- **Each share job checks the coverage** before its tests, with `ctest --show-only=json-v1`, not its text output: none of the three shares is empty and their counts add up to the count of `<preset>`. The filters differ only in what they take in and leave out, so no test is in two shares; the sum means none is left out. At this change: `dev` and `release` 150 + 19 + 80 = 249, `asan-ubsan` 147 + 19 + 74 = 240, `tsan` 143 + 19 + 74 = 236.
+- **The steps are in a local composite action**, `.github/actions/test-share` (preset, share, machine): the check of the architecture, the build, the coverage check and the share's tests. The dev `unit` share then runs the `root` tests with sudo. The release `unit` share runs conformance test 26 as root, makes the staged install tree, uploads it and prints and uploads the licence report.
+- **Per-architecture share jobs** (`build-test-x86-64-share`, `build-test-arm64-share` and the same for release), each a matrix of the three shares, and an aggregate job per architecture under the name of the required check: `build and test (x86-64)`, `build and test (ARM64)`, `release build and test (x86-64)`, `release build and test (ARM64)`. Not one matrix of architecture and share: an aggregate that needs a matrix job sees only the result of all its legs, so an ARM64 failure would turn the x86-64 check red, and reading each leg through the jobs API would make a required check depend on an API call.
+- **The aggregates** run as `sanitizers` does (D-273): always, so that a failed, cancelled or skipped share fails them, and skipped only when `events` was cancelled.
+- **`sanitizers`** keeps its name, over six shares instead of four.
+- `timeout-minutes` stays 40 for every share; no test is dropped or shortened.
+
+Reason: the lead's approval of the plan on #460. With the worst build and the worst tests measured above, the worst share is about 25 min: `sanitizers (tsan, unit)`, as today, and `sanitizers (asan-ubsan, integration)` at about 24.5 min. Every share is then 15 min or more under its limit, and the driver tests that #107 and the RTU work will add have room.
+
+Consequences:
+- **Cost.** A run has 18 share jobs instead of 8, and each builds its preset, so about 10 more builds: about 100 more runner-minutes a run. Wall time is shorter, since the shares run side by side.
+- **The required checks keep their names** (D-273): the protection rule of `main` does not change for the four build checks. For the owner: `clang build` (D-295) is also a candidate for a required check, if branch protection is set.
+- **Next.** If a share comes within 10 min of its limit again, the next split is by suite within `drivers` or `integration`.
+- **Out of scope**, within 10 min of their limits on the same runs, in an issue of their own: `check (tidy K of 6)` (worst 31.2 of 40), `perf (x86-64, share 2 of 2)` (22.4 of 30) and `check (format, banned, rt)` (14.0 of 20).
+
+Measured on this change's own run:
+Run 49646464198 of the pull request (head 42381135), each share job's whole time, every share passed:
+
+| Share | x86-64 dev | ARM64 dev | x86-64 release | ARM64 release | asan-ubsan | tsan |
+|---|---|---|---|---|---|---|
+| `unit` | 16.0 min | 8.5 min | 11.5 min | 11.5 min | 17.8 min | 17.8 min |
+| `drivers` | 19.0 min | 15.8 min | 17.8 min | 13.9 min | 22.4 min | 15.2 min |
+| `integration` | 16.1 min | 13.7 min | 14.7 min | 15.3 min | 22.4 min | 17.1 min |
+
+The worst share is 22.4 min, `sanitizers (asan-ubsan, drivers)` and `sanitizers (asan-ubsan, integration)`: asan-ubsan is the closest to the limit, 17.6 min under it. Every share is at least 15 min under its 40. The dev `unit` share includes the `root` tests; the release `unit` share includes conformance test 26 as root, the staged install tree and the licence report.

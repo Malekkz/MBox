@@ -289,6 +289,158 @@
       }
     },
     {
+      "name": "dev-share-unit",
+      "inherits": "base",
+      "configurePreset": "dev",
+      "filter": {
+        "exclude": {
+          "label": "^(perf|model|root|integration)$"
+        }
+      }
+    },
+    {
+      "name": "dev-share-drivers",
+      "inherits": "base",
+      "configurePreset": "dev",
+      "filter": {
+        "include": {
+          "label": "^integration$",
+          "name": "^scada-driver-process-integration-test\\."
+        },
+        "exclude": {
+          "label": "^(perf|model|root)$"
+        }
+      }
+    },
+    {
+      "name": "dev-share-integration",
+      "inherits": "base",
+      "configurePreset": "dev",
+      "filter": {
+        "include": {
+          "label": "^integration$"
+        },
+        "exclude": {
+          "label": "^(perf|model|root)$",
+          "name": "^scada-driver-process-integration-test\\."
+        }
+      }
+    },
+    {
+      "name": "release-share-unit",
+      "inherits": "base",
+      "configurePreset": "release",
+      "filter": {
+        "exclude": {
+          "label": "^(perf|model|root|integration)$"
+        }
+      }
+    },
+    {
+      "name": "release-share-drivers",
+      "inherits": "base",
+      "configurePreset": "release",
+      "filter": {
+        "include": {
+          "label": "^integration$",
+          "name": "^scada-driver-process-integration-test\\."
+        },
+        "exclude": {
+          "label": "^(perf|model|root)$"
+        }
+      }
+    },
+    {
+      "name": "release-share-integration",
+      "inherits": "base",
+      "configurePreset": "release",
+      "filter": {
+        "include": {
+          "label": "^integration$"
+        },
+        "exclude": {
+          "label": "^(perf|model|root)$",
+          "name": "^scada-driver-process-integration-test\\."
+        }
+      }
+    },
+    {
+      "name": "asan-ubsan-share-unit",
+      "inherits": "base",
+      "configurePreset": "asan-ubsan",
+      "filter": {
+        "exclude": {
+          "label": "^(perf|model|root|integration)$"
+        }
+      }
+    },
+    {
+      "name": "asan-ubsan-share-drivers",
+      "inherits": "base",
+      "configurePreset": "asan-ubsan",
+      "filter": {
+        "include": {
+          "label": "^integration$",
+          "name": "^scada-driver-process-integration-test\\."
+        },
+        "exclude": {
+          "label": "^(perf|model|root)$"
+        }
+      }
+    },
+    {
+      "name": "asan-ubsan-share-integration",
+      "inherits": "base",
+      "configurePreset": "asan-ubsan",
+      "filter": {
+        "include": {
+          "label": "^integration$"
+        },
+        "exclude": {
+          "label": "^(perf|model|root)$",
+          "name": "^scada-driver-process-integration-test\\."
+        }
+      }
+    },
+    {
+      "name": "tsan-share-unit",
+      "inherits": "base",
+      "configurePreset": "tsan",
+      "filter": {
+        "exclude": {
+          "label": "^(perf|model|root|integration)$"
+        }
+      }
+    },
+    {
+      "name": "tsan-share-drivers",
+      "inherits": "base",
+      "configurePreset": "tsan",
+      "filter": {
+        "include": {
+          "label": "^integration$",
+          "name": "^scada-driver-process-integration-test\\."
+        },
+        "exclude": {
+          "label": "^(perf|model|root)$"
+        }
+      }
+    },
+    {
+      "name": "tsan-share-integration",
+      "inherits": "base",
+      "configurePreset": "tsan",
+      "filter": {
+        "include": {
+          "label": "^integration$"
+        },
+        "exclude": {
+          "label": "^(perf|model|root)$",
+          "name": "^scada-driver-process-integration-test\\."
+        }
+      }
+    },
+    {
       "name": "fuzz",
       "inherits": "base",
       "configurePreset": "fuzz",

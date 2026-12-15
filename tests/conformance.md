@@ -10,11 +10,15 @@ automated and listed here.
 
 A name is a GoogleTest test, `Suite.Name`, or a CTest test, `ctest:<name>`.
 "Pipeline" says where it runs: "both" is the `dev` and `release` tests of
-`build and test (x86-64)` and `build and test (ARM64)`; every test of the
-`dev` presets also runs under each sanitizer on x86-64, in one of the two
-jobs `sanitizers (asan-ubsan, integration)` and `sanitizers (asan-ubsan,
-unit)`, and the same for `tsan`, by its label (D-284). `root` is `sudo ctest --preset root` in both `build and
-test` jobs. `measurements` is the manual and weekly job of
+`build and test (x86-64)` and `build and test (ARM64)` and of the two
+`release build and test` checks. Each of these builds, and each sanitizer on
+x86-64, runs its tests in three share jobs (D-302): `unit` (every test not
+labelled `integration`), `drivers` (the driver's process suites) and
+`integration` (every other integration test), so a test of the `dev`
+presets runs under each sanitizer in one of `sanitizers (asan-ubsan,
+<share>)` and in one of `sanitizers (tsan, <share>)`. `root` is `sudo ctest
+--preset root`, run in the `unit` share job of each `build and test`
+check. `measurements` is the manual and weekly job of
 `.github/workflows/measurements.yml`.
 
 | Test | Pipeline | Automated by |
