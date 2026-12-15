@@ -8607,11 +8607,11 @@ Decision:
   - `docs/install.md` section 7 (prerequisites) says to add `include /usr/share/scada/time-client/scada.conf` to the time client's configuration. Section 9 says to remove the line again.
   - The check that it works is the project's own record: after a reboot, once the client has synchronised, the journal of that boot holds no `clock not synchronised at start` (MESSAGE_ID `06d76e7575f84222a2addbc95ee1fae9`, D-171). No status command of the time client is used.
   - When `scada-sys` renders the client's configuration, it includes this fragment, so that the rule has one source.
-- **The check.** The layout check of the staged tree (`install-layout`, `tests/install/check_layout.cmake`) wants the fragment as a regular file of mode 0644 whose only directive, after comments (`#`, `;`, `!`, `%`) and blank lines, is `rtcsync` alone on its line. Six rejected trees each fail it: the line deleted, commented out with `#`, commented out with `!`, misspelt `rtcsyn`, a second directive (`server 192.0.2.1 iburst`) and the file removed.
+- **The check.** The layout check of the staged tree (`install-layout`, `tests/install/check_layout.cmake`) wants the fragment as a regular file of mode 0644 whose only directive, after comments (`#`, `;`, `!`, `%`) and blank lines, is `rtcsync` alone on its line. Nine rejected trees each fail it: the line deleted; commented out with `#`, `!`, `;` or `%`; misspelt `rtcsyn`; a second directive (`server 192.0.2.1 iburst`); the file removed; and the file at mode 0664 (the edit `CHMOD` of `check_layout_rejects.cmake`).
 - **No contract change.** `rtcsync` is not a setting a user chooses, so the configuration schemas contract (`time.sync.*`) is unchanged. Tag database contract 3.4 already requires it.
 
 Consequences:
 - A unit set up from the tree, with the include line, counts its clock as synchronised once the time client has synchronised. Its first start of `scada-tagd` in a boot no longer waits the whole bound, and bounded values of another boot are judged on their age.
 - Until `scada-sys` exists, the include line is an installation step. A unit without it behaves as before this decision, and the record above shows it.
 
-Tests: `install-layout` on the staged tree, and the six rejected trees `install-layout-rejects-time-client-*`.
+Tests: `install-layout` on the staged tree, and the nine rejected trees `install-layout-rejects-time-client-*`.

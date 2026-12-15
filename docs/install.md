@@ -269,7 +269,9 @@ These follow from the tag database contract (sections 1, 3.4 and 12):
 
   Without it, every first start of `scada-tagd` in a boot waits the whole
   clock wait (30 s), and every retained value with an age bound restores
-  BAD after a reboot. To check it, start `scada-tagd` after a reboot once
+  BAD after a reboot. Retained setpoints and modes are among those values.
+  After such a reboot they must be entered again, or the process starts
+  from their defaults. To check it, start `scada-tagd` after a reboot once
   the time client has synchronised: the journal of that boot must not hold
   `scada-tagd`'s record `clock not synchronised at start`
   (`libs/scada-tagd/README.md`), so this prints nothing:

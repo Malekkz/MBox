@@ -28,7 +28,7 @@ set_tests_properties(install-layout PROPERTIES FIXTURES_REQUIRED staged-tree)
 
 # Negative cases: the staged tree with one edit that the layout check must
 # reject. Each is "<name>|<file>|<how>|<what>", <how> one of DELETE, APPEND,
-# REMOVE, CREATE or DROP_UNIT (check_layout_rejects.cmake), optionally
+# REMOVE, CREATE, CHMOD or DROP_UNIT (check_layout_rejects.cmake), optionally
 # followed by "|APPEND|<line>" after a DELETE.
 set(unitdir "${SCADA_INSTALL_SYSTEMD_UNITDIR}")
 set(rejected_cases
@@ -64,14 +64,18 @@ set(rejected_cases
   "limits-json-unlisted|usr/share/scada/unit-limits.json|DELETE|\"scada-drv-modbus\""
   "limits-unit-memlock|${unitdir}/scada-drv-modbus.service|APPEND|LimitMEMLOCK=65536"
   "limits-unit-nofile|${unitdir}/scada-drv-modbus.service|APPEND|LimitNOFILE=1024"
-  # The time client's rtcsync (D-301): missing, commented out in either
-  # comment form, misspelt, with a second directive, and the file missing.
+  # The time client's rtcsync (D-301): missing, commented out in each of
+  # the four comment forms, misspelt, with a second directive, the file
+  # missing, and the file writable by its group.
   "time-client-no-rtcsync|usr/share/scada/time-client/scada.conf|DELETE|^rtcsync$"
   "time-client-rtcsync-commented|usr/share/scada/time-client/scada.conf|DELETE|^rtcsync$|APPEND|# rtcsync"
   "time-client-rtcsync-bang|usr/share/scada/time-client/scada.conf|DELETE|^rtcsync$|APPEND|! rtcsync"
+  "time-client-rtcsync-semicolon|usr/share/scada/time-client/scada.conf|DELETE|^rtcsync$|APPEND|<semicolon> rtcsync"
+  "time-client-rtcsync-percent|usr/share/scada/time-client/scada.conf|DELETE|^rtcsync$|APPEND|% rtcsync"
   "time-client-rtcsync-misspelt|usr/share/scada/time-client/scada.conf|DELETE|^rtcsync$|APPEND|rtcsyn"
   "time-client-second-directive|usr/share/scada/time-client/scada.conf|APPEND|server 192.0.2.1 iburst"
-  "time-client-missing|usr/share/scada/time-client/scada.conf|REMOVE|1")
+  "time-client-missing|usr/share/scada/time-client/scada.conf|REMOVE|1"
+  "time-client-mode-0664|usr/share/scada/time-client/scada.conf|CHMOD|0664")
 foreach(case IN LISTS rejected_cases)
   string(REPLACE "|" ";" fields "${case}")
   list(GET fields 0 name)
