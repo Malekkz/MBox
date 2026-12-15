@@ -11,7 +11,6 @@
 #include "scada/tag/generation_host.h"
 #include "scada/tag/liveness.h"
 #include "scada/tag/scada_tag.h"
-
 #include "scada/test/socket_path.h"
 
 #include <gtest/gtest.h>
@@ -30,6 +29,7 @@
 #include <filesystem>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>

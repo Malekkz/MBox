@@ -275,13 +275,18 @@ TEST(ChildProcess, ReportsAProgramThatCannotBeStarted) {
 TEST(ChildProcess, StartsInTheGivenWorkingDirectory) {
     std::optional<scada::test::TempDirectory> directory =
         scada::test::TempDirectory::create("scada-child-cwd-");
-    ASSERT_TRUE(directory.has_value());
+    if (!directory.has_value()) {
+        FAIL() << "no temporary directory";
+    }
+    const std::string path = directory->path().string();
     const std::vector<std::string> command{"pwd"};
-    std::optional<ChildProcess> child = ChildProcess::start(
-        command, {.working_directory = directory->path().string()});
-    ASSERT_TRUE(child.has_value());
+    std::optional<ChildProcess> child =
+        ChildProcess::start(command, {.working_directory = path});
+    if (!child.has_value()) {
+        FAIL() << "could not start pwd in " << path;
+    }
     EXPECT_EQ(child->wait_for_exit(WAIT_LIMIT), 0);
-    EXPECT_EQ(child->out(), directory->path().string() + "\n");
+    EXPECT_EQ(child->out(), path + "\n");
 }
 
 // A working directory the child cannot enter: it does not start. The child
@@ -303,10 +308,10 @@ TEST(UnixSocketPath, AMessageNamesAPathThatDoesNotFit) {
     const std::string too_long = fits + "b";
     const std::optional<std::string> problem =
         scada::test::unix_socket_path_problem(too_long);
-    ASSERT_TRUE(problem.has_value());
-    EXPECT_EQ(*problem, too_long +
-                            " is 108 bytes; a Unix socket path holds at most "
-                            "107; use a shorter TMPDIR");
+    EXPECT_EQ(problem.value_or(std::string()),
+              too_long +
+                  " is 108 bytes; a Unix socket path holds at most "
+                  "107; use a shorter TMPDIR");
 }
 
 }  // namespace

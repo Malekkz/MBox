@@ -4,13 +4,12 @@
 #include "scada/conf/config_id.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/tree.h"
+#include "scada/test/socket_path.h"
 #include "scada/test/temp_directory.h"
 #include "tree_internal.h"
 
 #include <dirent.h>
 #include <fcntl.h>
-#include "scada/test/socket_path.h"
-
 #include <gtest/gtest.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -504,7 +503,7 @@ TEST_F(TreeScan, ASocketIsRefused) {
     {
         const std::optional<std::string> problem =
             scada::test::unix_socket_path_problem(path);
-        ASSERT_FALSE(problem.has_value()) << *problem;
+        ASSERT_FALSE(problem.has_value()) << problem.value_or(std::string());
     }
     path.copy(static_cast<char*>(address.sun_path), path.size());
     const int bound =

@@ -274,9 +274,7 @@ protected:
         // process's descriptor of that directory: a Unix socket's path holds
         // at most 107 bytes, which a long TMPDIR would exceed (#435).
         if (!temp_dir_fd_.valid()) {
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-            temp_dir_fd_ = UniqueFd(
-                ::open(temp_dir().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+            temp_dir_fd_ = open_path(temp_dir());
         }
         if (!temp_dir_fd_.valid()) {
             ADD_FAILURE() << "cannot open " << temp_dir();
@@ -427,17 +425,25 @@ private:
     // directory.
     static constexpr std::string_view CONTROL_NAME = "sim.sock";
 
+    // A descriptor of the directory `path` that only names it (O_PATH),
+    // closed on exec; invalid when it cannot be opened.
+    [[nodiscard]] static UniqueFd open_path(const fs::path& path) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+        return UniqueFd(::open(path.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+    }
+
     // Why `child` did not print "ready": how it ended, or that it still
     // runs, and the end of its standard error, at most ERROR_TAIL bytes.
     [[nodiscard]] static std::string not_ready(ChildProcess& child) {
         constexpr std::size_t ERROR_TAIL = 2000;
         const std::optional<ChildEnding> ending =
             child.wait_for_ending(std::chrono::milliseconds(0));
-        std::string text =
-            !ending.has_value() ? "still running"
-            : ending->by_signal
-                ? "ended by signal " + std::to_string(ending->number)
-                : "exited with " + std::to_string(ending->number);
+        std::string text = "still running";
+        if (ending.has_value()) {
+            text = ending->by_signal
+                       ? "ended by signal " + std::to_string(ending->number)
+                       : "exited with " + std::to_string(ending->number);
+        }
         const std::string& err = child.err();
         text += "; standard error ";
         text += err.size() > ERROR_TAIL

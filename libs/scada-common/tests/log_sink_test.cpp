@@ -7,7 +7,6 @@
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
-
 #include "scada/test/socket_path.h"
 
 #include <gtest/gtest.h>
@@ -19,6 +18,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
