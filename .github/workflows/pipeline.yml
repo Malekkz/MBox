@@ -334,6 +334,24 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      # TEMPORARY (#85, D-298): plants an empty herd7 as the newest cache
+      # entry of the key's prefix, to show the rebuild path. Reverted by the
+      # next commit of the pull request.
+      - name: TEMPORARY plant a broken herd7 in the cache
+        id: broken-herd7
+        shell: bash
+        run: |
+          commit="$(python3 -c 'import json; print([e for e in json.load(open("third-party/dependencies.json"))["dependencies"] if e["name"] == "herdtools7"][0]["commit"])')"
+          recipe="$(sha256sum .github/actions/herd7/action.yml | cut -c1-16)"
+          echo "key=herd7-${commit}-${ImageOS:-unknown}-$(uname -m)-${recipe}-0-broken-${GITHUB_RUN_ID}" >> "${GITHUB_OUTPUT}"
+          mkdir -p "${RUNNER_TEMP}/herdtools7/bin"
+          : > "${RUNNER_TEMP}/herdtools7/bin/herd7"
+          chmod +x "${RUNNER_TEMP}/herdtools7/bin/herd7"
+      - name: TEMPORARY save the broken herd7
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/herdtools7
+          key: ${{ steps.broken-herd7.outputs.key }}
       - uses: ./.github/actions/setup-build-machine
         with:
           herd7: "true"
