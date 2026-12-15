@@ -57,18 +57,27 @@ jobs:
             echo "prefix=" >> "${GITHUB_OUTPUT}"
           fi
 
-  build-test:
-    name: ${{ needs.events.outputs.prefix }}build and test (${{ matrix.arch }})
+  # The dev build and its tests, on each architecture, in three shares of
+  # their own time limit (decision D-302): `unit` (every test not labelled
+  # integration, then the `root` tests), `drivers` (the driver's process
+  # suites, scada-driver-process-integration-test) and `integration` (every
+  # other integration test). Each share job builds the preset and checks
+  # that the three shares hold every test once (.github/actions/test-share).
+  # `build and test (<arch>)` sums up its architecture's shares, under the
+  # name of the required check. One job a share and architecture, not one
+  # matrix of both: an aggregate that needs a matrix sees only the result of
+  # all its legs, and an ARM64 failure must not turn the x86-64 check red.
+  build-test-x86-64-share:
+    name: ${{ needs.events.outputs.prefix }}build and test (x86-64, ${{ matrix.share }})
     needs: events
     if: needs.events.outputs.run == 'true'
-    runs-on: ${{ matrix.runner }}
-    # 40 minutes (D-198). The dev build and its tests only: the release
-    # build is a job of its own (D-221).
+    runs-on: ubuntu-24.04
+    # 40 minutes (D-198), for each share (D-302).
     timeout-minutes: 40
-    # Conformance test 3 puts the writer and the readers on separate
-    # processors; on a runner with one processor it fails instead of
-    # skipping (decision D-57).
     env:
+      # Conformance test 3 puts the writer and the readers on separate
+      # processors; on a runner with one processor it fails instead of
+      # skipping (decision D-57).
       SCADA_REQUIRE_SEPARATE_CORES: "1"
       # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
       # (D-294, amended for #439).
@@ -76,51 +85,56 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x86-64
-            runner: ubuntu-24.04
-            machine: x86_64
-          - arch: ARM64
-            runner: ubuntu-24.04-arm
-            machine: aarch64
+        share: [unit, drivers, integration]
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
-
-      # A runner label that resolved to the wrong architecture must not
-      # produce a green ARM64 check.
-      - name: Check the architecture
-        run: test "$(uname -m)" = "${{ matrix.machine }}"
-
-      - name: Build (dev)
-        run: |
-          cmake --preset dev
-          cmake --build --preset dev
-      - name: Test (dev)
-        run: ctest --preset dev
+      - uses: ./.github/actions/test-share
+        with:
+          preset: dev
+          share: ${{ matrix.share }}
+          machine: x86_64
       # Tests that become other users (label `root`): who may observe the
       # tag database (decision D-42). The runner user has sudo without a
       # password. For GitHub-hosted runners only, which are discarded after
       # the job: a self-hosted runner must not run tests as root.
       - name: Test as root (dev)
+        if: matrix.share == 'unit'
         run: sudo "$(command -v ctest)" --preset root
 
-  # The release build, its tests and the staged install tree, in a job of
-  # its own on each architecture, so that each half has its own time limit:
-  # together they came to 37 minutes 47 s on main, against 40 (D-221).
-  release-build-test:
-    name: ${{ needs.events.outputs.prefix }}release build and test (${{ matrix.arch }})
+  build-test-x86-64:
+    name: ${{ needs.events.outputs.prefix }}build and test (x86-64)
+    needs: [events, build-test-x86-64-share]
+    # As `sanitizers`: always, so that a failed, cancelled or skipped share
+    # fails this job, except when the whole run was cancelled (#354, D-273).
+    # It keeps the name of the required check the shares replaced (D-302).
+    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every build and test (x86-64) share passed
+        env:
+          EVENTS_RESULT: ${{ needs.events.result }}
+          SHARES_RESULT: ${{ needs.build-test-x86-64-share.result }}
+        run: |
+          echo "events: ${EVENTS_RESULT}"
+          echo "build and test (x86-64) shares: ${SHARES_RESULT}"
+          test "${EVENTS_RESULT}" = success
+          test "${SHARES_RESULT}" = success
+
+  build-test-arm64-share:
+    name: ${{ needs.events.outputs.prefix }}build and test (ARM64, ${{ matrix.share }})
     needs: events
     if: needs.events.outputs.run == 'true'
-    runs-on: ${{ matrix.runner }}
-    # 40 minutes, as `build-test` (D-198, D-221).
+    runs-on: ubuntu-24.04-arm
+    # 40 minutes (D-198), for each share (D-302).
     timeout-minutes: 40
-    # Conformance test 3 puts the writer and the readers on separate
-    # processors; on a runner with one processor it fails instead of
-    # skipping (decision D-57).
     env:
+      # Conformance test 3 puts the writer and the readers on separate
+      # processors; on a runner with one processor it fails instead of
+      # skipping (decision D-57).
       SCADA_REQUIRE_SEPARATE_CORES: "1"
       # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
       # (D-294, amended for #439).
@@ -128,45 +142,96 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x86-64
-            runner: ubuntu-24.04
-            machine: x86_64
-          - arch: ARM64
-            runner: ubuntu-24.04-arm
-            machine: aarch64
+        share: [unit, drivers, integration]
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
+      - uses: ./.github/actions/test-share
+        with:
+          preset: dev
+          share: ${{ matrix.share }}
+          machine: aarch64
+      # Tests that become other users (label `root`): who may observe the
+      # tag database (decision D-42). The runner user has sudo without a
+      # password. For GitHub-hosted runners only, which are discarded after
+      # the job: a self-hosted runner must not run tests as root.
+      - name: Test as root (dev)
+        if: matrix.share == 'unit'
+        run: sudo "$(command -v ctest)" --preset root
 
-      # A runner label that resolved to the wrong architecture must not
-      # produce a green ARM64 check.
-      - name: Check the architecture
-        run: test "$(uname -m)" = "${{ matrix.machine }}"
-
-      - name: Build (release)
+  build-test-arm64:
+    name: ${{ needs.events.outputs.prefix }}build and test (ARM64)
+    needs: [events, build-test-arm64-share]
+    # As `sanitizers`: always, so that a failed, cancelled or skipped share
+    # fails this job, except when the whole run was cancelled (#354, D-273).
+    # It keeps the name of the required check the shares replaced (D-302).
+    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every build and test (ARM64) share passed
+        env:
+          EVENTS_RESULT: ${{ needs.events.result }}
+          SHARES_RESULT: ${{ needs.build-test-arm64-share.result }}
         run: |
-          cmake --preset release
-          cmake --build --preset release
-      - name: Test (release)
-        run: ctest --preset release
+          echo "events: ${EVENTS_RESULT}"
+          echo "build and test (ARM64) shares: ${SHARES_RESULT}"
+          test "${EVENTS_RESULT}" = success
+          test "${SHARES_RESULT}" = success
+
+  # The release build, its tests and the staged install tree, in a job of
+  # its own on each architecture (D-221), in the same three shares as the
+  # dev build (D-302). The `unit` share also runs conformance test 26 as
+  # root, makes the staged install tree and the licence report.
+  release-build-test-x86-64-share:
+    name: ${{ needs.events.outputs.prefix }}release build and test (x86-64, ${{ matrix.share }})
+    needs: events
+    if: needs.events.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    # 40 minutes, as the dev build (D-198, D-221), for each share (D-302).
+    timeout-minutes: 40
+    env:
+      # Conformance test 3 puts the writer and the readers on separate
+      # processors; on a runner with one processor it fails instead of
+      # skipping (decision D-57).
+      SCADA_REQUIRE_SEPARATE_CORES: "1"
+      # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
+      # (D-294, amended for #439).
+      SCADA_REQUIRE_IPV6: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [unit, drivers, integration]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-machine
+      - uses: ./.github/actions/test-share
+        with:
+          preset: release
+          share: ${{ matrix.share }}
+          machine: x86_64
       # Conformance test 26 on the build that ships: the release build gates
-      # on the criterion for SCADA_E_BUSY, which the dev run above only
-      # reports (decision D-57). SCHED_FIFO needs root. Verbose, so that the
-      # log holds the count of SCADA_E_BUSY and the number of reads.
+      # on the criterion for SCADA_E_BUSY, which the dev run only reports
+      # (decision D-57). SCHED_FIFO needs root. Verbose, so that the log
+      # holds the count of SCADA_E_BUSY and the number of reads.
       - name: False trips as root (release)
+        if: matrix.share == 'unit'
         run: >-
           sudo "$(command -v ctest)" --test-dir build/release -L '^root$'
           -R '^scada-tag-false-trip-root-test$' --verbose
           --no-tests=error
 
       - name: Staged install tree
+        if: matrix.share == 'unit'
         run: cmake --install build/release --prefix stage
       - uses: actions/upload-artifact@v6
+        if: matrix.share == 'unit'
         with:
-          name: stage-${{ matrix.arch }}
+          name: stage-x86-64
           path: stage/
           if-no-files-found: error
           retention-days: 14
@@ -176,15 +241,125 @@ jobs:
       # Printed so that a reviewer can read them in the job log without
       # downloading the artifact.
       - name: Licence report and bill of materials
+        if: matrix.share == 'unit'
         run: |
           cat build/release/reports/licence-report.md
           cat build/release/reports/sbom.cdx.json
       - uses: actions/upload-artifact@v6
+        if: matrix.share == 'unit'
         with:
-          name: dependency-reports-${{ matrix.arch }}
+          name: dependency-reports-x86-64
           path: build/release/reports/
           if-no-files-found: error
           retention-days: 14
+
+  release-build-test-x86-64:
+    name: ${{ needs.events.outputs.prefix }}release build and test (x86-64)
+    needs: [events, release-build-test-x86-64-share]
+    # As `sanitizers`: always, so that a failed, cancelled or skipped share
+    # fails this job, except when the whole run was cancelled (#354, D-273).
+    # It keeps the name of the required check the shares replaced (D-302).
+    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every release build and test (x86-64) share passed
+        env:
+          EVENTS_RESULT: ${{ needs.events.result }}
+          SHARES_RESULT: ${{ needs.release-build-test-x86-64-share.result }}
+        run: |
+          echo "events: ${EVENTS_RESULT}"
+          echo "release build and test (x86-64) shares: ${SHARES_RESULT}"
+          test "${EVENTS_RESULT}" = success
+          test "${SHARES_RESULT}" = success
+
+  release-build-test-arm64-share:
+    name: ${{ needs.events.outputs.prefix }}release build and test (ARM64, ${{ matrix.share }})
+    needs: events
+    if: needs.events.outputs.run == 'true'
+    runs-on: ubuntu-24.04-arm
+    # 40 minutes, as the dev build (D-198, D-221), for each share (D-302).
+    timeout-minutes: 40
+    env:
+      # Conformance test 3 puts the writer and the readers on separate
+      # processors; on a runner with one processor it fails instead of
+      # skipping (decision D-57).
+      SCADA_REQUIRE_SEPARATE_CORES: "1"
+      # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
+      # (D-294, amended for #439).
+      SCADA_REQUIRE_IPV6: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [unit, drivers, integration]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-machine
+      - uses: ./.github/actions/test-share
+        with:
+          preset: release
+          share: ${{ matrix.share }}
+          machine: aarch64
+      # Conformance test 26 on the build that ships: the release build gates
+      # on the criterion for SCADA_E_BUSY, which the dev run only reports
+      # (decision D-57). SCHED_FIFO needs root. Verbose, so that the log
+      # holds the count of SCADA_E_BUSY and the number of reads.
+      - name: False trips as root (release)
+        if: matrix.share == 'unit'
+        run: >-
+          sudo "$(command -v ctest)" --test-dir build/release -L '^root$'
+          -R '^scada-tag-false-trip-root-test$' --verbose
+          --no-tests=error
+
+      - name: Staged install tree
+        if: matrix.share == 'unit'
+        run: cmake --install build/release --prefix stage
+      - uses: actions/upload-artifact@v6
+        if: matrix.share == 'unit'
+        with:
+          name: stage-ARM64
+          path: stage/
+          if-no-files-found: error
+          retention-days: 14
+
+      # The licence report and the bill of materials of the release build
+      # (issue P0-07). They are also inside the staged install tree.
+      # Printed so that a reviewer can read them in the job log without
+      # downloading the artifact.
+      - name: Licence report and bill of materials
+        if: matrix.share == 'unit'
+        run: |
+          cat build/release/reports/licence-report.md
+          cat build/release/reports/sbom.cdx.json
+      - uses: actions/upload-artifact@v6
+        if: matrix.share == 'unit'
+        with:
+          name: dependency-reports-ARM64
+          path: build/release/reports/
+          if-no-files-found: error
+          retention-days: 14
+
+  release-build-test-arm64:
+    name: ${{ needs.events.outputs.prefix }}release build and test (ARM64)
+    needs: [events, release-build-test-arm64-share]
+    # As `sanitizers`: always, so that a failed, cancelled or skipped share
+    # fails this job, except when the whole run was cancelled (#354, D-273).
+    # It keeps the name of the required check the shares replaced (D-302).
+    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every release build and test (ARM64) share passed
+        env:
+          EVENTS_RESULT: ${{ needs.events.result }}
+          SHARES_RESULT: ${{ needs.release-build-test-arm64-share.result }}
+        run: |
+          echo "events: ${EVENTS_RESULT}"
+          echo "release build and test (ARM64) shares: ${SHARES_RESULT}"
+          test "${EVENTS_RESULT}" = success
+          test "${SHARES_RESULT}" = success
 
   # The performance gate (issue P1-12, decision D-57), in a job of its own
   # on each architecture so that each has its own time limit (#191, D-126):
@@ -206,7 +381,7 @@ jobs:
     if: needs.events.outputs.run == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    # As in `build-test`: the latency tests put the writer and the readers
+    # As in the dev build: the latency tests put the writer and the readers
     # on separate processors (decision D-57).
     env:
       SCADA_REQUIRE_SEPARATE_CORES: "1"
@@ -460,13 +635,12 @@ jobs:
       - name: Every unit linted exactly once
         run: python3 tools/check/lint_shares.py verify "${RUNNER_TEMP}"/tidy-records/tidy-share-*.json
 
-  # The sanitizer builds in two shares each (decision D-284): the test
-  # presets `<preset>-integration` and `<preset>-unit` run the tests labelled
-  # `integration` and every other test of `<preset>`, by the same label
-  # taken in and left out, so that no new test can fall between them. Before
-  # the tests, each job checks that the two shares together hold every test
-  # of `<preset>`. Each share builds the whole preset; the tests still run
-  # one at a time. The job `sanitizers` sums them up.
+  # The sanitizer builds in three shares each (decision D-284, D-302), the
+  # same shares as the dev and release builds (.github/actions/test-share):
+  # `unit`, `drivers` (the driver's process suites) and `integration`.
+  # Each share builds the whole preset and checks that the three shares
+  # hold every test of `<preset>` once; the tests still run one at a time.
+  # The job `sanitizers` sums them up.
   sanitizers-share:
     name: ${{ needs.events.outputs.prefix }}sanitizers (${{ matrix.preset }}, ${{ matrix.share }})
     needs: events
@@ -482,30 +656,16 @@ jobs:
       fail-fast: false
       matrix:
         preset: [asan-ubsan, tsan]
-        share: [integration, unit]
+        share: [unit, drivers, integration]
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
-      - name: Build
-        run: |
-          cmake --preset ${{ matrix.preset }}
-          cmake --build --preset ${{ matrix.preset }}
-      - name: Every test in exactly one share
-        env:
-          PRESET: ${{ matrix.preset }}
-        run: |
-          count() { ctest --preset "$1" -N | grep -c '^ *Test *#' || true; }
-          whole=$(count "${PRESET}")
-          integration=$(count "${PRESET}-integration")
-          unit=$(count "${PRESET}-unit")
-          echo "${PRESET}: ${whole} tests; integration ${integration}, unit ${unit}"
-          test "${integration}" -gt 0
-          test "${unit}" -gt 0
-          test $((integration + unit)) -eq "${whole}"
-      - name: Test (${{ matrix.share }} share)
-        run: ctest --preset ${{ matrix.preset }}-${{ matrix.share }} --no-tests=error
+      - uses: ./.github/actions/test-share
+        with:
+          preset: ${{ matrix.preset }}
+          share: ${{ matrix.share }}
 
   sanitizers:
     name: ${{ needs.events.outputs.prefix }}sanitizers

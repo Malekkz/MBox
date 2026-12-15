@@ -1,0 +1,74 @@
+# One share of a build preset's tests (decision D-302): the build, the check
+# that the preset's three shares hold every test once, and the share's
+# tests. A job runs it after the checkout and setup-build-machine, and adds
+# whatever else its share does (the root tests, the staged install tree).
+name: Test share
+description: >
+  Builds a preset and runs one of its three shares of tests: `unit` (every
+  test not labelled integration), `drivers` (scada-driver-process-integration-test)
+  or `integration` (every other test labelled integration).
+
+inputs:
+  preset:
+    description: The configure and build preset, whose test presets are <preset>-share-<share>.
+    required: true
+  share:
+    description: unit, drivers or integration.
+    required: true
+  machine:
+    description: >
+      The `uname -m` the runner must report, or empty for no check: a runner
+      label that resolved to the wrong architecture must not give a green
+      check of the other one.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Check the architecture
+      if: inputs.machine != ''
+      shell: bash
+      env:
+        MACHINE: ${{ inputs.machine }}
+      run: |
+        set -euo pipefail
+        test "$(uname -m)" = "${MACHINE}"
+
+    - name: Build (${{ inputs.preset }})
+      shell: bash
+      env:
+        PRESET: ${{ inputs.preset }}
+      run: |
+        set -euo pipefail
+        cmake --preset "${PRESET}"
+        cmake --build --preset "${PRESET}"
+
+    # The three shares differ only in their filters: no test can be in two,
+    # and the counts adding up to the whole preset means none is left out.
+    # Each share job checks it, so a test missed by every share fails all
+    # three jobs, not none of them.
+    - name: Every test in exactly one share
+      shell: bash
+      env:
+        PRESET: ${{ inputs.preset }}
+      run: |
+        set -euo pipefail
+        count() { ctest --preset "$1" -N | grep -c '^ *Test *#' || true; }
+        whole=$(count "${PRESET}")
+        unit=$(count "${PRESET}-share-unit")
+        drivers=$(count "${PRESET}-share-drivers")
+        integration=$(count "${PRESET}-share-integration")
+        echo "${PRESET}: ${whole} tests; unit ${unit}, drivers ${drivers}, integration ${integration}"
+        test "${unit}" -gt 0
+        test "${drivers}" -gt 0
+        test "${integration}" -gt 0
+        test $((unit + drivers + integration)) -eq "${whole}"
+
+    - name: Test (${{ inputs.share }} share)
+      shell: bash
+      env:
+        PRESET: ${{ inputs.preset }}
+        SHARE: ${{ inputs.share }}
+      run: |
+        set -euo pipefail
+        ctest --preset "${PRESET}-share-${SHARE}" --no-tests=error
