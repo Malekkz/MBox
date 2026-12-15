@@ -28,15 +28,34 @@ bool any_test_started() {
     return false;
 }
 
+// Whether a failure is on record that no test result holds: a failing
+// global environment (the unit test's ad hoc result) or a failing
+// SetUpTestSuite of an earlier suite (that suite's ad hoc result). gtest
+// then skips those tests without starting them, so no start time shows it.
+bool any_failure_recorded() {
+    const ::testing::UnitTest& tests = *::testing::UnitTest::GetInstance();
+    if (tests.Failed() || tests.ad_hoc_test_result().Failed()) {
+        return true;
+    }
+    for (int suite_index = 0; suite_index < tests.total_test_suite_count();
+         ++suite_index) {
+        if (tests.GetTestSuite(suite_index)->ad_hoc_test_result().Failed()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 void skip_program_if(bool skip, std::string_view why) {
     if (!skip) {
         return;
     }
-    if (any_test_started()) {
+    if (any_test_started() || any_failure_recorded()) {
         // Called from SetUpTestSuite, this skips every test of the suite;
-        // the results of the tests that ran are kept.
+        // the results of the tests that ran, and any failure on record,
+        // are kept, so the program still exits 1 after a failure.
         GTEST_SKIP() << why;
     }
     const std::string text(why);

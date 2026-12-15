@@ -89,8 +89,8 @@ private:
 };
 
 // skip_program_if (scada/test/skip.h) for a `network` that is
-// NOT_PERMITTED: before any test, ends the program with SKIP_EXIT_STATUS;
-// after one has started, skips the calling suite. Called from
+// NOT_PERMITTED: before any test and any failure, ends the program with
+// SKIP_EXIT_STATUS; after one, skips the calling suite. Called from
 // SetUpTestSuite.
 void exit_as_skipped_if_not_permitted(const PrivateNetwork& network);
 
