@@ -54,8 +54,10 @@ ctest --preset dev          # unit and integration tests
 
 Other presets: `release` (optimised, with the release flags of the coding
 standard, section 2) and `perf` (the same flags with debug information, runs
-performance tests only). Configuration stops if the compiler does not support
-a required flag.
+performance tests only). `clang-dev` and `clang-release` are `dev` and
+`release` built with Clang: they set the compiler and nothing else, which
+`tools/check/clang_presets.py` checks (decision D-295). Configuration stops
+if the compiler does not support a required flag.
 
 Every build checks the third-party dependencies against
 `third-party/dependencies.json` and the licence allow-list, and stops if one
@@ -166,20 +168,22 @@ else:
 | `sanitizers` | Passes only if all four sanitizer shares passed | x86-64 |
 | `fuzz` | `fuzz`: builds only the fuzz targets, checks that each fuzz test's executable was built (`tools/check/fuzz_targets.py`), and runs every fuzz target for 60 s | x86-64 |
 | `model check` | herd7 builds; `ctest --preset model` (conformance test 4) | x86-64 |
+| `clang build (P)` | For P `clang-dev` and `clang-release`: checks that the Clang presets set only the compiler (`tools/check/clang_presets.py`), then builds the whole tree with Clang and the flags of `dev` or `release`; no tests (decision D-295) | x86-64 |
+| `clang build` | Passes only if both Clang build shares passed | x86-64 |
 
 A first job, `events`, decides whether the run tests anything; every other
 job needs it. `events` must not be a required check, because it succeeds in
-a run that tests nothing. The checks meant to be required are these nine
+a run that tests nothing. The checks meant to be required are these ten
 of the table: `build and test (x86-64)`, `build and test (ARM64)`,
 `release build and test (x86-64)`, `release build and test (ARM64)`,
-`perf`, `check`, `sanitizers`, `fuzz` and `model check`. The share jobs
+`perf`, `check`, `sanitizers`, `fuzz`, `model check` and `clang build`. The share jobs
 are not: their aggregate fails when any of them does not pass.
 
-`perf`, `check` and `sanitizers` run whatever their parts did, so that a failed,
+`perf`, `check`, `sanitizers` and `clang build` run whatever their parts did, so that a failed,
 cancelled or skipped part fails them, except when `events` itself was
 cancelled. That happens only when the whole run was cancelled, for example
 an edit's run that the next edit replaced (#354, D-273). They are then
-skipped. A skipped `perf`, `check` or `sanitizers` shows the name's
+skipped. A skipped `perf`, `check`, `sanitizers` or `clang build` shows the name's
 template, never the name itself, so it never takes the place of the real
 check of the same commit. GitHub's own view counts a skipped required check as passed,
 so read a skipped aggregate as "not run", not as a pass.

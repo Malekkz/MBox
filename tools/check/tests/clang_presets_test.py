@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Self-test of the Clang presets' rule (D-295): `clang_presets.faults` on
+made-up preset files, each way of adding a flag failing closed, and the
+project's own CMakePresets.json passing.
+
+Usage: clang_presets_test.py --presets CMakePresets.json
+"""
+
+import argparse
+import copy
+import json
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+import clang_presets  # noqa: E402
+
+PROJECT_PRESETS = None
+
+SOUND = {
+    "configurePresets": [
+        {"name": "base", "hidden": True},
+        {"name": "dev", "inherits": "base",
+         "cacheVariables": {"CMAKE_BUILD_TYPE": "Debug"}},
+        {"name": "release", "inherits": "base",
+         "cacheVariables": {"CMAKE_BUILD_TYPE": "Release"}},
+        {"name": "clang-dev", "inherits": "dev",
+         "cacheVariables": {"CMAKE_CXX_COMPILER": "clang++"}},
+        {"name": "clang-release", "inherits": "release",
+         "cacheVariables": {"CMAKE_CXX_COMPILER": "clang++"}},
+    ],
+    "buildPresets": [
+        {"name": "dev", "configurePreset": "dev"},
+        {"name": "clang-dev", "configurePreset": "clang-dev"},
+        {"name": "clang-release", "configurePreset": "clang-release"},
+    ],
+}
+
+
+def changed(edit):
+    presets = copy.deepcopy(SOUND)
+    edit(presets)
+    return clang_presets.faults(presets)
+
+
+def clang_dev(presets):
+    return presets["configurePresets"][3]
+
+
+class Faults(unittest.TestCase):
+    def test_the_compiler_and_nothing_else_is_sound(self):
+        self.assertEqual(clang_presets.faults(SOUND), [])
+
+    def test_the_c_compiler_too_is_sound(self):
+        self.assertEqual(changed(lambda p: clang_dev(p)["cacheVariables"]
+                                 .update(CMAKE_C_COMPILER="clang")), [])
+
+    def test_another_cache_variable_fails(self):
+        self.assertEqual(
+            changed(lambda p: clang_dev(p)["cacheVariables"]
+                    .update(CMAKE_CXX_FLAGS="-Wno-unused")),
+            ["configure preset clang-dev: cacheVariables other than the "
+             "compiler: CMAKE_CXX_FLAGS"])
+
+    def test_a_build_type_of_its_own_fails(self):
+        self.assertEqual(
+            changed(lambda p: clang_dev(p)["cacheVariables"]
+                    .update(CMAKE_BUILD_TYPE="Release")),
+            ["configure preset clang-dev: cacheVariables other than the "
+             "compiler: CMAKE_BUILD_TYPE"])
+
+    def test_an_environment_fails(self):
+        self.assertEqual(
+            changed(lambda p: clang_dev(p)
+                    .update(environment={"CXXFLAGS": "-w"})),
+            ["configure preset clang-dev: keys other than the compiler: "
+             "environment"])
+
+    def test_another_compiler_fails(self):
+        self.assertEqual(
+            changed(lambda p: clang_dev(p)["cacheVariables"]
+                    .update(CMAKE_CXX_COMPILER="g++")),
+            ["configure preset clang-dev: CMAKE_CXX_COMPILER is 'g++', "
+             "not 'clang++'"])
+
+    def test_no_compiler_fails(self):
+        self.assertEqual(
+            changed(lambda p: clang_dev(p).update(cacheVariables={})),
+            ["configure preset clang-dev: CMAKE_CXX_COMPILER is not set"])
+
+    def test_two_parents_fail(self):
+        self.assertEqual(
+            changed(lambda p: clang_dev(p)
+                    .update(inherits=["dev", "release"])),
+            ["configure preset clang-dev: must inherit exactly one preset"])
+
+    def test_a_clang_parent_fails(self):
+        self.assertEqual(
+            changed(lambda p: clang_dev(p).update(inherits="clang-release")),
+            ["configure preset clang-dev: inherits clang-release, which is "
+             "not a preset of the project's own flags"])
+
+    def test_a_missing_build_preset_fails(self):
+        self.assertEqual(
+            changed(lambda p: p["buildPresets"].pop()),
+            ["build preset clang-release: missing"])
+
+    def test_a_build_preset_with_targets_fails(self):
+        self.assertEqual(
+            changed(lambda p: p["buildPresets"][1]
+                    .update(targets=["scada-tagd"])),
+            ["build preset clang-dev: keys that narrow or change the "
+             "build: targets"])
+
+    def test_a_build_preset_of_another_configure_preset_fails(self):
+        self.assertEqual(
+            changed(lambda p: p["buildPresets"][1]
+                    .update(configurePreset="dev")),
+            ["build preset clang-dev: configurePreset is 'dev', not "
+             "'clang-dev'"])
+
+    def test_a_clang_build_preset_alone_fails(self):
+        self.assertEqual(
+            changed(lambda p: p["buildPresets"].append(
+                {"name": "clang-perf", "configurePreset": "perf"})),
+            ["build preset clang-perf: no configure preset of that name"])
+
+    def test_no_clang_preset_fails(self):
+        presets = {"configurePresets": SOUND["configurePresets"][:3],
+                   "buildPresets": SOUND["buildPresets"][:1]}
+        self.assertEqual(clang_presets.faults(presets),
+                         ["no configure preset is named clang-*"])
+
+    def test_the_project_presets_are_sound(self):
+        self.assertEqual(clang_presets.faults(PROJECT_PRESETS), [])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--presets", required=True)
+    args, rest = parser.parse_known_args()
+    with open(args.presets, encoding="utf-8") as stream:
+        PROJECT_PRESETS = json.load(stream)
+    unittest.main(argv=[sys.argv[0]] + rest)

@@ -267,6 +267,54 @@ jobs:
   # written and with each ordering taken away. The check that the ARM64
   # library compiles to what the model describes is a test of the release
   # build, so it runs in `release build and test (ARM64)`.
+  # The whole tree built with Clang (decision D-295): every other build of
+  # the pipeline uses GCC, and the fuzz build makes only the fuzz targets
+  # (D-280), so a warning that only Clang gives would reach main unseen.
+  # Two shares, the dev and the release flags with Clang: the presets
+  # clang-dev and clang-release pick the compiler and nothing else, which
+  # the first step checks. Build only; the tests run in the GCC jobs. The
+  # job `clang build` sums them up.
+  clang-build-share:
+    name: ${{ needs.events.outputs.prefix }}clang build (${{ matrix.preset }})
+    needs: events
+    if: needs.events.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [clang-dev, clang-release]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-machine
+      - name: The Clang presets pick only the compiler
+        run: python3 tools/check/clang_presets.py verify --presets CMakePresets.json
+      - name: Build
+        run: |
+          cmake --preset ${{ matrix.preset }}
+          cmake --build --preset ${{ matrix.preset }}
+
+  clang-build:
+    name: ${{ needs.events.outputs.prefix }}clang build
+    needs: [events, clang-build-share]
+    # As `sanitizers`: always, so that a failed, cancelled or skipped share
+    # fails this job, except when the whole run was cancelled (#354, D-273).
+    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every Clang build share passed
+        env:
+          EVENTS_RESULT: ${{ needs.events.result }}
+          SHARES_RESULT: ${{ needs.clang-build-share.result }}
+        run: |
+          echo "events: ${EVENTS_RESULT}"
+          echo "clang build shares: ${SHARES_RESULT}"
+          test "${EVENTS_RESULT}" = success
+          test "${SHARES_RESULT}" = success
+
   model-check:
     name: ${{ needs.events.outputs.prefix }}model check
     needs: events

@@ -67,6 +67,22 @@
       }
     },
     {
+      "name": "clang-dev",
+      "displayName": "dev with Clang: the dev flags, only the compiler differs (D-295)",
+      "inherits": "dev",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++"
+      }
+    },
+    {
+      "name": "clang-release",
+      "displayName": "release with Clang: the release flags, only the compiler differs (D-295)",
+      "inherits": "release",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++"
+      }
+    },
+    {
       "name": "arm64",
       "hidden": true,
       "toolchainFile": "${sourceDir}/cmake/toolchains/aarch64-linux-gnu.cmake"
@@ -113,6 +129,14 @@
       "name": "fuzz",
       "configurePreset": "fuzz",
       "targets": ["scada-fuzz-targets"]
+    },
+    {
+      "name": "clang-dev",
+      "configurePreset": "clang-dev"
+    },
+    {
+      "name": "clang-release",
+      "configurePreset": "clang-release"
     },
     {
       "name": "dev-arm64",
