@@ -290,6 +290,8 @@ public:
 private:
     bool begin_drain(bool retiring) noexcept;
     // At a generation change: every `cmd` queue read until RETIRING.
+    // The stop's first part, once `begin_drain` asked for it.
+    void drain() noexcept;
     void abort_queued() noexcept;
     void run() noexcept;
     // Takes what each `cmd` queue holds now, at most its record count a
