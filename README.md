@@ -162,7 +162,7 @@ else:
 | `release build and test (A)` | Passes only if the three `release build and test (A, S)` shares passed | x86-64 |
 | `perf (x86-64, share K of 3)` | `perf`: builds what share K's tests run (`scada-perf-share-K`), checks that every perf test is in exactly one share, and runs the tests labelled `perf-share-K` | x86-64 |
 | `perf (ARM64, share K of 3)` | The same, built and run natively | ARM64 |
-| `perf` | Passes only if all four perf shares passed | x86-64 |
+| `perf` | Passes only if all six perf shares (three on each architecture) passed | x86-64 |
 | `check` | Passes only if `check (format, banned, rt)` and every `check (tidy K of 6)` passed and the six shares together linted every selected translation unit exactly once; prints the totals and each share's seconds against its predicted ones | x86-64 |
 | `sanitizers (P, S)` | For P `asan-ubsan` and `tsan`, S `unit`, `drivers` and `integration`: builds the preset, checks that its three shares hold every test of P once, and runs share S (`ctest --preset P-share-S`) | x86-64 |
 | `sanitizers` | Passes only if all six sanitizer shares passed | x86-64 |
