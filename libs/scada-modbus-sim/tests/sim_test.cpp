@@ -571,13 +571,26 @@ TEST(SimDevice, ARestartDropsALateWrite) {
 TEST(SimOptions, ListenersControlAndMap) {
     std::string why;
     const std::vector<std::string_view> arguments{
-        "--listen",  "a",      "--listen", "b:1502",
-        "--control", "/tmp/c", "--map",    "m.txt"};
+        "--listen",     "a",
+        "--listen",     "b:1502",
+        "--listen",     "c:192.0.2.10:502",
+        "--listen-rtu", "d:192.0.2.11:0",
+        "--control",    "/tmp/c",
+        "--map",        "m.txt"};
     const std::optional<Options> options = parse_options(arguments, why);
     ASSERT_TRUE(options.has_value()) << why;
     const Options parsed = options.value_or(Options{});
-    EXPECT_EQ(parsed.server.listeners, (std::vector<std::string>{"a", "b"}));
-    EXPECT_EQ(parsed.server.ports, (std::vector<std::uint16_t>{0, 1502}));
+    EXPECT_EQ(parsed.server.listeners,
+              (std::vector<std::string>{"a", "b", "c", "d"}));
+    EXPECT_EQ(parsed.server.ports,
+              (std::vector<std::uint16_t>{0, 1502, 502, 0}));
+    // Host order; 127.0.0.1 unless given (D-293).
+    EXPECT_EQ(parsed.server.addresses,
+              (std::vector<std::uint32_t>{0x7F00'0001U, 0x7F00'0001U,
+                                          0xC000'020AU, 0xC000'020BU}));
+    EXPECT_EQ(parsed.server.framings,
+              (std::vector<Framing>{Framing::TCP, Framing::TCP, Framing::TCP,
+                                    Framing::RTU}));
     EXPECT_EQ(parsed.server.control_path, "/tmp/c");
     EXPECT_EQ(parsed.map_file, "m.txt");
 }
@@ -588,11 +601,115 @@ TEST(SimOptions, WhatIsNotAValidCommandLine) {
          {std::vector<std::string_view>{},
           std::vector<std::string_view>{"--listen", "a", "--listen", "a"},
           std::vector<std::string_view>{"--listen", "a:70000"},
+          std::vector<std::string_view>{"--listen", "a:192.0.2:502"},
+          std::vector<std::string_view>{"--listen", "a:192.0.2.256:502"},
+          std::vector<std::string_view>{"--listen", "a::502"},
+          std::vector<std::string_view>{"--listen", "a:192.0.2.10:"},
+          std::vector<std::string_view>{"--listen", "a:192.0.2.10:x"},
+          std::vector<std::string_view>{"--listen", "a:::1:502"},
+          std::vector<std::string_view>{"--listen-rtu", "a:host:502"},
           std::vector<std::string_view>{"--listen", "a b"},
           std::vector<std::string_view>{"--listen"},
           std::vector<std::string_view>{"--listen", "a", "--frobnicate"}}) {
         EXPECT_FALSE(parse_options(bad, why).has_value());
     }
+}
+
+// Every refusal of an option starts with the option and its value, the
+// older ones included; a missing value names the option, and an unknown
+// option is named.
+TEST(SimOptions, ARefusalNamesTheOptionAndItsValue) {
+    struct Refused {
+        std::vector<std::string_view> arguments;
+        std::string_view reason;
+    };
+    for (const Refused& bad : {
+             Refused{{"--listen", "a b"},
+                     "--listen a b: not a listener name: a b"},
+             Refused{{"--listen-rtu", "a b:502"},
+                     "--listen-rtu a b:502: not a listener name: a b"},
+             Refused{{"--pty", "a b"}, "--pty a b: not a listener name: a b"},
+             Refused{{"--listen", "a", "--listen", "a:502"},
+                     "--listen a:502: listener a given twice"},
+             Refused{{"--listen", "a", "--pty", "a"},
+                     "--pty a: listener a given twice"},
+             Refused{{"--listen"}, "--listen: no value after it"},
+             Refused{{"--listen", "a", "--listen-rtu"},
+                     "--listen-rtu: no value after it"},
+             Refused{{"--listen", "a", "--pty"}, "--pty: no value after it"},
+             Refused{{"--listen", "a", "--control"},
+                     "--control: no value after it"},
+             Refused{{"--listen", "a", "--map"}, "--map: no value after it"},
+             Refused{{"--listen", "a", "--frobnicate"},
+                     "unknown option: --frobnicate"},
+         }) {
+        std::string why;
+        EXPECT_FALSE(parse_options(bad.arguments, why).has_value())
+            << bad.reason;
+        EXPECT_EQ(why, bad.reason);
+    }
+}
+
+// A `--listen`-style option the parser must refuse, and the part of the
+// reason that says why.
+struct BadListen {
+    std::string_view option;
+    std::string_view value;
+    std::string_view reason;
+};
+
+// Expects `bad` to be refused with its reason, naming the value.
+void expect_refused(const BadListen& bad) {
+    std::string why;
+    const std::vector<std::string_view> arguments{bad.option, bad.value};
+    EXPECT_FALSE(parse_options(arguments, why).has_value()) << bad.value;
+    EXPECT_NE(why.find(bad.reason), std::string::npos)
+        << bad.value << ": " << why;
+    EXPECT_NE(why.find(bad.value), std::string::npos)
+        << bad.value << ": " << why;
+}
+
+// `--listen NAME:ADDRESS:PORT` is read one way only (D-293): NAME up to the
+// first colon, PORT after the last, IPv4 between; each malformed form is
+// refused with a reason that says what is wrong.
+TEST(SimOptions, AListenAddressIsParsedOneWayOnly) {
+    for (const BadListen& bad : {
+             // A missing port.
+             BadListen{"--listen",
+                       "a:192.0.2.10:", "no port after the address"},
+             BadListen{"--listen", "a:192.0.2.10", "an address needs a port"},
+             BadListen{"--listen", "a:", "not a port"},
+             // A bad address, or one that is not IPv4.
+             BadListen{"--listen", "a:192.0.2:502",
+                       "not an IPv4 address: 192.0.2"},
+             BadListen{"--listen", "a:192.0.2.256:502", "not an IPv4 address"},
+             BadListen{"--listen", "a::502", "not an IPv4 address"},
+             BadListen{"--listen", "a:::1:502", "not an IPv4 address: ::1"},
+             BadListen{"--listen-rtu", "a:host:502",
+                       "not an IPv4 address: host"},
+             // A port out of range, or not a number.
+             BadListen{"--listen", "a:192.0.2.10:65536",
+                       "not a port (0 to 65,535)"},
+             BadListen{"--listen", "a:192.0.2.10:-1", "not a port"},
+             BadListen{"--listen", "a:192.0.2.10:5x", "not a port"},
+             // An empty name.
+             BadListen{"--listen", ":192.0.2.10:502", "no listener name"},
+             BadListen{"--listen", ":502", "no listener name"},
+             // A NUL in the host, which would end the text inet_pton
+             // reads at 192.0.2.10.
+             BadListen{"--listen", std::string_view("a:192.0.2.10\0x:502", 18),
+                       "not an IPv4 address"},
+         }) {
+        expect_refused(bad);
+    }
+    // The edges that are taken.
+    std::string why;
+    const std::vector<std::string_view> edges{"--listen", "a:0.0.0.0:0",
+                                              "--listen", "b:192.0.2.11:65535"};
+    const std::optional<Options> taken = parse_options(edges, why);
+    ASSERT_TRUE(taken.has_value()) << why;
+    EXPECT_EQ(taken.value_or(Options{}).server.ports,
+              (std::vector<std::uint16_t>{0, 65535}));
 }
 
 }  // namespace
