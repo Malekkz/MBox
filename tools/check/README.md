@@ -252,8 +252,8 @@ The pipeline builds the whole tree with Clang through the presets
 python3 tools/check/clang_presets.py verify --presets CMakePresets.json
 ```
 
-It fails if there is no `clang-*` configure preset, or if one inherits
-other than exactly one preset of the project's own flags, has a key other
+It fails if there is no `clang-*` configure preset, or if `clang-<P>`
+inherits anything but exactly `<P>` (`clang-dev` inherits `dev`), has a key other
 than `name`, `displayName`, `description`, `inherits` and `cacheVariables`,
 sets a cache variable other than `CMAKE_C_COMPILER` and `CMAKE_CXX_COMPILER`,
 or names a compiler other than `clang++` (`clang`). Each needs a build

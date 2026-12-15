@@ -99,8 +99,63 @@ class Faults(unittest.TestCase):
     def test_a_clang_parent_fails(self):
         self.assertEqual(
             changed(lambda p: clang_dev(p).update(inherits="clang-release")),
-            ["configure preset clang-dev: inherits clang-release, which is "
-             "not a preset of the project's own flags"])
+            ["configure preset clang-dev: inherits clang-release, not dev"])
+
+    def test_a_lax_parent_fails(self):
+        # A hidden preset of dev's flags plus -w would silence Clang; only
+        # dev itself, which a GCC job also builds, may be the parent.
+        def lax(p):
+            p["configurePresets"].append(
+                {"name": "lax", "hidden": True, "inherits": "dev",
+                 "cacheVariables": {"CMAKE_CXX_FLAGS": "-w"}})
+            clang_dev(p).update(inherits="lax")
+        self.assertEqual(changed(lax), [
+            "configure preset clang-dev: inherits lax, not dev"])
+
+    def test_another_project_parent_fails(self):
+        for parent in ("base", "release"):
+            with self.subTest(parent=parent):
+                self.assertEqual(
+                    changed(lambda p: clang_dev(p).update(inherits=parent)),
+                    [f"configure preset clang-dev: inherits {parent}, "
+                     "not dev"])
+
+    def test_the_release_share_on_dev_fails(self):
+        self.assertEqual(
+            changed(lambda p: p["configurePresets"][4]
+                    .update(inherits="dev")),
+            ["configure preset clang-release: inherits dev, not release"])
+
+    def test_an_unknown_parent_fails(self):
+        def unknown(p):
+            p["configurePresets"].append(
+                {"name": "clang-perf", "inherits": "perf",
+                 "cacheVariables": {"CMAKE_CXX_COMPILER": "clang++"}})
+            p["buildPresets"].append(
+                {"name": "clang-perf", "configurePreset": "clang-perf"})
+        self.assertEqual(changed(unknown), [
+            "configure preset clang-perf: inherits perf, which is not a "
+            "configure preset"])
+
+    def test_cache_variables_not_an_object_fail(self):
+        self.assertEqual(
+            changed(lambda p: clang_dev(p).update(
+                cacheVariables=["CMAKE_CXX_COMPILER=clang++"])),
+            ["configure preset clang-dev: cacheVariables is not an object"])
+
+    def test_another_c_compiler_fails(self):
+        self.assertEqual(
+            changed(lambda p: clang_dev(p)["cacheVariables"]
+                    .update(CMAKE_C_COMPILER="gcc")),
+            ["configure preset clang-dev: CMAKE_C_COMPILER is 'gcc', "
+             "not 'clang'"])
+
+    def test_a_build_preset_that_inherits_fails(self):
+        self.assertEqual(
+            changed(lambda p: p["buildPresets"][1]
+                    .update(inherits="dev")),
+            ["build preset clang-dev: keys that narrow or change the "
+             "build: inherits"])
 
     def test_a_missing_build_preset_fails(self):
         self.assertEqual(

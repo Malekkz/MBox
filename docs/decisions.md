@@ -8361,7 +8361,7 @@ Decision: (a).
 - **Two presets that pick the compiler and nothing else:** `clang-dev` inherits `dev` and `clang-release` inherits `release`. Each sets only `CMAKE_CXX_COMPILER` to `clang++` (the project's only language is C++), with a build preset of the same name that builds every target. Every flag comes from the inherited preset and `ScadaCompileOptions.cmake`, as for GCC.
 - **The rule is checked, not only written:** `tools/check/clang_presets.py verify --presets CMakePresets.json` fails closed if:
   - there is no `clang-*` configure preset;
-  - one inherits other than exactly one preset of the project's own flags;
+  - `clang-<P>` inherits anything but exactly `<P>`, which must exist: `clang-dev` inherits `dev` and `clang-release` inherits `release`. A GCC job builds those parents, so a flag weakened there weakens GCC too, and no hidden preset in between (for example `dev` plus `-w`) can silence Clang (C++ review of PR 447);
   - one has a key other than `name`, `displayName`, `description`, `inherits` and `cacheVariables`, so no `environment` or toolchain;
   - its `cacheVariables` hold anything but `CMAKE_C_COMPILER` and `CMAKE_CXX_COMPILER`, or the compiler is not `clang++` (`clang`);
   - its build preset is missing, names another configure preset, or has any other key, such as `targets`;
@@ -8375,6 +8375,6 @@ Consequences:
 - A new `clang-*` preset must follow the same rule, or the check fails.
 
 Tests:
-- `scada-check-clang-presets-test`: 15 cases, one for each way of breaking the rule, the sound file, and `CMakePresets.json`.
+- `scada-check-clang-presets-test`: 22 cases, one for each way of breaking the rule (among them a hidden `lax` parent, another project preset as the parent, `clang-release` on `dev`, an unknown parent, `cacheVariables` that is not an object, a wrong C compiler and a build preset that inherits), the sound file, and `CMakePresets.json`.
 - A mutant, run by hand and reverted: a class with a private field that is never used builds with GCC `dev` and fails `clang-dev` with `-Wunused-private-field` under `-Werror`. The run is in the pull request.
 

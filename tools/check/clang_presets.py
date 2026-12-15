@@ -4,9 +4,11 @@ The pipeline builds the whole tree with Clang through the configure and
 build presets whose names start with `clang-`. Each must be the project's
 normal flags with Clang, not a new set of flags, so this check fails closed:
 - no configure preset named `clang-*` fails it;
-- a `clang-*` configure preset fails it unless it inherits exactly one
-  preset, which is not itself a `clang-*` preset, and has no key but
-  `name`, `displayName`, `description`, `inherits` and `cacheVariables`;
+- a `clang-<P>` configure preset fails it unless it inherits exactly one
+  preset, `<P>` itself (so `clang-dev` inherits `dev`: a preset that a GCC
+  job also builds, so that a flag weakened there weakens GCC too), which
+  exists, and has no key but `name`, `displayName`, `description`,
+  `inherits` and `cacheVariables`;
 - its `cacheVariables` may hold only CMAKE_C_COMPILER and
   CMAKE_CXX_COMPILER, and must set CMAKE_CXX_COMPILER to `clang++` (and
   CMAKE_C_COMPILER, if set, to `clang`);
@@ -47,9 +49,12 @@ def configure_faults(preset, names):
     if not isinstance(inherits, list) or len(inherits) != 1:
         found.append(f"configure preset {name}: must inherit exactly one "
                      "preset")
-    elif inherits[0].startswith(PREFIX) or inherits[0] not in names:
+    elif inherits[0] != name[len(PREFIX):]:
         found.append(f"configure preset {name}: inherits {inherits[0]}, "
-                     "which is not a preset of the project's own flags")
+                     f"not {name[len(PREFIX):]}")
+    elif inherits[0] not in names:
+        found.append(f"configure preset {name}: inherits {inherits[0]}, "
+                     "which is not a configure preset")
     variables = preset.get("cacheVariables", {})
     if not isinstance(variables, dict):
         found.append(f"configure preset {name}: cacheVariables is not an "

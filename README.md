@@ -176,7 +176,9 @@ job needs it. `events` must not be a required check, because it succeeds in
 a run that tests nothing. The checks meant to be required are these ten
 of the table: `build and test (x86-64)`, `build and test (ARM64)`,
 `release build and test (x86-64)`, `release build and test (ARM64)`,
-`perf`, `check`, `sanitizers`, `fuzz`, `model check` and `clang build`. The share jobs
+`perf`, `check`, `sanitizers`, `fuzz`, `model check` and `clang build`.
+Which checks main requires is the owner's setting in the repository; for
+`clang build` see decision D-295. The share jobs
 are not: their aggregate fails when any of them does not pass.
 
 `perf`, `check`, `sanitizers` and `clang build` run whatever their parts did, so that a failed,
