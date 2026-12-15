@@ -123,7 +123,8 @@ the version store (D-207, amending D-142):
 - A connection the change did not alter is kept across it (DI 9.2 step 8,
   D-226): same channel name, still enabled, the same reconnect row, and
   idle when its worker stopped (connected, no order sent and answered
-  after the stop asked, the last exchange's whole answer read: no read
+  after the stop began, which is at the drain of DI 9.2 step 1 (#379),
+  the last exchange's whole answer read: no read
   given up, no time-out). The new engine starts on it connected: its
   devices start again as after a connect, `sys.drv.<channel>.state` stays
   connected and `connects` and `refused_connects` do not move

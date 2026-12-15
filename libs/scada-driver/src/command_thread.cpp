@@ -251,21 +251,8 @@ void CommandThread::run() noexcept {
                              !draining_.load(std::memory_order_acquire) &&
                              adopt_reload();
         if (taking && draining_.load(std::memory_order_acquire)) {
-            // The stop's first part (DI 10; D-181): no request is taken
-            // from now on, the queued orders are answered ABORTED, and
-            // the outcomes of the orders the workers hold are answered as
-            // they come, until `stop`.
             taking = false;
-            clear(stop_fd_.get());
-            if (retiring_.load(std::memory_order_acquire)) {
-                abort_queued();
-                core_->clear_selections(clock_->monotonic_ns());
-            }
-            core_->stop_taking(clock_->monotonic_ns(), clock_->realtime_ns());
-            held_.store(core_->in_flight() + core_->held(),
-                        std::memory_order_release);
-            (void)scada_tag_notify(ctx_);
-            raise(drained_fd_.get());
+            drain();
         }
         if (taking && !holding && (!take_gate_ || take_gate_())) {
             take_requests();
@@ -287,6 +274,25 @@ namespace {
 // more than a queue holds, so that a broken queue cannot hold the drain.
 constexpr std::size_t ABORT_READS_MAX = std::size_t{1} << 20U;
 }  // namespace
+
+void CommandThread::drain() noexcept {
+    // The stop's first part (DI 10; D-181): no request is taken from now
+    // on, the queued orders are answered ABORTED, and the outcomes of the
+    // orders the workers hold are answered as they come, until `stop`.
+    clear(stop_fd_.get());
+    const bool retiring = retiring_.load(std::memory_order_acquire);
+    if (retiring) {
+        abort_queued();
+        core_->clear_selections(clock_->monotonic_ns());
+    }
+    core_->stop_taking(clock_->monotonic_ns(), clock_->realtime_ns());
+    held_.store(core_->in_flight() + core_->held(), std::memory_order_release);
+    (void)scada_tag_notify(ctx_);
+    if (drain_hold_ && retiring) {
+        drain_hold_();
+    }
+    raise(drained_fd_.get());
+}
 
 void CommandThread::abort_queued() noexcept {
     scada_write_request request{};

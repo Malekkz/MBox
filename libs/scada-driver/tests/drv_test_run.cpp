@@ -7,6 +7,7 @@
 // `--help` prints the usage. The logic is in drv_test_support.
 
 #include "drv_test_support.h"
+#include "scada/common/clock.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -182,6 +183,31 @@ void set_holds(scada::driver::test::DrvTestOptions& options) {
         options.settings.take_gate = [path = options.gate_takes] {
             std::error_code error;
             return !std::filesystem::exists(path, error);
+        };
+    }
+    if (!options.gate_stop.empty()) {
+        options.settings.stop_hold =
+            [path = options.gate_stop](std::int64_t deadline_ns) {
+                // The test's file, looked at each millisecond until it is gone
+                // or the stop's deadline comes (#379).
+                std::error_code error;
+                while (std::filesystem::exists(path, error) &&
+                       scada::monotonic_ns() < deadline_ns) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            };
+    }
+    if (!options.gate_drain.empty()) {
+        options.settings.drain_hold = [path = options.gate_drain] {
+            // The test's file, looked at each millisecond until it is gone,
+            // for at most 10 s (#379).
+            constexpr std::int64_t LIMIT_NS = 10'000'000'000;
+            const std::int64_t until = scada::monotonic_ns() + LIMIT_NS;
+            std::error_code error;
+            while (std::filesystem::exists(path, error) &&
+                   scada::monotonic_ns() < until) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         };
     }
     if (!options.gate_release.empty()) {

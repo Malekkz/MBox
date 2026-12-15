@@ -558,9 +558,13 @@ bool Worker::auto_allowed(std::uint32_t device, std::uint32_t output) noexcept {
 }
 
 void Worker::ended(const OrderEnd& end) noexcept {
-    if (end.sent && stopping()) {
+    if (end.sent &&
+        (stopping() || keep_at_stop_.load(std::memory_order_acquire))) {
         // An order outstanding at the stop, answered after it: its
-        // connection is not kept (D-226).
+        // connection is not kept (D-226). The stop begins at the drain
+        // (DI 9.2 step 1), before the worker is asked to stop: the main
+        // thread asks it to keep its connection before the drain, so an
+        // answer during the drain counts too (#379).
         sent_at_stop_ = true;
     }
     if (held_.end(*link_, end)) {

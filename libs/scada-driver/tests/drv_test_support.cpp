@@ -126,7 +126,8 @@ constexpr std::string_view USAGE =
     "           [--worker-log-queue N] [--refuse-log MS] [--process NAME]\n"
     "         ( --store DIR [--hold-load FIFO] [--hold-load-open FIFO]\n"
     "           [--hold-start FIFO]\n"
-    "           [--hold-written FIFO] [--gate-takes PATH]\n"
+    "           [--hold-written FIFO] [--gate-takes PATH] [--gate-stop PATH]\n"
+    "           [--gate-drain PATH]\n"
     "           [--unreadable-loads N] [--zone-dir DIR]\n"
     "           [--unwritable-shapes] [--not-run-rtu]\n"
     "           [--held-from REGISTER]\n"
@@ -187,7 +188,11 @@ constexpr std::string_view USAGE =
     "written, before any channel begins. --hold-written makes the start\n"
     "wait for one byte from its FIFO once the writer threads have started,\n"
     "before the wait for their writes of 9.1. --gate-takes makes the\n"
-    "command thread take no request while PATH exists. --unreadable-loads\n"
+    "command thread take no request while PATH exists. --gate-stop makes\n"
+    "a generation change wait, after the drain and before its workers stop,\n"
+    "while PATH exists, until the stop's deadline. --gate-drain makes a\n"
+    "generation change's drain wait, once what was queued is answered,\n"
+    "while PATH exists, for at most 10 s. --unreadable-loads\n"
     "makes the first N loads end as loads of files not readable now.\n"
     "--zone-dir loads the zone files from DIR instead of the build's.\n"
     "--unwritable-shapes\n"
@@ -388,7 +393,8 @@ public:
             !options_.hold_open_fifo.empty() ||
             !options_.hold_start_fifo.empty() ||
             !options_.hold_written_fifo.empty() ||
-            !options_.gate_takes.empty() || !options_.gate_offers.empty() ||
+            !options_.gate_takes.empty() || !options_.gate_stop.empty() ||
+            !options_.gate_drain.empty() || !options_.gate_offers.empty() ||
             !options_.gate_release.empty() || options_.unreadable_loads != 0 ||
             !options_.fault_loads.empty() || !options_.fault_starts.empty() ||
             options_.fault_starts_memory || options_.park_at_starts ||
@@ -405,7 +411,8 @@ public:
             *err_ << "scada-drv-test: --base-dir and a --channel are "
                      "required, --endpoint, --hold-load, --hold-load-open, "
                      "--hold-start, "
-                     "--hold-written, --gate-takes, --gate-offers, "
+                     "--hold-written, --gate-takes, --gate-stop, --gate-drain, "
+                     "--gate-offers, "
                      "--gate-release, "
                      "--unreadable-loads, --fault-loads, --fault-starts, "
                      "--fault-starts-memory, "
@@ -524,6 +531,27 @@ private:
         return std::nullopt;
     }
 
+    // The --gate-* options of the store mode, each a PATH that holds its
+    // step while it exists.
+    std::optional<bool> gate_option(std::string_view arg) {
+        std::string* path = nullptr;
+        if (arg == "--gate-release") {
+            path = &options_.gate_release;
+        } else if (arg == "--gate-offers") {
+            path = &options_.gate_offers;
+        } else if (arg == "--gate-stop") {
+            path = &options_.gate_stop;
+        } else if (arg == "--gate-drain") {
+            path = &options_.gate_drain;
+        } else if (arg == "--gate-takes") {
+            path = &options_.gate_takes;
+        } else {
+            return std::nullopt;
+        }
+        *path = next();
+        return !path->empty();
+    }
+
     std::optional<bool> store_option(std::string_view arg) {
         if (store_flag(arg)) {
             return true;
@@ -577,17 +605,8 @@ private:
             options_.settings.zone_dir = next();
             return !options_.settings.zone_dir.empty();
         }
-        if (arg == "--gate-release") {
-            options_.gate_release = next();
-            return !options_.gate_release.empty();
-        }
-        if (arg == "--gate-offers") {
-            options_.gate_offers = next();
-            return !options_.gate_offers.empty();
-        }
-        if (arg == "--gate-takes") {
-            options_.gate_takes = next();
-            return !options_.gate_takes.empty();
+        if (const std::optional<bool> taken = gate_option(arg)) {
+            return taken;
         }
         if (arg == "--fail-configure-allocation" ||
             arg == "--fail-plan-allocation") {

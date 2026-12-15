@@ -2901,6 +2901,63 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
+    // #379: the change began and the drain answered what was queued, while
+    // `stop_gate` holds the workers' stop; then the held write's answer and
+    // its result come, the gate goes, and the change ends.
+    ::testing::AssertionResult answered_during_drain(
+        Requester& requester, const fs::path& stop_gate) {
+        if (!logs(driver(), R"(MESSAGE_ID="driver-generation-retiring")")) {
+            return ::testing::AssertionFailure() << "no change";
+        }
+        if (const ::testing::AssertionResult aborted = two_aborted(requester);
+            !aborted) {
+            return aborted;
+        }
+        if (!sim().send_signal(SIGUSR1)) {
+            return ::testing::AssertionFailure() << sim().out();
+        }
+        if (const ::testing::AssertionResult done =
+                is(requester.result(0), SCADA_RESULT_OK, 0);
+            !done) {
+            return done;
+        }
+        fs::remove(stop_gate);
+        if (!logs(driver(), R"(MESSAGE_ID="driver-generation-changed")")) {
+            return ::testing::AssertionFailure() << "the change did not end";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // #379: the change began, and the drain, held by `drain_gate`, answered
+    // what was queued; the held write's answer comes while the main thread
+    // still waits for the drain, until that wait's bound passes
+    // (driver-commands-stop-late: the worker read the answer long before);
+    // then the gate goes and the change ends.
+    ::testing::AssertionResult answered_inside_the_drain(
+        Requester& requester, const fs::path& drain_gate) {
+        if (!logs(driver(), R"(MESSAGE_ID="driver-generation-retiring")")) {
+            return ::testing::AssertionFailure() << "no change";
+        }
+        if (const ::testing::AssertionResult aborted = two_aborted(requester);
+            !aborted) {
+            return aborted;
+        }
+        if (!sim().send_signal(SIGUSR1) ||
+            !logs(driver(), R"(MESSAGE_ID="driver-commands-stop-late")")) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        fs::remove(drain_gate);
+        if (const ::testing::AssertionResult done =
+                is(requester.result(0), SCADA_RESULT_OK, 0);
+            !done) {
+            return done;
+        }
+        if (!logs(driver(), R"(MESSAGE_ID="driver-generation-changed")")) {
+            return ::testing::AssertionFailure() << "the change did not end";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // The late test's records: one RETIRING, one late WARNING naming out1,
     // and DURATION_MS from the first RETIRING, past the limit.
     ::testing::AssertionResult late_once() {
@@ -3801,6 +3858,71 @@ TEST_F(GenerationChange, EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt) {
     fs::remove(gate);
     EXPECT_TRUE(nothing_answered_anew());
     EXPECT_TRUE(runs_anew_and_reopened());
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 1U) << sim().out();
+}
+
+// output_yaml() whose points are polled every 60 s: after the first poll,
+// nothing but the test's write is exchanged during a test, so no poll's
+// exchange is open when the workers stop (#379).
+std::string quiet_output_yaml() {
+    std::string yaml = output_yaml();
+    const std::string channel = "    channel: { name: c1, type: tcp }\n";
+    yaml.replace(yaml.find(channel), channel.size(),
+                 "    channel: { name: c1, type: tcp, poll_groups: { normal: "
+                 "{ period: 60s, priority: 2 } } }\n");
+    return yaml;
+}
+
+// #379, D-226: a write in flight when the change began, answered after the
+// drain (DI 9.2 steps 1 to 5) but before the workers were asked to stop
+// (step 6), ended after the stop began: its connection is not kept.
+// --gate-stop holds the workers' stop until the answer is in, which load
+// alone did once in about 400 runs; the 60 s poll keeps a poll's exchange
+// from closing the connection on its own.
+TEST_F(GenerationChange, AWriteAnsweredDuringTheDrainClosesItsConnection) {
+    const fs::path gate = temp_dir() / "gate";
+    const fs::path stop_gate = temp_dir() / "stop-gate";
+    std::ofstream(stop_gate).put('\n');
+    const std::unique_ptr<Requester> requester = run_first(
+        quiet_output_yaml(),
+        {"--gate-takes", gate.string(), "--gate-stop", stop_gate.string()},
+        {"--hold-writes", "1"});
+    if (requester == nullptr) {
+        FAIL() << "no requester or driver";
+    }
+    ASSERT_TRUE(three_requests(*requester, gate));
+    change_to(2, quiet_output_yaml(), {"cmd"});
+    // The drain answers what was queued; the workers are not asked to stop
+    // while the stop gate is there, and the held answer comes then.
+    ASSERT_TRUE(answered_during_drain(*requester, stop_gate));
+    fs::remove(gate);
+    EXPECT_TRUE(reopened());
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 1U) << sim().out();
+}
+
+// #379, D-226: the same write answered during the drain itself, while the
+// main thread waits in `begin_retire`: the workers were asked to keep
+// their connections before the drain began, so the answer counts and the
+// connection is not kept. --gate-drain holds the drain; the worker reads
+// the answer long before the main thread's wait for the drain gives up.
+TEST_F(GenerationChange, AWriteAnsweredInsideTheDrainClosesItsConnection) {
+    const fs::path gate = temp_dir() / "gate";
+    const fs::path drain_gate = temp_dir() / "drain-gate";
+    std::ofstream(drain_gate).put('\n');
+    const std::unique_ptr<Requester> requester = run_first(
+        quiet_output_yaml(),
+        {"--gate-takes", gate.string(), "--gate-drain", drain_gate.string()},
+        {"--hold-writes", "1"});
+    if (requester == nullptr) {
+        FAIL() << "no requester or driver";
+    }
+    ASSERT_TRUE(three_requests(*requester, gate));
+    change_to(2, quiet_output_yaml(), {"cmd"});
+    ASSERT_TRUE(answered_inside_the_drain(*requester, drain_gate));
+    fs::remove(gate);
+    EXPECT_TRUE(reopened());
     EXPECT_TRUE(stops_cleanly());
     EXPECT_EQ(writes(), 1U) << sim().out();
 }

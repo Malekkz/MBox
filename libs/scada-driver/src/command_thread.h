@@ -151,6 +151,13 @@ public:
     void set_take_gate(std::function<bool()> gate) {
         take_gate_ = std::move(gate);
     }
+    // Main thread, before `start`: called on the thread at a generation
+    // change's drain once what was queued is answered and notified, before
+    // the drain is reported done; it must return in bounded time. Empty:
+    // none. For tests only (DriverSettings::drain_hold, #379).
+    void set_drain_hold(std::function<void()> hold) {
+        drain_hold_ = std::move(hold);
+    }
     // For tests only, before `start`: the thread's tag reads, its posts and
     // its requests go to these instead of the tag library and the queues,
     // so that a unit test drives a started thread. Each is used on the
@@ -283,6 +290,8 @@ public:
 private:
     bool begin_drain(bool retiring) noexcept;
     // At a generation change: every `cmd` queue read until RETIRING.
+    // The stop's first part, once `begin_drain` asked for it.
+    void drain() noexcept;
     void abort_queued() noexcept;
     void run() noexcept;
     // Takes what each `cmd` queue holds now, at most its record count a
@@ -346,6 +355,7 @@ private:
     // The drain is a generation change's (`begin_retire`).
     std::atomic<bool> retiring_{false};
     std::function<bool()> take_gate_;
+    std::function<void()> drain_hold_;
     TestPorts test_ports_;
     std::atomic<bool> stopping_{false};
     std::atomic<std::size_t> held_{0};

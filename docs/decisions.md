@@ -5931,6 +5931,21 @@ Consequences:
 - A commit that changes only devices, points, outputs or another channel no longer costs a device its session, and no longer shows COMM_FAIL for a moment.
 - If the new configuration is refused, or the driver waits, a kept channel's state tag keeps the value CONNECTED, marked BAD NOT_INIT by the 9.1 walk. NOT_INIT says the value is no state.
 
+Amendment (#379, 2026-12-15, the lead's ruling on #379): the stop of the rule "no order it sent ended after the stop was asked" is the start of the stop, the drain (DI 9.2 step 1), not the later moment the worker is asked to stop (step 6).
+- **The fault.** The main thread asked the workers to keep their connections, and to stop, only after the command thread had drained. `Worker::ended` counted an order only when `stopping()` was already true. A write in flight when the change began, whose answer came between the drain and the workers' stop, was not counted. Its connection was kept, against this decision. Under a parallel build beside the test, `GenerationChange.EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt` failed this way once in about 400 tsan runs (`reopened: driver-connection-kept`). The kept connection was not unsafe as bytes go, since the answer had been read whole, but the rule says it is closed.
+- **The fix.** `change_generation` asks each worker to keep its connection before `begin_retire`, and `Worker::ended` counts an order that ends once that is asked (`stopping()` or `keep_at_stop_`).
+  - This is the only path that keeps connections: a generation change, the enable fallback and the memory fallback all run through it.
+  - The plain stop (`begin_stop`, at the process's end or a stall) never asks to keep, so it is unchanged.
+  - A worker serves one generation (`writers_` is built anew at each start), so `keep_at_stop_` cannot reach the next generation's worker.
+  - A poll answered during the drain now counts too, so its connection is closed as well. On a busy channel a generation change reopens the connection a little more often than before. That is the safe direction: the old rule kept only connections idle at the stop, and this one keeps fewer (systems review of PR 454).
+- **The test.** `GenerationChange.AWriteAnsweredDuringTheDrainClosesItsConnection` uses `scada-drv-test --gate-stop PATH` (`DriverSettings::stop_hold`, tests only). The flag holds the change after the drain and before the workers stop, until PATH is gone or the stop's deadline. The test answers the held write in that gap, then lets the stop go on, and wants a second accept and no `driver-connection-kept`. Its points poll every 60 s, so no poll's exchange is open at the stop. Without the fix it fails 20 runs out of 20; with it, it passes 20 out of 20.
+- **The test of the order** (C++ review of PR 454). The first test pins the count in `Worker::ended`, not where the request to keep is made. `GenerationChange.AWriteAnsweredInsideTheDrainClosesItsConnection` uses `scada-drv-test --gate-drain PATH` (`DriverSettings::drain_hold`, tests only). The flag holds the command thread's drain once what was queued is answered, before the drain is reported done, for at most 10 s.
+  1. The test answers the held write while the main thread still waits in `begin_retire`.
+  2. It waits for that wait's 1 s bound to pass (`driver-commands-stop-late`). By then the worker has read the answer long before.
+  3. It lets the drain finish and wants the connection closed.
+
+  With the request to keep moved back after `begin_retire` (the mutant), it fails 10 runs out of 10 with `driver-connection-kept`, while the first test passes. With the fix it passes 30 out of 30.
+
 ## D-227: scada-tagd follows the version store: the reload report, the first `active`, and `refused.json`
 
 Date: 2026-12-07
