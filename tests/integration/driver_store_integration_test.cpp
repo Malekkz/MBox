@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <ios>
 #include <iostream>
 #include <map>
@@ -37,6 +38,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -326,28 +328,48 @@ public:
 
     [[nodiscard]] std::string path() const { return path_.string(); }
 
-    // Lets one load go on: opens the write end, which waits until a load
-    // opened the read end, writes one byte and closes it, so that a write
-    // never meets a reader that has gone.
+    // Lets one load go on: waits, within WAIT_LIMIT, until a load opened
+    // the read end, writes one byte and closes it, so that a write never
+    // meets a reader that has gone. False if no load came within the limit.
     [[nodiscard]] bool release() const {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-        const int writer = ::open(path_.c_str(), O_WRONLY | O_CLOEXEC);
-        if (writer < 0) {
-            return false;
-        }
-        const char byte = 1;
-        const bool written = ::write(writer, &byte, 1) == 1;
-        (void)::close(writer);
-        return written;
+        const int writer = wait_held();
+        return writer >= 0 && let_go(writer);
     }
 
-    // Waits until a load is held here (the write end's open waits for the
-    // load to open the read end), so that a test acts while it is; the
-    // load goes on once `let_go` writes to the descriptor returned. -1 if
-    // the open failed.
+    // Waits, within WAIT_LIMIT, until a load is held here (the write end's
+    // open waits for the load to open the read end), so that a test acts
+    // while it is; the load goes on once `let_go` writes to the descriptor
+    // returned. -1 if no load came within the limit or the open failed.
     [[nodiscard]] int wait_held() const {
+        std::promise<int> opened;
+        std::future<int> writer = opened.get_future();
+        std::thread opener([this, &opened] {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+            opened.set_value(::open(path_.c_str(), O_WRONLY | O_CLOEXEC));
+        });
+        if (writer.wait_for(WAIT_LIMIT) == std::future_status::ready) {
+            opener.join();
+            return writer.get();
+        }
+        // No load came: a reader of the test's own ends the open's wait,
+        // and the test fails rather than hangs.
+        ADD_FAILURE() << "no load was held at " << path_ << " within "
+                      << std::chrono::duration_cast<std::chrono::seconds>(
+                             WAIT_LIMIT)
+                             .count()
+                      << " s";
+        constexpr int READER_FLAGS = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-        return ::open(path_.c_str(), O_WRONLY | O_CLOEXEC);
+        const int reader = ::open(path_.c_str(), READER_FLAGS);
+        opener.join();
+        const int late = writer.get();
+        if (late >= 0) {
+            (void)::close(late);
+        }
+        if (reader >= 0) {
+            (void)::close(reader);
+        }
+        return -1;
     }
 
     // Lets the load `wait_held` saw go on, and closes `writer`.
