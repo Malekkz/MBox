@@ -233,13 +233,14 @@ public:
     Lexer(std::string_view text, ExpressionKind kind)
         : text_(text), kind_(kind) {}
 
-    // The next token, or nothing with `error` set.
-    std::optional<Lexeme> next(ExpressionError& error) {
-        std::optional<Lexeme> lexeme = scan(error);
-        if (lexeme) {
-            lexeme->end = static_cast<std::uint32_t>(pos_);
+    // Reads the next token into `lexeme`, in place (#253); false with
+    // `error` set, `lexeme` then unspecified.
+    bool next(Lexeme& lexeme, ExpressionError& error) {
+        if (!scan(lexeme, error)) {
+            return false;
         }
-        return lexeme;
+        lexeme.end = static_cast<std::uint32_t>(pos_);
+        return true;
     }
 
     // True if the next character after spaces and line ends is `chr`.
@@ -254,7 +255,7 @@ public:
     }
 
 private:
-    std::optional<Lexeme> scan(ExpressionError& error) {
+    bool scan(Lexeme& lexeme, ExpressionError& error) {
         // Spaces and line ends separate tokens (5.6); a tab is not one.
         while (pos_ < text_.size() &&
                (text_[pos_] == ' ' || text_[pos_] == '\n' ||
@@ -264,12 +265,12 @@ private:
         if (pos_ < text_.size() && text_[pos_] == '\t') {
             fail(error, CF_SYNTAX, pos_,
                  "a tab is not allowed in an expression; use spaces");
-            return std::nullopt;
+            return false;
         }
-        Lexeme lexeme;
+        lexeme = Lexeme{};
         lexeme.column = static_cast<std::uint32_t>(pos_ + 1);
         if (pos_ >= text_.size()) {
-            return lexeme;
+            return true;
         }
         const char chr = text_[pos_];
         if (is_digit(chr)) {
@@ -315,7 +316,7 @@ private:
         return true;
     }
 
-    std::optional<Lexeme> number(Lexeme& lexeme, ExpressionError& error) {
+    bool number(Lexeme& lexeme, ExpressionError& error) {
         const bool hex_c =
             text_[pos_] == '0' && (peek(1) == 'x' || peek(1) == 'X');
         if (hex_c || text_.substr(pos_).starts_with("16#")) {
@@ -348,7 +349,7 @@ private:
             }
         }
         if (!check_abut(error, start)) {
-            return std::nullopt;
+            return false;
         }
         lexeme.text = text_.substr(start, pos_ - start);
         return real ? real_value(lexeme, start, error)
@@ -356,8 +357,7 @@ private:
     }
 
     // `0x...` or `16#...`.
-    std::optional<Lexeme> hex_number(Lexeme& lexeme, ExpressionError& error,
-                                     bool c_form) {
+    bool hex_number(Lexeme& lexeme, ExpressionError& error, bool c_form) {
         const std::size_t start = pos_;
         pos_ += c_form ? 2 : 3;
         const std::size_t digits = pos_;
@@ -376,42 +376,41 @@ private:
         }
         if (pos_ == digits) {
             fail(error, CF_SYNTAX, pos_, "a hexadecimal digit is missing");
-            return std::nullopt;
+            return false;
         }
         if (!check_abut(error, start)) {
-            return std::nullopt;
+            return false;
         }
         lexeme.text = text_.substr(start, pos_ - start);
         if (too_big) {
             fail(error, CF_LITERAL_RANGE, start,
                  "literal " + quote_text(lexeme.text) + " is out of range");
-            return std::nullopt;
+            return false;
         }
         lexeme.token = Token::INTEGER;
         lexeme.integer = static_cast<std::int64_t>(value);
-        return lexeme;
+        return true;
     }
 
-    static std::optional<Lexeme> integer_value(Lexeme& lexeme,
-                                               std::size_t start,
-                                               ExpressionError& error) {
+    static bool integer_value(Lexeme& lexeme, std::size_t start,
+                              ExpressionError& error) {
         std::uint64_t value = 0;
         for (const char digit : lexeme.text) {
             const auto part = static_cast<std::uint64_t>(digit - '0');
             if (value > (INT_MAX_MAGNITUDE - part) / BASE_TEN) {
                 fail(error, CF_LITERAL_RANGE, start,
                      "literal " + quote_text(lexeme.text) + " is out of range");
-                return std::nullopt;
+                return false;
             }
             value = (value * BASE_TEN) + part;
         }
         lexeme.token = Token::INTEGER;
         lexeme.integer = static_cast<std::int64_t>(value);
-        return lexeme;
+        return true;
     }
 
-    static std::optional<Lexeme> real_value(Lexeme& lexeme, std::size_t start,
-                                            ExpressionError& error) {
+    static bool real_value(Lexeme& lexeme, std::size_t start,
+                           ExpressionError& error) {
         double value = 0.0;
         const auto [end, code] = std::from_chars(
             lexeme.text.data(), lexeme.text.data() + lexeme.text.size(), value);
@@ -422,15 +421,15 @@ private:
             (value == 0.0 && nonzero_digit)) {
             fail(error, CF_LITERAL_RANGE, start,
                  "literal " + quote_text(lexeme.text) + " is out of range");
-            return std::nullopt;
+            return false;
         }
         static_cast<void>(end);
         lexeme.token = Token::REAL;
         lexeme.real = value;
-        return lexeme;
+        return true;
     }
 
-    std::optional<Lexeme> time(Lexeme& lexeme, ExpressionError& error) {
+    bool time(Lexeme& lexeme, ExpressionError& error) {
         constexpr std::uint64_t SECOND = 1000;
         constexpr std::uint64_t MINUTE = 60 * SECOND;
         constexpr std::uint64_t HOUR = 60 * MINUTE;
@@ -447,7 +446,7 @@ private:
         }
         if (pos_ == digits) {
             fail(error, CF_SYNTAX, pos_, "a time needs a number");
-            return std::nullopt;
+            return false;
         }
         const std::string_view number = text_.substr(digits, pos_ - digits);
         std::uint64_t unit = 0;
@@ -474,10 +473,10 @@ private:
         } else {
             fail(error, CF_SYNTAX, pos_,
                  "a time needs a unit ms, s, m, h or d in lower case");
-            return std::nullopt;
+            return false;
         }
         if (!check_abut(error, start)) {
-            return std::nullopt;
+            return false;
         }
         lexeme.text = text_.substr(start, pos_ - start);
         std::uint64_t value = 0;
@@ -486,21 +485,21 @@ private:
             if (value > (INT_MAX_MAGNITUDE - part) / BASE_TEN) {
                 fail(error, CF_LITERAL_RANGE, start,
                      "literal " + quote_text(lexeme.text) + " is out of range");
-                return std::nullopt;
+                return false;
             }
             value = (value * BASE_TEN) + part;
         }
         if (value > INT_MAX_MAGNITUDE / unit) {
             fail(error, CF_LITERAL_RANGE, start,
                  "literal " + quote_text(lexeme.text) + " is out of range");
-            return std::nullopt;
+            return false;
         }
         lexeme.token = Token::TIME;
         lexeme.integer = static_cast<std::int64_t>(value * unit);
-        return lexeme;
+        return true;
     }
 
-    Lexeme name(Lexeme& lexeme) {
+    bool name(Lexeme& lexeme) {
         const std::size_t start = pos_;
         bool single = true;
         while (true) {
@@ -519,15 +518,15 @@ private:
         lexeme.text = text_.substr(start, pos_ - start);
         lexeme.single_segment = single;
         lexeme.word = single ? word_of(lexeme.text) : Word::NONE;
-        return lexeme;
+        return true;
     }
 
-    std::optional<Lexeme> string(Lexeme& lexeme, ExpressionError& error) {
+    bool string(Lexeme& lexeme, ExpressionError& error) {
         const std::size_t start = pos_;
         if (kind_ == ExpressionKind::RUN_TIME) {
             fail(error, CF_SYNTAX, start,
                  "a string is allowed in configuration expressions only");
-            return std::nullopt;
+            return false;
         }
         ++pos_;
         std::string& value = string_value_;
@@ -535,7 +534,7 @@ private:
         while (true) {
             if (pos_ >= text_.size()) {
                 fail(error, CF_SYNTAX, start, "a string is not closed");
-                return std::nullopt;
+                return false;
             }
             if (text_[pos_] == '\'') {
                 if (peek(1) == '\'') {
@@ -550,41 +549,40 @@ private:
             ++pos_;
         }
         if (!check_abut(error, start)) {
-            return std::nullopt;
+            return false;
         }
         lexeme.token = Token::STRING;
         lexeme.text = value;
-        return lexeme;
+        return true;
     }
 
-    std::optional<Lexeme> pattern(Lexeme& lexeme, ExpressionError& error) {
+    bool pattern(Lexeme& lexeme, ExpressionError& error) {
         const std::size_t start = pos_;
         const std::size_t close = text_.find('"', pos_ + 1);
         if (close == std::string_view::npos) {
             fail(error, CF_SYNTAX, start, "a pattern string is not closed");
-            return std::nullopt;
+            return false;
         }
         lexeme.token = Token::PATTERN;
         lexeme.text = text_.substr(pos_ + 1, close - pos_ - 1);
         pos_ = close + 1;
-        return lexeme;
+        return true;
     }
 
-    std::optional<Lexeme> operator_token(Lexeme& lexeme,
-                                         ExpressionError& error) {
+    bool operator_token(Lexeme& lexeme, ExpressionError& error) {
         // The longest operator first: `**` before `*`, `<>` and `<=`
         // before `<`, `>=` before `>`; a lone `.` is none.
         const std::pair<Oper, std::size_t> found = operator_at();
         if (found.first == Oper::NONE) {
             fail(error, CF_SYNTAX, pos_,
                  "unexpected character " + shown_character() + hint());
-            return std::nullopt;
+            return false;
         }
         lexeme.token = Token::OPERATOR;
         lexeme.oper = found.first;
         lexeme.text = text_.substr(pos_, found.second);
         pos_ += found.second;
-        return lexeme;
+        return true;
     }
 
     // The operator at `pos_` and its length in bytes, or NONE.
@@ -694,8 +692,16 @@ private:
 
 class Parser {
 public:
+    // Every node takes at least one token of its own (its operator, its
+    // literal, its name, `IN` or `..`) and every token at least one byte,
+    // so the nodes never outgrow the text's length: reserved once, the node
+    // vector does not move while it grows (#253, D-296). At most
+    // MAX_EXPRESSION_BYTES nodes, for the parse only: `run` gives back what
+    // is unused.
     Parser(std::string_view text, ExpressionKind kind, ExpressionError& error)
-        : lexer_(text, kind), kind_(kind), error_(&error) {}
+        : lexer_(text, kind), kind_(kind), error_(&error) {
+        expression_.nodes.reserve(text.size());
+    }
 
     std::optional<Expression> run() {
         if (!advance()) {
@@ -715,18 +721,13 @@ public:
             return std::nullopt;
         }
         expression_.root = *root;
+        // The tree a caller keeps holds its nodes and no more.
+        expression_.nodes.shrink_to_fit();
         return std::move(expression_);
     }
 
 private:
-    bool advance() {
-        std::optional<Lexeme> next = lexer_.next(*error_);
-        if (!next) {
-            return false;
-        }
-        current_ = std::move(*next);
-        return true;
-    }
+    bool advance() { return lexer_.next(current_, *error_); }
 
     std::nullopt_t fail(std::uint32_t column, std::string message,
                         std::uint16_t code = CF_SYNTAX) {
