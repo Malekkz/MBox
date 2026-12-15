@@ -22,7 +22,9 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -782,9 +784,59 @@ TEST_F(Host, AProcessOnAGenerationOfAnotherLayoutVersionIsReported) {
     ASSERT_EQ(again.foreign_attached.size(), 1U);
     EXPECT_FALSE(again.foreign_attached[0].first_seen);
 
-    // Gone: no longer reported, and reported as first seen if it comes
-    // back.
+    // A second process keeps gen-1 from being removed while io is away.
+    touch(generation_dir(1) / "proc.other");
+    const Fd other = open_directory(generation_dir(1));
+    ASSERT_TRUE(other.valid());
+    const Fd other_lock = scada::tag::open_at(
+        other.get(), "proc.other", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    ASSERT_TRUE(other_lock.valid());
+    ASSERT_EQ(::flock(other_lock.get(), LOCK_EX | LOCK_NB), 0);
+
+    // io gone: no longer reported; the other process is, as first seen.
     peer = OwnProcRegion();
+    const CheckReport away = host->check(scada::monotonic_ns());
+    ASSERT_EQ(away.foreign_attached.size(), 1U);
+    EXPECT_EQ(away.foreign_attached[0].process, "other");
+    EXPECT_TRUE(away.foreign_attached[0].first_seen);
+
+    // io back: first seen again, so that it is logged again.
+    peer = attach_io(1);
+    ASSERT_TRUE(peer.valid());
+    const CheckReport back = host->check(scada::monotonic_ns());
+    ASSERT_EQ(back.foreign_attached.size(), 2U);
+    EXPECT_EQ(back.foreign_attached[0].process, "io");
+    EXPECT_TRUE(back.foreign_attached[0].first_seen);
+    EXPECT_FALSE(back.foreign_attached[1].first_seen);
+}
+
+// A symbolic link is never followed, neither as a generation directory nor
+// as its `header`: only scada-tagd creates entries in the base directory,
+// so a link there is damage, not a generation.
+TEST_F(Host, ASymlinkedGenerationOrHeaderIsNotFollowed) {
+    OwnProcRegion peer;
+    {
+        const std::unique_ptr<GenerationHost> first = started();
+        ASSERT_NE(first, nullptr);
+        peer = attach_io(1);
+        ASSERT_TRUE(peer.valid());
+    }
+    set_layout_version(1, 1);
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    ASSERT_EQ(host->check(scada::monotonic_ns()).foreign_attached.size(), 1U);
+
+    // gen-1 moved aside and reached only through a link named gen-7.
+    std::filesystem::rename(base() / "gen-1", base() / "aside");
+    std::filesystem::create_directory_symlink("aside", base() / "gen-7");
+    EXPECT_TRUE(host->check(scada::monotonic_ns()).foreign_attached.empty());
+
+    // A real generation directory whose `header` is a link to that header.
+    std::filesystem::remove(base() / "gen-7");
+    std::filesystem::rename(base() / "aside", base() / "gen-1");
+    std::filesystem::rename(base() / "gen-1" / "header",
+                            base() / "gen-1" / "header.real");
+    std::filesystem::create_symlink("header.real", base() / "gen-1" / "header");
     EXPECT_TRUE(host->check(scada::monotonic_ns()).foreign_attached.empty());
 }
 

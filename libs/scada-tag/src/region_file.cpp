@@ -641,7 +641,9 @@ std::optional<std::uint32_t> header_layout_version(
     // The two fields this reads are the ones decision D-300 relies on in a
     // header of another layout version: a change here is a change of it.
     static_assert(MAGIC_OFFSET == 0 && VERSION_OFFSET == sizeof(std::uint64_t));
-    const Fd file = open_at(dir_fd, std::string(HEADER_REGION_NAME),
+    static_assert(HEADER_REGION_NAME == "header");
+    // O_NOFOLLOW: a symbolic link under the name is not followed.
+    const Fd file = open_at(dir_fd, "header",
                             O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     struct stat info {};
     if (!file.valid() || ::fstat(file.get(), &info) != 0 ||
