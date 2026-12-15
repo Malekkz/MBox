@@ -169,10 +169,12 @@ std::optional<scada_write_result> operate_selected(Requester& requester,
 }
 
 // `result` is TIMEOUT NO_RESPONSE, and the driver logged the echo mismatch
-// of a write of LEVEL to holding register 2 echoed as register 3, and
-// closed the connection for a broken answer.
+// of a write of LEVEL to holding register 2 echoed as register 3, and,
+// unless `on_a_line`, closed the connection for a broken answer: a line has
+// none to close, it keeps its quiet time (DI 7.2).
 ::testing::AssertionResult no_response_and_logged(
-    const std::optional<scada_write_result>& result, ChildProcess& driver) {
+    const std::optional<scada_write_result>& result, ChildProcess& driver,
+    bool on_a_line = false) {
     if (const ::testing::AssertionResult timed_out = no_response(result);
         !timed_out) {
         return timed_out;
@@ -183,6 +185,12 @@ std::optional<scada_write_result> operate_selected(Requester& requester,
                     R"(ECHO="address 3 value 77 quantity 1" COUNT="1")");
         !logged) {
         return logged;
+    }
+    if (on_a_line) {
+        if (has(driver.err(), R"(MESSAGE_ID="driver-connection-closed")")) {
+            return ::testing::AssertionFailure() << driver.err();
+        }
+        return ::testing::AssertionSuccess();
     }
     return logs(driver, R"(MESSAGE_ID="driver-connection-closed" )"
                         R"(CHANNEL="c1" REASON="broken answer")");
@@ -440,6 +448,53 @@ TEST_F(ModbusProcess, AGenerationChangeOfTwoChannelsRunsTheNewGeneration) {
     observe();
     EXPECT_TRUE(both_read_under(CONFIG_ID_2_TAG)) << driver->err();
     EXPECT_TRUE(stops_cleanly(*driver));
+}
+
+// --- The echo check in RTU framing (#106, r-4) -----------------------------
+
+// The write echo test of ModbusProcess in the fixture's framing: the
+// simulator applies the write and echoes another address; the OPERATE is
+// TIMEOUT NO_RESPONSE, the mismatch logged, and the write never sent again.
+// RTU's echo check is what keeps a late answer of an abandoned write from
+// being taken for another's (annex A, D-285).
+class ModbusRtuOverTcpProcess : public ModbusProcess {
+protected:
+    ModbusRtuOverTcpProcess() { use_rtu_over_tcp(); }
+
+    void write_echo_of_another_address() {
+        std::unique_ptr<Requester> requester = prepare_held_tree();
+        ASSERT_NE(requester, nullptr);
+        std::optional<ChildProcess> driver =
+            start_driver({"--store", store().string()});
+        if (!driver.has_value()) {
+            FAIL() << "no driver";
+        }
+        observe();
+        EXPECT_TRUE(reads_the_simulator());
+        ASSERT_EQ(sim("fault gw 1 echo_address function 6"), "ok");
+        EXPECT_TRUE(no_response_and_logged(
+            operate_selected(*requester, requester->handle("d1.level"), LEVEL),
+            *driver, channel_type() == "rtu"));
+        EXPECT_TRUE(stops_cleanly(*driver));
+        EXPECT_TRUE(wrote_once(sim_out(), sim("writes gw 1 holding 2")));
+    }
+};
+
+// Over `rtu_over_tcp`: the broken answer closes the connection, as on
+// `tcp`.
+TEST_F(ModbusRtuOverTcpProcess,
+       AWriteEchoOfAnotherAddressIsNoResponseAndLogged) {
+    write_echo_of_another_address();
+}
+
+class ModbusRtuProcess : public ModbusRtuOverTcpProcess {
+protected:
+    ModbusRtuProcess() { use_rtu(); }
+};
+
+// On a line: nothing is closed; the line keeps its quiet time.
+TEST_F(ModbusRtuProcess, AWriteEchoOfAnotherAddressIsNoResponseAndLogged) {
+    write_echo_of_another_address();
 }
 
 }  // namespace

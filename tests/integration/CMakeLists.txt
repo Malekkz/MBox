@@ -430,7 +430,8 @@ scada_add_test(scada-drv-modbus-process-integration-test KIND integration
     ModbusCommands OfFiveAndTwenty/ModbusGateway ModbusRtuOverTcp
     ModbusRtuOverTcpWrites ModbusRtuOverTcpCommands ModbusRtu ModbusRtuWrites
     ModbusRtuCommands ModbusRtuPortVanish Rates/ModbusRtuLine
-    ModbusRtuLateAnswer)
+    ModbusRtuLateAnswer OfFiveAndTwenty/ModbusRtuOverTcpGateway
+    OfFiveAndTwenty/ModbusRtuGateway ModbusRtuOverTcpProcess ModbusRtuProcess)
 add_dependencies(scada-drv-modbus-process-integration-test
   scada-tagd scada-drv-modbus scada-modbus-sim)
 # A port that vanishes during a write (#106, r-3c): the simulator hangs up

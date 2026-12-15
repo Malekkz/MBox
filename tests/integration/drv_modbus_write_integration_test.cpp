@@ -249,6 +249,13 @@ int write_connection(const std::string& out, int unit) {
 
 class ModbusWrites : public ModbusProcess {
 protected:
+    // The bodies of the tests that also run in RTU framing (#106, r-4);
+    // the `tcp` tests of the same names call them.
+    void a_connection_lost_during_a_write_is_no_response_and_not_resent();
+    void order_queued_across_a_reconnect();
+    void order_queued_with_no_reconnect();
+    void gateways_answer_to_a_write();
+
     // The tree two_outputs() with `device_keys`, and `more`'s keys of
     // d1.level and out1, active against the
     // simulator (unit 2's register 1 UNIT_2_VALUE), out1 to out4 MANUAL,
@@ -506,7 +513,8 @@ TEST_F(ModbusWrites, AWriteThatTimesOutIsResetAnsweredNoResponseAndNotResent) {
 // Test 25 (7.3, 8.8): the simulator closes the connection when d1's write
 // arrives. The DIRECT is TIMEOUT NO_RESPONSE, the driver reconnects and
 // reads d1 again, and nothing is sent again after the reconnect.
-TEST_F(ModbusWrites, AConnectionLostDuringAWriteIsNoResponseAndNotResent) {
+void ModbusWrites::
+    a_connection_lost_during_a_write_is_no_response_and_not_resent() {
     ASSERT_TRUE(start_writing({}));
     ASSERT_EQ(sim("fault gw 1 close function 6"), "ok");
     EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
@@ -517,12 +525,17 @@ TEST_F(ModbusWrites, AConnectionLostDuringAWriteIsNoResponseAndNotResent) {
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }
 
+TEST_F(ModbusWrites, AConnectionLostDuringAWriteIsNoResponseAndNotResent) {
+    a_connection_lost_during_a_write_is_no_response_and_not_resent();
+}
+
 // Test 41 (7.3): d1's write times out while d2's order waits behind it in
 // the worker's inbox (the worker's blocking wait carries the timed-out
 // write through its close before it takes another order). After the reset and
 // the reconnect, d2's order is written exactly once and answered OK; d1's is
 // not sent again.
-TEST_F(ModbusWrites, AnOrderQueuedAcrossAReconnectIsWrittenOnceAfterIt) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusWrites::order_queued_across_a_reconnect() {
     ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
     ASSERT_EQ(sim("fault gw 1 silent function 6"), "ok");
     // d2's order is posted once d1's write is on the wire, so that it
@@ -546,11 +559,16 @@ TEST_F(ModbusWrites, AnOrderQueuedAcrossAReconnectIsWrittenOnceAfterIt) {
     EXPECT_EQ(sim("writes gw 2 holding 2"), "writes 1");
 }
 
+TEST_F(ModbusWrites, AnOrderQueuedAcrossAReconnectIsWrittenOnceAfterIt) {
+    order_queued_across_a_reconnect();
+}
+
 // Test 41's other end (7.3, 8.8): d1's write times out with d2's order
 // queued behind it, and the simulator refuses every new connection. d2's
 // order is answered REJECTED COMM_FAIL by its expiry (2 s) with nothing
 // sent; only d1's write reached the simulator.
-TEST_F(ModbusWrites, AnOrderQueuedWhileNoReconnectComesIsCommFail) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusWrites::order_queued_with_no_reconnect() {
     constexpr std::int32_t COMM_FAIL = 25;
     constexpr std::chrono::seconds QUEUED_LIFETIME{2};
     ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
@@ -574,10 +592,15 @@ TEST_F(ModbusWrites, AnOrderQueuedWhileNoReconnectComesIsCommFail) {
     EXPECT_EQ(sim("writes gw 2 holding 2"), "writes 0");
 }
 
+TEST_F(ModbusWrites, AnOrderQueuedWhileNoReconnectComesIsCommFail) {
+    order_queued_with_no_reconnect();
+}
+
 // Test 46 (8.8, R-19; annex A): a gateway's exception 0B (target silent)
 // to d1's write is TIMEOUT NO_RESPONSE, sent once, the connection kept;
 // its 0A (no path) is REJECTED COMM_FAIL, sent once.
-TEST_F(ModbusWrites, AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusWrites::gateways_answer_to_a_write() {
     constexpr std::int32_t COMM_FAIL = 25;
     constexpr std::int32_t UNREACHABLE = 0x0A;
     constexpr std::int32_t TARGET_SILENT = 0x0B;
@@ -599,6 +622,10 @@ TEST_F(ModbusWrites, AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection) {
     EXPECT_FALSE(read_again_on_a_second_connection(before_the_stop, 1));
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 2U) << sim_out();
+}
+
+TEST_F(ModbusWrites, AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection) {
+    gateways_answer_to_a_write();
 }
 
 // An exception the simulator answers to d1's write, and its outcome: the
@@ -633,6 +660,10 @@ struct WriteException {
 // simulator.
 class ModbusCommands : public ModbusWrites {
 protected:
+    // The bodies of the tests that also run in RTU framing (#106, r-4);
+    // the `tcp` tests of the same names call them.
+    void each_exception_to_a_write_is_its_outcome_and_sent_once();
+
     // Sets out1's mode tag to `mode` (1 AUTO, 2 MANUAL, 3 REMOTE).
     bool mode(std::int64_t value) {
         return requester().write_int("out1.mode", value);
@@ -1241,7 +1272,7 @@ TEST_F(ModbusCommands, ACoilOfADeviceWithoutFunction5IsWrittenWithFunction15) {
 // REJECTED_MODE, 06 REJECTED BUSY, and 05, a code annex A does not name,
 // DEVICE_ERROR DEVICE_FAULT. A gateway's 0A and 0B, whose outcomes
 // differ, are AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection's.
-TEST_F(ModbusCommands, EachExceptionToAWriteIsItsOutcomeAndSentOnce) {
+void ModbusCommands::each_exception_to_a_write_is_its_outcome_and_sent_once() {
     constexpr std::int32_t NOT_SUPPORTED_REASON = 24;
     constexpr std::int32_t REJECTED_MODE = 23;
     constexpr std::int32_t BUSY = 19;
@@ -1262,6 +1293,10 @@ TEST_F(ModbusCommands, EachExceptionToAWriteIsItsOutcomeAndSentOnce) {
     }
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), sent) << sim_out();
+}
+
+TEST_F(ModbusCommands, EachExceptionToAWriteIsItsOutcomeAndSentOnce) {
+    each_exception_to_a_write_is_its_outcome_and_sent_once();
 }
 
 // Test 12, writes (6.4): d1 takes a write at most every 500 ms. Two
@@ -1733,6 +1768,41 @@ TEST_F(ModbusRtuCommands, EachWriteFunctionIsWrittenOnTheWire) {
 TEST_F(ModbusRtuCommands,
        ACoilOfADeviceWithoutFunction5IsWrittenWithFunction15) {
     writes_a_coil_with_function_15();
+}
+
+// --- Writes and commands in every framing (#106, r-4) ---------------------
+//
+// Each is the body of the `tcp` test of the same name. Over `rtu_over_tcp`
+// only: a lost connection during a write, orders queued across a
+// reconnect, and a gateway's answers to a write; on a line a write
+// time-out reopens nothing (ModbusRtuWrites), and a port that vanishes is
+// ModbusRtuPortVanish's.
+TEST_F(ModbusRtuOverTcpWrites,
+       AConnectionLostDuringAWriteIsNoResponseAndNotResent) {
+    a_connection_lost_during_a_write_is_no_response_and_not_resent();
+}
+
+TEST_F(ModbusRtuOverTcpWrites,
+       AnOrderQueuedAcrossAReconnectIsWrittenOnceAfterIt) {
+    order_queued_across_a_reconnect();
+}
+
+TEST_F(ModbusRtuOverTcpWrites, AnOrderQueuedWhileNoReconnectComesIsCommFail) {
+    order_queued_with_no_reconnect();
+}
+
+TEST_F(ModbusRtuOverTcpWrites,
+       AGatewaysAnswerToAWriteIsSentOnceAndKeepsTheConnection) {
+    gateways_answer_to_a_write();
+}
+
+// Each exception to a write, in both framings.
+TEST_F(ModbusRtuOverTcpCommands, EachExceptionToAWriteIsItsOutcomeAndSentOnce) {
+    each_exception_to_a_write_is_its_outcome_and_sent_once();
+}
+
+TEST_F(ModbusRtuCommands, EachExceptionToAWriteIsItsOutcomeAndSentOnce) {
+    each_exception_to_a_write_is_its_outcome_and_sent_once();
 }
 
 }  // namespace
