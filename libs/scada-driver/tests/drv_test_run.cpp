@@ -197,6 +197,19 @@ void set_holds(scada::driver::test::DrvTestOptions& options) {
                 }
             };
     }
+    if (!options.gate_drain.empty()) {
+        options.settings.drain_hold = [path = options.gate_drain] {
+            // The test's file, looked at each millisecond until it is gone,
+            // for at most 10 s (#379).
+            constexpr std::int64_t LIMIT_NS = 10'000'000'000;
+            const std::int64_t until = scada::monotonic_ns() + LIMIT_NS;
+            std::error_code error;
+            while (std::filesystem::exists(path, error) &&
+                   scada::monotonic_ns() < until) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        };
+    }
     if (!options.gate_release.empty()) {
         options.settings.release_gate = [path = options.gate_release] {
             std::error_code error;

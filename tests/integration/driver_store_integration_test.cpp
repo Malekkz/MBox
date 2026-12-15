@@ -2928,6 +2928,36 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
+    // #379: the change began, and the drain, held by `drain_gate`, answered
+    // what was queued; the held write's answer comes while the main thread
+    // still waits for the drain, until that wait's bound passes
+    // (driver-commands-stop-late: the worker read the answer long before);
+    // then the gate goes and the change ends.
+    ::testing::AssertionResult answered_inside_the_drain(
+        Requester& requester, const fs::path& drain_gate) {
+        if (!logs(driver(), R"(MESSAGE_ID="driver-generation-retiring")")) {
+            return ::testing::AssertionFailure() << "no change";
+        }
+        if (const ::testing::AssertionResult aborted = two_aborted(requester);
+            !aborted) {
+            return aborted;
+        }
+        if (!sim().send_signal(SIGUSR1) ||
+            !logs(driver(), R"(MESSAGE_ID="driver-commands-stop-late")")) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        fs::remove(drain_gate);
+        if (const ::testing::AssertionResult done =
+                is(requester.result(0), SCADA_RESULT_OK, 0);
+            !done) {
+            return done;
+        }
+        if (!logs(driver(), R"(MESSAGE_ID="driver-generation-changed")")) {
+            return ::testing::AssertionFailure() << "the change did not end";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // The late test's records: one RETIRING, one late WARNING naming out1,
     // and DURATION_MS from the first RETIRING, past the limit.
     ::testing::AssertionResult late_once() {
@@ -3866,6 +3896,31 @@ TEST_F(GenerationChange, AWriteAnsweredDuringTheDrainClosesItsConnection) {
     // The drain answers what was queued; the workers are not asked to stop
     // while the stop gate is there, and the held answer comes then.
     ASSERT_TRUE(answered_during_drain(*requester, stop_gate));
+    fs::remove(gate);
+    EXPECT_TRUE(reopened());
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 1U) << sim().out();
+}
+
+// #379, D-226: the same write answered during the drain itself, while the
+// main thread waits in `begin_retire`: the workers were asked to keep
+// their connections before the drain began, so the answer counts and the
+// connection is not kept. --gate-drain holds the drain; the worker reads
+// the answer long before the main thread's wait for the drain gives up.
+TEST_F(GenerationChange, AWriteAnsweredInsideTheDrainClosesItsConnection) {
+    const fs::path gate = temp_dir() / "gate";
+    const fs::path drain_gate = temp_dir() / "drain-gate";
+    std::ofstream(drain_gate).put('\n');
+    const std::unique_ptr<Requester> requester = run_first(
+        quiet_output_yaml(),
+        {"--gate-takes", gate.string(), "--gate-drain", drain_gate.string()},
+        {"--hold-writes", "1"});
+    if (requester == nullptr) {
+        FAIL() << "no requester or driver";
+    }
+    ASSERT_TRUE(three_requests(*requester, gate));
+    change_to(2, quiet_output_yaml(), {"cmd"});
+    ASSERT_TRUE(answered_inside_the_drain(*requester, drain_gate));
     fs::remove(gate);
     EXPECT_TRUE(reopened());
     EXPECT_TRUE(stops_cleanly());

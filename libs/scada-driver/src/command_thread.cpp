@@ -265,6 +265,9 @@ void CommandThread::run() noexcept {
             held_.store(core_->in_flight() + core_->held(),
                         std::memory_order_release);
             (void)scada_tag_notify(ctx_);
+            if (drain_hold_ && retiring_.load(std::memory_order_acquire)) {
+                drain_hold_();
+            }
             raise(drained_fd_.get());
         }
         if (taking && !holding && (!take_gate_ || take_gate_())) {

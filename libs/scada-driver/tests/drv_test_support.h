@@ -81,6 +81,10 @@ struct DrvTestOptions {
     // PATH exists, until the stop's deadline (DriverSettings::stop_hold;
     // #379).
     std::string gate_stop;
+    // `--gate-drain PATH`: at a generation change, the command thread's
+    // drain waits, once what was queued is answered, while PATH exists, for
+    // at most 10 s (DriverSettings::drain_hold; #379).
+    std::string gate_drain;
     std::string gate_offers;
     // `--gate-retries PATH`: a reload's retry that is due waits while PATH
     // exists (DriverSettings::retry_gate; D-292).

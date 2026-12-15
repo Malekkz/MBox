@@ -1881,6 +1881,7 @@ Status Driver::Impl::make_links() noexcept {
         command_->set_generation(*generation);
         command_->set_config_epoch(config_epoch_);
         command_->set_take_gate(settings_.take_gate);
+        command_->set_drain_hold(settings_.drain_hold);
         if (logger_ != nullptr && !command_queue_) {
             // The command thread's own queue: the ends of selections nobody
             // asked for (Q6; D-184). Made once and kept across a

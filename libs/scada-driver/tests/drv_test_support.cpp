@@ -127,6 +127,7 @@ constexpr std::string_view USAGE =
     "         ( --store DIR [--hold-load FIFO] [--hold-load-open FIFO]\n"
     "           [--hold-start FIFO]\n"
     "           [--hold-written FIFO] [--gate-takes PATH] [--gate-stop PATH]\n"
+    "           [--gate-drain PATH]\n"
     "           [--unreadable-loads N] [--zone-dir DIR]\n"
     "           [--unwritable-shapes] [--not-run-rtu]\n"
     "           [--held-from REGISTER]\n"
@@ -189,7 +190,9 @@ constexpr std::string_view USAGE =
     "before the wait for their writes of 9.1. --gate-takes makes the\n"
     "command thread take no request while PATH exists. --gate-stop makes\n"
     "a generation change wait, after the drain and before its workers stop,\n"
-    "while PATH exists, until the stop's deadline. --unreadable-loads\n"
+    "while PATH exists, until the stop's deadline. --gate-drain makes a\n"
+    "generation change's drain wait, once what was queued is answered,\n"
+    "while PATH exists, for at most 10 s. --unreadable-loads\n"
     "makes the first N loads end as loads of files not readable now.\n"
     "--zone-dir loads the zone files from DIR instead of the build's.\n"
     "--unwritable-shapes\n"
@@ -391,10 +394,10 @@ public:
             !options_.hold_start_fifo.empty() ||
             !options_.hold_written_fifo.empty() ||
             !options_.gate_takes.empty() || !options_.gate_stop.empty() ||
-            !options_.gate_offers.empty() || !options_.gate_release.empty() ||
-            options_.unreadable_loads != 0 || !options_.fault_loads.empty() ||
-            !options_.fault_starts.empty() || options_.fault_starts_memory ||
-            options_.park_at_starts ||
+            !options_.gate_drain.empty() || !options_.gate_offers.empty() ||
+            !options_.gate_release.empty() || options_.unreadable_loads != 0 ||
+            !options_.fault_loads.empty() || !options_.fault_starts.empty() ||
+            options_.fault_starts_memory || options_.park_at_starts ||
             options_.settings.reload_fallback_bytes != RELOAD_FALLBACK_BYTES ||
             !options_.settings.zone_dir.empty() || options_.unwritable_shapes ||
             options_.not_run_rtu || options_.held_from.has_value() ||
@@ -408,7 +411,7 @@ public:
             *err_ << "scada-drv-test: --base-dir and a --channel are "
                      "required, --endpoint, --hold-load, --hold-load-open, "
                      "--hold-start, "
-                     "--hold-written, --gate-takes, --gate-stop, "
+                     "--hold-written, --gate-takes, --gate-stop, --gate-drain, "
                      "--gate-offers, "
                      "--gate-release, "
                      "--unreadable-loads, --fault-loads, --fault-starts, "
@@ -538,6 +541,8 @@ private:
             path = &options_.gate_offers;
         } else if (arg == "--gate-stop") {
             path = &options_.gate_stop;
+        } else if (arg == "--gate-drain") {
+            path = &options_.gate_drain;
         } else if (arg == "--gate-takes") {
             path = &options_.gate_takes;
         } else {
