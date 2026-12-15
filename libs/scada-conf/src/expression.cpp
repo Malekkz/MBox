@@ -14,9 +14,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -58,15 +60,107 @@ enum class Token : std::uint8_t {
     OPERATOR,
 };
 
+// An operator token, recognised once by the lexer so that the parser
+// compares a byte, not text (#253).
+enum class Oper : std::uint8_t {
+    NONE,
+    POWER,
+    NOT_EQUAL,
+    LESS_EQUAL,
+    GREATER_EQUAL,
+    RANGE,
+    MULTIPLY,
+    DIVIDE,
+    PLUS,
+    MINUS,
+    EQUAL,
+    LESS,
+    GREATER,
+    OPEN,
+    CLOSE,
+    COMMA,
+};
+
+// The one-segment reserved words of 5.6, found once per name by the lexer
+// (#253).
+enum class Word : std::uint8_t {
+    NONE,
+    AND,
+    OR,
+    XOR,
+    NOT,
+    MOD,
+    DIV,
+    IN,
+    TRUE,
+    FALSE,
+    GOOD,
+    UNCERTAIN,
+    BAD,
+};
+
+// Each reserved word in upper case, its spelling in messages.
+constexpr std::array<std::pair<std::string_view, Word>, 12> WORDS = {{
+    {"AND", Word::AND},
+    {"OR", Word::OR},
+    {"XOR", Word::XOR},
+    {"NOT", Word::NOT},
+    {"MOD", Word::MOD},
+    {"DIV", Word::DIV},
+    {"IN", Word::IN},
+    {"TRUE", Word::TRUE},
+    {"FALSE", Word::FALSE},
+    {"GOOD", Word::GOOD},
+    {"UNCERTAIN", Word::UNCERTAIN},
+    {"BAD", Word::BAD},
+}};
+
+// The reserved word `name` is in any case, or NONE. ASCII folding only: the
+// words are ASCII, and the C locale's toupper, which this replaces, folds
+// nothing else.
+Word word_of(std::string_view name) noexcept {
+    constexpr std::size_t LONGEST = 9;
+    if (name.size() > LONGEST) {
+        return Word::NONE;
+    }
+    std::array<char, LONGEST> buffer{};
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        const char chr = name[i];
+        buffer.at(i) =
+            chr >= 'a' && chr <= 'z' ? static_cast<char>(chr - 'a' + 'A') : chr;
+    }
+    const std::string_view folded(buffer.data(), name.size());
+    for (const auto& [spelling, word] : WORDS) {
+        if (folded == spelling) {
+            return word;
+        }
+    }
+    return Word::NONE;
+}
+
+std::string_view spelling(Word word) noexcept {
+    for (const auto& [text, each] : WORDS) {
+        if (each == word) {
+            return text;
+        }
+    }
+    return {};
+}
+
 struct Lexeme {
     Token token = Token::END;
     std::uint32_t column = 1;
     // The byte offset just past the token.
     std::uint32_t end = 0;
-    std::string text;
+    // A view of the expression's text, or of the lexer's decoded string for
+    // a STRING; valid until the lexer reads the next string (#253).
+    std::string_view text;
     std::int64_t integer = 0;
     double real = 0.0;
     bool single_segment = false;
+    Oper oper = Oper::NONE;
+    // Set for a one-segment NAME that is a reserved word.
+    Word word = Word::NONE;
 };
 
 bool is_letter(char chr) noexcept {
@@ -256,7 +350,7 @@ private:
         if (!check_abut(error, start)) {
             return std::nullopt;
         }
-        lexeme.text = std::string(text_.substr(start, pos_ - start));
+        lexeme.text = text_.substr(start, pos_ - start);
         return real ? real_value(lexeme, start, error)
                     : integer_value(lexeme, start, error);
     }
@@ -287,7 +381,7 @@ private:
         if (!check_abut(error, start)) {
             return std::nullopt;
         }
-        lexeme.text = std::string(text_.substr(start, pos_ - start));
+        lexeme.text = text_.substr(start, pos_ - start);
         if (too_big) {
             fail(error, CF_LITERAL_RANGE, start,
                  "literal " + quote_text(lexeme.text) + " is out of range");
@@ -319,9 +413,8 @@ private:
     static std::optional<Lexeme> real_value(Lexeme& lexeme, std::size_t start,
                                             ExpressionError& error) {
         double value = 0.0;
-        const auto [end, code] =
-            std::from_chars(std::to_address(lexeme.text.cbegin()),
-                            std::to_address(lexeme.text.cend()), value);
+        const auto [end, code] = std::from_chars(
+            lexeme.text.data(), lexeme.text.data() + lexeme.text.size(), value);
         const bool nonzero_digit = std::ranges::any_of(
             lexeme.text.substr(0, lexeme.text.find_first_of("eE")),
             [](char chr) { return chr >= '1' && chr <= '9'; });
@@ -386,7 +479,7 @@ private:
         if (!check_abut(error, start)) {
             return std::nullopt;
         }
-        lexeme.text = std::string(text_.substr(start, pos_ - start));
+        lexeme.text = text_.substr(start, pos_ - start);
         std::uint64_t value = 0;
         for (const char digit : number) {
             const auto part = static_cast<std::uint64_t>(digit - '0');
@@ -423,8 +516,9 @@ private:
             break;
         }
         lexeme.token = Token::NAME;
-        lexeme.text = std::string(text_.substr(start, pos_ - start));
+        lexeme.text = text_.substr(start, pos_ - start);
         lexeme.single_segment = single;
+        lexeme.word = single ? word_of(lexeme.text) : Word::NONE;
         return lexeme;
     }
 
@@ -436,7 +530,8 @@ private:
             return std::nullopt;
         }
         ++pos_;
-        std::string value;
+        std::string& value = string_value_;
+        value.clear();
         while (true) {
             if (pos_ >= text_.size()) {
                 fail(error, CF_SYNTAX, start, "a string is not closed");
@@ -458,7 +553,7 @@ private:
             return std::nullopt;
         }
         lexeme.token = Token::STRING;
-        lexeme.text = std::move(value);
+        lexeme.text = value;
         return lexeme;
     }
 
@@ -470,27 +565,65 @@ private:
             return std::nullopt;
         }
         lexeme.token = Token::PATTERN;
-        lexeme.text = std::string(text_.substr(pos_ + 1, close - pos_ - 1));
+        lexeme.text = text_.substr(pos_ + 1, close - pos_ - 1);
         pos_ = close + 1;
         return lexeme;
     }
 
     std::optional<Lexeme> operator_token(Lexeme& lexeme,
                                          ExpressionError& error) {
-        static constexpr std::array<std::string_view, 15> OPERATORS = {
-            "**", "<>", "<=", ">=", "..", "*", "/", "+",
-            "-",  "=",  "<",  ">",  "(",  ")", ","};
-        for (const std::string_view oper : OPERATORS) {
-            if (text_.substr(pos_).starts_with(oper)) {
-                lexeme.token = Token::OPERATOR;
-                lexeme.text = std::string(oper);
-                pos_ += oper.size();
-                return lexeme;
-            }
+        // The longest operator first: `**` before `*`, `<>` and `<=`
+        // before `<`, `>=` before `>`; a lone `.` is none.
+        const std::pair<Oper, std::size_t> found = operator_at();
+        if (found.first == Oper::NONE) {
+            fail(error, CF_SYNTAX, pos_,
+                 "unexpected character " + shown_character() + hint());
+            return std::nullopt;
         }
-        fail(error, CF_SYNTAX, pos_,
-             "unexpected character " + shown_character() + hint());
-        return std::nullopt;
+        lexeme.token = Token::OPERATOR;
+        lexeme.oper = found.first;
+        lexeme.text = text_.substr(pos_, found.second);
+        pos_ += found.second;
+        return lexeme;
+    }
+
+    // The operator at `pos_` and its length in bytes, or NONE.
+    [[nodiscard]] std::pair<Oper, std::size_t> operator_at() const noexcept {
+        const char next = peek(1);
+        switch (text_[pos_]) {
+            case '*':
+                return next == '*' ? std::pair{Oper::POWER, std::size_t{2}}
+                                   : std::pair{Oper::MULTIPLY, std::size_t{1}};
+            case '<':
+                if (next == '>') {
+                    return {Oper::NOT_EQUAL, 2};
+                }
+                return next == '=' ? std::pair{Oper::LESS_EQUAL, std::size_t{2}}
+                                   : std::pair{Oper::LESS, std::size_t{1}};
+            case '>':
+                return next == '='
+                           ? std::pair{Oper::GREATER_EQUAL, std::size_t{2}}
+                           : std::pair{Oper::GREATER, std::size_t{1}};
+            case '.':
+                return next == '.' ? std::pair{Oper::RANGE, std::size_t{2}}
+                                   : std::pair{Oper::NONE, std::size_t{0}};
+            case '/':
+                return {Oper::DIVIDE, 1};
+            case '+':
+                return {Oper::PLUS, 1};
+            case '-':
+                return {Oper::MINUS, 1};
+            case '=':
+                return {Oper::EQUAL, 1};
+            case '(':
+                return {Oper::OPEN, 1};
+            case ')':
+                return {Oper::CLOSE, 1};
+            case ',':
+                return {Oper::COMMA, 1};
+            default:
+                return {Oper::NONE, 0};
+        }
     }
 
     // The whole character at `pos_`: one byte, or a UTF-8 sequence.
@@ -554,26 +687,10 @@ private:
     std::string_view text_;
     ExpressionKind kind_;
     std::size_t pos_ = 0;
+    // The decoded value of the last string read, which a STRING lexeme's
+    // text views: kept, so that no lexeme owns a copy (#253).
+    std::string string_value_;
 };
-
-// The one-segment reserved words of 5.6, upper case.
-std::optional<std::string> reserved_word(const Lexeme& lexeme) {
-    if (lexeme.token != Token::NAME || !lexeme.single_segment) {
-        return std::nullopt;
-    }
-    std::string upper(lexeme.text);
-    std::ranges::transform(upper, upper.begin(), [](char chr) {
-        return static_cast<char>(std::toupper(static_cast<unsigned char>(chr)));
-    });
-    for (const std::string_view word :
-         {"AND", "OR", "XOR", "NOT", "MOD", "DIV", "IN", "TRUE", "FALSE",
-          "GOOD", "UNCERTAIN", "BAD"}) {
-        if (upper == word) {
-            return upper;
-        }
-    }
-    return std::nullopt;
-}
 
 class Parser {
 public:
@@ -625,31 +742,44 @@ private:
         return quote_text(lexeme.text);
     }
 
-    [[nodiscard]] bool is_operator(std::string_view oper) const {
-        return current_.token == Token::OPERATOR && current_.text == oper;
+    [[nodiscard]] bool is_operator(Oper oper) const noexcept {
+        return current_.oper == oper;
     }
 
-    [[nodiscard]] bool is_word(std::string_view word) const {
-        const std::optional<std::string> reserved = reserved_word(current_);
-        return reserved && *reserved == word;
+    [[nodiscard]] bool is_word(Word word) const noexcept {
+        return current_.word == word;
     }
 
-    // A node; its extent runs from its column, or its first child, to its
-    // last child.
+    // A node, built in place; its extent runs from its column, or its first
+    // child, to its last child.
     std::size_t add(ExprOp oper, std::uint32_t column,
-                    std::vector<std::size_t> children = {}) {
-        ExprNode node;
+                    std::initializer_list<std::size_t> children = {}) {
+        ExprNode& node = start_node(oper, column, children);
+        node.children.assign(children);
+        return expression_.nodes.size() - 1;
+    }
+
+    std::size_t add(ExprOp oper, std::uint32_t column,
+                    std::vector<std::size_t>&& children) {
+        ExprNode& node = start_node(oper, column, children);
+        node.children = std::move(children);
+        return expression_.nodes.size() - 1;
+    }
+
+    ExprNode& start_node(ExprOp oper, std::uint32_t column,
+                         std::span<const std::size_t> children) {
+        std::uint32_t begin = column - 1;
+        std::uint32_t end = column - 1;
+        for (const std::size_t child : children) {
+            begin = std::min(begin, expression_.nodes[child].begin);
+            end = std::max(end, expression_.nodes[child].end);
+        }
+        ExprNode& node = expression_.nodes.emplace_back();
         node.op = oper;
         node.column = column;
-        node.begin = column - 1;
-        node.end = column - 1;
-        for (const std::size_t child : children) {
-            node.begin = std::min(node.begin, expression_.nodes[child].begin);
-            node.end = std::max(node.end, expression_.nodes[child].end);
-        }
-        node.children = std::move(children);
-        expression_.nodes.push_back(std::move(node));
-        return expression_.nodes.size() - 1;
+        node.begin = begin;
+        node.end = end;
+        return node;
     }
 
     bool enter(std::size_t depth) {
@@ -669,7 +799,7 @@ private:
         if (!low) {
             return std::nullopt;
         }
-        if (!is_operator("..")) {
+        if (!is_operator(Oper::RANGE)) {
             return finish_or(*low, 0);
         }
         return range(*low, 0);
@@ -716,7 +846,7 @@ private:
     // add_expr, already parsed.
     template <typename Next>
     // NOLINTNEXTLINE(misc-no-recursion): bounded as `expression`
-    std::optional<std::size_t> logical_level(std::string_view word, ExprOp oper,
+    std::optional<std::size_t> logical_level(Word word, ExprOp oper,
                                              std::optional<std::size_t> first,
                                              Next next) {
         std::optional<std::size_t> left = next(first);
@@ -739,7 +869,7 @@ private:
     std::optional<std::size_t> or_expr(std::size_t depth,
                                        std::optional<std::size_t> first) {
         return logical_level(
-            "OR", ExprOp::OR, first,
+            Word::OR, ExprOp::OR, first,
             // NOLINTNEXTLINE(misc-no-recursion): bounded as `expression`
             [this, depth](std::optional<std::size_t> start) {
                 return xor_expr(depth, start);
@@ -751,7 +881,7 @@ private:
     std::optional<std::size_t> xor_expr(std::size_t depth,
                                         std::optional<std::size_t> first) {
         return logical_level(
-            "XOR", ExprOp::XOR, first,
+            Word::XOR, ExprOp::XOR, first,
             // NOLINTNEXTLINE(misc-no-recursion): bounded as `expression`
             [this, depth](std::optional<std::size_t> start) {
                 return and_expr(depth, start);
@@ -763,7 +893,7 @@ private:
     std::optional<std::size_t> and_expr(std::size_t depth,
                                         std::optional<std::size_t> first) {
         return logical_level(
-            "AND", ExprOp::AND, first,
+            Word::AND, ExprOp::AND, first,
             // NOLINTNEXTLINE(misc-no-recursion): bounded as `expression`
             [this, depth](std::optional<std::size_t> start) {
                 return start ? cmp_rest(*start, depth) : comparison(depth);
@@ -783,19 +913,22 @@ private:
         if (current_.token != Token::OPERATOR) {
             return std::nullopt;
         }
-        static constexpr std::array<std::pair<std::string_view, ExprOp>, 6>
-            OPERATORS = {{{"=", ExprOp::EQUAL},
-                          {"<>", ExprOp::NOT_EQUAL},
-                          {"<", ExprOp::LESS},
-                          {"<=", ExprOp::LESS_EQUAL},
-                          {">", ExprOp::GREATER},
-                          {">=", ExprOp::GREATER_EQUAL}}};
-        for (const auto& [text, oper] : OPERATORS) {
-            if (current_.text == text) {
-                return oper;
-            }
+        switch (current_.oper) {
+            case Oper::EQUAL:
+                return ExprOp::EQUAL;
+            case Oper::NOT_EQUAL:
+                return ExprOp::NOT_EQUAL;
+            case Oper::LESS:
+                return ExprOp::LESS;
+            case Oper::LESS_EQUAL:
+                return ExprOp::LESS_EQUAL;
+            case Oper::GREATER:
+                return ExprOp::GREATER;
+            case Oper::GREATER_EQUAL:
+                return ExprOp::GREATER_EQUAL;
+            default:
+                return std::nullopt;
         }
-        return std::nullopt;
     }
 
     // cmp_expr = add_expr [ cmp_op add_expr | IN ( range | add_expr ) ]
@@ -812,7 +945,7 @@ private:
                 return std::nullopt;
             }
             result = add(*oper, column, {left, *right});
-        } else if (is_word("IN")) {
+        } else if (is_word(Word::IN)) {
             result = in_rest(left, depth);
             if (!result) {
                 return std::nullopt;
@@ -821,7 +954,7 @@ private:
             return left;
         }
         // A comparison does not chain.
-        if (comparison_operator() || is_word("IN")) {
+        if (comparison_operator() || is_word(Word::IN)) {
             return fail(current_.column, "comparisons do not chain");
         }
         return result;
@@ -841,7 +974,7 @@ private:
         if (!first) {
             return std::nullopt;
         }
-        if (!is_operator("..")) {
+        if (!is_operator(Oper::RANGE)) {
             return add(ExprOp::IN_VALUE, column, {left, *first});
         }
         // The range's ends become the operands: no RANGE node is left over.
@@ -859,9 +992,9 @@ private:
     // NOLINTNEXTLINE(misc-no-recursion): bounded as `expression`
     std::optional<std::size_t> add_expr(std::size_t depth) {
         std::optional<std::size_t> left = mul_expr(depth);
-        while (left && (is_operator("+") || is_operator("-"))) {
+        while (left && (is_operator(Oper::PLUS) || is_operator(Oper::MINUS))) {
             const ExprOp oper =
-                is_operator("+") ? ExprOp::ADD : ExprOp::SUBTRACT;
+                is_operator(Oper::PLUS) ? ExprOp::ADD : ExprOp::SUBTRACT;
             const std::uint32_t column = current_.column;
             if (!advance()) {
                 return std::nullopt;
@@ -876,16 +1009,16 @@ private:
     }
 
     [[nodiscard]] std::optional<ExprOp> multiplicative() const {
-        if (is_operator("*")) {
+        if (is_operator(Oper::MULTIPLY)) {
             return ExprOp::MULTIPLY;
         }
-        if (is_operator("/")) {
+        if (is_operator(Oper::DIVIDE)) {
             return ExprOp::DIVIDE;
         }
-        if (is_word("DIV")) {
+        if (is_word(Word::DIV)) {
             return ExprOp::INT_DIVIDE;
         }
-        if (is_word("MOD")) {
+        if (is_word(Word::MOD)) {
             return ExprOp::MODULO;
         }
         return std::nullopt;
@@ -916,19 +1049,20 @@ private:
     // unary = [ "-" | "NOT" ] pow_expr
     // NOLINTNEXTLINE(misc-no-recursion): bounded as `expression`
     std::optional<std::size_t> unary(std::size_t depth) {
-        if (!is_operator("-") && !is_word("NOT")) {
+        if (!is_operator(Oper::MINUS) && !is_word(Word::NOT)) {
             return pow_expr(depth);
         }
         if (!enter(depth + 1)) {
             return std::nullopt;
         }
-        const ExprOp oper = is_operator("-") ? ExprOp::NEGATE : ExprOp::NOT;
+        const ExprOp oper =
+            is_operator(Oper::MINUS) ? ExprOp::NEGATE : ExprOp::NOT;
         const std::uint32_t column = current_.column;
         if (!advance()) {
             return std::nullopt;
         }
         // One unary operator in a row: `- -x` and `NOT NOT a` are refused.
-        if (is_operator("-") || is_word("NOT")) {
+        if (is_operator(Oper::MINUS) || is_word(Word::NOT)) {
             return fail(current_.column,
                         "only one unary operator is allowed in a row");
         }
@@ -943,7 +1077,7 @@ private:
     // NOLINTNEXTLINE(misc-no-recursion): bounded as `expression`
     std::optional<std::size_t> pow_expr(std::size_t depth) {
         const std::optional<std::size_t> base = primary(depth);
-        if (!base || !is_operator("**")) {
+        if (!base || !is_operator(Oper::POWER)) {
             return base;
         }
         const std::uint32_t column = current_.column;
@@ -967,18 +1101,19 @@ private:
     }
 
     // A literal word, if `word` is one: TRUE, FALSE, GOOD, UNCERTAIN, BAD.
-    std::optional<std::size_t> literal_word(const std::string& word) {
-        if (word == "TRUE" || word == "FALSE") {
+    std::optional<std::size_t> literal_word(Word word) {
+        if (word == Word::TRUE || word == Word::FALSE) {
             const std::size_t node = leaf(ExprOp::BOOLEAN);
-            expression_.nodes[node].integer = word == "TRUE" ? 1 : 0;
+            expression_.nodes[node].integer = word == Word::TRUE ? 1 : 0;
             return node;
         }
-        if (word == "GOOD" || word == "UNCERTAIN" || word == "BAD") {
+        if (word == Word::GOOD || word == Word::UNCERTAIN ||
+            word == Word::BAD) {
             const std::size_t node = leaf(ExprOp::QUALITY);
             std::int64_t code = 2;
-            if (word == "GOOD") {
+            if (word == Word::GOOD) {
                 code = 0;
-            } else if (word == "UNCERTAIN") {
+            } else if (word == Word::UNCERTAIN) {
                 code = 1;
             }
             expression_.nodes[node].integer = code;
@@ -1007,14 +1142,14 @@ private:
             case Token::NAME:
                 return name_primary(depth);
             case Token::OPERATOR:
-                if (is_operator("(")) {
+                if (is_operator(Oper::OPEN)) {
                     return parenthesis(depth);
                 }
-                return fail(
-                    current_.column,
-                    "unexpected " + describe(current_) +
-                        (is_operator("=") ? "; equality is written with one ="
-                                          : ""));
+                return fail(current_.column,
+                            "unexpected " + describe(current_) +
+                                (is_operator(Oper::EQUAL)
+                                     ? "; equality is written with one ="
+                                     : ""));
             case Token::PATTERN:
                 return fail(current_.column,
                             "a pattern string is allowed only as the argument "
@@ -1042,11 +1177,11 @@ private:
         if (!inner) {
             return std::nullopt;
         }
-        if (is_operator("..")) {
+        if (is_operator(Oper::RANGE)) {
             return fail(current_.column,
                         "a range is written without parentheses: n IN 1..5");
         }
-        if (!is_operator(")")) {
+        if (!is_operator(Oper::CLOSE)) {
             return fail(current_.column, "a ')' is missing");
         }
         if (!advance()) {
@@ -1057,10 +1192,10 @@ private:
 
     // NOLINTNEXTLINE(misc-no-recursion): bounded as `expression`
     std::optional<std::size_t> name_primary(std::size_t depth) {
-        if (const std::optional<std::string> word = reserved_word(current_)) {
-            const std::optional<std::size_t> literal = literal_word(*word);
+        if (const Word word = current_.word; word != Word::NONE) {
+            const std::optional<std::size_t> literal = literal_word(word);
             if (!literal) {
-                return fail(current_.column, misplaced_word(*word));
+                return fail(current_.column, misplaced_word(word));
             }
             if (!advance()) {
                 return std::nullopt;
@@ -1071,7 +1206,7 @@ private:
         if (!advance()) {
             return std::nullopt;
         }
-        if (!is_operator("(")) {
+        if (!is_operator(Oper::OPEN)) {
             const std::size_t node = add(ExprOp::REFERENCE, name.column);
             expression_.nodes[node].end = name.end;
             expression_.nodes[node].text = name.text;
@@ -1096,7 +1231,7 @@ private:
         if (!advance()) {
             return std::nullopt;
         }
-        if (!is_operator(")")) {
+        if (!is_operator(Oper::CLOSE)) {
             while (true) {
                 std::optional<std::size_t> argument;
                 if (current_.token == Token::PATTERN) {
@@ -1111,7 +1246,7 @@ private:
                     return std::nullopt;
                 }
                 arguments.push_back(*argument);
-                if (is_operator(",")) {
+                if (is_operator(Oper::COMMA)) {
                     if (!advance()) {
                         return std::nullopt;
                     }
@@ -1120,7 +1255,7 @@ private:
                 break;
             }
         }
-        if (!is_operator(")")) {
+        if (!is_operator(Oper::CLOSE)) {
             return fail(current_.column, "a ')' or ',' is missing");
         }
         const std::uint32_t close = current_.end;
@@ -1136,7 +1271,8 @@ private:
 
     // The message for an operator word where a value is expected. Followed
     // by `(` it is taken for a function; otherwise for a name.
-    [[nodiscard]] std::string misplaced_word(const std::string& word) const {
+    [[nodiscard]] std::string misplaced_word(Word reserved) const {
+        const std::string word(spelling(reserved));
         if (lexer_.next_is('(')) {
             // NOT before `(` is its operand in parentheses, valid, so it
             // never comes here.
@@ -1147,8 +1283,8 @@ private:
         }
         return quote_text(current_.text) + " is a reserved word" +
                (kind_ == ExpressionKind::RUN_TIME
-                    ? "; a tag of this name is written tag(\"" + current_.text +
-                          "\")"
+                    ? "; a tag of this name is written tag(\"" +
+                          std::string(current_.text) + "\")"
                     : "; a parameter or variable cannot have this name");
     }
 
@@ -1162,15 +1298,7 @@ private:
 }  // namespace
 
 bool is_reserved_word(std::string_view name) noexcept {
-    constexpr std::array<std::string_view, 12> WORDS = {
-        "AND", "OR",   "XOR",   "NOT",  "MOD",       "DIV",
-        "IN",  "TRUE", "FALSE", "GOOD", "UNCERTAIN", "BAD"};
-    return std::ranges::any_of(WORDS, [name](std::string_view word) {
-        return name.size() == word.size() &&
-               std::ranges::equal(name, word, [](char lhs, char rhs) {
-                   return std::toupper(static_cast<unsigned char>(lhs)) == rhs;
-               });
-    });
+    return word_of(name) != Word::NONE;
 }
 
 bool is_expression_function(std::string_view name) noexcept {

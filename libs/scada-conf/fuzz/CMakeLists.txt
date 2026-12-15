@@ -36,6 +36,13 @@ scada_add_fuzz_target(expression_fuzz
   SOURCES expression_fuzz.cpp
   DEPENDS scada::conf)
 
+# The expression parser against its copy from before #253 (D-296); its seeds
+# are those of expression_fuzz. Delete it with ../reference when the grammar
+# of 5.6 next changes.
+scada_add_fuzz_target(expression_differential_fuzz
+  SOURCES expression_differential_fuzz.cpp
+  DEPENDS scada::conf scada::conf-expression-reference)
+
 # The loader of the expanded file (contract 13.3): a driver reads it as
 # outside input. Its seeds are expanded files of the corpus, cut and
 # changed.

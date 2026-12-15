@@ -97,6 +97,7 @@ if(NOT SCADA_SANITIZER STREQUAL "")
 endif()
 
 if(BUILD_TESTING)
+  add_subdirectory(reference)
   add_subdirectory(tests)
   add_subdirectory(fuzz)
 endif()
