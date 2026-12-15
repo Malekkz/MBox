@@ -473,7 +473,9 @@ private:
     }
 
     // `yaml` with each `type: tcp, ` of a channel given channel_type()
-    // instead, unless the fixture's channels are `tcp`.
+    // instead, unless the fixture's channels are `tcp`. In another framing,
+    // a tree that then has no channel of it fails the test: it would run
+    // unconverted.
     [[nodiscard]] std::string framed_as_the_fixture(
         std::string_view yaml) const {
         std::string text(yaml);
@@ -485,6 +487,11 @@ private:
         for (std::size_t at = text.find(TCP); at != std::string::npos;
              at = text.find(TCP, at + framed.size())) {
             text.replace(at, TCP.size(), framed);
+        }
+        // A tree may be written in the framing already (r-3b's tests).
+        if (text.find(framed) == std::string::npos) {
+            ADD_FAILURE() << "no channel of `" << channel_type_ << "`, or `"
+                          << TCP << "` to convert, in: " << yaml;
         }
         return text;
     }

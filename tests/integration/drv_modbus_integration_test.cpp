@@ -516,6 +516,22 @@ class ModbusRtuOverTcpProcess : public ModbusProcess {
 protected:
     ModbusRtuOverTcpProcess() { use_rtu_over_tcp(); }
 
+    // `driver` stops cleanly, and on a line its whole log, flushed by the
+    // stop, has no `driver-connection-closed`.
+    ::testing::AssertionResult stops_having_closed_nothing_on_a_line(
+        ChildProcess& driver) {
+        if (const ::testing::AssertionResult stopped = stops_cleanly(driver);
+            !stopped) {
+            return stopped;
+        }
+        if (channel_type() == "rtu" &&
+            count_of(driver.err(),
+                     R"(MESSAGE_ID="driver-connection-closed")") != 0) {
+            return ::testing::AssertionFailure() << driver.err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     void write_echo_of_another_address() {
         std::unique_ptr<Requester> requester = prepare_held_tree();
         ASSERT_NE(requester, nullptr);
@@ -530,7 +546,9 @@ protected:
         EXPECT_TRUE(no_response_and_logged(
             operate_selected(*requester, requester->handle("d1.level"), LEVEL),
             *driver, channel_type() == "rtu"));
-        EXPECT_TRUE(stops_cleanly(*driver));
+        // On a line nothing is closed, over the whole run: the stop
+        // flushed every record.
+        EXPECT_TRUE(stops_having_closed_nothing_on_a_line(*driver));
         EXPECT_TRUE(wrote_once(sim_out(), sim("writes gw 1 holding 2")));
     }
 };
