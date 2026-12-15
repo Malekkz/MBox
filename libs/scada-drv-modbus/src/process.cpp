@@ -132,11 +132,10 @@ std::unique_ptr<driver::Transport> make_transport(
     }
     if (keys->type == ChannelType::RTU) {
         return std::make_unique<driver::SerialTransport>(
-            driver::SerialSettings{
-                .device = keys->device,
-                .baud = keys->baud,
-                .parity = parity_of(keys->parity),
-                .stop_bits = keys->stop_bits},
+            driver::SerialSettings{.device = keys->device,
+                                   .baud = keys->baud,
+                                   .parity = parity_of(keys->parity),
+                                   .stop_bits = keys->stop_bits},
             clock);
     }
     return std::make_unique<driver::TcpTransport>(

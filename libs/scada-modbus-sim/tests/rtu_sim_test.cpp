@@ -376,8 +376,7 @@ TEST(SimRtuOptions, APtyOwnerIsAUserIdWithAPty) {
           std::vector<std::string_view>{"--pty", "a", "--pty-owner", "x"},
           std::vector<std::string_view>{"--pty", "a", "--pty-owner", ""},
           std::vector<std::string_view>{"--pty", "a", "--pty-owner"},
-          std::vector<std::string_view>{"--listen", "a", "--pty-owner",
-                                        "1"}}) {
+          std::vector<std::string_view>{"--listen", "a", "--pty-owner", "1"}}) {
         EXPECT_FALSE(parse_options(bad, why).has_value()) << bad.back();
     }
 }

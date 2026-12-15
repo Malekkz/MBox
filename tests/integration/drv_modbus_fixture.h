@@ -430,20 +430,20 @@ private:
     // given the path of pty N and the line keys of use_rtu() instead.
     [[nodiscard]] std::string serial_keys(std::string_view yaml) const {
         static const std::regex STAND_IN(
-            "type: rtu, host: 127\\.0\\.0\\.1, port: ([0-9]+)");
-        std::string text(yaml);
+            R"(type: rtu, host: 127\.0\.0\.1, port: ([0-9]+))");
+        const std::string text(yaml);
         std::string out;
-        auto at = text.cbegin();
+        auto copied = text.cbegin();
         for (std::sregex_iterator match(text.cbegin(), text.cend(), STAND_IN),
              end;
              match != end; ++match) {
-            out.append(at, (*match)[0].first);
+            out.append(copied, (*match)[0].first);
             out += "type: rtu, device: " +
                    pty_path(std::stoul((*match)[1].str())) + ", " +
                    serial_line_;
-            at = (*match)[0].second;
+            copied = (*match)[0].second;
         }
-        out.append(at, text.cend());
+        out.append(copied, text.cend());
         return out;
     }
 

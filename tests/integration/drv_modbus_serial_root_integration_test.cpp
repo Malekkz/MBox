@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace scada::test::driver_it {
@@ -78,9 +79,9 @@ protected:
                 ::_exit(OTHER);
             }
             // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-            const int fd = ::open(path.c_str(),
-                                  O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
-            if (fd >= 0) {
+            const int file = ::open(path.c_str(),
+                                    O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+            if (file >= 0) {
                 ::_exit(OPENED);
             }
             ::_exit(errno == EACCES ? REFUSED : OTHER);
@@ -193,7 +194,10 @@ TEST_F(ModbusSerialAsUser, APtyGivenToNobodyIsRefusedToTheDriversUser) {
 TEST_F(ModbusSerialAsUser, TheDriverAsThePtysOwnerReadsOverIt) {
     give_ptys_to(DRIVER_UID);
     std::optional<ChildProcess> driver = run_driver_on_the_pty();
-    ASSERT_TRUE(driver.has_value());
+    if (!driver.has_value()) {
+        ADD_FAILURE() << "the driver did not start";
+        return;
+    }
     EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
         return good_with(value, SIM_VALUE);
     })) << driver->err();
@@ -206,7 +210,10 @@ TEST_F(ModbusSerialAsUser, TheDriverAsThePtysOwnerReadsOverIt) {
 // keeps trying (its device CONNECTING), never connected.
 TEST_F(ModbusSerialAsUser, APortTheDriverMayNotOpenIsLoggedNamingTheOption) {
     std::optional<ChildProcess> driver = run_driver_on_the_pty();
-    ASSERT_TRUE(driver.has_value());
+    if (!driver.has_value()) {
+        ADD_FAILURE() << "the driver did not start";
+        return;
+    }
     EXPECT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-connection-refused" )"
                               R"(CHANNEL="c1" )" +
                                   std::string(NO_ACCESS)));
