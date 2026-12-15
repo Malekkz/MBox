@@ -96,8 +96,7 @@ bool speed_of(std::uint32_t baud, speed_t& out) noexcept {
 // the transport takes nothing on trust (CLAUDE.md).
 bool valid_path(std::string_view path) noexcept {
     constexpr std::string_view PREFIX = "/dev/";
-    constexpr std::size_t MAX_PATH_BYTES = 255;
-    if (path.size() <= PREFIX.size() || path.size() > MAX_PATH_BYTES ||
+    if (path.size() <= PREFIX.size() || path.size() > SERIAL_PATH_MAX_BYTES ||
         !path.starts_with(PREFIX) ||
         path.find('\0') != std::string_view::npos) {
         return false;

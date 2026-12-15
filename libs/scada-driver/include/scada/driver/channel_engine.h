@@ -233,8 +233,9 @@ enum class ChannelEvent : std::uint8_t {
     // would not open, with its reason (the lead's interim ruling, D-149).
     REFUSED,
     CLOSED,  // the driver closed the connection itself (7.3)
-    // A serial port opened, with its RS-485 settings and its path: the
-    // record `driver-serial-rs485` (11.3; 0.27).
+    // A serial port opened, with its RS-485 settings: the record
+    // `driver-serial-rs485` (11.3; 0.27). Its path is the transport's
+    // (`serial_port`), not the record's: it may be longer than `text`.
     SERIAL_OPENED,
 };
 inline constexpr std::size_t CHANNEL_EVENTS = 4;
@@ -285,7 +286,7 @@ struct EventRecord {
     // frame dropped when the protocol gave one (FrameState).
     std::uint32_t expected_unit = 0;
     std::optional<std::uint32_t> received_unit = std::nullopt;
-    // SERIAL_OPENED: the port's RS-485 settings, its path in `text`.
+    // SERIAL_OPENED: the port's RS-485 settings.
     Rs485 rs485{};
     // The fields above (from `time_ns` on) hold an event's details. False
     // when none could be read: the record then gives only the count, and
@@ -483,6 +484,12 @@ public:
     // The same for the channel's events of `kind` (D-149).
     SCADA_RT bool take_channel_event(ChannelEvent kind,
                                      EventRecord& out) noexcept;
+    // The path of the channel's serial port, whole (up to
+    // SERIAL_PATH_MAX_BYTES), for SERIAL_OPENED's record; empty on a stream.
+    // Valid while the engine lives.
+    [[nodiscard]] std::string_view serial_port() const noexcept {
+        return transport_ != nullptr ? transport_->port() : std::string_view{};
+    }
     // `sys.drv.<channel>.requests_per_s`: frames sent over the last 10 s.
     [[nodiscard]] double requests_per_s(std::int64_t now_ns) noexcept {
         return request_rate_.per_second(now_ns);
@@ -895,7 +902,7 @@ private:
     SCADA_RT void note_channel_event(ChannelEvent kind,
                                      CloseReason reason) noexcept;
     // Counts an open of the serial port, with the RS-485 settings the
-    // transport read and the port's path (11.3; 0.27).
+    // transport read (11.3; 0.27).
     void note_serial_opened() noexcept;
 
     const CompiledChannel* channel_;

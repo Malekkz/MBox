@@ -596,15 +596,15 @@ TEST_F(Logged, ARefusedChannelRecordsCountGoesInTheNextSummary) {
 
 // A serial port's open, with `rs485` read at it (DI 11.3, 0.27).
 EventRecord serial_open(const Rs485& rs485) {
-    constexpr std::string_view PORT = "/dev/ttyS1";
     EventRecord record;
     record.count = 1;
     record.has_details = true;
     record.rs485 = rs485;
-    record.length = PORT.size();
-    std::copy(PORT.begin(), PORT.end(), record.text.begin());
     return record;
 }
+
+// The port of the serial records below.
+constexpr std::string_view PORT = "/dev/ttyS1";
 
 constexpr std::string_view OPENED =
     "serial port opened|MESSAGE_ID=driver-serial-rs485|CHANNEL=line1|"
@@ -613,25 +613,28 @@ constexpr std::string_view OPENED =
 // The fields of each state of RS-485 mode, through the mapping of a
 // TIOCGRS485 request (the seam a pseudo-terminal cannot report through):
 // on with RTS's levels and the delays, off, not supported with the errno's
-// text, and a request that failed otherwise with its errno's number. Each
-// open in a period of its own, so that each is a record.
+// text, a request that failed otherwise with its errno named (EIO) or,
+// one the table does not name, as "errno <n>", and a transport that read
+// nothing. Each open in a period of its own, so that each is a record.
 TEST_F(Logged, ASerialOpenGivesItsRs485SettingsInEachState) {
     ASSERT_TRUE(start());
-    // Each open in a period of its own, two periods apart.
-    constexpr std::int64_t APART = 2 * PERIOD;
     constexpr std::uint32_t RTS_ON_SEND = 1U << 1U;
     constexpr std::uint32_t ENABLED = 1U << 0U;
-    log().add_channel(
-        ChannelEvent::SERIAL_OPENED,
-        serial_open(rs485_of(true, 0, ENABLED | RTS_ON_SEND, 2, 3)), 0, WALL);
-    log().add_channel(ChannelEvent::SERIAL_OPENED,
-                      serial_open(rs485_of(true, 0, 0, 0, 0)), APART, WALL);
-    log().add_channel(ChannelEvent::SERIAL_OPENED,
-                      serial_open(rs485_of(false, ENOTTY, 0, 0, 0)), 2 * APART,
-                      WALL);
-    log().add_channel(ChannelEvent::SERIAL_OPENED,
-                      serial_open(rs485_of(false, EIO, 0, 0, 0)), 3 * APART,
-                      WALL);
+    constexpr int UNNAMED = 999;  // no errno the table names
+    const std::vector<Rs485> opens{
+        rs485_of(true, 0, ENABLED | RTS_ON_SEND, 2, 3),
+        rs485_of(true, 0, 0, 0, 0),
+        rs485_of(false, ENOTTY, 0, 0, 0),
+        rs485_of(false, EIO, 0, 0, 0),
+        rs485_of(false, UNNAMED, 0, 0, 0),
+        Rs485{}};
+    // Each open in a period of its own, two periods apart.
+    std::int64_t now = 0;
+    for (const Rs485& rs485 : opens) {
+        log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(rs485), now,
+                          WALL, PORT);
+        now += 2 * PERIOD;
+    }
     const std::string opened(OPENED);
     EXPECT_EQ(lines(),
               (std::vector<std::string>{
@@ -640,7 +643,10 @@ TEST_F(Logged, ASerialOpenGivesItsRs485SettingsInEachState) {
                   opened + "RS485=off|COUNT=1",
                   opened + "RS485=not supported|ERRNO=ENOTTY: inappropriate "
                            "ioctl for device|COUNT=1",
-                  opened + "RS485=unknown|ERRNO=5|COUNT=1"}));
+                  opened + "RS485=unknown|ERRNO=EIO: input/output error|"
+                           "COUNT=1",
+                  opened + "RS485=unknown|ERRNO=errno 999|COUNT=1",
+                  opened + "RS485=not read|COUNT=1"}));
 }
 
 // Under the rate limit, the one record whose summary carries fields: a
@@ -655,11 +661,13 @@ TEST_F(Logged, QuickReopensGiveASummaryWithTheLatestOpensSettings) {
                        .rts_after_send = true,
                        .delay_before_ms = 5,
                        .delay_after_ms = 6};
-    log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(first), 0, WALL);
+    log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(first), 0, WALL,
+                      PORT);
     log().add_channel(ChannelEvent::SERIAL_OPENED,
-                      serial_open(Rs485{.state = Rs485::State::OFF}), 1, WALL);
-    log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(latest), 2,
-                      WALL);
+                      serial_open(Rs485{.state = Rs485::State::OFF}), 1, WALL,
+                      PORT);
+    log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(latest), 2, WALL,
+                      PORT);
     log().due(PERIOD, WALL);
     const std::string opened(OPENED);
     EXPECT_EQ(lines(), (std::vector<std::string>{
@@ -696,9 +704,9 @@ TEST_F(Logged, TheLongestSerialRecordAndItsSummaryFitTheFieldLimit) {
                          .delay_before_ms = LARGEST,
                          .delay_after_ms = LARGEST};
     log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(rs485_on), 0,
-                      WALL);
+                      WALL, PORT);
     log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(rs485_on), 1,
-                      WALL);
+                      WALL, PORT);
     log().due(PERIOD, WALL);
     const std::vector<std::string> got = lines();
     ASSERT_EQ(got.size(), 2U);
@@ -706,14 +714,46 @@ TEST_F(Logged, TheLongestSerialRecordAndItsSummaryFitTheFieldLimit) {
     EXPECT_TRUE(fills_the_field_limit(got.back()));
 }
 
+// A port's path of SERIAL_PATH_MAX_BYTES is longer than a field: PORT is
+// cut to LOG_MAX_VALUE_BYTES, and the message names it whole (D-207 S1);
+// the record and its summary alike. A path that fits a field is not in the
+// message (above).
+TEST_F(Logged, ALongPortPathIsNamedWholeInTheMessage) {
+    ASSERT_TRUE(start());
+    const std::string longest =
+        "/dev/" + std::string(SERIAL_PATH_MAX_BYTES - 5, 'p');
+    ASSERT_EQ(longest.size(), SERIAL_PATH_MAX_BYTES);
+    const Rs485 rs485_off{.state = Rs485::State::OFF};
+    log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(rs485_off), 0,
+                      WALL, longest);
+    log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(rs485_off), 1,
+                      WALL, longest);
+    log().due(PERIOD, WALL);
+    const std::string expected =
+        "serial port opened: " + longest +
+        "|MESSAGE_ID=driver-serial-rs485|CHANNEL=line1|PORT=" +
+        longest.substr(0, LOG_MAX_VALUE_BYTES) + "|RS485=off|COUNT=";
+    // The record of the first open, and the summary of the one held.
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{expected + "1", expected + "1"}));
+}
+
+TEST(EventLog, TheLikelyErrnosOfARs485RequestAreNamed) {
+    EXPECT_EQ(rs485_errno_name(ENODEV), "ENODEV: no such device");
+    EXPECT_EQ(rs485_errno_name(EACCES), "EACCES: permission denied");
+    EXPECT_EQ(rs485_errno_name(0), "");
+}
+
 // A setting changed by the next open (a replugged adapter, RS-485 now
 // off) shows in the next summary.
 TEST_F(Logged, AChangedSettingShowsInTheNextSummary) {
     ASSERT_TRUE(start());
     log().add_channel(ChannelEvent::SERIAL_OPENED,
-                      serial_open(Rs485{.state = Rs485::State::ON}), 0, WALL);
+                      serial_open(Rs485{.state = Rs485::State::ON}), 0, WALL,
+                      PORT);
     log().add_channel(ChannelEvent::SERIAL_OPENED,
-                      serial_open(Rs485{.state = Rs485::State::OFF}), 1, WALL);
+                      serial_open(Rs485{.state = Rs485::State::OFF}), 1, WALL,
+                      PORT);
     log().due(PERIOD, WALL);
     const std::vector<std::string> got = lines();
     ASSERT_EQ(got.size(), 2U);

@@ -3290,8 +3290,8 @@ TEST(EngineEvents, AReconnectIsNoNewDemotionAndALossIsNoted) {
 }
 
 // DI 11.3, 0.27: each open of a serial port is noted with the RS-485
-// settings its transport read and the port's path, the first open and a
-// reopen after the port was lost alike; a stream's connect is not.
+// settings its transport read, the port's path the transport's, the first open
+// and a reopen after the port was lost alike; a stream's connect is not.
 TEST(EngineEvents, EachOpenOfASerialPortIsNotedWithItsRs485Settings) {
     Rig rig(channel_of(1, quick_failure(2, 10), TransportKind::SERIAL), 1);
     const Rs485 rs485_on{.state = Rs485::State::ON,
@@ -3304,8 +3304,7 @@ TEST(EngineEvents, EachOpenOfASerialPortIsNotedWithItsRs485Settings) {
     EXPECT_EQ(taken(rig.engine, ChannelEvent::SERIAL_OPENED, &opened), 1U);
     EXPECT_TRUE(opened.has_details);
     EXPECT_EQ(opened.rs485, rs485_on);
-    EXPECT_EQ(std::string_view(opened.text.data(), opened.length),
-              "/dev/ttyS1");
+    EXPECT_EQ(rig.engine.serial_port(), "/dev/ttyS1");
     // Lost and opened again: noted again, with what this open read.
     const Rs485 off{.state = Rs485::State::OFF};
     rig.transport.report_rs485(off, "/dev/ttyS1");

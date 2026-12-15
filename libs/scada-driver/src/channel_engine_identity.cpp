@@ -410,9 +410,6 @@ void ChannelEngine::note_serial_opened() noexcept {
     record.has_details = true;
     record.time_ns = clock_->realtime_ns();
     record.rs485 = transport_->rs485();
-    const std::string_view port = transport_->port();
-    record.length = std::min(port.size(), record.text.size());
-    std::copy_n(port.begin(), record.length, record.text.begin());
 }
 
 bool ChannelEngine::take_channel_event(ChannelEvent kind,

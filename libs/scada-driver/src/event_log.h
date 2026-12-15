@@ -16,7 +16,9 @@
 #include "scada/common/realtime.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/connections.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -30,6 +32,12 @@ namespace scada::driver::detail {
 
 // The REASON of a connection's lost or closed record (D-149).
 [[nodiscard]] std::string_view close_reason_text(CloseReason reason) noexcept;
+
+// The ERRNO of `driver-serial-rs485` for a failed TIOCGRS485 request:
+// "NAME: text" from a fixed table of the likely errnos (ENOTTY, EINVAL,
+// EIO, ENODEV, ENXIO, EPERM, EACCES, EBADF); empty for any other, which
+// the record gives as "errno <n>" (DI 0.27).
+[[nodiscard]] std::string_view rs485_errno_name(int error) noexcept;
 
 class EventLog {
 public:
@@ -47,10 +55,12 @@ public:
                       std::int64_t wall_ns) noexcept;
 
     // The same for the channel's connection events of `kind` (D-149),
-    // limited per kind for the channel.
+    // limited per kind for the channel. `port` is the serial port's path
+    // for SERIAL_OPENED (`ChannelEngine::serial_port`), kept whole up to
+    // SERIAL_PATH_MAX_BYTES.
     SCADA_RT void add_channel(ChannelEvent kind, const EventRecord& events,
-                              std::int64_t now_ns,
-                              std::int64_t wall_ns) noexcept;
+                              std::int64_t now_ns, std::int64_t wall_ns,
+                              std::string_view port = {}) noexcept;
 
     // Logs the summaries whose period ended by `now_ns`, as many as the
     // queue has room for; the rest stay due for the next call.
@@ -87,8 +97,8 @@ private:
                                    const EventRecord& events, bool details,
                                    std::int64_t wall_ns) noexcept;
 
-    // `driver-serial-rs485` (DI 0.27): the RS-485 settings and the port of
-    // `events`, and their COUNT of opens.
+    // `driver-serial-rs485` (DI 0.27): the RS-485 settings of `events`,
+    // the port of the latest open, and their COUNT of opens.
     SCADA_RT bool push_serial_rs485(const EventRecord& events,
                                     std::int64_t wall_ns) noexcept;
 
@@ -99,6 +109,10 @@ private:
     // summary carries fields, the latest open's (11.3; 0.27). One record
     // per channel, fixed.
     EventRecord latest_open_{};
+    // Its port's path, whole: a field holds LOG_MAX_VALUE_BYTES, so a
+    // longer one is named in the message too (D-15, D-207 S1).
+    std::array<char, SERIAL_PATH_MAX_BYTES> port_{};
+    std::size_t port_length_ = 0;
 };
 
 // A worker's stop (PR 182 M2): flushes `log` while its queue has room,

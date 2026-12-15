@@ -133,6 +133,9 @@ private:
 // `stop_bits`; `data_bits` is 8 on RTU).
 enum class Parity : std::uint8_t { NONE = 1, EVEN, ODD };
 
+// The longest path of a serial port, in bytes (CS A.1 `device`).
+inline constexpr std::size_t SERIAL_PATH_MAX_BYTES = 255;
+
 struct SerialSettings {
     std::string device;  // the port's path under /dev/
     std::uint32_t baud = 0;
@@ -145,8 +148,6 @@ struct SerialSettings {
 // other rate of CS's range is refused at connect with ConnectError::RATE.
 [[nodiscard]] bool is_standard_baud(std::uint32_t baud) noexcept;
 
-// A serial port (7.2). `connect` opens the port by its configured path,
-// non-blocking, without a controlling terminal, and exclusively (`flock`,
 // The RS-485 settings of a TIOCGRS485 request: `read` true with the
 // kernel's `flags` and delays when it succeeded, else false with its
 // `error`. The mapping of the record `driver-serial-rs485` (DI 11.3, 0.27):
@@ -156,6 +157,8 @@ struct SerialSettings {
                              std::uint32_t delay_before_ms,
                              std::uint32_t delay_after_ms) noexcept;
 
+// A serial port (7.2). `connect` opens the port by its configured path,
+// non-blocking, without a controlling terminal, and exclusively (`flock`,
 // which binds every process, and `TIOCEXCL`, which binds every open
 // without CAP_SYS_ADMIN);
 // sets raw 8-bit characters with the parity and stop bits, no flow control

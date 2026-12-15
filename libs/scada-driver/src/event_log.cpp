@@ -4,6 +4,7 @@
 #include "scada/common/log.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/connections.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/identity_run.h"
 #include "scada/driver/transport.h"
@@ -152,12 +153,15 @@ void EventLog::add(std::size_t device, DeviceEvent kind,
 }
 
 void EventLog::add_channel(ChannelEvent kind, const EventRecord& events,
-                           std::int64_t now_ns, std::int64_t wall_ns) noexcept {
+                           std::int64_t now_ns, std::int64_t wall_ns,
+                           std::string_view port) noexcept {
     if (events.count == 0) {
         return;
     }
     if (kind == ChannelEvent::SERIAL_OPENED) {
         latest_open_ = events;  // what a summary of the period shows
+        port_length_ = std::min(port.size(), port_.size());
+        std::copy_n(port.begin(), port_length_, port_.begin());
     }
     const std::size_t which = DEVICE_EVENTS + static_cast<std::size_t>(kind);
     const std::size_t key = channel_->devices.size();
@@ -361,79 +365,113 @@ std::string_view rs485_state_text(Rs485::State state) noexcept {
             return "off";
         case Rs485::State::NOT_SUPPORTED:
             return "not supported";
-        case Rs485::State::UNREADABLE:
         case Rs485::State::NOT_READ:
+            return "not read";
+        case Rs485::State::UNREADABLE:
             break;
     }
     return "unknown";
 }
 
-// The DELAYS field of `driver-serial-rs485`: "before <n> ms, after <m>
-// ms", the two delays folded into one field, as a record holds at most
-// LOG_MAX_FIELDS (the lead's correction on #106, D-15).
-class Delays {
+// Text built in a fixed buffer, cut at its size: the record's DELAYS,
+// ERRNO and message are built without allocating.
+template <std::size_t SIZE>
+class FixedText {
 public:
-    Delays(std::uint32_t before_ms, std::uint32_t after_ms) noexcept {
-        append("before ");
-        append_number(before_ms);
-        append(" ms, after ");
-        append_number(after_ms);
-        append(" ms");
+    FixedText& append(std::string_view text) noexcept {
+        const std::size_t taken = std::min(SIZE - length_, text.size());
+        std::copy_n(text.begin(), taken, buffer_.begin() + length_);
+        length_ += taken;
+        return *this;
+    }
+    FixedText& append_number(std::uint64_t value) noexcept {
+        char* const begin = buffer_.data() + length_;
+        const auto result =
+            std::to_chars(begin, buffer_.data() + buffer_.size(), value);
+        if (result.ec == std::errc{}) {
+            length_ += static_cast<std::size_t>(result.ptr - begin);
+        }
+        return *this;
     }
     [[nodiscard]] std::string_view view() const noexcept {
         return {buffer_.data(), length_};
     }
 
 private:
-    void append(std::string_view text) noexcept {
-        const std::size_t room = buffer_.size() - length_;
-        const std::size_t taken = std::min(room, text.size());
-        std::copy_n(text.begin(), taken, buffer_.begin() + length_);
-        length_ += taken;
-    }
-    void append_number(std::uint32_t value) noexcept {
-        char* const begin = buffer_.data() + length_;
-        const auto result =
-            std::to_chars(begin, buffer_.data() + buffer_.size(), value);
-        length_ += static_cast<std::size_t>(result.ptr - begin);
-    }
-
-    // "before 4294967295 ms, after 4294967295 ms" is 41 characters.
-    static constexpr std::size_t SIZE = 48;
     std::array<char, SIZE> buffer_{};
     std::size_t length_ = 0;
 };
 
-// The errno text of a refused TIOCGRS485 request: the two the ruling
-// names; empty for any other, which the record gives as a number.
-std::string_view rs485_errno_text(int error) noexcept {
-    switch (error) {
-        case ENOTTY:
-            return "ENOTTY: inappropriate ioctl for device";
-        case EINVAL:
-            return "EINVAL: invalid argument";
-        default:
-            return {};
-    }
-}
+// The DELAYS field: "before <n> ms, after <m> ms", the two delays folded
+// into one field, as a record holds at most LOG_MAX_FIELDS (the lead's
+// correction on #106, D-15). "before 4294967295 ms, after 4294967295 ms"
+// is 41 characters.
+constexpr std::size_t DELAYS_BYTES = 48;
+
+// The errno of a TIOCGRS485 request that failed, named with its text: a
+// fixed table of the likely ones, not strerror, whose text is the C
+// library's and whose buffer is not ours.
+struct ErrnoName {
+    int error;
+    std::string_view text;
+};
+constexpr std::array<ErrnoName, 8> ERRNO_NAMES{{
+    {ENOTTY, "ENOTTY: inappropriate ioctl for device"},
+    {EINVAL, "EINVAL: invalid argument"},
+    {EIO, "EIO: input/output error"},
+    {ENODEV, "ENODEV: no such device"},
+    {ENXIO, "ENXIO: no such device or address"},
+    {EPERM, "EPERM: operation not permitted"},
+    {EACCES, "EACCES: permission denied"},
+    {EBADF, "EBADF: bad file descriptor"},
+}};
+
+// "errno <n>": an errno the table does not name, up to 26 bytes.
+constexpr std::size_t ERRNO_BYTES = 32;
+
+// The message of `driver-serial-rs485`. A port's path longer than a field
+// (LOG_MAX_VALUE_BYTES) is cut in PORT, so the message names it whole
+// (D-207 S1): at most 20 + SERIAL_PATH_MAX_BYTES bytes, within
+// LOG_MAX_MESSAGE_BYTES.
+constexpr std::string_view OPENED_MESSAGE = "serial port opened";
+constexpr std::size_t MESSAGE_BYTES =
+    OPENED_MESSAGE.size() + 2 + SERIAL_PATH_MAX_BYTES;
+static_assert(MESSAGE_BYTES <= LOG_MAX_MESSAGE_BYTES);
 
 }  // namespace
 
+std::string_view rs485_errno_name(int error) noexcept {
+    for (const ErrnoName& name : ERRNO_NAMES) {
+        if (name.error == error) {
+            return name.text;
+        }
+    }
+    return {};
+}
+
 bool EventLog::push_serial_rs485(const EventRecord& events,
                                  std::int64_t wall_ns) noexcept {
-    static constexpr std::string_view MESSAGE = "serial port opened";
     static constexpr std::string_view RS485_ID = "driver-serial-rs485";
     const std::string_view channel = channel_->name;
-    const std::string_view port(events.text.data(),
-                                std::min(events.length, events.text.size()));
+    const std::string_view port(port_.data(), port_length_);
+    FixedText<MESSAGE_BYTES> message;
+    message.append(OPENED_MESSAGE);
+    if (port.size() > LOG_MAX_VALUE_BYTES) {
+        message.append(": ").append(port);
+    }
     const Number count(events.count);
     const Rs485& rs485 = events.rs485;
     const std::string_view state = rs485_state_text(rs485.state);
     if (rs485.state == Rs485::State::ON) {
         // Eight fields, LOG_MAX_FIELDS: the two delays are one.
-        const Delays delays(rs485.delay_before_ms, rs485.delay_after_ms);
+        FixedText<DELAYS_BYTES> delays;
+        delays.append("before ")
+            .append_number(rs485.delay_before_ms)
+            .append(" ms, after ")
+            .append_number(rs485.delay_after_ms)
+            .append(" ms");
         return queue_->push(
-            LogLevel::NOTICE, wall_ns, MESSAGE,
+            LogLevel::NOTICE, wall_ns, message.view(),
             {{"MESSAGE_ID", RS485_ID},
              {"CHANNEL", channel},
              {"PORT", port},
@@ -443,8 +481,9 @@ bool EventLog::push_serial_rs485(const EventRecord& events,
              {"DELAYS", delays.view()},
              {"COUNT", count.view()}});
     }
-    if (rs485.state == Rs485::State::OFF) {
-        return queue_->push(LogLevel::NOTICE, wall_ns, MESSAGE,
+    if (rs485.state == Rs485::State::OFF ||
+        rs485.state == Rs485::State::NOT_READ) {
+        return queue_->push(LogLevel::NOTICE, wall_ns, message.view(),
                             {{"MESSAGE_ID", RS485_ID},
                              {"CHANNEL", channel},
                              {"PORT", port},
@@ -452,10 +491,13 @@ bool EventLog::push_serial_rs485(const EventRecord& events,
                              {"COUNT", count.view()}});
     }
     // Not supported (ENOTTY, EINVAL), or a request that failed otherwise:
-    // its errno, named or as a number.
-    const Number number(static_cast<std::uint64_t>(rs485.error));
-    const std::string_view named = rs485_errno_text(rs485.error);
-    return queue_->push(LogLevel::NOTICE, wall_ns, MESSAGE,
+    // its errno, named with its text, else "errno <n>".
+    // An errno is positive (POSIX).
+    FixedText<ERRNO_BYTES> number;
+    number.append("errno ").append_number(
+        static_cast<std::uint64_t>(rs485.error));
+    const std::string_view named = rs485_errno_name(rs485.error);
+    return queue_->push(LogLevel::NOTICE, wall_ns, message.view(),
                         {{"MESSAGE_ID", RS485_ID},
                          {"CHANNEL", channel},
                          {"PORT", port},
