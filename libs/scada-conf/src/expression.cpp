@@ -692,16 +692,8 @@ private:
 
 class Parser {
 public:
-    // Every node takes at least one token of its own (its operator, its
-    // literal, its name, `IN` or `..`) and every token at least one byte,
-    // so the nodes never outgrow the text's length: reserved once, the node
-    // vector does not move while it grows (#253, D-296). At most
-    // MAX_EXPRESSION_BYTES nodes, for the parse only: `run` gives back what
-    // is unused.
     Parser(std::string_view text, ExpressionKind kind, ExpressionError& error)
-        : lexer_(text, kind), kind_(kind), error_(&error) {
-        expression_.nodes.reserve(text.size());
-    }
+        : lexer_(text, kind), kind_(kind), error_(&error) {}
 
     std::optional<Expression> run() {
         if (!advance()) {
@@ -721,8 +713,6 @@ public:
             return std::nullopt;
         }
         expression_.root = *root;
-        // The tree a caller keeps holds its nodes and no more.
-        expression_.nodes.shrink_to_fit();
         return std::move(expression_);
     }
 
