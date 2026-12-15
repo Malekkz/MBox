@@ -41,11 +41,6 @@ enum class NetworkEntry : std::uint8_t {
     FAILED
 };
 
-// The exit status CTest takes as "skipped" (SKIP_RETURN_CODE 77): a test
-// program that cannot have a network namespace here ends with it before any
-// test runs, so that no other outcome is ever read as a skip.
-inline constexpr int SKIP_EXIT_STATUS = 77;
-
 // The network namespace of the calling thread; device and inode 0 if it
 // cannot be read.
 [[nodiscard]] NamespaceId this_thread_network();
@@ -93,11 +88,9 @@ private:
     NamespaceId id_;
 };
 
-// If `network` is NOT_PERMITTED and no test of this program has run yet,
-// writes why to standard error and ends the program with SKIP_EXIT_STATUS,
-// so that a skip can never hide a failure. If a test has already run, the
-// skip would discard its result, so it records a failure with the same
-// reason instead and returns. Otherwise returns. Called from
+// skip_program_if (scada/test/skip.h) for a `network` that is
+// NOT_PERMITTED: before any test, ends the program with SKIP_EXIT_STATUS;
+// after one has started, skips the calling suite. Called from
 // SetUpTestSuite.
 void exit_as_skipped_if_not_permitted(const PrivateNetwork& network);
 

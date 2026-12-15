@@ -93,11 +93,13 @@ To put a process or a thread on chosen processors, pin the main thread of
 the test with `scada::test::PinnedThread`
 (`support/include/scada/test/cpu_affinity.h`) before it starts them: a
 process and a thread inherit the set of the thread that starts them.
-`TagAccessProcesses.Conformance03*` runs the writer on one processor and
+`TagAccessSeparateCores.Conformance03*` runs the writer on one processor and
 the readers on the others. It skips with fewer than 2 processors, unless
 `SCADA_REQUIRE_SEPARATE_CORES=1`, which the pipeline sets: then it fails.
 It is the CTest test `scada-tag-separate-cores-integration-test` of its
-own, whose SKIP_REGULAR_EXPRESSION makes a skip show as skipped;
+own. Its suite checks the processors once, before the test runs, and
+ends the program with status 77, which `SKIP_RETURN_CODE 77` reports as
+skipped (`scada/test/skip.h`, decision D-294);
 `scada-tag-access-integration-test` leaves it out with GTEST_FILTER.
 
 Tests that need root have the label `root` instead of `integration`, and
