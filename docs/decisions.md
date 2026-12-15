@@ -1194,6 +1194,7 @@ Consequences:
 - Results on this change: the self-test has 42 tests and passes; `code_shape.py` passes on the GCC 13.3 `release-arm64` library of main `cd393c9` (cross compiler `aarch64-linux-gnu-g++`); with those commands the three sources pass and all 25 edits are rejected; two of the three new edits (in `read_record` and `read_change`) passed the check of D-39. herd7 7.58 built with the recipe of `action.yml` prints `7.58, Rev: 1ca343e16a2038e406d1ac674e7e3a1b722b36c7`.
 - The first pipeline run after this change builds herd7 again (new key).
 - D-37 and D-39: the reader rule, the `[clone .cold]` walk, the edit count and the cache key are as written here.
+- Point 6's cache key, and the hit path of its check, are superseded by D-298 (#85): herd7 has an action of its own, the key drops `ImageVersion`, and a restored binary that fails its check is built again.
 
 ## D-56: Tests that failed under extreme overload: each cause, and the load the suite is expected to pass under
 Date: 2026-11-16
@@ -8480,3 +8481,57 @@ Tests:
 - `install-layout`: every service unit's limits equal its entry in `unit-limits.json`, the file lists every service unit and nothing else, a unit sets no other `Limit*=` key, the ordering after `scada-tagd` (but in `scada-tagd`'s unit), no dependency key, and `MemorySwapMax=0`.
 - `install-layout-rejects-*`: a unit not after `scada-tagd`, `Wants=` or `PartOf=` on it, a drop-in with `BindsTo=scada-tagd.service`, a drop-in with an empty `After=`, no `MemorySwapMax=0`, no `unit-limits.json`, a service missing from it, and a unit with `LimitMEMLOCK=` or `LimitNOFILE=` that the file does not hold.
 - `install-unit-limits`: the entries `scada_unit_limits` takes and refuses (among them an empty value, a missing one, an unset variable and a keyword given twice), and the refusal of an entry for a service that is not installed; `scada-hello`'s unit rendered with a test-only entry (RTPRIO 98, MEMLOCK 1 MiB) is the staged unit plus exactly the two lines and passes `systemd-analyze verify`; a tree with it and its `unit-limits.json` passes the layout check, and fails it with another priority, the priority as a string, a missing or unknown key, a service without a unit, or format 2 in the file, or with the staged file.
+
+## D-298: The herd7 cache: a key without the image version, an action of its own, and a rebuild when the restored binary fails its check (#85)
+
+Date: 2026-12-15
+Phase / issue: 1 tooling, #85; follows D-55 (point 6), D-39 and D-37
+Status: accepted (the lead's rulings on the #85 plan, 2026-12-15)
+
+Context: D-55 cached the herd7 build under `herd7-<commit>-<ImageOS>-<ImageVersion>-<machine>-<recipe>`, the recipe being a hash of the whole `setup-build-machine/action.yml`. In mid-November, when #85 was written, runners on the same day carried different image builds, the key seldom hit, and each run built herd7 (about 90 s). Measured for this decision on the model-check jobs of the pipeline:
+- Logs read in full, of every model-check job of the 40 runs before 15 December 15:00 (28 jobs) and of every tenth run back to 29 November (42 jobs): all 70 restored herd7 from the cache. Since 3 December every one used the image 20261129.29.1. The hit path and its `herd7 -version` check, which D-55 had not yet seen in a pipeline run, ran in each.
+- The duration of the setup step of all 495 model-check jobs from 29 November to 15 December: 464 took under 30 s (a hit takes about 10 s), 22 took 30 to 60 s, and 9 took over 60 s, which is a build. So at most 31 of 495 missed, and most likely 9.
+- The misses came from two causes. On 1 December #249 changed `action.yml` for the googletest download cache, which has nothing to do with herd7, and the hash of the whole file built herd7 again (4 jobs). On 8 December 3 jobs missed with no change on `main`, most likely a branch that changed the file. Around 3 December the image changed from 20261122.23.1 to 20261129.29.1, and for a day runners on both images restored their own entries.
+
+Decision (the lead's rulings on #85):
+- **An action of its own.** The herd7 steps move to `.github/actions/herd7/action.yml`: the packages, the build, the layout and both checks. `setup-build-machine` calls it when its input `herd7` is `"true"`, so the pipeline is unchanged. The recipe hash is of that file alone: an edit of it builds herd7 again, an edit of `setup-build-machine` no longer does. The package list stays inside the hash, which was D-55's reason against a separate script.
+- **The key** is `herd7-<commit>-<ImageOS>-<machine>-<prefix>-<recipe>`, without `ImageVersion`. `<prefix>` is the install directory, `${RUNNER_TEMP}/herdtools7`, with each character other than a letter, a digit, `.` and `_` written as `_`. `version-gen.sh` builds that directory into the binary as the place of its models, so a binary restored on a runner whose `RUNNER_TEMP` moved would read models that are not there; a different key builds it instead (the systems review of PR 453). That is simpler than proving the models by running a litmus test after each restore.
+- **Entries are saved as `<key>-<run id>-<attempt>`**, never under the key itself, and only by a job that built herd7. The restore goes by the prefix `<key>-` and gets the newest entry (`actions/cache/restore`, `restore-keys`).
+- **A restored binary is checked before it is used.** "Check the restored herd7" runs the check of D-55 (`herd7 -version` gives `<version>, Rev: <commit>` of `third-party/dependencies.json`, `aarch64.cat` is installed), and also checks that the binary is executable and that `-version` succeeds within 30 s (`timeout 30`), so a binary that hangs is built again instead of holding the job. It does not fail the job. When it fails it writes a `::warning::` with its reason and removes the restored tree, and "Build herd7" runs, as it does on a miss. The rebuilt binary is saved as a newer entry, so the runs after it restore that one: a broken entry costs one build, not a build in every run until the recipe changes.
+- **The final check is fatal**, on whatever the model check will run, and writes one line to the job's step summary and log:
+  - `herd7: restored <entry> and passed its check`;
+  - `herd7: built, no cache entry for <key>-`;
+  - `herd7: built, the restored binary (<entry>) failed: <reason>`.
+
+- **Each script stands on its own:** it starts with `set -euo pipefail`. The prefix is `${RUNNER_TEMP:?}/herdtools7`, and the removal is `rm -rf "${PREFIX:?}"`, so neither an unset nor an empty variable can make it remove `/herdtools7`. The build's commit check fails with `herdtools7 <version> is at <sha>, expected <sha>`, as its other failures do.
+
+Reason: the image version changes far more often than anything herd7 depends on, and an image that does break the binary is caught by its check and repaired by one build. Hashing only herd7's own file stops unrelated edits from building it again.
+
+Consequences:
+- The first run of each branch that changes `.github/actions/herd7/action.yml` builds herd7 (about 90 s); all other runs restore it.
+- Old entries under D-55's key are no longer read; GitHub evicts them when unused.
+- The rebuild path is shown on this change's own branch (below). A temporary commit added two steps to the model-check job, before the setup action: they saved an empty `herd7` under the key prefix as `<key>-0-broken`. The cache restores the newest entry of a prefix, so the action restored that one. The next commit reverted them.
+
+Shown in the pipeline (PR of #85):
+1. **A new key builds.** Commit 01a64291, run 49573476983, `model check`:
+   ```
+   Cache not found for input keys: herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58, herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-
+   herd7: built, no cache entry for herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-
+   Cache saved with key: herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-49573476983-1
+   ```
+2. **A restored binary that fails its check is built again.** The temporary commit 187ef0d5, run 49576438675. Its two extra steps saved an empty `herd7` first:
+   ```
+   Cache saved with key: herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-0-broken-49576438675
+   Cache restored from key: herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-0-broken-49576438675
+   ##[warning]the restored herd7 (herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-0-broken-49576438675) failed its check: herd7 reports '', expected '7.58, Rev: 1ca343e16a2038e406d1ac674e7e3a1b722b36c7'; building it again
+   herd7: built, the restored binary (herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-0-broken-49576438675) failed: herd7 reports '', expected '7.58, Rev: 1ca343e16a2038e406d1ac674e7e3a1b722b36c7'
+   Cache saved with key: herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-49576438675-1
+   ```
+3. **The rebuilt entry is the one the next run restores.** The revert bab9910e, run 49577995161:
+   ```
+   Cache restored from key: herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-49576438675-1
+   herd7: restored herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-49576438675-1 and passed its check
+   ```
+All three `model check` jobs passed. The commits of runs 1 and 2 were superseded, which cancelled the rest of their runs (D-273). These runs predate the prefix in the key and the other points of the review of PR 453, which change the key and the file's hash: the first run after them builds herd7 again, under the new key.
+
+Tests: the action's scripts were run locally against fake installations. Each of these gives the reason written in the step output and the warning, and leaves no tree behind: a good restore; no entry; an empty binary; a binary reporting another commit; no `aarch64.cat`; a binary that is not executable; a binary whose `-version` fails with two lines of output, which are folded into one; and a binary that hangs, rebuilt after 30 s. An unset `RUNNER_TEMP` stops the first step, and an empty `PREFIX` stops the check before it removes anything. The final check gives each of the three summary lines, and exits 1 on a binary that reports something else. The pipeline runs above show the real paths.
