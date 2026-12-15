@@ -252,6 +252,7 @@ protected:
     // The bodies of the tests that also run in RTU framing (#106, r-4);
     // the `tcp` tests of the same names call them.
     void a_connection_lost_during_a_write_is_no_response_and_not_resent();
+    void write_timed_out_reset_not_resent();
     void order_queued_across_a_reconnect();
     void order_queued_with_no_reconnect();
     void gateways_answer_to_a_write();
@@ -480,8 +481,10 @@ bool identity_read_again(const std::string& out) {
 // DIRECT is TIMEOUT NO_RESPONSE, the connection is reopened and d1 is read
 // on it, and the write was sent once. Test 36: d2, on the same connection,
 // keeps RUNNING and its value in every change stored meanwhile, counts no
-// error or time-out, and is not identity-checked again.
-TEST_F(ModbusWrites, AWriteThatTimesOutIsResetAnsweredNoResponseAndNotResent) {
+// error or time-out, and is not identity-checked again. Over
+// `rtu_over_tcp` too (r-4): units behind one gateway.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusWrites::write_timed_out_reset_not_resent() {
     ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
     drain();
     ASSERT_EQ(sim("fault gw 1 silent function 6"), "ok");
@@ -508,6 +511,10 @@ TEST_F(ModbusWrites, AWriteThatTimesOutIsResetAnsweredNoResponseAndNotResent) {
     EXPECT_FALSE(identity_read_again(sim_out())) << sim_out();
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
+}
+
+TEST_F(ModbusWrites, AWriteThatTimesOutIsResetAnsweredNoResponseAndNotResent) {
+    write_timed_out_reset_not_resent();
 }
 
 // Test 25 (7.3, 8.8): the simulator closes the connection when d1's write
@@ -1773,10 +1780,17 @@ TEST_F(ModbusRtuCommands,
 // --- Writes and commands in every framing (#106, r-4) ---------------------
 //
 // Each is the body of the `tcp` test of the same name. Over `rtu_over_tcp`
-// only: a lost connection during a write, orders queued across a
-// reconnect, and a gateway's answers to a write; on a line a write
-// time-out reopens nothing (ModbusRtuWrites), and a port that vanishes is
+// only: a write time-out's reset, a lost connection during a write, orders
+// queued across a reconnect, and a gateway's answers to a write; on a line a
+// write time-out reopens nothing (ModbusRtuWrites), and a port that vanishes is
 // ModbusRtuPortVanish's.
+// Tests 24 and 36 through a gateway: the other unit behind it keeps its
+// value, state and identity across the write time-out's reconnect.
+TEST_F(ModbusRtuOverTcpWrites,
+       AWriteThatTimesOutIsResetAnsweredNoResponseAndNotResent) {
+    write_timed_out_reset_not_resent();
+}
+
 TEST_F(ModbusRtuOverTcpWrites,
        AConnectionLostDuringAWriteIsNoResponseAndNotResent) {
     a_connection_lost_during_a_write_is_no_response_and_not_resent();

@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -415,13 +416,46 @@ std::string two_channel_tree(const std::vector<std::uint16_t>& ports) {
                    "d2");
 }
 
+// In driver log `err`, the lines c1 and c2 on `ptys`: each port's
+// `driver-serial-rs485` once and a `driver-connection-kept`, or, when
+// `reopened`, twice (one per generation) and kept never.
+::testing::AssertionResult each_line_opened(
+    const std::string& err, const std::vector<std::string>& ptys,
+    bool reopened) {
+    for (std::size_t line = 0; line < ptys.size(); ++line) {
+        const std::string channel = "c" + std::to_string(line + 1);
+        const std::size_t opens =
+            count_of(err, R"(MESSAGE_ID="driver-serial-rs485" CHANNEL=")" +
+                              channel + R"(" PORT=")" + ptys[line] + "\"");
+        const std::size_t kept =
+            count_of(err, R"(MESSAGE_ID="driver-connection-kept" CHANNEL=")" +
+                              channel + "\"");
+        if (opens != (reopened ? 2U : 1U) || kept != (reopened ? 0U : 1U)) {
+            return ::testing::AssertionFailure()
+                   << channel << ": " << opens << " opens, " << kept
+                   << " kept, in: " << err;
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+}  // namespace
+
 // The generation change of a tree of several channels (DI 9.2; #324, fixed
 // by PR 327, D-260): scada-tagd starts again on a changed tag set, a new
 // generation, with a new version made active first, as an apply does. The
 // driver changes over, both channels read again under the new version, and
 // a stop ends it with exit 0; before #324's fix the driver aborted on a
-// second producer of a log queue.
-TEST_F(ModbusProcess, AGenerationChangeOfTwoChannelsRunsTheNewGeneration) {
+// second producer of a log queue. No connect or open is refused meanwhile:
+// on a line (r-4) the old generation's engine must release each port,
+// opened exclusively (7.2), before the new one opens it, or the new one
+// meets EBUSY and its line stays dark until the back-off. With
+// `next_line`, the new version gives the lines another rate (a reset key,
+// D-214): each port is closed by the old generation and opened again by
+// the new one; without, each connection is kept across the change.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusProcess::generation_change_of_two_channels(
+    const std::optional<std::string>& next_line) {
     const std::vector<ChannelTags> channels{{.name = "c1", .tags = {"d1.p"}},
                                             {.name = "c2", .tags = {"d2.p"}}};
     start_tagd(channels);
@@ -442,12 +476,33 @@ TEST_F(ModbusProcess, AGenerationChangeOfTwoChannelsRunsTheNewGeneration) {
     // Generation 2: one tag more, so another `config_hash`.
     add_process_tag("drv-modbus.more");
     prepare_tag_set(channels);
+    if (next_line.has_value()) {
+        use_rtu(*next_line);
+    }
     activate(two_channel_tree(ports), {}, 2, CONFIG_ID_2);
     restart_tagd();
     EXPECT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-generation-changed")"));
     observe();
     EXPECT_TRUE(both_read_under(CONFIG_ID_2_TAG)) << driver->err();
     EXPECT_TRUE(stops_cleanly(*driver));
+    // The stop flushed every record: none of a refused connect or open
+    // (BUSY on a line), in either generation.
+    EXPECT_EQ(
+        count_of(driver->err(), R"(MESSAGE_ID="driver-connection-refused")"),
+        0U)
+        << driver->err();
+    if (channel_type() == "rtu") {
+        // On a line: each port opened once and kept, or opened again by the
+        // new generation (each generation's worker logs its first open).
+        EXPECT_TRUE(each_line_opened(driver->err(), {pty_path(1), pty_path(2)},
+                                     next_line.has_value()));
+    }
+}
+
+namespace {
+
+TEST_F(ModbusProcess, AGenerationChangeOfTwoChannelsRunsTheNewGeneration) {
+    generation_change_of_two_channels();
 }
 
 // --- The echo check in RTU framing (#106, r-4) -----------------------------
@@ -495,6 +550,20 @@ protected:
 // On a line: nothing is closed; the line keeps its quiet time.
 TEST_F(ModbusRtuProcess, AWriteEchoOfAnotherAddressIsNoResponseAndLogged) {
     write_echo_of_another_address();
+}
+
+// Test 30 on two lines (r-4): each port is kept across the generation
+// change, opened once, and both lines read under the new version.
+TEST_F(ModbusRtuProcess, AGenerationChangeOfTwoChannelsRunsTheNewGeneration) {
+    generation_change_of_two_channels();
+}
+
+// The same with the lines' rate changed: each port, opened exclusively, is
+// closed by the old generation before the new one opens it again; no
+// BUSY, and both lines read under the new version.
+TEST_F(ModbusRtuProcess, AGenerationChangeThatReopensThePortsMeetsNoBusyPort) {
+    generation_change_of_two_channels(
+        "baud: 57600, parity: none, stop_bits: 1");
 }
 
 }  // namespace

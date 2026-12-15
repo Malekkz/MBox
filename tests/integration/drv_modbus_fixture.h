@@ -167,6 +167,12 @@ protected:
         driver_heartbeat_ms = false;
     }
 
+    // Test 30's generation change of two channels, in the fixture's
+    // framing (drv_modbus_integration_test.cpp); `next_line`, on a line,
+    // gives the new version's lines another rate.
+    void generation_change_of_two_channels(
+        const std::optional<std::string>& next_line = std::nullopt);
+
     void SetUp() override {
         DriverProcess::SetUp();
         store_ = temp_dir() / "store";
