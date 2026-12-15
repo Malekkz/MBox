@@ -8552,6 +8552,45 @@ All three `model check` jobs passed. The commits of runs 1 and 2 were superseded
 
 Tests: the action's scripts were run locally against fake installations. Each of these gives the reason written in the step output and the warning, and leaves no tree behind: a good restore; no entry; an empty binary; a binary reporting another commit; no `aarch64.cat`; a binary that is not executable; a binary whose `-version` fails with two lines of output, which are folded into one; and a binary that hangs, rebuilt after 30 s. An unset `RUNNER_TEMP` stops the first step, and an empty `PREFIX` stops the check before it removes anything. The final check gives each of the three summary lines, and exits 1 on a binary that reports something else. The pipeline runs above show the real paths.
 
+## D-300: A process left on a generation of another layout version is reported, and the upgrade step written out (#234)
+
+Date: 2026-12-15
+Phase / issue: 2, #234; tag database 2.0 migration note, 11.1, 11.3, 14.2; decision D-45, D-297
+Status: proposed (the lead's rulings on #234, 2026-12-15: option A now; B to the owner). **Review by a person: restart behaviour.**
+
+Context: since layout version 2 (#228, D-200), a scada-tagd of one layout version cannot set a generation of another to RETIRING (`prepare_retire` refuses "another layout"). A service of the old build left running by an upgrade or a rollback stays on the old generation, outputs included, and is in no generation scada-tagd watches. The 2.0 migration note requires stopping every service first, and nothing reported a skipped step. The analysis is on #234 (comment 7745104966): the single-field RETIRING write is safe for layout 1 today but needs a contract freeze, which is the owner's (B).
+
+Decision:
+- **Detection.** At every check, before the retain keeper (which may remove a retired generation in the same check), `GenerationHost` looks at each generation directory other than its own. It reads only the first 12 bytes of `header` with one `pread`, never mapping it: `RegionHeader.magic` at 0 and `layout_version` at 8, as layout versions 1 and 2 have them. A header that is not a regular file of the uid of scada-tagd, is shorter, cannot be read or has another magic is not read as a layout at all. For a version other than its own, it probes each `proc.<name>` lock with `proc_lock_held` (D-45: a lock that cannot be tried counts as held) and puts every holder into `CheckReport::foreign_attached`, marked `first_seen` when the previous check did not find it. This relies on the two fields and on `proc.<name>` with its `flock` being the same in layout version 1. That is a fact of layouts 1 and 2 (TD 14.2), not a freeze: freezing them is part of B.
+- **The record.** libscada-tagd logs CRITICAL `process attached to a generation of another layout version` with GENERATION, LAYOUT_VERSION, PROCESS and MESSAGE_ID `e884dc873bdd4145a04eff5acdaebb72`, once per process and generation when first found. A pair no longer found is forgotten, and logged again if it comes back. Its disappearance is not logged: today the retain keeper unlinks such a generation 30 s after it is first watched while its process may still run (a headerless watch has no owners), so a disappearance does not mean the process left.
+- **The upgrade step** is written out in `docs/install.md`, section 10, "Upgrade or roll back".
+  - It is a planned outage: with every unit stopped there is no control. Local outputs take `on_shutdown`, remote devices fall back to their own loss-of-communication behaviour, and commands and alarms stop. The page says to check those settings first (SCADA review of PR 457).
+  - The scada units that are active, activating, deactivating or reloading are recorded first. Then one `systemctl stop 'scada-*.service'` queues every stop job together, so the services stop before scada-tagd (D-297). A check follows that no unit is in any of those states.
+  - Then the replacement and `daemon-reload`. The recorded list is started again in one command, whose start jobs run in the order of the units: recover, then scada-tagd and observe, then the services. Starting from the recorded list keeps scada-tagd, observe and the drivers, which "start as section 4" would have left stopped (systems review). A reboot is the clean alternative.
+  - It also says what the record means: the old process's outputs are out of reach of the new generation's commands and control-lost rule. What to do is restart every reported unit, `scada-control` included. That is a normal stop and start, with `on_shutdown`, then `at_start` and `control_attach_grace`.
+  - It uses only systemd and POSIX `awk`. The optional `scada.target` with `PartOf=` is left out: it would change how services restart together and needs its own ruling.
+- **The 2.0 migration note** points at both, an editorial revision (2.8.1).
+- **Not in this decision, with the owner:**
+  - **Q1:** the system tag `sys.proc.tagd.foreign_layout_processes` (UINT64, configuration schemas 12.5, a CS minor version with the `generated` recommit of CS 0.21). `foreign_attached` holds the count it would carry.
+  - **Q2:** keeping a generation of another layout version while any of its `proc` locks is held, instead of unlinking it at the 30 s timeout (TD 11.3 step 3, a TD minor version). The removal decision of the keeper is where it goes in.
+  - **B:** the frozen retire prefix and scada-tagd writing a foreign header's `state`, with the questions on #234.
+
+Consequences:
+- A skipped upgrade step is visible in the journal at scada-tagd's first check, for each process left behind. The process keeps running until someone acts; this decision does not change any service's restart behaviour.
+- The check costs one directory listing per check and, only while a generation of another layout version exists, one `pread` and one lock probe per `proc` region in it. The lock probe can make a process that attaches at that very moment fail with "already attached" and try again (D-45); a process of another layout version never attaches to that generation anyway, since its attach goes to `current`.
+- A generation of another layout version removed at the 30-s timeout with its process still attached is reported once, at the first check after the start. Q2 would make the report last.
+
+Tests:
+- libscada-tag (`Host.*`):
+  - `AProcessOnAGenerationOfAnotherLayoutVersionIsReported`: a process holding its lock in a gen-1 given layout version 1 is reported at the first check with generation, layout version and name, and first seen; not first seen at the second; no longer reported once it lets go; and first seen again when it attaches again.
+  - `ASymlinkedGenerationOrHeaderIsNotFollowed`: neither a link named like a generation directory nor a `header` that is a link is followed (O_NOFOLLOW).
+  - `AProcessOnAGenerationOfALaterLayoutVersionIsReported`: the rollback case.
+  - `NoProcessOnAGenerationOfAnotherLayoutVersionIsNoReport`.
+  - `AProcessOnAnOlderGenerationOfThisLayoutVersionIsNotForeign`.
+  - `AHeaderWithAnotherMagicIsNotReadAsAnotherLayout`.
+- Mutants, each reverted, each caught: no magic check; this layout counted as foreign; `first_seen` always true; a pair never forgotten (the re-attach case).
+- libscada-tagd: `ReportLog.AProcessOnAForeignLayoutIsOneCriticalRecordWhenFirstFound` (one CRITICAL record with its fields and MESSAGE_ID for the first-seen process, none for one found before, none at the next check) and `ReportLogIds.EveryMessageIdIsDistinct`.
+
 ## D-302: The build-and-test, release and sanitizer jobs in three shares each (#460)
 
 Date: 2026-12-15

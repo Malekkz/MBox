@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace scada::tagd {
 
@@ -327,6 +328,25 @@ void log_regions_refused(scada::Logger& logger,
                 {"MESSAGE_ID", MESSAGE_ID_REGIONS_REFUSED}});
 }
 
+// A process of an older or newer build that scada-tagd cannot set RETIRING
+// keeps running its outputs on the old generation (#234): the upgrade did
+// not stop every service first. One record per process when first found.
+void log_foreign_attached(
+    scada::Logger& logger,
+    const std::vector<scada::tag::ForeignAttached>& attached) {
+    for (const scada::tag::ForeignAttached& found : attached) {
+        if (!found.first_seen) {
+            continue;
+        }
+        logger.log(LogLevel::CRITICAL,
+                   "process attached to a generation of another layout version",
+                   {{"GENERATION", std::to_string(found.generation)},
+                    {"LAYOUT_VERSION", std::to_string(found.layout_version)},
+                    {"PROCESS", found.process},
+                    {"MESSAGE_ID", MESSAGE_ID_FOREIGN_LAYOUT_ATTACHED}});
+    }
+}
+
 // A watch that failed leaves values written meanwhile in memory only until
 // a later check makes it, and one that could not be kept leaves a retired
 // generation to be finished late (D-262): the unit lacks memory.
@@ -369,6 +389,7 @@ void log_report(scada::Logger& logger, const scada::tag::CheckReport& report,
     }
     log_restarts(logger, report.restarts);
     log_regions_refused(logger, report.regions_refused);
+    log_foreign_attached(logger, report.foreign_attached);
     log_late(logger, late_log.admit(report.late, now_mono_ns));
     for (const QueueChange& queue : report.queues) {
         // A broken queue refuses every post and delivers nothing until the
