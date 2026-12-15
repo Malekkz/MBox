@@ -4,13 +4,16 @@
 # - DELETE: a regular expression; the matching lines of FILE are removed;
 # - APPEND: a line added at the end of FILE;
 # - REMOVE: FILE itself is removed (any value);
+# - CREATE: FILE, which must not exist, is created holding this line;
 # - DROP_UNIT: the unit of that name is left out of UNITS, the tree as it
 #   is (FILE is not used).
-# FILE is relative to the tree. The other variables are passed on to
-# check_layout.cmake as given.
+# DELETE and APPEND may be given together: the lines are removed, then the
+# line added. FILE is relative to the tree. The other variables are passed
+# on to check_layout.cmake as given.
 
 if(NOT STAGE OR NOT COPY OR
-   (NOT DROP_UNIT AND (NOT FILE OR (NOT DELETE AND NOT APPEND AND NOT REMOVE))))
+   (NOT DROP_UNIT AND (NOT FILE OR
+     (NOT DELETE AND NOT APPEND AND NOT REMOVE AND NOT CREATE))))
   message(FATAL_ERROR "check_layout_rejects: bad arguments")
 endif()
 file(REMOVE_RECURSE "${COPY}")
@@ -25,10 +28,15 @@ if(DROP_UNIT)
   set(FILE "the unit list")
 endif()
 set(path "${COPY}/${FILE}")
-if(NOT DROP_UNIT AND NOT EXISTS "${path}")
+if(CREATE)
+  if(EXISTS "${path}")
+    message(FATAL_ERROR "check_layout_rejects: ${FILE} exists already")
+  endif()
+  file(WRITE "${path}" "${CREATE}\n")
+elseif(NOT DROP_UNIT AND NOT EXISTS "${path}")
   message(FATAL_ERROR "check_layout_rejects: no file ${FILE} to edit")
 endif()
-if(DROP_UNIT)
+if(DROP_UNIT OR CREATE)
   set(lines "")
 elseif(REMOVE)
   file(REMOVE "${path}")

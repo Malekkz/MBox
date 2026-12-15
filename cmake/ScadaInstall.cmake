@@ -39,6 +39,10 @@ set(SCADA_INSTALL_SYSTEMD_PRESETDIR "usr/lib/systemd/system-preset" CACHE
 # The group every service belongs to (reference 4.2).
 set(SCADA_GROUP "scada")
 
+# The per-service resource limits and unit-limits.json (D-297).
+include("${CMAKE_CURRENT_LIST_DIR}/ScadaUnitLimits.cmake")
+set(SCADA_INSTALL_UNIT_LIMITS "usr/share/scada/unit-limits.json")
+
 set(SCADA_SERVICE_UNIT_TEMPLATE
   "${CMAKE_CURRENT_LIST_DIR}/../deploy/systemd/scada-service.service.in")
 set(SCADA_SERVICE_SYSUSERS_TEMPLATE
@@ -55,6 +59,28 @@ foreach(_line IN LISTS _scada_process_user_lines)
   string(REGEX REPLACE "^u ([^ ]+) .*$" "\\1" _user "${_line}")
   list(APPEND SCADA_PROCESS_USERS "${_user}")
 endforeach()
+
+# scada_render_service_unit(<name> <description> <watchdog-sec> <command>
+#                           <output>)
+#
+# Writes the unit of the service <name> from the common template to the
+# file <output>: its limits from the table (D-297), its ordering after
+# scada-tagd unless it is scada-tagd. Usable in script mode (the render
+# test, tests/install).
+function(scada_render_service_unit name description watchdog_sec command
+         output)
+  set(SCADA_SERVICE_NAME "${name}")
+  set(SCADA_SERVICE_DESCRIPTION "${description}")
+  set(SCADA_SERVICE_WATCHDOG_SEC "${watchdog_sec}")
+  set(SCADA_SERVICE_COMMAND "${command}")
+  # Every service but scada-tagd stops before it (D-297).
+  set(SCADA_SERVICE_AFTER "scada-conf-recover.service")
+  if(NOT name STREQUAL "scada-tagd")
+    string(APPEND SCADA_SERVICE_AFTER " scada-tagd.service")
+  endif()
+  scada_unit_limits_lines("${name}" SCADA_SERVICE_LIMITS)
+  configure_file("${SCADA_SERVICE_UNIT_TEMPLATE}" "${output}" @ONLY)
+endfunction()
 
 # scada_install_service(<name> DESCRIPTION <text> WATCHDOG_SEC <seconds>
 #                       [ARGUMENTS <arguments...>])
@@ -74,9 +100,6 @@ function(scada_install_service name)
     message(FATAL_ERROR "scada_install_service(${name}): no such executable")
   endif()
 
-  set(SCADA_SERVICE_NAME "${name}")
-  set(SCADA_SERVICE_DESCRIPTION "${arg_DESCRIPTION}")
-  set(SCADA_SERVICE_WATCHDOG_SEC "${arg_WATCHDOG_SEC}")
   # The command line of the unit: words separated by spaces. An argument that
   # systemd would split or expand is refused instead of quoted.
   set(command "/${SCADA_INSTALL_BINDIR}/${name}")
@@ -87,10 +110,10 @@ function(scada_install_service name)
     endif()
     string(APPEND command " ${argument}")
   endforeach()
-  set(SCADA_SERVICE_COMMAND "${command}")
 
   set(unit "${CMAKE_CURRENT_BINARY_DIR}/${name}.service")
-  configure_file("${SCADA_SERVICE_UNIT_TEMPLATE}" "${unit}" @ONLY)
+  scada_render_service_unit("${name}" "${arg_DESCRIPTION}"
+    "${arg_WATCHDOG_SEC}" "${command}" "${unit}")
   install(FILES "${unit}" DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}")
 
   if(NOT name IN_LIST SCADA_PROCESS_USERS)
@@ -101,4 +124,29 @@ function(scada_install_service name)
 
   # Lets the install test verify every unit without a list kept by hand.
   set_property(GLOBAL APPEND PROPERTY SCADA_SERVICE_UNITS "${name}.service")
+
+  # unit-limits.json lists every installed service, so it is written once
+  # all are known: at the end of the top-level directory.
+  get_property(deferred GLOBAL PROPERTY SCADA_UNIT_LIMITS_DEFERRED)
+  if(NOT deferred)
+    set_property(GLOBAL PROPERTY SCADA_UNIT_LIMITS_DEFERRED TRUE)
+    cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}"
+      CALL _scada_install_unit_limits)
+  endif()
+endfunction()
+
+# Writes and installs unit-limits.json for the services installed with
+# scada_install_service (configuration schemas CW-1015, D-297).
+function(_scada_install_unit_limits)
+  get_property(units GLOBAL PROPERTY SCADA_SERVICE_UNITS)
+  set(services "")
+  foreach(unit IN LISTS units)
+    string(REGEX REPLACE "\\.service$" "" service "${unit}")
+    list(APPEND services "${service}")
+  endforeach()
+  scada_unit_limits_json("${services}" json)
+  set(path "${CMAKE_BINARY_DIR}/unit-limits.json")
+  file(GENERATE OUTPUT "${path}" CONTENT "${json}")
+  get_filename_component(destination "${SCADA_INSTALL_UNIT_LIMITS}" DIRECTORY)
+  install(FILES "${path}" DESTINATION "${destination}")
 endfunction()

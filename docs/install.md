@@ -158,7 +158,10 @@ systemctl status scada-hello.service
 `systemctl is-enabled` prints `enabled` twice.
 
 `scada-conf-recover.service` runs once per boot, before any service: every
-service is ordered after it. On a machine whose store holds no version yet,
+service is ordered after it. Every service but `scada-tagd` is ordered after
+`scada-tagd.service` too, without depending on it: at shutdown systemd
+stops the services first, then `scada-tagd`, and a restart of `scada-tagd`
+restarts no other unit (decision D-297). On a machine whose store holds no version yet,
 it commits the installed tree `/usr/share/scada/initial-tree/` as version 1
 (section 7 shows it). Its start timeout is 880 s; on the minimal tree it
 takes a few seconds. Enabled, both oneshots run at every boot.
@@ -221,6 +224,13 @@ These follow from the tag database contract (sections 1, 3.4 and 12):
   the pages of a process that does not lock its memory can be swapped out;
   that delays a read, it does not break one. A real-time service keeps its
   mappings resident with `mlockall` and a `LimitMEMLOCK` sized as below.
+- Every service unit sets `MemorySwapMax=0` (decision D-297). With cgroup
+  v2 and swap accounting, a service's memory is then never swapped out:
+  under memory pressure the kernel ends the service and systemd restarts
+  it, instead of the service running on slowly from swap. Without swap
+  accounting systemd ignores the setting and the point above applies.
+  `cat /sys/fs/cgroup/system.slice/memory.swap.max` prints a value only
+  with swap accounting.
 - A system call filter (`SystemCallFilter=` or another seccomp filter) must
   allow the calls `libscada-tag` and `scada-tagd` make, by their kernel
   names: `futex`, `futex_waitv`, `mmap`, `munmap`, `madvise`, `flock`,
@@ -290,6 +300,14 @@ A region of another process that a limit keeps from being mapped reads as
 missing: its tags read BAD with OWNER_DOWN while the process is up.
 `scada_tag_map_status` tells why: `EMFILE` for `LimitNOFILE`, `EAGAIN` or
 `ENOMEM` for `LimitMEMLOCK` (tag database contract 3.3).
+
+The installed units take `LimitRTPRIO` and `LimitMEMLOCK` from one table,
+`cmake/ScadaUnitLimits.cmake` (decision D-297), which also writes
+`/usr/share/scada/unit-limits.json` for the configuration checks
+(configuration schemas CW-1015). A service without an entry sets neither:
+it cannot take SCHED_FIFO. No service of this tree has an entry yet;
+`scada-io` gets its own with its unit. A limit raised by a drop-in under
+`/etc/systemd/system/<service>.service.d/` is not in `unit-limits.json`.
 
 The size of a queue file is 128 bytes plus its capacity times its record
 size (256 bytes for events, 64 for requests, 32 for results). These are
