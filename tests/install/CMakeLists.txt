@@ -27,7 +27,9 @@ add_test(NAME install-layout
 set_tests_properties(install-layout PROPERTIES FIXTURES_REQUIRED staged-tree)
 
 # Negative cases: the staged tree with one edit that the layout check must
-# reject. Each is "<name>|<file>|DELETE|<regex>" or "<name>|<file>|APPEND|<line>".
+# reject. Each is "<name>|<file>|<how>|<what>", <how> one of DELETE, APPEND,
+# REMOVE, CREATE or DROP_UNIT (check_layout_rejects.cmake), optionally
+# followed by "|APPEND|<line>" after a DELETE.
 set(unitdir "${SCADA_INSTALL_SYSTEMD_UNITDIR}")
 set(rejected_cases
   "tagd-not-after-recover|${unitdir}/scada-tagd.service|DELETE|^After=scada-conf-recover\\.service$"
@@ -49,19 +51,39 @@ set(rejected_cases
   # The drop-in must reach each driver unit, and one must be installed
   # (D-257, D-263): without the drop-in, and with no driver unit in UNITS.
   "drivers-dropin-removed|${unitdir}/scada-drv-.service.d/environment.conf|REMOVE|1"
-  "no-driver-unit|-|DROP_UNIT|scada-drv-modbus.service")
+  "no-driver-unit|-|DROP_UNIT|scada-drv-modbus.service"
+  # Ordered after scada-tagd and only ordered; no swap (D-297, D-227).
+  "modbus-not-after-tagd|${unitdir}/scada-drv-modbus.service|DELETE|^After=|APPEND|After=scada-conf-recover.service"
+  "modbus-wants-tagd|${unitdir}/scada-drv-modbus.service|APPEND|Wants=scada-tagd.service"
+  "modbus-partof-tagd|${unitdir}/scada-drv-modbus.service|APPEND|PartOf=scada-tagd.service"
+  "dropin-binds-tagd|${unitdir}/scada-drv-modbus.service.d/tagd.conf|CREATE|BindsTo=scada-tagd.service"
+  "dropin-empty-after|${unitdir}/scada-drv-modbus.service.d/order.conf|CREATE|After="
+  "modbus-swap|${unitdir}/scada-drv-modbus.service|DELETE|^MemorySwapMax=0$"
+  # The limits table: the unit and unit-limits.json agree (D-297).
+  "limits-json-missing|usr/share/scada/unit-limits.json|REMOVE|1"
+  "limits-json-unlisted|usr/share/scada/unit-limits.json|DELETE|\"scada-drv-modbus\""
+  "limits-unit-memlock|${unitdir}/scada-drv-modbus.service|APPEND|LimitMEMLOCK=65536"
+  "limits-unit-nofile|${unitdir}/scada-drv-modbus.service|APPEND|LimitNOFILE=1024")
 foreach(case IN LISTS rejected_cases)
   string(REPLACE "|" ";" fields "${case}")
   list(GET fields 0 name)
   list(GET fields 1 edited)
   list(GET fields 2 how)
   list(GET fields 3 what)
+  set(second "")
+  list(LENGTH fields field_count)
+  if(field_count EQUAL 6)
+    list(GET fields 4 second_how)
+    list(GET fields 5 second_what)
+    set(second "-D${second_how}=${second_what}")
+  endif()
   add_test(NAME install-layout-rejects-${name}
     COMMAND "${CMAKE_COMMAND}"
       -DSTAGE=${stage}
       -DCOPY=${CMAKE_CURRENT_BINARY_DIR}/rejects/${name}
       -DFILE=${edited}
       "-D${how}=${what}"
+      ${second}
       -DBINDIR=${SCADA_INSTALL_BINDIR}
       -DUNITDIR=${SCADA_INSTALL_SYSTEMD_UNITDIR}
       -DSYSUSERSDIR=${SCADA_INSTALL_SYSUSERSDIR}
@@ -100,6 +122,30 @@ add_test(NAME install-serial-group
     "-DONESHOT_UNITS=${oneshot_units}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/serial_group_test.cmake")
 set_tests_properties(install-serial-group PROPERTIES
+  FIXTURES_REQUIRED staged-tree
+  LABELS integration
+  TIMEOUT 300
+  ENVIRONMENT "${SCADA_TEST_ENVIRONMENT}")
+
+# The limits table (#311, D-297) with a test-only entry: the entries it
+# takes, the unit rendered with limits, and the layout check of a tree with
+# it. Phase 2 installs no service with an entry; this is its test.
+add_test(NAME install-unit-limits
+  COMMAND "${CMAKE_COMMAND}"
+    -DSTAGE=${stage}
+    -DCOPY=${CMAKE_CURRENT_BINARY_DIR}/unit-limits
+    -DMODULE_DIR=${PROJECT_SOURCE_DIR}/cmake
+    -DBINDIR=${SCADA_INSTALL_BINDIR}
+    -DUNITDIR=${SCADA_INSTALL_SYSTEMD_UNITDIR}
+    -DSYSUSERSDIR=${SCADA_INSTALL_SYSUSERSDIR}
+    -DTMPFILESDIR=${SCADA_INSTALL_TMPFILESDIR}
+    -DLIBEXECDIR=${SCADA_INSTALL_LIBEXECDIR}
+    -DPRESETDIR=${SCADA_INSTALL_SYSTEMD_PRESETDIR}
+    "-DSERIAL_GROUP=${SCADA_SERIAL_GROUP}"
+    "-DUNITS=${units}"
+    "-DONESHOT_UNITS=${oneshot_units}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/unit_limits_test.cmake")
+set_tests_properties(install-unit-limits PROPERTIES
   FIXTURES_REQUIRED staged-tree
   LABELS integration
   TIMEOUT 300

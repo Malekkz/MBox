@@ -40,7 +40,10 @@ if (!notifier.watchdog().ok()) { /* log */ }
 ```
 
 Install the unit and the service user with `scada_install_service` in the
-service's `CMakeLists.txt` (`cmake/ScadaInstall.cmake`).
+service's `CMakeLists.txt` (`cmake/ScadaInstall.cmake`). A service that runs
+real-time code also needs an entry in `cmake/ScadaUnitLimits.cmake` for its
+`LimitRTPRIO` and `LimitMEMLOCK` (decision D-297); without one its unit sets
+neither and the process cannot take SCHED_FIFO.
 
 ## How to test it
 

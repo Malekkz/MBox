@@ -9,7 +9,15 @@ Description=@SCADA_SERVICE_DESCRIPTION@
 # 13). After= only: the target pulls the recovery in once per boot, so that
 # a service's restart never starts a failed recovery again, and a service
 # waits for an active version itself (13.5).
-After=scada-conf-recover.service
+# Every service but scada-tagd itself is ordered after scada-tagd too
+# (D-297): at shutdown systemd stops the services before scada-tagd, so that
+# its last flush of retained values follows their last writes (tag database
+# contract 12). Ordered only, never Requires=, Requisite=, BindsTo=, PartOf=
+# or Wants= on scada-tagd (D-227): its readiness does not mean a generation
+# exists, it restarts while there is none, and a hard dependency would stop
+# or restart every service with it. Services outlive its restarts on their
+# own. The install layout test checks both.
+After=@SCADA_SERVICE_AFTER@
 
 [Service]
 # The service reports readiness itself and must feed the watchdog, so systemd
@@ -20,6 +28,17 @@ ExecStart=@SCADA_SERVICE_COMMAND@
 WatchdogSec=@SCADA_SERVICE_WATCHDOG_SEC@
 Restart=on-failure
 RestartSec=1
+
+# No swap (D-297): under memory pressure the kernel ends a service, and
+# systemd restarts it, rather than pages it out and lets its cycle stretch.
+# Takes effect only with cgroup v2 swap accounting; systemd ignores it
+# otherwise.
+MemorySwapMax=0
+
+# Resource limits, from the table in cmake/ScadaUnitLimits.cmake that also
+# writes /usr/share/scada/unit-limits.json (D-297). A service without an
+# entry has none here, keeps LimitRTPRIO=0 and so cannot take SCHED_FIFO.
+@SCADA_SERVICE_LIMITS@
 
 # Own unprivileged user; the shared group grants access to the tag database.
 User=@SCADA_SERVICE_NAME@
