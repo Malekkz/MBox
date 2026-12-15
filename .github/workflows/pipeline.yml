@@ -271,11 +271,6 @@ jobs:
           test "${EVENTS_RESULT}" = success
           test "${SHARES_RESULT}" = success
 
-  # Conformance test 4 (issue #39, decision D-37): herd7 checks the
-  # sequence lock and the change ring against the Armv8 memory model, as
-  # written and with each ordering taken away. The check that the ARM64
-  # library compiles to what the model describes is a test of the release
-  # build, so it runs in `release build and test (ARM64)`.
   # The whole tree built with Clang (decision D-295): every other build of
   # the pipeline uses GCC, and the fuzz build makes only the fuzz targets
   # (D-280), so a warning that only Clang gives would reach main unseen.
@@ -324,6 +319,11 @@ jobs:
           test "${EVENTS_RESULT}" = success
           test "${SHARES_RESULT}" = success
 
+  # Conformance test 4 (issue #39, decision D-37): herd7 checks the
+  # sequence lock and the change ring against the Armv8 memory model, as
+  # written and with each ordering taken away. The check that the ARM64
+  # library compiles to what the model describes is a test of the release
+  # build, so it runs in `release build and test (ARM64)`.
   model-check:
     name: ${{ needs.events.outputs.prefix }}model check
     needs: events
