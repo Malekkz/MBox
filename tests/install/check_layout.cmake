@@ -219,10 +219,17 @@ foreach(unit IN LISTS UNITS)
     expect_setting("${unit}" s MemorySwapMax 0)
   endif()
 endforeach()
-# Nor does a drop-in of a service unit set a dependency on scada-tagd.
+# Nor does a drop-in of a service unit set a dependency on scada-tagd, or
+# an empty After=, which would erase the unit's ordering.
 file(GLOB_RECURSE service_dropins RELATIVE "${STAGE}/${UNITDIR}"
   "${STAGE}/${UNITDIR}/scada-*.service.d/*.conf")
 foreach(dropin IN LISTS service_dropins)
+  file(STRINGS "${STAGE}/${UNITDIR}/${dropin}" empty_after
+    REGEX "^After=[ \t]*$")
+  if(empty_after)
+    message(SEND_ERROR
+      "the drop-in ${dropin} has an empty After=, which clears the ordering (D-297)")
+  endif()
   file(STRINGS "${STAGE}/${UNITDIR}/${dropin}" dependency_lines
     REGEX "^(Wants|Requires|Requisite|BindsTo|PartOf|Upholds)=.*scada-tagd")
   if(dependency_lines)
@@ -308,6 +315,12 @@ if(NOT limits_json STREQUAL "")
         if(unit_key IN_LIST s_keys)
           message(SEND_ERROR "${service}.service sets ${unit_key}=${s_${unit_key}}; ${limits_file} has no ${json_key} for it")
         endif()
+        continue()
+      endif()
+      # A number, not a string that reads like one ("98").
+      string(JSON value_type TYPE "${limits_json}" units "${service}" "${json_key}")
+      if(NOT value_type STREQUAL "NUMBER")
+        message(SEND_ERROR "${limits_file}: ${service} ${json_key} is a ${value_type}, not a number")
       elseif(NOT expected MATCHES "^[1-9][0-9]*$")
         message(SEND_ERROR "${limits_file}: ${service} ${json_key} is not a positive integer: ${expected}")
       else()

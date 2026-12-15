@@ -161,7 +161,15 @@ systemctl status scada-hello.service
 service is ordered after it. Every service but `scada-tagd` is ordered after
 `scada-tagd.service` too, without depending on it: at shutdown systemd
 stops the services first, then `scada-tagd`, and a restart of `scada-tagd`
-restarts no other unit (decision D-297). On a machine whose store holds no version yet,
+restarts no other unit (decision D-297).
+
+An orderly shutdown of the services takes up to about 80 s: the slowest
+service's stop (`scada-drv-modbus`, up to 65 s), then `scada-tagd`'s (up
+to 15 s), which writes the retained values last. Size a UPS or a
+power-fail signal to cover that. A power loss before the end loses only
+the retained changes since `scada-tagd`'s last write of them: up to the
+retain interval (5 s by default), up to 1 s for a RETAIN_NOW tag (tag
+database contract 12). On a machine whose store holds no version yet,
 it commits the installed tree `/usr/share/scada/initial-tree/` as version 1
 (section 7 shows it). Its start timeout is 880 s; on the minimal tree it
 takes a few seconds. Enabled, both oneshots run at every boot.
@@ -227,8 +235,13 @@ These follow from the tag database contract (sections 1, 3.4 and 12):
 - Every service unit sets `MemorySwapMax=0` (decision D-297). With cgroup
   v2 and swap accounting, a service's memory is then never swapped out:
   under memory pressure the kernel ends the service and systemd restarts
-  it, instead of the service running on slowly from swap. Without swap
-  accounting systemd ignores the setting and the point above applies.
+  it, instead of the service running on slowly from swap. Such a kill
+  shows in the journal as the unit failing with result `oom-kill`
+  (`systemctl show -p Result <unit>` prints `Result=oom-kill`), followed
+  by the restart. A driver that restarts starts afresh: the selections it
+  held end, and each device goes through `INITIALISING` and its identity
+  check again (driver interface contract 3.5). Without swap accounting
+  systemd ignores the setting and the point above applies.
   `cat /sys/fs/cgroup/system.slice/memory.swap.max` prints a value only
   with swap accounting.
 - A system call filter (`SystemCallFilter=` or another seccomp filter) must

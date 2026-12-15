@@ -8,7 +8,7 @@
 #    Limit lines, and systemd-analyze verify takes it.
 # 3. A copy of the staged tree with that unit and its unit-limits.json
 #    passes check_layout.cmake, and fails it when the file and the unit
-#    disagree.
+#    disagree or the file holds a limit as a string.
 # MODULE_DIR is cmake/ of the source tree; COPY a scratch directory; the
 # other variables are check_layout's.
 
@@ -45,6 +45,12 @@ expect_entry("priority 098" FALSE "scada_unit_limits(scada-x RTPRIO 098)")
 expect_entry("memory 0" FALSE "scada_unit_limits(scada-x MEMLOCK 0)")
 expect_entry("memory with a unit" FALSE "scada_unit_limits(scada-x MEMLOCK 1M)")
 expect_entry("memory of 16 digits" FALSE "scada_unit_limits(scada-x MEMLOCK 1000000000000000)")
+expect_entry("an empty priority" FALSE "scada_unit_limits(scada-x RTPRIO \"\" MEMLOCK 1)")
+expect_entry("a priority with no value" FALSE "scada_unit_limits(scada-x MEMLOCK 1 RTPRIO)")
+expect_entry("an unset variable for the priority" FALSE
+  "unset(UNSET_PRIORITY)\nscada_unit_limits(scada-x RTPRIO \${UNSET_PRIORITY} MEMLOCK 1)")
+expect_entry("the priority twice" FALSE "scada_unit_limits(scada-x RTPRIO 5 RTPRIO 7)")
+expect_entry("the memory twice" FALSE "scada_unit_limits(scada-x MEMLOCK 1 MEMLOCK 2)")
 expect_entry("unknown keyword" FALSE "scada_unit_limits(scada-x RTPRIO 98 NOFILE 1024)")
 expect_entry("not a service name" FALSE "scada_unit_limits(io RTPRIO 98)")
 expect_entry("unit-limits.json of the installed service" TRUE
@@ -128,6 +134,9 @@ check_tree("the unit and its file" TRUE)
 string(JSON other SET "${json}" units ${service} rtprio 90)
 file(WRITE "${limits}" "${other}")
 check_tree("another priority in the file" FALSE)
+string(JSON other SET "${json}" units ${service} rtprio "\"98\"")
+file(WRITE "${limits}" "${other}")
+check_tree("the priority as a string in the file" FALSE)
 string(JSON other REMOVE "${json}" units ${service} memlock_bytes)
 file(WRITE "${limits}" "${other}")
 check_tree("no memory limit in the file" FALSE)

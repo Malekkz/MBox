@@ -57,6 +57,7 @@ set(rejected_cases
   "modbus-wants-tagd|${unitdir}/scada-drv-modbus.service|APPEND|Wants=scada-tagd.service"
   "modbus-partof-tagd|${unitdir}/scada-drv-modbus.service|APPEND|PartOf=scada-tagd.service"
   "dropin-binds-tagd|${unitdir}/scada-drv-modbus.service.d/tagd.conf|CREATE|BindsTo=scada-tagd.service"
+  "dropin-empty-after|${unitdir}/scada-drv-modbus.service.d/order.conf|CREATE|After="
   "modbus-swap|${unitdir}/scada-drv-modbus.service|DELETE|^MemorySwapMax=0$"
   # The limits table: the unit and unit-limits.json agree (D-297).
   "limits-json-missing|usr/share/scada/unit-limits.json|REMOVE|1"

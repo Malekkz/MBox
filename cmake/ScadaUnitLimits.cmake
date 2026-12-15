@@ -22,6 +22,29 @@ function(scada_unit_limits service)
      OR (NOT DEFINED arg_RTPRIO AND NOT DEFINED arg_MEMLOCK))
     message(FATAL_ERROR "scada_unit_limits(${service}): bad arguments")
   endif()
+  # Before policy CMP0174 (CMake 3.31) cmake_parse_arguments drops a keyword
+  # whose value is empty and keeps the last of a repeated one, so that
+  # `RTPRIO ${UNSET}` would quietly leave a real-time process without its
+  # limit. Each keyword given must appear once, with a value.
+  if(arg_KEYWORDS_MISSING_VALUES)
+    message(FATAL_ERROR
+      "scada_unit_limits(${service}): no value for ${arg_KEYWORDS_MISSING_VALUES}")
+  endif()
+  foreach(keyword IN ITEMS RTPRIO MEMLOCK)
+    set(count 0)
+    foreach(index RANGE 1 ${ARGC})
+      if(index LESS ARGC AND "${ARGV${index}}" STREQUAL keyword)
+        math(EXPR count "${count} + 1")
+      endif()
+    endforeach()
+    if(count GREATER 1)
+      message(FATAL_ERROR
+        "scada_unit_limits(${service}): ${keyword} given more than once")
+    elseif(count EQUAL 1 AND NOT DEFINED arg_${keyword})
+      message(FATAL_ERROR
+        "scada_unit_limits(${service}): no value for ${keyword}")
+    endif()
+  endforeach()
   # Leading zeros are refused: systemd and string(JSON) would read them
   # differently.
   if(DEFINED arg_RTPRIO AND
