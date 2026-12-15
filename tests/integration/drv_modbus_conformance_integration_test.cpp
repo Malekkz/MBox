@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -2057,23 +2058,54 @@ std::optional<std::int64_t> silence_after_a_late_answer_and_6_requests(
     return std::nullopt;
 }
 
+// `point(...)` with `max_age` 3 s: the 500 ms turnaround reads each of
+// d1's two points about once a second, and up to 1.7 s apart around the
+// time-out, longer than the default of 600 ms (3 periods).
+std::string point_aged_3s(std::string_view name, int reg) {
+    std::string text = point(name, "holding", reg);
+    const std::size_t end = text.rfind(" }");
+    text.insert(end, ", max_age: 3s");
+    return text;
+}
+
 class ModbusRtuLateAnswer : public ModbusRtu {
 protected:
     ModbusRtuLateAnswer() { use_rtu(std::string(LATE_LINE)); }
 
-    // `name` reads GOOD with `value` now, without waiting. STALE may be
-    // set: the 500 ms turnaround reads each point about once a second,
-    // longer than its default `max_age` of 600 ms (3 periods), and the
-    // age is not what this test is about.
-    ::testing::AssertionResult now_good(const std::string& name,
-                                        std::int64_t value) {
-        const scada_value now = read(handle(name));
-        if (now.quality == SCADA_QUALITY_GOOD && as_int(now) == value) {
-            return ::testing::AssertionSuccess();
+    // Follows every change of d1.p and d1.q, as the driver wrote them,
+    // until `found` finds its silence in the simulator's lines: none may
+    // take the other point's value, which is what reading the late answer
+    // to p's request as the answer to q's next request (or the reverse)
+    // would write. Fails when `found` does not find it within the wait.
+    ::testing::AssertionResult no_value_crossed_until(
+        const std::function<std::optional<std::int64_t>(
+            const std::vector<LineEvent>&)>& found) {
+        const std::uint32_t point_p = handle("d1.p");
+        const std::uint32_t point_q = handle("d1.q");
+        std::size_t changes = 0;
+        const auto end = SteadyClock::now() + WAIT_LIMIT;
+        while (!found(line_events(sim_out())).has_value()) {
+            if (SteadyClock::now() >= end) {
+                return ::testing::AssertionFailure()
+                       << "no late answer and 6 requests after it: "
+                       << sim_out();
+            }
+            const std::optional<scada_change> change =
+                next_change(std::chrono::milliseconds(50));
+            if (!change.has_value()) {
+                continue;
+            }
+            ++changes;
+            const auto value = std::bit_cast<std::int64_t>(change->value);
+            if ((change->handle == point_q && value == SIM_VALUE) ||
+                (change->handle == point_p && value == Q_VALUE)) {
+                return ::testing::AssertionFailure()
+                       << (change->handle == point_q ? "d1.q" : "d1.p")
+                       << " took the other point's value " << value << " after "
+                       << changes << " changes";
+            }
         }
-        return ::testing::AssertionFailure()
-               << name << " is " << as_int(now) << ", quality "
-               << int{now.quality} << ", flags " << now.quality_flags;
+        return ::testing::AssertionSuccess() << changes << " changes";
     }
 };
 
@@ -2081,27 +2113,38 @@ protected:
 // answered 350 ms late, after its 200 ms time-out, while the line keeps
 // its quiet time, so the answer comes before the next request: what the
 // test is about. The answer is discarded, not read as the answer of the
-// next request of the same shape (d1.q's or d1.p's own), so both points
-// keep their own values on six later reads, on the same port.
+// next request of the same shape (d1.q's or d1.p's own): over the whole
+// window, from before the fault to six requests after the late answer,
+// neither point ever takes the other's value, and both end GOOD (not
+// STALE) with their own, on the same port. No frame was stale: d1.q's own
+// answer never came unasked. The discard is the only defence here, as a
+// late answer of the same unit and shape cannot be told from the next
+// request's own (DI 7.2, "what remains"), so taking it would write no
+// stale frame either: the change log is the proof.
 TEST_F(ModbusRtuLateAnswer, ALateAnswerAfterATimeOutIsDiscarded) {
     ASSERT_TRUE(run(
         [](std::uint16_t port) {
             return tree(port,
                         {device("d1", 1, ON_THE_LINE,
-                                {point("p", "holding", 1),
-                                 point("q", "holding", Q_REGISTER)})},
+                                {point_aged_3s("p", 1),
+                                 point_aged_3s("q", Q_REGISTER)})},
                         "rtu");
         },
         q_map(), {"d1.p", "d1.q"}));
     ASSERT_TRUE(all_good({{"d1.p", SIM_VALUE}, {"d1.q", Q_VALUE}}));
+    drain();
     ASSERT_EQ(sim("fault gw 1 delay 350 addresses 1 1 times 1"), "ok");
-    ASSERT_GT(silence_once(silence_after_a_late_answer_and_6_requests), 0)
-        << sim_out();
-    EXPECT_TRUE(now_good("d1.p", SIM_VALUE));
-    EXPECT_TRUE(now_good("d1.q", Q_VALUE));
+    EXPECT_TRUE(
+        no_value_crossed_until(silence_after_a_late_answer_and_6_requests));
+    EXPECT_TRUE(good_with(read(handle("d1.p")), SIM_VALUE))
+        << as_int(read(handle("d1.p")));
+    EXPECT_TRUE(good_with(read(handle("d1.q")), Q_VALUE))
+        << as_int(read(handle("d1.q")));
     EXPECT_TRUE(reaches("sys.dev.d1.timeouts", 1));
     EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_TRUE(stops());
+    EXPECT_EQ(count_of(driver_err(), R"(MESSAGE_ID="driver-stale-frame")"), 0U)
+        << driver_err();
 }
 
 }  // namespace
