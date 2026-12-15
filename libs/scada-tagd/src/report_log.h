@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace scada::tagd {
 
@@ -85,6 +86,11 @@ inline constexpr std::string_view MESSAGE_ID_REGIONS_REFUSED =
 // last record (tag database 11.3; decisions D-262, D-277).
 inline constexpr std::string_view MESSAGE_ID_RETAIN_NOT_WATCHED =
     "253e2367744040eb8f46df84279d8a96";
+// A process attached to a generation of another layout version, which
+// scada-tagd cannot retire: an upgrade without the stop of every service
+// (#234; decision D-300).
+inline constexpr std::string_view MESSAGE_ID_FOREIGN_LAYOUT_ATTACHED =
+    "e884dc873bdd4145a04eff5acdaebb72";
 
 // The retain watch counts of the last `retain values not watched` record,
 // or 0 before the first: a record is made only when a count rose. Each
@@ -133,6 +139,14 @@ void log_still_attached(scada::Logger& logger,
 // them (D-271). Nothing otherwise.
 void log_regions_refused(scada::Logger& logger,
                          const scada::tag::RegionsRefused& refused);
+
+// Logs each process of `attached` that this check is the first to find
+// attached to a generation of another layout version: CRITICAL, `process
+// attached to a generation of another layout version`, with GENERATION,
+// LAYOUT_VERSION and PROCESS (D-300). Nothing for one found before.
+void log_foreign_attached(
+    scada::Logger& logger,
+    const std::vector<scada::tag::ForeignAttached>& attached);
 
 // Logs, when `report` counts more failed retain watches, or more that could
 // not be kept for a retry, than `logged` holds (D-277): ERROR, `retain

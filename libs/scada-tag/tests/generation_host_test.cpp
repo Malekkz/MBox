@@ -252,6 +252,13 @@ protected:
                   "gen-1 is not reused: " + std::string(note));
     }
 
+    // Gives the header of `generation` the layout version `version`.
+    void set_layout_version(std::uint64_t generation, std::uint32_t version) {
+        const MappedRegion header = map_header(generation);
+        ASSERT_TRUE(header.valid());
+        shared_at<RegionHeader>(header.bytes(), 0).layout_version = version;
+    }
+
     // gen-1, its header given layout version `version`, is not reused by
     // the next start, which builds gen-2 and makes it current and RUNNING
     // (section 11.1, step 2).
@@ -744,6 +751,107 @@ TEST_F(Host, GenerationOfAnEarlierLayoutVersionIsNotReused) {
 TEST_F(Host, GenerationOfALaterLayoutVersionIsNotReused) {
     // Left by a newer build before a rollback: an old build meets it.
     EXPECT_TRUE(rebuilt_over_layout(LAYOUT_VERSION + 1));
+}
+
+// Issue #234, decision D-300: a process left attached to a generation of
+// another layout version (an upgrade or rollback that did not stop every
+// service) is reported by every check, and as first seen by the first.
+TEST_F(Host, AProcessOnAGenerationOfAnotherLayoutVersionIsReported) {
+    constexpr std::uint32_t EARLIER = 1;
+    static_assert(EARLIER < LAYOUT_VERSION);
+    OwnProcRegion peer;
+    {
+        const std::unique_ptr<GenerationHost> first = started();
+        ASSERT_NE(first, nullptr);
+        peer = attach_io(1);
+        ASSERT_TRUE(peer.valid());
+    }
+    set_layout_version(1, EARLIER);
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    ASSERT_EQ(host->generation(), 2U);
+
+    const CheckReport report = host->check(scada::monotonic_ns());
+    ASSERT_EQ(report.foreign_attached.size(), 1U);
+    EXPECT_EQ(report.foreign_attached[0].generation, 1U);
+    EXPECT_EQ(report.foreign_attached[0].layout_version, EARLIER);
+    EXPECT_EQ(report.foreign_attached[0].process, "io");
+    EXPECT_TRUE(report.foreign_attached[0].first_seen);
+
+    const CheckReport again = host->check(scada::monotonic_ns());
+    ASSERT_EQ(again.foreign_attached.size(), 1U);
+    EXPECT_FALSE(again.foreign_attached[0].first_seen);
+
+    // Gone: no longer reported, and reported as first seen if it comes
+    // back.
+    peer = OwnProcRegion();
+    EXPECT_TRUE(host->check(scada::monotonic_ns()).foreign_attached.empty());
+}
+
+TEST_F(Host, AProcessOnAGenerationOfALaterLayoutVersionIsReported) {
+    // A rollback: the older build meets the newer build's process.
+    OwnProcRegion peer;
+    {
+        const std::unique_ptr<GenerationHost> first = started();
+        ASSERT_NE(first, nullptr);
+        peer = attach_io(1);
+        ASSERT_TRUE(peer.valid());
+    }
+    set_layout_version(1, LAYOUT_VERSION + 1);
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    const CheckReport report = host->check(scada::monotonic_ns());
+    ASSERT_EQ(report.foreign_attached.size(), 1U);
+    EXPECT_EQ(report.foreign_attached[0].layout_version, LAYOUT_VERSION + 1);
+}
+
+// Nothing to report: a generation of another layout version without an
+// attached process is removed at the start, and a process attached to a
+// generation of this layout version is the retire watch's (11.3).
+TEST_F(Host, NoProcessOnAGenerationOfAnotherLayoutVersionIsNoReport) {
+    { const std::unique_ptr<GenerationHost> first = started(); }
+    set_layout_version(1, 1);
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    EXPECT_TRUE(host->check(scada::monotonic_ns()).foreign_attached.empty());
+}
+
+TEST_F(Host, AProcessOnAnOlderGenerationOfThisLayoutVersionIsNotForeign) {
+    OwnProcRegion peer;
+    {
+        const std::unique_ptr<GenerationHost> first = started();
+        ASSERT_NE(first, nullptr);
+        peer = attach_io(1);
+        ASSERT_TRUE(peer.valid());
+    }
+    TagSet changed = tag_set();
+    changed.tags.push_back({.name = "plant.flow", .owner = "io"});
+    const std::unique_ptr<GenerationHost> host = started(changed);
+    ASSERT_NE(host, nullptr);
+    ASSERT_EQ(host->generation(), 2U);
+    EXPECT_TRUE(host->check(scada::monotonic_ns()).foreign_attached.empty());
+}
+
+// A header that does not start with the magic is not read as a layout
+// version at all: no other field of it is trusted.
+TEST_F(Host, AHeaderWithAnotherMagicIsNotReadAsAnotherLayout) {
+    OwnProcRegion peer;
+    {
+        const std::unique_ptr<GenerationHost> first = started();
+        ASSERT_NE(first, nullptr);
+        peer = attach_io(1);
+        ASSERT_TRUE(peer.valid());
+    }
+    {
+        const MappedRegion header = map_header(1);
+        ASSERT_TRUE(header.valid());
+        auto& region = shared_at<RegionHeader>(header.bytes(), 0);
+        region.magic = ~region.magic;
+        region.layout_version = 1;
+    }
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    EXPECT_TRUE(host->check(scada::monotonic_ns()).foreign_attached.empty());
 }
 
 TEST_F(Host, DirectoriesLeftByACrashWhileBuildingAreRemoved) {

@@ -718,6 +718,51 @@ TEST_F(ReportLog, MoreRefusedRegionsAreOneWarningWithItsMessageId) {
     EXPECT_TRUE(has(records[0], "MESSAGE_ID=e3a42dfe0ca849f693b22534e2a7115e"));
 }
 
+// D-300: one critical record per process when first found attached to a
+// generation of another layout version, none for one found before.
+TEST_F(ReportLog, AProcessOnAForeignLayoutIsOneCriticalRecordWhenFirstFound) {
+    constexpr std::uint64_t GENERATION = 4;
+    constexpr std::uint32_t LAYOUT = 1;
+    std::vector<scada::tag::ForeignAttached> attached = {
+        {.generation = GENERATION,
+         .layout_version = LAYOUT,
+         .process = "drv-modbus",
+         .first_seen = false},
+        {.generation = GENERATION,
+         .layout_version = LAYOUT,
+         .process = "io",
+         .first_seen = true}};
+    scada::tagd::log_foreign_attached(logger(), attached);
+    const std::vector<std::string> records = delivered();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0],
+                    "MESSAGE=process attached to a generation of another "
+                    "layout version"));
+    EXPECT_TRUE(has(records[0], "PRIORITY=2"));
+    EXPECT_TRUE(has(records[0], "GENERATION=4"));
+    EXPECT_TRUE(has(records[0], "LAYOUT_VERSION=1"));
+    EXPECT_TRUE(has(records[0], "PROCESS=io"));
+    EXPECT_TRUE(has(records[0], "MESSAGE_ID=e884dc873bdd4145a04eff5acdaebb72"));
+    attached[1].first_seen = false;
+    scada::tagd::log_foreign_attached(logger(), attached);
+    EXPECT_TRUE(delivered().empty());
+}
+
+// The check report carries the record to the journal (D-300).
+TEST_F(ReportLog, ACheckReportWithAForeignLayoutProcessLogsIt) {
+    CheckReport report;
+    report.foreign_attached.push_back({.generation = 3,
+                                       .layout_version = 1,
+                                       .process = "drv-modbus",
+                                       .first_seen = true});
+    LateLog late_log(INTERVAL_NS);
+    log_report(logger(), report, late_log, 0);
+    const std::vector<std::string> records = delivered();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0], "PROCESS=drv-modbus"));
+    EXPECT_TRUE(has(records[0], "MESSAGE_ID=e884dc873bdd4145a04eff5acdaebb72"));
+}
+
 // D-277: one error when either retain watch count rose since the last
 // record, with the totals and the current generation; none while both stay.
 TEST_F(ReportLog, AFailedRetainWatchIsOneErrorWithItsMessageId) {
@@ -823,7 +868,8 @@ TEST(ReportLogIds, EveryMessageIdIsDistinct) {
                                          MESSAGE_ID_ALIVE_UNSAVED_AT_EXIT,
                                          MESSAGE_ID_AMBIGUOUS_RESTORE,
                                          MESSAGE_ID_REGIONS_REFUSED,
-                                         MESSAGE_ID_RETAIN_NOT_WATCHED};
+                                         MESSAGE_ID_RETAIN_NOT_WATCHED,
+                                         MESSAGE_ID_FOREIGN_LAYOUT_ATTACHED};
     std::ranges::sort(ids);
     EXPECT_EQ(std::ranges::adjacent_find(ids), ids.end());
 }

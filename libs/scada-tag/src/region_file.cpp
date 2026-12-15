@@ -19,7 +19,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <charconv>
 #include <cstddef>
@@ -628,6 +630,67 @@ bool has_live_process(int base_fd, const std::string& name) {
         return entry.starts_with("proc.") &&
                proc_lock_held(directory.get(), entry);
     });
+}
+
+std::optional<std::uint32_t> header_layout_version(
+    int dir_fd, std::uint32_t owner_uid) noexcept {
+    constexpr std::size_t MAGIC_OFFSET = offsetof(RegionHeader, magic);
+    constexpr std::size_t VERSION_OFFSET =
+        offsetof(RegionHeader, layout_version);
+    constexpr std::size_t PREFIX = VERSION_OFFSET + sizeof(std::uint32_t);
+    // The two fields this reads are the ones decision D-300 relies on in a
+    // header of another layout version: a change here is a change of it.
+    static_assert(MAGIC_OFFSET == 0 && VERSION_OFFSET == sizeof(std::uint64_t));
+    const Fd file = open_at(dir_fd, std::string(HEADER_REGION_NAME),
+                            O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    struct stat info {};
+    if (!file.valid() || ::fstat(file.get(), &info) != 0 ||
+        !S_ISREG(info.st_mode) || info.st_uid != owner_uid ||
+        info.st_size < static_cast<off_t>(PREFIX)) {
+        return std::nullopt;
+    }
+    std::array<std::byte, PREFIX> prefix{};
+    ssize_t got = -1;
+    for (int attempt = 0; attempt < INTERRUPTED_ATTEMPTS; ++attempt) {
+        got = ::pread(file.get(), prefix.data(), prefix.size(), 0);
+        if (got >= 0 || errno != EINTR) {
+            break;
+        }
+    }
+    if (got != static_cast<ssize_t>(PREFIX)) {
+        return std::nullopt;
+    }
+    std::array<std::byte, sizeof(std::uint64_t)> magic{};
+    std::array<std::byte, sizeof(std::uint32_t)> version{};
+    std::copy_n(prefix.begin() + MAGIC_OFFSET, magic.size(), magic.begin());
+    std::copy_n(prefix.begin() + VERSION_OFFSET, version.size(),
+                version.begin());
+    if (std::bit_cast<std::uint64_t>(magic) != REGION_MAGIC) {
+        return std::nullopt;
+    }
+    return std::bit_cast<std::uint32_t>(version);
+}
+
+std::vector<std::string> live_processes(int dir_fd) {
+    std::string ignored;
+    const Result<std::vector<std::string>> entries =
+        list_directory(dir_fd, ignored);
+    std::vector<std::string> names;
+    if (!entries.ok()) {
+        return names;
+    }
+    constexpr std::string_view PREFIX = "proc.";
+    for (const std::string& entry : entries.value()) {
+        // A temporary name starts with `.tmp.` (section 3.2): not taken.
+        if (entry.size() > PREFIX.size() && entry.starts_with(PREFIX) &&
+            proc_lock_held(dir_fd, entry)) {
+            names.push_back(entry.substr(PREFIX.size()));
+        }
+    }
+    std::ranges::sort(names);
+    const auto [first, last] = std::ranges::unique(names);
+    names.erase(first, last);
+    return names;
 }
 
 namespace {
