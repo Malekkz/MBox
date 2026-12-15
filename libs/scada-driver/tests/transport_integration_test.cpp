@@ -1167,7 +1167,7 @@ protected:
 TEST_F(TcpTransportIpv6, AnIpv6LiteralConnects) {
     // T5: an IPv6 literal as the host.
     const Fd listener(::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0));
-    ASSERT_TRUE(listener.valid());
+    ASSERT_TRUE(listener.valid()) << "no IPv6 socket on this host";
     sockaddr_in6 address{};
     address.sin6_family = AF_INET6;
     address.sin6_addr = in6addr_loopback;
@@ -1277,6 +1277,10 @@ enum SecondOpen : std::uint8_t {
 constexpr uid_t NOBODY_UID = 65534;
 constexpr gid_t NOBODY_GID = 65534;
 
+// second_open's result for a child a signal ended is this minus the signal,
+// apart from every exit status and from a fork or wait failure.
+constexpr int KILLED_BY_SIGNAL = -100;
+
 // True if CAP_SYS_ADMIN is in this process's effective set, or if that
 // cannot be read. Only a system call: safe between fork and _exit.
 bool has_cap_sys_admin() noexcept {
@@ -1312,8 +1316,8 @@ bool has_cap_sys_admin() noexcept {
 }
 
 // Opens `path` a second time in a forked child without CAP_SYS_ADMIN
-// (open_unprivileged): the child's exit status, a SecondOpen, or -1 if it
-// could not be forked or did not exit.
+// (open_unprivileged): the child's exit status, a SecondOpen; -100 minus the
+// signal if a signal ended it; -1 if it could not be forked or waited for.
 int second_open(const std::string& path) {
     const char* const name = path.c_str();
     const pid_t child = ::fork();
@@ -1329,7 +1333,10 @@ int second_open(const std::string& path) {
             return -1;
         }
     }
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    // Without WUNTRACED a child that did not exit was ended by a signal.
+    // (WIFSIGNALED expands to a C-style cast, banned here.)
+    return WIFEXITED(status) ? WEXITSTATUS(status)
+                             : KILLED_BY_SIGNAL - WTERMSIG(status);
 }
 
 TEST(SerialTransport, AnotherOpenOfTheConnectedPortIsRefused) {
@@ -1345,9 +1352,11 @@ TEST(SerialTransport, AnotherOpenOfTheConnectedPortIsRefused) {
     if (::geteuid() == 0) {
         ASSERT_EQ(::chown(pty.path.c_str(), NOBODY_UID, NOBODY_GID), 0);
     }
-    EXPECT_EQ(second_open(pty.path), REFUSED_BUSY)
+    // Compared as an int so that gtest prints the expected value as a number.
+    EXPECT_EQ(second_open(pty.path), int{REFUSED_BUSY})
         << "1 opened, 2 another error, 3 the drop failed, 4 CAP_SYS_ADMIN "
-           "still in effect, -1 the child did not run or exit";
+           "still in effect, -1 the fork or the wait failed, -100 minus N "
+           "the child was killed by signal N";
 }
 
 TEST(SerialTransport, BytesQueuedBeforeTheConnectAreDropped) {
