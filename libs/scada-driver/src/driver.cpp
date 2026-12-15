@@ -2323,6 +2323,14 @@ std::optional<RunEnd> Driver::Impl::change_generation(
         // change: no retirement, no limit (D-222, D-223).
         begin_change(now);
     }
+    // The connections idle at the stop are kept for the next generation
+    // (D-226): a generation change, an enable fallback and a memory
+    // fallback alike. Asked before the drain: the stop begins there (DI 9.2
+    // step 1), so an order answered during the drain, before the workers
+    // are asked to stop, does not leave its connection kept (#379).
+    for (Worker* worker : workers_) {
+        worker->keep_connection_at_stop();
+    }
     // Steps 1 to 5: no new request is dispatched, what is queued or taken
     // and not started is answered ABORTED, selections end; step 6: the
     // workers stop at their next boundary, a write in flight completing
@@ -2332,12 +2340,6 @@ std::optional<RunEnd> Driver::Impl::change_generation(
     withdraw_command_reload();
     if (settings_.stop_hold) {
         settings_.stop_hold(add(now, stop_budget_ns_));
-    }
-    // The connections idle at the stop are kept for the next generation
-    // (D-226): a generation change, an enable fallback and a memory
-    // fallback alike.
-    for (Worker* worker : workers_) {
-        worker->keep_connection_at_stop();
     }
     stop_all();
     if (command_ && !began) {

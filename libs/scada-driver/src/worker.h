@@ -162,10 +162,13 @@ public:
     void request_stop() noexcept;
 
     // Asks the thread to keep its connection at the next stop when it is
-    // idle there (D-226): connected, no order sent ended after the stop was
-    // asked, and the last exchange ended with its whole answer read
+    // idle there (D-226): connected, no order sent ended after this call,
+    // and the last exchange ended with its whole answer read
     // (`ChannelEngine::idle_connection`). A kept connection is neither
-    // closed nor shown stopped. Main thread, before `request_stop`.
+    // closed nor shown stopped. Main thread, before the command thread's
+    // drain, so that an order answered during the drain counts (#379), and
+    // before `request_stop`. Once per worker: a worker serves one
+    // generation.
     void keep_connection_at_stop() noexcept {
         keep_at_stop_.store(true, std::memory_order_release);
     }
@@ -338,8 +341,8 @@ private:
     std::vector<DeviceCaps> caps_;
     // `assign`'s `kept`: the engine starts connected on `transport_`.
     std::optional<KeptState> start_kept_;
-    // Release by `keep_connection_at_stop`, acquire by the thread at its
-    // stop.
+    // Release by `keep_connection_at_stop`, acquire by the thread when an
+    // order ends (`ended`) and at its stop.
     std::atomic<bool> keep_at_stop_{false};
     // Written by the thread at its stop, before its last phase (release);
     // read by `take_kept` once it has returned (acquire).
