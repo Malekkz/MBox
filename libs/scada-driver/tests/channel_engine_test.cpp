@@ -1173,6 +1173,23 @@ TEST(ChannelEngine, APartialSendOnASerialLineIsATimeOut) {
     EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
 }
 
+TEST(ChannelEngine, ASendThatTakesNothingOnASerialLineReopensThePort) {
+    // D-288 (#106, r-3d): a line that takes no byte of a frame is held
+    // off, unlike a frame taken in part (a time-out, above): the port is
+    // lost, every device COMM_FAIL, and opened again, whose flush drops
+    // what the line held.
+    Rig rig(channel_of(1, quick_failure(2, 10), TransportKind::SERIAL), 1);
+    rig.run_until(FAST_PERIOD - MILLISECOND);
+    rig.transport.failed_sends(1);
+    rig.run_until(FAST_PERIOD + MILLISECOND);
+    EXPECT_EQ(rig.engine.counts().losses, 1U);
+    EXPECT_EQ(rig.engine.counts().retries, 0U);
+    EXPECT_TRUE(all_comm_failed(rig, 1));
+    rig.run_until(2 * SECOND);
+    EXPECT_EQ(rig.transport.connect_times().size(), 2U);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+}
+
 // --- Q1: a retry takes its turn -------------------------------------------
 
 TEST(ChannelEngine, ARetryWaitsForTheOtherDevicesDueAtTheSameTime) {
