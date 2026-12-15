@@ -57,6 +57,7 @@ TEST(LoaderThread, AStoreThatCannotBeOpenedIsDamaged) {
                                        .zone_dir = "/zones",
                                        .protocol = &protocol,
                                        .hold = {},
+                                       .open_hold = {},
                                        .fault = {}})
                     .ok());
     const LoadResult result = take_within(loader);
@@ -92,6 +93,7 @@ TEST(LoaderThread, OneLoadAtATimeAndNothingBeforeItEnds) {
                                 std::unique_lock lock(mutex);
                                 released.wait(lock, [&] { return let_go; });
                             },
+                        .open_hold = {},
                         .fault = {}})
                     .ok());
     ASSERT_EQ(held_on.wait_for(LIMIT), std::future_status::ready);
@@ -123,6 +125,7 @@ std::optional<pid_t> thread_of_a_load(LoaderThread& loader,
                                  .zone_dir = "/zones",
                                  .protocol = &protocol,
                                  .hold = [&thread] { thread = ::gettid(); },
+                                 .open_hold = {},
                                  .fault = {}});
     if (!begun.ok() ||
         take_within(loader).loaded.outcome != LoadOutcome::DAMAGED ||

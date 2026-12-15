@@ -2820,6 +2820,7 @@ Status Driver::Impl::begin_load() noexcept {
                             : settings_.zone_dir,
             .protocol = protocol_,
             .hold = settings_.load_hold,
+            .open_hold = settings_.load_open_hold,
             .fault = settings_.load_fault};
         const Status begun = loader_.begin(std::move(request));
         if (!begun.ok()) {
@@ -3108,6 +3109,7 @@ void Driver::Impl::begin_reload(confstore::VersionNumber active,
                             : settings_.zone_dir,
             .protocol = protocol_,
             .hold = settings_.load_hold,
+            .open_hold = settings_.load_open_hold,
             .fault = settings_.load_fault};
         if (!loader_.begin(std::move(request)).ok()) {
             pass_reload(active, config_id, "the load could not be started");
@@ -3961,6 +3963,7 @@ Status Driver::Impl::begin_held_load() noexcept {
                             : settings_.zone_dir,
             .protocol = protocol_,
             .hold = settings_.load_hold,
+            .open_hold = settings_.load_open_hold,
             .fault = settings_.load_fault,
             .held = held_running_};
         store_phase_ = StorePhase::LOADING;

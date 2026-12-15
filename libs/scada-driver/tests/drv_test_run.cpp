@@ -140,6 +140,11 @@ void set_holds(scada::driver::test::DrvTestOptions& options) {
             driver::test::hold_on_fifo(fifo);
         };
     }
+    if (!options.hold_open_fifo.empty()) {
+        options.settings.load_open_hold = [fifo = options.hold_open_fifo] {
+            driver::test::hold_on_fifo(fifo);
+        };
+    }
     if (!options.hold_written_fifo.empty()) {
         options.settings.written_hold = [fifo = options.hold_written_fifo] {
             driver::test::hold_on_fifo(fifo);
