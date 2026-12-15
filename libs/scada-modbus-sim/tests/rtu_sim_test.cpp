@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -353,8 +354,8 @@ TEST(SimRtuOptions, ANameIsUsedOnceAcrossListenersAndPtys) {
     }
 }
 
-// `--pty-owner UID` (#106, r-3c): a user id from 0 to 2^32 - 2, with at
-// least one --pty.
+// `--pty-owner UID` (#106, r-3c): a user id from 0 to 2^32 - 2, given
+// once, with at least one --pty.
 TEST(SimRtuOptions, APtyOwnerIsAUserIdWithAPty) {
     std::string why;
     const std::vector<std::string_view> owned{"--pty", "bus", "--pty-owner",
@@ -369,15 +370,26 @@ TEST(SimRtuOptions, APtyOwnerIsAUserIdWithAPty) {
     const std::vector<std::string_view> unowned{"--pty", "bus"};
     EXPECT_FALSE(
         parse_options(unowned, why).value_or(Options{}).server.pty_owner);
-    for (const std::vector<std::string_view>& bad :
-         {std::vector<std::string_view>{"--pty", "a", "--pty-owner",
-                                        "4294967295"},
-          std::vector<std::string_view>{"--pty", "a", "--pty-owner", "-1"},
-          std::vector<std::string_view>{"--pty", "a", "--pty-owner", "x"},
-          std::vector<std::string_view>{"--pty", "a", "--pty-owner", ""},
-          std::vector<std::string_view>{"--pty", "a", "--pty-owner"},
-          std::vector<std::string_view>{"--listen", "a", "--pty-owner", "1"}}) {
-        EXPECT_FALSE(parse_options(bad, why).has_value()) << bad.back();
+    // Each refusal in the form of the other options: the option and its
+    // value, then the reason.
+    using Case = std::pair<std::vector<std::string_view>, std::string>;
+    for (const Case& bad :
+         {Case{{"--pty", "a", "--pty-owner", "4294967295"},
+               "--pty-owner 4294967295: not a user id"},
+          Case{{"--pty", "a", "--pty-owner", "-1"},
+               "--pty-owner -1: not a user id"},
+          Case{{"--pty", "a", "--pty-owner", "x"},
+               "--pty-owner x: not a user id"},
+          Case{{"--pty", "a", "--pty-owner", ""},
+               "--pty-owner : not a user id"},
+          Case{{"--pty", "a", "--pty-owner"}, "--pty-owner: no value after it"},
+          Case{{"--pty", "a", "--pty-owner", "1", "--pty-owner", "2"},
+               "--pty-owner 2: --pty-owner given twice"},
+          Case{{"--listen", "a", "--pty-owner", "1"},
+               "--pty-owner without a --pty"}}) {
+        why.clear();
+        EXPECT_FALSE(parse_options(bad.first, why).has_value()) << bad.second;
+        EXPECT_EQ(why, bad.second);
     }
 }
 

@@ -2,8 +2,9 @@
 #define SCADA_MODBUS_SIM_SERVER_H
 
 // The Modbus simulator's server (driver interface contract 14; decisions
-// D-243, D-288): listeners on the loopback address in Modbus TCP or RTU
-// framing (`rtu_over_tcp`), and pseudo-terminals in RTU framing, each
+// D-243, D-288, D-293): listeners on the loopback address, or another
+// address a test gives (in a network namespace of its own), in Modbus TCP or
+// RTU framing (`rtu_over_tcp`), and pseudo-terminals in RTU framing, each
 // serving the devices of its unit ids, and a control socket the test
 // drives. One thread, one `poll` loop. It reports on standard output, one
 // line per event, with the monotonic time in nanoseconds (CLOCK_MONOTONIC,
@@ -51,10 +52,15 @@
 
 namespace scada::modbus_sim {
 
+// 127.0.0.1, in host order: where a listener binds unless told.
+inline constexpr std::uint32_t LOOPBACK_ADDRESS = 0x7F00'0001U;
+
 struct ServerOptions {
-    // The listeners, by name; each binds 127.0.0.1 on `ports[i]` (0: any).
+    // The listeners, by name; each binds `addresses[i]` (IPv4, host order;
+    // missing: 127.0.0.1) on `ports[i]` (0: any).
     std::vector<std::string> listeners;
     std::vector<std::uint16_t> ports;
+    std::vector<std::uint32_t> addresses;
     // Each listener's framing (missing: TCP); RTU is `rtu_over_tcp`.
     std::vector<Framing> framings;
     // The pseudo-terminals, by name, each served in RTU framing.

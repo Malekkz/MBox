@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -51,6 +52,31 @@ constexpr int OTHER = 2;
 // not open (CloseReason::NO_ACCESS).
 constexpr std::string_view NO_ACCESS =
     R"x(REASON="no access (install option SCADA_SERIAL_GROUP)")x";
+
+// A reconnect back-off from 100 ms, doubling up to 400 ms: several
+// back-offs within a test.
+constexpr std::string_view QUICK_RECONNECT =
+    ", reconnect: { min: 100ms, max: 400ms }";
+constexpr std::int64_t LEAST_BACKOFF_MS = 100;
+
+// The failed opens of c1 the driver's log `err` holds: the sum of the
+// COUNT of its `driver-connection-refused` records.
+std::uint64_t failed_opens(std::string_view err) {
+    constexpr std::string_view RECORD =
+        R"(MESSAGE_ID="driver-connection-refused" CHANNEL="c1" )";
+    constexpr std::string_view COUNT = R"(COUNT=")";
+    std::uint64_t opens = 0;
+    for (std::size_t at = err.find(RECORD); at != std::string_view::npos;
+         at = err.find(RECORD, at + RECORD.size())) {
+        const std::size_t end = err.find('\n', at);
+        const std::size_t count = err.find(COUNT, at);
+        if (count == std::string_view::npos || count > end) {
+            continue;
+        }
+        opens += std::stoull(std::string(err.substr(count + COUNT.size())));
+    }
+    return opens;
+}
 
 class ModbusSerialAsUser : public ModbusProcess {
 protected:
@@ -97,7 +123,8 @@ protected:
     // scada-tagd with d1.p of c1, the simulator's pty with unit 1 at
     // SIM_VALUE, the `rtu` channel c1 on it active, and the driver started
     // as DRIVER_UID. The driver, or nothing (with a failure).
-    std::optional<ChildProcess> run_driver_on_the_pty() {
+    std::optional<ChildProcess> run_driver_on_the_pty(
+        std::string_view channel_keys = {}) {
         start_tagd({{.name = "c1", .tags = {"d1.p"}}});
         const std::vector<std::uint16_t> ports = start_listeners({"gw"});
         if (ports.size() != 1) {
@@ -106,7 +133,8 @@ protected:
         }
         activate("channels:\n" + channel("c1",
                                          "type: rtu, host: 127.0.0.1, port: " +
-                                             std::to_string(ports.front()),
+                                             std::to_string(ports.front()) +
+                                             std::string(channel_keys),
                                          "d1"));
         std::optional<ChildProcess> driver =
             start_driver({"--store", store().string()});
@@ -206,10 +234,14 @@ TEST_F(ModbusSerialAsUser, TheDriverAsThePtysOwnerReadsOverIt) {
 }
 
 // (d), the owner's ruling (b): a port the driver's user may not open is
-// a failed open whose record names the install option, and the channel
-// keeps trying (its device CONNECTING), never connected.
+// a failed open whose record names the install option. The channel keeps
+// trying (its device CONNECTING, its point BAD with COMM_FAIL), never
+// connected, and only at its reconnect back-off: over several back-offs
+// the failed opens stay within one per 100 ms, the least back-off, so the
+// port is not reopened in a loop (the SCADA review).
 TEST_F(ModbusSerialAsUser, APortTheDriverMayNotOpenIsLoggedNamingTheOption) {
-    std::optional<ChildProcess> driver = run_driver_on_the_pty();
+    const auto started = std::chrono::steady_clock::now();
+    std::optional<ChildProcess> driver = run_driver_on_the_pty(QUICK_RECONNECT);
     if (!driver.has_value()) {
         ADD_FAILURE() << "the driver did not start";
         return;
@@ -217,11 +249,20 @@ TEST_F(ModbusSerialAsUser, APortTheDriverMayNotOpenIsLoggedNamingTheOption) {
     EXPECT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-connection-refused" )"
                               R"(CHANNEL="c1" )" +
                                   std::string(NO_ACCESS)));
-    EXPECT_TRUE(
-        eventually(handle("sys.dev.d1.state"), [](const scada_value& value) {
-            return holds_value(value, SCADA_QUALITY_GOOD, 1);
-        }));
-    EXPECT_EQ(read(handle("sys.drv.c1.connects")).value, 0U);
+    EXPECT_TRUE(waits_for_its_port("c1", "d1", "d1.p"));
+    EXPECT_TRUE(eventually(handle("d1.p"), comm_fail));
+    constexpr std::uint64_t SEVERAL = 5;
+    EXPECT_TRUE(driver->wait_for_error(
+        [](std::string_view err) { return failed_opens(err) >= SEVERAL; },
+        WAIT_LIMIT))
+        << driver->err();
+    const std::int64_t elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started)
+            .count();
+    EXPECT_LE(failed_opens(driver->err()),
+              static_cast<std::uint64_t>(elapsed_ms / LEAST_BACKOFF_MS) + 1)
+        << driver->err();
     EXPECT_TRUE(stops_cleanly(*driver));
 }
 

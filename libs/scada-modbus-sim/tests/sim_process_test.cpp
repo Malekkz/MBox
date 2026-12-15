@@ -88,10 +88,13 @@ std::vector<std::byte> read_holding(unsigned tid, unsigned unit,
                   address & 0xFFU, quantity >> 8U, quantity & 0xFFU});
 }
 
-// The simulator started with listener `gw` and the control socket `control`.
+// The simulator started with listener `gw` (`listen`, its `--listen`
+// value) and the control socket `control`.
 std::optional<ChildProcess> start_child(
-    const std::string& control, const std::vector<std::string>& extra = {}) {
-    std::vector<std::string> arguments{"--listen", "gw", "--control", control};
+    const std::string& control, const std::vector<std::string>& extra = {},
+    const std::string& listen = "gw") {
+    std::vector<std::string> arguments{"--listen", listen, "--control",
+                                       control};
     arguments.insert(arguments.end(), extra.begin(), extra.end());
     return ChildProcess::start(sim_command(arguments));
 }
@@ -113,14 +116,15 @@ public:
           control_(control_path_) {}
 
     static std::unique_ptr<Sim> start(
-        const std::vector<std::string>& extra = {}) {
+        const std::vector<std::string>& extra = {},
+        const std::string& listen = "gw") {
         std::optional<TempDirectory> dir = TempDirectory::create("/tmp/mbsim-");
         if (!dir) {
             ADD_FAILURE() << "no temporary directory";
             return nullptr;
         }
         const std::string control = (dir->path() / "control").string();
-        std::optional<ChildProcess> child = start_child(control, extra);
+        std::optional<ChildProcess> child = start_child(control, extra, listen);
         if (!child || !child->wait_for_output(says_ready, WAIT)) {
             ADD_FAILURE() << "the simulator did not start: "
                           << (child ? child->err() : std::string());
@@ -175,6 +179,7 @@ public:
     }
 
     ChildProcess& child() { return child_; }
+    [[nodiscard]] std::uint16_t port() const { return port_; }
     [[nodiscard]] const std::string& control_path() const {
         return control_path_;
     }
@@ -348,6 +353,48 @@ TEST(SimProcess, ARefusedConnectionThenAcceptedAgainOnItsPort) {
     EXPECT_FALSE(sim->connect().valid());
     EXPECT_EQ(sim->command("listener gw accept"), "ok");
     EXPECT_TRUE(sim->connect().valid());
+}
+
+// A TCP connection to `host` (IPv4, host order) and `port`; invalid when
+// refused.
+UniqueFd connect_to(std::uint32_t host, std::uint16_t port) {
+    UniqueFd peer(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(host);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,scada-banned): the sockets interface takes a sockaddr pointer
+    if (::connect(peer.get(), reinterpret_cast<sockaddr*>(&address),
+                  sizeof address) != 0) {
+        return {};
+    }
+    return peer;
+}
+
+// `--listen NAME:ADDRESS:PORT` binds that address only, and listens on it
+// again after `refuse` and `accept` (D-293). 127.0.0.2 is on the loopback
+// interface of every Linux host, so no namespace is needed here.
+TEST(SimProcess, AListenerGivenAnAddressListensOnThatAddressOnly) {
+    constexpr std::uint32_t OTHER = 0x7F00'0002U;  // 127.0.0.2
+    std::unique_ptr<Sim> sim = Sim::start({}, "gw:127.0.0.2:0");
+    ASSERT_NE(sim, nullptr);
+    const std::uint16_t port = sim->port();
+    ASSERT_NE(port, 0U);
+    ASSERT_EQ(sim->command("device gw 1"), "ok");
+    ASSERT_EQ(sim->command("set gw 1 holding 1 1234"), "ok");
+
+    const UniqueFd peer = connect_to(OTHER, port);
+    ASSERT_TRUE(peer.valid());
+    ASSERT_TRUE(send_all(peer, read_holding(1, 1, 1, 1)));
+    EXPECT_EQ(receive(peer, 11, WAIT),
+              bytes({0, 1, 0, 0, 0, 5, 1, 3, 2, 0x04, 0xD2}));
+    EXPECT_FALSE(connect_to(LOOPBACK, port).valid());
+
+    EXPECT_EQ(sim->command("listener gw refuse"), "ok");
+    EXPECT_FALSE(connect_to(OTHER, port).valid());
+    EXPECT_EQ(sim->command("listener gw accept"), "ok");
+    EXPECT_TRUE(connect_to(OTHER, port).valid());
+    EXPECT_FALSE(connect_to(LOOPBACK, port).valid());
 }
 
 TEST(SimProcess, AFaultClosesTheConnection) {

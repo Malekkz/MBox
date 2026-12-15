@@ -65,6 +65,18 @@ The name must be 1 to 31 characters: lower-case letters, digits, `_` and
 `-`, not starting with a digit or `-`; configure fails on anything else.
 The option is empty by default, and the tree then has no such file.
 
+The group must already exist on the target: the build does not create
+it, and a unit whose `SupplementaryGroups=` names a group the target
+cannot resolve does not start (systemd exit status 216/GROUP), so every
+driver would stay down.
+
+A supplementary group gives the drivers every device that group owns, not
+only the ports they use. Name a group that owns the serial ports and
+nothing else; where the target's serial group also owns other devices
+(modems, consoles), create a group for the drivers' ports and give it the
+ports with a udev rule of the site, one port or more, before naming it
+here.
+
 After step 4, `systemctl show -p SupplementaryGroups scada-drv-modbus`
 lists `scada` and the group. A driver that may not open its port logs each
 failed open as `driver-connection-refused` with
