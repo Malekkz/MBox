@@ -8478,6 +8478,25 @@ Consequences:
 - The rebuild path is shown on this change's own branch (below). A temporary commit added two steps to the model-check job, before the setup action: they saved an empty `herd7` under the key prefix as `<key>-0-broken`. The cache restores the newest entry of a prefix, so the action restored that one. The next commit reverted them.
 
 Shown in the pipeline (PR of #85):
-RUN_LINES_PLACEHOLDER
+1. **A new key builds.** Commit 01a64291, run 49573476983, `model check`:
+   ```
+   Cache not found for input keys: herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58, herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-
+   herd7: built, no cache entry for herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-
+   Cache saved with key: herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-49573476983-1
+   ```
+2. **A restored binary that fails its check is built again.** The temporary commit 187ef0d5, run 49576438675. Its two extra steps saved an empty `herd7` first:
+   ```
+   Cache saved with key: herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-0-broken-49576438675
+   Cache restored from key: herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-0-broken-49576438675
+   ##[warning]the restored herd7 (herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-0-broken-49576438675) failed its check: herd7 reports '', expected '7.58, Rev: 1ca343e16a2038e406d1ac674e7e3a1b722b36c7'; building it again
+   herd7: built, the restored binary (herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-0-broken-49576438675) failed: herd7 reports '', expected '7.58, Rev: 1ca343e16a2038e406d1ac674e7e3a1b722b36c7'
+   Cache saved with key: herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-49576438675-1
+   ```
+3. **The rebuilt entry is the one the next run restores.** The revert bab9910e, run 49577995161:
+   ```
+   Cache restored from key: herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-49576438675-1
+   herd7: restored herd7-1ca343e16a2038e406d1ac674e7e3a1b722b36c7-ubuntu24-x86_64-ee25f81c31eeec58-49576438675-1 and passed its check
+   ```
+All three `model check` jobs passed. The commits of runs 1 and 2 were superseded, which cancelled the rest of their runs (D-273).
 
 Tests: the action's scripts were run locally against fake installations. Each of these gives the reason written in the step output and the warning, and leaves no tree behind: a good restore; no entry; an empty binary; a binary reporting another commit; no `aarch64.cat`; a binary that is not executable; and a binary whose `-version` fails with two lines of output, which are folded into one. The final check gives each of the three summary lines, and exits 1 on a binary that reports something else. The pipeline runs above show the real paths.
