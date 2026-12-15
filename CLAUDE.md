@@ -168,5 +168,8 @@ Replace `dev` with `release` for the build with the release flags, with `dev-arm
 with Clang and the same flags (D-295; configure and build only) (see `README.md`, "Building").
 
 Replace `dev` with `asan-ubsan`, `tsan` or `fuzz` for the sanitizer and fuzz
-builds (see `README.md`, "Testing"). `perf`, `asan-ubsan`, `tsan` and `fuzz`
+builds (see `README.md`, "Testing"). The pipeline runs each of `dev`, `release`, `asan-ubsan`
+and `tsan` in three shares, `ctest --preset <preset>-share-unit`,
+`-share-drivers` and `-share-integration`, which together hold every test of
+the preset once (D-302). `perf`, `asan-ubsan`, `tsan` and `fuzz`
 each need their own configure and build step first.

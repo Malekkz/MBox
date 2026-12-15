@@ -96,7 +96,8 @@ end of a run.
 | `ctest --preset model` | Model check of the sequence lock, the change ring and the repair after an owner restart (conformance test 4); needs herd7, see `tests/model/README.md`. Only this preset runs it. |
 | `ctest --preset asan-ubsan` | Unit and integration tests under AddressSanitizer with leak detection and UndefinedBehaviorSanitizer |
 | `ctest --preset tsan` | Unit and integration tests under ThreadSanitizer |
-| `ctest --preset asan-ubsan-integration`, `ctest --preset asan-ubsan-unit` (and the same for `tsan`) | The two shares of a sanitizer preset that the pipeline runs as separate jobs: the tests labelled `integration`, and every other test of the preset (decision D-284) |
+| `ctest --preset asan-ubsan-integration`, `ctest --preset asan-ubsan-unit` (and the same for `tsan`) | The tests labelled `integration`, and every other test of the preset (decision D-284) |
+| `ctest --preset P-share-unit`, `P-share-drivers`, `P-share-integration` (P `dev`, `release`, `asan-ubsan`, `tsan`) | The three shares of a preset that the pipeline runs as separate jobs: every test not labelled `integration`; the driver's process suites (`scada-driver-process-integration-test`); every other integration test. Together they hold every test of P once (decision D-302) |
 | `ctest --preset fuzz` | Every fuzz target for 60 s each; needs Clang. `cmake --build --preset fuzz` builds only the fuzz targets (`scada-fuzz-targets`, decision D-280), so the `fuzz` build has no other test |
 
 Each preset has its own build directory, so configure and build it first, for
@@ -155,17 +156,16 @@ else:
 
 | Check | Runs | Machine |
 | --- | --- | --- |
-| `build and test (x86-64)` | `dev`: build, tests; the `root` tests with sudo | x86-64 |
-| `build and test (ARM64)` | The same, built and run natively | ARM64 |
-| `release build and test (x86-64)` | `release`: build, tests, staged install tree, licence report; conformance test 26 with sudo | x86-64 |
-| `release build and test (ARM64)` | The same, built and run natively | ARM64 |
+| `build and test (A, S)` | For A `x86-64` and `ARM64`, S `unit`, `drivers` and `integration`: builds `dev`, checks that its three shares hold every test of `dev` once, and runs share S (`ctest --preset dev-share-S`); the `unit` share then runs the `root` tests with sudo | A, natively |
+| `build and test (A)` | Passes only if the three `build and test (A, S)` shares passed | x86-64 |
+| `release build and test (A, S)` | The same for `release`; the `unit` share then runs conformance test 26 with sudo and makes the staged install tree and the licence report | A, natively |
+| `release build and test (A)` | Passes only if the three `release build and test (A, S)` shares passed | x86-64 |
 | `perf (x86-64, share K of 2)` | `perf`: builds what share K's tests run (`scada-perf-share-K`), checks that every perf test is in exactly one share, and runs the tests labelled `perf-share-K` | x86-64 |
 | `perf (ARM64, share K of 2)` | The same, built and run natively | ARM64 |
 | `perf` | Passes only if all four perf shares passed | x86-64 |
 | `check` | Passes only if `check (format, banned, rt)` and every `check (tidy K of 6)` passed and the six shares together linted every selected translation unit exactly once; prints the totals and each share's seconds against its predicted ones | x86-64 |
-| `sanitizers (P, integration)` | For P `asan-ubsan` and `tsan`: builds the preset, checks that its shares `P-integration` and `P-unit` together hold every test of `P`, and runs the tests labelled `integration` (`ctest --preset P-integration`) | x86-64 |
-| `sanitizers (P, unit)` | The same, then every other test of `P` (`ctest --preset P-unit`) | x86-64 |
-| `sanitizers` | Passes only if all four sanitizer shares passed | x86-64 |
+| `sanitizers (P, S)` | For P `asan-ubsan` and `tsan`, S `unit`, `drivers` and `integration`: builds the preset, checks that its three shares hold every test of P once, and runs share S (`ctest --preset P-share-S`) | x86-64 |
+| `sanitizers` | Passes only if all six sanitizer shares passed | x86-64 |
 | `fuzz` | `fuzz`: builds only the fuzz targets, checks that each fuzz test's executable was built (`tools/check/fuzz_targets.py`), and runs every fuzz target for 60 s | x86-64 |
 | `model check` | herd7 builds; `ctest --preset model` (conformance test 4) | x86-64 |
 | `clang build (P)` | For P `clang-dev` and `clang-release`: checks that the Clang presets set only the compiler (`tools/check/clang_presets.py`), then builds the whole tree with Clang and the flags of `dev` or `release`; no tests (decision D-295) | x86-64 |
@@ -181,11 +181,12 @@ joins them only if the owner makes it a required check of main, which is
 the owner's setting in the repository (decision D-295). The share jobs
 are not: their aggregate fails when any of them does not pass.
 
-`perf`, `check`, `sanitizers` and `clang build` run whatever their parts did, so that a failed,
+`build and test (A)`, `release build and test (A)`, `perf`, `check`, `sanitizers` and `clang build` run whatever their parts did, so that a failed,
 cancelled or skipped part fails them, except when `events` itself was
 cancelled. That happens only when the whole run was cancelled, for example
 an edit's run that the next edit replaced (#354, D-273). They are then
-skipped. A skipped `perf`, `check`, `sanitizers` or `clang build` shows the name's
+skipped. Each architecture's `build and test` and `release build and test` has share jobs of its own,
+so that a failure on one architecture does not fail the other's check (D-302). A skipped aggregate shows the name's
 template, never the name itself, so it never takes the place of the real
 check of the same commit. GitHub's own view counts a skipped required check as passed,
 so read a skipped aggregate as "not run", not as a pass.
@@ -260,10 +261,12 @@ tolerance catches a regression of a multiple, not of 10 %.
   runner's GCC, fail that check (`tests/model/README.md`).
 - The nine required checks above must be marked as required in the
   protection rule of `main`. The jobs `check (format, banned, rt)`, `check
-  (tidy K of 6)`, the perf shares and the sanitizer shares need not be: their
-  aggregate fails when any of them does not pass. Since D-284, the required
-  `sanitizers (asan-ubsan)` and `sanitizers (tsan)` are replaced by
-  `sanitizers`.
+  (tidy K of 6)`, the perf shares, the sanitizer shares and the build and
+  test shares need not be: their aggregate fails when any of them does not
+  pass. Since D-284, the required `sanitizers (asan-ubsan)` and `sanitizers
+  (tsan)` are replaced by `sanitizers`. Since D-302 the four `build and test`
+  checks keep their names as aggregates, so the rule does not change for
+  them.
   GitHub cannot read this from the repository; it is a repository setting.
 
 ## Build order
