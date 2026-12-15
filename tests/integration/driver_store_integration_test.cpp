@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -658,9 +659,10 @@ TEST_F(StoreStart, ADamagedActiveIsRefused) {
 // #437: a store that cannot be reached as configured (here a link loop)
 // idles at the start, as before #301: the store is opened before the
 // attach (B1), so the driver never attaches, writes no `config_state`, and
-// no load is tried or retried. The idle record says the store cannot be
-// opened, not that there is no active version. Making it a refusal (state
-// 2) is the owner's to rule.
+// no load is tried or retried. The idle record is a WARNING that names the
+// store and the errno, and says the store cannot be opened, not that there
+// is no active version. Making it a refusal (state 2) is the owner's to
+// rule.
 TEST_F(StoreStart, AStoreThroughALinkLoopIdlesAndIsNotRetried) {
     start_tagd(channels());
     fs::remove_all(store());
@@ -669,8 +671,17 @@ TEST_F(StoreStart, AStoreThroughALinkLoopIdlesAndIsNotRetried) {
     ASSERT_TRUE(launch());
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-watch-unavailable")"));
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-idle-no-version")"));
+    // A WARNING naming the store and the errno: no channel runs (the SCADA
+    // review of PR 444).
     EXPECT_TRUE(has(driver().err(),
-                    "idle: the store cannot be opened: FAILED_PRECONDITION"))
+                    "WARNING scada-drv-test: idle: the store cannot be "
+                    "opened: FAILED_PRECONDITION"))
+        << driver().err();
+    EXPECT_TRUE(has(driver().err(), "STORE=\"" + store().string() + "\""))
+        << driver().err();
+    EXPECT_TRUE(
+        has(driver().err(),
+            "REASON=\"" + std::generic_category().message(ELOOP) + "\""))
         << driver().err();
     EXPECT_FALSE(has(driver().err(), "idle: no active version"));
     // Two back-off periods (1 s, then 2 s; D-213): no load is retried.
