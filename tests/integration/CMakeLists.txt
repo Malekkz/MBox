@@ -455,3 +455,30 @@ target_include_directories(scada-drv-modbus-serial-root-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
 target_include_directories(scada-drv-modbus-process-integration-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+# The ModbusProcess suite again with a TMPDIR of 80 bytes (#435): the
+# simulator's control socket is named relative to the test's temporary
+# directory, so its path does not grow with TMPDIR, and a Unix socket's
+# path holds at most 107 bytes. The directory is made here, at configure;
+# the test has the suite's label, time limit and environment.
+set(long_tmpdir "${CMAKE_CURRENT_BINARY_DIR}/long-tmpdir")
+string(LENGTH "${long_tmpdir}" long_tmpdir_length)
+if(long_tmpdir_length LESS 79)
+  math(EXPR long_tmpdir_pad "79 - ${long_tmpdir_length}")
+  string(REPEAT "x" ${long_tmpdir_pad} long_tmpdir_padding)
+  string(APPEND long_tmpdir "/${long_tmpdir_padding}")
+endif()
+file(MAKE_DIRECTORY "${long_tmpdir}")
+set(modbus_process_suite scada-drv-modbus-process-integration-test.ModbusProcess)
+get_test_property(${modbus_process_suite} LABELS long_tmpdir_labels)
+get_test_property(${modbus_process_suite} TIMEOUT long_tmpdir_timeout)
+get_test_property(${modbus_process_suite} ENVIRONMENT long_tmpdir_environment)
+add_test(NAME scada-drv-modbus-process-integration-test.LongTmpdir
+  COMMAND scada-drv-modbus-process-integration-test
+    --gtest_filter=ModbusProcess.*)
+set_tests_properties(scada-drv-modbus-process-integration-test.LongTmpdir
+  PROPERTIES
+    LABELS "${long_tmpdir_labels}"
+    TIMEOUT ${long_tmpdir_timeout}
+    # A suite renamed away would match no test and pass.
+    FAIL_REGULAR_EXPRESSION "${SCADA_NO_TEST_RUN}"
+    ENVIRONMENT "${long_tmpdir_environment};TMPDIR=${long_tmpdir}")

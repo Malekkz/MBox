@@ -3,6 +3,7 @@
 #include "start_wait.h"
 
 #include "scada/common/log.h"
+#include "scada/common/status.h"
 #include "scada/tag/scada_tag.h"
 
 #include <algorithm>
@@ -49,6 +50,52 @@ LogLevel retained_log_level(const scada_retain_status_t& status) noexcept {
                    status.ambiguous_restores > 0
                ? LogLevel::WARNING
                : LogLevel::INFO;
+}
+
+bool reload_failure_passes(const Status& status) noexcept {
+    return status.code() == StatusCode::RESOURCE_EXHAUSTED;
+}
+
+HoldVerdict hold_verdict(const Status& store, const Status& file,
+                         bool same_config_id) noexcept {
+    if (!store.ok()) {
+        // The owner's ruling Q14 on #301, narrowing 10A: as the load's
+        // passing(), only an I/O error or exhaustion passes; a store denied,
+        // missing or not a directory is a deployment fault a retry does
+        // not mend.
+        const bool passes = store.code() == StatusCode::IO_ERROR ||
+                            store.code() == StatusCode::RESOURCE_EXHAUSTED;
+        return {.held = false,
+                .passes = passes,
+                .reason = passes ? "the store cannot be opened"
+                                 : "the store cannot be opened, and a retry "
+                                   "will not open it"};
+    }
+    if (!file.ok()) {
+        if (file.code() == StatusCode::RESOURCE_EXHAUSTED) {
+            // Memory or a descriptor; the message is a literal.
+            return {.held = false, .passes = true, .reason = file.message()};
+        }
+        if (file.code() == StatusCode::IO_ERROR) {
+            // The owner's ruling 12A on #301: as the load's I/O errors.
+            return {.held = false,
+                    .passes = true,
+                    .reason =
+                        "the running configuration's file cannot be "
+                        "read now"};
+        }
+        return {.held = false,
+                .passes = false,
+                .reason = "the running configuration cannot be held"};
+    }
+    if (!same_config_id) {
+        return {.held = false,
+                .passes = false,
+                .reason =
+                    "the running configuration's file is of another "
+                    "config_id"};
+    }
+    return {.held = true, .passes = false, .reason = {}};
 }
 
 }  // namespace scada::driver::detail

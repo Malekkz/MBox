@@ -210,10 +210,35 @@ struct DriverSettings {
     // never. A test sees the retry of a passing failure (D-213).
     std::function<bool()> load_fault;
     // For tests only: asked on the main thread when a loaded configuration
-    // starts; true: that start fails, as one whose channels cannot be
-    // assigned would. Empty: never. A test sees the recovery after a start
-    // failure behind a detach (D-223).
-    std::function<bool()> start_fault;
+    // starts; a status other than OK: that start fails with it, as one whose
+    // channels cannot be assigned would. Empty: never. A test sees the
+    // recovery after a start failure behind a detach (D-223), and one that
+    // passes (RESOURCE_EXHAUSTED; D-292, 11B).
+    std::function<Status()> start_fault;
+    // For tests only: asked on the main thread before a reload is offered
+    // to the command thread; true: taken as the command thread's refusal of
+    // an overlapping reload (D-217), a failure that passes (D-292). Empty:
+    // never.
+    std::function<bool()> command_reload_fault;
+    // For tests only: how the hold of the running configuration's file for
+    // a reload through the detach fails (D-223, D-292). NONE: as the store
+    // gives it. STORE: the store's open fails with an I/O error (passes);
+    // STORE_MISSING: the store is opened at a path that does not exist, a
+    // refusal (ruling Q14 on #301).
+    enum class HoldFault : std::uint8_t {
+        NONE,
+        STORE,
+        STORE_MISSING,
+        MEMORY,
+        IO,
+        OTHER_ID
+    };
+    // Asked on the main thread at each such hold. Empty: NONE.
+    std::function<HoldFault()> hold_fault;
+    // For tests only: asked on the main thread when a reload's retry is
+    // due (D-292); false holds it, so that a test moves `active` during
+    // the back-off. Empty: never held.
+    std::function<bool()> retry_gate;
     // For tests only: the workers never take a reload's hand-over, so that
     // the main thread's bound is reached and the reload ends as a stall,
     // which restarts onto the new configuration (the lead's C; D-218).

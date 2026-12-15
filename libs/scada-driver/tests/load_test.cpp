@@ -28,6 +28,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -393,10 +394,65 @@ TEST_F(LoadStore, OnlyAVersionsOwnFileIsHeld) {
                dir / "expanded" / "real.json");
     fs::create_symlink("real.json",
                        dir / confstore::expanded_file_path(PROCESS));
-    EXPECT_FALSE(hold_version_file(store(), 1, PROCESS).ok());
+    // ELOOP: no regular file; ENOENT: no file (the review of PR 429).
+    EXPECT_EQ(hold_version_file(store(), 1, PROCESS).status().code(),
+              StatusCode::DATA_CORRUPT);
     add_version(2, ID_B, HASH_2, std::nullopt);
-    EXPECT_FALSE(hold_version_file(store(), 2, PROCESS).ok());
+    EXPECT_EQ(hold_version_file(store(), 2, PROCESS).status().code(),
+              StatusCode::NOT_FOUND);
     EXPECT_FALSE(hold_version_file(store(), 3, PROCESS).ok());
+}
+
+// Whether the hold's open failing with `error` passes, and whether the
+// load's does (it is then UNREADABLE).
+bool hold_open_passes(int error) {
+    const StatusCode code = hold_open_status(error).code();
+    return code == StatusCode::IO_ERROR ||
+           code == StatusCode::RESOURCE_EXHAUSTED;
+}
+
+bool load_open_passes(int error) {
+    return open_failure(error, "expanded/p.json").outcome ==
+           LoadOutcome::UNREADABLE;
+}
+
+// The messages the hold's failed opens give, as the load's do.
+void expect_hold_open_messages() {
+    EXPECT_EQ(hold_open_status(ENOMEM).message(), "out of memory");
+    EXPECT_EQ(hold_open_status(EMFILE).message(), "no file descriptor is free");
+    EXPECT_TRUE(hold_open_status(EACCES).message().starts_with("permissions"));
+}
+
+// The review of PR 429 (D-292, 12A): a hold that cannot open its file is
+// classified as the load's open is, so that what passes for a load passes
+// for the hold of the running file: EIO is an I/O error, no memory and no
+// descriptor are exhaustion; EACCES, ENOENT, ELOOP and anything else are
+// not. Before, every failed open was NOT_FOUND.
+TEST(HoldOpenStatus, AsTheLoadsOpenFailure) {
+    struct Case {
+        int error;
+        StatusCode code;
+    };
+    for (const Case& expected : std::to_array<Case>({
+             {EIO, StatusCode::IO_ERROR},
+             {ENOMEM, StatusCode::RESOURCE_EXHAUSTED},
+             {EMFILE, StatusCode::RESOURCE_EXHAUSTED},
+             {ENFILE, StatusCode::RESOURCE_EXHAUSTED},
+             {EACCES, StatusCode::PERMISSION_DENIED},
+             {ENOENT, StatusCode::NOT_FOUND},
+             {ELOOP, StatusCode::DATA_CORRUPT},
+             {ENOTDIR, StatusCode::DATA_CORRUPT},
+         })) {
+        EXPECT_EQ(hold_open_status(expected.error).code(), expected.code)
+            << expected.error;
+    }
+    expect_hold_open_messages();
+    // The same split as the load's: what is UNREADABLE there is IO_ERROR or
+    // RESOURCE_EXHAUSTED here, and nothing else is.
+    for (const int error : {EIO, ENOMEM, EMFILE, ENFILE, EACCES, ENOENT, ELOOP,
+                            ENOTDIR, EPERM, ENAMETOOLONG}) {
+        EXPECT_EQ(hold_open_passes(error), load_open_passes(error)) << error;
+    }
 }
 
 // `active` naming a version that is not there (the store says UNAVAILABLE)

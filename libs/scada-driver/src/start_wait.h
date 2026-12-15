@@ -7,9 +7,12 @@
 // with a poll.
 
 #include "scada/common/log.h"
+#include "scada/common/status.h"
 #include "scada/tag/scada_tag.h"
 
 #include <cstdint>
+#include <new>
+#include <string_view>
 
 namespace scada::driver::detail {
 
@@ -51,6 +54,55 @@ enum class AttachVerdict : std::uint8_t {
 // be older or missing; INFO otherwise.
 [[nodiscard]] LogLevel retained_log_level(
     const scada_retain_status_t& status) noexcept;
+
+// Whether a step of a reload that ended with `status` failed for a reason
+// that passes (D-292): out of memory does, and the reload is retried with
+// the back-off; any other failure refuses the new configuration (DI 12).
+[[nodiscard]] bool reload_failure_passes(const Status& status) noexcept;
+
+// Whether the running configuration's file could be held for a reload
+// through the detach (D-223), and if not, whether that passes (D-292).
+struct HoldVerdict {
+    bool held = false;
+    bool passes = false;
+    std::string_view reason;  // empty when held
+};
+
+// The verdict from opening the store (`store`), holding the running
+// version's file (`file`, not looked at when the store failed) and whether
+// that file carries the running `config_id`. A store that cannot be opened
+// for an I/O error or exhaustion (ruling Q14, narrowing 10A), memory or
+// descriptors that ran out (RESOURCE_EXHAUSTED, whose message is
+// the reason) and an I/O error on the file (IO_ERROR) pass; a file that
+// cannot be held otherwise (missing, not a regular file, permissions), a
+// store that cannot be opened otherwise (denied, missing, not a
+// directory), or a file of another `config_id`, refuses the reload (the owner's
+// rulings 10A, 12A; `hold_open_status` gives the file's status from errno).
+[[nodiscard]] HoldVerdict hold_verdict(const Status& store, const Status& file,
+                                       bool same_config_id) noexcept;
+
+// The reason the recovery from a start that failed with `message` logs
+// (D-292, 11B): "the start failed: " and the message, built in `out`; the
+// message alone, a literal that needs no memory, or "the start failed" when
+// it is empty, if `out` cannot get the memory. Never empty. The view is of
+// `out` or of a literal; `out` must outlive it unchanged. A template for the
+// string's allocator, so that the fallback can be tested.
+template <class String>
+[[nodiscard]] std::string_view start_failed_reason(
+    String& out, std::string_view message) noexcept {
+    constexpr std::string_view START_FAILED = "the start failed";
+    try {
+        out.assign(START_FAILED);
+        if (!message.empty()) {
+            out.append(": ");
+            out.append(message);
+        }
+        return {out.data(), out.size()};
+    } catch (const std::bad_alloc&) {
+        out.clear();
+        return message.empty() ? START_FAILED : message;
+    }
+}
 
 }  // namespace scada::driver::detail
 

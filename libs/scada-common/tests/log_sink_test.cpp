@@ -7,6 +7,7 @@
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/test/socket_path.h"
 
 #include <gtest/gtest.h>
 
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -99,7 +101,10 @@ public:
 
         sockaddr_un address{};
         address.sun_family = AF_UNIX;
-        if (path_.size() >= sizeof(address.sun_path)) {
+        if (const std::optional<std::string> problem =
+                scada::test::unix_socket_path_problem(path_);
+            problem.has_value()) {
+            ADD_FAILURE() << *problem;
             return;
         }
         std::copy(path_.begin(), path_.end(), std::begin(address.sun_path));
