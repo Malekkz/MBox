@@ -8344,7 +8344,7 @@ Amendment (#439, 2026-12-15, the lead's rulings on the #439 survey): the other r
 - **T5, an IPv6 literal** (`TcpTransportIpv6.AnIpv6LiteralConnects`): a suite of its own, whose `SetUpTestSuite` skips the program with `skip_program_if` when no socket binds to `::1`. Its CTest test `scada-driver-transport-test.TcpTransportIpv6` (the `SUITES` of `scada_add_test`, so `.others` leaves it out) has `SKIP_RETURN_CODE 77`. **`SCADA_REQUIRE_IPV6=1`**, set in every pipeline job that sets `SCADA_REQUIRE_SEPARATE_CORES`, turns the skip off: on a runner without `::1` the test fails, as conformance test 3 does without separate processors.
 - **T4, TIOCEXCL** (`SerialTransport.AnotherOpenOfTheConnectedPortIsRefused`): no skip at all. The second open is made by a forked child without `CAP_SYS_ADMIN`. As root, the child drops to nobody (`setgroups`, then `setgid`, then `setuid`, each checked), after the terminal is given to nobody so that its mode cannot refuse the open first, and checks with `capget` that `CAP_SYS_ADMIN` is gone. It reports by its exit status; the test wants EBUSY. It runs the same for every caller.
 
-## D-296: The expression lexer recognises tokens once; the gain is 1.33× and 1.28×, not 2× (#253)
+## D-296: The expression lexer recognises tokens once; the gain is 1.33× and 1.22–1.28×, not 2× (#253)
 
 Date: 2026-12-15
 Phase / issue: 2, #253; D-205 (the validation child's limits), D-114, D-117; follow-up #446
@@ -8370,16 +8370,19 @@ Decision:
 - **The reference copy.** `libs/scada-conf/reference/` holds the parser as it was at 5e63e42, verbatim apart from its namespace and header comment, test only and not installed. `tests/expression_differential_test.cpp` (`scada-conf-expression-differential-test`) and `fuzz/expression_differential_fuzz.cpp` compare the library's parser with it: every field of every node (`real` bit for bit), the root, and the error's code, column and message, in each of the three kinds, and the two word tables. **The pull request that next changes the grammar of 5.6 deletes `reference/`, the test and the fuzz target**, since the two parsers are then meant to differ.
 - **The amended acceptance** (answer (a)): the gain measured below replaces #253's 2×. D-205's limits do not change.
 
-Measured: perf preset (release flags, debug info), x86-64, 4 cores, this container; child CPU from the gate test `scada-conf-validation-child-memory-perf-test`, the original binary (5e63e42) and the new one run back to back, alternating on the text tree.
+Measured: perf preset (release flags, debug info), x86-64, 4 cores, this container; child CPU from the gate test `scada-conf-validation-child-memory-perf-test`, the original binary (5e63e42) and the new one run back to back, alternating on the text tree. The gain is the slowest run before over the slowest after, as D-205 sets its limit from the slowest run; the mean is given beside it.
 
 | Gate tree | Before | After | Gain |
 | --- | --- | --- | --- |
-| Most accepted text (3 runs each, alternating) | 54.3 / 55.3 / 59.8 s | 44.8 / 40.4 / 40.4 s | 1.35× mean, 1.33× slowest to slowest |
-| Every budget (3 runs each) | 78.5 / 73.1 / 78.0 s | 61.3 / 59.9 / 58.6 s | 1.28× mean and slowest to slowest |
+| Most accepted text (3 runs each, alternating) | 54.3 / 55.3 / 59.8 s | 44.8 / 40.4 / 40.4 s | 1.33× (mean 1.35×) |
+| Every budget (3 runs each) | 78.5 / 73.1 / 78.0 s | 61.3 / 59.9 / 58.6 s | 1.28× (mean 1.28×) |
+| Every budget, the systems reviewer's own pair (3 runs each) | 68.1 / 70.5 / 71.5 s | 58.7 / 57.2 / 58.5 s | 1.22× (mean 1.20×) |
+
+The two every-budget pairs differ by about the run-to-run spread named above (±5 %); both are recorded, and the amended acceptance is the lower, 1.22×.
 
 The child's peak is unchanged: 664.0 and 710.1 MiB before, 664.0 and 709.9 MiB after (`ru_maxrss`). The expanded output of both trees is identical byte for byte, before and after. After the change `parse_expression` is 75.4 % of the text tree's child CPU; `memcmp`, `toupper` and copies are about 1 point of it, and the rest is the descent, the lexer and the nodes.
 
-Consequences: `scadactl config validate` and a commit of a tree with much expression text take about a quarter less CPU. D-205's RLIMIT_CPU keeps its margin and its value; whether to lower it is a separate decision on measured numbers. The fuzz job runs one more target (about 15 s of its 30 minutes at 60 s a target on 4 processors).
+Consequences: `scadactl config validate` and a commit of a tree with much expression text take about a quarter less CPU. D-205's RLIMIT_CPU keeps its margin and its value; whether to lower it is a separate decision on measured numbers. The fuzz job runs one more target, which costs a whole round of 60 s, not the quarter of one that D-280's rule of thumb gives: "Fuzz every target" went from 552 s to 612 s, and the job from 12 min 50 s to 13 min 42 s, about 16 minutes under its limit of 30.
 
 Tests:
 - `libs/scada-conf/tests/expression_differential_test.cpp`: `ExpressionDifferential.FuzzCorpus` (the 54 seeds of `expression_fuzz`), `EveryScalarOfTheConformanceCorpus` (over 1,000 distinct scalars of `tests/corpus` and `tests/corpus_broken`, keys included), `TheGateTreesExpressions` (the gate trees' own generators, now in `tests/gate_tree_texts.h`, at small counts), `GeneratedTexts` (fixed seed: 40,000 token sequences over every operator and near-miss, mixed-case and dotted words, every literal form at its range, blanks beyond ASCII, a tab and broken UTF-8; and 20,000 expressions from the grammar) and `TheLimitsEdges` (depth 30 to 34 by parentheses, unary minus, `**` and calls; length 4,095 to 4,097 bytes). A changed message, a column off by one and a word table one byte short each make it fail.
