@@ -21,6 +21,7 @@
 #include "scada/driver/transport.h"
 #include "scada/tag/types.h"
 #include "scada/test/child_process.h"
+#include "scada/test/skip.h"
 #include "sim_transport.h"
 #include "test_protocol.h"
 
@@ -50,6 +51,8 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <linux/capability.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -57,7 +60,9 @@
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -1128,19 +1133,49 @@ TEST(TcpTransport, ASendAfterThePeersResetIsClosed) {
     EXPECT_EQ(transport.last_errno(), EPIPE);
 }
 
-TEST(TcpTransport, AnIpv6LiteralConnects) {
-    // T5: skipped on a host without IPv6 on its loopback.
+// Whether this host has IPv6 on its loopback: a socket binds to ::1.
+bool has_ipv6_loopback() {
+    const Fd socket(::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    sockaddr_in6 address{};
+    address.sin6_family = AF_INET6;
+    address.sin6_addr = in6addr_loopback;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,scada-banned): the socket interface takes every address type through a sockaddr pointer
+    const auto* generic = reinterpret_cast<const sockaddr*>(&address);
+    return socket.valid() &&
+           ::bind(socket.get(), generic, sizeof(address)) == 0;
+}
+
+// True if the environment requires IPv6 on the loopback
+// (SCADA_REQUIRE_IPV6=1, as the pipeline sets it).
+bool ipv6_required() {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* const value = std::getenv("SCADA_REQUIRE_IPV6");
+    return value != nullptr && std::string_view(value) == "1";
+}
+
+// T5 needs IPv6 on the loopback. A host without it skips the suite before
+// its first test (D-294); with SCADA_REQUIRE_IPV6=1 it does not skip, and
+// the test fails.
+class TcpTransportIpv6 : public ::testing::Test {
+protected:
+    static void SetUpTestSuite() {
+        scada::test::skip_program_if(!ipv6_required() && !has_ipv6_loopback(),
+                                     "no IPv6 loopback on this host");
+    }
+};
+
+TEST_F(TcpTransportIpv6, AnIpv6LiteralConnects) {
+    // T5: an IPv6 literal as the host.
     const Fd listener(::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    ASSERT_TRUE(listener.valid()) << "no IPv6 socket on this host";
     sockaddr_in6 address{};
     address.sin6_family = AF_INET6;
     address.sin6_addr = in6addr_loopback;
     socklen_t length = sizeof(address);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,scada-banned): the socket interface takes every address type through a sockaddr pointer
     auto* generic = reinterpret_cast<sockaddr*>(&address);
-    if (!listener.valid() ||
-        ::bind(listener.get(), generic, sizeof(address)) != 0) {
-        GTEST_SKIP() << "no IPv6 loopback on this host";
-    }
+    ASSERT_EQ(::bind(listener.get(), generic, sizeof(address)), 0)
+        << "no IPv6 loopback on this host";
     ASSERT_EQ(::listen(listener.get(), 1), 0);
     ASSERT_EQ(::getsockname(listener.get(), generic, &length), 0);
     const SystemClock clock;
@@ -1229,20 +1264,99 @@ TEST(TcpTransport, AnInterruptedWaitGoesOnToItsDeadline) {
     EXPECT_GT(Interrupter::hits().load(), before);
 }
 
-TEST(SerialTransport, AnotherOpenOfTheConnectedPortIsRefused) {
-    // T4: TIOCEXCL refuses every later open without CAP_SYS_ADMIN, as the
-    // pipeline runs; root passes it, so the test is skipped there.
-    if (::geteuid() == 0) {
-        GTEST_SKIP() << "root opens an exclusive terminal anyway";
+// The exit status of the child that opens a terminal a second time.
+enum SecondOpen : std::uint8_t {
+    REFUSED_BUSY = 0,      // refused with EBUSY: the result T4 wants
+    OPENED = 1,            // the open succeeded
+    OTHER_ERROR = 2,       // refused, but not with EBUSY
+    DROP_FAILED = 3,       // setgroups, setgid or setuid failed
+    STILL_PRIVILEGED = 4,  // CAP_SYS_ADMIN is still in effect
+};
+
+// The user and group a root caller drops to for the second open.
+constexpr uid_t NOBODY_UID = 65534;
+constexpr gid_t NOBODY_GID = 65534;
+
+// second_open's result for a child a signal ended is this minus the signal,
+// apart from every exit status and from a fork or wait failure.
+constexpr int KILLED_BY_SIGNAL = -100;
+
+// True if CAP_SYS_ADMIN is in this process's effective set, or if that
+// cannot be read. Only a system call: safe between fork and _exit.
+bool has_cap_sys_admin() noexcept {
+    __user_cap_header_struct header{.version = _LINUX_CAPABILITY_VERSION_3,
+                                    .pid = 0};
+    std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3> data{};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
+    if (::syscall(SYS_capget, &header, data.data()) != 0) {
+        return true;
     }
+    return (data.at(CAP_TO_INDEX(CAP_SYS_ADMIN)).effective &
+            CAP_TO_MASK(CAP_SYS_ADMIN)) != 0;
+}
+
+// In a forked child: as root, drops to nobody (supplementary groups, then
+// the group, then the user, each checked), checks that CAP_SYS_ADMIN is
+// gone, and opens `path`; ends with the SecondOpen that says how. Only
+// system calls between fork and _exit.
+[[noreturn]] void open_unprivileged(const char* path) noexcept {
+    if (::geteuid() == 0 &&
+        (::setgroups(0, nullptr) != 0 || ::setgid(NOBODY_GID) != 0 ||
+         ::setuid(NOBODY_UID) != 0)) {
+        ::_exit(DROP_FAILED);
+    }
+    if (has_cap_sys_admin()) {
+        ::_exit(STILL_PRIVILEGED);
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    if (::open(path, O_RDWR | O_NOCTTY | O_CLOEXEC) >= 0) {
+        ::_exit(OPENED);
+    }
+    ::_exit(errno == EBUSY ? REFUSED_BUSY : OTHER_ERROR);
+}
+
+// Opens `path` a second time in a forked child without CAP_SYS_ADMIN
+// (open_unprivileged): the child's exit status, a SecondOpen; -100 minus the
+// signal if a signal ended it; -1 if it could not be forked or waited for.
+int second_open(const std::string& path) {
+    const char* const name = path.c_str();
+    const pid_t child = ::fork();
+    if (child < 0) {
+        return -1;
+    }
+    if (child == 0) {
+        open_unprivileged(name);
+    }
+    int status = 0;
+    while (::waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+    // Without WUNTRACED a child that did not exit was ended by a signal.
+    // (WIFSIGNALED expands to a C-style cast, banned here.)
+    return WIFEXITED(status) ? WEXITSTATUS(status)
+                             : KILLED_BY_SIGNAL - WTERMSIG(status);
+}
+
+TEST(SerialTransport, AnotherOpenOfTheConnectedPortIsRefused) {
+    // T4: TIOCEXCL refuses every later open without CAP_SYS_ADMIN. Root has
+    // it, so the second open is made by a child without it: as root the
+    // child drops to nobody, the terminal given to nobody first so that its
+    // mode does not refuse the open before TIOCEXCL can (#439). Every caller
+    // runs the same test; nothing is skipped.
     const Pty pty = Pty::open();
     const SystemClock clock;
     SerialTransport transport(port(pty.path), clock);
     ASSERT_EQ(transport.connect(0), IoStatus::OK);
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd other(::open(pty.path.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC));
-    EXPECT_FALSE(other.valid());
-    EXPECT_EQ(errno, EBUSY);
+    if (::geteuid() == 0) {
+        ASSERT_EQ(::chown(pty.path.c_str(), NOBODY_UID, NOBODY_GID), 0);
+    }
+    // Compared as an int so that gtest prints the expected value as a number.
+    EXPECT_EQ(second_open(pty.path), int{REFUSED_BUSY})
+        << "1 opened, 2 another error, 3 the drop failed, 4 CAP_SYS_ADMIN "
+           "still in effect, -1 the fork or the wait failed, -100 minus N "
+           "the child was killed by signal N";
 }
 
 TEST(SerialTransport, BytesQueuedBeforeTheConnectAreDropped) {

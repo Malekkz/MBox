@@ -102,6 +102,14 @@ ends the program with status 77, which `SKIP_RETURN_CODE 77` reports as
 skipped (`scada/test/skip.h`, decision D-294);
 `scada-tag-access-integration-test` leaves it out with GTEST_FILTER.
 
+`TcpTransportIpv6.AnIpv6LiteralConnects` needs IPv6 on the loopback: it is
+the CTest test `scada-driver-transport-test.TcpTransportIpv6`, skipped the
+same way where no socket binds to `::1`, unless `SCADA_REQUIRE_IPV6=1`,
+which the pipeline sets: then it fails. A test that only an unprivileged
+caller can make, such as a refusal by TIOCEXCL, does that part in a forked
+child that drops to nobody when the test runs as root, rather than skip
+(`SerialTransport.AnotherOpenOfTheConnectedPortIsRefused`, #439).
+
 Tests that need root have the label `root` instead of `integration`, and
 `sudo ctest --preset root` runs them (decision D-42):
 `scada-tag-observer-users-test` becomes other users;

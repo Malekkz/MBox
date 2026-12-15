@@ -210,7 +210,12 @@ scada_add_test(scada-driver-transport-test KIND integration
     test_protocol.cpp
     test_protocol_configure.cpp
   DEPENDS scada::driver scada::test-support
-  ENVIRONMENT "SCADA_DRIVER_TEST_SIM_COMMAND=${sim_command}")
+  ENVIRONMENT "SCADA_DRIVER_TEST_SIM_COMMAND=${sim_command}"
+  # T5 needs IPv6 on the loopback: its suite runs on its own, and a host
+  # without it skips the program before the suite's first test (D-294).
+  SUITES TcpTransportIpv6)
+set_tests_properties(scada-driver-transport-test.TcpTransportIpv6
+  PROPERTIES SKIP_RETURN_CODE 77)
 add_dependencies(scada-driver-transport-test scada-driver-test-sim)
 
 # A driver process of the test protocol, for the integration tests of the
