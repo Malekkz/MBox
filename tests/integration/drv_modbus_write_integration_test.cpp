@@ -1578,14 +1578,17 @@ TEST_F(ModbusRtuWrites, ABadCrcOnAWriteAnswerIsNoResponseAndNotResent) {
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }
 
-// In the simulator's output `out`: an answer written at least 600 ms after
-// the first write request (function 6) was read and before the second
-// was.
-bool late_echo_before_the_next_write(const std::string& out) {
+// In the simulator's output `out`: the late echo of the first write
+// request (function 6), an answer written at least 600 ms after it, comes
+// before the next request of any kind. That is the quiet time the line
+// keeps after the write's time-out (DI 7.2): without it the next request,
+// a poll, goes out at the time-out and meets the echo. Two writes in all.
+bool late_echo_inside_the_quiet_time(const std::string& out) {
     constexpr int WRITE_FUNCTION = 6;
     constexpr std::int64_t LATE_NS = 600'000'000;
     std::vector<std::int64_t> writes;
-    std::vector<std::int64_t> answers;
+    std::optional<std::int64_t> late;
+    std::optional<std::int64_t> next;
     std::istringstream lines(out);
     std::string line;
     while (std::getline(lines, line)) {
@@ -1599,18 +1602,21 @@ bool late_echo_before_the_next_write(const std::string& out) {
         if (!(words >> kind >> time_ns >> name >> client)) {
             continue;
         }
-        if (kind == "answer") {
-            answers.push_back(time_ns);
-        } else if (kind == "request" && words >> unit >> function &&
-                   function == WRITE_FUNCTION) {
-            writes.push_back(time_ns);
+        const bool after_the_first = !writes.empty();
+        if (kind == "answer" && after_the_first && !late.has_value() &&
+            time_ns >= writes.front() + LATE_NS) {
+            late = time_ns;
+        } else if (kind == "request" && words >> unit >> function) {
+            if (after_the_first && !next.has_value()) {
+                next = time_ns;
+            }
+            if (function == WRITE_FUNCTION) {
+                writes.push_back(time_ns);
+            }
         }
     }
-    return writes.size() == 2 &&
-           std::any_of(
-               answers.begin(), answers.end(), [&writes](std::int64_t answer) {
-                   return answer >= writes[0] + LATE_NS && answer < writes[1];
-               });
+    return writes.size() == 2 && late.has_value() && next.has_value() &&
+           late.value_or(0) < next.value_or(0);
 }
 
 // A late answer to a write after its time-out, on the line (#106, r-3d;
@@ -1633,9 +1639,9 @@ TEST_F(ModbusRtuWrites, ALateAnswerToAWriteIsDiscardedAndTheNextIsItsOwn) {
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 2U) << sim_out();
     EXPECT_EQ(sim("writes gw 1 holding 2"), "writes 2");
-    // The late echo was written before the second write was read: inside
-    // the quiet time, which is what this test is about.
-    EXPECT_TRUE(late_echo_before_the_next_write(sim_out())) << sim_out();
+    // The late echo came before any request after the write: inside the
+    // quiet time, which is what this test is about.
+    EXPECT_TRUE(late_echo_inside_the_quiet_time(sim_out())) << sim_out();
 }
 
 // The simulator stops reading its pty (DI 14 item 3; #106, r-3d, the

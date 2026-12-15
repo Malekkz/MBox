@@ -28,6 +28,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -1870,6 +1871,13 @@ struct LineCase {
     std::int64_t gap_ns;
     std::int64_t quiet_ns;
 };
+
+// How GoogleTest prints a LineCase in a failure: by its name, with its
+// bounds, rather than as bytes.
+std::ostream& operator<<(std::ostream& out, const LineCase& line) {
+    return out << line.name << " (gap " << line.gap_ns << " ns, quiet "
+               << line.quiet_ns << " ns)";
+}
 
 // Acceptance item 3: 1,200, 9,600, 19,200 and 115,200 bit/s, each in 8N1
 // (10 bits a character) and 8N2 (11), and 9,600 8N1 with a turnaround of
