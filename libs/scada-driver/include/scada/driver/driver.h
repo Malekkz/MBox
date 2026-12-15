@@ -270,6 +270,12 @@ struct DriverSettings {
     // release (a stop or a generation change after a take-over). Empty:
     // never held.
     std::function<bool()> release_gate;
+    // For tests only: called on the main thread at a generation change once
+    // the command thread has drained (DI 9.2 steps 1 to 5), before the
+    // workers are asked to stop (step 6), with the stop's deadline on the
+    // monotonic clock; it must return by then. A test answers a write in
+    // flight between the two (D-226, #379). Empty: none.
+    std::function<void(std::int64_t deadline_ns)> stop_hold;
     // The zone directory of the store mode's loads; empty: the build's
     // (`zone_directory()`, D-185). For tests only: a test changes a zone
     // file between two generations (D-213).

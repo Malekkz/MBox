@@ -2330,6 +2330,9 @@ std::optional<RunEnd> Driver::Impl::change_generation(
     // before the detach (DI 9.2).
     const bool began = !command_ || command_->begin_retire();
     withdraw_command_reload();
+    if (settings_.stop_hold) {
+        settings_.stop_hold(add(now, stop_budget_ns_));
+    }
     // The connections idle at the stop are kept for the next generation
     // (D-226): a generation change, an enable fallback and a memory
     // fallback alike.

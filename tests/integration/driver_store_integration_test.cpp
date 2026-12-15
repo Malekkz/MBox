@@ -3805,6 +3805,51 @@ TEST_F(GenerationChange, EachRequestIsAnsweredOnceAndNoneIsActedOnAfterIt) {
     EXPECT_EQ(writes(), 1U) << sim().out();
 }
 
+// output_yaml() whose points are polled every 60 s: after the first poll,
+// nothing but the test's write is exchanged during a test, so no poll's
+// exchange is open when the workers stop (#379).
+std::string quiet_output_yaml() {
+    std::string yaml = output_yaml();
+    const std::string channel = "    channel: { name: c1, type: tcp }\n";
+    yaml.replace(yaml.find(channel), channel.size(),
+                 "    channel: { name: c1, type: tcp, poll_groups: { normal: "
+                 "{ period: 60s, priority: 2 } } }\n");
+    return yaml;
+}
+
+// #379, D-226: a write in flight when the change began, answered after the
+// drain (DI 9.2 steps 1 to 5) but before the workers were asked to stop
+// (step 6), ended after the stop began: its connection is not kept.
+// --gate-stop holds the workers' stop until the answer is in, which load
+// alone did once in about 400 runs; the 60 s poll keeps a poll's exchange
+// from closing the connection on its own.
+TEST_F(GenerationChange, AWriteAnsweredDuringTheDrainClosesItsConnection) {
+    const fs::path gate = temp_dir() / "gate";
+    const fs::path stop_gate = temp_dir() / "stop-gate";
+    std::ofstream(stop_gate).put('\n');
+    const std::unique_ptr<Requester> requester = run_first(
+        quiet_output_yaml(),
+        {"--gate-takes", gate.string(), "--gate-stop", stop_gate.string()},
+        {"--hold-writes", "1"});
+    if (requester == nullptr) {
+        FAIL() << "no requester or driver";
+    }
+    ASSERT_TRUE(three_requests(*requester, gate));
+    change_to(2, quiet_output_yaml(), {"cmd"});
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-retiring")"));
+    // The drain answered what was queued; the workers are not asked to
+    // stop while the stop gate is there. The held answer comes now.
+    ASSERT_TRUE(two_aborted(*requester));
+    ASSERT_TRUE(sim().send_signal(SIGUSR1)) << sim().out();
+    ASSERT_TRUE(is(requester->result(0), SCADA_RESULT_OK, 0));
+    fs::remove(stop_gate);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    fs::remove(gate);
+    EXPECT_TRUE(reopened());
+    EXPECT_TRUE(stops_cleanly());
+    EXPECT_EQ(writes(), 1U) << sim().out();
+}
+
 // Conformance test 30, the selection: a SELECT of the old generation
 // cannot be operated in the new one, where request ids start again and
 // the old id names the new generation's first request.
