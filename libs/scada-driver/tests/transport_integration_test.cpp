@@ -1265,7 +1265,7 @@ TEST(TcpTransport, AnInterruptedWaitGoesOnToItsDeadline) {
 }
 
 // The exit status of the child that opens a terminal a second time.
-enum SecondOpen : int {
+enum SecondOpen : std::uint8_t {
     REFUSED_BUSY = 0,      // refused with EBUSY: the result T4 wants
     OPENED = 1,            // the open succeeded
     OTHER_ERROR = 2,       // refused, but not with EBUSY
@@ -1311,6 +1311,27 @@ bool has_cap_sys_admin() noexcept {
     ::_exit(errno == EBUSY ? REFUSED_BUSY : OTHER_ERROR);
 }
 
+// Opens `path` a second time in a forked child without CAP_SYS_ADMIN
+// (open_unprivileged): the child's exit status, a SecondOpen, or -1 if it
+// could not be forked or did not exit.
+int second_open(const std::string& path) {
+    const char* const name = path.c_str();
+    const pid_t child = ::fork();
+    if (child < 0) {
+        return -1;
+    }
+    if (child == 0) {
+        open_unprivileged(name);
+    }
+    int status = 0;
+    while (::waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
 TEST(SerialTransport, AnotherOpenOfTheConnectedPortIsRefused) {
     // T4: TIOCEXCL refuses every later open without CAP_SYS_ADMIN. Root has
     // it, so the second open is made by a child without it: as root the
@@ -1324,18 +1345,9 @@ TEST(SerialTransport, AnotherOpenOfTheConnectedPortIsRefused) {
     if (::geteuid() == 0) {
         ASSERT_EQ(::chown(pty.path.c_str(), NOBODY_UID, NOBODY_GID), 0);
     }
-    const pid_t child = ::fork();
-    ASSERT_GE(child, 0);
-    if (child == 0) {
-        open_unprivileged(pty.path.c_str());
-    }
-    int status = 0;
-    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
-    }
-    ASSERT_TRUE(WIFEXITED(status));
-    EXPECT_EQ(WEXITSTATUS(status), REFUSED_BUSY)
+    EXPECT_EQ(second_open(pty.path), REFUSED_BUSY)
         << "1 opened, 2 another error, 3 the drop failed, 4 CAP_SYS_ADMIN "
-           "still in effect";
+           "still in effect, -1 the child did not run or exit";
 }
 
 TEST(SerialTransport, BytesQueuedBeforeTheConnectAreDropped) {
