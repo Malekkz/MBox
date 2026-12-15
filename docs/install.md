@@ -256,6 +256,27 @@ These follow from the tag database contract (sections 1, 3.4 and 12):
   `clock_gettime` leaves the clock check to the source name (contract
   13.1); a refused `adjtimex` makes the age of every retained value
   unknown across a boot. Test a filter with the units before use.
+- The time client must keep the kernel's "clock synchronised" status
+  (contract 3.4, decision D-301). `scada-tagd` counts the clock as
+  synchronised only when that status is set, and the time client of
+  reference 12.6 sets it only with its `rtcsync` directive. The tree ships
+  that directive in `/usr/share/scada/time-client/scada.conf`. Add this
+  line to the time client's own configuration file:
+
+  ```
+  include /usr/share/scada/time-client/scada.conf
+  ```
+
+  Without it, every first start of `scada-tagd` in a boot waits the whole
+  clock wait (30 s), and every retained value with an age bound restores
+  BAD after a reboot. To check it, start `scada-tagd` after a reboot once
+  the time client has synchronised: the journal of that boot must not hold
+  `scada-tagd`'s record `clock not synchronised at start`
+  (`libs/scada-tagd/README.md`), so this prints nothing:
+
+  ```
+  journalctl -b MESSAGE_ID=06d76e7575f84222a2addbc95ee1fae9
+  ```
 - `/dev/shm/scada` may be a tmpfs of its own, for a size limit apart from
   the rest of `/dev/shm`. Mount it before `scada-tagd` starts, with owner
   `scada-tagd`, group `scada` and mode 2750, for example:
@@ -429,6 +450,10 @@ userdel scada-tagd
 userdel scada-check
 groupdel scada
 ```
+
+Remove the `include /usr/share/scada/time-client/scada.conf` line from
+the time client's configuration too, and restart the time client, which
+otherwise reads a file that no longer exists.
 
 The tar listing is used so that only files that came from the tree are
 removed. `rm -rf /var/lib/scada` deletes all runtime data.

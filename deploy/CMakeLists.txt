@@ -19,6 +19,11 @@ if(NOT SCADA_SERIAL_GROUP STREQUAL "")
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/serial.conf"
     DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}/scada-drv-.service.d")
 endif()
+# The time client's rtcsync, for its configuration to include (D-301,
+# tag database contract 3.4).
+install(FILES time-client/scada.conf
+  DESTINATION "${SCADA_INSTALL_TIMECLIENTDIR}"
+  PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
 # /run/scada, made at every boot (configuration schemas 13.2), for the
 # host lock of the configuration checks (13.1) among others.
 install(FILES tmpfiles.d/scada.conf DESTINATION "${SCADA_INSTALL_TMPFILESDIR}")

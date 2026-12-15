@@ -8551,3 +8551,28 @@ Shown in the pipeline (PR of #85):
 All three `model check` jobs passed. The commits of runs 1 and 2 were superseded, which cancelled the rest of their runs (D-273). These runs predate the prefix in the key and the other points of the review of PR 453, which change the key and the file's hash: the first run after them builds herd7 again, under the new key.
 
 Tests: the action's scripts were run locally against fake installations. Each of these gives the reason written in the step output and the warning, and leaves no tree behind: a good restore; no entry; an empty binary; a binary reporting another commit; no `aarch64.cat`; a binary that is not executable; a binary whose `-version` fails with two lines of output, which are folded into one; and a binary that hangs, rebuilt after 30 s. An unset `RUNNER_TEMP` stops the first step, and an empty `PREFIX` stops the check before it removes anything. The final check gives each of the three summary lines, and exits 1 on a binary that reports something else. The pipeline runs above show the real paths.
+
+## D-301: The time client's `rtcsync` comes from a fragment in the install tree (#211)
+
+Date: 2026-12-15
+Phase / issue: 2, #211; follows D-171 (tag database contract 3.4)
+Status: accepted (the lead approved the plan on #211, 2026-12-15)
+
+Context: `scada-tagd` counts the clock as synchronised only when `adjtimex` reports neither TIME_ERROR nor STA_UNSYNC (D-171). The kernel clears STA_UNSYNC only when a time client says the clock is in step. The time client of reference 12.6 does so only with its `rtcsync` directive. Reference 12.6 gives the rendering of that client's configuration to `scada-sys`, which does not exist yet. Until now the project installed nothing for the time client, so on a unit set up from the tree the clock never counted as synchronised. Every first start of `scada-tagd` in a boot waited the whole clock wait, and every retained value with an age bound restored BAD after a reboot.
+
+Decision:
+- **One fragment.** The tree installs `usr/share/scada/time-client/scada.conf` (`SCADA_INSTALL_TIMECLIENTDIR`), mode 0644, from `deploy/time-client/scada.conf`. It holds a comment that gives the reason and the single directive `rtcsync`. It sits under the project's own `usr/share/scada`, next to `initial-tree`, so no distribution's path is named.
+  - No time sources: they come from `time.sync` in `system.yaml`, and rendering them is `scada-sys`'s work (reference 12.6), not this one's.
+  - Nothing is written into the time client's own directory, whose place differs between distributions.
+- **How it reaches the client.**
+  - `docs/install.md` section 7 (prerequisites) says to add `include /usr/share/scada/time-client/scada.conf` to the time client's configuration. Section 9 says to remove the line again.
+  - The check that it works is the project's own record: after a reboot, once the client has synchronised, the journal of that boot holds no `clock not synchronised at start` (MESSAGE_ID `06d76e7575f84222a2addbc95ee1fae9`, D-171). No status command of the time client is used.
+  - When `scada-sys` renders the client's configuration, it includes this fragment, so that the rule has one source.
+- **The check.** The layout check of the staged tree (`install-layout`, `tests/install/check_layout.cmake`) wants the fragment as a regular file of mode 0644 whose only directive, after comments (`#`, `;`, `!`, `%`) and blank lines, is `rtcsync` alone on its line. Six rejected trees each fail it: the line deleted, commented out with `#`, commented out with `!`, misspelt `rtcsyn`, a second directive (`server 192.0.2.1 iburst`) and the file removed.
+- **No contract change.** `rtcsync` is not a setting a user chooses, so the configuration schemas contract (`time.sync.*`) is unchanged. Tag database contract 3.4 already requires it.
+
+Consequences:
+- A unit set up from the tree, with the include line, counts its clock as synchronised once the time client has synchronised. Its first start of `scada-tagd` in a boot no longer waits the whole bound, and bounded values of another boot are judged on their age.
+- Until `scada-sys` exists, the include line is an installation step. A unit without it behaves as before this decision, and the record above shows it.
+
+Tests: `install-layout` on the staged tree, and the six rejected trees `install-layout-rejects-time-client-*`.

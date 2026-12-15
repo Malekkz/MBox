@@ -63,7 +63,15 @@ set(rejected_cases
   "limits-json-missing|usr/share/scada/unit-limits.json|REMOVE|1"
   "limits-json-unlisted|usr/share/scada/unit-limits.json|DELETE|\"scada-drv-modbus\""
   "limits-unit-memlock|${unitdir}/scada-drv-modbus.service|APPEND|LimitMEMLOCK=65536"
-  "limits-unit-nofile|${unitdir}/scada-drv-modbus.service|APPEND|LimitNOFILE=1024")
+  "limits-unit-nofile|${unitdir}/scada-drv-modbus.service|APPEND|LimitNOFILE=1024"
+  # The time client's rtcsync (D-301): missing, commented out in either
+  # comment form, misspelt, with a second directive, and the file missing.
+  "time-client-no-rtcsync|usr/share/scada/time-client/scada.conf|DELETE|^rtcsync$"
+  "time-client-rtcsync-commented|usr/share/scada/time-client/scada.conf|DELETE|^rtcsync$|APPEND|# rtcsync"
+  "time-client-rtcsync-bang|usr/share/scada/time-client/scada.conf|DELETE|^rtcsync$|APPEND|! rtcsync"
+  "time-client-rtcsync-misspelt|usr/share/scada/time-client/scada.conf|DELETE|^rtcsync$|APPEND|rtcsyn"
+  "time-client-second-directive|usr/share/scada/time-client/scada.conf|APPEND|server 192.0.2.1 iburst"
+  "time-client-missing|usr/share/scada/time-client/scada.conf|REMOVE|1")
 foreach(case IN LISTS rejected_cases)
   string(REPLACE "|" ";" fields "${case}")
   list(GET fields 0 name)

@@ -15,6 +15,9 @@ set(SCADA_INSTALL_WEBDIR "usr/share/scada/web")
 # The tree `scada-conf --recover` commits at a unit's first start
 # (configuration schemas 13.5, 0.16); the package never writes the store.
 set(SCADA_INSTALL_INITIAL_TREEDIR "usr/share/scada/initial-tree")
+# What the system needs from the time client's configuration, for the time
+# client to include (decision D-301).
+set(SCADA_INSTALL_TIMECLIENTDIR "usr/share/scada/time-client")
 # Licence report and bill of materials (decision D-22).
 set(SCADA_INSTALL_DOCDIR "usr/share/doc/scada")
 set(SCADA_INSTALL_CONFDIR "etc/scada")
