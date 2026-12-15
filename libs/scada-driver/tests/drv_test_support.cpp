@@ -124,7 +124,8 @@ constexpr std::string_view USAGE =
     "usage: scada-drv-test --base-dir DIR [--retain-dir DIR] [--tagd-uid N]\n"
     "           [--heartbeat-ms N] [--refuse-write TAG VALUE SKIP]\n"
     "           [--worker-log-queue N] [--refuse-log MS] [--process NAME]\n"
-    "         ( --store DIR [--hold-load FIFO] [--hold-start FIFO]\n"
+    "         ( --store DIR [--hold-load FIFO] [--hold-load-open FIFO]\n"
+    "           [--hold-start FIFO]\n"
     "           [--hold-written FIFO] [--gate-takes PATH]\n"
     "           [--unreadable-loads N] [--zone-dir DIR]\n"
     "           [--unwritable-shapes] [--not-run-rtu]\n"
@@ -180,7 +181,8 @@ constexpr std::string_view USAGE =
     "where its --endpoint says. When the generation retires, it changes\n"
     "to the next one and loads it; without --store the run ends with\n"
     "status 1. --hold-load makes each load wait for one\n"
-    "byte from the FIFO before its result is taken. --hold-start makes\n"
+    "byte from the FIFO before its result is taken; --hold-load-open,\n"
+    "for one byte before it opens the store. --hold-start makes\n"
     "the start wait for one byte from its FIFO once config_state 1 is\n"
     "written, before any channel begins. --hold-written makes the start\n"
     "wait for one byte from its FIFO once the writer threads have started,\n"
@@ -383,6 +385,7 @@ public:
         if (options_.settings.base_dir.empty() ||
             options_.config.channels.empty() ||
             !options_.named_endpoints.empty() || !options_.hold_fifo.empty() ||
+            !options_.hold_open_fifo.empty() ||
             !options_.hold_start_fifo.empty() ||
             !options_.hold_written_fifo.empty() ||
             !options_.gate_takes.empty() || !options_.gate_offers.empty() ||
@@ -400,7 +403,8 @@ public:
             options_.settings.offer_with_strings_pending ||
             options_.settings.pin_small_block_at_attach) {
             *err_ << "scada-drv-test: --base-dir and a --channel are "
-                     "required, --endpoint, --hold-load, --hold-start, "
+                     "required, --endpoint, --hold-load, --hold-load-open, "
+                     "--hold-start, "
                      "--hold-written, --gate-takes, --gate-offers, "
                      "--gate-release, "
                      "--unreadable-loads, --fault-loads, --fault-starts, "
@@ -478,6 +482,10 @@ private:
     // nothing if `arg` is none of them.
     // The options of the reload's failures that pass (#301, D-292).
     std::optional<bool> reload_fault_option(std::string_view arg) {
+        if (arg == "--hold-load-open") {
+            options_.hold_open_fifo = next();
+            return !options_.hold_open_fifo.empty();
+        }
         if (arg == "--gate-retries") {
             options_.gate_retries = next();
             return !options_.gate_retries.empty();

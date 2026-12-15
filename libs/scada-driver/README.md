@@ -62,7 +62,11 @@ the version store (D-207, amending D-142):
 - It waits for the tag database (no base directory, no `current`, a
   generation not running, RETIRING) with a back-off of 1 to 10 s, and idles,
   trying again every 5 s, while the active version has no file of the
-  process or the process is not in the generation's process table. A
+  process or the process is not in the generation's process table. It
+  also idles while the store itself cannot be opened (a link loop, too
+  long a path, no permission): a WARNING `idle: the store cannot be
+  opened: <code>` with the store (STORE) and the errno's text (REASON);
+  it is not attached, writes no state and runs no channel (D-292, #437). A
   damaged active version is attached to and refused (`config_state` 2).
   Other attach errors end the process with exit 1.
 - Once attached, one writer thread per owner writes 9.1 (BAD, NOT_INIT)

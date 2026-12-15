@@ -190,6 +190,10 @@ struct DriverSettings {
     // taken; empty: none. A test holds a load here (the review of 8a-3,
     // B2).
     std::function<void()> load_hold;
+    // Called on the loader thread at the start of each load, before the
+    // store is opened; empty: none. A test holds a load here to change the
+    // store under it (#437).
+    std::function<void()> load_open_hold;
     // Called on the main thread of the store mode once `config_id` and
     // `config_state` 1 are written, before any worker begins; empty: none.
     // A test holds the start here to see that no request reached a device

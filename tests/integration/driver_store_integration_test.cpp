@@ -21,12 +21,14 @@
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <ios>
 #include <iostream>
 #include <map>
@@ -36,6 +38,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -325,15 +328,52 @@ public:
 
     [[nodiscard]] std::string path() const { return path_.string(); }
 
-    // Lets one load go on: opens the write end, which waits until a load
-    // opened the read end, writes one byte and closes it, so that a write
-    // never meets a reader that has gone.
+    // Lets one load go on: waits, within WAIT_LIMIT, until a load opened
+    // the read end, writes one byte and closes it, so that a write never
+    // meets a reader that has gone. False if no load came within the limit.
     [[nodiscard]] bool release() const {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-        const int writer = ::open(path_.c_str(), O_WRONLY | O_CLOEXEC);
-        if (writer < 0) {
-            return false;
+        const int writer = wait_held();
+        return writer >= 0 && let_go(writer);
+    }
+
+    // Waits, within WAIT_LIMIT, until a load is held here (the write end's
+    // open waits for the load to open the read end), so that a test acts
+    // while it is; the load goes on once `let_go` writes to the descriptor
+    // returned. -1 if no load came within the limit or the open failed.
+    [[nodiscard]] int wait_held() const {
+        std::promise<int> opened;
+        std::future<int> writer = opened.get_future();
+        std::thread opener([this, &opened] {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+            opened.set_value(::open(path_.c_str(), O_WRONLY | O_CLOEXEC));
+        });
+        if (writer.wait_for(WAIT_LIMIT) == std::future_status::ready) {
+            opener.join();
+            return writer.get();
         }
+        // No load came: a reader of the test's own ends the open's wait,
+        // and the test fails rather than hangs.
+        ADD_FAILURE() << "no load was held at " << path_ << " within "
+                      << std::chrono::duration_cast<std::chrono::seconds>(
+                             WAIT_LIMIT)
+                             .count()
+                      << " s";
+        constexpr int READER_FLAGS = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+        const int reader = ::open(path_.c_str(), READER_FLAGS);
+        opener.join();
+        const int late = writer.get();
+        if (late >= 0) {
+            (void)::close(late);
+        }
+        if (reader >= 0) {
+            (void)::close(reader);
+        }
+        return -1;
+    }
+
+    // Lets the load `wait_held` saw go on, and closes `writer`.
+    [[nodiscard]] static bool let_go(int writer) {
         const char byte = 1;
         const bool written = ::write(writer, &byte, 1) == 1;
         (void)::close(writer);
@@ -651,6 +691,56 @@ TEST_F(StoreStart, ADamagedActiveIsRefused) {
         handle("sys.proc.drv-test.config_state"),
         [](const scada_value& value) { return value.value == REFUSED; }));
     EXPECT_TRUE(not_init(read(handle("d1.p"))));
+    EXPECT_EQ(count_of(sim().out(), "request "), 0U);
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// #437: a store that cannot be reached as configured (here a link loop)
+// idles at the start, as before #301: the store is opened before the
+// attach (B1), so the driver never attaches and writes no `config_state`.
+// The idle record is a WARNING that names the store and the errno, says
+// the store cannot be opened (not that there is no active version), and is
+// logged once: the idle polls every 5 s and does not repeat it. Making it
+// a refusal (state 2) is the owner's to rule.
+TEST_F(StoreStart, AStoreThroughALinkLoopIdlesWithOneWarning) {
+    start_tagd(channels());
+    fs::remove_all(store());
+    fs::create_symlink(temp_dir() / "loop", store());
+    fs::create_symlink(store(), temp_dir() / "loop");
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-watch-unavailable")"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-idle-no-version")"));
+    // A WARNING naming the store and the errno: no channel runs (the SCADA
+    // review of PR 444).
+    EXPECT_TRUE(has(driver().err(),
+                    "WARNING scada-drv-test: idle: the store cannot be "
+                    "opened: FAILED_PRECONDITION"))
+        << driver().err();
+    EXPECT_TRUE(has(driver().err(), "STORE=\"" + store().string() + "\""))
+        << driver().err();
+    EXPECT_TRUE(
+        has(driver().err(),
+            "REASON=\"" + std::generic_category().message(ELOOP) + "\""))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), "idle: no active version"));
+    // Past one idle poll (every 5 s): the WARNING is not logged again.
+    constexpr std::chrono::seconds PAST_A_POLL{6};
+    EXPECT_FALSE(driver().wait_for_error(
+        [](std::string_view err) {
+            return count_of(err, R"(MESSAGE_ID="driver-idle-no-version")") > 1;
+        },
+        PAST_A_POLL))
+        << driver().err();
+    EXPECT_EQ(
+        count_of(driver().err(), R"(MESSAGE_ID="driver-idle-no-version")"), 1U);
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-loading")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-config-refused")"));
+    observe();
+    // Never attached: the read marks the owner down, and nothing was
+    // written.
+    const scada_value state = read(handle("sys.proc.drv-test.config_state"));
+    EXPECT_EQ(state.quality, SCADA_QUALITY_BAD);
+    EXPECT_NE(state.quality_flags & SCADA_FLAG_OWNER_DOWN, 0U);
     EXPECT_EQ(count_of(sim().out(), "request "), 0U);
     EXPECT_TRUE(stops_cleanly());
 }
@@ -1291,6 +1381,75 @@ TEST_F(LiveReload, ARefusedReloadKeepsTheRunningConfiguration) {
         handle("sys.proc.drv-test.config_state"),
         [](const scada_value& value) { return value.value == REFUSED; }));
     EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_B_TAG);
+    const std::size_t before = count_of(sim().out(), "request ");
+    EXPECT_TRUE(sim().wait_for_output(
+        [&](std::string_view out) {
+            return count_of(std::string(out), "request ") > before;
+        },
+        WAIT_LIMIT));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// #437 (the systems review of PR 444), where the store's errno mapping
+// decides at a reload: the loader opens the store a moment after the poll
+// read `active` there, and the result is classified only if `active` still
+// reads the same once the load is done (B2; a store that cannot be read
+// then is "the active version moved", a dropped load, whatever the
+// mapping). So the store is a link loop at the loader's open and itself
+// again when the load ends: ELOOP is FAILED_PRECONDITION, a damaged load,
+// and the reload is refused (state 2 with the new `config_id`) and never
+// retried; the running configuration goes on, with no detach. As an I/O
+// error (the old mapping) it passed and was retried after the back-off.
+TEST_F(LiveReload, AStoreThroughALinkLoopAtTheReloadsLoadIsARefusal) {
+    const HoldFifo open_hold(temp_dir() / "hold-open");
+    const HoldFifo load_hold(temp_dir() / "hold-load");
+    start_tagd(channels());
+    // The store's path is a link to its directory, so that the loop can
+    // replace the link without touching the directory the driver watches.
+    const fs::path real = temp_dir() / "store-real";
+    fs::rename(store(), real);
+    fs::create_symlink(real, store());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch({"--hold-load-open", open_hold.path(), "--hold-load",
+                        load_hold.path()}));
+    ASSERT_TRUE(open_hold.release());  // the start's load
+    ASSERT_TRUE(load_hold.release());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, generation_hash(), one_device(ONE_POINT));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-loading")"));
+    // Before the loader opens the store: a link loop in its place.
+    fs::remove(store());
+    fs::create_symlink(temp_dir() / "loop", store());
+    fs::create_symlink(store(), temp_dir() / "loop");
+    ASSERT_TRUE(open_hold.release());
+    // The load is done (its open met the loop): the store is itself again
+    // before the result is looked at.
+    const int held = load_hold.wait_held();
+    ASSERT_GE(held, 0);
+    fs::remove(store());
+    fs::create_symlink(real, store());
+    ASSERT_TRUE(HoldFifo::let_go(held));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-refused")"));
+    EXPECT_TRUE(has(driver().err(), "the version store cannot be opened"))
+        << driver().err();
+    // Two back-off periods (1 s, then 2 s; D-292): no retry.
+    constexpr std::chrono::seconds TWO_BACKOFFS{3};
+    EXPECT_FALSE(driver().wait_for_error(
+        [](std::string_view err) {
+            return err.find("driver-load-retrying") != std::string_view::npos;
+        },
+        TWO_BACKOFFS))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-load-dropped")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == REFUSED; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_B_TAG);
+    // The running configuration goes on.
     const std::size_t before = count_of(sim().out(), "request ");
     EXPECT_TRUE(sim().wait_for_output(
         [&](std::string_view out) {

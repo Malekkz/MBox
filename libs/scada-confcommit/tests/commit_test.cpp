@@ -8,10 +8,14 @@
 #include "scada/confcommit/writer.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
+#include "scada/test/socket_path.h"
 
 #include <gtest/gtest.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -280,6 +284,34 @@ TEST_F(CommitTest, TheTreeReadsBackForARollback) {
     }
     fs::create_symlink("/etc/passwd", versions() / "1" / "tree" / "link");
     EXPECT_EQ(read_tree(store(), 1).status().code(), StatusCode::DATA_CORRUPT);
+}
+
+// #437: a socket in a stored tree cannot be opened (ENXIO). The store now
+// gives FAILED_PRECONDITION for it, as for a link, so the tree is damaged,
+// not unreadable for an I/O error.
+TEST_F(CommitTest, ASocketInAStoredTreeIsADamagedTree) {
+    commit_ok(sample_request());
+    const std::string path = (versions() / "1" / "tree" / "sock").string();
+    {
+        const std::optional<std::string> problem =
+            scada::test::unix_socket_path_problem(path);
+        ASSERT_FALSE(problem.has_value()) << problem.value_or(std::string());
+    }
+    const int socket_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    ASSERT_GE(socket_fd, 0);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    path.copy(static_cast<char*>(address.sun_path), path.size());
+    const int bound =
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,scada-banned): the socket interface takes every address type through a sockaddr pointer
+        bind(socket_fd, reinterpret_cast<const sockaddr*>(&address),
+             sizeof(address));
+    close(socket_fd);
+    ASSERT_EQ(bound, 0);
+    const Result<std::vector<TreeFile>> tree = read_tree(store(), 1);
+    EXPECT_EQ(tree.status().code(), StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(tree.status().message(),
+              "a stored tree holds a file that is not regular");
 }
 
 TEST_F(CommitTest, ARollbackIsANewVersion) {

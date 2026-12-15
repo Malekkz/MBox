@@ -45,6 +45,9 @@ struct LoadRequest {
     // handed over; empty: none. A test holds the load here (the review of
     // 8a-3, B2).
     std::function<void()> hold;
+    // Called on the loader thread before the store is opened; empty: none.
+    // For tests only (DriverSettings::load_open_hold).
+    std::function<void()> open_hold;
     // Asked on the loader thread before the load; true: the load ends
     // UNREADABLE as one whose files cannot be read now would. Empty: never.
     // For tests only (DriverSettings::load_fault).

@@ -119,6 +119,25 @@ TEST_F(StoreTest, TheRootMustBeADirectory) {
               StatusCode::FAILED_PRECONDITION);
 }
 
+// A store that cannot be reached as configured is a precondition, not an
+// I/O error: a retry would not open it (#437, Q14 of D-292).
+TEST_F(StoreTest, AStoreThroughALinkLoopIsAPrecondition) {
+    fs::create_symlink(root() / "b", root() / "a");
+    fs::create_symlink(root() / "a", root() / "b");
+    const Result<Store> store = Store::open((root() / "a").string());
+    EXPECT_EQ(store.status().code(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_EQ(store.status().message(), "the version store cannot be opened");
+}
+
+// A name longer than NAME_MAX: ENAMETOOLONG on every Linux file system,
+// whatever the build directory's path.
+TEST_F(StoreTest, AStoreOfTooLongANameIsAPrecondition) {
+    constexpr std::size_t TOO_LONG = 300;
+    const std::string name(TOO_LONG, 'a');
+    EXPECT_EQ(Store::open((root() / name).string()).status().code(),
+              StatusCode::FAILED_PRECONDITION);
+}
+
 TEST_F(StoreTest, NoActiveBeforeTheFirstCommit) {
     const Store store = open_store();
     EXPECT_EQ(store.active_number().status().code(), StatusCode::NOT_FOUND);

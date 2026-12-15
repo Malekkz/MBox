@@ -62,6 +62,9 @@ struct DrvTestOptions {
     // `--hold-load FIFO`: each load waits, on the loader thread, for one
     // byte from FIFO (the review of 8a-3, B2).
     std::string hold_fifo;
+    // `--hold-load-open FIFO`: each load waits, on the loader thread, for
+    // one byte from FIFO before it opens the store (#437).
+    std::string hold_open_fifo;
     // `--hold-start FIFO`: the start waits, on the main thread, for one
     // byte from FIFO once `config_state` 1 is written and before the
     // workers begin (the review of PR 254, item 1).

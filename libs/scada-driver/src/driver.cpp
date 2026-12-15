@@ -53,9 +53,11 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal functions are declared here, not in <csignal>
 #include <sys/signalfd.h>
@@ -64,6 +66,21 @@
 
 namespace scada::driver {
 namespace {
+
+// The errno text of opening the store as Store::open does, for the record
+// of a store that cannot be opened: Store::open's status keeps the code,
+// not the errno (#437). A second open, made only after the first failed;
+// it may find the store usable by then.
+std::string store_open_reason(const std::string& store_dir) {
+    constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd probe(::open(store_dir.c_str(), FLAGS));
+    const int error = errno;
+    if (probe.valid()) {
+        return "it opens now";
+    }
+    return std::generic_category().message(error);
+}
 
 using detail::ChannelSignal;
 using detail::DeviceSignal;
@@ -2692,6 +2709,24 @@ detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
             // scada-conf reports it refused (item 4 of the review of PR
             // 254).
             damaged_ = std::string(has.status().message());
+        } else if (!store.ok()) {
+            // Not "no active version": the store itself cannot be opened
+            // (a link loop, too long a path, no permission). Idle, not
+            // refused, as before #301; made visible as state 2 is the
+            // owner's to rule (#437, D-292). A WARNING naming the store and
+            // the errno: no channel runs while it lasts (the SCADA review
+            // of PR 444). The text carries the status's code; its message
+            // is the store's own "the version store cannot be opened".
+            const std::string text =
+                "idle: the store cannot be opened: " +
+                std::string(to_string(store.status().code()));
+            if (status_text(text)) {
+                log(LogLevel::WARNING, text,
+                    {{"MESSAGE_ID", "driver-idle-no-version"},
+                     {"STORE", settings_.store_dir},
+                     {"REASON", store_open_reason(settings_.store_dir)}});
+            }
+            return detail::AttachVerdict::IDLE;
         } else if (!has.ok()) {
             waiting_for("idle: no active version", LogLevel::NOTICE,
                         "driver-idle-no-version");
@@ -2785,6 +2820,7 @@ Status Driver::Impl::begin_load() noexcept {
                             : settings_.zone_dir,
             .protocol = protocol_,
             .hold = settings_.load_hold,
+            .open_hold = settings_.load_open_hold,
             .fault = settings_.load_fault};
         const Status begun = loader_.begin(std::move(request));
         if (!begun.ok()) {
@@ -3073,6 +3109,7 @@ void Driver::Impl::begin_reload(confstore::VersionNumber active,
                             : settings_.zone_dir,
             .protocol = protocol_,
             .hold = settings_.load_hold,
+            .open_hold = settings_.load_open_hold,
             .fault = settings_.load_fault};
         if (!loader_.begin(std::move(request)).ok()) {
             pass_reload(active, config_id, "the load could not be started");
@@ -3926,6 +3963,7 @@ Status Driver::Impl::begin_held_load() noexcept {
                             : settings_.zone_dir,
             .protocol = protocol_,
             .hold = settings_.load_hold,
+            .open_hold = settings_.load_open_hold,
             .fault = settings_.load_fault,
             .held = held_running_};
         store_phase_ = StorePhase::LOADING;

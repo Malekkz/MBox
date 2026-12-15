@@ -73,6 +73,9 @@ void LoaderThread::serve(const std::stop_token& stop) noexcept {
 void LoaderThread::run() noexcept {
     try {
         result_.context.zone_directory = request_.zone_dir;
+        if (request_.open_hold) {
+            request_.open_hold();
+        }
         Result<confstore::Store> store =
             confstore::Store::open(request_.store_dir);
         if (request_.fault && request_.fault()) {
