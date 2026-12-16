@@ -226,18 +226,18 @@ short share and records of different selections. Under 1 s.
 
 ## Perf shares
 
-The perf gate runs in two shares per architecture (decision D-270). Every
+The perf gate runs in three shares per architecture (decisions D-270 and D-303). Every
 perf test carries exactly one label `perf-share-<n>`: `scada_add_test`
 gives it from `PERF_SHARE` (2 if not given), and `scada_perf_share` gives it
 to a perf test registered by hand. The target `scada-perf-share-<n>` builds
 what that share's tests run. Before its tests, each job runs:
 
 ```
-python3 tools/check/perf_shares.py verify --build-dir build/perf --shares 2
+python3 tools/check/perf_shares.py verify --build-dir build/perf --shares 3
 ```
 
 It fails if a perf test has no share label or two, if a share label is
-outside 1 to 2 or is on a test that is not `perf`, or if a share selects no
+outside 1 to 3 or is on a test that is not `perf`, or if a share selects no
 test. `perf_shares.py list --build-dir build/perf` prints every perf test
 with its share. Its self-test is `scada-check-perf-shares-test`.
 

@@ -7567,7 +7567,7 @@ Reason: the lead's approval of the plan on #347. Shares give room for the runner
 Consequences:
 - A pull request runs four perf jobs instead of two. The CPU time is about the same, since each job builds less; the set-up is repeated.
 - A new perf test goes to share 2 unless its `scada_add_test` names another. A perf test registered without `scada_add_test` must call `scada_perf_share`, or `verify` fails the job.
-- If a share comes near its limit, the next step is a third share. `scada-driver-compile-memory-perf-test` would be the first candidate.
+- If a share comes near its limit, the next step is a third share. `scada-driver-compile-memory-perf-test` would be the first candidate. D-303 takes that step: it is share 3.
 - Each share's times from this pull request's own run are in the pull request.
 
 Amended by #426: `scada-driver-compile-memory-perf-test` came to take about 375 s of its 600 s CTest limit once PR 413 ran nine generation changes, and a slow x86-64 runner took it past the limit (PR 424). It is now one CTest test per gate (`scada-driver-compile-memory-perf-test.<Suite.Test>`, 19 of them) and `.others` for the four quick drop-in cases, through `scada_add_test(... GATES ... EXCLUDE ...)`; the worst tree's settle gate stays in share 1, registered per driver and excluded from `.others`. Every case runs exactly once (24 = 19 + 4 + the settle gate), and no assertion changed. Each gate test and `.others` has its own limit of 240 s (the systems review of PR 428): the kind's 600 s was the whole binary's limit, and given to each gate it would let one grow almost tenfold unseen; 240 s is about 3.8 times the longest gate (63 s on ARM64) and leaves room for the 2.8 times slow runner of PR 424. The settle gate keeps its 600 s: it was a CTest test of its own before, about 190 s a driver (D-282). A gate whose name matches no case would run nothing and pass, and googletest here has no flag that fails a run of no test: every test that runs one case by its name (each generated gate, the Modbus gates, both settle gates) has `FAIL_REGULAR_EXPRESSION "Running 0 tests"` (`SCADA_NO_TEST_RUN`), which keeps the exit status's verdict too, and `scada_add_test` refuses a GATES entry with `*`, `?`, `-` or `:` (the C++ and systems reviews of PR 428). Renaming one gate, in either list or the settle gate, fails its CTest test. The times per gate on main (2cfdfdb), x86-64 / ARM64, from the whole binary's run: the longest are the thirty changes of the converting tree under the deployed environment (60.0 / 63.2 s) and the five string-channel changes with one arena (56.9 / 57.2 s); every other gate is 30 s or less; the drop-in cases take under 1 s. `scripts/measure-arenas.sh` finds its program and environment through the gate's own entry.
@@ -8652,3 +8652,49 @@ Run 49646464198 of the pull request (head 42381135), each share job's whole time
 | `integration` | 16.1 min | 13.7 min | 14.7 min | 15.3 min | 22.4 min | 17.1 min |
 
 The worst share is 22.4 min, `sanitizers (asan-ubsan, drivers)` and `sanitizers (asan-ubsan, integration)`: asan-ubsan is the closest to the limit, 17.6 min under it. Every share is at least 15 min under its 40. The dev `unit` share includes the `root` tests; the release `unit` share includes conformance test 26 as root, the staged install tree and the licence report.
+
+## D-303: The jobs within 10 minutes of their limits: a third perf share, eight tidy shares, the banned and rt checks in shares (#462)
+
+Date: 2026-12-15
+Phase / issue: 2, #462; follows D-264, D-270, D-302
+Status: accepted for review (the lead's approval of the #462 plan). Part (a) is decided here. Parts (b) and (c) follow in their own pull requests, each amending this entry with its measured run.
+
+Context: on the 12 pushes to main between 06:01 and 19:43 UTC on 15 December (runs 49450975509 to 49630700641, every one a full lint), three jobs came within 10 minutes of their `timeout-minutes`. The figures below come from the job logs and from the `check` job's `lint_shares.py verify` output.
+
+| Job | Limit | Mean | Worst | What takes the time |
+|---|---|---|---|---|
+| `check (tidy K of 6)` | 40 min | 21.1 min (step) | 30.9 min (step), 31.2 min (job) | clang-tidy; setup 0.3 min |
+| `perf (x86-64, share 2 of 2)` | 30 min | 18.9 min | 22.4 min | the perf gate (14.6 mean, 17.4 max) and its build (4.0, 4.9) |
+| `check (format, banned, rt)` | 20 min | 9.8 min | 14.0 min | one clang-query parse per unit for the banned and rt rules |
+
+- **Tidy.** The time is bimodal by runner, not by share: every share takes either 15 to 22 min or 27 to 31 min, and the slow one moves from run to run. In run 49502932186, shares 1 and 2 had the same predicted cost, 2834 s, and took 18.1 and 30.9 min. Over 72 share runs:
+  - the measured clang-tidy time was 1.19 to 2.51 times the cost `tools/check/tidy_costs.json` predicts (median 1.48), so the file is stale;
+  - CPU seconds over wall seconds were 3.53 to 3.98 on 4 processors;
+  - a run lints 25,000 to 35,000 CPU seconds in all.
+  The worst share is the slow runner times the share's size. A fresh cost file balances the shares, but does not shorten that.
+- **Perf, x86-64 share 2** (6 runs with logs: tests 857 s mean, 1040 s max):
+  - `scada-driver-compile-memory-perf-test` takes 384 s mean, 467 s max;
+  - `scada-drv-modbus-memory-perf-test` 291 s mean, 354 s max;
+  - `scada-driver-line-perf-test` 83 s mean, 108 s max;
+  - every other test together takes under 80 s.
+  ARM64 share 2 is alike: 882 s mean, 928 s max, job 18.7 and 19.9 min. Share 1 takes 615 to 689 s of tests.
+- **Format, banned, rt.**
+  - The job's self-tests take 4 s.
+  - Format alone takes 6 s (local, 4 processors).
+  - Banned alone takes 351 s and rt alone 303 s (local). Each pays for the same parse, which is why the two run in one clang-query run per unit.
+
+Decision:
+- **(a) A third perf share per architecture,** the step D-270 named. `scada-driver-compile-memory-perf-test` and its 20 gate tests move to share 3 (`PERF_SHARE 3`, `SCADA_PERF_SHARES` 3).
+  - The jobs become `perf (<arch>, share K of 3)` and `perf_shares.py verify --shares 3`.
+  - The job `perf`, the required check, keeps its name and needs every share on both architectures.
+  - Share 2 keeps the Modbus memory gates. They run the same executable, so shares 2 and 3 both build it. The two Modbus drivers are dependencies of share 2's target, no longer of the executable, so share 3 builds only `scada-drv-test` and its counted build (the review of PR 465).
+  - Projected x86-64 worst: share 2 about 575 s of tests plus its build, about 15 min; share 3 about 467 s plus its build, about 13 min. Both are at least 15 min under 30.
+- **(b) Eight tidy shares,** and `tidy_costs.json` refreshed from a local full lint. Projected on the worst seen: the step at 6/8 of 30.9 min, about 23 min, and the job about 24 min, 16 min under 40. Seven shares would leave 13 min, but the shares grow with the code.
+- **(c) The banned and rt checks in two shares,** split as the tidy shares are and weighted by the tidy cost as a stand-in for the parse. Format and the self-tests stay in a job of their own. The required name `check` is unchanged.
+- No `timeout-minutes` changes, and no check or test is dropped or shortened.
+
+Coverage of (a): `perf_shares.py list` on the `perf` build lists the same 66 perf tests before and after (13 in share 1; 33 in share 2; 20 in share 3, where share 2 had 53 before). `verify --shares 3` passes, and `verify --shares 2` now fails on every share-3 test, as it must.
+
+Consequences:
+- A pull request runs six perf jobs instead of four. The CPU time is about the same.
+- A new perf test still goes to share 2 unless its `scada_add_test` names another share.
