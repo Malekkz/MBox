@@ -73,8 +73,8 @@ manual run lint everything.
 
 ## Splitting the lint across jobs
 
-The pipeline lints with clang-tidy in four parallel jobs, the shares, so
-that a full lint fits in its time (decision D-68). Each share runs the
+The pipeline lints with clang-tidy in eight parallel jobs, the shares, so
+that a full lint fits in its time (decisions D-68, D-303). Each share runs the
 `check` target configured with
 
 ```
@@ -98,9 +98,9 @@ the others lint nothing. The output names the share, its predicted cost and
 its units:
 
 ```
-check: tidy: everything (no base revision given): 551 of 551 translation units
-check: tidy: share 2 of 6 (by measured cost, longest first): 92 of 551 selected translation units, predicted 2702 s of clang-tidy
-check: tidy: share 2: libs/scada-common/src/clock.cpp
+check: tidy: everything (no base revision given): 600 of 600 translation units
+check: tidy: share 2 of 8 (by measured cost, longest first): 76 of 600 selected translation units, predicted 2757 s of clang-tidy
+check: tidy: share 2: libs/scada-common/fuzz/journal_stream_fuzz.cpp
 ```
 
 A share runs no other check: `--tidy-share` with `format`, `banned` or `rt`
@@ -111,7 +111,7 @@ seconds clang-tidy took on each and the share's predicted seconds, and
 whether it found anything. `lint_shares.py verify <records>` passes only if
 there is a clean record for every share 1 to N, all of the same selection,
 and each share linted exactly its part, so that every selected unit was
-linted once:
+linted once. An example from an older tree, of 551 units in six shares:
 
 ```
 check: tidy: 551 translation units in 6 shares: 91 + 92 + 92 + 92 + 92 + 92 = 551, each linted exactly once, no findings

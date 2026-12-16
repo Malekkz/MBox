@@ -107,7 +107,7 @@ Change the fuzzing time with `-DSCADA_FUZZ_SECONDS=<seconds>` at configure
 time. The `check` target is not a test; how its linter selects files on a
 pull request is described under "Checking" below, and its self-test is
 `ctest --preset dev -R scada-check-selection-test`. The pipeline splits a
-full clang-tidy lint across four jobs; the self-test of that split, on its
+full clang-tidy lint across eight jobs; the self-test of that split, on its
 own lists and on the translation units of the source tree, is
 `ctest --preset dev -R scada-check-shares-test` (see "Pipeline"). Where
 tests live and how to add one is in `tests/README.md`.
@@ -191,7 +191,7 @@ template, never the name itself, so it never takes the place of the real
 check of the same commit. GitHub's own view counts a skipped required check as passed,
 so read a skipped aggregate as "not run", not as a pass.
 
-The `check` target runs in five further jobs, which `check` sums up
+The `check` target runs in nine further jobs, which `check` sums up
 (decision D-68). `check (format, banned, rt)` runs the formatter, the
 banned-function and the `SCADA_RT` checks on every file, once, and the
 self-tests of the lint selection and of the split. `check (tidy 1 of 8)` to
