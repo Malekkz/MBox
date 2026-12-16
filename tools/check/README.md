@@ -42,7 +42,8 @@ what changed".
 
 ## Linting only what changed
 
-`format`, `banned` and `rt` always check every file. `tidy` lints every
+`format` always checks every file, and `banned` and `rt` every translation
+unit. `tidy` lints every
 translation unit unless a base revision is given, with the CMake option
 `SCADA_CHECK_TIDY_BASE` or the script's `--tidy-base`. Then it lints
 (`lint_selection.py`, decision D-67):
@@ -104,7 +105,7 @@ check: tidy: share 2: libs/scada-common/fuzz/journal_stream_fuzz.cpp
 ```
 
 A share runs no other check: `--tidy-share` with `format`, `banned` or `rt`
-is refused, so that those run once, in their own job, on every file.
+is refused, so that those run in their own jobs.
 
 The record holds the selection, the share and the units it linted, the
 seconds clang-tidy took on each and the share's predicted seconds, and
@@ -145,6 +146,38 @@ The records of every share are kept for 7 days as the artifacts
 `tidy-share-<K>` of the pipeline run; a full lint is one on a pull request
 that changes a build file, `.clang-tidy` or `tools/check`, or on a push to
 `main`.
+
+## Splitting the banned and SCADA_RT checks across jobs
+
+The pipeline runs `banned` and `rt` in two jobs too (decision D-303). They
+check every translation unit, not a selection; one clang-query run per unit
+serves both, and the parse of the unit is most of its time, as it is of
+clang-tidy's. So the units are split by the same cost file, the same way:
+
+```
+cmake --preset dev -DSCADA_CHECK_ONLY="banned;rt" \
+    -DSCADA_CHECK_QUERY_SHARE=1/2 -DSCADA_CHECK_QUERY_RECORD=query-1.json
+```
+
+which is `scada_check.py --only banned --only rt --query-share 1/2
+--query-record query-1.json`. `--query-share` needs both checks and no
+other: one of them alone would pay for a second parse of every unit. The
+output names the share and its units:
+
+```
+check: banned, rt: share 1 of 2 (by the measured clang-tidy cost of each unit, longest first): 301 of 600 translation units, weighted at 11028 s of clang-tidy
+check: banned, rt: share 1: libs/scada-common/fuzz/json_strings_fuzz.cpp
+```
+
+A finding in a header is reported by every share with a unit that includes
+it; each unit is parsed by one share. The record is the lint's, with the
+check `banned-rt` and the checks it ran. `lint_shares.py verify --check
+banned-rt <records>` passes only if every share 1 to N wrote a clean record,
+each ran both checks, and together they checked every unit exactly once. It
+prints each share's seconds of clang-query and the clang-tidy seconds its
+units weigh; it says nothing of a stale file, as the costs are not
+clang-query's. `lint_shares.py costs` refuses these records. They are kept
+for 7 days as the artifacts `query-share-<K>`.
 
 Without these options, the `check` target is one run of all checks, and
 clang-tidy lints all of its units.

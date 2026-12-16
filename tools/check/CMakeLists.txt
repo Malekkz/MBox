@@ -62,13 +62,20 @@ endif()
 # SCADA_CHECK_ONLY runs only the listed checks (format, tidy, banned, rt).
 # SCADA_CHECK_TIDY_SHARE "K/N" lints only share K of N of the units, needs
 # SCADA_CHECK_ONLY "tidy", and writes what it linted to
-# SCADA_CHECK_TIDY_RECORD if set.
+# SCADA_CHECK_TIDY_RECORD if set. SCADA_CHECK_QUERY_SHARE "K/N" runs the
+# banned and rt checks on share K of N of the units only, needs
+# SCADA_CHECK_ONLY "banned;rt", and writes what it checked to
+# SCADA_CHECK_QUERY_RECORD if set (D-303).
 set(SCADA_CHECK_ONLY "" CACHE STRING
   "check: run only these checks, a list of format, tidy, banned and rt (empty: all)")
 set(SCADA_CHECK_TIDY_SHARE "" CACHE STRING
   "check: lint only share K/N of the units clang-tidy lints (empty: all)")
 set(SCADA_CHECK_TIDY_RECORD "" CACHE FILEPATH
   "check: with SCADA_CHECK_TIDY_SHARE, write what the share linted here")
+set(SCADA_CHECK_QUERY_SHARE "" CACHE STRING
+  "check: run banned and rt only on share K/N of the units (empty: all)")
+set(SCADA_CHECK_QUERY_RECORD "" CACHE FILEPATH
+  "check: with SCADA_CHECK_QUERY_SHARE, write what the share checked here")
 set(scada_check_split "")
 foreach(check IN LISTS SCADA_CHECK_ONLY)
   list(APPEND scada_check_split --only "${check}")
@@ -78,6 +85,12 @@ if(SCADA_CHECK_TIDY_SHARE)
 endif()
 if(SCADA_CHECK_TIDY_RECORD)
   list(APPEND scada_check_split --tidy-record "${SCADA_CHECK_TIDY_RECORD}")
+endif()
+if(SCADA_CHECK_QUERY_SHARE)
+  list(APPEND scada_check_split --query-share "${SCADA_CHECK_QUERY_SHARE}")
+endif()
+if(SCADA_CHECK_QUERY_RECORD)
+  list(APPEND scada_check_split --query-record "${SCADA_CHECK_QUERY_RECORD}")
 endif()
 
 set(scada_check_tools

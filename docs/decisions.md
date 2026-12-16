@@ -8684,7 +8684,7 @@ The worst share is 22.4 min, `sanitizers (asan-ubsan, drivers)` and `sanitizers 
 
 Date: 2026-12-15
 Phase / issue: 2, #462; follows D-264, D-270, D-302
-Status: accepted for review (the lead's approval of the #462 plan). Part (a) merged with PR 465; part (b) is amended here. Part (c) follows in its own pull request, amending this entry with its measured run.
+Status: accepted for review (the lead's approval of the #462 plan). Part (a) merged with PR 465, part (b) with PR 466; part (c) is amended here and closes #462.
 
 Context: on the 12 pushes to main between 06:01 and 19:43 UTC on 15 December (runs 49450975509 to 49630700641, every one a full lint), three jobs came within 10 minutes of their `timeout-minutes`. The figures below come from the job logs and from the `check` job's `lint_shares.py verify` output.
 
@@ -8739,9 +8739,35 @@ The worst job is share 1, which (a) did not change, 817 s under the limit. x86-6
 - the units sum to 22,057 s, the longest is 459 s.
 Only the relative costs matter to the split. The runners take more than the file says, as they did with D-264's (the timing lines of `check` show the ratio). The artifacts of the pipeline's own full lints could not be fetched from this session, so the file comes from a local run, as D-264's did. Under the new costs, the split the old file makes into eight shares is 7.5 % above the mean in its largest share, and into six 2.5 %; the new file's split is within 1 s of the mean in every share.
 
+Measured (b), the CI run of PR 466 on its last head (67bf99dc), a full lint because the workflow changed: 600 units in eight shares (74 + 76 + 75 × 6), each linted exactly once, no findings. Seconds; the job limit is 2400.
+
+| Share | Linter step | Whole job | clang-tidy seconds | Predicted | Ratio |
+|---|---|---|---|---|---|
+| 1 of 8 | 1282 | 1304 | 5058 | 2757 | 1.83 |
+| 2 of 8 | 907 | 953 | 3020 | 2757 | 1.10 |
+| 3 of 8 | 780 | 817 | 2974 | 2757 | 1.08 |
+| 4 of 8 | 935 | 955 | 3467 | 2757 | 1.26 |
+| 5 of 8 | 756 | 801 | 2882 | 2757 | 1.05 |
+| 6 of 8 | 1308 | 1339 | 4979 | 2757 | 1.81 |
+| 7 of 8 | 771 | 813 | 3047 | 2757 | 1.11 |
+| 8 of 8 | 1281 | 1300 | 5024 | 2757 | 1.82 |
+
+The worst job took 1339 s (22.3 min), 17.7 min under the limit, against 31.2 min with six shares. With equal predicted costs, three shares ran at 1.81 to 1.83 of predicted and five at 1.05 to 1.26: the slow runner, not the split, sets the worst share, as the context above found. `check (format, banned, rt)` took 543 s in the same run.
+
+(c), how the banned and rt checks are split:
+- `scada_check.py --query-share K/N` (CMake `SCADA_CHECK_QUERY_SHARE`) runs `banned` and `rt` on share K of N of every unit of the build. It needs both checks and no other: one clang-query run per unit serves both rule sets, and a share of one alone would pay for a second parse.
+- The units are split by `lint_shares.split` under `tidy_costs.json`, never falling back to share 1. The clang-tidy cost stands in for the parse, which is most of either tool's time; no second cost file is kept.
+- Each share writes a record as the lint's shares do, with the check `banned-rt` and the checks it ran (`--query-record`). The job `check` runs `lint_shares.py verify --check banned-rt` on them: every share 1 to N, both checks in each, every unit exactly once, no findings. `verify` without `--check` refuses these records, `verify --check banned-rt` refuses the lint's, and `lint_shares.py costs` refuses them, as their seconds are clang-query's.
+- A finding in a header is found by every share with a unit that includes it; the union of the shares' findings is the unsplit check's, since every unit is parsed once.
+- The pipeline's `check (format, banned, rt)` becomes `check (format)`, which runs the formatter on every file and the self-tests, and `check (banned, rt, share K of 2)`. The job `check`, the required name, needs all of them.
+
+Measured (c), locally on `main` at 566badc9 (4 processors), each share run as the pipeline runs it, one after the other: share 1 took 250 s (301 units, 992 s of clang-query), share 2 took 241 s (299 units, 962 s), no findings, and `verify --check banned-rt` passed on the two records. The clang-query seconds of the two shares differ by 3 %, so the clang-tidy cost is a good enough stand-in. The pipeline's times of the shares are in the pull request of (c).
+
 Coverage of (a): `perf_shares.py list` on the `perf` build lists the same 66 perf tests before and after (13 in share 1; 33 in share 2; 20 in share 3, where share 2 had 53 before). `verify --shares 3` passes, and `verify --shares 2` now fails on every share-3 test, as it must.
 
 Consequences:
 - A pull request runs six perf jobs instead of four. The CPU time is about the same.
 - A new perf test still goes to share 2 unless its `scada_add_test` names another share.
 - (b): a pull request that runs a full lint runs eight tidy jobs instead of six; each lints about 75 units instead of 100, and the setup (about 0.3 min) is paid eight times.
+- (c): every pull request runs three jobs where it ran one, `check (format)` and two banned and rt shares; each share configures the `dev` build. A third share is a change of the list `share` only.
+- A unit new since the cost file costs the median in all three splits until the file is refreshed.

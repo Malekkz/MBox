@@ -518,18 +518,20 @@ jobs:
           cmake --preset dev -DSCADA_REQUIRE_HERD7=ON
           ctest --preset model --verbose
 
-  # The `check` target in three parts (decision D-68): the checks that read
-  # every file once, clang-tidy split across N shares, and the job `check`,
-  # the one result to require on `main`, which passes only if both passed and
-  # the shares linted every selected unit exactly once.
+  # The `check` target in four parts (decisions D-68, D-303): the
+  # formatter on every file with the self-tests, the banned and SCADA_RT
+  # checks split across N shares of every unit, clang-tidy split across N
+  # shares, and the job `check`, the one result to require on `main`, which
+  # passes only if all passed and each split covered its units exactly once.
   #
   # On a pull request clang-tidy lints only the translation units the pull
   # request could have affected, and everything if a file that sets the
   # rules changed or the set cannot be worked out. A push to main and a
-  # manual run lint everything. The formatter, banned-function and SCADA_RT
-  # checks run on every file either way (decision D-67).
-  check-files:
-    name: ${{ needs.events.outputs.prefix }}check (format, banned, rt)
+  # manual run lint everything. The formatter runs on every file, and the
+  # banned-function and SCADA_RT checks on every unit, either way (decision
+  # D-67).
+  check-format:
+    name: ${{ needs.events.outputs.prefix }}check (format)
     needs: events
     if: needs.events.outputs.run == 'true'
     runs-on: ubuntu-24.04
@@ -540,14 +542,51 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
       - name: Configure (dev)
-        run: cmake --preset dev -DSCADA_CHECK_ONLY="format;banned;rt"
-      # The self-tests of the selection and of the split.
+        run: cmake --preset dev -DSCADA_CHECK_ONLY=format
+      # The self-tests of the selection and of the splits.
       - name: Self-test of the lint selection and of the split
         run: >-
           ctest --preset dev -R '^scada-check-(selection|shares)-test$'
           --output-on-failure --no-tests=error
-      - name: Formatter, banned-function and SCADA_RT checks
+      - name: Formatter
         run: cmake --build --preset dev --target check
+
+  # The banned-function and SCADA_RT checks, one clang-query parse per unit
+  # for both, on every unit, split as the lint is, by the clang-tidy cost of
+  # each unit: most of either time is the parse (D-303). One job took 8 to
+  # 14 minutes of its 20. N is the length of the list `share`; the job
+  # `check` needs the record of every share.
+  check-query:
+    name: ${{ needs.events.outputs.prefix }}check (banned, rt, share ${{ matrix.share }} of ${{ strategy.job-total }})
+    needs: events
+    if: needs.events.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-machine
+      - name: Configure (dev)
+        env:
+          QUERY_SHARE: ${{ matrix.share }}/${{ strategy.job-total }}
+          QUERY_RECORD: ${{ runner.temp }}/query-share-${{ matrix.share }}.json
+        run: >-
+          cmake --preset dev -DSCADA_CHECK_ONLY="banned;rt"
+          -DSCADA_CHECK_QUERY_SHARE="${QUERY_SHARE}"
+          -DSCADA_CHECK_QUERY_RECORD="${QUERY_RECORD}"
+      - name: Banned-function and SCADA_RT checks, share ${{ matrix.share }} of ${{ strategy.job-total }}
+        run: cmake --build --preset dev --target check
+      - uses: actions/upload-artifact@v6
+        with:
+          name: query-share-${{ matrix.share }}
+          path: ${{ runner.temp }}/query-share-${{ matrix.share }}.json
+          if-no-files-found: error
+          retention-days: 7
 
   # Each share works out the same selection and lints its part of it: split
   # by the measured cost of each unit, longest first, from
@@ -598,7 +637,7 @@ jobs:
 
   check:
     name: ${{ needs.events.outputs.prefix }}check
-    needs: [events, check-files, check-tidy]
+    needs: [events, check-format, check-query, check-tidy]
     # Always, so that a failed, cancelled or skipped part fails this job:
     # a job left out because a needed job failed would be skipped, and a
     # skipped job counts as passed for a required check. Not when `events`
@@ -615,14 +654,17 @@ jobs:
       - name: Every part of the check passed
         env:
           EVENTS_RESULT: ${{ needs.events.result }}
-          FILES_RESULT: ${{ needs.check-files.result }}
+          FORMAT_RESULT: ${{ needs.check-format.result }}
+          QUERY_RESULT: ${{ needs.check-query.result }}
           TIDY_RESULT: ${{ needs.check-tidy.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
           test "${EVENTS_RESULT}" = success
-          echo "check (format, banned, rt): ${FILES_RESULT}"
+          echo "check (format): ${FORMAT_RESULT}"
+          echo "check (banned, rt): ${QUERY_RESULT}"
           echo "check (tidy): ${TIDY_RESULT}"
-          test "${FILES_RESULT}" = success
+          test "${FORMAT_RESULT}" = success
+          test "${QUERY_RESULT}" = success
           test "${TIDY_RESULT}" = success
       - uses: actions/checkout@v5
         with:
@@ -632,10 +674,19 @@ jobs:
           pattern: tidy-share-*
           path: ${{ runner.temp }}/tidy-records
           merge-multiple: true
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: query-share-*
+          path: ${{ runner.temp }}/query-records
+          merge-multiple: true
       # Every share 1 to N, with the same selection, together each selected
       # unit exactly once, none with findings. Prints the totals.
       - name: Every unit linted exactly once
         run: python3 tools/check/lint_shares.py verify "${RUNNER_TEMP}"/tidy-records/tidy-share-*.json
+      # Every share 1 to N of the banned and rt checks, both checks, together
+      # every unit exactly once, none with findings.
+      - name: Every unit checked for banned functions and SCADA_RT exactly once
+        run: python3 tools/check/lint_shares.py verify --check banned-rt "${RUNNER_TEMP}"/query-records/query-share-*.json
 
   # The sanitizer builds in three shares each (decision D-284, D-302), the
   # same shares as the dev and release builds (.github/actions/test-share):

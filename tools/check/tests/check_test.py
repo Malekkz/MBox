@@ -5,6 +5,7 @@ Usage: check_test.py --clang-format PATH --clang-tidy PATH --clang-query PATH
 """
 
 import argparse
+import json
 import pathlib
 import re
 import shutil
@@ -177,6 +178,89 @@ class RealTimeCheck(unittest.TestCase):
         result = check_fixture("banned_all.cpp", "rt")
         self.assertEqual(result.returncode, EXIT_CLEAN,
                          result.stdout + result.stderr)
+
+
+class QueryShares(unittest.TestCase):
+    """The banned and rt checks split across jobs (D-303): each share checks
+    its part of every unit of the build, its findings fail it, and the
+    records of all shares verify as one complete split."""
+
+    UNITS = {
+        "libs/demo/src/alpha.cpp": "int alpha() { return 1; }\n",
+        "libs/demo/src/beta.cpp": "int beta() { return 2; }\n",
+        "libs/demo/src/gamma.cpp": "int gamma_value() { return 3; }\n",
+        "libs/demo/src/bad.cpp": "#include <cstdlib>\n"
+                                 "int bad() { return std::atoi(\"1\"); }\n",
+    }
+
+    def make_tree(self, root):
+        source = root / "source"
+        build = root / "build"
+        build.mkdir()
+        entries = []
+        for name, text in self.UNITS.items():
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            entries.append({"directory": str(build), "file": str(path),
+                            "arguments": ["c++", "-std=c++20", "-c",
+                                          str(path)]})
+        (build / "compile_commands.json").write_text(
+            json.dumps(entries), encoding="utf-8")
+        return source, build
+
+    def test_shares_check_every_unit_once_and_report_findings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            source, build = self.make_tree(root)
+            records = []
+            results = []
+            for share in (1, 2):
+                record = root / f"query-{share}.json"
+                result = run_check(
+                    "--only=banned", "--only=rt", "--build-dir", build,
+                    f"--query-share={share}/2", "--query-record", record,
+                    source_dir=source)
+                self.assertNotEqual(result.returncode, EXIT_CANNOT_RUN,
+                                    result.stderr)
+                self.assertIn(f"check: banned, rt: share {share} of 2",
+                              result.stdout)
+                results.append(result)
+                records.append(json.loads(record.read_text("utf-8")))
+            checked = sorted(name for record in records
+                             for name in record["linted"])
+            self.assertEqual(checked, sorted(self.UNITS))
+            # The share that holds bad.cpp fails on it, and only that one.
+            for record, result in zip(records, results):
+                holds_bad = "libs/demo/src/bad.cpp" in record["linted"]
+                self.assertEqual(result.returncode,
+                                 EXIT_FINDINGS if holds_bad else EXIT_CLEAN,
+                                 result.stdout + result.stderr)
+                self.assertEqual(record["clean"], not holds_bad)
+                self.assertEqual("std::atoi" in result.stdout, holds_bad)
+                self.assertEqual(record["check"], "banned-rt")
+                self.assertEqual(record["ran"], ["banned", "rt"])
+            verify = subprocess.run(
+                [sys.executable, str(SCRIPT.parent / "lint_shares.py"),
+                 "verify", "--check", "banned-rt",
+                 *[str(root / f"query-{share}.json") for share in (1, 2)]],
+                capture_output=True, text=True, check=False)
+            self.assertEqual(verify.returncode, 1)
+            self.assertIn("has findings", verify.stderr)
+
+    def test_a_share_needs_both_checks_and_the_build(self):
+        for arguments, text in (
+                (["--only=banned"], "needs --only banned and --only rt"),
+                (["--only=banned", "--only=rt", "--only=tidy"],
+                 "needs --only banned and --only rt"),
+                (["--only=banned", "--only=rt", "--compile-flag=-std=c++20",
+                  FIXTURES / "clean.cpp"], "give no files")):
+            result = run_check(*arguments, "--query-share=1/2")
+            self.assertEqual(result.returncode, 2, arguments)
+            self.assertIn(text, result.stderr, arguments)
+        result = run_check("--only=banned", "--only=rt", "--query-record",
+                           "record.json")
+        self.assertIn("--query-record needs --query-share", result.stderr)
 
 
 class Failures(unittest.TestCase):
