@@ -2,9 +2,11 @@
 # COPY, changes one thing, and fails unless check_layout.cmake then fails.
 # The change is one of:
 # - DELETE: a regular expression; the matching lines of FILE are removed;
-# - APPEND: a line added at the end of FILE;
+# - APPEND: a line added at the end of FILE; `<semicolon>` in it stands for
+#   `;`, which a CMake list cannot carry;
 # - REMOVE: FILE itself is removed (any value);
 # - CREATE: FILE, which must not exist, is created holding this line;
+# - CHMOD: FILE's mode is set to this octal mode (`chmod`, POSIX);
 # - DROP_UNIT: the unit of that name is left out of UNITS, the tree as it
 #   is (FILE is not used).
 # DELETE and APPEND may be given together: the lines are removed, then the
@@ -13,7 +15,8 @@
 
 if(NOT STAGE OR NOT COPY OR
    (NOT DROP_UNIT AND (NOT FILE OR
-     (NOT DELETE AND NOT APPEND AND NOT REMOVE AND NOT CREATE))))
+     (NOT DELETE AND NOT APPEND AND NOT REMOVE AND NOT CREATE AND
+      NOT CHMOD))))
   message(FATAL_ERROR "check_layout_rejects: bad arguments")
 endif()
 file(REMOVE_RECURSE "${COPY}")
@@ -36,7 +39,13 @@ if(CREATE)
 elseif(NOT DROP_UNIT AND NOT EXISTS "${path}")
   message(FATAL_ERROR "check_layout_rejects: no file ${FILE} to edit")
 endif()
-if(DROP_UNIT OR CREATE)
+if(CHMOD)
+  execute_process(COMMAND chmod "${CHMOD}" "${path}" RESULT_VARIABLE chmod_result)
+  if(NOT chmod_result EQUAL 0)
+    message(FATAL_ERROR "check_layout_rejects: chmod ${CHMOD} ${FILE} failed")
+  endif()
+endif()
+if(DROP_UNIT OR CREATE OR CHMOD)
   set(lines "")
 elseif(REMOVE)
   file(REMOVE "${path}")
@@ -57,7 +66,8 @@ if(DELETE AND removed EQUAL 0)
   message(FATAL_ERROR "check_layout_rejects: nothing in ${FILE} matches ${DELETE}")
 endif()
 if(APPEND)
-  string(APPEND edited "${APPEND}\n")
+  string(REPLACE "<semicolon>" ";" appended "${APPEND}")
+  string(APPEND edited "${appended}\n")
 endif()
 if(DELETE OR APPEND)
   file(WRITE "${path}" "${edited}")

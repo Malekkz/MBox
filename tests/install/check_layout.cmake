@@ -553,6 +553,33 @@ expect_modbus_dropin(restart
 expect_modbus_dropin(stop "[Service];TimeoutStopSec=65s;KillMode=mixed")
 expect_modbus_dropin(memory "[Service];MemoryMax=768M")
 
+# The time client's fragment (D-301, tag database contract 3.4): a regular
+# file of mode 0644 whose only directive is `rtcsync`, alone on its line.
+# Comments (`#`, `;`, `!`, `%`) and blank lines are not directives.
+set(time_client "usr/share/scada/time-client/scada.conf")
+expect_file("${time_client}")
+if(EXISTS "${STAGE}/${time_client}" AND NOT IS_DIRECTORY "${STAGE}/${time_client}")
+  execute_process(
+    COMMAND find "${STAGE}/${time_client}" -type f -perm 0644
+    OUTPUT_VARIABLE mode_ok
+    RESULT_VARIABLE find_result)
+  if(NOT find_result EQUAL 0 OR mode_ok STREQUAL "")
+    message(SEND_ERROR "${time_client} is not a regular file of mode 0644")
+  endif()
+  file(STRINGS "${STAGE}/${time_client}" fragment_lines)
+  set(directives "")
+  foreach(line IN LISTS fragment_lines)
+    string(STRIP "${line}" line)
+    if(NOT line STREQUAL "" AND NOT line MATCHES "^[#;!%]")
+      list(APPEND directives "${line}")
+    endif()
+  endforeach()
+  if(NOT directives STREQUAL "rtcsync")
+    message(SEND_ERROR
+      "${time_client} must hold the one directive rtcsync, not: ${directives}")
+  endif()
+endif()
+
 # Nothing may be installed outside the layout.
 file(GLOB top_level RELATIVE "${STAGE}" "${STAGE}/*")
 foreach(entry IN LISTS top_level)
