@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -169,10 +170,12 @@ std::optional<scada_write_result> operate_selected(Requester& requester,
 }
 
 // `result` is TIMEOUT NO_RESPONSE, and the driver logged the echo mismatch
-// of a write of LEVEL to holding register 2 echoed as register 3, and
-// closed the connection for a broken answer.
+// of a write of LEVEL to holding register 2 echoed as register 3, and,
+// unless `on_a_line`, closed the connection for a broken answer: a line has
+// none to close, it keeps its quiet time (DI 7.2).
 ::testing::AssertionResult no_response_and_logged(
-    const std::optional<scada_write_result>& result, ChildProcess& driver) {
+    const std::optional<scada_write_result>& result, ChildProcess& driver,
+    bool on_a_line = false) {
     if (const ::testing::AssertionResult timed_out = no_response(result);
         !timed_out) {
         return timed_out;
@@ -183,6 +186,12 @@ std::optional<scada_write_result> operate_selected(Requester& requester,
                     R"(ECHO="address 3 value 77 quantity 1" COUNT="1")");
         !logged) {
         return logged;
+    }
+    if (on_a_line) {
+        if (has(driver.err(), R"(MESSAGE_ID="driver-connection-closed")")) {
+            return ::testing::AssertionFailure() << driver.err();
+        }
+        return ::testing::AssertionSuccess();
     }
     return logs(driver, R"(MESSAGE_ID="driver-connection-closed" )"
                         R"(CHANNEL="c1" REASON="broken answer")");
@@ -407,13 +416,46 @@ std::string two_channel_tree(const std::vector<std::uint16_t>& ports) {
                    "d2");
 }
 
+// In driver log `err`, the lines c1 and c2 on `ptys`: each port's
+// `driver-serial-rs485` once and a `driver-connection-kept`, or, when
+// `reopened`, twice (one per generation) and kept never.
+::testing::AssertionResult each_line_opened(
+    const std::string& err, const std::vector<std::string>& ptys,
+    bool reopened) {
+    for (std::size_t line = 0; line < ptys.size(); ++line) {
+        const std::string channel = "c" + std::to_string(line + 1);
+        const std::size_t opens =
+            count_of(err, R"(MESSAGE_ID="driver-serial-rs485" CHANNEL=")" +
+                              channel + R"(" PORT=")" + ptys[line] + "\"");
+        const std::size_t kept =
+            count_of(err, R"(MESSAGE_ID="driver-connection-kept" CHANNEL=")" +
+                              channel + "\"");
+        if (opens != (reopened ? 2U : 1U) || kept != (reopened ? 0U : 1U)) {
+            return ::testing::AssertionFailure()
+                   << channel << ": " << opens << " opens, " << kept
+                   << " kept, in: " << err;
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+}  // namespace
+
 // The generation change of a tree of several channels (DI 9.2; #324, fixed
 // by PR 327, D-260): scada-tagd starts again on a changed tag set, a new
 // generation, with a new version made active first, as an apply does. The
 // driver changes over, both channels read again under the new version, and
 // a stop ends it with exit 0; before #324's fix the driver aborted on a
-// second producer of a log queue.
-TEST_F(ModbusProcess, AGenerationChangeOfTwoChannelsRunsTheNewGeneration) {
+// second producer of a log queue. No connect or open is refused meanwhile:
+// on a line (r-4) the old generation's engine must release each port,
+// opened exclusively (7.2), before the new one opens it, or the new one
+// meets EBUSY and its line stays dark until the back-off. With
+// `next_line`, the new version gives the lines another rate (a reset key,
+// D-214): each port is closed by the old generation and opened again by
+// the new one; without, each connection is kept across the change.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusProcess::generation_change_of_two_channels(
+    const std::optional<std::string>& next_line) {
     const std::vector<ChannelTags> channels{{.name = "c1", .tags = {"d1.p"}},
                                             {.name = "c2", .tags = {"d2.p"}}};
     start_tagd(channels);
@@ -434,12 +476,112 @@ TEST_F(ModbusProcess, AGenerationChangeOfTwoChannelsRunsTheNewGeneration) {
     // Generation 2: one tag more, so another `config_hash`.
     add_process_tag("drv-modbus.more");
     prepare_tag_set(channels);
+    if (next_line.has_value()) {
+        use_rtu(*next_line);
+    }
     activate(two_channel_tree(ports), {}, 2, CONFIG_ID_2);
     restart_tagd();
     EXPECT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-generation-changed")"));
     observe();
     EXPECT_TRUE(both_read_under(CONFIG_ID_2_TAG)) << driver->err();
     EXPECT_TRUE(stops_cleanly(*driver));
+    // The stop flushed every record: none of a refused connect or open
+    // (BUSY on a line), in either generation.
+    EXPECT_EQ(
+        count_of(driver->err(), R"(MESSAGE_ID="driver-connection-refused")"),
+        0U)
+        << driver->err();
+    if (channel_type() == "rtu") {
+        // On a line: each port opened once and kept, or opened again by the
+        // new generation (each generation's worker logs its first open).
+        EXPECT_TRUE(each_line_opened(driver->err(), {pty_path(1), pty_path(2)},
+                                     next_line.has_value()));
+    }
+}
+
+namespace {
+
+TEST_F(ModbusProcess, AGenerationChangeOfTwoChannelsRunsTheNewGeneration) {
+    generation_change_of_two_channels();
+}
+
+// --- The echo check in RTU framing (#106, r-4) -----------------------------
+
+// The write echo test of ModbusProcess in the fixture's framing: the
+// simulator applies the write and echoes another address; the OPERATE is
+// TIMEOUT NO_RESPONSE, the mismatch logged, and the write never sent again.
+// RTU's echo check is what keeps a late answer of an abandoned write from
+// being taken for another's (annex A, D-285).
+class ModbusRtuOverTcpProcess : public ModbusProcess {
+protected:
+    ModbusRtuOverTcpProcess() { use_rtu_over_tcp(); }
+
+    // `driver` stops cleanly, and on a line its whole log, flushed by the
+    // stop, has no `driver-connection-closed`.
+    ::testing::AssertionResult stops_having_closed_nothing_on_a_line(
+        ChildProcess& driver) {
+        if (const ::testing::AssertionResult stopped = stops_cleanly(driver);
+            !stopped) {
+            return stopped;
+        }
+        if (channel_type() == "rtu" &&
+            count_of(driver.err(),
+                     R"(MESSAGE_ID="driver-connection-closed")") != 0) {
+            return ::testing::AssertionFailure() << driver.err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    void write_echo_of_another_address() {
+        std::unique_ptr<Requester> requester = prepare_held_tree();
+        ASSERT_NE(requester, nullptr);
+        std::optional<ChildProcess> driver =
+            start_driver({"--store", store().string()});
+        if (!driver.has_value()) {
+            FAIL() << "no driver";
+        }
+        observe();
+        EXPECT_TRUE(reads_the_simulator());
+        ASSERT_EQ(sim("fault gw 1 echo_address function 6"), "ok");
+        EXPECT_TRUE(no_response_and_logged(
+            operate_selected(*requester, requester->handle("d1.level"), LEVEL),
+            *driver, channel_type() == "rtu"));
+        // On a line nothing is closed, over the whole run: the stop
+        // flushed every record.
+        EXPECT_TRUE(stops_having_closed_nothing_on_a_line(*driver));
+        EXPECT_TRUE(wrote_once(sim_out(), sim("writes gw 1 holding 2")));
+    }
+};
+
+// Over `rtu_over_tcp`: the broken answer closes the connection, as on
+// `tcp`.
+TEST_F(ModbusRtuOverTcpProcess,
+       AWriteEchoOfAnotherAddressIsNoResponseAndLogged) {
+    write_echo_of_another_address();
+}
+
+class ModbusRtuProcess : public ModbusRtuOverTcpProcess {
+protected:
+    ModbusRtuProcess() { use_rtu(); }
+};
+
+// On a line: nothing is closed; the line keeps its quiet time.
+TEST_F(ModbusRtuProcess, AWriteEchoOfAnotherAddressIsNoResponseAndLogged) {
+    write_echo_of_another_address();
+}
+
+// Test 30 on two lines (r-4): each port is kept across the generation
+// change, opened once, and both lines read under the new version.
+TEST_F(ModbusRtuProcess, AGenerationChangeOfTwoChannelsRunsTheNewGeneration) {
+    generation_change_of_two_channels();
+}
+
+// The same with the lines' rate changed: each port, opened exclusively, is
+// closed by the old generation before the new one opens it again; no
+// BUSY, and both lines read under the new version.
+TEST_F(ModbusRtuProcess, AGenerationChangeThatReopensThePortsMeetsNoBusyPort) {
+    generation_change_of_two_channels(
+        "baud: 57600, parity: none, stop_bits: 1");
 }
 
 }  // namespace

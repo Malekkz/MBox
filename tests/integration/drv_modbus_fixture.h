@@ -167,6 +167,12 @@ protected:
         driver_heartbeat_ms = false;
     }
 
+    // Test 30's generation change of two channels, in the fixture's
+    // framing (drv_modbus_integration_test.cpp); `next_line`, on a line,
+    // gives the new version's lines another rate.
+    void generation_change_of_two_channels(
+        const std::optional<std::string>& next_line = std::nullopt);
+
     void SetUp() override {
         DriverProcess::SetUp();
         store_ = temp_dir() / "store";
@@ -219,9 +225,11 @@ protected:
             scada::confstore::write_meta(meta);
         ASSERT_TRUE(text.ok());
         std::ofstream(dir / "meta.json") << text.value();
+        // A tree written for `tcp` runs in the fixture's framing (#106, r-4).
+        const std::string framed = framed_as_the_fixture(yaml);
         std::optional<scada::conf::ExpandedConfig> file =
             scada::driver::test::expanded_of(
-                channel_type_ == "rtu" ? serial_keys(yaml) : std::string(yaml));
+                channel_type_ == "rtu" ? serial_keys(framed) : framed);
         if (!file.has_value()) {
             FAIL() << "no file";
         }
@@ -462,6 +470,30 @@ private:
             return "--listen";
         }
         return channel_type_ == "rtu" ? "--pty" : "--listen-rtu";
+    }
+
+    // `yaml` with each `type: tcp, ` of a channel given channel_type()
+    // instead, unless the fixture's channels are `tcp`. In another framing,
+    // a tree that then has no channel of it fails the test: it would run
+    // unconverted.
+    [[nodiscard]] std::string framed_as_the_fixture(
+        std::string_view yaml) const {
+        std::string text(yaml);
+        if (channel_type_ == "tcp") {
+            return text;
+        }
+        constexpr std::string_view TCP = "type: tcp, ";
+        const std::string framed = "type: " + std::string(channel_type_) + ", ";
+        for (std::size_t at = text.find(TCP); at != std::string::npos;
+             at = text.find(TCP, at + framed.size())) {
+            text.replace(at, TCP.size(), framed);
+        }
+        // A tree may be written in the framing already (r-3b's tests).
+        if (text.find(framed) == std::string::npos) {
+            ADD_FAILURE() << "no channel of `" << channel_type_ << "`, or `"
+                          << TCP << "` to convert, in: " << yaml;
+        }
+        return text;
     }
 
     // `yaml` with each `type: rtu, host: 127.0.0.1, port: N` of a channel

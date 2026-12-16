@@ -202,6 +202,23 @@ std::size_t gaps_of_at_least(const std::string& out, int unit,
 
 class ModbusConformance : public ModbusProcess {
 protected:
+    // The bodies of the tests that run in every framing (#106, r-4): the
+    // `tcp` tests of the same names call them, as do ModbusRtuOverTcp's
+    // and ModbusRtu's. Each tree names its channel `type: tcp`, which
+    // activate() gives the fixture's framing.
+    void an_illegal_address_splits_a_merged_read_once();
+    void illegal_function_and_illegal_value_are_absent();
+    void a_server_failure_is_invalid_without_comm_fail();
+    void a_full_period_of_server_failures_is_refusing();
+    void another_exception_code_is_invalid_and_counted();
+    void a_busy_answer_never_demotes();
+    void silent_unit_demoted_probed_recovers();
+    void devices_sharing_a_unit_id();
+    void a_gateway_without_a_route_demotes_that_unit_only();
+    void lost_and_refused_connection();
+    void no_two_requests_to_a_device_are_closer_than_its_interval();
+    void lost_side_effect_read_not_retried();
+
     // scada-tagd with d1.p and d2.p of c1, the simulator with unit 2 and
     // the map lines `more`, the tree `yaml_of(port)` active and the driver
     // running. False (with a failure) if any of it did not happen.
@@ -409,7 +426,8 @@ TEST_F(ModbusConformance, EachReadFunctionReadsItsTable) {
 // point 2 ABSENT (BAD, NOT_INIT, never read) and counted; the merged read
 // is never sent again on the connection (6.3, annex A), and nothing is
 // demoted.
-TEST_F(ModbusConformance, AnIllegalAddressSplitsAMergedReadOnce) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusConformance::an_illegal_address_splits_a_merged_read_once() {
     constexpr std::int64_t FIRST = 5;
     constexpr std::int64_t THIRD = 6;
     ASSERT_TRUE(run(
@@ -434,10 +452,15 @@ TEST_F(ModbusConformance, AnIllegalAddressSplitsAMergedReadOnce) {
     EXPECT_EQ(requests_of(sim_out(), 3, 3), 1U) << sim_out();
 }
 
+TEST_F(ModbusConformance, AnIllegalAddressSplitsAMergedReadOnce) {
+    an_illegal_address_splits_a_merged_read_once();
+}
+
 // Exceptions 01 (illegal function) and 03 (illegal value) on a read: the
 // request's points are ABSENT, the device's other points are read, and
 // nothing is demoted.
-TEST_F(ModbusConformance, IllegalFunctionAndIllegalValueAreAbsent) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusConformance::illegal_function_and_illegal_value_are_absent() {
     ASSERT_TRUE(run(
         [](std::uint16_t port) {
             return tree(
@@ -459,11 +482,16 @@ TEST_F(ModbusConformance, IllegalFunctionAndIllegalValueAreAbsent) {
     EXPECT_TRUE(stops());
 }
 
+TEST_F(ModbusConformance, IllegalFunctionAndIllegalValueAreAbsent) {
+    illegal_function_and_illegal_value_are_absent();
+}
+
 // Exception 04 (server failure) on every read: DEVICE_INVALID, BAD without
 // COMM_FAIL, the device's other unit read as before; once the fault is
 // cleared the point reads GOOD again (annex A; #364 part 1, D-278), well
 // within the full poll period (10 s) that would make the device REFUSING.
-TEST_F(ModbusConformance, AServerFailureIsInvalidWithoutCommFail) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusConformance::a_server_failure_is_invalid_without_comm_fail() {
     ASSERT_TRUE(
         run([](std::uint16_t port) { return two_units(port, FAILS_FAST); }));
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
@@ -480,11 +508,16 @@ TEST_F(ModbusConformance, AServerFailureIsInvalidWithoutCommFail) {
     EXPECT_TRUE(stops());
 }
 
+TEST_F(ModbusConformance, AServerFailureIsInvalidWithoutCommFail) {
+    a_server_failure_is_invalid_without_comm_fail();
+}
+
 // DI 3.5, 7.4 (0.19; the owner's ruling on #364, D-278): exception 04 on
 // every read for a full poll period (one group of 200 ms here) makes d1
 // REFUSING, its point BAD without COMM_FAIL, while d2 reads on; once the
 // fault is cleared a probe recovers d1 through INITIALISING to RUNNING.
-TEST_F(ModbusConformance, AFullPeriodOfServerFailuresIsRefusing) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusConformance::a_full_period_of_server_failures_is_refusing() {
     ASSERT_TRUE(run([](std::uint16_t port) {
         std::string text = two_units(port, FAILS_FAST);
         const std::string reconnect = "reconnect: { min: 100ms, max: 400ms }";
@@ -508,10 +541,15 @@ TEST_F(ModbusConformance, AFullPeriodOfServerFailuresIsRefusing) {
     EXPECT_TRUE(stops());
 }
 
+TEST_F(ModbusConformance, AFullPeriodOfServerFailuresIsRefusing) {
+    a_full_period_of_server_failures_is_refusing();
+}
+
 // Any other exception code (08, memory parity error) on a read:
 // DEVICE_INVALID, BAD without COMM_FAIL, counted as an exception and an
 // invalid sample; never demoted (annex A; D-278).
-TEST_F(ModbusConformance, AnotherExceptionCodeIsInvalidAndCounted) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusConformance::another_exception_code_is_invalid_and_counted() {
     ASSERT_TRUE(
         run([](std::uint16_t port) { return two_units(port, FAILS_FAST); }));
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
@@ -524,9 +562,14 @@ TEST_F(ModbusConformance, AnotherExceptionCodeIsInvalidAndCounted) {
     EXPECT_TRUE(stops());
 }
 
+TEST_F(ModbusConformance, AnotherExceptionCodeIsInvalidAndCounted) {
+    another_exception_code_is_invalid_and_counted();
+}
+
 // Test 19 and exception 06: a busy answer gives no sample and never
 // demotes, however often it comes; it is counted as a refusal.
-TEST_F(ModbusConformance, ABusyAnswerNeverDemotes) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusConformance::a_busy_answer_never_demotes() {
     ASSERT_TRUE(
         run([](std::uint16_t port) { return two_units(port, FAILS_FAST); }));
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
@@ -539,11 +582,15 @@ TEST_F(ModbusConformance, ABusyAnswerNeverDemotes) {
     EXPECT_TRUE(stops());
 }
 
+TEST_F(ModbusConformance, ABusyAnswerNeverDemotes) {
+    a_busy_answer_never_demotes();
+}
+
 // Test 19 with exceptions 0A and 0B: a gateway that cannot reach unit 2
 // (path unavailable, then target failed to respond) demotes that unit
 // only, COMM_FAIL; unit 1 stays GOOD and the connection is kept. Each
 // time, clearing the fault recovers the unit at its next probe.
-TEST_F(ModbusConformance, AGatewayWithoutARouteDemotesThatUnitOnly) {
+void ModbusConformance::a_gateway_without_a_route_demotes_that_unit_only() {
     ASSERT_TRUE(
         run([](std::uint16_t port) { return two_units(port, FAILS_FAST); }));
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
@@ -553,13 +600,18 @@ TEST_F(ModbusConformance, AGatewayWithoutARouteDemotesThatUnitOnly) {
     EXPECT_TRUE(stops());
 }
 
+TEST_F(ModbusConformance, AGatewayWithoutARouteDemotesThatUnitOnly) {
+    a_gateway_without_a_route_demotes_that_unit_only();
+}
+
 // --- Failure handling -------------------------------------------------------
 
 // Test 15: a silent unit 2 behind the gateway is demoted after
 // demote_after (2) time-outs, COMM_FAIL, while unit 1 stays GOOD on the
 // same connection; it is probed at its back-off, each probe at least 1 s
 // after the one before (doubling); once it answers it recovers.
-TEST_F(ModbusConformance, ASilentUnitIsDemotedProbedAtItsBackOffAndRecovers) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusConformance::silent_unit_demoted_probed_recovers() {
     ASSERT_TRUE(
         run([](std::uint16_t port) { return two_units(port, FAILS_FAST); }));
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
@@ -580,6 +632,10 @@ TEST_F(ModbusConformance, ASilentUnitIsDemotedProbedAtItsBackOffAndRecovers) {
     // The probes: requests to unit 2 at least 1 s apart while demoted.
     constexpr std::int64_t BACKOFF_NS = 1'000'000'000;
     EXPECT_GE(gaps_of_at_least(sim_out(), 2, BACKOFF_NS), 2U) << sim_out();
+}
+
+TEST_F(ModbusConformance, ASilentUnitIsDemotedProbedAtItsBackOffAndRecovers) {
+    silent_unit_demoted_probed_recovers();
 }
 
 // Test 15: time-outs within startup_grace do not count. A unit silent from
@@ -612,8 +668,8 @@ TEST_F(ModbusConformance, TimeOutsWithinTheStartupGraceDoNotCount) {
 // COMM_FAIL, keeping their values; while the gateway refuses connections
 // each device is CONNECTING with COMM_FAIL and the refusals are counted;
 // once it accepts again both read GOOD.
-TEST_F(ModbusConformance,
-       ALostConnectionFailsEveryDeviceAndARefusedOneIsConnecting) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusConformance::lost_and_refused_connection() {
     ASSERT_TRUE(
         run([](std::uint16_t port) { return two_units(port, FAILS_FAST); }));
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
@@ -630,6 +686,11 @@ TEST_F(ModbusConformance,
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(counts("sys.drv.c1.connects", 2));
     EXPECT_TRUE(stops());
+}
+
+TEST_F(ModbusConformance,
+       ALostConnectionFailsEveryDeviceAndARefusedOneIsConnecting) {
+    lost_and_refused_connection();
 }
 
 // The time of the first request of each client in `out`, in client order.
@@ -726,7 +787,8 @@ constexpr std::string_view FAILS_FAST_PROBES_LATE =
 // time-outs between them, not two each. The time-outs the driver counted
 // match the requests the simulator saw, all of them before the first probe
 // (10 s later).
-TEST_F(ModbusConformance, DevicesSharingAUnitIdShareTheirFailureCount) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusConformance::devices_sharing_a_unit_id() {
     ASSERT_TRUE(run(
         [](std::uint16_t port) {
             return tree(
@@ -756,6 +818,10 @@ TEST_F(ModbusConformance, DevicesSharingAUnitIdShareTheirFailureCount) {
     EXPECT_EQ(lost, 2U) << sim_out();
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
     EXPECT_TRUE(stops());
+}
+
+TEST_F(ModbusConformance, DevicesSharingAUnitIdShareTheirFailureCount) {
+    devices_sharing_a_unit_id();
 }
 
 // d2's point `p` (holding 1) with `invalid_values: [0xFFFF]`.
@@ -917,6 +983,9 @@ bool live_units_read_again(std::string_view out, const std::string& before,
 class ModbusGateway : public ModbusConformance,
                       public ::testing::WithParamInterface<int> {
 protected:
+    // Test 35's body, in every framing (#106, r-4).
+    void one_dead_unit_demoted_alone();
+
     // The driver against units 1 to GetParam() behind gw.
     bool run_gateway() {
         const int units = GetParam();
@@ -986,7 +1055,8 @@ protected:
 // demoted by its own count; every other unit stays GOOD and RUNNING and is
 // read again after the demotion, and no connection is closed before the
 // driver's own stop.
-TEST_P(ModbusGateway, OneDeadUnitIsDemotedAloneWithNoReconnect) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusGateway::one_dead_unit_demoted_alone() {
     ASSERT_TRUE(run_gateway());
     EXPECT_TRUE(others_good(0));
     ASSERT_EQ(sim("fault gw 3 silent"), "ok");
@@ -1003,6 +1073,10 @@ TEST_P(ModbusGateway, OneDeadUnitIsDemotedAloneWithNoReconnect) {
     EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_EQ(count_of(sim_out(), "closed "), 0U) << sim_out();
     EXPECT_TRUE(stops());
+}
+
+TEST_P(ModbusGateway, OneDeadUnitIsDemotedAloneWithNoReconnect) {
+    one_dead_unit_demoted_alone();
 }
 
 // Test 35: a silent gateway. No unit answers: the time-outs soon cover
@@ -1124,6 +1198,39 @@ std::vector<Request> between_polls(const std::string& out, int unit,
     return ::testing::AssertionSuccess();
 }
 
+// In `out`, a read of `unit` covering `address` that was not answered
+// (the next line about the line is another request), and the next read
+// covering it at least one 200 ms poll period later: the lost read was not
+// tried again at once, and was read again at the next poll.
+bool lost_read_read_at_the_next_poll(const std::string& out, int unit,
+                                     int address) {
+    constexpr std::int64_t POLL_NS = 200'000'000;
+    constexpr std::int64_t NEXT_POLL_NS = POLL_NS - 20'000'000;
+    const std::vector<Request> requests = requests_to(out, unit);
+    for (std::size_t i = 0; i + 1 < requests.size(); ++i) {
+        if (!covers(requests[i], address, address)) {
+            continue;
+        }
+        const std::string line =
+            "request " + std::to_string(requests[i].time_ns);
+        const std::size_t here = out.find(line);
+        const std::size_t next_line = out.find('\n', here);
+        if (here == std::string::npos || next_line == std::string::npos ||
+            out.compare(next_line + 1, std::string_view("request").size(),
+                        "request") != 0) {
+            continue;  // answered
+        }
+        for (std::size_t j = i + 1; j < requests.size(); ++j) {
+            if (covers(requests[j], address, address)) {
+                return requests[j].time_ns - requests[i].time_ns >=
+                       NEXT_POLL_NS;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 // Test 10: eight adjacent holding registers of one poll group are one
 // request on the wire, at every poll: the simulator sees only reads of
 // address 1, quantity 8.
@@ -1202,7 +1309,8 @@ TEST_F(ModbusScheduling, NoReadAndExclusiveRangesAreHonouredOnTheWire) {
 // two requests' delivery delays; 10 ms is allowed for that (299.7 ms seen
 // for a 300 ms interval). Pacing that failed would show gaps near 0 or the
 // poll's 200 ms.
-TEST_F(ModbusScheduling, NoTwoRequestsToADeviceAreCloserThanItsInterval) {
+void ModbusConformance::
+    no_two_requests_to_a_device_are_closer_than_its_interval() {
     constexpr int UNIT = 3;
     constexpr std::int64_t INTERVAL_NS = 300'000'000;
     constexpr std::int64_t DELIVERY_JITTER_NS = 10'000'000;
@@ -1220,6 +1328,10 @@ TEST_F(ModbusScheduling, NoTwoRequestsToADeviceAreCloserThanItsInterval) {
     EXPECT_TRUE(stops());
     EXPECT_TRUE(
         spaced_at_least(sim_out(), UNIT, 8, INTERVAL_NS - DELIVERY_JITTER_NS));
+}
+
+TEST_F(ModbusScheduling, NoTwoRequestsToADeviceAreCloserThanItsInterval) {
+    no_two_requests_to_a_device_are_closer_than_its_interval();
 }
 
 // Test 13: an idle device gets a keep-alive outside every side-effect
@@ -1259,7 +1371,8 @@ TEST_F(ModbusScheduling, AnIdleDeviceGetsAKeepAliveOutsideItsSideEffectRange) {
 // Test 14: a read of a `side_effect` range whose answer is lost is never
 // read again on its connection: on TCP the time-out closes the connection
 // at once (7.3), and the next read of the range comes on a new one.
-TEST_F(ModbusScheduling, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusConformance::lost_side_effect_read_not_retried() {
     constexpr int UNIT = 3;
     ASSERT_TRUE(run(
         [](std::uint16_t port) {
@@ -1277,12 +1390,28 @@ TEST_F(ModbusScheduling, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {
         {"d3.s", "d3.q"}));
     EXPECT_TRUE(good("d3.q", 7));
     ASSERT_EQ(sim("fault gw 3 silent addresses 1 1 times 1"), "ok");
+    if (channel_type() != "tcp") {
+        // On `rtu_over_tcp` and `rtu` a read time-out closes nothing
+        // (7.2, 7.3): the lost read is never tried again (6.6), and the
+        // range is read at the next poll, on the same connection or port.
+        EXPECT_TRUE(sim_says([](std::string_view out) {
+            return lost_read_read_at_the_next_poll(std::string(out), UNIT, 1);
+        })) << shapes(sim_out(), UNIT);
+        EXPECT_TRUE(good("d3.q", 7));
+        EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
+        EXPECT_TRUE(stops());
+        return;
+    }
     // The lost read closed the connection; a second one reads again.
     EXPECT_TRUE(counts("sys.drv.c1.connects", 2));
     EXPECT_TRUE(good("d3.q", 7));
     EXPECT_TRUE(stops());
     EXPECT_TRUE(lost_read_not_tried_again(sim_out(), UNIT, 1, 1))
         << shapes(sim_out(), UNIT);
+}
+
+TEST_F(ModbusScheduling, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {
+    lost_side_effect_read_not_retried();
 }
 
 // --- Reads on the wire (tests 10, 14, 20, 39; slice e-2a-2b-2) ------------
@@ -1869,6 +1998,132 @@ TEST_F(ModbusRtu, AnAnswerOfAnotherUnitIsDroppedAndCountsAgainstNone) {
     EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_TRUE(stops());
 }
+
+// --- The conformance tests in every framing (#106, r-4) --------------------
+//
+// The tests whose outcome depends on what crosses the wire: exception
+// answers, silence, unit ids on a shared line, a gateway's answers, the
+// connection or port. Each is the body of the `tcp` test of the same name
+// (ModbusConformance, ModbusScheduling, ModbusGateway), run on the fixture's
+// framing; the tests above the frame are cited in the index, not run again.
+
+// Over `rtu_over_tcp` and on a line.
+TEST_F(ModbusRtuOverTcp, AnIllegalAddressSplitsAMergedReadOnce) {
+    an_illegal_address_splits_a_merged_read_once();
+}
+
+TEST_F(ModbusRtuOverTcp, IllegalFunctionAndIllegalValueAreAbsent) {
+    illegal_function_and_illegal_value_are_absent();
+}
+
+TEST_F(ModbusRtuOverTcp, AServerFailureIsInvalidWithoutCommFail) {
+    a_server_failure_is_invalid_without_comm_fail();
+}
+
+TEST_F(ModbusRtuOverTcp, AFullPeriodOfServerFailuresIsRefusing) {
+    a_full_period_of_server_failures_is_refusing();
+}
+
+TEST_F(ModbusRtuOverTcp, AnotherExceptionCodeIsInvalidAndCounted) {
+    another_exception_code_is_invalid_and_counted();
+}
+
+TEST_F(ModbusRtuOverTcp, ABusyAnswerNeverDemotes) {
+    a_busy_answer_never_demotes();
+}
+
+TEST_F(ModbusRtuOverTcp, ASilentUnitIsDemotedProbedAtItsBackOffAndRecovers) {
+    silent_unit_demoted_probed_recovers();
+}
+
+TEST_F(ModbusRtuOverTcp, DevicesSharingAUnitIdShareTheirFailureCount) {
+    devices_sharing_a_unit_id();
+}
+
+TEST_F(ModbusRtuOverTcp, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {
+    lost_side_effect_read_not_retried();
+}
+
+TEST_F(ModbusRtu, AnIllegalAddressSplitsAMergedReadOnce) {
+    an_illegal_address_splits_a_merged_read_once();
+}
+
+TEST_F(ModbusRtu, IllegalFunctionAndIllegalValueAreAbsent) {
+    illegal_function_and_illegal_value_are_absent();
+}
+
+TEST_F(ModbusRtu, AServerFailureIsInvalidWithoutCommFail) {
+    a_server_failure_is_invalid_without_comm_fail();
+}
+
+TEST_F(ModbusRtu, AFullPeriodOfServerFailuresIsRefusing) {
+    a_full_period_of_server_failures_is_refusing();
+}
+
+TEST_F(ModbusRtu, AnotherExceptionCodeIsInvalidAndCounted) {
+    another_exception_code_is_invalid_and_counted();
+}
+
+TEST_F(ModbusRtu, ABusyAnswerNeverDemotes) {
+    a_busy_answer_never_demotes();
+}
+
+TEST_F(ModbusRtu, ASilentUnitIsDemotedProbedAtItsBackOffAndRecovers) {
+    silent_unit_demoted_probed_recovers();
+}
+
+TEST_F(ModbusRtu, DevicesSharingAUnitIdShareTheirFailureCount) {
+    devices_sharing_a_unit_id();
+}
+
+TEST_F(ModbusRtu, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {
+    lost_side_effect_read_not_retried();
+}
+
+// Over `rtu_over_tcp` only: a gateway's route, and the connection to it,
+// have no counterpart on a line (a port that vanishes is
+// ModbusRtuPortVanish's). TheReconnectBackOffResetsOnlyAfterAnAnswer is
+// `tcp`'s alone: its connections are lost to the run of read time-outs,
+// which never closes an `rtu_over_tcp` connection (7.3).
+TEST_F(ModbusRtuOverTcp, AGatewayWithoutARouteDemotesThatUnitOnly) {
+    a_gateway_without_a_route_demotes_that_unit_only();
+}
+
+TEST_F(ModbusRtuOverTcp,
+       ALostConnectionFailsEveryDeviceAndARefusedOneIsConnecting) {
+    lost_and_refused_connection();
+}
+
+// On a line: a device's request interval with the line's gap besides.
+TEST_F(ModbusRtu, NoTwoRequestsToADeviceAreCloserThanItsInterval) {
+    no_two_requests_to_a_device_are_closer_than_its_interval();
+}
+
+// Test 35 in either framing: one dead unit of 5 and of 20, through a
+// gateway and on one line.
+class ModbusRtuOverTcpGateway : public ModbusGateway {
+protected:
+    ModbusRtuOverTcpGateway() { use_rtu_over_tcp(); }
+};
+
+TEST_P(ModbusRtuOverTcpGateway, OneDeadUnitIsDemotedAloneWithNoReconnect) {
+    one_dead_unit_demoted_alone();
+}
+
+INSTANTIATE_TEST_SUITE_P(OfFiveAndTwenty, ModbusRtuOverTcpGateway,
+                         ::testing::Values(5, 20));
+
+class ModbusRtuGateway : public ModbusGateway {
+protected:
+    ModbusRtuGateway() { use_rtu(); }
+};
+
+TEST_P(ModbusRtuGateway, OneDeadUnitIsDemotedAloneWithNoReconnect) {
+    one_dead_unit_demoted_alone();
+}
+
+INSTANTIATE_TEST_SUITE_P(OfFiveAndTwenty, ModbusRtuGateway,
+                         ::testing::Values(5, 20));
 
 // --- The line's timing (#106, slice r-3d) ----------------------------------
 
