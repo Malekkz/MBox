@@ -24,6 +24,12 @@ when the file has gone stale.
 `lint_shares.py costs FILE RECORDS...` writes FILE from the seconds of the
 records, for example those of a full lint in the pipeline.
 
+The banned and SCADA_RT checks are split the same way (decision D-303):
+`scada_check.py --query-share K/N` runs them on share K of N of every unit,
+weighted by the same costs, as their time is mostly the parse that
+clang-tidy also pays. Their records name the check `banned-rt`, and
+`verify --check banned-rt` checks them as `verify` checks the lint's.
+
 Exit status of `verify` and `costs`: 0 done, 1 not.
 """
 
@@ -38,6 +44,14 @@ import sys
 SPLIT_FROM = 40
 
 RECORD_FORMAT = 2
+
+# What a record's shares ran: the name in the record, the name printed and
+# the tool whose seconds the record holds. A record without the key is the
+# lint's.
+CHECKS = {
+    "tidy": ("tidy", "clang-tidy"),
+    "banned-rt": ("banned, rt", "clang-query"),
+}
 
 # The measured cost of each unit, in seconds (D-264).
 COSTS_FILE = pathlib.Path(__file__).resolve().parent / "tidy_costs.json"
@@ -128,9 +142,16 @@ def predicted(units, costs=None):
 
 
 def make_record(share, shares, split_from, mode, reason, selected, linted,
-                clean, seconds=None, predicted_seconds=0.0):
+                clean, seconds=None, predicted_seconds=0.0, check="tidy",
+                ran=("tidy",)):
+    """The record of one share. `check` names the split (CHECKS), `ran` the
+    checks the share ran (for banned-rt, banned and rt both)."""
+    if check not in CHECKS:
+        raise ShareError(f"unknown check '{check}'")
     return {
         "format": RECORD_FORMAT,
+        "check": check,
+        "ran": sorted(ran),
         "share": share,
         "shares": shares,
         "split_from": split_from,
@@ -145,23 +166,38 @@ def make_record(share, shares, split_from, mode, reason, selected, linted,
     }
 
 
-def verify(records, costs=None):
-    """Checks that `records` are the clean records of one complete split
-    under `costs` (COSTS_FILE when None).
+def check_of(record):
+    return record.get("check", "tidy")
+
+
+def verify(records, costs=None, check="tidy"):
+    """Checks that `records` are the clean records of one complete split of
+    `check` under `costs` (COSTS_FILE when None).
 
     Returns the lines of the summary; raises ShareError on any gap."""
+    if check not in CHECKS:
+        raise ShareError(f"unknown check '{check}'")
+    label, _ = CHECKS[check]
     if not records:
-        raise ShareError("no record of any share")
+        raise ShareError(f"no record of any share of {label}")
     first = records[0]
     for record in records:
         if not isinstance(record, dict) or \
                 record.get("format") != RECORD_FORMAT:
             raise ShareError("a record is not of format "
                              f"{RECORD_FORMAT}")
+        if check_of(record) != check:
+            raise ShareError(f"a record is of the check "
+                             f"'{check_of(record)}', not '{check}'")
     shares = first["shares"]
-    for key in ("shares", "split_from", "mode", "selected"):
+    for key in ("shares", "split_from", "mode", "selected", "ran"):
         if any(record.get(key) != first.get(key) for record in records):
             raise ShareError(f"the records differ in '{key}'")
+    # A split of banned and rt must run both: one alone would leave the
+    # other unchecked while the aggregate passed.
+    if check == "banned-rt" and first.get("ran") != ["banned", "rt"]:
+        raise ShareError("the banned and rt shares did not run both checks: "
+                         f"{first.get('ran')}")
     numbers = sorted(record["share"] for record in records)
     if numbers != list(range(1, shares + 1)):
         raise ShareError(f"expected the records of shares 1 to {shares}, "
@@ -184,25 +220,35 @@ def verify(records, costs=None):
     ordered = sorted(records, key=lambda item: item["share"])
     counts = " + ".join(str(len(record["linted"])) for record in ordered)
     return [
-        f"check: tidy: {first['mode']} ({first['reason']})",
-        f"check: tidy: {len(selected)} translation units in {shares} "
+        f"check: {label}: {first['mode']} ({first['reason']})",
+        f"check: {label}: {len(selected)} translation units in {shares} "
         f"shares: {counts} = {len(linted)}, each linted exactly once, no "
         "findings",
-    ] + timing_lines(ordered)
+    ] + timing_lines(ordered, check)
 
 
-def timing_lines(records):
-    """Each share's measured seconds against the predicted ones, and a line
-    when the cost file has gone stale (D-264)."""
+def timing_lines(records, check="tidy"):
+    """Each share's measured seconds against the predicted ones, and for the
+    lint a line when the cost file has gone stale (D-264). The banned and
+    rt shares only borrow the lint's costs, so they print their seconds and
+    the predicted clang-tidy seconds of their units, and no stale line."""
+    label, tool = CHECKS[check]
     measured = [sum(record.get("seconds", {}).values()) for record in records]
     expected = [record.get("predicted_seconds", 0.0) for record in records]
     lines = []
     for record, took, forecast in zip(records, measured, expected):
+        if check != "tidy":
+            lines.append(f"check: {label}: share {record['share']}: "
+                         f"{len(record['linted'])} units, {took:.0f} s of "
+                         f"{tool}, weighted at {forecast:.0f} s of "
+                         "clang-tidy")
+            continue
         ratio = f", {took / forecast:.2f} of predicted" if forecast else ""
         lines.append(f"check: tidy: share {record['share']}: "
                      f"{len(record['linted'])} units, {took:.0f} s of "
                      f"clang-tidy, predicted {forecast:.0f} s{ratio}")
-    if sum(expected) <= 0 or sum(measured) <= 0 or len(records) < 2:
+    if check != "tidy" or sum(expected) <= 0 or sum(measured) <= 0 or \
+            len(records) < 2:
         return lines
     overall = sum(measured) / sum(expected)
     stale = [record["share"] for record, took, forecast in
@@ -224,6 +270,9 @@ def write_costs(path, records):
     """Writes the cost file `path` from the seconds of `records`. Units the
     records do not time keep their cost from the file at `path`; after a
     lint of everything, units no longer selected are left out."""
+    if any(check_of(record) != "tidy" for record in records):
+        raise ShareError("only the records of the lint hold clang-tidy "
+                         "seconds")
     costs = read_costs(path)
     for record in records:
         costs.update(record.get("seconds", {}))
@@ -260,11 +309,15 @@ def read_records(paths):
 def main(arguments):
     parser = argparse.ArgumentParser(
         description="Checks the records of the shares of the clang-tidy "
-        "lint. Exit status: 0 complete and clean, 1 not.")
+        "lint, or of the banned and rt checks. Exit status: 0 complete and "
+        "clean, 1 not.")
     subcommands = parser.add_subparsers(dest="command", required=True)
     verify_parser = subcommands.add_parser(
         "verify", help="check that the records cover the selection exactly "
         "once, without findings")
+    verify_parser.add_argument("--check", choices=sorted(CHECKS),
+                               default="tidy", help="the check whose shares "
+                               "the records are of (default: tidy)")
     verify_parser.add_argument("records", nargs="*", type=pathlib.Path,
                                help="the record files of all shares")
     costs_parser = subcommands.add_parser(
@@ -278,14 +331,16 @@ def main(arguments):
     options = parser.parse_args(arguments)
     try:
         records = read_records(options.records)
-        lines = (verify(records) if options.command == "verify"
+        lines = (verify(records, check=options.check)
+                 if options.command == "verify"
                  else write_costs(options.output, records))
         for line in lines:
             print(line)
     except (ShareError, KeyError, TypeError) as error:
         what = ("the shares are not complete" if options.command == "verify"
                 else "the costs were not written")
-        print(f"check: tidy: {what}: {error}", file=sys.stderr)
+        label = CHECKS[getattr(options, "check", "tidy")][0]
+        print(f"check: {label}: {what}: {error}", file=sys.stderr)
         return 1
     return 0
 

@@ -138,12 +138,14 @@ banned-function and `SCADA_RT` checks always run on every file. Clear the
 option with `-DSCADA_CHECK_TIDY_BASE=` (decision D-67).
 
 The target is one run of all four checks, also when clang-tidy lints
-everything. The pipeline runs it in parts with three further options, which
+everything. The pipeline runs it in parts with five further options, which
 are empty by default: `SCADA_CHECK_ONLY` (a list of `format`, `tidy`,
 `banned`, `rt`), `SCADA_CHECK_TIDY_SHARE` (`K/N`: lint only share K of N of
-the selected units) and `SCADA_CHECK_TIDY_RECORD` (a file the share writes
-what it linted to). See `tools/check/README.md`, "Splitting the lint across
-jobs" (decision D-68).
+the selected units), `SCADA_CHECK_TIDY_RECORD` (a file the share writes
+what it linted to), and `SCADA_CHECK_QUERY_SHARE` and
+`SCADA_CHECK_QUERY_RECORD`, the same for the banned-function and `SCADA_RT`
+checks over every unit. See `tools/check/README.md`, "Splitting the lint
+across jobs" (decisions D-68, D-303).
 
 ## Pipeline
 
@@ -163,7 +165,7 @@ else:
 | `perf (x86-64, share K of 3)` | `perf`: builds what share K's tests run (`scada-perf-share-K`), checks that every perf test is in exactly one share, and runs the tests labelled `perf-share-K` | x86-64 |
 | `perf (ARM64, share K of 3)` | The same, built and run natively | ARM64 |
 | `perf` | Passes only if all six perf shares (three on each architecture) passed | x86-64 |
-| `check` | Passes only if `check (format, banned, rt)` and every `check (tidy K of 8)` passed and the eight shares together linted every selected translation unit exactly once; prints the totals and each share's seconds against its predicted ones | x86-64 |
+| `check` | Passes only if `check (format)`, both `check (banned, rt, share K of 2)` and every `check (tidy K of 8)` passed, the two banned and rt shares together checked every translation unit exactly once, and the eight tidy shares together linted every selected unit exactly once; prints the totals and each share's seconds | x86-64 |
 | `sanitizers (P, S)` | For P `asan-ubsan` and `tsan`, S `unit`, `drivers` and `integration`: builds the preset, checks that its three shares hold every test of P once, and runs share S (`ctest --preset P-share-S`) | x86-64 |
 | `sanitizers` | Passes only if all six sanitizer shares passed | x86-64 |
 | `fuzz` | `fuzz`: builds only the fuzz targets, checks that each fuzz test's executable was built (`tools/check/fuzz_targets.py`), and runs every fuzz target for 60 s | x86-64 |
@@ -191,10 +193,13 @@ template, never the name itself, so it never takes the place of the real
 check of the same commit. GitHub's own view counts a skipped required check as passed,
 so read a skipped aggregate as "not run", not as a pass.
 
-The `check` target runs in nine further jobs, which `check` sums up
-(decision D-68). `check (format, banned, rt)` runs the formatter, the
-banned-function and the `SCADA_RT` checks on every file, once, and the
-self-tests of the lint selection and of the split. `check (tidy 1 of 8)` to
+The `check` target runs in eleven further jobs, which `check` sums up
+(decisions D-68, D-303). `check (format)` runs the formatter on every file,
+once, and the self-tests of the lint selection and of the splits. `check
+(banned, rt, share 1 of 2)` and `check (banned, rt, share 2 of 2)` run the
+banned-function and the `SCADA_RT` checks, one clang-query parse per unit
+for both, each on its share of every translation unit, split by the same
+costs as the lint, and keep a record for `check`. `check (tidy 1 of 8)` to
 `check (tidy 8 of 8)` each configure the `dev` build, work out the same
 selection of translation units (on a pull request only the units it could
 have affected, see "Checking"), and lint their share of it, split by the
@@ -261,8 +266,8 @@ tolerance catches a regression of a multiple, not of 10 %.
   describes, and that edited copies of the sources, compiled with the
   runner's GCC, fail that check (`tests/model/README.md`).
 - The nine required checks above must be marked as required in the
-  protection rule of `main`. The jobs `check (format, banned, rt)`, `check
-  (tidy K of 8)`, the perf shares, the sanitizer shares and the build and
+  protection rule of `main`. The jobs `check (format)`, `check (banned, rt,
+  share K of 2)`, `check (tidy K of 8)`, the perf shares, the sanitizer shares and the build and
   test shares need not be: their aggregate fails when any of them does not
   pass. Since D-284, the required `sanitizers (asan-ubsan)` and `sanitizers
   (tsan)` are replaced by `sanitizers`. Since D-302 the four `build and test`

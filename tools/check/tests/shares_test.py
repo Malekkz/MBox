@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Self-test of the split of the clang-tidy lint across jobs (D-68, D-264).
+"""Self-test of the split of the clang-tidy lint across jobs (D-68, D-264),
+and of the banned and rt checks, split by the same costs (D-303).
 
 Tests lint_shares.split, verify and the cost file on made-up lists, and the
 split of the translation units of the source tree, found as the check target
@@ -193,14 +194,17 @@ class BuildUnits(unittest.TestCase):
 
 
 def records_of(units, shares, split_from=1, mode="everything",
-               took=1.0):
+               took=1.0, check="tidy", ran=None):
     parts = lint_shares.split(units, shares, split_from, EQUAL)
+    if ran is None:
+        ran = ("banned", "rt") if check == "banned-rt" else ("tidy",)
     return [lint_shares.make_record(
                 number, shares, split_from, mode, "no base revision given",
                 units, parts[number - 1], clean=True,
                 seconds={unit: took for unit in parts[number - 1]},
                 predicted_seconds=lint_shares.predicted(parts[number - 1],
-                                                        EQUAL))
+                                                        EQUAL),
+                check=check, ran=ran)
             for number in range(1, shares + 1)]
 
 
@@ -310,6 +314,89 @@ class Verify(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(lint_shares.read_costs(costs),
                              {unit: 2.5 for unit in names(10)})
+
+
+class VerifyBannedRt(unittest.TestCase):
+    """The records of the banned and rt shares (D-303)."""
+
+    def assert_fails(self, records, text, check="banned-rt"):
+        with self.assertRaises(lint_shares.ShareError) as caught:
+            lint_shares.verify(records, EQUAL, check)
+        self.assertIn(text, str(caught.exception))
+
+    def test_complete_records_pass_and_give_the_totals(self):
+        records = records_of(names(10), 2, check="banned-rt")
+        lines = lint_shares.verify(records, EQUAL, "banned-rt")
+        self.assertIn("check: banned, rt: 10 translation units in 2 shares: "
+                      "5 + 5 = 10, each linted exactly once", lines[1])
+        self.assertIn("check: banned, rt: share 1: 5 units, 5 s of "
+                      "clang-query, weighted at 5 s of clang-tidy", lines[2])
+
+    def test_an_uneven_share_is_not_called_stale(self):
+        # The costs are the lint's, borrowed: no stale line for them.
+        records = records_of(names(40), 4, check="banned-rt")
+        records[2]["seconds"] = {unit: 9.0 for unit in records[2]["linted"]}
+        lines = lint_shares.verify(records, EQUAL, "banned-rt")
+        self.assertFalse(any("stale" in line for line in lines), lines)
+
+    def test_records_of_the_lint_are_not_the_banned_and_rt_shares(self):
+        self.assert_fails(records_of(names(10), 2),
+                          "a record is of the check 'tidy', not 'banned-rt'")
+
+    def test_records_of_banned_and_rt_are_not_the_lint(self):
+        self.assert_fails(records_of(names(10), 2, check="banned-rt"),
+                          "a record is of the check 'banned-rt', not 'tidy'",
+                          check="tidy")
+
+    def test_shares_that_ran_only_one_check_fail(self):
+        self.assert_fails(records_of(names(10), 2, check="banned-rt",
+                                     ran=("banned",)),
+                          "did not run both checks")
+
+    def test_shares_that_ran_different_checks_fail(self):
+        records = records_of(names(10), 2, check="banned-rt")
+        records[1]["ran"] = ["rt"]
+        self.assert_fails(records, "the records differ in 'ran'")
+
+    def test_a_missing_share_fails(self):
+        self.assert_fails(records_of(names(10), 2, check="banned-rt")[:1],
+                          "expected the records of shares 1 to 2")
+
+    def test_a_share_with_findings_fails(self):
+        records = records_of(names(10), 2, check="banned-rt")
+        records[0]["clean"] = False
+        self.assert_fails(records, "share 1 of 2 has findings")
+
+    def test_the_costs_are_not_written_from_clang_query_seconds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            costs = pathlib.Path(directory) / "costs.json"
+            costs.write_text(json.dumps({"format": 1, "units": {}}),
+                             encoding="utf-8")
+            with self.assertRaises(lint_shares.ShareError):
+                lint_shares.write_costs(
+                    costs, records_of(names(10), 2, check="banned-rt"))
+
+    def test_command_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for record in records_of(names(10), 2, check="banned-rt"):
+                path = pathlib.Path(directory) / f"{record['share']}.json"
+                path.write_text(json.dumps(record), encoding="utf-8")
+                paths.append(str(path))
+            result = subprocess.run(
+                [sys.executable, str(VERIFY), "verify", "--check",
+                 "banned-rt"] + paths,
+                capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("check: banned, rt: 10 translation units",
+                          result.stdout)
+            # Without --check the records are taken for the lint's.
+            result = subprocess.run(
+                [sys.executable, str(VERIFY), "verify"] + paths,
+                capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("check: tidy: the shares are not complete",
+                          result.stderr)
 
 
 def main():

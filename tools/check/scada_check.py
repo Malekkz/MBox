@@ -14,8 +14,11 @@ Runs four checks over the C++ sources and fails on any finding
 `tidy` lints every translation unit unless --tidy-base is given; then it
 lints only the units the changes since that revision could have affected
 (lint_selection.py). With --tidy-share K/N it lints only share K of N of
-those units, for a lint split across parallel jobs (lint_shares.py). The
-other checks always run on every file, and not in a share.
+those units, for a lint split across parallel jobs (lint_shares.py).
+
+`banned` and `rt` always check every unit; with --query-share K/N they
+check only share K of N of them, split by the lint's costs (decision
+D-303). `format` always runs on every file, and not in a share.
 
 Exit status: 0 no findings, 1 findings, 2 the checks could not run.
 """
@@ -326,8 +329,10 @@ class Checker:
 
         return [report for report in self.in_parallel(one, units) if report]
 
-    def check_matchers(self, units, rules):
-        """Runs clang-query rules; returns sorted, de-duplicated reports."""
+    def check_matchers(self, units, rules, seconds=None):
+        """Runs clang-query rules; returns sorted, de-duplicated reports.
+        With `seconds`, a dict, sets the seconds clang-query took on each
+        unit."""
         tool = require_tool("clang-query", self.options.clang_query)
         commands = ["set bind-root true", "set output diag"]
         commands += ["match " + rule.matcher for rule in rules]
@@ -337,8 +342,11 @@ class Checker:
             script.flush()
 
             def one(path):
+                started = time.monotonic()
                 result = run_tool([tool, "-f", script.name, str(path)]
                                   + self.compiler_arguments)
+                if seconds is not None:
+                    seconds[path] = time.monotonic() - started
                 return path, result
 
             results = self.in_parallel(one, units)
@@ -518,20 +526,62 @@ def run_tidy(options, checker, units):
     seconds = {}
     reports = checker.check_tidy([by_name[name] for name in linted], seconds)
     if options.tidy_record:
-        record = lint_shares.make_record(
+        write_record(options.tidy_record, lint_shares.make_record(
             share, shares, options.tidy_split_from, mode, selection.reason,
             by_name, linted, clean=not reports,
             seconds={name: seconds.get(by_name[name], 0.0)
                      for name in linted},
-            predicted_seconds=forecast)
-        try:
-            options.tidy_record.parent.mkdir(parents=True, exist_ok=True)
-            with open(options.tidy_record, "w", encoding="utf-8") as stream:
-                json.dump(record, stream, indent=1)
-                stream.write("\n")
-        except OSError as error:
-            raise CheckError(f"cannot write the record "
-                             f"'{options.tidy_record}': {error}") from error
+            predicted_seconds=forecast))
+    return reports
+
+
+def write_record(path, record):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as stream:
+            json.dump(record, stream, indent=1)
+            stream.write("\n")
+    except OSError as error:
+        raise CheckError(f"cannot write the record '{path}': {error}") \
+            from error
+
+
+def run_matchers(options, checker, units, rules):
+    """Runs the banned and rt rules on every unit, or on share K of N of the
+    units; returns the reports. With --query-record, writes the record of
+    the share."""
+    if options.query_share is None:
+        return checker.check_matchers(units, rules)
+    share, shares = options.query_share
+    by_name = {unit.relative_to(checker.source_dir).as_posix(): unit
+               for unit in units}
+    try:
+        costs = lint_shares.read_costs()
+        # Every unit is checked, so the split never falls back to share 1.
+        checked = lint_shares.split(by_name, shares, 1, costs)[share - 1]
+    except lint_shares.ShareError as error:
+        raise CheckError(str(error)) from error
+    weight = lint_shares.predicted(checked, costs)
+    label = ", ".join(sorted(set(options.only)))
+    print(f"check: {label}: share {share} of {shares} (by the measured "
+          f"clang-tidy cost of each unit, longest first): {len(checked)} of "
+          f"{len(by_name)} translation units, weighted at {weight:.0f} s of "
+          "clang-tidy")
+    for name in checked:
+        print(f"check: {label}: share {share}: {name}")
+    sys.stdout.flush()
+    seconds = {}
+    reports = checker.check_matchers([by_name[name] for name in checked],
+                                     rules, seconds)
+    if options.query_record:
+        write_record(options.query_record, lint_shares.make_record(
+            share, shares, 1, "everything",
+            "the banned and rt checks check every unit", by_name, checked,
+            clean=not reports,
+            seconds={name: seconds.get(by_name[name], 0.0)
+                     for name in checked},
+            predicted_seconds=weight, check="banned-rt",
+            ran=set(options.only)))
     return reports
 
 
@@ -584,6 +634,16 @@ def parse_arguments(arguments):
     parser.add_argument("--tidy-record", type=pathlib.Path, metavar="FILE",
                         help="with --tidy-share: write what the share "
                         "linted to FILE, for `lint_shares.py verify`")
+    parser.add_argument("--query-share", type=parse_share_option,
+                        metavar="K/N", help="run the banned and rt checks "
+                        "only on share K of N of the translation units, "
+                        "split by the lint's costs, for checks split across N "
+                        "jobs; needs --only banned and --only rt and no other "
+                        "check (default: every unit)")
+    parser.add_argument("--query-record", type=pathlib.Path, metavar="FILE",
+                        help="with --query-share: write what the share "
+                        "checked to FILE, for `lint_shares.py verify --check "
+                        "banned-rt`")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1,
                         help="tools run in parallel (default: all "
                         "processors)")
@@ -604,6 +664,17 @@ def parse_arguments(arguments):
             parser.error("--tidy-split-from must be at least 1")
     elif options.tidy_record:
         parser.error("--tidy-record needs --tidy-share")
+    if options.query_share is not None:
+        # One parse of each unit serves both rule sets (D-303); a share of
+        # one alone would make the other a second parse.
+        if set(options.only) != {"banned", "rt"}:
+            parser.error("--query-share needs --only banned and --only rt "
+                         "and no other check")
+        if options.files or options.compile_flag:
+            parser.error("--query-share checks the units of the build: give "
+                         "no files and no --compile-flag")
+    elif options.query_record:
+        parser.error("--query-record needs --query-share")
     return options
 
 
@@ -625,7 +696,7 @@ def main(arguments):
         if "rt" in options.only:
             rules += RT_RULES
         if rules:
-            reports += checker.check_matchers(units, rules)
+            reports += run_matchers(options, checker, units, rules)
     except CheckError as error:
         print(f"check: {error}", file=sys.stderr)
         return EXIT_CANNOT_RUN
