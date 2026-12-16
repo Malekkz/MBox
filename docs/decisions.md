@@ -8657,7 +8657,7 @@ The worst share is 22.4 min, `sanitizers (asan-ubsan, drivers)` and `sanitizers 
 
 Date: 2026-12-15
 Phase / issue: 2, #462; follows D-264, D-270, D-302
-Status: accepted for review (the lead's approval of the #462 plan). Part (a) is decided here. Parts (b) and (c) follow in their own pull requests, each amending this entry with its measured run.
+Status: accepted for review (the lead's approval of the #462 plan). Part (a) merged with PR 465; part (b) is amended here. Part (c) follows in its own pull request, amending this entry with its measured run.
 
 Context: on the 12 pushes to main between 06:01 and 19:43 UTC on 15 December (runs 49450975509 to 49630700641, every one a full lint), three jobs came within 10 minutes of their `timeout-minutes`. The figures below come from the job logs and from the `check` job's `lint_shares.py verify` output.
 
@@ -8693,8 +8693,28 @@ Decision:
 - **(c) The banned and rt checks in two shares,** split as the tidy shares are and weighted by the tidy cost as a stand-in for the parse. Format and the self-tests stay in a job of their own. The required name `check` is unchanged.
 - No `timeout-minutes` changes, and no check or test is dropped or shortened.
 
+Measured (a), the CI run of PR 465 on its last head (30a5af20), in seconds; the limit is 1800:
+
+| Job | Build | Perf gate | Whole job |
+|---|---|---|---|
+| x86-64, share 1 of 3 | 200 | 768 | 983 |
+| x86-64, share 2 of 3 | 222 | 421 | 680 |
+| x86-64, share 3 of 3 | 107 | 302 | 421 |
+| ARM64, share 1 of 3 | 140 | 647 | 800 |
+| ARM64, share 2 of 3 | 130 | 418 | 569 |
+| ARM64, share 3 of 3 | 124 | 395 | 536 |
+
+The worst job is share 1, which (a) did not change, 817 s under the limit. x86-64 share 2's gate took 421 s, against 1040 s at worst before.
+
+(b), the cost file. `tools/check/tidy_costs.json` now holds the seconds of a full lint of `main` at 04f2a4c5, run with `-DSCADA_CHECK_TIDY_SHARE=K/3` and `-DSCADA_CHECK_TIDY_RECORD` for K 1 to 3, one after the other on one machine of 4 processors, and written with `lint_shares.py costs` from the three records:
+- the three shares took 1843, 1797 and 2029 s, with no findings;
+- 600 units, against 551 in the file of D-264; 49 are new, none is gone, and no C++ source changed between 04f2a4c5 and the base of (b);
+- the units sum to 22,057 s, the longest is 459 s.
+Only the relative costs matter to the split. The runners take more than the file says, as they did with D-264's (the timing lines of `check` show the ratio). The artifacts of the pipeline's own full lints could not be fetched from this session, so the file comes from a local run, as D-264's did. Under the new costs, the split the old file makes into eight shares is 7.5 % above the mean in its largest share, and into six 2.5 %; the new file's split is within 1 s of the mean in every share.
+
 Coverage of (a): `perf_shares.py list` on the `perf` build lists the same 66 perf tests before and after (13 in share 1; 33 in share 2; 20 in share 3, where share 2 had 53 before). `verify --shares 3` passes, and `verify --shares 2` now fails on every share-3 test, as it must.
 
 Consequences:
 - A pull request runs six perf jobs instead of four. The CPU time is about the same.
 - A new perf test still goes to share 2 unless its `scada_add_test` names another share.
+- (b): a pull request that runs a full lint runs eight tidy jobs instead of six; each lints about 75 units instead of 100, and the setup (about 0.3 min) is paid eight times.

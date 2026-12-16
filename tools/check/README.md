@@ -136,6 +136,11 @@ large units are added or split (decision D-264):
 python3 tools/check/lint_shares.py costs tools/check/tidy_costs.json <the records of a full lint>
 ```
 
+The file in the tree holds the seconds of a full lint of `main` at
+04f2a4c5 run on one machine of 4 processors, in three shares one after the
+other (decision D-303). Only the costs relative to one another matter to
+the split; the pipeline's runners take longer than the file says.
+
 The records of every share are kept for 7 days as the artifacts
 `tidy-share-<K>` of the pipeline run; a full lint is one on a pull request
 that changes a build file, `.clang-tidy` or `tools/check`, or on a push to
