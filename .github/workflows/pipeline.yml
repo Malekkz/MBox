@@ -563,12 +563,13 @@ jobs:
     # A share of a full lint took about 10 minutes (D-68); it now takes 13
     # to 23 minutes, and 25 cut four shares that were still linting (D-197).
     # Six shares split by cost (D-264): the runners differ in speed by up to
-    # 1.65 times, and four shares came within 5 minutes of the limit.
+    # 1.65 times, and four shares came within 5 minutes of the limit. Eight
+    # since D-303: a slow runner took a sixth of the lint to 30.9 minutes.
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        share: [1, 2, 3, 4, 5, 6]
+        share: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       # The whole history, so that the merge base with the target branch
       # can be found; a shallow clone lints everything.

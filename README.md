@@ -107,7 +107,7 @@ Change the fuzzing time with `-DSCADA_FUZZ_SECONDS=<seconds>` at configure
 time. The `check` target is not a test; how its linter selects files on a
 pull request is described under "Checking" below, and its self-test is
 `ctest --preset dev -R scada-check-selection-test`. The pipeline splits a
-full clang-tidy lint across four jobs; the self-test of that split, on its
+full clang-tidy lint across eight jobs; the self-test of that split, on its
 own lists and on the translation units of the source tree, is
 `ctest --preset dev -R scada-check-shares-test` (see "Pipeline"). Where
 tests live and how to add one is in `tests/README.md`.
@@ -163,7 +163,7 @@ else:
 | `perf (x86-64, share K of 3)` | `perf`: builds what share K's tests run (`scada-perf-share-K`), checks that every perf test is in exactly one share, and runs the tests labelled `perf-share-K` | x86-64 |
 | `perf (ARM64, share K of 3)` | The same, built and run natively | ARM64 |
 | `perf` | Passes only if all six perf shares (three on each architecture) passed | x86-64 |
-| `check` | Passes only if `check (format, banned, rt)` and every `check (tidy K of 6)` passed and the six shares together linted every selected translation unit exactly once; prints the totals and each share's seconds against its predicted ones | x86-64 |
+| `check` | Passes only if `check (format, banned, rt)` and every `check (tidy K of 8)` passed and the eight shares together linted every selected translation unit exactly once; prints the totals and each share's seconds against its predicted ones | x86-64 |
 | `sanitizers (P, S)` | For P `asan-ubsan` and `tsan`, S `unit`, `drivers` and `integration`: builds the preset, checks that its three shares hold every test of P once, and runs share S (`ctest --preset P-share-S`) | x86-64 |
 | `sanitizers` | Passes only if all six sanitizer shares passed | x86-64 |
 | `fuzz` | `fuzz`: builds only the fuzz targets, checks that each fuzz test's executable was built (`tools/check/fuzz_targets.py`), and runs every fuzz target for 60 s | x86-64 |
@@ -191,11 +191,11 @@ template, never the name itself, so it never takes the place of the real
 check of the same commit. GitHub's own view counts a skipped required check as passed,
 so read a skipped aggregate as "not run", not as a pass.
 
-The `check` target runs in five further jobs, which `check` sums up
+The `check` target runs in nine further jobs, which `check` sums up
 (decision D-68). `check (format, banned, rt)` runs the formatter, the
 banned-function and the `SCADA_RT` checks on every file, once, and the
-self-tests of the lint selection and of the split. `check (tidy 1 of 6)` to
-`check (tidy 6 of 6)` each configure the `dev` build, work out the same
+self-tests of the lint selection and of the split. `check (tidy 1 of 8)` to
+`check (tidy 8 of 8)` each configure the `dev` build, work out the same
 selection of translation units (on a pull request only the units it could
 have affected, see "Checking"), and lint their share of it, split by the
 measured cost of each unit, longest first, from `tools/check/tidy_costs.json`
@@ -262,7 +262,7 @@ tolerance catches a regression of a multiple, not of 10 %.
   runner's GCC, fail that check (`tests/model/README.md`).
 - The nine required checks above must be marked as required in the
   protection rule of `main`. The jobs `check (format, banned, rt)`, `check
-  (tidy K of 6)`, the perf shares, the sanitizer shares and the build and
+  (tidy K of 8)`, the perf shares, the sanitizer shares and the build and
   test shares need not be: their aggregate fails when any of them does not
   pass. Since D-284, the required `sanitizers (asan-ubsan)` and `sanitizers
   (tsan)` are replaced by `sanitizers`. Since D-302 the four `build and test`
