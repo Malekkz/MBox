@@ -30,41 +30,43 @@ void check(bool condition) {
     }
 }
 
-std::size_t lcs(std::span<const std::string_view> a,
-                std::span<const std::string_view> b) {
-    std::vector<std::size_t> row(b.size() + 1, 0);
-    for (const std::string_view line : a) {
+std::size_t lcs(std::span<const std::string_view> old_lines,
+                std::span<const std::string_view> new_lines) {
+    std::vector<std::size_t> row(new_lines.size() + 1, 0);
+    for (const std::string_view line : old_lines) {
         std::size_t diagonal = 0;
-        for (std::size_t j = 1; j <= b.size(); ++j) {
-            const std::size_t above = row[j];
-            row[j] =
-                line == b[j - 1] ? diagonal + 1 : std::max(row[j], row[j - 1]);
+        for (std::size_t new_at = 1; new_at <= new_lines.size(); ++new_at) {
+            const std::size_t above = row[new_at];
+            row[new_at] = line == new_lines[new_at - 1]
+                              ? diagonal + 1
+                              : std::max(row[new_at], row[new_at - 1]);
             diagonal = above;
         }
     }
-    return row[b.size()];
+    return row[new_lines.size()];
 }
 
 void check_script(std::span<const Edit> script,
-                  std::span<const std::string_view> a,
-                  std::span<const std::string_view> b) {
-    std::size_t i = 0;
-    std::size_t j = 0;
+                  std::span<const std::string_view> old_lines,
+                  std::span<const std::string_view> new_lines) {
+    std::size_t old_at = 0;
+    std::size_t new_at = 0;
     for (const Edit& edit : script) {
         if (edit.kind == EditKind::KEEP) {
-            check(edit.old_index == i && edit.new_index == j && i < a.size() &&
-                  j < b.size() && a[i] == b[j]);
-            ++i;
-            ++j;
+            check(edit.old_index == old_at && edit.new_index == new_at &&
+                  old_at < old_lines.size() && new_at < new_lines.size() &&
+                  old_lines[old_at] == new_lines[new_at]);
+            ++old_at;
+            ++new_at;
         } else if (edit.kind == EditKind::REMOVE) {
-            check(edit.old_index == i && i < a.size());
-            ++i;
+            check(edit.old_index == old_at && old_at < old_lines.size());
+            ++old_at;
         } else {
-            check(edit.new_index == j && j < b.size());
-            ++j;
+            check(edit.new_index == new_at && new_at < new_lines.size());
+            ++new_at;
         }
     }
-    check(i == a.size() && j == b.size());
+    check(old_at == old_lines.size() && new_at == new_lines.size());
 }
 
 }  // namespace
@@ -90,23 +92,26 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
     const bool text =
         scada::confctl::is_text(old_text) && scada::confctl::is_text(new_text);
     static_cast<void>(scada::confctl::line_ends_only(old_text, new_text));
-    const std::vector<std::string_view> a =
+    const std::vector<std::string_view> old_lines =
         scada::confctl::split_lines(old_text);
-    const std::vector<std::string_view> b =
+    const std::vector<std::string_view> new_lines =
         scada::confctl::split_lines(new_text);
     const std::optional<std::vector<Edit>> script =
-        scada::confctl::diff_lines(a, b, BOUND);
+        scada::confctl::diff_lines(old_lines, new_lines, BOUND);
     if (!script) {
-        if (a.size() <= SMALL && b.size() <= SMALL) {
-            check(a.size() + b.size() - (2 * lcs(a, b)) > BOUND);
+        if (old_lines.size() <= SMALL && new_lines.size() <= SMALL) {
+            check(old_lines.size() + new_lines.size() -
+                      (2 * lcs(old_lines, new_lines)) >
+                  BOUND);
         }
         return 0;
     }
-    check_script(*script, a, b);
+    check_script(*script, old_lines, new_lines);
     const std::size_t changes = scada::confctl::change_count(*script);
     check(changes <= BOUND);
-    if (a.size() <= SMALL && b.size() <= SMALL) {
-        check(changes == a.size() + b.size() - (2 * lcs(a, b)));
+    if (old_lines.size() <= SMALL && new_lines.size() <= SMALL) {
+        check(changes == old_lines.size() + new_lines.size() -
+                             (2 * lcs(old_lines, new_lines)));
     }
     const std::vector<scada::confctl::Hunk> hunks =
         scada::confctl::make_hunks(*script, 3);
@@ -116,7 +121,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
         if (!text) {
             continue;
         }
-        for (const std::string& line : scada::confctl::hunk_lines(hunk, a, b)) {
+        for (const std::string& line :
+             scada::confctl::hunk_lines(hunk, old_lines, new_lines)) {
             for (const char chr : line) {
                 const auto value = static_cast<unsigned char>(chr);
                 constexpr unsigned char SPACE = 0x20;
