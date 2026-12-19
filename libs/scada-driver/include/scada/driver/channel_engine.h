@@ -226,6 +226,26 @@ enum class DeviceEvent : std::uint8_t {
 };
 inline constexpr std::size_t DEVICE_EVENTS = 11;
 
+// The answers of a device that carry a protocol code (`raw` of 2.2), per
+// code, for the record `driver-device-exception` (11.3; DI 0.28, D-306):
+// one slot for each of the codes 01 to 0B, the codes Modbus defines, and
+// slot 0 for every other code, which keeps the latest such code.
+inline constexpr std::size_t EXCEPTION_SLOTS = 12;
+
+// The slot of protocol code `raw`, which is not 0.
+[[nodiscard]] constexpr std::size_t exception_slot(std::uint16_t raw) noexcept {
+    return raw >= 1 && raw < EXCEPTION_SLOTS ? raw : 0;
+}
+
+// The answers of one slot since the worker last took them.
+struct ExceptionCount {
+    std::uint16_t code = 0;  // the slot's code; slot 0: the latest one's
+    std::uint64_t count = 0;
+
+    friend bool operator==(const ExceptionCount&,
+                           const ExceptionCount&) = default;
+};
+
 // An event of the channel's connection, for the log (11.3; D-149).
 enum class ChannelEvent : std::uint8_t {
     LOST = 0,  // the connection is lost: every device CONNECTING (7.3)
@@ -484,6 +504,11 @@ public:
     // The same for the channel's events of `kind` (D-149).
     SCADA_RT bool take_channel_event(ChannelEvent kind,
                                      EventRecord& out) noexcept;
+    // The answers of `device` with a protocol code of exception slot `slot`
+    // since the last take, into `out`, and forgets them; false when there
+    // were none or `device` or `slot` is out of range (DI 0.28, D-306).
+    SCADA_RT bool take_exceptions(std::uint32_t device, std::size_t slot,
+                                  ExceptionCount& out) noexcept;
     // The path of the channel's serial port, whole (up to
     // SERIAL_PATH_MAX_BYTES), for SERIAL_OPENED's record; empty on a stream.
     // Valid while the engine lives.
@@ -702,6 +727,8 @@ private:
         std::uint64_t restarts = 0;
         // Per DeviceEvent: since the worker last took them.
         std::array<EventRecord, DEVICE_EVENTS> events{};
+        // Per exception slot: since the worker last took them (D-306).
+        std::array<ExceptionCount, EXCEPTION_SLOTS> codes{};
         bool logged_demoted = false;   // a DEMOTED event not yet RECOVERED
         bool logged_refusing = false;  // a REFUSING event not yet SERVING
         bool absent_noted = false;     // POINT_ABSENT since the connect

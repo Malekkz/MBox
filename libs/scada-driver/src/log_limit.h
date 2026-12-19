@@ -50,10 +50,15 @@ public:
                         std::uint64_t count = 1) noexcept;
 
     // Takes one summary whose period ended by `now_ns` into `out` and starts
-    // its next period; false when none is due. Call it until false at every
-    // step of the thread, so that a held count is logged when its period
-    // ends. Takes constant time when nothing is due.
-    SCADA_RT bool next_due(std::int64_t now_ns, LogSummary& out) noexcept;
+    // its next period; false when none is due. Of several due, the one whose
+    // period ended first (then the lowest kind and key). Only kinds below
+    // `kinds` are taken: the others stay due, unchanged, for a later call
+    // (a bound of the caller's on some kinds, D-306). Call it until false at
+    // every step of the thread, so that a held count is logged when its
+    // period ends. Takes constant time when nothing is due.
+    SCADA_RT bool next_due(
+        std::int64_t now_ns, LogSummary& out,
+        std::size_t kinds = std::numeric_limits<std::size_t>::max()) noexcept;
 
     // Gives back `count` events of a record or summary that `admit` or a
     // take let through but that could not be logged (a full queue): they

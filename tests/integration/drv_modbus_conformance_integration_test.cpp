@@ -530,6 +530,9 @@ void ModbusConformance::a_full_period_of_server_failures_is_refusing() {
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
     ASSERT_EQ(sim("fault gw 1 exception 4"), "ok");
     EXPECT_TRUE(reaches("sys.dev.d1.state", REFUSING));
+    // 04 has its code's record too, beside REFUSING's (DI 0.28, D-306).
+    EXPECT_TRUE(driver_logs(R"(MESSAGE_ID="driver-device-exception" )"
+                            R"(CHANNEL="c1" DEVICE="d1" CODE="04" COUNT=")"));
     EXPECT_TRUE(eventually(handle("d1.p"), [](const scada_value& value) {
         return value.quality == SCADA_QUALITY_BAD &&
                (value.quality_flags & SCADA_FLAG_COMM_FAIL) == 0;
@@ -559,6 +562,9 @@ void ModbusConformance::another_exception_code_is_invalid_and_counted() {
     EXPECT_TRUE(counts("sys.dev.d1.invalid", 3));
     EXPECT_TRUE(reaches("sys.dev.d1.last_status", 8));
     EXPECT_EQ(as_int(read(handle("sys.dev.d1.state"))), RUNNING);
+    // Its code's record (11.3; DI 0.28, D-306).
+    EXPECT_TRUE(driver_logs(R"(MESSAGE_ID="driver-device-exception" )"
+                            R"(CHANNEL="c1" DEVICE="d1" CODE="08" COUNT=")"));
     EXPECT_TRUE(stops());
 }
 

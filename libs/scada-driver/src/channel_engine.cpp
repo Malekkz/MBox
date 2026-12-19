@@ -1,5 +1,7 @@
 #include "scada/driver/channel_engine.h"
 
+#include "element.h"
+
 #include "scada/common/large_allocator.h"
 #include "scada/common/static_string.h"
 #include "scada/common/status.h"
@@ -1773,6 +1775,14 @@ void ChannelEngine::set_link(ChannelLink link) noexcept {
 
 void ChannelEngine::count_answer(DeviceRun& run,
                                  const DecodeResult& decoded) noexcept {
+    // Every answer with a protocol code, whatever it decoded to, for the
+    // record of its code (11.3; DI 0.28, D-306).
+    if (decoded.raw != 0) {
+        ExceptionCount& slot =
+            detail::element(run.codes, exception_slot(decoded.raw));
+        slot.code = decoded.raw;
+        ++slot.count;
+    }
     switch (decoded.kind) {
         case DecodeResult::Kind::SAMPLES:
         case DecodeResult::Kind::WRITE_OK:
