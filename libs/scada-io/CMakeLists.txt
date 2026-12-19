@@ -1,0 +1,14 @@
+# libscada-io: the I/O HAL of scada-io (driver interface contract 13;
+# configuration schemas contract annex B; #107, D-305). The only place of
+# the code that knows a backend.
+scada_add_library(scada-io
+  SOURCES
+    src/describe.cpp
+    src/io_hal.cpp
+    src/profile.cpp
+  DEPENDS scada::driver scada::conf scada::common)
+
+if(BUILD_TESTING)
+  add_subdirectory(tests)
+  add_subdirectory(fuzz)
+endif()

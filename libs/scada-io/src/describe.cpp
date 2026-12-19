@@ -1,0 +1,810 @@
+#include "describe.h"
+
+#include "scada/common/status.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/node.h"
+#include "scada/conf/expand.h"
+#include "scada/conf/read.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/protocol.h"
+#include "scada/driver/raw_value.h"
+#include "scada/io/binding.h"
+#include "scada/io/io_hal.h"
+#include "scada/io/profile.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::io::detail {
+
+namespace {
+
+using conf::Document;
+using conf::NodeId;
+using conf::NodeKind;
+using driver::CompiledChannel;
+using driver::CompiledDevice;
+using driver::CompiledOutput;
+using driver::CompiledPoint;
+
+constexpr std::int64_t NS_PER_MS = 1'000'000;
+constexpr std::int64_t NS_PER_S = 1'000'000'000;
+// B.2: a line's offset, `debounce` and `filter`.
+constexpr std::int64_t MAX_LINE_OFFSET = 1023;
+constexpr std::int64_t MAX_DEBOUNCE_NS = NS_PER_S;
+constexpr std::int64_t MAX_FILTER_NS = 60 * NS_PER_S;
+// B.3: a profile's `period` and `seed`.
+constexpr std::int64_t MIN_PERIOD_NS = 10 * NS_PER_MS;
+constexpr std::int64_t MAX_PERIOD_NS = 3600 * NS_PER_S;
+constexpr std::int64_t MAX_SEED = 0xFFFF'FFFF;
+constexpr unsigned ANALOG_WIDTH = 64;
+
+// Why this build does not run a channel of `backend` yet (DI 11.3).
+constexpr std::string_view GPIO_NOT_RUN =
+    "the gpio backend is not in this build yet (#107)";
+constexpr std::string_view IIO_NOT_RUN =
+    "the iio backend is not in this build yet (#107)";
+
+// The keys each profile type takes besides `type` (B.3), and which of them
+// it requires.
+struct ProfileKeys {
+    std::string_view type;
+    ProfileType value;
+    std::array<std::string_view, 4> keys;
+    std::array<std::string_view, 2> required;
+};
+
+constexpr std::array<ProfileKeys, 5> PROFILE_KEYS{{
+    {"constant", ProfileType::CONSTANT, {"value", "", "", ""}, {"", ""}},
+    {"ramp", ProfileType::RAMP, {"min", "max", "period", ""}, {"max", "period"}},
+    {"sine",
+     ProfileType::SINE,
+     {"min", "max", "period", "phase"},
+     {"max", "period"}},
+    {"square",
+     ProfileType::SQUARE,
+     {"min", "max", "period", "duty"},
+     {"period", ""}},
+    {"random",
+     ProfileType::RANDOM,
+     {"min", "max", "period", "seed"},
+     {"max", "period"}},
+}};
+
+class Describer {
+public:
+    Describer(const Document& document, const conf::ExpandedTree* tree,
+              driver::ConfigErrors& errors)
+        : document_(&document), tree_(tree), errors_(&errors) {}
+
+    [[nodiscard]] bool ok() const noexcept { return ok_; }
+    [[nodiscard]] const Document& document() const noexcept {
+        return *document_;
+    }
+
+    [[nodiscard]] std::optional<NodeId> child(NodeId map,
+                                              std::string_view key) const {
+        if (document_->kind(map) != NodeKind::MAP) {
+            return std::nullopt;
+        }
+        return document_->find(map, key);
+    }
+
+    [[nodiscard]] std::span<const NodeId> items(NodeId map,
+                                                std::string_view key) const {
+        const std::optional<NodeId> node = child(map, key);
+        if (!node || document_->kind(*node) != NodeKind::SEQUENCE) {
+            return {};
+        }
+        return document_->items(*node);
+    }
+
+    // The text of a scalar node; empty for any other node.
+    [[nodiscard]] std::string scalar(NodeId node) const {
+        return document_->kind(node) == NodeKind::SCALAR
+                   ? std::string(document_->text(node))
+                   : std::string();
+    }
+
+    // The text of the scalar at `key`; none when it is absent.
+    [[nodiscard]] std::optional<std::string> text(NodeId map,
+                                                  std::string_view key) const {
+        const std::optional<NodeId> node = child(map, key);
+        if (!node) {
+            return std::nullopt;
+        }
+        return scalar(*node);
+    }
+
+    [[nodiscard]] std::string name_of(NodeId map) const {
+        return text(map, "name").value_or("");
+    }
+
+    // At the device instance, as validation places it, when the tree is
+    // given; else at the node.
+    void refuse(std::uint16_t code, NodeId node, std::string message) {
+        ok_ = false;
+        errors_->add(place(code, node, std::move(message)));
+    }
+
+    void warn(std::uint16_t code, NodeId node, std::string message) {
+        conf::Diagnostic warning = place(code, node, std::move(message));
+        warning.severity = conf::Severity::WARNING;
+        errors_->add(std::move(warning));
+    }
+
+    void not_allowed(NodeId node, std::string_view key) {
+        refuse(CF_VALUE, node,
+               std::string(key) + ": " + scalar(node) + " is not allowed");
+    }
+
+    void missing(NodeId node, std::string_view key) {
+        refuse(CF_MISSING, node, std::string(key) + " is missing");
+    }
+
+    // A duration at `key` within [0, highest]; 0 when absent.
+    std::int64_t duration(NodeId map, std::string_view key,
+                          std::int64_t highest) {
+        const std::optional<NodeId> node = child(map, key);
+        if (!node) {
+            return 0;
+        }
+        const Result<std::int64_t> read =
+            conf::to_duration_ns(*document_, *node);
+        if (!read.ok() || read.value() < 0 || read.value() > highest) {
+            not_allowed(*node, key);
+            return 0;
+        }
+        return read.value();
+    }
+
+private:
+    [[nodiscard]] conf::Diagnostic place(std::uint16_t code, NodeId node,
+                                         std::string message) const {
+        if (tree_ != nullptr) {
+            return conf::expanded_diagnostic(*tree_, code, node,
+                                             std::move(message));
+        }
+        return conf::Diagnostic{.severity = conf::Severity::ERROR,
+                                .code = code,
+                                .location = document_->location(node),
+                                .message = std::move(message),
+                                .notes = {}};
+    }
+
+    const Document* document_;
+    const conf::ExpandedTree* tree_;
+    driver::ConfigErrors* errors_;
+    bool ok_ = true;
+};
+
+// --- Profiles (B.3) ---------------------------------------------------------
+
+class ProfileReader {
+public:
+    ProfileReader(Describer& describer, NodeId node, std::string point,
+                  std::string_view type)
+        : describer_(&describer),
+          node_(node),
+          point_(std::move(point)),
+          type_(type) {}
+
+    void refuse(NodeId at, const std::string& what) {
+        ok_ = false;
+        describer_->refuse(CF_PROFILE, at,
+                           "point " + point_ + ": profile " +
+                               std::string(type_) + ": " + what);
+    }
+
+    [[nodiscard]] bool ok() const noexcept { return ok_; }
+
+    // A finite number at `key`; `fallback` when absent.
+    double number(std::string_view key, double fallback) {
+        const std::optional<NodeId> at = describer_->child(node_, key);
+        if (!at) {
+            return fallback;
+        }
+        const Result<double> read =
+            conf::to_decimal(describer_->document(), *at);
+        if (!read.ok()) {
+            refuse(*at, std::string(key) + " is not a finite number");
+            return fallback;
+        }
+        return read.value();
+    }
+
+    std::int64_t period() {
+        const std::optional<NodeId> at = describer_->child(node_, "period");
+        if (!at) {
+            return 0;
+        }
+        const Result<std::int64_t> read =
+            conf::to_duration_ns(describer_->document(), *at);
+        if (!read.ok() || read.value() < MIN_PERIOD_NS ||
+            read.value() > MAX_PERIOD_NS) {
+            refuse(*at, "period is not 10ms to 1h");
+            return MIN_PERIOD_NS;
+        }
+        return read.value();
+    }
+
+    std::int64_t phase(std::int64_t period) {
+        const std::optional<NodeId> at = describer_->child(node_, "phase");
+        if (!at) {
+            return 0;
+        }
+        const Result<std::int64_t> read =
+            conf::to_duration_ns(describer_->document(), *at);
+        if (!read.ok() || read.value() < 0 || read.value() > period) {
+            refuse(*at, "phase is not 0ms to the period");
+            return 0;
+        }
+        return read.value();
+    }
+
+    std::uint32_t seed() {
+        const std::optional<NodeId> at = describer_->child(node_, "seed");
+        if (!at) {
+            return 0;
+        }
+        const Result<std::int64_t> read =
+            conf::to_int64(describer_->document(), *at);
+        if (!read.ok() || read.value() < 0 || read.value() > MAX_SEED) {
+            refuse(*at, "seed is not an integer of 0 to 4294967295");
+            return 0;
+        }
+        return static_cast<std::uint32_t>(read.value());
+    }
+
+private:
+    Describer* describer_;
+    NodeId node_;
+    std::string point_;
+    std::string_view type_;
+    bool ok_ = true;
+};
+
+const ProfileKeys* profile_keys(std::string_view type) {
+    for (const ProfileKeys& each : PROFILE_KEYS) {
+        if (each.type == type) {
+            return &each;
+        }
+    }
+    return nullptr;
+}
+
+bool takes(const ProfileKeys& keys, std::string_view key) {
+    for (const std::string_view each : keys.keys) {
+        if (!each.empty() && each == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Each key the type does not take, and each it requires and lacks.
+void check_profile_keys(Describer& describer, ProfileReader& reader,
+                        NodeId node, const ProfileKeys& keys) {
+    const Document& document = describer.document();
+    for (const conf::Entry& entry : document.entries(node)) {
+        const std::string_view name = document.text(entry.key);
+        if (name != "type" && name != "replace" && !takes(keys, name)) {
+            reader.refuse(entry.key, std::string(name) + " is not a key of it");
+        }
+    }
+    for (const std::string_view required : keys.required) {
+        if (!required.empty() && !describer.child(node, required)) {
+            reader.refuse(node, std::string(required) + " is missing");
+        }
+    }
+}
+
+// The rules a digital line adds (B.3).
+void check_digital(ProfileReader& reader, NodeId node, const Profile& profile) {
+    if (profile.type == ProfileType::CONSTANT) {
+        if (profile.value != 0 && profile.value != 1) {
+            reader.refuse(node, "a digital line takes value 0 or 1");
+        }
+        return;
+    }
+    if (profile.type == ProfileType::SQUARE) {
+        if (profile.min != 0 || profile.max != 1) {
+            reader.refuse(node, "a digital line takes min 0 and max 1");
+        }
+        return;
+    }
+    reader.refuse(node, "a digital line takes only constant and square");
+}
+
+// The profile of an input point at `node` (B.3); none, refused with CF-665,
+// when B.3 does not allow it.
+std::optional<Profile> compile_profile(Describer& describer, NodeId node,
+                                       const std::string& point,
+                                       bool digital) {
+    const std::optional<std::string> type_text = describer.text(node, "type");
+    const std::string type = type_text.value_or("");
+    ProfileReader reader(describer, node, point, type);
+    if (describer.document().kind(node) != NodeKind::MAP) {
+        reader.refuse(node, "is not a map");
+        return std::nullopt;
+    }
+    const ProfileKeys* keys = profile_keys(type);
+    if (keys == nullptr) {
+        reader.refuse(node, type_text ? "type is not one of B.3"
+                                      : "type is missing");
+        return std::nullopt;
+    }
+    check_profile_keys(describer, reader, node, *keys);
+    const bool square = keys->value == ProfileType::SQUARE;
+    Profile profile{.type = keys->value};
+    profile.value = reader.number("value", 0);
+    profile.min = reader.number("min", 0);
+    profile.max = reader.number("max", square ? 1 : 0);
+    profile.duty = reader.number("duty", 0.5);
+    profile.period_ns = reader.period();
+    profile.phase_ns = reader.phase(profile.period_ns);
+    profile.seed = reader.seed();
+    if (keys->value != ProfileType::CONSTANT && reader.ok() &&
+        !(profile.min < profile.max)) {
+        reader.refuse(node, "min is not below max");
+    }
+    if (square && !(profile.duty > 0 && profile.duty < 1)) {
+        reader.refuse(node, "duty is not above 0 and below 1");
+    }
+    if (digital) {
+        check_digital(reader, node, profile);
+    }
+    if (!reader.ok()) {
+        return std::nullopt;
+    }
+    return profile;
+}
+
+// --- Channels and points (B.1, B.2) -----------------------------------------
+
+std::optional<Backend> backend_of(std::string_view text) {
+    if (text == "simulator") {
+        return Backend::SIMULATOR;
+    }
+    if (text == "gpio") {
+        return Backend::GPIO;
+    }
+    if (text == "iio") {
+        return Backend::IIO;
+    }
+    return std::nullopt;
+}
+
+// A text key that one backend needs and the others refuse (B.1).
+std::string backend_text(Describer& describer, NodeId map,
+                         std::string_view key, bool needed) {
+    const std::optional<NodeId> node = describer.child(map, key);
+    if (needed && (!node || describer.scalar(*node).empty())) {
+        if (node) {
+            describer.not_allowed(*node, key);
+        } else {
+            describer.missing(map, key);
+        }
+        return {};
+    }
+    if (!needed && node) {
+        describer.not_allowed(*node, key);
+        return {};
+    }
+    return node ? describer.scalar(*node) : std::string();
+}
+
+Scan scan_of(Describer& describer, NodeId map, const std::string& name) {
+    const std::optional<NodeId> node = describer.child(map, "scan");
+    if (!node) {
+        return Scan::AUTO;
+    }
+    const std::string text = describer.scalar(*node);
+    if (text == "every_cycle") {
+        describer.warn(CW_EVERY_CYCLE, *node,
+                       "channel " + name +
+                           ": every_cycle is only for a controller whose "
+                           "calls do not sleep");
+        return Scan::EVERY_CYCLE;
+    }
+    if (text == "helper") {
+        return Scan::HELPER;
+    }
+    if (text != "auto") {
+        describer.not_allowed(*node, "scan");
+    }
+    return Scan::AUTO;
+}
+
+// The channel keys of `item` (B.1) into `channel`.
+void describe_channel(Describer& describer, NodeId item,
+                      CompiledChannel& channel) {
+    const std::optional<NodeId> map = describer.child(item, "channel");
+    if (!map) {
+        describer.missing(item, "channel");
+        return;
+    }
+    auto binding = std::make_unique<ChannelBinding>();
+    const std::optional<NodeId> backend_node = describer.child(*map, "backend");
+    const std::optional<Backend> backend =
+        backend_node ? backend_of(describer.scalar(*backend_node))
+                     : std::nullopt;
+    if (!backend) {
+        if (backend_node) {
+            describer.not_allowed(*backend_node, "backend");
+        } else {
+            describer.missing(*map, "backend");
+        }
+        return;
+    }
+    binding->backend = *backend;
+    binding->chip =
+        backend_text(describer, *map, "chip", *backend == Backend::GPIO);
+    binding->device =
+        backend_text(describer, *map, "device", *backend == Backend::IIO);
+    binding->scan = scan_of(describer, *map, channel.name);
+    if (*backend == Backend::SIMULATOR) {
+        describer.warn(CW_SIMULATED, backend_node.value_or(*map),
+                       "channel " + channel.name +
+                           ": simulated: inputs are not read from and "
+                           "outputs are not written to hardware");
+    } else if (channel.enabled && channel.not_run.empty()) {
+        channel.not_run = std::string(*backend == Backend::GPIO ? GPIO_NOT_RUN
+                                                                : IIO_NOT_RUN);
+    }
+    channel.protocol = std::move(binding);
+}
+
+// `line` (B.2): an offset of 0 to 1,023 or a name.
+void read_line(Describer& describer, NodeId node, PointBinding& point) {
+    const Result<std::int64_t> offset =
+        conf::to_int64(describer.document(), node);
+    if (offset.ok()) {
+        if (offset.value() < 0 || offset.value() > MAX_LINE_OFFSET) {
+            describer.not_allowed(node, "line");
+            return;
+        }
+        point.line_offset = static_cast<std::uint32_t>(offset.value());
+        return;
+    }
+    point.line_name = describer.scalar(node);
+    if (point.line_name.empty()) {
+        describer.not_allowed(node, "line");
+    }
+}
+
+// The keys of a digital line (B.2).
+void read_digital(Describer& describer, NodeId address, PointBinding& point) {
+    const std::optional<std::string> direction =
+        describer.text(address, "direction");
+    if (!direction) {
+        describer.missing(address, "direction");
+    } else if (*direction == "output") {
+        point.direction = Direction::OUTPUT;
+    } else if (*direction != "input") {
+        describer.not_allowed(*describer.child(address, "direction"),
+                              "direction");
+    }
+    if (const std::optional<NodeId> node =
+            describer.child(address, "active_low")) {
+        const Result<bool> read = conf::to_bool(describer.document(), *node);
+        if (read.ok()) {
+            point.active_low = read.value();
+        } else {
+            describer.not_allowed(*node, "active_low");
+        }
+    }
+    if (const std::optional<std::string> bias = describer.text(address, "bias")) {
+        if (*bias == "pull_up") {
+            point.bias = Bias::PULL_UP;
+        } else if (*bias == "pull_down") {
+            point.bias = Bias::PULL_DOWN;
+        } else if (*bias != "none") {
+            describer.not_allowed(*describer.child(address, "bias"), "bias");
+        }
+    }
+    point.debounce_ns = describer.duration(address, "debounce", MAX_DEBOUNCE_NS);
+    for (const std::string_view key : {"filter", "clamp"}) {
+        if (const std::optional<NodeId> node = describer.child(address, key)) {
+            describer.not_allowed(*node, key);  // an analog input's keys
+        }
+    }
+}
+
+// `clamp: [min, max]` of an analog input (B.2).
+void read_clamp(Describer& describer, NodeId address, PointBinding& point) {
+    const std::optional<NodeId> node = describer.child(address, "clamp");
+    if (!node) {
+        return;
+    }
+    const Document& document = describer.document();
+    if (document.kind(*node) != NodeKind::SEQUENCE ||
+        document.items(*node).size() != 2) {
+        describer.not_allowed(*node, "clamp");
+        return;
+    }
+    const Result<double> low = conf::to_decimal(document, document.items(*node)[0]);
+    const Result<double> high =
+        conf::to_decimal(document, document.items(*node)[1]);
+    if (!low.ok() || !high.ok() || low.value() > high.value()) {
+        describer.not_allowed(*node, "clamp");
+        return;
+    }
+    point.clamp_min = low.value();
+    point.clamp_max = high.value();
+}
+
+// The keys of an analog input (B.2).
+void read_analog(Describer& describer, NodeId address, PointBinding& point) {
+    point.digital = false;
+    if (const std::optional<NodeId> node =
+            describer.child(address, "direction")) {
+        if (describer.scalar(*node) != "input") {
+            describer.not_allowed(*node, "direction");
+        }
+    }
+    for (const std::string_view key : {"active_low", "bias", "debounce"}) {
+        if (const std::optional<NodeId> node = describer.child(address, key)) {
+            describer.not_allowed(*node, key);  // a digital line's keys
+        }
+    }
+    point.filter_ns = describer.duration(address, "filter", MAX_FILTER_NS);
+    read_clamp(describer, address, point);
+}
+
+// Which of `line` and `channel` the backend takes, and the point's kind.
+bool read_place(Describer& describer, NodeId address, Backend backend,
+                PointBinding& point) {
+    const std::optional<NodeId> line = describer.child(address, "line");
+    const std::optional<NodeId> channel = describer.child(address, "channel");
+    const bool takes_line = backend != Backend::IIO;
+    const bool takes_channel = backend != Backend::GPIO;
+    if (line && channel) {
+        describer.not_allowed(*channel, "channel");  // one or the other
+        return false;
+    }
+    if (line && !takes_line) {
+        describer.not_allowed(*line, "line");
+        return false;
+    }
+    if (channel && !takes_channel) {
+        describer.not_allowed(*channel, "channel");
+        return false;
+    }
+    if (!line && !channel) {
+        describer.missing(address, takes_line ? "line" : "channel");
+        return false;
+    }
+    if (line) {
+        read_line(describer, *line, point);
+        read_digital(describer, address, point);
+        return true;
+    }
+    point.analog_channel = describer.scalar(*channel);
+    if (point.analog_channel.empty()) {
+        describer.not_allowed(*channel, "channel");
+    }
+    read_analog(describer, address, point);
+    return true;
+}
+
+// One point's address (B.2, B.3).
+void describe_point(Describer& describer, NodeId node, Backend backend,
+                    CompiledPoint& out) {
+    const std::optional<NodeId> address = describer.child(node, "address");
+    if (!address) {
+        describer.missing(node, "address");
+        return;
+    }
+    auto binding = std::make_unique<PointBinding>();
+    if (!read_place(describer, *address, backend, *binding)) {
+        return;
+    }
+    if (const std::optional<NodeId> at_start =
+            describer.child(*address, "at_start");
+        at_start && binding->direction != Direction::OUTPUT) {
+        describer.not_allowed(*at_start, "at_start");  // an output's key
+    }
+    if (const std::optional<NodeId> profile =
+            describer.child(*address, "profile")) {
+        if (backend != Backend::SIMULATOR) {
+            describer.refuse(CF_PROFILE, *profile,
+                             "point " + out.name +
+                                 ": profile: only a simulator channel takes "
+                                 "one");
+        } else if (binding->direction == Direction::OUTPUT) {
+            describer.refuse(CF_PROFILE, *profile,
+                             "point " + out.name +
+                                 ": profile: an output takes none");
+        } else if (std::optional<Profile> made = compile_profile(
+                       describer, *profile, out.name, binding->digital)) {
+            binding->profile = *made;
+        }
+    }
+    if (binding->digital) {
+        out.rules.raw_kind = driver::RawKind::BOOL;
+        out.rules.raw_width = 1;
+    } else {
+        out.rules.raw_kind = driver::RawKind::FLOAT;
+        out.rules.raw_width = ANALOG_WIDTH;
+    }
+    out.protocol = std::move(binding);
+}
+
+// --- Outputs (B.2, CF-663) and lines (CF-662) -------------------------------
+
+// An output's lists, the ones its kind needs (DI 8.3, D-180): one write of
+// its target line, the order's value for a setpoint, high for `on` and low
+// for `off`; no `off` for an on-only output (a pulse, a trigger, or
+// `on_only`; CF-707), which the framework read before this compile.
+void lists_of(CompiledOutput& output) {
+    const auto one = [&output](driver::WriteStep::Carries carries,
+                               std::uint64_t pattern) {
+        driver::WriteList list;
+        list.steps[0] = driver::WriteStep{
+            .first = output.point, .carries = carries, .pattern = pattern,
+            .width = 1};
+        list.size = 1;
+        return list;
+    };
+    if (output.kind == driver::OutputKind::SETPOINT) {
+        output.value = one(driver::WriteStep::Carries::VALUE, 0);
+        return;
+    }
+    output.on = one(driver::WriteStep::Carries::FIXED, 1);
+    if (!output.on_only) {
+        output.off = one(driver::WriteStep::Carries::FIXED, 0);
+    }
+}
+
+// Each output's `at_start` and lists; then CF-663 for each output line that
+// no output targets.
+void describe_outputs(Describer& describer,
+                      std::span<const NodeId> point_nodes,
+                      CompiledDevice& device) {
+    std::vector<bool> targeted(device.points.size(), false);
+    for (CompiledOutput& output : device.outputs) {
+        if (output.point >= device.points.size() ||
+            output.point >= point_nodes.size()) {
+            continue;
+        }
+        targeted[output.point] = true;
+        const NodeId node = point_nodes[output.point];
+        const PointBinding* line = point_binding(device.points[output.point]);
+        if (line == nullptr) {
+            continue;  // refused already
+        }
+        if (!line->digital || line->direction != Direction::OUTPUT) {
+            describer.refuse(CF_VALUE, node,
+                             "point " + device.points[output.point].name +
+                                 " is the target of output " + output.name +
+                                 " and is not an output line");
+            continue;
+        }
+        const std::optional<NodeId> address = describer.child(node, "address");
+        const std::optional<std::string> at_start =
+            address ? describer.text(*address, "at_start") : std::nullopt;
+        if (at_start == "hold") {
+            output.fail_safe.at_start = driver::AtStart::HOLD;
+        } else if (at_start == "safe") {
+            output.fail_safe.at_start = driver::AtStart::SAFE;
+        } else if (at_start) {
+            describer.not_allowed(*describer.child(*address, "at_start"),
+                                  "at_start");
+        }
+        // No at_start: the framework refuses the output at its place
+        // (CF-642, DI 13.5).
+        lists_of(output);
+    }
+    for (std::size_t index = 0;
+         index < device.points.size() && index < point_nodes.size(); ++index) {
+        const PointBinding* line = point_binding(device.points[index]);
+        if (line != nullptr && line->direction == Direction::OUTPUT &&
+            !targeted[index]) {
+            const std::string where =
+                line->line_name.empty() ? std::to_string(line->line_offset)
+                                        : line->line_name;
+            describer.refuse(CF_UNTARGETED_OUTPUT, point_nodes[index],
+                             "point " + device.points[index].name + ": line " +
+                                 where +
+                                 " is an output line that no output targets");
+        }
+    }
+}
+
+// The lines in use, by the place that names them: a simulator channel's
+// own, a gpio chip's, an iio device's (CF-662).
+class LineUse {
+public:
+    void claim(Describer& describer, const ChannelBinding& channel,
+               std::size_t channel_index, NodeId node, const CompiledPoint& point) {
+        const PointBinding* binding = point_binding(point);
+        if (binding == nullptr) {
+            return;
+        }
+        std::string line;
+        if (!binding->digital) {
+            line = binding->analog_channel;
+        } else if (!binding->line_name.empty()) {
+            line = binding->line_name;
+        } else {
+            line = std::to_string(binding->line_offset);
+        }
+        std::string key;
+        switch (channel.backend) {
+            case Backend::SIMULATOR:
+                key = "s/" + std::to_string(channel_index);
+                break;
+            case Backend::GPIO:
+                key = "g/" + channel.chip;
+                break;
+            case Backend::IIO:
+                key = "i/" + channel.device;
+                break;
+        }
+        // A name and an offset are kept apart: which name an offset has is
+        // the chip's, known only at run time.
+        key += (binding->digital && binding->line_name.empty()) ? "/o/" : "/n/";
+        key += line;
+        const auto [at, fresh] = used_.emplace(std::move(key), point.name);
+        if (!fresh) {
+            describer.refuse(CF_SHARED_LINE, node,
+                             "points " + at->second + " and " + point.name +
+                                 " use line " + line);
+        }
+    }
+
+private:
+    std::map<std::string, std::string> used_;
+};
+
+}  // namespace
+
+Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
+                driver::ConfigErrors& errors) {
+    Describer describer(*config.document, config.tree, errors);
+    LineUse lines;
+    std::size_t channel_index = 0;
+    for (const NodeId item : describer.items(config.root, "channels")) {
+        if (channel_index >= out.channels.size()) {
+            break;  // the framework compiled each channel of the file
+        }
+        CompiledChannel& channel = out.channels[channel_index];
+        describe_channel(describer, item, channel);
+        const ChannelBinding* binding = channel_binding(channel);
+        std::size_t device_index = 0;
+        for (const NodeId device_node : describer.items(item, "devices")) {
+            if (binding == nullptr || device_index >= channel.devices.size()) {
+                break;
+            }
+            CompiledDevice& device = channel.devices[device_index++];
+            const std::span<const NodeId> points =
+                describer.items(device_node, "points");
+            for (std::size_t index = 0;
+                 index < points.size() && index < device.points.size();
+                 ++index) {
+                describe_point(describer, points[index], binding->backend,
+                               device.points[index]);
+                lines.claim(describer, *binding, channel_index, points[index],
+                            device.points[index]);
+            }
+            describe_outputs(describer, points, device);
+        }
+        ++channel_index;
+    }
+    if (!describer.ok()) {
+        return {StatusCode::INVALID_ARGUMENT, "an io key is refused"};
+    }
+    return {};
+}
+
+}  // namespace scada::io::detail
