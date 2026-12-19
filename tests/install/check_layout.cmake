@@ -384,6 +384,17 @@ foreach(dir IN ITEMS "${BINDIR}" "${LIBEXECDIR}" "${UNITDIR}")
   endforeach()
 endforeach()
 
+# The simulator state is test infrastructure (driver interface contract 14,
+# D-307, D-309): no installed unit or drop-in names SCADA_IO_SIM_STATE, so
+# no installed scada-io or scada-io-safe ever maps it.
+file(GLOB_RECURSE unit_files RELATIVE "${STAGE}" "${STAGE}/${UNITDIR}/*")
+foreach(path IN LISTS unit_files)
+  file(STRINGS "${STAGE}/${path}" naming REGEX "SCADA_IO_SIM_STATE")
+  if(naming)
+    message(SEND_ERROR "${path} names SCADA_IO_SIM_STATE (D-309)")
+  endif()
+endforeach()
+
 # scada-tagd's unit passes the version store, never a tag-set path
 # (configuration schemas 13.5, D-227).
 if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service")

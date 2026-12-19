@@ -68,6 +68,9 @@ set(rejected_cases
   "io-libexec-program|${SCADA_INSTALL_LIBEXECDIR}/scada-io-safe|CREATE|#!/bin/sh"
   "io-unit|${unitdir}/scada-io.service|CREATE|[Service]"
   "io-dropin|${unitdir}/scada-io.service.d/override.conf|CREATE|[Service]"
+  # No installed unit or drop-in names the simulator state (D-309).
+  "sim-state-in-unit|${unitdir}/scada-tagd.service|APPEND|Environment=SCADA_IO_SIM_STATE=/tmp/state"
+  "sim-state-in-dropin|${unitdir}/scada-drv-.service.d/environment.conf|APPEND|Environment=SCADA_IO_SIM_STATE=/tmp/state"
   "limits-json-missing|usr/share/scada/unit-limits.json|REMOVE|1"
   "limits-json-unlisted|usr/share/scada/unit-limits.json|DELETE|\"scada-drv-modbus\""
   "limits-unit-memlock|${unitdir}/scada-drv-modbus.service|APPEND|LimitMEMLOCK=65536"
