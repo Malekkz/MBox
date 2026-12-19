@@ -522,6 +522,96 @@ TEST_F(Logged, StaleFramesAreLimitedPerDevice) {
                   "CHANNEL=line1|DEVICE=d1|COUNT=1"}));
 }
 
+// `driver-device-exception` of DEVICE, CODE and COUNT on line1 (DI 0.28).
+std::string exception_line(std::string_view device, std::string_view code,
+                           std::uint64_t count) {
+    return "exception answered|MESSAGE_ID=driver-device-exception|"
+           "CHANNEL=line1|DEVICE=" +
+           std::string(device) + "|CODE=" + std::string(code) +
+           "|COUNT=" + std::to_string(count);
+}
+
+TEST_F(Logged, AnExceptionAnswerIsLoggedWithItsCodeAtOnce) {
+    // DI 11.3 (0.28, D-306): the first answers of a code go at once, with
+    // the code in two upper-case hex digits and the answers taken together.
+    constexpr std::uint16_t SERVER_FAILURE = 0x04;
+    constexpr std::uint16_t NO_PATH = 0x0A;
+    constexpr std::uint64_t THRICE = 3;
+    ASSERT_TRUE(start());
+    log().add_exceptions(0, {.code = SERVER_FAILURE, .count = THRICE}, 0, WALL);
+    log().add_exceptions(1, {.code = NO_PATH, .count = 1}, 0, WALL);
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{exception_line("d1", "04", THRICE),
+                                        exception_line("d2", "0A", 1)}));
+}
+
+TEST_F(Logged, ExceptionsAreLimitedPerDeviceAndCode) {
+    // The limit of 11.3 per device and code (D-306): d1's second 04 in the
+    // period is held for the summary at its end, which names the code too;
+    // d1's 06 and d2's 04, another key each, go at once.
+    constexpr std::uint16_t SERVER_FAILURE = 0x04;
+    constexpr std::uint16_t BUSY = 0x06;
+    ASSERT_TRUE(start());
+    log().add_exceptions(0, {.code = SERVER_FAILURE, .count = 1}, 0, WALL);
+    log().add_exceptions(0, {.code = SERVER_FAILURE, .count = 2}, 1, WALL);
+    log().add_exceptions(0, {.code = BUSY, .count = 1}, 2, WALL);
+    log().add_exceptions(1, {.code = SERVER_FAILURE, .count = 1}, 3, WALL);
+    log().due(PERIOD - 1, WALL);
+    EXPECT_EQ(lines().size(), 3U);
+    log().due(PERIOD, WALL);
+    EXPECT_EQ(
+        lines(),
+        (std::vector<std::string>{
+            exception_line("d1", "04", 1), exception_line("d1", "06", 1),
+            exception_line("d2", "04", 1), exception_line("d1", "04", 2)}));
+}
+
+TEST_F(Logged, CodesOutsideOneToElevenShareALimitNamingTheLatest) {
+    // A code outside 01 to 0B has the device's one shared limit (D-306):
+    // its record names it, and the summary the latest such code; a code
+    // above FF has four digits.
+    constexpr std::uint16_t FIRST = 0x80;
+    constexpr std::uint16_t LATEST = 0x1234;
+    constexpr std::uint16_t LISTED = 0x0B;
+    ASSERT_TRUE(start());
+    log().add_exceptions(0, {.code = FIRST, .count = 1}, 0, WALL);
+    log().add_exceptions(0, {.code = LATEST, .count = 1}, 1, WALL);
+    log().add_exceptions(0, {.code = LISTED, .count = 1}, 2, WALL);
+    log().due(PERIOD, WALL);
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{exception_line("d1", "80", 1),
+                                        exception_line("d1", "0B", 1),
+                                        exception_line("d1", "1234", 1)}));
+}
+
+TEST_F(Logged, TheExceptionRecordFitsTheFieldLimit) {
+    // D-15: MESSAGE_ID, CHANNEL, DEVICE, CODE and COUNT, five of
+    // LOG_MAX_FIELDS, the record and its summary alike, nothing dropped.
+    constexpr std::uint16_t CODE = 0xFFFF;
+    ASSERT_TRUE(start());
+    log().add_exceptions(0, {.code = CODE, .count = 1}, 0, WALL);
+    log().add_exceptions(0, {.code = CODE, .count = 1}, 1, WALL);
+    log().due(PERIOD, WALL);
+    const std::vector<std::string> got = lines();
+    ASSERT_EQ(got.size(), 2U);
+    for (const std::string& line : got) {
+        EXPECT_LE(
+            static_cast<std::size_t>(std::count(line.begin(), line.end(), '|')),
+            LOG_MAX_FIELDS)
+            << line;
+        EXPECT_EQ(line, exception_line("d1", "FFFF", 1));
+    }
+}
+
+TEST(EventLog, EachCodeHasItsExceptionSlot) {
+    // Codes 01 to 0B each their own; every other code, slot 0 (D-306).
+    EXPECT_EQ(exception_slot(0x01), 1U);
+    EXPECT_EQ(exception_slot(0x04), 4U);
+    EXPECT_EQ(exception_slot(0x0B), 11U);
+    EXPECT_EQ(exception_slot(0x0C), 0U);
+    EXPECT_EQ(exception_slot(0xFF), 0U);
+}
+
 TEST_F(Logged, TheChannelRecordsOfTheConnection) {
     ASSERT_TRUE(start());
     EventRecord lost;

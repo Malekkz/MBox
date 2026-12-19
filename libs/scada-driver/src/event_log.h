@@ -24,6 +24,7 @@
 #include <functional>
 #include <memory>
 #include <string_view>
+#include <vector>
 
 namespace scada::driver::detail {
 
@@ -62,6 +63,15 @@ public:
                               std::int64_t now_ns, std::int64_t wall_ns,
                               std::string_view port = {}) noexcept;
 
+    // The answers of `device` with a protocol code (`counted`, taken from the
+    // engine), limited per device and exception slot: the record
+    // `driver-device-exception` at once, or held for the slot's summary
+    // (11.3; DI 0.28, D-306).
+    SCADA_RT void add_exceptions(std::size_t device,
+                                 const ExceptionCount& counted,
+                                 std::int64_t now_ns,
+                                 std::int64_t wall_ns) noexcept;
+
     // Logs the summaries whose period ended by `now_ns`, as many as the
     // queue has room for; the rest stay due for the next call.
     SCADA_RT void due(std::int64_t now_ns, std::int64_t wall_ns) noexcept;
@@ -97,6 +107,12 @@ private:
                                    const EventRecord& events, bool details,
                                    std::int64_t wall_ns) noexcept;
 
+    // `driver-device-exception` (DI 0.28) of `device`: `count` answers of
+    // exception slot `slot`.
+    SCADA_RT bool push_exceptions(std::size_t device, std::size_t slot,
+                                  std::uint64_t count,
+                                  std::int64_t wall_ns) noexcept;
+
     // `driver-serial-rs485` (DI 0.27): the RS-485 settings of `events`,
     // the port of the latest open, and their COUNT of opens.
     SCADA_RT bool push_serial_rs485(const EventRecord& events,
@@ -113,6 +129,9 @@ private:
     // longer one is named in the message too (D-15, D-207 S1).
     std::array<char, SERIAL_PATH_MAX_BYTES> port_{};
     std::size_t port_length_ = 0;
+    // Per device, the latest code of exception slot 0 (a code outside 01
+    // to 0B), which its record and summary name (D-306). Fixed size.
+    std::vector<std::uint16_t> other_codes_;
 };
 
 // A worker's stop (PR 182 M2): flushes `log` while its queue has room,

@@ -25,6 +25,10 @@ namespace scada::driver::detail {
 
 namespace {
 
+// The limit's first kind of exception slot: after the devices' and the
+// channel's kinds (D-306).
+constexpr std::size_t EXCEPTION_KINDS = DEVICE_EVENTS + CHANNEL_EVENTS;
+
 // Decimal digits of the largest 64-bit unsigned value.
 constexpr std::size_t DIGITS = 20;
 
@@ -135,9 +139,28 @@ EventLog::EventLog(const CompiledChannel& channel,
     : channel_(&channel),
       queue_(std::move(queue)),
       // The channel's kinds after the devices', keyed on the limit's slot
-      // of no key.
-      limit_(DEVICE_EVENTS + CHANNEL_EVENTS, channel.devices.size(),
-             period_ns) {}
+      // of no key; then one kind per exception slot, keyed on the device
+      // (D-306).
+      limit_(EXCEPTION_KINDS + EXCEPTION_SLOTS, channel.devices.size(),
+             period_ns),
+      other_codes_(channel.devices.size(), 0) {}
+
+void EventLog::add_exceptions(std::size_t device, const ExceptionCount& counted,
+                              std::int64_t now_ns,
+                              std::int64_t wall_ns) noexcept {
+    if (counted.count == 0 || device >= other_codes_.size()) {
+        return;
+    }
+    const std::size_t slot = exception_slot(counted.code);
+    if (slot == 0) {
+        other_codes_[device] = counted.code;  // what its records name
+    }
+    const std::size_t which = EXCEPTION_KINDS + slot;
+    if (limit_.admit(which, device, now_ns, counted.count) &&
+        !push_exceptions(device, slot, counted.count, wall_ns)) {
+        limit_.give_back(which, device, counted.count);
+    }
+}
 
 void EventLog::add(std::size_t device, DeviceEvent kind,
                    const EventRecord& events, std::int64_t now_ns,
@@ -223,6 +246,10 @@ bool EventLog::push(std::size_t kind, std::size_t key,
                     std::int64_t wall_ns) noexcept {
     if (!queue_) {
         return true;  // nothing to log into: nothing to give back
+    }
+    if (kind >= EXCEPTION_KINDS) {
+        return push_exceptions(key, kind - EXCEPTION_KINDS, events.count,
+                               wall_ns);
     }
     if (kind >= DEVICE_EVENTS) {
         return push_channel(static_cast<ChannelEvent>(kind - DEVICE_EVENTS),
@@ -447,6 +474,53 @@ std::string_view rs485_errno_name(int error) noexcept {
         }
     }
     return {};
+}
+
+namespace {
+
+// The CODE of `driver-device-exception`: two upper-case hex digits, as
+// annex A writes a code, or four for a code above FF (D-306).
+class CodeText {
+public:
+    explicit CodeText(std::uint16_t code) noexcept {
+        constexpr std::string_view HEX = "0123456789ABCDEF";
+        constexpr std::uint16_t ONE_BYTE = 0xFF;
+        constexpr std::size_t BITS = 4;
+        constexpr unsigned NIBBLE = 0xF;
+        length_ = code > ONE_BYTE ? buffer_.size() : 2;
+        for (std::size_t at = 0; at < length_; ++at) {
+            const std::size_t shift = BITS * (length_ - 1 - at);
+            buffer_.at(at) = HEX.at((code >> shift) & NIBBLE);
+        }
+    }
+    [[nodiscard]] std::string_view view() const noexcept {
+        return {buffer_.data(), length_};
+    }
+
+private:
+    std::array<char, 4> buffer_{};
+    std::size_t length_ = 0;
+};
+
+}  // namespace
+
+bool EventLog::push_exceptions(std::size_t device, std::size_t slot,
+                               std::uint64_t count,
+                               std::int64_t wall_ns) noexcept {
+    if (!queue_ || device >= channel_->devices.size() ||
+        slot >= EXCEPTION_SLOTS) {
+        return true;  // nothing to log into or to name
+    }
+    const auto code =
+        slot == 0 ? other_codes_[device] : static_cast<std::uint16_t>(slot);
+    const CodeText text(code);
+    const Number counted(count);
+    return queue_->push(LogLevel::WARNING, wall_ns, "exception answered",
+                        {{"MESSAGE_ID", "driver-device-exception"},
+                         {"CHANNEL", channel_->name},
+                         {"DEVICE", channel_->devices[device].name},
+                         {"CODE", text.view()},
+                         {"COUNT", counted.view()}});
 }
 
 bool EventLog::push_serial_rs485(const EventRecord& events,

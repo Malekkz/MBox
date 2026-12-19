@@ -599,6 +599,12 @@ void Worker::hand_events(ChannelEngine& engine) noexcept {
                 events_->add(device, which, record, now, wall);
             }
         }
+        ExceptionCount counted;
+        for (std::size_t slot = 0; slot < EXCEPTION_SLOTS; ++slot) {
+            if (engine.take_exceptions(device, slot, counted)) {
+                events_->add_exceptions(device, counted, now, wall);
+            }
+        }
     }
     for (std::size_t kind = 0; kind < CHANNEL_EVENTS; ++kind) {
         const auto which = static_cast<ChannelEvent>(kind);
