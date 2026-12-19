@@ -8786,15 +8786,19 @@ Decision:
 - **The HAL boundary.** The backends (`simulator`, `gpio`, `iio`) and the shared compile of the annex B keys live in a new library, `libscada-io`. `libscada-driver` sees only `scada::driver::Hal`; the framework includes no backend header. Code specific to an architecture, if any is ever needed, lives only in `libscada-io` (`CLAUDE.md`); none is planned, since the GPIO character device and IIO's attributes are the same on x86-64 and ARM64. On the scan thread only the `SCADA_RT` calls run (`read_inputs`, `write_outputs`, `set_safe_state`), with the system calls of DI 13.3 only.
 - **One driver framework.** `Driver::Impl`'s channel runner becomes pluggable (slice 107-c0, a refactor with no change of behaviour): the per-channel workers of a protocol driver, or the scan worker with the channel opener (and later the helpers) of `scada-io`. The attach, owner checks, logger, signals, readiness, heartbeat, watchdog notification, command thread, reload and generation change are shared. `scada-io`'s `main` calls `Driver::run` with a HAL. A piece that turns out not to be shareable is listed, with its reason, in the slice that copies it.
 - **The install gate.** No `scada-io` runs installed before its stop step is installed with it, so that no local output is commandable (R-22 lifted for local outputs, D-274) without the stop step and the orderly stop together; there is no runtime flag. `services/scada-io` and `services/scada-io-safe` have no `install()` rule until slice 107-e2, and from slice 107-b the layout check asserts that `scada-io`, `scada-io-safe` and `scada-io.service` are absent from the staged tree. 107-e2 adds all three and turns the assertion into their checks.
-- **The stop order**, on every exit, and from the step it reached on a failed start:
-  1. the command thread stops taking requests and is joined;
-  2. the orderly stop's `on_shutdown` writes run through the scan, and through the helpers for their channels (D-254);
-  3. the scan thread is joined;
-  4. the helpers are joined;
-  5. the channels are closed (`ChannelOpener::close_all`), which must follow the scan's join (`channel_opener.h`);
-  6. the HAL is destroyed;
-  7. the tag context is detached last.
-  Each step is tested under the address and thread sanitizers in the slices that add it (107-c1, 107-c2b, 107-f).
+- **Two stop orders** (the C++ review of PR 468 and the lead's ruling, 2026-12-19).
+  - **A process stop** (a stop signal, a failed start from the step it reached, a stall's exit path where the process still runs) follows D-254, which merged with person review:
+    1. the command thread stops taking requests and is joined (D-254, C): no order is admitted any more, and the write budgets are served by the main thread from here (`LocalStop::set_budget_server`);
+    2. the orderly stop's `on_shutdown` writes run through the scan, and through the helpers for their channels; an order reaching the scan after `begin` is ended ABORTED `NOT_STARTED` in the scan cycle (D-254, A-2);
+    3. the scan thread is joined;
+    4. the helpers are joined;
+    5. `LocalStop::finish()` drains the journal, and the channels are closed (`ChannelOpener::close_all`), which must follow the scan's join (`channel_opener.h`);
+    6. the HAL is destroyed;
+    7. the tag context is detached last.
+
+    Orders in flight at the join are answered or left unanswered as DI 9.3 allows at a process stop: the requester reports a taken, unanswered request as failed with its outcome unknown (TD 9.5). Three cases are left unanswered: an outcome the scan posted that the command thread had not yet collected; the ABORTED `NOT_STARTED` outcomes of the stop cycles after the join; and the orders still in the command-to-scan ring, which `CommandCore::abandon` counts in `unanswered_` and does not post.
+  - **A generation change** (107-d) follows the protocol drivers' order, which DI 9.2 step 3 requires there: the channels drain, the scan and the helpers stop, and then the command thread is joined, so every order in flight is answered.
+  - Each step is tested under the address and thread sanitizers in the slices that add it (107-c1, 107-c2b, 107-d, 107-f). 107-c2b tests that at a process stop every order is either answered or counted in `unanswered_`, none is answered twice, and none is carried out after its ABORTED answer. 107-d tests that every order in flight at a generation change is answered.
 - **Slices**, each a pull request: 107-a (this contract change), 107-b (`libscada-io`'s compile and the simulator), 107-c0 (the pluggable runner), 107-c1 (inputs), 107-c2a (commands), 107-c2b (fail-safe host, orderly stop, conformance 37 and 38), 107-d (reload and generation change), 107-e1 (`scada-io-safe`), 107-e2 (the unit and the install), 107-f (helpers), 107-g (GPIO, after the owner's ruling on the kernel headers' licence) and 107-h (IIO), with a probe of the runners' kernel modules before 107-g.
 - **#287 closed** (the lead, 2026-12-19): its library slices are merged; the process rows of DI conformance tests 3, 29, 37 and 38 are #107's (`libs/scada-driver/conformance.md`, and the checklist on #107).
 
@@ -8802,7 +8806,7 @@ Consequences:
 - A protocol driver and `scada-io` share every behaviour of DI 2 to 12 by construction; 107-c0 is checked by the existing driver suites, unchanged.
 - Until 107-e2, `scada-io` runs only from the build tree, in tests.
 
-Tests: the layout check's absence assertion (107-b onward); the stop order under the sanitizers (107-c1, 107-c2b, 107-f); the existing driver suites for 107-c0.
+Tests: the layout check's absence assertion (107-b onward); both stop orders under the sanitizers (107-c1, 107-c2b, 107-d, 107-f), with the answers at a process stop (107-c2b) and at a generation change (107-d); the existing driver suites for 107-c0.
 
 ## D-307: The `scada-io` simulator: a shared state made by `scada-io-sim`, and simulated I/O flagged (#107)
 
@@ -8840,6 +8844,8 @@ Status: accepted for review (the committee's ruling on question 2 of the #107 pl
 Context: the review of PR 185 (slice 7e-1 of #100) found that validation accepts an `io` line requested as an output, with an `at_start`, that no output targets. Such a line has no `safe_state`, `on_shutdown` or `on_control_loss`. So `scada-io` would drive it at start, and nothing would say what the stop step or the fail-safe state machine does with it. The options were to refuse it, or to leave it unrequested (at its undriven level, CS 0.26 B.1) and log it.
 
 Decision: refuse it. A point that its binding requests as an output (`direction: output`) must be the target of an output; otherwise the `io` `configure` gives CF-663 at stage 7 (D-123). A mistake in the tree is found at validation, not by a line that silently stays undriven on the unit.
+
+Why stage 7: CF-663 is in the band CF-650 to CF-699, the codes of a protocol's `configure`, which D-123 puts at stage 7 with CF-662 and CW-660. So the check after an upgrade (D-271), which runs stages 1 to 6, does not give it: a stored tree with such a line is refused by `scada-io`'s load and by the next commit (configuration schemas 0.26, the migration note). Moving it to stage 5 was considered and not taken (the lead, 2026-12-19).
 
 Consequences: every local output line has a fail-safe entry, so the stop step and the fail-safe table cover every line `scada-io` drives.
 
