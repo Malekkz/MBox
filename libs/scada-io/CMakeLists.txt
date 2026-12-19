@@ -8,6 +8,12 @@ scada_add_library(scada-io
     src/profile.cpp
   DEPENDS scada::driver scada::conf scada::common)
 
+# B.3 promises the same bits for `ramp` and `random` on every platform
+# (0.26.1): no multiply and add fused into one rounding, whatever the
+# compiler's default contraction (D-307).
+set_source_files_properties(src/profile.cpp PROPERTIES
+  COMPILE_OPTIONS "-ffp-contract=off")
+
 if(BUILD_TESTING)
   add_subdirectory(tests)
   add_subdirectory(fuzz)
