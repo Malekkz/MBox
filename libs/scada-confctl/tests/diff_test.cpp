@@ -4,6 +4,7 @@
 // a busy lock, a damaged tree, and that the output comes after the lock
 // is released and the store is left as it was.
 
+#include "diff.h"
 #include "confctl_fixture.h"
 
 #include "scada/common/result.h"
@@ -33,6 +34,7 @@
 #include <fstream>
 #include <ios>
 #include <map>
+#include <new>
 #include <optional>
 #include <ostream>
 #include <span>
@@ -98,6 +100,20 @@ std::string lines_of_body(std::size_t count, std::size_t body) {
     const std::size_t last = body - (count - 1) * (WIDTH + 1) - 1;
     text += std::string(last - 1, 'y') + "\n";
     return text;
+}
+
+// `config diff 1 2`.
+ConfigRequest diff_request(bool json) {
+    return ConfigRequest{.command = ConfigCommand::DIFF,
+                         .source = {},
+                         .json = json,
+                         .confirm = false,
+                         .comment = {},
+                         .version = {},
+                         .limit = {},
+                         .old_version = 1,
+                         .new_version = 2,
+                         .files_only = false};
 }
 
 class DiffCommand : public ConfctlFixture {
@@ -476,7 +492,9 @@ TEST_F(DiffCommand, InvisibleAndReorderingCharactersAreEscaped) {
                         "-id: x\n"
                         "-name: ab\n"
                         "+id: \\u202Eevil\n"
-                        "+name: a\\u200Bb\n"))
+                        "+name: a\\u200Bb\n"
+                        "note: invisible or reordering characters are shown "
+                        "escaped, as \\uNNNN\n"))
         << out();
     ASSERT_EQ(run(true), EXIT_OK) << err();
     EXPECT_NE(out().find(R"("lines":["-id: x","-name: ab",)"
@@ -742,6 +760,65 @@ TEST_F(DiffCommand, ABusyStoreNamesItsHolder) {
     EXPECT_EQ(out(), "");
     EXPECT_EQ(holder.release(), 0);
     EXPECT_EQ(run(), EXIT_OK) << err();
+}
+
+// Memory that runs out while a stored tree is opened under the lock: the
+// store reports it as a failure of its own (exit 1), and the lock is
+// released.
+TEST_F(DiffCommand, MemoryThatRunsOutInTheStoreIsAFailure) {
+    commit(old_tree());
+    commit(new_tree());
+    Result<confstore::Store> store = confstore::Store::open(this->store());
+    ASSERT_TRUE(store.ok());
+    store.value().set_step_hook_for_test(
+        [](confstore::Store::ReadStep /*where*/,
+           confstore::VersionNumber /*number*/) { throw std::bad_alloc(); });
+    std::ostringstream out;
+    std::ostringstream err;
+    EXPECT_EQ(detail::run_diff(diff_request(true), context(), store.value(),
+                               out, err),
+              EXIT_FAILED);
+    EXPECT_EQ(err.str(), "scadactl: no memory to read the version store\n");
+    EXPECT_EQ(out.str(), R"({"command":"diff","outcome":"failed",)"
+                         R"("error":"no memory to read the version store"})"
+                         "\n");
+    EXPECT_TRUE(confstore::StoreLock::acquire(store.value(), "test",
+                                              std::chrono::milliseconds(0))
+                    .ok());
+}
+
+// Output whose first write runs out of memory.
+class OutOfMemory final : public std::stringbuf {
+protected:
+    std::streamsize xsputn(const char* /*text*/,
+                           std::streamsize /*count*/) override {
+        throw std::bad_alloc();
+    }
+    int_type overflow(int_type /*character*/) override {
+        throw std::bad_alloc();
+    }
+};
+
+// std::bad_alloc that leaves the comparison or its output is caught in
+// run_diff: "out of memory", exit 1, once the lock is released. An
+// allocation inside the comparison itself cannot be made to fail without a
+// hook in the library; the output's is the same catch.
+TEST_F(DiffCommand, OutOfMemoryIsAFailure) {
+    commit(old_tree());
+    commit(new_tree());
+    Result<confstore::Store> store = confstore::Store::open(this->store());
+    ASSERT_TRUE(store.ok());
+    OutOfMemory buffer;
+    std::ostream out(&buffer);
+    out.exceptions(std::ios::badbit);
+    std::ostringstream err;
+    EXPECT_EQ(detail::run_diff(diff_request(false), context(), store.value(),
+                               out, err),
+              EXIT_FAILED);
+    EXPECT_EQ(err.str(), "scadactl: out of memory\n");
+    EXPECT_TRUE(confstore::StoreLock::acquire(store.value(), "test",
+                                              std::chrono::milliseconds(0))
+                    .ok());
 }
 
 // A stored tree that stage 1 now refuses is damage: exit 1.

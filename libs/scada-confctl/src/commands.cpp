@@ -28,6 +28,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <new>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -217,6 +218,10 @@ int run_history(const ConfigRequest& request, const Context& context,
     return write_text(out, err, text, EXIT_OK);
 }
 
+}  // namespace
+
+namespace detail {
+
 // `config diff` (D-299): both trees read and compared under the store
 // lock, as `history` reads, into a bounded result printed once the lock is
 // released, so a slow terminal never holds a writer up. It runs no
@@ -224,31 +229,36 @@ int run_history(const ConfigRequest& request, const Context& context,
 int run_diff(const ConfigRequest& request, const Context& context,
              const confstore::Store& store, std::ostream& out,
              std::ostream& err) {
-    detail::Comparison comparison;
-    {
-        const Result<confstore::StoreLock> lock =
-            lock_store(context, store, request.command, err);
-        if (!lock.ok()) {
-            return lock.status().code() == StatusCode::TIMEOUT
-                       ? fail(request, out, err,
-                              "the configuration store is in use")
-                       : fail(request, out, err, lock.status());
+    try {
+        Comparison comparison;
+        {
+            const Result<confstore::StoreLock> lock =
+                lock_store(context, store, request.command, err);
+            if (!lock.ok()) {
+                return lock.status().code() == StatusCode::TIMEOUT
+                           ? fail(request, out, err,
+                                  "the configuration store is in use")
+                           : fail(request, out, err, lock.status());
+            }
+            comparison = compare_trees(request, context, store);
         }
-        comparison = detail::compare_trees(request, context, store);
+        if (!comparison.refused.empty()) {
+            return fail(request, out, err, comparison.refused, EXIT_REFUSED);
+        }
+        if (!comparison.failed.empty()) {
+            return fail(request, out, err, comparison.failed);
+        }
+        return write_text(
+            out, err,
+            request.json ? diff_json(comparison) : diff_text(comparison),
+            EXIT_OK);
+    } catch (const std::bad_alloc&) {
+        // The lock's scope has unwound by now: the store is free again.
+        return fail(request, out, err, "out of memory");
     }
-    if (!comparison.refused.empty()) {
-        return fail(request, out, err, comparison.refused, EXIT_REFUSED);
-    }
-    if (!comparison.failed.empty()) {
-        return fail(request, out, err, comparison.failed);
-    }
-    return write_text(out, err,
-                      request.json ? detail::diff_json(comparison)
-                                   : detail::diff_text(comparison),
-                      EXIT_OK);
 }
 
-}  // namespace
+}  // namespace detail
 
 int run_config(const ConfigRequest& request, const Context& context,
                std::ostream& out, std::ostream& err) {
@@ -279,7 +289,7 @@ int run_config(const ConfigRequest& request, const Context& context,
         return run_history(request, context, store.value(), out, err);
     }
     if (request.command == ConfigCommand::DIFF) {
-        return run_diff(request, context, store.value(), out, err);
+        return detail::run_diff(request, context, store.value(), out, err);
     }
     const Result<confstore::StoreLock> lock =
         lock_store(context, store.value(), request.command, err);

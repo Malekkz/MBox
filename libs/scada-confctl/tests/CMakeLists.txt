@@ -11,8 +11,10 @@ scada_add_test(scada-confctl-unit-test
     stage_test.cpp
   DEPENDS scada::confctl scada::test-support)
 # commit_fixture.h: the file operations that stop as a power cut would.
+# diff.h: `run_diff` on a store with a step hook, for the out-of-memory test.
 target_include_directories(scada-confctl-unit-test
-  PRIVATE "${PROJECT_SOURCE_DIR}/libs/scada-confcommit/tests")
+  PRIVATE "${PROJECT_SOURCE_DIR}/libs/scada-confcommit/tests"
+          "${PROJECT_SOURCE_DIR}/libs/scada-confctl/src")
 # The units of the boot oneshots, held to `boot_times()` (D-219).
 target_compile_definitions(scada-confctl-unit-test PRIVATE
   "SCADA_CONFCTL_UNIT_DIR=\"${PROJECT_SOURCE_DIR}/deploy/systemd\""

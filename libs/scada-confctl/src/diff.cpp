@@ -16,6 +16,7 @@
 
 #include <fcntl.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -169,6 +170,12 @@ std::string file_label(const DiffSide& side, const std::string& path) {
                : "version " + std::to_string(side.version) + "/" + path;
 }
 
+// After the hunks of a file whose shown lines hold a character D-110
+// escapes, so that `\u202E` is not read as the file's own text.
+constexpr std::string_view ESCAPED_NOTE =
+    "note: invisible or reordering characters are shown escaped, as "
+    "\\uNNNN\n";
+
 std::string range_text(std::size_t start, std::size_t count) {
     return std::to_string(start) + "," + std::to_string(count);
 }
@@ -185,6 +192,12 @@ void fill_lines(FileDiff& file, const Comparison& comparison,
         file.omitted = LinesOmitted::TOO_LARGE;
         return;
     }
+    // Once the output is full no later file is diffed: the work under the
+    // lock stops with the output.
+    if (full) {
+        file.omitted = LinesOmitted::OUTPUT_LIMIT;
+        return;
+    }
     const std::vector<std::string_view> old_lines = split_lines(old_bytes);
     const std::vector<std::string_view> new_lines = split_lines(new_bytes);
     const std::optional<std::vector<Edit>> script =
@@ -193,12 +206,9 @@ void fill_lines(FileDiff& file, const Comparison& comparison,
         file.omitted = LinesOmitted::TOO_MANY_DIFFERENCES;
         return;
     }
-    if (full) {
-        file.omitted = LinesOmitted::OUTPUT_LIMIT;
-        return;
-    }
     std::string text;
     std::vector<DiffHunk> hunks;
+    bool escaped = false;
     for (const Hunk& hunk : make_hunks(*script, limits.context)) {
         text += "@@ -" + range_text(hunk.old_start, hunk.old_count) + " +" +
                 range_text(hunk.new_start, hunk.new_count) + " @@\n";
@@ -206,14 +216,19 @@ void fill_lines(FileDiff& file, const Comparison& comparison,
             text += line;
             text += '\n';
         }
+        std::vector<std::string> raw =
+            hunk_lines_raw(hunk, old_lines, new_lines);
+        escaped = escaped || std::ranges::any_of(raw, holds_escaped);
         if (json) {
-            hunks.push_back(
-                {.old_start = hunk.old_start,
-                 .old_lines = hunk.old_count,
-                 .new_start = hunk.new_start,
-                 .new_lines = hunk.new_count,
-                 .lines = hunk_lines_raw(hunk, old_lines, new_lines)});
+            hunks.push_back({.old_start = hunk.old_start,
+                             .old_lines = hunk.old_count,
+                             .new_start = hunk.new_start,
+                             .new_lines = hunk.new_count,
+                             .lines = std::move(raw)});
         }
+    }
+    if (escaped) {
+        text += ESCAPED_NOTE;
     }
     // The difference text of a file is its section as the text output
     // writes it: the `---` and `+++` lines, then its hunks.

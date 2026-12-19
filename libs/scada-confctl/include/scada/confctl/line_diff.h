@@ -36,6 +36,11 @@ struct Decoded {
 // passed stage 1 only, so it may hold any bytes in an allowed path.
 [[nodiscard]] bool is_text(std::string_view bytes) noexcept;
 
+// True if `text` holds a character other than ASCII that diagnostics
+// escape (`conf::needs_escape`, D-110): a line that `hunk_lines` shows
+// with an escape.
+[[nodiscard]] bool holds_escaped(std::string_view text) noexcept;
+
 // True if `old_text` and `new_text` differ and are equal once every CR LF
 // of both is read as LF: a change of line ends alone.
 [[nodiscard]] bool line_ends_only(std::string_view old_text,

@@ -417,6 +417,19 @@ bool is_text(std::string_view bytes) noexcept {
     return true;
 }
 
+bool holds_escaped(std::string_view text) noexcept {
+    std::size_t position = 0;
+    while (position < text.size()) {
+        const std::optional<Decoded> decoded = decode_utf8(text, position);
+        if (decoded && decoded->code_point >= FIRST_NON_ASCII &&
+            conf::needs_escape(decoded->code_point)) {
+            return true;
+        }
+        position += decoded ? decoded->length : 1;
+    }
+    return false;
+}
+
 bool line_ends_only(std::string_view old_text, std::string_view new_text) {
     return old_text != new_text &&
            without_crlf(old_text) == without_crlf(new_text);

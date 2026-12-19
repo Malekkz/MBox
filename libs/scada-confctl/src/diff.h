@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iosfwd>
 #include <string>
 #include <vector>
 
@@ -113,6 +114,14 @@ struct Comparison {
 
 // The comparison as one JSON document (D-299).
 [[nodiscard]] std::string diff_json(const Comparison& comparison);
+
+// `config diff` on `store`: the store lock taken, both trees compared under
+// it, the lock released, then the result printed; returns the exit code.
+// Memory that runs out is a failure, "out of memory" (exit 1), reported
+// once the lock is released.
+[[nodiscard]] int run_diff(const ConfigRequest& request, const Context& context,
+                           const confstore::Store& store, std::ostream& out,
+                           std::ostream& err);
 
 }  // namespace scada::confctl::detail
 
