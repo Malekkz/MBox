@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| Contract version | 2.8 |
+| Contract version | 2.9 |
 | Layout version | 2 |
-| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. 2.4 approved by the product owner on 2026-12-09 (issue #351, D-279): the precedence of retain files by provable recency, and an ambiguous restore made visible. 2.5 approved by the product owner on 2026-12-09 (issue #331, D-277): the log record of retain watches not made. 2.6 approved by the product owner on 2026-12-13 (issue #394, D-287): a retain or alive file replaced between its open and its checks is opened again. 2.7 approved by the product owner on 2026-12-14 (issue #357, D-291): `scada_region_info`, the file name and writer of a region. 2.8 approved by the product owner on 2026-12-14 (issue #336, D-289): conformance test 26 measures a swept and a held phase. |
+| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. 2.4 approved by the product owner on 2026-12-09 (issue #351, D-279): the precedence of retain files by provable recency, and an ambiguous restore made visible. 2.5 approved by the product owner on 2026-12-09 (issue #331, D-277): the log record of retain watches not made. 2.6 approved by the product owner on 2026-12-13 (issue #394, D-287): a retain or alive file replaced between its open and its checks is opened again. 2.7 approved by the product owner on 2026-12-14 (issue #357, D-291): `scada_region_info`, the file name and writer of a region. 2.8 approved by the product owner on 2026-12-14 (issue #336, D-289): conformance test 26 measures a swept and a held phase. 2.9 approved by the product owner on 2026-12-19 (issue #234, D-304): a retired generation of another layout version is kept while any of its `proc` regions is locked. |
 | Implements | Reference architecture 1.1, section 5 |
 | Owners of this contract | `scada-tagd`, `libscada-tag` |
 
@@ -1524,6 +1524,35 @@ end the process with a signal.
      `scada-tagd` after a restart), whatever the processes do. Then the values
      of an owner still attached are written but not marked FINAL, and every
      process still holding its lock is reported with its pid.
+   - A generation whose header has another layout version (D-300, D-304) is
+     the exception to that timeout. Its version is read with the 12-byte
+     read of D-300, `magic` and `layout_version`, never mapped; no owner of
+     it can be read. While any `proc` region in it is locked, it stays. A
+     lock that cannot be tried, or a directory that cannot be listed,
+     counts as held (D-45), so such a generation stays until a probe
+     succeeds or the system reboots. It is removed at the first check after
+     its last lock is released. A generation whose header is missing or
+     too short to read a version, and one of this layout version, keep the
+     30 s removal above.
+   - Such a generation still locked 30 s after it was retired is reported
+     once per start of `scada-tagd` (WARNING `retired generation kept`,
+     MESSAGE_ID `c904688c80344b119a18f2c4202cee04`), with GENERATION,
+     LAYOUT_VERSION, HOLDERS, the processes holding its locks by name
+     (PROCESSES), and those whose lock state is unknown (LOCK_UNKNOWN). This
+     record replaces that removal's records: nothing is removed, and no pid
+     is read from a header of another layout version. The processes count
+     in `sys.proc.tagd.foreign_layout_processes` (configuration schemas
+     12.5) for as long as they stay. There is no further bound: its
+     processes run an older or newer build, which cannot attach to it again
+     (attach reads `current`, 11.2) and which only stopping them ends (the
+     upgrade step of the installation guide). A kept generation holds the
+     memory of all its regions, those of processes that left included, until
+     it is removed: at most one generation per layout version that ran
+     before the upgrade, and a reboot clears it. Its removal ends the
+     episode with a NOTICE, `kept generation removed` (MESSAGE_ID
+     `23e7b6a172ca49b5877e4acc84ddcf98`); the bound of section 3.3, twice
+     the timeout before a directory that cannot be removed is abandoned,
+     counts from the release of its last lock.
    - Removal unlinks the files and the directory; nothing is truncated, so
      mappings that processes and observers hold stay valid. An observer holds
      no lock and does not delay removal; it learns of the change from
@@ -2996,6 +3025,7 @@ Smaller points where this contract adds to or narrows the reference:
 | 2.6 | 2026-12-13 | Issue #394 (D-287), approved by the product owner on 2026-12-13. Section 12: a retain file or the alive file that has no name left when the reader checks it (`st_nlink` 0) was replaced by `scada-tagd`'s rename after the open; the name is opened again, at most 4 opens in all, and a file replaced at each of them is refused as before. Until 2.6 such a file was refused at once as one with another name, so an attach that raced a write restored nothing from that file, or judged ages by the retain file for want of the alive file. A file with more than one name is still refused. Nothing else changes. |
 | 2.7 | 2026-12-14 | Issue #357 (D-291), approved by the product owner on 2026-12-14. Section 13: `scada_region_info` and `scada_region_info_t` (96 bytes, `SCADA_REGION_NAME_SIZE` 48): the file name and the writing process of a region by its kind and index, as `scada_map_status` gives them; `SCADA_E_INVALID` for a region that does not exist, such as the `STRINGS` region of an owner with no string slots. Section 3.3 cites it. **Migration:** none; it adds a function and a structure, and no layout, existing structure, existing function or return code changes. A known change outside this contract: libscada-driver's `regions refused` record now gives REGION as the region's file name (`tags.<owner>`, where it gave the bare owner name) and PROCESS for a queue (its producer, where it was empty). Nothing else changes. |
 | 2.8 | 2026-12-14 | Issue #336 (D-289), approved by the product owner on 2026-12-14. Section 15, test 26: two phases of the readers' wakes against the owners' writes. Swept: each reader's wake moves on at every cycle and one run covers every phase; the criterion of section 16 applies to that average, and CI gates on it. Held: the readers wake at the peak of the owners' writes; its rate is measured and reported, not gated, in the 10-minute measurement runs and on the target board (#41). Section 16: the retry-limit row says which figures were of which kind. **Migration:** none for implementations; a measurement before 2.8 is of one fixed phase per run and is comparable with neither figure. Nothing else changes. |
+| 2.9 | 2026-12-19 | Issue #234 (D-304), approved by the product owner on 2026-12-19. 11.3 step 3: a retired generation whose header has another layout version (read with D-300's 12-byte read, never mapped) is kept while any of its `proc` regions is locked, or a lock cannot be tried, or its directory cannot be listed (D-45), where 2.8 unlinked it 30 s after it was retired. It is reported once per start of `scada-tagd` at that timeout (WARNING `retired generation kept`), in place of the timeout's records; it is removed at the first check after its last lock is released, with a NOTICE, and the abandonment bound of 3.3 counts from that release. A missing or short header and a generation of this layout version keep the 30 s removal. **Migration:** no structure, file, name, mode or layout changes; the layout version stays 2 and the retain file format stays 2. A system upgraded by the installation guide's step (all units stopped first) never has such a generation. One that skipped it keeps the old generation's directory, and the memory of its regions in `/dev/shm`, until those processes stop or the system reboots, where 2.8 unlinked the directory after 30 s; size a dedicated `/dev/shm/scada` for it (installation guide, section 10). |
 | 2.8.1 | 2026-12-15 | Editorial (#234, D-300): the migration note of 2.0 points at the upgrade step in `docs/install.md` and at `scada-tagd`'s record of a process attached to a generation of another layout version, where it said that nothing enforces the step. No rule changes. |
 
 Migration, 2.5 to 2.6: none for data or code. No structure, layout, file

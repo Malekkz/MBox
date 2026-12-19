@@ -480,6 +480,10 @@ private:
             add_generated(dotted({"sys.proc", service, "regions_refused"}),
                           "uint64", TagOrigin::GENERATED, none);
         }
+        // The processes left on a generation of another layout version,
+        // which scada-tagd alone sees (12.5; D-300, D-304).
+        add_generated("sys.proc.tagd.foreign_layout_processes", "uint64",
+                      TagOrigin::GENERATED, none);
         for (const std::string_view protocol : protocols) {
             if (protocol.empty()) {
                 continue;

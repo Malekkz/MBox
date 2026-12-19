@@ -763,6 +763,108 @@ TEST_F(ReportLog, ACheckReportWithAForeignLayoutProcessLogsIt) {
     EXPECT_TRUE(has(records[0], "MESSAGE_ID=e884dc873bdd4145a04eff5acdaebb72"));
 }
 
+// D-304: a retired generation of another layout version kept at its
+// timeout is one WARNING, in place of the timeout's records: no `process
+// still attached`, no removal or failed removal. Its processes are listed
+// by name, those whose lock could not be tried apart.
+TEST_F(ReportLog, AKeptGenerationIsOneWarningInPlaceOfTheTimeoutRecords) {
+    scada::tag::RetiredGeneration kept;
+    kept.generation = 4;
+    kept.kept = true;
+    kept.layout_version = 1;
+    kept.holders = {{.process = "drv-modbus", .lock_unknown = false},
+                    {.process = "ghost", .lock_unknown = true},
+                    {.process = "io", .lock_unknown = false}};
+    scada::tagd::log_retired(logger(), kept);
+    std::vector<std::string> records = delivered();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0], "MESSAGE=retired generation kept"));
+    EXPECT_TRUE(has(records[0], "PRIORITY=4"));
+    EXPECT_TRUE(has(records[0], "GENERATION=4"));
+    EXPECT_TRUE(has(records[0], "LAYOUT_VERSION=1"));
+    EXPECT_TRUE(has(records[0], "HOLDERS=3"));
+    EXPECT_TRUE(has(records[0], "PROCESSES=drv-modbus, io"));
+    EXPECT_TRUE(has(records[0], "LOCK_UNKNOWN=ghost"));
+    EXPECT_TRUE(has(records[0], "MESSAGE_ID=c904688c80344b119a18f2c4202cee04"));
+
+    // A directory that could not be listed: its lock state unknown.
+    kept.holders = {{.process = "", .lock_unknown = true}};
+    scada::tagd::log_retired(logger(), kept);
+    records = delivered();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0], "PROCESSES=none"));
+    EXPECT_TRUE(has(records[0], "LOCK_UNKNOWN=directory not listable"));
+}
+
+// D-304: the names are cut to fit a field, with ", ...".
+TEST_F(ReportLog, TheNamesOfAKeptGenerationFitAField) {
+    scada::tag::RetiredGeneration kept;
+    kept.generation = 4;
+    kept.kept = true;
+    kept.layout_version = 1;
+    // More holders than one field can name.
+    constexpr int HOLDERS = 20;
+    for (int i = 0; i < HOLDERS; ++i) {
+        kept.holders.push_back(
+            {.process = "process-" + std::to_string(i), .lock_unknown = false});
+    }
+    scada::tagd::log_retired(logger(), kept);
+    const std::vector<std::string> records = delivered();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0], "HOLDERS=20"));
+    constexpr std::string_view KEY = "\nPROCESSES=";
+    const std::size_t from = records[0].find(KEY);
+    ASSERT_NE(from, std::string::npos);
+    const std::size_t begin = from + KEY.size();
+    const std::string processes =
+        records[0].substr(begin, records[0].find('\n', begin) - begin);
+    EXPECT_TRUE(processes.ends_with(", ..."));
+    EXPECT_LE(processes.size(), scada::LOG_MAX_VALUE_BYTES);
+}
+
+// D-304: the removal of a kept generation ends the episode with one
+// NOTICE of its own, not the timeout's WARNING.
+TEST_F(ReportLog, TheRemovalOfAKeptGenerationIsOneNotice) {
+    scada::tag::RetiredGeneration removed;
+    removed.generation = 4;
+    removed.removed = true;
+    removed.was_kept = true;
+    removed.layout_version = 1;
+    scada::tagd::log_retired(logger(), removed);
+    const std::vector<std::string> records = delivered();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0], "MESSAGE=kept generation removed"));
+    EXPECT_TRUE(has(records[0], "PRIORITY=5"));
+    EXPECT_TRUE(has(records[0], "GENERATION=4"));
+    EXPECT_TRUE(has(records[0], "LAYOUT_VERSION=1"));
+    EXPECT_TRUE(has(records[0], "MESSAGE_ID=23e7b6a172ca49b5877e4acc84ddcf98"));
+}
+
+// The other outcomes keep their records (section 11.3).
+TEST_F(ReportLog, ARetiredGenerationsOtherOutcomesKeepTheirRecords) {
+    scada::tag::RetiredGeneration timed_out;
+    timed_out.generation = 2;
+    timed_out.removed = true;
+    timed_out.timed_out = true;
+    timed_out.still_attached = {"io (pid 42)"};
+    scada::tagd::log_retired(logger(), timed_out);
+    std::vector<std::string> records = delivered();
+    ASSERT_EQ(records.size(), 2U);
+    EXPECT_TRUE(has(records[0],
+                    "MESSAGE=process still attached to a retired generation"));
+    EXPECT_TRUE(has(records[1],
+                    "MESSAGE=retired generation removed after the timeout, "
+                    "with processes still attached"));
+
+    scada::tag::RetiredGeneration failed;
+    failed.generation = 2;
+    scada::tagd::log_retired(logger(), failed);
+    records = delivered();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(has(records[0], "MESSAGE=cannot remove a retired generation"));
+    EXPECT_TRUE(has(records[0], "PRIORITY=3"));
+}
+
 // D-277: one error when either retain watch count rose since the last
 // record, with the totals and the current generation; none while both stay.
 TEST_F(ReportLog, AFailedRetainWatchIsOneErrorWithItsMessageId) {
