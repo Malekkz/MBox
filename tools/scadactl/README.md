@@ -154,7 +154,12 @@ differences`. With no active version every staged file is `added`.
 
 It takes the store lock as `history` does, reads and compares both trees
 under it, and prints after releasing it. It runs no recovery and writes
-nothing.
+nothing. It holds the lock for about 0.02 s per MiB of both trees
+together, plus at most about 2 s of line differences: measured on x86-64,
+10.5 to 11.2 s for two trees of 255 MiB, the limit, and about 1 s for two
+of 32 MiB. Each byte is hashed for `config_id`, for its file's SHA-256 and,
+if its file differs, again when it is read back. Memory that runs out
+fails the command with `out of memory`, exit 1.
 
 ## Who may run it
 
