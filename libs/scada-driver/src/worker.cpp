@@ -1,5 +1,6 @@
 #include "worker.h"
 
+#include "channel_thread.h"
 #include "command_link.h"
 #include "event_log.h"
 #include "scada/common/log.h"
@@ -687,8 +688,8 @@ public:
 
 const ChannelRunner& worker_runner() noexcept {
     // Immutable and stateless: one for the process.
-    static const WorkerRunner runner;
-    return runner;
+    static const WorkerRunner RUNNER;
+    return RUNNER;
 }
 
 }  // namespace scada::driver::detail
