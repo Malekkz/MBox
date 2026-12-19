@@ -6,6 +6,7 @@
 // file; the HAL and the framework read them and derive none, so the
 // compiled output carries the file's values exactly.
 
+#include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
@@ -18,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -29,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace scada::io {
 namespace {
@@ -51,10 +54,10 @@ std::string corpus_file(const std::string& name) {
 
 class Clock final : public driver::Clock {
 public:
-    [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
+    SCADA_RT [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
         return 0;
     }
-    [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
+    SCADA_RT [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
         return 0;
     }
 };
@@ -70,29 +73,33 @@ std::string all_of(const std::vector<conf::Diagnostic>& diagnostics) {
 // The expanded file's view of an action: its word as written.
 std::string word_of(driver::FailSafeAction action) {
     switch (action) {
-    case driver::FailSafeAction::HOLD:
-        return "hold";
-    case driver::FailSafeAction::SAFE:
-        return "safe";
-    case driver::FailSafeAction::RELEASE:
-        return "release";
-    case driver::FailSafeAction::NOT_COMPILED:
-        break;
+        case driver::FailSafeAction::HOLD:
+            return "hold";
+        case driver::FailSafeAction::SAFE:
+            return "safe";
+        case driver::FailSafeAction::RELEASE:
+            return "release";
+        case driver::FailSafeAction::NOT_COMPILED:
+            break;
     }
     return "";
 }
 
 std::string word_of(driver::AtStart at_start) {
     switch (at_start) {
-    case driver::AtStart::HOLD:
-        return "hold";
-    case driver::AtStart::SAFE:
-        return "safe";
-    case driver::AtStart::NOT_COMPILED:
-        break;
+        case driver::AtStart::HOLD:
+            return "hold";
+        case driver::AtStart::SAFE:
+            return "safe";
+        case driver::AtStart::NOT_COMPILED:
+            break;
     }
     return "";
 }
+
+constexpr std::int64_t NS_PER_MS = 1'000'000;
+constexpr std::int64_t NS_PER_S = 1'000'000'000;
+constexpr std::int64_t DECIMAL = 10;
 
 // A duration of the expanded file, in the forms its writer uses ("0s",
 // "5s", "250ms"); empty is none, 0.
@@ -102,10 +109,10 @@ std::optional<std::int64_t> nanoseconds(std::string_view text) {
     }
     std::int64_t unit = 0;
     if (text.ends_with("ms")) {
-        unit = 1'000'000;
+        unit = NS_PER_MS;
         text.remove_suffix(2);
     } else if (text.ends_with('s')) {
-        unit = 1'000'000'000;
+        unit = NS_PER_S;
         text.remove_suffix(1);
     } else {
         return std::nullopt;
@@ -115,7 +122,7 @@ std::optional<std::int64_t> nanoseconds(std::string_view text) {
         if (digit < '0' || digit > '9') {
             return std::nullopt;
         }
-        value = (value * 10) + (digit - '0');
+        value = (value * DECIMAL) + (digit - '0');
     }
     return value * unit;
 }
@@ -145,6 +152,7 @@ std::map<std::string, std::string> at_start_in(
             if (!device_name || !points) {
                 continue;
             }
+            const std::string device_text(document.text(*device_name));
             for (const conf::NodeId point : document.items(*points)) {
                 const std::optional<conf::NodeId> name =
                     document.find(point, "name");
@@ -156,8 +164,7 @@ std::map<std::string, std::string> at_start_in(
                 const std::optional<conf::NodeId> at_start =
                     document.find(*address, "at_start");
                 if (at_start) {
-                    out[std::string(document.text(*device_name)) + "." +
-                        std::string(document.text(*name))] =
+                    out[device_text + "." + std::string(document.text(*name))] =
                         std::string(document.text(*at_start));
                 }
             }
@@ -188,66 +195,107 @@ std::map<std::string, std::string> targets_in(
     return out;
 }
 
-constexpr const char* CORPUS[] = {"s3-valid-pump-with-fail-safe",
-                                  "s5-valid-fail-safe-defaults",
-                                  "s5-valid-process-settings"};
+constexpr std::array<const char*, 3> CORPUS = {"s3-valid-pump-with-fail-safe",
+                                               "s5-valid-fail-safe-defaults",
+                                               "s5-valid-process-settings"};
+
+// Each compiled output by its name.
+std::map<std::string, const driver::CompiledOutput*> outputs_by_name(
+    const driver::CompiledConfig& compiled) {
+    std::map<std::string, const driver::CompiledOutput*> out;
+    for (const driver::CompiledChannel& channel : compiled.channels) {
+        for (const driver::CompiledDevice& device : channel.devices) {
+            for (const driver::CompiledOutput& output : device.outputs) {
+                out[output.name] = &output;
+            }
+        }
+    }
+    return out;
+}
+
+// The validator's actions for one output (its fail-safe row and the
+// `at_start` on its target's line) against the compiled ones.
+void expect_same_actions(const conf::FailSafeActions& row,
+                         const driver::OutputFailSafe& compiled_row,
+                         const std::string& at_start) {
+    EXPECT_EQ(word_of(compiled_row.on_shutdown), row.on_shutdown);
+    EXPECT_EQ(word_of(compiled_row.on_control_loss), row.on_control_loss);
+    EXPECT_EQ(word_of(compiled_row.on_generation_change),
+              row.on_generation_change);
+    EXPECT_EQ(word_of(compiled_row.at_start), at_start);
+}
+
+// The validator's times and count for one output against the compiled ones.
+void expect_same_limits(const conf::FailSafeActions& row,
+                        const driver::OutputFailSafe& compiled_row) {
+    EXPECT_EQ(nanoseconds(row.control_loss_after),
+              compiled_row.control_loss_after_ns);
+    EXPECT_EQ(nanoseconds(row.failsafe_retry), compiled_row.retry_ns);
+    EXPECT_EQ(std::to_string(compiled_row.max_refusals),
+              row.failsafe_max_refusals);
+}
+
+// Compiles `file` with the I/O HAL into `compiled`; false, with the
+// failure recorded, when it does not compile.
+bool compile_corpus(const conf::ExpandedConfig& file,
+                    driver::CompiledConfig& compiled) {
+    const Clock clock;
+    const IoHal hal(clock);
+    conf::Diagnostics diagnostics;
+    const Status status = driver::compile_config(
+        driver::CompileSource{.file = &file}, hal, compiled, diagnostics);
+    conf::Report report;
+    diagnostics.move_into(report);
+    EXPECT_TRUE(status.ok()) << status.message() << "\n"
+                             << all_of(report.errors);
+    EXPECT_FALSE(compiled.channels.empty());
+    return status.ok() && !compiled.channels.empty();
+}
+
+// The file's two views of each output, by the output's name.
+struct FileViews {
+    std::map<std::string, std::string> at_start;
+    std::map<std::string, std::string> targets;
+};
+
+// One fail-safe row of the file against its compiled output.
+void check_row(
+    const conf::FailSafeActions& row, const FileViews& views,
+    const std::map<std::string, const driver::CompiledOutput*>& by_name) {
+    SCOPED_TRACE(row.output);
+    const auto found = by_name.find(row.output);
+    ASSERT_NE(found, by_name.end());
+    // `at_start`, as the validator wrote it on the target's line.
+    const auto target = views.targets.find(row.output);
+    ASSERT_NE(target, views.targets.end());
+    const auto line = views.at_start.find(target->second);
+    ASSERT_NE(line, views.at_start.end()) << target->second;
+    expect_same_actions(row, found->second->fail_safe, line->second);
+    expect_same_limits(row, found->second->fail_safe);
+}
+
+void check_corpus_file(const char* name) {
+    SCOPED_TRACE(name);
+    const Result<conf::ExpandedConfig> file =
+        conf::load_expanded_config(corpus_file(name), "io");
+    ASSERT_TRUE(file.ok()) << file.status().message();
+    driver::CompiledConfig compiled;
+    if (!compile_corpus(file.value(), compiled)) {
+        return;
+    }
+    const FileViews views{.at_start = at_start_in(file.value()),
+                          .targets = targets_in(file.value())};
+    const std::map<std::string, const driver::CompiledOutput*> by_name =
+        outputs_by_name(compiled);
+    EXPECT_EQ(by_name.size(), file.value().fail_safe.size());
+    for (const conf::FailSafeActions& row : file.value().fail_safe) {
+        check_row(row, views, by_name);
+    }
+}
 
 TEST(IoCorpus, EveryPinnedIoFileCompilesAndBothViewsOfEachOutputAgree) {
     for (const char* name : CORPUS) {
-        SCOPED_TRACE(name);
-        Result<conf::ExpandedConfig> file =
-            conf::load_expanded_config(corpus_file(name), "io");
-        ASSERT_TRUE(file.ok()) << file.status().message();
-        const Clock clock;
-        const IoHal hal(clock);
-        driver::CompiledConfig compiled;
-        conf::Diagnostics diagnostics;
-        const Status status = driver::compile_config(
-            driver::CompileSource{.file = &file.value()}, hal, compiled,
-            diagnostics);
-        conf::Report report;
-        diagnostics.move_into(report);
-        ASSERT_TRUE(status.ok())
-            << status.message() << "\n"
-            << all_of(report.errors);
-        ASSERT_FALSE(compiled.channels.empty());
-
-        const std::map<std::string, std::string> at_start =
-            at_start_in(file.value());
-        const std::map<std::string, std::string> targets =
-            targets_in(file.value());
-        std::map<std::string, const driver::CompiledOutput*> by_name;
-        for (const driver::CompiledChannel& channel : compiled.channels) {
-            for (const driver::CompiledDevice& device : channel.devices) {
-                for (const driver::CompiledOutput& output : device.outputs) {
-                    by_name[output.name] = &output;
-                }
-            }
-        }
-        ASSERT_EQ(by_name.size(), file.value().fail_safe.size());
-        for (const conf::FailSafeActions& row : file.value().fail_safe) {
-            SCOPED_TRACE(row.output);
-            const auto found = by_name.find(row.output);
-            ASSERT_NE(found, by_name.end());
-            const driver::OutputFailSafe& compiled_row =
-                found->second->fail_safe;
-            EXPECT_EQ(word_of(compiled_row.on_shutdown), row.on_shutdown);
-            EXPECT_EQ(word_of(compiled_row.on_control_loss),
-                      row.on_control_loss);
-            EXPECT_EQ(word_of(compiled_row.on_generation_change),
-                      row.on_generation_change);
-            EXPECT_EQ(nanoseconds(row.control_loss_after),
-                      compiled_row.control_loss_after_ns);
-            EXPECT_EQ(nanoseconds(row.failsafe_retry), compiled_row.retry_ns);
-            EXPECT_EQ(std::to_string(compiled_row.max_refusals),
-                      row.failsafe_max_refusals);
-            // `at_start`, as the validator wrote it on the target's line.
-            const auto target = targets.find(row.output);
-            ASSERT_NE(target, targets.end());
-            const auto line = at_start.find(target->second);
-            ASSERT_NE(line, at_start.end()) << target->second;
-            EXPECT_EQ(word_of(compiled_row.at_start), line->second);
-        }
+        check_corpus_file(name);
     }
 }
 

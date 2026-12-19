@@ -61,7 +61,8 @@ public:
     // FAILED for a channel of another backend (it is not run).
     [[nodiscard]] driver::HalStatus open_channel(
         const driver::CompiledChannel& channel,
-        std::unique_ptr<driver::HalChannelState>& state) const noexcept override;
+        std::unique_ptr<driver::HalChannelState>& state)
+        const noexcept override;
 
     // Main thread: releases the lines (frees the state's private memory
     // with it).

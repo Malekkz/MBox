@@ -1,7 +1,6 @@
 #include "scada/io/io_hal.h"
 
 #include "describe.h"
-#include "simulator.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
@@ -12,6 +11,7 @@
 #include "scada/driver/sample_processing.h"
 #include "scada/io/binding.h"
 #include "scada/io/profile.h"
+#include "simulator.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +19,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace scada::io {
@@ -76,8 +77,7 @@ SCADA_RT bool simulated(const CompiledChannel& channel) noexcept {
 
 // The writes of either call: each level stored, REFUSED for a write that
 // names no output line of the channel.
-SCADA_RT HalStatus store(const CompiledChannel& channel,
-                         HalChannelState& state,
+SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
                          std::span<const HalWrite> writes,
                          std::span<HalWriteResult> results) noexcept {
     auto* lines = dynamic_cast<SimulatorChannel*>(&state);
@@ -186,7 +186,7 @@ SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
     if (lines == nullptr || !simulated(channel)) {
         return HalStatus::FAILED;
     }
-    const std::int64_t t = clock_->monotonic_ns() - lines->opened_ns;
+    const std::int64_t elapsed = clock_->monotonic_ns() - lines->opened_ns;
     std::uint32_t index = 0;
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledPoint& point : device.points) {
@@ -195,7 +195,7 @@ SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
             if (binding == nullptr || binding->direction == Direction::OUTPUT) {
                 continue;
             }
-            const double value = profile_value(binding->profile, t);
+            const double value = profile_value(binding->profile, elapsed);
             const driver::RawValue raw = binding->digital
                                              ? driver::raw_bool(value != 0)
                                              : driver::raw_float64(value);
@@ -207,17 +207,17 @@ SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
     return HalStatus::OK;
 }
 
-SCADA_RT HalStatus IoHal::write_outputs(
-    const CompiledChannel& channel, HalChannelState& state,
-    std::span<const HalWrite> writes,
-    std::span<HalWriteResult> results) const noexcept {
+SCADA_RT HalStatus
+IoHal::write_outputs(const CompiledChannel& channel, HalChannelState& state,
+                     std::span<const HalWrite> writes,
+                     std::span<HalWriteResult> results) const noexcept {
     return store(channel, state, writes, results);
 }
 
-SCADA_RT HalStatus IoHal::set_safe_state(
-    const CompiledChannel& channel, HalChannelState& state,
-    std::span<const HalWrite> writes,
-    std::span<HalWriteResult> results) const noexcept {
+SCADA_RT HalStatus
+IoHal::set_safe_state(const CompiledChannel& channel, HalChannelState& state,
+                      std::span<const HalWrite> writes,
+                      std::span<HalWriteResult> results) const noexcept {
     return store(channel, state, writes, results);
 }
 

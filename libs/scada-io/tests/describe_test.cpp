@@ -10,11 +10,12 @@
 
 #include <gtest/gtest.h>
 
-#include <cstddef>
 #include <string>
 
 namespace scada::io {
 namespace {
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 using test::compile_io;
 using test::io_tree;
@@ -67,6 +68,13 @@ TEST(IoDescribe, ASimulatorChannelCompilesItsLinesAndOutput) {
     EXPECT_EQ(output.off.steps[0].pattern, 0U);
 }
 
+void expect_on_only(const driver::CompiledOutput& output) {
+    SCOPED_TRACE(output.name);
+    EXPECT_EQ(output.on.size, 1U);
+    EXPECT_EQ(output.off.size, 0U);
+    EXPECT_TRUE(output.on_only);
+}
+
 // The lists each kind needs (DI 8.3): a pulse and a trigger are on-only,
 // a setpoint writes its value.
 TEST(IoDescribe, EachKindGetsTheListsItNeeds) {
@@ -86,12 +94,8 @@ TEST(IoDescribe, EachKindGetsTheListsItNeeds) {
         "target: d1.s, no_feedback: true }\n"));
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     const driver::CompiledDevice& device = device_of(compiled);
-    for (std::size_t each = 0; each < 2; ++each) {
-        const driver::CompiledOutput& output = device.outputs.at(each);
-        EXPECT_EQ(output.on.size, 1U) << output.name;
-        EXPECT_EQ(output.off.size, 0U) << output.name;
-        EXPECT_TRUE(output.on_only) << output.name;
-    }
+    expect_on_only(device.outputs.at(0));
+    expect_on_only(device.outputs.at(1));
     const driver::CompiledOutput& setpoint = device.outputs.at(2);
     EXPECT_EQ(setpoint.value.size, 1U);
     EXPECT_EQ(setpoint.value.steps[0].carries,
@@ -136,8 +140,8 @@ TEST(IoDescribe, AnExplicitEveryCycleGivesCw660) {
     EXPECT_EQ(channel_binding(every.config.channels.at(0))->scan,
               Scan::EVERY_CYCLE);
     for (const char* scan : {"auto", "helper"}) {
-        const IoCompiled other = compile_io(
-            lamp_tree("safe", std::string("backend: simulator, scan: ") + scan));
+        const IoCompiled other = compile_io(lamp_tree(
+            "safe", std::string("backend: simulator, scan: ") + scan));
         ASSERT_TRUE(other.status.ok()) << other.errors;
         EXPECT_EQ(other.warnings.find("CW-660"), std::string::npos) << scan;
     }
@@ -177,9 +181,10 @@ TEST(IoDescribe, AnOutputLineNoOutputTargetsGivesCf663) {
                   "targets"),
               std::string::npos)
         << compiled.errors;
-    const IoCompiled input = compile_io(io_tree(
-        SIM, "          - { name: spare, address: { line: 7, direction: "
-             "input } }\n"));
+    const IoCompiled input = compile_io(
+        io_tree(SIM,
+                "          - { name: spare, address: { line: 7, direction: "
+                "input } }\n"));
     EXPECT_TRUE(input.status.ok()) << input.errors;
 }
 
@@ -197,10 +202,10 @@ TEST(IoDescribe, GpioAndIioChannelsAreCompiledAndNotRun) {
         "backend: iio, device: adc0",
         "          - { name: v, address: { channel: in_voltage0 } }\n"));
     ASSERT_TRUE(iio.status.ok()) << iio.errors;
-    const PointBinding* v = point_binding(device_of(iio).points.at(0));
-    ASSERT_NE(v, nullptr);
-    EXPECT_FALSE(v->digital);
-    EXPECT_EQ(v->analog_channel, "in_voltage0");
+    const PointBinding* voltage = point_binding(device_of(iio).points.at(0));
+    ASSERT_NE(voltage, nullptr);
+    EXPECT_FALSE(voltage->digital);
+    EXPECT_EQ(voltage->analog_channel, "in_voltage0");
     EXPECT_EQ(device_of(iio).points.at(0).rules.raw_kind,
               driver::RawKind::FLOAT);
 }
@@ -394,6 +399,8 @@ TEST(IoDescribe, EveryProfileB3AllowsIsCompiled) {
     EXPECT_EQ(digital.min, 0);
     EXPECT_EQ(digital.max, 1);
 }
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace
 }  // namespace scada::io

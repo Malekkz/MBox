@@ -1,9 +1,10 @@
 #include "describe.h"
 
+#include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
-#include "scada/conf/node.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/node.h"
 #include "scada/conf/read.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/protocol.h"
@@ -12,6 +13,7 @@
 #include "scada/io/io_hal.h"
 #include "scada/io/profile.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -65,7 +67,10 @@ struct ProfileKeys {
 
 constexpr std::array<ProfileKeys, 5> PROFILE_KEYS{{
     {"constant", ProfileType::CONSTANT, {"value", "", "", ""}, {"", ""}},
-    {"ramp", ProfileType::RAMP, {"min", "max", "period", ""}, {"max", "period"}},
+    {"ramp",
+     ProfileType::RAMP,
+     {"min", "max", "period", ""},
+     {"max", "period"}},
     {"sine",
      ProfileType::SINE,
      {"min", "max", "period", "phase"},
@@ -147,6 +152,13 @@ public:
                std::string(key) + ": " + scalar(node) + " is not allowed");
     }
 
+    // not_allowed for the child at `key` of `map`, when there is one.
+    void not_allowed_in(NodeId map, std::string_view key) {
+        if (const std::optional<NodeId> node = child(map, key)) {
+            not_allowed(*node, key);
+        }
+    }
+
     void missing(NodeId node, std::string_view key) {
         refuse(CF_MISSING, node, std::string(key) + " is missing");
     }
@@ -198,9 +210,9 @@ public:
           point_(std::move(point)),
           type_(type) {}
 
-    void refuse(NodeId at, const std::string& what) {
+    void refuse(NodeId where, const std::string& what) {
         ok_ = false;
-        describer_->refuse(CF_PROFILE, at,
+        describer_->refuse(CF_PROFILE, where,
                            "point " + point_ + ": profile " +
                                std::string(type_) + ": " + what);
     }
@@ -209,57 +221,57 @@ public:
 
     // A finite number at `key`; `fallback` when absent.
     double number(std::string_view key, double fallback) {
-        const std::optional<NodeId> at = describer_->child(node_, key);
-        if (!at) {
+        const std::optional<NodeId> found = describer_->child(node_, key);
+        if (!found) {
             return fallback;
         }
         const Result<double> read =
-            conf::to_decimal(describer_->document(), *at);
+            conf::to_decimal(describer_->document(), *found);
         if (!read.ok()) {
-            refuse(*at, std::string(key) + " is not a finite number");
+            refuse(*found, std::string(key) + " is not a finite number");
             return fallback;
         }
         return read.value();
     }
 
     std::int64_t period() {
-        const std::optional<NodeId> at = describer_->child(node_, "period");
-        if (!at) {
+        const std::optional<NodeId> found = describer_->child(node_, "period");
+        if (!found) {
             return 0;
         }
         const Result<std::int64_t> read =
-            conf::to_duration_ns(describer_->document(), *at);
+            conf::to_duration_ns(describer_->document(), *found);
         if (!read.ok() || read.value() < MIN_PERIOD_NS ||
             read.value() > MAX_PERIOD_NS) {
-            refuse(*at, "period is not 10ms to 1h");
+            refuse(*found, "period is not 10ms to 1h");
             return MIN_PERIOD_NS;
         }
         return read.value();
     }
 
     std::int64_t phase(std::int64_t period) {
-        const std::optional<NodeId> at = describer_->child(node_, "phase");
-        if (!at) {
+        const std::optional<NodeId> found = describer_->child(node_, "phase");
+        if (!found) {
             return 0;
         }
         const Result<std::int64_t> read =
-            conf::to_duration_ns(describer_->document(), *at);
+            conf::to_duration_ns(describer_->document(), *found);
         if (!read.ok() || read.value() < 0 || read.value() > period) {
-            refuse(*at, "phase is not 0ms to the period");
+            refuse(*found, "phase is not 0ms to the period");
             return 0;
         }
         return read.value();
     }
 
     std::uint32_t seed() {
-        const std::optional<NodeId> at = describer_->child(node_, "seed");
-        if (!at) {
+        const std::optional<NodeId> found = describer_->child(node_, "seed");
+        if (!found) {
             return 0;
         }
         const Result<std::int64_t> read =
-            conf::to_int64(describer_->document(), *at);
+            conf::to_int64(describer_->document(), *found);
         if (!read.ok() || read.value() < 0 || read.value() > MAX_SEED) {
-            refuse(*at, "seed is not an integer of 0 to 4294967295");
+            refuse(*found, "seed is not an integer of 0 to 4294967295");
             return 0;
         }
         return static_cast<std::uint32_t>(read.value());
@@ -283,12 +295,9 @@ const ProfileKeys* profile_keys(std::string_view type) {
 }
 
 bool takes(const ProfileKeys& keys, std::string_view key) {
-    for (const std::string_view each : keys.keys) {
-        if (!each.empty() && each == key) {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(keys.keys, [key](std::string_view each) {
+        return !each.empty() && each == key;
+    });
 }
 
 // Each key the type does not take, and each it requires and lacks.
@@ -328,8 +337,7 @@ void check_digital(ProfileReader& reader, NodeId node, const Profile& profile) {
 // The profile of an input point at `node` (B.3); none, refused with CF-665,
 // when B.3 does not allow it.
 std::optional<Profile> compile_profile(Describer& describer, NodeId node,
-                                       const std::string& point,
-                                       bool digital) {
+                                       const std::string& point, bool digital) {
     const std::optional<std::string> type_text = describer.text(node, "type");
     const std::string type = type_text.value_or("");
     ProfileReader reader(describer, node, point, type);
@@ -339,8 +347,8 @@ std::optional<Profile> compile_profile(Describer& describer, NodeId node,
     }
     const ProfileKeys* keys = profile_keys(type);
     if (keys == nullptr) {
-        reader.refuse(node, type_text ? "type is not one of B.3"
-                                      : "type is missing");
+        reader.refuse(node,
+                      type_text ? "type is not one of B.3" : "type is missing");
         return std::nullopt;
     }
     check_profile_keys(describer, reader, node, *keys);
@@ -349,15 +357,15 @@ std::optional<Profile> compile_profile(Describer& describer, NodeId node,
     profile.value = reader.number("value", 0);
     profile.min = reader.number("min", 0);
     profile.max = reader.number("max", square ? 1 : 0);
-    profile.duty = reader.number("duty", 0.5);
+    profile.duty = reader.number("duty", DEFAULT_DUTY);
     profile.period_ns = reader.period();
     profile.phase_ns = reader.phase(profile.period_ns);
     profile.seed = reader.seed();
     if (keys->value != ProfileType::CONSTANT && reader.ok() &&
-        !(profile.min < profile.max)) {
+        profile.min >= profile.max) {
         reader.refuse(node, "min is not below max");
     }
-    if (square && !(profile.duty > 0 && profile.duty < 1)) {
+    if (square && (profile.duty <= 0 || profile.duty >= 1)) {
         reader.refuse(node, "duty is not above 0 and below 1");
     }
     if (digital) {
@@ -385,8 +393,8 @@ std::optional<Backend> backend_of(std::string_view text) {
 }
 
 // A text key that one backend needs and the others refuse (B.1).
-std::string backend_text(Describer& describer, NodeId map,
-                         std::string_view key, bool needed) {
+std::string backend_text(Describer& describer, NodeId map, std::string_view key,
+                         bool needed) {
     const std::optional<NodeId> node = describer.child(map, key);
     if (needed && (!node || describer.scalar(*node).empty())) {
         if (node) {
@@ -458,8 +466,8 @@ void describe_channel(Describer& describer, NodeId item,
                            ": simulated: inputs are not read from and "
                            "outputs are not written to hardware");
     } else if (channel.enabled && channel.not_run.empty()) {
-        channel.not_run = std::string(*backend == Backend::GPIO ? GPIO_NOT_RUN
-                                                                : IIO_NOT_RUN);
+        channel.not_run =
+            std::string(*backend == Backend::GPIO ? GPIO_NOT_RUN : IIO_NOT_RUN);
     }
     channel.protocol = std::move(binding);
 }
@@ -491,8 +499,7 @@ void read_digital(Describer& describer, NodeId address, PointBinding& point) {
     } else if (*direction == "output") {
         point.direction = Direction::OUTPUT;
     } else if (*direction != "input") {
-        describer.not_allowed(*describer.child(address, "direction"),
-                              "direction");
+        describer.not_allowed_in(address, "direction");
     }
     if (const std::optional<NodeId> node =
             describer.child(address, "active_low")) {
@@ -503,16 +510,18 @@ void read_digital(Describer& describer, NodeId address, PointBinding& point) {
             describer.not_allowed(*node, "active_low");
         }
     }
-    if (const std::optional<std::string> bias = describer.text(address, "bias")) {
+    if (const std::optional<std::string> bias =
+            describer.text(address, "bias")) {
         if (*bias == "pull_up") {
             point.bias = Bias::PULL_UP;
         } else if (*bias == "pull_down") {
             point.bias = Bias::PULL_DOWN;
         } else if (*bias != "none") {
-            describer.not_allowed(*describer.child(address, "bias"), "bias");
+            describer.not_allowed_in(address, "bias");
         }
     }
-    point.debounce_ns = describer.duration(address, "debounce", MAX_DEBOUNCE_NS);
+    point.debounce_ns =
+        describer.duration(address, "debounce", MAX_DEBOUNCE_NS);
     for (const std::string_view key : {"filter", "clamp"}) {
         if (const std::optional<NodeId> node = describer.child(address, key)) {
             describer.not_allowed(*node, key);  // an analog input's keys
@@ -532,7 +541,8 @@ void read_clamp(Describer& describer, NodeId address, PointBinding& point) {
         describer.not_allowed(*node, "clamp");
         return;
     }
-    const Result<double> low = conf::to_decimal(document, document.items(*node)[0]);
+    const Result<double> low =
+        conf::to_decimal(document, document.items(*node)[0]);
     const Result<double> high =
         conf::to_decimal(document, document.items(*node)[1]);
     if (!low.ok() || !high.ok() || low.value() > high.value()) {
@@ -622,9 +632,9 @@ void describe_point(Describer& describer, NodeId node, Backend backend,
                                  ": profile: only a simulator channel takes "
                                  "one");
         } else if (binding->direction == Direction::OUTPUT) {
-            describer.refuse(CF_PROFILE, *profile,
-                             "point " + out.name +
-                                 ": profile: an output takes none");
+            describer.refuse(
+                CF_PROFILE, *profile,
+                "point " + out.name + ": profile: an output takes none");
         } else if (std::optional<Profile> made = compile_profile(
                        describer, *profile, out.name, binding->digital)) {
             binding->profile = *made;
@@ -650,9 +660,10 @@ void lists_of(CompiledOutput& output) {
     const auto one = [&output](driver::WriteStep::Carries carries,
                                std::uint64_t pattern) {
         driver::WriteList list;
-        list.steps[0] = driver::WriteStep{
-            .first = output.point, .carries = carries, .pattern = pattern,
-            .width = 1};
+        list.steps[0] = driver::WriteStep{.first = output.point,
+                                          .carries = carries,
+                                          .pattern = pattern,
+                                          .width = 1};
         list.size = 1;
         return list;
     };
@@ -668,8 +679,7 @@ void lists_of(CompiledOutput& output) {
 
 // Each output's `at_start` and lists; then CF-663 for each output line that
 // no output targets.
-void describe_outputs(Describer& describer,
-                      std::span<const NodeId> point_nodes,
+void describe_outputs(Describer& describer, std::span<const NodeId> point_nodes,
                       CompiledDevice& device) {
     std::vector<bool> targeted(device.points.size(), false);
     for (CompiledOutput& output : device.outputs) {
@@ -697,9 +707,8 @@ void describe_outputs(Describer& describer,
             output.fail_safe.at_start = driver::AtStart::HOLD;
         } else if (at_start == "safe") {
             output.fail_safe.at_start = driver::AtStart::SAFE;
-        } else if (at_start) {
-            describer.not_allowed(*describer.child(*address, "at_start"),
-                                  "at_start");
+        } else if (at_start && address) {
+            describer.not_allowed_in(*address, "at_start");
         }
         // No at_start: the framework refuses the output at its place
         // (CF-642, DI 13.5).
@@ -710,9 +719,9 @@ void describe_outputs(Describer& describer,
         const PointBinding* line = point_binding(device.points[index]);
         if (line != nullptr && line->direction == Direction::OUTPUT &&
             !targeted[index]) {
-            const std::string where =
-                line->line_name.empty() ? std::to_string(line->line_offset)
-                                        : line->line_name;
+            const std::string where = line->line_name.empty()
+                                          ? std::to_string(line->line_offset)
+                                          : line->line_name;
             describer.refuse(CF_UNTARGETED_OUTPUT, point_nodes[index],
                              "point " + device.points[index].name + ": line " +
                                  where +
@@ -726,7 +735,8 @@ void describe_outputs(Describer& describer,
 class LineUse {
 public:
     void claim(Describer& describer, const ChannelBinding& channel,
-               std::size_t channel_index, NodeId node, const CompiledPoint& point) {
+               std::size_t channel_index, NodeId node,
+               const CompiledPoint& point) {
         const PointBinding* binding = point_binding(point);
         if (binding == nullptr) {
             return;

@@ -13,6 +13,7 @@
 // - a profile outside B.3, or one whose value at any time is not finite or
 //   (but `constant`) outside min..max.
 
+#include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
@@ -20,6 +21,7 @@
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/point_rules.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/transport.h"
 #include "scada/io/binding.h"
 #include "scada/io/io_hal.h"
@@ -44,13 +46,15 @@ namespace io = scada::io;
 constexpr std::int64_t MIN_PERIOD_NS = 10'000'000;
 constexpr std::int64_t MAX_PERIOD_NS = 3'600'000'000'000;
 constexpr std::uint32_t MAX_LINE = 1023;
+// The width of an analog line's raw value, a binary64.
+constexpr std::uint8_t FLOAT_WIDTH = 64;
 
 class Clock final : public driver::Clock {
 public:
-    [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
+    SCADA_RT [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
         return 0;
     }
-    [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
+    SCADA_RT [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
         return 0;
     }
 };
@@ -80,10 +84,10 @@ void check_profile(const io::Profile& profile, bool digital) {
                 (profile.min == 0 && profile.max == 1));
     }
     // Times across and beyond a period, both ends included.
-    for (const std::int64_t t :
+    for (const std::int64_t elapsed :
          {std::int64_t{0}, profile.period_ns / 3, profile.period_ns - 1,
           profile.period_ns, MAX_PERIOD_NS * 24}) {
-        const double value = io::profile_value(profile, t);
+        const double value = io::profile_value(profile, elapsed);
         require(std::isfinite(value));
         if (profile.type != io::ProfileType::CONSTANT) {
             require(value >= profile.min && value <= profile.max);
@@ -125,7 +129,7 @@ void check_channel(const driver::CompiledChannel& channel) {
                         targeted[index]);
             } else {
                 require(point.rules.raw_kind == driver::RawKind::FLOAT &&
-                        point.rules.raw_width == 64);
+                        point.rules.raw_width == FLOAT_WIDTH);
                 require(!line->analog_channel.empty());
                 require(channels.insert(line->analog_channel).second);
             }

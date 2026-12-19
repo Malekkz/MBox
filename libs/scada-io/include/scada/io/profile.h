@@ -23,6 +23,9 @@ enum class ProfileType : std::uint8_t {
 // The keys of a profile as B.3 gives them, each with its default. Which keys
 // a type takes, and their ranges, are B.3's; `compile_profile` (describe.h)
 // checks them, so a Profile here is always one B.3 allows.
+// B.3's default for `duty`.
+constexpr double DEFAULT_DUTY = 0.5;
+
 struct Profile {
     ProfileType type = ProfileType::CONSTANT;
     double value = 0;
@@ -30,7 +33,7 @@ struct Profile {
     double max = 0;
     std::int64_t period_ns = 0;
     std::int64_t phase_ns = 0;
-    double duty = 0.5;
+    double duty = DEFAULT_DUTY;
     std::uint32_t seed = 0;
 };
 
@@ -39,10 +42,10 @@ struct Profile {
 SCADA_RT [[nodiscard]] double profile_value(const Profile& profile,
                                             std::int64_t t_ns) noexcept;
 
-// B.3's `u(k)` for `random`: SplitMix64's k-th output from `seed`, as a
-// binary64 in [0, 1). The same on every run and platform.
+// B.3's `u(k)` for `random`: SplitMix64's output number `index` (B.3's k)
+// from `seed`, as a binary64 in [0, 1). The same on every run and platform.
 SCADA_RT [[nodiscard]] double random_unit(std::uint32_t seed,
-                                          std::uint64_t k) noexcept;
+                                          std::uint64_t index) noexcept;
 
 }  // namespace scada::io
 

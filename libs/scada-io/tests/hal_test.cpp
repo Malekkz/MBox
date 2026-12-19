@@ -2,10 +2,10 @@
 // D-307): open with `at_start`, the inputs' profiles at the time since the
 // open, the writes of both calls, and FAILED for a backend not built.
 
+#include "scada/driver/hal.h"
 #include "io_fixture.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
-#include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
 #include "scada/io/io_hal.h"
 #include "simulator.h"
@@ -14,12 +14,14 @@
 
 #include <array>
 #include <cstdint>
-#include <optional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace scada::io {
 namespace {
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 using driver::HalChannelState;
 using driver::HalStatus;
@@ -63,9 +65,9 @@ void open(Opened& out, const std::string& lamp_at_start = "hold") {
     out.compiled = compile_io(sim_tree(lamp_at_start));
     ASSERT_TRUE(out.compiled.status.ok()) << out.compiled.errors;
     out.hal = std::make_unique<IoHal>(out.clock);
-    ASSERT_EQ(out.hal->open_channel(out.compiled.config.channels.at(0),
-                                    out.state),
-              HalStatus::OK);
+    ASSERT_EQ(
+        out.hal->open_channel(out.compiled.config.channels.at(0), out.state),
+        HalStatus::OK);
     ASSERT_NE(out.state, nullptr);
 }
 
@@ -96,7 +98,7 @@ TEST(IoHal, AtStartPlacesTheOutputLinesAtTheOpen) {
     Opened held;
     open(held, "hold");
     EXPECT_EQ(level(held, 2), false);  // not its safe state
-    EXPECT_EQ(level(held, 3), true);  // horn: safe state on
+    EXPECT_EQ(level(held, 3), true);   // horn: safe state on
     Opened safe;
     open(safe, "safe");
     EXPECT_EQ(level(safe, 2), true);  // lamp: safe state on
@@ -130,9 +132,9 @@ TEST(IoHal, TheWritesOfBothCallsAreStoredOnOutputLinesOnly) {
         HalWrite{.point = 9, .value = driver::raw_bool(true)},  // none
     };
     std::array<HalWriteResult, 4> results{};
-    ASSERT_EQ(opened.hal->write_outputs(channel, *opened.state, writes,
-                                        results),
-              HalStatus::OK);
+    ASSERT_EQ(
+        opened.hal->write_outputs(channel, *opened.state, writes, results),
+        HalStatus::OK);
     EXPECT_EQ(results[0], HalWriteResult::OK);
     EXPECT_EQ(results[1], HalWriteResult::REFUSED);
     EXPECT_EQ(results[2], HalWriteResult::REFUSED);
@@ -162,6 +164,8 @@ TEST(IoHal, AChannelOfABackendNotBuiltFailsToOpen) {
               HalStatus::FAILED);
     EXPECT_EQ(state, nullptr);
 }
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace
 }  // namespace scada::io

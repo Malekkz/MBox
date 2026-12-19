@@ -5,6 +5,7 @@
 // framework's compile step with the I/O HAL (#107, D-305).
 
 #include "compile_fixture.h"
+#include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
@@ -24,12 +25,13 @@ namespace scada::io::test {
 // A clock the test moves.
 class TestClock final : public driver::Clock {
 public:
-    [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
+    SCADA_RT [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
         return now_ns;
     }
-    [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
+    SCADA_RT [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
         return now_ns;
     }
+    // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes)
     std::int64_t now_ns = 1'000'000'000;
 };
 
