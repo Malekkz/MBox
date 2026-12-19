@@ -1,6 +1,7 @@
 #include "scada/driver/driver.h"
 
 #include "active_watch.h"
+#include "channel_thread.h"
 #include "command_core.h"
 #include "command_link.h"
 #include "command_thread.h"
@@ -83,11 +84,11 @@ std::string store_open_reason(const std::string& store_dir) {
 }
 
 using detail::ChannelSignal;
+using detail::ChannelThread;
 using detail::DeviceSignal;
 using detail::PointHandles;
 using detail::SystemSlot;
 using detail::SystemTagHandles;
-using detail::Worker;
 
 constexpr std::int64_t NS_PER_S = 1'000'000'000;
 constexpr std::int64_t NS_PER_MS = 1'000'000;
@@ -487,7 +488,7 @@ public:
         // The command thread first (DI 10): bounded, it closes its queues
         // before the context is detached.
         command_.reset();
-        for (const std::unique_ptr<Worker>& worker : writers_) {
+        for (const std::unique_ptr<ChannelThread>& worker : writers_) {
             worker->request_stop();
         }
         if (!all_joined()) {
@@ -495,9 +496,10 @@ public:
             // detached under it, nor its link to the command thread.
             // `main` ends the process at once (driver.h), so nothing is
             // leaked for long.
-            for (std::unique_ptr<Worker>& worker : writers_) {
+            for (std::unique_ptr<ChannelThread>& worker : writers_) {
                 if (!worker->returned()) {
-                    [[maybe_unused]] const Worker* left = worker.release();
+                    [[maybe_unused]] const ChannelThread* left =
+                        worker.release();
                 }
             }
             for (std::unique_ptr<detail::OrderLink>& link : links_) {
@@ -745,7 +747,7 @@ private:
         ReloadPlan plan;
         // Per new channel: its worker, and the hand-over before it is
         // offered.
-        std::vector<Worker*> workers;
+        std::vector<ChannelThread*> workers;
         std::vector<std::unique_ptr<detail::EngineHandover>> handovers;
         std::vector<detail::OrderLink*> links;
         std::unique_ptr<detail::CommandReload> command;
@@ -837,7 +839,7 @@ private:
     [[nodiscard]] Status build_command_reload() noexcept;
     void offer_workers(std::int64_t now) noexcept;
     void finish_reload(std::int64_t now) noexcept;
-    [[nodiscard]] RunEnd reload_stalled(Worker* worker,
+    [[nodiscard]] RunEnd reload_stalled(ChannelThread* worker,
                                         std::string_view what) noexcept;
     // The reload is dropped at a generation change: whatever it holds is
     // freed with the rest by `release`.
@@ -899,9 +901,9 @@ private:
     void abandon_load() noexcept;
     // The writer of `owner`; for none, a new thread of a channel without a
     // tag. Null if there is none, or it cannot start. Allocates.
-    [[nodiscard]] Worker* writer_of(std::optional<std::uint16_t> owner);
+    [[nodiscard]] ChannelThread* writer_of(std::optional<std::uint16_t> owner);
     // "channel c", or the owner of a writer not given a channel, for a log.
-    [[nodiscard]] std::string name_of(const Worker& worker) const;
+    [[nodiscard]] std::string name_of(const ChannelThread& worker) const;
     // Every owner of this process is the owner of one channel.
     [[nodiscard]] Status every_owner_claimed(
         const std::map<std::uint16_t, const CompiledChannel*>&
@@ -960,20 +962,20 @@ private:
     Beat beat() noexcept;
     void feed_watchdog() noexcept;
     // The worker that has stalled, if any (2.6).
-    [[nodiscard]] Worker* stalled(std::int64_t now) noexcept;
+    [[nodiscard]] ChannelThread* stalled(std::int64_t now) noexcept;
     // Waits, with the heartbeat going, until the workers have stopped and
     // their outcomes are answered (null), or one stalls or passes `until`
     // (that one).
-    [[nodiscard]] Worker* await_stopped(std::int64_t until) noexcept;
+    [[nodiscard]] ChannelThread* await_stopped(std::int64_t until) noexcept;
     // A stall of `stalled`, or of the command thread when null.
-    RunEnd after_stall(Worker* stalled) noexcept;
+    RunEnd after_stall(ChannelThread* stalled) noexcept;
     // The bounded stop of every end but a stall (DI 10, review M1).
     RunEnd finish(RunEnd end) noexcept;
     // True when every worker has stopped and the command thread holds no
     // order and no result for a retry, or `until` has passed (D-181).
     bool stopped_and_answered(std::int64_t until) noexcept;
     // A worker that did not stop within the stop's budget (D-181).
-    RunEnd overrun(Worker& stuck, RunEnd end) noexcept;
+    RunEnd overrun(ChannelThread& stuck, RunEnd end) noexcept;
     // Waits for a signal or the watch of `active` up to `until`; true when
     // a stop signal came. An event of the watch sets `watch_look_`.
     bool signalled(std::int64_t until) noexcept;
@@ -1134,9 +1136,11 @@ private:
     // One per owner of the process but the main thread's, started at the
     // attach (B3), and one more per channel without a tag; they own the
     // threads.
-    std::vector<std::unique_ptr<Worker>> writers_;
+    std::vector<std::unique_ptr<ChannelThread>> writers_;
+    // What makes the threads of `writers_` (channel_thread.h; D-305).
+    const detail::ChannelRunner* runner_ = &detail::worker_runner();
     // The writers given a channel, in the order of the channels.
-    std::vector<Worker*> workers_;
+    std::vector<ChannelThread*> workers_;
     // After the workers: freed first, before them and the links.
     std::unique_ptr<detail::CommandThread> command_;
     std::optional<std::uint16_t> process_owner_;  // the main thread's
@@ -1333,7 +1337,7 @@ Status Driver::Impl::make_writers() noexcept {
                 continue;
             }
             writers_.push_back(
-                std::make_unique<Worker>(ctx_, owner, *clock_, system_write()));
+                runner_->make_writer(ctx_, owner, *clock_, system_write()));
             const Status started = writers_.back()->start();
             if (!started.ok()) {
                 return fail_start(started, "the writer of owner " +
@@ -1358,14 +1362,14 @@ Status Driver::Impl::await_written() noexcept {
             return beaten;
         }
         bool waiting = false;
-        for (const std::unique_ptr<Worker>& writer : writers_) {
-            const Worker::Phase phase = writer->phase();
-            if (phase == Worker::Phase::FAILED) {
+        for (const std::unique_ptr<ChannelThread>& writer : writers_) {
+            const ChannelThread::Phase phase = writer->phase();
+            if (phase == ChannelThread::Phase::FAILED) {
                 return fail_start(writer->failure(),
                                   name_of(*writer) + ": " +
                                       std::string(writer->failure().message()));
             }
-            waiting = waiting || phase == Worker::Phase::STARTING;
+            waiting = waiting || phase == ChannelThread::Phase::STARTING;
         }
         if (!waiting) {
             return {};
@@ -1378,7 +1382,7 @@ Status Driver::Impl::await_written() noexcept {
     }
 }
 
-Worker* Driver::Impl::writer_of(std::optional<std::uint16_t> owner) {
+ChannelThread* Driver::Impl::writer_of(std::optional<std::uint16_t> owner) {
     if (owner.has_value()) {
         const auto found = std::find_if(
             writers_.begin(), writers_.end(),
@@ -1387,14 +1391,14 @@ Worker* Driver::Impl::writer_of(std::optional<std::uint16_t> owner) {
     }
     // A channel without a tag writes nothing at 9.1: a thread of its own.
     writers_.push_back(
-        std::make_unique<Worker>(ctx_, std::nullopt, *clock_, system_write()));
+        runner_->make_writer(ctx_, std::nullopt, *clock_, system_write()));
     if (!writers_.back()->start().ok()) {
         return nullptr;
     }
     return writers_.back().get();
 }
 
-std::string Driver::Impl::name_of(const Worker& worker) const {
+std::string Driver::Impl::name_of(const ChannelThread& worker) const {
     if (worker.assigned()) {
         return "channel " + worker.channel().name;
     }
@@ -1480,7 +1484,7 @@ Status Driver::Impl::assign_channels() noexcept {
         if (!found.ok()) {
             return found;
         }
-        Worker* worker = nullptr;
+        ChannelThread* worker = nullptr;
         try {
             worker = writer_of(owner);
         } catch (const std::bad_alloc&) {
@@ -1530,7 +1534,7 @@ Status Driver::Impl::assign_channels() noexcept {
     if (!linked.ok()) {
         return linked;
     }
-    for (Worker* worker : workers_) {
+    for (ChannelThread* worker : workers_) {
         const Status prepared = worker->prepare();
         if (!prepared.ok()) {
             return fail_start(prepared, "channel " + worker->channel().name +
@@ -1806,8 +1810,8 @@ Status Driver::Impl::resolve_system(const CompiledChannel& channel,
 }
 
 Status Driver::Impl::begin_workers() noexcept {
-    for (Worker* each : workers_) {
-        Worker& worker = *each;
+    for (ChannelThread* each : workers_) {
+        ChannelThread& worker = *each;
         PointHandles handles;
         Status resolved = resolve(worker.channel(), worker.owner(), handles);
         if (!resolved.ok()) {
@@ -2006,14 +2010,14 @@ Status Driver::Impl::await_running() noexcept {
             return beaten;
         }
         bool waiting = false;
-        for (const Worker* worker : workers_) {
-            const Worker::Phase phase = worker->phase();
-            if (phase == Worker::Phase::FAILED) {
+        for (const ChannelThread* worker : workers_) {
+            const ChannelThread::Phase phase = worker->phase();
+            if (phase == ChannelThread::Phase::FAILED) {
                 return fail_start(worker->failure(),
                                   "channel " + worker->channel().name + ": " +
                                       std::string(worker->failure().message()));
             }
-            waiting = waiting || phase != Worker::Phase::RUNNING;
+            waiting = waiting || phase != ChannelThread::Phase::RUNNING;
         }
         if (!waiting) {
             return {};
@@ -2086,9 +2090,9 @@ Driver::Impl::Beat Driver::Impl::beat() noexcept {
     return Beat::REFUSED;
 }
 
-Worker* Driver::Impl::stalled(std::int64_t now) noexcept {
+ChannelThread* Driver::Impl::stalled(std::int64_t now) noexcept {
     watched_.clear();  // keeps its capacity: one entry per worker
-    for (const Worker* worker : workers_) {
+    for (const ChannelThread* worker : workers_) {
         watched_.push_back(detail::Watched{.progress = worker->progress(),
                                            .limit_ns = worker->stall_limit_ns(),
                                            .returned = worker->returned()});
@@ -2109,7 +2113,7 @@ Worker* Driver::Impl::stalled(std::int64_t now) noexcept {
     return stuck.has_value() ? workers_[*stuck] : nullptr;
 }
 
-RunEnd Driver::Impl::after_stall(Worker* stalled) noexcept {
+RunEnd Driver::Impl::after_stall(ChannelThread* stalled) noexcept {
     if (stalled == nullptr) {
         // The command thread is the one that did not answer: not stopped,
         // which joins it (the committee on PR 271).
@@ -2131,7 +2135,7 @@ RunEnd Driver::Impl::after_stall(Worker* stalled) noexcept {
     // No heartbeat and no watchdog notification from here: the tags read
     // OWNER_DOWN, and the service manager restarts the process (2.6).
     std::int64_t grace = 0;
-    for (const std::unique_ptr<Worker>& worker : writers_) {
+    for (const std::unique_ptr<ChannelThread>& worker : writers_) {
         if (worker.get() != stalled) {
             worker->request_stop();
             grace = std::max(grace, worker->stall_limit_ns() / 3);
@@ -2142,7 +2146,7 @@ RunEnd Driver::Impl::after_stall(Worker* stalled) noexcept {
     for (;;) {
         std::size_t stopped = 0;
         bool waiting = false;
-        for (const std::unique_ptr<Worker>& worker : writers_) {
+        for (const std::unique_ptr<ChannelThread>& worker : writers_) {
             if (worker.get() == stalled) {
                 continue;
             }
@@ -2177,7 +2181,7 @@ bool Driver::Impl::stopped_and_answered(std::int64_t until) noexcept {
                             scada::monotonic_ns() >= until);
 }
 
-RunEnd Driver::Impl::overrun(Worker& stuck, RunEnd end) noexcept {
+RunEnd Driver::Impl::overrun(ChannelThread& stuck, RunEnd end) noexcept {
     if (command_) {
         // What the workers answered is posted; an order the stuck worker
         // holds stays unanswered (9.3; D-181).
@@ -2222,7 +2226,8 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
         log(LogLevel::WARNING, "command thread late to the stop",
             {{"MESSAGE_ID", "driver-commands-stop-late"}});
     }
-    Worker* stuck = await_stopped(add(scada::monotonic_ns(), stop_budget_ns_));
+    ChannelThread* stuck =
+        await_stopped(add(scada::monotonic_ns(), stop_budget_ns_));
     if (stuck != nullptr) {
         return overrun(*stuck, end);
     }
@@ -2239,7 +2244,7 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
     return end;
 }
 
-Worker* Driver::Impl::await_stopped(std::int64_t until) noexcept {
+ChannelThread* Driver::Impl::await_stopped(std::int64_t until) noexcept {
     for (;;) {
         if (stopped_and_answered(until)) {
             return nullptr;
@@ -2247,9 +2252,9 @@ Worker* Driver::Impl::await_stopped(std::int64_t until) noexcept {
         const std::int64_t now = scada::monotonic_ns();
         // The stall check goes on while stopping: a worker stuck in its
         // stop ends the run as a stall would (review M1).
-        Worker* stuck = stalled(now);
+        ChannelThread* stuck = stalled(now);
         if (stuck == nullptr && now >= until) {
-            for (const std::unique_ptr<Worker>& worker : writers_) {
+            for (const std::unique_ptr<ChannelThread>& worker : writers_) {
                 if (!worker->returned()) {
                     stuck = worker.get();
                     break;
@@ -2329,7 +2334,7 @@ std::optional<RunEnd> Driver::Impl::change_generation(
     // fallback alike. Asked before the drain: the stop begins there (DI 9.2
     // step 1), so an order answered during the drain, before the workers
     // are asked to stop, does not leave its connection kept (#379).
-    for (Worker* worker : workers_) {
+    for (ChannelThread* worker : workers_) {
         worker->keep_connection_at_stop();
     }
     // Steps 1 to 5: no new request is dispatched, what is queued or taken
@@ -2347,7 +2352,7 @@ std::optional<RunEnd> Driver::Impl::change_generation(
         log(LogLevel::WARNING, "command thread late to the generation change",
             {{"MESSAGE_ID", "driver-commands-stop-late"}});
     }
-    Worker* stuck = await_stopped(add(now, stop_budget_ns_));
+    ChannelThread* stuck = await_stopped(add(now, stop_budget_ns_));
     if (stuck != nullptr) {
         return overrun(*stuck, RunEnd::STALLED);
     }
@@ -2394,14 +2399,14 @@ bool Driver::Impl::signalled(std::int64_t until) noexcept {
 }
 
 void Driver::Impl::stop_all() noexcept {
-    for (const std::unique_ptr<Worker>& worker : writers_) {
+    for (const std::unique_ptr<ChannelThread>& worker : writers_) {
         worker->request_stop();
     }
 }
 
 bool Driver::Impl::all_joined() noexcept {
     bool all = true;
-    for (const std::unique_ptr<Worker>& worker : writers_) {
+    for (const std::unique_ptr<ChannelThread>& worker : writers_) {
         all = worker->join_if_returned() && all;
     }
     return all;
@@ -2485,7 +2490,7 @@ Status Driver::Impl::make_log_queues() noexcept {
         main = std::move(made).value();
     }
     try {
-        for (Worker* worker : workers_) {
+        for (ChannelThread* worker : workers_) {
             const std::string& name = worker->channel().name;
             const std::size_t size = worker_log_queue_size(
                 settings_.worker_log_queue, worker->channel().devices.size());
@@ -3315,7 +3320,7 @@ Status Driver::Impl::build_handover(std::size_t channel) {
             plan = &each;
         }
     }
-    Worker* worker = reload.workers[channel];
+    ChannelThread* worker = reload.workers[channel];
     if (plan == nullptr || worker == nullptr) {
         return {StatusCode::INVALID_ARGUMENT, "no worker for a channel"};
     }
@@ -3440,7 +3445,7 @@ void Driver::Impl::offer_workers(std::int64_t now) noexcept {
     std::int64_t limit = 0;
     for (std::size_t channel = 0; channel < reload.handovers.size();
          ++channel) {
-        Worker* worker = reload.workers[channel];
+        ChannelThread* worker = reload.workers[channel];
         // Either configuration's limit may hold while it hands over: the
         // larger of the two (the committee on PR 271).
         limit = std::max({limit, worker->stall_limit_ns(),
@@ -3491,8 +3496,8 @@ std::optional<RunEnd> Driver::Impl::reload_step(std::int64_t now) noexcept {
 
 std::optional<RunEnd> Driver::Impl::reload_handing(std::int64_t now) noexcept {
     LiveReload& reload = *reload_;
-    Worker* late = nullptr;
-    for (Worker* worker : reload.workers) {
+    ChannelThread* late = nullptr;
+    for (ChannelThread* worker : reload.workers) {
         if (worker->acknowledged_epoch() != reload.epoch) {
             late = worker;
         }
@@ -3567,7 +3572,7 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
     LiveReload& reload = *reload_;
     // Every thread acknowledged: what they handed back is freed first (it
     // borrows the old configuration), then the old configuration.
-    for (Worker* worker : reload.workers) {
+    for (ChannelThread* worker : reload.workers) {
         // A reconnect's old transport comes back closed: its worker closed
         // it before its new engine's first step (D-218).
         const std::unique_ptr<detail::EngineHandover> retired =
@@ -3615,7 +3620,7 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
     }
 }
 
-RunEnd Driver::Impl::reload_stalled(Worker* worker,
+RunEnd Driver::Impl::reload_stalled(ChannelThread* worker,
                                     std::string_view what) noexcept {
     // The lead's C: no partial rollback. Logged naming the thread, the
     // epoch and both configurations, then a stall as any other: the
@@ -4231,7 +4236,7 @@ void Driver::Impl::wait_in(StorePhase phase) noexcept {
 }
 
 void Driver::Impl::collect_kept() noexcept {
-    for (Worker* worker : workers_) {
+    for (ChannelThread* worker : workers_) {
         KeptState counts;
         std::unique_ptr<Transport> transport = worker->take_kept(counts);
         if (transport == nullptr) {
@@ -4811,7 +4816,7 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
             continue;
         }
         next_beat = add(now, settings_.heartbeat_period_ns);
-        if (Worker* worker = stalled(now); worker != nullptr) {
+        if (ChannelThread* worker = stalled(now); worker != nullptr) {
             return after_stall(worker);
         }
         if (from_store_ && now >= next_poll) {

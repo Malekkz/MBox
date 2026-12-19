@@ -1,5 +1,6 @@
 #include "worker.h"
 
+#include "channel_thread.h"
 #include "command_link.h"
 #include "event_log.h"
 #include "scada/common/log.h"
@@ -669,6 +670,26 @@ void Worker::run() noexcept {
     if (phase() != Phase::FAILED) {
         phase_.store(Phase::DONE, std::memory_order_release);
     }
+}
+
+namespace {
+
+// The protocol drivers' runner (channel_thread.h): a Worker per thread.
+class WorkerRunner final : public ChannelRunner {
+public:
+    [[nodiscard]] std::unique_ptr<ChannelThread> make_writer(
+        scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
+        TagWriteFn write) const override {
+        return std::make_unique<Worker>(ctx, owner, clock, write);
+    }
+};
+
+}  // namespace
+
+const ChannelRunner& worker_runner() noexcept {
+    // Immutable and stateless: one for the process.
+    static const WorkerRunner RUNNER;
+    return RUNNER;
 }
 
 }  // namespace scada::driver::detail

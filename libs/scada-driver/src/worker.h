@@ -9,6 +9,7 @@
 // A thread never given a channel waits until the stop, with its owner's
 // tags not good (the review of 8a-3, B3).
 
+#include "channel_thread.h"
 #include "command_link.h"
 #include "event_log.h"
 #include "scada/common/fd.h"
@@ -78,18 +79,13 @@ struct EngineHandover {
     std::optional<EventLog> events;
 };
 
-class Worker final : private OrderHost {
+// The protocol drivers' channel thread (ChannelThread, channel_thread.h).
+class Worker final : public ChannelThread, private OrderHost {
 public:
-    // Where the thread is. Each phase is stored with release and read with
-    // acquire, so that what the thread wrote before (the failure, the
-    // writes of 9.1) is seen by the main thread that reads the phase.
-    enum class Phase : std::uint8_t {
-        STARTING = 1,  // writing the tags of its owner (9.1)
-        WRITTEN,       // 9.1 done; waiting for a channel and its handles
-        RUNNING,       // in the loop, or idle for a disabled channel
-        FAILED,        // `failure()` says why; the thread has returned
-        DONE,          // stopped and disconnected; the thread has returned
-    };
+    // Where the thread is: ChannelThread::Phase. Each phase is stored with
+    // release and read with acquire, so that what the thread wrote before
+    // (the failure, the writes of 9.1) is seen by the main thread that
+    // reads the phase.
 
     // The writer of `owner`, an owner index of the process attached as
     // `ctx`; none for a channel without a tag, whose worker writes nothing
@@ -112,7 +108,7 @@ public:
     // thread must have blocked the stop signals: the new thread inherits
     // its mask (DI 2.4). UNAVAILABLE if the thread or an eventfd cannot be
     // had.
-    [[nodiscard]] Status start() noexcept;
+    [[nodiscard]] Status start() noexcept override;
 
     // Gives the waiting thread its channel, after the checked load. All is
     // borrowed but the transport, and must outlive the worker. `transport`
@@ -127,31 +123,33 @@ public:
     void assign(const CompiledChannel& channel, const FrameProtocol& protocol,
                 std::unique_ptr<Transport> transport,
                 std::vector<DeviceCaps> caps, std::int64_t stall_limit_ns,
-                std::optional<KeptState> kept = std::nullopt) noexcept;
+                std::optional<KeptState> kept) noexcept override;
 
     // The queue the worker logs into (11.3, D-148); none: it logs nothing.
     // After `assign`, before `prepare`, main thread only.
-    void set_log(std::shared_ptr<LogQueue> queue) noexcept;
+    void set_log(std::shared_ptr<LogQueue> queue) noexcept override;
 
     // The link to the command thread (DI 2.4, D-151), borrowed; none: no
     // order comes. After `assign`, before `prepare`, main thread only.
-    void set_link(OrderLink* link) noexcept { link_ = link; }
+    void set_link(OrderLink* link) noexcept override { link_ = link; }
 
     // Allocates the log of the channel's events and the table of the
     // orders the engine holds, on the main thread, before `begin`.
     // RESOURCE_EXHAUSTED without memory.
-    [[nodiscard]] Status prepare() noexcept;
+    [[nodiscard]] Status prepare() noexcept override;
 
     // Hands the worker its point handles and its system tags (D-146) once
     // it is WRITTEN and assigned: it then builds its engine and runs, or,
     // for a disabled channel, writes its system tags and idles until the
     // stop. Main thread only, once.
-    void begin(PointHandles handles, SystemTagHandles system) noexcept;
+    void begin(PointHandles handles, SystemTagHandles system) noexcept override;
 
     // Whether `assign` gave it a channel. Main thread only.
-    [[nodiscard]] bool assigned() const noexcept { return channel_ != nullptr; }
+    [[nodiscard]] bool assigned() const noexcept override {
+        return channel_ != nullptr;
+    }
     // The owner it writes; none for a channel without a tag.
-    [[nodiscard]] std::optional<std::uint16_t> owner() const noexcept {
+    [[nodiscard]] std::optional<std::uint16_t> owner() const noexcept override {
         return owner_;
     }
 
@@ -159,7 +157,7 @@ public:
     // flight and a connect are given up, a write step never is, and an
     // order whose first step was sent completes its list first (DI 10;
     // D-181). Safe from any thread, any number of times.
-    void request_stop() noexcept;
+    void request_stop() noexcept override;
 
     // Asks the thread to keep its connection at the next stop when it is
     // idle there (D-226): connected, no order sent ended after this call,
@@ -169,70 +167,73 @@ public:
     // drain, so that an order answered during the drain counts (#379), and
     // before `request_stop`. Once per worker: a worker serves one
     // generation.
-    void keep_connection_at_stop() noexcept {
+    void keep_connection_at_stop() noexcept override {
         keep_at_stop_.store(true, std::memory_order_release);
     }
     // The connection the thread kept at its stop, open, with its engine's
     // counts in `counts`; null when it kept none. Main thread, once the
     // thread has returned.
     [[nodiscard]] std::unique_ptr<Transport> take_kept(
-        KeptState& counts) noexcept;
+        KeptState& counts) noexcept override;
 
     // Moved at every transaction boundary and every wake of a wait (2.6).
-    [[nodiscard]] std::uint64_t progress() const noexcept {
+    [[nodiscard]] std::uint64_t progress() const noexcept override {
         // Relaxed: only whether it moved matters, never what it orders.
         return progress_.load(std::memory_order_relaxed);
     }
-    [[nodiscard]] Phase phase() const noexcept {
+    [[nodiscard]] Phase phase() const noexcept override {
         return phase_.load(std::memory_order_acquire);
     }
     // True once the thread has returned (FAILED or DONE).
-    [[nodiscard]] bool returned() const noexcept {
+    [[nodiscard]] bool returned() const noexcept override {
         const Phase now = phase();
         return now == Phase::FAILED || now == Phase::DONE;
     }
     // Valid once the phase is FAILED.
-    [[nodiscard]] const Status& failure() const noexcept { return failure_; }
+    [[nodiscard]] const Status& failure() const noexcept override {
+        return failure_;
+    }
     // The limit of the configuration the thread runs: a reload stores the
     // new one at the take-over. Any thread.
-    [[nodiscard]] std::int64_t stall_limit_ns() const noexcept {
+    [[nodiscard]] std::int64_t stall_limit_ns() const noexcept override {
         return stall_limit_ns_.load(std::memory_order_acquire);
     }
     // The channel the thread runs, valid once assigned. A reload swaps it
     // at the take-over; the main thread frees the old one only after the
     // acknowledgement, so a pointer read before stays valid. Any thread.
-    [[nodiscard]] const CompiledChannel& channel() const noexcept {
+    [[nodiscard]] const CompiledChannel& channel() const noexcept override {
         return *named_channel_.load(std::memory_order_acquire);
     }
     // Tag writes and notifies the library refused while running (M9).
-    [[nodiscard]] std::uint64_t refused_writes() const noexcept {
+    [[nodiscard]] std::uint64_t refused_writes() const noexcept override {
         // Relaxed: a count read for the log, ordering nothing.
         return refused_.load(std::memory_order_relaxed);
     }
 
     // Joins the thread if it has returned; true when it is joined (or was
     // never started).
-    bool join_if_returned() noexcept;
+    bool join_if_returned() noexcept override;
 
     // --- A reload (DI 12; D-218) -------------------------------------------
 
     // The tag writer the running engine writes through, for the engine of
     // a reload, which writes through it once taken over; null before the
     // worker made it. Main thread, once the phase is RUNNING.
-    [[nodiscard]] TagSink* sink() noexcept {
+    [[nodiscard]] TagSink* sink() noexcept override {
         return writer_.has_value() ? &*writer_ : nullptr;
     }
     // The running transport, for the engine of a reload that keeps it.
     // Main thread, once RUNNING, while no hand-over is offered.
-    [[nodiscard]] Transport* transport() const noexcept {
+    [[nodiscard]] Transport* transport() const noexcept override {
         return transport_.get();
     }
     // The queue it logs into, for a reload's event log. Main thread.
-    [[nodiscard]] const std::shared_ptr<LogQueue>& log_queue() const noexcept {
+    [[nodiscard]] const std::shared_ptr<LogQueue>& log_queue()
+        const noexcept override {
         return log_queue_;
     }
     // The configuration epoch of the start. Main thread, before `begin`.
-    void set_config_epoch(std::uint64_t epoch) noexcept {
+    void set_config_epoch(std::uint64_t epoch) noexcept override {
         config_epoch_ = epoch;
         acknowledged_.store(epoch, std::memory_order_release);
     }
@@ -242,28 +243,31 @@ public:
     // `handover` left with the caller, while an earlier one is not yet
     // taken over or its old side not yet taken back.
     [[nodiscard]] bool offer(
-        std::unique_ptr<EngineHandover>& handover) noexcept;
+        std::unique_ptr<EngineHandover>& handover) noexcept override;
     // The configuration epoch the thread runs. Any thread.
-    [[nodiscard]] std::uint64_t acknowledged_epoch() const noexcept {
+    [[nodiscard]] std::uint64_t acknowledged_epoch() const noexcept override {
         return acknowledged_.load(std::memory_order_acquire);
     }
     // Main thread: the old side of the last take-over, once the thread let
     // go of it; null before.
-    [[nodiscard]] std::unique_ptr<EngineHandover> take_retired() noexcept;
+    [[nodiscard]] std::unique_ptr<EngineHandover> take_retired() noexcept
+        override;
     // For tests only (DriverSettings): the thread never takes an offer
     // over, so that the main thread's bound is reached (a stall during a
     // swap). Main thread, before `begin`.
-    void set_ignore_offers(bool ignore) noexcept { ignore_offers_ = ignore; }
+    void set_ignore_offers(bool ignore) noexcept override {
+        ignore_offers_ = ignore;
+    }
     // For tests only (DriverSettings::offer_with_strings_pending): a running
     // channel takes an offer over only at a boundary where its writer holds
     // a pending STRING write. Main thread, before `begin`.
-    void set_offer_with_strings_pending(bool only) noexcept {
+    void set_offer_with_strings_pending(bool only) noexcept override {
         offer_with_strings_pending_ = only;
     }
     // For tests only (DriverSettings::offer_gate): asked at each boundary
     // before an offer is taken over; false: not at that boundary. Main
     // thread, before `begin`.
-    void set_offer_gate(std::function<bool()> gate) {
+    void set_offer_gate(std::function<bool()> gate) override {
         offer_gate_ = std::move(gate);
     }
 
