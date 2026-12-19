@@ -113,7 +113,10 @@ class LinesSink final : public LogSink {
 public:
     explicit LinesSink(Lines& lines) : lines_(&lines) {}
     [[nodiscard]] Status write(const LogRecord& record) noexcept override {
-        std::string line(record.message);
+        // The level first, as the journal's PRIORITY number.
+        std::string line = "L" +
+                           std::to_string(static_cast<int>(record.level)) +
+                           "|" + std::string(record.message);
         for (const LogField& field : record.fields) {
             line.append("|").append(field.key).append("=").append(field.value);
         }
@@ -458,8 +461,9 @@ TEST_F(LocalStopBudgetTest, TheStopServesTheBudgetAndTheWriteGoesOut) {
     EXPECT_FALSE(report.timed_out);
 }
 
-// The day's budget is spent: the write is FAILED and logged, not waited
-// for until the bound.
+// The day's budget is spent: the write is FAILED and logged at ERROR (3),
+// as the stop step's io-safe-write-failed is (the committee on PR 468), not
+// waited for until the bound.
 TEST_F(LocalStopBudgetTest, ASpentBudgetFailsTheWriteAndLogsIt) {
     open_and_run();
     stop_->set_budget_server([this](std::int64_t /*now*/) {
@@ -472,8 +476,13 @@ TEST_F(LocalStopBudgetTest, ASpentBudgetFailsTheWriteAndLogsIt) {
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
     EXPECT_TRUE(report.failed == 1U && !report.timed_out);
     EXPECT_EQ(engine_->fail_safe_state(0), FailSafeState::FAILED);
-    EXPECT_EQ(count_with(logged(),
-                         "MESSAGE_ID=io-failsafe-stop-failed|OUTPUT=lamp_cmd"),
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(
+        count_with(lines, "MESSAGE_ID=io-failsafe-stop-failed|OUTPUT=lamp_cmd"),
+        1U);
+    EXPECT_EQ(count_with(lines,
+                         "L3|output's fail-safe write failed at the "
+                         "stop|MESSAGE_ID=io-failsafe-stop-failed"),
               1U);
 }
 

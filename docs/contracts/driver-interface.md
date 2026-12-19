@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.27 |
+| Contract version | 0.29 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -2338,6 +2338,46 @@ log at configure), counts per exception code (the log).
   the last record: NOW, RISES, COUNT, the KIND, INDEX and ERRNO of the
   latest rise's refusal, and its REGION and PROCESS where the driver can
   name them; TD 2.2, D-271).
+- `scada-io`'s records (13; 0.29), with their `MESSAGE_ID`, besides the
+  common ones above, which name the local I/O records by what they say:
+  - `io-scan-realtime`: the scan thread's start, once, outside the
+    cycle: RT_PRIORITY and APPLIED; INFO when SCHED_FIFO was applied,
+    WARNING with ERRNO (`EPERM`, `EINVAL` or `other`) when it was refused
+    and slow calls are counted only (13.1).
+  - `io-simulated`: WARNING at every start, one per channel of
+    `backend: simulator`, with CHANNEL: simulated, its inputs are not read
+    from and its outputs are not written to hardware, so a command to one
+    of its outputs reaches nothing (CS CW-664).
+  - `io-channel-open`: a channel's open changed (13.5): CHANNEL, STATE
+    and WAS, each `not tried`, `failed`, `absent` or `open`; INFO for
+    `open`, WARNING otherwise; once per change, not per retry.
+  - `io-failsafe`: a fail-safe action, a state change of the table, or a
+    late or refused one (8.13.5): OUTPUT, EVENT, CONDITION, FROM and TO
+    for a state change, CONTROL for a control loss, MONO_NS.
+    `io-failsafe-unjournalled` (WARNING): COUNT and NEW records the full
+    journal lost. `io-hal-disagrees`: CHANNEL and STATE `start`
+    (WARNING, a write was not written although the channel read usable)
+    or `end` (NOTICE).
+  - At the orderly stop (13.4): `io-failsafe-not-applied` (WARNING,
+    OUTPUT): the output's `on_shutdown` write was not applied by the
+    stop's bound; the stop step retries the write after the process
+    exits, and its `io-safe-write-failed` (ERROR) is the final outcome.
+    `io-failsafe-stop-failed` (ERROR, OUTPUT): the write ended FAILED,
+    which only a spent write budget causes (8.9). It is final: the stop
+    step skips every output with `write_limits` (D-274, D-275), so nothing
+    retries it (0.29; WARNING before).
+  - `io-failsafe-end-failed` (ERROR, OUTPUT): an output's `on_shutdown`
+    write failed when its channel was ended without a process stop (a
+    reload, a detach, or outputs removed at a generation change, 12, 9);
+    `scada-io` keeps running and nothing retries it (0.29).
+  - The stop step `scada-io-safe` (13.4): `io-safe-loaded` (NOTICE,
+    SOURCE `generation` or `active`), or `io-safe-not-loaded` (ERROR,
+    CASE and REASON: no safe state was applied); per channel it could not
+    serve, `io-safe-channel` (CHANNEL, STATE); per output,
+    `io-safe-not-carried-out` (WARNING, OUTPUT, REASON) and
+    `io-safe-write-failed` (ERROR, OUTPUT, RESULT); at the end,
+    `io-safe-done` (NOTICE: WRITTEN, NOT_CARRIED_OUT,
+    CHANNELS_NOT_SERVED).
 - Device demoted, recovered, refusing service and serving again are each
   logged once per episode, so that neither a reconnect nor a refused probe
   repeats one (7.4; 0.19). A demoted device whose probe is answered with a
@@ -2787,6 +2827,74 @@ serial timing is tested on the target board (#41). The `scada-io` simulator
 backend (#107) provides 1, 2 (silence) and 8 (apply, ignore) for its HAL
 calls, and reports outputs and safe states.
 
+**The `scada-io` simulator** (0.29; D-307). A HAL backend has no wire to
+serve over, so the simulator's devices are lines in a shared state that a
+separate control tool, `scada-io-sim`, creates and the test drives; the
+driver under test only calls the backend:
+
+- **The state.** A file the control tool creates, of a fixed layout
+  (section 9 of the coding standard): a header (magic, layout version,
+  size, the owner's uid, the counts of channels, lines and report slots),
+  then one slot per line and one report ring per channel. `scada-io`, the
+  stop step `scada-io-safe` and the tool map it, so that a line keeps its
+  level across a crash of `scada-io` and the stop step writes the same
+  lines.
+- **Finding and checking it.** The environment variable
+  `SCADA_IO_SIM_STATE` names the file. It is read only for channels of
+  `backend: simulator` and only at `open_channel`, off the scan thread.
+  The file is opened without following a link (`O_NOFOLLOW`), and
+  `fstat` must show a regular file whose owner is the uid the header
+  records, that others may not write, and whose size is the header's
+  exact size; the header's magic, version and counts must match, and every
+  index is checked against the counts. Otherwise the channel's open is
+  FAILED, with its record. `scada-io`, `scada-io-safe` and the tool may run
+  as different users: they share the file through its group, and the
+  owner is the one the tool recorded. No configuration key names the
+  file. Without the variable the lines are kept in the process's own
+  memory: the profiles (CS B.3) and the tags work, nothing is reported,
+  and the stop step has nothing to write. The installed unit and its
+  drop-ins never set the variable.
+- **In the cycle.** `read_inputs`, `write_outputs` and `set_safe_state`
+  are loads and stores of atomics in the mapping, and the profiles are
+  computed from the time: no system call beyond 13.3's `clock_gettime`,
+  so conformance test 29 traces the simulator as it traces the test HAL.
+  Every position read from the shared file (a ring's head, an index) is
+  checked against the header's counts again at each use, not only at
+  open, since another process can write it.
+- **The control tool** sets an input's value (it replaces the profile
+  until cleared, CS B.3); makes a channel's next opens answer FAILED or
+  ABSENT, or every call FAILED (2, silence); makes a call take a set time
+  (for the slow-call rule of 13.1); makes writes of a line apply or be
+  ignored, answered REFUSED (8: apply, ignore); and reads the report.
+- **The report.** Each line's level, where a line never written since the
+  state was created reads as unset, so that a test can show that nothing
+  drove it; and every `write_outputs` and `set_safe_state` write, in
+  order, with the line, the value, which call made it and its
+  CLOCK_MONOTONIC time, in one ring of fixed size per channel with a
+  count of the writes it dropped when full.
+  - **One writer per ring at a time.** A channel's ring is written only
+    by the thread that serves the channel: the scan thread, or its helper
+    (13.1). When a channel moves to a helper, the scan thread stops
+    writing at a cycle boundary and publishes the ring's position with a
+    release store; the helper reads it with acquire before its first
+    write. The tool only reads.
+  - **The stop step writes after `scada-io` is gone.** `scada-io` holds
+    an open file description lock (`F_OFD_SETLK`, write) on the state
+    file from its first `open_channel` until it exits; the kernel drops it
+    when the process dies. `scada-io-safe` takes the same lock without
+    waiting before it writes: if the lock is held, `scada-io` still runs,
+    and the step writes nothing to the simulator, with a record. (Under
+    the service manager it runs as `ExecStopPost=`, after the main
+    process has gone.)
+  - **A torn slot is visible.** Each report slot ends with a sequence
+    number, stored last with release: the slot's index in the ring's
+    count of writes. A reader takes a slot only when its sequence number
+    is the one it expects, read with acquire before and after the slot's
+    fields; a writer killed part way leaves a slot the reader reports as
+    incomplete.
+- **Size.** At least 300 devices across channels (1), one slot per line.
+
+
 ## 15. Conformance tests
 
 Protocol-independent. `libscada-driver` passes them with a test protocol (a
@@ -3233,6 +3341,7 @@ match, so these are no longer differences from the reference in force.
 | 0.25 | 2026-12-14 | Ruled by the product owner on 2026-12-14 (#301; D-292). 10: a failure that passes is not a refusal, at the start and at a reload alike: the load's failures that pass (I/O, memory, descriptors, a file changed while read, RESOURCE_EXHAUSTED from `configure` or `plan`), the framework's allocation failures on the reload path, a loader that cannot be started, the command thread's refusal of an overlapping reload (D-217), and a running file not held because the store's open met an I/O error or exhaustion (any other store-open failure is a refusal), memory or descriptors ran out, or its open or read met an I/O error keep `config_state` 0 with the new `config_id`, log one `driver-load-retrying` per reason, and are retried after the back-off; at a reload the running configuration stays and `active` moving drops the retry. Behind the detach of a reload through the memory bound such a failure (a load, or a start out of memory) is not retried: the running configuration is loaded again, state 0 stays with the new `config_id` until the running configuration's start writes its own `config_id` with state 1, one NOTICE `driver-reload-not-applied`, and the version waits for `active` to move; a start failing there for another reason is a refusal. `config_state` 2 stays for a real refusal, at the first try or a retry. 2.2 and 12 follow: an allocation failure in `configure` or `plan` at a reload is retried, no longer a refused reload. **Migration:** none for a protocol; `scada-conf` reports `incomplete` (CS 13.6) instead of `failed` for a driver whose load keeps failing for a reason that passes, and a log reader that took `driver-config-refused` with `CASE="unreadable"` or `driver-reload-refused` for such a failure now finds `driver-load-retrying` (NOTICE, with CONFIG_ID and REASON), and one that took `driver-reload-refused` FALLBACK=1 for a load failure behind the memory bound's detach now finds `driver-reload-not-applied`. |
 | 0.26 | 2026-12-14 | Ruled by the product owner on 2026-12-14 (#106, the stale-frame WARNING of slice r-3b; D-288). 0.25 is held by #301. 2.2: `FrameState::received_unit`, the unit id a STALE frame carries, or none; the protocol fills it on STALE when the frame tells its unit (Modbus RTU framing, on a serial line or through a gateway), and leaves it none when it does not (a Modbus TCP answer of an older transaction id). 7.2 and 11.3: each STALE frame is logged, the record `driver-stale-frame` (WARNING; CHANNEL, DEVICE the device whose request waited, EXPECTED_UNIT that request's unit id, RECEIVED_UNIT when the frame has one, and COUNT) under the per-device rate limit; before, a STALE frame was dropped and counted (`stale_frames`) only. No new tag. **Migration:** a protocol that leaves `received_unit` unset is unchanged but for the record, which then has no RECEIVED_UNIT; a protocol whose STALE frames carry a unit id fills it. A Modbus TCP channel whose peer answers late now logs the record, at most one a period per device. No key, default or `config_hash` changes. |
 | 0.27 | 2026-12-15 | Ruled by the product owner on 2026-12-15 (#106 Q15, option A; D-288). 7.2 and 11.3: at each open of a serial port the driver reads its RS-485 settings with TIOCGRS485 and logs `driver-serial-rs485` (NOTICE): CHANNEL, PORT, RS485 `on` (with RTS_ON_SEND, RTS_AFTER_SEND and DELAYS, the two delays in one field, as a record holds at most eight, D-15), `off`, `not supported` (ENOTTY or EINVAL) or `unknown` (another errno), with ERRNO `NAME: text` for the likely errnos or `errno <n>`, and COUNT; a path longer than a field (96 bytes) is cut in PORT and named whole in the message. It never sets them. The record is under the rate limit of 11.3, and is the one record whose summary carries fields, those of the latest open: so that a port reopened within the period (a replugged adapter) shows its settings within 10 s, while a flapping port stays bounded (the lead's ruling on the rate limit). **Migration:** a serial channel's journal gets one NOTICE per open, at most one record and one summary per 10 s; nothing else changes, and nothing is written to the port. No key, default or `config_hash` changes. |
+| 0.29 | 2026-12-19 | 0.28 is held by #309. For `scada-io` (#107; D-305, D-307). 11.3: the records of local I/O by `MESSAGE_ID`, with their levels and fields: `io-scan-realtime` (emitted by the scan worker since #287, D-252), `io-simulated` (new: a WARNING at every start per simulator channel, with configuration schemas 0.26's CW-664), `io-channel-open`, `io-failsafe`, `io-failsafe-unjournalled`, `io-hal-disagrees`, `io-failsafe-not-applied`, `io-failsafe-stop-failed`, and the stop step's `io-safe-loaded`, `io-safe-not-loaded`, `io-safe-channel`, `io-safe-not-carried-out`, `io-safe-write-failed` and `io-safe-done` (emitted by `libscada-driver` since #287, D-254 and D-274, and named in 11.3 only by what they say until now). `io-failsafe-stop-failed` is now ERROR, as `io-safe-write-failed` is (it was WARNING): it is produced only by a spent write budget, and the stop step skips every output with `write_limits`, so nothing retries it (the committee, D-305); `io-failsafe-not-applied` stays WARNING, since the stop step retries that write. `io-failsafe-end-failed` (ERROR) is new: an `on_shutdown` write that failed when a channel was ended without a process stop, which nothing retries. 14: the `scada-io` simulator: a shared state of fixed layout made by the control tool `scada-io-sim`, found through `SCADA_IO_SIM_STATE` for simulator channels only and checked at open (link, owner recorded in the header, size, counts) and at each use of a shared position, atomics only in the cycle, the control tool's faults, and the write report: one ring per channel written only by the thread serving it, the stop step's writes only once `scada-io` is gone (its lock on the state file), and a sequence number per slot that shows a torn write. **Migration:** no `scada-io` ran before #107; the records already emitted by the library keep their ids and fields, and a journal filter can now name them. `io-failsafe-stop-failed` is logged at ERROR (priority 3) instead of WARNING (4), so a filter by priority at ERROR or above now shows it. `io-simulated` is new and appears only for a simulator channel. No key, default or `config_hash` changes. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |
