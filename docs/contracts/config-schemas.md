@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.24 |
+| Contract version | 0.26 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -3750,7 +3750,10 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     10 refused.
 20. Local I/O (Annex B): lines and channels named by label, refused by
     number; outputs without `at_start`; an explicit `every_cycle` gives
-    CW-660; a line, chip or IIO channel that is not present gives no
+    CW-660; an output line that no output targets gives CF-663; a
+    simulator channel gives CW-664; each profile rule of B.3 broken gives
+    CF-665, and each profile it allows is accepted (0.26); a line, chip or
+    IIO channel that is not present gives no
     validation code (the check mode opens nothing, test 22); the stop step's set (outputs with `on_shutdown` `safe` or
     `release`) read from an expanded file. The behaviour (control loss,
     shutdown, the stop step after a crash, `at_start`) is tested by the
@@ -4006,6 +4009,7 @@ the reference finds it.
 | 0.23 | 2026-12-13 | The stop budget of a channel (4.11; D-286; driver interface contract 0.21, 10): 2 s, plus each unit's longest write list of more than one step, plus the channel's longest single write, each at most the 60 s lifetime of an order. A channel whose stop budget exceeds 62 s is refused, CF-645 from the shared driver framework (the check mode, 13.1 step 7), naming the channel, the parts and the budget. Ruled by the product owner on 2026-12-13 (#105), and amended the same day to count single writes once per channel, so that an orderly shutdown, its fail-safe writes included, ends within the driver unit's 65 s stop time. **Migration:** a configuration with such a channel, accepted under 0.22, is refused from 0.23; lower `write_timeout` on its devices or split the channel. Only lists of several writes can reach it: a Modbus channel is never refused, and before #105's slice f-2 no Modbus output was written, so no running write changes. |
 | 0.23 (editorial) | 2026-12-14 | `max_age` (4.7): a note on how long a common failure of many units on one line or connection takes to show COMM_FAIL, and the site guidance of D-138 (#382, D-290). No rule, key, default or code changes. |
 | 0.24 | 2026-12-14 | The unit ids of an `rtu_over_tcp` channel (A.1): 1 to 247 for a device, and for a point's and a read range's `unit_id`, as on `rtu`; before, 0 to 255. Its frames reach a serial bus behind the gateway, where unit 0 is a broadcast that no device answers and 248 to 255 are reserved. Ruled by the product owner on 2026-12-14 (#106, item (a); D-288); driver interface contract 0.24 states the same in its annex A. The Modbus driver's check mode refuses such a unit id with CF-641, and its encoder never sends one in RTU framing. **Migration:** a tree with an `rtu_over_tcp` device, point or read range of unit 0 or 248 to 255, accepted under 0.23, is refused from 0.24; give the device the unit id its gateway serves on the bus, from 1 to 247. No such channel has ever run: the driver did not run `rtu_over_tcp` before #106 (D-244). The test corpus tree `s3-valid-inverters-behind-one-gateway` moves its gateway from unit 255 to 247, and its point read from unit 254 to 246. |
+| 0.26 | 2026-12-19 | 0.25 is held by #234. The `io` protocol (Annex B), for `scada-io` (#107; D-305, D-307, D-308): B.1 names the level of an output line that no process drives, per binding (`gpio`: the controller's and the board's for a released line, which the kernel releases at a process's death and on which it promises no level; `iio`: no outputs in phase 2; `simulator`: the level last written or set by the test). B.2: an input cannot read back an output's own line (CF-662), so read-back uses a separate feedback line; a point requested as an output that no output targets is refused, **CF-663**, since it would have no safe state, `on_shutdown` or `on_control_loss`. B.3: the `profile` keys of each type in full, their ranges, the line kinds each takes, and **CF-665** for a profile B.3 does not allow. B.1 and B.5: a channel with `backend: simulator` gives **CW-664** at validation, and `scada-io` logs a WARNING at every start (driver interface contract 0.29, 11.3). All three codes are given by the `io` `configure` at stage 7 (D-123). **Migration:** no `io` driver has run before #107, so no running configuration changes. A tree that has an `io` output line no output targets, or a `profile` B.3 refuses, is refused at validation (CF-663, CF-665): give the line an output, or make it an input, and correct the profile. A tree with a simulator channel is still valid and now carries CW-664. No other protocol, key default or `config_hash` changes. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4205,6 +4209,23 @@ found when `scada-io` requests the line: that channel fails (its points
 COMM_FAIL, a diagnostic tag and a log record), the tree is not refused, and
 the other channels run.
 
+**An output that no process drives.** While a channel is not open (its
+device absent, its open failed, `scada-io` stopped or starting), no
+process holds its lines, and each output line sits at the level its
+binding leaves it at (0.26, #107):
+
+| Binding | Level of an undriven output line |
+| --- | --- |
+| `gpio` | Whatever the controller and the board give a released line. The kernel releases a line when the descriptor that holds it closes, a process's death included, and promises no level afterwards: most controllers keep the last level, some let the line float, and a pull resistor on the board decides a floating line. An output whose safe level must hold while no process runs needs a controller that keeps its last level or a hardware pull to its safe level (B.4) |
+| `iio` | None: phase 2 reads IIO channels only, so an `iio` channel has no output |
+| `simulator` | The level last written, or the level the test set with the simulator's control tool; never one the backend chooses (B.3) |
+
+`simulator` is for tests and commissioning without hardware: a tree with
+a channel of `backend: simulator` is valid, and each such channel gives
+CW-664, so that a tree meant for a unit does not run simulated I/O
+unnoticed. `scada-io` also logs a WARNING for it at every start (driver
+interface contract 11.3).
+
 ### B.2 Points
 
 | Key | Type | Default | Meaning |
@@ -4218,6 +4239,18 @@ the other channels run.
 | `channel` | text | required for `iio` | The IIO channel by its name (`in_voltage0`) |
 | `filter` | duration, `0ms` to `60s` | `0ms` | First-order filter time constant of an analog input (reference 6.5) |
 | `clamp` | `[min, max]` | none | Clamping of an analog value after scaling (reference 6.5) |
+
+**One line, one point.** No two points use one line (CF-662), so an input
+cannot read back an output's own line. An output whose state must be
+read back (`feedback`, 7.2) names a separate feedback line, wired on the
+board to what the output drives, as an input point of its own.
+
+**Every output line belongs to an output.** A point that its binding
+requests as an output (`direction: output`) must be the target of an
+output (7.2); otherwise it is refused, CF-663 (0.26, #107). Such a line
+would have an `at_start` but no `safe_state`, no `on_shutdown` and no
+`on_control_loss`: nothing would say what the stop step (B.4) or the
+fail-safe state machine does with it.
 
 
 A writable point of an `io` channel has no `write_limits`, and no
@@ -4238,6 +4271,35 @@ contracts.
 `backend: simulator` has the same point keys and a `profile` per point
 (`constant`, `ramp`, `sine`, `square`, `random`, with their parameters), so
 that every other component can be tested without hardware (reference 6.5).
+A simulator point with `line` is a digital line, `direction` required as
+for `gpio`; one with `channel` is an analog input, as for `iio`.
+
+A `profile` gives an input's raw value as a function of the time `t`
+since its channel opened (CLOCK_MONOTONIC), before `scale`, `filter` and
+`clamp`. Its keys, besides `type` (0.26, #107):
+
+| `type` | Keys (default) | Raw value at `t` |
+| --- | --- | --- |
+| `constant` | `value` (0) | `value` |
+| `ramp` | `min` (0), `max` (required), `period` (required) | rises linearly from `min` to `max` over `period`, then starts again at `min` |
+| `sine` | `min` (0), `max` (required), `period` (required), `phase` (`0ms`) | `min + (max - min) * (1 + sin(2π (t + phase) / period)) / 2` |
+| `square` | `min` (0), `max` (1), `period` (required), `duty` (0.5) | `max` for the first `duty * period` of each period, then `min` |
+| `random` | `min` (0), `max` (required), `period` (required), `seed` (0) | a value in `[min, max]` drawn once per `period` from a sequence fixed by `seed`, the same on every run and platform |
+
+- `period` and `phase` are durations, `period` `10ms` to `1h`, `phase`
+  `0ms` to `period`. `min`, `max` and `value` are numbers with `min` below
+  `max`; `duty` is a number above 0 and below 1; `seed` an integer of 0 to
+  2^32 - 1.
+- A digital line (`line`) takes only `constant` (`value` 0 or 1) and
+  `square` (`min` 0 and `max` 1, their defaults); `ramp`, `sine` and
+  `random` need an analog input (`channel`).
+- A point without `profile` is `constant` 0. An output takes no `profile`:
+  its level is what `scada-io` writes, which the simulator reports.
+- A value the test sets with the simulator's control tool (driver
+  interface contract 14) replaces the profile's until the test clears it.
+- A profile key that is unknown, of the wrong type or out of range, a
+  profile on an output, and a profile its line kind does not take, are
+  CF-665.
 
 ### B.4 Outputs at a crash
 
@@ -4276,6 +4338,14 @@ that every other component can be tested without hardware (reference 6.5).
 | --- | --- | --- |
 | CW-660 | `scan: every_cycle` given explicitly (B.1) | `channel {name}: every_cycle is only for a controller whose calls do not sleep` |
 | CF-662 | Two points on one line | `points {a} and {b} use line {line}` |
+| CF-663 | A point requested as an output that no output targets (B.2; 0.26) | `point {name}: line {line} is an output line that no output targets` |
+| CW-664 | A channel with `backend: simulator` (B.1; 0.26) | `channel {name}: its points are simulated, not read from hardware` |
+| CF-665 | A `profile` that B.3 does not allow (0.26) | `point {name}: profile {type}: {what}` |
+
+CW-661 was removed in 0.4 and is not used again; 663 to 665 are new
+numbers. Every code of this table is given by the `io` `configure` at
+stage 7, through the check mode (13.1), as CF-662 and CW-660 are
+(D-123).
 
 ## Annex C. Keys with several shapes
 
