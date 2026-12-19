@@ -65,21 +65,35 @@ void LogLimit::take(std::size_t slot, LogSummary& out) noexcept {
     entry.held = 0;
 }
 
-bool LogLimit::next_due(std::int64_t now_ns, LogSummary& out) noexcept {
+bool LogLimit::next_due(std::int64_t now_ns, LogSummary& out,
+                        std::size_t kinds) noexcept {
     if (now_ns < next_due_ns_) {
         return false;  // the constant-time answer of most steps
     }
-    for (std::size_t slot = 0; slot < entries_.size(); ++slot) {
-        Entry& entry = entries_[slot];
-        if (entry.held != 0 && entry.until_ns <= now_ns) {
-            take(slot, out);
-            // The summary starts the next period.
-            entry.until_ns = add(now_ns, period_ns_);
-            return true;
+    // The kinds are in order in `entries_`, so the first `kinds` kinds are
+    // a prefix of it.
+    const std::size_t end = std::min(kinds, kinds_) * (keys_ + 1);
+    // The summary whose period ended first, so that a summary held back by
+    // the caller's own bound (D-306) is not passed over by a key earlier
+    // in the order for ever; a tie goes to the earlier slot.
+    std::size_t oldest = end;
+    for (std::size_t slot = 0; slot < end; ++slot) {
+        const Entry& entry = entries_[slot];
+        if (entry.held != 0 && entry.until_ns <= now_ns &&
+            (oldest == end || entry.until_ns < entries_[oldest].until_ns)) {
+            oldest = slot;
         }
     }
-    find_next_due();
-    return false;
+    if (oldest == end) {
+        if (end == entries_.size()) {
+            find_next_due();
+        }
+        return false;
+    }
+    take(oldest, out);
+    // The summary starts the next period.
+    entries_[oldest].until_ns = add(now_ns, period_ns_);
+    return true;
 }
 
 bool LogLimit::next_held(LogSummary& out) noexcept {

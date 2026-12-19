@@ -113,6 +113,36 @@ TEST(LogLimit, EachSummaryIsDueAtItsOwnPeriodsEnd) {
               (std::vector<LogSummary>{{.kind = 1, .key = 1, .count = 1}}));
 }
 
+// D-306: of several due summaries the one whose period ended first goes
+// first, whatever its kind and key, so that a caller's bound cannot keep
+// one out for ever.
+TEST(LogLimit, TheSummaryWhosePeriodEndedFirstIsTakenFirst) {
+    LogLimit limit(KINDS, KEYS, PERIOD);
+    EXPECT_TRUE(limit.admit(2, 3, 0));
+    EXPECT_FALSE(limit.admit(2, 3, 1));
+    EXPECT_TRUE(limit.admit(0, 0, 5));
+    EXPECT_FALSE(limit.admit(0, 0, 6));
+    EXPECT_EQ(due(limit, 20),
+              (std::vector<LogSummary>{{.kind = 2, .key = 3, .count = 1},
+                                       {.kind = 0, .key = 0, .count = 1}}));
+}
+
+// D-306: kinds at or above the bound stay due, their counts and periods
+// unchanged, for a later call.
+TEST(LogLimit, KindsAtOrAboveTheBoundStayDue) {
+    LogLimit limit(KINDS, KEYS, PERIOD);
+    EXPECT_TRUE(limit.admit(2, 0, 0));
+    EXPECT_FALSE(limit.admit(2, 0, 1, 4));
+    EXPECT_TRUE(limit.admit(0, 1, 0));
+    EXPECT_FALSE(limit.admit(0, 1, 1));
+    LogSummary summary;
+    ASSERT_TRUE(limit.next_due(10, summary, 2));
+    EXPECT_EQ(summary, (LogSummary{.kind = 0, .key = 1, .count = 1}));
+    EXPECT_FALSE(limit.next_due(10, summary, 2));
+    EXPECT_EQ(due(limit, 10),
+              (std::vector<LogSummary>{{.kind = 2, .key = 0, .count = 4}}));
+}
+
 // PR 182 M2: a record the queue refused hands its count to the next summary.
 TEST(LogLimit, AGivenBackCountGoesInTheNextSummary) {
     LogLimit limit(KINDS, KEYS, PERIOD);

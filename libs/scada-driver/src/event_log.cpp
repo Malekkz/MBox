@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string_view>
 #include <system_error>
@@ -135,7 +136,8 @@ std::string_view reason_text(std::uint8_t reason) noexcept {
 }
 
 EventLog::EventLog(const CompiledChannel& channel,
-                   std::shared_ptr<LogQueue> queue, std::int64_t period_ns)
+                   std::shared_ptr<LogQueue> queue, std::int64_t period_ns,
+                   std::size_t exception_records)
     : channel_(&channel),
       queue_(std::move(queue)),
       // The channel's kinds after the devices', keyed on the limit's slot
@@ -143,7 +145,19 @@ EventLog::EventLog(const CompiledChannel& channel,
       // (D-306).
       limit_(EXCEPTION_KINDS + EXCEPTION_SLOTS, channel.devices.size(),
              period_ns),
-      other_codes_(channel.devices.size(), 0) {}
+      other_codes_(channel.devices.size(), 0),
+      period_ns_(std::max<std::int64_t>(period_ns, 1)),
+      exception_records_(exception_records) {}
+
+bool EventLog::exception_room(std::int64_t now_ns) noexcept {
+    if (now_ns >= exceptions_until_ns_) {
+        constexpr std::int64_t NEVER = std::numeric_limits<std::int64_t>::max();
+        exceptions_until_ns_ =
+            now_ns > NEVER - period_ns_ ? NEVER : now_ns + period_ns_;
+        exceptions_logged_ = 0;
+    }
+    return exceptions_logged_ < exception_records_;
+}
 
 void EventLog::add_exceptions(std::size_t device, const ExceptionCount& counted,
                               std::int64_t now_ns,
@@ -156,8 +170,18 @@ void EventLog::add_exceptions(std::size_t device, const ExceptionCount& counted,
         other_codes_[device] = counted.code;  // what its records name
     }
     const std::size_t which = EXCEPTION_KINDS + slot;
-    if (limit_.admit(which, device, now_ns, counted.count) &&
-        !push_exceptions(device, slot, counted.count, wall_ns)) {
+    if (!limit_.admit(which, device, now_ns, counted.count)) {
+        return;
+    }
+    // The summaries already due are older: they take the bound's room
+    // first, so that a key whose limit is idle at every period cannot keep
+    // the others' summaries out. Over the bound, or refused by a full
+    // queue: held for the slot's summary, which counts it (D-306).
+    due(now_ns, wall_ns);
+    if (exception_room(now_ns) &&
+        push_exceptions(device, slot, counted.count, wall_ns)) {
+        ++exceptions_logged_;
+    } else {
         limit_.give_back(which, device, counted.count);
     }
 }
@@ -200,10 +224,18 @@ void EventLog::due(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
     // step once the Logger's thread made room, not a period later. One
     // refused all the same is given back, with a new period, so the loop
     // does not take it again.
-    while ((!queue_ || !queue_->full()) && limit_.next_due(now_ns, summary)) {
+    // Exception summaries only while the channel's bound has room: the
+    // others stay due, in their order, for its next period (D-306).
+    while ((!queue_ || !queue_->full()) &&
+           limit_.next_due(now_ns, summary,
+                           exception_room(now_ns)
+                               ? std::numeric_limits<std::size_t>::max()
+                               : EXCEPTION_KINDS)) {
         if (!push(summary.kind, summary.key,
                   EventRecord{.count = summary.count}, false, wall_ns)) {
             limit_.give_back(summary.kind, summary.key, summary.count);
+        } else if (summary.kind >= EXCEPTION_KINDS) {
+            ++exceptions_logged_;
         }
     }
 }

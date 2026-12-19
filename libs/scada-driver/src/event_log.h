@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -40,12 +41,20 @@ namespace scada::driver::detail {
 // the record gives as "errno <n>" (DI 0.27).
 [[nodiscard]] std::string_view rs485_errno_name(int error) noexcept;
 
+// The bound of a channel's `driver-device-exception` records, its first
+// records and summaries together, per period (11.3; DI 0.28, D-306): what
+// is over it is held in its slot's next summary, which counts it.
+inline constexpr std::size_t EXCEPTION_RECORDS_PER_PERIOD = 1;
+
 class EventLog {
 public:
     // The log of `channel`'s devices into `queue`; a null queue logs
-    // nothing. `channel` must outlive it. May throw std::bad_alloc.
+    // nothing. At most `exception_records` `driver-device-exception`
+    // records go per period of `period_ns`. `channel` must outlive it. May
+    // throw std::bad_alloc.
     EventLog(const CompiledChannel& channel, std::shared_ptr<LogQueue> queue,
-             std::int64_t period_ns = LOG_LIMIT_PERIOD_NS);
+             std::int64_t period_ns = LOG_LIMIT_PERIOD_NS,
+             std::size_t exception_records = EXCEPTION_RECORDS_PER_PERIOD);
 
     // The events of `kind` of device `device` that the engine noted since
     // the last take: logged at once when the limit lets them, else held
@@ -64,9 +73,9 @@ public:
                               std::string_view port = {}) noexcept;
 
     // The answers of `device` with a protocol code (`counted`, taken from the
-    // engine), limited per device and exception slot: the record
-    // `driver-device-exception` at once, or held for the slot's summary
-    // (11.3; DI 0.28, D-306).
+    // engine), limited per device and exception slot and by the channel's
+    // bound: the record `driver-device-exception` at once, or held for the
+    // slot's summary (11.3; DI 0.28, D-306).
     SCADA_RT void add_exceptions(std::size_t device,
                                  const ExceptionCount& counted,
                                  std::int64_t now_ns,
@@ -107,6 +116,11 @@ private:
                                    const EventRecord& events, bool details,
                                    std::int64_t wall_ns) noexcept;
 
+    // True if the channel's bound lets one more `driver-device-exception`
+    // record go at `now_ns`; starts the next period of the bound when the
+    // current one has ended.
+    SCADA_RT bool exception_room(std::int64_t now_ns) noexcept;
+
     // `driver-device-exception` (DI 0.28) of `device`: `count` answers of
     // exception slot `slot`.
     SCADA_RT bool push_exceptions(std::size_t device, std::size_t slot,
@@ -132,6 +146,13 @@ private:
     // Per device, the latest code of exception slot 0 (a code outside 01
     // to 0B), which its record and summary name (D-306). Fixed size.
     std::vector<std::uint16_t> other_codes_;
+    // The channel's bound on `driver-device-exception` records (D-306): the
+    // records of its current period and the period's end.
+    std::int64_t period_ns_;
+    std::size_t exception_records_;
+    std::size_t exceptions_logged_ = 0;
+    std::int64_t exceptions_until_ns_ =
+        std::numeric_limits<std::int64_t>::min();
 };
 
 // A worker's stop (PR 182 M2): flushes `log` while its queue has room,
