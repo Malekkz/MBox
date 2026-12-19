@@ -490,7 +490,8 @@ public:
         length_ = code > ONE_BYTE ? buffer_.size() : 2;
         for (std::size_t at = 0; at < length_; ++at) {
             const std::size_t shift = BITS * (length_ - 1 - at);
-            buffer_.at(at) = HEX.at((code >> shift) & NIBBLE);
+            buffer_.at(at) =
+                HEX.at((static_cast<unsigned>(code) >> shift) & NIBBLE);
         }
     }
     [[nodiscard]] std::string_view view() const noexcept {
