@@ -86,8 +86,11 @@ void LocalStop::log_row(std::uint32_t row, bool failed) noexcept {
     const std::string_view name =
         output != nullptr ? std::string_view(output->name) : std::string_view();
     if (failed) {
+        // ERROR, as the stop step's io-safe-write-failed: the output is left
+        // in a state not known, with no further try (the committee on PR
+        // 468; D-305).
         (void)log_->push(
-            LogLevel::WARNING, clock_->realtime_ns(),
+            LogLevel::ERROR, clock_->realtime_ns(),
             "output's fail-safe write failed at the stop",
             {{"MESSAGE_ID", "io-failsafe-stop-failed"}, {"OUTPUT", name}});
         return;
