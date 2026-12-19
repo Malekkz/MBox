@@ -153,6 +153,8 @@ std::optional<confctl::ConfigCommand> config_command(Command command) {
             return confctl::ConfigCommand::ROLLBACK;
         case Command::CONFIG_HISTORY:
             return confctl::ConfigCommand::HISTORY;
+        case Command::CONFIG_DIFF:
+            return confctl::ConfigCommand::DIFF;
         default:
             return std::nullopt;
     }
@@ -193,7 +195,10 @@ int run(std::span<const std::string_view> args, std::ostream& out,
                                    .confirm = parsed->confirm,
                                    .comment = parsed->comment,
                                    .version = parsed->version,
-                                   .limit = parsed->limit},
+                                   .limit = parsed->limit,
+                                   .old_version = parsed->old_version,
+                                   .new_version = parsed->new_version,
+                                   .files_only = parsed->files_only},
             out, err);
     }
     const std::unique_ptr<Database> database = Database::open(*parsed, detail);
@@ -216,6 +221,7 @@ int run(std::span<const std::string_view> args, std::ostream& out,
         case Command::CONFIG_COMMIT:
         case Command::CONFIG_ROLLBACK:
         case Command::CONFIG_HISTORY:
+        case Command::CONFIG_DIFF:
             break;
     }
     return EXIT_OK;

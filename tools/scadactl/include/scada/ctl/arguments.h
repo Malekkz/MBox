@@ -25,13 +25,15 @@ enum class Command : std::uint8_t {
     TAG_GET,
     TAG_WATCH,
     // `config stage <dir>`, `config validate`, `config commit`, `config
-    // rollback [<version>]` and `config history` (configuration schemas 13;
-    // libscada-confctl, D-208, D-210, D-225): root only.
+    // rollback [<version>]`, `config history` and `config diff [<old>
+    // <new>]` (configuration schemas 13; libscada-confctl, D-208, D-210,
+    // D-225, D-299): root only.
     CONFIG_STAGE,
     CONFIG_VALIDATE,
     CONFIG_COMMIT,
     CONFIG_ROLLBACK,
     CONFIG_HISTORY,
+    CONFIG_DIFF,
 };
 
 struct Arguments {
@@ -62,6 +64,12 @@ struct Arguments {
     std::optional<std::uint64_t> version;
     // --limit of `config history`: at most this many items, the newest.
     std::optional<std::size_t> limit;
+    // The two versions of `config diff <old> <new>`; nothing: staging/
+    // against the active version.
+    std::optional<std::uint64_t> old_version;
+    std::optional<std::uint64_t> new_version;
+    // --files of `config diff`: names and counts only.
+    bool files_only = false;
 };
 
 // Parses the arguments `args` (without the program name), which are

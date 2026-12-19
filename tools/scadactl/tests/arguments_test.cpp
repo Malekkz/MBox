@@ -236,15 +236,47 @@ TEST(Arguments, ConfigHistory) {
     EXPECT_TRUE(refused({"tag", "list", "--limit", "1"}));
 }
 
+// `config diff` (D-299): no operand or two versions of 1 or more, never
+// one; --files for it only.
+TEST(Arguments, ConfigDiff) {
+    const Arguments bare = parse_ok({"config", "diff"});
+    EXPECT_EQ(bare.command, Command::CONFIG_DIFF);
+    EXPECT_FALSE(bare.old_version.has_value());
+    EXPECT_FALSE(bare.new_version.has_value());
+    EXPECT_FALSE(bare.files_only);
+    const Arguments two =
+        parse_ok({"--json", "config", "diff", "12", "14", "--files"});
+    EXPECT_EQ(two.old_version, 12U);
+    EXPECT_EQ(two.new_version, 14U);
+    EXPECT_TRUE(two.json);
+    EXPECT_TRUE(two.files_only);
+    EXPECT_EQ(
+        parse_ok({"config", "diff", "18446744073709551615", "1"}).old_version,
+        UINT64_MAX);
+    EXPECT_TRUE(refused({"config", "diff", "12"}));
+    EXPECT_TRUE(refused({"config", "diff", "1", "2", "3"}));
+    EXPECT_TRUE(refused({"config", "diff", "0", "2"}));
+    EXPECT_TRUE(refused({"config", "diff", "2", "0"}));
+    EXPECT_TRUE(refused({"config", "diff", "1x", "2"}));
+    EXPECT_TRUE(refused({"config", "diff", "1", "18446744073709551616"}));
+    EXPECT_TRUE(refused({"config", "diff", "--files", "--files"}));
+    EXPECT_TRUE(refused({"config", "diff", "--limit", "1"}));
+    EXPECT_TRUE(refused({"config", "diff", "--confirm"}));
+    EXPECT_TRUE(refused({"config", "diff", "--base-dir", "/tmp"}));
+    EXPECT_TRUE(refused({"config", "history", "--files"}));
+    EXPECT_TRUE(refused({"tag", "list", "--files"}));
+}
+
 TEST(Arguments, UsageNamesEveryCommandAndOption) {
     for (const std::string_view word :
          {"status",        "tag list",        "tag get",
           "tag watch",     "config stage",    "config validate",
           "config commit", "config rollback", "config history",
-          "--limit",       "--confirm",       "--comment",
-          "--json",        "--count",         "--base-dir",
-          "--tagd-uid",    "--help",          "Exit codes",
-          "unaudited",     "group scada"}) {
+          "config diff",   "--files",         "--limit",
+          "--confirm",     "--comment",       "--json",
+          "--count",       "--base-dir",      "--tagd-uid",
+          "--help",        "Exit codes",      "unaudited",
+          "group scada"}) {
         EXPECT_NE(USAGE.find(word), std::string_view::npos) << word;
     }
 }

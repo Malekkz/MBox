@@ -61,7 +61,10 @@ protected:
                                            .confirm = false,
                                            .comment = {},
                                            .version = {},
-                                           .limit = {}},
+                                           .limit = {},
+                                           .old_version = {},
+                                           .new_version = {},
+                                           .files_only = false},
                              context(), out, err),
                   EXIT_REFUSED);
         EXPECT_EQ(open_descriptors(), before);
@@ -87,6 +90,7 @@ TEST_F(Commands, ACallerThatIsNotRootOpensNothing) {
         expect_refused(refused, ConfigCommand::COMMIT);
         expect_refused(refused, ConfigCommand::ROLLBACK);
         expect_refused(refused, ConfigCommand::HISTORY);
+        expect_refused(refused, ConfigCommand::DIFF);
     }
 }
 
@@ -99,7 +103,10 @@ TEST_F(Commands, NothingStagedIsNotValidated) {
                                        .confirm = false,
                                        .comment = {},
                                        .version = {},
-                                       .limit = {}},
+                                       .limit = {},
+                                       .old_version = {},
+                                       .new_version = {},
+                                       .files_only = false},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_EQ(err.str(),
@@ -117,7 +124,10 @@ TEST_F(Commands, JsonTellsAFailureFromARefusal) {
                                        .confirm = false,
                                        .comment = {},
                                        .version = {},
-                                       .limit = {}},
+                                       .limit = {},
+                                       .old_version = {},
+                                       .new_version = {},
+                                       .files_only = false},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_EQ(out.str(),
@@ -153,7 +163,10 @@ TEST_F(Commands, ACommitRecordedNotAppliedIsReported) {
                                  .confirm = false,
                                  .comment = {},
                                  .version = {},
-                                 .limit = {}},
+                                 .limit = {},
+                                 .old_version = {},
+                                 .new_version = {},
+                                 .files_only = false},
                    context(), out, err));
     EXPECT_NE(err.str().find("recovery recorded version 1 as not applied"),
               std::string::npos)
@@ -176,7 +189,10 @@ TEST_F(Commands, ABusyStoreNamesItsHolder) {
                                        .confirm = false,
                                        .comment = {},
                                        .version = {},
-                                       .limit = {}},
+                                       .limit = {},
+                                       .old_version = {},
+                                       .new_version = {},
+                                       .files_only = false},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("in use by scadactl config commit (pid "),
@@ -232,7 +248,10 @@ TEST_F(Commands, EveryCommandRecoversFirst) {
                                        .confirm = false,
                                        .comment = {},
                                        .version = {},
-                                       .limit = {}},
+                                       .limit = {},
+                                       .old_version = {},
+                                       .new_version = {},
+                                       .files_only = false},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_FALSE(fs::exists(store() / "apply.json.tmp"));
@@ -327,7 +346,10 @@ TEST_F(Commands, AnEarlierApplyIsFinishedFirst) {
                                        .confirm = false,
                                        .comment = {},
                                        .version = {},
-                                       .limit = {}},
+                                       .limit = {},
+                                       .old_version = {},
+                                       .new_version = {},
+                                       .files_only = false},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("the apply of version 1, which an earlier "
@@ -351,7 +373,10 @@ TEST_F(Commands, AnIncompleteEarlierApplyIsToldPlainly) {
                                  .confirm = false,
                                  .comment = {},
                                  .version = {},
-                                 .limit = {}},
+                                 .limit = {},
+                                 .old_version = {},
+                                 .new_version = {},
+                                 .files_only = false},
                    context(), out, err));
     EXPECT_NE(err.str().find("active as version 1; not every running service "
                              "reported it applied within 30 s"),
@@ -404,7 +429,10 @@ TEST_F(Commands, AnInterruptRecordsIncompleteAndStops) {
                                        .confirm = false,
                                        .comment = {},
                                        .version = {},
-                                       .limit = {}},
+                                       .limit = {},
+                                       .old_version = {},
+                                       .new_version = {},
+                                       .files_only = false},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("interrupted"), std::string::npos) << err.str();
@@ -431,7 +459,10 @@ TEST_F(Commands, AHangUpRecordsIncompleteAndStops) {
                                        .confirm = false,
                                        .comment = {},
                                        .version = {},
-                                       .limit = {}},
+                                       .limit = {},
+                                       .old_version = {},
+                                       .new_version = {},
+                                       .files_only = false},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("interrupted"), std::string::npos) << err.str();
@@ -450,7 +481,10 @@ TEST_F(Commands, ACommandNeedsASourceOfReports) {
                                        .confirm = false,
                                        .comment = {},
                                        .version = {},
-                                       .limit = {}},
+                                       .limit = {},
+                                       .old_version = {},
+                                       .new_version = {},
+                                       .files_only = false},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find("no source of the apply's reports"),
@@ -515,6 +549,10 @@ TEST(LockTimes, TheHelpTextSaysThem) {
            "used."),
           "--json needs --confirm and --comment.\n  config history",
           "config history [--limit <n>]",
+          "config diff [<old> <new>] [--files]",
+          "the raw trees, not the\n                       expanded files",
+          ("2 for a version not\n                       in the store or "
+           "nothing staged"),
           "It writes nothing.",
           "commit and rollback also not confirmed, no comment",
           "for rollback also a version that\ncannot be restored"}) {

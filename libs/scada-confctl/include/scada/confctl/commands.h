@@ -19,6 +19,7 @@ namespace scada::confctl {
 // Exit codes, as scadactl's.
 inline constexpr int EXIT_OK = 0;
 // The tree was refused, or the command failed: the message says which.
+// `diff` gives EXIT_OK whether or not the trees differ (D-299).
 inline constexpr int EXIT_FAILED = 1;
 // Refused before any work, with nothing changed: not root; for a commit
 // also a confirmation refused or not given in time, no comment, and --json
@@ -34,6 +35,7 @@ enum class ConfigCommand : unsigned char {
     COMMIT,
     ROLLBACK,
     HISTORY,
+    DIFF,
 };
 
 // A config command and what it was given.
@@ -52,6 +54,12 @@ struct ConfigRequest {
     std::optional<std::uint64_t> version;
     // `history`: at most this many items, the newest; none shows all.
     std::optional<std::size_t> limit;
+    // `diff` (D-299): the two stored versions compared, old then new; none
+    // compares staging/ against the active version. Both or neither.
+    std::optional<std::uint64_t> old_version;
+    std::optional<std::uint64_t> new_version;
+    // `diff --files`: the names and counts only, no line differences.
+    bool files_only = false;
 };
 
 // Runs `request` with `context` and returns the exit code. Output goes to

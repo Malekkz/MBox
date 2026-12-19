@@ -117,7 +117,10 @@ protected:
                                         .confirm = false,
                                         .comment = {},
                                         .version = {},
-                                        .limit = {}},
+                                        .limit = {},
+                                        .old_version = {},
+                                        .new_version = {},
+                                        .files_only = false},
                           context(), out_, err_);
     }
 

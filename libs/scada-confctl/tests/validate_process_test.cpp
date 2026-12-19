@@ -174,7 +174,10 @@ protected:
                                            .confirm = false,
                                            .comment = {},
                                            .version = {},
-                                           .limit = {}},
+                                           .limit = {},
+                                           .old_version = {},
+                                           .new_version = {},
+                                           .files_only = false},
                              context(), staged, staged_err),
                   EXIT_OK)
             << staged.str() << staged_err.str();
@@ -186,7 +189,10 @@ protected:
                                         .confirm = false,
                                         .comment = {},
                                         .version = {},
-                                        .limit = {}},
+                                        .limit = {},
+                                        .old_version = {},
+                                        .new_version = {},
+                                        .files_only = false},
                           context(), out_, err_);
     }
 
@@ -291,7 +297,10 @@ protected:
                                            .confirm = false,
                                            .comment = {},
                                            .version = {},
-                                           .limit = {}},
+                                           .limit = {},
+                                           .old_version = {},
+                                           .new_version = {},
+                                           .files_only = false},
                              context(), staged, staged),
                   EXIT_OK)
             << staged.str();
@@ -308,7 +317,10 @@ protected:
                                         .confirm = confirm,
                                         .comment = std::move(comment),
                                         .version = {},
-                                        .limit = {}},
+                                        .limit = {},
+                                        .old_version = {},
+                                        .new_version = {},
+                                        .files_only = false},
                           context(), commit_out_, commit_err_);
     }
 
@@ -325,7 +337,10 @@ protected:
                                         .confirm = confirm,
                                         .comment = std::move(comment),
                                         .version = version,
-                                        .limit = {}},
+                                        .limit = {},
+                                        .old_version = {},
+                                        .new_version = {},
+                                        .files_only = false},
                           context(), commit_out_, commit_err_);
     }
 

@@ -156,7 +156,10 @@ int first_commit(const Context& context, const confstore::Store& store,
                                 .confirm = true,
                                 .comment = std::string("first start"),
                                 .version = {},
-                                .limit = {}};
+                                .limit = {},
+                                .old_version = {},
+                                .new_version = {},
+                                .files_only = false};
     std::ostringstream out;
     std::ostringstream err;
     const int code = detail::run_commit(
@@ -867,7 +870,10 @@ int automatic_commit_step(const Context& context, const confstore::Store& store,
                                     .confirm = true,
                                     .comment = comment_of(reason),
                                     .version = {},
-                                    .limit = {}};
+                                    .limit = {},
+                                    .old_version = {},
+                                    .new_version = {},
+                                    .files_only = false};
         std::ostringstream out;
         std::ostringstream err;
         static_cast<void>(detail::run_commit(
