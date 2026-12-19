@@ -75,7 +75,9 @@ and write with the sequence lock; change rings; and reliable queues.
 - Private headers in `src/`: `layout.h` (the structures, their checks and the
   enumerations only the layout uses), `name_hash.h`,
   `resolved_tag_set.h`, `shared_memory.h` (the reviewed helpers that place
-  the structures on mapped memory), `region_file.h` (files, directories and
+  the structures on mapped memory, named from `scada/common/shared_memory.h`
+  in libscada-common, which they share with libscada-io's simulator state;
+  D-309), `region_file.h` (files, directories and
   their checks), `proc_region.h` (the `proc` region), `own_region.h` (a
   region the process writes: found and reused, or created), `header_view.h`
   (the `header` region as an attaching process reads and validates it),

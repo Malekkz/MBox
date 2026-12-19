@@ -15,6 +15,7 @@
 // (contract, section 1). Enumerations are stored as their underlying integer
 // and converted with the `*_from_raw` functions after reading.
 
+#include "scada/common/shared_memory.h"
 #include "scada/tag/types.h"
 
 #include <algorithm>
@@ -33,13 +34,10 @@ namespace scada::tag {
 static_assert(std::endian::native == std::endian::little);
 static_assert(sizeof(void*) == sizeof(std::uint64_t));
 
-// True if a field of type `T` can be shared through `std::atomic_ref`: the
-// access is lock-free, which a lock inside one process could never replace
-// across processes, and the field's natural alignment is enough for it.
-template <typename T>
-inline constexpr bool IS_SHARED_ATOMIC =
-    std::atomic_ref<T>::is_always_lock_free &&
-    std::atomic_ref<T>::required_alignment <= alignof(T);
+// IS_SHARED_ATOMIC and IS_SHARED_STRUCT, with the shared-memory helpers in
+// libscada-common (coding standard, section 9; D-309).
+using scada::IS_SHARED_ATOMIC;
+using scada::IS_SHARED_STRUCT;
 
 // The types of all fields marked `A`, and of the fields of a tag record and
 // a string slot, which the sequence lock reads while their owner writes
@@ -49,15 +47,6 @@ static_assert(IS_SHARED_ATOMIC<std::uint16_t>);
 static_assert(IS_SHARED_ATOMIC<std::uint32_t>);
 static_assert(IS_SHARED_ATOMIC<std::uint64_t>);
 static_assert(IS_SHARED_ATOMIC<std::int64_t>);
-
-// True if `T` may be placed in shared memory (coding standard, section 9):
-// standard layout, trivially copyable, and every bit of it belongs to a
-// field, so there is no padding, named or not, that the contract does not
-// list.
-template <typename T>
-inline constexpr bool IS_SHARED_STRUCT =
-    std::is_standard_layout_v<T> && std::is_trivially_copyable_v<T> &&
-    std::has_unique_object_representations_v<T>;
 
 // One statement of the contract about a structure: its size, its alignment
 // or the offset of a field, as the compiler has it and as the contract has
