@@ -210,38 +210,57 @@ TEST(DiffLines, TheBoundOfChangedLines) {
     EXPECT_FALSE(diff_lines(views(big_old), views(big_new), BOUND));
 }
 
-// The work budget is exact: a pair passes with the units it uses and stops
-// one short of them, and a spent budget gives nothing to a later pair.
-TEST(DiffLines, TheWorkBudgetIsExactAndShared) {
-    constexpr std::size_t BOUND = 2000;
-    constexpr std::uint64_t PLENTY = 1'000'000'000;
-    std::vector<std::string> old_text;
-    std::vector<std::string> new_text;
+// 300 lines of "a" and "b" in turn, and the same in a period of three.
+std::vector<std::string> budget_lines(std::size_t period) {
     constexpr std::size_t LINES = 300;
+    std::vector<std::string> text;
     for (std::size_t line = 0; line < LINES; ++line) {
-        old_text.emplace_back(line % 2 == 0 ? "a\n" : "b\n");
-        new_text.emplace_back(line % 3 == 0 ? "a\n" : "b\n");
+        text.emplace_back(line % period == 0 ? "a\n" : "b\n");
     }
-    const Lines old_lines = views(old_text);
-    const Lines new_lines = views(new_text);
-    WorkBudget plenty{.remaining = PLENTY};
-    const std::optional<std::vector<Edit>> script =
-        diff_lines(old_lines, new_lines, BOUND, plenty);
-    ASSERT_TRUE(script.has_value());
-    EXPECT_FALSE(plenty.spent);
-    const std::uint64_t used = PLENTY - plenty.remaining;
-    EXPECT_EQ(script, diff_lines(old_lines, new_lines, BOUND));
+    return text;
+}
 
+constexpr std::size_t BUDGET_BOUND = 2000;
+
+// The units the pair of `budget_lines` uses.
+std::uint64_t units_used() {
+    constexpr std::uint64_t PLENTY = 1'000'000'000;
+    const std::vector<std::string> old_text = budget_lines(2);
+    const std::vector<std::string> new_text = budget_lines(3);
+    WorkBudget plenty{.remaining = PLENTY};
+    const bool found =
+        diff_lines(views(old_text), views(new_text), BUDGET_BOUND, plenty)
+            .has_value();
+    return found && !plenty.spent ? PLENTY - plenty.remaining : 0;
+}
+
+// The work budget is exact: a pair passes with the units it uses, giving
+// the script it gives without a budget.
+TEST(DiffLines, TheWorkBudgetIsExact) {
+    const std::vector<std::string> old_text = budget_lines(2);
+    const std::vector<std::string> new_text = budget_lines(3);
+    const std::uint64_t used = units_used();
+    ASSERT_GT(used, 0U);
     WorkBudget exact{.remaining = used};
-    EXPECT_EQ(diff_lines(old_lines, new_lines, BOUND, exact), script);
+    EXPECT_EQ(diff_lines(views(old_text), views(new_text), BUDGET_BOUND, exact),
+              diff_lines(views(old_text), views(new_text), BUDGET_BOUND));
     EXPECT_EQ(exact.remaining, 0U);
     EXPECT_FALSE(exact.spent);
+}
 
+// One unit short, the pair stops, and a spent budget gives nothing to a
+// later pair, even one that needs no work.
+TEST(DiffLines, AShortBudgetStopsAndStaysSpent) {
+    const std::vector<std::string> old_text = budget_lines(2);
+    const std::vector<std::string> new_text = budget_lines(3);
+    const std::uint64_t used = units_used();
+    ASSERT_GT(used, 0U);
     WorkBudget short_by_one{.remaining = used - 1};
-    EXPECT_FALSE(diff_lines(old_lines, new_lines, BOUND, short_by_one));
+    EXPECT_FALSE(diff_lines(views(old_text), views(new_text), BUDGET_BOUND,
+                            short_by_one));
     EXPECT_TRUE(short_by_one.spent);
-    // Once spent, nothing more, even for a pair that needs no work.
-    EXPECT_FALSE(diff_lines(old_lines, old_lines, BOUND, short_by_one));
+    EXPECT_FALSE(diff_lines(views(old_text), views(old_text), BUDGET_BOUND,
+                            short_by_one));
 }
 
 // The hunks of `old_lines` against `new_lines`, within a small bound.
@@ -325,12 +344,16 @@ TEST(Hunks, InvisibleAndReorderingCharactersAreEscaped) {
         hunk_lines(hunks[0], old_lines, new_lines),
         (std::vector<std::string>{"-id: x", "-name: ab", "+id: \\u202Eevil",
                                   "+name: a\\u200Bb"}));
-    EXPECT_EQ(hunk_lines_raw(hunks[0], old_lines, new_lines),
-              (std::vector<std::string>{"-id: x", "-name: ab",
-                                        "+id: \xE2\x80\xAE"
-                                        "evil",
-                                        "+name: a\xE2\x80\x8B"
-                                        "b"}));
+    // The raw lines end where the test's own text came from, so that no
+    // override stands in the source.
+    EXPECT_EQ(
+        hunk_lines_raw(hunks[0], old_lines, new_lines),
+        (std::vector<std::string>{
+            "-id: x", "-name: ab",
+            "+" + std::string(new_lines[0].substr(0, new_lines[0].size() - 1)),
+            "+" +
+                std::string(new_lines[1].substr(0, new_lines[1].size() - 1))}));
+    EXPECT_EQ(new_text.find("\\u"), std::string::npos);
 }
 
 }  // namespace

@@ -5,21 +5,16 @@
 // is released and the store is left as it was.
 
 #include "diff.h"
-#include "confctl_fixture.h"
 #include "diff_fixture.h"
 
 #include "scada/common/result.h"
 #include "scada/common/sha256.h"
 #include "scada/conf/config_id.h"
-#include "scada/confcommit/file_ops.h"
 #include "scada/confcommit/writer.h"
 #include "scada/confctl/commands.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/lock.h"
-#include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
-#include "scada/tag/tag_set.h"
-#include "scada/tag/tag_set_json.h"
 
 #include <gtest/gtest.h>
 #include <sys/types.h>
@@ -32,7 +27,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <ios>
 #include <map>
 #include <new>
@@ -502,7 +496,9 @@ TEST_F(DiffCommand, OneByteMoreAndTheLastFileIsListedWithoutLines) {
 // One work budget for the whole command (D-299): checked before each pair,
 // and a pair that runs out stops; every later file is listed without
 // lines. A small budget here: the first pair fits, the second does not.
-TEST_F(DiffCommand, TheWorkBudgetOfTheCommand) {
+// Three changed files, the second of many lines: a budget of 100 units
+// fits the first and not the second.
+detail::Comparison compared_with_a_small_budget(DiffCommand& test, bool json) {
     constexpr std::uint64_t SMALL_WORK = 100;
     constexpr int LINES = 200;
     std::string big_old;
@@ -511,29 +507,39 @@ TEST_F(DiffCommand, TheWorkBudgetOfTheCommand) {
         big_old += line % 2 == 0 ? "a\n" : "b\n";
         big_new += line % 3 == 0 ? "a\n" : "b\n";
     }
-    commit({{"system.yaml", "unit: { id: one }\n"},
-            {"tags/a.yaml", "x\n"},
-            {"tags/b.yaml", big_old},
-            {"tags/c.yaml", "y\n"}});
-    stage({{"system.yaml", "unit: { id: one }\n"},
-           {"tags/a.yaml", "x2\n"},
-           {"tags/b.yaml", big_new},
-           {"tags/c.yaml", "y2\n"}});
+    test.commit({{"system.yaml", "unit: { id: one }\n"},
+                 {"tags/a.yaml", "x\n"},
+                 {"tags/b.yaml", big_old},
+                 {"tags/c.yaml", "y\n"}});
+    test.stage({{"system.yaml", "unit: { id: one }\n"},
+                {"tags/a.yaml", "x2\n"},
+                {"tags/b.yaml", big_new},
+                {"tags/c.yaml", "y2\n"}});
     const Result<confstore::Store> store =
-        confstore::Store::open(this->store());
-    ASSERT_TRUE(store.ok());
-    ConfigRequest request = diff_request(true);
+        confstore::Store::open(test.store_path());
+    EXPECT_TRUE(store.ok());
+    if (!store.ok()) {
+        return {};
+    }
+    ConfigRequest request = diff_request(json);
     request.old_version = std::nullopt;
     request.new_version = std::nullopt;
     detail::DiffLimits limits;
     limits.max_work = SMALL_WORK;
+    return detail::compare_trees(request, test.test_context(), store.value(),
+                                 limits);
+}
+
+// One work budget for the whole command (D-299): checked before each pair,
+// and a pair that runs out stops; every later file is listed without
+// lines, even one that would fit.
+TEST_F(DiffCommand, TheWorkBudgetOfTheCommand) {
     const detail::Comparison comparison =
-        detail::compare_trees(request, context(), store.value(), limits);
+        compared_with_a_small_budget(*this, true);
     ASSERT_EQ(comparison.failed, "");
     ASSERT_EQ(comparison.files.size(), 3U);
     EXPECT_EQ(comparison.files[0].omitted, detail::LinesOmitted::NONE);
     EXPECT_EQ(comparison.files[1].omitted, detail::LinesOmitted::WORK_LIMIT);
-    // Spent: c.yaml is not diffed, though it would fit.
     EXPECT_EQ(comparison.files[2].omitted, detail::LinesOmitted::WORK_LIMIT);
     EXPECT_NE(detail::diff_json(comparison)
                   .find(R"("path":"tags/c.yaml","change":"changed",)"),
@@ -541,13 +547,13 @@ TEST_F(DiffCommand, TheWorkBudgetOfTheCommand) {
     EXPECT_NE(
         detail::diff_json(comparison).find(R"("hunks_omitted":"work_limit"})"),
         std::string::npos);
-    request.json = false;
-    const detail::Comparison as_text =
-        detail::compare_trees(request, context(), store.value(), limits);
-    EXPECT_TRUE(detail::diff_text(as_text).ends_with(
-        "+++ staging/tags/c.yaml\n"
-        "lines not shown: the command's work for line differences is "
-        "spent\n"));
+}
+
+TEST_F(DiffCommand, TheWorkLimitInTheText) {
+    EXPECT_TRUE(detail::diff_text(compared_with_a_small_budget(*this, false))
+                    .ends_with("+++ staging/tags/c.yaml\n"
+                               "lines not shown: the command's work for line "
+                               "differences is spent\n"));
 }
 
 // Each refusal exits 2, reads no tree and leaves the store as it was.

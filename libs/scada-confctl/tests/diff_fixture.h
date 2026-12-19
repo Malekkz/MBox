@@ -73,7 +73,8 @@ inline ConfigRequest diff_request(bool json) {
 }
 
 class DiffCommand : public ConfctlFixture {
-protected:
+public:
+    // Public, for the helpers that set a case up outside a test body.
     // Commits `files` as the next version and records it applied.
     void commit(const Files& files) {
         const Result<confstore::Store> store =
@@ -147,6 +148,9 @@ protected:
     }
 
     [[nodiscard]] std::string out() const { return out_.str(); }
+    // For helpers outside the test body.
+    [[nodiscard]] fs::path store_path() const { return store(); }
+    [[nodiscard]] Context& test_context() { return context(); }
     [[nodiscard]] std::string err() const { return err_.str(); }
 
     // Every name in the store and the bytes of each regular file, but the
