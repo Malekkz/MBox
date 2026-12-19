@@ -2323,8 +2323,9 @@ log at configure), counts per exception code (the log:
   so a count is delayed, never lost. At a stop, the channel's held
   summaries go as one record, "exceptions answered, held at the stop",
   with the same MESSAGE_ID and no DEVICE or CODE: CHANNEL, DEVICES the
-  devices with held answers, CODES the codes (limits) with held answers,
-  and COUNT all those answers; 0.28),
+  number of devices with held answers, CODES the number of codes with
+  held answers, codes outside 01 to 0B counted as one, and COUNT all
+  those answers; 0.28),
   serial port opened (NOTICE, `driver-serial-rs485`: once per open of a
   serial port, the RS-485 settings the driver read with TIOCGRS485 and
   never sets (7.2): CHANNEL, PORT the port's path (a path longer than a
