@@ -1153,6 +1153,26 @@ TEST_F(BootProcess, AnUpgradeThatAddsGeneratedTagsCommitsTheActiveTreeAgain) {
     EXPECT_FALSE(fs::exists(store() / "rechecked.tmp"));
 }
 
+// The same for configuration schemas 0.25 (#234, D-304): a store from
+// before it lacks `sys.proc.tagd.foreign_layout_processes`, and the first
+// start commits the active tree again with it.
+TEST_F(BootProcess, AnUpgradeThatAddsTheForeignLayoutTagCommitsAgain) {
+    ASSERT_EQ(
+        stage_and_commit(tree_checked_as("accept", "accept"), true, "ana"),
+        EXIT_INCOMPLETE)
+        << said();
+    ASSERT_EQ(drop_stored_tags(".foreign_layout_processes"), 1U);
+    forget_validator();
+    EXPECT_EQ(observe(), BOOT_OK);
+    EXPECT_EQ(versions(), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(active().meta.comment, "generated tags changed");
+    const std::optional<confstore::StartedEntry> entry = started(2);
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry.value_or(confstore::StartedEntry{}).origin,
+              confstore::Origin::GENERATED);
+    EXPECT_EQ(stored_tags_ending(2, ".foreign_layout_processes"), 1U);
+}
+
 // The validator's record is a file of its own (D-271): `meta.json` of a
 // version made with it is format 1, which the meta reader of a build from
 // before 0.21 reads, and the file is the record its reader takes. A build

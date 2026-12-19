@@ -215,6 +215,8 @@ the text:
 | `regions refused` | `e3a42dfe0ca849f693b22534e2a7115e` |
 | `retain values not watched` | `253e2367744040eb8f46df84279d8a96` |
 | `process attached to a generation of another layout version` | `e884dc873bdd4145a04eff5acdaebb72` |
+| `retired generation kept` | `c904688c80344b119a18f2c4202cee04` |
+| `kept generation removed` | `23e7b6a172ca49b5877e4acc84ddcf98` |
 
 ```
 journalctl MESSAGE_ID=31aad0d613b645d39a83e7978c4531ec -o verbose

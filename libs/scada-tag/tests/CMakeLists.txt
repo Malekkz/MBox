@@ -5,6 +5,7 @@ scada_add_test(scada-tag-unit-test KIND unit
     attachment_test.cpp
     c_api_test.cpp
     change_ring_test.cpp
+    foreign_layout_processes_test.cpp
     generation_host_test.cpp
     handle_test.cpp
     header_builder_test.cpp

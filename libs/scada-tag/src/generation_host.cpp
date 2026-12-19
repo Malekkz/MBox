@@ -701,6 +701,10 @@ constexpr std::string_view CONFIG_STATE_TAG = "sys.proc.tagd.config_state";
 // The regions of other processes scada-tagd cannot map (12.5, D-271).
 constexpr std::string_view REGIONS_REFUSED_TAG =
     "sys.proc.tagd.regions_refused";
+// The processes attached to a generation of another layout version (12.5;
+// D-300, D-304).
+constexpr std::string_view FOREIGN_LAYOUT_PROCESSES_TAG =
+    "sys.proc.tagd.foreign_layout_processes";
 
 // Everything a GenerationHost holds. The public class forwards to it.
 class GenerationHost::Impl {
@@ -853,9 +857,19 @@ private:
     // `sys.proc.tagd.regions_refused` (D-271).
     void note_regions_refused(CheckReport& report);
     // The processes attached to a generation of another layout version,
-    // into `report.foreign_attached` (#234, D-300). Reads only the first 12
-    // bytes of each such header and probes its `proc` locks.
+    // into `report.foreign_attached` (#234, D-300) and, after a complete
+    // look that changed the count, into
+    // `sys.proc.tagd.foreign_layout_processes` (D-304). Reads only the
+    // first 12 bytes of each such header and probes its `proc` locks.
     void note_foreign_attached(CheckReport& report);
+    // Adds to `report` what is attached to the generation `number`, whose
+    // directory is `entry`, if it is of another layout version. False if
+    // it could not be looked at; what the last look found then stands.
+    bool look_at_foreign(const std::string& entry, std::uint64_t number,
+                         CheckReport& report);
+    // Adds to `report` what the previous check found attached to
+    // `generation`, as not first seen.
+    void keep_foreign_last(std::uint64_t generation, CheckReport& report) const;
     // Applies the range rule of section 9.2 to `queue` and adds to
     // `report` a change of its state. Called after every `proc` region was
     // observed in this check.
@@ -874,15 +888,25 @@ private:
     OwnedOwner own_owner_;
     std::uint32_t own_ring_capacity_ = 0;
     std::optional<OwnConfigTags> config_;
-    // `sys.proc.tagd.regions_refused`, if the tag set gives it, and the
-    // count the previous check found (D-271). Written by `check`, which
+    // `sys.proc.tagd.regions_refused` and
+    // `sys.proc.tagd.foreign_layout_processes`, if the tag set gives them,
+    // and the value each last had (D-271, D-304). Written by `check`, which
     // runs on the thread of `set_config`.
     std::optional<OwnTag> regions_refused_tag_;
+    std::optional<OwnTag> foreign_tag_;
     std::uint64_t regions_refused_ = 0;
+    std::uint64_t foreign_written_value_ = 0;
     bool regions_refused_written_ = false;
-    // The (generation, process) pairs the previous check found attached
-    // to a generation of another layout version (D-300).
-    std::set<std::pair<std::uint64_t, std::string>> foreign_seen_;
+    bool foreign_written_ = false;
+    // What the previous check found attached to a generation of another
+    // layout version (D-300), kept by a check that cannot look at a
+    // generation (D-304).
+    std::vector<ForeignAttached> foreign_last_;
+    // The generations whose header was found with another layout version,
+    // and that version: a version never changes, so a header that cannot
+    // be read for a moment does not make such a generation look like one
+    // of this version (D-304). Forgotten once its directory is gone.
+    std::map<std::uint64_t, std::uint32_t> foreign_layouts_;
     // HostOptions::after_config_write.
     std::function<void(std::uint32_t)> after_config_write_;
     bool reused_ = false;
@@ -1251,6 +1275,7 @@ Status GenerationHost::Impl::attach_own_owner(std::string& detail) {
             OwnConfigTags{.config_id = *id_tag, .config_state = *state_tag};
     }
     regions_refused_tag_ = own_tag(REGIONS_REFUSED_TAG, TagType::UINT64);
+    foreign_tag_ = own_tag(FOREIGN_LAYOUT_PROCESSES_TAG, TagType::UINT64);
     return {};
 }
 
@@ -1738,43 +1763,104 @@ CheckReport GenerationHost::Impl::flush_retained() {
     return report;
 }
 
+void GenerationHost::Impl::keep_foreign_last(std::uint64_t generation,
+                                             CheckReport& report) const {
+    for (const ForeignAttached& last : foreign_last_) {
+        if (last.generation == generation) {
+            ForeignAttached kept = last;
+            kept.first_seen = false;
+            report.foreign_attached.push_back(std::move(kept));
+        }
+    }
+}
+
+bool GenerationHost::Impl::look_at_foreign(const std::string& entry,
+                                           std::uint64_t number,
+                                           CheckReport& report) {
+    const Fd directory = open_directory_at(base_.get(), entry);
+    if (!directory.valid()) {
+        // A directory removed since it was listed has nothing attached.
+        return errno == ENOENT;
+    }
+    const std::optional<std::uint32_t> version =
+        header_layout_version(directory.get(), tagd_uid_);
+    if (version.has_value()) {
+        if (*version == LAYOUT_VERSION) {
+            foreign_layouts_.erase(number);
+            return true;
+        }
+        foreign_layouts_.insert_or_assign(number, *version);
+    }
+    // A header not readable now is of another version if it was found so
+    // once; one never found so is taken as of this version.
+    const auto known = foreign_layouts_.find(number);
+    if (known == foreign_layouts_.end()) {
+        return true;
+    }
+    const std::uint32_t layout = known->second;
+    std::optional<std::vector<LockedProcess>> locked =
+        locked_processes(directory.get());
+    if (!locked.has_value()) {
+        return false;
+    }
+    for (LockedProcess& process : *locked) {
+        const bool first_seen =
+            std::ranges::none_of(foreign_last_, [&](const auto& last) {
+                return last.generation == number &&
+                       last.process == process.process;
+            });
+        report.foreign_attached.push_back(
+            {.generation = number,
+             .layout_version = layout,
+             .process = std::move(process.process),
+             .first_seen = first_seen,
+             .lock_unknown = process.lock_unknown});
+    }
+    return true;
+}
+
 void GenerationHost::Impl::note_foreign_attached(CheckReport& report) {
     std::string ignored;
     const Result<std::vector<std::string>> entries =
         list_directory(base_.get(), ignored);
     if (!entries.ok()) {
-        return;  // the next check looks again
+        // Nothing could be looked at: the last look stands, and the tag
+        // keeps its value.
+        for (ForeignAttached last : foreign_last_) {
+            last.first_seen = false;
+            report.foreign_attached.push_back(std::move(last));
+        }
+        return;
     }
-    std::set<std::pair<std::uint64_t, std::string>> seen;
+    bool complete = true;
+    std::set<std::uint64_t> present;
     for (const std::string& entry : entries.value()) {
         const std::optional<std::uint64_t> generation =
             parse_generation_dir_name(entry);
         if (!generation.has_value() || *generation == open_.generation) {
             continue;
         }
-        const std::uint64_t number = *generation;
-        const Fd directory = open_directory_at(base_.get(), entry);
-        if (!directory.valid()) {
-            continue;
-        }
-        const std::optional<std::uint32_t> version =
-            header_layout_version(directory.get(), tagd_uid_);
-        if (!version.has_value() || *version == LAYOUT_VERSION) {
-            continue;
-        }
-        const std::uint32_t layout = *version;
-        for (std::string& process : live_processes(directory.get())) {
-            const bool first_seen = !foreign_seen_.contains({number, process});
-            seen.emplace(number, process);
-            report.foreign_attached.push_back({.generation = number,
-                                               .layout_version = layout,
-                                               .process = std::move(process),
-                                               .first_seen = first_seen});
+        present.insert(*generation);
+        if (!look_at_foreign(entry, *generation, report)) {
+            complete = false;
+            keep_foreign_last(*generation, report);
         }
     }
+    std::erase_if(foreign_layouts_, [&](const auto& known) {
+        return !present.contains(known.first);
+    });
     // A pair no longer found is forgotten, so that it is reported again if
     // it comes back.
-    foreign_seen_ = std::move(seen);
+    foreign_last_ = report.foreign_attached;
+    // Written after a complete look only, on change and at the first one,
+    // so that a failed look never lowers the count (D-304).
+    const std::uint64_t count = report.foreign_attached.size();
+    if (complete && foreign_tag_.has_value() &&
+        (count != foreign_written_value_ || !foreign_written_)) {
+        write_own(*foreign_tag_, count, realtime_ns(), monotonic_ns());
+        foreign_written_value_ = count;
+        foreign_written_ = true;
+    }
 }
 
 void GenerationHost::Impl::note_regions_refused(CheckReport& report) {

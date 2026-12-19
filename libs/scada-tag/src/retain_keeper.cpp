@@ -1316,6 +1316,58 @@ std::vector<std::string> RetainKeeper::still_attached(
     return attached;
 }
 
+bool RetainKeeper::keep_foreign(Watched& watched, std::int64_t now_mono_ns,
+                                CheckReport& report) const {
+    if (!watched.foreign_layout.has_value() && watched.dir_fd >= 0) {
+        // Read through the directory the keeper holds, with the 12-byte
+        // read of D-300; never mapped.
+        const std::optional<std::uint32_t> version =
+            header_layout_version(watched.dir_fd, tagd_uid_);
+        if (version.has_value() && *version != LAYOUT_VERSION) {
+            watched.foreign_layout = version;
+        }
+    }
+    if (!watched.foreign_layout.has_value()) {
+        // Same layout, or a header whose version cannot be read: the
+        // timeout removes it, as section 11.3 always did.
+        return false;
+    }
+    // A directory that cannot be listed, like a lock that cannot be tried,
+    // counts as held (D-45): the generation stays until a look succeeds.
+    std::optional<std::vector<LockedProcess>> locked =
+        locked_processes(watched.dir_fd);
+    if (!locked.has_value() || !locked->empty()) {
+        if (!watched.kept) {
+            watched.kept = true;
+            RetiredGeneration retired;
+            retired.generation = watched.generation;
+            retired.kept = true;
+            retired.layout_version = *watched.foreign_layout;
+            if (!locked.has_value()) {
+                retired.holders.push_back(
+                    {.process = "", .lock_unknown = true});
+            } else {
+                for (LockedProcess& process : *locked) {
+                    retired.holders.push_back(
+                        {.process = std::move(process.process),
+                         .lock_unknown = process.lock_unknown});
+                }
+            }
+            report.retired.push_back(std::move(retired));
+        }
+        return true;
+    }
+    if (watched.kept) {
+        // Its last lock is gone: the removal starts now, and the bound of
+        // section 3.3 counts from here, not from the retirement (D-304).
+        // Once, on this transition only.
+        watched.kept = false;
+        watched.was_kept = true;
+        watched.retired_mono_ns = now_mono_ns - RETIRED_TIMEOUT_NS;
+    }
+    return false;
+}
+
 void RetainKeeper::forget_counts(std::vector<UnconsumedQueue>& queues) {
     for (UnconsumedQueue& queue : queues) {
         queue.known = false;
@@ -1337,13 +1389,23 @@ void RetainKeeper::remove_done(int base_fd, std::int64_t now_mono_ns,
         if (!owners_done || (!timed_out && has_live_process(base_fd, name))) {
             return false;
         }
+        if (timed_out && keep_foreign(*watched, now_mono_ns, report)) {
+            return false;
+        }
         // Something in it cannot be removed (section 3.3, for example a
         // directory another user filled): it stays until the next boot.
         const bool give_up =
             now_mono_ns - watched->retired_mono_ns >= 2 * RETIRED_TIMEOUT_NS;
-        RetiredGeneration retired{
-            watched->generation, false, timed_out, {}, false, {}};
-        if (timed_out) {
+        RetiredGeneration retired;
+        retired.generation = watched->generation;
+        retired.timed_out = timed_out;
+        if (watched->was_kept) {
+            // Removed because its processes left, not by the timeout; its
+            // header is of another version, so nothing is read from it.
+            retired.timed_out = false;
+            retired.was_kept = true;
+            retired.layout_version = watched->foreign_layout.value_or(0);
+        } else if (timed_out) {
             retired.still_attached = still_attached(*watched, now_mono_ns);
         }
         // Unlinked, never truncated: mappings that processes and observers

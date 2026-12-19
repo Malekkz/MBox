@@ -294,6 +294,13 @@ These follow from the tag database contract (sections 1, 3.4 and 12):
   mount -t tmpfs -o nosuid,nodev,noexec,size=256M,mode=2750,uid=$(id -u scada-tagd),gid=$(getent group scada | cut -d: -f3) tmpfs /dev/shm/scada
   ```
 
+  Size it for three generations at once: the current one, a generation
+  change in progress, and a generation of another layout version that
+  `scada-tagd` keeps while a unit of an older or newer build still runs in
+  it (section 10; tag database contract 11.3, decision D-304). A kept
+  generation holds all its regions, those of processes that left included,
+  until its last process stops or the system reboots.
+
 ### Disable system sleep first
 
 The unit must never suspend, hibernate or hybrid-sleep (contract 3.4,
@@ -522,6 +529,19 @@ LAYOUT_VERSION and PROCESS (decision D-300):
 
 ```
 journalctl -u scada-tagd.service MESSAGE_ID=e884dc873bdd4145a04eff5acdaebb72
+```
+
+The system tag `sys.proc.tagd.foreign_layout_processes` counts these
+processes, each generation and process once; a value above 0 means a unit
+must be stopped or restarted. `scada-tagd` keeps their old generation in
+`/dev/shm/scada` while any of them holds it, instead of removing it after
+30 s (decision D-304), and logs the WARNING `retired generation kept` once,
+30 s after it was retired, then the NOTICE `kept generation removed` when
+the last one has stopped:
+
+```
+journalctl -u scada-tagd.service MESSAGE_ID=c904688c80344b119a18f2c4202cee04
+journalctl -u scada-tagd.service MESSAGE_ID=23e7b6a172ca49b5877e4acc84ddcf98
 ```
 
 Restart the unit of every reported process, `scada-<PROCESS>.service`,

@@ -361,6 +361,16 @@ private:
         // takes (decision D-279, D2).
         RetainStamp retired_stamp;
         bool removal_reported = false;
+        // The layout version of its header, once read as another version
+        // than this build's: it never changes, so a header that cannot be
+        // read later still counts as of that version (D-304).
+        std::optional<std::uint32_t> foreign_layout;
+        // Kept past the timeout because a `proc` region in it is locked
+        // and it is of another layout version (#234, D-304), reported once.
+        bool kept = false;
+        // It was kept and its last lock is released: its removal is
+        // reported as such.
+        bool was_kept = false;
     };
     struct OwnerState {
         std::map<std::string, RetainedValue, std::less<>> values;
@@ -570,6 +580,13 @@ private:
     // Waits for the writer, at most RETAIN_WAIT_LIMIT; reports reaching it.
     void wait_bounded(CheckReport& report);
     // Removes the retired generations that are done.
+    // For `watched`, past its timeout: true if it is of another layout
+    // version and a `proc` region in it is locked, or its directory cannot
+    // be listed, so that it is kept (#234, D-304); reported once. When its
+    // last lock is released, its timeout is set to have just passed, so
+    // that the bound of section 3.3 counts from then.
+    bool keep_foreign(Watched& watched, std::int64_t now_mono_ns,
+                      CheckReport& report) const;
     void remove_done(int base_fd, std::int64_t now_mono_ns,
                      CheckReport& report);
     // Takes into the state of every owner of the current generation that

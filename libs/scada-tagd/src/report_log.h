@@ -91,6 +91,14 @@ inline constexpr std::string_view MESSAGE_ID_RETAIN_NOT_WATCHED =
 // (#234; decision D-300).
 inline constexpr std::string_view MESSAGE_ID_FOREIGN_LAYOUT_ATTACHED =
     "e884dc873bdd4145a04eff5acdaebb72";
+// A retired generation of another layout version still locked at its
+// timeout, kept instead of removed (tag database 11.3; #234, D-304).
+inline constexpr std::string_view MESSAGE_ID_RETIRED_GENERATION_KEPT =
+    "c904688c80344b119a18f2c4202cee04";
+// Such a kept generation removed once its last lock was released: the end
+// of what MESSAGE_ID_RETIRED_GENERATION_KEPT began (D-304).
+inline constexpr std::string_view MESSAGE_ID_KEPT_GENERATION_REMOVED =
+    "23e7b6a172ca49b5877e4acc84ddcf98";
 
 // The retain watch counts of the last `retain values not watched` record,
 // or 0 before the first: a record is made only when a count rose. Each
@@ -147,6 +155,30 @@ void log_regions_refused(scada::Logger& logger,
 void log_foreign_attached(
     scada::Logger& logger,
     const std::vector<scada::tag::ForeignAttached>& attached);
+
+// Logs what a check did with one retired generation (section 11.3): a kept
+// one as log_generation_kept alone, in place of the timeout's records
+// (D-304); otherwise the processes still attached and the records left
+// unconsumed, then its removal (NOTICE, or WARNING after the timeout; the
+// removal of a kept one as log_kept_generation_removed), its abandonment
+// or a failed removal (ERROR), each with GENERATION.
+void log_retired(scada::Logger& logger,
+                 const scada::tag::RetiredGeneration& retired);
+
+// Logs a retired generation of another layout version kept at its timeout
+// (`retired.kept`; D-304): WARNING, `retired generation kept`, with
+// GENERATION, LAYOUT_VERSION, HOLDERS (how many processes hold it),
+// PROCESSES (those whose lock is held) and LOCK_UNKNOWN (those whose lock
+// could not be tried, or `directory not listable`), each list cut to fit a
+// field with ", ...".
+void log_generation_kept(scada::Logger& logger,
+                         const scada::tag::RetiredGeneration& retired);
+
+// Logs the removal of a generation that was kept (`retired.was_kept` and
+// `removed`; D-304): NOTICE, `kept generation removed`, with GENERATION
+// and LAYOUT_VERSION.
+void log_kept_generation_removed(scada::Logger& logger,
+                                 const scada::tag::RetiredGeneration& retired);
 
 // Logs, when `report` counts more failed retain watches, or more that could
 // not be kept for a retry, than `logged` holds (D-277): ERROR, `retain

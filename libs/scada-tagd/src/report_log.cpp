@@ -7,9 +7,11 @@
 #include "scada/tag/liveness.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace scada::tagd {
@@ -345,6 +347,97 @@ void log_foreign_attached(
                     {"PROCESS", found.process},
                     {"MESSAGE_ID", MESSAGE_ID_FOREIGN_LAYOUT_ATTACHED}});
     }
+}
+
+namespace {
+
+// Names joined by ", ", cut with ", ..." to fit a log field
+// (LOG_MAX_VALUE_BYTES); "none" if there are none.
+std::string joined_names(const std::vector<std::string>& names) {
+    constexpr std::string_view MORE = ", ...";
+    constexpr std::size_t LIMIT = scada::LOG_MAX_VALUE_BYTES - MORE.size();
+    if (names.empty()) {
+        return "none";
+    }
+    std::string text;
+    for (const std::string& name : names) {
+        const std::size_t extra = (text.empty() ? 0 : 2) + name.size();
+        if (text.size() + extra > LIMIT) {
+            text += MORE;
+            return text;
+        }
+        if (!text.empty()) {
+            text += ", ";
+        }
+        text += name;
+    }
+    return text;
+}
+
+}  // namespace
+
+// A generation of an older or newer build that its processes still hold at
+// the timeout is kept, not removed (D-304): its directory and its regions
+// stay in /dev/shm until they stop. Once per generation and life.
+void log_generation_kept(scada::Logger& logger,
+                         const scada::tag::RetiredGeneration& retired) {
+    std::vector<std::string> held;
+    std::vector<std::string> unknown;
+    for (const scada::tag::RetiredGeneration::Holder& holder :
+         retired.holders) {
+        if (!holder.lock_unknown) {
+            held.push_back(holder.process);
+        } else {
+            unknown.push_back(holder.process.empty()
+                                  ? std::string("directory not listable")
+                                  : holder.process);
+        }
+    }
+    logger.log(LogLevel::WARNING, "retired generation kept",
+               {{"GENERATION", std::to_string(retired.generation)},
+                {"LAYOUT_VERSION", std::to_string(retired.layout_version)},
+                {"HOLDERS", std::to_string(retired.holders.size())},
+                {"PROCESSES", joined_names(held)},
+                {"LOCK_UNKNOWN", joined_names(unknown)},
+                {"MESSAGE_ID", MESSAGE_ID_RETIRED_GENERATION_KEPT}});
+}
+
+void log_retired(scada::Logger& logger,
+                 const scada::tag::RetiredGeneration& retired) {
+    if (retired.kept) {
+        // In place of the timeout's records: it was not removed (D-304).
+        log_generation_kept(logger, retired);
+        return;
+    }
+    const std::string generation = std::to_string(retired.generation);
+    log_still_attached(logger, retired);
+    log_unconsumed(logger, retired);
+    if (retired.removed && retired.was_kept) {
+        log_kept_generation_removed(logger, retired);
+    } else if (retired.removed) {
+        logger.log(retired.timed_out ? LogLevel::WARNING : LogLevel::NOTICE,
+                   retired.timed_out
+                       ? "retired generation removed after the timeout, "
+                         "with processes still attached"
+                       : "retired generation removed",
+                   {{"GENERATION", generation}});
+    } else if (retired.abandoned) {
+        logger.log(LogLevel::ERROR,
+                   "a retired generation cannot be removed; it stays until "
+                   "the next boot",
+                   {{"GENERATION", generation}});
+    } else {
+        logger.log(LogLevel::ERROR, "cannot remove a retired generation",
+                   {{"GENERATION", generation}});
+    }
+}
+
+void log_kept_generation_removed(scada::Logger& logger,
+                                 const scada::tag::RetiredGeneration& retired) {
+    logger.log(LogLevel::NOTICE, "kept generation removed",
+               {{"GENERATION", std::to_string(retired.generation)},
+                {"LAYOUT_VERSION", std::to_string(retired.layout_version)},
+                {"MESSAGE_ID", MESSAGE_ID_KEPT_GENERATION_REMOVED}});
 }
 
 // A watch that failed leaves values written meanwhile in memory only until
