@@ -433,6 +433,18 @@ Scan scan_of(Describer& describer, NodeId map, const std::string& name) {
     return Scan::AUTO;
 }
 
+// `gpiochipN`: a chip named by its number, which can change between boots
+// (B.1; CF-666).
+bool names_by_number(std::string_view chip) {
+    constexpr std::string_view PREFIX = "gpiochip";
+    if (!chip.starts_with(PREFIX) || chip.size() == PREFIX.size()) {
+        return false;
+    }
+    chip.remove_prefix(PREFIX.size());
+    return std::ranges::all_of(
+        chip, [](char each) { return each >= '0' && each <= '9'; });
+}
+
 // The channel keys of `item` (B.1) into `channel`.
 void describe_channel(Describer& describer, NodeId item,
                       CompiledChannel& channel) {
@@ -457,6 +469,12 @@ void describe_channel(Describer& describer, NodeId item,
     binding->backend = *backend;
     binding->chip =
         backend_text(describer, *map, "chip", *backend == Backend::GPIO);
+    if (*backend == Backend::GPIO && names_by_number(binding->chip)) {
+        describer.refuse(CF_CHIP_NUMBER,
+                         describer.child(*map, "chip").value_or(*map),
+                         "channel " + channel.name + ": chip " + binding->chip +
+                             ": name the chip by its label, not by number");
+    }
     binding->device =
         backend_text(describer, *map, "device", *backend == Backend::IIO);
     binding->scan = scan_of(describer, *map, channel.name);

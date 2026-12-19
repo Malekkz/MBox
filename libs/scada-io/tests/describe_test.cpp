@@ -148,6 +148,32 @@ TEST(IoDescribe, AnExplicitEveryCycleGivesCw660) {
 }
 
 // CF-662 (B.2): two points on one line of a channel.
+// A chip named by number can name another chip after a reboot (B.1,
+// 0.26.1): CF-666. A label that only starts like one is a label.
+TEST(IoDescribe, AChipNamedByNumberGivesCf666) {
+    for (const std::string chip : {"gpiochip0", "gpiochip12"}) {
+        SCOPED_TRACE(chip);
+        const IoCompiled compiled =
+            compile_io(lamp_tree("safe", "backend: gpio, chip: " + chip));
+        EXPECT_FALSE(compiled.status.ok());
+        EXPECT_NE(compiled.errors.find("CF-666"), std::string::npos);
+        EXPECT_NE(compiled.errors.find("channel c1: chip " + chip +
+                                       ": name the chip by its label, not "
+                                       "by number"),
+                  std::string::npos)
+            << compiled.errors;
+    }
+}
+
+TEST(IoDescribe, AChipLabelThatLooksLikeANumberIsALabel) {
+    for (const std::string chip : {"gpiochip", "gpiochip0a", "board-gpio"}) {
+        SCOPED_TRACE(chip);
+        const IoCompiled compiled =
+            compile_io(lamp_tree("safe", "backend: gpio, chip: " + chip));
+        EXPECT_TRUE(compiled.status.ok()) << compiled.errors;
+    }
+}
+
 TEST(IoDescribe, TwoPointsOnOneLineGiveCf662) {
     const IoCompiled compiled = compile_io(io_tree(
         SIM,

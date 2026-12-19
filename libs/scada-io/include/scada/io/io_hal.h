@@ -6,9 +6,9 @@
 // only `driver::Hal`.
 //
 // `describe_channels` compiles the `io` keys of every backend
-// (configuration schemas contract annex B, 0.26) and gives the codes of
-// B.5: CW-660, CF-662, CF-663, CW-664, CF-665, and the framework's CF-641
-// and CF-642 for a key's value and a missing key (DI 17.1). The calls of
+// (configuration schemas contract annex B, 0.26.1) and gives the codes of
+// B.5: CW-660, CF-662, CF-663, CW-664, CF-665, CF-666, and the framework's
+// CF-641 and CF-642 for a key's value and a missing key (DI 17.1). The calls of
 // the cycle serve `backend: simulator` channels, from the lines' private
 // memory (DI 14; the shared state of D-307 comes with slice 107-b2). A
 // `gpio` or `iio` channel is compiled and checked, and marked as not run
@@ -29,7 +29,7 @@
 
 namespace scada::io {
 
-// The codes of configuration schemas contract B.5 (0.26) and the
+// The codes of configuration schemas contract B.5 (0.26.1) and the
 // framework's second-line codes of DI 17.1 that the `io` compile gives.
 inline constexpr std::uint16_t CF_VALUE = 641;
 inline constexpr std::uint16_t CF_MISSING = 642;
@@ -38,6 +38,7 @@ inline constexpr std::uint16_t CF_SHARED_LINE = 662;
 inline constexpr std::uint16_t CF_UNTARGETED_OUTPUT = 663;
 inline constexpr std::uint16_t CW_SIMULATED = 664;
 inline constexpr std::uint16_t CF_PROFILE = 665;
+inline constexpr std::uint16_t CF_CHIP_NUMBER = 666;
 
 class IoHal final : public driver::Hal {
 public:

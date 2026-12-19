@@ -16,7 +16,9 @@ What it does in slice 107-b1:
   - CF-662: two points of one channel, chip or IIO device on one line;
   - CF-663: an output line that no output targets;
   - CW-664: every simulator channel;
-  - CF-665: a profile against B.3's rules.
+  - CF-665: a profile against B.3's rules;
+  - CF-666: a `gpio` chip named by number (`gpiochipN`), not by its label
+    (0.26.1).
   A key's bad value is CF-641 and a missing key CF-642, as DI 17.1 has them.
   An output without `at_start` is refused by the framework (CF-642, DI 13.5).
 - The simulator backend (`backend: simulator`) runs from the process's own
