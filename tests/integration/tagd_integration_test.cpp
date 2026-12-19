@@ -266,6 +266,44 @@ bool reads_good(scada_ctx* reader, std::uint32_t handle, scada_sub* sub,
     return false;
 }
 
+// `reader`'s attachment, the handle of a tag and a subscription to the
+// owner `tagd`, closed at the end of a test.
+class ForeignTagReader {
+public:
+    ForeignTagReader() = default;
+    ForeignTagReader(const ForeignTagReader&) = delete;
+    ForeignTagReader& operator=(const ForeignTagReader&) = delete;
+    ForeignTagReader(ForeignTagReader&&) = delete;
+    ForeignTagReader& operator=(ForeignTagReader&&) = delete;
+    ~ForeignTagReader() {
+        scada_sub_close(sub_);
+        scada_tag_detach(ctx_);
+    }
+
+    // Attaches as `reader` to the tag database at `base`, resolves `tag`
+    // and subscribes to `tagd`. False if any of that fails.
+    bool open(const std::filesystem::path& base, std::string_view tag) {
+        const std::string base_dir = base.string();
+        const scada_attach_opts options{.base_dir = base_dir.c_str(),
+                                        .retain_dir = nullptr,
+                                        .tagd_uid = std::int64_t{::geteuid()}};
+        return scada_tag_attach_opts("reader", &options, &ctx_) == SCADA_OK &&
+               scada_tag_resolve(ctx_, std::string(tag).c_str(), &handle_) ==
+                   SCADA_OK &&
+               scada_sub_open(ctx_, "tagd", &sub_) == SCADA_OK;
+    }
+
+    // Whether the tag reads `wanted` GOOD within WAIT_LIMIT.
+    [[nodiscard]] bool reads(std::uint64_t wanted) const {
+        return reads_good(ctx_, handle_, sub_, wanted);
+    }
+
+private:
+    scada_ctx* ctx_ = nullptr;
+    std::uint32_t handle_ = SCADA_INVALID_HANDLE;
+    scada_sub* sub_ = nullptr;
+};
+
 TEST(TagdProcess, HelpPrintsTheUsageAndExitsWithSuccess) {
     const std::vector<std::string> command =
         command_from("SCADA_TAGD_COMMAND", {"--help"});
@@ -622,29 +660,14 @@ TEST_F(TagdService, TheForeignLayoutTagCountsALockedProcess) {
     std::optional<scada::Fd> lock(
         locked_foreign_generation(base(), generation_one()));
     ASSERT_TRUE(lock->valid());
-    scada_attach_opts options{.base_dir = nullptr,
-                              .retain_dir = nullptr,
-                              .tagd_uid = std::int64_t{::geteuid()}};
-    const std::string base_dir = base().string();
-    options.base_dir = base_dir.c_str();
-    scada_ctx* reader = nullptr;
-    ASSERT_EQ(scada_tag_attach_opts("reader", &options, &reader), SCADA_OK);
-    std::uint32_t handle = SCADA_INVALID_HANDLE;
-    EXPECT_EQ(scada_tag_resolve(reader, std::string(TAG).c_str(), &handle),
-              SCADA_OK);
-    scada_sub* sub = nullptr;
-    EXPECT_EQ(scada_sub_open(reader, "tagd", &sub), SCADA_OK);
-    const auto reads = [&](std::uint64_t wanted) {
-        return reads_good(reader, handle, sub, wanted);
-    };
-    EXPECT_TRUE(reads(1));
+    ForeignTagReader reader;
+    ASSERT_TRUE(reader.open(base(), TAG));
+    EXPECT_TRUE(reader.reads(1));
     EXPECT_TRUE(logs(*tagd,
                      "process attached to a generation of another "
                      "layout version"));
     lock.reset();
-    EXPECT_TRUE(reads(0));
-    scada_sub_close(sub);
-    scada_tag_detach(reader);
+    EXPECT_TRUE(reader.reads(0));
 }
 
 }  // namespace

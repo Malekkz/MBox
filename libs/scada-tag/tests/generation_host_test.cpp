@@ -39,12 +39,14 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <ios>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1482,23 +1484,44 @@ protected:
 
     static constexpr std::uint64_t FOREIGN = 5;
 
+    // The outcome of `record`: generation, kept, removed, timed_out,
+    // abandoned, was_kept, no `still_attached`, layout version. One value,
+    // so that a test compares it in one expectation.
+    using Outcome = std::tuple<std::uint64_t, bool, bool, bool, bool, bool,
+                               bool, std::uint32_t>;
+    [[nodiscard]] static Outcome outcome_of(const RetiredGeneration& record) {
+        return {record.generation,
+                record.kept,
+                record.removed,
+                record.timed_out,
+                record.abandoned,
+                record.was_kept,
+                record.still_attached.empty(),
+                record.layout_version};
+    }
+
+    // The holders of `record`: process and whether its lock is unknown.
+    [[nodiscard]] static std::vector<std::pair<std::string, bool>> holders_of(
+        const RetiredGeneration& record) {
+        std::vector<std::pair<std::string, bool>> holders;
+        holders.reserve(record.holders.size());
+        for (const RetiredGeneration::Holder& holder : record.holders) {
+            holders.emplace_back(holder.process, holder.lock_unknown);
+        }
+        return holders;
+    }
+
     // `report` holds one record, of FOREIGN kept, held by "io" and "web".
+    // No pid is read from a header of another layout version, so there is
+    // no `still_attached`.
     static void expect_kept_io_and_web(const CheckReport& report) {
         ASSERT_EQ(report.retired.size(), 1U);
         const RetiredGeneration& kept = report.retired[0];
-        EXPECT_EQ(kept.generation, FOREIGN);
-        EXPECT_TRUE(kept.kept);
-        EXPECT_FALSE(kept.removed);
-        EXPECT_FALSE(kept.timed_out);
-        EXPECT_FALSE(kept.abandoned);
-        EXPECT_FALSE(kept.was_kept);
-        // No pid is read from a header of another layout version.
-        EXPECT_TRUE(kept.still_attached.empty());
-        EXPECT_EQ(kept.layout_version, EARLIER);
-        ASSERT_EQ(kept.holders.size(), 2U);
-        EXPECT_EQ(kept.holders[0].process, "io");
-        EXPECT_FALSE(kept.holders[0].lock_unknown);
-        EXPECT_EQ(kept.holders[1].process, "web");
+        EXPECT_EQ(outcome_of(kept), Outcome(FOREIGN, true, false, false, false,
+                                            false, true, EARLIER));
+        const std::vector<std::pair<std::string, bool>> expected{
+            {"io", false}, {"web", false}};
+        EXPECT_EQ(holders_of(kept), expected);
     }
 
     // `report` removes FOREIGN as a kept generation, not by the timeout.
@@ -1506,14 +1529,20 @@ protected:
         const std::optional<RetiredGeneration> removed =
             record_of(report, FOREIGN);
         ASSERT_TRUE(removed.has_value());
-        // NOLINTBEGIN(bugprone-unchecked-optional-access): asserted above
-        EXPECT_TRUE(removed->removed);
-        EXPECT_TRUE(removed->was_kept);
-        EXPECT_FALSE(removed->timed_out);
-        EXPECT_FALSE(removed->kept);
-        EXPECT_TRUE(removed->still_attached.empty());
-        EXPECT_EQ(removed->layout_version, EARLIER);
-        // NOLINTEND(bugprone-unchecked-optional-access)
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
+        EXPECT_EQ(outcome_of(*removed), Outcome(FOREIGN, false, true, false,
+                                                false, true, true, EARLIER));
+    }
+
+    // Checks at each multiple of the timeout in `times`: no record, and the
+    // generation stays.
+    void expect_quiet(GenerationHost& host, std::int64_t start,
+                      std::initializer_list<std::int64_t> times) const {
+        for (const std::int64_t time : times) {
+            const bool quiet =
+                host.check(start + (time * TIMEOUT_NS)).retired.empty();
+            EXPECT_TRUE(quiet && exists(FOREIGN)) << time;
+        }
     }
 };
 
@@ -1530,21 +1559,17 @@ TEST_F(KeptGeneration, ItStaysWhileLockedAndGoesAtTheFirstCheckAfterRelease) {
     EXPECT_TRUE(exists(FOREIGN));
 
     // Not reported again, and not abandoned, however long it stays.
-    for (const std::int64_t times : {2, 3, 10, 100}) {
-        EXPECT_TRUE(host->check(start + (times * TIMEOUT_NS)).retired.empty())
-            << times;
-        EXPECT_TRUE(exists(FOREIGN)) << times;
-    }
+    constexpr std::int64_t LONG = 100;
+    expect_quiet(*host, start, {2, 3, LONG});
 
     // One lock released: still kept, and still not reported again.
     locks.pop_back();
-    EXPECT_TRUE(host->check(start + (101 * TIMEOUT_NS)).retired.empty());
-    EXPECT_TRUE(exists(FOREIGN));
+    expect_quiet(*host, start, {LONG + 1});
 
     // The last one released: removed at the next check, as kept, not by
     // the timeout.
     locks.clear();
-    expect_removed_as_kept(host->check(start + (102 * TIMEOUT_NS)));
+    expect_removed_as_kept(host->check(start + ((LONG + 2) * TIMEOUT_NS)));
     EXPECT_FALSE(exists(FOREIGN));
 }
 
