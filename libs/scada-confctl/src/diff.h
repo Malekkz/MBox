@@ -28,12 +28,18 @@ inline constexpr std::size_t DIFF_MAX_CHANGED_LINES = 2000;
 inline constexpr std::size_t DIFF_MAX_OUTPUT_BYTES = 4 * conf::MIB;
 // Kept lines around each change, as diff -u shows them.
 inline constexpr std::size_t DIFF_CONTEXT_LINES = 3;
+// The work of all line diffs of one command, in the units of `WorkBudget`
+// plus four a line split: about 2 s on x86-64 at the slowest rate measured
+// (165 million units a second, D-299). The slowest pair measured, two 1 MiB
+// files of alternating lines at 2,000 changes, takes about 276 million.
+inline constexpr std::uint64_t DIFF_MAX_WORK = 330'000'000;
 
 struct DiffLimits {
     std::size_t max_text_bytes = DIFF_MAX_TEXT_BYTES;
     std::size_t max_changed_lines = DIFF_MAX_CHANGED_LINES;
     std::size_t max_output_bytes = DIFF_MAX_OUTPUT_BYTES;
     std::size_t context = DIFF_CONTEXT_LINES;
+    std::uint64_t max_work = DIFF_MAX_WORK;
 };
 
 // One side of the comparison.
@@ -54,6 +60,7 @@ enum class LinesOmitted : std::uint8_t {
     TOO_LARGE,
     TOO_MANY_DIFFERENCES,
     OUTPUT_LIMIT,
+    WORK_LIMIT,
     FILES_ONLY,
 };
 

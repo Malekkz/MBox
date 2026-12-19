@@ -63,6 +63,8 @@ struct Edit {
     EditKind kind = EditKind::KEEP;
     std::size_t old_index = 0;
     std::size_t new_index = 0;
+
+    friend bool operator==(const Edit&, const Edit&) = default;
 };
 
 // The changes of a shortest edit script turning `old_lines` into
@@ -75,6 +77,23 @@ struct Edit {
 [[nodiscard]] std::optional<std::vector<Edit>> diff_lines(
     std::span<const std::string_view> old_lines,
     std::span<const std::string_view> new_lines, std::size_t max_changes);
+
+// The work several `diff_lines` calls share, so that the time of a whole
+// command is bounded and not only that of one pair (D-299): each comparison
+// of two lines and each diagonal the search visits costs one unit.
+struct WorkBudget {
+    std::uint64_t remaining = 0;
+    // Set when a call needed more than was left: that call gave nothing,
+    // and every later call gives nothing.
+    bool spent = false;
+};
+
+// As above, charging the work to `budget`: nothing, with `budget.spent`
+// set, once the budget runs out, whether before the call or in it.
+[[nodiscard]] std::optional<std::vector<Edit>> diff_lines(
+    std::span<const std::string_view> old_lines,
+    std::span<const std::string_view> new_lines, std::size_t max_changes,
+    WorkBudget& budget);
 
 // The removed and added lines of `script`.
 [[nodiscard]] std::size_t change_count(std::span<const Edit> script) noexcept;

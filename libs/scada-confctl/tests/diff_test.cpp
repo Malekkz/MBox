@@ -6,6 +6,7 @@
 
 #include "diff.h"
 #include "confctl_fixture.h"
+#include "diff_fixture.h"
 
 #include "scada/common/result.h"
 #include "scada/common/sha256.h"
@@ -48,31 +49,12 @@ namespace scada::confctl {
 namespace {
 
 namespace fs = std::filesystem;
-using test_support::ConfctlFixture;
-using test_support::NOW_MS;
+using test_support::diff_request;
+using test_support::DiffCommand;
+using test_support::Files;
+using test_support::tree_files;
 
-using Files = std::map<std::string, std::string>;
-
-constexpr std::uint32_t TAGD_UID = 900;
 constexpr std::size_t MIB = std::size_t{1024} * 1024;
-
-std::string tag_set_text() {
-    scada::tag::TagSet set;
-    set.processes = {{.name = "tagd", .uid = TAGD_UID}};
-    std::string detail;
-    const Result<std::string> text =
-        scada::tag::write_tag_set_json(set, detail);
-    EXPECT_TRUE(text.ok()) << detail;
-    return text.ok() ? text.value() : std::string();
-}
-
-std::vector<confcommit::TreeFile> tree_files(const Files& files) {
-    std::vector<confcommit::TreeFile> tree;
-    for (const auto& [path, bytes] : files) {
-        tree.push_back({path, bytes});
-    }
-    return tree;
-}
 
 // The `config_id` of `files` as the header shows it.
 std::string id_of(const Files& files) {
@@ -101,137 +83,6 @@ std::string lines_of_body(std::size_t count, std::size_t body) {
     text += std::string(last - 1, 'y') + "\n";
     return text;
 }
-
-// `config diff 1 2`.
-ConfigRequest diff_request(bool json) {
-    return ConfigRequest{.command = ConfigCommand::DIFF,
-                         .source = {},
-                         .json = json,
-                         .confirm = false,
-                         .comment = {},
-                         .version = {},
-                         .limit = {},
-                         .old_version = 1,
-                         .new_version = 2,
-                         .files_only = false};
-}
-
-class DiffCommand : public ConfctlFixture {
-protected:
-    // Commits `files` as the next version and records it applied.
-    void commit(const Files& files) {
-        const Result<confstore::Store> store =
-            confstore::Store::open(this->store());
-        ASSERT_TRUE(store.ok());
-        const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
-            store.value(), "test", std::chrono::milliseconds(0));
-        ASSERT_TRUE(lock.ok());
-        confcommit::CommitRequest request;
-        request.tree = tree_files(files);
-        request.tag_set = tag_set_text();
-        request.tag_set_names = "{}";
-        request.author = {0, "root"};
-        request.time_ms = NOW_MS;
-        request.comment = "a version";
-        request.config_id = confcommit::config_id_of(request.tree);
-        request.config_hash = std::string(confstore::DIGEST_TEXT_BYTES, 'a');
-        request.expanded_format = "1";
-        confcommit::FileOps& ops = confcommit::system_file_ops();
-        const Result<confcommit::CommitOutcome> committed = confcommit::commit(
-            store.value(), lock.value(), request, context().owner, ops);
-        ASSERT_TRUE(committed.ok()) << committed.status().message();
-        const Result<std::string> apply =
-            confstore::read_file_at(store.value().descriptor(), "apply.json",
-                                    confstore::MAX_APPLY_BYTES);
-        ASSERT_TRUE(apply.ok());
-        Result<confstore::ApplyRecord> record =
-            confstore::read_apply_record(apply.value());
-        ASSERT_TRUE(record.ok());
-        confstore::ApplyRecord done = std::move(record).value();
-        done.state = confstore::ApplyState::APPLIED;
-        done.finished_ms = done.started_ms + 1;
-        ASSERT_TRUE(confcommit::record_apply_result(store.value(), lock.value(),
-                                                    done, context().owner, ops)
-                        .ok());
-    }
-
-    // Writes `files` as staging/, replacing what was staged.
-    void stage(const Files& files) {
-        fs::remove_all(staging());
-        fs::create_directory(staging());
-        for (const auto& [path, bytes] : files) {
-            const fs::path full = staging() / path;
-            fs::create_directories(full.parent_path());
-            std::ofstream(full, std::ios::binary) << bytes;
-        }
-    }
-
-    int run(bool json = false, std::optional<std::uint64_t> old_version = {},
-            std::optional<std::uint64_t> new_version = {},
-            bool files_only = false) {
-        out_.str({});
-        err_.str({});
-        return run_on(out_, json, old_version, new_version, files_only);
-    }
-
-    int run_on(std::ostream& out, bool json,
-               std::optional<std::uint64_t> old_version,
-               std::optional<std::uint64_t> new_version, bool files_only) {
-        return run_config(ConfigRequest{.command = ConfigCommand::DIFF,
-                                        .source = {},
-                                        .json = json,
-                                        .confirm = false,
-                                        .comment = {},
-                                        .version = {},
-                                        .limit = {},
-                                        .old_version = old_version,
-                                        .new_version = new_version,
-                                        .files_only = files_only},
-                          context(), out, err_);
-    }
-
-    [[nodiscard]] std::string out() const { return out_.str(); }
-    [[nodiscard]] std::string err() const { return err_.str(); }
-
-    // Every name in the store and the bytes of each regular file, but the
-    // lock, which the first command creates.
-    [[nodiscard]] Files snapshot() const {
-        Files files;
-        for (const fs::directory_entry& entry :
-             fs::recursive_directory_iterator(store())) {
-            const std::string name =
-                fs::relative(entry.path(), store()).string();
-            if (name == "lock") {
-                continue;
-            }
-            std::string text;
-            if (entry.is_symlink()) {
-                text = "-> " + fs::read_symlink(entry.path()).string();
-            } else if (entry.is_regular_file()) {
-                const std::ifstream file(entry.path(), std::ios::binary);
-                std::ostringstream bytes;
-                bytes << file.rdbuf();
-                text = bytes.str();
-            }
-            files.emplace(name, text);
-        }
-        return files;
-    }
-
-    // The directory of version `number`'s tree, made writable for a test
-    // that damages it.
-    fs::path writable_tree(confstore::VersionNumber number) {
-        const fs::path version = store() / "versions" / std::to_string(number);
-        const fs::path tree = version / "tree";
-        fs::permissions(version, fs::perms::owner_all, fs::perm_options::add);
-        fs::permissions(tree, fs::perms::owner_all, fs::perm_options::add);
-        return tree;
-    }
-
-private:
-    std::ostringstream out_;
-    std::ostringstream err_;
-};
 
 Files old_tree() {
     return {
@@ -646,6 +497,57 @@ TEST_F(DiffCommand, OneByteMoreAndTheLastFileIsListedWithoutLines) {
     EXPECT_TRUE(out().ends_with(
         "+++ staging/templates/t5.yaml\n"
         "lines not shown: the differences shown reached 4 MiB\n"));
+}
+
+// One work budget for the whole command (D-299): checked before each pair,
+// and a pair that runs out stops; every later file is listed without
+// lines. A small budget here: the first pair fits, the second does not.
+TEST_F(DiffCommand, TheWorkBudgetOfTheCommand) {
+    constexpr std::uint64_t SMALL_WORK = 100;
+    constexpr int LINES = 200;
+    std::string big_old;
+    std::string big_new;
+    for (int line = 0; line < LINES; ++line) {
+        big_old += line % 2 == 0 ? "a\n" : "b\n";
+        big_new += line % 3 == 0 ? "a\n" : "b\n";
+    }
+    commit({{"system.yaml", "unit: { id: one }\n"},
+            {"tags/a.yaml", "x\n"},
+            {"tags/b.yaml", big_old},
+            {"tags/c.yaml", "y\n"}});
+    stage({{"system.yaml", "unit: { id: one }\n"},
+           {"tags/a.yaml", "x2\n"},
+           {"tags/b.yaml", big_new},
+           {"tags/c.yaml", "y2\n"}});
+    const Result<confstore::Store> store =
+        confstore::Store::open(this->store());
+    ASSERT_TRUE(store.ok());
+    ConfigRequest request = diff_request(true);
+    request.old_version = std::nullopt;
+    request.new_version = std::nullopt;
+    detail::DiffLimits limits;
+    limits.max_work = SMALL_WORK;
+    const detail::Comparison comparison =
+        detail::compare_trees(request, context(), store.value(), limits);
+    ASSERT_EQ(comparison.failed, "");
+    ASSERT_EQ(comparison.files.size(), 3U);
+    EXPECT_EQ(comparison.files[0].omitted, detail::LinesOmitted::NONE);
+    EXPECT_EQ(comparison.files[1].omitted, detail::LinesOmitted::WORK_LIMIT);
+    // Spent: c.yaml is not diffed, though it would fit.
+    EXPECT_EQ(comparison.files[2].omitted, detail::LinesOmitted::WORK_LIMIT);
+    EXPECT_NE(detail::diff_json(comparison)
+                  .find(R"("path":"tags/c.yaml","change":"changed",)"),
+              std::string::npos);
+    EXPECT_NE(
+        detail::diff_json(comparison).find(R"("hunks_omitted":"work_limit"})"),
+        std::string::npos);
+    request.json = false;
+    const detail::Comparison as_text =
+        detail::compare_trees(request, context(), store.value(), limits);
+    EXPECT_TRUE(detail::diff_text(as_text).ends_with(
+        "+++ staging/tags/c.yaml\n"
+        "lines not shown: the command's work for line differences is "
+        "spent\n"));
 }
 
 // Each refusal exits 2, reads no tree and leaves the store as it was.

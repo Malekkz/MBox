@@ -181,12 +181,20 @@ std::string range_text(std::size_t start, std::size_t count) {
 }
 
 // Fills the lines of a text file: its hunks, or why they are not shown.
-// `used` counts the difference text shown so far; once a file's would pass
-// the limit, `full` is set and no later file is shown with lines.
+// What the files compared so far have used of the command's bounds: the
+// difference text shown, and the work of the line diffs.
+struct Spent {
+    std::size_t output = 0;
+    // Set once a file's difference text would pass the output limit.
+    bool full = false;
+    WorkBudget work;
+};
+
+// Once the output is full or the work spent, no later file is shown with
+// lines and none is diffed.
 void fill_lines(FileDiff& file, const Comparison& comparison,
                 std::string_view old_bytes, std::string_view new_bytes,
-                const DiffLimits& limits, bool json, std::size_t& used,
-                bool& full) {
+                const DiffLimits& limits, bool json, Spent& spent) {
     if (old_bytes.size() > limits.max_text_bytes ||
         new_bytes.size() > limits.max_text_bytes) {
         file.omitted = LinesOmitted::TOO_LARGE;
@@ -194,16 +202,34 @@ void fill_lines(FileDiff& file, const Comparison& comparison,
     }
     // Once the output is full no later file is diffed: the work under the
     // lock stops with the output.
-    if (full) {
+    if (spent.full) {
         file.omitted = LinesOmitted::OUTPUT_LIMIT;
+        return;
+    }
+    if (spent.work.spent) {
+        file.omitted = LinesOmitted::WORK_LIMIT;
         return;
     }
     const std::vector<std::string_view> old_lines = split_lines(old_bytes);
     const std::vector<std::string_view> new_lines = split_lines(new_bytes);
+    // Each line split costs units too, as many as the time of splitting it
+    // and showing it is worth against a comparison (measured, D-299): a
+    // file of many short lines costs its lines even where it needs few
+    // comparisons.
+    constexpr std::uint64_t LINE_UNITS = 4;
+    const std::uint64_t lines =
+        LINE_UNITS * (old_lines.size() + new_lines.size());
+    if (spent.work.remaining < lines) {
+        spent.work = {.remaining = 0, .spent = true};
+        file.omitted = LinesOmitted::WORK_LIMIT;
+        return;
+    }
+    spent.work.remaining -= lines;
     const std::optional<std::vector<Edit>> script =
-        diff_lines(old_lines, new_lines, limits.max_changed_lines);
+        diff_lines(old_lines, new_lines, limits.max_changed_lines, spent.work);
     if (!script.has_value()) {
-        file.omitted = LinesOmitted::TOO_MANY_DIFFERENCES;
+        file.omitted = spent.work.spent ? LinesOmitted::WORK_LIMIT
+                                        : LinesOmitted::TOO_MANY_DIFFERENCES;
         return;
     }
     std::string text;
@@ -243,12 +269,12 @@ void fill_lines(FileDiff& file, const Comparison& comparison,
              ? absent.size()
              : file_label(comparison.new_side, file.path).size());
     const std::size_t size = heading + text.size();
-    if (size > limits.max_output_bytes - used) {
-        full = true;
+    if (size > limits.max_output_bytes - spent.output) {
+        spent.full = true;
         file.omitted = LinesOmitted::OUTPUT_LIMIT;
         return;
     }
-    used += size;
+    spent.output += size;
     if (json) {
         file.hunks = std::move(hunks);
     } else {
@@ -357,7 +383,7 @@ std::string compare_file(Comparison& comparison, const ReadTree& old_tree,
                          const ReadTree& new_tree, const FileRecord* old_record,
                          const FileRecord* new_record,
                          const ConfigRequest& request, const DiffLimits& limits,
-                         std::size_t& used, bool& full) {
+                         Spent& spent) {
     FileDiff file;
     std::string old_bytes;
     std::string new_bytes;
@@ -394,7 +420,7 @@ std::string compare_file(Comparison& comparison, const ReadTree& old_tree,
         file.omitted = LinesOmitted::FILES_ONLY;
     } else {
         fill_lines(file, comparison, old_bytes, new_bytes, limits, request.json,
-                   used, full);
+                   spent);
     }
     comparison.files.push_back(std::move(file));
     return {};
@@ -429,8 +455,8 @@ Comparison compare_trees(const ConfigRequest& request, const Context& context,
         return comparison;  // the same bytes in the same paths
     }
     // Both lists are in byte order of the path, the order of config_id.
-    std::size_t used = 0;
-    bool full = false;
+    Spent spent;
+    spent.work.remaining = limits.max_work;
     auto old_it = old_tree.files.cbegin();
     auto new_it = new_tree.files.cbegin();
     while (old_it != old_tree.files.cend() || new_it != new_tree.files.cend()) {
@@ -452,7 +478,7 @@ Comparison compare_trees(const ConfigRequest& request, const Context& context,
         }
         comparison.failed =
             compare_file(comparison, old_tree, new_tree, old_record, new_record,
-                         request, limits, used, full);
+                         request, limits, spent);
         if (!comparison.failed.empty()) {
             comparison.files.clear();
             return comparison;
@@ -541,6 +567,9 @@ std::string body_text(const FileDiff& file, const DiffLimits& limits) {
         case LinesOmitted::OUTPUT_LIMIT:
             return "lines not shown: the differences shown reached " +
                    mib(limits.max_output_bytes) + "\n";
+        case LinesOmitted::WORK_LIMIT:
+            return "lines not shown: the command's work for line "
+                   "differences is spent\n";
         case LinesOmitted::NONE:
         case LinesOmitted::FILES_ONLY:
             break;
@@ -633,6 +662,8 @@ std::string_view omitted_word(LinesOmitted omitted) noexcept {
             return "too_many_differences";
         case LinesOmitted::OUTPUT_LIMIT:
             return "output_limit";
+        case LinesOmitted::WORK_LIMIT:
+            return "work_limit";
         case LinesOmitted::FILES_ONLY:
             return "files_only";
         case LinesOmitted::NONE:

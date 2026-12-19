@@ -210,6 +210,40 @@ TEST(DiffLines, TheBoundOfChangedLines) {
     EXPECT_FALSE(diff_lines(views(big_old), views(big_new), BOUND));
 }
 
+// The work budget is exact: a pair passes with the units it uses and stops
+// one short of them, and a spent budget gives nothing to a later pair.
+TEST(DiffLines, TheWorkBudgetIsExactAndShared) {
+    constexpr std::size_t BOUND = 2000;
+    constexpr std::uint64_t PLENTY = 1'000'000'000;
+    std::vector<std::string> old_text;
+    std::vector<std::string> new_text;
+    constexpr std::size_t LINES = 300;
+    for (std::size_t line = 0; line < LINES; ++line) {
+        old_text.emplace_back(line % 2 == 0 ? "a\n" : "b\n");
+        new_text.emplace_back(line % 3 == 0 ? "a\n" : "b\n");
+    }
+    const Lines old_lines = views(old_text);
+    const Lines new_lines = views(new_text);
+    WorkBudget plenty{.remaining = PLENTY};
+    const std::optional<std::vector<Edit>> script =
+        diff_lines(old_lines, new_lines, BOUND, plenty);
+    ASSERT_TRUE(script.has_value());
+    EXPECT_FALSE(plenty.spent);
+    const std::uint64_t used = PLENTY - plenty.remaining;
+    EXPECT_EQ(script, diff_lines(old_lines, new_lines, BOUND));
+
+    WorkBudget exact{.remaining = used};
+    EXPECT_EQ(diff_lines(old_lines, new_lines, BOUND, exact), script);
+    EXPECT_EQ(exact.remaining, 0U);
+    EXPECT_FALSE(exact.spent);
+
+    WorkBudget short_by_one{.remaining = used - 1};
+    EXPECT_FALSE(diff_lines(old_lines, new_lines, BOUND, short_by_one));
+    EXPECT_TRUE(short_by_one.spent);
+    // Once spent, nothing more, even for a pair that needs no work.
+    EXPECT_FALSE(diff_lines(old_lines, old_lines, BOUND, short_by_one));
+}
+
 // The hunks of `old_lines` against `new_lines`, within a small bound.
 std::vector<Hunk> hunks_of(const Lines& old_lines, const Lines& new_lines) {
     const std::optional<std::vector<Edit>> script =

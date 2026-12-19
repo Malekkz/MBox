@@ -117,7 +117,8 @@ std::string without_crlf(std::string_view text) {
 class Differ {
 public:
     Differ(std::span<const std::string_view> old_lines,
-           std::span<const std::string_view> new_lines, std::size_t max_changes)
+           std::span<const std::string_view> new_lines, std::size_t max_changes,
+           WorkBudget* budget)
         : old_(old_lines),
           new_(new_lines),
           // A middle snake is found by step ceil(D / 2): no step beyond
@@ -126,7 +127,8 @@ public:
           offset_(max_step_ + 1),
           forward_(2 * offset_ + 1, 0),
           backward_(2 * offset_ + 1, 0),
-          max_changes_(max_changes) {}
+          max_changes_(max_changes),
+          budget_(budget) {}
 
     // The script, or nothing over the bound.
     std::optional<std::vector<Edit>> run() {
@@ -148,9 +150,26 @@ private:
         std::size_t new_end = 0;
     };
 
+    // Takes one unit of the budget; false once it is spent.
+    bool charge() noexcept {
+        if (budget_ == nullptr) {
+            return true;
+        }
+        if (budget_->remaining == 0) {
+            budget_->spent = true;
+            return false;
+        }
+        --budget_->remaining;
+        return true;
+    }
+    [[nodiscard]] bool out_of_work() const noexcept {
+        return budget_ != nullptr && budget_->spent;
+    }
+
+    // Each comparison costs a unit; none is made once the budget is spent.
     [[nodiscard]] bool same(std::size_t old_index,
-                            std::size_t new_index) const noexcept {
-        return old_[old_index] == new_[new_index];
+                            std::size_t new_index) noexcept {
+        return charge() && old_[old_index] == new_[new_index];
     }
 
     std::ptrdiff_t& forward(std::ptrdiff_t diagonal) {
@@ -182,6 +201,9 @@ private:
         };
         for (std::ptrdiff_t step = 0; step <= last; ++step) {
             for (std::ptrdiff_t k = -step; k <= step; k += 2) {
+                if (!charge()) {
+                    return std::nullopt;
+                }
                 std::ptrdiff_t old_pos =
                     (k == -step ||
                      (k != step && forward(k - 1) < forward(k + 1)))
@@ -195,6 +217,9 @@ private:
                     ++old_pos;
                     ++new_pos;
                 }
+                if (out_of_work()) {
+                    return std::nullopt;
+                }
                 forward(k) = old_pos;
                 const std::ptrdiff_t mirror = delta - k;
                 if (odd && mirror >= -(step - 1) && mirror <= step - 1 &&
@@ -205,6 +230,9 @@ private:
                 }
             }
             for (std::ptrdiff_t k = -step; k <= step; k += 2) {
+                if (!charge()) {
+                    return std::nullopt;
+                }
                 std::ptrdiff_t old_pos =
                     (k == -step ||
                      (k != step && backward(k - 1) < backward(k + 1)))
@@ -218,6 +246,9 @@ private:
                             new_at(new_size - 1 - new_pos))) {
                     ++old_pos;
                     ++new_pos;
+                }
+                if (out_of_work()) {
+                    return std::nullopt;
                 }
                 backward(k) = old_pos;
                 const std::ptrdiff_t mirror = delta - k;
@@ -248,6 +279,9 @@ private:
         while (a_hi > a_lo && b_hi > b_lo && same(a_hi - 1, b_hi - 1)) {
             --a_hi;
             --b_hi;
+        }
+        if (out_of_work()) {
+            return false;
         }
         if (a_lo == a_hi) {
             for (std::size_t j = b_lo; j < b_hi; ++j) {
@@ -280,6 +314,7 @@ private:
     std::vector<std::ptrdiff_t> forward_;
     std::vector<std::ptrdiff_t> backward_;
     std::size_t max_changes_;
+    WorkBudget* budget_;
     std::vector<Edit> script_;
 };
 
@@ -430,7 +465,18 @@ std::vector<std::string_view> split_lines(std::string_view text) {
 std::optional<std::vector<Edit>> diff_lines(
     std::span<const std::string_view> old_lines,
     std::span<const std::string_view> new_lines, std::size_t max_changes) {
-    Differ differ(old_lines, new_lines, max_changes);
+    Differ differ(old_lines, new_lines, max_changes, nullptr);
+    return differ.run();
+}
+
+std::optional<std::vector<Edit>> diff_lines(
+    std::span<const std::string_view> old_lines,
+    std::span<const std::string_view> new_lines, std::size_t max_changes,
+    WorkBudget& budget) {
+    if (budget.spent) {
+        return std::nullopt;
+    }
+    Differ differ(old_lines, new_lines, max_changes, &budget);
     return differ.run();
 }
 
