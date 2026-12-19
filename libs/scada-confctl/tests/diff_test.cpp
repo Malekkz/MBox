@@ -667,9 +667,9 @@ public:
             return -1;
         }
         const char byte = 'r';
-        static_cast<void>(::write(release_, &byte, 1));
+        const bool told = ::write(release_, &byte, 1) == 1;
         int status = -1;
-        const bool waited = ::waitpid(pid_, &status, 0) == pid_;
+        const bool waited = told && ::waitpid(pid_, &status, 0) == pid_;
         static_cast<void>(::close(held_));
         static_cast<void>(::close(release_));
         pid_ = -1;
@@ -687,8 +687,9 @@ private:
             store.value(), "scadactl config commit",
             std::chrono::milliseconds(0));
         char byte = lock.ok() ? 'y' : 'n';
-        static_cast<void>(::write(held, &byte, 1));
-        static_cast<void>(::read(release, &byte, 1));
+        if (::write(held, &byte, 1) != 1 || ::read(release, &byte, 1) != 1) {
+            ::_exit(2);
+        }
         ::_exit(lock.ok() ? 0 : 1);
     }
 
