@@ -52,17 +52,6 @@ constexpr std::array<CodeRange, 11> HIDDEN = {{
     {.first = 0xE0000, .last = 0xE007F},  // tag characters
 }};
 
-bool needs_escape(std::uint32_t code_point) noexcept {
-    // U+nFFFE and U+nFFFF of every plane are non-characters.
-    if (code_point <= LAST_C1 ||
-        (code_point & PLANE_LOW_BITS) == PLANE_LOW_BITS) {
-        return true;
-    }
-    return std::ranges::any_of(HIDDEN, [code_point](const CodeRange& range) {
-        return code_point >= range.first && code_point <= range.last;
-    });
-}
-
 // `\` and `kind`, then `digits` hexadecimal digits of `value`.
 std::string hex_escape(char kind, std::uint32_t value, unsigned digits) {
     std::string out = {'\\', kind};
@@ -71,12 +60,6 @@ std::string hex_escape(char kind, std::uint32_t value, unsigned digits) {
             HEX_DIGITS[(value >> ((i - 1) * NIBBLE_BITS)) & NIBBLE_MASK]);
     }
     return out;
-}
-
-// `\uNNNN` for a character of the basic plane, `\UNNNNNNNN` above it.
-std::string code_point_escape(std::uint32_t code_point) {
-    return code_point <= LAST_BMP ? hex_escape('u', code_point, BMP_DIGITS)
-                                  : hex_escape('U', code_point, FULL_DIGITS);
 }
 
 // The printable form of the character or byte at `text[where]`, and how
@@ -111,6 +94,22 @@ std::pair<std::string, std::size_t> printable_at(std::string_view text,
 }
 
 }  // namespace
+
+bool needs_escape(std::uint32_t code_point) noexcept {
+    // U+nFFFE and U+nFFFF of every plane are non-characters.
+    if (code_point <= LAST_C1 ||
+        (code_point & PLANE_LOW_BITS) == PLANE_LOW_BITS) {
+        return true;
+    }
+    return std::ranges::any_of(HIDDEN, [code_point](const CodeRange& range) {
+        return code_point >= range.first && code_point <= range.last;
+    });
+}
+
+std::string code_point_escape(std::uint32_t code_point) {
+    return code_point <= LAST_BMP ? hex_escape('u', code_point, BMP_DIGITS)
+                                  : hex_escape('U', code_point, FULL_DIGITS);
+}
 
 std::string printable(std::string_view text, std::size_t max_bytes) {
     std::string out;

@@ -56,7 +56,10 @@ protected:
                                         .confirm = confirm,
                                         .comment = std::move(comment),
                                         .version = {},
-                                        .limit = {}},
+                                        .limit = {},
+                                        .old_version = {},
+                                        .new_version = {},
+                                        .files_only = false},
                           context(), out_, err_);
     }
 
@@ -119,7 +122,10 @@ TEST_F(CommitCommand, AFailedValidationLeavesNoTemporaryVersion) {
                                        .confirm = false,
                                        .comment = {},
                                        .version = {},
-                                       .limit = {}},
+                                       .limit = {},
+                                       .old_version = {},
+                                       .new_version = {},
+                                       .files_only = false},
                          context(), staged, staged),
               EXIT_OK)
         << staged.str();

@@ -2,6 +2,7 @@
 #include "scada/confctl/commit.h"
 
 #include "commit.h"
+#include "diff.h"
 #include "output.h"
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
@@ -27,6 +28,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <new>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -218,6 +220,46 @@ int run_history(const ConfigRequest& request, const Context& context,
 
 }  // namespace
 
+namespace detail {
+
+// `config diff` (D-299): both trees read and compared under the store
+// lock, as `history` reads, into a bounded result printed once the lock is
+// released, so a slow terminal never holds a writer up. It runs no
+// recovery and writes nothing.
+int run_diff(const ConfigRequest& request, const Context& context,
+             const confstore::Store& store, std::ostream& out,
+             std::ostream& err) {
+    try {
+        Comparison comparison;
+        {
+            const Result<confstore::StoreLock> lock =
+                lock_store(context, store, request.command, err);
+            if (!lock.ok()) {
+                return lock.status().code() == StatusCode::TIMEOUT
+                           ? fail(request, out, err,
+                                  "the configuration store is in use")
+                           : fail(request, out, err, lock.status());
+            }
+            comparison = compare_trees(request, context, store);
+        }
+        if (!comparison.refused.empty()) {
+            return fail(request, out, err, comparison.refused, EXIT_REFUSED);
+        }
+        if (!comparison.failed.empty()) {
+            return fail(request, out, err, comparison.failed);
+        }
+        return write_text(
+            out, err,
+            request.json ? diff_json(comparison) : diff_text(comparison),
+            EXIT_OK);
+    } catch (const std::bad_alloc&) {
+        // The lock's scope has unwound by now: the store is free again.
+        return fail(request, out, err, "out of memory");
+    }
+}
+
+}  // namespace detail
+
 int run_config(const ConfigRequest& request, const Context& context,
                std::ostream& out, std::ostream& err) {
     // C-1 first: nothing is opened for a caller that is not root.
@@ -245,6 +287,9 @@ int run_config(const ConfigRequest& request, const Context& context,
     }
     if (request.command == ConfigCommand::HISTORY) {
         return run_history(request, context, store.value(), out, err);
+    }
+    if (request.command == ConfigCommand::DIFF) {
+        return detail::run_diff(request, context, store.value(), out, err);
     }
     const Result<confstore::StoreLock> lock =
         lock_store(context, store.value(), request.command, err);
@@ -296,6 +341,7 @@ int run_config(const ConfigRequest& request, const Context& context,
             return detail::run_rollback(request, context, store.value(),
                                         lock.value(), out, err);
         case ConfigCommand::HISTORY:
+        case ConfigCommand::DIFF:
             // Handled before the lock of a writer is taken.
             break;
     }
@@ -417,6 +463,38 @@ std::string config_help() {
            "                       comment and the result of its apply, and\n"
            "                       each switch back at boot. --limit shows\n"
            "                       the newest <n> only. It writes nothing.\n"
+           "  config diff [<old> <new>] [--files]\n"
+           "                       Compares staging/ (new) against the\n"
+           "                       active version (old), or two stored\n"
+           "                       versions: the raw trees, not the\n"
+           "                       expanded files. Shows each side's\n"
+           "                       config_id, the files changed, added and\n"
+           "                       removed in byte order of their paths, the\n"
+           "                       counts, then a unified diff of each with\n"
+           "                       3 lines of context; --files stops after\n"
+           "                       the counts. A file that is not text\n"
+           "                       (invalid UTF-8, or a control character\n"
+           "                       but tab, LF and CR) is shown by its sizes\n"
+           "                       and SHA-256, a CR as ^M, an invisible\n"
+           "                       or reordering character as its escape\n"
+           "                       (\\u202E), a change of\n"
+           "                       CRLF against LF alone as \"line ends\n"
+           "                       only\". Lines are shown for files of at\n"
+           "                       most 1 MiB on both sides, with at most\n"
+           "                       2000 changed lines, until 4 MiB of\n"
+           "                       differences are shown, and while the\n"
+           "                       command's work for line differences\n"
+           "                       lasts (about 2 s); past that a file\n"
+           "                       is listed with the reason. It holds the\n"
+           "                       store lock for about 0.02 s per MiB of\n"
+           "                       both trees, plus at most about 2 s of\n"
+           "                       line differences (11 s for two trees\n"
+           "                       at the limit on x86-64). It holds the\n"
+           "                       store lock only while it reads, prints\n"
+           "                       after, and writes nothing. Exit 0\n"
+           "                       whether the trees differ or not (--json\n"
+           "                       says \"identical\"); 2 for a version not\n"
+           "                       in the store or nothing staged.\n"
            "\n"
            "The config commands run only as root, never set-user-id, and\n"
            "take nothing from the environment: the author of a change is the\n"

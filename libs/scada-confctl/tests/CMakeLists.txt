@@ -5,12 +5,30 @@ scada_add_test(scada-confctl-unit-test
     boot_test.cpp
     commands_test.cpp
     commit_test.cpp
+    diff_test.cpp
     history_test.cpp
+    line_diff_test.cpp
     stage_test.cpp
-  DEPENDS scada::confctl scada::test-support)
+  DEPENDS scada::confctl scada::test-support
+  # The bounds of `config diff` hash and diff several MiB: under tsan each
+  # takes 4 to 18 s, about 40 s together, so each is a test of its own
+  # within the unit limit (D-299).
+  GATES
+    DiffCommand.AFileOfOneMebibyteIsShownWithLines
+    DiffCommand.AFileOneByteOverOneMebibyteIsTooLarge
+    DiffCommand.DifferenceTextOfFourMebibytesIsShown
+    DiffCommand.OneByteMoreAndTheLastFileIsListedWithoutLines)
 # commit_fixture.h: the file operations that stop as a power cut would.
-target_include_directories(scada-confctl-unit-test
+# The time of `config diff` at its work budget, with release flags (D-299).
+scada_add_test(scada-confctl-diff-perf-test KIND perf
+  SOURCES diff_perf_test.cpp
+  DEPENDS scada::confctl scada::test-support)
+target_include_directories(scada-confctl-diff-perf-test
   PRIVATE "${PROJECT_SOURCE_DIR}/libs/scada-confcommit/tests")
+# diff.h: `run_diff` on a store with a step hook, for the out-of-memory test.
+target_include_directories(scada-confctl-unit-test
+  PRIVATE "${PROJECT_SOURCE_DIR}/libs/scada-confcommit/tests"
+          "${PROJECT_SOURCE_DIR}/libs/scada-confctl/src")
 # The units of the boot oneshots, held to `boot_times()` (D-219).
 target_compile_definitions(scada-confctl-unit-test PRIVATE
   "SCADA_CONFCTL_UNIT_DIR=\"${PROJECT_SOURCE_DIR}/deploy/systemd\""

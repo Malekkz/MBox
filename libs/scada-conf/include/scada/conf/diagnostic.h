@@ -64,6 +64,18 @@ constexpr std::size_t MAX_DIAGNOSTIC_TEXT_BYTES = 1024;
 [[nodiscard]] std::string printable(
     std::string_view text, std::size_t max_bytes = MAX_DIAGNOSTIC_TEXT_BYTES);
 
+// True for a code point that `printable` writes as an escape: a C0 or C1
+// control character, DEL, a non-character, or an invisible or reordering
+// character of D-110 (the bidirectional marks, embeddings, overrides and
+// isolates, the zero-width characters, the word joiner, the byte order
+// mark, the soft hyphen, the tag characters). `scadactl config diff`
+// escapes the same set (D-299).
+[[nodiscard]] bool needs_escape(std::uint32_t code_point) noexcept;
+
+// `code_point` as `printable` escapes it: `\uNNNN`, or `\UNNNNNNNN` above
+// U+FFFF, in upper-case hexadecimal digits.
+[[nodiscard]] std::string code_point_escape(std::uint32_t code_point);
+
 // The most bytes of a file's text that `quote_text` puts in a message, so
 // that the rest of the message stays within MAX_DIAGNOSTIC_TEXT_BYTES.
 constexpr std::size_t MAX_QUOTED_BYTES = 64;

@@ -4,7 +4,7 @@ The local command-line tool (reference section 11.5). It reads the
 shared-memory tag database directly, read-only: `status`, `tag list`, `tag
 get` and `tag watch`, which never write. Since #102 it also has the config
 commands, `config stage`, `config validate`, `config commit`, `config
-rollback` and `config history` (root only; below). It is the
+rollback`, `config history` and `config diff` (root only; below). It is the
 seed of
 emergency direct mode (reference 11.6), which phase 10 completes; the API
 mode of section 11.5 comes with phase 4.
@@ -129,6 +129,38 @@ each version with its time (UTC), author, origin, comment and the result of
 its apply, and each switch back at boot. `--limit` shows the newest `n`
 items; `--json` gives one document. It writes nothing.
 
+`scadactl config diff` compares `staging/` (new) against the active version
+(old); `scadactl config diff <old> <new>` compares two stored versions
+(decision D-299). Only the raw trees are compared, never the expanded files.
+It prints each side with its `config_id` and number of files, the files
+that differ in byte order of their paths (`changed`, `added`, `removed`),
+the counts, and then a unified diff of each with 3 lines of context;
+`--files` stops after the counts. Equal `config_id`s print `no
+differences`. With no active version every staged file is `added`.
+
+- A file holding invalid UTF-8, a NUL or another control character but
+  tab, LF and CR is shown as `not text`, with its sizes and SHA-256: no
+  raw control byte of a staged file reaches the terminal. A CR is shown as
+  `^M`, and an invisible or reordering character (a bidirectional
+  override, a zero-width space, ...) as its escape, `\u202E`, as the
+  diagnostics show it (D-110); JSON writes it as a `\u` escape.
+- A change of CRLF against LF alone reads `line ends only (CRLF/LF)`.
+- Lines are shown only for files of at most 1 MiB on both sides, with at
+  most 2,000 changed lines, until the differences shown reach 4 MiB in
+  all, and while the command's work budget for line differences lasts
+  (about 2 s). Past each bound the file is listed with the reason; past
+  the first two also with its sizes and SHA-256.
+- `--json` gives one document, with `"identical"` true or false.
+
+It takes the store lock as `history` does, reads and compares both trees
+under it, and prints after releasing it. It runs no recovery and writes
+nothing. It holds the lock for about 0.02 s per MiB of both trees
+together, plus at most about 2 s of line differences: measured on x86-64,
+10.5 to 11.2 s for two trees of 255 MiB, the limit, and about 1 s for two
+of 32 MiB. Each byte is hashed for `config_id`, for its file's SHA-256 and,
+if its file differs, again when it is read back. Memory that runs out
+fails the command with `out of memory`, exit 1.
+
 ## Who may run it
 
 For the tag database commands: a member of the group `scada`, or root.
@@ -159,11 +191,18 @@ sudo scadactl --json config commit --confirm --comment 'ana: pump 2 limits'
 sudo scadactl config rollback --comment 'ana: pump 2 trips since version 14'
 sudo scadactl config rollback 12 --confirm --comment 'ana: back to the March limits'
 sudo scadactl config history --limit 10
+sudo scadactl config diff
+sudo scadactl --json config diff 12 14 --files
 ```
 
 Exit codes: 0 success, 1 error (no database, no such tag, no access; for
 the config commands, a refused tree or a failure), 2 wrong arguments (and,
 for the config commands, a caller that is not root).
+
+`config diff` gives 0 whether or not the trees differ (scripts read
+`identical` from `--json`), 1 a failure (a damaged store or tree, the store
+lock busy, output failed), 2 refused before any tree is read (not root, a
+version not in the store, nothing staged in the first form).
 
 `config commit` and `config rollback` have their own (D-210, D-225):
 

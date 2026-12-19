@@ -191,6 +191,8 @@ TEST_F(Root, ScadactlAsNobodyOpensNothing) {
         expect_refused_as_nobody(program,
                                  {"config", "rollback", "1", "--confirm"});
         expect_refused_as_nobody(program, {"config", "history"});
+        expect_refused_as_nobody(program, {"config", "diff"});
+        expect_refused_as_nobody(program, {"config", "diff", "1", "2"});
     }
     std::array<char, READ_BYTES> events{};
     EXPECT_LT(::read(watcher, events.data(), events.size()), 0)
@@ -213,7 +215,10 @@ TEST_F(Root, TheStagedTreeHasTheStagingGroup) {
                                        .confirm = false,
                                        .comment = {},
                                        .version = {},
-                                       .limit = {}},
+                                       .limit = {},
+                                       .old_version = {},
+                                       .new_version = {},
+                                       .files_only = false},
                          context(), out, err),
               EXIT_OK)
         << err.str();
@@ -278,7 +283,10 @@ TEST_F(Root, APrivateDirectorysParentOwnedByAnotherIsRefused) {
                                        .confirm = false,
                                        .comment = {},
                                        .version = {},
-                                       .limit = {}},
+                                       .limit = {},
+                                       .old_version = {},
+                                       .new_version = {},
+                                       .files_only = false},
                          context(), staged, staged_err),
               EXIT_OK)
         << staged_err.str();
@@ -297,7 +305,10 @@ TEST_F(Root, APrivateDirectorysParentOwnedByAnotherIsRefused) {
                                        .confirm = false,
                                        .comment = {},
                                        .version = {},
-                                       .limit = {}},
+                                       .limit = {},
+                                       .old_version = {},
+                                       .new_version = {},
+                                       .files_only = false},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_NE(err.str().find(refusal), std::string::npos) << err.str();
@@ -313,7 +324,10 @@ TEST_F(Root, APrivateDirectorysParentOwnedByAnotherIsRefused) {
                                        .confirm = false,
                                        .comment = {},
                                        .version = {},
-                                       .limit = {}},
+                                       .limit = {},
+                                       .old_version = {},
+                                       .new_version = {},
+                                       .files_only = false},
                          context(), out, err),
               EXIT_FAILED);
     EXPECT_EQ(err.str().find(refusal), std::string::npos) << err.str();
