@@ -146,9 +146,10 @@ differences`. With no active version every staged file is `added`.
   diagnostics show it (D-110); JSON writes it as a `\u` escape.
 - A change of CRLF against LF alone reads `line ends only (CRLF/LF)`.
 - Lines are shown only for files of at most 1 MiB on both sides, with at
-  most 2,000 changed lines, and until the differences shown reach 4 MiB in
-  all. Past each bound the file is listed with the reason; past the first
-  two also with its sizes and SHA-256.
+  most 2,000 changed lines, until the differences shown reach 4 MiB in
+  all, and while the command's work budget for line differences lasts
+  (about 2 s). Past each bound the file is listed with the reason; past
+  the first two also with its sizes and SHA-256.
 - `--json` gives one document, with `"identical"` true or false.
 
 It takes the store lock as `history` does, reads and compares both trees
