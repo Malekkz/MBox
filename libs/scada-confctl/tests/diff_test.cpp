@@ -24,6 +24,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -33,9 +34,9 @@
 #include <ios>
 #include <map>
 #include <optional>
+#include <ostream>
 #include <span>
 #include <sstream>
-#include <streambuf>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -216,17 +217,19 @@ private:
     std::ostringstream err_;
 };
 
-const Files OLD_TREE = {
-    {"system.yaml", "unit: { id: site-0042, name: A }\n"},
-    {"areas.yaml", "areas:\n  ps1: { description: Station }\n"},
-    {"alarms/old.yaml", "alarms: []\n"},
-    {"templates/meter_a.yaml",
-     "template: meter_a\nfields:\n  a: 1\n  b: 2\n  c: 3\n  d: 4\n  e: 5\n"
-     "  f: 6\n  g: 7\n"},
-};
+Files old_tree() {
+    return {
+        {"system.yaml", "unit: { id: site-0042, name: A }\n"},
+        {"areas.yaml", "areas:\n  ps1: { description: Station }\n"},
+        {"alarms/old.yaml", "alarms: []\n"},
+        {"templates/meter_a.yaml",
+         "template: meter_a\nfields:\n  a: 1\n  b: 2\n  c: 3\n  d: 4\n  e: 5\n"
+         "  f: 6\n  g: 7\n"},
+    };
+}
 
 Files new_tree() {
-    Files files = OLD_TREE;
+    Files files = old_tree();
     files.erase("alarms/old.yaml");
     files["tags/pumps.yaml"] = "tags:\n  - p1\n";
     files["templates/meter_a.yaml"] =
@@ -237,11 +240,11 @@ Files new_tree() {
 
 // The default form: staging/ against the active version, in text.
 TEST_F(DiffCommand, StagingAgainstTheActiveVersionAsText) {
-    commit(OLD_TREE);
+    commit(old_tree());
     stage(new_tree());
     ASSERT_EQ(run(), EXIT_OK) << err();
     EXPECT_EQ(err(), "");
-    EXPECT_EQ(out(), "old: version 1 (active), config_id " + id_of(OLD_TREE) +
+    EXPECT_EQ(out(), "old: version 1 (active), config_id " + id_of(old_tree()) +
                          ", 4 files\n"
                          "new: staging, config_id " +
                          id_of(new_tree()) +
@@ -273,17 +276,17 @@ TEST_F(DiffCommand, StagingAgainstTheActiveVersionAsText) {
 }
 
 TEST_F(DiffCommand, StagingAgainstTheActiveVersionAsJson) {
-    commit(OLD_TREE);
+    commit(old_tree());
     stage(new_tree());
     ASSERT_EQ(run(/*json=*/true), EXIT_OK) << err();
-    const std::string old_meter = OLD_TREE.at("templates/meter_a.yaml");
+    const std::string old_meter = old_tree().at("templates/meter_a.yaml");
     const std::string new_meter = new_tree().at("templates/meter_a.yaml");
     const std::string pumps = new_tree().at("tags/pumps.yaml");
     EXPECT_EQ(
         out(),
         R"({"command":"diff","outcome":"compared","identical":false,)"
         R"("old":{"source":"version","version":1,"active":true,"config_id":")" +
-            id_of(OLD_TREE) +
+            id_of(old_tree()) +
             R"(","files":4},"new":{"source":"staging","config_id":")" +
             id_of(new_tree()) +
             R"(","files":4},"counts":{"changed":1,"added":1,"removed":1},)"
@@ -309,12 +312,12 @@ TEST_F(DiffCommand, StagingAgainstTheActiveVersionAsJson) {
 }
 
 TEST_F(DiffCommand, IdenticalTreesHaveNoDifferences) {
-    commit(OLD_TREE);
-    stage(OLD_TREE);
+    commit(old_tree());
+    stage(old_tree());
     ASSERT_EQ(run(), EXIT_OK) << err();
-    const std::string id = id_of(OLD_TREE);
-    EXPECT_EQ(out(), "old: version 1 (active), config_id " + id +
-                         ", 4 files\nnew: staging, config_id " + id +
+    const std::string config_id = id_of(old_tree());
+    EXPECT_EQ(out(), "old: version 1 (active), config_id " + config_id +
+                         ", 4 files\nnew: staging, config_id " + config_id +
                          ", 4 files\nno differences\n");
     ASSERT_EQ(run(/*json=*/true), EXIT_OK) << err();
     EXPECT_NE(out().find(R"("identical":true,)"), std::string::npos) << out();
@@ -375,18 +378,26 @@ TEST_F(DiffCommand, NoActiveVersion) {
         << out();
 }
 
-// A staged file that is not text is shown by its sizes and hashes: no raw
-// control byte reaches the terminal.
-TEST_F(DiffCommand, AFileThatIsNotTextIsShownByItsHashes) {
-    const Files old_files = {{"system.yaml", "unit: { id: one }\n"},
-                             {"tags/a.yaml", "a\n"},
-                             {"tags/b.yaml", "b\n"},
-                             {"tags/c.yaml", "c\n"}};
-    commit(old_files);
-    Files staged = old_files;
+Files not_text_old() {
+    return {{"system.yaml", "unit: { id: one }\n"},
+            {"tags/a.yaml", "a\n"},
+            {"tags/b.yaml", "b\n"},
+            {"tags/c.yaml", "c\n"}};
+}
+
+// A NUL, an ESC sequence and invalid UTF-8.
+Files not_text_new() {
+    Files staged = not_text_old();
     staged["tags/a.yaml"] = std::string("a\0\n", 3);
     staged["tags/b.yaml"] = "b\x1b[2J\n";
     staged["tags/c.yaml"] = "c\xc3\x28\n";
+    return staged;
+}
+
+// A staged file that is not text is shown by its sizes and hashes.
+TEST_F(DiffCommand, AFileThatIsNotTextIsShownByItsHashes) {
+    commit(not_text_old());
+    Files staged = not_text_new();
     stage(staged);
     ASSERT_EQ(run(), EXIT_OK) << err();
     const std::string text = out();
@@ -402,11 +413,19 @@ TEST_F(DiffCommand, AFileThatIsNotTextIsShownByItsHashes) {
     EXPECT_NE(text.find("+++ staging/tags/c.yaml\nnot text: 2 to 4 bytes"),
               std::string::npos)
         << text;
-    for (const char character : text) {
+}
+
+// Nothing but printable ASCII and line feeds reaches the terminal.
+TEST_F(DiffCommand, NoControlByteReachesTheTerminal) {
+    commit(not_text_old());
+    stage(not_text_new());
+    ASSERT_EQ(run(), EXIT_OK) << err();
+    constexpr unsigned char FIRST_PRINTABLE = 0x20;
+    constexpr unsigned char DELETE = 0x7F;
+    EXPECT_TRUE(std::ranges::all_of(out(), [](char character) {
         const auto byte = static_cast<unsigned char>(character);
-        EXPECT_TRUE(byte == '\n' || (byte >= 0x20 && byte < 0x7f))
-            << "byte " << static_cast<int>(byte);
-    }
+        return byte == '\n' || (byte >= FIRST_PRINTABLE && byte < DELETE);
+    })) << out();
     ASSERT_EQ(run(true), EXIT_OK) << err();
     EXPECT_NE(out().find(R"("content":"not_text"})"), std::string::npos)
         << out();
@@ -440,7 +459,7 @@ TEST_F(DiffCommand, CarriageReturnsAndLineEnds) {
 
 // --files: the names and counts only.
 TEST_F(DiffCommand, FilesOnly) {
-    commit(OLD_TREE);
+    commit(old_tree());
     stage(new_tree());
     ASSERT_EQ(run(false, {}, {}, /*files_only=*/true), EXIT_OK) << err();
     EXPECT_TRUE(
@@ -470,23 +489,32 @@ TEST_F(DiffCommand, PathsInByteOrder) {
         << out();
 }
 
-// Lines for files of at most 1 MiB on both sides.
-TEST_F(DiffCommand, TheBoundOfOneMebibytePerFile) {
+// 1 MiB of lines of 1 KiB, the first changed if `changed`.
+std::string mebibyte(bool changed) {
     constexpr std::size_t LINE = 1024;
-    std::string at_limit;
+    std::string text;
     for (std::size_t line = 0; line < MIB / LINE; ++line) {
-        at_limit += std::string(LINE - 1, 'a') + "\n";
+        text += std::string(LINE - 1, 'a') + "\n";
     }
-    ASSERT_EQ(at_limit.size(), MIB);
-    std::string changed = at_limit;
-    changed[0] = 'b';
-    const Files old_files = {{"system.yaml", "s\n"}, {"tags/a.yaml", at_limit}};
-    commit(old_files);
-    stage({{"system.yaml", "s\n"}, {"tags/a.yaml", changed}});
+    if (changed) {
+        text[0] = 'b';
+    }
+    return text;
+}
+
+// Lines for files of at most 1 MiB on both sides.
+TEST_F(DiffCommand, AFileOfOneMebibyteIsShownWithLines) {
+    ASSERT_EQ(mebibyte(false).size(), MIB);
+    commit({{"system.yaml", "s\n"}, {"tags/a.yaml", mebibyte(false)}});
+    stage({{"system.yaml", "s\n"}, {"tags/a.yaml", mebibyte(true)}});
     ASSERT_EQ(run(true), EXIT_OK) << err();
     EXPECT_NE(out().find(R"("hunks":[{"old_start":1,"old_lines":4,)"),
               std::string::npos);
-    stage({{"system.yaml", "s\n"}, {"tags/a.yaml", changed + "c"}});
+}
+
+TEST_F(DiffCommand, AFileOneByteOverOneMebibyteIsTooLarge) {
+    commit({{"system.yaml", "s\n"}, {"tags/a.yaml", mebibyte(false)}});
+    stage({{"system.yaml", "s\n"}, {"tags/a.yaml", mebibyte(true) + "c"}});
     ASSERT_EQ(run(true), EXIT_OK) << err();
     EXPECT_NE(out().find(R"("hunks_omitted":"too_large"})"), std::string::npos);
     ASSERT_EQ(run(), EXIT_OK) << err();
@@ -499,7 +527,8 @@ TEST_F(DiffCommand, TheBoundOfOneMebibytePerFile) {
 TEST_F(DiffCommand, TheBoundOfChangedLines) {
     std::string old_text;
     std::string new_text;
-    for (int line = 0; line < 1000; ++line) {
+    constexpr int HALF_OF_THE_BOUND = 1000;
+    for (int line = 0; line < HALF_OF_THE_BOUND; ++line) {
         old_text += "a" + std::to_string(line) + "\n";
         new_text += "b" + std::to_string(line) + "\n";
     }
@@ -515,44 +544,51 @@ TEST_F(DiffCommand, TheBoundOfChangedLines) {
     ASSERT_EQ(run(), EXIT_OK) << err();
     EXPECT_NE(out().find("too many differences to show (over 2000 changed "
                          "lines): 4890 to 4892 bytes"),
-              std::string::npos)
-        << out().substr(0, 600);
+              std::string::npos);
+}
+
+// The bytes of an added file's section in the text output: its `---` and
+// `+++` lines, its `@@` line and `body` bytes of `+` lines.
+std::size_t added_section(const std::string& path, std::size_t lines,
+                          std::size_t body) {
+    return std::string("--- /dev/null\n").size() +
+           ("+++ staging/" + path + "\n").size() +
+           ("@@ -0,0 +1," + std::to_string(lines) + " @@\n").size() + body;
+}
+
+// Four added files of 2,000 lines, then a fifth that brings the difference
+// text to 4 MiB and `over` bytes. `system.yaml` is empty: no hunk.
+Files filled_to_the_limit(std::size_t over) {
+    constexpr std::size_t LINES = 2000;
+    constexpr std::size_t BODY = 1'000'000;
+    constexpr std::size_t LAST_LINES = 1000;
+    Files files = {{"system.yaml", ""}};
+    std::size_t total =
+        std::string("--- /dev/null\n+++ staging/system.yaml\n").size();
+    for (const char* path : {"templates/t1.yaml", "templates/t2.yaml",
+                             "templates/t3.yaml", "templates/t4.yaml"}) {
+        files[path] = lines_of_body(LINES, BODY);
+        total += added_section(path, LINES, BODY);
+    }
+    const std::string last = "templates/t5.yaml";
+    files[last] =
+        lines_of_body(LAST_LINES, (4 * MIB) + over - total -
+                                      added_section(last, LAST_LINES, 0));
+    return files;
 }
 
 // At most 4 MiB of difference text in all: each file's `---` and `+++`
-// lines and hunks. Four added files of 2,000 lines, then a fifth that
-// brings the total to the limit, or one byte past it.
-TEST_F(DiffCommand, TheBoundOfDifferenceTextInAll) {
-    constexpr std::size_t LINES = 2000;
-    constexpr std::size_t BODY = 1'000'000;
-    const auto section = [](const std::string& path, std::size_t lines,
-                            std::size_t body) {
-        return std::string("--- /dev/null\n").size() +
-               ("+++ staging/" + path + "\n").size() +
-               ("@@ -0,0 +1," + std::to_string(lines) + " @@\n").size() + body;
-    };
-    const auto staged = [&](std::size_t over) {
-        Files files = {{"system.yaml", ""}};
-        std::size_t total = section("system.yaml", 0, 0) -
-                            std::string("@@ -0,0 +1,0 @@\n").size();
-        for (const char* path : {"templates/t1.yaml", "templates/t2.yaml",
-                                 "templates/t3.yaml", "templates/t4.yaml"}) {
-            files[path] = lines_of_body(LINES, BODY);
-            total += section(path, LINES, BODY);
-        }
-        const std::string last = "templates/t5.yaml";
-        const std::size_t last_lines = 1000;
-        const std::size_t body =
-            4 * MIB + over - total - section(last, last_lines, 0);
-        files[last] = lines_of_body(last_lines, body);
-        return files;
-    };
-    stage(staged(0));
+// lines and hunks.
+TEST_F(DiffCommand, DifferenceTextOfFourMebibytesIsShown) {
+    stage(filled_to_the_limit(0));
     ASSERT_EQ(run(true), EXIT_OK) << err();
     EXPECT_EQ(out().find("output_limit"), std::string::npos);
     EXPECT_NE(out().find(R"("path":"templates/t5.yaml","change":"added",)"),
               std::string::npos);
-    stage(staged(1));
+}
+
+TEST_F(DiffCommand, OneByteMoreAndTheLastFileIsListedWithoutLines) {
+    stage(filled_to_the_limit(1));
     ASSERT_EQ(run(true), EXIT_OK) << err();
     const std::size_t fifth = out().find(R"("path":"templates/t5.yaml")");
     ASSERT_NE(fifth, std::string::npos);
@@ -567,7 +603,7 @@ TEST_F(DiffCommand, TheBoundOfDifferenceTextInAll) {
 
 // Each refusal exits 2, reads no tree and leaves the store as it was.
 TEST_F(DiffCommand, RefusalsReadNothing) {
-    commit(OLD_TREE);
+    commit(old_tree());
     const Files before = snapshot();
     ASSERT_EQ(run(false, 1, 7), EXIT_REFUSED);
     EXPECT_EQ(err(), "scadactl: version 7 is not in the store\n");
@@ -584,61 +620,103 @@ TEST_F(DiffCommand, RefusalsReadNothing) {
 
 // A comparison writes nothing in the store.
 TEST_F(DiffCommand, TheStoreIsLeftAsItWas) {
-    commit(OLD_TREE);
+    commit(old_tree());
     commit(new_tree());
-    stage(OLD_TREE);
+    stage(old_tree());
     const Files before = snapshot();
     ASSERT_EQ(run(), EXIT_OK) << err();
     ASSERT_EQ(run(true, 1, 2), EXIT_OK) << err();
     EXPECT_EQ(snapshot(), before);
 }
 
-// Another process holds the store lock: diff fails, naming it.
-TEST_F(DiffCommand, ABusyStoreNamesItsHolder) {
-    stage(OLD_TREE);
-    std::array<int, 2> held{};
-    std::array<int, 2> release{};
-    ASSERT_EQ(::pipe(held.data()), 0);
-    ASSERT_EQ(::pipe(release.data()), 0);
-    const pid_t child = ::fork();
-    ASSERT_GE(child, 0);
-    if (child == 0) {
-        const Result<confstore::Store> store =
-            confstore::Store::open(this->store());
+// Another process that holds the store lock: a child of `fork` takes it,
+// says so through a pipe, and keeps it until it is released.
+class LockHolder {
+public:
+    explicit LockHolder(const fs::path& root) {
+        std::array<int, 2> held{};
+        std::array<int, 2> release{};
+        if (::pipe(held.data()) != 0 || ::pipe(release.data()) != 0) {
+            return;
+        }
+        pid_ = ::fork();
+        if (pid_ == 0) {
+            static_cast<void>(::close(held[0]));
+            static_cast<void>(::close(release[1]));
+            hold(root, held[1], release[0]);
+        }
+        static_cast<void>(::close(held[1]));
+        static_cast<void>(::close(release[0]));
+        held_ = held[0];
+        release_ = release[1];
+        char byte = 0;
+        holding_ = pid_ > 0 && ::read(held_, &byte, 1) == 1 && byte == 'y';
+    }
+    ~LockHolder() { static_cast<void>(release()); }
+    LockHolder(const LockHolder&) = delete;
+    LockHolder& operator=(const LockHolder&) = delete;
+    LockHolder(LockHolder&&) = delete;
+    LockHolder& operator=(LockHolder&&) = delete;
+
+    [[nodiscard]] bool holding() const noexcept { return holding_; }
+    [[nodiscard]] pid_t pid() const noexcept { return pid_; }
+
+    // Lets the child release the lock and end; its wait status, or -1.
+    int release() {
+        if (pid_ <= 0) {
+            return -1;
+        }
+        const char byte = 'r';
+        static_cast<void>(::write(release_, &byte, 1));
+        int status = -1;
+        const bool waited = ::waitpid(pid_, &status, 0) == pid_;
+        static_cast<void>(::close(held_));
+        static_cast<void>(::close(release_));
+        pid_ = -1;
+        return waited ? status : -1;
+    }
+
+private:
+    [[noreturn]] static void hold(const fs::path& root, int held, int release) {
+        const Result<confstore::Store> store = confstore::Store::open(root);
         if (!store.ok()) {
             ::_exit(1);
         }
+        // Held until this child ends.
         const Result<confstore::StoreLock> lock = confstore::StoreLock::acquire(
             store.value(), "scadactl config commit",
             std::chrono::milliseconds(0));
         char byte = lock.ok() ? 'y' : 'n';
-        static_cast<void>(::write(held[1], &byte, 1));
-        static_cast<void>(::read(release[0], &byte, 1));
-        ::_exit(0);
+        static_cast<void>(::write(held, &byte, 1));
+        static_cast<void>(::read(release, &byte, 1));
+        ::_exit(lock.ok() ? 0 : 1);
     }
-    char byte = 0;
-    ASSERT_EQ(::read(held[0], &byte, 1), 1);
-    EXPECT_EQ(byte, 'y');
+
+    pid_t pid_ = -1;
+    int held_ = -1;
+    int release_ = -1;
+    bool holding_ = false;
+};
+
+// Another process holds the store lock: diff fails, naming it.
+TEST_F(DiffCommand, ABusyStoreNamesItsHolder) {
+    stage(old_tree());
+    LockHolder holder(store());
+    ASSERT_TRUE(holder.holding());
     EXPECT_EQ(run(), EXIT_FAILED);
     EXPECT_NE(err().find("scadactl: the configuration store is in use by "
                          "scadactl config commit (pid " +
-                         std::to_string(child) + ")\n"),
+                         std::to_string(holder.pid()) + ")\n"),
               std::string::npos)
         << err();
     EXPECT_EQ(out(), "");
-    static_cast<void>(::write(release[1], &byte, 1));
-    int status = 0;
-    ASSERT_EQ(::waitpid(child, &status, 0), child);
-    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    for (const int descriptor : {held[0], held[1], release[0], release[1]}) {
-        static_cast<void>(::close(descriptor));
-    }
+    EXPECT_EQ(holder.release(), 0);
     EXPECT_EQ(run(), EXIT_OK) << err();
 }
 
 // A stored tree that stage 1 now refuses is damage: exit 1.
 TEST_F(DiffCommand, ADamagedStoredTreeFails) {
-    commit(OLD_TREE);
+    commit(old_tree());
     commit(new_tree());
     const fs::path tree = writable_tree(1);
     fs::remove(tree / "areas.yaml");
@@ -693,7 +771,7 @@ private:
 };
 
 TEST_F(DiffCommand, TheOutputComesAfterTheLockIsReleased) {
-    commit(OLD_TREE);
+    commit(old_tree());
     stage(new_tree());
     LockProbe probe(store());
     std::ostream out(&probe);

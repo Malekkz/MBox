@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -52,53 +54,100 @@ TEST(SplitLines, EachLineKeepsItsLineFeed) {
     EXPECT_EQ(split_lines("\n\n"), (std::vector<std::string_view>{"\n", "\n"}));
 }
 
+using Lines = std::vector<std::string_view>;
+
+constexpr std::size_t SMALL_BOUND = 10;
+constexpr std::size_t CONTEXT = 3;
+
 // The length of a longest common subsequence, by dynamic programming.
-std::size_t lcs(std::span<const std::string_view> a,
-                std::span<const std::string_view> b) {
+std::size_t lcs(std::span<const std::string_view> old_lines,
+                std::span<const std::string_view> new_lines) {
     std::vector<std::vector<std::size_t>> table(
-        a.size() + 1, std::vector<std::size_t>(b.size() + 1, 0));
-    for (std::size_t i = 1; i <= a.size(); ++i) {
-        for (std::size_t j = 1; j <= b.size(); ++j) {
-            table[i][j] = a[i - 1] == b[j - 1]
-                              ? table[i - 1][j - 1] + 1
-                              : std::max(table[i - 1][j], table[i][j - 1]);
+        old_lines.size() + 1,
+        std::vector<std::size_t>(new_lines.size() + 1, 0));
+    for (std::size_t row = 1; row <= old_lines.size(); ++row) {
+        for (std::size_t col = 1; col <= new_lines.size(); ++col) {
+            table[row][col] =
+                old_lines[row - 1] == new_lines[col - 1]
+                    ? table[row - 1][col - 1] + 1
+                    : std::max(table[row - 1][col], table[row][col - 1]);
         }
     }
-    return table[a.size()][b.size()];
+    return table[old_lines.size()][new_lines.size()];
 }
 
-// Checks that `script` walks both sides in order, keeps only equal lines,
-// and that applying it to `a` gives `b`.
-void expect_valid(std::span<const Edit> script,
-                  std::span<const std::string_view> a,
-                  std::span<const std::string_view> b) {
-    std::size_t i = 0;
-    std::size_t j = 0;
-    std::vector<std::string_view> made;
+// What is wrong with `script` as a script from `old_lines` to `new_lines`:
+// a step out of order, a kept line that differs, or a result that is not
+// `new_lines`. Empty if it is valid.
+std::string script_problem(std::span<const Edit> script,
+                           std::span<const std::string_view> old_lines,
+                           std::span<const std::string_view> new_lines) {
+    std::size_t old_at = 0;
+    std::size_t new_at = 0;
+    Lines made;
     for (const Edit& edit : script) {
-        switch (edit.kind) {
-            case EditKind::KEEP:
-                ASSERT_EQ(edit.old_index, i);
-                ASSERT_EQ(edit.new_index, j);
-                ASSERT_EQ(a[i], b[j]);
-                made.push_back(a[i]);
-                ++i;
-                ++j;
-                break;
-            case EditKind::REMOVE:
-                ASSERT_EQ(edit.old_index, i);
-                ++i;
-                break;
-            case EditKind::ADD:
-                ASSERT_EQ(edit.new_index, j);
-                made.push_back(b[j]);
-                ++j;
-                break;
+        const bool takes_old = edit.kind != EditKind::ADD;
+        const bool takes_new = edit.kind != EditKind::REMOVE;
+        if ((takes_old && edit.old_index != old_at) ||
+            (takes_new && edit.new_index != new_at)) {
+            return "a step out of order";
         }
+        if (takes_old && old_at >= old_lines.size()) {
+            return "a step past the old lines";
+        }
+        if (takes_new && new_at >= new_lines.size()) {
+            return "a step past the new lines";
+        }
+        if (edit.kind == EditKind::KEEP &&
+            old_lines[old_at] != new_lines[new_at]) {
+            return "a kept line that differs";
+        }
+        if (takes_new) {
+            made.push_back(new_lines[new_at++]);
+        }
+        old_at += takes_old ? 1 : 0;
     }
-    ASSERT_EQ(i, a.size());
-    ASSERT_EQ(j, b.size());
-    ASSERT_EQ(made, std::vector<std::string_view>(b.begin(), b.end()));
+    if (old_at != old_lines.size() ||
+        made != Lines(new_lines.begin(), new_lines.end())) {
+        return "the script does not give the new lines";
+    }
+    return {};
+}
+
+// Up to `most` lines drawn from the first `letters` of the alphabet.
+Lines random_lines(std::mt19937_64& random, std::size_t most,
+                   std::size_t letters) {
+    static constexpr std::array<std::string_view, 4> ALPHABET = {"a\n", "b\n",
+                                                                 "c\n", "d"};
+    Lines drawn(random() % (most + 1));
+    for (std::string_view& line : drawn) {
+        line = ALPHABET.at(random() % letters);
+    }
+    return drawn;
+}
+
+// What is wrong with the script of one case against the reference LCS:
+// none, not valid, not shortest, or found under a bound below its length.
+std::string case_problem(const Lines& old_lines, const Lines& new_lines) {
+    const std::size_t shortest =
+        old_lines.size() + new_lines.size() - (2 * lcs(old_lines, new_lines));
+    const std::optional<std::vector<Edit>> script =
+        diff_lines(old_lines, new_lines, shortest);
+    if (!script.has_value()) {
+        return "refused at the length of the shortest script";
+    }
+    const std::vector<Edit> steps = script.value_or(std::vector<Edit>{});
+    if (std::string problem = script_problem(steps, old_lines, new_lines);
+        !problem.empty()) {
+        return problem;
+    }
+    if (change_count(steps) != shortest) {
+        return "not a shortest script";
+    }
+    if (shortest > 0 && diff_lines(old_lines, new_lines, shortest - 1)) {
+        return "found under a bound below its length";
+    }
+    return {};
 }
 
 // Against the reference LCS on random small inputs: every script is valid
@@ -107,46 +156,33 @@ TEST(DiffLines, ShortestValidScriptAgainstAReferenceLcs) {
     constexpr std::uint64_t SEED = 278;
     constexpr int CASES = 3000;
     constexpr std::size_t MOST_LINES = 14;
-    const std::vector<std::string_view> alphabet = {"a\n", "b\n", "c\n", "d"};
     // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): a fixed seed, so that the test is deterministic
     std::mt19937_64 random(SEED);
     for (int test = 0; test < CASES; ++test) {
-        std::vector<std::string_view> a(random() % (MOST_LINES + 1));
-        std::vector<std::string_view> b(random() % (MOST_LINES + 1));
         // Three letters most of the time, all four now and then.
         const std::size_t letters = (random() % 4 == 0) ? 4 : 3;
-        for (std::string_view& line : a) {
-            line = alphabet[random() % letters];
-        }
-        for (std::string_view& line : b) {
-            line = alphabet[random() % letters];
-        }
-        const std::size_t shortest = a.size() + b.size() - (2 * lcs(a, b));
-        const std::optional<std::vector<Edit>> script =
-            diff_lines(a, b, shortest);
-        ASSERT_TRUE(script.has_value()) << "case " << test;
-        expect_valid(*script, a, b);
-        EXPECT_EQ(change_count(*script), shortest) << "case " << test;
-        if (shortest > 0) {
-            EXPECT_FALSE(diff_lines(a, b, shortest - 1).has_value())
-                << "case " << test;
-        }
+        const Lines old_lines = random_lines(random, MOST_LINES, letters);
+        const Lines new_lines = random_lines(random, MOST_LINES, letters);
+        EXPECT_EQ(case_problem(old_lines, new_lines), "") << "case " << test;
     }
+}
+
+Lines views(const std::vector<std::string>& lines) {
+    return {lines.begin(), lines.end()};
 }
 
 // The bound of D-299, 2,000 changed lines: exactly 2,000 pass, 2,001 do
 // not, and the work stops there on a much larger difference.
 TEST(DiffLines, TheBoundOfChangedLines) {
     constexpr std::size_t BOUND = 2000;
+    constexpr std::size_t HALF = BOUND / 2;
+    constexpr std::size_t BIG = 100'000;
     std::vector<std::string> old_text;
     std::vector<std::string> new_text;
-    for (std::size_t i = 0; i < 1000; ++i) {
-        old_text.push_back("old " + std::to_string(i) + "\n");
-        new_text.push_back("new " + std::to_string(i) + "\n");
+    for (std::size_t line = 0; line < HALF; ++line) {
+        old_text.push_back("old " + std::to_string(line) + "\n");
+        new_text.push_back("new " + std::to_string(line) + "\n");
     }
-    const auto views = [](const std::vector<std::string>& lines) {
-        return std::vector<std::string_view>(lines.begin(), lines.end());
-    };
     // 1,000 removed and 1,000 added: 2,000.
     EXPECT_TRUE(diff_lines(views(old_text), views(new_text), BOUND));
     new_text.emplace_back("one more\n");
@@ -154,59 +190,53 @@ TEST(DiffLines, TheBoundOfChangedLines) {
     // 100,000 lines each side, all different: refused at the bound.
     std::vector<std::string> big_old;
     std::vector<std::string> big_new;
-    for (std::size_t i = 0; i < 100'000; ++i) {
-        big_old.push_back("x" + std::to_string(i) + "\n");
-        big_new.push_back("y" + std::to_string(i) + "\n");
+    for (std::size_t line = 0; line < BIG; ++line) {
+        big_old.push_back("x" + std::to_string(line) + "\n");
+        big_new.push_back("y" + std::to_string(line) + "\n");
     }
     EXPECT_FALSE(diff_lines(views(big_old), views(big_new), BOUND));
 }
 
-std::vector<std::string_view> lines(std::string_view text) {
-    return split_lines(text);
+// The hunks of `old_lines` against `new_lines`, within a small bound.
+std::vector<Hunk> hunks_of(const Lines& old_lines, const Lines& new_lines) {
+    const std::optional<std::vector<Edit>> script =
+        diff_lines(old_lines, new_lines, SMALL_BOUND);
+    EXPECT_TRUE(script.has_value());
+    return make_hunks(script.value_or(std::vector<Edit>{}), CONTEXT);
 }
 
 TEST(Hunks, ContextAndTheStartsOfAUnifiedDiff) {
-    const std::string old_text = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
-    const std::string new_text = "1\n2\n3\n4\nfive\n6\n7\n8\n9\n10\n";
-    const auto a = lines(old_text);
-    const auto b = lines(new_text);
-    const auto script = diff_lines(a, b, 10);
-    ASSERT_TRUE(script.has_value());
-    const std::vector<Hunk> hunks = make_hunks(*script, 3);
+    const Lines old_lines = split_lines("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+    const Lines new_lines = split_lines("1\n2\n3\n4\nfive\n6\n7\n8\n9\n10\n");
+    const std::vector<Hunk> hunks = hunks_of(old_lines, new_lines);
     ASSERT_EQ(hunks.size(), 1U);
     EXPECT_EQ(hunks[0].old_start, 2U);
     EXPECT_EQ(hunks[0].old_count, 7U);
     EXPECT_EQ(hunks[0].new_start, 2U);
     EXPECT_EQ(hunks[0].new_count, 7U);
-    EXPECT_EQ(hunk_lines(hunks[0], a, b),
+    EXPECT_EQ(hunk_lines(hunks[0], old_lines, new_lines),
               (std::vector<std::string>{" 2", " 3", " 4", "-5", "+five", " 6",
                                         " 7", " 8"}));
 }
 
 TEST(Hunks, ChangesFarApartAreTwoHunks) {
+    constexpr int LINES = 20;
     std::string old_text;
-    for (int i = 1; i <= 20; ++i) {
-        old_text += std::to_string(i) + "\n";
+    for (int line = 1; line <= LINES; ++line) {
+        old_text += std::to_string(line) + "\n";
     }
     std::string new_text = old_text;
     new_text.replace(0, 2, "one\n");                     // line 1
     new_text.replace(new_text.size() - 3, 2, "twenty");  // line 20
-    const auto a = lines(old_text);
-    const auto b = lines(new_text);
-    const auto script = diff_lines(a, b, 10);
-    ASSERT_TRUE(script.has_value());
-    const std::vector<Hunk> hunks = make_hunks(*script, 3);
+    const std::vector<Hunk> hunks =
+        hunks_of(split_lines(old_text), split_lines(new_text));
     ASSERT_EQ(hunks.size(), 2U);
     EXPECT_EQ(hunks[0].old_start, 1U);
     EXPECT_EQ(hunks[1].old_start, 17U);
 }
 
 TEST(Hunks, AnAddedFileStartsAtLineZero) {
-    const auto a = lines("");
-    const auto b = lines("x\ny\n");
-    const auto script = diff_lines(a, b, 10);
-    ASSERT_TRUE(script.has_value());
-    const std::vector<Hunk> hunks = make_hunks(*script, 3);
+    const std::vector<Hunk> hunks = hunks_of({}, split_lines("x\ny\n"));
     ASSERT_EQ(hunks.size(), 1U);
     EXPECT_EQ(hunks[0].old_start, 0U);
     EXPECT_EQ(hunks[0].old_count, 0U);
@@ -215,16 +245,14 @@ TEST(Hunks, AnAddedFileStartsAtLineZero) {
 }
 
 TEST(Hunks, NoNewlineAtTheEndAndCarriageReturnsShown) {
-    const auto a = lines("a\r\nb");
-    const auto b = lines("a\r\nc\n");
-    const auto script = diff_lines(a, b, 10);
-    ASSERT_TRUE(script.has_value());
-    const std::vector<Hunk> hunks = make_hunks(*script, 3);
+    const Lines old_lines = split_lines("a\r\nb");
+    const Lines new_lines = split_lines("a\r\nc\n");
+    const std::vector<Hunk> hunks = hunks_of(old_lines, new_lines);
     ASSERT_EQ(hunks.size(), 1U);
-    EXPECT_EQ(hunk_lines(hunks[0], a, b),
+    EXPECT_EQ(hunk_lines(hunks[0], old_lines, new_lines),
               (std::vector<std::string>{" a^M", "-b",
                                         "\\ No newline at end of file", "+c"}));
-    EXPECT_EQ(hunk_lines_raw(hunks[0], a, b),
+    EXPECT_EQ(hunk_lines_raw(hunks[0], old_lines, new_lines),
               (std::vector<std::string>{" a\r", "-b",
                                         "\\ No newline at end of file", "+c"}));
 }

@@ -551,8 +551,8 @@ TEST(LockTimes, TheHelpTextSaysThem) {
           "config history [--limit <n>]",
           "config diff [<old> <new>] [--files]",
           "the raw trees, not the\n                       expanded files",
-          "2 for a version not\n                       in the store or nothing "
-          "staged",
+          ("2 for a version not\n                       in the store or "
+           "nothing staged"),
           "It writes nothing.",
           "commit and rollback also not confirmed, no comment",
           "for rollback also a version that\ncannot be restored"}) {
