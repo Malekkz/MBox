@@ -133,7 +133,7 @@ public:
         if (!build(0, old_.size(), 0, new_.size())) {
             return std::nullopt;
         }
-        if (change_count(script_) > max_changes_) {
+        if (script_.size() > max_changes_) {
             return std::nullopt;
         }
         return std::move(script_);
@@ -160,10 +160,6 @@ private:
     std::ptrdiff_t& backward(std::ptrdiff_t diagonal) {
         return backward_.at(static_cast<std::size_t>(
             diagonal + static_cast<std::ptrdiff_t>(offset_)));
-    }
-
-    void keep(std::size_t old_index, std::size_t new_index) {
-        script_.push_back(Edit{EditKind::KEEP, old_index, new_index});
     }
 
     // The middle snake of old_[a_lo, a_hi) against new_[b_lo, b_hi), both
@@ -243,14 +239,15 @@ private:
     // NOLINTNEXTLINE(misc-no-recursion): each call halves the changes left, so the depth is about log2(max_changes)
     bool build(std::size_t a_lo, std::size_t a_hi, std::size_t b_lo,
                std::size_t b_hi) {
+        // Kept lines are not stored: `make_hunks` finds them between the
+        // changes, so the script costs its changes, not its lines.
         while (a_lo < a_hi && b_lo < b_hi && same(a_lo, b_lo)) {
-            keep(a_lo++, b_lo++);
+            ++a_lo;
+            ++b_lo;
         }
-        std::size_t suffix = 0;
         while (a_hi > a_lo && b_hi > b_lo && same(a_hi - 1, b_hi - 1)) {
             --a_hi;
             --b_hi;
-            ++suffix;
         }
         if (a_lo == a_hi) {
             for (std::size_t j = b_lo; j < b_hi; ++j) {
@@ -268,21 +265,12 @@ private:
             }
             const Snake found = snake.value_or(Snake{});
             if (found.changes > max_changes_ ||
-                !build(a_lo, found.old_begin, b_lo, found.new_begin)) {
-                return false;
-            }
-            for (std::size_t i = found.old_begin, j = found.new_begin;
-                 i < found.old_end; ++i, ++j) {
-                keep(i, j);
-            }
-            if (!build(found.old_end, a_hi, found.new_end, b_hi)) {
+                !build(a_lo, found.old_begin, b_lo, found.new_begin) ||
+                !build(found.old_end, a_hi, found.new_end, b_hi)) {
                 return false;
             }
         }
-        for (std::size_t index = 0; index < suffix; ++index) {
-            keep(a_hi + index, b_hi + index);
-        }
-        return change_count(script_) <= max_changes_;
+        return script_.size() <= max_changes_;
     }
 
     std::span<const std::string_view> old_;
@@ -349,39 +337,28 @@ std::vector<std::string> lines_of(const Hunk& hunk,
     return out;
 }
 
-bool is_change(std::span<const Edit> script, std::size_t index) noexcept {
-    return script[index].kind != EditKind::KEEP;
+// The old and new line before which `change` stands, and after which the
+// next step stands.
+std::size_t old_after(const Edit& change) noexcept {
+    return change.old_index + (change.kind == EditKind::REMOVE ? 1 : 0);
+}
+std::size_t new_after(const Edit& change) noexcept {
+    return change.new_index + (change.kind == EditKind::ADD ? 1 : 0);
 }
 
-// The last change of the hunk that starts with the change at `first`: the
-// changes after it fewer than 2 x `context` + 1 kept steps apart.
-std::size_t last_change_of_hunk(std::span<const Edit> script, std::size_t first,
-                                std::size_t context) {
-    const std::size_t total = script.size();
-    std::size_t last = first;
-    std::size_t index = first + 1;
-    while (index < total) {
-        if (is_change(script, index)) {
-            last = index++;
-            continue;
-        }
-        std::size_t run_end = index;
-        while (run_end < total && !is_change(script, run_end)) {
-            ++run_end;
-        }
-        if (run_end == total || run_end - index > 2 * context) {
-            break;
-        }
-        index = run_end;
+// Appends `count` kept lines from `old_from` and `new_from` to `edits`.
+void append_kept(std::vector<Edit>& edits, std::size_t old_from,
+                 std::size_t new_from, std::size_t count) {
+    for (std::size_t index = 0; index < count; ++index) {
+        edits.push_back(
+            Edit{EditKind::KEEP, old_from + index, new_from + index});
     }
-    return last;
 }
 
-// The hunk of the steps [begin, end) of `script`.
-Hunk hunk_of(std::span<const Edit> script, std::size_t begin, std::size_t end) {
+// The hunk of `edits`: its starts and counts.
+Hunk hunk_of(std::vector<Edit> edits) {
     Hunk hunk;
-    hunk.edits.assign(script.begin() + static_cast<std::ptrdiff_t>(begin),
-                      script.begin() + static_cast<std::ptrdiff_t>(end));
+    hunk.edits = std::move(edits);
     std::optional<std::size_t> first_old;
     std::optional<std::size_t> first_new;
     for (const Edit& edit : hunk.edits) {
@@ -462,25 +439,36 @@ std::size_t change_count(std::span<const Edit> script) noexcept {
         script, [](const Edit& edit) { return edit.kind != EditKind::KEEP; }));
 }
 
-std::vector<Hunk> make_hunks(std::span<const Edit> script,
-                             std::size_t context) {
+std::vector<Hunk> make_hunks(std::span<const Edit> script, std::size_t context,
+                             std::size_t old_size) {
     std::vector<Hunk> hunks;
-    const std::size_t total = script.size();
-    std::size_t position = 0;
-    while (position < total) {
-        std::size_t first = position;
-        while (first < total && !is_change(script, first)) {
-            ++first;
+    std::size_t first = 0;
+    while (first < script.size()) {
+        // The changes fewer than 2 x `context` + 1 kept lines apart.
+        std::size_t last = first;
+        while (last + 1 < script.size() &&
+               script[last + 1].old_index - old_after(script[last]) <=
+                   2 * context) {
+            ++last;
         }
-        if (first == total) {
-            break;
+        const Edit& opening = script[first];
+        const std::size_t lead = std::min(context, opening.old_index);
+        std::vector<Edit> edits;
+        append_kept(edits, opening.old_index - lead, opening.new_index - lead,
+                    lead);
+        for (std::size_t index = first; index <= last; ++index) {
+            edits.push_back(script[index]);
+            if (index < last) {
+                append_kept(
+                    edits, old_after(script[index]), new_after(script[index]),
+                    script[index + 1].old_index - old_after(script[index]));
+            }
         }
-        const std::size_t begin =
-            first >= position + context ? first - context : position;
-        const std::size_t end = std::min(
-            total, last_change_of_hunk(script, first, context) + 1 + context);
-        hunks.push_back(hunk_of(script, begin, end));
-        position = end;
+        const Edit& closing = script[last];
+        append_kept(edits, old_after(closing), new_after(closing),
+                    std::min(context, old_size - old_after(closing)));
+        hunks.push_back(hunk_of(std::move(edits)));
+        first = last + 1;
     }
     return hunks;
 }

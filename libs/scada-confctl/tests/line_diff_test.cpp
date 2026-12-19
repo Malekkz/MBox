@@ -76,38 +76,51 @@ std::size_t lcs(std::span<const std::string_view> old_lines,
     return table[old_lines.size()][new_lines.size()];
 }
 
-// What is wrong with `script` as a script from `old_lines` to `new_lines`:
-// a step out of order, a kept line that differs, or a result that is not
-// `new_lines`. Empty if it is valid.
+// What is wrong with `script` as the changes from `old_lines` to
+// `new_lines`, the lines between them kept: a change out of order or past
+// its side, a kept line that differs, or a result that is not `new_lines`.
+// Empty if it is valid.
 std::string script_problem(std::span<const Edit> script,
                            std::span<const std::string_view> old_lines,
                            std::span<const std::string_view> new_lines) {
     std::size_t old_at = 0;
     std::size_t new_at = 0;
     Lines made;
+    // Keeps lines up to the old line `old_until`; false if they differ or
+    // the new side has fewer.
+    const auto keep_until = [&](std::size_t old_until) {
+        for (; old_at < old_until; ++old_at, ++new_at) {
+            if (new_at >= new_lines.size() ||
+                old_lines[old_at] != new_lines[new_at]) {
+                return false;
+            }
+            made.push_back(new_lines[new_at]);
+        }
+        return true;
+    };
     for (const Edit& edit : script) {
-        const bool takes_old = edit.kind != EditKind::ADD;
-        const bool takes_new = edit.kind != EditKind::REMOVE;
-        if ((takes_old && edit.old_index != old_at) ||
-            (takes_new && edit.new_index != new_at)) {
-            return "a step out of order";
+        if (edit.kind == EditKind::KEEP || edit.old_index < old_at ||
+            edit.new_index < new_at ||
+            edit.old_index - old_at != edit.new_index - new_at) {
+            return "a change out of order";
         }
-        if (takes_old && old_at >= old_lines.size()) {
-            return "a step past the old lines";
-        }
-        if (takes_new && new_at >= new_lines.size()) {
-            return "a step past the new lines";
-        }
-        if (edit.kind == EditKind::KEEP &&
-            old_lines[old_at] != new_lines[new_at]) {
+        if (!keep_until(edit.old_index)) {
             return "a kept line that differs";
         }
-        if (takes_new) {
+        if (edit.kind == EditKind::REMOVE) {
+            if (old_at >= old_lines.size()) {
+                return "a change past the old lines";
+            }
+            ++old_at;
+        } else {
+            if (new_at >= new_lines.size()) {
+                return "a change past the new lines";
+            }
             made.push_back(new_lines[new_at++]);
         }
-        old_at += takes_old ? 1 : 0;
     }
-    if (old_at != old_lines.size() ||
+    if (old_lines.size() - old_at != new_lines.size() - new_at ||
+        !keep_until(old_lines.size()) ||
         made != Lines(new_lines.begin(), new_lines.end())) {
         return "the script does not give the new lines";
     }
@@ -202,7 +215,8 @@ std::vector<Hunk> hunks_of(const Lines& old_lines, const Lines& new_lines) {
     const std::optional<std::vector<Edit>> script =
         diff_lines(old_lines, new_lines, SMALL_BOUND);
     EXPECT_TRUE(script.has_value());
-    return make_hunks(script.value_or(std::vector<Edit>{}), CONTEXT);
+    return make_hunks(script.value_or(std::vector<Edit>{}), CONTEXT,
+                      old_lines.size());
 }
 
 TEST(Hunks, ContextAndTheStartsOfAUnifiedDiff) {

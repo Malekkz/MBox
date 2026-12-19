@@ -47,27 +47,35 @@ std::size_t lcs(std::span<const std::string_view> old_lines,
     return row[new_lines.size()];
 }
 
+// The changes of `script` walk both sides in order, the lines between
+// them kept and equal.
 void check_script(std::span<const Edit> script,
                   std::span<const std::string_view> old_lines,
                   std::span<const std::string_view> new_lines) {
     std::size_t old_at = 0;
     std::size_t new_at = 0;
-    for (const Edit& edit : script) {
-        if (edit.kind == EditKind::KEEP) {
-            check(edit.old_index == old_at && edit.new_index == new_at &&
-                  old_at < old_lines.size() && new_at < new_lines.size() &&
+    const auto keep_until = [&](std::size_t old_until) {
+        check(old_until >= old_at);
+        for (; old_at < old_until; ++old_at, ++new_at) {
+            check(new_at < new_lines.size() &&
                   old_lines[old_at] == new_lines[new_at]);
-            ++old_at;
-            ++new_at;
-        } else if (edit.kind == EditKind::REMOVE) {
-            check(edit.old_index == old_at && old_at < old_lines.size());
+        }
+    };
+    for (const Edit& edit : script) {
+        check(edit.kind != EditKind::KEEP && edit.new_index >= new_at &&
+              edit.old_index >= old_at &&
+              edit.old_index - old_at == edit.new_index - new_at);
+        keep_until(edit.old_index);
+        if (edit.kind == EditKind::REMOVE) {
+            check(old_at < old_lines.size());
             ++old_at;
         } else {
-            check(edit.new_index == new_at && new_at < new_lines.size());
+            check(new_at < new_lines.size());
             ++new_at;
         }
     }
-    check(old_at == old_lines.size() && new_at == new_lines.size());
+    check(old_lines.size() - old_at == new_lines.size() - new_at);
+    keep_until(old_lines.size());
 }
 
 // A line as the text output shows it: no CR, no LF, no control character
@@ -135,7 +143,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
                              (2 * lcs(old_lines, new_lines)));
     }
     const std::vector<scada::confctl::Hunk> hunks =
-        scada::confctl::make_hunks(*script, 3);
+        scada::confctl::make_hunks(*script, 3, old_lines.size());
     std::size_t changed_in_hunks = 0;
     for (const scada::confctl::Hunk& hunk : hunks) {
         changed_in_hunks += scada::confctl::change_count(hunk.edits);

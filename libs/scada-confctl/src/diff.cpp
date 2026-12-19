@@ -209,7 +209,8 @@ void fill_lines(FileDiff& file, const Comparison& comparison,
     std::string text;
     std::vector<DiffHunk> hunks;
     bool escaped = false;
-    for (const Hunk& hunk : make_hunks(*script, limits.context)) {
+    for (const Hunk& hunk :
+         make_hunks(*script, limits.context, old_lines.size())) {
         text += "@@ -" + range_text(hunk.old_start, hunk.old_count) + " +" +
                 range_text(hunk.new_start, hunk.new_count) + " @@\n";
         for (const std::string& line : hunk_lines(hunk, old_lines, new_lines)) {

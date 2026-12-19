@@ -65,11 +65,13 @@ struct Edit {
     std::size_t new_index = 0;
 };
 
-// A shortest edit script turning `old_lines` into `new_lines`, in order, or
-// nothing if every script needs more than `max_changes` removed and added
+// The changes of a shortest edit script turning `old_lines` into
+// `new_lines`, in order: its REMOVE and ADD steps only, the lines between
+// them kept (a REMOVE carries the new side's cursor, an ADD the old side's).
+// Nothing if every script needs more than `max_changes` removed and added
 // lines together. The work is bounded by about
-// (old + new lines) x min(changes, max_changes), and the memory by the
-// lines' count plus 4 x max_changes integers.
+// (old + new lines) x min(changes, max_changes), and the memory by
+// about 5 x max_changes integers, apart from the lines.
 [[nodiscard]] std::optional<std::vector<Edit>> diff_lines(
     std::span<const std::string_view> old_lines,
     std::span<const std::string_view> new_lines, std::size_t max_changes);
@@ -86,14 +88,17 @@ struct Hunk {
     std::size_t old_count = 0;
     std::size_t new_start = 0;
     std::size_t new_count = 0;
-    // The hunk's steps of the script, in order.
+    // The hunk's steps, in order: its changes and the kept lines between
+    // and around them.
     std::vector<Edit> edits;
 };
 
-// The hunks of `script`: changes less than 2 x `context` + 1 kept lines
-// apart share one hunk.
+// The hunks of `script`, the changes `diff_lines` gives for an old side of
+// `old_size` lines: changes less than 2 x `context` + 1 kept lines apart
+// share one hunk, and the kept lines around them are put back.
 [[nodiscard]] std::vector<Hunk> make_hunks(std::span<const Edit> script,
-                                           std::size_t context);
+                                           std::size_t context,
+                                           std::size_t old_size);
 
 // The lines of one hunk as a unified diff writes them: ' ', '-' or '+',
 // then the line without its line feed, each carriage return shown as `^M`
