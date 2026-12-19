@@ -130,4 +130,5 @@ tag sys.proc.io.safe_unjournalled io uint64
 tag sys.proc.io.stale_outcomes io uint64
 tag sys.proc.tagd.config_id tagd uint64
 tag sys.proc.tagd.config_state tagd int64
+tag sys.proc.tagd.foreign_layout_processes tagd uint64
 tag sys.proc.tagd.regions_refused tagd uint64

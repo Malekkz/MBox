@@ -31,16 +31,22 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <ios>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1416,6 +1422,316 @@ TEST_F(Host, AChangeThatFailsMidwayLeavesNothingOfTheNewGeneration) {
         << change_detail;
     EXPECT_EQ(host->generation(), 2U);
     EXPECT_EQ(current_target(), "gen-2");
+}
+
+// Issue #234, decision D-304: a retired generation whose header has another
+// layout version stays while any of its `proc` regions is locked, where the
+// timeout of section 11.3 removed it; it goes at the first check after its
+// last lock is released. The directories here are made as an older build
+// leaves them: a header of 12 bytes (D-300 reads no more) and `proc` files
+// whose locks the test holds.
+class KeptGeneration : public Host {
+protected:
+    static constexpr std::uint32_t EARLIER = 1;
+    static_assert(EARLIER < LAYOUT_VERSION);
+    static constexpr std::int64_t TIMEOUT_NS =
+        std::int64_t{RETIRED_GENERATION_TIMEOUT_MS} * 1'000'000;
+    static constexpr std::int64_t SECOND_NS = 1'000'000'000;
+
+    // Makes `generation` a directory of layout version `version` with the
+    // `proc` files of `processes`, and returns the descriptors that hold
+    // their locks. With `short_header`, the header holds only its magic, so
+    // that no version can be read from it.
+    [[nodiscard]] std::vector<Fd> foreign_generation(
+        std::uint64_t generation, const std::vector<std::string>& processes,
+        std::uint32_t version = EARLIER, bool short_header = false) {
+        const std::filesystem::path dir = generation_dir(generation);
+        std::filesystem::create_directory(dir);
+        const auto magic = std::bit_cast<std::array<char, 8>>(REGION_MAGIC);
+        const auto layout = std::bit_cast<std::array<char, 4>>(version);
+        {
+            std::ofstream header(dir / "header", std::ios::binary);
+            header.write(magic.data(), magic.size());
+            if (!short_header) {
+                header.write(layout.data(), layout.size());
+            }
+        }
+        std::vector<Fd> locks;
+        for (const std::string& process : processes) {
+            const std::filesystem::path path = dir / ("proc." + process);
+            touch(path);
+            Fd lock = open_file(path);
+            EXPECT_EQ(::flock(lock.get(), LOCK_EX | LOCK_NB), 0) << path;
+            locks.push_back(std::move(lock));
+        }
+        return locks;
+    }
+
+    [[nodiscard]] bool exists(std::uint64_t generation) const {
+        return std::filesystem::exists(generation_dir(generation));
+    }
+
+    // The one record of `generation` in `report`, if there is one.
+    [[nodiscard]] static std::optional<RetiredGeneration> record_of(
+        const CheckReport& report, std::uint64_t generation) {
+        for (const RetiredGeneration& retired : report.retired) {
+            if (retired.generation == generation) {
+                return retired;
+            }
+        }
+        return std::nullopt;
+    }
+
+    static constexpr std::uint64_t FOREIGN = 5;
+
+    // The outcome of `record`: generation, kept, removed, timed_out,
+    // abandoned, was_kept, no `still_attached`, layout version. One value,
+    // so that a test compares it in one expectation.
+    using Outcome = std::tuple<std::uint64_t, bool, bool, bool, bool, bool,
+                               bool, std::uint32_t>;
+    [[nodiscard]] static Outcome outcome_of(const RetiredGeneration& record) {
+        return {record.generation,
+                record.kept,
+                record.removed,
+                record.timed_out,
+                record.abandoned,
+                record.was_kept,
+                record.still_attached.empty(),
+                record.layout_version};
+    }
+
+    // The holders of `record`: process and whether its lock is unknown.
+    [[nodiscard]] static std::vector<std::pair<std::string, bool>> holders_of(
+        const RetiredGeneration& record) {
+        std::vector<std::pair<std::string, bool>> holders;
+        holders.reserve(record.holders.size());
+        for (const RetiredGeneration::Holder& holder : record.holders) {
+            holders.emplace_back(holder.process, holder.lock_unknown);
+        }
+        return holders;
+    }
+
+    // `report` holds one record, of FOREIGN kept, held by "io" and "web".
+    // No pid is read from a header of another layout version, so there is
+    // no `still_attached`.
+    static void expect_kept_io_and_web(const CheckReport& report) {
+        ASSERT_EQ(report.retired.size(), 1U);
+        const RetiredGeneration& kept = report.retired[0];
+        EXPECT_EQ(outcome_of(kept), Outcome(FOREIGN, true, false, false, false,
+                                            false, true, EARLIER));
+        const std::vector<std::pair<std::string, bool>> expected{
+            {"io", false}, {"web", false}};
+        EXPECT_EQ(holders_of(kept), expected);
+    }
+
+    // `report` removes FOREIGN as a kept generation, not by the timeout.
+    static void expect_removed_as_kept(const CheckReport& report) {
+        const std::optional<RetiredGeneration> removed =
+            record_of(report, FOREIGN);
+        ASSERT_TRUE(removed.has_value());
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
+        EXPECT_EQ(outcome_of(*removed), Outcome(FOREIGN, false, true, false,
+                                                false, true, true, EARLIER));
+    }
+
+    // Checks at each multiple of the timeout in `times`: no record, and the
+    // generation stays.
+    void expect_quiet(GenerationHost& host, std::int64_t start,
+                      std::initializer_list<std::int64_t> times) const {
+        for (const std::int64_t time : times) {
+            const bool quiet =
+                host.check(start + (time * TIMEOUT_NS)).retired.empty();
+            EXPECT_TRUE(quiet && exists(FOREIGN)) << time;
+        }
+    }
+};
+
+// K1, K2.
+TEST_F(KeptGeneration, ItStaysWhileLockedAndGoesAtTheFirstCheckAfterRelease) {
+    std::vector<Fd> locks = foreign_generation(FOREIGN, {"io", "web"});
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    const std::int64_t start = scada::monotonic_ns();
+
+    EXPECT_FALSE(record_of(host->check(start + (TIMEOUT_NS / 2)), FOREIGN));
+    // At the timeout: one record, kept, in place of the timeout's removal.
+    expect_kept_io_and_web(host->check(start + TIMEOUT_NS));
+    EXPECT_TRUE(exists(FOREIGN));
+
+    // Not reported again, and not abandoned, however long it stays.
+    constexpr std::int64_t LONG = 100;
+    expect_quiet(*host, start, {2, 3, LONG});
+
+    // One lock released: still kept, and still not reported again.
+    locks.pop_back();
+    expect_quiet(*host, start, {LONG + 1});
+
+    // The last one released: removed at the next check, as kept, not by
+    // the timeout.
+    locks.clear();
+    expect_removed_as_kept(host->check(start + ((LONG + 2) * TIMEOUT_NS)));
+    EXPECT_FALSE(exists(FOREIGN));
+}
+
+// K3: a generation of this layout version is removed at the timeout, its
+// process still attached, as section 11.3 always did.
+TEST_F(KeptGeneration, ASameLayoutGenerationIsStillRemovedAtTheTimeout) {
+    OwnProcRegion peer;
+    {
+        const std::unique_ptr<GenerationHost> first = started();
+        ASSERT_NE(first, nullptr);
+        peer = attach_io(1);
+        ASSERT_TRUE(peer.valid());
+    }
+    TagSet changed = tag_set();
+    changed.tags.push_back({.name = "plant.flow", .owner = "io"});
+    const std::unique_ptr<GenerationHost> host = started(changed);
+    ASSERT_NE(host, nullptr);
+    ASSERT_EQ(host->generation(), 2U);
+    const std::int64_t start = scada::monotonic_ns();
+
+    const CheckReport report = host->check(start + TIMEOUT_NS);
+    const std::optional<RetiredGeneration> retired = record_of(report, 1);
+    ASSERT_TRUE(retired.has_value());
+    // NOLINTBEGIN(bugprone-unchecked-optional-access): asserted above
+    EXPECT_TRUE(retired->removed);
+    EXPECT_TRUE(retired->timed_out);
+    EXPECT_FALSE(retired->kept);
+    EXPECT_FALSE(retired->was_kept);
+    ASSERT_EQ(retired->still_attached.size(), 1U);
+    EXPECT_TRUE(retired->still_attached[0].starts_with("io (pid "));
+    // NOLINTEND(bugprone-unchecked-optional-access)
+    EXPECT_FALSE(exists(1));
+}
+
+// K4: one of another layout version whose locks go before the timeout is
+// removed at the next check, as before; nothing is kept.
+TEST_F(KeptGeneration, OneReleasedBeforeTheTimeoutIsRemovedAsBefore) {
+    std::vector<Fd> locks = foreign_generation(FOREIGN, {"io"});
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    const std::int64_t start = scada::monotonic_ns();
+    EXPECT_FALSE(record_of(host->check(start), FOREIGN));
+    locks.clear();
+    const std::optional<RetiredGeneration> removed =
+        record_of(host->check(start + 1), FOREIGN);
+    ASSERT_TRUE(removed.has_value());
+    // NOLINTBEGIN(bugprone-unchecked-optional-access): asserted above
+    EXPECT_TRUE(removed->removed);
+    EXPECT_FALSE(removed->timed_out);
+    EXPECT_FALSE(removed->was_kept);
+    // NOLINTEND(bugprone-unchecked-optional-access)
+    EXPECT_FALSE(exists(FOREIGN));
+}
+
+// K5: the record is once per life of scada-tagd: after a restart it comes
+// again, at the timeout counted from that start.
+TEST_F(KeptGeneration, ItIsReportedOnceAgainAfterARestart) {
+    const std::vector<Fd> locks = foreign_generation(FOREIGN, {"io"});
+    {
+        const std::unique_ptr<GenerationHost> first = started();
+        ASSERT_NE(first, nullptr);
+        const std::int64_t start = scada::monotonic_ns();
+        const CheckReport report = first->check(start + TIMEOUT_NS);
+        ASSERT_EQ(report.retired.size(), 1U);
+        EXPECT_TRUE(report.retired[0].kept);
+        EXPECT_TRUE(first->check(start + (2 * TIMEOUT_NS)).retired.empty());
+    }
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    EXPECT_TRUE(exists(FOREIGN));
+    const std::int64_t start = scada::monotonic_ns();
+    EXPECT_TRUE(host->check(start + (TIMEOUT_NS / 2)).retired.empty());
+    const CheckReport report = host->check(start + TIMEOUT_NS);
+    ASSERT_EQ(report.retired.size(), 1U);
+    EXPECT_TRUE(report.retired[0].kept);
+    EXPECT_TRUE(host->check(start + (2 * TIMEOUT_NS)).retired.empty());
+    EXPECT_TRUE(exists(FOREIGN));
+}
+
+// K6: a header whose version cannot be read is not taken for one of
+// another version: the timeout removes the generation, locked or not.
+TEST_F(KeptGeneration, OneWhoseVersionCannotBeReadIsRemovedAtTheTimeout) {
+    const std::vector<Fd> locks =
+        foreign_generation(FOREIGN, {"io"}, EARLIER, /*short_header=*/true);
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    const std::int64_t start = scada::monotonic_ns();
+    const std::optional<RetiredGeneration> removed =
+        record_of(host->check(start + TIMEOUT_NS), FOREIGN);
+    ASSERT_TRUE(removed.has_value());
+    // NOLINTBEGIN(bugprone-unchecked-optional-access): asserted above
+    EXPECT_TRUE(removed->removed);
+    EXPECT_TRUE(removed->timed_out);
+    EXPECT_FALSE(removed->kept);
+    // NOLINTEND(bugprone-unchecked-optional-access)
+    EXPECT_FALSE(exists(FOREIGN));
+}
+
+// K7: the bound of section 3.3, twice the timeout before a generation that
+// cannot be removed is abandoned, counts from the release of the last lock
+// of a kept one, not from its retirement. A subdirectory holding a file
+// makes the removal, one level deep, fail.
+TEST_F(KeptGeneration, ItsAbandonmentCountsFromTheRelease) {
+    std::vector<Fd> locks = foreign_generation(FOREIGN, {"io"});
+    std::filesystem::create_directory(generation_dir(FOREIGN) / "stuck");
+    touch(generation_dir(FOREIGN) / "stuck" / "file");
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    const std::int64_t start = scada::monotonic_ns();
+    const CheckReport kept = host->check(start + (2 * TIMEOUT_NS));
+    ASSERT_EQ(kept.retired.size(), 1U);
+    EXPECT_TRUE(kept.retired[0].kept);
+
+    locks.clear();
+    const std::int64_t release = start + (3 * TIMEOUT_NS);
+    const std::optional<RetiredGeneration> tried =
+        record_of(host->check(release), FOREIGN);
+    ASSERT_TRUE(tried.has_value());
+    // NOLINTBEGIN(bugprone-unchecked-optional-access): asserted above
+    EXPECT_FALSE(tried->removed);
+    EXPECT_FALSE(tried->abandoned);
+    EXPECT_TRUE(tried->was_kept);
+    // NOLINTEND(bugprone-unchecked-optional-access)
+    const std::optional<RetiredGeneration> later =
+        record_of(host->check(release + TIMEOUT_NS - SECOND_NS), FOREIGN);
+    EXPECT_FALSE(later.has_value() && later->abandoned);
+    const std::optional<RetiredGeneration> given_up =
+        record_of(host->check(release + TIMEOUT_NS), FOREIGN);
+    ASSERT_TRUE(given_up.has_value());
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
+    EXPECT_TRUE(given_up->abandoned);
+    EXPECT_TRUE(exists(FOREIGN));
+}
+
+// K8: a lock that cannot be tried counts as held (D-45): the generation is
+// kept, and the process is named as one whose lock state is unknown. A
+// symbolic link under a `proc` name cannot be opened (O_NOFOLLOW), even by
+// root.
+TEST_F(KeptGeneration, ALockThatCannotBeTriedKeepsItAndIsNamed) {
+    const std::vector<Fd> locks = foreign_generation(FOREIGN, {});
+    std::filesystem::create_symlink("nowhere",
+                                    generation_dir(FOREIGN) / "proc.ghost");
+    const std::unique_ptr<GenerationHost> host = started();
+    ASSERT_NE(host, nullptr);
+    const std::int64_t start = scada::monotonic_ns();
+    const CheckReport report = host->check(start + TIMEOUT_NS);
+    ASSERT_EQ(report.retired.size(), 1U);
+    EXPECT_TRUE(report.retired[0].kept);
+    ASSERT_EQ(report.retired[0].holders.size(), 1U);
+    EXPECT_EQ(report.retired[0].holders[0].process, "ghost");
+    EXPECT_TRUE(report.retired[0].holders[0].lock_unknown);
+    ASSERT_EQ(report.foreign_attached.size(), 1U);
+    EXPECT_TRUE(report.foreign_attached[0].lock_unknown);
+
+    // Until the probe succeeds: here, the link removed.
+    std::filesystem::remove(generation_dir(FOREIGN) / "proc.ghost");
+    const std::optional<RetiredGeneration> removed =
+        record_of(host->check(start + (2 * TIMEOUT_NS)), FOREIGN);
+    ASSERT_TRUE(removed.has_value());
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
+    EXPECT_TRUE(removed->removed && removed->was_kept);
+    EXPECT_FALSE(exists(FOREIGN));
 }
 
 }  // namespace

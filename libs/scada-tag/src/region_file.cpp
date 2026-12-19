@@ -600,18 +600,26 @@ void remove_stale_temporaries(int dir_fd, std::string_view name,
     }
 }
 
-bool proc_lock_held(int dir_fd, const std::string& name) noexcept {
+LockState proc_lock_state(int dir_fd, const std::string& name) noexcept {
     const Fd file =
         open_at(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (!file.valid()) {
         // Only a region that is not there is known to have no process.
-        // Any other error (EMFILE, EACCES, ...) leaves it unknown, which
-        // counts as held: a live process must never be taken as gone.
-        return errno != ENOENT;
+        // Any other error (EMFILE, EACCES, ELOOP for a symbolic link, ...)
+        // leaves it unknown, which counts as held: a live process must
+        // never be taken as gone.
+        return errno == ENOENT ? LockState::FREE : LockState::UNKNOWN;
     }
     // The lock taken here, if any, ends when `file` is closed. EWOULDBLOCK
-    // means held; any other failure is unknown, and counts as held too.
-    return ::flock(file.get(), LOCK_EX | LOCK_NB) != 0;
+    // means held; any other failure is unknown.
+    if (::flock(file.get(), LOCK_EX | LOCK_NB) == 0) {
+        return LockState::FREE;
+    }
+    return errno == EWOULDBLOCK ? LockState::HELD : LockState::UNKNOWN;
+}
+
+bool proc_lock_held(int dir_fd, const std::string& name) noexcept {
+    return proc_lock_state(dir_fd, name) != LockState::FREE;
 }
 
 bool has_live_process(int base_fd, const std::string& name) {
@@ -673,25 +681,41 @@ std::optional<std::uint32_t> header_layout_version(
     return std::bit_cast<std::uint32_t>(version);
 }
 
-std::vector<std::string> live_processes(int dir_fd) {
+std::optional<std::vector<LockedProcess>> locked_processes(int dir_fd) {
     std::string ignored;
     const Result<std::vector<std::string>> entries =
         list_directory(dir_fd, ignored);
-    std::vector<std::string> names;
     if (!entries.ok()) {
-        return names;
+        return std::nullopt;
     }
+    std::vector<LockedProcess> found;
     constexpr std::string_view PREFIX = "proc.";
     for (const std::string& entry : entries.value()) {
         // A temporary name starts with `.tmp.` (section 3.2): not taken.
-        if (entry.size() > PREFIX.size() && entry.starts_with(PREFIX) &&
-            proc_lock_held(dir_fd, entry)) {
-            names.push_back(entry.substr(PREFIX.size()));
+        if (entry.size() <= PREFIX.size() || !entry.starts_with(PREFIX)) {
+            continue;
+        }
+        const LockState state = proc_lock_state(dir_fd, entry);
+        if (state != LockState::FREE) {
+            found.push_back({.process = entry.substr(PREFIX.size()),
+                             .lock_unknown = state == LockState::UNKNOWN});
         }
     }
-    std::ranges::sort(names);
-    const auto [first, last] = std::ranges::unique(names);
-    names.erase(first, last);
+    // A directory lists each name once.
+    std::ranges::sort(found, {}, &LockedProcess::process);
+    return found;
+}
+
+std::vector<std::string> live_processes(int dir_fd) {
+    std::optional<std::vector<LockedProcess>> found = locked_processes(dir_fd);
+    std::vector<std::string> names;
+    if (!found.has_value()) {
+        return names;
+    }
+    names.reserve(found->size());
+    for (LockedProcess& process : *found) {
+        names.push_back(std::move(process.process));
+    }
     return names;
 }
 

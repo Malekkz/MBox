@@ -244,6 +244,13 @@ void remove_stale_temporaries(int dir_fd, std::string_view name,
 // a live process is never taken as gone (decision D-45).
 [[nodiscard]] bool proc_lock_held(int dir_fd, const std::string& name) noexcept;
 
+// What proc_lock_held found: FREE (no such file, or the lock could be
+// taken), HELD (another holds it) or UNKNOWN (any other error, which
+// proc_lock_held counts as held; decision D-45).
+enum class LockState : std::uint8_t { FREE, HELD, UNKNOWN };
+[[nodiscard]] LockState proc_lock_state(int dir_fd,
+                                        const std::string& name) noexcept;
+
 // True if a process holds the lock on any `proc` region in the generation
 // directory `name` of the base directory open as `base_fd`: the generation
 // has a live process (decision D-27).
@@ -264,6 +271,20 @@ void remove_stale_temporaries(int dir_fd, std::string_view name,
 // A lock that cannot be tried counts as held (proc_lock_held). Names found
 // in the directory: outside input, to be logged, never opened by name.
 [[nodiscard]] std::vector<std::string> live_processes(int dir_fd);
+
+// A process found by locked_processes: its name after `proc.`, and whether
+// its lock could not be tried at all (LockState::UNKNOWN), which counts as
+// held.
+struct LockedProcess {
+    std::string process;
+    bool lock_unknown = false;
+};
+
+// As live_processes, with what each lock probe found, sorted by name; or
+// nothing if the directory cannot be listed, so that a failed look is not
+// taken for a look that found no process (decision D-304).
+[[nodiscard]] std::optional<std::vector<LockedProcess>> locked_processes(
+    int dir_fd);
 
 // Removes the generation directory `name` of the base directory open as
 // `base_fd` with what is in it. Best effort (section 3.3): false if

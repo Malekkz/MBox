@@ -143,9 +143,10 @@ TEST(TagNamesPrefix, StoredAndMadeTagsInOrder) {
                                         "sys.drv.line2.period.slow"}));
     const std::vector<std::string> all = names_under("sys.");
     EXPECT_TRUE(std::ranges::is_sorted(all));
-    // 29 process tags of one protocol (3 of each of the 7 services, 8 of
-    // its driver), 2 channels of 8, 3 devices of 17.
-    EXPECT_EQ(all.size(), 29U + (2U * 8U) + (3U * 17U));
+    // 30 process tags of one protocol (3 of each of the 7 services, tagd's
+    // foreign_layout_processes, 8 of its driver), 2 channels of 8, 3
+    // devices of 17.
+    EXPECT_EQ(all.size(), 30U + (2U * 8U) + (3U * 17U));
     EXPECT_TRUE(names_under("sys.dev.ps1.m9").empty());
 }
 

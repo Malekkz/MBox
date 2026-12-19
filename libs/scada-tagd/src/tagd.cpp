@@ -366,25 +366,7 @@ void log_retained(Logger& logger, const CheckReport& report) {
         log_retain_problem(logger, problem);
     }
     for (const scada::tag::RetiredGeneration& retired : report.retired) {
-        const std::string generation = std::to_string(retired.generation);
-        log_still_attached(logger, retired);
-        log_unconsumed(logger, retired);
-        if (retired.removed) {
-            logger.log(retired.timed_out ? LogLevel::WARNING : LogLevel::NOTICE,
-                       retired.timed_out
-                           ? "retired generation removed after the timeout, "
-                             "with processes still attached"
-                           : "retired generation removed",
-                       {{"GENERATION", generation}});
-        } else if (retired.abandoned) {
-            logger.log(LogLevel::ERROR,
-                       "a retired generation cannot be removed; it stays "
-                       "until the next boot",
-                       {{"GENERATION", generation}});
-        } else {
-            logger.log(LogLevel::ERROR, "cannot remove a retired generation",
-                       {{"GENERATION", generation}});
-        }
+        log_retired(logger, retired);
     }
     for (const std::string& file : report.retain_files_removed) {
         logger.log(LogLevel::NOTICE,

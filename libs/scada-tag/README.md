@@ -252,6 +252,19 @@ missing to the liveness check, as an absent one: the `down` flag does not
 tell them apart. A tag set without the tag is checked as before, and the
 count is only reported.
 
+A fourth, `sys.proc.tagd.foreign_layout_processes` (configuration schemas
+12.5, D-300, D-304), counts `CheckReport::foreign_attached`: the processes
+that hold the lock of their `proc` region in a generation whose header has
+another layout version, each generation and process once, a lock that
+cannot be tried included. It is written at the first check and on change,
+and only after a complete look; a generation the check cannot look at keeps
+what the check before found in it. Such a retired generation is kept, not
+removed at the timeout, while any of its `proc` regions is locked
+(contract 11.3): `CheckReport::retired` reports it once per life, as
+`kept`, with its holders by name, and its removal after the last lock goes
+as `was_kept`; the 3.3 bound before it is abandoned counts from that
+release.
+
 `GenerationHost::check`, called every `heartbeat_check_ms`:
 
 - A process is down if its `proc` region is missing, fails a check of
