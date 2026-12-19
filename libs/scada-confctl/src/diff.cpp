@@ -7,6 +7,7 @@
 #include "scada/common/status.h"
 #include "scada/conf/config_id.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/tree.h"
 #include "scada/confctl/commands.h"
 #include "scada/confctl/context.h"
 #include "scada/confctl/line_diff.h"
@@ -132,19 +133,19 @@ constexpr Status CHANGED_WHILE_READ{
 // a time without following a link, and checked against what stage 1 read.
 Result<std::string> read_file(int dir, const FileRecord& record) {
     Fd parent;
-    int at = dir;
+    int current = dir;
     std::string_view rest = record.path;
     for (std::size_t slash = rest.find('/'); slash != std::string_view::npos;
          slash = rest.find('/')) {
-        parent = open_directory_at(at, std::string(rest.substr(0, slash)));
+        parent = open_directory_at(current, std::string(rest.substr(0, slash)));
         if (!parent.valid()) {
             return CHANGED_WHILE_READ;
         }
-        at = parent.get();
+        current = parent.get();
         rest.remove_prefix(slash + 1);
     }
     Result<std::string> bytes =
-        confstore::read_file_at(at, std::string(rest), record.length);
+        confstore::read_file_at(current, std::string(rest), record.length);
     if (!bytes.ok()) {
         return CHANGED_WHILE_READ;
     }
@@ -318,15 +319,17 @@ std::string open_sides(const ConfigRequest& request,
         }
         return "staging/ cannot be opened";
     }
-    if (!active.value().has_value()) {
+    const std::optional<confstore::VersionNumber> current = active.value();
+    if (!current.has_value()) {
         return {};  // old: no active version
     }
+    const confstore::VersionNumber number = current.value_or(0);
     bool found = true;
-    std::string failed = open_version_tree(store, *active.value(),
-                                           active.value(), old_tree, found);
+    std::string failed =
+        open_version_tree(store, number, current, old_tree, found);
     // The active version is always in the store: its absence is damage.
     if (!found) {
-        return "active names version " + std::to_string(*active.value()) +
+        return "active names version " + std::to_string(number) +
                ", which is not in the store";
     }
     return failed;

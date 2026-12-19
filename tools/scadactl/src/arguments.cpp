@@ -200,6 +200,20 @@ bool take_option_value(std::string_view option, std::string_view value,
     return true;
 }
 
+// The field of an option without a value, or none.
+bool* flag_of(std::string_view arg, Arguments& result) {
+    if (arg == "--json") {
+        return &result.json;
+    }
+    if (arg == "--confirm") {
+        return &result.confirm;
+    }
+    if (arg == "--files") {
+        return &result.files_only;
+    }
+    return nullptr;
+}
+
 // Sorts `args` into options, stored in `result` and `scan`, and the
 // remaining words, in `scan.words`.
 bool scan_arguments(std::span<const std::string_view> args, Arguments& result,
@@ -213,24 +227,13 @@ bool scan_arguments(std::span<const std::string_view> args, Arguments& result,
             options_ended = true;
         } else if (arg == "--help") {
             scan.help = true;
-        } else if (arg == "--json") {
-            if (result.json) {
-                detail = "--json is given twice";
+        } else if (bool* const flag = flag_of(arg, result); flag != nullptr) {
+            if (*flag) {
+                detail.assign(arg);
+                detail.append(" is given twice");
                 return false;
             }
-            result.json = true;
-        } else if (arg == "--confirm") {
-            if (result.confirm) {
-                detail = "--confirm is given twice";
-                return false;
-            }
-            result.confirm = true;
-        } else if (arg == "--files") {
-            if (result.files_only) {
-                detail = "--files is given twice";
-                return false;
-            }
-            result.files_only = true;
+            *flag = true;
         } else if (arg == "--base-dir" || arg == "--tagd-uid" ||
                    arg == "--count" || arg == "--comment" || arg == "--limit") {
             if (index + 1 >= args.size() || args[index + 1].empty()) {
@@ -308,6 +311,30 @@ bool parse_tag_command(std::span<const std::string_view> rest,
     return false;
 }
 
+// `config diff [<old> <new>]` (D-299).
+bool parse_config_diff(std::span<const std::string_view> operands,
+                       Arguments& result, std::string& detail) {
+    // No one-argument form (D-299): `diff <v>` would read either way.
+    if (!operands.empty() && operands.size() != 2) {
+        detail =
+            "config diff takes no version (staging/ against the active "
+            "one) or two: <old> <new>";
+        return false;
+    }
+    result.command = Command::CONFIG_DIFF;
+    if (operands.empty()) {
+        return true;
+    }
+    result.old_version = parse_unsigned<std::uint64_t>(operands[0], UINT64_MAX);
+    result.new_version = parse_unsigned<std::uint64_t>(operands[1], UINT64_MAX);
+    if (!result.old_version || *result.old_version == 0 ||
+        !result.new_version || *result.new_version == 0) {
+        detail = "config diff needs version numbers of 1 or more";
+        return false;
+    }
+    return true;
+}
+
 // The words after `config` (configuration schemas 13; D-208).
 bool parse_config_command(std::span<const std::string_view> rest,
                           Arguments& result, std::string& detail) {
@@ -370,27 +397,7 @@ bool parse_config_command(std::span<const std::string_view> rest,
         return true;
     }
     if (sub == "diff") {
-        // No one-argument form (D-299): `diff <v>` would read either way.
-        if (operands.size() != 0 && operands.size() != 2) {
-            detail =
-                "config diff takes no version (staging/ against the active "
-                "one) or two: <old> <new>";
-            return false;
-        }
-        result.command = Command::CONFIG_DIFF;
-        if (operands.empty()) {
-            return true;
-        }
-        result.old_version =
-            parse_unsigned<std::uint64_t>(operands[0], UINT64_MAX);
-        result.new_version =
-            parse_unsigned<std::uint64_t>(operands[1], UINT64_MAX);
-        if (!result.old_version || *result.old_version == 0 ||
-            !result.new_version || *result.new_version == 0) {
-            detail = "config diff needs version numbers of 1 or more";
-            return false;
-        }
-        return true;
+        return parse_config_diff(operands, result, detail);
     }
     detail = "unknown config command ";
     append_terminal_safe(detail, sub);

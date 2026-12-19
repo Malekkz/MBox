@@ -22,12 +22,17 @@ namespace scada::confctl::detail {
 // `max_text_bytes` on both sides and at most `max_changed_lines` removed
 // and added lines; once the files shown with lines would pass
 // `max_output_bytes` of difference text, the rest are listed without.
+inline constexpr std::size_t DIFF_MAX_TEXT_BYTES = conf::MIB;
+inline constexpr std::size_t DIFF_MAX_CHANGED_LINES = 2000;
+inline constexpr std::size_t DIFF_MAX_OUTPUT_BYTES = 4 * conf::MIB;
+// Kept lines around each change, as diff -u shows them.
+inline constexpr std::size_t DIFF_CONTEXT_LINES = 3;
+
 struct DiffLimits {
-    std::size_t max_text_bytes = conf::MIB;
-    std::size_t max_changed_lines = 2000;
-    std::size_t max_output_bytes = 4 * conf::MIB;
-    // Kept lines around each change, as diff -u shows them.
-    std::size_t context = 3;
+    std::size_t max_text_bytes = DIFF_MAX_TEXT_BYTES;
+    std::size_t max_changed_lines = DIFF_MAX_CHANGED_LINES;
+    std::size_t max_output_bytes = DIFF_MAX_OUTPUT_BYTES;
+    std::size_t context = DIFF_CONTEXT_LINES;
 };
 
 // One side of the comparison.

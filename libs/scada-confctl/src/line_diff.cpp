@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::confctl {
@@ -31,15 +32,16 @@ constexpr unsigned char CONTINUATION = 0x80;
 constexpr unsigned char LOW_SIX = 0x3F;
 constexpr unsigned SIX = 6;
 
-// The code point that starts at `bytes[at]` and its length, or nothing for
+// The code point that starts at `bytes[start]` and its length, or nothing for
 // a byte that does not start a valid UTF-8 sequence.
 struct Decoded {
     std::uint32_t code_point = 0;
     std::size_t length = 0;
 };
 
-std::optional<Decoded> decode(std::string_view bytes, std::size_t at) noexcept {
-    const auto lead = static_cast<unsigned char>(bytes[at]);
+std::optional<Decoded> decode(std::string_view bytes,
+                              std::size_t start) noexcept {
+    const auto lead = static_cast<unsigned char>(bytes[start]);
     std::size_t length = 0;
     std::uint32_t value = 0;
     std::uint32_t minimum = 0;
@@ -71,11 +73,11 @@ std::optional<Decoded> decode(std::string_view bytes, std::size_t at) noexcept {
     } else {
         return std::nullopt;
     }
-    if (bytes.size() - at < length) {
+    if (bytes.size() - start < length) {
         return std::nullopt;
     }
     for (std::size_t i = 1; i < length; ++i) {
-        const auto next = static_cast<unsigned char>(bytes[at + i]);
+        const auto next = static_cast<unsigned char>(bytes[start + i]);
         if ((next & CONTINUATION_MASK) != CONTINUATION) {
             return std::nullopt;
         }
@@ -139,10 +141,10 @@ public:
 private:
     struct Snake {
         std::size_t changes = 0;
-        std::size_t x = 0;  // start, old side
-        std::size_t y = 0;  // start, new side
-        std::size_t u = 0;  // end, old side
-        std::size_t v = 0;  // end, new side
+        std::size_t old_begin = 0;
+        std::size_t new_begin = 0;
+        std::size_t old_end = 0;
+        std::size_t new_end = 0;
     };
 
     [[nodiscard]] bool same(std::size_t old_index,
@@ -168,9 +170,9 @@ private:
     // NOLINTNEXTLINE(readability-function-cognitive-complexity): one algorithm, as the paper writes it
     std::optional<Snake> middle_snake(std::size_t a_lo, std::size_t a_hi,
                                       std::size_t b_lo, std::size_t b_hi) {
-        const auto n = static_cast<std::ptrdiff_t>(a_hi - a_lo);
-        const auto m = static_cast<std::ptrdiff_t>(b_hi - b_lo);
-        const std::ptrdiff_t delta = n - m;
+        const auto old_size = static_cast<std::ptrdiff_t>(a_hi - a_lo);
+        const auto new_size = static_cast<std::ptrdiff_t>(b_hi - b_lo);
+        const std::ptrdiff_t delta = old_size - new_size;
         const bool odd = (delta % 2) != 0;
         std::fill(forward_.begin(), forward_.end(), 0);
         std::fill(backward_.begin(), backward_.end(), 0);
@@ -181,47 +183,54 @@ private:
         const auto new_at = [&](std::ptrdiff_t index) {
             return b_lo + static_cast<std::size_t>(index);
         };
-        for (std::ptrdiff_t d = 0; d <= last; ++d) {
-            for (std::ptrdiff_t k = -d; k <= d; k += 2) {
-                std::ptrdiff_t x =
-                    (k == -d || (k != d && forward(k - 1) < forward(k + 1)))
+        for (std::ptrdiff_t step = 0; step <= last; ++step) {
+            for (std::ptrdiff_t k = -step; k <= step; k += 2) {
+                std::ptrdiff_t old_pos =
+                    (k == -step ||
+                     (k != step && forward(k - 1) < forward(k + 1)))
                         ? forward(k + 1)
                         : forward(k - 1) + 1;
-                std::ptrdiff_t y = x - k;
-                const std::ptrdiff_t start_x = x;
-                const std::ptrdiff_t start_y = y;
-                while (x < n && y < m && same(old_at(x), new_at(y))) {
-                    ++x;
-                    ++y;
+                std::ptrdiff_t new_pos = old_pos - k;
+                const std::ptrdiff_t old_start = old_pos;
+                const std::ptrdiff_t new_start = new_pos;
+                while (old_pos < old_size && new_pos < new_size &&
+                       same(old_at(old_pos), new_at(new_pos))) {
+                    ++old_pos;
+                    ++new_pos;
                 }
-                forward(k) = x;
-                const std::ptrdiff_t c = delta - k;
-                if (odd && c >= -(d - 1) && c <= d - 1 &&
-                    x + backward(c) >= n) {
-                    return Snake{static_cast<std::size_t>((2 * d) - 1),
-                                 old_at(start_x), new_at(start_y), old_at(x),
-                                 new_at(y)};
+                forward(k) = old_pos;
+                const std::ptrdiff_t mirror = delta - k;
+                if (odd && mirror >= -(step - 1) && mirror <= step - 1 &&
+                    old_pos + backward(mirror) >= old_size) {
+                    return Snake{static_cast<std::size_t>((2 * step) - 1),
+                                 old_at(old_start), new_at(new_start),
+                                 old_at(old_pos), new_at(new_pos)};
                 }
             }
-            for (std::ptrdiff_t k = -d; k <= d; k += 2) {
-                std::ptrdiff_t x =
-                    (k == -d || (k != d && backward(k - 1) < backward(k + 1)))
+            for (std::ptrdiff_t k = -step; k <= step; k += 2) {
+                std::ptrdiff_t old_pos =
+                    (k == -step ||
+                     (k != step && backward(k - 1) < backward(k + 1)))
                         ? backward(k + 1)
                         : backward(k - 1) + 1;
-                std::ptrdiff_t y = x - k;
-                const std::ptrdiff_t start_x = x;
-                const std::ptrdiff_t start_y = y;
-                while (x < n && y < m &&
-                       same(old_at(n - 1 - x), new_at(m - 1 - y))) {
-                    ++x;
-                    ++y;
+                std::ptrdiff_t new_pos = old_pos - k;
+                const std::ptrdiff_t old_start = old_pos;
+                const std::ptrdiff_t new_start = new_pos;
+                while (old_pos < old_size && new_pos < new_size &&
+                       same(old_at(old_size - 1 - old_pos),
+                            new_at(new_size - 1 - new_pos))) {
+                    ++old_pos;
+                    ++new_pos;
                 }
-                backward(k) = x;
-                const std::ptrdiff_t c = delta - k;
-                if (!odd && c >= -d && c <= d && x + forward(c) >= n) {
-                    return Snake{static_cast<std::size_t>(2 * d), old_at(n - x),
-                                 new_at(m - y), old_at(n - start_x),
-                                 new_at(m - start_y)};
+                backward(k) = old_pos;
+                const std::ptrdiff_t mirror = delta - k;
+                if (!odd && mirror >= -step && mirror <= step &&
+                    old_pos + forward(mirror) >= old_size) {
+                    return Snake{static_cast<std::size_t>(2 * step),
+                                 old_at(old_size - old_pos),
+                                 new_at(new_size - new_pos),
+                                 old_at(old_size - old_start),
+                                 new_at(new_size - new_start)};
                 }
             }
         }
@@ -253,22 +262,24 @@ private:
         } else {
             const std::optional<Snake> snake =
                 middle_snake(a_lo, a_hi, b_lo, b_hi);
-            if (!snake || snake->changes > max_changes_) {
+            if (!snake.has_value()) {
                 return false;
             }
-            if (!build(a_lo, snake->x, b_lo, snake->y)) {
+            const Snake found = snake.value_or(Snake{});
+            if (found.changes > max_changes_ ||
+                !build(a_lo, found.old_begin, b_lo, found.new_begin)) {
                 return false;
             }
-            for (std::size_t i = snake->x, j = snake->y; i < snake->u;
-                 ++i, ++j) {
+            for (std::size_t i = found.old_begin, j = found.new_begin;
+                 i < found.old_end; ++i, ++j) {
                 keep(i, j);
             }
-            if (!build(snake->u, a_hi, snake->v, b_hi)) {
+            if (!build(found.old_end, a_hi, found.new_end, b_hi)) {
                 return false;
             }
         }
-        for (std::size_t s = 0; s < suffix; ++s) {
-            keep(a_hi + s, b_hi + s);
+        for (std::size_t index = 0; index < suffix; ++index) {
+            keep(a_hi + index, b_hi + index);
         }
         return change_count(script_) <= max_changes_;
     }
@@ -328,16 +339,70 @@ std::vector<std::string> lines_of(const Hunk& hunk,
     return out;
 }
 
+bool is_change(std::span<const Edit> script, std::size_t index) noexcept {
+    return script[index].kind != EditKind::KEEP;
+}
+
+// The last change of the hunk that starts with the change at `first`: the
+// changes after it fewer than 2 x `context` + 1 kept steps apart.
+std::size_t last_change_of_hunk(std::span<const Edit> script, std::size_t first,
+                                std::size_t context) {
+    const std::size_t total = script.size();
+    std::size_t last = first;
+    std::size_t index = first + 1;
+    while (index < total) {
+        if (is_change(script, index)) {
+            last = index++;
+            continue;
+        }
+        std::size_t run_end = index;
+        while (run_end < total && !is_change(script, run_end)) {
+            ++run_end;
+        }
+        if (run_end == total || run_end - index > 2 * context) {
+            break;
+        }
+        index = run_end;
+    }
+    return last;
+}
+
+// The hunk of the steps [begin, end) of `script`.
+Hunk hunk_of(std::span<const Edit> script, std::size_t begin, std::size_t end) {
+    Hunk hunk;
+    hunk.edits.assign(script.begin() + static_cast<std::ptrdiff_t>(begin),
+                      script.begin() + static_cast<std::ptrdiff_t>(end));
+    std::optional<std::size_t> first_old;
+    std::optional<std::size_t> first_new;
+    for (const Edit& edit : hunk.edits) {
+        if (edit.kind != EditKind::ADD) {
+            ++hunk.old_count;
+            first_old = first_old.value_or(edit.old_index);
+        }
+        if (edit.kind != EditKind::REMOVE) {
+            ++hunk.new_count;
+            first_new = first_new.value_or(edit.new_index);
+        }
+    }
+    // A side with no line in the hunk starts at the line before it: the
+    // cursor of the first step, which is the count of lines before.
+    hunk.old_start = first_old.has_value() ? first_old.value_or(0) + 1
+                                           : hunk.edits.front().old_index;
+    hunk.new_start = first_new.has_value() ? first_new.value_or(0) + 1
+                                           : hunk.edits.front().new_index;
+    return hunk;
+}
+
 }  // namespace
 
 bool is_text(std::string_view bytes) noexcept {
-    std::size_t at = 0;
-    while (at < bytes.size()) {
-        const std::optional<Decoded> decoded = decode(bytes, at);
+    std::size_t position = 0;
+    while (position < bytes.size()) {
+        const std::optional<Decoded> decoded = decode(bytes, position);
         if (!decoded || !allowed(decoded->code_point)) {
             return false;
         }
-        at += decoded->length;
+        position += decoded->length;
     }
     return true;
 }
@@ -378,13 +443,10 @@ std::vector<Hunk> make_hunks(std::span<const Edit> script,
                              std::size_t context) {
     std::vector<Hunk> hunks;
     const std::size_t total = script.size();
-    const auto is_change = [&script](std::size_t at) {
-        return script[at].kind != EditKind::KEEP;
-    };
     std::size_t position = 0;
     while (position < total) {
         std::size_t first = position;
-        while (first < total && !is_change(first)) {
+        while (first < total && !is_change(script, first)) {
             ++first;
         }
         if (first == total) {
@@ -392,45 +454,9 @@ std::vector<Hunk> make_hunks(std::span<const Edit> script,
         }
         const std::size_t begin =
             first >= position + context ? first - context : position;
-        std::size_t last = first;
-        std::size_t at = first + 1;
-        while (at < total) {
-            if (is_change(at)) {
-                last = at++;
-                continue;
-            }
-            std::size_t run_end = at;
-            while (run_end < total && !is_change(run_end)) {
-                ++run_end;
-            }
-            if (run_end == total || run_end - at > 2 * context) {
-                break;
-            }
-            at = run_end;
-        }
-        const std::size_t end = std::min(total, last + 1 + context);
-        Hunk hunk;
-        hunk.edits.assign(script.begin() + static_cast<std::ptrdiff_t>(begin),
-                          script.begin() + static_cast<std::ptrdiff_t>(end));
-        std::optional<std::size_t> first_old;
-        std::optional<std::size_t> first_new;
-        for (const Edit& edit : hunk.edits) {
-            if (edit.kind != EditKind::ADD) {
-                ++hunk.old_count;
-                first_old = first_old.value_or(edit.old_index);
-            }
-            if (edit.kind != EditKind::REMOVE) {
-                ++hunk.new_count;
-                first_new = first_new.value_or(edit.new_index);
-            }
-        }
-        // A side with no line in the hunk starts at the line before it:
-        // the cursor of the first step, which is the count of lines before.
-        hunk.old_start =
-            first_old ? *first_old + 1 : hunk.edits.front().old_index;
-        hunk.new_start =
-            first_new ? *first_new + 1 : hunk.edits.front().new_index;
-        hunks.push_back(std::move(hunk));
+        const std::size_t end = std::min(
+            total, last_change_of_hunk(script, first, context) + 1 + context);
+        hunks.push_back(hunk_of(script, begin, end));
         position = end;
     }
     return hunks;
