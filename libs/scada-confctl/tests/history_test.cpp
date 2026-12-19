@@ -439,7 +439,10 @@ protected:
                                         .confirm = confirm,
                                         .comment = std::move(comment),
                                         .version = version,
-                                        .limit = limit},
+                                        .limit = limit,
+                                        .old_version = {},
+                                        .new_version = {},
+                                        .files_only = false},
                           context(), out_, err_);
     }
 

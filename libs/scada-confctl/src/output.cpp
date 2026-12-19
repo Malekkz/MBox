@@ -48,6 +48,8 @@ std::string_view command_name(ConfigCommand command) noexcept {
             return "scadactl config rollback";
         case ConfigCommand::HISTORY:
             return "scadactl config history";
+        case ConfigCommand::DIFF:
+            return "scadactl config diff";
     }
     return "scadactl config";
 }
@@ -138,6 +140,8 @@ std::string_view short_name(ConfigCommand command) noexcept {
             return "rollback";
         case ConfigCommand::HISTORY:
             return "history";
+        case ConfigCommand::DIFF:
+            return "diff";
     }
     return "config";
 }

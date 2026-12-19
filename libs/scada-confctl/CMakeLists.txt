@@ -8,9 +8,11 @@ scada_add_library(scada-confctl
     src/commands.cpp
     src/commit.cpp
     src/context.cpp
+    src/diff.cpp
     src/flows.cpp
     src/history.cpp
     src/interrupt.cpp
+    src/line_diff.cpp
     src/locks.cpp
     src/output.cpp
     src/prompt.cpp
@@ -28,4 +30,5 @@ target_compile_definitions(libscada-confctl PRIVATE
 
 if(BUILD_TESTING)
   add_subdirectory(tests)
+  add_subdirectory(fuzz)
 endif()

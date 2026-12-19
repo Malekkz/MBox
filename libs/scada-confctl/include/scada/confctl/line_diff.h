@@ -1,0 +1,97 @@
+#ifndef SCADA_CONFCTL_LINE_DIFF_H
+#define SCADA_CONFCTL_LINE_DIFF_H
+
+// The line differences of `scadactl config diff` (decision D-299): Myers'
+// O(ND) algorithm in linear space, bounded by the number of changed lines,
+// written here so that no outside dependency (and nothing GPL) is needed.
+// It reads staged files, which are outside input: every function here takes
+// any bytes.
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace scada::confctl {
+
+// True if `bytes` may be shown as text on a terminal: valid UTF-8 (no
+// overlong form, no surrogate, nothing above U+10FFFF), and no control
+// character but tab, line feed and carriage return: no NUL, no other C0
+// control, no DEL and no C1 control (U+0080 to U+009F). A staged file
+// passed stage 1 only, so it may hold any bytes in an allowed path.
+[[nodiscard]] bool is_text(std::string_view bytes) noexcept;
+
+// True if `old_text` and `new_text` differ and are equal once every CR LF
+// of both is read as LF: a change of line ends alone.
+[[nodiscard]] bool line_ends_only(std::string_view old_text,
+                                  std::string_view new_text);
+
+// The lines of `text`, each with its line feed if it has one; the last
+// one has none when the text does not end with one. Empty text has no
+// lines.
+[[nodiscard]] std::vector<std::string_view> split_lines(std::string_view text);
+
+enum class EditKind : std::uint8_t {
+    KEEP,    // the line is in both
+    REMOVE,  // the line of the old text is not in the new
+    ADD,     // the line of the new text is not in the old
+};
+
+// One step of an edit script: KEEP names a line of each side, REMOVE one of
+// the old side, ADD one of the new side (0-based).
+struct Edit {
+    EditKind kind = EditKind::KEEP;
+    std::size_t old_index = 0;
+    std::size_t new_index = 0;
+};
+
+// A shortest edit script turning `old_lines` into `new_lines`, in order, or
+// nothing if every script needs more than `max_changes` removed and added
+// lines together. The work is bounded by about
+// (old + new lines) x min(changes, max_changes), and the memory by the
+// lines' count plus 4 x max_changes integers.
+[[nodiscard]] std::optional<std::vector<Edit>> diff_lines(
+    std::span<const std::string_view> old_lines,
+    std::span<const std::string_view> new_lines, std::size_t max_changes);
+
+// The removed and added lines of `script`.
+[[nodiscard]] std::size_t change_count(std::span<const Edit> script) noexcept;
+
+// A group of changes with up to `context` kept lines around them, as a
+// unified diff shows it. The starts are 1-based line numbers; a side with
+// no lines in the hunk starts at the line before it (0 at the top), as in
+// `@@ -0,0 +1,3 @@`.
+struct Hunk {
+    std::size_t old_start = 0;
+    std::size_t old_count = 0;
+    std::size_t new_start = 0;
+    std::size_t new_count = 0;
+    // The hunk's steps of the script, in order.
+    std::vector<Edit> edits;
+};
+
+// The hunks of `script`: changes less than 2 x `context` + 1 kept lines
+// apart share one hunk.
+[[nodiscard]] std::vector<Hunk> make_hunks(std::span<const Edit> script,
+                                           std::size_t context);
+
+// The lines of one hunk as a unified diff writes them: ' ', '-' or '+',
+// then the line without its line feed, each carriage return shown as `^M`
+// so that none reaches the terminal; a line without a line feed at the end
+// of its file is followed by `\ No newline at end of file`.
+[[nodiscard]] std::vector<std::string> hunk_lines(
+    const Hunk& hunk, std::span<const std::string_view> old_lines,
+    std::span<const std::string_view> new_lines);
+
+// The same lines for JSON: the line as it is, without its line feed (a
+// carriage return kept, for the JSON writer to escape).
+[[nodiscard]] std::vector<std::string> hunk_lines_raw(
+    const Hunk& hunk, std::span<const std::string_view> old_lines,
+    std::span<const std::string_view> new_lines);
+
+}  // namespace scada::confctl
+
+#endif  // SCADA_CONFCTL_LINE_DIFF_H

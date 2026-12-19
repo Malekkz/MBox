@@ -29,6 +29,7 @@ const std::string_view USAGE =
     "       scadactl [--json] config rollback [<version>] [--confirm]\n"
     "                [--comment <text>]\n"
     "       scadactl [--json] config history [--limit <n>]\n"
+    "       scadactl [--json] config diff [<old> <new>] [--files]\n"
     "       scadactl --help\n"
     "\n"
     "Reads the shared-memory tag database directly. It only reads: it\n"
@@ -80,6 +81,8 @@ const std::string_view USAGE =
     "                       on the terminal.\n"
     "  --limit <n>          config history only: show at most <n> items,\n"
     "                       the newest, 1 or more.\n"
+    "  --files              config diff only: the files that differ and\n"
+    "                       their counts, without their lines.\n"
     "  --help               Show this text and exit.\n"
     "\n"
     "Marks: in the human-readable form the first column of a tag is '!' for\n"
@@ -222,6 +225,12 @@ bool scan_arguments(std::span<const std::string_view> args, Arguments& result,
                 return false;
             }
             result.confirm = true;
+        } else if (arg == "--files") {
+            if (result.files_only) {
+                detail = "--files is given twice";
+                return false;
+            }
+            result.files_only = true;
         } else if (arg == "--base-dir" || arg == "--tagd-uid" ||
                    arg == "--count" || arg == "--comment" || arg == "--limit") {
             if (index + 1 >= args.size() || args[index + 1].empty()) {
@@ -304,8 +313,8 @@ bool parse_config_command(std::span<const std::string_view> rest,
                           Arguments& result, std::string& detail) {
     if (rest.empty()) {
         detail =
-            "config needs a command: stage, validate, commit, rollback or "
-            "history";
+            "config needs a command: stage, validate, commit, rollback, "
+            "history or diff";
         return false;
     }
     const std::string_view sub = rest.front();
@@ -358,6 +367,29 @@ bool parse_config_command(std::span<const std::string_view> rest,
             return false;
         }
         result.command = Command::CONFIG_HISTORY;
+        return true;
+    }
+    if (sub == "diff") {
+        // No one-argument form (D-299): `diff <v>` would read either way.
+        if (operands.size() != 0 && operands.size() != 2) {
+            detail =
+                "config diff takes no version (staging/ against the active "
+                "one) or two: <old> <new>";
+            return false;
+        }
+        result.command = Command::CONFIG_DIFF;
+        if (operands.empty()) {
+            return true;
+        }
+        result.old_version =
+            parse_unsigned<std::uint64_t>(operands[0], UINT64_MAX);
+        result.new_version =
+            parse_unsigned<std::uint64_t>(operands[1], UINT64_MAX);
+        if (!result.old_version || *result.old_version == 0 ||
+            !result.new_version || *result.new_version == 0) {
+            detail = "config diff needs version numbers of 1 or more";
+            return false;
+        }
         return true;
     }
     detail = "unknown config command ";
@@ -425,11 +457,16 @@ std::optional<Arguments> parse_arguments(std::span<const std::string_view> args,
         detail = "--limit is an option of config history only";
         return std::nullopt;
     }
+    if (result.files_only && result.command != Command::CONFIG_DIFF) {
+        detail = "--files is an option of config diff only";
+        return std::nullopt;
+    }
     const bool config = result.command == Command::CONFIG_STAGE ||
                         result.command == Command::CONFIG_VALIDATE ||
                         result.command == Command::CONFIG_COMMIT ||
                         result.command == Command::CONFIG_ROLLBACK ||
-                        result.command == Command::CONFIG_HISTORY;
+                        result.command == Command::CONFIG_HISTORY ||
+                        result.command == Command::CONFIG_DIFF;
     if (config && (scan.base_dir_given || result.tagd_uid)) {
         detail =
             "--base-dir and --tagd-uid are options of the tag database "
