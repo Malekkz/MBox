@@ -433,6 +433,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CW-608 | #104 (the Modbus check mode at stage 7, from the block plan; D-122) |
 | CW-621 | `src/channel_rules.cpp` |
 | CW-660 | #107 (the `io` `configure`, D-123) |
+| CW-664 | #107 (the `io` `configure`, D-123, D-307) |
 | CF-650 to CF-699 | drivers, through #104 and #102 (protocol refusals of section 13.1) |
 | CF-702 | `src/output_rules.cpp` |
 | CF-703 | `src/output_rules.cpp` |
@@ -503,6 +504,8 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-652 | #104 (the Modbus `configure`, stage 7; D-122) |
 | CF-653 | #104 (the Modbus `configure`, stage 7; D-122) |
 | CF-662 | #107 (the `io` `configure`, D-123) |
+| CF-663 | #107 (the `io` `configure`, D-123, D-308) |
+| CF-665 | #107 (the `io` `configure`, D-123) |
 
 ## The YAML subset parser
 
