@@ -246,8 +246,32 @@ struct RetiredGeneration {
     // not marked FINAL.
     std::vector<std::string> still_attached;
     // True if it could not be removed by twice the timeout: it is no
-    // longer tried and stays until the next boot (section 3.3).
+    // longer tried and stays until the next boot (section 3.3). For a
+    // generation that was kept, twice the timeout counts from the release
+    // of its last lock (D-304).
     bool abandoned = false;
+    // A generation whose header has another layout version that is still
+    // locked RETIRED_GENERATION_TIMEOUT_MS after it was retired: kept, not
+    // removed, until its last `proc` lock is released (#234, D-304).
+    // Reported once per life of scada-tagd, at the timeout; `removed`,
+    // `timed_out` and `still_attached` are then false and empty, and
+    // `holders` names its processes.
+    bool kept = false;
+    // Its header's layout version, for a kept generation and for the
+    // removal of one that was kept.
+    std::uint32_t layout_version = 0;
+    // For a kept generation: the processes holding the lock of their
+    // `proc` region, by the name after `proc.` (outside input), and those
+    // whose lock could not be tried (`lock_unknown`), which count as
+    // holding it (D-45). Never read from its header: no pid.
+    struct Holder {
+        std::string process;
+        bool lock_unknown = false;
+    };
+    std::vector<Holder> holders;
+    // True for the removal of a generation that was kept: its processes
+    // left, and the timeout did not remove it.
+    bool was_kept = false;
     // When it was removed, or abandoned: the queues that still held
     // records, and those whose count is unknown. An empty queue is not
     // listed.
@@ -372,6 +396,9 @@ struct ForeignAttached {
     std::string process;
     // Not found at the previous check: this check is the first to see it.
     bool first_seen = false;
+    // Its lock could not be tried at all, which counts as held (D-45,
+    // D-304): the process may be gone.
+    bool lock_unknown = false;
 };
 
 struct CheckReport {
@@ -409,7 +436,9 @@ struct CheckReport {
     std::uint64_t retain_watch_failures_lost = 0;
     RegionsRefused regions_refused;
     // Every process attached to a generation of another layout version at
-    // this check, by generation and name (D-300).
+    // this check, by generation and name (D-300). A generation that this
+    // check could not look at keeps what the previous check found in it
+    // (D-304). Its size is `sys.proc.tagd.foreign_layout_processes`.
     std::vector<ForeignAttached> foreign_attached;
 };
 

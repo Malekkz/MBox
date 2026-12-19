@@ -130,6 +130,7 @@ tag sys.proc.hist.config_state hist int64
 tag sys.proc.hist.regions_refused hist uint64
 tag sys.proc.tagd.config_id tagd uint64
 tag sys.proc.tagd.config_state tagd int64
+tag sys.proc.tagd.foreign_layout_processes tagd uint64
 tag sys.proc.tagd.regions_refused tagd uint64
 tag v.a control.normal bool
 tag v.b control.pre-5ec5849d bool

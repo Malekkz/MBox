@@ -7,21 +7,28 @@
 
 #include "tagd_fixture.h"
 
+#include "scada/common/fd.h"
+#include "scada/tag/scada_tag.h"
 #include "scada/tagd/tagd.h"
 #include "scada/test/child_process.h"
 #include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -193,6 +200,71 @@ private:
     std::filesystem::path root_;
     std::filesystem::path base_;
 };
+
+// A tag set with the owner `tagd`, its tag `tag`, and the process
+// `reader`, both of the user of the test (D-304).
+void write_foreign_tag_set(const std::filesystem::path& path,
+                           std::string_view tag) {
+    const std::string uid = std::to_string(::geteuid());
+    std::ofstream file(path, std::ios::trunc);
+    file << R"({"format": 1, "heartbeat_check_ms": )" << CHECK_MS
+         << R"(, "processes": [{"name": "tagd", "uid": )" << uid
+         << R"(}, {"name": "reader", "uid": )" << uid
+         << R"(}], "owners": [{"name": "tagd", "process": "tagd", )"
+         << R"("change_ring_capacity": 1024}], "queues": [], )"
+         << R"("tags": [{"name": ")" << tag
+         << R"(", "owner": "tagd", "type": "uint64"}]})" << "\n";
+}
+
+// Makes gen-9 in `base` as a build of layout version 1 left it: the magic
+// of the header of `generation_one`, then version 1, and `proc.io`, whose
+// lock the returned descriptor holds. Invalid, with a failed expectation,
+// if that fails.
+scada::Fd locked_foreign_generation(
+    const std::filesystem::path& base,
+    const std::filesystem::path& generation_one) {
+    constexpr std::size_t MAGIC_BYTES = 8;
+    std::array<char, MAGIC_BYTES> magic{};
+    {
+        std::ifstream header(generation_one / "header", std::ios::binary);
+        header.read(magic.data(), magic.size());
+        EXPECT_TRUE(header.good());
+    }
+    const std::filesystem::path foreign = base / "gen-9";
+    std::filesystem::create_directory(foreign);
+    {
+        const std::array<char, 4> version{1, 0, 0, 0};
+        std::ofstream header(foreign / "header", std::ios::binary);
+        header.write(magic.data(), magic.size());
+        header.write(version.data(), version.size());
+    }
+    const std::filesystem::path proc = foreign / "proc.io";
+    std::ofstream(proc).close();
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    scada::Fd lock(::open(proc.c_str(), O_RDONLY | O_CLOEXEC));
+    EXPECT_TRUE(lock.valid()) << proc;
+    EXPECT_EQ(::flock(lock.get(), LOCK_EX | LOCK_NB), 0) << proc;
+    return lock;
+}
+
+// Waits, at most WAIT_LIMIT, until `handle` reads `wanted` GOOD; each wait
+// between reads is for the next change of `sub`'s owner, at most
+// NEXT_CHANGE_MS.
+bool reads_good(scada_ctx* reader, std::uint32_t handle, scada_sub* sub,
+                std::uint64_t wanted) {
+    constexpr int NEXT_CHANGE_MS = 50;
+    const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
+    while (std::chrono::steady_clock::now() < end) {
+        scada_value value{};
+        if (scada_tag_read(reader, handle, &value) == SCADA_OK &&
+            value.quality == SCADA_QUALITY_GOOD && value.value == wanted) {
+            return true;
+        }
+        scada_change change{};
+        static_cast<void>(scada_sub_next(sub, &change, NEXT_CHANGE_MS));
+    }
+    return false;
+}
 
 TEST(TagdProcess, HelpPrintsTheUsageAndExitsWithSuccess) {
     const std::vector<std::string> command =
@@ -533,6 +605,46 @@ TEST_F(TagdService, ARetainDirectoryWithTheWrongModeIsRefusedWithItsRecord) {
     EXPECT_NE(tagd->child.err().find("8df1e064b8464d59ad5fa42e9a3070e4"),
               std::string::npos)
         << tagd->child.err();
+}
+
+// #234, D-304: `sys.proc.tagd.foreign_layout_processes` counts a process
+// that holds the lock of its `proc` region in a generation whose header
+// has another layout version, and falls back to 0 once the lock goes. The
+// kept generation itself, which needs the timeout of 30 s, is tested in
+// libscada-tag with its clock given.
+TEST_F(TagdService, TheForeignLayoutTagCountsALockedProcess) {
+    constexpr std::string_view TAG = "sys.proc.tagd.foreign_layout_processes";
+    write_foreign_tag_set(tag_set_path(), TAG);
+    std::optional<RunningTagd> tagd = ready_tagd();
+    if (!tagd.has_value()) {
+        return;
+    }
+    std::optional<scada::Fd> lock(
+        locked_foreign_generation(base(), generation_one()));
+    ASSERT_TRUE(lock->valid());
+    scada_attach_opts options{.base_dir = nullptr,
+                              .retain_dir = nullptr,
+                              .tagd_uid = std::int64_t{::geteuid()}};
+    const std::string base_dir = base().string();
+    options.base_dir = base_dir.c_str();
+    scada_ctx* reader = nullptr;
+    ASSERT_EQ(scada_tag_attach_opts("reader", &options, &reader), SCADA_OK);
+    std::uint32_t handle = SCADA_INVALID_HANDLE;
+    EXPECT_EQ(scada_tag_resolve(reader, std::string(TAG).c_str(), &handle),
+              SCADA_OK);
+    scada_sub* sub = nullptr;
+    EXPECT_EQ(scada_sub_open(reader, "tagd", &sub), SCADA_OK);
+    const auto reads = [&](std::uint64_t wanted) {
+        return reads_good(reader, handle, sub, wanted);
+    };
+    EXPECT_TRUE(reads(1));
+    EXPECT_TRUE(logs(*tagd,
+                     "process attached to a generation of another "
+                     "layout version"));
+    lock.reset();
+    EXPECT_TRUE(reads(0));
+    scada_sub_close(sub);
+    scada_tag_detach(reader);
 }
 
 }  // namespace
