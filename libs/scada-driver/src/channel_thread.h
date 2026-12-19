@@ -11,7 +11,9 @@
 // channel. `scada-io`'s runner (107-c1) serves its channels from the scan
 // thread. The calls are those `Driver::Impl` made on `Worker` before this
 // seam, with the same contracts; `Worker` (worker.h) documents how it
-// meets each.
+// meets each. This is the first step of the boundary (D-305): the calls
+// only a protocol driver has (the transport, kept connections, the engine
+// hand-over of a reload) move to a sub-interface with 107-c1.
 
 #include "scada/common/log.h"
 #include "scada/common/status.h"
@@ -49,8 +51,10 @@ public:
     };
 
     ChannelThread() = default;
-    // Asks the thread to stop and joins it only if it has returned: a
-    // thread still running is never waited for without a bound.
+    // Every implementation's destructor asks the thread to stop and joins
+    // it only if it has returned: it never waits without a bound, since
+    // `Driver::Impl` ends the process instead of waiting on a stuck thread
+    // (DI 2.6, 10).
     virtual ~ChannelThread() = default;
     ChannelThread(const ChannelThread&) = delete;
     ChannelThread& operator=(const ChannelThread&) = delete;
@@ -110,7 +114,10 @@ public:
 
     // Moves at every boundary and every wake of a wait (2.6). Any thread.
     [[nodiscard]] virtual std::uint64_t progress() const noexcept = 0;
-    // Any thread.
+    // Any thread. Every implementation stores each phase with release and
+    // reads it with acquire: `Driver::Impl` relies on it to see, once it
+    // reads FAILED, the `failure()` the thread set, and once it reads
+    // WRITTEN, the thread's writes of 9.1.
     [[nodiscard]] virtual Phase phase() const noexcept = 0;
     // True once the thread has returned (FAILED or DONE). Any thread.
     [[nodiscard]] virtual bool returned() const noexcept = 0;

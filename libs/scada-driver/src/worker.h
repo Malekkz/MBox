@@ -123,7 +123,7 @@ public:
     void assign(const CompiledChannel& channel, const FrameProtocol& protocol,
                 std::unique_ptr<Transport> transport,
                 std::vector<DeviceCaps> caps, std::int64_t stall_limit_ns,
-                std::optional<KeptState> kept = std::nullopt) noexcept override;
+                std::optional<KeptState> kept) noexcept override;
 
     // The queue the worker logs into (11.3, D-148); none: it logs nothing.
     // After `assign`, before `prepare`, main thread only.
