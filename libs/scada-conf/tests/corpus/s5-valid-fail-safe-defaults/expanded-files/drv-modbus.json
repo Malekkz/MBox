@@ -3,7 +3,7 @@
 "format_version":"1",
 "writer":"*",
 "process":"drv-modbus",
-"config_id":"997953750a8a2dad59f0b1babcced6595be6bb650b79029820d6d4b8bee727fd",
+"config_id":"e27a656ead95418db5c4fd60b893fc2c6214bba8675c48be63959ebe51134499",
 "config_hash":null,
 "secrets":[],
 "counts":["414","2026","25","194"],

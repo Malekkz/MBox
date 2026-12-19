@@ -60,6 +60,14 @@ set(rejected_cases
   "dropin-empty-after|${unitdir}/scada-drv-modbus.service.d/order.conf|CREATE|After="
   "modbus-swap|${unitdir}/scada-drv-modbus.service|DELETE|^MemorySwapMax=0$"
   # The limits table: the unit and unit-limits.json agree (D-297).
+  # D-305's install gate: nothing named scada-io* among the programs and
+  # units before slice 107-e2 (the systems review of PR 473).
+  "io-program|${SCADA_INSTALL_BINDIR}/scada-io|CREATE|#!/bin/sh"
+  "io-safe-program|${SCADA_INSTALL_BINDIR}/scada-io-safe|CREATE|#!/bin/sh"
+  "io-other-program|${SCADA_INSTALL_BINDIR}/scada-io-sim|CREATE|#!/bin/sh"
+  "io-libexec-program|${SCADA_INSTALL_LIBEXECDIR}/scada-io-safe|CREATE|#!/bin/sh"
+  "io-unit|${unitdir}/scada-io.service|CREATE|[Service]"
+  "io-dropin|${unitdir}/scada-io.service.d/override.conf|CREATE|[Service]"
   "limits-json-missing|usr/share/scada/unit-limits.json|REMOVE|1"
   "limits-json-unlisted|usr/share/scada/unit-limits.json|DELETE|\"scada-drv-modbus\""
   "limits-unit-memlock|${unitdir}/scada-drv-modbus.service|APPEND|LimitMEMLOCK=65536"

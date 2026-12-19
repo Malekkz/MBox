@@ -237,8 +237,13 @@ endfunction()
 # EXPECT_FINDING inverts the fuzz run: the test passes only if the fuzzer
 # stops with a report matching <regex> within the time. It exists for the
 # sample that proves fuzzing works, not for product code.
+#
+# DICTIONARY <file>, a path relative to the calling CMakeLists.txt, gives
+# the fuzz run a libFuzzer dictionary (`-dict=`): words of the input's
+# format that random mutation rarely finds, such as key names.
 function(scada_add_fuzz_target name)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "" "EXPECT_FINDING" "SOURCES;DEPENDS")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "" "EXPECT_FINDING;DICTIONARY"
+    "SOURCES;DEPENDS")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_SOURCES)
     message(FATAL_ERROR "scada_add_fuzz_target(${name}): bad arguments")
   endif()
@@ -246,6 +251,13 @@ function(scada_add_fuzz_target name)
   if(NOT IS_DIRECTORY "${seed_corpus}")
     message(FATAL_ERROR
       "scada_add_fuzz_target(${name}): no seed corpus at ${seed_corpus}")
+  endif()
+  if(arg_DICTIONARY)
+    set(dictionary "${CMAKE_CURRENT_SOURCE_DIR}/${arg_DICTIONARY}")
+    if(NOT EXISTS "${dictionary}")
+      message(FATAL_ERROR
+        "scada_add_fuzz_target(${name}): no dictionary at ${dictionary}")
+    endif()
   endif()
 
   add_executable(${name} ${arg_SOURCES})
@@ -275,9 +287,11 @@ function(scada_add_fuzz_target name)
     "$<TARGET_FILE:${name}>"
     "-max_total_time=${SCADA_FUZZ_SECONDS}"
     "-timeout=10"
-    "-artifact_prefix=${artifacts}/"
-    "${found_corpus}"
-    "${seed_corpus}")
+    "-artifact_prefix=${artifacts}/")
+  if(arg_DICTIONARY)
+    list(APPEND fuzz_command "-dict=${dictionary}")
+  endif()
+  list(APPEND fuzz_command "${found_corpus}" "${seed_corpus}")
 
   if(arg_EXPECT_FINDING)
     # Start from the seed corpus alone each time, so that the result does not

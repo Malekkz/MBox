@@ -1,0 +1,58 @@
+{
+"format":"scada-expanded",
+"format_version":"1",
+"writer":"test",
+"process":"io",
+"config_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+"config_hash":null,
+"secrets":[],
+"counts":["138","480","9","64"],
+"files":["drivers/modbus/c1.yaml"],
+"instances":[],
+"fail_safe":[],
+"authority":[],
+"sources":[],
+"process_settings":{"generation_change_limit":"10s","control_attach_grace":"0s","cpus":[],"io_priority":"80"},
+"root":[
+"mf0:1.1",
+"nP1.1 channels",
+[
+"s2.3",
+[
+"m2.5",
+"nP2.5 protocol",
+"nPv2.15 io",
+"nP3.5 file",
+"nPv3.11 drivers/io/c1.yaml",
+"nP4.5 channel",
+[
+"m4.14",
+"nP4.16 name",
+"nPv4.22 c1",
+"nP4.26 backend",
+"nPv4.35 simulator"
+],
+"nP5.5 devices",
+[
+"s6.7",
+[
+"m6.9",
+"nP6.9 name",
+"nPv6.15 d1",
+"nP7.9 points",
+[
+"s8.11",
+["m8.13","nP8.15 name","nPv8.21 c","nP8.24 address",["m8.33","nP8.35 channel","nPv8.44 c","nP8.47 profile",["m8.56","nP8.58 type","nPv8.64 constant","nP8.74 value","nPv8.81 -2.5"]]],
+["m9.13","nP9.15 name","nPv9.21 r","nP9.24 address",["m9.33","nP9.35 channel","nPv9.44 r","nP9.47 profile",["m9.56","nP9.58 type","nPv9.64 ramp","nP9.70 min","nPv9.75 -1","nP9.79 max","nPv9.84 1","nP9.87 period","nPv9.95 2s"]]],
+["m10.13","nP10.15 name","nPv10.21 s","nP10.24 address",["m10.33","nP10.35 channel","nPv10.44 s","nP10.47 profile",["m10.56","nP10.58 type","nPv10.64 sine","nP10.70 min","nPv10.75 3","nP10.78 max","nPv10.83 10","nP10.87 period","nPv10.95 5s","nP10.99 phase","nPv10.106 1s"]]],
+["m11.13","nP11.15 name","nPv11.21 q","nP11.24 address",["m11.33","nP11.35 channel","nPv11.44 q","nP11.47 profile",["m11.56","nP11.58 type","nPv11.64 square","nP11.72 min","nPv11.77 0","nP11.80 max","nPv11.85 5","nP11.88 period","nPv11.96 2s","nP11.100 duty","nPv11.106 0.25"]]],
+["m12.13","nP12.15 name","nPv12.21 x","nP12.24 address",["m12.33","nP12.35 channel","nPv12.44 x","nP12.47 profile",["m12.56","nP12.58 type","nPv12.64 random","nP12.72 min","nPv12.77 2","nP12.80 max","nPv12.85 9","nP12.88 period","nPv12.96 1s","nP12.100 seed","nPv12.106 7"]]],
+["m13.13","nP13.15 name","nPv13.21 dq","nP13.25 address",["m13.34","nP13.36 line","nPv13.42 1","nP13.45 direction","nPv13.56 input","nP13.63 profile",["m13.72","nP13.74 type","nPv13.80 square","nP13.88 period","nPv13.96 1s"]]],
+["m14.13","nP14.15 name","nPv14.21 dc","nP14.25 address",["m14.34","nP14.36 line","nPv14.42 2","nP14.45 direction","nPv14.56 input","nP14.63 profile",["m14.72","nP14.74 type","nPv14.80 constant","nP14.90 value","nPv14.97 1"]]]
+]
+]
+]
+]
+]
+]
+}

@@ -8881,7 +8881,13 @@ Consequences:
 - A protocol driver and `scada-io` share every behaviour of DI 2 to 12 by construction; 107-c0 is checked by the existing driver suites, unchanged.
 - Until 107-e2, `scada-io` runs only from the build tree, in tests.
 
-Tests: the layout check's absence assertion (107-b onward); both stop orders under the sanitizers (107-c1, 107-c2b, 107-d, 107-f), with the answers at a process stop (107-c2b) and at a generation change (107-d); the existing driver suites for 107-c0.
+Tests: the layout check's absence assertion (107-b onward), widened in 107-b1 (the systems review of PR 473) to anything named `scada-io*` in the program, helper-program and unit directories, a `scada-io.service.d/` drop-in directory included, with a rejected case for each (`install-layout-rejects-io-*`); both stop orders under the sanitizers (107-c1, 107-c2b, 107-d, 107-f), with the answers at a process stop (107-c2b) and at a generation change (107-d); the existing driver suites for 107-c0.
+
+**A condition on 107-e2** (the SCADA review of PR 473, 2026-12-19). In 107-b1, `gpio` and `iio` channels compile as "not run" (DI 11.3), with an INFO line saying why. If `scada-io` were installed (107-e2) before the `gpio` backend (107-g), a site tree with GPIO outputs would start with those lines undriven and only that line to say so. So, until a backend exists, one of these holds, and 107-e2 decides which:
+- a channel on that backend that has outputs is logged at ERROR at every start, and fails the apply as `config_state` 2 if DI 10 allows that without a contract change;
+- or 107-e2 waits for 107-g.
+
+**Notes for 107-g** (the systems review of PR 473; they go into that slice's decision): a second request of a line already requested (EBUSY) is a channel open failure with its record; a label that names more than one chip or line is handled as already planned; a chip or line name longer than the kernel's 31-byte field is a channel open failure with its record, not a validation refusal (a length limit at validation would be a new refusal beyond the contract; it is on #136's list for the next minor version).
 
 ## D-307: The `scada-io` simulator: a shared state made by `scada-io-sim`, and simulated I/O flagged (#107)
 
@@ -8910,6 +8916,8 @@ Consequences:
 
 Tests (107-b): the layout's assertions; each refused open (a link, an owner other than the header's, a file others may write, another size, a bad header, an index beyond the counts); a position in the file corrupted after open and refused at its use; a ring filled past its size with its drop count; a slot torn by a writer killed part way, reported incomplete; the stop step refused while a `scada-io` holds the lock; two processes on one state; the control tool's command parser and the header check as fuzz targets. The scan-to-helper hand-over of a ring is tested with 107-f.
 
+**The profiles' arithmetic** (the C++ review of PR 473, 2026-12-19; configuration schemas erratum 0.26.1). B.3's `min + (max - min) * x` is not finite for ends such as -1.7e308 and 1.7e308, and `std::lerp`, which slice 107-b1 first used, has no formula fixed by the standard (libstdc++ picks one by the ends' signs), so neither gave the same bits everywhere. B.3 now writes the mapping `r(x)` in two forms, `x * max + (1 - x) * min` when `min <= 0 <= max` and `min + x * (max - min)` otherwise, each operation rounded on its own; `libscada-io` computes it so, one operation per statement, and compiles `profile.cpp` with `-ffp-contract=off` (the lead, 2026-12-19; GCC and Clang both take it), so that no multiply and add are fused whatever a compiler's default contraction. `ramp` and `random` give the same bits on every platform; `sine` does not, since `sin` is the C library's. Tests: exact bit patterns, worked out apart from the code, for ends of one sign, of opposite signs and at ±DBL_MAX; a mutant with the single formula fails them.
+
 ## D-308: An output line that no output targets is refused, CF-663 (#107)
 
 Date: 2026-12-19
@@ -8925,3 +8933,5 @@ Why stage 7: CF-663 is in the band CF-650 to CF-699, the codes of a protocol's `
 Consequences: every local output line has a fail-safe entry, so the stop step and the fail-safe table cover every line `scada-io` drives.
 
 Tests (107-b): a tree with such a line refused with CF-663 at its file and line; the same line as the target of an output accepted; an input line without an output accepted.
+
+**CF-666, erratum 0.26.1 (the lead, 2026-12-19, review of PR 473).** B.1 and test 20 required a `gpio` chip named by number (`gpiochipN`) to be refused, but B.5 had no code for it, so slice 107-b1 accepted it. B.5 now has CF-666, given by the `io` `configure` at stage 7 for the same reason as CF-663 above (the band CF-650 to CF-699, D-123), and with the same migration: the check after an upgrade does not give it; `scada-io`'s load, the stop step and the next commit do. It is not CF-641, which is the shared framework's second line (10.6); this rule belongs to the `io` protocol. `gpiochip` alone, or followed by anything but digits, is a label. The two corpus cases with `io.json` pins (`s5-valid-fail-safe-defaults`, `s5-valid-process-settings`) now name their chip `board-gpio`; their pinned `config_id` and counts changed with it. The other corpus trees, unit tests and fuzz seeds that name `gpiochip0` keep it deliberately (the lead, 2026-12-19): stages 1 to 6 do not run the `io` `configure`, so no code applies there, and relabelling the `s6-hash-*` trees would move pinned hashes for no gain. A `/dev/` path is refused too (the systems review of PR 473): it is not a label either, so it is within B.1's text and the erratum. Tests (107-b1): `gpiochip0`, `gpiochip12`, `/dev/gpiochip0` and `/dev/board-gpio` refused with CF-666 and its message; `gpiochip`, `gpiochip0a` and a label accepted; a mutant without the check fails that test.

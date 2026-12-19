@@ -3,10 +3,10 @@
 "format_version":"1",
 "writer":"*",
 "process":"io",
-"config_id":"698bed73f46301e40e320afc0aea765dc5366720a11e6beb0202167ab3bfd43d",
+"config_id":"b1f48c35581707adffa47c3ada5937985eb51595172fcaa28045fa3a764c786c",
 "config_hash":null,
 "secrets":[],
-"counts":["147","725","10","68"],
+"counts":["147","726","10","68"],
 "files":["areas.yaml","drivers/io/local.yaml","templates/io_b.yaml","outputs/ps1.yaml"],
 "instances":[["1","3","13"]],
 "fail_safe":[["ps1.e","safe","safe","0s","hold","5s","3"],["ps1.l","hold","hold","","hold","5s","3"],["ps1.m","hold","hold","","hold","5s","3"],["ps1.n","hold","hold","","hold","5s","3"]],
@@ -32,7 +32,7 @@
 "nP1.25 backend",
 "sPv1.34 gpio",
 "nP1.40 chip",
-"sPv1.46 gpiochip0"
+"sPv1.46 board-gpio"
 ],
 "nP1.1 devices",
 [

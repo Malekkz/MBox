@@ -1,0 +1,441 @@
+// The compile of the `io` keys (configuration schemas contract annex B,
+// 0.26; #107, D-305, D-307, D-308): each key, and each code of B.5 with the
+// tree that gives it and one that does not.
+
+#include "io_fixture.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/raw_value.h"
+#include "scada/io/binding.h"
+#include "scada/io/profile.h"
+
+#include <gtest/gtest.h>
+
+#include <ostream>
+#include <string>
+
+namespace scada::io {
+namespace {
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+using test::compile_io;
+using test::io_tree;
+using test::IoCompiled;
+
+constexpr const char* SIM = "backend: simulator";
+
+// An input `button` on line 3 and an output line `lamp` on line 5, which
+// output `lamp_cmd` targets with `at_start`.
+std::string lamp_tree(const std::string& at_start = "safe",
+                      const std::string& channel = SIM) {
+    return io_tree(
+        channel,
+        "          - { name: button, address: { line: 3, direction: input } }\n"
+        "          - { name: lamp, access: rw, storage: volatile, address: { "
+        "line: 5, direction: output, at_start: " +
+            at_start + " } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n");
+}
+
+const driver::CompiledDevice& device_of(const IoCompiled& compiled) {
+    return compiled.config.channels.at(0).devices.at(0);
+}
+
+TEST(IoDescribe, ASimulatorChannelCompilesItsLinesAndOutput) {
+    const IoCompiled compiled = compile_io(lamp_tree());
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    const driver::CompiledChannel& channel = compiled.config.channels.at(0);
+    const ChannelBinding* binding = channel_binding(channel);
+    ASSERT_NE(binding, nullptr);
+    EXPECT_EQ(binding->backend, Backend::SIMULATOR);
+    EXPECT_EQ(binding->scan, Scan::AUTO);
+    EXPECT_TRUE(channel.not_run.empty());
+    const driver::CompiledDevice& device = device_of(compiled);
+    const PointBinding* button = point_binding(device.points.at(0));
+    const PointBinding* lamp = point_binding(device.points.at(1));
+    ASSERT_NE(button, nullptr);
+    ASSERT_NE(lamp, nullptr);
+    EXPECT_EQ(button->line_offset, 3U);
+    EXPECT_EQ(button->direction, Direction::INPUT);
+    EXPECT_EQ(lamp->line_offset, 5U);
+    EXPECT_EQ(lamp->direction, Direction::OUTPUT);
+    EXPECT_EQ(device.points.at(0).rules.raw_kind, driver::RawKind::BOOL);
+    EXPECT_EQ(device.points.at(0).rules.raw_width, 1U);
+    const driver::CompiledOutput& output = device.outputs.at(0);
+    EXPECT_EQ(output.fail_safe.at_start, driver::AtStart::SAFE);
+    EXPECT_EQ(output.value.size, 0U);  // a single: on and off
+    EXPECT_EQ(output.on.steps[0].pattern, 1U);
+    EXPECT_EQ(output.off.steps[0].pattern, 0U);
+}
+
+void expect_on_only(const driver::CompiledOutput& output) {
+    SCOPED_TRACE(output.name);
+    EXPECT_EQ(output.on.size, 1U);
+    EXPECT_EQ(output.off.size, 0U);
+    EXPECT_TRUE(output.on_only);
+}
+
+// The lists each kind needs (DI 8.3): a pulse and a trigger are on-only,
+// a setpoint writes its value.
+TEST(IoDescribe, EachKindGetsTheListsItNeeds) {
+    const IoCompiled compiled = compile_io(test::io_tree(
+        SIM,
+        "          - { name: p, access: rw, storage: volatile, address: { "
+        "line: 1, direction: output, at_start: hold } }\n"
+        "          - { name: t, access: rw, storage: volatile, address: { "
+        "line: 2, direction: output, at_start: hold } }\n"
+        "          - { name: s, access: rw, storage: volatile, address: { "
+        "line: 3, direction: output, at_start: hold } }\n",
+        "  - { name: p_cmd, area: a, safe_state: hold, kind: pulse, "
+        "target: d1.p, no_feedback: true }\n"
+        "  - { name: t_cmd, area: a, safe_state: hold, kind: trigger, "
+        "target: d1.t, no_feedback: true }\n"
+        "  - { name: s_cmd, area: a, safe_state: hold, kind: setpoint, "
+        "target: d1.s, no_feedback: true }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    const driver::CompiledDevice& device = device_of(compiled);
+    expect_on_only(device.outputs.at(0));
+    expect_on_only(device.outputs.at(1));
+    const driver::CompiledOutput& setpoint = device.outputs.at(2);
+    EXPECT_EQ(setpoint.value.size, 1U);
+    EXPECT_EQ(setpoint.value.steps[0].carries,
+              driver::WriteStep::Carries::VALUE);
+    EXPECT_EQ(setpoint.on.size, 0U);
+}
+
+TEST(IoDescribe, AtStartHoldIsCompiledAndNoneIsRefusedByTheFramework) {
+    const IoCompiled hold = compile_io(lamp_tree("hold"));
+    ASSERT_TRUE(hold.status.ok()) << hold.errors;
+    EXPECT_EQ(device_of(hold).outputs.at(0).fail_safe.at_start,
+              driver::AtStart::HOLD);
+    const IoCompiled none = compile_io(io_tree(
+        SIM,
+        "          - { name: lamp, access: rw, storage: volatile, address: { "
+        "line: 5, direction: output } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"));
+    EXPECT_FALSE(none.status.ok());
+    EXPECT_NE(none.errors.find("CF-642"), std::string::npos) << none.errors;
+}
+
+// CW-664 (B.1, B.5): every simulator channel, naming outputs too.
+TEST(IoDescribe, ASimulatorChannelGivesCw664) {
+    const IoCompiled compiled = compile_io(lamp_tree());
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    EXPECT_NE(compiled.warnings.find("CW-664"), std::string::npos);
+    EXPECT_NE(compiled.warnings.find(
+                  "channel c1: simulated: inputs are not read from and "
+                  "outputs are not written to hardware"),
+              std::string::npos)
+        << compiled.warnings;
+}
+
+// CW-660 (B.1): `scan: every_cycle` given explicitly; `auto` and `helper`
+// give nothing.
+TEST(IoDescribe, AnExplicitEveryCycleGivesCw660) {
+    const IoCompiled every =
+        compile_io(lamp_tree("safe", "backend: simulator, scan: every_cycle"));
+    ASSERT_TRUE(every.status.ok()) << every.errors;
+    EXPECT_NE(every.warnings.find("CW-660"), std::string::npos);
+    EXPECT_EQ(channel_binding(every.config.channels.at(0))->scan,
+              Scan::EVERY_CYCLE);
+    for (const char* scan : {"auto", "helper"}) {
+        const IoCompiled other = compile_io(lamp_tree(
+            "safe", std::string("backend: simulator, scan: ") + scan));
+        ASSERT_TRUE(other.status.ok()) << other.errors;
+        EXPECT_EQ(other.warnings.find("CW-660"), std::string::npos) << scan;
+    }
+}
+
+// A chip named by number or by a /dev/ path can name another chip after a
+// reboot (B.1, 0.26.1): CF-666. A label that only starts like one is a label.
+TEST(IoDescribe, AChipNamedByNumberOrPathGivesCf666) {
+    for (const std::string chip :
+         {"gpiochip0", "gpiochip12", "/dev/gpiochip0", "/dev/board-gpio"}) {
+        SCOPED_TRACE(chip);
+        const IoCompiled compiled =
+            compile_io(lamp_tree("safe", "backend: gpio, chip: " + chip));
+        EXPECT_FALSE(compiled.status.ok());
+        EXPECT_NE(compiled.errors.find("CF-666"), std::string::npos);
+        EXPECT_NE(compiled.errors.find("channel c1: chip " + chip +
+                                       ": name the chip by its label, not "
+                                       "by number or path"),
+                  std::string::npos)
+            << compiled.errors;
+    }
+}
+
+TEST(IoDescribe, AChipLabelThatLooksLikeANumberIsALabel) {
+    for (const std::string chip : {"gpiochip", "gpiochip0a", "board-gpio"}) {
+        SCOPED_TRACE(chip);
+        const IoCompiled compiled =
+            compile_io(lamp_tree("safe", "backend: gpio, chip: " + chip));
+        EXPECT_TRUE(compiled.status.ok()) << compiled.errors;
+    }
+}
+
+// CF-662 (B.2): two points on one line of a channel.
+TEST(IoDescribe, TwoPointsOnOneLineGiveCf662) {
+    const IoCompiled compiled = compile_io(io_tree(
+        SIM,
+        "          - { name: a, address: { line: 3, direction: input } }\n"
+        "          - { name: b, address: { line: 3, direction: input } }\n"));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_NE(compiled.errors.find("CF-662"), std::string::npos);
+    EXPECT_NE(compiled.errors.find("points a and b use line 3"),
+              std::string::npos)
+        << compiled.errors;
+    // A name and an offset are not compared: the chip's names are known
+    // only at run time.
+    const IoCompiled apart = compile_io(io_tree(
+        SIM,
+        "          - { name: a, address: { line: 3, direction: input } }\n"
+        "          - { name: b, address: { line: x3, direction: input } }\n"));
+    EXPECT_TRUE(apart.status.ok()) << apart.errors;
+}
+
+// CF-663 (B.2; D-308): an output line that no output targets; an input
+// line without an output is accepted.
+TEST(IoDescribe, AnOutputLineNoOutputTargetsGivesCf663) {
+    const IoCompiled compiled = compile_io(io_tree(
+        SIM,
+        "          - { name: spare, access: rw, storage: volatile, address: { "
+        "line: 7, direction: output, at_start: hold } }\n"));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_NE(compiled.errors.find("CF-663"), std::string::npos);
+    EXPECT_NE(compiled.errors.find(
+                  "point spare: line 7 is an output line that no output "
+                  "targets"),
+              std::string::npos)
+        << compiled.errors;
+    const IoCompiled input = compile_io(
+        io_tree(SIM,
+                "          - { name: spare, address: { line: 7, direction: "
+                "input } }\n"));
+    EXPECT_TRUE(input.status.ok()) << input.errors;
+}
+
+// A gpio or iio channel is compiled and not run until its backend is
+// built (DI 11.3).
+TEST(IoDescribe, GpioAndIioChannelsAreCompiledAndNotRun) {
+    const IoCompiled gpio =
+        compile_io(lamp_tree("safe", "backend: gpio, chip: board-gpio"));
+    ASSERT_TRUE(gpio.status.ok()) << gpio.errors;
+    EXPECT_EQ(channel_binding(gpio.config.channels.at(0))->chip, "board-gpio");
+    EXPECT_NE(gpio.config.channels.at(0).not_run.find("gpio backend"),
+              std::string::npos);
+    EXPECT_EQ(gpio.warnings.find("CW-664"), std::string::npos);
+    const IoCompiled iio = compile_io(io_tree(
+        "backend: iio, device: adc0",
+        "          - { name: v, address: { channel: in_voltage0 } }\n"));
+    ASSERT_TRUE(iio.status.ok()) << iio.errors;
+    const PointBinding* voltage = point_binding(device_of(iio).points.at(0));
+    ASSERT_NE(voltage, nullptr);
+    EXPECT_FALSE(voltage->digital);
+    EXPECT_EQ(voltage->analog_channel, "in_voltage0");
+    EXPECT_EQ(device_of(iio).points.at(0).rules.raw_kind,
+              driver::RawKind::FLOAT);
+}
+
+struct Refused {
+    const char* name;
+    const char* channel;
+    const char* points;
+    const char* code;
+};
+
+// gtest's printer for a case (found by its name), so that a failure names
+// the case and its code instead of the struct's bytes.
+// NOLINTNEXTLINE(readability-identifier-naming)
+void PrintTo(const Refused& each, std::ostream* out) {
+    *out << each.name << " (" << each.code << ")";
+}
+
+class IoDescribeRefuses : public ::testing::TestWithParam<Refused> {};
+
+TEST_P(IoDescribeRefuses, WithItsCode) {
+    const Refused& each = GetParam();
+    const IoCompiled compiled = compile_io(io_tree(each.channel, each.points));
+    EXPECT_FALSE(compiled.status.ok()) << each.name;
+    EXPECT_NE(compiled.errors.find(each.code), std::string::npos)
+        << each.name << "\n"
+        << compiled.errors;
+}
+
+std::string name_of(const ::testing::TestParamInfo<Refused>& each) {
+    return each.param.name;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Keys, IoDescribeRefuses,
+    ::testing::Values(
+        Refused{"gpio_without_chip", "backend: gpio",
+                "          - { name: a, address: { line: 1, direction: "
+                "input } }\n",
+                "CF-642"},
+        Refused{"chip_on_a_simulator", "backend: simulator, chip: x",
+                "          - { name: a, address: { line: 1, direction: "
+                "input } }\n",
+                "CF-641"},
+        Refused{"iio_without_device", "backend: iio",
+                "          - { name: a, address: { channel: in0 } }\n",
+                "CF-642"},
+        Refused{"line_beyond_1023", SIM,
+                "          - { name: a, address: { line: 1024, direction: "
+                "input } }\n",
+                "CF-641"},
+        Refused{"no_direction_on_a_line", SIM,
+                "          - { name: a, address: { line: 1 } }\n", "CF-642"},
+        Refused{"channel_on_gpio", "backend: gpio, chip: x",
+                "          - { name: a, address: { channel: in0 } }\n",
+                "CF-641"},
+        Refused{"line_on_iio", "backend: iio, device: adc0",
+                "          - { name: a, address: { line: 1, direction: "
+                "input } }\n",
+                "CF-641"},
+        Refused{"line_and_channel", SIM,
+                "          - { name: a, address: { line: 1, channel: in0, "
+                "direction: input } }\n",
+                "CF-641"},
+        Refused{"debounce_over_1s", SIM,
+                "          - { name: a, address: { line: 1, direction: "
+                "input, debounce: 2s } }\n",
+                "CF-641"},
+        Refused{"filter_on_a_line", SIM,
+                "          - { name: a, address: { line: 1, direction: "
+                "input, filter: 1s } }\n",
+                "CF-641"},
+        Refused{"at_start_on_an_input", SIM,
+                "          - { name: a, address: { line: 1, direction: "
+                "input, at_start: hold } }\n",
+                "CF-641"},
+        Refused{"analog_output", SIM,
+                "          - { name: a, address: { channel: in0, direction: "
+                "output } }\n",
+                "CF-641"}),
+    name_of);
+
+// CF-665 (B.3): each rule of a profile.
+INSTANTIATE_TEST_SUITE_P(
+    Profiles, IoDescribeRefuses,
+    ::testing::Values(
+        Refused{"profile_without_type", SIM,
+                "          - { name: a, address: { channel: in0, profile: { "
+                "max: 1, period: 1s } } }\n",
+                "CF-665"},
+        Refused{"profile_of_unknown_type", SIM,
+                "          - { name: a, address: { channel: in0, profile: { "
+                "type: zigzag } } }\n",
+                "CF-665"},
+        Refused{"key_the_type_does_not_take", SIM,
+                "          - { name: a, address: { channel: in0, profile: { "
+                "type: constant, period: 1s } } }\n",
+                "CF-665"},
+        Refused{"ramp_without_max", SIM,
+                "          - { name: a, address: { channel: in0, profile: { "
+                "type: ramp, period: 1s } } }\n",
+                "CF-665"},
+        Refused{"ramp_without_period", SIM,
+                "          - { name: a, address: { channel: in0, profile: { "
+                "type: ramp, max: 1 } } }\n",
+                "CF-665"},
+        Refused{"min_not_below_max", SIM,
+                "          - { name: a, address: { channel: in0, profile: { "
+                "type: sine, min: 2, max: 2, period: 1s } } }\n",
+                "CF-665"},
+        Refused{"max_infinite", SIM,
+                "          - { name: a, address: { channel: in0, profile: { "
+                "type: ramp, max: .inf, period: 1s } } }\n",
+                "CF-665"},
+        Refused{"value_not_a_number", SIM,
+                "          - { name: a, address: { channel: in0, profile: { "
+                "type: constant, value: .nan } } }\n",
+                "CF-665"},
+        Refused{"period_below_10ms", SIM,
+                "          - { name: a, address: { channel: in0, profile: { "
+                "type: ramp, max: 1, period: 5ms } } }\n",
+                "CF-665"},
+        Refused{"phase_beyond_the_period", SIM,
+                "          - { name: a, address: { channel: in0, profile: { "
+                "type: sine, max: 1, period: 1s, phase: 2s } } }\n",
+                "CF-665"},
+        Refused{"duty_of_1", SIM,
+                "          - { name: a, address: { channel: in0, profile: { "
+                "type: square, period: 1s, duty: 1 } } }\n",
+                "CF-665"},
+        Refused{"seed_beyond_32_bits", SIM,
+                "          - { name: a, address: { channel: in0, profile: { "
+                "type: random, max: 1, period: 1s, seed: 4294967296 } } }\n",
+                "CF-665"},
+        Refused{"digital_constant_of_2", SIM,
+                "          - { name: a, address: { line: 1, direction: input, "
+                "profile: { type: constant, value: 2 } } }\n",
+                "CF-665"},
+        Refused{"digital_ramp", SIM,
+                "          - { name: a, address: { line: 1, direction: input, "
+                "profile: { type: ramp, max: 1, period: 1s } } }\n",
+                "CF-665"},
+        Refused{"digital_square_of_0_to_2", SIM,
+                "          - { name: a, address: { line: 1, direction: input, "
+                "profile: { type: square, max: 2, period: 1s } } }\n",
+                "CF-665"},
+        Refused{"profile_on_gpio", "backend: gpio, chip: x",
+                "          - { name: a, address: { line: 1, direction: input, "
+                "profile: { type: constant } } }\n",
+                "CF-665"}),
+    name_of);
+
+TEST(IoDescribe, AProfileOnAnOutputGivesCf665) {
+    const IoCompiled compiled = compile_io(io_tree(
+        SIM,
+        "          - { name: lamp, access: rw, storage: volatile, address: { "
+        "line: 5, direction: output, at_start: safe, profile: { type: "
+        "constant } } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_NE(compiled.errors.find("CF-665"), std::string::npos)
+        << compiled.errors;
+}
+
+// Every profile B.3 allows is accepted, its keys compiled.
+TEST(IoDescribe, EveryProfileB3AllowsIsCompiled) {
+    const IoCompiled compiled = compile_io(io_tree(
+        SIM,
+        "          - { name: c, address: { channel: c, profile: { type: "
+        "constant, value: -2.5 } } }\n"
+        "          - { name: r, address: { channel: r, profile: { type: ramp, "
+        "min: -1, max: 1, period: 10ms } } }\n"
+        "          - { name: s, address: { channel: s, profile: { type: sine, "
+        "max: 10, period: 1h, phase: 1h } } }\n"
+        "          - { name: q, address: { channel: q, profile: { type: "
+        "square, min: 0, max: 5, period: 2s, duty: 0.25 } } }\n"
+        "          - { name: x, address: { channel: x, profile: { type: "
+        "random, max: 1, period: 1s, seed: 4294967295 } } }\n"
+        "          - { name: d, address: { line: 1, direction: input, "
+        "profile: { type: square, period: 1s } } }\n"
+        "          - { name: e, address: { line: 2, direction: input, "
+        "profile: { type: constant, value: 1 } } }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    const driver::CompiledDevice& device = device_of(compiled);
+    const Profile& constant = point_binding(device.points.at(0))->profile;
+    EXPECT_EQ(constant.type, ProfileType::CONSTANT);
+    EXPECT_EQ(constant.value, -2.5);
+    const Profile& sine = point_binding(device.points.at(2))->profile;
+    EXPECT_EQ(sine.type, ProfileType::SINE);
+    EXPECT_EQ(sine.period_ns, 3'600'000'000'000);
+    EXPECT_EQ(sine.phase_ns, 3'600'000'000'000);
+    const Profile& square = point_binding(device.points.at(3))->profile;
+    EXPECT_EQ(square.duty, 0.25);
+    EXPECT_EQ(square.max, 5);
+    EXPECT_EQ(point_binding(device.points.at(4))->profile.seed, 4294967295U);
+    const Profile& digital = point_binding(device.points.at(5))->profile;
+    EXPECT_EQ(digital.min, 0);
+    EXPECT_EQ(digital.max, 1);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::io

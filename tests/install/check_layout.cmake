@@ -370,6 +370,20 @@ foreach(user IN ITEMS scada-tagd scada-control scada-cmd scada-alarm
   endif()
 endforeach()
 
+# scada-io is not installed before its unit and install slice (#107, slice
+# 107-e2; D-305's install gate): libscada-io is in the build, its programs
+# and unit are not, so no process can run an output line yet. Nothing named
+# `scada-io*` in the program and unit directories, files or directories,
+# which covers `scada-io`, `scada-io-safe`, `scada-io.service` and a
+# `scada-io.service.d/` drop-in directory.
+foreach(dir IN ITEMS "${BINDIR}" "${LIBEXECDIR}" "${UNITDIR}")
+  file(GLOB found LIST_DIRECTORIES true RELATIVE "${STAGE}"
+    "${STAGE}/${dir}/scada-io*")
+  foreach(path IN LISTS found)
+    message(SEND_ERROR "${path} is installed before slice 107-e2 (D-305)")
+  endforeach()
+endforeach()
+
 # scada-tagd's unit passes the version store, never a tag-set path
 # (configuration schemas 13.5, D-227).
 if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service")
