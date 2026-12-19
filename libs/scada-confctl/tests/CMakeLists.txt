@@ -9,7 +9,15 @@ scada_add_test(scada-confctl-unit-test
     history_test.cpp
     line_diff_test.cpp
     stage_test.cpp
-  DEPENDS scada::confctl scada::test-support)
+  DEPENDS scada::confctl scada::test-support
+  # The bounds of `config diff` hash and diff several MiB: under tsan each
+  # takes 4 to 18 s, about 40 s together, so each is a test of its own
+  # within the unit limit (D-299).
+  GATES
+    DiffCommand.AFileOfOneMebibyteIsShownWithLines
+    DiffCommand.AFileOneByteOverOneMebibyteIsTooLarge
+    DiffCommand.DifferenceTextOfFourMebibytesIsShown
+    DiffCommand.OneByteMoreAndTheLastFileIsListedWithoutLines)
 # commit_fixture.h: the file operations that stop as a power cut would.
 # The time of `config diff` at its work budget, with release flags (D-299).
 scada_add_test(scada-confctl-diff-perf-test KIND perf
