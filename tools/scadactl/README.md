@@ -141,7 +141,9 @@ differences`. With no active version every staged file is `added`.
 - A file holding invalid UTF-8, a NUL or another control character but
   tab, LF and CR is shown as `not text`, with its sizes and SHA-256: no
   raw control byte of a staged file reaches the terminal. A CR is shown as
-  `^M`.
+  `^M`, and an invisible or reordering character (a bidirectional
+  override, a zero-width space, ...) as its escape, `\u202E`, as the
+  diagnostics show it (D-110); JSON writes it as a `\u` escape.
 - A change of CRLF against LF alone reads `line ends only (CRLF/LF)`.
 - Lines are shown only for files of at most 1 MiB on both sides, with at
   most 2,000 changed lines, and until the differences shown reach 4 MiB in

@@ -8559,7 +8559,7 @@ Tests: the action's scripts were run locally against fake installations. Each of
 
 Date: 2026-12-19
 Phase / issue: 2, #278; configuration schemas 13.2 (O-11), 1.3, 12.8; decisions D-208, D-225
-Status: accepted (the proposal on #278, the lead's approval of its unmarked points, and the owner's rulings Q16 to Q19 of 2026-12-19)
+Status: accepted (the proposal on #278, the lead's approval of its unmarked points, the owner's rulings Q16 to Q19 of 2026-12-19, and the committee's decision on PR 470 to escape invisible characters)
 
 Context: section 13.2 lists a diff of the configuration among root's commands and says nothing of its form. Each choice below was open; the owner ruled on the command line, what is compared, the exit codes and the numbers of the bounds, and the lead approved the rest of the proposal as written.
 
@@ -8578,10 +8578,10 @@ Reason: the raw tree is the operator's own text, and the only one both sides alw
 
 Consequences:
 - `ConfigCommand::DIFF` and three fields of `ConfigRequest` (`old_version`, `new_version`, `files_only`); `scadactl` parses `config diff` and `--files`.
-- Bidirectional and other invisible characters are shown as they are: the rule covers control characters only, as approved.
+- **Invisible and reordering characters are escaped** (the committee's decision on PR 470, 2026-12-19, matching D-110): a code point `conf::needs_escape` names (the bidirectional marks, embeddings, overrides and isolates, the zero-width characters, U+2060, the byte order mark, the soft hyphen, the tag characters) is written in the text output as diagnostics write it (`\u202E`) and in JSON as a `\u` escape, so no terminal or viewer renders it. Such a file stays text.
 - An `--expanded` comparison of two versions would be an issue of its own.
 
-Tests: `line_diff_test.cpp` (the text rule, line ends, the property test of 3,000 random cases, the bound of 2,000 lines, hunks and their starts); `diff_test.cpp` against a real store under its lock (golden text and JSON; identical trees; two versions either way and one against itself; no active version; not text with NUL, ESC and invalid UTF-8, and no control byte in the output; `^M` and line ends; `--files`; byte order; each bound at N and N+1; refusals that read no tree and leave the store as it was; a lock held by another process, named; a damaged stored tree; the output written after the lock is released); the C-1 tests of `commands_test.cpp` and `root_test.cpp`; `scadactl`'s argument tests; the fuzz target `config_diff_fuzz`.
+Tests: `line_diff_test.cpp` (the text rule, line ends, the property test of 3,000 random cases, the bound of 2,000 lines, hunks and their starts); `diff_test.cpp` against a real store under its lock (golden text and JSON; a right-to-left override and a zero-width space escaped in both, with a mutant without the escape failing; identical trees; two versions either way and one against itself; no active version; not text with NUL, ESC and invalid UTF-8, and no control byte in the output; `^M` and line ends; `--files`; byte order; each bound at N and N+1; refusals that read no tree and leave the store as it was; a lock held by another process, named; a damaged stored tree; the output written after the lock is released); the C-1 tests of `commands_test.cpp` and `root_test.cpp`; `scadactl`'s argument tests; the fuzz target `config_diff_fuzz`.
 
 ## D-300: A process left on a generation of another layout version is reported, and the upgrade step written out (#234)
 

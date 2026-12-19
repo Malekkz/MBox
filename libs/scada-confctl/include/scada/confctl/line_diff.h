@@ -17,6 +17,18 @@
 
 namespace scada::confctl {
 
+// A code point decoded from UTF-8 and the bytes it took.
+struct Decoded {
+    std::uint32_t code_point = 0;
+    std::size_t length = 0;
+};
+
+// The code point whose UTF-8 form starts at `bytes[start]`, or nothing if
+// none does there: an overlong form, a surrogate, a value above U+10FFFF,
+// a sequence cut short, or a byte that cannot start one.
+[[nodiscard]] std::optional<Decoded> decode_utf8(std::string_view bytes,
+                                                 std::size_t start) noexcept;
+
 // True if `bytes` may be shown as text on a terminal: valid UTF-8 (no
 // overlong form, no surrogate, nothing above U+10FFFF), and no control
 // character but tab, line feed and carriage return: no NUL, no other C0
@@ -80,14 +92,17 @@ struct Hunk {
 
 // The lines of one hunk as a unified diff writes them: ' ', '-' or '+',
 // then the line without its line feed, each carriage return shown as `^M`
-// so that none reaches the terminal; a line without a line feed at the end
+// so that none reaches the terminal, and each invisible or reordering
+// character escaped as diagnostics escape it (`conf::needs_escape`,
+// D-110), `\u202E` for example; a line without a line feed at the end
 // of its file is followed by `\ No newline at end of file`.
 [[nodiscard]] std::vector<std::string> hunk_lines(
     const Hunk& hunk, std::span<const std::string_view> old_lines,
     std::span<const std::string_view> new_lines);
 
 // The same lines for JSON: the line as it is, without its line feed (a
-// carriage return kept, for the JSON writer to escape).
+// carriage return and the characters D-110 escapes kept, for the JSON
+// writer to escape).
 [[nodiscard]] std::vector<std::string> hunk_lines_raw(
     const Hunk& hunk, std::span<const std::string_view> old_lines,
     std::span<const std::string_view> new_lines);

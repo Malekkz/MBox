@@ -257,5 +257,33 @@ TEST(Hunks, NoNewlineAtTheEndAndCarriageReturnsShown) {
                                         "\\ No newline at end of file", "+c"}));
 }
 
+// A right-to-left override (U+202E) and a zero-width space (U+200B) are
+// escaped as diagnostics escape them (D-110); the raw lines keep them for
+// the JSON writer, and a file holding them stays text.
+TEST(Hunks, InvisibleAndReorderingCharactersAreEscaped) {
+    const std::string override_line =
+        "id: \xE2\x80\xAE"
+        "evil\n";
+    const std::string zero_width =
+        "name: a\xE2\x80\x8B"
+        "b\n";
+    const Lines old_lines = split_lines("id: x\nname: ab\n");
+    const std::string new_text = override_line + zero_width;
+    const Lines new_lines = split_lines(new_text);
+    EXPECT_TRUE(is_text(new_text));
+    const std::vector<Hunk> hunks = hunks_of(old_lines, new_lines);
+    ASSERT_EQ(hunks.size(), 1U);
+    EXPECT_EQ(
+        hunk_lines(hunks[0], old_lines, new_lines),
+        (std::vector<std::string>{"-id: x", "-name: ab", "+id: \\u202Eevil",
+                                  "+name: a\\u200Bb"}));
+    EXPECT_EQ(hunk_lines_raw(hunks[0], old_lines, new_lines),
+              (std::vector<std::string>{"-id: x", "-name: ab",
+                                        "+id: \xE2\x80\xAE"
+                                        "evil",
+                                        "+name: a\xE2\x80\x8B"
+                                        "b"}));
+}
+
 }  // namespace
 }  // namespace scada::confctl

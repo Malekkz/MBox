@@ -5,8 +5,9 @@
 // into the new, in order, and is no longer than the bound; on small inputs
 // it is a shortest one, against a longest common subsequence computed
 // here; and the hunks of two texts shown on a terminal hold no carriage
-// return and no control character but tab.
+// return, no control character but tab, and no character D-110 escapes.
 
+#include "scada/conf/diagnostic.h"
 #include "scada/confctl/line_diff.h"
 
 #include <algorithm>
@@ -69,6 +70,26 @@ void check_script(std::span<const Edit> script,
     check(old_at == old_lines.size() && new_at == new_lines.size());
 }
 
+// A line as the text output shows it: no CR, no LF, no control character
+// but tab, and no character that D-110 escapes.
+void check_shown(std::string_view line) {
+    constexpr unsigned char SPACE = 0x20;
+    constexpr std::uint32_t FIRST_NON_ASCII = 0x80;
+    std::size_t position = 0;
+    while (position < line.size()) {
+        const auto value = static_cast<unsigned char>(line[position]);
+        check(value >= SPACE || line[position] == '\t');
+        const std::optional<scada::confctl::Decoded> decoded =
+            scada::confctl::decode_utf8(line, position);
+        check(decoded.has_value());
+        const scada::confctl::Decoded found =
+            decoded.value_or(scada::confctl::Decoded{});
+        check(found.code_point < FIRST_NON_ASCII ||
+              !scada::conf::needs_escape(found.code_point));
+        position += std::max<std::size_t>(found.length, 1);
+    }
+}
+
 }  // namespace
 
 // NOLINTNEXTLINE(readability-identifier-naming): the name is set by libFuzzer
@@ -123,12 +144,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
         }
         for (const std::string& line :
              scada::confctl::hunk_lines(hunk, old_lines, new_lines)) {
-            for (const char chr : line) {
-                const auto value = static_cast<unsigned char>(chr);
-                constexpr unsigned char SPACE = 0x20;
-                check(chr != '\r' && chr != '\n' &&
-                      (value >= SPACE || chr == '\t'));
-            }
+            check_shown(line);
         }
     }
     check(changed_in_hunks == changes);

@@ -457,6 +457,35 @@ TEST_F(DiffCommand, CarriageReturnsAndLineEnds) {
     EXPECT_NE(out().find(R"("+y\u000dq")"), std::string::npos) << out();
 }
 
+// A right-to-left override and a zero-width space in a staged file are
+// escaped in the text output as diagnostics escape them (D-110), and
+// written as `\u` escapes in JSON: no viewer renders them (D-299).
+TEST_F(DiffCommand, InvisibleAndReorderingCharactersAreEscaped) {
+    const Files old_files = {{"system.yaml", "unit: { id: one }\n"},
+                             {"tags/a.yaml", "id: x\nname: ab\n"}};
+    commit(old_files);
+    Files staged = old_files;
+    staged["tags/a.yaml"] =
+        "id: \xE2\x80\xAE"
+        "evil\nname: a\xE2\x80\x8B"
+        "b\n";
+    stage(staged);
+    ASSERT_EQ(run(), EXIT_OK) << err();
+    EXPECT_TRUE(
+        out().ends_with("@@ -1,2 +1,2 @@\n"
+                        "-id: x\n"
+                        "-name: ab\n"
+                        "+id: \\u202Eevil\n"
+                        "+name: a\\u200Bb\n"))
+        << out();
+    ASSERT_EQ(run(true), EXIT_OK) << err();
+    EXPECT_NE(out().find(R"("lines":["-id: x","-name: ab",)"
+                         R"("+id: \u202eevil","+name: a\u200bb"]}]})"),
+              std::string::npos)
+        << out();
+    EXPECT_EQ(out().find("\xE2\x80"), std::string::npos) << out();
+}
+
 // --files: the names and counts only.
 TEST_F(DiffCommand, FilesOnly) {
     commit(old_tree());

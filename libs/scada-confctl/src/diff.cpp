@@ -625,6 +625,65 @@ std::string_view omitted_word(LinesOmitted omitted) noexcept {
     return {};
 }
 
+// `code_unit` as `\uxxxx`, in lower-case digits as `append_json_string`
+// writes a control character.
+void append_unicode_escape(std::string& out, std::uint32_t code_unit) {
+    constexpr std::string_view HEX = "0123456789abcdef";
+    constexpr unsigned NIBBLE = 4;
+    constexpr std::uint32_t LOW = 0xF;
+    constexpr unsigned DIGITS = 4;
+    out += "\\u";
+    for (unsigned digit = DIGITS; digit > 0; --digit) {
+        out.push_back(HEX.at((code_unit >> ((digit - 1) * NIBBLE)) & LOW));
+    }
+}
+
+// `line` as a JSON string in which each character D-110 escapes is written
+// as a `\u` escape (a surrogate pair above U+FFFF), so that no viewer of
+// the document renders it (D-299).
+void append_json_line(std::string& out, std::string_view line) {
+    constexpr unsigned char FIRST_NON_ASCII = 0x80;
+    constexpr std::uint32_t FIRST_SUPPLEMENTARY = 0x10000;
+    constexpr std::uint32_t HIGH_SURROGATE = 0xD800;
+    constexpr std::uint32_t LOW_SURROGATE = 0xDC00;
+    constexpr unsigned SURROGATE_BITS = 10;
+    constexpr std::uint32_t SURROGATE_MASK = 0x3FF;
+    std::string body;
+    std::size_t plain_from = 0;
+    std::size_t position = 0;
+    const auto flush = [&](std::size_t until) {
+        std::string quoted;
+        append_json_string(quoted, line.substr(plain_from, until - plain_from));
+        body.append(quoted, 1, quoted.size() - 2);
+    };
+    while (position < line.size()) {
+        const std::optional<Decoded> decoded = decode_utf8(line, position);
+        if (!decoded ||
+            static_cast<unsigned char>(line[position]) < FIRST_NON_ASCII ||
+            !conf::needs_escape(decoded->code_point)) {
+            position += decoded ? decoded->length : 1;
+            continue;
+        }
+        flush(position);
+        const std::uint32_t code_point = decoded->code_point;
+        if (code_point < FIRST_SUPPLEMENTARY) {
+            append_unicode_escape(body, code_point);
+        } else {
+            const std::uint32_t offset = code_point - FIRST_SUPPLEMENTARY;
+            append_unicode_escape(body,
+                                  HIGH_SURROGATE + (offset >> SURROGATE_BITS));
+            append_unicode_escape(body,
+                                  LOW_SURROGATE + (offset & SURROGATE_MASK));
+        }
+        position += decoded->length;
+        plain_from = position;
+    }
+    flush(line.size());
+    out.push_back('"');
+    out += body;
+    out.push_back('"');
+}
+
 void append_file(std::string& out, const FileDiff& file) {
     out += R"({"path":)";
     append_json_string(out, file.path);
@@ -658,7 +717,7 @@ void append_file(std::string& out, const FileDiff& file) {
                R"(,"lines":[)";
         for (std::size_t line = 0; line < hunk.lines.size(); ++line) {
             out += line == 0 ? "" : ",";
-            append_json_string(out, hunk.lines[line]);
+            append_json_line(out, hunk.lines[line]);
         }
         out += "]}";
     }

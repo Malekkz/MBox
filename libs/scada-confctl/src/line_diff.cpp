@@ -1,5 +1,7 @@
 #include "scada/confctl/line_diff.h"
 
+#include "scada/conf/diagnostic.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +21,8 @@ constexpr unsigned char LINE_FEED = 0x0A;
 constexpr unsigned char CARRIAGE_RETURN = 0x0D;
 constexpr unsigned char SPACE = 0x20;
 constexpr unsigned char DELETE = 0x7F;
+// Below it, `is_text` decides which characters may be shown.
+constexpr std::uint32_t FIRST_NON_ASCII = 0x80;
 constexpr std::uint32_t LAST_C1 = 0x9F;
 constexpr std::uint32_t FIRST_C1 = 0x80;
 constexpr std::uint32_t FIRST_SURROGATE = 0xD800;
@@ -32,15 +36,10 @@ constexpr unsigned char CONTINUATION = 0x80;
 constexpr unsigned char LOW_SIX = 0x3F;
 constexpr unsigned SIX = 6;
 
-// The code point that starts at `bytes[start]` and its length, or nothing for
-// a byte that does not start a valid UTF-8 sequence.
-struct Decoded {
-    std::uint32_t code_point = 0;
-    std::size_t length = 0;
-};
+}  // namespace
 
-std::optional<Decoded> decode(std::string_view bytes,
-                              std::size_t start) noexcept {
+std::optional<Decoded> decode_utf8(std::string_view bytes,
+                                   std::size_t start) noexcept {
     const auto lead = static_cast<unsigned char>(bytes[start]);
     std::size_t length = 0;
     std::uint32_t value = 0;
@@ -89,6 +88,8 @@ std::optional<Decoded> decode(std::string_view bytes,
     }
     return Decoded{value, length};
 }
+
+namespace {
 
 bool allowed(std::uint32_t code_point) noexcept {
     if (code_point < SPACE) {
@@ -294,7 +295,8 @@ private:
     std::vector<Edit> script_;
 };
 
-// The line as a unified diff shows it: no line feed, `^M` for each CR.
+// The line as a unified diff shows it: no line feed, `^M` for each CR,
+// and each character D-110 escapes written as diagnostics write it.
 std::string shown(std::string_view line, bool raw) {
     if (line.ends_with('\n')) {
         line.remove_suffix(1);
@@ -304,12 +306,20 @@ std::string shown(std::string_view line, bool raw) {
     }
     std::string out;
     out.reserve(line.size());
-    for (const char chr : line) {
-        if (chr == '\r') {
+    std::size_t position = 0;
+    while (position < line.size()) {
+        const std::optional<Decoded> decoded = decode_utf8(line, position);
+        const std::size_t length = decoded ? decoded->length : 1;
+        const std::uint32_t code_point = decoded ? decoded->code_point : 0;
+        if (line[position] == '\r') {
             out += "^M";
+        } else if (decoded && code_point >= FIRST_NON_ASCII &&
+                   conf::needs_escape(code_point)) {
+            out += conf::code_point_escape(code_point);
         } else {
-            out.push_back(chr);
+            out += line.substr(position, length);
         }
+        position += length;
     }
     return out;
 }
@@ -398,7 +408,7 @@ Hunk hunk_of(std::span<const Edit> script, std::size_t begin, std::size_t end) {
 bool is_text(std::string_view bytes) noexcept {
     std::size_t position = 0;
     while (position < bytes.size()) {
-        const std::optional<Decoded> decoded = decode(bytes, position);
+        const std::optional<Decoded> decoded = decode_utf8(bytes, position);
         if (!decoded || !allowed(decoded->code_point)) {
             return false;
         }
