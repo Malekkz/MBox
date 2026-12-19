@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include <ostream>
 #include <string>
 
 namespace scada::io {
@@ -147,11 +148,11 @@ TEST(IoDescribe, AnExplicitEveryCycleGivesCw660) {
     }
 }
 
-// CF-662 (B.2): two points on one line of a channel.
-// A chip named by number can name another chip after a reboot (B.1,
-// 0.26.1): CF-666. A label that only starts like one is a label.
-TEST(IoDescribe, AChipNamedByNumberGivesCf666) {
-    for (const std::string chip : {"gpiochip0", "gpiochip12"}) {
+// A chip named by number or by a /dev/ path can name another chip after a
+// reboot (B.1, 0.26.1): CF-666. A label that only starts like one is a label.
+TEST(IoDescribe, AChipNamedByNumberOrPathGivesCf666) {
+    for (const std::string chip :
+         {"gpiochip0", "gpiochip12", "/dev/gpiochip0", "/dev/board-gpio"}) {
         SCOPED_TRACE(chip);
         const IoCompiled compiled =
             compile_io(lamp_tree("safe", "backend: gpio, chip: " + chip));
@@ -159,7 +160,7 @@ TEST(IoDescribe, AChipNamedByNumberGivesCf666) {
         EXPECT_NE(compiled.errors.find("CF-666"), std::string::npos);
         EXPECT_NE(compiled.errors.find("channel c1: chip " + chip +
                                        ": name the chip by its label, not "
-                                       "by number"),
+                                       "by number or path"),
                   std::string::npos)
             << compiled.errors;
     }
@@ -174,6 +175,7 @@ TEST(IoDescribe, AChipLabelThatLooksLikeANumberIsALabel) {
     }
 }
 
+// CF-662 (B.2): two points on one line of a channel.
 TEST(IoDescribe, TwoPointsOnOneLineGiveCf662) {
     const IoCompiled compiled = compile_io(io_tree(
         SIM,
@@ -242,6 +244,13 @@ struct Refused {
     const char* points;
     const char* code;
 };
+
+// gtest's printer for a case (found by its name), so that a failure names
+// the case and its code instead of the struct's bytes.
+// NOLINTNEXTLINE(readability-identifier-naming)
+void PrintTo(const Refused& each, std::ostream* out) {
+    *out << each.name << " (" << each.code << ")";
+}
 
 class IoDescribeRefuses : public ::testing::TestWithParam<Refused> {};
 

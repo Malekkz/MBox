@@ -1,4 +1,4 @@
-// The simulator's profiles (configuration schemas contract B.3, 0.26): each
+// The simulator's profiles (configuration schemas contract B.3, 0.26.1): each
 // type's value at chosen times, and `random`'s generator against
 // SplitMix64's published first output.
 
@@ -6,13 +6,19 @@
 
 #include <gtest/gtest.h>
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace scada::io {
 namespace {
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+std::uint64_t bits(double value) {
+    return std::bit_cast<std::uint64_t>(value);
+}
 
 constexpr std::int64_t NS_MS = 1'000'000;
 constexpr std::int64_t NS_S = 1'000'000'000;
@@ -79,8 +85,38 @@ TEST(IoProfile, RandomHoldsOneValuePerPeriodInItsRange) {
         EXPECT_GE(value, -5);
         EXPECT_LT(value, 5);
     }
-    EXPECT_EQ(profile_value(profile, 3 * NS_S),
-              std::lerp(-5.0, 5.0, random_unit(7, 3)));
+    // u(3) * 5 + (1 - u(3)) * -5, B.3's formula for ends of either sign.
+    EXPECT_EQ(bits(profile_value(profile, 3 * NS_S)),
+              bits(0x1.a89a64c810db0p-1));
+}
+
+// B.3's mapping of u onto [min, max] (0.26.1), bit for bit: the bits
+// below were worked out apart from this code, in binary64 with each
+// operation rounded on its own. A third of a ramp's period gives
+// u = 1/3 rounded.
+TEST(IoProfile, TheMappingOfUIsB3sFormulaBitForBit) {
+    const auto at_a_third = [](double min, double max) {
+        const Profile ramp{.type = ProfileType::RAMP,
+                           .min = min,
+                           .max = max,
+                           .period_ns = 3 * NS_S};
+        return bits(profile_value(ramp, NS_S));
+    };
+    constexpr double TOP = std::numeric_limits<double>::max();
+    // Ends of one sign: min + u * (max - min).
+    EXPECT_EQ(at_a_third(10, 20), bits(0x1.aaaaaaaaaaaaap+3));
+    EXPECT_EQ(at_a_third(-20, -10), bits(-0x1.0aaaaaaaaaaabp+4));
+    // Ends of opposite signs: u * max + (1 - u) * min. The single formula
+    // gives -0x1p+0 here, and infinity at the widest ends.
+    EXPECT_EQ(at_a_third(-5, 7), bits(-0x1.0000000000004p+0));
+    EXPECT_EQ(at_a_third(-TOP, TOP), bits(-0x1.5555555555556p+1022));
+    const Profile random{.type = ProfileType::RANDOM,
+                         .min = 2,
+                         .max = 9,
+                         .period_ns = NS_S,
+                         .seed = 7};
+    EXPECT_EQ(bits(profile_value(random, 3 * NS_S)),
+              bits(0x1.85271c04b4accp+2));
 }
 
 void expect_finite_within(const Profile& profile, std::int64_t elapsed) {

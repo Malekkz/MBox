@@ -34,6 +34,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -95,9 +96,21 @@ void check_profile(const io::Profile& profile, bool digital) {
     }
 }
 
+// `gpiochip` and one or more digits.
+bool numbered_chip(std::string_view chip) {
+    constexpr std::string_view PREFIX = "gpiochip";
+    return chip.size() > PREFIX.size() && chip.starts_with(PREFIX) &&
+           chip.find_first_not_of("0123456789", PREFIX.size()) ==
+               std::string_view::npos;
+}
+
 void check_channel(const driver::CompiledChannel& channel) {
     const io::ChannelBinding* binding = io::channel_binding(channel);
     require(binding != nullptr);
+    // CF-666: a compiled gpio chip is named by its label.
+    require(
+        binding->backend != io::Backend::GPIO ||
+        (!binding->chip.starts_with("/dev/") && !numbered_chip(binding->chip)));
     std::set<std::uint32_t> offsets;
     std::set<std::string> names;
     std::set<std::string> channels;

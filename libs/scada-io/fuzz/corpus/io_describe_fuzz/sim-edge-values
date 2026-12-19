@@ -1,0 +1,60 @@
+{
+"format":"scada-expanded",
+"format_version":"1",
+"writer":"test",
+"process":"io",
+"config_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+"config_hash":null,
+"secrets":[],
+"counts":["148","595","9","69"],
+"files":["drivers/modbus/c1.yaml"],
+"instances":[],
+"fail_safe":[],
+"authority":[],
+"sources":[],
+"process_settings":{"generation_change_limit":"10s","control_attach_grace":"0s","cpus":[],"io_priority":"80"},
+"root":[
+"mf0:1.1",
+"nP1.1 channels",
+[
+"s2.3",
+[
+"m2.5",
+"nP2.5 protocol",
+"nPv2.15 io",
+"nP3.5 file",
+"nPv3.11 drivers/io/c1.yaml",
+"nP4.5 channel",
+[
+"m4.14",
+"nP4.16 name",
+"nPv4.22 c1",
+"nP4.26 backend",
+"nPv4.35 simulator",
+"nP4.46 scan",
+"nPv4.52 helper"
+],
+"nP5.5 devices",
+[
+"s6.7",
+[
+"m6.9",
+"nP6.9 name",
+"nPv6.15 d1",
+"nP7.9 points",
+[
+"s8.11",
+["m8.13","nP8.15 name","nPv8.21 r","nP8.24 address",["m8.33","nP8.35 channel","nPv8.44 r","nP8.47 profile",["m8.56","nP8.58 type","nPv8.64 ramp","nP8.70 min","nPv8.75 -1.7e308","nP8.85 max","nPv8.90 1.7e308","nP8.99 period","nPv8.107 10ms"]]],
+["m9.13","nP9.15 name","nPv9.21 s","nP9.24 address",["m9.33","nP9.35 channel","nPv9.44 s","nP9.47 profile",["m9.56","nP9.58 type","nPv9.64 sine","nP9.70 min","nPv9.75 -1.7e308","nP9.85 max","nPv9.90 1.7e308","nP9.99 period","nPv9.107 1h","nP9.111 phase","nPv9.118 1h"]]],
+["m10.13","nP10.15 name","nPv10.21 q","nP10.24 address",["m10.33","nP10.35 channel","nPv10.44 q","nP10.47 profile",["m10.56","nP10.58 type","nPv10.64 square","nP10.72 min","nPv10.77 -1.7e308","nP10.87 max","nPv10.92 1.7e308","nP10.101 period","nPv10.109 10ms","nP10.115 duty","nPv10.121 0.000001"]]],
+["m11.13","nP11.15 name","nPv11.21 p","nP11.24 address",["m11.33","nP11.35 channel","nPv11.44 p","nP11.47 profile",["m11.56","nP11.58 type","nPv11.64 square","nP11.72 period","nPv11.80 1h","nP11.84 duty","nPv11.90 0.999999"]]],
+["m12.13","nP12.15 name","nPv12.21 x","nP12.24 address",["m12.33","nP12.35 channel","nPv12.44 x","nP12.47 profile",["m12.56","nP12.58 type","nPv12.64 random","nP12.72 min","nPv12.77 -1.7e308","nP12.87 max","nPv12.92 1.7e308","nP12.101 period","nPv12.109 10ms","nP12.115 seed","nPv12.121 4294967295"]]],
+["m13.13","nP13.15 name","nPv13.21 y","nP13.24 address",["m13.33","nP13.35 channel","nPv13.44 y","nP13.47 profile",["m13.56","nP13.58 type","nPv13.64 random","nP13.72 min","nPv13.77 1e300","nP13.84 max","nPv13.89 1.7e308","nP13.98 period","nPv13.106 1h","nP13.110 seed","nPv13.116 0"]]],
+["m14.13","nP14.15 name","nPv14.21 d","nP14.24 address",["m14.33","nP14.35 line","nPv14.41 1023","nP14.47 direction","nPv14.58 input","nP14.65 profile",["m14.74","nP14.76 type","nPv14.82 square","nP14.90 period","nPv14.98 10ms","nP14.104 duty","nPv14.110 0.999999"]]]
+]
+]
+]
+]
+]
+]
+}

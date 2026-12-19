@@ -35,29 +35,50 @@ SCADA_RT double random_unit(std::uint32_t seed, std::uint64_t index) noexcept {
     return static_cast<double>(word >> UNIT_SHIFT) * UNIT_SCALE;
 }
 
+namespace {
+
+// u in [0, 1) onto [min, max], as B.3 writes it (0.26.1). Each operation
+// is rounded on its own, in its own statement, so that no compiler fuses
+// a multiply and an add (which would round once and give other bits).
+// With min <= 0 <= max the two products have opposite signs and their sum
+// cannot overflow; otherwise max - min has no sign change and cannot
+// either. std::lerp is not used: the standard does not fix its formula.
+SCADA_RT double in_range(double unit, double min, double max) noexcept {
+    if (min <= 0 && max >= 0) {
+        const double high = unit * max;
+        const double rest = 1.0 - unit;
+        const double low = rest * min;
+        return high + low;
+    }
+    const double width = max - min;
+    const double part = unit * width;
+    return min + part;
+}
+
+}  // namespace
+
 SCADA_RT double profile_value(const Profile& profile,
                               std::int64_t t_ns) noexcept {
     const std::int64_t elapsed = t_ns < 0 ? 0 : t_ns;
     // A period is at least 10 ms once compiled (B.3); `constant` has none.
     const std::int64_t period = profile.period_ns > 0 ? profile.period_ns : 1;
-    // std::lerp, not min + (max - min) * f: the difference of two finite
-    // ends can overflow (min -1e308, max 1e308), and lerp stays within
-    // [min, max] for f in [0, 1] whatever the ends.
     switch (profile.type) {
         case ProfileType::CONSTANT:
             return profile.value;
         case ProfileType::RAMP: {
             const double fraction = static_cast<double>(elapsed % period) /
                                     static_cast<double>(period);
-            return std::lerp(profile.min, profile.max, fraction);
+            return in_range(fraction, profile.min, profile.max);
         }
         case ProfileType::SINE: {
             // The phase is at most one period (B.3), so the sum fits.
             const std::int64_t position = (elapsed % period) + profile.phase_ns;
             const double angle = TWO_PI * static_cast<double>(position) /
                                  static_cast<double>(period);
-            return std::lerp(profile.min, profile.max,
-                             HALF * (1.0 + std::sin(angle)));
+            // sin is the C library's: not the same bits on every platform
+            // (B.3).
+            return in_range(HALF * (1.0 + std::sin(angle)), profile.min,
+                            profile.max);
         }
         case ProfileType::SQUARE: {
             const double fraction = static_cast<double>(elapsed % period) /
@@ -66,8 +87,8 @@ SCADA_RT double profile_value(const Profile& profile,
         }
         case ProfileType::RANDOM: {
             const auto index = static_cast<std::uint64_t>(elapsed / period);
-            return std::lerp(profile.min, profile.max,
-                             random_unit(profile.seed, index));
+            return in_range(random_unit(profile.seed, index), profile.min,
+                            profile.max);
         }
     }
     return profile.value;

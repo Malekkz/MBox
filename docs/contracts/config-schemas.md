@@ -3753,7 +3753,7 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     CW-660; an output line that no output targets gives CF-663; a
     simulator channel gives CW-664; each profile rule of B.3 broken gives
     CF-665, and each profile it allows is accepted (0.26); a chip named
-    by number (`gpiochipN`) gives CF-666 (0.26.1); a line, chip or
+    by number (`gpiochipN`) or by a `/dev/` path gives CF-666 (0.26.1); a line, chip or
     IIO channel that is not present gives no
     validation code (the check mode opens nothing, test 22); the stop step's set (outputs with `on_shutdown` `safe` or
     `release`) read from an expanded file. The behaviour (control loss,
@@ -4011,7 +4011,7 @@ the reference finds it.
 | 0.23 (editorial) | 2026-12-14 | `max_age` (4.7): a note on how long a common failure of many units on one line or connection takes to show COMM_FAIL, and the site guidance of D-138 (#382, D-290). No rule, key, default or code changes. |
 | 0.24 | 2026-12-14 | The unit ids of an `rtu_over_tcp` channel (A.1): 1 to 247 for a device, and for a point's and a read range's `unit_id`, as on `rtu`; before, 0 to 255. Its frames reach a serial bus behind the gateway, where unit 0 is a broadcast that no device answers and 248 to 255 are reserved. Ruled by the product owner on 2026-12-14 (#106, item (a); D-288); driver interface contract 0.24 states the same in its annex A. The Modbus driver's check mode refuses such a unit id with CF-641, and its encoder never sends one in RTU framing. **Migration:** a tree with an `rtu_over_tcp` device, point or read range of unit 0 or 248 to 255, accepted under 0.23, is refused from 0.24; give the device the unit id its gateway serves on the bus, from 1 to 247. No such channel has ever run: the driver did not run `rtu_over_tcp` before #106 (D-244). The test corpus tree `s3-valid-inverters-behind-one-gateway` moves its gateway from unit 255 to 247, and its point read from unit 254 to 246. |
 | 0.26 | 2026-12-19 | 0.25 is held by #234. The `io` protocol (Annex B), for `scada-io` (#107; D-305, D-307, D-308): B.1 names the level of an output line that no process drives, per binding (`gpio`: the controller's and the board's for a released line, which the kernel releases at a process's death and on which it promises no level; `iio`: no outputs in phase 2; `simulator`: the level last written or set by the test). B.2: an input cannot read back an output's own line (CF-662), so read-back uses a separate feedback line; a point requested as an output that no output targets is refused, **CF-663**, since it would have no safe state, `on_shutdown` or `on_control_loss`. B.3: the `profile` keys of each type in full, their ranges, the line kinds each takes, and **CF-665** for a profile B.3 does not allow. B.1 and B.5: a channel with `backend: simulator` gives **CW-664** at validation, and `scada-io` logs a WARNING at every start (driver interface contract 0.29, 11.3). All three codes are given by the `io` `configure` at stage 7 (D-123). **Migration:** trees with `io` channels have been accepted at validation since PR 185 (slice 7e-1 of #100), so a stored version, the active one included, may hold a line CF-663 refuses or a profile CF-665 refuses. No released build has run `scada-io` yet, so in practice such a stored tree has never driven a line. Both are codes of the `io` `configure` at stage 7, which the check after an upgrade does not run (D-271 validates stages 1 to 6 again, through `validate_only_in_child` with no stage 7), so `--observe` accepts such a version (D-308). It is found instead: by `scada-io`, whose load of that file is a refusal (driver interface contract 10: `config_state` 2, no channel run, every line released, and `scada-conf` reports the apply `failed`, 13.6); by the stop step, whose compile of the same file gives `io-safe-not-loaded`; and by the next commit, whose stage 7 refuses the tree. That includes `--observe`'s own automatic commit: when an upgrade also changes the generated tags (D-271; for example configuration schemas 0.25), that commit runs stage 7 and is refused, `--observe` exits 4 with its own ERROR, and the active version stays as it is. **Action:** give each such line an output or make it an input, correct each such profile, and commit the corrected tree with `scadactl config commit` before installing a `scada-io`. A tree with a simulator channel stays valid and now carries CW-664. No other protocol, key default or `config_hash` changes. |
-| 0.26.1 (erratum) | 2026-12-19 | B.1 and test 20 already required a chip named by number (`gpiochipN`) to be refused, but B.5 gave no code for it. B.5 now has **CF-666**, `channel {name}: chip {chip}: name the chip by its label, not by number`, given by the `io` `configure` at stage 7, as CF-663 and CF-665 are (D-123; #107, D-308). Only the code is added; the rule is unchanged. **Migration:** as for CF-663 in 0.26: a stored tree whose `gpio` channel names its chip by number is accepted by the check after an upgrade (stages 1 to 6), and is refused by `scada-io`'s load, by the stop step's compile and by the next commit. No released build has run `scada-io`. **Action:** name each such chip by its label, as the kernel reports it, and commit the tree before installing a `scada-io`. No other key, default or `config_hash` changes. |
+| 0.26.1 (erratum) | 2026-12-19 | B.1 and test 20 already required a chip named by number (`gpiochipN`) to be refused, but B.5 gave no code for it. B.5 now has **CF-666**, `channel {name}: chip {chip}: name the chip by its label, not by number or path`, given by the `io` `configure` at stage 7, as CF-663 and CF-665 are (D-123; #107, D-308). Only the code is added; the rule is unchanged. Two more errata in B.3 (the review of PR 473): the mapping onto `[min, max]` is now written as `r(x)`, with a second form for ends of opposite signs, since `min + (max - min) * x` is not finite for ends such as -1.7e308 and 1.7e308; and `sine` is no longer said to give the same bits on every platform, since `sin` is the C library's. B.1's "not by its label" covers a `/dev/` path as well as a number, and CF-666 refuses both. **Migration:** as for CF-663 in 0.26: a stored tree whose `gpio` channel names its chip by number or path is accepted by the check after an upgrade (stages 1 to 6), and is refused by `scada-io`'s load, by the stop step's compile and by the next commit. No released build has run `scada-io`. **Action:** name each such chip by its label, as the kernel reports it, and commit the tree before installing a `scada-io`. No other key, default or `config_hash` changes. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4192,7 +4192,7 @@ the tree, so that no distribution-specific path appears in configuration
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `backend` | `simulator`, `gpio`, `iio` | required | Reference 6.5. Vendor backends are added as further values |
-| `chip` | text | required for `gpio` | The GPIO chip by its label, as the kernel reports it, never by `gpiochipN` (the number can change between boots; CF-666, 0.26.1) |
+| `chip` | text | required for `gpio` | The GPIO chip by its label, as the kernel reports it, never by `gpiochipN` (the number can change between boots), nor by a `/dev/` path (CF-666, 0.26.1) |
 | `device` | text | required for `iio` | The IIO device by its name, never by `iio:deviceN` |
 | `scan` | `auto`, `every_cycle`, `helper` | `auto` | `every_cycle`: read and written by the scan thread in every cycle; only for lines whose calls do not sleep (a memory-mapped controller). `helper`: read and written by a helper thread that hands samples to the scan and takes its writes, safe-state writes included, one helper cycle later (driver interface contract); for GPIO expanders on I2C or SPI, whose calls sleep or take milliseconds. `auto`: `scada-io` chooses at run time from the bus the chip sits on: `every_cycle` only when the chip and every ancestor device are on the platform bus (memory-mapped); `helper` when any ancestor is on another bus (I2C, SPI, USB, a multi-function device on such a bus). An IIO channel is always read through the helper in phase 2 |
 
@@ -4287,11 +4287,20 @@ keys, besides `type`, which is required (0.26, #107):
 | `type` | Keys (default) | Raw value at `t` |
 | --- | --- | --- |
 | `constant` | `value` (0) | `value` |
-| `ramp` | `min` (0), `max` (required), `period` (required) | rises linearly from `min` to `max` over `period`, then starts again at `min` |
-| `sine` | `min` (0), `max` (required), `period` (required), `phase` (`0ms`) | `min + (max - min) * (1 + sin(2π (t + phase) / period)) / 2` |
+| `ramp` | `min` (0), `max` (required), `period` (required) | `r(f)` with `f = (t mod period) / period`: rises linearly from `min` to `max` over `period`, then starts again at `min` |
+| `sine` | `min` (0), `max` (required), `period` (required), `phase` (`0ms`) | `r(0.5 * (1 + sin(2π (t mod period + phase) / period)))` |
 | `square` | `min` (0), `max` (1), `period` (required), `duty` (0.5) | `max` for the first `duty * period` of each period, then `min` |
-| `random` | `min` (0), `max` (required), `period` (required), `seed` (0) | in period `k = floor(t / period)`: `min + (max - min) * u(k)`, with `u(k)` below |
+| `random` | `min` (0), `max` (required), `period` (required), `seed` (0) | in period `k = floor(t / period)`: `r(u(k))`, with `u(k)` below |
 
+- `r(x)` maps `x` in `[0, 1]` onto `[min, max]` in binary64, each
+  operation rounded on its own (no fused multiply-add) (0.26.1): when
+  `min <= 0 <= max`, `x * max + (1 - x) * min`, whose two terms have
+  opposite signs and cannot overflow; otherwise `min + x * (max - min)`,
+  where `max - min` cannot overflow either. (0.26 wrote
+  `min + (max - min) * x` for every case, which is not finite for ends
+  such as -1.7e308 and 1.7e308.) `ramp` and `random` give the same bits
+  on every platform. `sine` does not: `sin` is the C library's, whose
+  last bit can differ between platforms.
 - `u(k)` is SplitMix64, named so that a run gives the same values on
   every run and platform: with all arithmetic on unsigned 64-bit integers
   modulo 2^64, `z = seed + (k + 1) * 0x9E3779B97F4A7C15`; then
@@ -4364,7 +4373,7 @@ keys, besides `type`, which is required (0.26, #107):
 | CF-663 | A point requested as an output that no output targets (B.2; 0.26) | `point {name}: line {line} is an output line that no output targets` |
 | CW-664 | A channel with `backend: simulator` (B.1; 0.26) | `channel {name}: simulated: inputs are not read from and outputs are not written to hardware` |
 | CF-665 | A `profile` that B.3 does not allow (0.26) | `point {name}: profile {type}: {what}` |
-| CF-666 | `chip` names a GPIO chip by number (`gpiochipN`), which can change between boots; name it by its label (B.1; 0.26.1) | `channel {name}: chip {chip}: name the chip by its label, not by number` |
+| CF-666 | `chip` names a GPIO chip by number (`gpiochipN`) or by a path (`/dev/…`), either of which can change between boots; name it by its label (B.1; 0.26.1) | `channel {name}: chip {chip}: name the chip by its label, not by number or path` |
 
 CF-660 and CF-661 were removed in 0.3 and CW-661 in 0.4; none is used
 again. 663 to 666 are new numbers. Every code of this table is given by the `io` `configure` at
