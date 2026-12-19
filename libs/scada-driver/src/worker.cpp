@@ -671,4 +671,24 @@ void Worker::run() noexcept {
     }
 }
 
+namespace {
+
+// The protocol drivers' runner (channel_thread.h): a Worker per thread.
+class WorkerRunner final : public ChannelRunner {
+public:
+    [[nodiscard]] std::unique_ptr<ChannelThread> make_writer(
+        scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
+        TagWriteFn write) const override {
+        return std::make_unique<Worker>(ctx, owner, clock, write);
+    }
+};
+
+}  // namespace
+
+const ChannelRunner& worker_runner() noexcept {
+    // Immutable and stateless: one for the process.
+    static const WorkerRunner runner;
+    return runner;
+}
+
 }  // namespace scada::driver::detail
