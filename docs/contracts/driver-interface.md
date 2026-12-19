@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.29 |
+| Contract version | 0.30 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -2317,15 +2317,10 @@ log at configure), counts per exception code (the log:
   them in `refusals`, not `exceptions`. Codes 01 to 0B have a limit each;
   every other code shares one per device: its record gives the code of
   its answer, and its summary the latest such code with the COUNT of all
-  of them, so a summary of that limit can stand for several codes. The
-  record is also bounded per channel, at most one record or summary per
-  10 s, and a summary's COUNT includes the answers that bound held back,
-  so a count is delayed, never lost. At a stop, the channel's held
-  summaries go as one record, "exceptions answered, held at the stop",
-  with the same MESSAGE_ID and no DEVICE or CODE: CHANNEL, DEVICES the
-  number of devices with held answers, CODES the number of codes with
-  held answers, codes outside 01 to 0B counted as one, and COUNT all
-  those answers; 0.28),
+  of them, so a summary of that limit can stand for several codes; it is
+  under the channel's budget below, as every device and channel record
+  is (0.30; its own bound per channel and its stop record of 0.28 are
+  replaced); 0.28),
   serial port opened (NOTICE, `driver-serial-rs485`: once per open of a
   serial port, the RS-485 settings the driver read with TIOCGRS485 and
   never sets (7.2): CHANNEL, PORT the port's path (a path longer than a
@@ -2407,10 +2402,82 @@ log at configure), counts per exception code (the log:
   refusal of service leaves `DEMOTED` without "recovered": that record
   comes with its first answer that is no refusal. If it enters `REFUSING`
   first, "refusing service" alone ends the demoted episode.
-- Rate limit, the pattern of TD 10.1: the first record at once, then at
-  most one summary per 10 s with a count, per `MESSAGE_ID` and device. A
-  device that flaps every back-off period writes two records per period at
-  most; absent points give one summary per connection, not one per point.
+- Rate limit, the pattern of TD 10.1: the first record, then at most one
+  summary per 10 s with a count, per `MESSAGE_ID` and key: the device, the
+  channel for a connection record, the device and exception slot for
+  `driver-device-exception`. A device that flaps every back-off period
+  writes two records per period at most; absent points give one summary
+  per connection, not one per point.
+- Budget (0.30, D-314). The device, channel and exception records of a
+  driver process are bounded so that it stays within journald's default
+  rate limit of 10,000 records per 30 s per unit, past which journald
+  drops the unit's records, unrelated ones too, while the sender sees
+  success:
+  - A process logs at most P = 750 of these records per 10 s, a constant,
+    not a configuration key. It is shared out at each start: a channel's
+    budget is B = max(1, ⌊750 / N⌋) records per window of 10 s, N the
+    process's channels, disabled ones included. A window starts at the
+    first look after the last one ended, so any 30 s holds at most 4
+    windows of a channel.
+  - Outside the budget: the main thread's records (start, ready, stop,
+    "stopped", reload, generation change, watchdog, stall, configuration
+    errors and the others of this list that are not a device or
+    connection record) and the stop record below.
+  - Two classes. A first record is the first of a period of its
+    `MESSAGE_ID` and key: a change of state or a new event, with its
+    details. A summary counts the events after it in the period. Each
+    class goes oldest first: first records in the order they came,
+    summaries in the order their periods ended. When both wait, they take
+    turns: at B = 1, one window each in turn; at B > 1, ⌈B/2⌉ first
+    records and ⌊B/2⌋ summaries a window. A class with nothing waiting
+    leaves its share to the other, so neither starves the other.
+  - Over the budget, or with the thread's queue full, a record waits and
+    is not dropped. Events of the same kind and key join a waiting first
+    record, which counts them in COUNT and gives the latest details when
+    it goes. A summary goes as before, later.
+  - A record that waited (every summary, and a first record that did not
+    go when it came) gains `LAST_TIME_US`, the wall time of the latest
+    event it stands for and of the details it gives, and, when COUNT is
+    above 1, `FIRST_TIME_US`, the first one's: in µs since the epoch,
+    journald's `__REALTIME_TIMESTAMP` unit. Each is a field while a record
+    has one free (a record holds at most 8); else it is in the message,
+    as "(first at <n> us)" or "(first at <n> us, last at <n> us)": an
+    identity mismatch with its details gives its first time there, and
+    `driver-serial-rs485` both, its fields being taken. A record that goes
+    when it came is unchanged.
+  - Delay: at B = 1 a first record waits one window of 10 s for each
+    first record ahead of it, two while summaries wait too, and a summary
+    likewise behind the summaries ahead of it; at B > 1 its class's share
+    of a window goes at once. 247 devices demoted at once on one channel log
+    the last demotion after about 41 min at B = 1 (82 min with summaries
+    waiting), 21 min at B = 2, 40 s at B = 75; every device, kind and code
+    of a full channel at once, about 5,700 records, about 15.8 h at B = 1.
+    The status tags (11.1) stay current throughout: only the journal is
+    late.
+  - Reload: a live reload keeps the channels one for one (12), so B is
+    unchanged; the new configuration's log takes the old one's window
+    over, so that a reload never starts a fresh window, and what the old
+    log still holds goes at once as one `driver-held-at-stop` record with
+    REASON `reload` (below), so that a reload loses no count. B is computed
+    again at each start, the detach and reattach of 12 included.
+  - At the stop, what a channel still holds, first records and summaries
+    of every kind, goes as one record, outside the budget:
+    `driver-held-at-stop` (WARNING): CHANNEL, REASON (`stop`, or `reload`
+    for the old log at a live reload), KINDS (how many kinds of record,
+    the exception codes one kind), DEVICES (how many devices), RECORDS
+    (first records and summaries folded), COUNT (all their events) and
+    EXCEPTIONS (the exception answers among them), eight fields. Its
+    message is "records held at the stop: " (or "reload: ") and the kinds'
+    names in order; a name
+    that does not fit the message's 384 bytes is counted as ", and <n>
+    more", never cut, and no count is lost. It waits for room in the
+    queue as the stop waits (D-148); the last flush drops it and counts it
+    in `log_dropped`. At a reload it is pushed once: a full queue drops it
+    and counts it the same way.
+  - Share of journald's limit, at most 4 windows in 30 s: at N ≤ 750,
+    4 × 750 = 3,000 records in 30 s, 30 %; at the default N = 300
+    (B = 2), 2,400, 24 %; at N = 1,000 (B = 1), 4,000, 40 %. A stop adds
+    one record per channel, at most 1,000, 10 %.
 
 ## 12. Reload
 
@@ -3366,6 +3433,7 @@ match, so these are no longer differences from the reference in force.
 | 0.27 | 2026-12-15 | Ruled by the product owner on 2026-12-15 (#106 Q15, option A; D-288). 7.2 and 11.3: at each open of a serial port the driver reads its RS-485 settings with TIOCGRS485 and logs `driver-serial-rs485` (NOTICE): CHANNEL, PORT, RS485 `on` (with RTS_ON_SEND, RTS_AFTER_SEND and DELAYS, the two delays in one field, as a record holds at most eight, D-15), `off`, `not supported` (ENOTTY or EINVAL) or `unknown` (another errno), with ERRNO `NAME: text` for the likely errnos or `errno <n>`, and COUNT; a path longer than a field (96 bytes) is cut in PORT and named whole in the message. It never sets them. The record is under the rate limit of 11.3, and is the one record whose summary carries fields, those of the latest open: so that a port reopened within the period (a replugged adapter) shows its settings within 10 s, while a flapping port stays bounded (the lead's ruling on the rate limit). **Migration:** a serial channel's journal gets one NOTICE per open, at most one record and one summary per 10 s; nothing else changes, and nothing is written to the port. No key, default or `config_hash` changes. |
 | 0.28 | 2026-12-19 | Ruled by the product owner on 2026-12-19 (#309, option A; D-306). 11.2 and 11.3: the counts per exception code are the record `driver-device-exception` (WARNING; CHANNEL, DEVICE, CODE the protocol's code in two upper-case hex digits, COUNT), for every answer with a protocol code (`raw` not 0), 04 included, on reads, writes and probes; 06, 0A and 0B appear in it while the tags count them in `refusals`, not `exceptions`. It is under the rate limit of 11.3 per device and code: the first record of a code at once, then a summary per 10 s with its CODE and COUNT. Codes 01 to 0B have a limit each; every other code shares one per device, whose record gives the code of its answer and whose summary gives the latest such code with the COUNT of all of them, so it can stand for several codes. The record is also bounded per channel, at most one record or summary per 10 s, and a summary's COUNT includes the answers that bound held back. At a stop, the channel's held summaries go as one record with CHANNEL, DEVICES, CODES and COUNT, and no DEVICE or CODE. The `exceptions` and `refusals` tags are unchanged. **Migration:** a device that answers with exception codes now logs one WARNING per code at once and at most one summary per code per 10 s, and a channel at most one of these per 10 s; nothing else changes. No key, default, tag or `config_hash` changes. |
 | 0.29 | 2026-12-19 | 0.28 is held by #309. For `scada-io` (#107; D-305, D-307). 11.3: the records of local I/O by `MESSAGE_ID`, with their levels and fields: `io-scan-realtime` (emitted by the scan worker since #287, D-252), `io-simulated` (new: a WARNING at every start per simulator channel, with configuration schemas 0.26's CW-664), `io-channel-open`, `io-failsafe`, `io-failsafe-unjournalled`, `io-hal-disagrees`, `io-failsafe-not-applied`, `io-failsafe-stop-failed`, and the stop step's `io-safe-loaded`, `io-safe-not-loaded`, `io-safe-channel`, `io-safe-not-carried-out`, `io-safe-write-failed` and `io-safe-done` (emitted by `libscada-driver` since #287, D-254 and D-274, and named in 11.3 only by what they say until now). `io-failsafe-stop-failed` is now ERROR, as `io-safe-write-failed` is (it was WARNING): it is produced only by a spent write budget, and the stop step skips every output with `write_limits`, so nothing retries it (the committee, D-305); `io-failsafe-not-applied` stays WARNING, since the stop step retries that write. `io-failsafe-end-failed` (ERROR) is new: an `on_shutdown` write that failed when a channel was ended without a process stop, which nothing retries. 14: the `scada-io` simulator: a shared state of fixed layout made by the control tool `scada-io-sim`, found through `SCADA_IO_SIM_STATE` for simulator channels only and checked at open (link, owner recorded in the header, size, counts) and at each use of a shared position, atomics only in the cycle, the control tool's faults, and the write report: one ring per channel written only by the thread serving it, the stop step's writes only once `scada-io` is gone (its lock on the state file), and a sequence number per slot that shows a torn write. **Migration:** no `scada-io` ran before #107; the records already emitted by the library keep their ids and fields, and a journal filter can now name them. `io-failsafe-stop-failed` is logged at ERROR (priority 3) instead of WARNING (4), so a filter by priority at ERROR or above now shows it. `io-simulated` is new and appears only for a simulator channel. No key, default or `config_hash` changes. |
+| 0.30 | 2026-12-19 | Ruled by the product owner on 2026-12-19 (#475 a, option A; D-314; https://github.com/Malekkz/MBox/issues/475#issuecomment-7876239562). 11.3: the device, channel and exception records of a driver process are bounded by a budget of P = 750 records per 10 s, a constant, shared out at each start as B = max(1, ⌊750/N⌋) per channel and window of 10 s; the main thread's records and the stop record are outside it. Two classes, first records and summaries, each oldest first, take turns when both wait (one window each at B = 1, half each above). A record over the budget, or with the queue full, waits and is not dropped: events join a waiting first record, which gives the latest details. A record that waited gains `LAST_TIME_US`, and `FIRST_TIME_US` when COUNT is above 1, as fields while one is free, else in the message (an identity mismatch's first time, and both times of `driver-serial-rs485`). A live reload carries the channel's window over, and gives what the old log holds as one `driver-held-at-stop` record with REASON `reload` (before, a reload lost those counts). At a stop, one `driver-held-at-stop` record per channel (CHANNEL, REASON, KINDS, DEVICES, RECORDS, COUNT, EXCEPTIONS) gives what is held, outside the budget. This replaces 0.28's bound of `driver-device-exception` per channel and its stop record ("exceptions answered, held at the stop"), which has had no consumer. **Migration:** records over a channel's budget are delayed, never lost: 247 devices demoted at once on one channel log the last demotion after about 41 min at B = 1 (82 min with summaries waiting), 21 min at B = 2 (the default 300 channels), 40 s at B = 75; the pathological case, every device, kind and code of a full channel, about 15.8 h at B = 1. State changes no longer wait behind older summaries. The status tags stay current throughout. Every summary now carries `LAST_TIME_US`, and `FIRST_TIME_US` when its COUNT is above 1. The stop logs one `driver-held-at-stop` per channel with held records instead of each held summary, and a live reload one per channel with held records, where it lost them before. A full thread queue no longer drops a device or channel record while the driver runs. No key, default, tag or `config_hash` changes. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |

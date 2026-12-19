@@ -1,0 +1,146 @@
+// The limit of a worker's device and channel records (driver interface
+// contract 11.3; D-148, D-314).
+
+#include "../src/event_limit.h"
+
+#include <gtest/gtest.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace scada::driver::detail {
+namespace {
+
+constexpr std::int64_t PERIOD = 10;
+constexpr std::size_t KINDS = 3;
+constexpr std::size_t KEYS = 4;
+
+using Admit = EventLimit::Admit;
+
+std::vector<HeldEvents> firsts(EventLimit& limit) {
+    std::vector<HeldEvents> out;
+    HeldEvents held;
+    while (limit.take_first(held)) {
+        out.push_back(held);
+    }
+    return out;
+}
+
+TEST(EventLimit, AFirstRecordWaitsAndLaterEventsJoinIt) {
+    EventLimit limit(KINDS, KEYS, PERIOD);
+    EXPECT_EQ(limit.admit(1, 2, 0, 100, 1), Admit::FIRST);
+    EXPECT_TRUE(limit.first_waits());
+    EXPECT_EQ(limit.admit(1, 2, 1, 150, 2), Admit::JOINED);
+    EXPECT_EQ(firsts(limit), (std::vector<HeldEvents>{{.kind = 1,
+                                                       .key = 2,
+                                                       .count = 3,
+                                                       .first_wall_ns = 100,
+                                                       .last_wall_ns = 150,
+                                                       .first = true}}));
+    EXPECT_FALSE(limit.first_waits());
+}
+
+TEST(EventLimit, FirstRecordsGoOldestFirstAndAPutBackOneLeads) {
+    EventLimit limit(KINDS, KEYS, PERIOD);
+    EXPECT_EQ(limit.admit(2, 3, 0, 1, 1), Admit::FIRST);
+    EXPECT_EQ(limit.admit(0, 0, 1, 2, 1), Admit::FIRST);
+    EXPECT_EQ(limit.admit(1, 1, 2, 3, 1), Admit::FIRST);
+    HeldEvents held;
+    ASSERT_TRUE(limit.take_first(held));
+    EXPECT_EQ(held.kind, 2U);
+    limit.put_back(held);  // a full queue
+    const std::vector<HeldEvents> order = firsts(limit);
+    ASSERT_EQ(order.size(), 3U);
+    EXPECT_EQ(order[0].kind, 2U);
+    EXPECT_EQ(order[1].kind, 0U);
+    EXPECT_EQ(order[2].kind, 1U);
+}
+
+TEST(EventLimit, EventsAfterTheFirstRecordWentMakeASummaryAfterThePeriod) {
+    EventLimit limit(KINDS, KEYS, PERIOD);
+    EXPECT_EQ(limit.admit(1, 2, 0, 100, 1), Admit::FIRST);
+    (void)firsts(limit);
+    EXPECT_EQ(limit.admit(1, 2, 3, 300, 1), Admit::HELD);
+    EXPECT_EQ(limit.admit(1, 2, 4, 400, 2), Admit::HELD);
+    HeldEvents held;
+    EXPECT_FALSE(limit.summary_may_be_due(PERIOD - 1));
+    EXPECT_FALSE(limit.take_summary(PERIOD - 1, held));
+    ASSERT_TRUE(limit.take_summary(PERIOD, held));
+    EXPECT_EQ(held, (HeldEvents{.kind = 1,
+                                .key = 2,
+                                .count = 3,
+                                .first_wall_ns = 300,
+                                .last_wall_ns = 400,
+                                .first = false}));
+    EXPECT_FALSE(limit.take_summary(PERIOD, held));
+}
+
+TEST(EventLimit, TheSummaryWhosePeriodEndedFirstGoesFirst) {
+    EventLimit limit(KINDS, KEYS, PERIOD);
+    EXPECT_EQ(limit.admit(2, 3, 0, 0, 1), Admit::FIRST);
+    EXPECT_EQ(limit.admit(0, 0, 5, 0, 1), Admit::FIRST);
+    (void)firsts(limit);
+    EXPECT_EQ(limit.admit(0, 0, 6, 0, 1), Admit::HELD);
+    EXPECT_EQ(limit.admit(2, 3, 6, 0, 1), Admit::HELD);
+    HeldEvents held;
+    ASSERT_TRUE(limit.take_summary(2 * PERIOD, held));
+    EXPECT_EQ(held.kind, 2U);  // its period ended at 10, the other's at 15
+    ASSERT_TRUE(limit.take_summary(2 * PERIOD, held));
+    EXPECT_EQ(held.kind, 0U);
+}
+
+TEST(EventLimit, APutBackSummaryWaitsForItsNewPeriod) {
+    EventLimit limit(KINDS, KEYS, PERIOD);
+    EXPECT_EQ(limit.admit(1, 1, 0, 0, 1), Admit::FIRST);
+    (void)firsts(limit);
+    EXPECT_EQ(limit.admit(1, 1, 1, 7, 3), Admit::HELD);
+    HeldEvents held;
+    ASSERT_TRUE(limit.take_summary(PERIOD, held));
+    limit.put_back(held);
+    EXPECT_FALSE(limit.take_summary(PERIOD, held));
+    ASSERT_TRUE(limit.take_summary(2 * PERIOD, held));
+    EXPECT_EQ(held.count, 3U);
+    EXPECT_EQ(held.first_wall_ns, 7);
+}
+
+TEST(EventLimit, TheStopTakesEveryHeldCountFirstRecordsIncluded) {
+    EventLimit limit(KINDS, KEYS, PERIOD);
+    EXPECT_EQ(limit.admit(0, 1, 0, 0, 1), Admit::FIRST);
+    EXPECT_EQ(limit.admit(2, KEYS, 0, 0, 4), Admit::FIRST);
+    HeldEvents held;
+    ASSERT_TRUE(limit.take_first(held));
+    EXPECT_EQ(limit.admit(0, 1, 1, 0, 2), Admit::HELD);
+    std::uint64_t total = 0;
+    while (limit.next_held(held)) {
+        total += held.count;
+    }
+    EXPECT_EQ(total, 6U);
+    EXPECT_FALSE(limit.holds());
+    EXPECT_FALSE(limit.first_waits());
+    // The queue's places are free again.
+    EXPECT_EQ(limit.admit(1, 0, 2 * PERIOD, 0, 1), Admit::FIRST);
+    EXPECT_EQ(firsts(limit).size(), 1U);
+}
+
+TEST(EventLimit, AnIndexOutOfRangeIsNotTaken) {
+    EventLimit limit(KINDS, KEYS, PERIOD);
+    EXPECT_EQ(limit.admit(KINDS, 0, 0, 0, 1), Admit::OUT);
+    EXPECT_EQ(limit.admit(0, KEYS + 1, 0, 0, 1), Admit::OUT);
+    EXPECT_FALSE(limit.holds());
+}
+
+TEST(EventLimit, OnlyASummaryLookScansTheEntries) {
+    EventLimit limit(KINDS, KEYS, PERIOD);
+    EXPECT_EQ(limit.admit(0, 0, 0, 0, 1), Admit::FIRST);
+    (void)firsts(limit);
+    EXPECT_EQ(limit.admit(0, 0, 1, 0, 1), Admit::HELD);
+    HeldEvents held;
+    EXPECT_FALSE(limit.take_summary(PERIOD - 1, held));
+    EXPECT_EQ(limit.scans(), 0U);
+    EXPECT_TRUE(limit.take_summary(PERIOD, held));
+    EXPECT_EQ(limit.scans(), 1U);
+}
+
+}  // namespace
+}  // namespace scada::driver::detail

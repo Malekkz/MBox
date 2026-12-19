@@ -18,6 +18,8 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -89,6 +91,63 @@ private:
     std::size_t length_ = 0;
 };
 
+// Text built in a fixed buffer, cut at its size: the record's DELAYS,
+// ERRNO and message are built without allocating.
+template <std::size_t SIZE>
+class FixedText {
+public:
+    FixedText& append(std::string_view text) noexcept {
+        const std::size_t taken = std::min(SIZE - length_, text.size());
+        std::copy_n(text.begin(), taken, buffer_.begin() + length_);
+        length_ += taken;
+        return *this;
+    }
+    FixedText& append_number(std::uint64_t value) noexcept {
+        char* const begin = buffer_.data() + length_;
+        const auto result =
+            std::to_chars(begin, buffer_.data() + buffer_.size(), value);
+        if (result.ec == std::errc{}) {
+            length_ += static_cast<std::size_t>(result.ptr - begin);
+        }
+        return *this;
+    }
+    [[nodiscard]] std::string_view view() const noexcept {
+        return {buffer_.data(), length_};
+    }
+
+private:
+    std::array<char, SIZE> buffer_{};
+    std::size_t length_ = 0;
+};
+
+// The fields of one record, up to LOG_MAX_FIELDS; one more is dropped.
+class Record {
+public:
+    Record& add(std::string_view key, std::string_view value) noexcept {
+        if (size_ < fields_.size()) {
+            fields_.at(size_) = {.key = key, .value = value};
+            ++size_;
+        }
+        return *this;
+    }
+    [[nodiscard]] bool full() const noexcept { return size_ == fields_.size(); }
+    [[nodiscard]] std::span<const LogField> fields() const noexcept {
+        return {fields_.data(), size_};
+    }
+
+private:
+    std::array<LogField, LOG_MAX_FIELDS> fields_{};
+    std::size_t size_ = 0;
+};
+
+// A wall time in µs since the epoch, the unit of journald's
+// __REALTIME_TIMESTAMP (D-314; D-47's LAST_LATE_MONO_US).
+std::uint64_t micros(std::int64_t wall_ns) noexcept {
+    constexpr std::int64_t NS_PER_US = 1000;
+    return static_cast<std::uint64_t>(std::max<std::int64_t>(wall_ns, 0) /
+                                      NS_PER_US);
+}
+
 }  // namespace
 
 std::string_view close_reason_text(CloseReason reason) noexcept {
@@ -135,9 +194,140 @@ std::string_view reason_text(std::uint8_t reason) noexcept {
     return "unknown";
 }
 
+namespace {
+
+// The devices' kinds of record that keep details while their first record
+// waits (D-314), and their place among a device's kept details.
+constexpr std::size_t DETAIL_KINDS = 6;
+constexpr std::size_t NO_DETAIL = DETAIL_KINDS;
+
+std::size_t detail_place(DeviceEvent kind) noexcept {
+    switch (kind) {
+        case DeviceEvent::MISMATCH:
+            return 0;
+        case DeviceEvent::MATCH:
+            return 1;
+        case DeviceEvent::POINT_ABSENT:
+            return 2;
+        case DeviceEvent::TEXT_OVER_BOUND:
+            return 3;
+        case DeviceEvent::ECHO_MISMATCH:
+            return 4;
+        case DeviceEvent::STALE_FRAME:
+            return 5;
+        case DeviceEvent::RESTART:
+        case DeviceEvent::DEMOTED:
+        case DeviceEvent::RECOVERED:
+        case DeviceEvent::REFUSING:
+        case DeviceEvent::SERVING:
+            break;
+    }
+    return NO_DETAIL;
+}
+
+// The devices' kinds that keep a text: an identity mismatch's VALUE and a
+// match's IDENTITY.
+constexpr std::size_t TEXT_KINDS = 2;
+
+// The stop record's place for the exception slots, one kind together.
+constexpr std::size_t EXCEPTION_FOLD = EXCEPTION_KINDS;
+
+}  // namespace
+
+std::string_view held_kind_name(std::size_t kind) noexcept {
+    if (kind < DEVICE_EVENTS) {
+        switch (static_cast<DeviceEvent>(kind)) {
+            case DeviceEvent::MISMATCH:
+                return "identity mismatch";
+            case DeviceEvent::MATCH:
+                return "identity matched";
+            case DeviceEvent::RESTART:
+                return "device restart";
+            case DeviceEvent::DEMOTED:
+                return "device demoted";
+            case DeviceEvent::RECOVERED:
+                return "device recovered";
+            case DeviceEvent::POINT_ABSENT:
+                return "points absent";
+            case DeviceEvent::TEXT_OVER_BOUND:
+                return "decoded text over the device's bound";
+            case DeviceEvent::REFUSING:
+                return "device refusing service";
+            case DeviceEvent::SERVING:
+                return "device serving again";
+            case DeviceEvent::ECHO_MISMATCH:
+                return "write echo mismatch";
+            case DeviceEvent::STALE_FRAME:
+                return "stale frame dropped";
+        }
+        return "unknown";
+    }
+    if (kind < EXCEPTION_KINDS) {
+        switch (static_cast<ChannelEvent>(kind - DEVICE_EVENTS)) {
+            case ChannelEvent::LOST:
+                return "connection lost";
+            case ChannelEvent::REFUSED:
+                return "connect failed";
+            case ChannelEvent::CLOSED:
+                return "connection closed by the driver";
+            case ChannelEvent::SERIAL_OPENED:
+                return "serial port opened";
+        }
+        return "unknown";
+    }
+    return "exception answered";
+}
+
+std::size_t held_kinds_text(std::string_view reason,
+                            std::span<const std::string_view> names,
+                            std::span<char> out) noexcept {
+    constexpr std::string_view PREFIX = "records held at the ";
+    constexpr std::string_view SEPARATOR = ", ";
+    // ", and 18446744073709551615 more" at most: room kept for it.
+    constexpr std::size_t MORE_BYTES = 32;
+    std::size_t length = 0;
+    const auto put = [&](std::string_view text) noexcept {
+        const std::size_t taken = std::min(text.size(), out.size() - length);
+        std::copy_n(text.begin(), taken,
+                    out.begin() + static_cast<std::ptrdiff_t>(length));
+        length += taken;
+    };
+    put(PREFIX);
+    put(reason);
+    put(": ");
+    for (std::size_t at = 0; at < names.size(); ++at) {
+        const std::size_t extra =
+            (at == 0 ? 0 : SEPARATOR.size()) + names[at].size();
+        const bool last = at + 1 == names.size();
+        if (length + extra + (last ? 0 : MORE_BYTES) > out.size()) {
+            // The names that do not fit are counted, never their counts.
+            std::array<char, MORE_BYTES> more{};
+            const std::string_view head = ", and ";
+            std::copy(head.begin(), head.end(), more.begin());
+            const auto result =
+                std::to_chars(more.data() + head.size(),
+                              more.data() + more.size(), names.size() - at);
+            std::size_t used =
+                static_cast<std::size_t>(result.ptr - more.data());
+            const std::string_view tail = " more";
+            const std::size_t room = more.size() - used;
+            std::copy_n(tail.begin(), std::min(tail.size(), room),
+                        more.begin() + static_cast<std::ptrdiff_t>(used));
+            used += std::min(tail.size(), room);
+            put({more.data(), used});
+            return length;
+        }
+        if (at != 0) {
+            put(SEPARATOR);
+        }
+        put(names[at]);
+    }
+    return length;
+}
+
 EventLog::EventLog(const CompiledChannel& channel,
                    std::shared_ptr<LogQueue> queue, std::int64_t period_ns,
-                   std::size_t exception_records)
+                   std::size_t budget)
     : channel_(&channel),
       queue_(std::move(queue)),
       // The channel's kinds after the devices', keyed on the limit's slot
@@ -146,18 +336,158 @@ EventLog::EventLog(const CompiledChannel& channel,
       limit_(EXCEPTION_KINDS + EXCEPTION_SLOTS, channel.devices.size(),
              period_ns),
       other_codes_(channel.devices.size(), 0),
+      details_(channel.devices.size() * DETAIL_KINDS),
+      texts_(channel.devices.size() * TEXT_KINDS),
       period_ns_(std::max<std::int64_t>(period_ns, 1)),
-      exception_records_(exception_records),
+      budget_(std::max<std::size_t>(budget, 1)),
       folded_(channel.devices.size(), 0) {}
 
-bool EventLog::exception_room(std::int64_t now_ns) noexcept {
-    if (now_ns >= exceptions_until_ns_) {
-        constexpr std::int64_t NEVER = std::numeric_limits<std::int64_t>::max();
-        exceptions_until_ns_ =
-            now_ns > NEVER - period_ns_ ? NEVER : now_ns + period_ns_;
-        exceptions_logged_ = 0;
+void EventLog::set_budget(std::size_t budget) noexcept {
+    budget_ = std::max<std::size_t>(budget, 1);
+}
+
+void EventLog::carry_window(const EventLog& from) noexcept {
+    window_until_ns_ = from.window_until_ns_;
+    logged_ = from.logged_;
+    used_ = from.used_;
+    turn_ = from.turn_;
+}
+
+void EventLog::renew(std::int64_t now_ns) noexcept {
+    if (now_ns < window_until_ns_) {
+        return;
     }
-    return exceptions_logged_ < exception_records_;
+    constexpr std::int64_t NEVER = std::numeric_limits<std::int64_t>::max();
+    window_until_ns_ =
+        now_ns > NEVER - period_ns_ ? NEVER : now_ns + period_ns_;
+    logged_ = 0;
+    used_ = {0, 0};
+    turn_ = turn_ == FIRSTS ? SUMMARIES : FIRSTS;
+}
+
+bool EventLog::may_send(Class which, bool other_waits) const noexcept {
+    // The budget's room is `drain`'s to check, before it asks.
+    // Half each, the first records the odd one; at a budget of 1, the
+    // window's turn. A class's share the other leaves unused is free.
+    std::size_t share = which == FIRSTS ? (budget_ + 1) / 2 : budget_ / 2;
+    if (budget_ == 1) {
+        share = turn_ == which ? 1 : 0;
+    }
+    return used_.at(which) < share || !other_waits;
+}
+
+void EventLog::drain(std::int64_t now_ns, std::int64_t wall_ns,
+                     std::optional<std::size_t> fresh_kind,
+                     std::size_t fresh_key) noexcept {
+    renew(now_ns);
+    // Without room nothing is scanned: one comparison per call (D-314).
+    while (logged_ < budget_ && (!queue_ || !queue_->full())) {
+        const bool firsts = limit_.first_waits();
+        const bool summaries = limit_.summary_may_be_due(now_ns);
+        if (!firsts && !summaries) {
+            return;
+        }
+        HeldEvents events;
+        Class which = SUMMARIES;
+        if (firsts && may_send(FIRSTS, summaries)) {
+            (void)limit_.take_first(events);
+            which = FIRSTS;
+        } else if (!summaries || !may_send(SUMMARIES, firsts)) {
+            return;
+        } else if (!limit_.take_summary(now_ns, events)) {
+            continue;  // none was due after all: the limit knows now
+        }
+        // A first record admitted in this call goes as it came, not held.
+        const bool fresh = which == FIRSTS && fresh_kind.has_value() &&
+                           *fresh_kind == events.kind &&
+                           fresh_key == events.key;
+        if (!send(events, !fresh, wall_ns)) {
+            limit_.put_back(events);
+            return;
+        }
+        ++logged_;
+        ++used_.at(which);
+    }
+}
+
+bool EventLog::send(const HeldEvents& events, bool held,
+                    std::int64_t wall_ns) noexcept {
+    const RecordTiming timing{.held = held,
+                              .count = events.count,
+                              .first_ns = events.first_wall_ns,
+                              .last_ns = events.last_wall_ns};
+    if (!events.first) {
+        // A summary carries the count of the events it stands for and no
+        // details (D-148).
+        return push(events.kind, events.key, EventRecord{.count = events.count},
+                    false, timing, wall_ns);
+    }
+    EventRecord record;
+    load_details(events.key, events.kind, record);
+    record.count = events.count;
+    return push(events.kind, events.key, record, record.has_details, timing,
+                wall_ns);
+}
+
+void EventLog::keep_details(std::size_t key, std::size_t kind,
+                            const EventRecord& events) noexcept {
+    Detail detail{.echo = events.echo,
+                  .received_unit = events.received_unit,
+                  .check = events.check,
+                  .expected_unit = events.expected_unit,
+                  .reason = events.reason,
+                  .has_details = events.has_details};
+    if (kind < DEVICE_EVENTS) {
+        const std::size_t place = detail_place(static_cast<DeviceEvent>(kind));
+        if (key >= other_codes_.size() || place == NO_DETAIL) {
+            return;
+        }
+        details_[key * DETAIL_KINDS + place] = detail;
+        if (place < TEXT_KINDS) {
+            Text& text = texts_[key * TEXT_KINDS + place];
+            text.length = std::min(events.length, text.text.size());
+            std::copy_n(events.text.begin(), text.length, text.text.begin());
+        }
+        return;
+    }
+    if (kind < EXCEPTION_KINDS) {
+        channel_details_.at(kind - DEVICE_EVENTS) = detail;
+    }
+}
+
+void EventLog::load_details(std::size_t key, std::size_t kind,
+                            EventRecord& out) const noexcept {
+    if (kind ==
+        DEVICE_EVENTS + static_cast<std::size_t>(ChannelEvent::SERIAL_OPENED)) {
+        out = latest_open_;  // the latest open's settings (0.27)
+        return;
+    }
+    const Detail* detail = nullptr;
+    const Text* text = nullptr;
+    if (kind < DEVICE_EVENTS) {
+        const std::size_t place = detail_place(static_cast<DeviceEvent>(kind));
+        if (key >= other_codes_.size() || place == NO_DETAIL) {
+            return;
+        }
+        detail = &details_[key * DETAIL_KINDS + place];
+        if (place < TEXT_KINDS) {
+            text = &texts_[key * TEXT_KINDS + place];
+        }
+    } else if (kind < EXCEPTION_KINDS) {
+        detail = &channel_details_.at(kind - DEVICE_EVENTS);
+    } else {
+        return;
+    }
+    out.echo = detail->echo;
+    out.received_unit = detail->received_unit;
+    out.check = detail->check;
+    out.expected_unit = detail->expected_unit;
+    out.reason = detail->reason;
+    out.has_details = detail->has_details;
+    if (text != nullptr) {
+        out.length = text->length;
+        std::copy_n(text->text.begin(), text->length, out.text.begin());
+    }
 }
 
 void EventLog::add_exceptions(std::size_t device, const ExceptionCount& counted,
@@ -171,19 +501,9 @@ void EventLog::add_exceptions(std::size_t device, const ExceptionCount& counted,
         other_codes_[device] = counted.code;  // what its records name
     }
     const std::size_t which = EXCEPTION_KINDS + slot;
-    if (!limit_.admit(which, device, now_ns, counted.count)) {
-        return;
-    }
-    // The summaries already due are older: they take the bound's room
-    // first, so that a key whose limit is idle at every period cannot keep
-    // the others' summaries out. Over the bound, or refused by a full
-    // queue: held for the slot's summary, which counts it (D-306).
-    due(now_ns, wall_ns);
-    if (exception_room(now_ns) &&
-        push_exceptions(device, slot, counted.count, wall_ns)) {
-        ++exceptions_logged_;
-    } else {
-        limit_.give_back(which, device, counted.count);
+    if (limit_.admit(which, device, now_ns, wall_ns, counted.count) ==
+        EventLimit::Admit::FIRST) {
+        drain(now_ns, wall_ns, which, device);
     }
 }
 
@@ -194,9 +514,16 @@ void EventLog::add(std::size_t device, DeviceEvent kind,
         return;
     }
     const auto which = static_cast<std::size_t>(kind);
-    if (limit_.admit(which, device, now_ns, events.count) &&
-        !push(which, device, events, events.has_details, wall_ns)) {
-        limit_.give_back(which, device, events.count);
+    const std::int64_t at = events.time_ns != 0 ? events.time_ns : wall_ns;
+    const EventLimit::Admit admitted =
+        limit_.admit(which, device, now_ns, at, events.count);
+    // A waiting first record gives its latest details when it goes.
+    if (admitted == EventLimit::Admit::FIRST ||
+        (admitted == EventLimit::Admit::JOINED && events.has_details)) {
+        keep_details(device, which, events);
+    }
+    if (admitted == EventLimit::Admit::FIRST) {
+        drain(now_ns, wall_ns, which, device);
     }
 }
 
@@ -207,116 +534,133 @@ void EventLog::add_channel(ChannelEvent kind, const EventRecord& events,
         return;
     }
     if (kind == ChannelEvent::SERIAL_OPENED) {
-        latest_open_ = events;  // what a summary of the period shows
+        latest_open_ = events;  // what a later record of the period shows
         port_length_ = std::min(port.size(), port_.size());
         std::copy_n(port.begin(), port_length_, port_.begin());
     }
     const std::size_t which = DEVICE_EVENTS + static_cast<std::size_t>(kind);
     const std::size_t key = channel_->devices.size();
-    if (limit_.admit(which, key, now_ns, events.count) &&
-        !push(which, key, events, events.has_details, wall_ns)) {
-        limit_.give_back(which, key, events.count);
+    const std::int64_t at = events.time_ns != 0 ? events.time_ns : wall_ns;
+    const EventLimit::Admit admitted =
+        limit_.admit(which, key, now_ns, at, events.count);
+    if (admitted == EventLimit::Admit::FIRST ||
+        (admitted == EventLimit::Admit::JOINED && events.has_details)) {
+        keep_details(key, which, events);
+    }
+    if (admitted == EventLimit::Admit::FIRST) {
+        drain(now_ns, wall_ns, which, key);
     }
 }
 
 void EventLog::due(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
-    LogSummary summary;
-    // While the queue is full the summaries stay due, and go at a later
-    // step once the Logger's thread made room, not a period later. One
-    // refused all the same is given back, with a new period, so the loop
-    // does not take it again.
-    // Exception summaries only while the channel's bound has room: the
-    // others stay due, in their order, for its next period (D-306).
-    while ((!queue_ || !queue_->full()) &&
-           limit_.next_due(now_ns, summary,
-                           exception_room(now_ns)
-                               ? std::numeric_limits<std::size_t>::max()
-                               : EXCEPTION_KINDS)) {
-        if (!push(summary.kind, summary.key,
-                  EventRecord{.count = summary.count}, false, wall_ns)) {
-            limit_.give_back(summary.kind, summary.key, summary.count);
-        } else if (summary.kind >= EXCEPTION_KINDS) {
-            ++exceptions_logged_;
-        }
-    }
+    drain(now_ns, wall_ns);
 }
 
 bool EventLog::flush(std::int64_t wall_ns, bool last) noexcept {
-    LogSummary summary;
     for (;;) {
         if (fold_.pending) {
             if (!last && queue_ && queue_->full()) {
                 return false;
             }
-            if (!push_fold(wall_ns) && !last) {
+            if (!push_held_at_stop(wall_ns) && !last) {
                 return false;
             }
             fold_ = {};
             continue;
         }
-        if (!last && queue_ && queue_->full()) {
-            return !limit_.holds();
-        }
-        if (!limit_.next_held(summary)) {
+        HeldEvents held;
+        if (!limit_.next_held(held)) {
             return true;
         }
-        if (summary.kind >= EXCEPTION_KINDS) {
-            fold_exceptions(summary);
-            continue;
-        }
-        if (!push(summary.kind, summary.key,
-                  EventRecord{.count = summary.count}, false, wall_ns) &&
-            !last) {
-            limit_.give_back(summary.kind, summary.key, summary.count);
-            return false;
-        }
+        fold(held);
     }
 }
 
-// The held exception summaries come last from `next_held`, the exception
-// kinds being the last kinds, so the rest of them are all of them.
-void EventLog::fold_exceptions(const LogSummary& first) noexcept {
+void EventLog::fold(const HeldEvents& first) noexcept {
     std::fill(folded_.begin(), folded_.end(), std::uint8_t{0});
+    folded_kinds_.fill(0);
     fold_ = {.pending = true};
-    std::size_t last_slot = EXCEPTION_SLOTS;  // no slot yet
-    const auto add = [&](const LogSummary& summary) noexcept {
-        // A slot's summaries come together, one per device.
-        const std::size_t slot = summary.kind - EXCEPTION_KINDS;
-        if (slot != last_slot) {
-            ++fold_.codes;
-            last_slot = slot;
-        }
+    const auto take = [this](const HeldEvents& held) noexcept {
         constexpr std::uint64_t MOST =
             std::numeric_limits<std::uint64_t>::max();
-        fold_.count = fold_.count > MOST - summary.count
-                          ? MOST
-                          : fold_.count + summary.count;
-        if (summary.key < folded_.size() && folded_[summary.key] == 0) {
-            folded_[summary.key] = 1;
+        fold_.count =
+            fold_.count > MOST - held.count ? MOST : fold_.count + held.count;
+        ++fold_.records;
+        const std::size_t kind = std::min(held.kind, EXCEPTION_FOLD);
+        if (kind == EXCEPTION_FOLD) {
+            fold_.exceptions = fold_.exceptions > MOST - held.count
+                                   ? MOST
+                                   : fold_.exceptions + held.count;
+        }
+        if (folded_kinds_.at(kind) == 0) {
+            folded_kinds_.at(kind) = 1;
+            ++fold_.kinds;
+        }
+        if (held.key < folded_.size() && folded_[held.key] == 0) {
+            folded_[held.key] = 1;
             ++fold_.devices;
         }
     };
-    add(first);
-    LogSummary summary;
-    while (limit_.next_held(summary)) {
-        add(summary);
+    take(first);
+    HeldEvents held;
+    while (limit_.next_held(held)) {
+        take(held);
     }
 }
 
-bool EventLog::push_fold(std::int64_t wall_ns) noexcept {
+bool EventLog::push_held_at_stop(std::int64_t wall_ns) noexcept {
     if (!queue_) {
         return true;
     }
+    std::array<std::string_view, EXCEPTION_FOLD + 1> names{};
+    std::size_t named = 0;
+    for (std::size_t kind = 0; kind <= EXCEPTION_FOLD; ++kind) {
+        if (folded_kinds_.at(kind) != 0) {
+            names.at(named) = held_kind_name(kind);
+            ++named;
+        }
+    }
+    std::array<char, LOG_MAX_MESSAGE_BYTES> message{};
+    const std::size_t length = held_kinds_text(
+        fold_reason_, std::span<const std::string_view>(names.data(), named),
+        message);
+    const Number kinds(fold_.kinds);
     const Number devices(fold_.devices);
-    const Number codes(fold_.codes);
+    const Number records(fold_.records);
     const Number counted(fold_.count);
-    return queue_->push(LogLevel::WARNING, wall_ns,
-                        "exceptions answered, held at the stop",
-                        {{"MESSAGE_ID", "driver-device-exception"},
+    const Number exceptions(fold_.exceptions);
+    return queue_->push(LogLevel::WARNING, wall_ns, {message.data(), length},
+                        {{"MESSAGE_ID", "driver-held-at-stop"},
                          {"CHANNEL", channel_->name},
+                         {"REASON", fold_reason_},
+                         {"KINDS", kinds.view()},
                          {"DEVICES", devices.view()},
-                         {"CODES", codes.view()},
-                         {"COUNT", counted.view()}});
+                         {"RECORDS", records.view()},
+                         {"COUNT", counted.view()},
+                         {"EXCEPTIONS", exceptions.view()}});
+}
+
+void EventLog::flush_at_reload(std::int64_t wall_ns) noexcept {
+    fold_reason_ = "reload";
+    (void)flush(wall_ns, true);
+    fold_reason_ = "stop";
+}
+
+void swap_in_log(std::optional<EventLog>& current,
+                 std::optional<EventLog>& offered,
+                 std::int64_t wall_ns) noexcept {
+    if (!offered.has_value()) {
+        return;
+    }
+    if (current.has_value()) {
+        offered->carry_window(*current);
+    }
+    std::swap(current, offered);
+    // What the old log still holds, keyed by the old configuration's
+    // positions, goes now, so that a reload loses no count (D-314).
+    if (offered.has_value()) {
+        offered->flush_at_reload(wall_ns);
+    }
 }
 
 void flush_at_stop(EventLog& log, std::int64_t wall_ns, int waits,
@@ -331,147 +675,159 @@ void flush_at_stop(EventLog& log, std::int64_t wall_ns, int waits,
     (void)log.flush(wall_ns, true);
 }
 
+namespace {
+
+// Logs `record` with `message`; a record that waited gains LAST_TIME_US,
+// and FIRST_TIME_US when it stands for more than one event, each as a field
+// while one is free, else in the message (D-314). `in_message`: both in the
+// message, the record's fields being taken (`driver-serial-rs485`).
+bool send_record(LogQueue& queue, LogLevel level, std::int64_t wall_ns,
+                 std::string_view message, Record& record,
+                 const RecordTiming& timing, bool in_message) noexcept {
+    if (!timing.held) {
+        return queue.push(level, wall_ns, message, record.fields());
+    }
+    const Number last(micros(timing.last_ns));
+    const Number first(micros(timing.first_ns));
+    const bool last_field = !in_message && !record.full();
+    if (last_field) {
+        record.add("LAST_TIME_US", last.view());
+    }
+    const bool want_first = timing.count > 1;
+    const bool first_field = want_first && !in_message && !record.full();
+    if (first_field) {
+        record.add("FIRST_TIME_US", first.view());
+    }
+    if (!(want_first && !first_field) && last_field) {
+        return queue.push(level, wall_ns, message, record.fields());
+    }
+    FixedText<LOG_MAX_MESSAGE_BYTES> text;
+    text.append(message).append(" (");
+    if (want_first && !first_field) {
+        text.append("first at ").append_number(micros(timing.first_ns));
+        text.append(" us");
+        if (!last_field) {
+            text.append(", ");
+        }
+    }
+    if (!last_field) {
+        text.append("last at ").append_number(micros(timing.last_ns));
+        text.append(" us");
+    }
+    text.append(")");
+    return queue.push(level, wall_ns, text.view(), record.fields());
+}
+
+}  // namespace
+
 // A summary carries the count of the events it stands for and no details:
 // they were in the first record of the period, or in no record at all
 // (D-148).
 bool EventLog::push(std::size_t kind, std::size_t key,
                     const EventRecord& events, bool details,
-                    std::int64_t wall_ns) noexcept {
+                    const RecordTiming& timing, std::int64_t wall_ns) noexcept {
     if (!queue_) {
         return true;  // nothing to log into: nothing to give back
     }
     if (kind >= EXCEPTION_KINDS) {
         return push_exceptions(key, kind - EXCEPTION_KINDS, events.count,
-                               wall_ns);
+                               timing, wall_ns);
     }
     if (kind >= DEVICE_EVENTS) {
         return push_channel(static_cast<ChannelEvent>(kind - DEVICE_EVENTS),
-                            events, details, wall_ns);
+                            events, details, timing, wall_ns);
     }
     if (key >= channel_->devices.size()) {
         return true;  // no device to name
     }
     return push_device(key, static_cast<DeviceEvent>(kind), events, details,
-                       wall_ns);
+                       timing, wall_ns);
 }
 
 bool EventLog::push_channel(ChannelEvent kind, const EventRecord& events,
-                            bool details, std::int64_t wall_ns) noexcept {
-    const std::string_view channel = channel_->name;
+                            bool details, const RecordTiming& timing,
+                            std::int64_t wall_ns) noexcept {
     const Number count(events.count);
     const std::string_view reason =
         close_reason_text(static_cast<CloseReason>(events.reason));
+    std::string_view message;
+    std::string_view id;
     switch (kind) {
         case ChannelEvent::LOST:
-            if (!details) {
-                return queue_->push(LogLevel::WARNING, wall_ns,
-                                    "connection lost",
-                                    {{"MESSAGE_ID", "driver-connection-lost"},
-                                     {"CHANNEL", channel},
-                                     {"COUNT", count.view()}});
-            }
-            return queue_->push(LogLevel::WARNING, wall_ns, "connection lost",
-                                {{"MESSAGE_ID", "driver-connection-lost"},
-                                 {"CHANNEL", channel},
-                                 {"REASON", reason},
-                                 {"COUNT", count.view()}});
+            message = "connection lost";
+            id = "driver-connection-lost";
+            break;
         case ChannelEvent::REFUSED:
-            if (!details) {
-                return queue_->push(
-                    LogLevel::WARNING, wall_ns, "connect failed",
-                    {{"MESSAGE_ID", "driver-connection-refused"},
-                     {"CHANNEL", channel},
-                     {"COUNT", count.view()}});
-            }
-            return queue_->push(LogLevel::WARNING, wall_ns, "connect failed",
-                                {{"MESSAGE_ID", "driver-connection-refused"},
-                                 {"CHANNEL", channel},
-                                 {"REASON", reason},
-                                 {"COUNT", count.view()}});
+            message = "connect failed";
+            id = "driver-connection-refused";
+            break;
+        case ChannelEvent::CLOSED:
+            message = "connection closed by the driver";
+            id = "driver-connection-closed";
+            break;
         case ChannelEvent::SERIAL_OPENED: {
             // A summary carries the latest open's fields, with the count of
             // the opens it stands for (0.27).
             EventRecord shown = latest_open_;
             shown.count = events.count;
-            return push_serial_rs485(details ? events : shown, wall_ns);
+            return push_serial_rs485(details ? events : shown, timing, wall_ns);
         }
-        case ChannelEvent::CLOSED:
-            if (!details) {
-                return queue_->push(LogLevel::WARNING, wall_ns,
-                                    "connection closed by the driver",
-                                    {{"MESSAGE_ID", "driver-connection-closed"},
-                                     {"CHANNEL", channel},
-                                     {"COUNT", count.view()}});
-            }
-            return queue_->push(LogLevel::WARNING, wall_ns,
-                                "connection closed by the driver",
-                                {{"MESSAGE_ID", "driver-connection-closed"},
-                                 {"CHANNEL", channel},
-                                 {"REASON", reason},
-                                 {"COUNT", count.view()}});
+        default:
+            return true;  // no such kind: nothing to log
     }
-    return true;  // no such kind: nothing to log
+    Record record;
+    record.add("MESSAGE_ID", id).add("CHANNEL", channel_->name);
+    if (details) {
+        record.add("REASON", reason);
+    }
+    record.add("COUNT", count.view());
+    return send_record(*queue_, LogLevel::WARNING, wall_ns, message, record,
+                       timing, false);
 }
 
 bool EventLog::push_echo_mismatch(std::string_view name,
                                   const EventRecord& events, bool details,
+                                  const RecordTiming& timing,
                                   std::int64_t wall_ns) noexcept {
-    constexpr std::string_view MESSAGE = "write echo mismatch";
-    const std::string_view channel = channel_->name;
     const Number count(events.count);
-    if (!details) {
-        return queue_->push(LogLevel::WARNING, wall_ns, MESSAGE,
-                            {{"MESSAGE_ID", "driver-write-echo-mismatch"},
-                             {"CHANNEL", channel},
-                             {"DEVICE", name},
-                             {"COUNT", count.view()}});
-    }
     const Fields sent(events.echo.sent_address, events.echo.sent_value,
                       events.echo.sent_quantity);
     const Fields echoed(events.echo.echo_address, events.echo.echo_value,
                         events.echo.echo_quantity);
-    return queue_->push(LogLevel::WARNING, wall_ns, MESSAGE,
-                        {{"MESSAGE_ID", "driver-write-echo-mismatch"},
-                         {"CHANNEL", channel},
-                         {"DEVICE", name},
-                         {"SENT", sent.view()},
-                         {"ECHO", echoed.view()},
-                         {"COUNT", count.view()}});
+    Record record;
+    record.add("MESSAGE_ID", "driver-write-echo-mismatch")
+        .add("CHANNEL", channel_->name)
+        .add("DEVICE", name);
+    if (details) {
+        record.add("SENT", sent.view()).add("ECHO", echoed.view());
+    }
+    record.add("COUNT", count.view());
+    return send_record(*queue_, LogLevel::WARNING, wall_ns,
+                       "write echo mismatch", record, timing, false);
 }
 
 // A dropped frame's record (DI 11.3, 0.26): RECEIVED_UNIT only when the
 // frame told its unit (a TCP answer of an older transaction does not).
 bool EventLog::push_stale_frame(std::string_view name,
                                 const EventRecord& events, bool details,
+                                const RecordTiming& timing,
                                 std::int64_t wall_ns) noexcept {
-    constexpr std::string_view MESSAGE = "stale frame dropped";
-    constexpr std::string_view STALE_ID = "driver-stale-frame";
-    const std::string_view channel = channel_->name;
     const Number count(events.count);
-    if (!details) {
-        return queue_->push(LogLevel::WARNING, wall_ns, MESSAGE,
-                            {{"MESSAGE_ID", STALE_ID},
-                             {"CHANNEL", channel},
-                             {"DEVICE", name},
-                             {"COUNT", count.view()}});
-    }
     const Number expected(events.expected_unit);
-    if (!events.received_unit) {
-        return queue_->push(LogLevel::WARNING, wall_ns, MESSAGE,
-                            {{"MESSAGE_ID", STALE_ID},
-                             {"CHANNEL", channel},
-                             {"DEVICE", name},
-                             {"EXPECTED_UNIT", expected.view()},
-                             {"COUNT", count.view()}});
+    const Number received(events.received_unit.value_or(0));
+    Record record;
+    record.add("MESSAGE_ID", "driver-stale-frame")
+        .add("CHANNEL", channel_->name)
+        .add("DEVICE", name);
+    if (details) {
+        record.add("EXPECTED_UNIT", expected.view());
+        if (events.received_unit) {
+            record.add("RECEIVED_UNIT", received.view());
+        }
     }
-    const Number received(*events.received_unit);
-    return queue_->push(LogLevel::WARNING, wall_ns, MESSAGE,
-                        {{"MESSAGE_ID", STALE_ID},
-                         {"CHANNEL", channel},
-                         {"DEVICE", name},
-                         {"EXPECTED_UNIT", expected.view()},
-                         {"RECEIVED_UNIT", received.view()},
-                         {"COUNT", count.view()}});
+    record.add("COUNT", count.view());
+    return send_record(*queue_, LogLevel::WARNING, wall_ns,
+                       "stale frame dropped", record, timing, false);
 }
 
 namespace {
@@ -492,35 +848,6 @@ std::string_view rs485_state_text(Rs485::State state) noexcept {
     }
     return "unknown";
 }
-
-// Text built in a fixed buffer, cut at its size: the record's DELAYS,
-// ERRNO and message are built without allocating.
-template <std::size_t SIZE>
-class FixedText {
-public:
-    FixedText& append(std::string_view text) noexcept {
-        const std::size_t taken = std::min(SIZE - length_, text.size());
-        std::copy_n(text.begin(), taken, buffer_.begin() + length_);
-        length_ += taken;
-        return *this;
-    }
-    FixedText& append_number(std::uint64_t value) noexcept {
-        char* const begin = buffer_.data() + length_;
-        const auto result =
-            std::to_chars(begin, buffer_.data() + buffer_.size(), value);
-        if (result.ec == std::errc{}) {
-            length_ += static_cast<std::size_t>(result.ptr - begin);
-        }
-        return *this;
-    }
-    [[nodiscard]] std::string_view view() const noexcept {
-        return {buffer_.data(), length_};
-    }
-
-private:
-    std::array<char, SIZE> buffer_{};
-    std::size_t length_ = 0;
-};
 
 // The DELAYS field: "before <n> ms, after <m> ms", the two delays folded
 // into one field, as a record holds at most LOG_MAX_FIELDS (the lead's
@@ -599,7 +926,7 @@ private:
 }  // namespace
 
 bool EventLog::push_exceptions(std::size_t device, std::size_t slot,
-                               std::uint64_t count,
+                               std::uint64_t count, const RecordTiming& timing,
                                std::int64_t wall_ns) noexcept {
     if (!queue_ || device >= channel_->devices.size() ||
         slot >= EXCEPTION_SLOTS) {
@@ -609,18 +936,19 @@ bool EventLog::push_exceptions(std::size_t device, std::size_t slot,
         slot == 0 ? other_codes_[device] : static_cast<std::uint16_t>(slot);
     const CodeText text(code);
     const Number counted(count);
-    return queue_->push(LogLevel::WARNING, wall_ns, "exception answered",
-                        {{"MESSAGE_ID", "driver-device-exception"},
-                         {"CHANNEL", channel_->name},
-                         {"DEVICE", channel_->devices[device].name},
-                         {"CODE", text.view()},
-                         {"COUNT", counted.view()}});
+    Record record;
+    record.add("MESSAGE_ID", "driver-device-exception")
+        .add("CHANNEL", channel_->name)
+        .add("DEVICE", channel_->devices[device].name)
+        .add("CODE", text.view())
+        .add("COUNT", counted.view());
+    return send_record(*queue_, LogLevel::WARNING, wall_ns,
+                       "exception answered", record, timing, false);
 }
 
 bool EventLog::push_serial_rs485(const EventRecord& events,
+                                 const RecordTiming& timing,
                                  std::int64_t wall_ns) noexcept {
-    static constexpr std::string_view RS485_ID = "driver-serial-rs485";
-    const std::string_view channel = channel_->name;
     const std::string_view port(port_.data(), port_length_);
     FixedText<MESSAGE_BYTES> message;
     message.append(OPENED_MESSAGE);
@@ -629,158 +957,122 @@ bool EventLog::push_serial_rs485(const EventRecord& events,
     }
     const Number count(events.count);
     const Rs485& rs485 = events.rs485;
-    const std::string_view state = rs485_state_text(rs485.state);
-    if (rs485.state == Rs485::State::ON) {
-        // Eight fields, LOG_MAX_FIELDS: the two delays are one.
-        FixedText<DELAYS_BYTES> delays;
-        delays.append("before ")
-            .append_number(rs485.delay_before_ms)
-            .append(" ms, after ")
-            .append_number(rs485.delay_after_ms)
-            .append(" ms");
-        return queue_->push(
-            LogLevel::NOTICE, wall_ns, message.view(),
-            {{"MESSAGE_ID", RS485_ID},
-             {"CHANNEL", channel},
-             {"PORT", port},
-             {"RS485", state},
-             {"RTS_ON_SEND", rs485.rts_on_send ? "1" : "0"},
-             {"RTS_AFTER_SEND", rs485.rts_after_send ? "1" : "0"},
-             {"DELAYS", delays.view()},
-             {"COUNT", count.view()}});
-    }
-    if (rs485.state == Rs485::State::OFF ||
-        rs485.state == Rs485::State::NOT_READ) {
-        return queue_->push(LogLevel::NOTICE, wall_ns, message.view(),
-                            {{"MESSAGE_ID", RS485_ID},
-                             {"CHANNEL", channel},
-                             {"PORT", port},
-                             {"RS485", state},
-                             {"COUNT", count.view()}});
-    }
-    // Not supported (ENOTTY, EINVAL), or a request that failed otherwise:
-    // its errno, named with its text, else "errno <n>".
+    FixedText<DELAYS_BYTES> delays;
+    delays.append("before ")
+        .append_number(rs485.delay_before_ms)
+        .append(" ms, after ")
+        .append_number(rs485.delay_after_ms)
+        .append(" ms");
     // An errno is positive (POSIX).
     FixedText<ERRNO_BYTES> number;
     number.append("errno ").append_number(
         static_cast<std::uint64_t>(rs485.error));
     const std::string_view named = rs485_errno_name(rs485.error);
-    return queue_->push(LogLevel::NOTICE, wall_ns, message.view(),
-                        {{"MESSAGE_ID", RS485_ID},
-                         {"CHANNEL", channel},
-                         {"PORT", port},
-                         {"RS485", state},
-                         {"ERRNO", named.empty() ? number.view() : named},
-                         {"COUNT", count.view()}});
+    Record record;
+    record.add("MESSAGE_ID", "driver-serial-rs485")
+        .add("CHANNEL", channel_->name)
+        .add("PORT", port)
+        .add("RS485", rs485_state_text(rs485.state));
+    if (rs485.state == Rs485::State::ON) {
+        // Eight fields, LOG_MAX_FIELDS: the two delays are one.
+        record.add("RTS_ON_SEND", rs485.rts_on_send ? "1" : "0")
+            .add("RTS_AFTER_SEND", rs485.rts_after_send ? "1" : "0")
+            .add("DELAYS", delays.view());
+    } else if (rs485.state != Rs485::State::OFF &&
+               rs485.state != Rs485::State::NOT_READ) {
+        // Not supported (ENOTTY, EINVAL), or a request that failed
+        // otherwise: its errno, named with its text, else "errno <n>".
+        record.add("ERRNO", named.empty() ? number.view() : named);
+    }
+    record.add("COUNT", count.view());
+    // A held record's times go in the message: the record's fields are
+    // taken whatever its state (D-314).
+    return send_record(*queue_, LogLevel::NOTICE, wall_ns, message.view(),
+                       record, timing, true);
 }
 
 bool EventLog::push_device(std::size_t device, DeviceEvent kind,
                            const EventRecord& events, bool details,
+                           const RecordTiming& timing,
                            std::int64_t wall_ns) noexcept {
-    const std::string_view channel = channel_->name;
     const std::string_view name = channel_->devices[device].name;
+    if (kind == DeviceEvent::ECHO_MISMATCH) {
+        return push_echo_mismatch(name, events, details, timing, wall_ns);
+    }
+    if (kind == DeviceEvent::STALE_FRAME) {
+        return push_stale_frame(name, events, details, timing, wall_ns);
+    }
     const Number count(events.count);
+    const Number check(events.check);
     const std::string_view text(events.text.data(),
                                 std::min(events.length, events.text.size()));
+    LogLevel level = LogLevel::WARNING;
+    std::string_view message;
+    std::string_view id;
     switch (kind) {
-        case DeviceEvent::MISMATCH: {
-            if (!details) {
-                return queue_->push(LogLevel::WARNING, wall_ns,
-                                    "identity mismatch",
-                                    {{"MESSAGE_ID", "driver-identity-mismatch"},
-                                     {"CHANNEL", channel},
-                                     {"DEVICE", name},
-                                     {"COUNT", count.view()}});
-            }
-            const Number check(events.check);
-            return queue_->push(LogLevel::WARNING, wall_ns, "identity mismatch",
-                                {{"MESSAGE_ID", "driver-identity-mismatch"},
-                                 {"CHANNEL", channel},
-                                 {"DEVICE", name},
-                                 {"REASON", reason_text(events.reason)},
-                                 {"CHECK", check.view()},
-                                 {"VALUE", text},
-                                 {"COUNT", count.view()}});
-        }
+        case DeviceEvent::MISMATCH:
+            message = "identity mismatch";
+            id = "driver-identity-mismatch";
+            break;
         case DeviceEvent::MATCH:
-            if (!details) {
-                return queue_->push(LogLevel::NOTICE, wall_ns,
-                                    "identity matched",
-                                    {{"MESSAGE_ID", "driver-identity-matched"},
-                                     {"CHANNEL", channel},
-                                     {"DEVICE", name},
-                                     {"COUNT", count.view()}});
-            }
-            return queue_->push(LogLevel::NOTICE, wall_ns, "identity matched",
-                                {{"MESSAGE_ID", "driver-identity-matched"},
-                                 {"CHANNEL", channel},
-                                 {"DEVICE", name},
-                                 {"IDENTITY", text},
-                                 {"COUNT", count.view()}});
+            level = LogLevel::NOTICE;
+            message = "identity matched";
+            id = "driver-identity-matched";
+            break;
         case DeviceEvent::DEMOTED:
-            return queue_->push(LogLevel::WARNING, wall_ns, "device demoted",
-                                {{"MESSAGE_ID", "driver-device-demoted"},
-                                 {"CHANNEL", channel},
-                                 {"DEVICE", name},
-                                 {"COUNT", count.view()}});
+            message = "device demoted";
+            id = "driver-device-demoted";
+            break;
         case DeviceEvent::RECOVERED:
-            return queue_->push(LogLevel::NOTICE, wall_ns, "device recovered",
-                                {{"MESSAGE_ID", "driver-device-recovered"},
-                                 {"CHANNEL", channel},
-                                 {"DEVICE", name},
-                                 {"COUNT", count.view()}});
-        case DeviceEvent::POINT_ABSENT: {
-            if (!details) {
-                return queue_->push(LogLevel::WARNING, wall_ns, "points absent",
-                                    {{"MESSAGE_ID", "driver-point-absent"},
-                                     {"CHANNEL", channel},
-                                     {"DEVICE", name},
-                                     {"COUNT", count.view()}});
-            }
-            const Number points(events.check);
-            return queue_->push(LogLevel::WARNING, wall_ns, "points absent",
-                                {{"MESSAGE_ID", "driver-point-absent"},
-                                 {"CHANNEL", channel},
-                                 {"DEVICE", name},
-                                 {"POINTS", points.view()},
-                                 {"COUNT", count.view()}});
-        }
+            level = LogLevel::NOTICE;
+            message = "device recovered";
+            id = "driver-device-recovered";
+            break;
+        case DeviceEvent::POINT_ABSENT:
+            message = "points absent";
+            id = "driver-point-absent";
+            break;
         case DeviceEvent::REFUSING:
-            return queue_->push(LogLevel::WARNING, wall_ns,
-                                "device refusing service",
-                                {{"MESSAGE_ID", "driver-device-refusing"},
-                                 {"CHANNEL", channel},
-                                 {"DEVICE", name},
-                                 {"COUNT", count.view()}});
+            message = "device refusing service";
+            id = "driver-device-refusing";
+            break;
         case DeviceEvent::SERVING:
-            return queue_->push(LogLevel::NOTICE, wall_ns,
-                                "device serving again",
-                                {{"MESSAGE_ID", "driver-device-serving"},
-                                 {"CHANNEL", channel},
-                                 {"DEVICE", name},
-                                 {"COUNT", count.view()}});
-        case DeviceEvent::ECHO_MISMATCH:
-            return push_echo_mismatch(name, events, details, wall_ns);
-        case DeviceEvent::STALE_FRAME:
-            return push_stale_frame(name, events, details, wall_ns);
-        case DeviceEvent::TEXT_OVER_BOUND: {
-            // Once per device: the bound in BOUND (DI 5.1, D-238).
-            const Number bound(events.check);
-            return queue_->push(LogLevel::WARNING, wall_ns,
-                                "decoded text over the device's bound",
-                                {{"MESSAGE_ID", "driver-text-over-bound"},
-                                 {"CHANNEL", channel},
-                                 {"DEVICE", name},
-                                 {"BOUND", bound.view()}});
-        }
+            level = LogLevel::NOTICE;
+            message = "device serving again";
+            id = "driver-device-serving";
+            break;
+        case DeviceEvent::TEXT_OVER_BOUND:
+            message = "decoded text over the device's bound";
+            id = "driver-text-over-bound";
+            break;
         case DeviceEvent::RESTART:
-            return queue_->push(LogLevel::WARNING, wall_ns, "device restart",
-                                {{"MESSAGE_ID", "driver-device-restart"},
-                                 {"CHANNEL", channel},
-                                 {"DEVICE", name},
-                                 {"COUNT", count.view()}});
+            message = "device restart";
+            id = "driver-device-restart";
+            break;
+        default:
+            return true;  // no such kind: nothing to log
     }
-    return true;  // no such kind: nothing to log
+    Record record;
+    record.add("MESSAGE_ID", id)
+        .add("CHANNEL", channel_->name)
+        .add("DEVICE", name);
+    if (kind == DeviceEvent::TEXT_OVER_BOUND) {
+        // Once per device: the bound in BOUND, and no COUNT (DI 5.1, D-238).
+        record.add("BOUND", check.view());
+        return send_record(*queue_, level, wall_ns, message, record, timing,
+                           false);
+    }
+    if (details && kind == DeviceEvent::MISMATCH) {
+        record.add("REASON", reason_text(events.reason))
+            .add("CHECK", check.view())
+            .add("VALUE", text);
+    } else if (details && kind == DeviceEvent::MATCH) {
+        record.add("IDENTITY", text);
+    } else if (details && kind == DeviceEvent::POINT_ABSENT) {
+        record.add("POINTS", check.view());
+    }
+    record.add("COUNT", count.view());
+    return send_record(*queue_, level, wall_ns, message, record, timing, false);
 }
 
 }  // namespace scada::driver::detail

@@ -140,6 +140,10 @@ public:
         const noexcept = 0;
     // The configuration epoch of the start. Before `begin`.
     virtual void set_config_epoch(std::uint64_t epoch) noexcept = 0;
+    // The channel's budget of device, channel and exception records per
+    // period (`channel_record_budget`; DI 11.3, D-314). Main thread, at any
+    // time: the thread takes it at its next step.
+    virtual void set_record_budget(std::size_t budget) noexcept = 0;
     // Hands `handover` to the thread, which takes it over at a boundary
     // and acknowledges its epoch. False, `handover` left with the caller,
     // while an earlier one is not yet taken over or taken back.
