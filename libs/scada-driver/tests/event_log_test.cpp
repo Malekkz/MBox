@@ -699,6 +699,58 @@ TEST_F(Logged, AnExceptionEveryPeriodKeepsNoOtherSummaryOut) {
               std::vector<std::uint16_t>{});
 }
 
+TEST_F(Logged, HeldExceptionsGoAsOneRecordPerChannelAtTheStop) {
+    // D-306: at the stop, the channel's held exception summaries, 24 slots
+    // of two devices here, go as one record with their answers summed, so
+    // that a stop of many channels cannot pass journald's limit. Every code
+    // of both devices answered twice; one record went at once.
+    constexpr std::size_t ROOM = 64;
+    ASSERT_TRUE(start(ROOM));
+    answer_every_slot_twice(0);
+    answer_every_slot_twice(1);
+    const std::size_t before = lines().size();
+    ASSERT_EQ(before, EXCEPTION_RECORDS_PER_PERIOD);
+    EXPECT_TRUE(log().flush(WALL, false));
+    const std::vector<std::string> got = lines();
+    // Two answers of each code of two devices.
+    const std::size_t answers = every_slots_code().size() * 2 * 2;
+    EXPECT_EQ(std::vector<std::string>(got.begin() + 1, got.end()),
+              std::vector<std::string>{
+                  "exceptions answered, held at the stop|"
+                  "MESSAGE_ID=driver-device-exception|CHANNEL=line1|"
+                  "DEVICES=2|CODES=12|COUNT=" +
+                  std::to_string(answers - 1)});
+}
+
+TEST_F(Logged, TheStopsExceptionRecordWaitsForRoom) {
+    // D-306: the stop's one exception record that a full queue refuses
+    // waits for room, its sum kept, and nothing is dropped.
+    constexpr std::uint16_t SERVER_FAILURE = 0x04;
+    constexpr std::uint16_t BUSY = 0x06;
+    ASSERT_TRUE(start(1));
+    log().add_exceptions(0, {.code = SERVER_FAILURE, .count = 1}, 0, WALL);
+    (void)lines();
+    log().add_exceptions(0, {.code = SERVER_FAILURE, .count = 2}, 1, WALL);
+    log().add_exceptions(1, {.code = BUSY, .count = 3}, 1, WALL);
+    ASSERT_TRUE(hold());
+    EventRecord restart;
+    restart.count = 1;
+    log().add(0, DeviceEvent::RESTART, restart, 1, WALL);  // fills the queue
+    const bool waits = !log().flush(WALL, false) && !log().flush(WALL, false) &&
+                       queue().dropped() == 0;
+    release();
+    (void)lines();
+    const bool done = log().flush(WALL, false);
+    EXPECT_TRUE(waits);
+    EXPECT_TRUE(done);
+    const std::vector<std::string> got = lines();
+    ASSERT_FALSE(got.empty());
+    EXPECT_EQ(got.back(),
+              "exceptions answered, held at the stop|"
+              "MESSAGE_ID=driver-device-exception|CHANNEL=line1|"
+              "DEVICES=2|CODES=2|COUNT=5");
+}
+
 TEST_F(Logged, TheExceptionRecordFitsTheFieldLimit) {
     // D-15: MESSAGE_ID, CHANNEL, DEVICE, CODE and COUNT, five of
     // LOG_MAX_FIELDS, the record and its summary alike, nothing dropped.

@@ -147,7 +147,8 @@ EventLog::EventLog(const CompiledChannel& channel,
              period_ns),
       other_codes_(channel.devices.size(), 0),
       period_ns_(std::max<std::int64_t>(period_ns, 1)),
-      exception_records_(exception_records) {}
+      exception_records_(exception_records),
+      folded_(channel.devices.size(), 0) {}
 
 bool EventLog::exception_room(std::int64_t now_ns) noexcept {
     if (now_ns >= exceptions_until_ns_) {
@@ -243,11 +244,25 @@ void EventLog::due(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
 bool EventLog::flush(std::int64_t wall_ns, bool last) noexcept {
     LogSummary summary;
     for (;;) {
+        if (fold_.pending) {
+            if (!last && queue_ && queue_->full()) {
+                return false;
+            }
+            if (!push_fold(wall_ns) && !last) {
+                return false;
+            }
+            fold_ = {};
+            continue;
+        }
         if (!last && queue_ && queue_->full()) {
             return !limit_.holds();
         }
         if (!limit_.next_held(summary)) {
             return true;
+        }
+        if (summary.kind >= EXCEPTION_KINDS) {
+            fold_exceptions(summary);
+            continue;
         }
         if (!push(summary.kind, summary.key,
                   EventRecord{.count = summary.count}, false, wall_ns) &&
@@ -256,6 +271,52 @@ bool EventLog::flush(std::int64_t wall_ns, bool last) noexcept {
             return false;
         }
     }
+}
+
+// The held exception summaries come last from `next_held`, the exception
+// kinds being the last kinds, so the rest of them are all of them.
+void EventLog::fold_exceptions(const LogSummary& first) noexcept {
+    std::fill(folded_.begin(), folded_.end(), std::uint8_t{0});
+    fold_ = {.pending = true};
+    std::size_t last_slot = EXCEPTION_SLOTS;  // no slot yet
+    const auto add = [&](const LogSummary& summary) noexcept {
+        // A slot's summaries come together, one per device.
+        const std::size_t slot = summary.kind - EXCEPTION_KINDS;
+        if (slot != last_slot) {
+            ++fold_.codes;
+            last_slot = slot;
+        }
+        constexpr std::uint64_t MOST =
+            std::numeric_limits<std::uint64_t>::max();
+        fold_.count = fold_.count > MOST - summary.count
+                          ? MOST
+                          : fold_.count + summary.count;
+        if (summary.key < folded_.size() && folded_[summary.key] == 0) {
+            folded_[summary.key] = 1;
+            ++fold_.devices;
+        }
+    };
+    add(first);
+    LogSummary summary;
+    while (limit_.next_held(summary)) {
+        add(summary);
+    }
+}
+
+bool EventLog::push_fold(std::int64_t wall_ns) noexcept {
+    if (!queue_) {
+        return true;
+    }
+    const Number devices(fold_.devices);
+    const Number codes(fold_.codes);
+    const Number counted(fold_.count);
+    return queue_->push(LogLevel::WARNING, wall_ns,
+                        "exceptions answered, held at the stop",
+                        {{"MESSAGE_ID", "driver-device-exception"},
+                         {"CHANNEL", channel_->name},
+                         {"DEVICES", devices.view()},
+                         {"CODES", codes.view()},
+                         {"COUNT", counted.view()}});
 }
 
 void flush_at_stop(EventLog& log, std::int64_t wall_ns, int waits,

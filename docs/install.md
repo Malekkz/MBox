@@ -106,7 +106,8 @@ limited per device and kind (driver interface contract 11.3). The
 one per 10 s, at most 4 in any 30 s. With 1,000 channels in one driver,
 the most `limits.max_channels` allows, they take at most 4,000 records in
 30 s, 40 % of the default limit; with the default 300 channels, at most
-1,200, 12 % (decision D-306). The driver's other device and channel
+1,200, 12 % (decision D-306). At a stop, a channel's held
+`driver-device-exception` summaries go as one record. The driver's other device and channel
 records are not yet bounded per channel (#475): many faulty devices on
 one channel can still pass the limit, and journald then drops that unit's
 other records too.

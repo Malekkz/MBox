@@ -89,8 +89,9 @@ public:
     // when none is left. False when the queue is full with summaries still
     // held: the caller waits for room and calls it again. With `last`, logs
     // every one, room or not: a full queue drops them, and counts them in
-    // its drops. Takes no time of its own: the wait is the caller's, so
-    // this too is SCADA_RT.
+    // its drops. The held `driver-device-exception` summaries go as one
+    // record for the channel, their answers summed (11.3; D-306). Takes no
+    // time of its own: the wait is the caller's, so this too is SCADA_RT.
     SCADA_RT bool flush(std::int64_t wall_ns, bool last) noexcept;
 
 private:
@@ -115,6 +116,13 @@ private:
     SCADA_RT bool push_stale_frame(std::string_view name,
                                    const EventRecord& events, bool details,
                                    std::int64_t wall_ns) noexcept;
+
+    // Takes every held `driver-device-exception` summary into the stop's
+    // one record, `fold_`; `first` is the one already taken.
+    SCADA_RT void fold_exceptions(const LogSummary& first) noexcept;
+    // That record: CHANNEL, DEVICES, CODES and COUNT (D-306). False if the
+    // queue refused it.
+    SCADA_RT bool push_fold(std::int64_t wall_ns) noexcept;
 
     // True if the channel's bound lets one more `driver-device-exception`
     // record go at `now_ns`; starts the next period of the bound when the
@@ -153,6 +161,16 @@ private:
     std::size_t exceptions_logged_ = 0;
     std::int64_t exceptions_until_ns_ =
         std::numeric_limits<std::int64_t>::min();
+    // The stop's one `driver-device-exception` record, while it waits for
+    // room in the queue (D-306); `folded_` marks the devices it counts.
+    struct Fold {
+        bool pending = false;
+        std::uint64_t count = 0;
+        std::size_t devices = 0;
+        std::size_t codes = 0;
+    };
+    Fold fold_;
+    std::vector<std::uint8_t> folded_;  // fixed size, one per device
 };
 
 // A worker's stop (PR 182 M2): flushes `log` while its queue has room,
