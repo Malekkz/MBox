@@ -80,6 +80,26 @@ std::optional<std::uint32_t> delay_ms(std::string_view word) {
     return value;
 }
 
+// `word` with each byte outside '!' to '~' written as \xHH, so that an
+// error message never carries a control character to a terminal or a log.
+std::string printable(std::string_view word) {
+    constexpr std::string_view HEX = "0123456789abcdef";
+    constexpr unsigned NIBBLE_BITS = 4;
+    constexpr unsigned NIBBLE = 0x0f;
+    std::string out;
+    for (const char each : word) {
+        if (each >= FIRST_PRINTABLE && each <= LAST_PRINTABLE) {
+            out += each;
+            continue;
+        }
+        const auto byte = static_cast<unsigned char>(each);
+        out += "\\x";
+        out += HEX[byte >> NIBBLE_BITS];
+        out += HEX[byte & NIBBLE];
+    }
+    return out;
+}
+
 CommandError error(std::string message) {
     return CommandError{.message = std::move(message)};
 }
@@ -191,7 +211,7 @@ Command parse_words(const Words& words) {
         }
         return Read{.channel = named(words, 1), .levels = verb == "levels"};
     }
-    return error("no command " + std::string(verb.substr(0, MAX_NAME_BYTES)));
+    return error("no command " + printable(verb.substr(0, MAX_NAME_BYTES)));
 }
 
 }  // namespace

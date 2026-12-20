@@ -52,10 +52,12 @@ public:
 
     // `clock` gives the simulator's time (B.3) and the report's; `logger`,
     // if not null, gets the reason a simulator channel's open fails. Both
-    // borrowed; they must outlive the HAL.
-    explicit IoHal(const driver::Clock& clock,
-                   Logger* logger = nullptr) noexcept
-        : clock_(&clock), logger_(logger) {}
+    // borrowed; they must outlive the HAL. `writer` is the process the
+    // simulator's report names for each write attempt: `scada-io`, or its
+    // stop step `scada-io-safe` (DI 13.4, 14).
+    explicit IoHal(const driver::Clock& clock, Logger* logger = nullptr,
+                   sim::SimWriter writer = sim::SimWriter::IO) noexcept
+        : clock_(&clock), logger_(logger), writer_(writer) {}
 
     // Main thread, loader thread or check mode. Compiles each channel's
     // and point's keys into their bindings, each output's `at_start` and
@@ -78,7 +80,11 @@ public:
     // its key (`line`'s offset or name, or the analog `channel`). FAILED,
     // with a record, if the state cannot be opened or locked, or names no
     // such channel or line; FAILED or ABSENT as the tool set the channel's
-    // next opens. FAILED for a channel of another backend (it is not run).
+    // next opens. FAILED, with each refused attempt reported and no level
+    // stored, if the tool set an output's line to refuse and the output's
+    // `at_start` is `safe`: the safe level is part of the open (DI 13.5),
+    // so the open did not happen. FAILED for a channel of another backend
+    // (it is not run).
     [[nodiscard]] driver::HalStatus open_channel(
         const driver::CompiledChannel& channel,
         std::unique_ptr<driver::HalChannelState>& state)
@@ -99,7 +105,8 @@ public:
 
     // Scan thread. Stores each write's level and, with the shared state,
     // reports it; REFUSED for a write that does not name an output line of
-    // the channel or whose line the tool set to refuse. Failures and delays
+    // the channel, and REFUSED, reported as refused, for one whose line the
+    // tool set to refuse. Failures and delays
     // as `read_inputs`. Allocates nothing.
     SCADA_RT [[nodiscard]] driver::HalStatus write_outputs(
         const driver::CompiledChannel& channel, driver::HalChannelState& state,
@@ -124,6 +131,7 @@ private:
 
     const driver::Clock* clock_;
     Logger* logger_;
+    sim::SimWriter writer_;
     mutable std::shared_ptr<sim::SimState> shared_;
 };
 

@@ -45,8 +45,10 @@ constexpr std::string_view USAGE =
     "  writes CHANNEL LINE apply|refuse a write of the line applied or "
     "REFUSED\n"
     "and reading it:\n"
-    "  report CHANNEL   each write: N write|safe KEY 0|1 TIME_NS, or\n"
-    "                   N incomplete; then dropped COUNT\n"
+    "  report CHANNEL   each write attempt: N write|safe KEY 0|1\n"
+    "                   applied|refused scada-io|scada-io-safe TIME_NS, or\n"
+    "                   N incomplete; then dropped COUNT (attempts a full\n"
+    "                   report did not keep)\n"
     "  levels CHANNEL   each line: KEY 0|1|unset\n"
     "\n"
     "Exit status: 0 done, 1 the state could not be made or opened or has no\n"
@@ -176,6 +178,9 @@ int print_report(const SimState& state, std::uint32_t channel,
         }
         out << (write.call == Call::SAFE ? " safe " : " write ")
             << keys.at(write.line).key << (write.value ? " 1 " : " 0 ")
+            << (write.applied ? "applied " : "refused ")
+            << (write.writer == SimWriter::SAFE ? "scada-io-safe "
+                                                : "scada-io ")
             << write.time_ns << "\n";
     }
     out << "dropped " << copy.dropped << "\n";

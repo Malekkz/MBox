@@ -81,6 +81,19 @@ TEST(IoSimCommand, ALineOverTheLimitIsRefused) {
     EXPECT_TRUE(std::holds_alternative<CommandError>(parse_command(line)));
 }
 
+// An unknown verb is echoed in the reason with its control bytes escaped,
+// so the reason never carries one to a terminal or a log.
+TEST(IoSimCommand, AnUnknownVerbIsEchoedWithControlBytesEscaped) {
+    const Command command =
+        parse_command(std::string("re\x1b[2Jport\x7f\x01 c1"));
+    ASSERT_TRUE(std::holds_alternative<CommandError>(command));
+    EXPECT_EQ(std::get<CommandError>(command).message,
+              "no command re\\x1b[2Jport\\x7f\\x01");
+    const Command high = parse_command(std::string("\xc3\xa9 c1"));
+    ASSERT_TRUE(std::holds_alternative<CommandError>(high));
+    EXPECT_EQ(std::get<CommandError>(high).message, "no command \\xc3\\xa9");
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace

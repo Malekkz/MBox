@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -144,7 +145,8 @@ TEST_F(IoSimTool, CreateWithoutRingUsesTheDefault) {
     // The ring holds DEFAULT_RING_SLOTS writes before it drops one.
     bool refused = false;
     for (std::uint32_t each = 0; each <= DEFAULT_RING_SLOTS; ++each) {
-        ASSERT_TRUE(state.write(0, 0, Call::WRITE, true, each, refused));
+        ASSERT_TRUE(
+            state.write(0, 0, Call::WRITE, true, each, SimWriter::IO, refused));
     }
     EXPECT_EQ(state.report(0).dropped, 1U);
 }
@@ -191,7 +193,8 @@ TEST_F(IoSimTool, EachSettingReachesTheState) {
     EXPECT_EQ(state.delay_ms(0, Call::SAFE), 250U);
     EXPECT_EQ(state.delay_ms(0, Call::READ), 0U);
     bool refused = false;
-    EXPECT_TRUE(state.write(0, 2, Call::WRITE, true, 1, refused));
+    EXPECT_TRUE(
+        state.write(0, 2, Call::WRITE, true, 1, SimWriter::IO, refused));
     EXPECT_TRUE(refused);
 
     EXPECT_EQ(on_state({"clear", "c1", "b"}).status, TOOL_OK);
@@ -199,7 +202,8 @@ TEST_F(IoSimTool, EachSettingReachesTheState) {
     EXPECT_EQ(on_state({"writes", "c1", "7", "apply"}).status, TOOL_OK);
     EXPECT_EQ(state.input(0, 1), std::nullopt);
     EXPECT_FALSE(state.calls_failed(0));
-    EXPECT_TRUE(state.write(0, 2, Call::WRITE, true, 2, refused));
+    EXPECT_TRUE(
+        state.write(0, 2, Call::WRITE, true, 2, SimWriter::IO, refused));
     EXPECT_FALSE(refused);
 }
 
@@ -230,49 +234,88 @@ TEST_F(IoSimTool, LevelsPrintEachLineOrUnset) {
     {
         const SimState state = open();
         bool refused = false;
-        EXPECT_TRUE(state.write(0, 0, Call::WRITE, true, 10, refused));
-        EXPECT_TRUE(state.write(0, 2, Call::SAFE, false, 20, refused));
+        EXPECT_TRUE(
+            state.write(0, 0, Call::WRITE, true, 10, SimWriter::IO, refused));
+        EXPECT_TRUE(
+            state.write(0, 2, Call::SAFE, false, 20, SimWriter::IO, refused));
     }
     const Outcome outcome = on_state({"levels", "c1"});
     EXPECT_EQ(outcome.status, TOOL_OK) << outcome.err;
     EXPECT_EQ(outcome.out, "a 1\nb unset\n7 0\n");
 }
 
-TEST_F(IoSimTool, TheReportPrintsEachWriteInOrderAndTheDropped) {
-    create("2");
+TEST_F(IoSimTool, TheReportPrintsEachAttemptInOrderAndTheDropped) {
+    create("3");
     {
-        const SimState state = open();
+        SimState state = open();
         bool refused = false;
-        EXPECT_TRUE(state.write(0, 0, Call::WRITE, true, 10, refused));
-        EXPECT_TRUE(state.write(0, 2, Call::SAFE, false, 20, refused));
-        EXPECT_TRUE(state.write(0, 1, Call::WRITE, true, 30, refused));
+        EXPECT_TRUE(
+            state.write(0, 0, Call::WRITE, true, 10, SimWriter::IO, refused));
+        EXPECT_TRUE(
+            state.write(0, 2, Call::SAFE, false, 20, SimWriter::SAFE, refused));
+        state.set_write_mode(0, 1, WriteMode::REFUSE);
+        EXPECT_TRUE(
+            state.write(0, 1, Call::WRITE, true, 30, SimWriter::IO, refused));
+        EXPECT_TRUE(refused);
+        EXPECT_TRUE(
+            state.write(0, 0, Call::WRITE, false, 40, SimWriter::IO, refused));
     }
     const Outcome outcome = on_state({"report", "c1"});
     EXPECT_EQ(outcome.status, TOOL_OK) << outcome.err;
-    EXPECT_EQ(outcome.out, "0 write a 1 10\n1 safe 7 0 20\ndropped 1\n");
+    EXPECT_EQ(outcome.out,
+              "0 write a 1 applied scada-io 10\n"
+              "1 safe 7 0 applied scada-io-safe 20\n"
+              "2 write b 1 refused scada-io 30\n"
+              "dropped 1\n");
     EXPECT_EQ(on_state({"report", "c2"}).out, "dropped 0\n");
 }
 
-TEST_F(IoSimTool, TheReportPrintsATornSlotAsIncomplete) {
+// Writes `value`'s bytes into the first report slot of channel c1, at the
+// field's `offset`, as a process other than a writer could.
+template <typename Value>
+void poke_first_slot(const std::string& path, std::size_t offset, Value value) {
+    const SimCounts counts{.channels = 2, .lines = 4, .ring_slots = 4};
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(file.is_open());
+    file.seekp(static_cast<std::streamoff>(sim_rings_offset(counts) + offset));
+    const auto bytes = std::bit_cast<std::array<char, sizeof(Value)>>(value);
+    file.write(bytes.data(), bytes.size());
+    ASSERT_TRUE(file.good());
+}
+
+TEST_F(IoSimTool, TheReportPrintsASlotChangedByAnotherAsIncomplete) {
     create();
     {
         const SimState state = open();
         bool refused = false;
-        EXPECT_TRUE(state.write(0, 0, Call::WRITE, true, 10, refused));
-        EXPECT_TRUE(state.write(0, 1, Call::WRITE, false, 20, refused));
+        EXPECT_TRUE(
+            state.write(0, 0, Call::WRITE, true, 10, SimWriter::IO, refused));
+        EXPECT_TRUE(
+            state.write(0, 1, Call::WRITE, false, 20, SimWriter::IO, refused));
     }
-    // A writer stopped before the first slot's sequence number.
-    const SimCounts counts{.channels = 2, .lines = 4, .ring_slots = 4};
-    std::fstream file(path(), std::ios::in | std::ios::out | std::ios::binary);
-    ASSERT_TRUE(file.is_open());
-    file.seekp(static_cast<std::streamoff>(sim_rings_offset(counts) +
-                                           offsetof(SimReport, seq)));
-    const std::array<char, sizeof(std::uint64_t)> zero{};
-    file.write(zero.data(), zero.size());
-    file.close();
+    poke_first_slot(path(), offsetof(SimReport, seq), std::uint64_t{0});
     const Outcome outcome = on_state({"report", "c1"});
     EXPECT_EQ(outcome.status, TOOL_OK) << outcome.err;
-    EXPECT_EQ(outcome.out, "0 incomplete\n1 write b 0 20\ndropped 0\n");
+    EXPECT_EQ(outcome.out,
+              "0 incomplete\n1 write b 0 applied scada-io 20\ndropped 0\n");
+}
+
+// A slot that reads whole but names a line the channel does not have: the
+// tool has no key to print for it.
+TEST_F(IoSimTool, TheReportPrintsASlotOfALinePastTheChannelAsIncomplete) {
+    create();
+    {
+        const SimState state = open();
+        bool refused = false;
+        EXPECT_TRUE(
+            state.write(0, 0, Call::WRITE, true, 10, SimWriter::IO, refused));
+    }
+    for (const std::uint32_t line : {3U, 4U, 1000U}) {
+        poke_first_slot(path(), offsetof(SimReport, line), line);
+        const Outcome outcome = on_state({"report", "c1"});
+        EXPECT_EQ(outcome.status, TOOL_OK) << outcome.err;
+        EXPECT_EQ(outcome.out, "0 incomplete\ndropped 0\n") << line;
+    }
 }
 
 TEST_F(IoSimTool, ReadingTheReportDoesNotNeedWriteAccess) {

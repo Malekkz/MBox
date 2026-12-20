@@ -62,6 +62,19 @@ inline constexpr std::uint32_t SIM_CALL_WRITE = 1;
 inline constexpr std::uint32_t SIM_CALL_SAFE = 2;
 inline constexpr std::uint32_t SIM_CALLS = 3;
 
+// Values of `SimReport::result`: every attempt is reported, a refused one
+// too (it stores no level).
+inline constexpr std::uint16_t SIM_RESULT_APPLIED = 1;
+inline constexpr std::uint16_t SIM_RESULT_REFUSED = 2;
+
+// Values of `SimReport::writer`: the process that made the attempt, from
+// the id its backend was given (`SimWriter`).
+inline constexpr std::uint16_t SIM_WRITER_IO = 1;
+inline constexpr std::uint16_t SIM_WRITER_SAFE = 2;
+
+// Who writes: `scada-io`, or its stop step `scada-io-safe` (DI 13.4).
+enum class SimWriter : std::uint8_t { IO = 1, SAFE };
+
 // Written once by the tool when it creates the file; `magic` last, with
 // release, so that a reader that loads it with acquire sees the rest.
 struct SimHeader {
@@ -99,14 +112,19 @@ struct SimLine {
     std::uint32_t level_set;   // 0 until a write since create
 };
 
-// One write in a channel's ring. `seq` is stored last, with release: the
-// write's number in the ring plus one, so that 0 is a slot never written.
+// One write attempt in a channel's ring. `seq` is stored with release after
+// the other fields, and the channel's `written` after it, so a reader that
+// takes only slots below `written` sees each whole: a slot is never
+// published part way. `seq` is the attempt's number in the ring plus one (0
+// is a slot never written); the reader's check of it guards against a file
+// changed by something other than a writer.
 struct SimReport {
     std::int64_t time_ns;  // CLOCK_MONOTONIC
     std::uint32_t line;    // index within the channel
     std::uint32_t call;    // SIM_CALL_WRITE or SIM_CALL_SAFE
-    std::uint32_t value;   // 0 or 1
-    std::uint32_t reserved;
+    std::uint32_t value;   // 0 or 1, the value asked for
+    std::uint16_t result;  // SIM_RESULT_*
+    std::uint16_t writer;  // SIM_WRITER_*
     std::uint64_t seq;
 };
 
@@ -151,14 +169,18 @@ struct SimLevel {
     std::optional<bool> level;
 };
 
-// One write in the report. `complete` is false for a slot whose writer was
-// stopped part way (its sequence number is not the one expected): the other
-// fields are then not to be trusted.
+// One write attempt in the report. `complete` is false for a slot that
+// does not read as one the writer published (its sequence number is not the
+// one expected, or a field is outside its values): the file was changed by
+// something other than a writer, and the other fields are not to be
+// trusted. A writer never publishes a slot part way.
 struct SimWrite {
     bool complete = false;
     std::uint32_t line = 0;  // index within the channel
     Call call = Call::WRITE;
-    bool value = false;
+    bool value = false;    // the value asked for
+    bool applied = false;  // false: refused, no level was stored
+    SimWriter writer = SimWriter::IO;
     std::int64_t time_ns = 0;
 };
 
@@ -238,15 +260,22 @@ public:
     SCADA_RT [[nodiscard]] std::optional<double> input(
         std::uint32_t channel, std::uint32_t line) const noexcept;
 
-    // A write of `call` (WRITE or SAFE) by the one thread that serves the
-    // channel (DI 14): REFUSED if the line's writes are refused (nothing is
-    // stored); otherwise the level is stored and the write appended to the
-    // channel's ring, or counted as dropped if it is full. False for an
-    // index out of range or a read-only mapping. No system call.
+    // A write attempt of `call` (WRITE or SAFE) by `writer`, from the one
+    // thread that serves the channel (DI 14). If the line's writes are
+    // refused, `refused` is set and no level is stored; otherwise the level
+    // is stored. Either way the attempt, with its result and writer, is
+    // appended to the channel's ring, or counted as dropped if it is full.
+    // False for an index out of range or a read-only mapping. No system
+    // call.
     SCADA_RT [[nodiscard]] bool write(std::uint32_t channel, std::uint32_t line,
                                       Call call, bool value,
-                                      std::int64_t time_ns,
+                                      std::int64_t time_ns, SimWriter writer,
                                       bool& refused) const noexcept;
+
+    // True if the tool set the line's writes to be refused; false for an
+    // index out of range.
+    SCADA_RT [[nodiscard]] bool refuses(std::uint32_t channel,
+                                        std::uint32_t line) const noexcept;
 
     // The report, for the tool and tests. Allocates.
     [[nodiscard]] std::vector<SimLevel> levels(std::uint32_t channel) const;

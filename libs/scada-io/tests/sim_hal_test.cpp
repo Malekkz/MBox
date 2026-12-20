@@ -157,6 +157,11 @@ protected:
         return results[0];
     }
 
+    // A HAL that reports its writes as `writer`'s, in place of the first.
+    void use_writer(sim::SimWriter writer) {
+        hal_ = std::make_unique<IoHal>(clock_, nullptr, writer);
+    }
+
     [[nodiscard]] SimState& tool() { return tool_; }
     [[nodiscard]] SteppingClock& clock() { return clock_; }
     [[nodiscard]] const std::string& state_path() const { return state_path_; }
@@ -221,14 +226,76 @@ TEST_F(IoSimHal, EveryWriteIsReportedWithItsCallAndTime) {
     EXPECT_EQ(tool().levels(1)[0].level, std::nullopt);
 }
 
-TEST_F(IoSimHal, ALineTheToolRefusesAnswersRefused) {
+// One attempt of `scada-io` as the report has it.
+void expect_attempt(const sim::SimWrite& attempt, std::uint32_t line, Call call,
+                    bool applied) {
+    SCOPED_TRACE(line);
+    EXPECT_TRUE(attempt.complete);
+    EXPECT_EQ(attempt.line, line);
+    EXPECT_EQ(attempt.call, call);
+    EXPECT_EQ(attempt.applied, applied);
+    EXPECT_EQ(attempt.writer, sim::SimWriter::IO);
+}
+
+TEST_F(IoSimHal, ALineTheToolRefusesAnswersRefusedAndReportsTheAttempt) {
     ASSERT_EQ(open(), HalStatus::OK);
     tool().set_write_mode(0, LAMP, sim::WriteMode::REFUSE);
     EXPECT_EQ(write(LAMP, true), HalWriteResult::REFUSED);
+    EXPECT_EQ(write(LAMP, false, Call::SAFE), HalWriteResult::REFUSED);
     EXPECT_EQ(tool().levels(0)[LAMP].level, std::nullopt);
     tool().set_write_mode(0, LAMP, sim::WriteMode::APPLY);
     EXPECT_EQ(write(LAMP, true), HalWriteResult::OK);
     EXPECT_EQ(tool().levels(0)[LAMP].level, true);
+
+    // The horn's at the open, then the three attempts, each with its
+    // result.
+    const sim::SimReportCopy report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 4U);
+    expect_attempt(report.writes[0], HORN, Call::SAFE, true);
+    expect_attempt(report.writes[1], LAMP, Call::WRITE, false);
+    expect_attempt(report.writes[2], LAMP, Call::SAFE, false);
+    expect_attempt(report.writes[3], LAMP, Call::WRITE, true);
+}
+
+TEST_F(IoSimHal, EachAttemptNamesTheWriterTheHalWasGiven) {
+    use_writer(sim::SimWriter::SAFE);
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_EQ(write(LAMP, false, Call::SAFE), HalWriteResult::OK);
+    const sim::SimReportCopy report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 2U);  // the horn's at the open, the lamp
+    EXPECT_EQ(report.writes[0].writer, sim::SimWriter::SAFE);
+    EXPECT_EQ(report.writes[1].writer, sim::SimWriter::SAFE);
+}
+
+// DI 13.5: a `safe` output is requested at its safe level, so a refused
+// level is an open not made. Nothing is stored on any line, the attempt is
+// reported, and an open once the tool applies the line again succeeds.
+TEST_F(IoSimHal, ARefusedSafeLevelAtTheOpenFailsTheOpen) {
+    tool().set_write_mode(0, HORN, sim::WriteMode::REFUSE);
+    EXPECT_EQ(open(), HalStatus::FAILED);
+    EXPECT_EQ(state(), nullptr);
+    EXPECT_EQ(tool().levels(0)[HORN].level, std::nullopt);
+    sim::SimReportCopy report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 1U);
+    EXPECT_EQ(report.writes[0].line, HORN);
+    EXPECT_EQ(report.writes[0].call, Call::SAFE);
+    EXPECT_TRUE(report.writes[0].value);
+    EXPECT_FALSE(report.writes[0].applied);
+
+    tool().set_write_mode(0, HORN, sim::WriteMode::APPLY);
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_EQ(tool().levels(0)[HORN].level, true);
+    report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 2U);
+    EXPECT_TRUE(report.writes[1].applied);
+}
+
+// `hold` writes nothing at the open, so a line that refuses does not stop
+// it.
+TEST_F(IoSimHal, ARefusingLineHeldAtTheOpenDoesNotFailIt) {
+    tool().set_write_mode(0, LAMP, sim::WriteMode::REFUSE);
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_EQ(tool().report(0).writes.size(), 1U);  // the horn's only
 }
 
 TEST_F(IoSimHal, EveryCallFailsWhileTheToolSaysSo) {

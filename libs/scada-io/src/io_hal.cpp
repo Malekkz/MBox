@@ -60,6 +60,7 @@ struct SimulatorChannel final : HalChannelState {
     std::vector<std::uint8_t> levels;
     std::shared_ptr<const sim::SimState> shared;
     std::uint32_t shared_channel = 0;
+    sim::SimWriter writer = sim::SimWriter::IO;  // the report's, from the HAL
     std::vector<std::uint32_t> line_of_point;
 };
 
@@ -137,7 +138,8 @@ SCADA_RT bool simulated(const CompiledChannel& channel) noexcept {
 
 // The writes of either call: each level stored, REFUSED for a write that
 // names no output line of the channel; with the shared state, each also
-// reported, or REFUSED if the tool set its line to refuse.
+// reported, and REFUSED, reported as refused, if the tool set its line to
+// refuse.
 SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
                          std::span<const HalWrite> writes,
                          std::span<HalWriteResult> results, sim::Call call,
@@ -168,7 +170,8 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
             const std::uint32_t shared = shared_line(*lines, write.point);
             if (shared == NO_LINE ||
                 !lines->shared->write(lines->shared_channel, shared, call,
-                                      level, clock.monotonic_ns(), refused) ||
+                                      level, clock.monotonic_ns(),
+                                      lines->writer, refused) ||
                 refused) {
                 results[each] = HalWriteResult::REFUSED;
                 continue;
@@ -180,6 +183,53 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
     return HalStatus::OK;
 }
 
+// The output's `at_start` safe level, or empty for `hold` or an output
+// that is not one line of the channel; `index` is set to its point.
+std::optional<bool> safe_at_start(const CompiledDevice& device,
+                                  const CompiledOutput& output,
+                                  std::size_t first, std::size_t points,
+                                  std::size_t& index) noexcept {
+    index = first + output.point;
+    if (output.point < device.points.size() && index < points &&
+        output.held.empty() &&
+        output.fail_safe.at_start == driver::AtStart::SAFE &&
+        output.fail_safe.safe.has_value()) {
+        return safe_level(*output.fail_safe.safe);
+    }
+    return std::nullopt;
+}
+
+// In the shared state, each `safe` output whose line the tool set to
+// refuse: the attempt is reported, refused, and nothing is stored. True if
+// there was one: the open then fails (DI 13.5: the safe level is part of
+// the line request, so a refused one is an open not made).
+bool refused_at_start(const CompiledChannel& channel,
+                      const SimulatorChannel& lines,
+                      const driver::Clock& clock) noexcept {
+    bool any = false;
+    std::size_t first = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        for (const CompiledOutput& output : device.outputs) {
+            std::size_t index = 0;
+            const std::optional<bool> level = safe_at_start(
+                device, output, first, lines.levels.size(), index);
+            const std::uint32_t line =
+                shared_line(lines, static_cast<std::uint32_t>(index));
+            if (!level || line == NO_LINE ||
+                !lines.shared->refuses(lines.shared_channel, line)) {
+                continue;
+            }
+            bool refused = false;
+            (void)lines.shared->write(
+                lines.shared_channel, line, sim::Call::SAFE, *level,
+                clock.monotonic_ns(), lines.writer, refused);
+            any = true;
+        }
+        first += device.points.size();
+    }
+    return any;
+}
+
 // Each output's `at_start`: `safe` at its safe state; `hold` keeps the
 // level found, 0 in a channel's fresh private memory. In the shared state a
 // safe level is a SAFE write, reported, so that a test sees it placed.
@@ -188,21 +238,20 @@ void place_at_start(const CompiledChannel& channel, SimulatorChannel& lines,
     std::size_t first = 0;
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
-            const std::size_t index = first + output.point;
-            if (output.point < device.points.size() &&
-                index < lines.levels.size() && output.held.empty() &&
-                output.fail_safe.at_start == driver::AtStart::SAFE &&
-                output.fail_safe.safe.has_value()) {
-                const bool level = safe_level(*output.fail_safe.safe);
-                lines.levels[index] = static_cast<std::uint8_t>(level);
-                const auto point = static_cast<std::uint32_t>(index);
-                bool refused = false;
-                if (lines.shared != nullptr &&
-                    shared_line(lines, point) != NO_LINE) {
-                    (void)lines.shared->write(
-                        lines.shared_channel, shared_line(lines, point),
-                        sim::Call::SAFE, level, clock.monotonic_ns(), refused);
-                }
+            std::size_t index = 0;
+            const std::optional<bool> level = safe_at_start(
+                device, output, first, lines.levels.size(), index);
+            if (!level) {
+                continue;
+            }
+            lines.levels[index] = static_cast<std::uint8_t>(*level);
+            const std::uint32_t line =
+                shared_line(lines, static_cast<std::uint32_t>(index));
+            bool refused = false;
+            if (lines.shared != nullptr && line != NO_LINE) {
+                (void)lines.shared->write(
+                    lines.shared_channel, line, sim::Call::SAFE, *level,
+                    clock.monotonic_ns(), lines.writer, refused);
             }
         }
         first += device.points.size();
@@ -296,7 +345,12 @@ HalStatus IoHal::open_shared(const CompiledChannel& channel,
                 lines->line_of_point.push_back(line);
             }
         }
+        lines->writer = writer_;
         lines->levels.assign(lines->line_of_point.size(), 0);
+        if (refused_at_start(channel, *lines, *clock_)) {
+            // The tool's doing, as an open fault: the opener records it.
+            return HalStatus::FAILED;
+        }
         place_at_start(channel, *lines, *clock_);
         lines->opened_ns = clock_->monotonic_ns();
         state = std::move(lines);

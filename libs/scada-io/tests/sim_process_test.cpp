@@ -12,6 +12,7 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
 #include "scada/io/io_hal.h"
+#include "scada/io/sim_state.h"
 #include "scada/io/sim_tool.h"
 #include "scada/test/child_process.h"
 #include "scada/test/temp_directory.h"
@@ -156,8 +157,9 @@ protected:
         std::unique_ptr<HalChannelState> state;
     };
 
-    [[nodiscard]] HalStatus open(Backend& backend) {
-        backend.hal = std::make_unique<IoHal>(clock_);
+    [[nodiscard]] HalStatus open(Backend& backend,
+                                 sim::SimWriter writer = sim::SimWriter::IO) {
+        backend.hal = std::make_unique<IoHal>(clock_, nullptr, writer);
         return backend.hal->open_channel(channel(), backend.state);
     }
 
@@ -219,23 +221,51 @@ TEST_F(IoSimProcess, TheToolPrintsTheLevelsTheBackendWrote) {
     EXPECT_EQ(levels.out, "level unset\n1 unset\n2 0\n3 1\n");
 }
 
-TEST_F(IoSimProcess, TheToolReportsEachWriteTheBackendMade) {
+TEST_F(IoSimProcess, TheToolReportsEachAttemptTheBackendMade) {
     create();
     Backend backend;
     ASSERT_EQ(open(backend), HalStatus::OK);
     EXPECT_EQ(write_lamp(backend, true), HalWriteResult::OK);
+    ASSERT_EQ(tool({"writes", "c1", "2", "refuse"}).status, sim::TOOL_OK);
+    EXPECT_EQ(write_lamp(backend, false), HalWriteResult::REFUSED);
+    ASSERT_EQ(tool({"writes", "c1", "2", "apply"}).status, sim::TOOL_OK);
     EXPECT_EQ(write_lamp(backend, false), HalWriteResult::OK);
 
     const ToolRun report = tool({"report", "c1"});
     ASSERT_EQ(report.status, sim::TOOL_OK) << report.err;
     const std::vector<std::string> lines = lines_of(report.out);
-    ASSERT_EQ(lines.size(), 4U) << report.out;
-    // Each line ends with the write's time, which the test does not know.
-    EXPECT_TRUE(lines[0].starts_with("0 safe 3 1 ")) << lines[0];
-    EXPECT_TRUE(lines[1].starts_with("1 write 2 1 ")) << lines[1];
-    EXPECT_TRUE(lines[2].starts_with("2 write 2 0 ")) << lines[2];
-    EXPECT_EQ(lines[3], "dropped 0");
+    ASSERT_EQ(lines.size(), 5U) << report.out;
+    // Each line ends with the attempt's time, which the test does not know.
+    EXPECT_TRUE(lines[0].starts_with("0 safe 3 1 applied scada-io "))
+        << lines[0];
+    EXPECT_TRUE(lines[1].starts_with("1 write 2 1 applied scada-io "))
+        << lines[1];
+    EXPECT_TRUE(lines[2].starts_with("2 write 2 0 refused scada-io "))
+        << lines[2];
+    EXPECT_TRUE(lines[3].starts_with("3 write 2 0 applied scada-io "))
+        << lines[3];
+    EXPECT_EQ(lines[4], "dropped 0");
     EXPECT_EQ(tool({"report", "other"}).out, "dropped 0\n");
+}
+
+// The stop step's backend, after `scada-io`'s is gone: its attempts are
+// told apart by the writer, which test 38 needs.
+TEST_F(IoSimProcess, TheReportNamesTheStopStepsWrites) {
+    create();
+    {
+        Backend first;
+        ASSERT_EQ(open(first), HalStatus::OK);
+    }
+    Backend step;
+    ASSERT_EQ(open(step, sim::SimWriter::SAFE), HalStatus::OK);
+    const ToolRun report = tool({"report", "c1"});
+    ASSERT_EQ(report.status, sim::TOOL_OK) << report.err;
+    const std::vector<std::string> lines = lines_of(report.out);
+    ASSERT_EQ(lines.size(), 3U) << report.out;
+    EXPECT_TRUE(lines[0].starts_with("0 safe 3 1 applied scada-io "))
+        << lines[0];
+    EXPECT_TRUE(lines[1].starts_with("1 safe 3 1 applied scada-io-safe "))
+        << lines[1];
 }
 
 TEST_F(IoSimProcess, AnOpenTheToolFailsAnswersAsTheToolSaid) {

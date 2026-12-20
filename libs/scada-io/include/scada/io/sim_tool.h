@@ -35,10 +35,11 @@ inline constexpr std::uint32_t DEFAULT_RING_SLOTS = 1024;
 // `report`, `levels` and `--help` goes to `out`, a reason for a failure to
 // `err`, one line starting `scada-io-sim: `. Returns one of TOOL_*.
 //
-// `report` prints one line per write, in order:
-//   N write|safe KEY 0|1 TIME_NS
-//   N incomplete                     a slot its writer left part way
-// then `dropped COUNT`. `levels` prints `KEY 0|1|unset` per line.
+// `report` prints one line per write attempt, in order:
+//   N write|safe KEY 0|1 applied|refused scada-io|scada-io-safe TIME_NS
+//   N incomplete      a slot that does not read as one a writer published
+// then `dropped COUNT`, the attempts a full ring did not keep. `levels`
+// prints `KEY 0|1|unset` per line.
 [[nodiscard]] int run_tool(std::span<const std::string_view> args,
                            std::ostream& out, std::ostream& err);
 

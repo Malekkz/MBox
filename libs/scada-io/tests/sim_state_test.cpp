@@ -1,7 +1,8 @@
 // The simulator's shared state (driver interface contract 14; #107,
 // D-307): create and open, each way an open is refused, positions written
-// by another process checked at each use, the report's ring, a torn slot
-// and the stop step's lock.
+// by another process checked at each use, the report's ring with refused
+// attempts and writers, a slot changed by another, and the stop step's
+// lock.
 
 #include "scada/io/sim_state.h"
 #include "scada/common/mapped_region.h"
@@ -242,7 +243,8 @@ TEST_F(IoSimState, APositionChangedAfterOpenIsCheckedAtEachUse) {
     bool refused = false;
     EXPECT_EQ(state.line_count(0), 0U);
     EXPECT_EQ(state.find_line(0, "relay"), std::nullopt);
-    EXPECT_FALSE(state.write(0, 2, Call::WRITE, true, TIME_NS, refused));
+    EXPECT_FALSE(
+        state.write(0, 2, Call::WRITE, true, TIME_NS, SimWriter::IO, refused));
     EXPECT_EQ(state.input(0, 0), std::nullopt);
     EXPECT_TRUE(state.levels(0).empty());
 
@@ -268,7 +270,8 @@ void expect_no_lines(const SimState& state, std::uint32_t channel) {
     bool refused = false;
     EXPECT_EQ(state.line_count(channel), 0U);
     EXPECT_EQ(state.find_line(channel, "0"), std::nullopt);
-    EXPECT_FALSE(state.write(channel, 0, Call::WRITE, true, TIME_NS, refused));
+    EXPECT_FALSE(state.write(channel, 0, Call::WRITE, true, TIME_NS,
+                             SimWriter::IO, refused));
     EXPECT_TRUE(state.levels(channel).empty());
     EXPECT_TRUE(state.report(channel).writes.empty());
 }
@@ -282,15 +285,41 @@ TEST_F(IoSimState, AChannelIndexOutOfRangeIsIgnored) {
     }
 }
 
+// The channel index equal to the count: the first index past the channels,
+// where the lines begin. Its settings land nowhere, and line 0 is as before.
+TEST_F(IoSimState, TheSettingsOfTheFirstChannelPastTheCountChangeNoLine) {
+    Result<SimState> opened = open();
+    ASSERT_TRUE(opened.ok());
+    SimState& state = opened.value();
+    const std::uint32_t past = counts().channels;
+    state.set_open_fault(past, OpenFault::FAILED);
+    state.set_calls_failed(past, true);
+    for (const Call call : {Call::READ, Call::WRITE, Call::SAFE}) {
+        state.set_delay(past, call, 1);
+    }
+    state.set_input(past, 0, 1.0);
+    state.set_write_mode(past, 0, WriteMode::REFUSE);
+
+    EXPECT_EQ(state.input(0, 0), std::nullopt);
+    EXPECT_FALSE(state.refuses(0, 0));
+    ASSERT_FALSE(state.levels(0).empty());
+    EXPECT_EQ(state.levels(0)[0].level, std::nullopt);
+    EXPECT_EQ(state.find_line(0, "0"), 0U);
+    expect_no_settings(state, past);
+}
+
 TEST_F(IoSimState, WritesAreReportedInOrderAndAFullRingCountsWhatItDrops) {
     Result<SimState> opened = open();
     ASSERT_TRUE(opened.ok());
     const SimState& state = opened.value();
     bool refused = true;
-    ASSERT_TRUE(state.write(0, 2, Call::WRITE, true, TIME_NS, refused));
+    ASSERT_TRUE(
+        state.write(0, 2, Call::WRITE, true, TIME_NS, SimWriter::IO, refused));
     EXPECT_FALSE(refused);
-    ASSERT_TRUE(state.write(0, 0, Call::SAFE, false, TIME_NS + 1, refused));
-    ASSERT_TRUE(state.write(0, 2, Call::WRITE, false, TIME_NS + 2, refused));
+    ASSERT_TRUE(state.write(0, 0, Call::SAFE, false, TIME_NS + 1, SimWriter::IO,
+                            refused));
+    ASSERT_TRUE(state.write(0, 2, Call::WRITE, false, TIME_NS + 2,
+                            SimWriter::IO, refused));
 
     const SimReportCopy report = state.report(0);
     ASSERT_EQ(report.writes.size(), RING);
@@ -316,33 +345,56 @@ TEST_F(IoSimState, WritesAreReportedInOrderAndAFullRingCountsWhatItDrops) {
     EXPECT_EQ(state.report(1).dropped, 0U);
 }
 
-TEST_F(IoSimState, ARefusedWriteStoresNothing) {
+TEST_F(IoSimState, ARefusedAttemptIsReportedAndStoresNoLevel) {
     Result<SimState> opened = open();
     ASSERT_TRUE(opened.ok());
     SimState& state = opened.value();
     state.set_write_mode(0, 1, WriteMode::REFUSE);
     bool refused = false;
-    ASSERT_TRUE(state.write(0, 1, Call::WRITE, true, TIME_NS, refused));
+    ASSERT_TRUE(
+        state.write(0, 1, Call::WRITE, true, TIME_NS, SimWriter::IO, refused));
     EXPECT_TRUE(refused);
+    EXPECT_TRUE(state.refuses(0, 1));
     EXPECT_EQ(state.levels(0)[1].level, std::nullopt);
-    EXPECT_TRUE(state.report(0).writes.empty());
 
     state.set_write_mode(0, 1, WriteMode::APPLY);
-    ASSERT_TRUE(state.write(0, 1, Call::WRITE, true, TIME_NS, refused));
+    EXPECT_FALSE(state.refuses(0, 1));
+    ASSERT_TRUE(state.write(0, 1, Call::SAFE, false, TIME_NS + 1,
+                            SimWriter::SAFE, refused));
     EXPECT_FALSE(refused);
-    EXPECT_EQ(state.levels(0)[1].level, true);
+    EXPECT_EQ(state.levels(0)[1].level, false);
+
+    // Both attempts, in order, each with its result and writer.
+    const SimReportCopy report = state.report(0);
+    ASSERT_EQ(report.writes.size(), 2U);
+    EXPECT_TRUE(report.writes[0].complete);
+    EXPECT_FALSE(report.writes[0].applied);
+    EXPECT_EQ(report.writes[0].writer, SimWriter::IO);
+    EXPECT_EQ(report.writes[0].call, Call::WRITE);
+    EXPECT_TRUE(report.writes[0].value);
+    EXPECT_EQ(report.writes[0].time_ns, TIME_NS);
+    EXPECT_TRUE(report.writes[1].complete);
+    EXPECT_TRUE(report.writes[1].applied);
+    EXPECT_EQ(report.writes[1].writer, SimWriter::SAFE);
+    EXPECT_EQ(report.writes[1].call, Call::SAFE);
 }
 
-TEST_F(IoSimState, ATornSlotIsReportedIncomplete) {
+// A writer never publishes a slot part way: `seq` after the fields, and the
+// ring's count after `seq` (section 9). A slot changed by something other
+// than a writer, as a group member could change the file, reads as
+// incomplete.
+TEST_F(IoSimState, ASlotChangedByAnotherIsReportedIncomplete) {
     Result<SimState> opened = open();
     ASSERT_TRUE(opened.ok());
     const SimState& state = opened.value();
     bool refused = false;
-    ASSERT_TRUE(state.write(0, 0, Call::WRITE, true, TIME_NS, refused));
-    ASSERT_TRUE(state.write(0, 1, Call::WRITE, true, TIME_NS, refused));
+    ASSERT_TRUE(
+        state.write(0, 0, Call::WRITE, true, TIME_NS, SimWriter::IO, refused));
+    ASSERT_TRUE(
+        state.write(0, 1, Call::WRITE, true, TIME_NS, SimWriter::IO, refused));
     const std::uint64_t first_slot = sim_rings_offset(counts());
 
-    // A writer stopped before its sequence number: the slot still holds 0.
+    // A slot whose sequence number was cleared.
     poke(path(), first_slot + offsetof(SimReport, seq), std::uint64_t{0});
     SimReportCopy report = state.report(0);
     ASSERT_EQ(report.writes.size(), 2U);
@@ -357,6 +409,44 @@ TEST_F(IoSimState, ATornSlotIsReportedIncomplete) {
     poke(path(), first_slot + offsetof(SimReport, call),
          std::uint32_t{SIM_CALL_READ});
     EXPECT_FALSE(state.report(0).writes[0].complete);
+}
+
+// The first report slot's completeness once `value` is poked at `offset` of
+// the file.
+template <typename Value>
+[[nodiscard]] bool complete_with(const SimState& state,
+                                 const std::filesystem::path& path,
+                                 std::uint64_t offset, Value value) {
+    poke(path, offset, value);
+    return state.report(0).writes.at(0).complete;
+}
+
+TEST_F(IoSimState, ASlotWithAResultNoWriterStoresIsIncomplete) {
+    Result<SimState> opened = open();
+    ASSERT_TRUE(opened.ok());
+    const SimState& state = opened.value();
+    bool refused = false;
+    ASSERT_TRUE(
+        state.write(0, 0, Call::WRITE, true, TIME_NS, SimWriter::IO, refused));
+    const std::uint64_t field =
+        sim_rings_offset(counts()) + offsetof(SimReport, result);
+    EXPECT_FALSE(complete_with(state, path(), field, std::uint16_t{0}));
+    EXPECT_FALSE(complete_with(state, path(), field, std::uint16_t{3}));
+    EXPECT_TRUE(complete_with(state, path(), field, SIM_RESULT_REFUSED));
+}
+
+TEST_F(IoSimState, ASlotWithAWriterNoWriterStoresIsIncomplete) {
+    Result<SimState> opened = open();
+    ASSERT_TRUE(opened.ok());
+    const SimState& state = opened.value();
+    bool refused = false;
+    ASSERT_TRUE(
+        state.write(0, 0, Call::WRITE, true, TIME_NS, SimWriter::IO, refused));
+    const std::uint64_t field =
+        sim_rings_offset(counts()) + offsetof(SimReport, writer);
+    EXPECT_FALSE(complete_with(state, path(), field, std::uint16_t{0}));
+    EXPECT_FALSE(complete_with(state, path(), field, std::uint16_t{3}));
+    EXPECT_TRUE(complete_with(state, path(), field, SIM_WRITER_SAFE));
 }
 
 TEST_F(IoSimState, TheSettingsReadBack) {
@@ -404,7 +494,8 @@ TEST_F(IoSimState, AReadOnlyMappingWritesNothing) {
     ASSERT_TRUE(opened.ok());
     SimState& state = opened.value();
     bool refused = false;
-    EXPECT_FALSE(state.write(0, 0, Call::WRITE, true, TIME_NS, refused));
+    EXPECT_FALSE(
+        state.write(0, 0, Call::WRITE, true, TIME_NS, SimWriter::IO, refused));
     state.set_calls_failed(0, true);  // ignored, not a fault
     EXPECT_FALSE(state.calls_failed(0));
 }

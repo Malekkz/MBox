@@ -30,9 +30,19 @@ What it does (slices 107-b1 and 107-b2):
   simulator's lines live in that file instead (`scada/io/sim_state.h`).
   The control tool `scada-io-sim` creates it and drives it: it sets inputs
   over their profiles, fails opens or calls, slows calls, refuses a line's
-  writes, and reads every write and level back. The open checks the file,
-  takes its lock and finds the channel by name and each line by key. In the
+  writes, and reads every write attempt and level back. Each attempt is
+  reported with its result (applied, or refused with no level stored) and
+  its writer (`scada-io`, or `scada-io-safe` from the id its HAL is given).
+  The open checks the file, takes its lock and finds the channel by name
+  and each line by key. A `safe` output whose line the tool set to refuse
+  makes the open FAILED, with the refused attempt reported (DI 13.5). In the
   cycle the backend only loads and stores atomics.
+- A channel's report is a ring of the size `create --ring` gives. A full
+  ring keeps its first attempts and counts the rest as dropped; it never
+  wraps. A test of the fail-safe rules sizes the ring for the whole run and
+  asserts `dropped 0`, or an attempt it relies on may be missing.
+- The report may miss the attempt in progress when its writer is killed;
+  the line's level is then the authority.
   `src/sim_state.cpp` is the one file of the library with raw access to
   mapped memory (coding standard section 9, D-309).
 - `scada/io/sim_tool.h` is the tool's logic; `services/scada-io-sim` is its
@@ -62,8 +72,8 @@ ctest --preset integration -R scada-io-sim
 - `hal_test.cpp`: the simulator's open, reads and writes; FAILED for a
   backend not built.
 - `sim_layout_test.cpp`, `sim_state_test.cpp`: the state's layout, each
-  refused open, positions checked at each use, the ring, a torn slot, the
-  lock.
+  refused open, positions checked at each use, the ring, refused attempts
+  and writers, a slot changed by something other than a writer, the lock.
 - `sim_hal_test.cpp`: the backend on the shared state.
 - `sim_command_test.cpp`, `sim_tool_test.cpp`: the tool's commands and its
   arguments.

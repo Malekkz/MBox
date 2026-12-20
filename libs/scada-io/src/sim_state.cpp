@@ -40,6 +40,7 @@ static_assert(IS_SHARED_STRUCT<SimHeader>);
 static_assert(IS_SHARED_STRUCT<SimChannel>);
 static_assert(IS_SHARED_STRUCT<SimLine>);
 static_assert(IS_SHARED_STRUCT<SimReport>);
+static_assert(IS_SHARED_ATOMIC<std::uint16_t>);
 static_assert(IS_SHARED_ATOMIC<std::uint32_t>);
 static_assert(IS_SHARED_ATOMIC<std::uint64_t>);
 static_assert(IS_SHARED_ATOMIC<std::int64_t>);
@@ -104,7 +105,8 @@ constexpr std::array REPORT_CHECKS{
     LayoutCheck{offsetof(SimReport, line), 8},
     LayoutCheck{offsetof(SimReport, call), 12},
     LayoutCheck{offsetof(SimReport, value), 16},
-    LayoutCheck{offsetof(SimReport, reserved), 20},
+    LayoutCheck{offsetof(SimReport, result), 20},
+    LayoutCheck{offsetof(SimReport, writer), 22},
     LayoutCheck{offsetof(SimReport, seq), 24},
 };
 static_assert(all_hold(REPORT_CHECKS));
@@ -596,22 +598,29 @@ SCADA_RT std::optional<double> SimState::input(
         load_shared(slot->input_bits, std::memory_order_relaxed));
 }
 
+SCADA_RT bool SimState::refuses(std::uint32_t channel,
+                                std::uint32_t line) const noexcept {
+    SimLine* slot = line_slot(channel, line);
+    return slot != nullptr &&
+           load_shared(slot->write_mode, std::memory_order_relaxed) !=
+               SIM_WRITE_APPLY;
+}
+
 SCADA_RT bool SimState::write(std::uint32_t channel, std::uint32_t line,
                               Call call, bool value, std::int64_t time_ns,
-                              bool& refused) const noexcept {
+                              SimWriter writer, bool& refused) const noexcept {
     refused = false;
     SimChannel* ring = channel_slot(channel);
     SimLine* slot = line_slot(channel, line);
     if (ring == nullptr || slot == nullptr || !region_.writable()) {
         return false;
     }
-    if (load_shared(slot->write_mode, std::memory_order_relaxed) !=
-        SIM_WRITE_APPLY) {
-        refused = true;
-        return true;
+    refused = load_shared(slot->write_mode, std::memory_order_relaxed) !=
+              SIM_WRITE_APPLY;
+    if (!refused) {
+        store_shared(slot->level, value ? 1U : 0U, std::memory_order_relaxed);
+        store_shared(slot->level_set, 1U, std::memory_order_release);
     }
-    store_shared(slot->level, value ? 1U : 0U, std::memory_order_relaxed);
-    store_shared(slot->level_set, 1U, std::memory_order_release);
     // One writer per ring (DI 14): the count is this thread's own, read
     // with acquire in case the ring moved here from another thread.
     const std::uint64_t written =
@@ -629,6 +638,12 @@ SCADA_RT bool SimState::write(std::uint32_t channel, std::uint32_t line,
                  call == Call::SAFE ? SIM_CALL_SAFE : SIM_CALL_WRITE,
                  std::memory_order_relaxed);
     store_shared(report.value, value ? 1U : 0U, std::memory_order_relaxed);
+    store_shared(report.result,
+                 refused ? SIM_RESULT_REFUSED : SIM_RESULT_APPLIED,
+                 std::memory_order_relaxed);
+    store_shared(report.writer,
+                 writer == SimWriter::SAFE ? SIM_WRITER_SAFE : SIM_WRITER_IO,
+                 std::memory_order_relaxed);
     store_shared(report.seq, written + 1, std::memory_order_release);
     store_shared(ring->written, written + 1, std::memory_order_release);
     return true;
@@ -679,12 +694,22 @@ SimReportCopy SimState::report(std::uint32_t channel) const {
         const std::uint32_t call =
             load_shared(slot.call, std::memory_order_relaxed);
         copy.value = load_shared(slot.value, std::memory_order_relaxed) != 0;
+        const std::uint16_t result =
+            load_shared(slot.result, std::memory_order_relaxed);
+        const std::uint16_t writer =
+            load_shared(slot.writer, std::memory_order_relaxed);
         fence_acquire();
         const std::uint64_t after =
             load_shared(slot.seq, std::memory_order_relaxed);
         copy.call = call == SIM_CALL_SAFE ? Call::SAFE : Call::WRITE;
-        copy.complete = before == expected && after == expected &&
-                        (call == SIM_CALL_WRITE || call == SIM_CALL_SAFE);
+        copy.applied = result == SIM_RESULT_APPLIED;
+        copy.writer =
+            writer == SIM_WRITER_SAFE ? SimWriter::SAFE : SimWriter::IO;
+        copy.complete =
+            before == expected && after == expected &&
+            (call == SIM_CALL_WRITE || call == SIM_CALL_SAFE) &&
+            (result == SIM_RESULT_APPLIED || result == SIM_RESULT_REFUSED) &&
+            (writer == SIM_WRITER_IO || writer == SIM_WRITER_SAFE);
         out.writes.push_back(copy);
     }
     return out;
