@@ -1602,6 +1602,47 @@ TEST(ChannelEngine, AWholeAnswerDeviceInvalidWritesEveryPointBadNotCommFail) {
     EXPECT_GT(rig.engine.device_counts(0).invalid, 0U);
 }
 
+// The slots of `device` that `engine` holds answers in, taking them; each
+// slot's code and count into `taken` (D-306).
+std::vector<std::pair<std::size_t, ExceptionCount>> taken_codes(
+    ChannelEngine& engine, std::uint32_t device) {
+    std::vector<std::pair<std::size_t, ExceptionCount>> taken;
+    ExceptionCount counted;
+    for (std::size_t slot = 0; slot <= EXCEPTION_SLOTS; ++slot) {
+        if (engine.take_exceptions(device, slot, counted)) {
+            taken.emplace_back(slot, counted);
+        }
+    }
+    return taken;
+}
+
+TEST(ChannelEngine, EachAnswerWithAProtocolCodeIsCountedInItsSlot) {
+    // 11.3 (DI 0.28, D-306): every answer whose decode carries a protocol
+    // code is counted in that code's slot, whatever it decoded to (here
+    // BUSY, 06, which the tags count as a refusal); a take forgets them,
+    // and answers without a code count nothing.
+    Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
+    rig.bus.set(1, 0, 0, 4);
+    rig.run_until(FAST_PERIOD - MILLISECOND);
+    EXPECT_TRUE(taken_codes(rig.engine, 0).empty());
+    rig.bus.fault(1, Fault::BUSY);
+    rig.run_until(3 * FAST_PERIOD - MILLISECOND);
+    const std::uint64_t busy = rig.engine.device_counts(0).refusals;
+    ASSERT_GT(busy, 0U);
+    using Taken = std::vector<std::pair<std::size_t, ExceptionCount>>;
+    EXPECT_EQ(taken_codes(rig.engine, 0),
+              (Taken{{BUSY_CODE, {.code = BUSY_CODE, .count = busy}}}));
+    EXPECT_TRUE(taken_codes(rig.engine, 0).empty());  // taken
+    // Another code, another slot; another device, none.
+    rig.bus.fault(1, Fault::UNREACHABLE);
+    rig.run_until(5 * FAST_PERIOD - MILLISECOND);
+    const Taken unreachable = taken_codes(rig.engine, 0);
+    ASSERT_EQ(unreachable.size(), 1U);
+    EXPECT_EQ(unreachable.front().first, UNREACHABLE_CODE);
+    EXPECT_EQ(unreachable.front().second.code, UNREACHABLE_CODE);
+    EXPECT_TRUE(taken_codes(rig.engine, 1).empty());
+}
+
 TEST(ChannelEngine, OnRtuOverTcpAReadTimeOutNeverClosesTheConnection) {
     // 7.3: no close for read time-outs, the quiet time after each, and the
     // device demoted by its count.

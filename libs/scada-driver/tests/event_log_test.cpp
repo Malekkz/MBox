@@ -24,6 +24,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -135,7 +137,12 @@ EventRecord mismatch(std::uint64_t count, std::string_view value) {
 class Logged : public ::testing::Test {
 protected:
     static constexpr std::size_t CAPACITY = 16;
-    bool start(std::size_t capacity = CAPACITY) {
+    // No channel bound on `driver-device-exception`, for the tests of its
+    // limit per device and code (D-306).
+    static constexpr std::size_t NO_BOUND =
+        std::numeric_limits<std::size_t>::max();
+    bool start(std::size_t capacity = CAPACITY,
+               std::size_t exception_records = EXCEPTION_RECORDS_PER_PERIOD) {
         Result<Logger> made = Logger::create(
             std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
         if (!made.ok()) {
@@ -147,7 +154,8 @@ protected:
             return false;
         }
         queue_ = queue.value();
-        log_ = std::make_unique<EventLog>(channel_, queue_, PERIOD);
+        log_ = std::make_unique<EventLog>(channel_, queue_, PERIOD,
+                                          exception_records);
         return true;
     }
     std::vector<std::string> lines() {
@@ -168,6 +176,11 @@ protected:
     // A queue of 1; one restart logged and one held for each device; the
     // Logger's thread held in the sink. False if any step failed.
     bool held_with_one_each();
+    // Every exception slot of `device` answers twice, at 0 and 1 (D-306).
+    void answer_every_slot_twice(std::size_t device);
+    // The most records logged in one of the `periods` periods after the
+    // first, with `due` called at the start of each.
+    std::size_t most_in_a_period(std::int64_t periods);
 
 private:
     CompiledChannel channel_ = two_devices();
@@ -520,6 +533,250 @@ TEST_F(Logged, StaleFramesAreLimitedPerDevice) {
                   "COUNT=1",
                   "stale frame dropped|MESSAGE_ID=driver-stale-frame|"
                   "CHANNEL=line1|DEVICE=d1|COUNT=1"}));
+}
+
+// `driver-device-exception` of DEVICE, CODE and COUNT on line1 (DI 0.28).
+std::string exception_line(std::string_view device, std::string_view code,
+                           std::uint64_t count) {
+    return "exception answered|MESSAGE_ID=driver-device-exception|"
+           "CHANNEL=line1|DEVICE=" +
+           std::string(device) + "|CODE=" + std::string(code) +
+           "|COUNT=" + std::to_string(count);
+}
+
+TEST_F(Logged, AnExceptionAnswerIsLoggedWithItsCodeAtOnce) {
+    // DI 11.3 (0.28, D-306): the first answers of a code go at once, with
+    // the code in two upper-case hex digits and the answers taken together.
+    constexpr std::uint16_t SERVER_FAILURE = 0x04;
+    constexpr std::uint16_t NO_PATH = 0x0A;
+    constexpr std::uint64_t THRICE = 3;
+    ASSERT_TRUE(start(CAPACITY, NO_BOUND));
+    log().add_exceptions(0, {.code = SERVER_FAILURE, .count = THRICE}, 0, WALL);
+    log().add_exceptions(1, {.code = NO_PATH, .count = 1}, 0, WALL);
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{exception_line("d1", "04", THRICE),
+                                        exception_line("d2", "0A", 1)}));
+}
+
+TEST_F(Logged, ExceptionsAreLimitedPerDeviceAndCode) {
+    // The limit of 11.3 per device and code (D-306): d1's second 04 in the
+    // period is held for the summary at its end, which names the code too;
+    // d1's 06 and d2's 04, another key each, go at once.
+    constexpr std::uint16_t SERVER_FAILURE = 0x04;
+    constexpr std::uint16_t BUSY = 0x06;
+    ASSERT_TRUE(start(CAPACITY, NO_BOUND));
+    log().add_exceptions(0, {.code = SERVER_FAILURE, .count = 1}, 0, WALL);
+    log().add_exceptions(0, {.code = SERVER_FAILURE, .count = 2}, 1, WALL);
+    log().add_exceptions(0, {.code = BUSY, .count = 1}, 2, WALL);
+    log().add_exceptions(1, {.code = SERVER_FAILURE, .count = 1}, 3, WALL);
+    log().due(PERIOD - 1, WALL);
+    EXPECT_EQ(lines().size(), 3U);
+    log().due(PERIOD, WALL);
+    EXPECT_EQ(
+        lines(),
+        (std::vector<std::string>{
+            exception_line("d1", "04", 1), exception_line("d1", "06", 1),
+            exception_line("d2", "04", 1), exception_line("d1", "04", 2)}));
+}
+
+TEST_F(Logged, CodesOutsideOneToElevenShareALimitNamingTheLatest) {
+    // A code outside 01 to 0B has the device's one shared limit (D-306):
+    // its record names it, and the summary the latest such code; a code
+    // above FF has four digits.
+    constexpr std::uint16_t FIRST = 0x80;
+    constexpr std::uint16_t LATEST = 0x1234;
+    constexpr std::uint16_t LISTED = 0x0B;
+    ASSERT_TRUE(start(CAPACITY, NO_BOUND));
+    log().add_exceptions(0, {.code = FIRST, .count = 1}, 0, WALL);
+    log().add_exceptions(0, {.code = LATEST, .count = 1}, 1, WALL);
+    log().add_exceptions(0, {.code = LISTED, .count = 1}, 2, WALL);
+    log().due(PERIOD, WALL);
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{exception_line("d1", "80", 1),
+                                        exception_line("d1", "0B", 1),
+                                        exception_line("d1", "1234", 1)}));
+}
+
+// The exception slots of `device`: codes 01 to 0B and one other (D-306).
+std::vector<std::uint16_t> every_slots_code() {
+    constexpr std::uint16_t OTHER = 0x80;
+    std::vector<std::uint16_t> codes{OTHER};
+    for (std::uint16_t code = 1; code < EXCEPTION_SLOTS; ++code) {
+        codes.push_back(code);
+    }
+    return codes;
+}
+
+// The CODE of `code` in a record.
+std::string code_text(std::uint16_t code) {
+    constexpr std::string_view HEX = "0123456789ABCDEF";
+    constexpr unsigned NIBBLE = 0xF;
+    constexpr unsigned BITS = 4;
+    return {HEX.at((code >> BITS) & NIBBLE), HEX.at(code & NIBBLE)};
+}
+
+// True if a line of `got` is `driver-device-exception` of `device`, `code`.
+bool names(const std::vector<std::string>& got, std::string_view device,
+           std::uint16_t code) {
+    const std::string key =
+        "|DEVICE=" + std::string(device) + "|CODE=" + code_text(code) + "|";
+    return std::any_of(got.begin(), got.end(), [&](const std::string& line) {
+        return line.find("driver-device-exception") != std::string::npos &&
+               line.find(key) != std::string::npos;
+    });
+}
+
+// The codes of `codes` that no `driver-device-exception` line of `got`
+// names for `device`.
+std::vector<std::uint16_t> unnamed(const std::vector<std::string>& got,
+                                   std::string_view device,
+                                   const std::vector<std::uint16_t>& codes) {
+    std::vector<std::uint16_t> out;
+    std::copy_if(codes.begin(), codes.end(), std::back_inserter(out),
+                 [&](std::uint16_t code) { return !names(got, device, code); });
+    return out;
+}
+
+void Logged::answer_every_slot_twice(std::size_t device) {
+    for (std::int64_t at = 0; at < 2; ++at) {
+        for (const std::uint16_t code : every_slots_code()) {
+            log().add_exceptions(device, {.code = code, .count = 1}, at, WALL);
+        }
+    }
+}
+
+std::size_t Logged::most_in_a_period(std::int64_t periods) {
+    std::size_t most = 0;
+    std::size_t before = lines().size();
+    for (std::int64_t period = 1; period <= periods; ++period) {
+        log().due(period * PERIOD, WALL);
+        const std::size_t now = lines().size();
+        most = std::max(most, now - before);
+        before = now;
+    }
+    return most;
+}
+
+TEST_F(Logged, TheChannelBoundsItsExceptionRecordsPerPeriod) {
+    // The channel's bound (11.3, D-306): every code of both devices answers
+    // twice in one period; at most EXCEPTION_RECORDS_PER_PERIOD records go
+    // in it and in each later period, every slot reports, and the summaries
+    // of the periods that follow carry every answer, none lost.
+    constexpr std::size_t ROOM = 64;
+    constexpr std::int64_t PERIODS = 30;
+    ASSERT_TRUE(start(ROOM));
+    const std::vector<std::uint16_t> codes = every_slots_code();
+    answer_every_slot_twice(0);
+    answer_every_slot_twice(1);
+    EXPECT_EQ(lines().size(), EXCEPTION_RECORDS_PER_PERIOD);
+    EXPECT_EQ(most_in_a_period(PERIODS), EXCEPTION_RECORDS_PER_PERIOD);
+    EXPECT_TRUE(log().flush(WALL, false));
+    const std::vector<std::string> got = lines();
+    // One line per key, the summary of both answers, but for the first key:
+    // its record and then the summary of its second answer.
+    EXPECT_EQ(got.size(), 2 * codes.size() + 1);
+    EXPECT_TRUE(unnamed(got, "d1", codes).empty());
+    EXPECT_TRUE(unnamed(got, "d2", codes).empty());
+    EXPECT_EQ(count_of(got, "driver-device-exception", "d1"), 2 * codes.size());
+    EXPECT_EQ(count_of(got, "driver-device-exception", "d2"), 2 * codes.size());
+}
+
+TEST_F(Logged, AnExceptionEveryPeriodKeepsNoOtherSummaryOut) {
+    // D-306: d1 answers a code of the shared slot, the first of the order,
+    // once at the start of every period, its limit idle each time; the
+    // summaries of d2's codes, held by the bound, still go, the oldest
+    // first, and d1's new answer waits for the room behind them.
+    constexpr std::uint16_t OTHER = 0x80;
+    constexpr std::int64_t PERIODS = 30;
+    ASSERT_TRUE(start());
+    answer_every_slot_twice(1);
+    for (std::int64_t period = 1; period <= PERIODS; ++period) {
+        log().add_exceptions(0, {.code = OTHER, .count = 1}, period * PERIOD,
+                             WALL);
+        log().due(period * PERIOD, WALL);
+    }
+    EXPECT_EQ(unnamed(lines(), "d2", every_slots_code()),
+              std::vector<std::uint16_t>{});
+}
+
+TEST_F(Logged, HeldExceptionsGoAsOneRecordPerChannelAtTheStop) {
+    // D-306: at the stop, the channel's held exception summaries, 24 slots
+    // of two devices here, go as one record with their answers summed, so
+    // that a stop of many channels cannot pass journald's limit. Every code
+    // of both devices answered twice; one record went at once.
+    constexpr std::size_t ROOM = 64;
+    ASSERT_TRUE(start(ROOM));
+    answer_every_slot_twice(0);
+    answer_every_slot_twice(1);
+    const std::size_t before = lines().size();
+    ASSERT_EQ(before, EXCEPTION_RECORDS_PER_PERIOD);
+    EXPECT_TRUE(log().flush(WALL, false));
+    const std::vector<std::string> got = lines();
+    // Two answers of each code of two devices.
+    const std::size_t answers = every_slots_code().size() * 2 * 2;
+    EXPECT_EQ(std::vector<std::string>(got.begin() + 1, got.end()),
+              std::vector<std::string>{
+                  "exceptions answered, held at the stop|"
+                  "MESSAGE_ID=driver-device-exception|CHANNEL=line1|"
+                  "DEVICES=2|CODES=12|COUNT=" +
+                  std::to_string(answers - 1)});
+}
+
+TEST_F(Logged, TheStopsExceptionRecordWaitsForRoom) {
+    // D-306: the stop's one exception record that a full queue refuses
+    // waits for room, its sum kept, and nothing is dropped.
+    constexpr std::uint16_t SERVER_FAILURE = 0x04;
+    constexpr std::uint16_t BUSY = 0x06;
+    ASSERT_TRUE(start(1));
+    log().add_exceptions(0, {.code = SERVER_FAILURE, .count = 1}, 0, WALL);
+    (void)lines();
+    log().add_exceptions(0, {.code = SERVER_FAILURE, .count = 2}, 1, WALL);
+    log().add_exceptions(1, {.code = BUSY, .count = 3}, 1, WALL);
+    ASSERT_TRUE(hold());
+    EventRecord restart;
+    restart.count = 1;
+    log().add(0, DeviceEvent::RESTART, restart, 1, WALL);  // fills the queue
+    const bool waits = !log().flush(WALL, false) && !log().flush(WALL, false) &&
+                       queue().dropped() == 0;
+    release();
+    (void)lines();
+    const bool done = log().flush(WALL, false);
+    EXPECT_TRUE(waits);
+    EXPECT_TRUE(done);
+    const std::vector<std::string> got = lines();
+    ASSERT_FALSE(got.empty());
+    EXPECT_EQ(got.back(),
+              "exceptions answered, held at the stop|"
+              "MESSAGE_ID=driver-device-exception|CHANNEL=line1|"
+              "DEVICES=2|CODES=2|COUNT=5");
+}
+
+TEST_F(Logged, TheExceptionRecordFitsTheFieldLimit) {
+    // D-15: MESSAGE_ID, CHANNEL, DEVICE, CODE and COUNT, five of
+    // LOG_MAX_FIELDS, the record and its summary alike, nothing dropped.
+    constexpr std::uint16_t CODE = 0xFFFF;
+    ASSERT_TRUE(start());
+    log().add_exceptions(0, {.code = CODE, .count = 1}, 0, WALL);
+    log().add_exceptions(0, {.code = CODE, .count = 1}, 1, WALL);
+    log().due(PERIOD, WALL);
+    const std::vector<std::string> got = lines();
+    ASSERT_EQ(got.size(), 2U);
+    for (const std::string& line : got) {
+        EXPECT_LE(
+            static_cast<std::size_t>(std::count(line.begin(), line.end(), '|')),
+            LOG_MAX_FIELDS)
+            << line;
+        EXPECT_EQ(line, exception_line("d1", "FFFF", 1));
+    }
+}
+
+TEST(EventLog, EachCodeHasItsExceptionSlot) {
+    // Codes 01 to 0B each their own; every other code, slot 0 (D-306).
+    EXPECT_EQ(exception_slot(0x01), 1U);
+    EXPECT_EQ(exception_slot(0x04), 4U);
+    EXPECT_EQ(exception_slot(0x0B), 11U);
+    EXPECT_EQ(exception_slot(0x0C), 0U);
+    EXPECT_EQ(exception_slot(0xFF), 0U);
 }
 
 TEST_F(Logged, TheChannelRecordsOfTheConnection) {

@@ -393,6 +393,20 @@ bool ChannelEngine::take_event(std::uint32_t device, DeviceEvent kind,
     return true;
 }
 
+bool ChannelEngine::take_exceptions(std::uint32_t device, std::size_t slot,
+                                    ExceptionCount& out) noexcept {
+    if (device >= devices_.size() || slot >= EXCEPTION_SLOTS) {
+        return false;
+    }
+    ExceptionCount& counted = detail::element(devices_[device].codes, slot);
+    if (counted.count == 0) {
+        return false;
+    }
+    out = counted;
+    counted.count = 0;
+    return true;
+}
+
 void ChannelEngine::note_channel_event(ChannelEvent kind,
                                        CloseReason reason) noexcept {
     EventRecord& record =

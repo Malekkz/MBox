@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string_view>
 #include <system_error>
@@ -24,6 +25,10 @@
 namespace scada::driver::detail {
 
 namespace {
+
+// The limit's first kind of exception slot: after the devices' and the
+// channel's kinds (D-306).
+constexpr std::size_t EXCEPTION_KINDS = DEVICE_EVENTS + CHANNEL_EVENTS;
 
 // Decimal digits of the largest 64-bit unsigned value.
 constexpr std::size_t DIGITS = 20;
@@ -131,13 +136,56 @@ std::string_view reason_text(std::uint8_t reason) noexcept {
 }
 
 EventLog::EventLog(const CompiledChannel& channel,
-                   std::shared_ptr<LogQueue> queue, std::int64_t period_ns)
+                   std::shared_ptr<LogQueue> queue, std::int64_t period_ns,
+                   std::size_t exception_records)
     : channel_(&channel),
       queue_(std::move(queue)),
       // The channel's kinds after the devices', keyed on the limit's slot
-      // of no key.
-      limit_(DEVICE_EVENTS + CHANNEL_EVENTS, channel.devices.size(),
-             period_ns) {}
+      // of no key; then one kind per exception slot, keyed on the device
+      // (D-306).
+      limit_(EXCEPTION_KINDS + EXCEPTION_SLOTS, channel.devices.size(),
+             period_ns),
+      other_codes_(channel.devices.size(), 0),
+      period_ns_(std::max<std::int64_t>(period_ns, 1)),
+      exception_records_(exception_records),
+      folded_(channel.devices.size(), 0) {}
+
+bool EventLog::exception_room(std::int64_t now_ns) noexcept {
+    if (now_ns >= exceptions_until_ns_) {
+        constexpr std::int64_t NEVER = std::numeric_limits<std::int64_t>::max();
+        exceptions_until_ns_ =
+            now_ns > NEVER - period_ns_ ? NEVER : now_ns + period_ns_;
+        exceptions_logged_ = 0;
+    }
+    return exceptions_logged_ < exception_records_;
+}
+
+void EventLog::add_exceptions(std::size_t device, const ExceptionCount& counted,
+                              std::int64_t now_ns,
+                              std::int64_t wall_ns) noexcept {
+    if (counted.count == 0 || device >= other_codes_.size()) {
+        return;
+    }
+    const std::size_t slot = exception_slot(counted.code);
+    if (slot == 0) {
+        other_codes_[device] = counted.code;  // what its records name
+    }
+    const std::size_t which = EXCEPTION_KINDS + slot;
+    if (!limit_.admit(which, device, now_ns, counted.count)) {
+        return;
+    }
+    // The summaries already due are older: they take the bound's room
+    // first, so that a key whose limit is idle at every period cannot keep
+    // the others' summaries out. Over the bound, or refused by a full
+    // queue: held for the slot's summary, which counts it (D-306).
+    due(now_ns, wall_ns);
+    if (exception_room(now_ns) &&
+        push_exceptions(device, slot, counted.count, wall_ns)) {
+        ++exceptions_logged_;
+    } else {
+        limit_.give_back(which, device, counted.count);
+    }
+}
 
 void EventLog::add(std::size_t device, DeviceEvent kind,
                    const EventRecord& events, std::int64_t now_ns,
@@ -177,10 +225,18 @@ void EventLog::due(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
     // step once the Logger's thread made room, not a period later. One
     // refused all the same is given back, with a new period, so the loop
     // does not take it again.
-    while ((!queue_ || !queue_->full()) && limit_.next_due(now_ns, summary)) {
+    // Exception summaries only while the channel's bound has room: the
+    // others stay due, in their order, for its next period (D-306).
+    while ((!queue_ || !queue_->full()) &&
+           limit_.next_due(now_ns, summary,
+                           exception_room(now_ns)
+                               ? std::numeric_limits<std::size_t>::max()
+                               : EXCEPTION_KINDS)) {
         if (!push(summary.kind, summary.key,
                   EventRecord{.count = summary.count}, false, wall_ns)) {
             limit_.give_back(summary.kind, summary.key, summary.count);
+        } else if (summary.kind >= EXCEPTION_KINDS) {
+            ++exceptions_logged_;
         }
     }
 }
@@ -188,11 +244,25 @@ void EventLog::due(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
 bool EventLog::flush(std::int64_t wall_ns, bool last) noexcept {
     LogSummary summary;
     for (;;) {
+        if (fold_.pending) {
+            if (!last && queue_ && queue_->full()) {
+                return false;
+            }
+            if (!push_fold(wall_ns) && !last) {
+                return false;
+            }
+            fold_ = {};
+            continue;
+        }
         if (!last && queue_ && queue_->full()) {
             return !limit_.holds();
         }
         if (!limit_.next_held(summary)) {
             return true;
+        }
+        if (summary.kind >= EXCEPTION_KINDS) {
+            fold_exceptions(summary);
+            continue;
         }
         if (!push(summary.kind, summary.key,
                   EventRecord{.count = summary.count}, false, wall_ns) &&
@@ -201,6 +271,52 @@ bool EventLog::flush(std::int64_t wall_ns, bool last) noexcept {
             return false;
         }
     }
+}
+
+// The held exception summaries come last from `next_held`, the exception
+// kinds being the last kinds, so the rest of them are all of them.
+void EventLog::fold_exceptions(const LogSummary& first) noexcept {
+    std::fill(folded_.begin(), folded_.end(), std::uint8_t{0});
+    fold_ = {.pending = true};
+    std::size_t last_slot = EXCEPTION_SLOTS;  // no slot yet
+    const auto add = [&](const LogSummary& summary) noexcept {
+        // A slot's summaries come together, one per device.
+        const std::size_t slot = summary.kind - EXCEPTION_KINDS;
+        if (slot != last_slot) {
+            ++fold_.codes;
+            last_slot = slot;
+        }
+        constexpr std::uint64_t MOST =
+            std::numeric_limits<std::uint64_t>::max();
+        fold_.count = fold_.count > MOST - summary.count
+                          ? MOST
+                          : fold_.count + summary.count;
+        if (summary.key < folded_.size() && folded_[summary.key] == 0) {
+            folded_[summary.key] = 1;
+            ++fold_.devices;
+        }
+    };
+    add(first);
+    LogSummary summary;
+    while (limit_.next_held(summary)) {
+        add(summary);
+    }
+}
+
+bool EventLog::push_fold(std::int64_t wall_ns) noexcept {
+    if (!queue_) {
+        return true;
+    }
+    const Number devices(fold_.devices);
+    const Number codes(fold_.codes);
+    const Number counted(fold_.count);
+    return queue_->push(LogLevel::WARNING, wall_ns,
+                        "exceptions answered, held at the stop",
+                        {{"MESSAGE_ID", "driver-device-exception"},
+                         {"CHANNEL", channel_->name},
+                         {"DEVICES", devices.view()},
+                         {"CODES", codes.view()},
+                         {"COUNT", counted.view()}});
 }
 
 void flush_at_stop(EventLog& log, std::int64_t wall_ns, int waits,
@@ -223,6 +339,10 @@ bool EventLog::push(std::size_t kind, std::size_t key,
                     std::int64_t wall_ns) noexcept {
     if (!queue_) {
         return true;  // nothing to log into: nothing to give back
+    }
+    if (kind >= EXCEPTION_KINDS) {
+        return push_exceptions(key, kind - EXCEPTION_KINDS, events.count,
+                               wall_ns);
     }
     if (kind >= DEVICE_EVENTS) {
         return push_channel(static_cast<ChannelEvent>(kind - DEVICE_EVENTS),
@@ -447,6 +567,54 @@ std::string_view rs485_errno_name(int error) noexcept {
         }
     }
     return {};
+}
+
+namespace {
+
+// The CODE of `driver-device-exception`: two upper-case hex digits, as
+// annex A writes a code, or four for a code above FF (D-306).
+class CodeText {
+public:
+    explicit CodeText(std::uint16_t code) noexcept {
+        constexpr std::string_view HEX = "0123456789ABCDEF";
+        constexpr std::uint16_t ONE_BYTE = 0xFF;
+        constexpr std::size_t BITS = 4;
+        constexpr unsigned NIBBLE = 0xF;
+        length_ = code > ONE_BYTE ? buffer_.size() : 2;
+        for (std::size_t at = 0; at < length_; ++at) {
+            const std::size_t shift = BITS * (length_ - 1 - at);
+            buffer_.at(at) =
+                HEX.at((static_cast<unsigned>(code) >> shift) & NIBBLE);
+        }
+    }
+    [[nodiscard]] std::string_view view() const noexcept {
+        return {buffer_.data(), length_};
+    }
+
+private:
+    std::array<char, 4> buffer_{};
+    std::size_t length_ = 0;
+};
+
+}  // namespace
+
+bool EventLog::push_exceptions(std::size_t device, std::size_t slot,
+                               std::uint64_t count,
+                               std::int64_t wall_ns) noexcept {
+    if (!queue_ || device >= channel_->devices.size() ||
+        slot >= EXCEPTION_SLOTS) {
+        return true;  // nothing to log into or to name
+    }
+    const auto code =
+        slot == 0 ? other_codes_[device] : static_cast<std::uint16_t>(slot);
+    const CodeText text(code);
+    const Number counted(count);
+    return queue_->push(LogLevel::WARNING, wall_ns, "exception answered",
+                        {{"MESSAGE_ID", "driver-device-exception"},
+                         {"CHANNEL", channel_->name},
+                         {"DEVICE", channel_->devices[device].name},
+                         {"CODE", text.view()},
+                         {"COUNT", counted.view()}});
 }
 
 bool EventLog::push_serial_rs485(const EventRecord& events,
