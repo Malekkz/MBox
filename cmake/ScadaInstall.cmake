@@ -67,8 +67,9 @@ endforeach()
 #                           <output>)
 #
 # Writes the unit of the service <name> from the common template to the
-# file <output>: its limits from the table (D-297), its ordering after
-# scada-tagd unless it is scada-tagd. Usable in script mode (the render
+# file <output>: its limits from the table (D-297), journald's rate limit
+# pinned for a driver (D-314), its ordering after scada-tagd unless it is
+# scada-tagd. Usable in script mode (the render
 # test, tests/install).
 function(scada_render_service_unit name description watchdog_sec command
          output)
@@ -82,6 +83,7 @@ function(scada_render_service_unit name description watchdog_sec command
     string(APPEND SCADA_SERVICE_AFTER " scada-tagd.service")
   endif()
   scada_unit_limits_lines("${name}" SCADA_SERVICE_LIMITS)
+  scada_unit_journal_lines("${name}" SCADA_SERVICE_JOURNAL)
   configure_file("${SCADA_SERVICE_UNIT_TEMPLATE}" "${output}" @ONLY)
 endfunction()
 

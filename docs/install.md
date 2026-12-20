@@ -99,10 +99,9 @@ longer timer is set on the target, outside this build.
 
 journald drops a unit's records past its rate limit, by default 10,000 in
 30 s per unit (`RateLimitIntervalSec=` and `RateLimitBurst=` in
-`journald.conf`), and the process that logs them sees no error; the
-installed units set no `LogRateLimit*`. A driver's device, channel and
-exception records stay under it (driver interface contract 11.3, decision
-D-314): a driver process logs at most 750 of them per 10 s, shared out
+`journald.conf`), and the process that logs them sees no error. A
+driver's device, channel and exception records stay under it (driver
+interface contract 11.3, decision D-314): a driver process logs at most 750 of them per 10 s, shared out
 over its channels, at least one per channel, so at most 4 windows' worth
 in any 30 s. With at most 750 channels in one driver that is at most
 3,000 records in 30 s, 30 % of the default limit; with the default 300
@@ -112,6 +111,28 @@ channel. Records over the budget are delayed, not lost: the status tags
 are current at once, and the journal can lag by minutes on a channel with
 many failing devices (about 41 min for 247 devices demoted at once at one
 record per 10 s).
+
+Each driver unit (`scada-drv-<protocol>.service`) pins journald's limit
+to that default, `LogRateLimitIntervalSec=30s` and
+`LogRateLimitBurst=10000` (D-314), so that a site's `journald.conf` does
+not change it; no other unit sets it, and the install layout test checks
+both. To change it for a driver, add a drop-in under
+`/etc/systemd/system/scada-drv-<protocol>.service.d/`:
+
+- Lowering it below what a driver may log (up to 4,000 records in 30 s at
+  1,000 channels, plus one record per channel at a stop or reload, plus
+  the main thread's own records) lets journald drop a busy driver's
+  records, and with them unrelated records of the same unit: the stop's
+  own records, a reload's, a stall's, and the fail-safe journal's.
+  Nothing tells the driver; `log_dropped` does not count them. The status
+  tags stay correct.
+- Raising it changes nothing in what a driver logs: the driver's own budget
+  bounds it, not journald. It lets another source in the same unit (a
+  library writing to standard error) take more of the journal.
+- Disabling it (`LogRateLimitIntervalSec=0` or `LogRateLimitBurst=0`)
+  removes journald's protection of the journal against that unit; the
+  driver's budget still bounds the records this section counts, so the
+  journal grows no faster from them.
 
 ## 2. Copy it to the test machine
 
