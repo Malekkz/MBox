@@ -13,11 +13,15 @@ what changed".
 | `format` | clang-format | `.clang-format` | `-Wclang-format-violations` |
 | `tidy` | clang-tidy | `.clang-tidy`; every finding is an error | the clang-tidy check name |
 | `banned` | clang-query | Coding standard, section 12 | `scada-banned` |
+| `banned` | text scan | Coding standard, section 9: who includes `scada/common/shared_memory.h` | `scada-shared-memory` |
 | `rt` | clang-query | Deny-list for `SCADA_RT` functions | `scada-rt` |
 
 - It checks every `.h`, `.hpp`, `.cpp`, `.cc` and `.cxx` file under `libs/`,
   `services/`, `tools/` and `tests/`, except the fixtures of its own tests
   and the deliberate bugs in `tests/sanitizer-fixtures/`.
+- With `banned`, every file checked, headers too, is scanned for an include
+  of `scada/common/shared_memory.h` outside `libs/scada-tag/` and
+  `libs/scada-io/src/sim_state.cpp` (D-309). No suppression lifts it.
 - `tidy`, `banned` and `rt` use the compile commands of the build directory.
   A source file that is not part of the build, or does not compile with
   Clang, fails the check. Headers are checked through the files that include

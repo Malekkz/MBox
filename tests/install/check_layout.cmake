@@ -384,6 +384,38 @@ foreach(dir IN ITEMS "${BINDIR}" "${LIBEXECDIR}" "${UNITDIR}")
   endforeach()
 endforeach()
 
+# The simulator state is test infrastructure (driver interface contract 14,
+# D-307, D-309): nothing installed names SCADA_IO_SIM_STATE, so no installed
+# scada-io or scada-io-safe ever maps it. Checked in every unit and drop-in,
+# in every environment file a unit or drop-in names that the tree installs,
+# and in everything installed under etc/. (Not the whole tree: a program
+# that reads the variable names it too.)
+set(sim_state_files "")
+file(GLOB_RECURSE unit_files RELATIVE "${STAGE}" "${STAGE}/${UNITDIR}/*")
+list(APPEND sim_state_files ${unit_files})
+foreach(path IN LISTS unit_files)
+  file(STRINGS "${STAGE}/${path}" environment_lines
+    REGEX "^[ \t]*EnvironmentFile[ \t]*=")
+  foreach(line IN LISTS environment_lines)
+    string(REGEX REPLACE "^[ \t]*EnvironmentFile[ \t]*=[ \t]*-?/?" ""
+      named "${line}")
+    string(STRIP "${named}" named)
+    if(named AND EXISTS "${STAGE}/${named}" AND
+       NOT IS_DIRECTORY "${STAGE}/${named}")
+      list(APPEND sim_state_files "${named}")
+    endif()
+  endforeach()
+endforeach()
+file(GLOB_RECURSE etc_files RELATIVE "${STAGE}" "${STAGE}/etc/*")
+list(APPEND sim_state_files ${etc_files})
+list(REMOVE_DUPLICATES sim_state_files)
+foreach(path IN LISTS sim_state_files)
+  file(STRINGS "${STAGE}/${path}" naming REGEX "SCADA_IO_SIM_STATE")
+  if(naming)
+    message(SEND_ERROR "${path} names SCADA_IO_SIM_STATE (D-309)")
+  endif()
+endforeach()
+
 # scada-tagd's unit passes the version store, never a tag-set path
 # (configuration schemas 13.5, D-227).
 if(EXISTS "${STAGE}/${UNITDIR}/scada-tagd.service")

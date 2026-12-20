@@ -180,17 +180,33 @@ one process must not corrupt another.
   the contract before it is used.
 - Region files are checked for magic, layout version, generation, size and
   owning user before use, as the tag database contract requires.
-- Raw access to mapped memory exists only inside `libscada-tag`. Everything
-  else uses its interface.
+- Raw access to mapped memory exists only inside `libscada-tag`, and in
+  `libscada-io`'s simulator state, the one source file
+  `libs/scada-io/src/sim_state.cpp` (D-307, D-309). Everything else uses
+  their interfaces. Both use the reviewed helpers of
+  `scada/common/shared_memory.h`, and no other code includes it: the
+  `check` target refuses an include of it anywhere else.
 - The sequence-lock read is the one place where a non-atomic field is read
   while another process may write it. It is implemented once, in
   `libscada-tag`: copy the bytes into a local object, re-check the sequence,
-  and use the copy only if the check passes. No other code reads shared fields
+  and use the copy only if the check passes. The read of a report slot of
+  the simulator state is the second instance, implemented once, in that
+  same file of `libscada-io` (D-307). No other code reads shared fields
   directly, and no decision is ever made on an unvalidated copy.
 - A reader never waits without a bound on a writer in another process. Loops
   over shared state have a retry limit.
 - Regions that a process does not own are mapped read-only. Code must not
-  depend on being able to write to them.
+  depend on being able to write to them. The one exception is the simulator
+  state of `scada-io` (driver interface contract 14, D-307), which
+  `scada-io`, `scada-io-safe` and the control tool `scada-io-sim` share
+  read-write through its group. The tool writes the layout when it creates
+  the file and then only the control fields (an input's value, a channel's
+  faults and delays, a line's apply or ignore); it only reads the report
+  rings and the levels. `scada-io` and `scada-io-safe` write the reports,
+  one writer per channel's ring at a time (D-307).
+- The simulator state is test infrastructure: no installed unit or drop-in
+  names it (`SCADA_IO_SIM_STATE`, checked by the install layout test). The
+  exceptions above cover that file only, never a region of the data plane.
 
 ## 10. Parsing untrusted input
 
