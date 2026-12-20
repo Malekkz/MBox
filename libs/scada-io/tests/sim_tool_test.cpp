@@ -11,8 +11,12 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <initializer_list>
+#include <ios>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -106,6 +110,7 @@ TEST_F(IoSimTool, ArgumentsThatAreNoCommandAreAUsageError) {
           {"--state", "", "levels", "c1"},
           {"--state", "p", "nothing", "c1"},
           {"--state", "p", "levels", "c 1"},
+          {"--state", "p", "set", "c1 a", "1"},
           {"--state", "p", "levels", ""},
           {"--state", "p", "levels", "c1", "c2"}}) {
         const Outcome outcome = run(words);
@@ -241,6 +246,28 @@ TEST_F(IoSimTool, TheReportPrintsEachWriteInOrderAndTheDropped) {
     EXPECT_EQ(outcome.out,
               "0 write a 1 10\n1 safe 7 0 20\ndropped 1\n");
     EXPECT_EQ(on_state({"report", "c2"}).out, "dropped 0\n");
+}
+
+TEST_F(IoSimTool, TheReportPrintsATornSlotAsIncomplete) {
+    create();
+    {
+        const SimState state = open();
+        bool refused = false;
+        EXPECT_TRUE(state.write(0, 0, Call::WRITE, true, 10, refused));
+        EXPECT_TRUE(state.write(0, 1, Call::WRITE, false, 20, refused));
+    }
+    // A writer stopped before the first slot's sequence number.
+    const SimCounts counts{.channels = 2, .lines = 4, .ring_slots = 4};
+    std::fstream file(path(), std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(file.is_open());
+    file.seekp(static_cast<std::streamoff>(sim_rings_offset(counts) +
+                                           offsetof(SimReport, seq)));
+    const std::array<char, sizeof(std::uint64_t)> zero{};
+    file.write(zero.data(), zero.size());
+    file.close();
+    const Outcome outcome = on_state({"report", "c1"});
+    EXPECT_EQ(outcome.status, TOOL_OK) << outcome.err;
+    EXPECT_EQ(outcome.out, "0 incomplete\n1 write b 0 20\ndropped 0\n");
 }
 
 TEST_F(IoSimTool, ReadingTheReportDoesNotNeedWriteAccess) {

@@ -252,6 +252,26 @@ TEST_F(IoSimState, APositionChangedAfterOpenIsCheckedAtEachUse) {
     EXPECT_EQ(state.report(0).writes.size(), RING);
 }
 
+TEST_F(IoSimState, AChannelIndexOutOfRangeIsIgnored) {
+    Result<SimState> opened = open();
+    ASSERT_TRUE(opened.ok());
+    const SimState& state = opened.value();
+    bool refused = false;
+    for (const std::uint32_t channel : {2U, 3U, 255U, 1U << 20U}) {
+        EXPECT_EQ(state.line_count(channel), 0U) << channel;
+        EXPECT_EQ(state.find_line(channel, "0"), std::nullopt) << channel;
+        EXPECT_EQ(state.open_fault(channel), OpenFault::NONE) << channel;
+        EXPECT_FALSE(state.calls_failed(channel)) << channel;
+        EXPECT_EQ(state.delay_ms(channel, Call::READ), 0U) << channel;
+        EXPECT_EQ(state.input(channel, 0), std::nullopt) << channel;
+        EXPECT_FALSE(state.write(channel, 0, Call::WRITE, true, TIME_NS,
+                                 refused))
+            << channel;
+        EXPECT_TRUE(state.levels(channel).empty()) << channel;
+        EXPECT_TRUE(state.report(channel).writes.empty()) << channel;
+    }
+}
+
 TEST_F(IoSimState, WritesAreReportedInOrderAndAFullRingCountsWhatItDrops) {
     Result<SimState> opened = open();
     ASSERT_TRUE(opened.ok());
