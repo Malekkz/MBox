@@ -171,6 +171,47 @@ BANNED_RULES = [
          "setjmp and longjmp are banned; use structured control flow"),
 ]
 
+# Coding standard, section 9 (D-309): the reviewed shared-memory helpers
+# are included only by `libscada-tag` and by the one source file of
+# `libscada-io` that maps the simulator state. A text rule, so that a
+# header is checked too; it runs with the banned checks. No NOLINT lifts it.
+SHARED_MEMORY_CHECK = "scada-shared-memory"
+SHARED_MEMORY_INCLUDE = re.compile(
+    r'^\s*#\s*include\s*[<"]scada/common/shared_memory\.h[">]')
+SHARED_MEMORY_TREES = ("libs/scada-tag/",)
+SHARED_MEMORY_FILES = (
+    "libs/scada-common/include/scada/common/shared_memory.h",
+    "libs/scada-io/src/sim_state.cpp",
+)
+SHARED_MEMORY_MESSAGE = (
+    "scada/common/shared_memory.h is included only in libs/scada-tag/ and "
+    "libs/scada-io/src/sim_state.cpp (coding standard, section 9)")
+
+
+def shared_memory_includes(source_dir, files):
+    """Reports each include of the shared-memory helpers outside the files
+    section 9 allows."""
+    reports = []
+    for path in files:
+        try:
+            relative = path.resolve().relative_to(source_dir).as_posix()
+        except ValueError:
+            relative = path.as_posix()
+        if (relative in SHARED_MEMORY_FILES
+                or relative.startswith(SHARED_MEMORY_TREES)):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            raise CheckError(f"cannot read '{path}': {error}") from error
+        for number, line in enumerate(text.splitlines(), start=1):
+            if SHARED_MEMORY_INCLUDE.match(line):
+                reports.append(f"{path}:{number}:1: error: "
+                               f"{SHARED_MEMORY_MESSAGE} "
+                               f"[{SHARED_MEMORY_CHECK}]")
+    return reports
+
+
 # First version of the real-time check: direct calls to a small deny-list.
 # It does not follow calls into other functions.
 RT_RULES = [
@@ -693,6 +734,8 @@ def main(arguments):
         rules = []
         if "banned" in options.only:
             rules += BANNED_RULES
+            reports += shared_memory_includes(checker.source_dir.resolve(),
+                                              files)
         if "rt" in options.only:
             rules += RT_RULES
         if rules:

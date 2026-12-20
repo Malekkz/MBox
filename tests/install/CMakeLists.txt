@@ -29,7 +29,8 @@ set_tests_properties(install-layout PROPERTIES FIXTURES_REQUIRED staged-tree)
 # Negative cases: the staged tree with one edit that the layout check must
 # reject. Each is "<name>|<file>|<how>|<what>", <how> one of DELETE, APPEND,
 # REMOVE, CREATE, CHMOD or DROP_UNIT (check_layout_rejects.cmake), optionally
-# followed by "|APPEND|<line>" after a DELETE.
+# followed by "|APPEND|<line>" after a DELETE, or "|CREATE_ALSO|<path>:<line>"
+# for a second file. In CREATE, "<newline>" separates lines.
 set(unitdir "${SCADA_INSTALL_SYSTEMD_UNITDIR}")
 set(rejected_cases
   "tagd-not-after-recover|${unitdir}/scada-tagd.service|DELETE|^After=scada-conf-recover\\.service$"
@@ -70,7 +71,9 @@ set(rejected_cases
   "io-dropin|${unitdir}/scada-io.service.d/override.conf|CREATE|[Service]"
   # No installed unit or drop-in names the simulator state (D-309).
   "sim-state-in-unit|${unitdir}/scada-tagd.service|APPEND|Environment=SCADA_IO_SIM_STATE=/tmp/state"
-  "sim-state-in-dropin|${unitdir}/scada-drv-.service.d/environment.conf|APPEND|Environment=SCADA_IO_SIM_STATE=/tmp/state"
+  "sim-state-in-dropin|${unitdir}/scada-tagd.service.d/sim.conf|CREATE|[Service]<newline>Environment=SCADA_IO_SIM_STATE=/tmp/state"
+  "sim-state-in-environment-file|${unitdir}/scada-tagd.service|APPEND|EnvironmentFile=-/usr/share/scada/sim.env|CREATE_ALSO|usr/share/scada/sim.env:SCADA_IO_SIM_STATE=/tmp/state"
+  "sim-state-in-etc|etc/scada/sim.env|CREATE|SCADA_IO_SIM_STATE=/tmp/state"
   "limits-json-missing|usr/share/scada/unit-limits.json|REMOVE|1"
   "limits-json-unlisted|usr/share/scada/unit-limits.json|DELETE|\"scada-drv-modbus\""
   "limits-unit-memlock|${unitdir}/scada-drv-modbus.service|APPEND|LimitMEMLOCK=65536"
