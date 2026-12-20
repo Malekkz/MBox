@@ -4,8 +4,8 @@
 
 #include "channel_opener.h"
 #include "channel_thread.h"
-#include "fd_io.h"
 #include "pending_texts.h"
+#include "scada/common/fd.h"
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
@@ -14,6 +14,7 @@
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/transport.h"
+#include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
 #include "scan_worker.h"
 #include "system_tags.h"
@@ -221,7 +222,7 @@ ScanCounts ScanThread::counts(std::size_t index) const noexcept {
 }
 
 void ScanThread::fail(Status status) noexcept {
-    failure_ = std::move(status);
+    failure_ = status;
     phase_.store(Phase::FAILED, std::memory_order_release);
 }
 

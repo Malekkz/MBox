@@ -12,9 +12,8 @@
 #include "scada/driver/driver.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/protocol.h"
 #include "test_hal.h"
-
-#include <time.h>
 
 #include <atomic>
 #include <charconv>
@@ -22,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <iostream>
 #include <memory>
 #include <new>
@@ -68,8 +68,10 @@ constexpr std::string_view USAGE =
 struct ScriptedState final : HalChannelState {
     explicit ScriptedState(std::unique_ptr<HalChannelState> state) noexcept
         : inner(std::move(state)) {}
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes)
     std::unique_ptr<HalChannelState> inner;
     std::atomic<bool> closed{false};
+    // NOLINTEND(misc-non-private-member-variables-in-classes)
 };
 
 template <class T>

@@ -20,6 +20,7 @@
 #include <thread>
 #include <utility>
 
+#include <sys/types.h>
 #include <unistd.h>
 
 namespace scada::driver::detail {

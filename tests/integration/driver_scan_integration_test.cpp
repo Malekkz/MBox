@@ -239,7 +239,9 @@ protected:
         std::ofstream(dir / "meta.json") << text.value();
         std::optional<scada::conf::ExpandedConfig> file =
             scada::driver::test::expanded_of(yaml);
-        ASSERT_TRUE(file.has_value());
+        if (!file.has_value()) {
+            FAIL() << "the YAML did not expand";
+        }
         file->process = "io";
         file->config_id = std::string(config_id);
         file->config_hash = meta.config_hash;
@@ -368,7 +370,9 @@ TEST_F(ScanProcess, EachInputLineReachesItsTag) {
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
     const std::optional<HalCounts> counts = stop_cleanly();
-    ASSERT_TRUE(counts.has_value());
+    if (!counts.has_value()) {
+        FAIL() << "no HAL counts printed";
+    }
     EXPECT_EQ(counts->opens, 1U);
     EXPECT_EQ(counts->attempts, 1U);
 }
@@ -386,7 +390,9 @@ TEST_F(ScanProcess, AFailedOpenIsRetriedUntilTheInputsReadGood) {
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
     const std::optional<HalCounts> counts = stop_cleanly();
-    ASSERT_TRUE(counts.has_value());
+    if (!counts.has_value()) {
+        FAIL() << "no HAL counts printed";
+    }
     // Two refused, the third opened; none after it.
     EXPECT_EQ(counts->attempts, 3U);
     EXPECT_EQ(counts->opens, 1U);
@@ -407,7 +413,9 @@ TEST_F(ScanProcess, AnAbsentChannelIsBadAbsentUntilItIsFoundAgain) {
     }));
     EXPECT_TRUE(reads("d1.button", 1));
     const std::optional<HalCounts> counts = stop_cleanly();
-    ASSERT_TRUE(counts.has_value());
+    if (!counts.has_value()) {
+        FAIL() << "no HAL counts printed";
+    }
     EXPECT_EQ(counts->attempts, 2U);
     EXPECT_EQ(counts->opens, 1U);
     EXPECT_EQ(counts->closes, 1U);
@@ -447,7 +455,9 @@ TEST_F(ScanProcess, AGenerationChangeRunsTheNextGeneration) {
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
     const std::optional<HalCounts> counts = stop_cleanly();
-    ASSERT_TRUE(counts.has_value());
+    if (!counts.has_value()) {
+        FAIL() << "no HAL counts printed";
+    }
     EXPECT_EQ(counts->opens, 2U);
     EXPECT_EQ(counts->closes, counts->opens);
     EXPECT_EQ(counts->calls_after_close, 0U);
@@ -469,7 +479,9 @@ TEST_F(ScanProcess, AConfigurationWithAnOutputIsRefused) {
         {R"(MESSAGE_ID="io-outputs-not-served")", R"(OUTPUT="lamp_cmd")"}))
         << driver().err();
     const std::optional<HalCounts> printed = counts();
-    ASSERT_TRUE(printed.has_value());
+    if (!printed.has_value()) {
+        FAIL() << "no HAL counts printed";
+    }
     EXPECT_EQ(printed->attempts, 0U);
     EXPECT_EQ(printed->opens, 0U);
     EXPECT_EQ(printed->closes, 0U);
@@ -482,7 +494,9 @@ TEST_F(ScanProcess, AStopSignalClosesEveryChannelBeforeTheHalGoes) {
     ASSERT_TRUE(start_inputs({"--input-high", "3"}));
     ASSERT_TRUE(reads("d1.button", 1));
     const std::optional<HalCounts> counts = stop_cleanly();
-    ASSERT_TRUE(counts.has_value());
+    if (!counts.has_value()) {
+        FAIL() << "no HAL counts printed";
+    }
     EXPECT_EQ(counts->opens, 1U);
     EXPECT_EQ(counts->closes, 1U);
     EXPECT_EQ(counts->calls_after_close, 0U);
@@ -498,7 +512,9 @@ TEST_F(ScanProcess, AChannelIsClosedOnlyAfterTheScanThreadIsJoined) {
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--hold-reads-after", "5"}));
     ASSERT_TRUE(reads("d1.button", 1));
     const std::optional<HalCounts> counts = stop_cleanly();
-    ASSERT_TRUE(counts.has_value());
+    if (!counts.has_value()) {
+        FAIL() << "no HAL counts printed";
+    }
     EXPECT_EQ(counts->opens, 1U);
     EXPECT_EQ(counts->closes, 1U);
     EXPECT_EQ(counts->calls_after_close, 0U);
@@ -512,7 +528,9 @@ TEST_F(ScanProcess, AFailedStartAfterTheAssignClosesWhatItOpened) {
     ASSERT_TRUE(start_inputs({"--input-high", "3"}));
     ASSERT_TRUE(fails_start(driver(), "d1.other"));
     const std::optional<HalCounts> printed = counts();
-    ASSERT_TRUE(printed.has_value());
+    if (!printed.has_value()) {
+        FAIL() << "no HAL counts printed";
+    }
     EXPECT_EQ(printed->closes, printed->opens);
     EXPECT_EQ(printed->calls_after_close, 0U);
 }
