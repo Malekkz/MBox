@@ -1,0 +1,385 @@
+// scada-drv-scan-test's logic (drv_scan_test_support.h).
+
+#include "drv_scan_test_support.h"
+
+#include "scada/common/cpu_relax.h"
+#include "scada/common/log.h"
+#include "scada/common/realtime.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/connections.h"
+#include "scada/driver/driver.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/hal.h"
+#include "test_hal.h"
+
+#include <atomic>
+#include <charconv>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <new>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+
+namespace scada::driver::test {
+namespace {
+
+constexpr std::int64_t NS_PER_MS = 1'000'000;
+constexpr std::uint32_t MAX_COUNT = 1'000'000;
+constexpr std::uint32_t MAX_HEARTBEAT_MS = 10'000;
+constexpr std::uint32_t MAX_SCAN_PERIOD_MS = 1'000;
+constexpr std::int64_t MAX_UID = 0xFFFF'FFFE;
+
+constexpr std::string_view USAGE =
+    "usage: scada-drv-scan-test --store DIR --base-dir DIR [--retain-dir DIR]\n"
+    "           [--tagd-uid N] [--process NAME] [--heartbeat-ms N]\n"
+    "           [--scan-period-ms N] [--input-high LINE]...\n"
+    "           [--fail-opens K] [--absent-opens K] [--stall-after-reads K]\n"
+    "A driver of local I/O on the test HAL (D-305), for the integration\n"
+    "tests of the scan runner. It loads the configuration of the process\n"
+    "(--process, by default io) from the version store DIR.\n"
+    "--input-high makes the test line LINE (0 to 63) read high.\n"
+    "--fail-opens makes the first K channel opens answer FAILED, and\n"
+    "--absent-opens the next K answer ABSENT, before the test HAL opens.\n"
+    "--stall-after-reads makes every read after the first K spin for good:\n"
+    "the scan stalls.\n"
+    "At the end of a run whose threads are joined, the line `scan-test:\n"
+    "opens=A closes=B calls_after_close=C attempts=D` is printed on\n"
+    "standard error once the HAL is destroyed, before the tag database is\n"
+    "detached.\n"
+    "Exit status: 0 stopped, 1 failed, 2 usage, 4 stall.\n";
+
+// The state of a channel the scripted HAL opened: the test HAL's, and
+// whether it was closed, which the scan thread reads.
+struct ScriptedState final : HalChannelState {
+    explicit ScriptedState(std::unique_ptr<HalChannelState> state) noexcept
+        : inner(std::move(state)) {}
+    std::unique_ptr<HalChannelState> inner;
+    std::atomic<bool> closed{false};
+};
+
+template <class T>
+std::optional<T> number(std::string_view text, T limit) {
+    // from_chars takes a minus for a signed type: a sign is refused here.
+    if (text.empty() || text.front() == '-' || text.front() == '+') {
+        return std::nullopt;
+    }
+    T value{};
+    const auto [end, error] =
+        std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size() ||
+        value > limit) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+class Parser {
+public:
+    Parser(std::span<const char* const> args, std::ostream& err)
+        : args_(args), err_(&err) {}
+
+    std::optional<ScanTestOptions> parse() {
+        options_.settings.process = "io";
+        // The first argument is the program.
+        at_ = 1;
+        while (at_ < args_.size()) {
+            const std::string_view arg = next();
+            if (arg == "--help") {
+                options_.help = true;
+                return options_;
+            }
+            if (!option(arg)) {
+                *err_ << "scada-drv-scan-test: bad argument " << arg << "\n"
+                      << USAGE;
+                return std::nullopt;
+            }
+        }
+        if (options_.settings.store_dir.empty() ||
+            options_.settings.base_dir.empty()) {
+            *err_ << "scada-drv-scan-test: --store and --base-dir are "
+                     "required\n"
+                  << USAGE;
+            return std::nullopt;
+        }
+        return options_;
+    }
+
+private:
+    std::string_view next() {
+        if (at_ >= args_.size() || args_[at_] == nullptr) {
+            ++at_;
+            return {};
+        }
+        return args_[at_++];
+    }
+
+    bool count(std::uint32_t& out, std::uint32_t limit) {
+        const std::optional<std::uint32_t> value = number(next(), limit);
+        if (!value) {
+            return false;
+        }
+        out = *value;
+        return true;
+    }
+
+    bool millis(std::int64_t& out, std::uint32_t limit) {
+        std::uint32_t value = 0;
+        if (!count(value, limit) || value == 0) {
+            return false;
+        }
+        out = std::int64_t{value} * NS_PER_MS;
+        return true;
+    }
+
+    bool text(std::string& out) {
+        out = std::string(next());
+        return !out.empty();
+    }
+
+    bool option(std::string_view arg) {
+        DriverSettings& settings = options_.settings;
+        if (arg == "--store") {
+            return text(settings.store_dir);
+        }
+        if (arg == "--base-dir") {
+            return text(settings.base_dir);
+        }
+        if (arg == "--retain-dir") {
+            return text(settings.retain_dir);
+        }
+        if (arg == "--process") {
+            return text(settings.process);
+        }
+        if (arg == "--tagd-uid") {
+            const std::optional<std::int64_t> uid = number(next(), MAX_UID);
+            settings.tagd_uid = uid.value_or(-1);
+            return uid.has_value();
+        }
+        if (arg == "--heartbeat-ms") {
+            return millis(settings.heartbeat_period_ns, MAX_HEARTBEAT_MS);
+        }
+        if (arg == "--scan-period-ms") {
+            return millis(settings.scan_period_ns, MAX_SCAN_PERIOD_MS);
+        }
+        if (arg == "--input-high") {
+            std::uint32_t line = 0;
+            if (!count(line, TEST_HAL_LINES - 1)) {
+                return false;
+            }
+            options_.high_lines.push_back(line);
+            return true;
+        }
+        if (arg == "--fail-opens") {
+            return count(options_.fail_opens, MAX_COUNT);
+        }
+        if (arg == "--absent-opens") {
+            return count(options_.absent_opens, MAX_COUNT);
+        }
+        if (arg == "--stall-after-reads") {
+            return count(options_.stall_after_reads, MAX_COUNT);
+        }
+        return false;
+    }
+
+    std::span<const char* const> args_;
+    std::ostream* err_;
+    std::size_t at_ = 0;
+    ScanTestOptions options_;
+};
+
+// Takes one from `left` if it is above 0.
+bool take_one(std::atomic<std::uint32_t>& left) noexcept {
+    std::uint32_t now = left.load(std::memory_order_relaxed);
+    while (now > 0 && !left.compare_exchange_weak(now, now - 1,
+                                                  std::memory_order_relaxed)) {
+    }
+    return now > 0;
+}
+
+}  // namespace
+
+std::string_view scan_test_usage() noexcept {
+    return USAGE;
+}
+
+std::optional<ScanTestOptions> parse_scan_test_args(
+    std::span<const char* const> args, std::ostream& err) {
+    return Parser(args, err).parse();
+}
+
+ScriptedHal::ScriptedHal(TestLines& lines,
+                         const ScanTestOptions& options) noexcept
+    : lines_(&lines),
+      inner_(lines),
+      stall_after_reads_(options.stall_after_reads),
+      fail_left_(options.fail_opens),
+      absent_left_(options.absent_opens) {}
+
+ScriptedHal::~ScriptedHal() {
+    // One string, so that the line is one write beside the logger's.
+    const std::string line =
+        "scan-test: opens=" +
+        std::to_string(opened_.load(std::memory_order_relaxed)) +
+        " closes=" + std::to_string(closed_.load(std::memory_order_relaxed)) +
+        " calls_after_close=" +
+        std::to_string(calls_after_close_.load(std::memory_order_relaxed) +
+                       lines_->calls_after_close) +
+        " attempts=" +
+        std::to_string(attempts_.load(std::memory_order_relaxed)) + "\n";
+    std::cerr << line << std::flush;
+}
+
+Status ScriptedHal::describe_channels(const DriverConfig& config,
+                                      CompiledConfig& out,
+                                      ConfigErrors& errors) const noexcept {
+    return inner_.describe_channels(config, out, errors);
+}
+
+HalStatus ScriptedHal::open_channel(
+    const CompiledChannel& channel,
+    std::unique_ptr<HalChannelState>& state) const noexcept {
+    attempts_.fetch_add(1, std::memory_order_relaxed);
+    // 13.5's strong guarantee: a scripted failure leaves `state` empty.
+    if (take_one(fail_left_)) {
+        return HalStatus::FAILED;
+    }
+    if (take_one(absent_left_)) {
+        return HalStatus::ABSENT;
+    }
+    std::unique_ptr<HalChannelState> opened;
+    const HalStatus status = inner_.open_channel(channel, opened);
+    if (status != HalStatus::OK || !opened) {
+        return status;
+    }
+    try {
+        state = std::make_unique<ScriptedState>(std::move(opened));
+    } catch (const std::bad_alloc&) {
+        // The test HAL's lines go with its state: nothing stays requested.
+        return HalStatus::FAILED;
+    }
+    opened_.fetch_add(1, std::memory_order_relaxed);
+    return HalStatus::OK;
+}
+
+void ScriptedHal::close_channel(const CompiledChannel& channel,
+                                HalChannelState& state) const noexcept {
+    closed_.fetch_add(1, std::memory_order_relaxed);
+    auto* const scripted = dynamic_cast<ScriptedState*>(&state);
+    if (scripted == nullptr) {
+        return;  // not a state this HAL made: never closed twice
+    }
+    scripted->closed.store(true, std::memory_order_release);
+    inner_.close_channel(channel, *scripted->inner);
+}
+
+SCADA_RT HalChannelState& ScriptedHal::inner_of(
+    HalChannelState& state) const noexcept {
+    auto* const scripted = dynamic_cast<ScriptedState*>(&state);
+    if (scripted == nullptr) {
+        return state;
+    }
+    if (scripted->closed.load(std::memory_order_acquire)) {
+        calls_after_close_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return *scripted->inner;
+}
+
+SCADA_RT HalStatus ScriptedHal::read_inputs(const CompiledChannel& channel,
+                                            HalChannelState& state,
+                                            SampleSink& out) const noexcept {
+    HalChannelState& inner = inner_of(state);
+    if (stall_after_reads_ > 0 &&
+        reads_.fetch_add(1, std::memory_order_relaxed) >= stall_after_reads_) {
+        // A scan that stops cycling without a system call: the stall check
+        // of the main thread must see its progress counter stand still.
+        while (!released_.load(std::memory_order_acquire)) {
+            scada::cpu_relax();
+        }
+    }
+    return inner_.read_inputs(channel, inner, out);
+}
+
+SCADA_RT HalStatus ScriptedHal::write_outputs(
+    const CompiledChannel& channel, HalChannelState& state,
+    std::span<const HalWrite> writes,
+    std::span<HalWriteResult> results) const noexcept {
+    return inner_.write_outputs(channel, inner_of(state), writes, results);
+}
+
+SCADA_RT HalStatus ScriptedHal::set_safe_state(
+    const CompiledChannel& channel, HalChannelState& state,
+    std::span<const HalWrite> writes,
+    std::span<HalWriteResult> results) const noexcept {
+    return inner_.set_safe_state(channel, inner_of(state), writes, results);
+}
+
+int scan_test_run(int argc, char** argv) {
+    // First, before the logger's thread (driver.h).
+    if (!block_stop_signals().ok()) {
+        return EXIT_ERROR;
+    }
+    std::optional<ScanTestOptions> options = parse_scan_test_args(
+        std::span<const char* const>(argv, static_cast<std::size_t>(argc)),
+        std::cerr);
+    if (!options) {
+        return EXIT_USAGE;
+    }
+    if (options->help) {
+        std::cout << USAGE;
+        return EXIT_OK;
+    }
+    Result<std::unique_ptr<LogSink>> sink = make_default_sink();
+    if (!sink.ok()) {
+        return EXIT_ERROR;
+    }
+    Result<Logger> logger = Logger::create(
+        std::move(sink).value(), {.component = "scada-drv-scan-test"});
+    if (!logger.ok()) {
+        return EXIT_ERROR;
+    }
+    SystemClock clock;
+    // Before any thread reads them, so that no line is written while the
+    // scan reads it.
+    TestLines lines;
+    for (const std::uint32_t line : options->high_lines) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index): the parser takes 0 to TEST_HAL_LINES - 1 only
+        lines.lines[line].level = true;
+    }
+    std::optional<ScriptedHal> hal;
+    hal.emplace(lines, *options);
+    std::optional<Driver> process;
+    process.emplace(*hal, clock, options->settings, &logger.value());
+    const RunEnd end = process->run();
+    if (end == RunEnd::FAILED) {
+        std::cerr << "scada-drv-scan-test: " << process->failure_detail()
+                  << "\n";
+    }
+    if (!process->joined()) {
+        // A thread still runs and may still call the HAL (coding standard
+        // 7): the log is flushed, and the process ends without destroying
+        // anything.
+        constexpr std::chrono::milliseconds FLUSH_LIMIT{1000};
+        // A flush that times out loses only records: the exit goes on.
+        (void)logger.value().flush(FLUSH_LIMIT);
+        std::_Exit(exit_status(end));
+    }
+    // D-305's stop order: every channel is closed, then the HAL is
+    // destroyed (step 6), then the Driver detaches (step 7). A Driver that
+    // still called the HAL here would use a HAL already gone, which the
+    // sanitizer builds report.
+    hal.reset();
+    process.reset();
+    return exit_status(end);
+}
+
+}  // namespace scada::driver::test
