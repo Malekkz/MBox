@@ -44,6 +44,7 @@ scada_add_library(scada-driver
     src/fail_safe_log.cpp
     src/stop_step.cpp
   src/scan_engine_orders.cpp
+    src/scan_runner.cpp
     src/scan_worker.cpp
     src/scheduler.cpp
     src/serial_transport.cpp

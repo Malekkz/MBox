@@ -107,6 +107,9 @@ SCADA_RT void ScanWorker::cycle_loop() noexcept {
     std::int64_t next = now_ns();
     while (!stop_.load(std::memory_order_acquire)) {
         engine_->scan();
+        if (hook_ != nullptr) {
+            hook_(hook_context_);
+        }
         progress_.fetch_add(1, std::memory_order_relaxed);
         next += period_ns_;
         const std::int64_t now = now_ns();

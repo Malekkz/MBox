@@ -15,6 +15,7 @@
 // the driver's VmHWM by up to about 29 MiB at a generation change.
 
 #include "scada/common/status.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/load.h"
 #include "scada/driver/protocol.h"
 
@@ -39,8 +40,10 @@ struct LoadRequest {
     std::string config_hash;
     // The zone directory (`zone_directory()`).
     std::string zone_dir;
-    // Borrowed; must outlive the load.
+    // Borrowed; must outlive the load. Exactly one is set: the frame
+    // protocol of a protocol driver, or the HAL of local I/O (107-c1b1).
     const FrameProtocol* protocol = nullptr;
+    const Hal* hal = nullptr;
     // Called on the loader thread after the load, before its result is
     // handed over; empty: none. A test holds the load here (the review of
     // 8a-3, B2).
