@@ -60,6 +60,12 @@ set(rejected_cases
   "dropin-binds-tagd|${unitdir}/scada-drv-modbus.service.d/tagd.conf|CREATE|BindsTo=scada-tagd.service"
   "dropin-empty-after|${unitdir}/scada-drv-modbus.service.d/order.conf|CREATE|After="
   "modbus-swap|${unitdir}/scada-drv-modbus.service|DELETE|^MemorySwapMax=0$"
+  # journald's rate limit pinned in the driver units only, and no drop-in
+  # changes it (D-314).
+  "modbus-no-log-rate-burst|${unitdir}/scada-drv-modbus.service|DELETE|^LogRateLimitBurst="
+  "modbus-log-rate-interval-10s|${unitdir}/scada-drv-modbus.service|DELETE|^LogRateLimitIntervalSec=|APPEND|LogRateLimitIntervalSec=10s"
+  "tagd-log-rate|${unitdir}/scada-tagd.service|APPEND|LogRateLimitBurst=10000"
+  "dropin-log-rate-off|${unitdir}/scada-drv-modbus.service.d/journal.conf|CREATE|LogRateLimitIntervalSec=0"
   # The limits table: the unit and unit-limits.json agree (D-297).
   # D-305's install gate: nothing named scada-io* among the programs and
   # units before slice 107-e2 (the systems review of PR 473).

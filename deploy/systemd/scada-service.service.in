@@ -40,6 +40,11 @@ MemorySwapMax=0
 # entry has none here, keeps LimitRTPRIO=0 and so cannot take SCHED_FIFO.
 @SCADA_SERVICE_LIMITS@
 
+# journald's rate limit, pinned for a driver only (D-314, docs/install.md):
+# the default that the driver's record budget was sized for, 10,000
+# records in 30 s, whatever journald.conf says. Empty for other services.
+@SCADA_SERVICE_JOURNAL@
+
 # Own unprivileged user; the shared group grants access to the tag database.
 User=@SCADA_SERVICE_NAME@
 Group=@SCADA_SERVICE_NAME@

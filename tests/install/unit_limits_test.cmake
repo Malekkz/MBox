@@ -3,6 +3,8 @@
 # 1. scada_unit_limits takes priorities 1 to 99 and positive byte counts,
 #    one entry per service with at least one limit, and refuses the rest;
 #    unit-limits.json refuses an entry for a service that is not installed.
+# 1b. scada_unit_journal_lines pins journald's rate limit for a driver unit
+#    only (D-314).
 # 2. The unit of scada-hello rendered from the common template with an entry
 #    (RTPRIO 98, MEMLOCK 1 MiB) is the staged unit plus exactly the two
 #    Limit lines, and systemd-analyze verify takes it.
@@ -59,6 +61,26 @@ expect_entry("unit-limits.json without the service" FALSE
   "scada_unit_limits(scada-x RTPRIO 98)\nscada_unit_limits_json(\"scada-w;scada-y\" json)")
 expect_entry("two entries" FALSE
   "scada_unit_limits(scada-x RTPRIO 98)\nscada_unit_limits(scada-x MEMLOCK 1)")
+
+# 1b. journald's pin (D-314): the two lines for a driver unit, none for any
+#     other, a name that only starts like a driver's included.
+foreach(pair IN ITEMS "scada-drv-modbus|TRUE" "scada-drv-x2|TRUE"
+                      "scada-drv-Iec_104|TRUE" "scada-drv-a.b|TRUE"
+                      "scada-tagd|FALSE" "scada-hello|FALSE" "scada-drv-|FALSE"
+                      "scada-drvx|FALSE" "scada-io|FALSE")
+  string(REPLACE "|" ";" pair "${pair}")
+  list(GET pair 0 name)
+  list(GET pair 1 pinned)
+  scada_unit_journal_lines("${name}" journal)
+  if(pinned)
+    set(expected "LogRateLimitIntervalSec=30s\nLogRateLimitBurst=10000")
+  else()
+    set(expected "")
+  endif()
+  if(NOT journal STREQUAL expected)
+    message(SEND_ERROR "${name}: journald's lines are '${journal}', not '${expected}'")
+  endif()
+endforeach()
 
 # 2. The rendered unit.
 set(service scada-hello)

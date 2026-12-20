@@ -43,7 +43,10 @@ Install the unit and the service user with `scada_install_service` in the
 service's `CMakeLists.txt` (`cmake/ScadaInstall.cmake`). A service that runs
 real-time code also needs an entry in `cmake/ScadaUnitLimits.cmake` for its
 `LimitRTPRIO` and `LimitMEMLOCK` (decision D-297); without one its unit sets
-neither and the process cannot take SCHED_FIFO.
+neither and the process cannot take SCHED_FIFO. A driver, a service named
+`scada-drv-<protocol>`, gets journald's rate limit pinned in its unit by its
+name alone (`LogRateLimitIntervalSec=30s`, `LogRateLimitBurst=10000`,
+decision D-314).
 
 ## How to test it
 
