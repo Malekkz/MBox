@@ -6,6 +6,7 @@
 #include "command_link.h"
 #include "command_thread.h"
 #include "element.h"
+#include "event_log.h"
 #include "loader_thread.h"
 #include "pending_texts.h"
 #include "scada/common/clock.h"
@@ -1510,6 +1511,13 @@ Status Driver::Impl::assign_channels() noexcept {
                        caps_of(channel, *protocol_),
                        stall_limit_ns(channel, *protocol_), kept);
         worker->set_config_epoch(config_epoch_);
+        // The process's records per period shared out over its channels,
+        // disabled ones too (DI 11.3, D-314). A live reload keeps the
+        // channels one for one (reload.cpp refuses a channel added or removed),
+        // so the share holds until
+        // the next start.
+        worker->set_record_budget(
+            detail::channel_record_budget(config_->channels.size()));
         worker->set_ignore_offers(settings_.reload_ignore_offers);
         worker->set_offer_with_strings_pending(
             settings_.offer_with_strings_pending);

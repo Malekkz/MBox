@@ -232,9 +232,8 @@ void Worker::adopt(std::unique_ptr<ChannelEngine>& engine) noexcept {
     }
     std::swap(caps_, offered->caps);
     writer.rebind(offered->handles, system, offered->room);
-    if (offered->events.has_value()) {
-        std::swap(events_, offered->events);
-    }
+    // The new log goes on with the old one's window (D-314).
+    swap_in_log(events_, offered->events, clock_->realtime_ns());
     if (offered->transport != nullptr) {
         // A reconnect: the old transport goes back with the rest, closed
         // in order by this thread before the new one is first used
@@ -589,6 +588,7 @@ void Worker::hand_events(ChannelEngine& engine) noexcept {
     if (!events_.has_value()) {
         return;
     }
+    events_->set_budget(record_budget_.load(std::memory_order_relaxed));
     const std::int64_t now = clock_->monotonic_ns();
     const std::int64_t wall = clock_->realtime_ns();
     EventRecord record;

@@ -342,6 +342,28 @@ inline std::uint64_t restart_counts(std::string_view err) {
     return sum;
 }
 
+// The restart counts the stop held, in `err`: the COUNT of each
+// `driver-held-at-stop` record that holds restarts only (KINDS 1, D-314).
+// With `restart_counts`, every restart a driver saw before its stop.
+inline std::uint64_t restart_counts_held_at_stop(std::string_view err) {
+    constexpr std::string_view RECORD =
+        "records held at the stop: device restart "
+        R"(MESSAGE_ID="driver-held-at-stop")";
+    constexpr std::string_view KINDS = R"(KINDS="1")";
+    constexpr std::string_view COUNT = R"( COUNT=")";
+    std::uint64_t sum = 0;
+    for (std::size_t at = err.find(RECORD); at != std::string_view::npos;
+         at = err.find(RECORD, at + RECORD.size())) {
+        const std::string_view line = err.substr(at, err.find('\n', at) - at);
+        const std::size_t count = line.find(COUNT);
+        if (line.find(KINDS) != std::string_view::npos &&
+            count != std::string_view::npos) {
+            sum += std::stoull(std::string(line.substr(count + COUNT.size())));
+        }
+    }
+    return sum;
+}
+
 // The times of day, in ms since midnight UTC, of the lines of `err` that
 // hold `record`, in order: from the stream sink's leading
 // "YYYY-MM-DDTHH:MM:SS.mmmZ" (log.h, `make_stream_sink`).

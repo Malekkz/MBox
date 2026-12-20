@@ -24,10 +24,11 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -41,6 +42,17 @@ using test::PointSpec;
 
 constexpr std::int64_t PERIOD = 10;
 constexpr std::int64_t WALL = 1'000;
+
+// The fields a record that waited gains (D-314): its latest event's wall
+// time, and its first's when it stands for more than one; WALL is 1 µs.
+std::string held(std::uint64_t count) {
+    return count > 1 ? "|LAST_TIME_US=1|FIRST_TIME_US=1" : "|LAST_TIME_US=1";
+}
+
+// The same in a message, for a record whose fields are taken.
+std::string held_message(std::uint64_t count) {
+    return count > 1 ? " (first at 1 us, last at 1 us)" : " (last at 1 us)";
+}
 constexpr std::chrono::seconds WAIT{30};
 
 // The records a sink received, as "MESSAGE|KEY=value|...". A stalled sink
@@ -137,12 +149,14 @@ EventRecord mismatch(std::uint64_t count, std::string_view value) {
 class Logged : public ::testing::Test {
 protected:
     static constexpr std::size_t CAPACITY = 16;
-    // No channel bound on `driver-device-exception`, for the tests of its
-    // limit per device and code (D-306).
+    // A budget of one record per period, the least a channel gets (D-314).
+    static constexpr std::size_t ONE = 1;
+    // No channel budget in the way, for the tests of the limit per kind and
+    // key.
     static constexpr std::size_t NO_BOUND =
         std::numeric_limits<std::size_t>::max();
     bool start(std::size_t capacity = CAPACITY,
-               std::size_t exception_records = EXCEPTION_RECORDS_PER_PERIOD) {
+               std::size_t budget = PROCESS_RECORDS_PER_PERIOD) {
         Result<Logger> made = Logger::create(
             std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
         if (!made.ok()) {
@@ -154,8 +168,7 @@ protected:
             return false;
         }
         queue_ = queue.value();
-        log_ = std::make_unique<EventLog>(channel_, queue_, PERIOD,
-                                          exception_records);
+        log_ = std::make_unique<EventLog>(channel_, queue_, PERIOD, budget);
         return true;
     }
     std::vector<std::string> lines() {
@@ -176,11 +189,28 @@ protected:
     // A queue of 1; one restart logged and one held for each device; the
     // Logger's thread held in the sink. False if any step failed.
     bool held_with_one_each();
-    // Every exception slot of `device` answers twice, at 0 and 1 (D-306).
-    void answer_every_slot_twice(std::size_t device);
-    // The most records logged in one of the `periods` periods after the
-    // first, with `due` called at the start of each.
-    std::size_t most_in_a_period(std::int64_t periods);
+    // See its definition: a reload into a full queue.
+    std::optional<EventLog> reload_into_full_queue();
+    // Every exception slot of `device` answers `count` times at `now_ns`.
+    void answer_every_slot(std::size_t device, std::uint64_t count,
+                           std::int64_t now_ns);
+    // Every kind of record but the text bound's (which has no COUNT), of
+    // both devices and the channel, twice, at 0 and 1 (D-314).
+    void every_kind_twice();
+    // The COUNTs of the records logged at each `due` at the start of the
+    // `periods` periods after the first, one list per period.
+    std::vector<std::vector<std::uint64_t>> counts_per_period(
+        std::int64_t periods);
+    [[nodiscard]] const CompiledChannel& two_devices_channel() const {
+        return channel_;
+    }
+    [[nodiscard]] const std::shared_ptr<LogQueue>& queue_ptr() const {
+        return queue_;
+    }
+    // Another log of the same channel into the same queue (a reload's).
+    std::unique_ptr<EventLog> another_log(std::size_t budget) {
+        return std::make_unique<EventLog>(channel_, queue_, PERIOD, budget);
+    }
 
 private:
     CompiledChannel channel_ = two_devices();
@@ -215,7 +245,8 @@ TEST_F(Logged, LaterOnesAreSummedAfterThePeriodWithoutDetails) {
     EXPECT_EQ(lines(), (std::vector<std::string>{
                            std::string(FIRST_MISMATCH),
                            "identity mismatch|MESSAGE_ID=driver-identity-"
-                           "mismatch|CHANNEL=line1|DEVICE=d1|COUNT=5"}));
+                           "mismatch|CHANNEL=line1|DEVICE=d1|COUNT=5" +
+                               held(5)}));
 }
 
 TEST_F(Logged, EachDeviceAndKindIsLimitedApart) {
@@ -241,7 +272,9 @@ TEST_F(Logged, EachDeviceAndKindIsLimitedApart) {
               "line1|DEVICE=d1|IDENTITY=7|COUNT=1");
 }
 
-TEST_F(Logged, TheStopFlushesEveryHeldCount) {
+TEST_F(Logged, TheStopFoldsEveryHeldCountIntoOneRecord) {
+    // D-314: at the stop, what is held goes as one `driver-held-at-stop`
+    // record for the channel; nothing held any more after it.
     if (!start()) {
         FAIL() << "no logger";
     }
@@ -252,13 +285,14 @@ TEST_F(Logged, TheStopFlushesEveryHeldCount) {
     log().add(1, DeviceEvent::RESTART, restart, 1, WALL);
     EXPECT_TRUE(log().flush(WALL, false));
     EXPECT_TRUE(log().flush(WALL, false));  // nothing held any more
-    EXPECT_EQ(lines(), (std::vector<std::string>{
-                           "device restart|MESSAGE_ID=driver-device-restart|"
-                           "CHANNEL=line1|DEVICE=d2|COUNT=1",
-                           "device restart|MESSAGE_ID=driver-device-restart|"
-                           "CHANNEL=line1|DEVICE=d2|COUNT=2"}));
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{
+                  "device restart|MESSAGE_ID=driver-device-restart|"
+                  "CHANNEL=line1|DEVICE=d2|COUNT=1",
+                  "records held at the stop: device restart|"
+                  "MESSAGE_ID=driver-held-at-stop|CHANNEL=line1|REASON=stop|"
+                  "KINDS=1|DEVICES=1|RECORDS=1|COUNT=2|EXCEPTIONS=0"}));
 }
-
 TEST_F(Logged, NoDetailsLeaveReasonCheckAndValueOut) {
     if (!start()) {
         FAIL() << "no logger";
@@ -271,27 +305,42 @@ TEST_F(Logged, NoDetailsLeaveReasonCheckAndValueOut) {
                            "mismatch|CHANNEL=line1|DEVICE=d1|COUNT=1"}));
 }
 
-TEST_F(Logged, AFullQueueDropsAndCounts) {
-    // A queue of 1 record whose worker logs 3 devices' worth at once: the
-    // drops are counted in the Logger's `dropped`, which `log_dropped`
-    // shows (D-148).
-    if (!start(1)) {
+// The restart counts of d1 and d2 in `lines`.
+std::array<std::uint64_t, 2> restarts_of(
+    const std::vector<std::string>& lines) {
+    return {count_of(lines, "driver-device-restart", "d1"),
+            count_of(lines, "driver-device-restart", "d2")};
+}
+
+TEST_F(Logged, AFullQueueKeepsTheRecordsWaiting) {
+    // D-314: while the queue is full, the records wait in the limit,
+    // counted, and none is dropped; they go when it has room.
+    if (!start(1) || !hold()) {
         FAIL() << "no logger";
     }
     EventRecord restart;
     restart.count = 1;
-    constexpr int ROUNDS = 50;
+    constexpr int ROUNDS = 5;
     for (int round = 0; round < ROUNDS; ++round) {
-        log().add(0, DeviceEvent::RESTART, restart, round * PERIOD, WALL);
-        log().add(1, DeviceEvent::RESTART, restart, round * PERIOD, WALL);
+        log().add(0, DeviceEvent::RESTART, restart, round, WALL);
+        log().add(1, DeviceEvent::RESTART, restart, round, WALL);
     }
-    (void)lines();
-    EXPECT_GT(logger().dropped(), 0U);
+    EXPECT_EQ(queue().dropped(), 0U);
+    release();
+    for (std::int64_t look = 0; look < 4; ++look) {
+        (void)lines();
+        log().due(PERIOD * (look + 1), WALL);
+    }
+    EXPECT_EQ(restarts_of(lines()),
+              (std::array<std::uint64_t, 2>{ROUNDS, ROUNDS}));
+    EXPECT_EQ(logger().dropped(), 0U);
 }
-
 // PR 182 M2: a record the full queue refused gives its count to the next
 // summary, so that the counts add up to the events.
-TEST_F(Logged, ARefusedRecordsCountGoesInTheNextSummary) {
+TEST_F(Logged, AFirstRecordTheFullQueueCannotTakeGoesLaterAsOne) {
+    // D-314: a first record with no room in the queue waits as a first
+    // record, its events joined, and goes at the next look with room: not
+    // dropped, not a period later.
     if (!start(1) || !hold()) {
         FAIL() << "no logger";
     }
@@ -299,18 +348,19 @@ TEST_F(Logged, ARefusedRecordsCountGoesInTheNextSummary) {
     restart.count = 1;
     log().add(0, DeviceEvent::RESTART, restart, 0, WALL);  // takes the room
     restart.count = 2;
-    log().add(1, DeviceEvent::RESTART, restart, 0, WALL);  // refused
-    EXPECT_EQ(queue().dropped(), 1U);
+    log().add(1, DeviceEvent::RESTART, restart, 0, WALL);  // waits
+    log().add(1, DeviceEvent::RESTART, restart, 1, WALL);  // joins it
+    EXPECT_EQ(queue().dropped(), 0U);
     release();
     EXPECT_EQ(count_of(lines(), "driver-device-restart", "d2"), 0U);
-    log().due(PERIOD - 1, WALL);
-    EXPECT_EQ(count_of(lines(), "driver-device-restart", "d2"), 0U);
-    log().due(PERIOD, WALL);
+    log().due(2, WALL);
     const std::vector<std::string> got = lines();
     EXPECT_EQ(count_of(got, "driver-device-restart", "d1"), 1U);
-    EXPECT_EQ(count_of(got, "driver-device-restart", "d2"), 2U);
+    EXPECT_EQ(got.back(),
+              "device restart|MESSAGE_ID=driver-device-restart|CHANNEL=line1|"
+              "DEVICE=d2|COUNT=4" +
+                  held(4));
 }
-
 // A summary due while the queue is full stays due, and goes at the next
 // call with room: not a period later, and not dropped.
 TEST_F(Logged, ADueSummaryWaitsForRoom) {
@@ -345,20 +395,32 @@ bool Logged::held_with_one_each() {
         (void)lines();
         log().add(device, DeviceEvent::RESTART, restart, 1, WALL);
     }
-    return hold();
+    if (!hold()) {
+        return false;
+    }
+    // d1's demotion fills the queue of 1.
+    log().add(0, DeviceEvent::DEMOTED, restart, 2, WALL);
+    return queue().full();
 }
 
-// The restart counts of d1 and d2 in `lines`.
-std::array<std::uint64_t, 2> restarts_of(
-    const std::vector<std::string>& lines) {
-    return {count_of(lines, "driver-device-restart", "d1"),
-            count_of(lines, "driver-device-restart", "d2")};
+// The COUNT of the stop's `driver-held-at-stop` records in `lines`.
+std::uint64_t held_at_stop(const std::vector<std::string>& lines) {
+    std::uint64_t sum = 0;
+    for (const std::string& line : lines) {
+        const std::size_t count = line.find("|COUNT=");
+        if (line.find("driver-held-at-stop") != std::string::npos &&
+            count != std::string::npos) {
+            sum += std::stoull(
+                line.substr(count + std::string_view("|COUNT=").size()));
+        }
+    }
+    return sum;
 }
 
 // The stop's flush logs while there is room and says when it must wait.
 TEST_F(Logged, TheStopsFlushWaitsForRoom) {
     ASSERT_TRUE(held_with_one_each());
-    // One goes in, one waits, and nothing is dropped.
+    // The stop's record waits for room, and nothing is dropped.
     const bool waits = !log().flush(WALL, false) && !log().flush(WALL, false) &&
                        queue().dropped() == 0;
     release();
@@ -366,7 +428,9 @@ TEST_F(Logged, TheStopsFlushWaitsForRoom) {
     const bool done = log().flush(WALL, false);
     EXPECT_TRUE(waits);
     EXPECT_TRUE(done);
-    EXPECT_EQ(restarts_of(lines()), (std::array<std::uint64_t, 2>{2, 2}));
+    const std::vector<std::string> got = lines();
+    EXPECT_EQ(restarts_of(got), (std::array<std::uint64_t, 2>{1, 1}));
+    EXPECT_EQ(held_at_stop(got), 2U);
 }
 
 // Out of time, the last flush drops what does not fit, and counts it.
@@ -377,7 +441,7 @@ TEST_F(Logged, TheLastFlushDropsWhatDoesNotFit) {
     // Nothing held any more.
     const bool empty = log().flush(WALL, false);
     EXPECT_TRUE(done && empty);
-    EXPECT_EQ(restarts_of(lines()), (std::array<std::uint64_t, 2>{2, 1}));
+    EXPECT_EQ(held_at_stop(lines()), 0U);
     EXPECT_EQ(queue().dropped(), 1U);
     EXPECT_EQ(logger().dropped(), 1U);
 }
@@ -392,7 +456,7 @@ TEST_F(Logged, AStopOutOfTimeDropsAndCountsWhatIsLeft) {
     release();
     EXPECT_EQ(waits, 3);
     EXPECT_EQ(dropped, 1U);
-    EXPECT_EQ(restarts_of(lines()), (std::array<std::uint64_t, 2>{2, 1}));
+    EXPECT_EQ(held_at_stop(lines()), 0U);
     EXPECT_EQ(logger().dropped(), 1U);
 }
 
@@ -406,7 +470,7 @@ TEST_F(Logged, AStopWhoseWaitMakesRoomLosesNothing) {
         (void)lines();
     });
     EXPECT_EQ(waits, 1);
-    EXPECT_EQ(restarts_of(lines()), (std::array<std::uint64_t, 2>{2, 2}));
+    EXPECT_EQ(held_at_stop(lines()), 2U);
     EXPECT_EQ(logger().dropped(), 0U);
 }
 
@@ -532,7 +596,8 @@ TEST_F(Logged, StaleFramesAreLimitedPerDevice) {
                   "CHANNEL=line1|DEVICE=d2|EXPECTED_UNIT=1|RECEIVED_UNIT=2|"
                   "COUNT=1",
                   "stale frame dropped|MESSAGE_ID=driver-stale-frame|"
-                  "CHANNEL=line1|DEVICE=d1|COUNT=1"}));
+                  "CHANNEL=line1|DEVICE=d1|COUNT=1" +
+                      held(1)}));
 }
 
 // `driver-device-exception` of DEVICE, CODE and COUNT on line1 (DI 0.28).
@@ -572,11 +637,11 @@ TEST_F(Logged, ExceptionsAreLimitedPerDeviceAndCode) {
     log().due(PERIOD - 1, WALL);
     EXPECT_EQ(lines().size(), 3U);
     log().due(PERIOD, WALL);
-    EXPECT_EQ(
-        lines(),
-        (std::vector<std::string>{
-            exception_line("d1", "04", 1), exception_line("d1", "06", 1),
-            exception_line("d2", "04", 1), exception_line("d1", "04", 2)}));
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{
+                  exception_line("d1", "04", 1), exception_line("d1", "06", 1),
+                  exception_line("d2", "04", 1),
+                  exception_line("d1", "04", 2) + held(2)}));
 }
 
 TEST_F(Logged, CodesOutsideOneToElevenShareALimitNamingTheLatest) {
@@ -592,9 +657,9 @@ TEST_F(Logged, CodesOutsideOneToElevenShareALimitNamingTheLatest) {
     log().add_exceptions(0, {.code = LISTED, .count = 1}, 2, WALL);
     log().due(PERIOD, WALL);
     EXPECT_EQ(lines(),
-              (std::vector<std::string>{exception_line("d1", "80", 1),
-                                        exception_line("d1", "0B", 1),
-                                        exception_line("d1", "1234", 1)}));
+              (std::vector<std::string>{
+                  exception_line("d1", "80", 1), exception_line("d1", "0B", 1),
+                  exception_line("d1", "1234", 1) + held(1)}));
 }
 
 // The exception slots of `device`: codes 01 to 0B and one other (D-306).
@@ -607,148 +672,483 @@ std::vector<std::uint16_t> every_slots_code() {
     return codes;
 }
 
-// The CODE of `code` in a record.
-std::string code_text(std::uint16_t code) {
-    constexpr std::string_view HEX = "0123456789ABCDEF";
-    constexpr unsigned NIBBLE = 0xF;
-    constexpr unsigned BITS = 4;
-    return {HEX.at((code >> BITS) & NIBBLE), HEX.at(code & NIBBLE)};
+void Logged::answer_every_slot(std::size_t device, std::uint64_t count,
+                               std::int64_t now_ns) {
+    for (const std::uint16_t code : every_slots_code()) {
+        log().add_exceptions(device, {.code = code, .count = count}, now_ns,
+                             WALL);
+    }
 }
 
-// True if a line of `got` is `driver-device-exception` of `device`, `code`.
-bool names(const std::vector<std::string>& got, std::string_view device,
-           std::uint16_t code) {
-    const std::string key =
-        "|DEVICE=" + std::string(device) + "|CODE=" + code_text(code) + "|";
-    return std::any_of(got.begin(), got.end(), [&](const std::string& line) {
-        return line.find("driver-device-exception") != std::string::npos &&
-               line.find(key) != std::string::npos;
-    });
-}
-
-// The codes of `codes` that no `driver-device-exception` line of `got`
-// names for `device`.
-std::vector<std::uint16_t> unnamed(const std::vector<std::string>& got,
-                                   std::string_view device,
-                                   const std::vector<std::uint16_t>& codes) {
-    std::vector<std::uint16_t> out;
-    std::copy_if(codes.begin(), codes.end(), std::back_inserter(out),
-                 [&](std::uint16_t code) { return !names(got, device, code); });
-    return out;
-}
-
-void Logged::answer_every_slot_twice(std::size_t device) {
-    for (std::int64_t at = 0; at < 2; ++at) {
-        for (const std::uint16_t code : every_slots_code()) {
-            log().add_exceptions(device, {.code = code, .count = 1}, at, WALL);
+void Logged::every_kind_twice() {
+    EventRecord one;
+    one.count = 1;
+    for (std::int64_t now_ns = 0; now_ns < 2; ++now_ns) {
+        for (std::size_t device = 0; device < 2; ++device) {
+            for (std::size_t kind = 0; kind < DEVICE_EVENTS; ++kind) {
+                if (static_cast<DeviceEvent>(kind) !=
+                    DeviceEvent::TEXT_OVER_BOUND) {
+                    log().add(device, static_cast<DeviceEvent>(kind), one,
+                              now_ns, WALL);
+                }
+            }
+            for (const std::uint16_t code : every_slots_code()) {
+                log().add_exceptions(device, {.code = code, .count = 1}, now_ns,
+                                     WALL);
+            }
+        }
+        for (const ChannelEvent kind :
+             {ChannelEvent::LOST, ChannelEvent::REFUSED,
+              ChannelEvent::CLOSED}) {
+            log().add_channel(kind, one, now_ns, WALL);
         }
     }
 }
 
-std::size_t Logged::most_in_a_period(std::int64_t periods) {
-    std::size_t most = 0;
+// The COUNT of a record line, 0 if it has none.
+std::uint64_t count_in(const std::string& line) {
+    const std::size_t count = line.find("|COUNT=");
+    if (count == std::string::npos) {
+        return 0;
+    }
+    return std::stoull(line.substr(count + std::string_view("|COUNT=").size()));
+}
+
+std::vector<std::vector<std::uint64_t>> Logged::counts_per_period(
+    std::int64_t periods) {
+    std::vector<std::vector<std::uint64_t>> out;
     std::size_t before = lines().size();
     for (std::int64_t period = 1; period <= periods; ++period) {
         log().due(period * PERIOD, WALL);
-        const std::size_t now = lines().size();
-        most = std::max(most, now - before);
-        before = now;
+        const std::vector<std::string> got = lines();
+        std::vector<std::uint64_t> counts;
+        for (std::size_t at = before; at < got.size(); ++at) {
+            counts.push_back(count_in(got[at]));
+        }
+        out.push_back(counts);
+        before = got.size();
+    }
+    return out;
+}
+
+// The kinds and keys that the record lines of `got` stand for: MESSAGE_ID,
+// DEVICE and CODE.
+std::set<std::string> keys_of(const std::vector<std::string>& got) {
+    std::set<std::string> keys;
+    for (const std::string& line : got) {
+        std::string key;
+        for (const std::string_view field :
+             {"|MESSAGE_ID=", "|DEVICE=", "|CODE="}) {
+            const std::size_t place = line.find(field);
+            if (place != std::string::npos) {
+                key += line.substr(place, line.find('|', place + 1) - place);
+            }
+        }
+        keys.insert(key);
+    }
+    return keys;
+}
+
+// The most records any of `counts`' periods logged.
+std::size_t most_in_a_period(
+    const std::vector<std::vector<std::uint64_t>>& counts) {
+    std::size_t most = 0;
+    for (const std::vector<std::uint64_t>& period : counts) {
+        most = std::max(most, period.size());
     }
     return most;
 }
 
-TEST_F(Logged, TheChannelBoundsItsExceptionRecordsPerPeriod) {
-    // The channel's bound (11.3, D-306): every code of both devices answers
-    // twice in one period; at most EXCEPTION_RECORDS_PER_PERIOD records go
-    // in it and in each later period, every slot reports, and the summaries
-    // of the periods that follow carry every answer, none lost.
-    constexpr std::size_t ROOM = 64;
-    constexpr std::int64_t PERIODS = 30;
-    ASSERT_TRUE(start(ROOM));
-    const std::vector<std::uint16_t> codes = every_slots_code();
-    answer_every_slot_twice(0);
-    answer_every_slot_twice(1);
-    EXPECT_EQ(lines().size(), EXCEPTION_RECORDS_PER_PERIOD);
-    EXPECT_EQ(most_in_a_period(PERIODS), EXCEPTION_RECORDS_PER_PERIOD);
-    EXPECT_TRUE(log().flush(WALL, false));
-    const std::vector<std::string> got = lines();
-    // One line per key, the summary of both answers, but for the first key:
-    // its record and then the summary of its second answer.
-    EXPECT_EQ(got.size(), 2 * codes.size() + 1);
-    EXPECT_TRUE(unnamed(got, "d1", codes).empty());
-    EXPECT_TRUE(unnamed(got, "d2", codes).empty());
-    EXPECT_EQ(count_of(got, "driver-device-exception", "d1"), 2 * codes.size());
-    EXPECT_EQ(count_of(got, "driver-device-exception", "d2"), 2 * codes.size());
-}
-
-TEST_F(Logged, AnExceptionEveryPeriodKeepsNoOtherSummaryOut) {
-    // D-306: d1 answers a code of the shared slot, the first of the order,
-    // once at the start of every period, its limit idle each time; the
-    // summaries of d2's codes, held by the bound, still go, the oldest
-    // first, and d1's new answer waits for the room behind them.
-    constexpr std::uint16_t OTHER = 0x80;
-    constexpr std::int64_t PERIODS = 30;
-    ASSERT_TRUE(start());
-    answer_every_slot_twice(1);
-    for (std::int64_t period = 1; period <= PERIODS; ++period) {
-        log().add_exceptions(0, {.code = OTHER, .count = 1}, period * PERIOD,
-                             WALL);
-        log().due(period * PERIOD, WALL);
+// The events the record lines of `got` carry; 0 if one is a stop record.
+std::uint64_t events_in(const std::vector<std::string>& got) {
+    std::uint64_t events = 0;
+    for (const std::string& line : got) {
+        if (line.find("driver-held-at-stop") != std::string::npos) {
+            return 0;
+        }
+        events += count_in(line);
     }
-    EXPECT_EQ(unnamed(lines(), "d2", every_slots_code()),
-              std::vector<std::uint16_t>{});
+    return events;
 }
 
-TEST_F(Logged, HeldExceptionsGoAsOneRecordPerChannelAtTheStop) {
-    // D-306: at the stop, the channel's held exception summaries, 24 slots
-    // of two devices here, go as one record with their answers summed, so
-    // that a stop of many channels cannot pass journald's limit. Every code
-    // of both devices answered twice; one record went at once.
+TEST_F(Logged, TheChannelsBudgetBoundsEveryKindPerPeriod) {
+    // D-314: every kind of both devices and of the channel, 47 kinds and
+    // keys, twice in one period, at a budget of 3: at most 3 records go in
+    // each period, every key reports, and the records carry every event,
+    // none lost.
     constexpr std::size_t ROOM = 64;
-    ASSERT_TRUE(start(ROOM));
-    answer_every_slot_twice(0);
-    answer_every_slot_twice(1);
-    const std::size_t before = lines().size();
-    ASSERT_EQ(before, EXCEPTION_RECORDS_PER_PERIOD);
+    constexpr std::size_t BUDGET = 3;
+    constexpr std::size_t KEYS = 2 * (DEVICE_EVENTS - 1 + EXCEPTION_SLOTS) + 3;
+    constexpr std::int64_t PERIODS = 30;
+    ASSERT_TRUE(start(ROOM, BUDGET));
+    every_kind_twice();
+    EXPECT_EQ(lines().size(), BUDGET);
+    EXPECT_EQ(most_in_a_period(counts_per_period(PERIODS)), BUDGET);
     EXPECT_TRUE(log().flush(WALL, false));
     const std::vector<std::string> got = lines();
-    // Two answers of each code of two devices.
-    const std::size_t answers = every_slots_code().size() * 2 * 2;
-    EXPECT_EQ(std::vector<std::string>(got.begin() + 1, got.end()),
-              std::vector<std::string>{
-                  "exceptions answered, held at the stop|"
-                  "MESSAGE_ID=driver-device-exception|CHANNEL=line1|"
-                  "DEVICES=2|CODES=12|COUNT=" +
-                  std::to_string(answers - 1)});
+    EXPECT_EQ(keys_of(got).size(), KEYS);
+    EXPECT_EQ(events_in(got), 2 * KEYS);  // and no stop record
 }
 
-TEST_F(Logged, TheStopsExceptionRecordWaitsForRoom) {
-    // D-306: the stop's one exception record that a full queue refuses
-    // waits for room, its sum kept, and nothing is dropped.
-    constexpr std::uint16_t SERVER_FAILURE = 0x04;
-    constexpr std::uint16_t BUSY = 0x06;
-    ASSERT_TRUE(start(1));
-    log().add_exceptions(0, {.code = SERVER_FAILURE, .count = 1}, 0, WALL);
+TEST_F(Logged, AtABudgetOfOneTheClassesTakeTurnsWindowByWindow) {
+    // D-314: with first records (COUNT 1) and summaries (COUNT 2) both
+    // waiting, the windows go to the two classes in turn, so that neither
+    // starves the other.
+    constexpr std::size_t ROOM = 64;
+    constexpr std::int64_t PERIODS = 24;
+    ASSERT_TRUE(start(ROOM, NO_BOUND));
+    answer_every_slot(1, 1, 0);
+    answer_every_slot(1, 2, 1);
+    log().set_budget(ONE);
+    answer_every_slot(0, 1, 2);
     (void)lines();
-    log().add_exceptions(0, {.code = SERVER_FAILURE, .count = 2}, 1, WALL);
-    log().add_exceptions(1, {.code = BUSY, .count = 3}, 1, WALL);
-    ASSERT_TRUE(hold());
+    std::vector<std::uint64_t> order;
+    for (const std::vector<std::uint64_t>& counts :
+         counts_per_period(PERIODS)) {
+        ASSERT_EQ(counts.size(), 1U);
+        order.push_back(counts.front());
+    }
+    std::vector<std::uint64_t> expected;
+    for (std::int64_t period = 0; period < PERIODS; ++period) {
+        expected.push_back(period % 2 == 0 ? 2 : 1);
+    }
+    EXPECT_EQ(order, expected);
+}
+
+TEST_F(Logged, AtABudgetOfTwoEachClassHasHalf) {
+    // D-314: at a budget of 2, each window gives one record to each class
+    // while both wait.
+    constexpr std::size_t ROOM = 64;
+    constexpr std::size_t BUDGET = 2;
+    constexpr std::int64_t PERIODS = 12;
+    ASSERT_TRUE(start(ROOM, NO_BOUND));
+    answer_every_slot(1, 1, 0);
+    answer_every_slot(1, 2, 1);
+    log().set_budget(BUDGET);
+    answer_every_slot(0, 1, 2);
+    (void)lines();
+    for (std::vector<std::uint64_t> counts : counts_per_period(PERIODS)) {
+        std::sort(counts.begin(), counts.end());
+        EXPECT_EQ(counts, (std::vector<std::uint64_t>{1, 2}));
+    }
+}
+
+TEST_F(Logged, AClassWithNothingWaitingLeavesItsShareToTheOther) {
+    // D-314: only summaries wait: they take the whole budget, window after
+    // window, the first records' share included.
+    constexpr std::size_t ROOM = 64;
+    constexpr std::size_t BUDGET = 4;
+    ASSERT_TRUE(start(ROOM, NO_BOUND));
+    answer_every_slot(1, 1, 0);
+    answer_every_slot(1, 2, 1);
+    log().set_budget(BUDGET);
+    (void)lines();
+    const std::vector<std::vector<std::uint64_t>> counts = counts_per_period(3);
+    EXPECT_EQ(counts.at(0).size(), BUDGET);
+    EXPECT_EQ(counts.at(1).size(), BUDGET);
+    EXPECT_EQ(counts.at(2).size(), BUDGET);
+}
+
+TEST_F(Logged, OverTheBudgetNothingIsScanned) {
+    // D-314: once a window's budget is spent, each look and each new event
+    // costs one comparison: the limit is not scanned until the window ends.
+    constexpr std::size_t ROOM = 64;
+    constexpr std::int64_t LOOKS = 1000;
+    constexpr std::int64_t SPREAD = 5;
+    ASSERT_TRUE(start(ROOM, NO_BOUND));
+    answer_every_slot(1, 1, 0);
+    answer_every_slot(1, 2, 1);
+    log().set_budget(ONE);
+    answer_every_slot(0, 1, 2);
+    log().due(PERIOD, WALL);  // the window's one record
+    const std::uint64_t before = log().scans();
+    for (std::int64_t look = 0; look < LOOKS; ++look) {
+        const std::int64_t now = PERIOD + 1 + (look % SPREAD);
+        log().due(now, WALL);
+        log().add_exceptions(0, {.code = 1, .count = 1}, now, WALL);
+    }
+    EXPECT_EQ(log().scans(), before);
+    log().due(2 * PERIOD, WALL);
+    EXPECT_LE(log().scans(), before + 2);
+}
+
+TEST_F(Logged, AWaitingFirstRecordGivesItsLatestDetailsAndTimes) {
+    // D-314: an identity mismatch that waits for the budget keeps the
+    // latest details of the events that join it, and goes with
+    // LAST_TIME_US as a field and the first time in its message, its
+    // eight fields being taken.
+    constexpr std::int64_t FIRST_AT = 5'000;
+    constexpr std::int64_t LAST_AT = 9'000;
+    ASSERT_TRUE(start(CAPACITY, ONE));
     EventRecord restart;
     restart.count = 1;
-    log().add(0, DeviceEvent::RESTART, restart, 1, WALL);  // fills the queue
-    const bool waits = !log().flush(WALL, false) && !log().flush(WALL, false) &&
-                       queue().dropped() == 0;
+    log().add(1, DeviceEvent::RESTART, restart, 0, WALL);  // the window's one
+    EventRecord first = mismatch(1, "8");
+    first.time_ns = FIRST_AT;
+    log().add(0, DeviceEvent::MISMATCH, first, 1, WALL);
+    EventRecord latest = mismatch(1, "9");
+    latest.time_ns = LAST_AT;
+    log().add(0, DeviceEvent::MISMATCH, latest, 2, WALL);
+    EXPECT_EQ(lines().size(), 1U);
+    log().due(PERIOD, WALL);
+    EXPECT_EQ(lines().back(),
+              "identity mismatch (first at 5 us)|MESSAGE_ID=driver-identity-"
+              "mismatch|CHANNEL=line1|DEVICE=d1|REASON=value|CHECK=0|VALUE=9|"
+              "COUNT=2|LAST_TIME_US=9");
+}
+
+TEST_F(Logged, AWaitingRecordWithAFreeFieldGivesBothTimesAsFields) {
+    // D-314: a record with fields free gives FIRST_TIME_US and
+    // LAST_TIME_US as fields.
+    constexpr std::int64_t FIRST_AT = 5'000;
+    constexpr std::int64_t LAST_AT = 9'000;
+    ASSERT_TRUE(start(CAPACITY, ONE));
+    EventRecord one;
+    one.count = 1;
+    log().add(1, DeviceEvent::RESTART, one, 0, WALL);  // the window's one
+    one.time_ns = FIRST_AT;
+    log().add(0, DeviceEvent::DEMOTED, one, 1, WALL);
+    one.time_ns = LAST_AT;
+    log().add(0, DeviceEvent::DEMOTED, one, 2, WALL);
+    log().due(PERIOD, WALL);
+    EXPECT_EQ(lines().back(),
+              "device demoted|MESSAGE_ID=driver-device-demoted|CHANNEL=line1|"
+              "DEVICE=d1|COUNT=2|LAST_TIME_US=9|FIRST_TIME_US=5");
+}
+
+TEST_F(Logged, AReloadsLogGoesOnWithTheWindow) {
+    // D-314: the log a reload swaps in takes the old one's window over: a
+    // budget spent stays spent until the window ends, and a budget raised
+    // lets the difference go at once.
+    ASSERT_TRUE(start(CAPACITY, ONE));
+    EventRecord one;
+    one.count = 1;
+    log().add(0, DeviceEvent::RESTART, one, 0, WALL);  // the window's one
+    const std::unique_ptr<EventLog> next = another_log(ONE);
+    next->carry_window(log());
+    next->add(1, DeviceEvent::RESTART, one, 1, WALL);
+    next->due(2, WALL);
+    EXPECT_EQ(lines().size(), 1U);
+    next->set_budget(2);
+    next->due(3, WALL);
+    EXPECT_EQ(count_of(lines(), "driver-device-restart", "d2"), 1U);
+    next->add(1, DeviceEvent::DEMOTED, one, 4, WALL);
+    constexpr std::int64_t LATER = 5;
+    next->due(LATER, WALL);
+    EXPECT_EQ(lines().size(), 2U);  // the raised budget spent too
+    next->due(PERIOD, WALL);
+    EXPECT_EQ(lines().size(), 3U);
+}
+
+TEST_F(Logged, AReloadsHandOverCarriesTheWindow) {
+    // D-314: `swap_in_log`, a worker's hand-over of the log at a reload,
+    // swaps the new log in with the old one's window: the window's spent
+    // budget stays spent.
+    ASSERT_TRUE(start(CAPACITY, ONE));
+    EventRecord one;
+    one.count = 1;
+    std::optional<EventLog> current(std::in_place, two_devices_channel(),
+                                    queue_ptr(), PERIOD, ONE);
+    current->add(0, DeviceEvent::RESTART, one, 0, WALL);  // the window's one
+    std::optional<EventLog> offered(std::in_place, two_devices_channel(),
+                                    queue_ptr(), PERIOD, ONE);
+    swap_in_log(current, offered, WALL);
+    ASSERT_TRUE(current.has_value() && offered.has_value());
+    current->add(1, DeviceEvent::RESTART, one, 1, WALL);
+    current->due(2, WALL);
+    EXPECT_EQ(lines().size(), 1U);
+    current->due(PERIOD, WALL);
+    EXPECT_EQ(lines().size(), 2U);
+    std::optional<EventLog> none;
+    swap_in_log(current, none, WALL);  // nothing offered: the log stays
+    EXPECT_TRUE(current.has_value());
+    EXPECT_FALSE(none.has_value());
+}
+
+TEST_F(Logged, AReloadFoldsWhatTheOldLogHoldsIntoOneRecord) {
+    // D-314: at a live reload, the counts the old log still holds, a
+    // summary and a waiting first record of two devices, go as one
+    // `driver-held-at-stop` record with REASON reload, outside the budget,
+    // their counts summed; nothing is lost with the old log.
+    ASSERT_TRUE(start(CAPACITY, ONE));
+    EventRecord one;
+    one.count = 1;
+    std::optional<EventLog> current(std::in_place, two_devices_channel(),
+                                    queue_ptr(), PERIOD, ONE);
+    current->add(0, DeviceEvent::RESTART, one, 0, WALL);  // the window's one
+    one.count = 2;
+    current->add(0, DeviceEvent::RESTART, one, 1, WALL);  // held, a summary
+    one.count = 3;
+    current->add(1, DeviceEvent::DEMOTED, one, 1, WALL);  // waits
+    std::optional<EventLog> offered(std::in_place, two_devices_channel(),
+                                    queue_ptr(), PERIOD, ONE);
+    swap_in_log(current, offered, WALL);
+    EXPECT_EQ(lines().back(),
+              "records held at the reload: device restart, device demoted|"
+              "MESSAGE_ID=driver-held-at-stop|CHANNEL=line1|REASON=reload|"
+              "KINDS=2|DEVICES=2|RECORDS=2|COUNT=5|EXCEPTIONS=0");
+    // Nothing left in the old log for its stop.
+    ASSERT_TRUE(offered.has_value());
+    const std::size_t before = lines().size();
+    EXPECT_TRUE(offered->flush(WALL, false));
+    EXPECT_EQ(lines().size(), before);
+}
+
+// A queue of 1; a log with d1's restart logged and a second one held; the
+// Logger's thread held and the queue full; then a live reload: the new
+// log, which keeps the old one's held count in its reload record. Empty if
+// a step failed.
+std::optional<EventLog> Logged::reload_into_full_queue() {
+    if (!start(1, ONE)) {
+        return std::nullopt;
+    }
+    EventRecord one;
+    one.count = 1;
+    std::optional<EventLog> current(std::in_place, two_devices_channel(),
+                                    queue_ptr(), PERIOD, ONE);
+    current->add(0, DeviceEvent::RESTART, one, 0, WALL);  // the window's one
+    (void)lines();
+    current->add(0, DeviceEvent::RESTART, one, 1, WALL);  // held, a summary
+    if (!hold() || !queue().push(LogLevel::INFO, WALL, "filler") ||
+        !queue().full()) {
+        return std::nullopt;
+    }
+    std::optional<EventLog> offered(std::in_place, two_devices_channel(),
+                                    queue_ptr(), PERIOD, ONE);
+    swap_in_log(current, offered, WALL);
+    return current;
+}
+
+TEST_F(Logged, AReloadsRecordWaitsForRoomInAFullQueue) {
+    // D-314, the C++ review of PR 477: a reload with the queue full keeps
+    // the old log's counts in the new log's record, which goes once there
+    // is room, outside the budget; nothing is dropped.
+    std::optional<EventLog> current = reload_into_full_queue();
+    if (!current.has_value()) {
+        FAIL() << "no reload into a full queue";
+    }
+    current->due(2, WALL);  // still no room: it waits
+    const bool waited = queue().dropped() == 0;
     release();
     (void)lines();
-    const bool done = log().flush(WALL, false);
-    EXPECT_TRUE(waits);
-    EXPECT_TRUE(done);
+    current->due(3, WALL);  // room: it goes, though the window is spent
+    EXPECT_TRUE(waited);
+    EXPECT_EQ(lines().back(),
+              "records held at the reload: device restart|"
+              "MESSAGE_ID=driver-held-at-stop|CHANNEL=line1|REASON=reload|"
+              "KINDS=1|DEVICES=1|RECORDS=1|COUNT=1|EXCEPTIONS=0");
+    EXPECT_EQ(queue().dropped(), 0U);
+}
+
+TEST_F(Logged, ASecondReloadAddsToTheRecordThatStillWaits) {
+    // D-314, the C++ review of PR 477: a second reload while the first
+    // reload's record still waits for room adds its counts to it; one
+    // record goes, with both reloads' counts.
+    std::optional<EventLog> current = reload_into_full_queue();
+    if (!current.has_value()) {
+        FAIL() << "no reload into a full queue";
+    }
+    EventRecord one;
+    one.count = 1;
+    current->add(1, DeviceEvent::DEMOTED, one, 2, WALL);  // waits: no room
+    std::optional<EventLog> offered(std::in_place, two_devices_channel(),
+                                    queue_ptr(), PERIOD, ONE);
+    swap_in_log(current, offered, WALL);
+    release();
+    (void)lines();
+    current->due(3, WALL);
     const std::vector<std::string> got = lines();
-    ASSERT_FALSE(got.empty());
+    std::size_t reloads = 0;
+    for (const std::string& line : got) {
+        reloads += line.find("REASON=reload") != std::string::npos ? 1U : 0U;
+    }
+    EXPECT_EQ(reloads, 1U);
     EXPECT_EQ(got.back(),
-              "exceptions answered, held at the stop|"
-              "MESSAGE_ID=driver-device-exception|CHANNEL=line1|"
-              "DEVICES=2|CODES=2|COUNT=5");
+              "records held at the reload: device restart, device demoted|"
+              "MESSAGE_ID=driver-held-at-stop|CHANNEL=line1|REASON=reload|"
+              "KINDS=2|DEVICES=2|RECORDS=2|COUNT=2|EXCEPTIONS=0");
+    EXPECT_EQ(queue().dropped(), 0U);
+}
+
+TEST_F(Logged, AStopAfterAReloadWaitsForTheReloadsRecordToo) {
+    // D-314: a reload's record that still waits goes at the stop, before
+    // the stop's own, and the stop waits for room for it.
+    std::optional<EventLog> current = reload_into_full_queue();
+    if (!current.has_value()) {
+        FAIL() << "no reload into a full queue";
+    }
+    EventRecord one;
+    one.count = 1;
+    current->add(1, DeviceEvent::DEMOTED, one, 2, WALL);  // waits: no room
+    const bool waits = !current->flush(WALL, false);
+    release();
+    (void)lines();
+    const bool reload_first = !current->flush(WALL, false);  // a queue of 1
+    (void)lines();
+    const bool done = current->flush(WALL, false);
+    const std::vector<std::string> got = lines();
+    EXPECT_TRUE(waits && reload_first && done);
+    ASSERT_GE(got.size(), 2U);
+    EXPECT_NE(got[got.size() - 2].find("REASON=reload"), std::string::npos);
+    EXPECT_NE(got.back().find("REASON=stop"), std::string::npos);
+    EXPECT_EQ(held_at_stop(got), 2U);
+    EXPECT_EQ(queue().dropped(), 0U);
+}
+
+TEST_F(Logged, TheStopsRecordCountsKindsDevicesRecordsAndExceptions) {
+    // D-314: at the stop, the held summary, the waiting first records and
+    // the exception answers of both devices and the channel go as one
+    // record, its message naming the kinds in order.
+    ASSERT_TRUE(start(CAPACITY, ONE));
+    EventRecord one;
+    one.count = 1;
+    log().add(0, DeviceEvent::RESTART, one, 0, WALL);  // the window's one
+    log().add(0, DeviceEvent::RESTART, one, 1, WALL);  // held, a summary
+    log().add(1, DeviceEvent::DEMOTED, one, 1, WALL);  // waits
+    log().add_exceptions(0, {.code = 4, .count = 3}, 1, WALL);
+    constexpr std::uint16_t OTHER_CODE = 0x80;  // no slot of its own
+    log().add_exceptions(1, {.code = OTHER_CODE, .count = 2}, 1, WALL);
+    log().add_channel(ChannelEvent::LOST, one, 1, WALL);
+    EXPECT_TRUE(log().flush(WALL, false));
+    EXPECT_EQ(
+        lines().back(),
+        "records held at the stop: device restart, device demoted, "
+        "connection lost, exception answered|MESSAGE_ID=driver-held-at-"
+        "stop|CHANNEL=line1|REASON=stop|KINDS=4|DEVICES=2|RECORDS=5|COUNT=8|"
+        "EXCEPTIONS=5");
+}
+
+TEST(EventLog, AChannelsBudgetIsItsShareOfTheProcesss) {
+    // D-314: B = max(1, floor(750 / N)), N the process's channels.
+    constexpr std::size_t DEFAULT_CHANNELS = 300;
+    constexpr std::size_t MOST_CHANNELS = 1000;
+    EXPECT_EQ(channel_record_budget(1), PROCESS_RECORDS_PER_PERIOD);
+    EXPECT_EQ(channel_record_budget(0), PROCESS_RECORDS_PER_PERIOD);
+    EXPECT_EQ(channel_record_budget(DEFAULT_CHANNELS), 2U);
+    EXPECT_EQ(channel_record_budget(PROCESS_RECORDS_PER_PERIOD), 1U);
+    EXPECT_EQ(channel_record_budget(MOST_CHANNELS), 1U);
+    constexpr std::size_t RULED = 750;  // the owner's ruling on #475
+    static_assert(PROCESS_RECORDS_PER_PERIOD == RULED);
+}
+
+TEST(HeldKindsText, NamesThatDoNotFitAreCountedNeverCut) {
+    // D-314: the stop record's message keeps whole names and counts the
+    // rest; with every kind of today, 359 bytes, all fit in 384.
+    std::vector<std::string_view> names;
+    for (std::size_t kind = 0; kind <= DEVICE_EVENTS + CHANNEL_EVENTS; ++kind) {
+        names.push_back(held_kind_name(kind));
+    }
+    std::array<char, LOG_MAX_MESSAGE_BYTES> whole{};
+    const std::size_t length = held_kinds_text("stop", names, whole);
+    const std::string_view all(whole.data(), length);
+    EXPECT_EQ(all.find("more"), std::string_view::npos);
+    EXPECT_NE(all.find("exception answered"), std::string_view::npos);
+    constexpr std::size_t SMALL = 100;
+    std::array<char, SMALL> small{};
+    EXPECT_EQ(
+        std::string_view(small.data(), held_kinds_text("stop", names, small)),
+        "records held at the stop: identity mismatch, identity matched, "
+        "and 14 more");
 }
 
 TEST_F(Logged, TheExceptionRecordFitsTheFieldLimit) {
@@ -766,7 +1166,8 @@ TEST_F(Logged, TheExceptionRecordFitsTheFieldLimit) {
             static_cast<std::size_t>(std::count(line.begin(), line.end(), '|')),
             LOG_MAX_FIELDS)
             << line;
-        EXPECT_EQ(line, exception_line("d1", "FFFF", 1));
+        EXPECT_EQ(line.substr(0, exception_line("d1", "FFFF", 1).size()),
+                  exception_line("d1", "FFFF", 1));
     }
 }
 
@@ -827,27 +1228,32 @@ TEST_F(Logged, AChannelsRecordsAreLimitedPerKind) {
                   "connection lost|MESSAGE_ID=driver-connection-lost|CHANNEL="
                   "line1|REASON=peer|COUNT=1",
                   "connect failed|MESSAGE_ID=driver-connection-refused|"
-                  "CHANNEL=line1|COUNT=2"}));
+                  "CHANNEL=line1|COUNT=2" +
+                      held(2)}));
 }
 
 // PR 188 review: a channel's record that the full queue refuses gives its
 // count to the next summary, as a device's does.
-TEST_F(Logged, ARefusedChannelRecordsCountGoesInTheNextSummary) {
+TEST_F(Logged, AChannelRecordTheFullQueueCannotTakeWaitsWithItsDetails) {
+    // D-314: a first record the full queue has no room for waits, never
+    // dropped, and goes at the next look with room, its details kept and
+    // its time added.
     ASSERT_TRUE(start(1));
     ASSERT_TRUE(hold());
     EventRecord lost;
     lost.count = 1;
     lost.has_details = true;
     log().add(0, DeviceEvent::RESTART, lost, 0, WALL);     // takes the room
-    log().add_channel(ChannelEvent::LOST, lost, 0, WALL);  // refused
+    log().add_channel(ChannelEvent::LOST, lost, 0, WALL);  // waits
     release();
-    EXPECT_EQ(queue().dropped(), 1U);
+    EXPECT_EQ(queue().dropped(), 0U);
     (void)lines();  // room again
-    log().due(PERIOD, WALL);
+    log().due(1, WALL);
     const std::vector<std::string> got = lines();
     EXPECT_NE(std::find(got.begin(), got.end(),
                         "connection lost|MESSAGE_ID=driver-connection-lost|"
-                        "CHANNEL=line1|COUNT=1"),
+                        "CHANNEL=line1|REASON=peer|COUNT=1" +
+                            held(1)),
               got.end());
 }
 
@@ -866,6 +1272,13 @@ constexpr std::string_view PORT = "/dev/ttyS1";
 constexpr std::string_view OPENED =
     "serial port opened|MESSAGE_ID=driver-serial-rs485|CHANNEL=line1|"
     "PORT=/dev/ttyS1|";
+
+// OPENED of a record that waited: its times in the message, its fields
+// being taken (D-314).
+std::string opened_held(std::uint64_t count) {
+    return "serial port opened" + held_message(count) +
+           "|MESSAGE_ID=driver-serial-rs485|CHANNEL=line1|PORT=/dev/ttyS1|";
+}
 
 // The fields of each state of RS-485 mode, through the mapping of a
 // TIOCGRS485 request (the seam a pseudo-terminal cannot report through):
@@ -927,11 +1340,12 @@ TEST_F(Logged, QuickReopensGiveASummaryWithTheLatestOpensSettings) {
                       PORT);
     log().due(PERIOD, WALL);
     const std::string opened(OPENED);
-    EXPECT_EQ(lines(), (std::vector<std::string>{
-                           opened + "RS485=on|RTS_ON_SEND=0|RTS_AFTER_SEND=0|"
-                                    "DELAYS=before 2 ms, after 3 ms|COUNT=1",
-                           opened + "RS485=on|RTS_ON_SEND=0|RTS_AFTER_SEND=1|"
-                                    "DELAYS=before 5 ms, after 6 ms|COUNT=2"}));
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{
+                  opened + "RS485=on|RTS_ON_SEND=0|RTS_AFTER_SEND=0|"
+                           "DELAYS=before 2 ms, after 3 ms|COUNT=1",
+                  opened_held(2) + "RS485=on|RTS_ON_SEND=0|RTS_AFTER_SEND=1|"
+                                   "DELAYS=before 5 ms, after 6 ms|COUNT=2"}));
 }
 
 // `line` (the message, then one `|KEY=value` per field) has exactly
@@ -986,13 +1400,15 @@ TEST_F(Logged, ALongPortPathIsNamedWholeInTheMessage) {
     log().add_channel(ChannelEvent::SERIAL_OPENED, serial_open(rs485_off), 1,
                       WALL, longest);
     log().due(PERIOD, WALL);
-    const std::string expected =
-        "serial port opened: " + longest +
+    const std::string fields =
         "|MESSAGE_ID=driver-serial-rs485|CHANNEL=line1|PORT=" +
-        longest.substr(0, LOG_MAX_VALUE_BYTES) + "|RS485=off|COUNT=";
-    // The record of the first open, and the summary of the one held.
-    EXPECT_EQ(lines(),
-              (std::vector<std::string>{expected + "1", expected + "1"}));
+        longest.substr(0, LOG_MAX_VALUE_BYTES) + "|RS485=off|COUNT=1";
+    // The record of the first open, and the summary of the one held, with
+    // its time after the path (D-314).
+    EXPECT_EQ(lines(), (std::vector<std::string>{
+                           "serial port opened: " + longest + fields,
+                           "serial port opened: " + longest + held_message(1) +
+                               fields}));
 }
 
 TEST(EventLog, TheLikelyErrnosOfARs485RequestAreNamed) {
@@ -1014,7 +1430,7 @@ TEST_F(Logged, AChangedSettingShowsInTheNextSummary) {
     log().due(PERIOD, WALL);
     const std::vector<std::string> got = lines();
     ASSERT_EQ(got.size(), 2U);
-    EXPECT_EQ(got.back(), std::string(OPENED) + "RS485=off|COUNT=1");
+    EXPECT_EQ(got.back(), opened_held(1) + "RS485=off|COUNT=1");
 }
 
 TEST(EventLog, EveryCloseReasonHasItsText) {
