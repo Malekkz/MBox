@@ -9,6 +9,7 @@
 // places would have to be the same mistake twice.
 
 #include "layout.h"
+#include "scada/common/shared_memory.h"
 
 #include <gtest/gtest.h>
 
