@@ -142,7 +142,9 @@ set(SCADA_DRIVER_LOG_RATE_LIMIT_BURST "10000")
 # string for any other.
 function(scada_unit_journal_lines service out_var)
   set(text "")
-  if(service MATCHES "^scada-drv-[a-z0-9-]+$")
+  # Any name after the prefix, so that no driver is left out by its
+  # spelling.
+  if(service MATCHES "^scada-drv-.+$")
     set(text "LogRateLimitIntervalSec=${SCADA_DRIVER_LOG_RATE_LIMIT_INTERVAL}\nLogRateLimitBurst=${SCADA_DRIVER_LOG_RATE_LIMIT_BURST}")
   endif()
   set(${out_var} "${text}" PARENT_SCOPE)

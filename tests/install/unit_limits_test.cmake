@@ -65,6 +65,7 @@ expect_entry("two entries" FALSE
 # 1b. journald's pin (D-314): the two lines for a driver unit, none for any
 #     other, a name that only starts like a driver's included.
 foreach(pair IN ITEMS "scada-drv-modbus|TRUE" "scada-drv-x2|TRUE"
+                      "scada-drv-Iec_104|TRUE" "scada-drv-a.b|TRUE"
                       "scada-tagd|FALSE" "scada-hello|FALSE" "scada-drv-|FALSE"
                       "scada-drvx|FALSE" "scada-io|FALSE")
   string(REPLACE "|" ";" pair "${pair}")

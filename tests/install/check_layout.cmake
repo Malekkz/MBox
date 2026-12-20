@@ -336,9 +336,10 @@ endif()
 # journald's rate limit (D-314): every driver unit (`scada-drv-*`) pins it
 # to the default its record budget was sized for, and no other unit sets
 # it; nor does an installed drop-in, which could lower or disable the pin.
-# (A driver unit is staged: the check of the drivers' drop-in below.)
+# That at least one driver unit is staged is checked below, with the
+# drivers' drop-in.
 set(driver_units ${UNITS})
-list(FILTER driver_units INCLUDE REGEX "^scada-drv-[a-z0-9-]+\\.service$")
+list(FILTER driver_units INCLUDE REGEX "^scada-drv-.+\\.service$")
 foreach(dropin IN LISTS service_dropins)
   file(STRINGS "${STAGE}/${UNITDIR}/${dropin}" rate_lines
     REGEX "^LogRateLimit")

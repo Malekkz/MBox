@@ -123,8 +123,9 @@ both. To change it for a driver, add a drop-in under
   1,000 channels, plus one record per channel at a stop or reload, plus
   the main thread's own records) lets journald drop a busy driver's
   records, and with them unrelated records of the same unit: the stop's
-  own records, a reload's, a stall's. Nothing tells the driver;
-  `log_dropped` does not count them. The status tags stay correct.
+  own records, a reload's, a stall's, and the fail-safe journal's.
+  Nothing tells the driver; `log_dropped` does not count them. The status
+  tags stay correct.
 - Raising it changes nothing in what a driver logs: the driver's own budget
   bounds it, not journald. It lets another source in the same unit (a
   library writing to standard error) take more of the journal.
