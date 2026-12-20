@@ -165,6 +165,51 @@ class BannedCheck(unittest.TestCase):
         self.assert_reports_marked_lines("suppressed.cpp")
 
 
+class SharedMemoryIncludeCheck(unittest.TestCase):
+    """Coding standard, section 9 (D-309): the helpers are included only in
+    libs/scada-tag/ and in libs/scada-io/src/sim_state.cpp."""
+
+    def test_a_stray_include_is_rejected(self):
+        name = "shared_memory_include.cpp"
+        result = check_fixture(name, "banned")
+        self.assertEqual(result.returncode, EXIT_FINDINGS, result.stderr)
+        expected = expected_lines(name, "scada-shared-memory")
+        self.assertEqual(len(expected), 2)
+        self.assertEqual(
+            reported_lines(result, name, "scada-shared-memory"), expected)
+
+    def test_only_the_allowed_places_may_include_it(self):
+        line = '#include "scada/common/shared_memory.h"\n'
+        allowed = ("libs/scada-tag/src/layout.h",
+                   "libs/scada-tag/tests/layout_test.h",
+                   "libs/scada-io/src/sim_state.h")
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for relative in allowed:
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_text(line, encoding="utf-8")
+            result = run_check("--only=banned", "--compile-flag=-std=c++20",
+                               source_dir=root)
+            # sim_state.h is not the one file: only sim_state.cpp is.
+            self.assertEqual(result.returncode, EXIT_FINDINGS, result.stderr)
+            self.assertIn("libs/scada-io/src/sim_state.h:1:1:",
+                          result.stdout)
+            self.assertNotIn("layout.h:", result.stdout)
+            self.assertNotIn("layout_test.h:", result.stdout)
+
+            (root / "libs/scada-io/src/sim_state.h").unlink()
+            result = run_check("--only=banned", "--compile-flag=-std=c++20",
+                               source_dir=root)
+            self.assertEqual(result.returncode, EXIT_CLEAN, result.stderr)
+
+            stray = root / "libs/scada-io/src/io_hal.h"
+            stray.write_text(line, encoding="utf-8")
+            result = run_check("--only=banned", "--compile-flag=-std=c++20",
+                               source_dir=root)
+            self.assertEqual(result.returncode, EXIT_FINDINGS, result.stderr)
+            self.assertIn("libs/scada-io/src/io_hal.h:1:1:", result.stdout)
+
+
 class RealTimeCheck(unittest.TestCase):
     def test_allocation_lock_and_output_are_reported(self):
         name = "rt_violations.cpp"

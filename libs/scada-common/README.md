@@ -19,8 +19,8 @@ mapping and the real-time annotation.
 - `shared_memory.h`: the reviewed helpers that place structures on mapped
   memory and access fields other processes change (`shared_at`,
   `load_shared`, `store_shared`, the fences and the rest; coding standard,
-  section 9). Only `libscada-tag` and `libscada-io`'s simulator state may
-  include it (D-309).
+  section 9). Only `libs/scada-tag/` and `libs/scada-io/src/sim_state.cpp`
+  may include it; the `check` target refuses any other include (D-309).
 - `json::Reader` and `json::Writer` (`json_strings.h`): a strict subset of
   JSON with strings only, the form of the files `scada-conf` writes beside a
   configuration tree (decision D-191): UTF-8 without a byte order mark,
