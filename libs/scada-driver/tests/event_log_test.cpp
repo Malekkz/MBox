@@ -1040,6 +1040,36 @@ TEST_F(Logged, AReloadsRecordWaitsForRoomInAFullQueue) {
     EXPECT_EQ(queue().dropped(), 0U);
 }
 
+TEST_F(Logged, ASecondReloadAddsToTheRecordThatStillWaits) {
+    // D-314, the C++ review of PR 477: a second reload while the first
+    // reload's record still waits for room adds its counts to it; one
+    // record goes, with both reloads' counts.
+    std::optional<EventLog> current = reload_into_full_queue();
+    if (!current.has_value()) {
+        FAIL() << "no reload into a full queue";
+    }
+    EventRecord one;
+    one.count = 1;
+    current->add(1, DeviceEvent::DEMOTED, one, 2, WALL);  // waits: no room
+    std::optional<EventLog> offered(std::in_place, two_devices_channel(),
+                                    queue_ptr(), PERIOD, ONE);
+    swap_in_log(current, offered, WALL);
+    release();
+    (void)lines();
+    current->due(3, WALL);
+    const std::vector<std::string> got = lines();
+    std::size_t reloads = 0;
+    for (const std::string& line : got) {
+        reloads += line.find("REASON=reload") != std::string::npos ? 1U : 0U;
+    }
+    EXPECT_EQ(reloads, 1U);
+    EXPECT_EQ(got.back(),
+              "records held at the reload: device restart, device demoted|"
+              "MESSAGE_ID=driver-held-at-stop|CHANNEL=line1|REASON=reload|"
+              "KINDS=2|DEVICES=2|RECORDS=2|COUNT=2|EXCEPTIONS=0");
+    EXPECT_EQ(queue().dropped(), 0U);
+}
+
 TEST_F(Logged, AStopAfterAReloadWaitsForTheReloadsRecordToo) {
     // D-314: a reload's record that still waits goes at the stop, before
     // the stop's own, and the stop waits for room for it.
