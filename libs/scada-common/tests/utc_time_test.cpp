@@ -10,15 +10,14 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <ctime>
 #include <limits>
 #include <optional>
 #include <random>
 #include <span>
 #include <string>
-#include <string_view>
 
 namespace {
 
@@ -33,11 +32,27 @@ constexpr int TM_YEAR_BASE = 1900;
 constexpr int FIRST_YEAR = 1970;
 constexpr int END_YEAR = 2262;
 
+// Room for any time the logger formats, with some to spare.
+constexpr std::size_t TEXT_SIZE = 64;
+// Every 13th day, so that a run covers each day of the week and of the month
+// in turn while staying short; 106,000 days reach past 2261.
+constexpr std::int64_t DAY_STEP = 13;
+constexpr std::int64_t LAST_DAY = 106'000;
+
 std::string formatted(std::int64_t time_ns) {
-    std::array<char, 64> storage{};
+    std::array<char, TEXT_SIZE> storage{};
     BoundedText text(storage);
     append_utc_time(text, time_ns);
     return std::string(text.view());
+}
+
+// `value` in decimal, padded with zeros on the left to `width` digits.
+std::string padded(int value, std::size_t width) {
+    std::string digits = std::to_string(value);
+    if (digits.size() < width) {
+        digits.insert(0, width - digits.size(), '0');
+    }
+    return digits;
 }
 
 // What gmtime_r gives for the same instant, in the logger's format.
@@ -46,17 +61,15 @@ std::string reference(std::int64_t time_ns) {
     const std::time_t seconds = clamped / NS_PER_SECOND;
     std::tm parts{};
     EXPECT_NE(::gmtime_r(&seconds, &parts), nullptr);
-    std::array<char, 64> text{};
-    const int length = std::snprintf(
-        text.data(), text.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
-        parts.tm_year + TM_YEAR_BASE, parts.tm_mon + 1, parts.tm_mday,
-        parts.tm_hour, parts.tm_min, parts.tm_sec,
-        static_cast<int>(clamped % NS_PER_SECOND / NS_PER_MS));
-    return std::string(text.data(), static_cast<std::size_t>(length));
+    const int millis = static_cast<int>(clamped % NS_PER_SECOND / NS_PER_MS);
+    return padded(parts.tm_year + TM_YEAR_BASE, 4) + "-" +
+           padded(parts.tm_mon + 1, 2) + "-" + padded(parts.tm_mday, 2) + "T" +
+           padded(parts.tm_hour, 2) + ":" + padded(parts.tm_min, 2) + ":" +
+           padded(parts.tm_sec, 2) + "." + padded(millis, 3) + "Z";
 }
 
-std::int64_t at(std::int64_t seconds, std::int64_t ms = 0) {
-    return (seconds * NS_PER_SECOND) + (ms * NS_PER_MS);
+std::int64_t at(std::int64_t seconds, std::int64_t millis = 0) {
+    return (seconds * NS_PER_SECOND) + (millis * NS_PER_MS);
 }
 
 TEST(UtcTime, KnownInstants) {
@@ -86,7 +99,7 @@ TEST(UtcTime, BeforeNineteenSeventyIsItsFirstInstant) {
 TEST(UtcTime, EdgesAgreeWithTheCLibrary) {
     // Midnights from 1970 to 2261, every 13th day and every year's first
     // and the days around the end of February.
-    for (std::int64_t day = 0; day < 106'000; day += 13) {
+    for (std::int64_t day = 0; day < LAST_DAY; day += DAY_STEP) {
         for (const std::int64_t instant :
              {at(day * SECONDS_PER_DAY), at(day * SECONDS_PER_DAY) - 1,
               at(day * SECONDS_PER_DAY) - NS_PER_MS,

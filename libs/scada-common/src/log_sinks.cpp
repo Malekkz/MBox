@@ -1,7 +1,6 @@
 #include "scada/common/log.h"
 
 #include "log_internal.h"
-#include "scada/common/clock.h"
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"

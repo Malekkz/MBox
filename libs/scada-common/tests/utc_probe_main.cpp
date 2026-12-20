@@ -10,8 +10,10 @@
 #include "log_internal.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 
 #if SCADA_HAVE_MALLINFO2
 #include <malloc.h>
@@ -21,16 +23,18 @@ int main() {
 #if SCADA_HAVE_MALLINFO2
     constexpr std::int64_t SOME_TIME_NS = 1'700'000'000'123'456'789;
     const struct mallinfo2 before = ::mallinfo2();
-    std::array<char, 64> storage{};
+    constexpr std::size_t TEXT_SIZE = 64;
+    std::array<char, TEXT_SIZE> storage{};
     scada::log_internal::BoundedText text(storage);
     scada::log_internal::append_utc_time(text, SOME_TIME_NS);
     const struct mallinfo2 after = ::mallinfo2();
     const auto held = static_cast<long long>(after.uordblks + after.hblkhd) -
                       static_cast<long long>(before.uordblks + before.hblkhd);
-    std::printf("utc-probe: %.*s in use %+lld\n",
-                static_cast<int>(text.view().size()), text.view().data(), held);
+    const std::string line = "utc-probe: " + std::string(text.view()) +
+                             " in use " + (held >= 0 ? "+" : "") +
+                             std::to_string(held) + "\n";
+    return std::fputs(line.c_str(), stdout) < 0 ? 1 : 0;
 #else
-    std::puts("utc-probe: unavailable");
+    return std::fputs("utc-probe: unavailable\n", stdout) < 0 ? 1 : 0;
 #endif
-    return 0;
 }
