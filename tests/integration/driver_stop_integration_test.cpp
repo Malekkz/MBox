@@ -501,8 +501,8 @@ TEST_F(DriverProcess, AStallStopsTheOtherWorkers) {
     if (stalls[0] - restarts[0] >= PERIOD_MS || held[0] < stalls[0] ||
         err.find(STALL) > err.rfind(HELD)) {
         return ::testing::AssertionFailure()
-               << "the restart at " << restarts[0] << " ms, held at "
-               << held[0] << " ms, the stall at " << stalls[0] << " ms";
+               << "the restart at " << restarts[0] << " ms, held at " << held[0]
+               << " ms, the stall at " << stalls[0] << " ms";
     }
     return ::testing::AssertionSuccess();
 }
