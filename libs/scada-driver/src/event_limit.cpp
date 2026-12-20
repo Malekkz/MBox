@@ -25,18 +25,59 @@ std::uint64_t add_count(std::uint64_t left, std::uint64_t right) noexcept {
 }  // namespace
 
 EventLimit::EventLimit(std::size_t kinds, std::size_t keys,
-                       std::int64_t period_ns)
+                       std::int64_t period_ns, std::size_t keyless_first,
+                       std::size_t keyless_count)
     : kinds_(kinds),
       keys_(keys),
+      keyless_first_(std::min(keyless_first, kinds)),
+      keyless_count_(std::min(keyless_count, kinds - keyless_first_)),
       period_ns_(std::max<std::int64_t>(period_ns, 1)),
-      entries_(kinds * (keys + 1)),
+      entries_(((kinds - keyless_count_) * keys) + keyless_count_),
       waiting_in_(entries_.size(), 0),
       queue_(entries_.size(), 0) {}
+
+bool EventLimit::has(std::size_t kind, std::size_t key) const noexcept {
+    if (kind >= kinds_) {
+        return false;
+    }
+    const bool keyless =
+        kind >= keyless_first_ && kind - keyless_first_ < keyless_count_;
+    return keyless ? key == keys_ : key < keys_;
+}
+
+std::size_t EventLimit::index(std::size_t kind,
+                              std::size_t key) const noexcept {
+    if (kind < keyless_first_) {
+        return (kind * keys_) + key;
+    }
+    const std::size_t keyed_before = keyless_first_ * keys_;
+    if (kind - keyless_first_ < keyless_count_) {
+        return keyed_before + (kind - keyless_first_);
+    }
+    const std::size_t after = kind - keyless_first_ - keyless_count_;
+    return keyed_before + keyless_count_ + (after * keys_) + key;
+}
+
+void EventLimit::kind_and_key(std::size_t slot, std::size_t& kind,
+                              std::size_t& key) const noexcept {
+    const std::size_t keyed_before = keyless_first_ * keys_;
+    if (slot < keyed_before) {
+        kind = slot / keys_;
+        key = slot % keys_;
+    } else if (slot - keyed_before < keyless_count_) {
+        kind = keyless_first_ + (slot - keyed_before);
+        key = keys_;
+    } else {
+        const std::size_t after = slot - keyed_before - keyless_count_;
+        kind = keyless_first_ + keyless_count_ + (after / keys_);
+        key = after % keys_;
+    }
+}
 
 EventLimit::Admit EventLimit::admit(std::size_t kind, std::size_t key,
                                     std::int64_t now_ns, std::int64_t wall_ns,
                                     std::uint64_t count) noexcept {
-    if (kind >= kinds_ || key > keys_) {
+    if (!has(kind, key)) {
         return Admit::OUT;
     }
     count = std::max<std::uint64_t>(count, 1);
@@ -77,8 +118,11 @@ void EventLimit::hold(Entry& entry, std::int64_t wall_ns,
 
 void EventLimit::take(std::size_t slot, bool first, HeldEvents& out) noexcept {
     Entry& entry = entries_[slot];
-    out = {.kind = slot / (keys_ + 1),
-           .key = slot % (keys_ + 1),
+    std::size_t kind = 0;
+    std::size_t key = 0;
+    kind_and_key(slot, kind, key);
+    out = {.kind = kind,
+           .key = key,
            .count = entry.held,
            .first_wall_ns = entry.first_wall_ns,
            .last_wall_ns = entry.last_wall_ns,
@@ -131,7 +175,7 @@ bool EventLimit::take_summary(std::int64_t now_ns, HeldEvents& out) noexcept {
 }
 
 void EventLimit::put_back(const HeldEvents& events) noexcept {
-    if (events.kind >= kinds_ || events.key > keys_ || events.count == 0) {
+    if (!has(events.kind, events.key) || events.count == 0) {
         return;
     }
     const std::size_t slot = index(events.kind, events.key);

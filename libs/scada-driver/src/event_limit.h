@@ -2,8 +2,8 @@
 #define SCADA_DRIVER_SRC_EVENT_LIMIT_H
 
 // The rate limit of a worker's device and channel records (driver interface
-// contract 11.3; D-148, D-314). Per kind of record and key (a device, or the
-// channel's slot of no key):
+// contract 11.3; D-148, D-314). Per kind of record and key (a device for a
+// keyed kind; none for a keyless kind, a channel's):
 // - the first event of a period makes a first record, which waits in a
 //   queue, oldest first, until the caller has room for it; events of the
 //   same kind and key that come while it waits join it;
@@ -17,12 +17,12 @@
 //
 // One per worker, made at set-up; nothing after the constructor allocates.
 
+#include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <vector>
 
 namespace scada::driver::detail {
 
@@ -40,10 +40,14 @@ struct HeldEvents {
 
 class EventLimit {
 public:
-    // Entries for `kinds` kinds of record and `keys` keys, plus one per
-    // kind for records of no key (key `keys`). `period_ns` is at least 1.
-    // May throw std::bad_alloc.
-    EventLimit(std::size_t kinds, std::size_t keys, std::int64_t period_ns);
+    // Entries for `kinds` kinds of record: one per key, keys 0 to
+    // `keys` - 1, for a keyed kind; one, with key `keys`, for each of the
+    // `keyless_count` keyless kinds from `keyless_first` (a channel's). No
+    // entry for a key a kind cannot have, so that a reload's second log
+    // stays small (D-314). `period_ns` is at least 1. May throw
+    // std::bad_alloc.
+    EventLimit(std::size_t kinds, std::size_t keys, std::int64_t period_ns,
+               std::size_t keyless_first, std::size_t keyless_count);
 
     // How `admit` took the events.
     enum class Admit : std::uint8_t {
@@ -108,10 +112,13 @@ private:
         std::int64_t last_wall_ns = 0;
     };
 
+    // Whether `kind` and `key` have an entry.
+    [[nodiscard]] bool has(std::size_t kind, std::size_t key) const noexcept;
+    // The entry of `kind` and `key`, which `has`; and back.
     [[nodiscard]] std::size_t index(std::size_t kind,
-                                    std::size_t key) const noexcept {
-        return kind * (keys_ + 1) + key;
-    }
+                                    std::size_t key) const noexcept;
+    void kind_and_key(std::size_t slot, std::size_t& kind,
+                      std::size_t& key) const noexcept;
     static void hold(Entry& entry, std::int64_t wall_ns,
                      std::uint64_t count) noexcept;
     void take(std::size_t slot, bool first, HeldEvents& out) noexcept;
@@ -123,13 +130,17 @@ private:
 
     std::size_t kinds_;
     std::size_t keys_;
+    std::size_t keyless_first_;
+    std::size_t keyless_count_;
     std::int64_t period_ns_;
-    std::vector<Entry> entries_;            // fixed size
-    std::vector<std::uint8_t> waiting_in_;  // 1 while a first record waits
+    // Large containers (D-240): a channel of many devices makes them tens
+    // of KiB or more, and a generation change must add no memory.
+    LargeVector<Entry> entries_;            // fixed size
+    LargeVector<std::uint8_t> waiting_in_;  // 1 while a first record waits
     // The waiting first records, oldest first: a ring of entry indices, one
     // place per entry. A slot whose record was taken otherwise (the stop)
     // is passed over.
-    std::vector<std::uint32_t> queue_;
+    LargeVector<std::uint32_t> queue_;
     std::size_t head_ = 0;
     std::size_t queued_ = 0;
     std::size_t waiting_ = 0;  // entries marked in `waiting_in_`

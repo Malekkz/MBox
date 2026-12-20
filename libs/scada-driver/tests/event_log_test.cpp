@@ -189,6 +189,8 @@ protected:
     // A queue of 1; one restart logged and one held for each device; the
     // Logger's thread held in the sink. False if any step failed.
     bool held_with_one_each();
+    // See its definition: a reload into a full queue.
+    std::optional<EventLog> reload_into_full_queue();
     // Every exception slot of `device` answers `count` times at `now_ns`.
     void answer_every_slot(std::size_t device, std::uint64_t count,
                            std::int64_t now_ns);
@@ -990,6 +992,77 @@ TEST_F(Logged, AReloadFoldsWhatTheOldLogHoldsIntoOneRecord) {
     const std::size_t before = lines().size();
     EXPECT_TRUE(offered->flush(WALL, false));
     EXPECT_EQ(lines().size(), before);
+}
+
+// A queue of 1; a log with d1's restart logged and a second one held; the
+// Logger's thread held and the queue full; then a live reload: the new
+// log, which keeps the old one's held count in its reload record. Empty if
+// a step failed.
+std::optional<EventLog> Logged::reload_into_full_queue() {
+    if (!start(1, ONE)) {
+        return std::nullopt;
+    }
+    EventRecord one;
+    one.count = 1;
+    std::optional<EventLog> current(std::in_place, two_devices_channel(),
+                                    queue_ptr(), PERIOD, ONE);
+    current->add(0, DeviceEvent::RESTART, one, 0, WALL);  // the window's one
+    (void)lines();
+    current->add(0, DeviceEvent::RESTART, one, 1, WALL);  // held, a summary
+    if (!hold() || !queue().push(LogLevel::INFO, WALL, "filler") ||
+        !queue().full()) {
+        return std::nullopt;
+    }
+    std::optional<EventLog> offered(std::in_place, two_devices_channel(),
+                                    queue_ptr(), PERIOD, ONE);
+    swap_in_log(current, offered, WALL);
+    return current;
+}
+
+TEST_F(Logged, AReloadsRecordWaitsForRoomInAFullQueue) {
+    // D-314, the C++ review of PR 477: a reload with the queue full keeps
+    // the old log's counts in the new log's record, which goes once there
+    // is room, outside the budget; nothing is dropped.
+    std::optional<EventLog> current = reload_into_full_queue();
+    if (!current.has_value()) {
+        FAIL() << "no reload into a full queue";
+    }
+    current->due(2, WALL);  // still no room: it waits
+    const bool waited = queue().dropped() == 0;
+    release();
+    (void)lines();
+    current->due(3, WALL);  // room: it goes, though the window is spent
+    EXPECT_TRUE(waited);
+    EXPECT_EQ(lines().back(),
+              "records held at the reload: device restart|"
+              "MESSAGE_ID=driver-held-at-stop|CHANNEL=line1|REASON=reload|"
+              "KINDS=1|DEVICES=1|RECORDS=1|COUNT=1|EXCEPTIONS=0");
+    EXPECT_EQ(queue().dropped(), 0U);
+}
+
+TEST_F(Logged, AStopAfterAReloadWaitsForTheReloadsRecordToo) {
+    // D-314: a reload's record that still waits goes at the stop, before
+    // the stop's own, and the stop waits for room for it.
+    std::optional<EventLog> current = reload_into_full_queue();
+    if (!current.has_value()) {
+        FAIL() << "no reload into a full queue";
+    }
+    EventRecord one;
+    one.count = 1;
+    current->add(1, DeviceEvent::DEMOTED, one, 2, WALL);  // waits: no room
+    const bool waits = !current->flush(WALL, false);
+    release();
+    (void)lines();
+    const bool reload_first = !current->flush(WALL, false);  // a queue of 1
+    (void)lines();
+    const bool done = current->flush(WALL, false);
+    const std::vector<std::string> got = lines();
+    EXPECT_TRUE(waits && reload_first && done);
+    ASSERT_GE(got.size(), 2U);
+    EXPECT_NE(got[got.size() - 2].find("REASON=reload"), std::string::npos);
+    EXPECT_NE(got.back().find("REASON=stop"), std::string::npos);
+    EXPECT_EQ(held_at_stop(got), 2U);
+    EXPECT_EQ(queue().dropped(), 0U);
 }
 
 TEST_F(Logged, TheStopsRecordCountsKindsDevicesRecordsAndExceptions) {

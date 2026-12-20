@@ -14,6 +14,7 @@
 
 #include "event_limit.h"
 #include "log_limit.h"
+#include "scada/common/large_allocator.h"
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
 #include "scada/driver/channel_engine.h"
@@ -30,7 +31,6 @@
 #include <optional>
 #include <span>
 #include <string_view>
-#include <vector>
 
 namespace scada::driver::detail {
 
@@ -127,18 +127,24 @@ public:
 
     // At the stop: every held count, first records and summaries, goes as
     // one `driver-held-at-stop` record for the channel, outside the budget
-    // (D-314). True when it went or nothing was held. False when the queue
+    // (D-314), after a reload's record that still waits. True when they
+    // went or nothing was held. False when the queue
     // is full: the caller waits for room and calls it again. With `last`,
     // it goes room or not: a full queue drops it and counts it in its
     // drops. Takes no time of its own: the wait is the caller's, so this
     // too is SCADA_RT.
     SCADA_RT bool flush(std::int64_t wall_ns, bool last) noexcept;
 
-    // At a live reload, for the log the new configuration's replaces: what
-    // it still holds goes as one `driver-held-at-stop` record with REASON
-    // `reload`, outside the budget, once; a full queue drops it and counts
-    // it, as the stop's last flush does (D-314).
-    SCADA_RT void flush_at_reload(std::int64_t wall_ns) noexcept;
+    // At a live reload, for the new configuration's log: what `old`, the
+    // log it replaces, still holds becomes this log's one
+    // `driver-held-at-stop` record with REASON `reload`, added to one that
+    // still waits from an earlier reload. It goes outside the budget, at
+    // once when the queue has room, else at the next call that finds room
+    // (`add`, `due`), or at the stop, which waits for room for it: a full
+    // queue never drops it while the driver runs (D-314). `old` holds
+    // nothing after.
+    SCADA_RT void take_reload_fold(EventLog& old,
+                                   std::int64_t wall_ns) noexcept;
 
     // The limit's scans so far, for the tests of the cheap path (D-314).
     [[nodiscard]] std::uint64_t scans() const noexcept {
@@ -225,12 +231,31 @@ private:
                                     const RecordTiming& timing,
                                     std::int64_t wall_ns) noexcept;
 
+    // The counts of one `driver-held-at-stop` record.
+    struct Fold {
+        bool pending = false;
+        std::uint64_t count = 0;
+        std::uint64_t exceptions = 0;
+        std::size_t records = 0;
+        std::size_t devices = 0;
+        std::size_t kinds = 0;
+    };
+    // Per kind of record (the exception slots one kind), whether a fold
+    // counts it.
+    using FoldKinds =
+        std::array<std::uint8_t, DEVICE_EVENTS + CHANNEL_EVENTS + 1>;
+
     // Takes every held count into the stop's one record, `fold_`; `first`
     // is the one already taken.
     SCADA_RT void fold(const HeldEvents& first) noexcept;
-    // That record, `driver-held-at-stop`, with REASON `fold_reason_`. False
-    // if the queue refused it.
-    SCADA_RT bool push_held_at_stop(std::int64_t wall_ns) noexcept;
+    // A fold's record, `driver-held-at-stop`, with REASON `reason`. False if
+    // the queue refused it.
+    SCADA_RT bool push_fold(const Fold& counts, const FoldKinds& kinds,
+                            std::string_view reason,
+                            std::int64_t wall_ns) noexcept;
+    // The waiting reload record, when the queue has room (or with `last`,
+    // room or not). True when none waits after.
+    SCADA_RT bool send_reload_fold(std::int64_t wall_ns, bool last) noexcept;
 
     const CompiledChannel* channel_;
     std::shared_ptr<LogQueue> queue_;
@@ -245,12 +270,12 @@ private:
     std::size_t port_length_ = 0;
     // Per device, the latest code of exception slot 0 (a code outside 01
     // to 0B), which its record and summary name (D-306). Fixed size.
-    std::vector<std::uint16_t> other_codes_;
+    // The containers per device are large ones (D-240).
+    LargeVector<std::uint16_t> other_codes_;
     // The details kept per device and kind that has them, and per channel
     // kind; the texts per device of a mismatch and a match. Fixed size.
-    std::vector<Detail> details_;
-    std::array<Detail, CHANNEL_EVENTS> channel_details_{};
-    std::vector<Text> texts_;
+    LargeVector<Detail> details_;
+    LargeVector<Text> texts_;
 
     // The channel's budget and its current window (D-314).
     std::int64_t period_ns_;
@@ -263,21 +288,13 @@ private:
     Class turn_ = SUMMARIES;
 
     // The stop's one record, while it waits for room in the queue.
-    struct Fold {
-        bool pending = false;
-        std::uint64_t count = 0;
-        std::uint64_t exceptions = 0;
-        std::size_t records = 0;
-        std::size_t devices = 0;
-        std::size_t kinds = 0;
-    };
     Fold fold_;
-    std::string_view fold_reason_ = "stop";
-    std::vector<std::uint8_t> folded_;  // per device, fixed size
-    // Per kind of record (the exception slots one kind), whether the stop's
-    // record counts it.
-    std::array<std::uint8_t, DEVICE_EVENTS + CHANNEL_EVENTS + 1>
-        folded_kinds_{};
+    LargeVector<std::uint8_t> folded_;  // per device, fixed size
+    FoldKinds folded_kinds_{};
+    // A reload's record, from the log this one replaced, while it waits
+    // for room (D-314).
+    Fold reload_fold_;
+    FoldKinds reload_kinds_{};
 };
 
 // A reload's hand-over of the log (`Worker::adopt`): `offered`, the new

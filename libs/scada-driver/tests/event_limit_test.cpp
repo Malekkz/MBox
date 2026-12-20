@@ -13,8 +13,10 @@ namespace scada::driver::detail {
 namespace {
 
 constexpr std::int64_t PERIOD = 10;
-constexpr std::size_t KINDS = 3;
+constexpr std::size_t KINDS = 5;
 constexpr std::size_t KEYS = 4;
+// Kind 3 is keyless, as a channel's kinds are: its one entry has key KEYS.
+constexpr std::size_t KEYLESS = 3;
 
 using Admit = EventLimit::Admit;
 
@@ -28,7 +30,7 @@ std::vector<HeldEvents> firsts(EventLimit& limit) {
 }
 
 TEST(EventLimit, AFirstRecordWaitsAndLaterEventsJoinIt) {
-    EventLimit limit(KINDS, KEYS, PERIOD);
+    EventLimit limit(KINDS, KEYS, PERIOD, KEYLESS, 1);
     EXPECT_EQ(limit.admit(1, 2, 0, 100, 1), Admit::FIRST);
     EXPECT_TRUE(limit.first_waits());
     EXPECT_EQ(limit.admit(1, 2, 1, 150, 2), Admit::JOINED);
@@ -42,7 +44,7 @@ TEST(EventLimit, AFirstRecordWaitsAndLaterEventsJoinIt) {
 }
 
 TEST(EventLimit, FirstRecordsGoOldestFirstAndAPutBackOneLeads) {
-    EventLimit limit(KINDS, KEYS, PERIOD);
+    EventLimit limit(KINDS, KEYS, PERIOD, KEYLESS, 1);
     EXPECT_EQ(limit.admit(2, 3, 0, 1, 1), Admit::FIRST);
     EXPECT_EQ(limit.admit(0, 0, 1, 2, 1), Admit::FIRST);
     EXPECT_EQ(limit.admit(1, 1, 2, 3, 1), Admit::FIRST);
@@ -58,7 +60,7 @@ TEST(EventLimit, FirstRecordsGoOldestFirstAndAPutBackOneLeads) {
 }
 
 TEST(EventLimit, EventsAfterTheFirstRecordWentMakeASummaryAfterThePeriod) {
-    EventLimit limit(KINDS, KEYS, PERIOD);
+    EventLimit limit(KINDS, KEYS, PERIOD, KEYLESS, 1);
     EXPECT_EQ(limit.admit(1, 2, 0, 100, 1), Admit::FIRST);
     (void)firsts(limit);
     EXPECT_EQ(limit.admit(1, 2, 3, 300, 1), Admit::HELD);
@@ -77,7 +79,7 @@ TEST(EventLimit, EventsAfterTheFirstRecordWentMakeASummaryAfterThePeriod) {
 }
 
 TEST(EventLimit, TheSummaryWhosePeriodEndedFirstGoesFirst) {
-    EventLimit limit(KINDS, KEYS, PERIOD);
+    EventLimit limit(KINDS, KEYS, PERIOD, KEYLESS, 1);
     EXPECT_EQ(limit.admit(2, 3, 0, 0, 1), Admit::FIRST);
     EXPECT_EQ(limit.admit(0, 0, 5, 0, 1), Admit::FIRST);
     (void)firsts(limit);
@@ -91,7 +93,7 @@ TEST(EventLimit, TheSummaryWhosePeriodEndedFirstGoesFirst) {
 }
 
 TEST(EventLimit, APutBackSummaryWaitsForItsNewPeriod) {
-    EventLimit limit(KINDS, KEYS, PERIOD);
+    EventLimit limit(KINDS, KEYS, PERIOD, KEYLESS, 1);
     EXPECT_EQ(limit.admit(1, 1, 0, 0, 1), Admit::FIRST);
     (void)firsts(limit);
     EXPECT_EQ(limit.admit(1, 1, 1, 7, 3), Admit::HELD);
@@ -108,7 +110,7 @@ TEST(EventLimit, APutBackSummaryWaitsForItsNewPeriod) {
 // events in all.
 void hold_six(EventLimit& limit) {
     EXPECT_EQ(limit.admit(0, 1, 0, 0, 1), Admit::FIRST);
-    EXPECT_EQ(limit.admit(2, KEYS, 0, 0, 4), Admit::FIRST);
+    EXPECT_EQ(limit.admit(KEYLESS, KEYS, 0, 0, 4), Admit::FIRST);
     HeldEvents held;
     ASSERT_TRUE(limit.take_first(held));
     EXPECT_EQ(limit.admit(0, 1, 1, 0, 2), Admit::HELD);
@@ -125,7 +127,7 @@ std::uint64_t take_all(EventLimit& limit) {
 }
 
 TEST(EventLimit, TheStopTakesEveryHeldCountFirstRecordsIncluded) {
-    EventLimit limit(KINDS, KEYS, PERIOD);
+    EventLimit limit(KINDS, KEYS, PERIOD, KEYLESS, 1);
     hold_six(limit);
     EXPECT_EQ(take_all(limit), 6U);
     EXPECT_FALSE(limit.holds());
@@ -133,7 +135,7 @@ TEST(EventLimit, TheStopTakesEveryHeldCountFirstRecordsIncluded) {
 }
 
 TEST(EventLimit, AfterTheStopTheQueuesPlacesAreFreeAgain) {
-    EventLimit limit(KINDS, KEYS, PERIOD);
+    EventLimit limit(KINDS, KEYS, PERIOD, KEYLESS, 1);
     hold_six(limit);
     (void)take_all(limit);
     EXPECT_EQ(limit.admit(1, 0, 2 * PERIOD, 0, 1), Admit::FIRST);
@@ -141,14 +143,46 @@ TEST(EventLimit, AfterTheStopTheQueuesPlacesAreFreeAgain) {
 }
 
 TEST(EventLimit, AnIndexOutOfRangeIsNotTaken) {
-    EventLimit limit(KINDS, KEYS, PERIOD);
+    EventLimit limit(KINDS, KEYS, PERIOD, KEYLESS, 1);
     EXPECT_EQ(limit.admit(KINDS, 0, 0, 0, 1), Admit::OUT);
     EXPECT_EQ(limit.admit(0, KEYS + 1, 0, 0, 1), Admit::OUT);
+    // A keyed kind has no entry of no key, and a keyless kind none of a
+    // key (D-314).
+    EXPECT_EQ(limit.admit(0, KEYS, 0, 0, 1), Admit::OUT);
+    EXPECT_EQ(limit.admit(KEYLESS, 0, 0, 0, 1), Admit::OUT);
     EXPECT_FALSE(limit.holds());
 }
 
+TEST(EventLimit, EveryKindAndKeyHasAnEntryOfItsOwn) {
+    // Keyed kinds before and after the keyless one, each key: every first
+    // record comes back with its own kind and key, in the order admitted.
+    EventLimit limit(KINDS, KEYS, PERIOD, KEYLESS, 1);
+    std::vector<HeldEvents> admitted;
+    for (std::size_t kind = 0; kind < KINDS; ++kind) {
+        const std::size_t keys = kind == KEYLESS ? 1 : KEYS;
+        for (std::size_t index = 0; index < keys; ++index) {
+            const std::size_t key = kind == KEYLESS ? KEYS : index;
+            EXPECT_EQ(limit.admit(kind, key, 0, 0, 1), Admit::FIRST);
+            admitted.push_back({.kind = kind,
+                                .key = key,
+                                .count = 1,
+                                .first_wall_ns = 0,
+                                .last_wall_ns = 0,
+                                .first = true});
+        }
+    }
+    EXPECT_EQ(firsts(limit), admitted);
+}
+
+TEST(EventLimit, AChannelWithNoDevicesHasItsKeylessEntriesOnly) {
+    EventLimit limit(KINDS, 0, PERIOD, KEYLESS, 1);
+    EXPECT_EQ(limit.admit(0, 0, 0, 0, 1), Admit::OUT);
+    EXPECT_EQ(limit.admit(KEYLESS, 0, 0, 0, 1), Admit::FIRST);
+    EXPECT_EQ(firsts(limit).size(), 1U);
+}
+
 TEST(EventLimit, OnlyASummaryLookScansTheEntries) {
-    EventLimit limit(KINDS, KEYS, PERIOD);
+    EventLimit limit(KINDS, KEYS, PERIOD, KEYLESS, 1);
     EXPECT_EQ(limit.admit(0, 0, 0, 0, 1), Admit::FIRST);
     (void)firsts(limit);
     EXPECT_EQ(limit.admit(0, 0, 1, 0, 1), Admit::HELD);

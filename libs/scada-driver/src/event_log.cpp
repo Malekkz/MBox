@@ -322,13 +322,12 @@ EventLog::EventLog(const CompiledChannel& channel,
                    std::size_t budget)
     : channel_(&channel),
       queue_(std::move(queue)),
-      // The channel's kinds after the devices', keyed on the limit's slot
-      // of no key; then one kind per exception slot, keyed on the device
-      // (D-306).
+      // The devices' kinds, keyed on the device; the channel's, keyless;
+      // then one kind per exception slot, keyed on the device (D-306).
       limit_(EXCEPTION_KINDS + EXCEPTION_SLOTS, channel.devices.size(),
-             period_ns),
+             period_ns, DEVICE_EVENTS, CHANNEL_EVENTS),
       other_codes_(channel.devices.size(), 0),
-      details_(channel.devices.size() * DETAIL_KINDS),
+      details_(channel.devices.size() * DETAIL_KINDS + CHANNEL_EVENTS),
       texts_(channel.devices.size() * TEXT_KINDS),
       period_ns_(std::max<std::int64_t>(period_ns, 1)),
       budget_(std::max<std::size_t>(budget, 1)),
@@ -372,6 +371,10 @@ void EventLog::drain(std::int64_t now_ns, std::int64_t wall_ns,
                      std::optional<std::size_t> fresh_kind,
                      std::size_t fresh_key) noexcept {
     renew(now_ns);
+    // A reload's record, outside the budget, when the queue has room.
+    if (reload_fold_.pending) {
+        (void)send_reload_fold(wall_ns, false);
+    }
     // Without room nothing is scanned: one comparison per call (D-314).
     while (logged_ < budget_ && (!queue_ || !queue_->full())) {
         const bool firsts = limit_.first_waits();
@@ -443,7 +446,8 @@ void EventLog::keep_details(std::size_t key, std::size_t kind,
         return;
     }
     if (kind < EXCEPTION_KINDS) {
-        channel_details_.at(kind - DEVICE_EVENTS) = detail;
+        details_[other_codes_.size() * DETAIL_KINDS + kind - DEVICE_EVENTS] =
+            detail;
     }
 }
 
@@ -466,7 +470,8 @@ void EventLog::load_details(std::size_t key, std::size_t kind,
             text = &texts_[key * TEXT_KINDS + place];
         }
     } else if (kind < EXCEPTION_KINDS) {
-        detail = &channel_details_.at(kind - DEVICE_EVENTS);
+        detail = &details_[other_codes_.size() * DETAIL_KINDS + kind -
+                           DEVICE_EVENTS];
     } else {
         return;
     }
@@ -551,12 +556,15 @@ void EventLog::due(std::int64_t now_ns, std::int64_t wall_ns) noexcept {
 }
 
 bool EventLog::flush(std::int64_t wall_ns, bool last) noexcept {
+    if (!send_reload_fold(wall_ns, last)) {
+        return false;
+    }
     for (;;) {
         if (fold_.pending) {
             if (!last && queue_ && queue_->full()) {
                 return false;
             }
-            if (!push_held_at_stop(wall_ns) && !last) {
+            if (!push_fold(fold_, folded_kinds_, "stop", wall_ns) && !last) {
                 return false;
             }
             fold_ = {};
@@ -602,31 +610,33 @@ void EventLog::fold(const HeldEvents& first) noexcept {
     }
 }
 
-bool EventLog::push_held_at_stop(std::int64_t wall_ns) noexcept {
+bool EventLog::push_fold(const Fold& counts, const FoldKinds& kinds_in,
+                         std::string_view reason,
+                         std::int64_t wall_ns) noexcept {
     if (!queue_) {
         return true;
     }
     std::array<std::string_view, EXCEPTION_FOLD + 1> names{};
     std::size_t named = 0;
     for (std::size_t kind = 0; kind <= EXCEPTION_FOLD; ++kind) {
-        if (folded_kinds_.at(kind) != 0) {
+        if (kinds_in.at(kind) != 0) {
             names.at(named) = held_kind_name(kind);
             ++named;
         }
     }
     std::array<char, LOG_MAX_MESSAGE_BYTES> message{};
     const std::size_t length = held_kinds_text(
-        fold_reason_, std::span<const std::string_view>(names.data(), named),
+        reason, std::span<const std::string_view>(names.data(), named),
         message);
-    const Number kinds(fold_.kinds);
-    const Number devices(fold_.devices);
-    const Number records(fold_.records);
-    const Number counted(fold_.count);
-    const Number exceptions(fold_.exceptions);
+    const Number kinds(counts.kinds);
+    const Number devices(counts.devices);
+    const Number records(counts.records);
+    const Number counted(counts.count);
+    const Number exceptions(counts.exceptions);
     return queue_->push(LogLevel::WARNING, wall_ns, {message.data(), length},
                         {{"MESSAGE_ID", "driver-held-at-stop"},
                          {"CHANNEL", channel_->name},
-                         {"REASON", fold_reason_},
+                         {"REASON", reason},
                          {"KINDS", kinds.view()},
                          {"DEVICES", devices.view()},
                          {"RECORDS", records.view()},
@@ -634,10 +644,55 @@ bool EventLog::push_held_at_stop(std::int64_t wall_ns) noexcept {
                          {"EXCEPTIONS", exceptions.view()}});
 }
 
-void EventLog::flush_at_reload(std::int64_t wall_ns) noexcept {
-    fold_reason_ = "reload";
-    (void)flush(wall_ns, true);
-    fold_reason_ = "stop";
+bool EventLog::send_reload_fold(std::int64_t wall_ns, bool last) noexcept {
+    if (!reload_fold_.pending) {
+        return true;
+    }
+    if (!last && queue_ && queue_->full()) {
+        return false;
+    }
+    if (!push_fold(reload_fold_, reload_kinds_, "reload", wall_ns) && !last) {
+        return false;
+    }
+    reload_fold_ = {};
+    reload_kinds_ = {};
+    return true;
+}
+
+void EventLog::take_reload_fold(EventLog& old, std::int64_t wall_ns) noexcept {
+    constexpr std::uint64_t MOST = std::numeric_limits<std::uint64_t>::max();
+    const auto sum = [](std::uint64_t one, std::uint64_t other) noexcept {
+        return one > MOST - other ? MOST : one + other;
+    };
+    // What waits already: this log's, then the old log's own from an
+    // earlier reload, then what the old log holds.
+    const auto merge = [&](const Fold& from, const FoldKinds& kinds) noexcept {
+        if (!from.pending) {
+            return;
+        }
+        reload_fold_.pending = true;
+        reload_fold_.count = sum(reload_fold_.count, from.count);
+        reload_fold_.exceptions = sum(reload_fold_.exceptions, from.exceptions);
+        reload_fold_.records += from.records;
+        // Devices of different configurations are not the same devices.
+        reload_fold_.devices += from.devices;
+        reload_fold_.kinds = 0;
+        for (std::size_t kind = 0; kind < reload_kinds_.size(); ++kind) {
+            reload_kinds_.at(kind) = static_cast<std::uint8_t>(
+                reload_kinds_.at(kind) | kinds.at(kind));
+            reload_fold_.kinds += reload_kinds_.at(kind) != 0 ? 1U : 0U;
+        }
+    };
+    merge(old.reload_fold_, old.reload_kinds_);
+    old.reload_fold_ = {};
+    old.reload_kinds_ = {};
+    HeldEvents held;
+    if (old.limit_.next_held(held)) {
+        old.fold(held);
+        merge(old.fold_, old.folded_kinds_);
+        old.fold_ = {};
+    }
+    (void)send_reload_fold(wall_ns, false);
 }
 
 void swap_in_log(std::optional<EventLog>& current,
@@ -651,9 +706,10 @@ void swap_in_log(std::optional<EventLog>& current,
     }
     std::swap(current, offered);
     // What the old log still holds, keyed by the old configuration's
-    // positions, goes now, so that a reload loses no count (D-314).
+    // positions, waits in the new one, so that a reload loses no count
+    // (D-314).
     if (offered.has_value()) {
-        offered->flush_at_reload(wall_ns);
+        current->take_reload_fold(*offered, wall_ns);
     }
 }
 
