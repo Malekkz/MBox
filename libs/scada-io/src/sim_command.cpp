@@ -1,5 +1,6 @@
 #include "scada/io/sim_command.h"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -30,18 +31,18 @@ struct Words {
 
 Words split(std::string_view line) {
     Words out;
-    std::size_t at = 0;
-    while (at < line.size() && out.count < out.word.size()) {
-        if (line[at] == ' ') {
-            ++at;
+    std::size_t pos = 0;
+    while (pos < line.size() && out.count < out.word.size()) {
+        if (line[pos] == ' ') {
+            ++pos;
             continue;
         }
-        const std::size_t end = line.find(' ', at);
+        const std::size_t end = line.find(' ', pos);
         const std::size_t stop =
             end == std::string_view::npos ? line.size() : end;
-        out.word.at(out.count) = line.substr(at, stop - at);
+        out.word.at(out.count) = line.substr(pos, stop - pos);
         ++out.count;
-        at = stop;
+        pos = stop;
     }
     return out;
 }
@@ -50,12 +51,9 @@ bool is_name(std::string_view word) {
     if (word.empty() || word.size() > MAX_NAME_BYTES) {
         return false;
     }
-    for (const char each : word) {
-        if (each < FIRST_PRINTABLE || each > LAST_PRINTABLE) {
-            return false;
-        }
-    }
-    return true;
+    return std::ranges::all_of(word, [](char each) {
+        return each >= FIRST_PRINTABLE && each <= LAST_PRINTABLE;
+    });
 }
 
 std::optional<double> finite_number(std::string_view word) {
@@ -93,92 +91,105 @@ Command with_words(const Words& words, std::size_t expected,
                  " words, not " + std::to_string(words.count - 1));
 }
 
+std::string named(const Words& words, std::size_t index) {
+    return std::string(words.word.at(index));
+}
+
+// `set C L V`, `clear C L` and `writes C L apply|refuse`.
+Command parse_line_command(const Words& words, std::string_view verb) {
+    const std::size_t count = verb == "clear" ? 3 : 4;
+    if (words.count != count) {
+        return with_words(words, count, verb);
+    }
+    if (!is_name(words.word.at(2))) {
+        return error("the line is not a key of 1 to 31 printable bytes");
+    }
+    if (verb == "clear") {
+        return ClearInput{.channel = named(words, 1), .line = named(words, 2)};
+    }
+    const std::string_view last = words.word.at(3);
+    if (verb == "set") {
+        const std::optional<double> value = finite_number(last);
+        if (!value) {
+            return error("the value is not a finite decimal number");
+        }
+        return SetInput{.channel = named(words, 1),
+                        .line = named(words, 2),
+                        .value = *value};
+    }
+    if (last != "apply" && last != "refuse") {
+        return error("writes takes apply or refuse");
+    }
+    return SetWrites{
+        .channel = named(words, 1),
+        .line = named(words, 2),
+        .mode = last == "apply" ? WriteMode::APPLY : WriteMode::REFUSE};
+}
+
+// `open C ok|failed|absent` and `calls C ok|failed`.
+Command parse_channel_mode(const Words& words, std::string_view verb) {
+    if (words.count != 3) {
+        return with_words(words, 3, verb);
+    }
+    const std::string_view how = words.word.at(2);
+    if (verb == "calls") {
+        if (how != "ok" && how != "failed") {
+            return error("calls takes ok or failed");
+        }
+        return SetCalls{.channel = named(words, 1), .failed = how == "failed"};
+    }
+    if (how == "ok") {
+        return SetOpen{.channel = named(words, 1), .fault = OpenFault::NONE};
+    }
+    if (how == "failed") {
+        return SetOpen{.channel = named(words, 1), .fault = OpenFault::FAILED};
+    }
+    if (how == "absent") {
+        return SetOpen{.channel = named(words, 1), .fault = OpenFault::ABSENT};
+    }
+    return error("open takes ok, failed or absent");
+}
+
+// `delay C read|write|safe MS`.
+Command parse_delay(const Words& words) {
+    if (words.count != 4) {
+        return with_words(words, 4, "delay");
+    }
+    const std::string_view call = words.word.at(2);
+    Call which = Call::READ;
+    if (call == "write") {
+        which = Call::WRITE;
+    } else if (call == "safe") {
+        which = Call::SAFE;
+    } else if (call != "read") {
+        return error("delay takes read, write or safe");
+    }
+    const std::optional<std::uint32_t> millis = delay_ms(words.word.at(3));
+    if (!millis) {
+        return error("the delay is not 0 to 60000 ms");
+    }
+    return SetDelay{.channel = named(words, 1), .call = which, .ms = *millis};
+}
+
 Command parse_words(const Words& words) {
     const std::string_view verb = words.word.at(0);
-    const std::string_view channel = words.count > 1 ? words.word.at(1) : "";
-    const auto expect = [&words](std::size_t count) {
-        return words.count == count;
-    };
-    const auto named = [&words](std::size_t index) {
-        return std::string(words.word.at(index));
-    };
-    if (words.count > 1 && !is_name(channel)) {
+    if (words.count > 1 && !is_name(words.word.at(1))) {
         return error("the channel is not a name of 1 to 31 printable bytes");
     }
     if (verb == "set" || verb == "clear" || verb == "writes") {
-        const std::size_t count = verb == "clear" ? 3 : 4;
-        if (!expect(count)) {
-            return with_words(words, count, verb);
-        }
-        if (!is_name(words.word.at(2))) {
-            return error("the line is not a key of 1 to 31 printable bytes");
-        }
-        if (verb == "clear") {
-            return ClearInput{.channel = named(1), .line = named(2)};
-        }
-        const std::string_view last = words.word.at(3);
-        if (verb == "set") {
-            const std::optional<double> value = finite_number(last);
-            if (!value) {
-                return error("the value is not a finite decimal number");
-            }
-            return SetInput{
-                .channel = named(1), .line = named(2), .value = *value};
-        }
-        if (last != "apply" && last != "refuse") {
-            return error("writes takes apply or refuse");
-        }
-        return SetWrites{
-            .channel = named(1),
-            .line = named(2),
-            .mode = last == "apply" ? WriteMode::APPLY : WriteMode::REFUSE};
+        return parse_line_command(words, verb);
     }
     if (verb == "open" || verb == "calls") {
-        if (!expect(3)) {
-            return with_words(words, 3, verb);
-        }
-        const std::string_view how = words.word.at(2);
-        if (verb == "calls") {
-            if (how != "ok" && how != "failed") {
-                return error("calls takes ok or failed");
-            }
-            return SetCalls{.channel = named(1), .failed = how == "failed"};
-        }
-        if (how == "ok") {
-            return SetOpen{.channel = named(1), .fault = OpenFault::NONE};
-        }
-        if (how == "failed") {
-            return SetOpen{.channel = named(1), .fault = OpenFault::FAILED};
-        }
-        if (how == "absent") {
-            return SetOpen{.channel = named(1), .fault = OpenFault::ABSENT};
-        }
-        return error("open takes ok, failed or absent");
+        return parse_channel_mode(words, verb);
     }
     if (verb == "delay") {
-        if (!expect(4)) {
-            return with_words(words, 4, verb);
-        }
-        const std::string_view call = words.word.at(2);
-        Call which = Call::READ;
-        if (call == "write") {
-            which = Call::WRITE;
-        } else if (call == "safe") {
-            which = Call::SAFE;
-        } else if (call != "read") {
-            return error("delay takes read, write or safe");
-        }
-        const std::optional<std::uint32_t> ms = delay_ms(words.word.at(3));
-        if (!ms) {
-            return error("the delay is not 0 to 60000 ms");
-        }
-        return SetDelay{.channel = named(1), .call = which, .ms = *ms};
+        return parse_delay(words);
     }
     if (verb == "report" || verb == "levels") {
-        if (!expect(2)) {
+        if (words.count != 2) {
             return with_words(words, 2, verb);
         }
-        return Read{.channel = named(1), .levels = verb == "levels"};
+        return Read{.channel = named(words, 1), .levels = verb == "levels"};
     }
     return error("no command " + std::string(verb.substr(0, MAX_NAME_BYTES)));
 }

@@ -5,6 +5,7 @@ scada_add_test(scada-io-unit-test KIND unit
     hal_test.cpp
     profile_test.cpp
     sim_command_test.cpp
+    sim_layout_test.cpp
   DEPENDS scada::io scada::driver scada::conf)
 # The framework's compile fixture (`compile_fixture.h`) reads YAML into an
 # expanded file; `src/` holds the simulator's test hook (simulator.h).

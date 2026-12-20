@@ -11,3 +11,9 @@ scada_add_fuzz_target(io_describe_fuzz
 scada_add_fuzz_target(io_sim_command_fuzz
   SOURCES sim_command_fuzz.cpp
   DEPENDS scada::io)
+
+# The simulator state's header (driver interface contract 14; D-307): another
+# process writes the file.
+scada_add_fuzz_target(io_sim_header_fuzz
+  SOURCES sim_header_fuzz.cpp
+  DEPENDS scada::io)
