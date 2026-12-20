@@ -8,6 +8,7 @@ scada_add_library(scada-io
     src/profile.cpp
     src/sim_command.cpp
     src/sim_state.cpp
+    src/sim_tool.cpp
   DEPENDS scada::driver scada::conf scada::common)
 
 # B.3 promises the same bits for `ramp` and `random` on every platform
