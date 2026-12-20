@@ -123,3 +123,27 @@ endfunction()
 # with its unit (#107), RTPRIO 98, the top of realtime.io_priority
 # (configuration schemas 2), and MEMLOCK sized as docs/install.md says.
 # scada-control's comes with its real-time tier.
+
+# The journald pin of the driver units (#475 b, D-314). A driver keeps its
+# device, channel and exception records within 30 % to 40 % of journald's
+# default rate limit (driver interface contract 11.3); the pin keeps that
+# limit the one the budget was sized for, whatever a site's journald.conf
+# says, so that a lower site-wide limit does not drop a driver's records
+# (unrelated ones too) while the driver sees success. A driver unit is one
+# named `scada-drv-<protocol>` (reference 4.2); no other unit gets it.
+# Not in unit-limits.json: no configuration check reads it.
+set(SCADA_DRIVER_LOG_RATE_LIMIT_INTERVAL "30s")
+set(SCADA_DRIVER_LOG_RATE_LIMIT_BURST "10000")
+
+# scada_unit_journal_lines(<service> <out-var>)
+#
+# Sets <out-var> to the `LogRateLimit*=` lines of the unit of <service>, one
+# per line with no trailing newline: the pin for a driver unit, the empty
+# string for any other.
+function(scada_unit_journal_lines service out_var)
+  set(text "")
+  if(service MATCHES "^scada-drv-[a-z0-9-]+$")
+    set(text "LogRateLimitIntervalSec=${SCADA_DRIVER_LOG_RATE_LIMIT_INTERVAL}\nLogRateLimitBurst=${SCADA_DRIVER_LOG_RATE_LIMIT_BURST}")
+  endif()
+  set(${out_var} "${text}" PARENT_SCOPE)
+endfunction()

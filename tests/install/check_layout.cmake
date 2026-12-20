@@ -333,6 +333,37 @@ if(NOT limits_json STREQUAL "")
   endforeach()
 endif()
 
+# journald's rate limit (D-314): every driver unit (`scada-drv-*`) pins it
+# to the default its record budget was sized for, and no other unit sets
+# it; nor does an installed drop-in, which could lower or disable the pin.
+# (A driver unit is staged: the check of the drivers' drop-in below.)
+set(driver_units ${UNITS})
+list(FILTER driver_units INCLUDE REGEX "^scada-drv-[a-z0-9-]+\\.service$")
+foreach(dropin IN LISTS service_dropins)
+  file(STRINGS "${STAGE}/${UNITDIR}/${dropin}" rate_lines
+    REGEX "^LogRateLimit")
+  if(rate_lines)
+    message(SEND_ERROR
+      "the drop-in ${dropin} sets journald's rate limit (D-314): ${rate_lines}")
+  endif()
+endforeach()
+foreach(unit IN LISTS UNITS)
+  if(NOT EXISTS "${STAGE}/${UNITDIR}/${unit}")
+    continue()
+  endif()
+  read_unit("${unit}" j)
+  if(unit IN_LIST driver_units)
+    expect_setting("${unit}" j LogRateLimitIntervalSec 30s)
+    expect_setting("${unit}" j LogRateLimitBurst 10000)
+  else()
+    foreach(key IN ITEMS LogRateLimitIntervalSec LogRateLimitBurst)
+      if(key IN_LIST j_keys)
+        message(SEND_ERROR "${unit} sets ${key}=, which only a driver unit pins (D-314)")
+      endif()
+    endforeach()
+  endif()
+endforeach()
+
 # The preset enables both oneshots, so that a package or `systemctl preset`
 # turns them on (D-219).
 expect_file("${PRESETDIR}/50-scada.preset")
