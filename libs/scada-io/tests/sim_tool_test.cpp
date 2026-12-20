@@ -2,11 +2,11 @@
 // control tool"; #107, D-307): its arguments, `create`, each setting reaching
 // the state, and the report and levels as it prints them.
 
+#include "scada/io/sim_tool.h"
 #include "scada/common/mapped_region.h"
 #include "scada/common/result.h"
 #include "scada/io/sim_command.h"
 #include "scada/io/sim_state.h"
-#include "scada/io/sim_tool.h"
 #include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
@@ -62,12 +62,13 @@ protected:
 
     // Creates the state with channel `c1` (lines a, b, 7) and `c2` (x).
     void create(std::string_view ring = "4") {
-        const Outcome made = run({"--state", path_, "create", "--ring", ring,
-                                  "c1=a,b,7", "c2=x"});
+        const Outcome made = run(
+            {"--state", path_, "create", "--ring", ring, "c1=a,b,7", "c2=x"});
         ASSERT_EQ(made.status, TOOL_OK) << made.err;
     }
 
-    [[nodiscard]] Outcome on_state(std::initializer_list<std::string_view> words) const {
+    [[nodiscard]] Outcome on_state(
+        std::initializer_list<std::string_view> words) const {
         std::vector<std::string_view> args{"--state", path_};
         args.insert(args.end(), words.begin(), words.end());
         std::ostringstream out;
@@ -126,20 +127,20 @@ TEST_F(IoSimTool, CreateMakesTheStateWithItsChannelsAndRing) {
     ASSERT_EQ(::stat(path().c_str(), &info), 0);
     EXPECT_EQ(info.st_mode & 07777U, 0660U);
     const SimState state = open();
-    const std::optional<std::uint32_t> c1 = state.find_channel("c1");
-    const std::optional<std::uint32_t> c2 = state.find_channel("c2");
-    if (!c1 || !c2) {
+    const std::optional<std::uint32_t> first = state.find_channel("c1");
+    const std::optional<std::uint32_t> second = state.find_channel("c2");
+    if (!first || !second) {
         GTEST_FAIL() << "a channel is missing";
     }
-    EXPECT_EQ(state.line_count(*c1), 3U);
-    EXPECT_EQ(state.find_line(*c1, "7"), 2U);
-    EXPECT_EQ(state.line_count(*c2), 1U);
+    EXPECT_EQ(state.line_count(*first), 3U);
+    EXPECT_EQ(state.find_line(*first, "7"), 2U);
+    EXPECT_EQ(state.line_count(*second), 1U);
 }
 
 TEST_F(IoSimTool, CreateWithoutRingUsesTheDefault) {
     const Outcome made = run({"--state", path(), "create", "c1=a"});
     ASSERT_EQ(made.status, TOOL_OK) << made.err;
-    SimState state = open();
+    const SimState state = open();
     // The ring holds DEFAULT_RING_SLOTS writes before it drops one.
     bool refused = false;
     for (std::uint32_t each = 0; each <= DEFAULT_RING_SLOTS; ++each) {
@@ -148,24 +149,29 @@ TEST_F(IoSimTool, CreateWithoutRingUsesTheDefault) {
     EXPECT_EQ(state.report(0).dropped, 1U);
 }
 
-TEST_F(IoSimTool, CreateRefusesWhatIsThereAndBadSpecs) {
+TEST_F(IoSimTool, CreateRefusesWhatIsThere) {
     create();
-    const Outcome again =
-        run({"--state", path(), "create", "c1=a"});
+    const Outcome again = run({"--state", path(), "create", "c1=a"});
     EXPECT_EQ(again.status, TOOL_FAILED);
     EXPECT_NE(again.err.find("already there"), std::string::npos) << again.err;
+}
+
+TEST_F(IoSimTool, CreateRefusesABadChannel) {
     for (const std::string_view spec :
          {"c1", "=a", "c1=", "c1=a,,b", "c1=a,a"}) {
         const Outcome outcome =
             run({"--state", path() + ".new", "create", spec});
         EXPECT_EQ(outcome.status, TOOL_USAGE) << spec << ": " << outcome.err;
     }
+    EXPECT_EQ(run({"--state", path() + ".new", "create"}).status, TOOL_USAGE);
+}
+
+TEST_F(IoSimTool, CreateRefusesABadRing) {
     for (const std::string_view slots : {"0", "65537", "x", "-1", ""}) {
         const Outcome outcome = run(
             {"--state", path() + ".new", "create", "--ring", slots, "c1=a"});
         EXPECT_EQ(outcome.status, TOOL_USAGE) << slots;
     }
-    EXPECT_EQ(run({"--state", path() + ".new", "create"}).status, TOOL_USAGE);
     EXPECT_EQ(run({"--state", path() + ".new", "create", "--ring"}).status,
               TOOL_USAGE);
 }
@@ -177,7 +183,7 @@ TEST_F(IoSimTool, EachSettingReachesTheState) {
     EXPECT_EQ(on_state({"calls", "c1", "failed"}).status, TOOL_OK);
     EXPECT_EQ(on_state({"delay", "c1", "safe", "250"}).status, TOOL_OK);
     EXPECT_EQ(on_state({"writes", "c1", "7", "refuse"}).status, TOOL_OK);
-    SimState state = open();
+    const SimState state = open();
     EXPECT_EQ(state.input(0, 1), 2.5);
     EXPECT_EQ(state.open_fault(1), OpenFault::ABSENT);
     EXPECT_EQ(state.open_fault(0), OpenFault::NONE);
@@ -243,8 +249,7 @@ TEST_F(IoSimTool, TheReportPrintsEachWriteInOrderAndTheDropped) {
     }
     const Outcome outcome = on_state({"report", "c1"});
     EXPECT_EQ(outcome.status, TOOL_OK) << outcome.err;
-    EXPECT_EQ(outcome.out,
-              "0 write a 1 10\n1 safe 7 0 20\ndropped 1\n");
+    EXPECT_EQ(outcome.out, "0 write a 1 10\n1 safe 7 0 20\ndropped 1\n");
     EXPECT_EQ(on_state({"report", "c2"}).out, "dropped 0\n");
 }
 

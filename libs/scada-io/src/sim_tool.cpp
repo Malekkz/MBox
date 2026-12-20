@@ -6,17 +6,17 @@
 #include "scada/io/sim_command.h"
 #include "scada/io/sim_state.h"
 
-#include <charconv>
 #include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <optional>
 #include <ostream>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -55,7 +55,8 @@ constexpr std::string_view USAGE =
 constexpr std::string_view PREFIX = "scada-io-sim: ";
 
 int usage_error(std::ostream& err, std::string_view why) {
-    err << PREFIX << why << "\n" << "(scada-io-sim --help shows the usage)\n";
+    err << PREFIX << why << "\n"
+        << "(scada-io-sim --help shows the usage)\n";
     return TOOL_USAGE;
 }
 
@@ -72,7 +73,7 @@ std::string reason(const Status& status) {
         out += ": something is already there";
     } else if (status.code() == StatusCode::IO_ERROR) {
         out += ": ";
-        out += std::strerror(errno);  // NOLINT(concurrency-mt-unsafe): the tool is single-threaded
+        out += std::generic_category().message(errno);
     }
     return out;
 }
@@ -197,85 +198,84 @@ int print_levels(const SimState& state, std::uint32_t channel,
 // Carries out a parsed command on the state at `path`.
 class Runner {
 public:
-    Runner(const std::string& path, std::ostream& out, std::ostream& err)
-        : path_(path), out_(out), err_(err) {}
+    Runner(std::string path, std::ostream& out, std::ostream& err)
+        : path_(std::move(path)), out_(&out), err_(&err) {}
 
-    int operator()(const Read& command) const {
+    [[nodiscard]] int operator()(const Read& command) const {
         const Result<SimState> opened =
             SimState::open(path_, MapAccess::READ_ONLY);
         if (!opened.ok()) {
-            return failed(err_, path_ + ": " + reason(opened.status()));
+            return failed(*err_, path_ + ": " + reason(opened.status()));
         }
         const SimState& state = opened.value();
         const std::optional<std::uint32_t> channel =
-            channel_of(state, command.channel, err_);
+            channel_of(state, command.channel, *err_);
         if (!channel) {
             return TOOL_FAILED;
         }
-        return command.levels ? print_levels(state, *channel, out_)
-                              : print_report(state, *channel, out_);
+        return command.levels ? print_levels(state, *channel, *out_)
+                              : print_report(state, *channel, *out_);
     }
 
-    int operator()(const SetInput& command) const {
-        return on_line(command.channel, command.line,
-                       [&](SimState& state, std::uint32_t channel,
-                           std::uint32_t line) {
-                           state.set_input(channel, line, command.value);
-                       });
+    [[nodiscard]] int operator()(const SetInput& command) const {
+        return on_line(
+            command.channel, command.line,
+            [&](SimState& state, std::uint32_t channel, std::uint32_t line) {
+                state.set_input(channel, line, command.value);
+            });
     }
 
-    int operator()(const ClearInput& command) const {
-        return on_line(command.channel, command.line,
-                       [&](SimState& state, std::uint32_t channel,
-                           std::uint32_t line) {
-                           state.set_input(channel, line, std::nullopt);
-                       });
+    [[nodiscard]] int operator()(const ClearInput& command) const {
+        return on_line(
+            command.channel, command.line,
+            [&](SimState& state, std::uint32_t channel, std::uint32_t line) {
+                state.set_input(channel, line, std::nullopt);
+            });
     }
 
-    int operator()(const SetWrites& command) const {
-        return on_line(command.channel, command.line,
-                       [&](SimState& state, std::uint32_t channel,
-                           std::uint32_t line) {
-                           state.set_write_mode(channel, line, command.mode);
-                       });
+    [[nodiscard]] int operator()(const SetWrites& command) const {
+        return on_line(
+            command.channel, command.line,
+            [&](SimState& state, std::uint32_t channel, std::uint32_t line) {
+                state.set_write_mode(channel, line, command.mode);
+            });
     }
 
-    int operator()(const SetOpen& command) const {
+    [[nodiscard]] int operator()(const SetOpen& command) const {
         return on_channel(command.channel,
                           [&](SimState& state, std::uint32_t channel) {
                               state.set_open_fault(channel, command.fault);
                           });
     }
 
-    int operator()(const SetCalls& command) const {
+    [[nodiscard]] int operator()(const SetCalls& command) const {
         return on_channel(command.channel,
                           [&](SimState& state, std::uint32_t channel) {
                               state.set_calls_failed(channel, command.failed);
                           });
     }
 
-    int operator()(const SetDelay& command) const {
-        return on_channel(command.channel,
-                          [&](SimState& state, std::uint32_t channel) {
-                              state.set_delay(channel, command.call,
-                                              command.ms);
-                          });
+    [[nodiscard]] int operator()(const SetDelay& command) const {
+        return on_channel(
+            command.channel, [&](SimState& state, std::uint32_t channel) {
+                state.set_delay(channel, command.call, command.ms);
+            });
     }
 
-    int operator()(const CommandError& command) const {
-        return usage_error(err_, command.message);
+    [[nodiscard]] int operator()(const CommandError& command) const {
+        return usage_error(*err_, command.message);
     }
 
 private:
     template <typename Apply>
-    int on_channel(const std::string& name, Apply apply) const {
+    [[nodiscard]] int on_channel(const std::string& name, Apply apply) const {
         Result<SimState> opened = SimState::open(path_, MapAccess::READ_WRITE);
         if (!opened.ok()) {
-            return failed(err_, path_ + ": " + reason(opened.status()));
+            return failed(*err_, path_ + ": " + reason(opened.status()));
         }
         SimState& state = opened.value();
         const std::optional<std::uint32_t> channel =
-            channel_of(state, name, err_);
+            channel_of(state, name, *err_);
         if (!channel) {
             return TOOL_FAILED;
         }
@@ -284,13 +284,13 @@ private:
     }
 
     template <typename Apply>
-    int on_line(const std::string& name, const std::string& key,
-                Apply apply) const {
+    [[nodiscard]] int on_line(const std::string& name, const std::string& key,
+                              Apply apply) const {
         int status = TOOL_OK;
         const int opened =
             on_channel(name, [&](SimState& state, std::uint32_t channel) {
                 const std::optional<std::uint32_t> line =
-                    line_of(state, channel, key, err_);
+                    line_of(state, channel, key, *err_);
                 if (!line) {
                     status = TOOL_FAILED;
                     return;
@@ -300,18 +300,20 @@ private:
         return opened != TOOL_OK ? opened : status;
     }
 
-    const std::string& path_;
-    std::ostream& out_;
-    std::ostream& err_;
+    std::string path_;
+    std::ostream* out_;
+    std::ostream* err_;
 };
 
 int command(const std::string& path, std::span<const std::string_view> words,
             std::ostream& out, std::ostream& err) {
     std::string line;
     for (const std::string_view word : words) {
-        if (word.empty() || word.find_first_of(" \t\n") != std::string_view::npos) {
-            return usage_error(err, "a word of a command is empty or holds "
-                                    "a space");
+        if (word.empty() ||
+            word.find_first_of(" \t\n") != std::string_view::npos) {
+            return usage_error(err,
+                               "a word of a command is empty or holds "
+                               "a space");
         }
         if (!line.empty()) {
             line += ' ';

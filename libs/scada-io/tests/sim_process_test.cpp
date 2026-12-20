@@ -11,7 +11,6 @@
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
-#include "scada/driver/transport.h"
 #include "scada/io/io_hal.h"
 #include "scada/io/sim_tool.h"
 #include "scada/test/child_process.h"
@@ -87,6 +86,18 @@ std::vector<std::string> tool_command(
     return command;
 }
 
+// The lines of `text`, without their line ends.
+std::vector<std::string> lines_of(std::string_view text) {
+    std::vector<std::string> lines;
+    while (!text.empty()) {
+        const std::size_t end = text.find('\n');
+        lines.emplace_back(text.substr(0, end));
+        text = end == std::string_view::npos ? std::string_view{}
+                                             : text.substr(end + 1);
+    }
+    return lines;
+}
+
 struct ToolRun {
     std::optional<int> status;
     std::string out;
@@ -96,7 +107,8 @@ struct ToolRun {
 class IoSimProcess : public ::testing::Test {
 protected:
     void SetUp() override {
-        std::optional<TempDirectory> made = TempDirectory::create("scada-io-sim-process-");
+        std::optional<TempDirectory> made =
+            TempDirectory::create("scada-io-sim-process-");
         if (!made) {
             GTEST_FAIL() << "no temporary directory";
         }
@@ -194,7 +206,7 @@ TEST_F(IoSimProcess, TheToolsSettingsReachTheBackendInAnotherProcess) {
     EXPECT_EQ(write_lamp(backend, true), HalWriteResult::OK);
 }
 
-TEST_F(IoSimProcess, TheToolReportsWhatTheBackendWrote) {
+TEST_F(IoSimProcess, TheToolPrintsTheLevelsTheBackendWrote) {
     create();
     Backend backend;
     ASSERT_EQ(open(backend), HalStatus::OK);
@@ -205,21 +217,23 @@ TEST_F(IoSimProcess, TheToolReportsWhatTheBackendWrote) {
     ASSERT_EQ(levels.status, sim::TOOL_OK) << levels.err;
     // The horn's safe state was placed at the open; the lamp holds.
     EXPECT_EQ(levels.out, "level unset\n1 unset\n2 0\n3 1\n");
+}
+
+TEST_F(IoSimProcess, TheToolReportsEachWriteTheBackendMade) {
+    create();
+    Backend backend;
+    ASSERT_EQ(open(backend), HalStatus::OK);
+    EXPECT_EQ(write_lamp(backend, true), HalWriteResult::OK);
+    EXPECT_EQ(write_lamp(backend, false), HalWriteResult::OK);
 
     const ToolRun report = tool({"report", "c1"});
     ASSERT_EQ(report.status, sim::TOOL_OK) << report.err;
-    std::vector<std::string> lines;
-    std::string_view rest(report.out);
-    while (!rest.empty()) {
-        const std::size_t end = rest.find('\n');
-        lines.emplace_back(rest.substr(0, end));
-        rest = end == std::string_view::npos ? std::string_view{}
-                                             : rest.substr(end + 1);
-    }
+    const std::vector<std::string> lines = lines_of(report.out);
     ASSERT_EQ(lines.size(), 4U) << report.out;
-    EXPECT_EQ(lines[0].rfind("0 safe 3 1 ", 0), 0U) << lines[0];
-    EXPECT_EQ(lines[1].rfind("1 write 2 1 ", 0), 0U) << lines[1];
-    EXPECT_EQ(lines[2].rfind("2 write 2 0 ", 0), 0U) << lines[2];
+    // Each line ends with the write's time, which the test does not know.
+    EXPECT_TRUE(lines[0].starts_with("0 safe 3 1 ")) << lines[0];
+    EXPECT_TRUE(lines[1].starts_with("1 write 2 1 ")) << lines[1];
+    EXPECT_TRUE(lines[2].starts_with("2 write 2 0 ")) << lines[2];
     EXPECT_EQ(lines[3], "dropped 0");
     EXPECT_EQ(tool({"report", "other"}).out, "dropped 0\n");
 }

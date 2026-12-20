@@ -221,7 +221,8 @@ public:
                    std::optional<double> value) noexcept;
     void set_open_fault(std::uint32_t channel, OpenFault fault) noexcept;
     void set_calls_failed(std::uint32_t channel, bool failed) noexcept;
-    void set_delay(std::uint32_t channel, Call call, std::uint32_t millis) noexcept;
+    void set_delay(std::uint32_t channel, Call call,
+                   std::uint32_t millis) noexcept;
     void set_write_mode(std::uint32_t channel, std::uint32_t line,
                         WriteMode mode) noexcept;
 
