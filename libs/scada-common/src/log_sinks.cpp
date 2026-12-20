@@ -9,10 +9,10 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <ctime>
 #include <memory>
 #include <new>
 #include <span>
@@ -29,6 +29,7 @@ namespace scada {
 
 namespace {
 
+using log_internal::append_utc_time;
 using log_internal::BoundedText;
 using log_internal::UINT64_DIGITS;
 
@@ -205,37 +206,6 @@ void append_escaped(BoundedText& out, std::string_view text,
     }
 }
 
-// Appends `time_ns` as UTC, for example 2026-11-13T12:00:00.123Z.
-void append_utc_time(BoundedText& out, std::int64_t time_ns) noexcept {
-    const std::uint64_t total_ns = non_negative(time_ns);
-    const auto seconds = static_cast<std::time_t>(
-        total_ns / static_cast<std::uint64_t>(NANOSECONDS_PER_SECOND));
-    const std::uint64_t millis =
-        total_ns % static_cast<std::uint64_t>(NANOSECONDS_PER_SECOND) /
-        1'000'000U;
-    constexpr std::uint64_t TM_YEAR_BASE = 1900;  // tm_year counts from 1900
-    std::tm parts{};
-    // On failure `parts` stays zero and a recognisably wrong date is printed.
-    static_cast<void>(::gmtime_r(&seconds, &parts));
-    const auto field = [](int value) {
-        return static_cast<std::uint64_t>(std::max(value, 0));
-    };
-    out.append_number(field(parts.tm_year) + TM_YEAR_BASE, 4);
-    out.append('-');
-    out.append_number(field(parts.tm_mon) + 1, 2);
-    out.append('-');
-    out.append_number(field(parts.tm_mday), 2);
-    out.append('T');
-    out.append_number(field(parts.tm_hour), 2);
-    out.append(':');
-    out.append_number(field(parts.tm_min), 2);
-    out.append(':');
-    out.append_number(field(parts.tm_sec), 2);
-    out.append('.');
-    out.append_number(millis, 3);
-    out.append('Z');
-}
-
 class StreamSink final : public LogSink {
 public:
     explicit StreamSink(int descriptor) noexcept : fd_(descriptor) {}
@@ -387,5 +357,39 @@ Result<std::unique_ptr<LogSink>> make_default_sink() noexcept {
     }
     return make_stream_sink(STDERR_FILENO);
 }
+
+namespace log_internal {
+
+void append_utc_time(BoundedText& out, std::int64_t time_ns) noexcept {
+    namespace chrono = std::chrono;
+    // A time before 1970 is clamped to 1970, as the record's own time field
+    // is (non_negative).
+    const chrono::sys_time<chrono::nanoseconds> time{
+        chrono::nanoseconds(std::max<std::int64_t>(time_ns, 0))};
+    const chrono::sys_days day = chrono::floor<chrono::days>(time);
+    const chrono::year_month_day date{day};
+    const chrono::hh_mm_ss<chrono::milliseconds> clock{
+        chrono::floor<chrono::milliseconds>(time - day)};
+    // An int64 of nanoseconds ends in 2262: every field is non-negative.
+    const auto field = [](auto value) {
+        return static_cast<std::uint64_t>(value);
+    };
+    out.append_number(field(static_cast<int>(date.year())), 4);
+    out.append('-');
+    out.append_number(field(static_cast<unsigned>(date.month())), 2);
+    out.append('-');
+    out.append_number(field(static_cast<unsigned>(date.day())), 2);
+    out.append('T');
+    out.append_number(field(clock.hours().count()), 2);
+    out.append(':');
+    out.append_number(field(clock.minutes().count()), 2);
+    out.append(':');
+    out.append_number(field(clock.seconds().count()), 2);
+    out.append('.');
+    out.append_number(field(clock.subseconds().count()), 3);
+    out.append('Z');
+}
+
+}  // namespace log_internal
 
 }  // namespace scada
