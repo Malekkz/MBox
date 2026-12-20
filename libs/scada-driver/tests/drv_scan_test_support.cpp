@@ -14,6 +14,8 @@
 #include "scada/driver/hal.h"
 #include "test_hal.h"
 
+#include <time.h>
+
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -44,6 +46,7 @@ constexpr std::string_view USAGE =
     "           [--tagd-uid N] [--process NAME] [--heartbeat-ms N]\n"
     "           [--scan-period-ms N] [--input-high LINE]...\n"
     "           [--fail-opens K] [--absent-opens K] [--stall-after-reads K]\n"
+    "           [--hold-reads-after K]\n"
     "A driver of local I/O on the test HAL (D-305), for the integration\n"
     "tests of the scan runner. It loads the configuration of the process\n"
     "(--process, by default io) from the version store DIR.\n"
@@ -52,6 +55,8 @@ constexpr std::string_view USAGE =
     "--absent-opens the next K answer ABSENT, before the test HAL opens.\n"
     "--stall-after-reads makes every read after the first K spin for good:\n"
     "the scan stalls.\n"
+    "--hold-reads-after holds every read after the first K for up to 300 ms,\n"
+    "or until a channel is closed, before it touches its channel.\n"
     "At the end of a run whose threads are joined, the line `scan-test:\n"
     "opens=A closes=B calls_after_close=C attempts=D` is printed on\n"
     "standard error once the HAL is destroyed, before the tag database is\n"
@@ -188,6 +193,9 @@ private:
         if (arg == "--stall-after-reads") {
             return count(options_.stall_after_reads, MAX_COUNT);
         }
+        if (arg == "--hold-reads-after") {
+            return count(options_.hold_reads_after, MAX_COUNT);
+        }
         return false;
     }
 
@@ -222,6 +230,7 @@ ScriptedHal::ScriptedHal(TestLines& lines,
     : lines_(&lines),
       inner_(lines),
       stall_after_reads_(options.stall_after_reads),
+      hold_reads_after_(options.hold_reads_after),
       fail_left_(options.fail_opens),
       absent_left_(options.absent_opens) {}
 
@@ -284,6 +293,13 @@ void ScriptedHal::close_channel(const CompiledChannel& channel,
 
 SCADA_RT HalChannelState& ScriptedHal::inner_of(
     HalChannelState& state) const noexcept {
+    // Counted by the HAL's own counts too, before the state is touched: a
+    // state closed is freed by the framework, so its own flag may be gone
+    // (the tests have one channel, so no open state means none at all).
+    if (opened_.load(std::memory_order_acquire) <=
+        closed_.load(std::memory_order_acquire)) {
+        calls_after_close_.fetch_add(1, std::memory_order_relaxed);
+    }
     auto* const scripted = dynamic_cast<ScriptedState*>(&state);
     if (scripted == nullptr) {
         return state;
@@ -294,9 +310,34 @@ SCADA_RT HalChannelState& ScriptedHal::inner_of(
     return *scripted->inner;
 }
 
+namespace {
+
+SCADA_RT std::int64_t monotonic_now_ns() noexcept {
+    timespec now{};
+    (void)::clock_gettime(CLOCK_MONOTONIC, &now);
+    constexpr std::int64_t NS_PER_S = 1'000'000'000;
+    return (static_cast<std::int64_t>(now.tv_sec) * NS_PER_S) + now.tv_nsec;
+}
+
+}  // namespace
+
 SCADA_RT HalStatus ScriptedHal::read_inputs(const CompiledChannel& channel,
                                             HalChannelState& state,
                                             SampleSink& out) const noexcept {
+    if (hold_reads_after_ > 0 &&
+        held_reads_.fetch_add(1, std::memory_order_relaxed) >=
+            hold_reads_after_) {
+        // Held, not stalled (300 ms is below the stall limit of 3 periods
+        // plus 1 s): it ends at its bound, or once a channel is closed, and
+        // then touches the state as any read does.
+        constexpr std::int64_t HOLD_NS = 300'000'000;
+        const std::int64_t until = monotonic_now_ns() + HOLD_NS;
+        while (opened_.load(std::memory_order_acquire) >
+                   closed_.load(std::memory_order_acquire) &&
+               monotonic_now_ns() < until) {
+            scada::cpu_relax();
+        }
+    }
     HalChannelState& inner = inner_of(state);
     if (stall_after_reads_ > 0 &&
         reads_.fetch_add(1, std::memory_order_relaxed) >= stall_after_reads_) {

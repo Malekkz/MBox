@@ -488,6 +488,22 @@ TEST_F(ScanProcess, AStopSignalClosesEveryChannelBeforeTheHalGoes) {
     EXPECT_EQ(counts->calls_after_close, 0U);
 }
 
+// f2. The same stop while the scan thread is inside a read: each read
+// after the first five is held for up to 300 ms, or until a channel is
+// closed. The stop joins the scan thread before it closes the channel
+// (D-305: step 3 before step 5), so no held read ever sees its channel
+// closed; a close before the join would end the held read at once and its
+// read would follow the close.
+TEST_F(ScanProcess, AChannelIsClosedOnlyAfterTheScanThreadIsJoined) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--hold-reads-after", "5"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    const std::optional<HalCounts> counts = stop_cleanly();
+    ASSERT_TRUE(counts.has_value());
+    EXPECT_EQ(counts->opens, 1U);
+    EXPECT_EQ(counts->closes, 1U);
+    EXPECT_EQ(counts->calls_after_close, 0U);
+}
+
 // g. A start that fails after the opener exists (a point's tag missing,
 // found when the scan thread's handles are resolved) ends the run, exit
 // 1, without hanging, with every opened channel closed.

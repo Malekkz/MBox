@@ -39,6 +39,12 @@ struct ScanTestOptions {
     // `--stall-after-reads K`: read_inputs spins for good once K calls
     // have returned (0: never).
     std::uint32_t stall_after_reads = 0;
+    // `--hold-reads-after K`: once K reads have returned, each read is held
+    // for up to 300 ms, or until a channel is closed, before it touches its
+    // state (0: never). The scan thread is then inside a read whenever the
+    // stop comes, so a channel closed before its join is seen (D-305 step
+    // 5 after step 3).
+    std::uint32_t hold_reads_after = 0;
     bool help = false;
 };
 
@@ -96,6 +102,8 @@ private:
     TestLines* lines_;
     TestHal inner_;
     std::uint32_t stall_after_reads_;
+    std::uint32_t hold_reads_after_;
+    mutable std::atomic<std::uint64_t> held_reads_{0};
     // Main thread only, but read by the destructor: atomics keep that
     // obviously safe whatever thread destroys the HAL.
     mutable std::atomic<std::uint32_t> fail_left_;
