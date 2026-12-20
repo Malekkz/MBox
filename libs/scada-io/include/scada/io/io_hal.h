@@ -83,8 +83,12 @@ public:
     // next opens. FAILED, with each refused attempt reported and no level
     // stored, if the tool set an output's line to refuse and the output's
     // `at_start` is `safe`: the safe level is part of the open (DI 13.5),
-    // so the open did not happen. FAILED for a channel of another backend
-    // (it is not run).
+    // so the open did not happen. FAILED as well if the tool sets the line
+    // to refuse while the open places the levels: each placement's own
+    // result counts, no line is placed after a refused one, and a line
+    // placed before it keeps its safe level (a real line request is one
+    // call; the simulator places line by line). FAILED for a channel of another
+    // backend (it is not run).
     [[nodiscard]] driver::HalStatus open_channel(
         const driver::CompiledChannel& channel,
         std::unique_ptr<driver::HalChannelState>& state)
