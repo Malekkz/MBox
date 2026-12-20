@@ -2286,7 +2286,8 @@ log at configure), counts per exception code (the log:
   its own. A logger thread (the logger of `libscada-common`, D-26) drains
   them and writes the journal with a non-blocking send; a record it cannot
   send is dropped and counted (`log_dropped`). A full thread queue drops the
-  record and counts it the same way. The push allocates nothing and makes
+  record and counts it the same way, except a worker's device and channel
+  records, which wait for room within the channel's budget (below). The push allocates nothing and makes
   no system call; it is the only logging path of every other thread, and it
   is allowed in `SCADA_RT` functions of a real-time thread.
 - Each record has a fixed `MESSAGE_ID`, a level and named fields: device
