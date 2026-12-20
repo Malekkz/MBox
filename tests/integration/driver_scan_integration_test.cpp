@@ -339,24 +339,27 @@ protected:
                << " GOOD: " << driver().err();
     }
 
-    // SIGTERM ends the driver with exit 0; its HAL's counts.
-    std::optional<HalCounts> stop_cleanly() {
+    // SIGTERM ends the driver with exit 0; its HAL's counts. A failure, and
+    // zero counts, if it does not stop so or prints none.
+    HalCounts stop_cleanly() {
         const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
         if (!ending.has_value() || ending->by_signal ||
             ending->number != EXIT_OK) {
             ADD_FAILURE() << "no clean stop: " << driver().err();
-            return std::nullopt;
+            return {};
         }
         return counts();
     }
 
-    // The counts the driver printed; a failure if it printed none.
-    std::optional<HalCounts> counts() {
-        std::optional<HalCounts> printed = hal_counts(driver().err());
+    // The counts the driver printed; a failure, and zero counts, if it
+    // printed none.
+    HalCounts counts() {
+        const std::optional<HalCounts> printed = hal_counts(driver().err());
         if (!printed.has_value()) {
             ADD_FAILURE() << "no single scan-test line: " << driver().err();
+            return {};
         }
-        return printed;
+        return *printed;
     }
 
 private:
@@ -369,12 +372,9 @@ TEST_F(ScanProcess, EachInputLineReachesItsTag) {
     ASSERT_TRUE(start_inputs({"--input-high", "3"}));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
-    const std::optional<HalCounts> counts = stop_cleanly();
-    if (!counts.has_value()) {
-        FAIL() << "no HAL counts printed";
-    }
-    EXPECT_EQ(counts->opens, 1U);
-    EXPECT_EQ(counts->attempts, 1U);
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.attempts, 1U);
 }
 
 // b. An open that answers FAILED leaves the channel's points BAD with
@@ -389,14 +389,11 @@ TEST_F(ScanProcess, AFailedOpenIsRetriedUntilTheInputsReadGood) {
     }));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
-    const std::optional<HalCounts> counts = stop_cleanly();
-    if (!counts.has_value()) {
-        FAIL() << "no HAL counts printed";
-    }
+    const HalCounts counts = stop_cleanly();
     // Two refused, the third opened; none after it.
-    EXPECT_EQ(counts->attempts, 3U);
-    EXPECT_EQ(counts->opens, 1U);
-    EXPECT_EQ(counts->closes, 1U);
+    EXPECT_EQ(counts.attempts, 3U);
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
 }
 
 // b. An open that answers ABSENT leaves the points BAD with 5.2's ABSENT:
@@ -412,13 +409,10 @@ TEST_F(ScanProcess, AnAbsentChannelIsBadAbsentUntilItIsFoundAgain) {
                (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0;
     }));
     EXPECT_TRUE(reads("d1.button", 1));
-    const std::optional<HalCounts> counts = stop_cleanly();
-    if (!counts.has_value()) {
-        FAIL() << "no HAL counts printed";
-    }
-    EXPECT_EQ(counts->attempts, 2U);
-    EXPECT_EQ(counts->opens, 1U);
-    EXPECT_EQ(counts->closes, 1U);
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.attempts, 2U);
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
 }
 
 // c. A scan that stops cycling (a read that never returns, without a
@@ -454,13 +448,10 @@ TEST_F(ScanProcess, AGenerationChangeRunsTheNextGeneration) {
         << driver().err();
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
-    const std::optional<HalCounts> counts = stop_cleanly();
-    if (!counts.has_value()) {
-        FAIL() << "no HAL counts printed";
-    }
-    EXPECT_EQ(counts->opens, 2U);
-    EXPECT_EQ(counts->closes, counts->opens);
-    EXPECT_EQ(counts->calls_after_close, 0U);
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
 }
 
 // e. Outputs are not served until 107-c2b (D-305): a configuration with
@@ -478,13 +469,10 @@ TEST_F(ScanProcess, AConfigurationWithAnOutputIsRefused) {
         driver().err(),
         {R"(MESSAGE_ID="io-outputs-not-served")", R"(OUTPUT="lamp_cmd")"}))
         << driver().err();
-    const std::optional<HalCounts> printed = counts();
-    if (!printed.has_value()) {
-        FAIL() << "no HAL counts printed";
-    }
-    EXPECT_EQ(printed->attempts, 0U);
-    EXPECT_EQ(printed->opens, 0U);
-    EXPECT_EQ(printed->closes, 0U);
+    const HalCounts printed = counts();
+    EXPECT_EQ(printed.attempts, 0U);
+    EXPECT_EQ(printed.opens, 0U);
+    EXPECT_EQ(printed.closes, 0U);
 }
 
 // f. A stop signal: the scan thread is joined, the channel closed, then
@@ -493,13 +481,10 @@ TEST_F(ScanProcess, AConfigurationWithAnOutputIsRefused) {
 TEST_F(ScanProcess, AStopSignalClosesEveryChannelBeforeTheHalGoes) {
     ASSERT_TRUE(start_inputs({"--input-high", "3"}));
     ASSERT_TRUE(reads("d1.button", 1));
-    const std::optional<HalCounts> counts = stop_cleanly();
-    if (!counts.has_value()) {
-        FAIL() << "no HAL counts printed";
-    }
-    EXPECT_EQ(counts->opens, 1U);
-    EXPECT_EQ(counts->closes, 1U);
-    EXPECT_EQ(counts->calls_after_close, 0U);
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
 }
 
 // f2. The same stop while the scan thread is inside a read: each read
@@ -511,13 +496,10 @@ TEST_F(ScanProcess, AStopSignalClosesEveryChannelBeforeTheHalGoes) {
 TEST_F(ScanProcess, AChannelIsClosedOnlyAfterTheScanThreadIsJoined) {
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--hold-reads-after", "5"}));
     ASSERT_TRUE(reads("d1.button", 1));
-    const std::optional<HalCounts> counts = stop_cleanly();
-    if (!counts.has_value()) {
-        FAIL() << "no HAL counts printed";
-    }
-    EXPECT_EQ(counts->opens, 1U);
-    EXPECT_EQ(counts->closes, 1U);
-    EXPECT_EQ(counts->calls_after_close, 0U);
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
 }
 
 // g. A start that fails after the opener exists (a point's tag missing,
@@ -527,12 +509,9 @@ TEST_F(ScanProcess, AFailedStartAfterTheAssignClosesWhatItOpened) {
     omit_tag("d1.other");
     ASSERT_TRUE(start_inputs({"--input-high", "3"}));
     ASSERT_TRUE(fails_start(driver(), "d1.other"));
-    const std::optional<HalCounts> printed = counts();
-    if (!printed.has_value()) {
-        FAIL() << "no HAL counts printed";
-    }
-    EXPECT_EQ(printed->closes, printed->opens);
-    EXPECT_EQ(printed->calls_after_close, 0U);
+    const HalCounts printed = counts();
+    EXPECT_EQ(printed.closes, printed.opens);
+    EXPECT_EQ(printed.calls_after_close, 0U);
 }
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)

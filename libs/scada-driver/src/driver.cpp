@@ -1955,7 +1955,7 @@ Status Driver::Impl::assign_local() noexcept {
         return fail_start(queues, "cannot make the log queues");
     }
     std::shared_ptr<LogQueue> scan_queue;
-    if (Status made = scan_log_queue(scan_queue); !made.ok()) {
+    if (const Status made = scan_log_queue(scan_queue); !made.ok()) {
         return fail_start(made, "cannot make the log queues");
     }
     const Status assigned = scan_->assign(*scan, config_->channels, *clock_,
