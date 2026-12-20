@@ -12,11 +12,22 @@
 // padding (section 9 of the coding standard). Only `sim_state.cpp` touches
 // the mapping; this header gives the layout and the checks that do not.
 
+#include "scada/common/fd.h"
+#include "scada/common/mapped_region.h"
+#include "scada/common/realtime.h"
+#include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/io/sim_command.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace scada::io::sim {
 
@@ -124,6 +135,142 @@ struct SimCounts {
 
 // True if `text` holds 1 to 31 bytes from '!' to '~', then only NULs.
 [[nodiscard]] bool valid_sim_text(const SimText& text) noexcept;
+
+// One channel of a state to create: its configured name and its lines'
+// keys (a `line`'s offset or name, or an analog `channel`), each 1 to 31
+// printable bytes, distinct within the channel.
+struct SimChannelSpec {
+    std::string name;
+    std::vector<std::string> lines;
+};
+
+// A line's level in the report: empty if no write reached it since the
+// state was created.
+struct SimLevel {
+    std::string key;
+    std::optional<bool> level;
+};
+
+// One write in the report. `complete` is false for a slot whose writer was
+// stopped part way (its sequence number is not the one expected): the other
+// fields are then not to be trusted.
+struct SimWrite {
+    bool complete = false;
+    std::uint32_t line = 0;  // index within the channel
+    Call call = Call::WRITE;
+    bool value = false;
+    std::int64_t time_ns = 0;
+};
+
+// A channel's report: its writes in order, and how many the full ring
+// dropped.
+struct SimReportCopy {
+    std::vector<SimWrite> writes;
+    std::uint64_t dropped = 0;
+};
+
+// The state, mapped. Move-only; owns the descriptor (which carries the
+// lock) and the mapping.
+//
+// Every index read from the mapping is checked against the header's counts
+// at each use, since another process may write it (DI 14).
+class SimState {
+public:
+    SimState() noexcept = default;
+
+    // The tool. Creates the file at `path` with mode 0660, failing with
+    // ALREADY_EXISTS if anything is there (it never follows a link), and
+    // writes the layout for `channels` with `ring_slots` writes per ring,
+    // every line unset; the header's magic last. INVALID_ARGUMENT for a
+    // spec out of bounds (a name or key not 1 to 31 printable bytes, a
+    // repeated name or key, counts outside SIM_MAX_*); IO_ERROR, errno set,
+    // if the file cannot be made. The state is then mapped read-write.
+    [[nodiscard]] static Result<SimState> create(
+        const std::string& path, std::span<const SimChannelSpec> channels,
+        std::uint32_t ring_slots);
+
+    // `scada-io`, `scada-io-safe` and the tool. Opens the file at `path`
+    // without following a link and checks, in this order: a regular file,
+    // not writable by others, its size and header (`check_sim_header`), its
+    // owner the uid the header records, and every channel's name, line
+    // range and every line's key. NOT_FOUND if there is no file, IO_ERROR,
+    // errno set, if it cannot be opened or mapped, DATA_CORRUPT naming the
+    // first check that fails.
+    [[nodiscard]] static Result<SimState> open(const std::string& path,
+                                               MapAccess access) noexcept;
+
+    // True if a state is mapped.
+    [[nodiscard]] bool valid() const noexcept { return region_.valid(); }
+
+    // The channel's index, or empty if no channel has the name.
+    [[nodiscard]] std::optional<std::uint32_t> find_channel(
+        std::string_view name) const noexcept;
+
+    // The line's index within `channel`, or empty if the channel has no
+    // line of that key (or the channel's range is no longer valid).
+    [[nodiscard]] std::optional<std::uint32_t> find_line(
+        std::uint32_t channel, std::string_view key) const noexcept;
+
+    // The number of lines of `channel`; 0 for an index out of range.
+    [[nodiscard]] std::uint32_t line_count(
+        std::uint32_t channel) const noexcept;
+
+    // The tool's settings (a read-write mapping). Indexes out of range are
+    // ignored: the tool found them with `find_channel` and `find_line`.
+    void set_input(std::uint32_t channel, std::uint32_t line,
+                   std::optional<double> value) noexcept;
+    void set_open_fault(std::uint32_t channel, OpenFault fault) noexcept;
+    void set_calls_failed(std::uint32_t channel, bool failed) noexcept;
+    void set_delay(std::uint32_t channel, Call call, std::uint32_t millis) noexcept;
+    void set_write_mode(std::uint32_t channel, std::uint32_t line,
+                        WriteMode mode) noexcept;
+
+    // The settings as the backend reads them, from any thread. A value
+    // outside its enumeration reads as the fault (FAILED, REFUSE); an index
+    // out of range as NONE, not failed, no delay and no input.
+    SCADA_RT [[nodiscard]] OpenFault open_fault(
+        std::uint32_t channel) const noexcept;
+    SCADA_RT [[nodiscard]] bool calls_failed(
+        std::uint32_t channel) const noexcept;
+    SCADA_RT [[nodiscard]] std::uint32_t delay_ms(std::uint32_t channel,
+                                                  Call call) const noexcept;
+    SCADA_RT [[nodiscard]] std::optional<double> input(
+        std::uint32_t channel, std::uint32_t line) const noexcept;
+
+    // A write of `call` (WRITE or SAFE) by the one thread that serves the
+    // channel (DI 14): REFUSED if the line's writes are refused (nothing is
+    // stored); otherwise the level is stored and the write appended to the
+    // channel's ring, or counted as dropped if it is full. False for an
+    // index out of range or a read-only mapping. No system call.
+    SCADA_RT [[nodiscard]] bool write(std::uint32_t channel, std::uint32_t line,
+                                      Call call, bool value,
+                                      std::int64_t time_ns,
+                                      bool& refused) const noexcept;
+
+    // The report, for the tool and tests. Allocates.
+    [[nodiscard]] std::vector<SimLevel> levels(std::uint32_t channel) const;
+    [[nodiscard]] SimReportCopy report(std::uint32_t channel) const;
+
+    // `scada-io`: takes the file's open file description lock (F_OFD_SETLK,
+    // write) without waiting, and holds it until this state is destroyed.
+    // UNAVAILABLE if another holds it; IO_ERROR, errno set, otherwise.
+    [[nodiscard]] Status lock() const noexcept;
+
+private:
+    SimState(Fd file, MappedRegion region, const SimCounts& counts) noexcept
+        : file_(std::move(file)), region_(std::move(region)), counts_(counts) {}
+
+    // The channel or line slot, or null for an index out of range; a line's
+    // range is read from its channel and checked at each use.
+    [[nodiscard]] SimChannel* channel_slot(
+        std::uint32_t channel) const noexcept;
+    [[nodiscard]] SimLine* line_slot(std::uint32_t channel,
+                                     std::uint32_t line) const noexcept;
+
+    Fd file_;
+    MappedRegion region_;
+    SimCounts counts_;
+};
 
 }  // namespace scada::io::sim
 
