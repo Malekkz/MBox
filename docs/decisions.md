@@ -8918,6 +8918,21 @@ Tests (107-b): the layout's assertions; each refused open (a link, an owner othe
 
 **The profiles' arithmetic** (the C++ review of PR 473, 2026-12-19; configuration schemas erratum 0.26.1). B.3's `min + (max - min) * x` is not finite for ends such as -1.7e308 and 1.7e308, and `std::lerp`, which slice 107-b1 first used, has no formula fixed by the standard (libstdc++ picks one by the ends' signs), so neither gave the same bits everywhere. B.3 now writes the mapping `r(x)` in two forms, `x * max + (1 - x) * min` when `min <= 0 <= max` and `min + x * (max - min)` otherwise, each operation rounded on its own; `libscada-io` computes it so, one operation per statement, and compiles `profile.cpp` with `-ffp-contract=off` (the lead, 2026-12-19; GCC and Clang both take it), so that no multiply and add are fused whatever a compiler's default contraction. `ramp` and `random` give the same bits on every platform; `sine` does not, since `sin` is the C library's. Tests: exact bit patterns, worked out apart from the code, for ends of one sign, of opposite signs and at ±DBL_MAX; a mutant with the single formula fails them.
 
+**What slice 107-b2 chose where DI 14 and the text above leave it open** (#107):
+- **Addressing.** A channel in the state is found by its name and a line by its key: the point's `line` name, or its `line` or `channel` offset written in decimal. Names and keys are 1 to 31 bytes of printable ASCII other than a space. A simulator channel that the state does not name, or a point whose key its channel lacks, makes the open FAILED with its record.
+- **`at_start` at the open.** `safe` writes the output's safe state to the line and reports it as a `safe` write, so the report shows what drove the line first. `hold` writes nothing, so the line reads as it was: unset in a fresh state.
+- **The lock.** `scada-io` takes it at its first open of a simulator channel and keeps it until the HAL is destroyed. A second holder makes that open FAILED.
+- **A slow call** waits on the HAL's clock with `cpu_relax()`, without sleeping or a system call beyond 13.3's `clock_gettime`. Its time bound is the delay the tool set, at most 60 s, which is the point of the setting (13.1's slow-call rule).
+- **A full ring** keeps its first writes and counts the rest as dropped. It does not wrap, so a reader never meets a slot being reused.
+- **The tool.** `scada-io-sim --state PATH create [--ring SLOTS] NAME=KEY[,KEY]...` makes the state: mode 0660, owned by whoever runs it, never over an existing path, with 1024 slots per ring by default. `scada-io-sim --state PATH COMMAND [WORD]...` runs one command of the control language (`sim_command.h`) and exits: 0 done, 1 when the state cannot be made or opened or names no such channel or line, 2 for arguments that are not a command. `report` and `levels` map the state read-only. The tool lives in `libscada-io` (`sim_tool.h`) behind a thin executable, and is installed only with the component `test-tools` (D-41).
+- **Limits.** At most 256 channels, 4096 lines and 65,536 slots per ring. That is more than DI 14's 300 devices, at one line each.
+
+Tests (107-b2):
+- The tool's arguments, `create`, each setting and both printouts (`sim_tool_test.cpp`).
+- Two processes on one state (`scada-io-sim-process-test`): the executable creates the state and drives it, and the backend in the test process reads its settings and writes what the tool then reports.
+- Mutants of every open check, the index check at use, the drop count, the refusal, the sequence check, the lock, and the tool's line lookup, torn-slot printing and word check. Each fails a test.
+- The sequence number's "before" and "after" reads are told apart only by a concurrent writer. A single thread sees one value, so a mutant without one of the two reads survives; a mutant without both fails the torn-slot test.
+
 ## D-308: An output line that no output targets is refused, CF-663 (#107)
 
 Date: 2026-12-19
