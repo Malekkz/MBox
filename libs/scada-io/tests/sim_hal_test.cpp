@@ -66,6 +66,25 @@ std::string tree() {
         "target: d1.horn, no_feedback: true }\n");
 }
 
+// As `tree()`, with the lamp also `at_start: safe`, its safe state off: two
+// safe outputs on one channel.
+std::string two_safe_tree() {
+    return test::io_tree(
+        "backend: simulator",
+        "          - { name: level, address: { channel: level, profile: { "
+        "type: ramp, max: 10, period: 1s } } }\n"
+        "          - { name: button, address: { line: 1, direction: input, "
+        "profile: { type: square, period: 1s } } }\n"
+        "          - { name: lamp, access: rw, storage: volatile, address: { "
+        "line: 2, direction: output, at_start: safe } }\n"
+        "          - { name: horn, access: rw, storage: volatile, address: "
+        "{ line: 3, direction: output, at_start: safe } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"
+        "  - { name: horn_cmd, area: a, safe_state: on, kind: single, "
+        "target: d1.horn, no_feedback: true }\n");
+}
+
 // A clock that moves on by `step_ns` at each reading, so that a delay the
 // tool set ends.
 class SteppingClock final : public driver::Clock {
@@ -155,6 +174,12 @@ protected:
             return std::nullopt;
         }
         return results[0];
+    }
+
+    // The channel of `text` in place of `tree()`'s.
+    void use_tree(const std::string& text) {
+        compiled_ = test::compile_io(text);
+        ASSERT_TRUE(compiled_.status.ok()) << compiled_.errors;
     }
 
     // A HAL that reports its writes as `writer`'s, in place of the first.
@@ -288,6 +313,28 @@ TEST_F(IoSimHal, ARefusedSafeLevelAtTheOpenFailsTheOpen) {
     report = tool().report(0);
     ASSERT_EQ(report.writes.size(), 2U);
     EXPECT_TRUE(report.writes[1].applied);
+}
+
+// All or none, as a real line request: the lamp's line applies, the horn's
+// refuses, and neither level is stored; the retry stores both.
+TEST_F(IoSimHal, ARefusedSafeLevelStoresNoOtherLineAtTheOpen) {
+    use_tree(two_safe_tree());
+    tool().set_write_mode(0, HORN, sim::WriteMode::REFUSE);
+    EXPECT_EQ(open(), HalStatus::FAILED);
+    EXPECT_EQ(tool().levels(0)[LAMP].level, std::nullopt);
+    EXPECT_EQ(tool().levels(0)[HORN].level, std::nullopt);
+    sim::SimReportCopy report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 1U);  // the horn's, refused
+    expect_attempt(report.writes[0], HORN, Call::SAFE, false);
+
+    tool().set_write_mode(0, HORN, sim::WriteMode::APPLY);
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_EQ(tool().levels(0)[LAMP].level, false);
+    EXPECT_EQ(tool().levels(0)[HORN].level, true);
+    report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 3U);
+    expect_attempt(report.writes[1], LAMP, Call::SAFE, true);
+    expect_attempt(report.writes[2], HORN, Call::SAFE, true);
 }
 
 // `hold` writes nothing at the open, so a line that refuses does not stop
