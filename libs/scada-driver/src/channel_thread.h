@@ -11,9 +11,12 @@
 // channel. `scada-io`'s runner (107-c1) serves its channels from the scan
 // thread. The calls are those `Driver::Impl` made on `Worker` before this
 // seam, with the same contracts; `Worker` (worker.h) documents how it
-// meets each. This is the first step of the boundary (D-305): the calls
-// only a protocol driver has (the transport, kept connections, the engine
-// hand-over of a reload) move to a sub-interface with 107-c1.
+// meets each. `ChannelThread` holds the calls every runner's threads
+// answer; `ProtocolThread` holds those only a protocol driver's thread has
+// (its channel with a transport, kept connections, the engine hand-over of
+// a reload), and `Driver::Impl` reaches them only through
+// `ChannelRunner::protocol`, so that no runner implements a call it has no
+// use for (107-c1a, D-305).
 
 #include "scada/common/log.h"
 #include "scada/common/status.h"
@@ -66,6 +69,51 @@ public:
     // UNAVAILABLE if the thread cannot be had.
     [[nodiscard]] virtual Status start() noexcept = 0;
 
+    // Whether `assign` gave it a channel.
+    [[nodiscard]] virtual bool assigned() const noexcept = 0;
+    // The owner it writes; none for a channel without a tag. Any thread.
+    [[nodiscard]] virtual std::optional<std::uint16_t> owner()
+        const noexcept = 0;
+    // The channel it runs, valid once assigned. Any thread.
+    [[nodiscard]] virtual const CompiledChannel& channel() const noexcept = 0;
+
+    // Asks the thread to stop at its next boundary (DI 10; D-181). Any
+    // thread, any number of times.
+    virtual void request_stop() noexcept = 0;
+    // Joins the thread if it has returned; true when it is joined (or was
+    // never started).
+    virtual bool join_if_returned() noexcept = 0;
+
+    // Moves at every boundary and every wake of a wait (2.6). Any thread.
+    [[nodiscard]] virtual std::uint64_t progress() const noexcept = 0;
+    // Any thread. Every implementation stores each phase with release and
+    // reads it with acquire: `Driver::Impl` relies on it to see, once it
+    // reads FAILED, the `failure()` the thread set, and once it reads
+    // WRITTEN, the thread's writes of 9.1.
+    [[nodiscard]] virtual Phase phase() const noexcept = 0;
+    // True once the thread has returned (FAILED or DONE). Any thread.
+    [[nodiscard]] virtual bool returned() const noexcept = 0;
+    // Valid once the phase is FAILED.
+    [[nodiscard]] virtual const Status& failure() const noexcept = 0;
+    // The stall limit of the configuration the thread runs (2.6). Any
+    // thread.
+    [[nodiscard]] virtual std::int64_t stall_limit_ns() const noexcept = 0;
+    // Tag writes and notifies the library refused (M9). Any thread.
+    [[nodiscard]] virtual std::uint64_t refused_writes() const noexcept = 0;
+
+    // The channel's budget of device, channel and exception records per
+    // period (`channel_record_budget`; DI 11.3, D-314). Main thread, at any
+    // time: the thread takes it at its next step.
+    virtual void set_record_budget(std::size_t budget) noexcept = 0;
+};
+
+// The calls only a protocol driver's thread has: its channel with a
+// protocol and a transport, the kept connection of a generation change
+// (D-226), and the engine hand-over of a live reload (DI 12; D-218). A
+// local channel has no transport, and reloads by an end and an open
+// (107-d).
+class ProtocolThread : public ChannelThread {
+public:
     // Gives the waiting thread its channel, after the checked load; all is
     // borrowed but the transport (null for a disabled channel). `kept`: a
     // connection kept across a generation change (D-226). Once, before
@@ -90,17 +138,6 @@ public:
     virtual void begin(PointHandles handles,
                        SystemTagHandles system) noexcept = 0;
 
-    // Whether `assign` gave it a channel.
-    [[nodiscard]] virtual bool assigned() const noexcept = 0;
-    // The owner it writes; none for a channel without a tag. Any thread.
-    [[nodiscard]] virtual std::optional<std::uint16_t> owner()
-        const noexcept = 0;
-    // The channel it runs, valid once assigned. Any thread.
-    [[nodiscard]] virtual const CompiledChannel& channel() const noexcept = 0;
-
-    // Asks the thread to stop at its next boundary (DI 10; D-181). Any
-    // thread, any number of times.
-    virtual void request_stop() noexcept = 0;
     // Asks the thread to keep an idle connection at its next stop (D-226).
     // Before the command thread's drain and before `request_stop`, once.
     virtual void keep_connection_at_stop() noexcept = 0;
@@ -108,26 +145,6 @@ public:
     // when none was kept. Once the thread has returned.
     [[nodiscard]] virtual std::unique_ptr<Transport> take_kept(
         KeptState& counts) noexcept = 0;
-    // Joins the thread if it has returned; true when it is joined (or was
-    // never started).
-    virtual bool join_if_returned() noexcept = 0;
-
-    // Moves at every boundary and every wake of a wait (2.6). Any thread.
-    [[nodiscard]] virtual std::uint64_t progress() const noexcept = 0;
-    // Any thread. Every implementation stores each phase with release and
-    // reads it with acquire: `Driver::Impl` relies on it to see, once it
-    // reads FAILED, the `failure()` the thread set, and once it reads
-    // WRITTEN, the thread's writes of 9.1.
-    [[nodiscard]] virtual Phase phase() const noexcept = 0;
-    // True once the thread has returned (FAILED or DONE). Any thread.
-    [[nodiscard]] virtual bool returned() const noexcept = 0;
-    // Valid once the phase is FAILED.
-    [[nodiscard]] virtual const Status& failure() const noexcept = 0;
-    // The stall limit of the configuration the thread runs (2.6). Any
-    // thread.
-    [[nodiscard]] virtual std::int64_t stall_limit_ns() const noexcept = 0;
-    // Tag writes and notifies the library refused (M9). Any thread.
-    [[nodiscard]] virtual std::uint64_t refused_writes() const noexcept = 0;
 
     // --- A reload (DI 12; D-218) ---------------------------------------
     // The tag writer the running engine writes through; null before the
@@ -140,10 +157,6 @@ public:
         const noexcept = 0;
     // The configuration epoch of the start. Before `begin`.
     virtual void set_config_epoch(std::uint64_t epoch) noexcept = 0;
-    // The channel's budget of device, channel and exception records per
-    // period (`channel_record_budget`; DI 11.3, D-314). Main thread, at any
-    // time: the thread takes it at its next step.
-    virtual void set_record_budget(std::size_t budget) noexcept = 0;
     // Hands `handover` to the thread, which takes it over at a boundary
     // and acknowledges its epoch. False, `handover` left with the caller,
     // while an earlier one is not yet taken over or taken back.
@@ -177,6 +190,13 @@ public:
     [[nodiscard]] virtual std::unique_ptr<ChannelThread> make_writer(
         scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
         TagWriteFn write) const = 0;
+
+    // `thread`, made by this runner, as a protocol driver's thread; null
+    // when this runner's threads have no protocol. The main thread calls
+    // the protocol-only calls through it, and never on a thread for which
+    // it answers null.
+    [[nodiscard]] virtual ProtocolThread* protocol(
+        ChannelThread& thread) const noexcept = 0;
 };
 
 // The protocol drivers' runner: a `Worker` per thread (worker.h). The same

@@ -688,6 +688,13 @@ public:
         TagWriteFn write) const override {
         return std::make_unique<Worker>(ctx, owner, clock, write);
     }
+
+    // Every thread this runner makes is a Worker, which is a
+    // ProtocolThread.
+    [[nodiscard]] ProtocolThread* protocol(
+        ChannelThread& thread) const noexcept override {
+        return dynamic_cast<ProtocolThread*>(&thread);
+    }
 };
 
 }  // namespace
