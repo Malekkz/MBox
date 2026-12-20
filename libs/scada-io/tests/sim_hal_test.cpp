@@ -1,0 +1,416 @@
+// The simulator backend on the shared state (driver interface contract 14;
+// #107, D-307): the open finds the channel and its lines and takes the lock,
+// the tool's settings reach the calls, and every write is reported.
+
+#include "io_fixture.h"
+#include "scada/common/mapped_region.h"
+#include "scada/common/realtime.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/transport.h"
+#include "scada/io/io_hal.h"
+#include "scada/io/sim_command.h"
+#include "scada/io/sim_state.h"
+#include "scada/test/temp_directory.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace scada::io {
+namespace {
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+using driver::HalChannelState;
+using driver::HalStatus;
+using driver::HalWrite;
+using driver::HalWriteResult;
+using sim::Call;
+using sim::SimState;
+
+constexpr std::uint32_t RING = 8;
+constexpr std::uint32_t LEVEL = 0;   // analog input, ramp 0..10 over 1 s
+constexpr std::uint32_t BUTTON = 1;  // digital input, square of 1 s
+constexpr std::uint32_t LAMP = 2;    // output, `at_start: hold`
+constexpr std::uint32_t HORN = 3;    // output, `at_start: safe`, safe on
+
+// Points as hal_test.cpp's tree, with `hold` for the lamp; each line's key
+// in the state is its address.
+std::string tree() {
+    return test::io_tree(
+        "backend: simulator",
+        "          - { name: level, address: { channel: level, profile: { "
+        "type: ramp, max: 10, period: 1s } } }\n"
+        "          - { name: button, address: { line: 1, direction: input, "
+        "profile: { type: square, period: 1s } } }\n"
+        "          - { name: lamp, access: rw, storage: volatile, address: { "
+        "line: 2, direction: output, at_start: hold } }\n"
+        "          - { name: horn, access: rw, storage: volatile, address: "
+        "{ line: 3, direction: output, at_start: safe } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: on, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"
+        "  - { name: horn_cmd, area: a, safe_state: on, kind: single, "
+        "target: d1.horn, no_feedback: true }\n");
+}
+
+// As `tree()`, with the lamp also `at_start: safe`, its safe state off: two
+// safe outputs on one channel.
+std::string two_safe_tree() {
+    return test::io_tree(
+        "backend: simulator",
+        "          - { name: level, address: { channel: level, profile: { "
+        "type: ramp, max: 10, period: 1s } } }\n"
+        "          - { name: button, address: { line: 1, direction: input, "
+        "profile: { type: square, period: 1s } } }\n"
+        "          - { name: lamp, access: rw, storage: volatile, address: { "
+        "line: 2, direction: output, at_start: safe } }\n"
+        "          - { name: horn, access: rw, storage: volatile, address: "
+        "{ line: 3, direction: output, at_start: safe } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"
+        "  - { name: horn_cmd, area: a, safe_state: on, kind: single, "
+        "target: d1.horn, no_feedback: true }\n");
+}
+
+// A clock that moves on by `step_ns` at each reading, so that a delay the
+// tool set ends.
+class SteppingClock final : public driver::Clock {
+public:
+    SCADA_RT [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
+        now_ns_ += step_ns_;
+        return now_ns_;
+    }
+    SCADA_RT [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
+        return monotonic_ns();
+    }
+    void set_step(std::int64_t step_ns) noexcept { step_ns_ = step_ns; }
+    [[nodiscard]] std::int64_t now() const noexcept { return now_ns_; }
+
+private:
+    mutable std::int64_t now_ns_ = 1'000'000'000;
+    std::int64_t step_ns_ = 0;
+};
+
+class IoSimHal : public ::testing::Test {
+protected:
+    void SetUp() override {
+        std::optional<scada::test::TempDirectory> made_dir =
+            scada::test::TempDirectory::create("scada-io-sim-hal-");
+        if (!made_dir) {
+            GTEST_FAIL() << "no temporary directory";
+        }
+        state_path_ = (made_dir->path() / "state").string();
+        temp_.emplace(std::move(*made_dir));
+        const std::vector<sim::SimChannelSpec> channels{
+            {.name = "c1", .lines = {"level", "1", "2", "3"}},
+            {.name = "other", .lines = {"0"}},
+        };
+        Result<SimState> made = SimState::create(state_path_, channels, RING);
+        ASSERT_TRUE(made.ok()) << made.status().message();
+        tool_ = std::move(made).value();
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): the test's one thread
+        ASSERT_EQ(::setenv(IoHal::SIM_STATE_VARIABLE, state_path_.c_str(), 1),
+                  0);
+        compiled_ = test::compile_io(tree());
+        ASSERT_TRUE(compiled_.status.ok()) << compiled_.errors;
+        hal_ = std::make_unique<IoHal>(clock_);
+    }
+
+    void TearDown() override {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): the test's one thread
+        ::unsetenv(IoHal::SIM_STATE_VARIABLE);
+    }
+
+    [[nodiscard]] const driver::CompiledChannel& channel() const {
+        return compiled_.config.channels.at(0);
+    }
+
+    [[nodiscard]] HalStatus open() {
+        return hal_->open_channel(channel(), state_);
+    }
+
+    // The samples of one read by point; -1 for a point not read.
+    [[nodiscard]] std::array<double, 4> read(
+        HalStatus expected = HalStatus::OK) {
+        std::array<driver::DeliveredSample, 8> storage{};
+        driver::SampleSink sink(storage);
+        EXPECT_EQ(hal_->read_inputs(channel(), *state_, sink), expected);
+        std::array<double, 4> values{-1, -1, -1, -1};
+        for (const driver::DeliveredSample& sample : sink.samples()) {
+            const driver::RawValue& raw = sample.sample.raw;
+            values.at(sample.point) = raw.kind == driver::RawKind::BOOL
+                                          ? static_cast<double>(raw.number_u)
+                                          : raw.number_f;
+        }
+        return values;
+    }
+
+    // One write of `value` to `point` by `call`; its result, or nothing if
+    // the call failed.
+    [[nodiscard]] std::optional<HalWriteResult> write(std::uint32_t point,
+                                                      bool value,
+                                                      Call call = Call::WRITE) {
+        const std::array<HalWrite, 1> writes{
+            HalWrite{.point = point, .value = driver::raw_bool(value)}};
+        std::array<HalWriteResult, 1> results{};
+        const HalStatus status =
+            call == Call::SAFE
+                ? hal_->set_safe_state(channel(), *state_, writes, results)
+                : hal_->write_outputs(channel(), *state_, writes, results);
+        if (status != HalStatus::OK) {
+            return std::nullopt;
+        }
+        return results[0];
+    }
+
+    // The channel of `text` in place of `tree()`'s.
+    void use_tree(const std::string& text) {
+        compiled_ = test::compile_io(text);
+        ASSERT_TRUE(compiled_.status.ok()) << compiled_.errors;
+    }
+
+    // A HAL that reports its writes as `writer`'s, in place of the first.
+    void use_writer(sim::SimWriter writer) {
+        hal_ = std::make_unique<IoHal>(clock_, nullptr, writer);
+    }
+
+    [[nodiscard]] SimState& tool() { return tool_; }
+    [[nodiscard]] SteppingClock& clock() { return clock_; }
+    [[nodiscard]] const std::string& state_path() const { return state_path_; }
+    [[nodiscard]] std::unique_ptr<HalChannelState>& state() { return state_; }
+
+private:
+    std::optional<scada::test::TempDirectory> temp_;
+    std::string state_path_;
+    SimState tool_;
+    test::IoCompiled compiled_;
+    SteppingClock clock_;
+    std::unique_ptr<IoHal> hal_;
+    std::unique_ptr<HalChannelState> state_;
+};
+
+TEST_F(IoSimHal, TheOpenPlacesTheSafeLevelsAsReportedSafeWrites) {
+    ASSERT_EQ(open(), HalStatus::OK);
+    const std::vector<sim::SimLevel> levels = tool().levels(0);
+    ASSERT_EQ(levels.size(), 4U);
+    EXPECT_EQ(levels[LEVEL].level, std::nullopt);
+    EXPECT_EQ(levels[LAMP].level, std::nullopt);  // hold: nothing drove it
+    EXPECT_EQ(levels[HORN].level, true);          // safe state on
+    const sim::SimReportCopy report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 1U);
+    EXPECT_TRUE(report.writes[0].complete);
+    EXPECT_EQ(report.writes[0].line, HORN);
+    EXPECT_EQ(report.writes[0].call, Call::SAFE);
+    EXPECT_TRUE(report.writes[0].value);
+}
+
+TEST_F(IoSimHal, AnInputTheToolSetReplacesItsProfileUntilCleared) {
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_EQ(read()[BUTTON], 1);  // the square's first half
+    tool().set_input(0, BUTTON, 0.0);
+    tool().set_input(0, LEVEL, 7.5);
+    std::array<double, 4> values = read();
+    EXPECT_EQ(values[BUTTON], 0);
+    EXPECT_EQ(values[LEVEL], 7.5);
+    EXPECT_EQ(values[LAMP], -1);  // an output gives no sample
+    tool().set_input(0, LEVEL, std::nullopt);
+    values = read();
+    EXPECT_EQ(values[LEVEL], 0);  // the ramp again, at its start
+}
+
+TEST_F(IoSimHal, EveryWriteIsReportedWithItsCallAndTime) {
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_EQ(write(LAMP, true), HalWriteResult::OK);
+    const std::int64_t written_at = clock().now();
+    EXPECT_EQ(write(LAMP, false, Call::SAFE), HalWriteResult::OK);
+    EXPECT_EQ(write(BUTTON, true), HalWriteResult::REFUSED);  // an input
+
+    const sim::SimReportCopy report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 3U);  // the horn's at the open first
+    EXPECT_EQ(report.writes[1].line, LAMP);
+    EXPECT_EQ(report.writes[1].call, Call::WRITE);
+    EXPECT_TRUE(report.writes[1].value);
+    EXPECT_EQ(report.writes[1].time_ns, written_at);
+    EXPECT_EQ(report.writes[2].call, Call::SAFE);
+    EXPECT_FALSE(report.writes[2].value);
+    EXPECT_EQ(tool().levels(0)[LAMP].level, false);
+    // The other channel's lines are untouched.
+    EXPECT_EQ(tool().levels(1)[0].level, std::nullopt);
+}
+
+// One attempt of `scada-io` as the report has it.
+void expect_attempt(const sim::SimWrite& attempt, std::uint32_t line, Call call,
+                    bool applied) {
+    SCOPED_TRACE(line);
+    EXPECT_TRUE(attempt.complete);
+    EXPECT_EQ(attempt.line, line);
+    EXPECT_EQ(attempt.call, call);
+    EXPECT_EQ(attempt.applied, applied);
+    EXPECT_EQ(attempt.writer, sim::SimWriter::IO);
+}
+
+TEST_F(IoSimHal, ALineTheToolRefusesAnswersRefusedAndReportsTheAttempt) {
+    ASSERT_EQ(open(), HalStatus::OK);
+    tool().set_write_mode(0, LAMP, sim::WriteMode::REFUSE);
+    EXPECT_EQ(write(LAMP, true), HalWriteResult::REFUSED);
+    EXPECT_EQ(write(LAMP, false, Call::SAFE), HalWriteResult::REFUSED);
+    EXPECT_EQ(tool().levels(0)[LAMP].level, std::nullopt);
+    tool().set_write_mode(0, LAMP, sim::WriteMode::APPLY);
+    EXPECT_EQ(write(LAMP, true), HalWriteResult::OK);
+    EXPECT_EQ(tool().levels(0)[LAMP].level, true);
+
+    // The horn's at the open, then the three attempts, each with its
+    // result.
+    const sim::SimReportCopy report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 4U);
+    expect_attempt(report.writes[0], HORN, Call::SAFE, true);
+    expect_attempt(report.writes[1], LAMP, Call::WRITE, false);
+    expect_attempt(report.writes[2], LAMP, Call::SAFE, false);
+    expect_attempt(report.writes[3], LAMP, Call::WRITE, true);
+}
+
+TEST_F(IoSimHal, EachAttemptNamesTheWriterTheHalWasGiven) {
+    use_writer(sim::SimWriter::SAFE);
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_EQ(write(LAMP, false, Call::SAFE), HalWriteResult::OK);
+    const sim::SimReportCopy report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 2U);  // the horn's at the open, the lamp
+    EXPECT_EQ(report.writes[0].writer, sim::SimWriter::SAFE);
+    EXPECT_EQ(report.writes[1].writer, sim::SimWriter::SAFE);
+}
+
+// DI 13.5: a `safe` output is requested at its safe level, so a refused
+// level is an open not made. Nothing is stored on any line, the attempt is
+// reported, and an open once the tool applies the line again succeeds.
+TEST_F(IoSimHal, ARefusedSafeLevelAtTheOpenFailsTheOpen) {
+    tool().set_write_mode(0, HORN, sim::WriteMode::REFUSE);
+    EXPECT_EQ(open(), HalStatus::FAILED);
+    EXPECT_EQ(state(), nullptr);
+    EXPECT_EQ(tool().levels(0)[HORN].level, std::nullopt);
+    sim::SimReportCopy report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 1U);
+    EXPECT_EQ(report.writes[0].line, HORN);
+    EXPECT_EQ(report.writes[0].call, Call::SAFE);
+    EXPECT_TRUE(report.writes[0].value);
+    EXPECT_FALSE(report.writes[0].applied);
+
+    tool().set_write_mode(0, HORN, sim::WriteMode::APPLY);
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_EQ(tool().levels(0)[HORN].level, true);
+    report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 2U);
+    EXPECT_TRUE(report.writes[1].applied);
+}
+
+// All or none, as a real line request: the lamp's line applies, the horn's
+// refuses, and neither level is stored; the retry stores both.
+TEST_F(IoSimHal, ARefusedSafeLevelStoresNoOtherLineAtTheOpen) {
+    use_tree(two_safe_tree());
+    tool().set_write_mode(0, HORN, sim::WriteMode::REFUSE);
+    EXPECT_EQ(open(), HalStatus::FAILED);
+    EXPECT_EQ(tool().levels(0)[LAMP].level, std::nullopt);
+    EXPECT_EQ(tool().levels(0)[HORN].level, std::nullopt);
+    sim::SimReportCopy report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 1U);  // the horn's, refused
+    expect_attempt(report.writes[0], HORN, Call::SAFE, false);
+
+    tool().set_write_mode(0, HORN, sim::WriteMode::APPLY);
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_EQ(tool().levels(0)[LAMP].level, false);
+    EXPECT_EQ(tool().levels(0)[HORN].level, true);
+    report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 3U);
+    expect_attempt(report.writes[1], LAMP, Call::SAFE, true);
+    expect_attempt(report.writes[2], HORN, Call::SAFE, true);
+}
+
+// `hold` writes nothing at the open, so a line that refuses does not stop
+// it.
+TEST_F(IoSimHal, ARefusingLineHeldAtTheOpenDoesNotFailIt) {
+    tool().set_write_mode(0, LAMP, sim::WriteMode::REFUSE);
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_EQ(tool().report(0).writes.size(), 1U);  // the horn's only
+}
+
+TEST_F(IoSimHal, EveryCallFailsWhileTheToolSaysSo) {
+    ASSERT_EQ(open(), HalStatus::OK);
+    tool().set_calls_failed(0, true);
+    (void)read(HalStatus::FAILED);
+    EXPECT_EQ(write(LAMP, true), std::nullopt);
+    EXPECT_EQ(write(LAMP, true, Call::SAFE), std::nullopt);
+    EXPECT_EQ(tool().levels(0)[LAMP].level, std::nullopt);
+    tool().set_calls_failed(0, false);
+    (void)read();
+    EXPECT_EQ(write(LAMP, true), HalWriteResult::OK);
+}
+
+TEST_F(IoSimHal, ACallTakesTheDelayTheToolSet) {
+    ASSERT_EQ(open(), HalStatus::OK);
+    constexpr std::uint32_t DELAY_MS = 30;
+    tool().set_delay(0, Call::WRITE, DELAY_MS);
+    clock().set_step(1'000'000);  // 1 ms per reading of the clock
+    const std::int64_t before = clock().now();
+    EXPECT_EQ(write(LAMP, true), HalWriteResult::OK);
+    EXPECT_GE(clock().now() - before, std::int64_t{DELAY_MS} * 1'000'000);
+    // A read has no delay of its own.
+    const std::int64_t read_from = clock().now();
+    (void)read();
+    EXPECT_LT(clock().now() - read_from, std::int64_t{DELAY_MS} * 1'000'000);
+}
+
+TEST_F(IoSimHal, TheOpenAnswersAsTheToolSetIt) {
+    tool().set_open_fault(0, sim::OpenFault::ABSENT);
+    EXPECT_EQ(open(), HalStatus::ABSENT);
+    tool().set_open_fault(0, sim::OpenFault::FAILED);
+    EXPECT_EQ(open(), HalStatus::FAILED);
+    tool().set_open_fault(0, sim::OpenFault::NONE);
+    EXPECT_EQ(open(), HalStatus::OK);
+}
+
+TEST_F(IoSimHal, AnOpenWithoutItsChannelOrLinesFails) {
+    std::filesystem::remove(state_path());
+    const std::vector<sim::SimChannelSpec> channels{
+        {.name = "c1", .lines = {"level", "1", "2"}},  // no line 3
+    };
+    ASSERT_TRUE(SimState::create(state_path(), channels, RING).ok());
+    EXPECT_EQ(open(), HalStatus::FAILED);
+    EXPECT_EQ(state(), nullptr);
+}
+
+TEST_F(IoSimHal, AnOpenWithoutAStateFileFails) {
+    std::filesystem::remove(state_path());
+    EXPECT_EQ(open(), HalStatus::FAILED);
+}
+
+TEST_F(IoSimHal, AnOpenFailsWhileAnotherHoldsTheLock) {
+    // As a second `scada-io` on the same state would find it.
+    ASSERT_EQ(tool().lock().code(), StatusCode::OK);
+    EXPECT_EQ(open(), HalStatus::FAILED);
+}
+
+TEST_F(IoSimHal, TheHalHoldsTheLockFromItsFirstOpen) {
+    ASSERT_EQ(open(), HalStatus::OK);
+    // As the stop step would find it while `scada-io` runs.
+    Result<SimState> stop_step =
+        SimState::open(state_path(), MapAccess::READ_WRITE);
+    ASSERT_TRUE(stop_step.ok());
+    EXPECT_EQ(stop_step.value().lock().code(), StatusCode::UNAVAILABLE);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::io
