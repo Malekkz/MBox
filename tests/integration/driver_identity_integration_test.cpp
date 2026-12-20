@@ -215,7 +215,8 @@ TEST_F(Identity, ARestartIsCountedLoggedAndCheckedAgain) {
 TEST_F(Identity, TheRestartRecordsCountEveryRestart) {
     // Two restarts, `v` falling at the 20th and the 40th request, likely in
     // one 10 s period: the first record at once, the second's count held
-    // and logged by the stop at the latest. The counts add up to
+    // and logged by the stop at the latest, in the channel's
+    // `driver-held-at-stop` record (D-314). The counts add up to
     // `restarts` (PR 177 S1): no record is lost at the stop, which drains
     // the worker's queue after the worker returned (11.3, D-148).
     std::optional<Running> running =
@@ -228,7 +229,9 @@ TEST_F(Identity, TheRestartRecordsCountEveryRestart) {
     }
     EXPECT_TRUE(restarts_reach(running->driver, 2));
     EXPECT_TRUE(stops_cleanly(running->driver));
-    EXPECT_EQ(restart_counts(running->driver.err()), 2U);
+    const std::string err = running->driver.err();
+    EXPECT_EQ(restart_counts(err) + restart_counts_held_at_stop(err), 2U)
+        << err;
     // The main thread's own last records went through its queue too.
     EXPECT_TRUE(has(running->driver.err(), R"(MESSAGE_ID="driver-stopping")"));
 }
@@ -266,12 +269,30 @@ TEST_F(Identity, ASecondRestartIsLoggedAfterItsPeriod) {
     EXPECT_TRUE(stops_cleanly(running->driver));
 }
 
-TEST_F(DriverProcess, AFullWorkerQueuesDropsShowInLogDropped) {
+// Success if the driver dropped no log record so far: its `log_dropped`
+// is GOOD with 0 and it printed no drop notice.
+::testing::AssertionResult dropped_none(ChildProcess& driver,
+                                        const scada_value& dropped) {
+    if (dropped.quality != SCADA_QUALITY_GOOD ||
+        std::bit_cast<std::int64_t>(dropped.value) != 0 ||
+        has(driver.err(), "log records dropped")) {
+        return ::testing::AssertionFailure()
+               << "log_dropped " << std::bit_cast<std::int64_t>(dropped.value)
+               << " (quality " << dropped.quality << ")\n"
+               << driver.err();
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST_F(DriverProcess, AFullWorkerQueueHoldsItsRecordsAndDropsNone) {
     // Four devices of one unit, d1 with a restart rule: one restart is the
-    // unit's, so the worker pushes four restart records in one step into a
-    // queue of one record (`--worker-log-queue 1`). The logger drains the
-    // queue at most every 20 ms, so records are dropped, and
-    // `sys.proc.drv-test.log_dropped` shows them (11.3, D-148).
+    // unit's, so the worker has four restart records in one step for a
+    // queue of one record (`--worker-log-queue 1`). A full queue holds a
+    // record until there is room (D-314; it dropped it before, D-148), so
+    // all four counts arrive while the driver runs, and
+    // `sys.proc.drv-test.log_dropped` stays 0. The logger's own notice of a
+    // drop, which names the queue, is its unit test's (log_queue_test).
+    constexpr std::size_t DEVICES = 4;
     start_tagd({{.name = "line1", .tags = {"d1.v", "d2.v", "d3.v", "d4.v"}}});
     std::optional<ChildProcess> sim = start_sim(
         {"--set", "1", "0", "0", "5", "--set-after", "1", "0", "0", "3", "20"});
@@ -291,14 +312,14 @@ TEST_F(DriverProcess, AFullWorkerQueuesDropsShowInLogDropped) {
         eventually(handle("sys.dev.d4.restarts"), [](const scada_value& value) {
             return value.quality == SCADA_QUALITY_GOOD && value.value == 1;
         }));
-    EXPECT_TRUE(eventually(
-        handle("sys.proc.drv-test.log_dropped"), [](const scada_value& value) {
-            return value.quality == SCADA_QUALITY_GOOD && value.value >= 1;
-        }));
-    EXPECT_TRUE(logs(*driver, R"(log records dropped: the queue was full)"));
-    // The notice names the worker's queue by its channel (PR 182 S2).
-    EXPECT_TRUE(logs(*driver, R"(QUEUE="line1")"));
+    EXPECT_TRUE(driver->wait_for_error(
+        [](std::string_view err) { return restart_counts(err) >= DEVICES; },
+        WAIT_LIMIT))
+        << driver->err();
+    EXPECT_TRUE(
+        dropped_none(*driver, read(handle("sys.proc.drv-test.log_dropped"))));
     EXPECT_TRUE(stops_cleanly(*driver));
+    EXPECT_EQ(restart_counts(driver->err()), DEVICES);
 }
 
 // `devices` devices d1, d2, ... of unit 1 on channel line1, d1 with a
@@ -437,10 +458,10 @@ protected:
 
 TEST_F(UnitRestarts, ABurstLargerThanTheQueueLosesNoCount) {
     // 200 devices restart in one step into a queue of 64 records: 64 go at
-    // once, and the queue refuses the rest. Each refused record gives its
-    // count back to the limit, so the summaries after the 10 s period
-    // carry them, and the counts add up to `restarts` before the stop (PR
-    // 182 M2).
+    // once, and the rest wait for room in the queue (D-314; the queue
+    // refused them before, and the summaries carried their counts, PR 182
+    // M2). The counts add up to `restarts` before the stop, and nothing is
+    // dropped.
     constexpr std::size_t DEVICES = 200;
     std::optional<Running> running =
         run(DEVICES, QUEUE, {"--set-after", "1", "0", "0", "3", "20"});
@@ -450,36 +471,34 @@ TEST_F(UnitRestarts, ABurstLargerThanTheQueueLosesNoCount) {
     ChildProcess& driver = running->driver;
     const std::uint64_t sum = restarts(DEVICES, 1);
     ASSERT_EQ(sum, DEVICES) << driver.err();
-    EXPECT_TRUE(logs(driver, R"(log records dropped: the queue was full)"));
-    // The summaries go one limit period after the first record (D-148),
-    // and the records beyond the queue in batches of a queue, one batch at
+    // The records beyond the queue go in batches of a queue, one batch at
     // each wake of the worker, at most a third of the channel's stall limit
     // apart: 3 s here (1 s connect time-out, DI 2.6), so 1 s (#194). That
-    // is 13 s from the burst; the fixture's limit covers a slow runner on
+    // is 3 s from the burst; the fixture's limit covers a slow runner on
     // top of it. A record the log sink refused never comes (D-148), so
     // the child's pipes are grown (child_process.h): a pipe of one page
     // that the test does not read while it reads the tags held the sink
     // up past its 100 ms and lost counts.
-    constexpr std::chrono::milliseconds LIMIT_PERIOD{10'000};
     constexpr std::chrono::milliseconds WORKER_WAKE{1'000};
     constexpr std::size_t BATCHES = (DEVICES - QUEUE + QUEUE - 1) / QUEUE;
     constexpr std::chrono::milliseconds DUE =
-        LIMIT_PERIOD + (static_cast<long>(BATCHES) * WORKER_WAKE);
+        static_cast<long>(BATCHES) * WORKER_WAKE;
     EXPECT_TRUE(driver.wait_for_error(
         [&](std::string_view err) { return restart_counts(err) >= sum; },
         DUE + WAIT_LIMIT))
         << "counts " << restart_counts(driver.err()) << " of " << sum
         << " (a count short is a record the log sink refused, D-148)\n"
         << driver.err();
+    EXPECT_FALSE(has(driver.err(), "log records dropped")) << driver.err();
     EXPECT_TRUE(stops_cleanly(driver));
     EXPECT_EQ(restart_counts(driver.err()), sum);
 }
 
-TEST_F(UnitRestarts, TheStopWaitsForRoomForEveryHeldCount) {
+TEST_F(UnitRestarts, TheStopRecordCarriesEveryHeldCount) {
     // 100 devices restart twice, a few cycles apart, within one 10 s period:
-    // the first burst fills the queue of 64, and the second's counts are
-    // held. At the stop, 100 summaries wait for a queue of 64: the stop
-    // waits for room, and the counts add up to `restarts` (PR 182 M2).
+    // the first burst's records reach the log, and the second's counts are
+    // held. At the stop, they go in one `driver-held-at-stop` record for
+    // the channel (D-314), and the counts add up to `restarts` (PR 182 M2).
     constexpr std::size_t DEVICES = 100;
     std::optional<Running> running =
         run(DEVICES, QUEUE,
@@ -492,7 +511,9 @@ TEST_F(UnitRestarts, TheStopWaitsForRoomForEveryHeldCount) {
     const std::uint64_t sum = restarts(DEVICES, 2);
     ASSERT_EQ(sum, 2 * DEVICES) << driver.err();
     EXPECT_TRUE(stops_cleanly(driver));
-    EXPECT_EQ(restart_counts(driver.err()), sum) << driver.err();
+    const std::string err = driver.err();
+    EXPECT_EQ(restart_counts(err) + restart_counts_held_at_stop(err), sum)
+        << err;
 }
 
 }  // namespace

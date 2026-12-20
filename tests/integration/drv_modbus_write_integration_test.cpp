@@ -1750,15 +1750,22 @@ TEST_F(ModbusRtuPortVanish, AWriteWhosePortVanishesIsNoResponseAndReopened) {
     EXPECT_TRUE(stops());
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
     // DI 11.3, 0.27: each open logs the port's RS-485 settings, a pty's
-    // "not supported": the first open at once, the reopen within the rate
-    // limit's period in its summary, which the stop logged, with the
-    // latest open's fields.
+    // "not supported": the first open at once; the reopen, within the rate
+    // limit's period, is held, and the stop counts it in the channel's
+    // `driver-held-at-stop` record (DI 0.30, D-314).
     const std::string record =
         R"(MESSAGE_ID="driver-serial-rs485" CHANNEL="c1" PORT=")" +
         pty_path(1) +
         R"(" RS485="not supported" )"
         R"(ERRNO="ENOTTY: inappropriate ioctl for device" COUNT="1")";
-    EXPECT_EQ(count_of(driver_err(), record), 2U) << driver_err();
+    EXPECT_EQ(count_of(driver_err(), record), 1U) << driver_err();
+    EXPECT_EQ(count_of(driver_err(),
+                       R"(records held at the stop: serial port opened )"
+                       R"(MESSAGE_ID="driver-held-at-stop" CHANNEL="c1" )"
+                       R"(REASON="stop" KINDS="1" DEVICES="0" RECORDS="1" )"
+                       R"(COUNT="1" EXCEPTIONS="0")"),
+              1U)
+        << driver_err();
 }
 
 class ModbusRtuCommands : public ModbusCommands {

@@ -100,17 +100,18 @@ longer timer is set on the target, outside this build.
 journald drops a unit's records past its rate limit, by default 10,000 in
 30 s per unit (`RateLimitIntervalSec=` and `RateLimitBurst=` in
 `journald.conf`), and the process that logs them sees no error; the
-installed units set no `LogRateLimit*`. The drivers' records are rate
-limited per device and kind (driver interface contract 11.3). The
-`driver-device-exception` records are also bounded per channel: at most
-one per 10 s, at most 4 in any 30 s. With 1,000 channels in one driver,
-the most `limits.max_channels` allows, they take at most 4,000 records in
-30 s, 40 % of the default limit; with the default 300 channels, at most
-1,200, 12 % (decision D-306). At a stop, a channel's held
-`driver-device-exception` summaries go as one record. The driver's other device and channel
-records are not yet bounded per channel (#475): many faulty devices on
-one channel can still pass the limit, and journald then drops that unit's
-other records too.
+installed units set no `LogRateLimit*`. A driver's device, channel and
+exception records stay under it (driver interface contract 11.3, decision
+D-314): a driver process logs at most 750 of them per 10 s, shared out
+over its channels, at least one per channel, so at most 4 windows' worth
+in any 30 s. With at most 750 channels in one driver that is at most
+3,000 records in 30 s, 30 % of the default limit; with the default 300
+channels, 2,400, 24 %; with 1,000 channels, the most `limits.max_channels`
+allows, 4,000, 40 %. A stop adds one `driver-held-at-stop` record per
+channel. Records over the budget are delayed, not lost: the status tags
+are current at once, and the journal can lag by minutes on a channel with
+many failing devices (about 41 min for 247 devices demoted at once at one
+record per 10 s).
 
 ## 2. Copy it to the test machine
 

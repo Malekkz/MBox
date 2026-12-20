@@ -255,6 +255,9 @@ public:
     // For tests only (DriverSettings): the thread never takes an offer
     // over, so that the main thread's bound is reached (a stall during a
     // swap). Main thread, before `begin`.
+    void set_record_budget(std::size_t budget) noexcept override {
+        record_budget_.store(budget, std::memory_order_relaxed);
+    }
     void set_ignore_offers(bool ignore) noexcept override {
         ignore_offers_ = ignore;
     }
@@ -409,6 +412,9 @@ private:
     // The orders the engine holds, reserved to the link's capacity.
     HeldOrders held_;
     std::optional<EventLog> events_;
+    // The channel's budget of records per period, set by the main thread
+    // (D-314); the thread passes it to `events_` at each step.
+    std::atomic<std::size_t> record_budget_{PROCESS_RECORDS_PER_PERIOD};
     std::atomic<Phase> phase_{Phase::STARTING};
     Status failure_;  // written before the phase becomes FAILED
     // A POSIX thread, for its stack size (DI 2.4).

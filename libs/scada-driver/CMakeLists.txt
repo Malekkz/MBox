@@ -21,6 +21,7 @@ scada_add_library(scada-driver
     src/compile_rules.cpp
     src/diagnostics.cpp
     src/driver.cpp
+    src/event_limit.cpp
     src/event_log.cpp
     src/failure.cpp
     src/fd_io.cpp
