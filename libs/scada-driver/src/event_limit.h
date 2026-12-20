@@ -112,7 +112,8 @@ private:
                                     std::size_t key) const noexcept {
         return kind * (keys_ + 1) + key;
     }
-    void hold(Entry& entry, std::int64_t wall_ns, std::uint64_t count) noexcept;
+    static void hold(Entry& entry, std::int64_t wall_ns,
+                     std::uint64_t count) noexcept;
     void take(std::size_t slot, bool first, HeldEvents& out) noexcept;
     // Sets `next_due_ns_` to the earliest end of a period with a held
     // summary, or never.

@@ -104,21 +104,38 @@ TEST(EventLimit, APutBackSummaryWaitsForItsNewPeriod) {
     EXPECT_EQ(held.first_wall_ns, 7);
 }
 
-TEST(EventLimit, TheStopTakesEveryHeldCountFirstRecordsIncluded) {
-    EventLimit limit(KINDS, KEYS, PERIOD);
+// A limit with a first record taken, one waiting and a summary held: 6
+// events in all.
+void hold_six(EventLimit& limit) {
     EXPECT_EQ(limit.admit(0, 1, 0, 0, 1), Admit::FIRST);
     EXPECT_EQ(limit.admit(2, KEYS, 0, 0, 4), Admit::FIRST);
     HeldEvents held;
     ASSERT_TRUE(limit.take_first(held));
     EXPECT_EQ(limit.admit(0, 1, 1, 0, 2), Admit::HELD);
+}
+
+// Every held count `next_held` gives, added up.
+std::uint64_t take_all(EventLimit& limit) {
     std::uint64_t total = 0;
+    HeldEvents held;
     while (limit.next_held(held)) {
         total += held.count;
     }
-    EXPECT_EQ(total, 6U);
+    return total;
+}
+
+TEST(EventLimit, TheStopTakesEveryHeldCountFirstRecordsIncluded) {
+    EventLimit limit(KINDS, KEYS, PERIOD);
+    hold_six(limit);
+    EXPECT_EQ(take_all(limit), 6U);
     EXPECT_FALSE(limit.holds());
     EXPECT_FALSE(limit.first_waits());
-    // The queue's places are free again.
+}
+
+TEST(EventLimit, AfterTheStopTheQueuesPlacesAreFreeAgain) {
+    EventLimit limit(KINDS, KEYS, PERIOD);
+    hold_six(limit);
+    (void)take_all(limit);
     EXPECT_EQ(limit.admit(1, 0, 2 * PERIOD, 0, 1), Admit::FIRST);
     EXPECT_EQ(firsts(limit).size(), 1U);
 }

@@ -189,9 +189,9 @@ protected:
     // A queue of 1; one restart logged and one held for each device; the
     // Logger's thread held in the sink. False if any step failed.
     bool held_with_one_each();
-    // Every exception slot of `device` answers `count` times at `at`.
+    // Every exception slot of `device` answers `count` times at `now_ns`.
     void answer_every_slot(std::size_t device, std::uint64_t count,
-                           std::int64_t at);
+                           std::int64_t now_ns);
     // Every kind of record but the text bound's (which has no COUNT), of
     // both devices and the channel, twice, at 0 and 1 (D-314).
     void every_kind_twice();
@@ -199,8 +199,12 @@ protected:
     // `periods` periods after the first, one list per period.
     std::vector<std::vector<std::uint64_t>> counts_per_period(
         std::int64_t periods);
-    const CompiledChannel& two_devices_channel() const { return channel_; }
-    const std::shared_ptr<LogQueue>& queue_ptr() const { return queue_; }
+    [[nodiscard]] const CompiledChannel& two_devices_channel() const {
+        return channel_;
+    }
+    [[nodiscard]] const std::shared_ptr<LogQueue>& queue_ptr() const {
+        return queue_;
+    }
     // Another log of the same channel into the same queue (a reload's).
     std::unique_ptr<EventLog> another_log(std::size_t budget) {
         return std::make_unique<EventLog>(channel_, queue_, PERIOD, budget);
@@ -401,11 +405,11 @@ bool Logged::held_with_one_each() {
 std::uint64_t held_at_stop(const std::vector<std::string>& lines) {
     std::uint64_t sum = 0;
     for (const std::string& line : lines) {
-        const std::size_t at = line.find("|COUNT=");
+        const std::size_t count = line.find("|COUNT=");
         if (line.find("driver-held-at-stop") != std::string::npos &&
-            at != std::string::npos) {
+            count != std::string::npos) {
             sum += std::stoull(
-                line.substr(at + std::string_view("|COUNT=").size()));
+                line.substr(count + std::string_view("|COUNT=").size()));
         }
     }
     return sum;
@@ -667,44 +671,45 @@ std::vector<std::uint16_t> every_slots_code() {
 }
 
 void Logged::answer_every_slot(std::size_t device, std::uint64_t count,
-                               std::int64_t at) {
+                               std::int64_t now_ns) {
     for (const std::uint16_t code : every_slots_code()) {
-        log().add_exceptions(device, {.code = code, .count = count}, at, WALL);
+        log().add_exceptions(device, {.code = code, .count = count}, now_ns,
+                             WALL);
     }
 }
 
 void Logged::every_kind_twice() {
     EventRecord one;
     one.count = 1;
-    for (std::int64_t at = 0; at < 2; ++at) {
+    for (std::int64_t now_ns = 0; now_ns < 2; ++now_ns) {
         for (std::size_t device = 0; device < 2; ++device) {
             for (std::size_t kind = 0; kind < DEVICE_EVENTS; ++kind) {
                 if (static_cast<DeviceEvent>(kind) !=
                     DeviceEvent::TEXT_OVER_BOUND) {
-                    log().add(device, static_cast<DeviceEvent>(kind), one, at,
-                              WALL);
+                    log().add(device, static_cast<DeviceEvent>(kind), one,
+                              now_ns, WALL);
                 }
             }
             for (const std::uint16_t code : every_slots_code()) {
-                log().add_exceptions(device, {.code = code, .count = 1}, at,
+                log().add_exceptions(device, {.code = code, .count = 1}, now_ns,
                                      WALL);
             }
         }
         for (const ChannelEvent kind :
              {ChannelEvent::LOST, ChannelEvent::REFUSED,
               ChannelEvent::CLOSED}) {
-            log().add_channel(kind, one, at, WALL);
+            log().add_channel(kind, one, now_ns, WALL);
         }
     }
 }
 
 // The COUNT of a record line, 0 if it has none.
 std::uint64_t count_in(const std::string& line) {
-    const std::size_t at = line.find("|COUNT=");
-    if (at == std::string::npos) {
+    const std::size_t count = line.find("|COUNT=");
+    if (count == std::string::npos) {
         return 0;
     }
-    return std::stoull(line.substr(at + std::string_view("|COUNT=").size()));
+    return std::stoull(line.substr(count + std::string_view("|COUNT=").size()));
 }
 
 std::vector<std::vector<std::uint64_t>> Logged::counts_per_period(
@@ -732,14 +737,36 @@ std::set<std::string> keys_of(const std::vector<std::string>& got) {
         std::string key;
         for (const std::string_view field :
              {"|MESSAGE_ID=", "|DEVICE=", "|CODE="}) {
-            const std::size_t at = line.find(field);
-            if (at != std::string::npos) {
-                key += line.substr(at, line.find('|', at + 1) - at);
+            const std::size_t place = line.find(field);
+            if (place != std::string::npos) {
+                key += line.substr(place, line.find('|', place + 1) - place);
             }
         }
         keys.insert(key);
     }
     return keys;
+}
+
+// The most records any of `counts`' periods logged.
+std::size_t most_in_a_period(
+    const std::vector<std::vector<std::uint64_t>>& counts) {
+    std::size_t most = 0;
+    for (const std::vector<std::uint64_t>& period : counts) {
+        most = std::max(most, period.size());
+    }
+    return most;
+}
+
+// The events the record lines of `got` carry; 0 if one is a stop record.
+std::uint64_t events_in(const std::vector<std::string>& got) {
+    std::uint64_t events = 0;
+    for (const std::string& line : got) {
+        if (line.find("driver-held-at-stop") != std::string::npos) {
+            return 0;
+        }
+        events += count_in(line);
+    }
+    return events;
 }
 
 TEST_F(Logged, TheChannelsBudgetBoundsEveryKindPerPeriod) {
@@ -754,21 +781,11 @@ TEST_F(Logged, TheChannelsBudgetBoundsEveryKindPerPeriod) {
     ASSERT_TRUE(start(ROOM, BUDGET));
     every_kind_twice();
     EXPECT_EQ(lines().size(), BUDGET);
-    std::size_t most = 0;
-    for (const std::vector<std::uint64_t>& counts :
-         counts_per_period(PERIODS)) {
-        most = std::max(most, counts.size());
-    }
-    EXPECT_EQ(most, BUDGET);
+    EXPECT_EQ(most_in_a_period(counts_per_period(PERIODS)), BUDGET);
     EXPECT_TRUE(log().flush(WALL, false));
     const std::vector<std::string> got = lines();
     EXPECT_EQ(keys_of(got).size(), KEYS);
-    std::uint64_t events = 0;
-    for (const std::string& line : got) {
-        EXPECT_EQ(line.find("driver-held-at-stop"), std::string::npos);
-        events += count_in(line);
-    }
-    EXPECT_EQ(events, 2 * KEYS);
+    EXPECT_EQ(events_in(got), 2 * KEYS);  // and no stop record
 }
 
 TEST_F(Logged, AtABudgetOfOneTheClassesTakeTurnsWindowByWindow) {
@@ -914,7 +931,8 @@ TEST_F(Logged, AReloadsLogGoesOnWithTheWindow) {
     next->due(3, WALL);
     EXPECT_EQ(count_of(lines(), "driver-device-restart", "d2"), 1U);
     next->add(1, DeviceEvent::DEMOTED, one, 4, WALL);
-    next->due(5, WALL);
+    constexpr std::int64_t LATER = 5;
+    next->due(LATER, WALL);
     EXPECT_EQ(lines().size(), 2U);  // the raised budget spent too
     next->due(PERIOD, WALL);
     EXPECT_EQ(lines().size(), 3U);
@@ -985,7 +1003,8 @@ TEST_F(Logged, TheStopsRecordCountsKindsDevicesRecordsAndExceptions) {
     log().add(0, DeviceEvent::RESTART, one, 1, WALL);  // held, a summary
     log().add(1, DeviceEvent::DEMOTED, one, 1, WALL);  // waits
     log().add_exceptions(0, {.code = 4, .count = 3}, 1, WALL);
-    log().add_exceptions(1, {.code = 0x80, .count = 2}, 1, WALL);
+    constexpr std::uint16_t OTHER_CODE = 0x80;  // no slot of its own
+    log().add_exceptions(1, {.code = OTHER_CODE, .count = 2}, 1, WALL);
     log().add_channel(ChannelEvent::LOST, one, 1, WALL);
     EXPECT_TRUE(log().flush(WALL, false));
     EXPECT_EQ(
@@ -1005,7 +1024,8 @@ TEST(EventLog, AChannelsBudgetIsItsShareOfTheProcesss) {
     EXPECT_EQ(channel_record_budget(DEFAULT_CHANNELS), 2U);
     EXPECT_EQ(channel_record_budget(PROCESS_RECORDS_PER_PERIOD), 1U);
     EXPECT_EQ(channel_record_budget(MOST_CHANNELS), 1U);
-    static_assert(PROCESS_RECORDS_PER_PERIOD == 750);
+    constexpr std::size_t RULED = 750;  // the owner's ruling on #475
+    static_assert(PROCESS_RECORDS_PER_PERIOD == RULED);
 }
 
 TEST(HeldKindsText, NamesThatDoNotFitAreCountedNeverCut) {

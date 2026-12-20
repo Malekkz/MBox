@@ -1,6 +1,6 @@
 #include "event_log.h"
 
-#include "log_limit.h"
+#include "event_limit.h"
 #include "scada/common/log.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
@@ -31,6 +31,10 @@ namespace {
 // The limit's first kind of exception slot: after the devices' and the
 // channel's kinds (D-306).
 constexpr std::size_t EXCEPTION_KINDS = DEVICE_EVENTS + CHANNEL_EVENTS;
+// The channel's kinds by their place after the devices' kinds.
+constexpr std::array<ChannelEvent, CHANNEL_EVENTS> CHANNEL_KINDS{
+    ChannelEvent::LOST, ChannelEvent::REFUSED, ChannelEvent::CLOSED,
+    ChannelEvent::SERIAL_OPENED};
 
 // Decimal digits of the largest 64-bit unsigned value.
 constexpr std::size_t DIGITS = 20;
@@ -201,28 +205,17 @@ namespace {
 constexpr std::size_t DETAIL_KINDS = 6;
 constexpr std::size_t NO_DETAIL = DETAIL_KINDS;
 
+// The kinds in the order of their places; the first TEXT_KINDS keep a
+// text too.
+constexpr std::array<DeviceEvent, DETAIL_KINDS> DETAIL_ORDER{
+    DeviceEvent::MISMATCH,      DeviceEvent::MATCH,
+    DeviceEvent::POINT_ABSENT,  DeviceEvent::TEXT_OVER_BOUND,
+    DeviceEvent::ECHO_MISMATCH, DeviceEvent::STALE_FRAME};
+
 std::size_t detail_place(DeviceEvent kind) noexcept {
-    switch (kind) {
-        case DeviceEvent::MISMATCH:
-            return 0;
-        case DeviceEvent::MATCH:
-            return 1;
-        case DeviceEvent::POINT_ABSENT:
-            return 2;
-        case DeviceEvent::TEXT_OVER_BOUND:
-            return 3;
-        case DeviceEvent::ECHO_MISMATCH:
-            return 4;
-        case DeviceEvent::STALE_FRAME:
-            return 5;
-        case DeviceEvent::RESTART:
-        case DeviceEvent::DEMOTED:
-        case DeviceEvent::RECOVERED:
-        case DeviceEvent::REFUSING:
-        case DeviceEvent::SERVING:
-            break;
-    }
-    return NO_DETAIL;
+    const auto* found =
+        std::find(DETAIL_ORDER.begin(), DETAIL_ORDER.end(), kind);
+    return static_cast<std::size_t>(found - DETAIL_ORDER.begin());
 }
 
 // The devices' kinds that keep a text: an identity mismatch's VALUE and a
@@ -307,8 +300,7 @@ std::size_t held_kinds_text(std::string_view reason,
             const auto result =
                 std::to_chars(more.data() + head.size(),
                               more.data() + more.size(), names.size() - at);
-            std::size_t used =
-                static_cast<std::size_t>(result.ptr - more.data());
+            auto used = static_cast<std::size_t>(result.ptr - more.data());
             const std::string_view tail = " more";
             const std::size_t room = more.size() - used;
             std::copy_n(tail.begin(), std::min(tail.size(), room),
@@ -431,12 +423,12 @@ bool EventLog::send(const HeldEvents& events, bool held,
 
 void EventLog::keep_details(std::size_t key, std::size_t kind,
                             const EventRecord& events) noexcept {
-    Detail detail{.echo = events.echo,
-                  .received_unit = events.received_unit,
-                  .check = events.check,
-                  .expected_unit = events.expected_unit,
-                  .reason = events.reason,
-                  .has_details = events.has_details};
+    const Detail detail{.echo = events.echo,
+                        .received_unit = events.received_unit,
+                        .check = events.check,
+                        .expected_unit = events.expected_unit,
+                        .reason = events.reason,
+                        .has_details = events.has_details};
     if (kind < DEVICE_EVENTS) {
         const std::size_t place = detail_place(static_cast<DeviceEvent>(kind));
         if (key >= other_codes_.size() || place == NO_DETAIL) {
@@ -514,9 +506,10 @@ void EventLog::add(std::size_t device, DeviceEvent kind,
         return;
     }
     const auto which = static_cast<std::size_t>(kind);
-    const std::int64_t at = events.time_ns != 0 ? events.time_ns : wall_ns;
+    const std::int64_t event_ns =
+        events.time_ns != 0 ? events.time_ns : wall_ns;
     const EventLimit::Admit admitted =
-        limit_.admit(which, device, now_ns, at, events.count);
+        limit_.admit(which, device, now_ns, event_ns, events.count);
     // A waiting first record gives its latest details when it goes.
     if (admitted == EventLimit::Admit::FIRST ||
         (admitted == EventLimit::Admit::JOINED && events.has_details)) {
@@ -540,9 +533,10 @@ void EventLog::add_channel(ChannelEvent kind, const EventRecord& events,
     }
     const std::size_t which = DEVICE_EVENTS + static_cast<std::size_t>(kind);
     const std::size_t key = channel_->devices.size();
-    const std::int64_t at = events.time_ns != 0 ? events.time_ns : wall_ns;
+    const std::int64_t event_ns =
+        events.time_ns != 0 ? events.time_ns : wall_ns;
     const EventLimit::Admit admitted =
-        limit_.admit(which, key, now_ns, at, events.count);
+        limit_.admit(which, key, now_ns, event_ns, events.count);
     if (admitted == EventLimit::Admit::FIRST ||
         (admitted == EventLimit::Admit::JOINED && events.has_details)) {
         keep_details(key, which, events);
@@ -698,7 +692,7 @@ bool send_record(LogQueue& queue, LogLevel level, std::int64_t wall_ns,
     if (first_field) {
         record.add("FIRST_TIME_US", first.view());
     }
-    if (!(want_first && !first_field) && last_field) {
+    if ((!want_first || first_field) && last_field) {
         return queue.push(level, wall_ns, message, record.fields());
     }
     FixedText<LOG_MAX_MESSAGE_BYTES> text;
@@ -734,8 +728,9 @@ bool EventLog::push(std::size_t kind, std::size_t key,
                                timing, wall_ns);
     }
     if (kind >= DEVICE_EVENTS) {
-        return push_channel(static_cast<ChannelEvent>(kind - DEVICE_EVENTS),
-                            events, details, timing, wall_ns);
+        // EXCEPTION_KINDS bounds the place above.
+        return push_channel(CHANNEL_KINDS.at(kind - DEVICE_EVENTS), events,
+                            details, timing, wall_ns);
     }
     if (key >= channel_->devices.size()) {
         return true;  // no device to name
@@ -751,19 +746,19 @@ bool EventLog::push_channel(ChannelEvent kind, const EventRecord& events,
     const std::string_view reason =
         close_reason_text(static_cast<CloseReason>(events.reason));
     std::string_view message;
-    std::string_view id;
+    std::string_view message_id;
     switch (kind) {
         case ChannelEvent::LOST:
             message = "connection lost";
-            id = "driver-connection-lost";
+            message_id = "driver-connection-lost";
             break;
         case ChannelEvent::REFUSED:
             message = "connect failed";
-            id = "driver-connection-refused";
+            message_id = "driver-connection-refused";
             break;
         case ChannelEvent::CLOSED:
             message = "connection closed by the driver";
-            id = "driver-connection-closed";
+            message_id = "driver-connection-closed";
             break;
         case ChannelEvent::SERIAL_OPENED: {
             // A summary carries the latest open's fields, with the count of
@@ -776,7 +771,7 @@ bool EventLog::push_channel(ChannelEvent kind, const EventRecord& events,
             return true;  // no such kind: nothing to log
     }
     Record record;
-    record.add("MESSAGE_ID", id).add("CHANNEL", channel_->name);
+    record.add("MESSAGE_ID", message_id).add("CHANNEL", channel_->name);
     if (details) {
         record.add("REASON", reason);
     }
@@ -1008,52 +1003,52 @@ bool EventLog::push_device(std::size_t device, DeviceEvent kind,
                                 std::min(events.length, events.text.size()));
     LogLevel level = LogLevel::WARNING;
     std::string_view message;
-    std::string_view id;
+    std::string_view message_id;
     switch (kind) {
         case DeviceEvent::MISMATCH:
             message = "identity mismatch";
-            id = "driver-identity-mismatch";
+            message_id = "driver-identity-mismatch";
             break;
         case DeviceEvent::MATCH:
             level = LogLevel::NOTICE;
             message = "identity matched";
-            id = "driver-identity-matched";
+            message_id = "driver-identity-matched";
             break;
         case DeviceEvent::DEMOTED:
             message = "device demoted";
-            id = "driver-device-demoted";
+            message_id = "driver-device-demoted";
             break;
         case DeviceEvent::RECOVERED:
             level = LogLevel::NOTICE;
             message = "device recovered";
-            id = "driver-device-recovered";
+            message_id = "driver-device-recovered";
             break;
         case DeviceEvent::POINT_ABSENT:
             message = "points absent";
-            id = "driver-point-absent";
+            message_id = "driver-point-absent";
             break;
         case DeviceEvent::REFUSING:
             message = "device refusing service";
-            id = "driver-device-refusing";
+            message_id = "driver-device-refusing";
             break;
         case DeviceEvent::SERVING:
             level = LogLevel::NOTICE;
             message = "device serving again";
-            id = "driver-device-serving";
+            message_id = "driver-device-serving";
             break;
         case DeviceEvent::TEXT_OVER_BOUND:
             message = "decoded text over the device's bound";
-            id = "driver-text-over-bound";
+            message_id = "driver-text-over-bound";
             break;
         case DeviceEvent::RESTART:
             message = "device restart";
-            id = "driver-device-restart";
+            message_id = "driver-device-restart";
             break;
         default:
             return true;  // no such kind: nothing to log
     }
     Record record;
-    record.add("MESSAGE_ID", id)
+    record.add("MESSAGE_ID", message_id)
         .add("CHANNEL", channel_->name)
         .add("DEVICE", name);
     if (kind == DeviceEvent::TEXT_OVER_BOUND) {

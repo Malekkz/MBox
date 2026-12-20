@@ -6,6 +6,7 @@
 #include "command_link.h"
 #include "command_thread.h"
 #include "element.h"
+#include "event_log.h"
 #include "loader_thread.h"
 #include "pending_texts.h"
 #include "scada/common/clock.h"

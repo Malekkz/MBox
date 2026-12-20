@@ -269,6 +269,21 @@ TEST_F(Identity, ASecondRestartIsLoggedAfterItsPeriod) {
     EXPECT_TRUE(stops_cleanly(running->driver));
 }
 
+// Success if the driver dropped no log record so far: its `log_dropped`
+// is GOOD with 0 and it printed no drop notice.
+::testing::AssertionResult dropped_none(ChildProcess& driver,
+                                        const scada_value& dropped) {
+    if (dropped.quality != SCADA_QUALITY_GOOD ||
+        std::bit_cast<std::int64_t>(dropped.value) != 0 ||
+        has(driver.err(), "log records dropped")) {
+        return ::testing::AssertionFailure()
+               << "log_dropped " << std::bit_cast<std::int64_t>(dropped.value)
+               << " (quality " << dropped.quality << ")\n"
+               << driver.err();
+    }
+    return ::testing::AssertionSuccess();
+}
+
 TEST_F(DriverProcess, AFullWorkerQueueHoldsItsRecordsAndDropsNone) {
     // Four devices of one unit, d1 with a restart rule: one restart is the
     // unit's, so the worker has four restart records in one step for a
@@ -301,10 +316,8 @@ TEST_F(DriverProcess, AFullWorkerQueueHoldsItsRecordsAndDropsNone) {
         [](std::string_view err) { return restart_counts(err) >= DEVICES; },
         WAIT_LIMIT))
         << driver->err();
-    const scada_value dropped = read(handle("sys.proc.drv-test.log_dropped"));
-    EXPECT_EQ(dropped.quality, SCADA_QUALITY_GOOD);
-    EXPECT_EQ(std::bit_cast<std::int64_t>(dropped.value), 0) << driver->err();
-    EXPECT_FALSE(has(driver->err(), "log records dropped")) << driver->err();
+    EXPECT_TRUE(
+        dropped_none(*driver, read(handle("sys.proc.drv-test.log_dropped"))));
     EXPECT_TRUE(stops_cleanly(*driver));
     EXPECT_EQ(restart_counts(driver->err()), DEVICES);
 }
