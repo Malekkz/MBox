@@ -9,12 +9,14 @@
 // (configuration schemas contract annex B, 0.26.1) and gives the codes of
 // B.5: CW-660, CF-662, CF-663, CW-664, CF-665, CF-666, and the framework's
 // CF-641 and CF-642 for a key's value and a missing key (DI 17.1). The calls of
-// the cycle serve `backend: simulator` channels, from the lines' private
-// memory (DI 14; the shared state of D-307 comes with slice 107-b2). A
+// the cycle serve `backend: simulator` channels: from the shared state that
+// `SCADA_IO_SIM_STATE` names (DI 14, D-307; `scada/io/sim_state.h`), or,
+// without the variable, from the lines' private memory. A
 // `gpio` or `iio` channel is compiled and checked, and marked as not run
 // (`CompiledChannel::not_run`, DI 11.3) until its backend is built (107-g,
 // 107-h).
 
+#include "scada/common/log.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
@@ -22,10 +24,13 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/transport.h"
+#include "scada/io/sim_state.h"
 
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
+#include <string_view>
 
 namespace scada::io {
 
@@ -42,9 +47,15 @@ inline constexpr std::uint16_t CF_CHIP_NUMBER = 666;
 
 class IoHal final : public driver::Hal {
 public:
-    // `clock` gives the simulator's time (B.3); borrowed, it must outlive
-    // the HAL.
-    explicit IoHal(const driver::Clock& clock) noexcept : clock_(&clock) {}
+    // The environment variable that names the simulator's shared state.
+    static constexpr const char* SIM_STATE_VARIABLE = "SCADA_IO_SIM_STATE";
+
+    // `clock` gives the simulator's time (B.3) and the report's; `logger`,
+    // if not null, gets the reason a simulator channel's open fails. Both
+    // borrowed; they must outlive the HAL.
+    explicit IoHal(const driver::Clock& clock,
+                   Logger* logger = nullptr) noexcept
+        : clock_(&clock), logger_(logger) {}
 
     // Main thread, loader thread or check mode. Compiles each channel's
     // and point's keys into their bindings, each output's `at_start` and
@@ -56,10 +67,18 @@ public:
         const driver::DriverConfig& config, driver::CompiledConfig& out,
         driver::ConfigErrors& errors) const noexcept override;
 
-    // Main thread, outside the cycle. A simulator channel's lines, in
-    // private memory, at their `at_start` level: `safe` at the output's
-    // safe state, `hold` at the level last written, none at first (0).
-    // FAILED for a channel of another backend (it is not run).
+    // Main thread, outside the cycle. A simulator channel's lines at their
+    // `at_start` level: `safe` at the output's safe state (in the shared
+    // state, a write reported as SAFE), `hold` at the level last written
+    // (in private memory, none at first: 0).
+    //
+    // With `SCADA_IO_SIM_STATE` set, the first open maps the state and
+    // takes its lock (DI 14), which the HAL then holds until it is
+    // destroyed; the channel is found by its name and each point's line by
+    // its key (`line`'s offset or name, or the analog `channel`). FAILED,
+    // with a record, if the state cannot be opened or locked, or names no
+    // such channel or line; FAILED or ABSENT as the tool set the channel's
+    // next opens. FAILED for a channel of another backend (it is not run).
     [[nodiscard]] driver::HalStatus open_channel(
         const driver::CompiledChannel& channel,
         std::unique_ptr<driver::HalChannelState>& state)
@@ -70,14 +89,18 @@ public:
     void close_channel(const driver::CompiledChannel& channel,
                        driver::HalChannelState& state) const noexcept override;
 
-    // Scan thread. One sample per input: its profile at the time since the
-    // channel's open. Allocates nothing.
+    // Scan thread. One sample per input: the value the tool set, else its
+    // profile at the time since the channel's open. With the shared state,
+    // FAILED if the tool made every call fail, and first the delay the tool
+    // set, waited by reading the clock. Allocates nothing.
     SCADA_RT [[nodiscard]] driver::HalStatus read_inputs(
         const driver::CompiledChannel& channel, driver::HalChannelState& state,
         driver::SampleSink& out) const noexcept override;
 
-    // Scan thread. Stores each write's level; REFUSED for a write that does
-    // not name an output line of the channel. Allocates nothing.
+    // Scan thread. Stores each write's level and, with the shared state,
+    // reports it; REFUSED for a write that does not name an output line of
+    // the channel or whose line the tool set to refuse. Failures and delays
+    // as `read_inputs`. Allocates nothing.
     SCADA_RT [[nodiscard]] driver::HalStatus write_outputs(
         const driver::CompiledChannel& channel, driver::HalChannelState& state,
         std::span<const driver::HalWrite> writes,
@@ -90,7 +113,18 @@ public:
         std::span<driver::HalWriteResult> results) const noexcept override;
 
 private:
+    // The shared state, opened and locked at the first open that needs it;
+    // empty without the variable or until then. Main thread only.
+    [[nodiscard]] driver::HalStatus open_shared(
+        const driver::CompiledChannel& channel,
+        std::unique_ptr<driver::HalChannelState>& state,
+        const std::string& path) const noexcept;
+    void refuse(const driver::CompiledChannel& channel,
+                std::string_view why) const noexcept;
+
     const driver::Clock* clock_;
+    Logger* logger_;
+    mutable std::shared_ptr<sim::SimState> shared_;
 };
 
 }  // namespace scada::io

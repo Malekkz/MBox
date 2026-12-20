@@ -1,7 +1,11 @@
 #include "scada/io/io_hal.h"
 
 #include "describe.h"
+#include "scada/common/cpu_relax.h"
+#include "scada/common/log.h"
+#include "scada/common/mapped_region.h"
 #include "scada/common/realtime.h"
+#include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
@@ -9,16 +13,22 @@
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
+#include "scada/driver/transport.h"
 #include "scada/io/binding.h"
 #include "scada/io/profile.h"
+#include "scada/io/sim_command.h"
+#include "scada/io/sim_state.h"
 #include "simulator.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <new>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -35,14 +45,64 @@ using driver::HalStatus;
 using driver::HalWrite;
 using driver::HalWriteResult;
 
-// A simulator channel's lines, in the process's own memory (DI 14 without
-// `SCADA_IO_SIM_STATE`): the level of each output line, by the point's
-// index within the channel, and the time of the open, which `t` of B.3
-// counts from.
+// A point with no line in the shared state: an output never written, an
+// input never overridden.
+constexpr std::uint32_t NO_LINE = UINT32_MAX;
+constexpr std::int64_t NS_PER_MS = 1'000'000;
+
+// A simulator channel: the time of the open, which `t` of B.3 counts from,
+// and its lines. Without `SCADA_IO_SIM_STATE`, the level of each output
+// line in the process's own memory, by the point's index within the
+// channel; with it, the shared state, the channel's index there and each
+// point's line (DI 14).
 struct SimulatorChannel final : HalChannelState {
     std::int64_t opened_ns = 0;
     std::vector<std::uint8_t> levels;
+    std::shared_ptr<const sim::SimState> shared;
+    std::uint32_t shared_channel = 0;
+    std::vector<std::uint32_t> line_of_point;
 };
+
+// The key that names a point's line in the shared state: a `line`'s name,
+// or else its offset in decimal; an analog input's `channel`.
+std::string line_key(const PointBinding& binding) {
+    if (!binding.digital) {
+        return binding.analog_channel;
+    }
+    return binding.line_name.empty() ? std::to_string(binding.line_offset)
+                                     : binding.line_name;
+}
+
+// The point's line in the shared state, NO_LINE if the point has none.
+SCADA_RT std::uint32_t shared_line(const SimulatorChannel& lines,
+                                   std::uint32_t point) noexcept {
+    return point < lines.line_of_point.size() ? lines.line_of_point[point]
+                                              : NO_LINE;
+}
+
+// The shared state's settings that come before every call: FAILED if the
+// tool made every call fail, else the call's delay, waited by reading the
+// clock (13.3's one system call) so that a call takes the time the tool set
+// (13.1's slow call). Nothing without the shared state.
+SCADA_RT HalStatus before_call(const SimulatorChannel& lines, sim::Call call,
+                               const driver::Clock& clock) noexcept {
+    if (lines.shared == nullptr) {
+        return HalStatus::OK;
+    }
+    if (lines.shared->calls_failed(lines.shared_channel)) {
+        return HalStatus::FAILED;
+    }
+    const std::int64_t delay_ns =
+        std::int64_t{lines.shared->delay_ms(lines.shared_channel, call)} *
+        NS_PER_MS;
+    if (delay_ns > 0) {
+        const std::int64_t until = clock.monotonic_ns() + delay_ns;
+        while (clock.monotonic_ns() < until) {
+            cpu_relax();
+        }
+    }
+    return HalStatus::OK;
+}
 
 // The level an output's `safe_state` writes on a line: ON is high, OFF
 // low, a VALUE its low bit.
@@ -76,14 +136,20 @@ SCADA_RT bool simulated(const CompiledChannel& channel) noexcept {
 }
 
 // The writes of either call: each level stored, REFUSED for a write that
-// names no output line of the channel.
+// names no output line of the channel; with the shared state, each also
+// reported, or REFUSED if the tool set its line to refuse.
 SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
                          std::span<const HalWrite> writes,
-                         std::span<HalWriteResult> results) noexcept {
+                         std::span<HalWriteResult> results, sim::Call call,
+                         const driver::Clock& clock) noexcept {
     auto* lines = dynamic_cast<SimulatorChannel*>(&state);
     if (lines == nullptr || !simulated(channel) ||
         results.size() != writes.size()) {
         return HalStatus::FAILED;
+    }
+    if (const HalStatus before = before_call(*lines, call, clock);
+        before != HalStatus::OK) {
+        return before;
     }
     for (std::size_t each = 0; each < writes.size(); ++each) {
         const HalWrite& write = writes[each];
@@ -96,16 +162,29 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
             results[each] = HalWriteResult::REFUSED;
             continue;
         }
-        lines->levels[write.point] =
-            static_cast<std::uint8_t>((write.value.number_u & 1U) != 0);
+        const bool level = (write.value.number_u & 1U) != 0;
+        if (lines->shared != nullptr) {
+            bool refused = false;
+            const std::uint32_t shared = shared_line(*lines, write.point);
+            if (shared == NO_LINE ||
+                !lines->shared->write(lines->shared_channel, shared, call,
+                                      level, clock.monotonic_ns(), refused) ||
+                refused) {
+                results[each] = HalWriteResult::REFUSED;
+                continue;
+            }
+        }
+        lines->levels[write.point] = static_cast<std::uint8_t>(level);
         results[each] = HalWriteResult::OK;
     }
     return HalStatus::OK;
 }
 
 // Each output's `at_start`: `safe` at its safe state; `hold` keeps the
-// level found, 0 in a channel's fresh private memory.
-void place_at_start(const CompiledChannel& channel, SimulatorChannel& lines) {
+// level found, 0 in a channel's fresh private memory. In the shared state a
+// safe level is a SAFE write, reported, so that a test sees it placed.
+void place_at_start(const CompiledChannel& channel, SimulatorChannel& lines,
+                    const driver::Clock& clock) {
     std::size_t first = 0;
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
@@ -114,8 +193,16 @@ void place_at_start(const CompiledChannel& channel, SimulatorChannel& lines) {
                 index < lines.levels.size() && output.held.empty() &&
                 output.fail_safe.at_start == driver::AtStart::SAFE &&
                 output.fail_safe.safe.has_value()) {
-                lines.levels[index] = static_cast<std::uint8_t>(
-                    safe_level(*output.fail_safe.safe));
+                const bool level = safe_level(*output.fail_safe.safe);
+                lines.levels[index] = static_cast<std::uint8_t>(level);
+                const auto point = static_cast<std::uint32_t>(index);
+                bool refused = false;
+                if (lines.shared != nullptr &&
+                    shared_line(lines, point) != NO_LINE) {
+                    (void)lines.shared->write(
+                        lines.shared_channel, shared_line(lines, point),
+                        sim::Call::SAFE, level, clock.monotonic_ns(), refused);
+                }
             }
         }
         first += device.points.size();
@@ -152,11 +239,88 @@ Status IoHal::describe_channels(const driver::DriverConfig& config,
     }
 }
 
+void IoHal::refuse(const CompiledChannel& channel,
+                   std::string_view why) const noexcept {
+    if (logger_ != nullptr) {
+        logger_->log(LogLevel::ERROR, "simulator state: channel not opened",
+                     {{"CHANNEL", channel.name}, {"REASON", why}});
+    }
+}
+
+HalStatus IoHal::open_shared(const CompiledChannel& channel,
+                             std::unique_ptr<HalChannelState>& state,
+                             const std::string& path) const noexcept {
+    try {
+        if (shared_ == nullptr) {
+            Result<sim::SimState> opened =
+                sim::SimState::open(path, MapAccess::READ_WRITE);
+            if (!opened.ok()) {
+                refuse(channel, opened.status().message());
+                return HalStatus::FAILED;
+            }
+            if (const Status locked = opened.value().lock(); !locked.ok()) {
+                refuse(channel, locked.message());
+                return HalStatus::FAILED;
+            }
+            shared_ =
+                std::make_shared<sim::SimState>(std::move(opened).value());
+        }
+        const std::optional<std::uint32_t> index =
+            shared_->find_channel(channel.name);
+        if (!index) {
+            refuse(channel, "no channel of this name");
+            return HalStatus::FAILED;
+        }
+        if (const sim::OpenFault fault = shared_->open_fault(*index);
+            fault != sim::OpenFault::NONE) {
+            // The tool's doing: the opener records the open's outcome.
+            return fault == sim::OpenFault::ABSENT ? HalStatus::ABSENT
+                                                   : HalStatus::FAILED;
+        }
+        auto lines = std::make_unique<SimulatorChannel>();
+        lines->shared = shared_;
+        lines->shared_channel = *index;
+        for (const CompiledDevice& device : channel.devices) {
+            for (const CompiledPoint& point : device.points) {
+                const PointBinding* binding = point_binding(point);
+                std::uint32_t line = NO_LINE;
+                if (binding != nullptr) {
+                    const std::optional<std::uint32_t> found =
+                        shared_->find_line(*index, line_key(*binding));
+                    if (!found) {
+                        refuse(channel, "no line of a point's key");
+                        return HalStatus::FAILED;
+                    }
+                    line = *found;
+                }
+                lines->line_of_point.push_back(line);
+            }
+        }
+        lines->levels.assign(lines->line_of_point.size(), 0);
+        place_at_start(channel, *lines, *clock_);
+        lines->opened_ns = clock_->monotonic_ns();
+        state = std::move(lines);
+    } catch (const std::bad_alloc&) {
+        return HalStatus::FAILED;  // nothing was requested
+    }
+    return HalStatus::OK;
+}
+
 HalStatus IoHal::open_channel(
     const CompiledChannel& channel,
     std::unique_ptr<HalChannelState>& state) const noexcept {
     if (!simulated(channel)) {
         return HalStatus::FAILED;  // its backend is not in this build
+    }
+    // Read here only, for a simulator channel, off the scan thread (DI 14).
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): the main thread's call; no thread of a service sets the environment
+    const char* const path = std::getenv(SIM_STATE_VARIABLE);
+    if (path != nullptr && *path != '\0') {
+        try {
+            return open_shared(channel, state, std::string(path));
+        } catch (const std::bad_alloc&) {
+            return HalStatus::FAILED;
+        }
     }
     try {
         auto lines = std::make_unique<SimulatorChannel>();
@@ -165,7 +329,7 @@ HalStatus IoHal::open_channel(
             points += device.points.size();
         }
         lines->levels.assign(points, 0);
-        place_at_start(channel, *lines);
+        place_at_start(channel, *lines, *clock_);
         lines->opened_ns = clock_->monotonic_ns();
         state = std::move(lines);
     } catch (const std::bad_alloc&) {
@@ -186,6 +350,10 @@ SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
     if (lines == nullptr || !simulated(channel)) {
         return HalStatus::FAILED;
     }
+    if (const HalStatus before = before_call(*lines, sim::Call::READ, *clock_);
+        before != HalStatus::OK) {
+        return before;
+    }
     const std::int64_t elapsed = clock_->monotonic_ns() - lines->opened_ns;
     std::uint32_t index = 0;
     for (const CompiledDevice& device : channel.devices) {
@@ -195,7 +363,14 @@ SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
             if (binding == nullptr || binding->direction == Direction::OUTPUT) {
                 continue;
             }
-            const double value = profile_value(binding->profile, elapsed);
+            const std::optional<double> set =
+                lines->shared != nullptr &&
+                        shared_line(*lines, this_point) != NO_LINE
+                    ? lines->shared->input(lines->shared_channel,
+                                           shared_line(*lines, this_point))
+                    : std::nullopt;
+            const double value =
+                set.value_or(profile_value(binding->profile, elapsed));
             const driver::RawValue raw = binding->digital
                                              ? driver::raw_bool(value != 0)
                                              : driver::raw_float64(value);
@@ -211,14 +386,14 @@ SCADA_RT HalStatus
 IoHal::write_outputs(const CompiledChannel& channel, HalChannelState& state,
                      std::span<const HalWrite> writes,
                      std::span<HalWriteResult> results) const noexcept {
-    return store(channel, state, writes, results);
+    return store(channel, state, writes, results, sim::Call::WRITE, *clock_);
 }
 
 SCADA_RT HalStatus
 IoHal::set_safe_state(const CompiledChannel& channel, HalChannelState& state,
                       std::span<const HalWrite> writes,
                       std::span<HalWriteResult> results) const noexcept {
-    return store(channel, state, writes, results);
+    return store(channel, state, writes, results, sim::Call::SAFE, *clock_);
 }
 
 }  // namespace scada::io

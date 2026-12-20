@@ -5,6 +5,7 @@ scada_add_test(scada-io-unit-test KIND unit
     hal_test.cpp
     profile_test.cpp
     sim_command_test.cpp
+    sim_hal_test.cpp
     sim_layout_test.cpp
     sim_state_test.cpp
   DEPENDS scada::io scada::driver scada::conf scada::test-support)
