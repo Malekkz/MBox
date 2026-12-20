@@ -29,6 +29,9 @@ constexpr std::int64_t NS_PER_SECOND = 1'000'000'000;
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 constexpr std::int64_t SECONDS_PER_DAY = 86'400;
 constexpr int TM_YEAR_BASE = 1900;
+// The years an int64 count of nanoseconds since 1970 reaches.
+constexpr int FIRST_YEAR = 1970;
+constexpr int END_YEAR = 2262;
 
 std::string formatted(std::int64_t time_ns) {
     std::array<char, 64> storage{};
@@ -84,14 +87,14 @@ TEST(UtcTime, EdgesAgreeWithTheCLibrary) {
     // Midnights from 1970 to 2261, every 13th day and every year's first
     // and the days around the end of February.
     for (std::int64_t day = 0; day < 106'000; day += 13) {
-        for (const std::int64_t ns :
+        for (const std::int64_t instant :
              {at(day * SECONDS_PER_DAY), at(day * SECONDS_PER_DAY) - 1,
               at(day * SECONDS_PER_DAY) - NS_PER_MS,
               at(day * SECONDS_PER_DAY, 1) - 1}) {
-            ASSERT_EQ(formatted(ns), reference(ns)) << ns;
+            ASSERT_EQ(formatted(instant), reference(instant)) << instant;
         }
     }
-    for (int year = 1970; year < 2262; ++year) {
+    for (int year = FIRST_YEAR; year < END_YEAR; ++year) {
         std::tm parts{};
         parts.tm_year = year - TM_YEAR_BASE;
         parts.tm_mday = 1;
@@ -100,8 +103,9 @@ TEST(UtcTime, EdgesAgreeWithTheCLibrary) {
              {first - 1, first, first + (58 * SECONDS_PER_DAY),
               first + (59 * SECONDS_PER_DAY),
               first + (60 * SECONDS_PER_DAY) - 1}) {
-            const std::int64_t ns = at(seconds, 999);
-            ASSERT_EQ(formatted(ns), reference(ns)) << year << " " << seconds;
+            const std::int64_t instant = at(seconds, 999);
+            ASSERT_EQ(formatted(instant), reference(instant))
+                << year << " " << seconds;
         }
     }
 }
@@ -115,8 +119,8 @@ TEST(UtcTime, RandomInstantsAgreeWithTheCLibrary) {
     std::uniform_int_distribution<std::int64_t> any(
         0, std::numeric_limits<std::int64_t>::max());
     for (int index = 0; index < CASES; ++index) {
-        const std::int64_t ns = any(random);
-        ASSERT_EQ(formatted(ns), reference(ns)) << ns;
+        const std::int64_t instant = any(random);
+        ASSERT_EQ(formatted(instant), reference(instant)) << instant;
     }
 }
 
@@ -129,7 +133,9 @@ TEST(UtcTime, TheFirstFormatInAProcessAllocatesNothing) {
     const std::array<std::string, 1> command = {SCADA_UTC_PROBE_COMMAND};
     std::optional<scada::test::ChildProcess> probe =
         scada::test::ChildProcess::start(command);
-    ASSERT_TRUE(probe.has_value());
+    if (!probe) {
+        FAIL() << "scada-common-utc-probe did not start";
+    }
     ASSERT_EQ(probe->wait_for_exit(WAIT), std::optional<int>(0))
         << probe->err();
     EXPECT_EQ(probe->out(), "utc-probe: 2023-11-14T22:13:20.123Z in use +0\n");
