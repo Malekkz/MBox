@@ -79,8 +79,8 @@ struct EngineHandover {
     std::optional<EventLog> events;
 };
 
-// The protocol drivers' channel thread (ChannelThread, channel_thread.h).
-class Worker final : public ChannelThread, private OrderHost {
+// The protocol drivers' channel thread (ProtocolThread, channel_thread.h).
+class Worker final : public ProtocolThread, private OrderHost {
 public:
     // Where the thread is: ChannelThread::Phase. Each phase is stored with
     // release and read with acquire, so that what the thread wrote before
