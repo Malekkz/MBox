@@ -197,8 +197,10 @@ one process must not corrupt another.
   depend on being able to write to them. The one exception is the simulator
   state of `scada-io` (driver interface contract 14, D-307), which
   `scada-io`, `scada-io-safe` and the control tool `scada-io-sim` share
-  read-write through its group; the tool maps it read-only except when it
-  creates it.
+  read-write through its group. The tool writes only its settings (an
+  input's value, a channel's faults and delays, a line's write mode) and the
+  layout when it creates the file; it reads the report through a read-only
+  mapping, and never writes a report ring.
 - The simulator state is test infrastructure: no installed unit or drop-in
   names it (`SCADA_IO_SIM_STATE`, checked by the install layout test). The
   exceptions above cover that file only, never a region of the data plane.
