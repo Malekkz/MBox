@@ -19,6 +19,8 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <utility>
 
 namespace scada::driver::detail {
 
@@ -85,13 +87,21 @@ private:
 
 class ScanWorker {
 public:
-    // `engine` must outlive the worker. `period_ns` is the scan period
-    // (13.1: the fastest control task period, default 10 ms), above 0;
-    // `set_period` changes it. `priority` is the SCHED_FIFO priority asked
-    // for at the thread's start (`realtime.io_priority`), 0 for none.
+    // `engine` must outlive the worker. `period` is the scan period (13.1:
+    // the fastest control task period, default 10 ms), borrowed: it is the
+    // one source of the period, its owner's (ScanThread's), and must
+    // outlive the worker. `priority` is the SCHED_FIFO priority asked for at
+    // the thread's start (`realtime.io_priority`), 0 for none.
+    ScanWorker(ScanEngine& engine, ScanPeriod& period, int priority) noexcept
+        : engine_(&engine), period_(&period), priority_(priority) {}
+    // As above, for a worker made alone (tests, the trace probe): it owns
+    // its period, `period_ns`, above 0; `set_period` changes it.
     ScanWorker(ScanEngine& engine, std::int64_t period_ns,
                int priority) noexcept
-        : engine_(&engine), period_(period_ns), priority_(priority) {}
+        : engine_(&engine),
+          owned_(std::in_place, period_ns),
+          period_(&*owned_),
+          priority_(priority) {}
     ScanWorker(const ScanWorker&) = delete;
     ScanWorker& operator=(const ScanWorker&) = delete;
     ScanWorker(ScanWorker&&) = delete;
@@ -135,11 +145,11 @@ public:
     // re-time (ScanPeriod; D-323). False, and nothing changes, for a period
     // of 0 or less.
     bool set_period(std::int64_t period_ns) noexcept {
-        return period_.request(period_ns);
+        return period_->request(period_ns);
     }
     // Any thread: the period the stall limit is taken from (ScanPeriod).
     [[nodiscard]] std::int64_t limit_period_ns() const noexcept {
-        return period_.limit_period_ns();
+        return period_->limit_period_ns();
     }
 
     // Joins a started thread after request_stop(); at once if none.
@@ -171,7 +181,8 @@ private:
     void log_realtime(const RealtimeOutcome& outcome) noexcept;
 
     ScanEngine* engine_;
-    ScanPeriod period_;
+    std::optional<ScanPeriod> owned_;
+    ScanPeriod* period_;
     int priority_;
     std::shared_ptr<LogQueue> log_;
     void (*hook_)(void*) noexcept = nullptr;

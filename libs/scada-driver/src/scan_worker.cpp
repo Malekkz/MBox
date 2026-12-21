@@ -61,7 +61,7 @@ ScanWorker::~ScanWorker() {
 }
 
 Status ScanWorker::start() noexcept {
-    if (period_.wanted_ns() <= 0) {
+    if (period_->wanted_ns() <= 0) {
         return {StatusCode::INVALID_ARGUMENT,
                 "the scan period must be above 0"};
     }
@@ -92,7 +92,7 @@ Status ScanWorker::start() noexcept {
 }
 
 void ScanWorker::run() noexcept {
-    if (period_.wanted_ns() <= 0) {
+    if (period_->wanted_ns() <= 0) {
         return;
     }
     // Outside the cycle: the stack's pages are faulted in, and under the
@@ -118,7 +118,7 @@ SCADA_RT void ScanWorker::cycle_loop() noexcept {
             hook_(hook_context_);
         }
         progress_.fetch_add(1, std::memory_order_relaxed);
-        next = period_.advance(next);
+        next = period_->advance(next);
         const std::int64_t now = now_ns();
         if (next <= now) {
             // The scan took a period or more: the next starts at once, and

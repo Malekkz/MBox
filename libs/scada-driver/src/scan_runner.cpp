@@ -118,7 +118,7 @@ ScanThread::ScanThread(scada_ctx* ctx, std::optional<std::uint16_t> owner,
       clock_(&clock),
       write_(write),
       hal_(&hal),
-      period_ns_(period_ns) {}
+      period_(period_ns) {}
 
 ScanThread::~ScanThread() {
     request_stop();
@@ -209,24 +209,11 @@ bool ScanThread::returned() const noexcept {
 }
 
 std::int64_t ScanThread::stall_limit_ns() const noexcept {
-    const ScanWorker* const worker = worker_.load(std::memory_order_acquire);
-    return scan_stall_limit_ns(worker == nullptr
-                                   ? period_ns_.load(std::memory_order_acquire)
-                                   : worker->limit_period_ns());
+    return scan_stall_limit_ns(period_.limit_period_ns());
 }
 
 bool ScanThread::set_period(std::int64_t period_ns) noexcept {
-    if (period_ns <= 0) {
-        return false;
-    }
-    // As request_stop(): a worker published before the period was read
-    // takes it here; one published after reads it in `run`.
-    period_ns_.store(period_ns, std::memory_order_seq_cst);
-    ScanWorker* const worker = worker_.load(std::memory_order_seq_cst);
-    if (worker != nullptr) {
-        (void)worker->set_period(period_ns);
-    }
-    return true;
+    return period_.request(period_ns);
 }
 
 std::uint64_t ScanThread::refused_writes() const noexcept {
@@ -316,8 +303,8 @@ Status ScanThread::build() noexcept {
             return made.status();
         }
         engine_ = std::move(made).value();
-        worker_holder_ = std::make_unique<ScanWorker>(
-            *engine_, period_ns_.load(std::memory_order_seq_cst), priority_);
+        worker_holder_ =
+            std::make_unique<ScanWorker>(*engine_, period_, priority_);
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the scan"};
     }
@@ -378,10 +365,10 @@ void ScanThread::run() noexcept {
     if (named != 0) {
         log_unnamed(named);
     }
+    if (built_hold_ != nullptr) {
+        built_hold_(built_hold_context_);
+    }
     worker_.store(worker_holder_.get(), std::memory_order_seq_cst);
-    // A re-time asked for while the worker was built (set_period()).
-    (void)worker_holder_->set_period(
-        period_ns_.load(std::memory_order_seq_cst));
     phase_.store(Phase::RUNNING, std::memory_order_release);
     if (!stop_.load(std::memory_order_seq_cst)) {
         worker_holder_->run();

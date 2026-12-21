@@ -93,9 +93,18 @@ public:
     [[nodiscard]] std::int64_t stall_limit_ns() const noexcept override;
     [[nodiscard]] std::uint64_t refused_writes() const noexcept override;
     // Any thread: the scan period from the scan's next cycle boundary on,
-    // a live re-time (D-323); before the scan runs, its first period. False,
-    // and nothing changes, for a period of 0 or less.
+    // a live re-time (D-323); before the scan runs, its first. One store to
+    // the thread's ScanPeriod, the one source its worker reads: a period
+    // asked for at any moment, the worker's build included, is the one
+    // taken. False, and nothing changes, for a period of 0 or less.
     bool set_period(std::int64_t period_ns) noexcept;
+    // For tests only: called on the scan thread once its worker is built,
+    // before the worker is published and runs; none by default. Main
+    // thread, before `begin`.
+    void set_built_hold(void (*hold)(void*), void* context) noexcept {
+        built_hold_ = hold;
+        built_hold_context_ = context;
+    }
     // Local channels log no device records yet; kept for 107-c2b's.
     void set_record_budget(std::size_t /*budget*/) noexcept override {}
 
@@ -133,10 +142,11 @@ private:
     Clock* clock_;
     TagWriteFn write_;
     const Hal* hal_;
-    // The period last asked for; the worker is built with it, and a
-    // re-time before the worker is published is passed on by `run`.
-    std::atomic<std::int64_t> period_ns_;
+    // The one source of the scan period: the worker borrows it (D-323).
+    ScanPeriod period_;
     int priority_ = 0;
+    void (*built_hold_)(void*) = nullptr;
+    void* built_hold_context_ = nullptr;
 
     std::span<const CompiledChannel> channels_;
     ChannelOpener* opener_ = nullptr;
