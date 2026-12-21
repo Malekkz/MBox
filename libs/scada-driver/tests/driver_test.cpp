@@ -482,28 +482,33 @@ TEST(Driver, SettingsOutOfRangeFailTheRunAtOnce) {
 }
 
 // A Driver of local I/O (107-c1b1) on the test HAL, from a store that is
-// not there, with the scan period `period_ns`, run with a stop signal
-// already pending: a period out of range fails the run at once (FAILED,
-// INVALID_ARGUMENT), one in range runs the store loop, which the pending
-// stop ends (STOPPED). The signal is taken back either way.
+// not there, with the scan period `period_ns`, run once.
+RunEnd run_local_driver(std::int64_t period_ns, Status& failure) {
+    test::TestLines lines;
+    const test::TestHal hal(lines);
+    SimClock clock;
+    DriverSettings local = settings("io", DEFAULT_HEARTBEAT_PERIOD_NS);
+    local.store_dir = "no-such-store";
+    local.scan_period_ns = period_ns;
+    Driver driver(hal, clock, std::move(local), nullptr);
+    const RunEnd end = driver.run();
+    failure = driver.failure();
+    EXPECT_TRUE(driver.joined());
+    return end;
+}
+
+// run_local_driver with a stop signal already pending: a period out of
+// range fails the run at once (FAILED, INVALID_ARGUMENT), one in range
+// runs the store loop, which the pending stop ends (STOPPED). The signal
+// is taken back either way.
 RunEnd run_local_with(std::int64_t period_ns, Status& failure) {
     sigset_t before{};
     EXPECT_EQ(::pthread_sigmask(SIG_SETMASK, nullptr, &before), 0);
     EXPECT_TRUE(block_stop_signals().ok());
-    EXPECT_EQ(::pthread_kill(::pthread_self(), SIGTERM), 0);
-    RunEnd end = RunEnd::FAILED;
-    {
-        test::TestLines lines;
-        const test::TestHal hal(lines);
-        SimClock clock;
-        DriverSettings local = settings("io", DEFAULT_HEARTBEAT_PERIOD_NS);
-        local.store_dir = "no-such-store";
-        local.scan_period_ns = period_ns;
-        Driver driver(hal, clock, std::move(local), nullptr);
-        end = driver.run();
-        failure = driver.failure();
-        EXPECT_TRUE(driver.joined());
-    }
+    // Blocked, the signal stays pending on this thread (raise sends it to
+    // the calling thread).
+    EXPECT_EQ(::raise(SIGTERM), 0);
+    const RunEnd end = run_local_driver(period_ns, failure);
     // A stop the run did not take is taken here, so that restoring the
     // mask delivers none.
     sigset_t term{};
@@ -515,19 +520,27 @@ RunEnd run_local_with(std::int64_t period_ns, Status& failure) {
     return end;
 }
 
-TEST(Driver, AScanPeriodOutOfRangeFailsTheRunAndTheLargestRuns) {
+void expect_period_refused(std::int64_t period) {
     Status failure;
+    EXPECT_EQ(run_local_with(period, failure), RunEnd::FAILED) << period;
+    EXPECT_EQ(failure.code(), StatusCode::INVALID_ARGUMENT) << period;
+    EXPECT_EQ(failure.message(), "the scan period is out of range") << period;
+}
+
+void expect_period_runs(std::int64_t period) {
+    Status failure;
+    EXPECT_EQ(run_local_with(period, failure), RunEnd::STOPPED) << period;
+    EXPECT_TRUE(failure.ok()) << period << ": " << failure.message();
+}
+
+TEST(Driver, AScanPeriodOutOfRangeFailsTheRunAndTheLargestRuns) {
     for (const std::int64_t period :
          {std::int64_t{0}, std::int64_t{-1}, MAX_SCAN_PERIOD_NS + 1}) {
-        EXPECT_EQ(run_local_with(period, failure), RunEnd::FAILED) << period;
-        EXPECT_EQ(failure.code(), StatusCode::INVALID_ARGUMENT) << period;
-        EXPECT_EQ(failure.message(), "the scan period is out of range")
-            << period;
+        expect_period_refused(period);
     }
     for (const std::int64_t period :
          {std::int64_t{1}, DEFAULT_SCAN_PERIOD_NS, MAX_SCAN_PERIOD_NS}) {
-        EXPECT_EQ(run_local_with(period, failure), RunEnd::STOPPED) << period;
-        EXPECT_TRUE(failure.ok()) << period << ": " << failure.message();
+        expect_period_runs(period);
     }
 }
 
