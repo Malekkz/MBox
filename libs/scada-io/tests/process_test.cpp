@@ -1,8 +1,8 @@
 // Unit tests of what the executable scada-io wires together (#107): its
 // process name and its command line.
 
-#include "scada/driver/driver.h"
 #include "scada/io/process.h"
+#include "scada/driver/driver.h"
 
 #include <gtest/gtest.h>
 

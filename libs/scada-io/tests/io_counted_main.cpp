@@ -7,15 +7,16 @@
 // The C library's allocator (`malloc`, `calloc`, `realloc`, `aligned_alloc`,
 // `posix_memalign`, `memalign`) and every mapping are wrapped by the linker
 // (--wrap), as in scada-driver-scan-alloc-test, and every form of
-// `operator new` is replaced: plain, array, aligned and nothrow. A call counts while counting is armed and the calling thread
-// is the scan thread, `io.scan`. SIGUSR1 arms it; the test sends it once
-// the scan runs, after the build of its sinks, which allocates outside the
-// cycle. Each `clock_nanosleep` of the scan thread while armed is a cycle.
-// Once 10,000 cycles have been counted, `alloc: cycles-reached` is written
-// to standard error by a thread of its own. After the run, the main thread
-// writes `alloc: cycles=N allocations=M minflt=F`: F is the scan thread's
-// own minor page faults (getrusage, RUSAGE_THREAD) from its first armed
-// sleep to its 10,000th, or `unmeasured` when it did not get there.
+// `operator new` is replaced: plain, array, aligned and nothrow. A call counts
+// while counting is armed and the calling thread is the scan thread, `io.scan`.
+// SIGUSR1 arms it; the test sends it once the scan runs, after the build of its
+// sinks, which allocates outside the cycle. Each `clock_nanosleep` of the scan
+// thread while armed is a cycle. Once 10,000 cycles have been counted,
+// `alloc: cycles-reached` is written to standard error by a thread of its
+// own. After the run, the main thread writes
+// `alloc: cycles=N allocations=M minflt=F`: F is the scan thread's own minor
+// page faults (getrusage, RUSAGE_THREAD) from its first armed sleep to its
+// 10,000th, or `unmeasured` when it did not get there.
 
 #include "scada/io/process.h"
 
@@ -80,7 +81,8 @@ std::atomic<std::uint64_t> cycles{0};
 std::atomic<bool> finished{false};
 // The scan thread's minor faults at its first armed sleep, and their count
 // from there to its CYCLES-th; NOT_MEASURED until then.
-constexpr std::uint64_t NOT_MEASURED = std::numeric_limits<std::uint64_t>::max();
+constexpr std::uint64_t NOT_MEASURED =
+    std::numeric_limits<std::uint64_t>::max();
 std::atomic<std::uint64_t> faults_at_first{0};
 std::atomic<std::uint64_t> faults{NOT_MEASURED};
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
