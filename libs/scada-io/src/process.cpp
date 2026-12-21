@@ -62,6 +62,13 @@ std::optional<ProcessOptions> parse_options(std::span<const char* const> argv,
             options.help = true;
             continue;
         }
+        if (arg == "--check") {
+            // scada-conf's stage 7 runs it once the check mode exists; until
+            // then an installed scada-io would accept trees unchecked, so
+            // it comes before 107-e2 installs scada-io (D-305).
+            return refused(
+                "--check: the check mode of process io is not built yet");
+        }
         if (arg != "--store" && arg != "--base-dir" && arg != "--retain-dir" &&
             arg != "--tagd-uid") {
             return refused("unknown argument " + std::string(arg));

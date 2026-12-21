@@ -2,10 +2,9 @@
 #define SCADA_DRIVER_REALTIME_THREAD_H
 
 // The real-time scheduling of the scan thread (driver interface contract
-// 2.5, 13.1; CS `realtime.io_priority`; #287, D-252), the process's memory
-// lock and the stack prefault that goes with it (#107, D-312).
-
-#include <cstddef>
+// 2.5, 13.1; CS `realtime.io_priority`; #287, D-252) and the process's
+// memory lock (#107, D-312); the stack prefault that goes with the lock is
+// `scada/common/stack_prefault.h`.
 
 namespace scada::driver {
 
@@ -31,14 +30,6 @@ struct RealtimeOutcome {
 // failed start (reference 4.3). Under a sanitizer the runtime's `mlockall`
 // does nothing and answers 0.
 [[nodiscard]] int lock_process_memory() noexcept;
-
-// Touches `bytes` of the calling thread's stack below its current frame, so
-// that under MCL_ONFAULT those pages are faulted in and locked before the
-// first cycle, never in it (reference 4.3, "pre-faulted stacks"; D-312).
-// The caller leaves a margin: `bytes` plus the caller's own frames must fit
-// in the thread's stack. Called outside the cycle; makes no system call of
-// its own beyond the page faults.
-void prefault_stack(std::size_t bytes) noexcept;
 
 }  // namespace scada::driver
 

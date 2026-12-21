@@ -84,6 +84,14 @@ TEST(Process, AMalformedCommandLineIsRefused) {
     }
 }
 
+TEST(Process, TheCheckModeIsRefusedWithItsReason) {
+    const Parsed check = parsed({"--check"});
+    EXPECT_FALSE(check.options.has_value());
+    EXPECT_NE(check.err.find("check mode of process io is not built yet"),
+              std::string::npos)
+        << check.err;
+}
+
 TEST(Process, HelpNeedsNoStore) {
     const Parsed help = parsed({"--help"});
     if (!help.options.has_value()) {

@@ -33,6 +33,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -682,6 +683,22 @@ std::size_t records_with(std::string_view err, std::string_view part) {
     return count;
 }
 
+// True when a thread of process `pid` is named `name`
+// (/proc/<pid>/task/<tid>/comm).
+bool has_thread_named(int pid, std::string_view name) {
+    std::error_code error;
+    const fs::path tasks = fs::path("/proc") / std::to_string(pid) / "task";
+    for (const fs::directory_entry& task :
+         fs::directory_iterator(tasks, error)) {
+        std::ifstream comm(task.path() / "comm");
+        std::string line;
+        if (std::getline(comm, line) && line == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
 class IoProcess : public ScanProcess {
 protected:
     IoProcess() {
@@ -761,6 +778,8 @@ TEST_F(IoProcess, ScadaIoReadsTheSimulatorsInputLines) {
     ASSERT_TRUE(start_io());
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
+    // The scan thread is named, so that conformance test 29 finds it.
+    EXPECT_TRUE(has_thread_named(driver().pid(), "io.scan"));
     ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
     EXPECT_TRUE(reads("d1.button", 0));
     EXPECT_TRUE(stops());

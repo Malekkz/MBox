@@ -2,6 +2,7 @@
 
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
+#include "scada/common/stack_prefault.h"
 #include "scada/common/status.h"
 #include "scada/driver/realtime_thread.h"
 

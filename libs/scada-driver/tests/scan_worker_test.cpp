@@ -38,7 +38,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -325,21 +324,6 @@ TEST_F(ScanWorkerTest, TheScanStackIsPrefaultedBeforeTheFirstCycle) {
     ASSERT_GT(size, 0U);
     EXPECT_GE(first.resident.load(), size / 2)
         << first.resident.load() << " of " << size << " bytes resident";
-}
-
-TEST(PrefaultStack, FaultsInTheBytesAskedBelowTheCallersFrame) {
-    constexpr std::size_t ASKED = std::size_t{1} << 20U;  // 1 MiB
-    StackResidency before;
-    StackResidency after;
-    std::thread thread([&before, &after] {
-        before = stack_residency();
-        prefault_stack(ASKED);
-        after = stack_residency();
-    });
-    thread.join();
-    ASSERT_GT(after.size, ASKED);
-    EXPECT_LT(before.resident, ASKED / 2);
-    EXPECT_GE(after.resident, ASKED);
 }
 
 TEST(TryRealtime, APriorityOutOfRangeIsRefusedWithoutAsking) {
