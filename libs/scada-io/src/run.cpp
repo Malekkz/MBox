@@ -57,7 +57,7 @@ void lock_memory(Logger& logger) {
 
 }  // namespace
 
-int run_process(std::span<const char* const> argv, void (*before_run)()) {
+int run_process(std::span<const char* const> argv, const TestHooks& hooks) {
     // First, before the logger's thread (driver.h).
     if (!driver::block_stop_signals().ok()) {
         return driver::EXIT_ERROR;
@@ -90,6 +90,9 @@ int run_process(std::span<const char* const> argv, void (*before_run)()) {
     settings.base_dir = options->base_dir;
     settings.retain_dir = options->retain_dir;
     settings.tagd_uid = options->tagd_uid;
+    if (hooks.scan_period_ns > 0) {
+        settings.scan_period_ns = hooks.scan_period_ns;
+    }
     driver::SystemClock clock;
     // Both held so that they are destroyed in the order of D-305: the HAL
     // (step 6), then the Driver, which detaches (step 7).
@@ -97,8 +100,8 @@ int run_process(std::span<const char* const> argv, void (*before_run)()) {
     hal.emplace(clock, &logger.value());
     std::optional<driver::Driver> process;
     process.emplace(*hal, clock, settings, &logger.value());
-    if (before_run != nullptr) {
-        before_run();
+    if (hooks.before_run != nullptr) {
+        hooks.before_run();
     }
     const driver::RunEnd end = process->run();
     if (end == driver::RunEnd::FAILED) {

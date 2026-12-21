@@ -1,0 +1,198 @@
+// scada-io-counted: scada-io's `run_process` with a scan period of 1 ms
+// compiled in and the allocations of its scan thread counted, for the
+// process row of conformance test 3 (driver interface contract 2.5, 15;
+// D-305, D-312). A test executable only: never installed, not built under
+// a sanitizer, whose runtime allocates on every thread.
+//
+// The C library's allocator and every mapping are wrapped by the linker
+// (--wrap), as in scada-driver-scan-alloc-test, and `operator new` is
+// replaced. A call counts while counting is armed and the calling thread
+// is the scan thread, `io.scan`. SIGUSR1 arms it; the test sends it once
+// the scan runs, after the build of its sinks, which allocates outside the
+// cycle. Each `clock_nanosleep` of the scan thread while armed is a cycle.
+// Once 10,000 cycles have been counted, `alloc: cycles-reached` is written
+// to standard error by a thread of its own. After the run, the main thread
+// writes `alloc: cycles=N allocations=M`.
+
+#include "scada/io/process.h"
+
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): sigaction is POSIX's, declared here
+#include <sys/prctl.h>
+#include <sys/types.h>
+#include <time.h>  // NOLINT(modernize-deprecated-headers): clock_nanosleep is POSIX's, declared here
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <new>
+#include <span>
+#include <string_view>
+#include <thread>
+
+// NOLINTBEGIN(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp): the linker's names
+extern "C" {
+void* __real_malloc(std::size_t size);
+void* __real_calloc(std::size_t count, std::size_t size);
+void* __real_realloc(void* memory, std::size_t size);
+void* __real_mmap(void* address, std::size_t length, int protection, int flags,
+                  int descriptor, off_t offset);
+int __real_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
+                           timespec* remain);
+void* __wrap_malloc(std::size_t size);
+void* __wrap_calloc(std::size_t count, std::size_t size);
+void* __wrap_realloc(void* memory, std::size_t size);
+void* __wrap_mmap(void* address, std::size_t length, int protection, int flags,
+                  int descriptor, off_t offset);
+int __wrap_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
+                           timespec* remain);
+}
+// NOLINTEND(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+
+namespace {
+
+constexpr std::string_view SCAN_THREAD_NAME = "io.scan";
+constexpr std::int64_t PERIOD_NS = 1'000'000;  // 1 ms
+constexpr std::uint64_t CYCLES = 10'000;       // DI 15, test 3
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables): the counters of this test program, reached from the wrapped allocator
+std::atomic<bool> armed{false};
+std::atomic<std::uint64_t> allocations{0};
+std::atomic<std::uint64_t> cycles{0};
+std::atomic<bool> finished{false};
+// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
+
+// Whether the calling thread is the scan thread, read once per thread when
+// first asked while armed: the scan thread names itself before anything
+// else, and counting is armed long after.
+enum class Kind : std::uint8_t { UNKNOWN, SCAN, OTHER };
+
+bool on_scan_thread() noexcept {
+    thread_local Kind kind = Kind::UNKNOWN;
+    if (kind == Kind::UNKNOWN) {
+        // The kernel's 16 bytes with the zero (prctl(2)).
+        std::array<char, 16> name{};
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): prctl has no other form
+        const bool read = ::prctl(PR_GET_NAME, name.data()) == 0;
+        kind = read && std::string_view(name.data()) == SCAN_THREAD_NAME
+                   ? Kind::SCAN
+                   : Kind::OTHER;
+    }
+    return kind == Kind::SCAN;
+}
+
+void count_if_armed() noexcept {
+    if (armed.load(std::memory_order_relaxed) && on_scan_thread()) {
+        allocations.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void* counted(std::size_t size) {
+    count_if_armed();
+    void* memory = __real_malloc(size == 0 ? 1 : size);
+    if (memory == nullptr) {
+        throw std::bad_alloc();
+    }
+    return memory;
+}
+
+void arm(int /*signal*/) noexcept {
+    armed.store(true, std::memory_order_relaxed);
+}
+
+// Writes `alloc: cycles-reached` once the cycles are counted, or nothing if
+// the run ends first. Polls: this thread is the test program's own, not
+// the scan's, and its wait is no part of what is measured.
+void report_cycles() {
+    constexpr std::chrono::milliseconds POLL{20};
+    while (!finished.load(std::memory_order_acquire)) {
+        if (cycles.load(std::memory_order_relaxed) >= CYCLES) {
+            std::cerr << "alloc: cycles-reached\n" << std::flush;
+            return;
+        }
+        std::this_thread::sleep_for(POLL);
+    }
+}
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables): started by the hook, joined by main
+std::thread reporter;
+// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
+
+void before_run() {
+    reporter = std::thread(&report_cycles);
+}
+
+}  // namespace
+
+// NOLINTBEGIN(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp): the linker's names
+void* __wrap_malloc(std::size_t size) {
+    count_if_armed();
+    return __real_malloc(size);
+}
+void* __wrap_calloc(std::size_t count, std::size_t size) {
+    count_if_armed();
+    return __real_calloc(count, size);
+}
+void* __wrap_realloc(void* memory, std::size_t size) {
+    count_if_armed();
+    return __real_realloc(memory, size);
+}
+void* __wrap_mmap(void* address, std::size_t length, int protection, int flags,
+                  int descriptor, off_t offset) {
+    count_if_armed();
+    return __real_mmap(address, length, protection, flags, descriptor, offset);
+}
+int __wrap_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
+                           timespec* remain) {
+    if (armed.load(std::memory_order_relaxed) && on_scan_thread()) {
+        cycles.fetch_add(1, std::memory_order_relaxed);
+    }
+    return __real_clock_nanosleep(clock, flags, request, remain);
+}
+// NOLINTEND(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+
+// NOLINTBEGIN(cppcoreguidelines-no-malloc,hicpp-no-malloc,misc-new-delete-overloads,readability-inconsistent-declaration-parameter-name,cppcoreguidelines-owning-memory): the replaced global allocator of this test program
+void* operator new(std::size_t size) {
+    return counted(size);
+}
+void* operator new[](std::size_t size) {
+    return counted(size);
+}
+void operator delete(void* memory) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete[](void* memory) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete(void* memory, std::size_t /*size*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete[](void* memory, std::size_t /*size*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+// NOLINTEND(cppcoreguidelines-no-malloc,hicpp-no-malloc,misc-new-delete-overloads,readability-inconsistent-declaration-parameter-name,cppcoreguidelines-owning-memory)
+
+int main(int argc, char** argv) {
+    struct sigaction action {};
+    action.sa_handler = &arm;
+    if (::sigemptyset(&action.sa_mask) != 0 ||
+        ::sigaction(SIGUSR1, &action, nullptr) != 0) {
+        std::cerr << "scada-io-counted: no SIGUSR1 handler\n";
+        return EXIT_FAILURE;
+    }
+    const int status = scada::io::run_process(
+        std::span<const char* const>(argv, static_cast<std::size_t>(argc)),
+        {.before_run = &before_run, .scan_period_ns = PERIOD_NS});
+    finished.store(true, std::memory_order_release);
+    if (reporter.joinable()) {
+        reporter.join();
+    }
+    std::cerr << "alloc: cycles=" << cycles.load()
+              << " allocations=" << allocations.load() << "\n"
+              << std::flush;
+    return status;
+}

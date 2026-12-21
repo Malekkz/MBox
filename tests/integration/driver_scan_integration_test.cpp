@@ -820,6 +820,54 @@ TEST_F(IoProcess, AReadErrorMakesTheInputsBadUntilTheCallsAnswerAgain) {
     EXPECT_TRUE(stops());
 }
 
+#ifdef SCADA_IO_COUNTED
+// k. Conformance test 3's process row (DI 2.5, 15; D-312): the scan thread
+// of scada-io allocates nothing over 10,000 cycles, through a HAL read
+// error and its recovery and through the stop. scada-io-counted is
+// scada-io with a period of 1 ms compiled in and the allocations of its
+// `io.scan` thread counted from SIGUSR1, sent once the scan runs (its
+// sinks are built, outside the cycle, before its first read is GOOD). Not
+// in the sanitizer builds, whose runtime allocates on every thread.
+class IoCountedProcess : public IoProcess {
+protected:
+    IoCountedProcess() { driver_command = "SCADA_IO_COUNTED_COMMAND"; }
+};
+
+TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(driver().send_signal(SIGUSR1));
+    // A HAL read error and its recovery, inside the counted cycles.
+    ASSERT_TRUE(sim({"calls", "c1", "failed"}));
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) != 0;
+    }));
+    ASSERT_TRUE(sim({"calls", "c1", "ok"}));
+    EXPECT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(driver().wait_for_error(
+        [](std::string_view err) {
+            return err.find("alloc: cycles-reached") != std::string_view::npos;
+        },
+        std::chrono::seconds(60)))
+        << driver().err();
+    ASSERT_TRUE(stops());
+    const std::string& err = driver().err();
+    const std::size_t at = err.find("alloc: cycles=");
+    ASSERT_NE(at, std::string::npos) << err;
+    std::istringstream line(
+        err.substr(at + std::string_view("alloc: ").size()));
+    std::string cycles_word;
+    std::string allocations_word;
+    line >> cycles_word >> allocations_word;
+    ASSERT_TRUE(cycles_word.starts_with("cycles=")) << err;
+    ASSERT_TRUE(allocations_word.starts_with("allocations=")) << err;
+    EXPECT_GE(std::stoull(cycles_word.substr(7)), 10'000U);
+    EXPECT_EQ(allocations_word, "allocations=0") << err;
+}
+#endif
+
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
 
 }  // namespace

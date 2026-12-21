@@ -432,6 +432,16 @@ add_dependencies(scada-driver-scan-integration-test
 # write them (compile_fixture.h).
 target_include_directories(scada-driver-scan-integration-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+# Conformance test 3's process row on scada-io (D-312): its counted build,
+# which exists only outside the sanitizer builds.
+if(NOT SCADA_SANITIZER)
+  scada_test_command(io_counted_command scada-io-counted)
+  set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
+    ENVIRONMENT "SCADA_IO_COUNTED_COMMAND=${io_counted_command}")
+  target_compile_definitions(scada-driver-scan-integration-test PRIVATE
+    SCADA_IO_COUNTED=1)
+  add_dependencies(scada-driver-scan-integration-test scada-io-counted)
+endif()
 
 # The Modbus driver process (issue #105, D-257): scada-drv-modbus --store
 # against scada-tagd and scada-modbus-sim.

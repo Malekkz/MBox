@@ -41,15 +41,25 @@ struct ProcessOptions {
 // The usage text, for `--help` and for a malformed command line.
 [[nodiscard]] std::string_view usage() noexcept;
 
+// What a test build changes of a run. The product's `main` passes none.
+struct TestHooks {
+    // Called right before the Driver runs.
+    void (*before_run)() = nullptr;
+    // The scan period in ns; 0 keeps DI 13.1's default of 10 ms. Set only
+    // by the test executable `scada-io-counted`, compiled in, so that
+    // conformance test 3's 10,000 cycles take seconds (D-305); never a
+    // command-line option and never installed.
+    std::int64_t scan_period_ns = 0;
+};
+
 // The process `io`: the options, the logger, the memory lock (D-312), then
 // the I/O HAL and the framework's Driver over it in store mode, run until
 // it ends; the exit status. Blocks the stop signals before any thread
 // starts. The HAL is destroyed before the Driver detaches (D-305, steps 6
 // and 7). Ends the process with std::_Exit when a thread cannot be joined
-// (coding standard 7). `before_run`, if given, is called right before the
-// Driver runs: a test build's hook.
+// (coding standard 7). `hooks` are a test build's.
 [[nodiscard]] int run_process(std::span<const char* const> argv,
-                              void (*before_run)() = nullptr);
+                              const TestHooks& hooks = {});
 
 }  // namespace scada::io
 

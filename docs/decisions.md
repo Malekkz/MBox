@@ -9055,8 +9055,17 @@ Consequences:
   - `StackPrefault.ThePrefaultedPagesFaultNoMore` (`scada-common-unit-test`): on a thread on freshly mapped stack pages, the first prefault of 1 MiB takes at least half its pages' minor faults, and the same prefault again takes none.
   - `Process.*` in `scada-io-unit-test`: the command line, a period option refused, and `--check` refused with its reason.
   - `IoProcess.*` in `scada-driver-scan-integration-test`: `scada-io` itself against `scada-tagd` on the simulator. Inputs reach their tags, the scan thread is named `io.scan`, and a stop ends with exit 0; the lock is logged once, and a refusal stops nothing; a HAL read error is BAD with COMM_FAIL until the calls answer again.
-- Mutant: without the prefault, the first test reads 12 KiB of 256 KiB resident and fails.
-- Still open, with the lead: conformance tests 3 and 29 at the process level, the measured peak VmLck and the MEMLOCK figure, which come with `scada-io`'s unit (107-e2).
+  - **Conformance test 3, the process row:** `IoCountedProcess.TheScanThreadAllocatesNothingIn10000Cycles`. It runs `scada-io-counted`, which is `run_process` with:
+    - a period of 1 ms compiled in, through `TestHooks::scan_period_ns`, which only that executable sets;
+    - the linker's `--wrap` on `malloc`, `calloc`, `realloc`, `mmap` and `clock_nanosleep`;
+    - a replaced `operator new`.
+
+    A call is counted when it is made on the thread named `io.scan` after SIGUSR1. The test sends SIGUSR1 once the first input reads GOOD, after the scan thread's sinks are built. Each `clock_nanosleep` of that thread is a cycle. The counted cycles include a HAL read error and its recovery, and the stop. Expected: at least 10,000 cycles (about 10 s) and 0 allocations. `scada-io-counted` has no install rule and is not built under a sanitizer.
+- Mutants:
+  - without the prefault, the stack test reads 12 KiB of 256 KiB resident and fails;
+  - one `make_unique` per cycle in `ScanWorker::cycle_loop` makes test 3 read `allocations=10001` and fail.
+- Conformance test 29 at the process level needs the shared tracer to follow threads (the lead's ruling: opt-in, with its own self-test); it is 107-c1b3 if it does not fit here.
+- Still open, with `scada-io`'s unit (107-e2): the measured peak VmLck and the MEMLOCK figure.
 
 ## D-314: A budget for a driver's device and channel records, two classes in turn, and one record at the stop (#475 a, DI 0.30)
 
