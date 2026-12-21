@@ -72,9 +72,14 @@ protected:
     }
     // Waits until `sys.dev.d1.restarts` is GOOD with `expected`. On a
     // failure, what the tag held when the wait ended, the driver's restart
-    // records and its whole log: the one CI failure of #326 found the
-    // records but not the count, and left nothing else to go on.
-    ::testing::AssertionResult restarts_reach(ChildProcess& driver,
+    // records, its whole log and the simulator's: the one CI failure of
+    // #326 found the records but not the count, and left nothing else to go
+    // on. The simulator's `request <monotonic ns> <unit> <first>` lines say
+    // when each request reached it, so a restart the simulator made late
+    // (the request that changes `v` came late) can be told from one the
+    // driver saw in time but did not show in the tag.
+    ::testing::AssertionResult restarts_reach(ChildProcess& sim,
+                                              ChildProcess& driver,
                                               std::int64_t expected) {
         if (reaches("sys.dev.d1.restarts", expected)) {
             return ::testing::AssertionSuccess();
@@ -98,7 +103,7 @@ protected:
             rest = end == std::string_view::npos ? std::string_view()
                                                  : rest.substr(end + 1);
         }
-        failure << "driver log:\n" << err;
+        failure << "driver log:\n" << err << "simulator output:\n" << sim.out();
         return failure;
     }
     // Waits until the BOOL tag `name` is GOOD with `expected`.
@@ -204,7 +209,7 @@ TEST_F(Identity, ARestartIsCountedLoggedAndCheckedAgain) {
     if (!running.has_value()) {
         FAIL() << "no simulator or no driver";
     }
-    EXPECT_TRUE(restarts_reach(running->driver, 1));
+    EXPECT_TRUE(restarts_reach(running->sim, running->driver, 1));
     EXPECT_TRUE(logs(running->driver, RESTART_RECORD));
     // Checked again, then running with the new value.
     EXPECT_TRUE(reaches("d1.v", std::int64_t{3}));
@@ -227,7 +232,7 @@ TEST_F(Identity, TheRestartRecordsCountEveryRestart) {
     if (!running.has_value()) {
         FAIL() << "no simulator or no driver";
     }
-    EXPECT_TRUE(restarts_reach(running->driver, 2));
+    EXPECT_TRUE(restarts_reach(running->sim, running->driver, 2));
     EXPECT_TRUE(stops_cleanly(running->driver));
     const std::string err = running->driver.err();
     EXPECT_EQ(restart_counts(err) + restart_counts_held_at_stop(err), 2U)
@@ -251,7 +256,7 @@ TEST_F(Identity, ASecondRestartIsLoggedAfterItsPeriod) {
     if (!running.has_value()) {
         FAIL() << "no simulator or no driver";
     }
-    EXPECT_TRUE(restarts_reach(running->driver, 2));
+    EXPECT_TRUE(restarts_reach(running->sim, running->driver, 2));
     ASSERT_TRUE(running->driver.wait_for_error(
         [&](std::string_view err) {
             return count_of(err, RESTART_RECORD) >= 2;
