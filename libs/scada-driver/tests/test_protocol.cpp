@@ -332,8 +332,10 @@ Status TestProtocol::plan_throwing(const CompiledDevice& device,
     }
     const Status planned = plan_blocks(points, read_rules, groups, out);
     // At most two requests a segment and the keep-alive's (#484, D-240); a
-    // segment is one or more points. Every test that plans with this
-    // protocol checks it.
+    // segment is one or more points, so counting points, as here, is looser
+    // than D-240's bound on segments; the PlanAllocation tests in
+    // pending_room_alloc_test.cpp pin the exact sizes. Every test that plans
+    // with this protocol checks it.
     if (planned.ok() && out.requests.size() > (2 * points.size()) + 1) {
         return {StatusCode::INTERNAL, "more requests than the plan's bound"};
     }

@@ -3,6 +3,7 @@ scada_add_test(scada-io-unit-test KIND unit
     corpus_test.cpp
     describe_test.cpp
     hal_test.cpp
+    process_test.cpp
     profile_test.cpp
     sim_command_test.cpp
     sim_hal_test.cpp
@@ -32,3 +33,16 @@ target_include_directories(scada-io-sim-process-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
 target_compile_definitions(scada-io-sim-process-test PRIVATE
   "SCADA_CONF_CORPUS_DIR=\"${PROJECT_SOURCE_DIR}/libs/scada-conf/tests/corpus\"")
+
+# scada-io with its scan thread's allocations counted and a period of 1 ms
+# compiled in: the process row of conformance test 3 (DI 2.5; D-305,
+# D-312), run by scada-driver-scan-integration-test. A test executable: no
+# install rule, in no install component. Not in the sanitizer builds, whose
+# runtime allocates on every thread.
+if(NOT SCADA_SANITIZER)
+  add_executable(scada-io-counted io_counted_main.cpp)
+  target_link_libraries(scada-io-counted PRIVATE scada::io)
+  scada_target_defaults(scada-io-counted)
+  target_link_options(scada-io-counted PRIVATE
+    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=aligned_alloc,--wrap=posix_memalign,--wrap=memalign,--wrap=mmap,--wrap=clock_nanosleep")
+endif()

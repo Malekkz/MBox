@@ -27,13 +27,16 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <limits>
 #include <memory>
 #include <new>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -46,6 +49,20 @@ constexpr std::int64_t NS_PER_S = 1'000'000'000;
 // The thread's stack (13.1): 256 KiB, the build setting the protocol
 // workers and the scan worker share; the sanitizer builds give it more.
 constexpr std::size_t SCAN_THREAD_STACK_BYTES = SCADA_DRIVER_WORKER_STACK_BYTES;
+
+// The scan thread's name, as `ps -L` and /proc/<pid>/task/<tid>/comm show
+// it; the system-call trace of conformance test 29 finds the thread by it
+// (D-312). The kernel keeps 15 characters and the terminating zero.
+constexpr std::string_view SCAN_THREAD_NAME = "io.scan";
+constexpr std::size_t THREAD_NAME_LIMIT = 15;
+static_assert(SCAN_THREAD_NAME.size() <= THREAD_NAME_LIMIT);
+
+// Names the calling thread; 0 or the error. A name not set is noted in the
+// log and stops nothing: only the thread's name in tools is missing.
+[[nodiscard]] int name_scan_thread() noexcept {
+    // SCAN_THREAD_NAME is a literal, so its data ends with the zero.
+    return ::pthread_setname_np(::pthread_self(), SCAN_THREAD_NAME.data());
+}
 
 void raise(const Fd& descriptor) noexcept {
     if (!descriptor.valid()) {
@@ -302,7 +319,22 @@ SCADA_RT void ScanThread::after_cycle(void* self) noexcept {
     thread->refused_.store(refused, std::memory_order_relaxed);
 }
 
+void ScanThread::log_unnamed(int error) noexcept {
+    if (log_ == nullptr) {
+        return;
+    }
+    timespec wall{};
+    (void)::clock_gettime(CLOCK_REALTIME, &wall);
+    const std::int64_t wall_ns =
+        (static_cast<std::int64_t>(wall.tv_sec) * NS_PER_S) + wall.tv_nsec;
+    (void)log_->push(LogLevel::WARNING, wall_ns,
+                     "scan thread not named: tools cannot find it by name",
+                     {{"MESSAGE_ID", "io-scan-unnamed"},
+                      {"ERRNO", error == ERANGE ? "ERANGE" : "other"}});
+}
+
 void ScanThread::run() noexcept {
+    const int named = name_scan_thread();
     // 9.1 first, by owner slot, outside SCADA_RT and before anything else,
     // as a protocol worker does: the first cycle comes only after it
     // (D-305). Bounded as the worker's: one write per tag of the owner.
@@ -326,6 +358,9 @@ void ScanThread::run() noexcept {
     }
     // Published before the flag is read again: a stop requested from here
     // on reaches the worker (request_stop()).
+    if (named != 0) {
+        log_unnamed(named);
+    }
     worker_.store(worker_holder_.get(), std::memory_order_seq_cst);
     phase_.store(Phase::RUNNING, std::memory_order_release);
     if (!stop_.load(std::memory_order_seq_cst)) {

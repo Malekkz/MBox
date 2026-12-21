@@ -49,7 +49,9 @@ ReadPlan planned(const std::vector<PlanPoint>& points, const ReadRules& rules,
     const Status status = plan_blocks(points, rules, groups, plan);
     EXPECT_TRUE(status.ok()) << status.message();
     // At most two requests a segment and the keep-alive's (#484, D-240); a
-    // segment is one or more points.
+    // segment is one or more points, so counting points, as here, is looser
+    // than D-240's bound on segments. The PlanAllocation tests in
+    // pending_room_alloc_test.cpp pin the exact sizes.
     EXPECT_LE(plan.requests.size(), (2 * points.size()) + 1);
     return plan;
 }

@@ -20,17 +20,20 @@
 
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGTERM is POSIX's, declared here
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <ios>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -630,6 +633,248 @@ TEST_F(ScanProcess, ADriverDestroyedUnjoinedClosesNothingUnderTheScan) {
     EXPECT_EQ(printed.opens, 1U);
     EXPECT_EQ(printed.closes, 0U);
 }
+
+// scada-io itself (#107 slice 107-c1b2): `run_process` over the simulator
+// backend (DI 14), the state made by scada-io-sim and named by
+// SCADA_IO_SIM_STATE, against scada-tagd.
+constexpr std::string_view SIM_INPUTS =
+    "channels:\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c1.yaml\n"
+    "    channel: { name: c1, backend: simulator, reconnect: { min: 1s, "
+    "max: 2s } }\n"
+    "    devices:\n"
+    "      - name: d1\n"
+    "        points:\n"
+    "          - { name: button, value_type: int64, address: { line: 3, "
+    "direction: input } }\n"
+    "          - { name: other, value_type: int64, address: { line: 4, "
+    "direction: input } }\n";
+
+// The words of the environment variable `name` split at `|` (an emulator
+// first when cross-compiled), followed by `extra`.
+std::vector<std::string> command_words(
+    const char* name, std::initializer_list<std::string_view> extra) {
+    std::vector<std::string> command;
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* const value = std::getenv(name);
+    if (value == nullptr) {
+        ADD_FAILURE() << name << " is not set";
+        return command;
+    }
+    std::string_view rest(value);
+    while (!rest.empty()) {
+        const std::size_t end = rest.find('|');
+        command.emplace_back(rest.substr(0, end));
+        rest = end == std::string_view::npos ? std::string_view{}
+                                             : rest.substr(end + 1);
+    }
+    command.insert(command.end(), extra.begin(), extra.end());
+    return command;
+}
+
+// How many lines of `err` hold `part`.
+std::size_t records_with(std::string_view err, std::string_view part) {
+    std::size_t count = 0;
+    for (std::size_t at = err.find(part); at != std::string_view::npos;
+         at = err.find(part, at + part.size())) {
+        ++count;
+    }
+    return count;
+}
+
+// True when a thread of process `pid` is named `name`
+// (/proc/<pid>/task/<tid>/comm).
+bool has_thread_named(int pid, std::string_view name) {
+    std::error_code error;
+    const fs::path tasks = fs::path("/proc") / std::to_string(pid) / "task";
+    for (const fs::directory_entry& task :
+         fs::directory_iterator(tasks, error)) {
+        std::ifstream comm(task.path() / "comm");
+        std::string line;
+        if (std::getline(comm, line) && line == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+class IoProcess : public ScanProcess {
+protected:
+    IoProcess() {
+        driver_command = "SCADA_IO_COMMAND";
+        // scada-io takes the unit's command line only: the heartbeat is
+        // the framework's default.
+        driver_heartbeat_ms = false;
+    }
+
+    void SetUp() override {
+        ScanProcess::SetUp();
+        state_ = (temp_dir() / "io-sim-state").string();
+        ASSERT_TRUE(sim({"create", "c1=3,4"}));
+        // The child inherits it; set before any driver starts.
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): no driver runs yet
+        ASSERT_EQ(::setenv("SCADA_IO_SIM_STATE", state_.c_str(), 1), 0);
+    }
+
+    void TearDown() override {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): every child has ended
+        ::unsetenv("SCADA_IO_SIM_STATE");
+        ScanProcess::TearDown();
+    }
+
+    // scada-io-sim on the state with `words`, exit 0.
+    ::testing::AssertionResult sim(
+        std::initializer_list<std::string_view> words) {
+        std::vector<std::string> command =
+            command_words("SCADA_IO_SIM_COMMAND", {"--state", state_});
+        command.insert(command.end(), words.begin(), words.end());
+        std::optional<ChildProcess> tool = ChildProcess::start(command);
+        if (!tool.has_value()) {
+            return ::testing::AssertionFailure()
+                   << "scada-io-sim did not start";
+        }
+        const std::optional<int> status =
+            tool->wait_for_exit(std::chrono::seconds(10));
+        if (status != 0) {
+            return ::testing::AssertionFailure()
+                   << "scada-io-sim failed: " << tool->err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Generation 1 of the simulator's inputs tree, scada-tagd on its tag
+    // set, and scada-io, observed.
+    bool start_io() {
+        start_tagd({inputs_tags()});
+        add_active(1, ID_A, SIM_INPUTS);
+        if (HasFatalFailure() || !launch()) {
+            return false;
+        }
+        observe();
+        return true;
+    }
+
+    // SIGTERM ends scada-io with exit 0.
+    ::testing::AssertionResult stops() {
+        const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
+        if (!ending.has_value() || ending->by_signal ||
+            ending->number != EXIT_OK) {
+            return ::testing::AssertionFailure()
+                   << "no clean stop: " << driver().err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+private:
+    std::string state_;
+};
+
+// h. scada-io reads the simulator's input lines into their tags, GOOD, and
+// stops with exit 0 at a stop signal.
+TEST_F(IoProcess, ScadaIoReadsTheSimulatorsInputLines) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(sim({"set", "c1", "4", "0"}));
+    ASSERT_TRUE(start_io());
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("d1.other", 0));
+    // The scan thread is named, so that conformance test 29 finds it.
+    EXPECT_TRUE(has_thread_named(driver().pid(), "io.scan"));
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    EXPECT_TRUE(reads("d1.button", 0));
+    EXPECT_TRUE(stops());
+}
+
+// The memory lock's one record in `err`: locked, or refused with its errno.
+void expect_one_memory_lock_record(const std::string& err) {
+    const std::size_t locked = records_with(err, "io-memory-locked");
+    const std::size_t refused = records_with(err, "io-memory-lock-refused");
+    EXPECT_EQ(locked + refused, 1U) << err;
+    if (refused == 1) {
+        EXPECT_TRUE(has_record(
+            err, {R"(MESSAGE_ID="io-memory-lock-refused")", "ERRNO="}))
+            << err;
+    }
+}
+
+// i. The memory lock (D-312) is asked for once at the start and its
+// outcome logged once: locked, or refused with its errno, after which the
+// scan runs in the fallback mode (DI 2.5) and the inputs still read.
+TEST_F(IoProcess, TheMemoryLockIsLoggedOnceAndARefusalStopsNothing) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    EXPECT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(stops());
+    expect_one_memory_lock_record(driver().err());
+}
+
+// j. A HAL read error (every simulator call FAILED) makes the inputs BAD
+// with COMM_FAIL, and they read GOOD again once the calls answer.
+TEST_F(IoProcess, AReadErrorMakesTheInputsBadUntilTheCallsAnswerAgain) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(sim({"calls", "c1", "failed"}));
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) != 0;
+    }));
+    ASSERT_TRUE(sim({"calls", "c1", "ok"}));
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(stops());
+}
+
+#ifdef SCADA_IO_COUNTED
+// k. Conformance test 3's process row (DI 2.5, 15; D-312): the scan thread
+// of scada-io allocates nothing over 10,000 cycles, through a HAL read
+// error and its recovery and through the stop. scada-io-counted is
+// scada-io with a period of 1 ms compiled in and the allocations of its
+// `io.scan` thread counted from SIGUSR1, sent once the scan runs (its
+// sinks are built, outside the cycle, before its first read is GOOD). Not
+// in the sanitizer builds, whose runtime allocates on every thread.
+class IoCountedProcess : public IoProcess {
+protected:
+    IoCountedProcess() { driver_command = "SCADA_IO_COUNTED_COMMAND"; }
+};
+
+TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(driver().send_signal(SIGUSR1));
+    // A HAL read error and its recovery, inside the counted cycles.
+    ASSERT_TRUE(sim({"calls", "c1", "failed"}));
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) != 0;
+    }));
+    ASSERT_TRUE(sim({"calls", "c1", "ok"}));
+    EXPECT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(driver().wait_for_error(
+        [](std::string_view err) {
+            return err.find("alloc: cycles-reached") != std::string_view::npos;
+        },
+        std::chrono::seconds(60)))
+        << driver().err();
+    ASSERT_TRUE(stops());
+    const std::string& err = driver().err();
+    const std::size_t found = err.find("alloc: cycles=");
+    ASSERT_NE(found, std::string::npos) << err;
+    std::istringstream line(
+        err.substr(found + std::string_view("alloc: ").size()));
+    std::string cycles_word;
+    std::string allocations_word;
+    std::string faults_word;
+    line >> cycles_word >> allocations_word >> faults_word;
+    ASSERT_TRUE(cycles_word.starts_with("cycles=")) << err;
+    ASSERT_TRUE(allocations_word.starts_with("allocations=")) << err;
+    EXPECT_GE(std::stoull(cycles_word.substr(7)), 10'000U);
+    EXPECT_EQ(allocations_word, "allocations=0") << err;
+    // The scan thread's own minor faults over the armed cycles: its stack
+    // prefaulted and its memory locked, nothing it touches is new.
+    EXPECT_EQ(faults_word, "minflt=0") << err;
+}
+#endif
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
 

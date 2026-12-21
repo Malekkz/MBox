@@ -58,7 +58,8 @@ struct Compiled {
 // The bound on a plan's requests (#484, D-240): at most two a segment and
 // the keep-alive's. The planner's segments are not visible here; each is one
 // or more of its plan points, and a point is one plan point per place (at
-// least one).
+// least one). Counting plan points is looser than D-240's bound on segments;
+// the PlanAllocation tests of scada-driver pin the exact sizes.
 inline void expect_plan_bound(const driver::CompiledConfig& config) {
     for (const driver::CompiledChannel& channel : config.channels) {
         for (const driver::CompiledDevice& device : channel.devices) {
