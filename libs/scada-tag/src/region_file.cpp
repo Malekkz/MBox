@@ -306,23 +306,24 @@ Result<std::vector<std::string>> list_directory(int dir_fd, std::string& detail,
 namespace detail {
 
 std::optional<DirentRecord> dirent_record_at(std::span<const char> records,
-                                             std::size_t at) noexcept {
+                                             std::size_t offset) noexcept {
     constexpr std::size_t LENGTH_AT = offsetof(dirent64, d_reclen);
     constexpr std::size_t NAME_AT = offsetof(dirent64, d_name);
     using Length = decltype(dirent64{}.d_reclen);
-    if (at > records.size() || records.size() - at < NAME_AT + 1) {
+    if (offset > records.size() || records.size() - offset < NAME_AT + 1) {
         return std::nullopt;
     }
-    const std::size_t left = records.size() - at;
+    const std::size_t left = records.size() - offset;
     // Read with a copy, not a cast (coding standard, section 12).
     std::array<char, sizeof(Length)> raw{};
-    std::ranges::copy(records.subspan(at + LENGTH_AT, raw.size()), raw.begin());
+    std::ranges::copy(records.subspan(offset + LENGTH_AT, raw.size()),
+                      raw.begin());
     const auto length = static_cast<std::size_t>(std::bit_cast<Length>(raw));
     if (length < NAME_AT + 1 || length > left) {
         return std::nullopt;
     }
     const std::span<const char> name_room =
-        records.subspan(at + NAME_AT, length - NAME_AT);
+        records.subspan(offset + NAME_AT, length - NAME_AT);
     const auto end = std::ranges::find(name_room, '\0');
     if (end == name_room.end()) {
         return std::nullopt;
@@ -368,15 +369,15 @@ Result<std::vector<std::string>> list_directory_up_to(int dir_fd,
         }
         const std::span<const char> records(buffer.data(),
                                             static_cast<std::size_t>(got));
-        std::size_t at = 0;
-        while (at < records.size()) {
+        std::size_t offset = 0;
+        while (offset < records.size()) {
             const std::optional<DirentRecord> record =
-                dirent_record_at(records, at);
+                dirent_record_at(records, offset);
             if (!record.has_value()) {
                 detail = "cannot read the directory: a malformed record";
                 return Status(StatusCode::IO_ERROR, "cannot read a directory");
             }
-            at += record->length;
+            offset += record->length;
             if (record->name == "." || record->name == "..") {
                 continue;
             }

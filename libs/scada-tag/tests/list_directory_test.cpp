@@ -14,14 +14,12 @@
 
 #include <dirent.h>
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
-#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <span>
@@ -43,6 +41,9 @@ using scada::tag::testing::TempDatabase;
 using scada::tag::testing::touch;
 
 using ListDirectory = TempDatabase;
+
+// A short name: one read holds many of them.
+constexpr std::size_t SHORT_LENGTH = 8;
 
 // A name of `length` characters, unique for `number`.
 std::string long_name(std::size_t number, std::size_t length) {
@@ -102,7 +103,7 @@ TEST_F(ListDirectory, TheLimitInTheMiddleOfABufferReturnsTheFirstOnly) {
     constexpr std::size_t COUNT = 40;
     constexpr std::size_t LIMIT = 7;
     for (std::size_t number = 0; number < COUNT; ++number) {
-        touch(base() / long_name(number, 8));
+        touch(base() / long_name(number, SHORT_LENGTH));
     }
     const Fd directory = open_directory(base());
     std::string detail;
@@ -140,7 +141,7 @@ TEST_F(ListDirectory, TheLimitPastTheFirstBufferReturnsTheFirstOnly) {
 TEST_F(ListDirectory, ExactlyTheLimitIsComplete) {
     constexpr std::size_t LIMIT = 10;
     for (std::size_t number = 0; number < LIMIT; ++number) {
-        touch(base() / long_name(number, 8));
+        touch(base() / long_name(number, SHORT_LENGTH));
     }
     const Fd directory = open_directory(base());
     std::string detail;
@@ -185,10 +186,9 @@ TEST_F(ListDirectory, ADescriptorThatIsNotADirectoryCannotBeOpened) {
     // Every error of the open maps the same way: ENOTDIR here, EACCES
     // too, which a test run as root cannot cause.
     touch(base() / "file");
-    const Fd base_directory = open_directory(base());
+    const Fd parent = open_directory(base());
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
-    const Fd regular(
-        ::openat(base_directory.get(), "file", O_RDONLY | O_CLOEXEC));
+    const Fd regular(::openat(parent.get(), "file", O_RDONLY | O_CLOEXEC));
     ASSERT_TRUE(regular.valid());
     std::string detail;
     const auto names = list_directory(regular.get(), detail);
@@ -203,43 +203,48 @@ TEST_F(ListDirectory, ADescriptorThatIsNotADirectoryCannotBeOpened) {
 constexpr std::size_t LENGTH_AT = offsetof(dirent64, d_reclen);
 constexpr std::size_t NAME_AT = offsetof(dirent64, d_name);
 using RecordLength = decltype(dirent64{}.d_reclen);
+// A buffer of bytes for the records, and a record that fits it twice.
+constexpr std::size_t BYTES = 64;
+constexpr std::size_t RECORD = 32;
 
-// Writes a record of `length` bytes at `at` of `bytes`, its name `name`,
+// Writes a record of `length` bytes at `offset` of `bytes`, its name `name`,
 // with a NUL after the name when `terminated`.
-void put_record(std::span<char> bytes, std::size_t at, std::size_t length,
+void put_record(std::span<char> bytes, std::size_t offset, std::size_t length,
                 std::string_view name, bool terminated = true) {
     const auto raw = std::bit_cast<std::array<char, sizeof(RecordLength)>>(
         static_cast<RecordLength>(length));
-    std::ranges::copy(raw, bytes.subspan(at + LENGTH_AT).begin());
-    std::ranges::copy(name, bytes.subspan(at + NAME_AT).begin());
+    std::ranges::copy(raw, bytes.subspan(offset + LENGTH_AT).begin());
+    std::ranges::copy(name, bytes.subspan(offset + NAME_AT).begin());
     if (terminated) {
-        bytes[at + NAME_AT + name.size()] = '\0';
+        bytes[offset + NAME_AT + name.size()] = '\0';
     }
 }
 
 TEST(DirentRecords, AWellFormedRecordGivesItsLengthAndName) {
-    std::array<char, 64> bytes{};
-    put_record(bytes, 0, 32, "abc");
+    std::array<char, BYTES> bytes{};
+    put_record(bytes, 0, RECORD, "abc");
     const auto record = dirent_record_at(bytes, 0);
     ASSERT_TRUE(record.has_value());
-    EXPECT_EQ(record->length, 32U);
+    // NOLINTBEGIN(bugprone-unchecked-optional-access): asserted above
+    EXPECT_EQ(record->length, RECORD);
     EXPECT_EQ(record->name, "abc");
     // The next record starts where this one's length says.
-    put_record(bytes, 32, 32, "de");
+    put_record(bytes, RECORD, RECORD, "de");
     const auto next = dirent_record_at(bytes, record->length);
     ASSERT_TRUE(next.has_value());
     EXPECT_EQ(next->name, "de");
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 TEST(DirentRecords, ARecordShorterThanItsHeaderIsRefused) {
-    std::array<char, 64> bytes{};
+    std::array<char, BYTES> bytes{};
     put_record(bytes, 0, NAME_AT, "");
     EXPECT_FALSE(dirent_record_at(bytes, 0).has_value());
 }
 
 TEST(DirentRecords, ARecordRunningPastTheBytesReadIsRefused) {
-    std::array<char, 64> bytes{};
-    put_record(bytes, 0, 65, "abc");
+    std::array<char, BYTES> bytes{};
+    put_record(bytes, 0, BYTES + 1, "abc");
     EXPECT_FALSE(dirent_record_at(bytes, 0).has_value());
     // Fewer bytes left than a header.
     EXPECT_FALSE(
@@ -250,9 +255,9 @@ TEST(DirentRecords, ARecordRunningPastTheBytesReadIsRefused) {
 }
 
 TEST(DirentRecords, ANameWithoutItsNulInsideTheRecordIsRefused) {
-    std::array<char, 64> bytes{};
+    std::array<char, BYTES> bytes{};
     bytes.fill('x');
-    put_record(bytes, 0, 32, std::string(32 - NAME_AT, 'n'), false);
+    put_record(bytes, 0, RECORD, std::string(RECORD - NAME_AT, 'n'), false);
     EXPECT_FALSE(dirent_record_at(bytes, 0).has_value());
 }
 

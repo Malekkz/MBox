@@ -157,12 +157,12 @@ struct DirentRecord {
     std::string_view name;
 };
 
-// The record at byte `at` of `records`, the bytes one getdents64 read gave
+// The record at byte `offset` of `records`, the bytes one getdents64 read gave
 // (linux_dirent64: inode, offset, length, type, the name and its NUL), or
 // nothing if its length is shorter than a record or runs past the bytes,
 // or its name has no NUL inside it. The name views `records`.
 [[nodiscard]] std::optional<DirentRecord> dirent_record_at(
-    std::span<const char> records, std::size_t at) noexcept;
+    std::span<const char> records, std::size_t offset) noexcept;
 
 // list_directory with a limit of its own, for the tests of the limit.
 [[nodiscard]] Result<std::vector<std::string>> list_directory_up_to(
