@@ -146,6 +146,12 @@ TEST(PlanAllocation, NoMemoryIsAStatusAndAnEmptyPlan) {
 }
 
 // NOLINTBEGIN(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers): the addresses and limits are the test data, each beside the case it builds
+// D-240 states the unused room of the reserve as a number of 88 B requests;
+// that size holds on both LP64 targets (x86-64 and ARM64), and this pins it
+// there, so a change to Request updates D-240 in the same change.
+static_assert(sizeof(void*) != 8 || sizeof(Request) == 88,
+              "D-240 gives sizeof(Request) as 88 B on LP64");
+
 // #484 (D-240): the allocations of `out.requests` that `plan_blocks` makes
 // for `points`, in requests, in order. The plan's requests stay under
 // LARGE_BLOCK_BYTES in these tests, so each buffer comes from operator new

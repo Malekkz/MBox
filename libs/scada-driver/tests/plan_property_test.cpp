@@ -626,7 +626,10 @@ TEST(PlanProperty, EveryAcceptedPlanKeepsEveryRule) {
         }
         ++accepted;
         // At most two requests a segment and the keep-alive's (#484,
-        // D-240); a segment is one or more points.
+        // D-240); a segment is one or more points, so counting points, as
+        // here, is looser than D-240's bound on segments. The
+        // PlanAllocation tests in pending_room_alloc_test.cpp pin the exact
+        // sizes.
         ASSERT_LE(plan.requests.size(), (2 * tried.points.size()) + 1)
             << "case " << index << "\n"
             << dump(tried);

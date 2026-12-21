@@ -2,8 +2,9 @@
 #define SCADA_DRIVER_REALTIME_THREAD_H
 
 // The real-time scheduling of the scan thread (driver interface contract
-// 2.5, 13.1; CS `realtime.io_priority`; #287, D-252). Locking memory is the
-// process's, at start (#107), not this helper's.
+// 2.5, 13.1; CS `realtime.io_priority`; #287, D-252) and the process's
+// memory lock (#107, D-312); the stack prefault that goes with the lock is
+// `scada/common/stack_prefault.h`.
 
 namespace scada::driver {
 
@@ -20,6 +21,16 @@ struct RealtimeOutcome {
 // in the fallback mode of 13.1, where slow calls are counted, never acted
 // on.
 [[nodiscard]] RealtimeOutcome try_realtime(int priority) noexcept;
+
+// Locks the process's memory, present and future, each page once it is
+// first touched (`mlockall` with MCL_CURRENT, MCL_FUTURE and MCL_ONFAULT;
+// D-312); 0, or the errno of the refusal (ENOMEM above RLIMIT_MEMLOCK,
+// EPERM without the capability). MCL_ONFAULT bounds the physical memory,
+// not the RLIMIT_MEMLOCK charge: every locked mapping counts whole. Called once
+// by the process before any thread starts. A refusal is the fallback mode
+// of 2.5 and 13.1, never a failed start (reference 4.3). Under a sanitizer the
+// runtime's `mlockall` does nothing and answers 0.
+[[nodiscard]] int lock_process_memory() noexcept;
 
 }  // namespace scada::driver
 

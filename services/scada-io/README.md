@@ -1,0 +1,46 @@
+# scada-io
+
+The local I/O process `io` (#107; driver interface contract 13). It scans
+local inputs through the I/O HAL of `libscada-io` on one real-time scan
+thread and writes their tags. Outputs and commands come in later slices
+of #107 (107-c2); a configuration with an output is refused at start.
+
+`main` only hands the command line to `scada::io::run_process`
+(`libs/scada-io/include/scada/io/process.h`). That function:
+
+1. locks the memory (D-312);
+2. runs the framework's `Driver` over an `IoHal` in store mode;
+3. destroys the HAL before the Driver detaches (D-305).
+
+## Running
+
+```
+scada-io --store DIR [--base-dir DIR] [--retain-dir DIR] [--tagd-uid N]
+scada-io --help
+```
+
+The scan runs every 10 ms. No option changes the period (D-312). Each
+option is given at most once; a repeated one is refused.
+
+For the simulator backend, set `SCADA_IO_SIM_STATE` to a state made by
+`scada-io-sim` (D-307).
+
+`scada-io` is not installed yet: it has no install rule until slice 107-e2
+(D-305, the install gate).
+
+Exit status:
+- 0: stopped on request;
+- 1: could not start (memory that ran out before the run included), or
+  lost the database;
+- 2: a malformed command line;
+- 4: a stalled scan.
+
+## Testing
+
+```
+ctest --preset unit -R scada-io-unit-test
+ctest --preset integration -R scada-driver-scan-integration-test
+```
+
+The integration test's `IoProcess` cases run `scada-io` against
+`scada-tagd` on the simulator.
