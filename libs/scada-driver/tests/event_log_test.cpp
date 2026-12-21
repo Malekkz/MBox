@@ -12,6 +12,7 @@
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
+#include "scada/driver/exchange.h"
 #include "scada/driver/identity_run.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/protocol.h"
@@ -32,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1184,7 +1186,9 @@ public:
 };
 
 // A side-effect read of `space` 10 to 12 lost on device `device`.
-EventRecord lost_read(std::uint32_t space, std::uint64_t first = 10) {
+constexpr std::uint64_t LOST_FIRST = 10;
+
+EventRecord lost_read(std::uint32_t space, std::uint64_t first = LOST_FIRST) {
     EventRecord lost;
     lost.count = 1;
     lost.has_details = true;

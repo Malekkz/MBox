@@ -8,6 +8,7 @@
 #include "element.h"
 #include "event_log.h"
 #include "loader_thread.h"
+#include "log_limit.h"
 #include "pending_texts.h"
 #include "scada/common/clock.h"
 #include "scada/common/fd.h"

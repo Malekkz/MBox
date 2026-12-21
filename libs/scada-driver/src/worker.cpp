@@ -3,6 +3,7 @@
 #include "channel_thread.h"
 #include "command_link.h"
 #include "event_log.h"
+#include "log_limit.h"
 #include "scada/common/log.h"
 
 #include "pending_texts.h"

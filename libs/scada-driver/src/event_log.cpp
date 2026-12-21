@@ -7,6 +7,7 @@
 #include "scada/driver/connections.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/identity_run.h"
+#include "scada/driver/protocol.h"
 #include "scada/driver/transport.h"
 
 #include <algorithm>
@@ -286,8 +287,9 @@ std::size_t held_kinds_text(std::string_view reason,
     // The room kept for ", and <n> more": n is at most the number of names,
     // so the room is that number's digits, not the widest count's (D-322:
     // seventeen kinds' names fit 384 bytes whole).
+    constexpr std::size_t DECIMAL = 10;
     std::size_t digits = 1;
-    for (std::size_t rest = names.size(); rest >= 10; rest /= 10) {
+    for (std::size_t rest = names.size(); rest >= DECIMAL; rest /= DECIMAL) {
         ++digits;
     }
     const std::size_t more_room = HEAD.size() + digits + TAIL.size();
