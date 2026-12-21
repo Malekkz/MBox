@@ -13,8 +13,27 @@ scada_add_test(scada-common-unit-test KIND unit
     result_test.cpp
     sha256_test.cpp
     status_test.cpp
+    utc_time_test.cpp
   # scada::test-support for its check of a Unix socket path (#435).
   DEPENDS scada::common scada::test-support)
 # log_internal.h: helpers that are not part of the public interface.
 target_include_directories(scada-common-unit-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+
+# The first UTC time a fresh process formats, and what it leaves allocated
+# (D-315). mallinfo2 is in glibc from 2.33; without it the probe says so
+# and the test fails, as the driver's heap probe does (D-261). Under the
+# sanitizers, which replace malloc, mallinfo2 reads +0 whatever is
+# allocated: only builds without a sanitizer check it.
+include(CheckSymbolExists)
+check_symbol_exists(mallinfo2 "malloc.h" SCADA_HAVE_MALLINFO2)
+add_executable(scada-common-utc-probe utc_probe_main.cpp)
+target_link_libraries(scada-common-utc-probe PRIVATE scada::common)
+target_include_directories(scada-common-utc-probe
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+target_compile_definitions(scada-common-utc-probe PRIVATE
+  "SCADA_HAVE_MALLINFO2=$<BOOL:${SCADA_HAVE_MALLINFO2}>")
+scada_target_defaults(scada-common-utc-probe)
+add_dependencies(scada-common-unit-test scada-common-utc-probe)
+target_compile_definitions(scada-common-unit-test PRIVATE
+  "SCADA_UTC_PROBE_COMMAND=\"$<TARGET_FILE:scada-common-utc-probe>\"")

@@ -71,6 +71,13 @@ private:
     bool truncated_ = false;
 };
 
+// Appends `time_ns` (nanoseconds since 1970, UTC) as UTC to the
+// millisecond, for example 2026-11-13T12:00:00.123Z; a time before 1970 as
+// 1970-01-01T00:00:00.000Z. Calendar arithmetic only: it never calls into
+// the C library's time zone, which reads /etc/localtime and allocates the
+// first time it is used in a process, on whichever thread that is (D-315).
+void append_utc_time(BoundedText& out, std::int64_t time_ns) noexcept;
+
 // Where a field's key and value end in a record's text.
 struct FieldSize {
     std::uint16_t key = 0;

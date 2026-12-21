@@ -9048,3 +9048,25 @@ Consequences of part b:
 - The unit template has `@SCADA_SERVICE_JOURNAL@`, empty for other services.
 - Install tests: `install-layout` checks that every driver unit sets exactly the two values, that no other unit sets `LogRateLimit*`, and that no installed drop-in of a service sets it; the rejected cases `modbus-no-log-rate-burst`, `modbus-log-rate-interval-10s`, `tagd-log-rate` and `dropin-log-rate-off`; `install-unit-limits` checks `scada_unit_journal_lines` for driver names, those of other spellings included (`scada-drv-Iec_104`, `scada-drv-a.b`), and others (`scada-drv-`, `scada-drvx`, `scada-io`); `install-units-verify` runs `systemd-analyze verify` on the rendered units.
 - Each of these mutants fails `install-layout` and `install-unit-limits`: the template without the pin; the pin on every unit; the burst 1,000.
+
+## D-315: The logger formats UTC by calendar arithmetic, never through the C library's time zone (#480)
+
+Date: 2026-12-20
+Phase / issue: 2, #480; follows D-282 (the deployed-environment settle gate), D-263 and D-268 (one arena, the heap's growth pinned) and D-314 (#475 a)
+Status: accepted (the lead's ruling on #480, 2026-12-20). No review by a person: logging only.
+
+Context: `scada-drv-modbus-memory-perf-test.GenerationChangeMemory.ThirtyChangesOfTheConvertingTreeUnderTheDeployedEnvironmentSettle` (D-282) failed on ARM64 in about 4 runs in 6 after 2026-12-20, `main` included, with identical binaries on both architectures (#480). With identical binaries, each run took one of two heap paths: the one 64 KiB extension of the heap came at change 4 (pass) or at change 22 (fail, past the gate's change 20). An allocation trace of the counted driver (every malloc and free, by thread and size, in memory) showed why. Across a run on each path, every thread made the same allocations in the same order. The global order differed at exactly two places, at process start:
+- the logger's writer thread, at its first record, formatted the time with `::gmtime_r`. The C library's first use of its time zone in a process reads `/etc/localtime` (a 472-byte FILE and its 4,096-byte buffer) and keeps a few short strings;
+- meanwhile the main thread created threads and the channels' writers.
+Under the deployed drop-in, with one arena and fixed thresholds, which came first decided where later blocks landed, and so at which change the heap's one extension fell. The race is older than #475: about 1 x86-64 run in 35 took another path before it. #475 a changed the layout so that one of the two orders put the extension past change 20 on ARM64.
+
+Decision:
+- `log_internal::append_utc_time` formats a time with C++20 calendar arithmetic (`year_month_day` and `hh_mm_ss` from `sys_days`), with the same output and the same clamp of a time before 1970 to 1970-01-01T00:00:00.000Z. UTC needs no time zone, so the logger never reads a file, allocates or takes the C library's time-zone lock to format a time, on any thread, at any point.
+- The rest of the tree: `scadactl config history` (`libs/scada-confctl/src/history.cpp`) still uses `::gmtime_r`, on the command's one thread, after its start: it cannot race, and is left as it is. No other code calls `gmtime`, `localtime`, `mktime`, `strftime`, `tzset` or `ctime`.
+- No limit and no rule changed: the gate's 16 KiB allowance and D-282's settle rule stay.
+
+Reason: the arithmetic removes the race at its source, where a `tzset()` before the logger's thread starts would keep the file read and rest on the C library's internals.
+
+Consequences:
+- The driver's heap path no longer depends on which thread reaches the time zone first.
+- Tests: `UtcTime.*` in `scada-common-unit-test`. Known instants (the epoch, leap days, 2100's missing leap day, the last representable instant in 2262); times before 1970 clamped; every 13th day's midnight from 1970 to 2261 and each year's turn and end of February, to the millisecond either side, equal to `gmtime_r`; 200,000 random instants equal to `gmtime_r`. `UtcTime.TheFirstFormatInAProcessLeavesNothingAllocated` starts `scada-common-utc-probe`, a fresh process that formats one time and compares the bytes the C library's heap holds before and after (`mallinfo2`): +0. With a `gmtime_r` call put back (a mutant), it reports +576 bytes held and the test fails, every time. Under asan-ubsan and tsan the check proves nothing: the sanitizers replace malloc, and mallinfo2 sees only the C library's own heap, so it reads +0 either way. Only builds without a sanitizer (dev, release, ARM64) check it.
