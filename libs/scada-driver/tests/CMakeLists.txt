@@ -231,6 +231,18 @@ scada_target_defaults(scada-drv-test-support)
 add_executable(scada-drv-test drv_test_main.cpp)
 target_link_libraries(scada-drv-test PRIVATE scada-drv-test-support)
 scada_target_defaults(scada-drv-test)
+# scada-drv-scan-test: a driver process of local I/O on the test HAL with
+# scripted faults, for the integration tests of the scan runner in
+# tests/integration (#107 slice 107-c1b1, D-305). Not installed.
+add_library(scada-drv-scan-test-support STATIC drv_scan_test_support.cpp
+  test_hal.cpp)
+target_link_libraries(scada-drv-scan-test-support PUBLIC scada::driver)
+target_include_directories(scada-drv-scan-test-support PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR})
+scada_target_defaults(scada-drv-scan-test-support)
+add_executable(scada-drv-scan-test drv_scan_test_main.cpp)
+target_link_libraries(scada-drv-scan-test PRIVATE scada-drv-scan-test-support)
+scada_target_defaults(scada-drv-scan-test)
 # The same driver with a counting operator new (D-240): the guard that the
 # large containers stay off the heap. Not in the sanitizer builds, whose
 # runtime replaces operator new itself.

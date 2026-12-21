@@ -28,6 +28,7 @@
 #include "scada/common/log.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
@@ -60,6 +61,11 @@ inline constexpr std::int64_t MIN_STALL_LIMIT_NS = 1'000'000'000;
 // it (D-142). The installed unit's stop time is above the budget (#105).
 inline constexpr std::int64_t STOP_BUDGET_NS = 2'000'000'000;
 
+// The scan period of local I/O when nothing sets another (DI 13.1: the
+// fastest control task period, by default 10 ms), and the longest
+// DriverSettings accepts.
+inline constexpr std::int64_t DEFAULT_SCAN_PERIOD_NS = 10'000'000;
+inline constexpr std::int64_t MAX_SCAN_PERIOD_NS = 1'000'000'000;
 // The longest heartbeat period DriverSettings accepts.
 inline constexpr std::int64_t MAX_HEARTBEAT_PERIOD_NS = 10'000'000'000;
 
@@ -286,6 +292,11 @@ struct DriverSettings {
     // (`zone_directory()`, D-185). For tests only: a test changes a zone
     // file between two generations (D-213).
     std::string zone_dir;
+    // The scan period of local I/O (driver interface contract 13.1; a
+    // Driver made with a Hal only): above 0 and at most MAX_SCAN_PERIOD_NS.
+    // DI 13.1's default, 10 ms; the stall limit of the scan thread is 3
+    // periods plus 1 s.
+    std::int64_t scan_period_ns = DEFAULT_SCAN_PERIOD_NS;
 };
 
 // Blocks the stop signals the main thread takes from its signalfd
@@ -340,6 +351,20 @@ public:
     // a Driver whose settings are not valid fails at once.
     Driver(const CompiledConfig& config, const FrameProtocol& protocol,
            TransportFactory transports, Clock& clock, DriverSettings settings,
+           Logger* logger);
+    // Local I/O (`scada-io`; driver interface contract 13; #107, D-305): a
+    // driver that loads its configuration from `settings.store_dir` as the
+    // first constructor does, compiles its channels with `hal` and serves
+    // every channel from one scan thread, the writer of owner `io.scan`,
+    // at `settings.scan_period_ns`. The main thread opens each channel and
+    // retries one that failed (13.5). `hal`, `clock` and `logger` are
+    // borrowed; `hal` must outlive `run()`, and the Driver too when `run()`
+    // is not called or `joined()` is false after it. Once `run()` has
+    // returned with `joined()` true, every channel is closed and the
+    // Driver calls `hal` no more, so `main` may destroy the HAL before the
+    // Driver, whose destructor detaches (D-305's stop: close, HAL, detach).
+    // Until 107-c2b, a configuration with an output is refused at start.
+    Driver(const Hal& hal, Clock& clock, DriverSettings settings,
            Logger* logger);
     ~Driver();
     Driver(const Driver&) = delete;

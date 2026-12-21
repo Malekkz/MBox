@@ -773,7 +773,9 @@ void add_split_forms(const LargeVector<LargeVector<Segment>>& parts,
             split_forms += parts[index].size();
         }
     }
-    out.requests.reserve(planned + split_forms);  // grown once (D-240)
+    // Exact, with room for the keep-alive's request of its own, which
+    // choose_keepalive may add next; never grown by doubling (#484, D-240).
+    out.requests.reserve(planned + split_forms + 1);
     for (std::uint32_t index = 0; index < planned; ++index) {
         if (parts[index].size() < 2 || out.requests[index].side_effect) {
             continue;
@@ -918,6 +920,17 @@ Status plan_blocks_throwing(std::span<const PlanPoint> points,
         }
     }
     out = ReadPlan{};
+    // The requests, reserved before the groups are planned (#484, D-240):
+    // each planned request is one or more whole segments, and the keep-alive
+    // adds at most one of its own, so segments + 1 holds them unless split
+    // forms follow; add_split_forms then reserves once more, exactly, with
+    // room for the keep-alive. At most two allocations, never a doubling:
+    // grown by doubling, a buffer of the size between the C library's
+    // mapping threshold and LARGE_BLOCK_BYTES came from operator new and
+    // landed on the heap top at some changes and not others. Unused: at most
+    // (segments - planned + 1) * sizeof(Request) before the split forms and
+    // one request after them; sizeof(Request) is 88 B on both LP64 targets.
+    out.requests.reserve(segments.size() + 1);
     out.by_group.resize(poll_groups);
     GroupOut planned_out;
     // The poll groups, then the points in no poll group (D-147), planned as

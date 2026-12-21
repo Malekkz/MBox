@@ -55,6 +55,28 @@ struct Compiled {
     std::vector<std::string> errors;
 };
 
+// The bound on a plan's requests (#484, D-240): at most two a segment and
+// the keep-alive's. The planner's segments are not visible here; each is one
+// or more of its plan points, and a point is one plan point per place (at
+// least one).
+inline void expect_plan_bound(const driver::CompiledConfig& config) {
+    for (const driver::CompiledChannel& channel : config.channels) {
+        for (const driver::CompiledDevice& device : channel.devices) {
+            std::size_t plan_points = 0;
+            for (const driver::CompiledPoint& point : device.points) {
+                if (!point.protocol) {
+                    continue;
+                }
+                const auto& binding =
+                    driver::protocol_data<ModbusPoint>(*point.protocol);
+                plan_points += std::max<std::size_t>(
+                    {std::size_t{1}, binding.parts, binding.places});
+            }
+            EXPECT_LE(device.plan.requests.size(), (2 * plan_points) + 1);
+        }
+    }
+}
+
 inline Compiled compile_modbus(std::string_view yaml) {
     Compiled out;
     const std::optional<conf::ExpandedConfig> file =
@@ -68,6 +90,7 @@ inline Compiled compile_modbus(std::string_view yaml) {
     out.status = driver::compile_config(driver::CompileSource{.file = &*file},
                                         protocol, out.config, errors);
     out.errors = driver::test::lines_of(errors);
+    expect_plan_bound(out.config);
     return out;
 }
 

@@ -1,0 +1,208 @@
+#ifndef SCADA_DRIVER_SRC_SCAN_RUNNER_H
+#define SCADA_DRIVER_SRC_SCAN_RUNNER_H
+
+// The runner of local I/O (#107 slice 107-c1b1, D-305): every channel of
+// the process is served by one scan thread, the writer of owner
+// `io.scan` (driver interface contract 13.1). The thread writes 9.1 for
+// its owner first, outside SCADA_RT, then waits; once `Driver::Impl` has
+// loaded the configuration and resolved the handles, it builds the tag
+// sinks and the scan engine on itself (they allocate, outside the cycle)
+// and only then runs its first cycle (ScanWorker::run). The main thread
+// opens the channels and retries those that failed (ChannelOpener), and
+// closes them after the scan thread is joined (step 5 of D-305's stop).
+//
+// Inputs only until 107-c2b: `Driver::Impl` refuses a configuration with
+// an output before the assign (D-305), so the fail-safe table is empty and
+// no order reaches the scan.
+
+#include "channel_opener.h"
+#include "channel_thread.h"
+#include "fd_io.h"
+#include "scada/common/log.h"
+#include "scada/common/realtime.h"
+#include "scada/common/status.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/transport.h"
+#include "scan_engine.h"
+#include "scan_worker.h"
+#include "system_tags.h"
+#include "tag_writer.h"
+
+#include <pthread.h>
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <vector>
+
+struct scada_ctx;
+
+namespace scada::driver::detail {
+
+// The stall limit of the scan thread (DI 13.1, 2.6): a scan thread that
+// does not complete a cycle for 3 periods plus 1 s ends the process.
+// Saturates.
+[[nodiscard]] std::int64_t scan_stall_limit_ns(std::int64_t period_ns) noexcept;
+
+// What the scan thread is given for one channel at its begin: the handles
+// of its point tags and of its system tags, resolved by the main thread.
+struct ScanBegin {
+    PointHandles points;
+    SystemTagHandles system;
+};
+
+// The thread that writes owner `io.scan` and serves every channel.
+class ScanThread final : public ChannelThread {
+public:
+    // `ctx`, `clock` and `hal` are borrowed and must outlive the thread.
+    // `period_ns` is above 0.
+    ScanThread(scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
+               TagWriteFn write, const Hal& hal,
+               std::int64_t period_ns) noexcept;
+    // Asks the thread to stop and joins it only if it has returned
+    // (channel_thread.h).
+    ~ScanThread() override;
+    ScanThread(const ScanThread&) = delete;
+    ScanThread& operator=(const ScanThread&) = delete;
+    ScanThread(ScanThread&&) = delete;
+    ScanThread& operator=(ScanThread&&) = delete;
+
+    [[nodiscard]] Status start() noexcept override;
+    [[nodiscard]] bool assigned() const noexcept override;
+    [[nodiscard]] std::optional<std::uint16_t> owner() const noexcept override {
+        return owner_;
+    }
+    // The first channel it serves: the name a record of the thread gives.
+    [[nodiscard]] const CompiledChannel& channel() const noexcept override;
+    void request_stop() noexcept override;
+    bool join_if_returned() noexcept override;
+    // The waits before the first cycle, then the scan's cycles.
+    [[nodiscard]] std::uint64_t progress() const noexcept override;
+    [[nodiscard]] Phase phase() const noexcept override {
+        return phase_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool returned() const noexcept override;
+    [[nodiscard]] const Status& failure() const noexcept override {
+        return failure_;
+    }
+    [[nodiscard]] std::int64_t stall_limit_ns() const noexcept override;
+    [[nodiscard]] std::uint64_t refused_writes() const noexcept override;
+    // Local channels log no device records yet; kept for 107-c2b's.
+    void set_record_budget(std::size_t /*budget*/) noexcept override {}
+
+    // Main thread, once, before `begin`: the channels it serves (borrowed;
+    // they outlive the thread), the opener whose slots hand their states
+    // over (one per channel, in the same order), the SCHED_FIFO priority
+    // asked for before the first cycle (`realtime.io_priority`, 0 for
+    // none) and the queue it logs into.
+    void assign(std::span<const CompiledChannel> channels,
+                ChannelOpener& opener, int priority,
+                std::shared_ptr<LogQueue> log) noexcept;
+    // Main thread, once it is WRITTEN and assigned: the handles of each
+    // channel, in channel order. The thread then builds its sinks and the
+    // engine and runs.
+    void begin(std::vector<ScanBegin> channels) noexcept;
+    // The scan's counts of channel `index`, for its diagnostics. Any thread.
+    [[nodiscard]] ScanCounts counts(std::size_t index) const noexcept;
+
+private:
+    void run() noexcept;
+    [[nodiscard]] bool await_begin() noexcept;
+    [[nodiscard]] Status build() noexcept;
+    // After each cycle, on the scan thread: the sinks' refused writes.
+    SCADA_RT static void after_cycle(void* self) noexcept;
+    void fail(Status status) noexcept;
+    [[nodiscard]] bool stopping() const noexcept {
+        return stop_.load(std::memory_order_acquire);
+    }
+
+    scada_ctx* ctx_;
+    std::optional<std::uint16_t> owner_;
+    Clock* clock_;
+    TagWriteFn write_;
+    const Hal* hal_;
+    std::int64_t period_ns_;
+    int priority_ = 0;
+
+    std::span<const CompiledChannel> channels_;
+    ChannelOpener* opener_ = nullptr;
+    std::shared_ptr<LogQueue> log_;
+    std::vector<ScanBegin> begins_;
+
+    // Built on the thread at the begin, read by the main thread once
+    // `worker_` is published.
+    std::vector<std::unique_ptr<TagWriter>> sinks_;
+    std::vector<ScanChannel> served_;
+    std::unique_ptr<ScanEngine> engine_;
+    std::unique_ptr<ScanWorker> worker_holder_;
+    std::atomic<ScanWorker*> worker_{nullptr};
+    std::atomic<ScanEngine*> engine_ready_{nullptr};
+
+    Fd stop_fd_;
+    Fd begin_fd_;
+    pthread_t thread_{};
+    bool started_ = false;
+    std::atomic<bool> assigned_{false};
+    std::atomic<bool> begun_{false};
+    std::atomic<bool> stop_{false};
+    std::atomic<Phase> phase_{Phase::STARTING};
+    std::atomic<std::uint64_t> waits_{0};
+    std::atomic<std::uint64_t> refused_{0};
+    Status failure_;
+};
+
+// The runner of local I/O. Held by its `Driver::Impl`, declared before the
+// threads it makes so that it outlives every one of them; the opener it
+// holds is the main thread's.
+class ScanRunner final : public ChannelRunner {
+public:
+    // `hal` is borrowed and outlives the runner. `period_ns` above 0.
+    ScanRunner(const Hal& hal, std::int64_t period_ns) noexcept
+        : hal_(&hal), period_ns_(period_ns) {}
+
+    // A ScanThread. May throw std::bad_alloc.
+    [[nodiscard]] std::unique_ptr<ChannelThread> make_writer(
+        scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
+        TagWriteFn write) const override;
+    // Local threads have no protocol: always null.
+    [[nodiscard]] ProtocolThread* protocol(
+        ChannelThread& /*thread*/) const noexcept override {
+        return nullptr;
+    }
+
+    // Main thread, at the assign: `thread` (one this runner made) serves
+    // every channel of `channels`, which outlive the opener. Builds the
+    // opener, which logs into `main_log`. `priority`: the scan thread's
+    // SCHED_FIFO priority, 0 for none. RESOURCE_EXHAUSTED without memory;
+    // INVALID_ARGUMENT for a thread this runner did not make.
+    [[nodiscard]] Status assign(ChannelThread& thread,
+                                std::span<const CompiledChannel> channels,
+                                const Clock& clock, int priority,
+                                std::shared_ptr<LogQueue> main_log,
+                                std::shared_ptr<LogQueue> scan_log) noexcept;
+    // Main thread, outside the cycle: the opener's opens and retries
+    // (13.5). Returns the earliest retry still to come, NEVER_NS without
+    // an opener.
+    std::int64_t poll(std::int64_t now) noexcept;
+    // Main thread: no open from now on (the start of the stop).
+    void stop_opening() noexcept;
+    // Main thread, after the scan thread is joined (D-305 step 5): closes
+    // every channel opened. Returns how many states the scan thread never
+    // took over.
+    std::size_t close_all() noexcept;
+    // Main thread, after `close_all` and once its threads are gone: the
+    // opener is freed, for the next attach.
+    void release() noexcept;
+
+private:
+    const Hal* hal_;
+    std::int64_t period_ns_;
+    std::unique_ptr<ChannelOpener> opener_;
+};
+
+}  // namespace scada::driver::detail
+
+#endif  // SCADA_DRIVER_SRC_SCAN_RUNNER_H

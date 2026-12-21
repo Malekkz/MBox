@@ -1,0 +1,136 @@
+#ifndef SCADA_DRIVER_TESTS_DRV_SCAN_TEST_SUPPORT_H
+#define SCADA_DRIVER_TESTS_DRV_SCAN_TEST_SUPPORT_H
+
+// The parts of scada-drv-scan-test (drv_scan_test_main.cpp) that are
+// logic: a driver process of local I/O, `Driver(const Hal&, ...)` in store
+// mode on the test HAL (#107 slice 107-c1b1, D-305), for the integration
+// tests of the scan runner (tests/integration/driver_scan_integration_test
+// .cpp). The test HAL is wrapped by ScriptedHal, which adds the faults the
+// command line asks for.
+
+#include "scada/common/realtime.h"
+#include "scada/common/status.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/driver.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/hal.h"
+#include "test_hal.h"
+
+#include <atomic>
+#include <cstdint>
+#include <iosfwd>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace scada::driver::test {
+
+struct ScanTestOptions {
+    DriverSettings settings;
+    // `--input-high N`: line N reads high; every other line reads low.
+    std::vector<std::uint32_t> high_lines;
+    // `--fail-opens K`, `--absent-opens K`: the first K open_channel calls
+    // answer FAILED, then the next K answer ABSENT, then the test HAL
+    // opens.
+    std::uint32_t fail_opens = 0;
+    std::uint32_t absent_opens = 0;
+    // `--stall-after-reads K`: read_inputs spins for good once K calls
+    // have returned (0: never).
+    std::uint32_t stall_after_reads = 0;
+    // `--hold-reads-after K`: once K reads have returned, each read is held
+    // for up to 300 ms, or until a channel is closed, before it touches its
+    // state (0: never). The scan thread is then inside a read whenever the
+    // stop comes, so a channel closed before its join is seen (D-305 step
+    // 5 after step 3).
+    std::uint32_t hold_reads_after = 0;
+    // `--destroy-unjoined`: a run whose threads are not joined destroys the
+    // Driver anyway, then prints the HAL's counts without destroying the
+    // HAL (a thread may still call it) and ends the process at once. The
+    // Driver's own unjoined path is then run: it must leave what a thread
+    // still uses, the scan runner's opener and its states included.
+    bool destroy_unjoined = false;
+    bool help = false;
+};
+
+// The usage text of scada-drv-scan-test.
+[[nodiscard]] std::string_view scan_test_usage() noexcept;
+
+// Reads the command line (`args[0]` is the program); nothing on a
+// malformed one, with a message on `err`. Every number is unsigned and in
+// range.
+[[nodiscard]] std::optional<ScanTestOptions> parse_scan_test_args(
+    std::span<const char* const> args, std::ostream& err);
+
+// The test HAL with scripted faults. Each call keeps to the thread the HAL
+// contract gives it: describe_channels on the loader thread, open and close
+// on the main thread, read_inputs on the scan thread; what two threads
+// touch is atomic. Its destructor prints the line `scan-test: opens=A
+// closes=B calls_after_close=C attempts=D` on standard error: the states
+// opened, those closed, the HAL calls on a state already closed, and every
+// open_channel call.
+class ScriptedHal final : public Hal {
+public:
+    // `lines` is borrowed and outlives the HAL.
+    ScriptedHal(TestLines& lines, const ScanTestOptions& options) noexcept;
+    ~ScriptedHal() override;
+    ScriptedHal(const ScriptedHal&) = delete;
+    ScriptedHal& operator=(const ScriptedHal&) = delete;
+    ScriptedHal(ScriptedHal&&) = delete;
+    ScriptedHal& operator=(ScriptedHal&&) = delete;
+
+    [[nodiscard]] Status describe_channels(
+        const DriverConfig& config, CompiledConfig& out,
+        ConfigErrors& errors) const noexcept override;
+    [[nodiscard]] HalStatus open_channel(
+        const CompiledChannel& channel,
+        std::unique_ptr<HalChannelState>& state) const noexcept override;
+    void close_channel(const CompiledChannel& channel,
+                       HalChannelState& state) const noexcept override;
+    SCADA_RT [[nodiscard]] HalStatus read_inputs(
+        const CompiledChannel& channel, HalChannelState& state,
+        SampleSink& out) const noexcept override;
+    SCADA_RT [[nodiscard]] HalStatus write_outputs(
+        const CompiledChannel& channel, HalChannelState& state,
+        std::span<const HalWrite> writes,
+        std::span<HalWriteResult> results) const noexcept override;
+    SCADA_RT [[nodiscard]] HalStatus set_safe_state(
+        const CompiledChannel& channel, HalChannelState& state,
+        std::span<const HalWrite> writes,
+        std::span<HalWriteResult> results) const noexcept override;
+
+    // Prints the `scan-test:` line, as the destructor does.
+    void print_counts() const;
+
+private:
+    // The state a call is given, unwrapped; counts a call on a state that
+    // was closed.
+    SCADA_RT HalChannelState& inner_of(HalChannelState& state) const noexcept;
+
+    TestLines* lines_;
+    TestHal inner_;
+    std::uint32_t stall_after_reads_;
+    std::uint32_t hold_reads_after_;
+    mutable std::atomic<std::uint64_t> held_reads_{0};
+    // Main thread only, but read by the destructor: atomics keep that
+    // obviously safe whatever thread destroys the HAL.
+    mutable std::atomic<std::uint32_t> fail_left_;
+    mutable std::atomic<std::uint32_t> absent_left_;
+    mutable std::atomic<std::uint64_t> attempts_{0};
+    mutable std::atomic<std::uint64_t> opened_{0};
+    mutable std::atomic<std::uint64_t> closed_{0};
+    // The scan thread's.
+    mutable std::atomic<std::uint64_t> reads_{0};
+    mutable std::atomic<std::uint64_t> calls_after_close_{0};
+    // Never set: the stalled read waits on it for good.
+    mutable std::atomic<bool> released_{false};
+};
+
+// scada-drv-scan-test's whole run, as its `main`: parses `argv`, wires the
+// driver on the scripted HAL and runs it; the exit status.
+int scan_test_run(int argc, char** argv);
+
+}  // namespace scada::driver::test
+
+#endif  // SCADA_DRIVER_TESTS_DRV_SCAN_TEST_SUPPORT_H
