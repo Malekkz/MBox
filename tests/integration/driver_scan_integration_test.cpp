@@ -827,7 +827,8 @@ TEST_F(IoProcess, AReadErrorMakesTheInputsBadUntilTheCallsAnswerAgain) {
 #ifdef SCADA_IO_COUNTED
 // k. Conformance test 3's process row (DI 2.5, 15; D-312): the scan thread
 // of scada-io allocates nothing over 10,000 cycles, through a HAL read
-// error and its recovery and through the stop. scada-io-counted is
+// error and its recovery, through two re-times of its period (D-323) and
+// through the stop. scada-io-counted is
 // scada-io with a period of 1 ms compiled in and the allocations of its
 // `io.scan` thread counted from SIGUSR1, sent once the scan runs (its
 // sinks are built, outside the cycle, before its first read is GOOD). Not
@@ -865,7 +866,8 @@ TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
     std::string cycles_word;
     std::string allocations_word;
     std::string faults_word;
-    line >> cycles_word >> allocations_word >> faults_word;
+    std::string retimed_word;
+    line >> cycles_word >> allocations_word >> faults_word >> retimed_word;
     ASSERT_TRUE(cycles_word.starts_with("cycles=")) << err;
     ASSERT_TRUE(allocations_word.starts_with("allocations=")) << err;
     EXPECT_GE(std::stoull(cycles_word.substr(7)), 10'000U);
@@ -873,6 +875,10 @@ TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
     // The scan thread's own minor faults over the armed cycles: its stack
     // prefaulted and its memory locked, nothing it touches is new.
     EXPECT_EQ(faults_word, "minflt=0") << err;
+    // Two re-times inside the counted cycles, 1 ms to 2 ms and back
+    // (D-323): about 500 sleeps 2 ms apart, so at least 100 of them.
+    ASSERT_TRUE(retimed_word.starts_with("retimed=")) << err;
+    EXPECT_GE(std::stoull(retimed_word.substr(8)), 100U) << err;
 }
 #endif
 

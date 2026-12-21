@@ -88,8 +88,23 @@ public:
     [[nodiscard]] const Status& failure() const noexcept override {
         return failure_;
     }
+    // The scan's stall limit (13.1, 2.6) from ScanPeriod's limit period:
+    // 3 × max(old, new) + 1 s for the cycle that straddles a re-time.
     [[nodiscard]] std::int64_t stall_limit_ns() const noexcept override;
     [[nodiscard]] std::uint64_t refused_writes() const noexcept override;
+    // Any thread: the scan period from the scan's next cycle boundary on,
+    // a live re-time (D-323); before the scan runs, its first. One store to
+    // the thread's ScanPeriod, the one source its worker reads: a period
+    // asked for at any moment, the worker's build included, is the one
+    // taken. False, and nothing changes, for a period of 0 or less.
+    bool set_period(std::int64_t period_ns) noexcept;
+    // For tests only: called on the scan thread once its worker is built,
+    // before the worker is published and runs; none by default. Main
+    // thread, before `begin`.
+    void set_built_hold(void (*hold)(void*), void* context) noexcept {
+        built_hold_ = hold;
+        built_hold_context_ = context;
+    }
     // Local channels log no device records yet; kept for 107-c2b's.
     void set_record_budget(std::size_t /*budget*/) noexcept override {}
 
@@ -127,8 +142,11 @@ private:
     Clock* clock_;
     TagWriteFn write_;
     const Hal* hal_;
-    std::int64_t period_ns_;
+    // The one source of the scan period: the worker borrows it (D-323).
+    ScanPeriod period_;
     int priority_ = 0;
+    void (*built_hold_)(void*) = nullptr;
+    void* built_hold_context_ = nullptr;
 
     std::span<const CompiledChannel> channels_;
     ChannelOpener* opener_ = nullptr;
@@ -192,6 +210,12 @@ public:
     std::int64_t poll(std::int64_t now) noexcept;
     // Main thread: no open from now on (the start of the stop).
     void stop_opening() noexcept;
+    // Any thread: `thread` (one this runner made) scans at `period_ns` from
+    // its next cycle boundary on (ScanThread::set_period; D-323).
+    // INVALID_ARGUMENT for a thread this runner did not make or a period
+    // of 0 or less.
+    [[nodiscard]] static Status retime(ChannelThread& thread,
+                                       std::int64_t period_ns) noexcept;
     // Main thread, after the scan thread is joined (D-305 step 5): closes
     // every channel opened. Returns how many states the scan thread never
     // took over.

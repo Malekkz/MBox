@@ -14,21 +14,94 @@
 #include "scan_engine.h"
 
 #include <pthread.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <utility>
 
 namespace scada::driver::detail {
 
+// The scan period across a re-time (DI 13.1, D-317, D-323). Another thread
+// asks for a period with one release store (`request`); the scan thread
+// takes it at its next sleep (`advance`), the cycle boundary, with one
+// acquire load. The next wake is then the last wake plus the new period:
+// no cycle is skipped and none is caught up.
+//
+// The stall limit's period (`limit_period_ns`) is written by the scan
+// thread alone, so no other thread can lower it under a cycle in flight.
+// At the sleep that takes a new period it becomes max(old, new): the
+// straddling cycle is allowed 3 × max(old, new) + 1 s (`scan_stall_limit_ns`).
+// At the next sleep, once the first full cycle at the new period has run,
+// it becomes the new period.
+class ScanPeriod {
+public:
+    // `period_ns` above 0 for a scan to run.
+    explicit ScanPeriod(std::int64_t period_ns) noexcept
+        : wanted_(period_ns), limit_(period_ns), applied_(period_ns) {}
+
+    // Any thread: the period from the scan thread's next sleep on. False,
+    // and nothing changes, for a period of 0 or less.
+    bool request(std::int64_t period_ns) noexcept {
+        if (period_ns <= 0) {
+            return false;
+        }
+        wanted_.store(period_ns, std::memory_order_release);
+        return true;
+    }
+
+    // Scan thread, once per cycle: the wake that follows `last_wake_ns`,
+    // after taking a period asked for. Saturates.
+    SCADA_RT std::int64_t advance(std::int64_t last_wake_ns) noexcept {
+        const std::int64_t wanted = wanted_.load(std::memory_order_acquire);
+        if (wanted != applied_) {
+            limit_.store(std::max(applied_, wanted), std::memory_order_release);
+            applied_ = wanted;
+            settling_ = true;
+        } else if (settling_) {
+            limit_.store(applied_, std::memory_order_release);
+            settling_ = false;
+        }
+        constexpr std::int64_t MAX = std::numeric_limits<std::int64_t>::max();
+        return last_wake_ns > MAX - applied_ ? MAX : last_wake_ns + applied_;
+    }
+
+    // Any thread: the period the stall limit is taken from.
+    [[nodiscard]] std::int64_t limit_period_ns() const noexcept {
+        return limit_.load(std::memory_order_acquire);
+    }
+    // Any thread: the period last asked for (the first, if none since).
+    [[nodiscard]] std::int64_t wanted_ns() const noexcept {
+        return wanted_.load(std::memory_order_acquire);
+    }
+
+private:
+    std::atomic<std::int64_t> wanted_;
+    std::atomic<std::int64_t> limit_;
+    // The scan thread's own.
+    std::int64_t applied_;
+    bool settling_ = false;
+};
+
 class ScanWorker {
 public:
-    // `engine` must outlive the worker. `period_ns` is the scan period
-    // (13.1: the fastest control task period, default 10 ms), above 0.
-    // `priority` is the SCHED_FIFO priority asked for at the thread's
-    // start (`realtime.io_priority`), 0 for none.
+    // `engine` must outlive the worker. `period` is the scan period (13.1:
+    // the fastest control task period, default 10 ms), borrowed: it is the
+    // one source of the period, its owner's (ScanThread's), and must
+    // outlive the worker. `priority` is the SCHED_FIFO priority asked for at
+    // the thread's start (`realtime.io_priority`), 0 for none.
+    ScanWorker(ScanEngine& engine, ScanPeriod& period, int priority) noexcept
+        : engine_(&engine), period_(&period), priority_(priority) {}
+    // As above, for a worker made alone (tests, the trace probe): it owns
+    // its period, `period_ns`, above 0; `set_period` changes it.
     ScanWorker(ScanEngine& engine, std::int64_t period_ns,
                int priority) noexcept
-        : engine_(&engine), period_ns_(period_ns), priority_(priority) {}
+        : engine_(&engine),
+          owned_(std::in_place, period_ns),
+          period_(&*owned_),
+          priority_(priority) {}
     ScanWorker(const ScanWorker&) = delete;
     ScanWorker& operator=(const ScanWorker&) = delete;
     ScanWorker(ScanWorker&&) = delete;
@@ -68,6 +141,17 @@ public:
     // Any thread. The loop ends at its next cycle boundary.
     void request_stop() noexcept;
 
+    // Any thread: the scan period from the next cycle boundary on, a live
+    // re-time (ScanPeriod; D-323). False, and nothing changes, for a period
+    // of 0 or less.
+    bool set_period(std::int64_t period_ns) noexcept {
+        return period_->request(period_ns);
+    }
+    // Any thread: the period the stall limit is taken from (ScanPeriod).
+    [[nodiscard]] std::int64_t limit_period_ns() const noexcept {
+        return period_->limit_period_ns();
+    }
+
     // Joins a started thread after request_stop(); at once if none.
     void join() noexcept;
 
@@ -97,7 +181,8 @@ private:
     void log_realtime(const RealtimeOutcome& outcome) noexcept;
 
     ScanEngine* engine_;
-    std::int64_t period_ns_;
+    std::optional<ScanPeriod> owned_;
+    ScanPeriod* period_;
     int priority_;
     std::shared_ptr<LogQueue> log_;
     void (*hook_)(void*) noexcept = nullptr;

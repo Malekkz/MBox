@@ -38,6 +38,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -362,6 +363,116 @@ TEST(ScanStallLimit, Saturates) {
     EXPECT_EQ(detail::scan_stall_limit_ns(LARGEST), (3 * LARGEST) + SECOND_NS);
     EXPECT_EQ(detail::scan_stall_limit_ns(LARGEST + 1), MAX);
     EXPECT_EQ(detail::scan_stall_limit_ns(MAX), MAX);
+}
+
+// --- A re-time (DI 13.1, D-317, D-323) ------------------------------------
+
+using detail::ScanPeriod;
+
+// The next wake is the last wake plus the period: no skipped cycle and no
+// catch-up.
+TEST(ScanPeriodTest, TheNextWakeIsTheLastWakePlusThePeriod) {
+    ScanPeriod period(10 * MILLISECOND_NS);
+    EXPECT_EQ(period.advance(0), 10 * MILLISECOND_NS);
+    EXPECT_EQ(period.advance(10 * MILLISECOND_NS), 20 * MILLISECOND_NS);
+    EXPECT_EQ(period.limit_period_ns(), 10 * MILLISECOND_NS);
+}
+
+// A period asked for is taken at the next advance, the cycle boundary, and
+// not before: the limit's period does not move until the scan thread
+// takes it.
+TEST(ScanPeriodTest, ARetimeIsTakenAtTheNextCycleBoundary) {
+    ScanPeriod period(10 * MILLISECOND_NS);
+    ASSERT_TRUE(period.request(100 * MILLISECOND_NS));
+    EXPECT_EQ(period.wanted_ns(), 100 * MILLISECOND_NS);
+    EXPECT_EQ(period.limit_period_ns(), 10 * MILLISECOND_NS);
+    EXPECT_EQ(period.advance(50 * MILLISECOND_NS), 150 * MILLISECOND_NS);
+    EXPECT_EQ(period.advance(150 * MILLISECOND_NS), 250 * MILLISECOND_NS);
+}
+
+// 100 ms to 10 ms: the cycle that straddles the change keeps the longer
+// period's limit, and the new period's applies from the next boundary, once
+// the first full cycle at it has run.
+TEST(ScanPeriodTest, TheStraddlingCycleKeepsTheLongerLimitGoingFaster) {
+    ScanPeriod period(100 * MILLISECOND_NS);
+    ASSERT_TRUE(period.request(10 * MILLISECOND_NS));
+    EXPECT_EQ(period.advance(0), 10 * MILLISECOND_NS);
+    EXPECT_EQ(period.limit_period_ns(), 100 * MILLISECOND_NS);
+    EXPECT_EQ(period.advance(10 * MILLISECOND_NS), 20 * MILLISECOND_NS);
+    EXPECT_EQ(period.limit_period_ns(), 10 * MILLISECOND_NS);
+    EXPECT_EQ(detail::scan_stall_limit_ns(period.limit_period_ns()),
+              (30 * MILLISECOND_NS) + (1'000 * MILLISECOND_NS));
+}
+
+// 10 ms to 100 ms: the longer limit applies from the boundary that takes
+// it, before the first sleep at the new period.
+TEST(ScanPeriodTest, TheLongerLimitAppliesBeforeTheFirstLongerSleep) {
+    ScanPeriod period(10 * MILLISECOND_NS);
+    ASSERT_TRUE(period.request(100 * MILLISECOND_NS));
+    EXPECT_EQ(period.advance(0), 100 * MILLISECOND_NS);
+    EXPECT_EQ(period.limit_period_ns(), 100 * MILLISECOND_NS);
+    (void)period.advance(100 * MILLISECOND_NS);
+    EXPECT_EQ(period.limit_period_ns(), 100 * MILLISECOND_NS);
+}
+
+// Two periods asked for between two boundaries: the last is taken, and the
+// straddling cycle is allowed the longer of it and the one it ran at.
+TEST(ScanPeriodTest, OnlyTheLastPeriodAskedForIsTaken) {
+    ScanPeriod period(50 * MILLISECOND_NS);
+    ASSERT_TRUE(period.request(100 * MILLISECOND_NS));
+    ASSERT_TRUE(period.request(10 * MILLISECOND_NS));
+    EXPECT_EQ(period.advance(0), 10 * MILLISECOND_NS);
+    EXPECT_EQ(period.limit_period_ns(), 50 * MILLISECOND_NS);
+}
+
+// A period of 0 or less would make the loop spin: refused, and nothing
+// changes.
+TEST(ScanPeriodTest, APeriodOfZeroOrLessIsRefused) {
+    ScanPeriod period(10 * MILLISECOND_NS);
+    EXPECT_FALSE(period.request(0));
+    EXPECT_FALSE(period.request(-1));
+    EXPECT_EQ(period.wanted_ns(), 10 * MILLISECOND_NS);
+    EXPECT_EQ(period.advance(0), 10 * MILLISECOND_NS);
+}
+
+TEST(ScanPeriodTest, TheNextWakeSaturates) {
+    constexpr std::int64_t MAX = std::numeric_limits<std::int64_t>::max();
+    ScanPeriod period(10 * MILLISECOND_NS);
+    EXPECT_EQ(period.advance(MAX - 1), MAX);
+}
+
+// Waits until `done` holds or the timeout passes; whether it held.
+template <typename Done>
+[[nodiscard]] bool eventually(Done done) {
+    const auto deadline = std::chrono::steady_clock::now() + TIMEOUT;
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+// A running scan re-timed from another thread takes each period at a cycle
+// boundary, both ways, and keeps scanning; the limit's period follows.
+TEST_F(ScanWorkerTest, ARunningScanIsRetimedBothWays) {
+    ScanWorker worker(engine(), MILLISECOND_NS, 0);
+    ASSERT_TRUE(worker.start().ok());
+    ASSERT_TRUE(tags().wait_for_writes(3));
+    ASSERT_TRUE(worker.set_period(20 * MILLISECOND_NS));
+    EXPECT_TRUE(eventually(
+        [&] { return worker.limit_period_ns() == 20 * MILLISECOND_NS; }));
+    const std::uint64_t slower = worker.progress();
+    ASSERT_TRUE(tags().wait_for_writes(slower + 3));
+    ASSERT_TRUE(worker.set_period(MILLISECOND_NS));
+    EXPECT_TRUE(
+        eventually([&] { return worker.limit_period_ns() == MILLISECOND_NS; }));
+    const std::uint64_t faster = worker.progress();
+    EXPECT_TRUE(tags().wait_for_writes(faster + 20));
+    EXPECT_FALSE(worker.set_period(0));
+    worker.request_stop();
+    worker.join();
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

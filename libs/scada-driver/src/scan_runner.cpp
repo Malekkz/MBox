@@ -118,7 +118,7 @@ ScanThread::ScanThread(scada_ctx* ctx, std::optional<std::uint16_t> owner,
       clock_(&clock),
       write_(write),
       hal_(&hal),
-      period_ns_(period_ns) {}
+      period_(period_ns) {}
 
 ScanThread::~ScanThread() {
     request_stop();
@@ -209,7 +209,11 @@ bool ScanThread::returned() const noexcept {
 }
 
 std::int64_t ScanThread::stall_limit_ns() const noexcept {
-    return scan_stall_limit_ns(period_ns_);
+    return scan_stall_limit_ns(period_.limit_period_ns());
+}
+
+bool ScanThread::set_period(std::int64_t period_ns) noexcept {
+    return period_.request(period_ns);
 }
 
 std::uint64_t ScanThread::refused_writes() const noexcept {
@@ -300,7 +304,7 @@ Status ScanThread::build() noexcept {
         }
         engine_ = std::move(made).value();
         worker_holder_ =
-            std::make_unique<ScanWorker>(*engine_, period_ns_, priority_);
+            std::make_unique<ScanWorker>(*engine_, period_, priority_);
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the scan"};
     }
@@ -361,6 +365,9 @@ void ScanThread::run() noexcept {
     if (named != 0) {
         log_unnamed(named);
     }
+    if (built_hold_ != nullptr) {
+        built_hold_(built_hold_context_);
+    }
     worker_.store(worker_holder_.get(), std::memory_order_seq_cst);
     phase_.store(Phase::RUNNING, std::memory_order_release);
     if (!stop_.load(std::memory_order_seq_cst)) {
@@ -392,6 +399,15 @@ Status ScanRunner::assign(ChannelThread& thread,
     }
     opener_->set_log(std::move(main_log));
     scan->assign(channels, *opener_, priority, std::move(scan_log));
+    return {};
+}
+
+Status ScanRunner::retime(ChannelThread& thread,
+                          std::int64_t period_ns) noexcept {
+    auto* const scan = dynamic_cast<ScanThread*>(&thread);
+    if (scan == nullptr || !scan->set_period(period_ns)) {
+        return {StatusCode::INVALID_ARGUMENT, "not a scan thread's period"};
+    }
     return {};
 }
 
