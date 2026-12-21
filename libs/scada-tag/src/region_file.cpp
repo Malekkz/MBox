@@ -340,9 +340,8 @@ Result<std::vector<std::string>> list_directory_up_to(int dir_fd,
                                                       bool& complete) {
     complete = true;
     // A descriptor of its own, whose position the reads move.
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
-    const Fd directory(
-        ::openat(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    const Fd directory =
+        open_at(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (directory.get() < 0) {
         detail = "cannot open the directory: " + errno_text(errno);
         return Status(StatusCode::IO_ERROR, "cannot open a directory");
