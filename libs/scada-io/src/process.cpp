@@ -45,6 +45,22 @@ constexpr std::int64_t MAX_UID = std::numeric_limits<std::uint32_t>::max();
     return value;
 }
 
+// Whether the value option `arg` is already set in `options`. A value is
+// never empty and a user id never -1, so a set field means given.
+[[nodiscard]] bool already_given(const ProcessOptions& options,
+                                 std::string_view arg) noexcept {
+    if (arg == "--store") {
+        return !options.store_dir.empty();
+    }
+    if (arg == "--base-dir") {
+        return !options.base_dir.empty();
+    }
+    if (arg == "--retain-dir") {
+        return !options.retain_dir.empty();
+    }
+    return options.tagd_uid != -1;
+}
+
 }  // namespace
 
 std::string_view usage() noexcept {
@@ -83,13 +99,8 @@ std::optional<ProcessOptions> parse_options(std::span<const char* const> argv,
         }
         const std::string_view value = argv[++index];
         // A repeated option is refused rather than the last one winning, so
-        // that a unit and its drop-in cannot disagree unseen. A value is
-        // never empty and a user id never -1, so a set field means given.
-        const bool repeated = (arg == "--store" && !options.store_dir.empty()) ||
-                              (arg == "--base-dir" && !options.base_dir.empty()) ||
-                              (arg == "--retain-dir" && !options.retain_dir.empty()) ||
-                              (arg == "--tagd-uid" && options.tagd_uid != -1);
-        if (repeated) {
+        // that a unit and its drop-in cannot disagree unseen.
+        if (already_given(options, arg)) {
             return refused(std::string(arg) + " is given twice");
         }
         if (arg == "--store") {
