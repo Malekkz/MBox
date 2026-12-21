@@ -57,9 +57,10 @@ struct TestHooks {
 // it ends; the exit status. Blocks the stop signals before any thread
 // starts. The HAL is destroyed before the Driver detaches (D-305, steps 6
 // and 7). Ends the process with std::_Exit when a thread cannot be joined
-// (coding standard 7). `hooks` are a test build's.
+// (coding standard 7). Memory that runs out before the run ends it with
+// EXIT_ERROR; no exception leaves. `hooks` are a test build's.
 [[nodiscard]] int run_process(std::span<const char* const> argv,
-                              const TestHooks& hooks = {});
+                              const TestHooks& hooks = {}) noexcept;
 
 }  // namespace scada::io
 

@@ -19,7 +19,8 @@ scada-io --store DIR [--base-dir DIR] [--retain-dir DIR] [--tagd-uid N]
 scada-io --help
 ```
 
-The scan runs every 10 ms. No option changes the period (D-312).
+The scan runs every 10 ms. No option changes the period (D-312). Each
+option is given at most once; a repeated one is refused.
 
 For the simulator backend, set `SCADA_IO_SIM_STATE` to a state made by
 `scada-io-sim` (D-307).
@@ -29,7 +30,8 @@ For the simulator backend, set `SCADA_IO_SIM_STATE` to a state made by
 
 Exit status:
 - 0: stopped on request;
-- 1: could not start, or lost the database;
+- 1: could not start (memory that ran out before the run included), or
+  lost the database;
 - 2: a malformed command line;
 - 4: a stalled scan.
 

@@ -25,7 +25,8 @@ struct RealtimeOutcome {
 // Locks the process's memory, present and future, each page once it is
 // first touched (`mlockall` with MCL_CURRENT, MCL_FUTURE and MCL_ONFAULT;
 // D-312); 0, or the errno of the refusal (ENOMEM above RLIMIT_MEMLOCK,
-// EPERM without the capability). Called once by the process before any
+// EPERM without the capability). MCL_ONFAULT bounds the physical memory,
+// not the RLIMIT_MEMLOCK charge: every locked mapping counts whole. Called once by the process before any
 // thread starts. A refusal is the fallback mode of 2.5 and 13.1, never a
 // failed start (reference 4.3). Under a sanitizer the runtime's `mlockall`
 // does nothing and answers 0.

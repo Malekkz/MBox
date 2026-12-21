@@ -4,21 +4,25 @@
 // D-305, D-312). A test executable only: never installed, not built under
 // a sanitizer, whose runtime allocates on every thread.
 //
-// The C library's allocator and every mapping are wrapped by the linker
-// (--wrap), as in scada-driver-scan-alloc-test, and `operator new` is
-// replaced. A call counts while counting is armed and the calling thread
+// The C library's allocator (`malloc`, `calloc`, `realloc`, `aligned_alloc`,
+// `posix_memalign`, `memalign`) and every mapping are wrapped by the linker
+// (--wrap), as in scada-driver-scan-alloc-test, and every form of
+// `operator new` is replaced: plain, array, aligned and nothrow. A call counts while counting is armed and the calling thread
 // is the scan thread, `io.scan`. SIGUSR1 arms it; the test sends it once
 // the scan runs, after the build of its sinks, which allocates outside the
 // cycle. Each `clock_nanosleep` of the scan thread while armed is a cycle.
 // Once 10,000 cycles have been counted, `alloc: cycles-reached` is written
 // to standard error by a thread of its own. After the run, the main thread
-// writes `alloc: cycles=N allocations=M`.
+// writes `alloc: cycles=N allocations=M minflt=F`: F is the scan thread's
+// own minor page faults (getrusage, RUSAGE_THREAD) from its first armed
+// sleep to its 10,000th, or `unmeasured` when it did not get there.
 
 #include "scada/io/process.h"
 
 #include <linux/prctl.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): sigaction is POSIX's, declared here
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <time.h>  // NOLINT(modernize-deprecated-headers): clock_nanosleep is POSIX's, declared here
 
@@ -30,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <new>
 #include <span>
 #include <string_view>
@@ -40,6 +45,10 @@ extern "C" {
 void* __real_malloc(std::size_t size);
 void* __real_calloc(std::size_t count, std::size_t size);
 void* __real_realloc(void* memory, std::size_t size);
+void* __real_aligned_alloc(std::size_t alignment, std::size_t size);
+int __real_posix_memalign(void** memory, std::size_t alignment,
+                          std::size_t size);
+void* __real_memalign(std::size_t alignment, std::size_t size);
 void* __real_mmap(void* address, std::size_t length, int protection, int flags,
                   int descriptor, off_t offset);
 int __real_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
@@ -47,6 +56,10 @@ int __real_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
 void* __wrap_malloc(std::size_t size);
 void* __wrap_calloc(std::size_t count, std::size_t size);
 void* __wrap_realloc(void* memory, std::size_t size);
+void* __wrap_aligned_alloc(std::size_t alignment, std::size_t size);
+int __wrap_posix_memalign(void** memory, std::size_t alignment,
+                          std::size_t size);
+void* __wrap_memalign(std::size_t alignment, std::size_t size);
 void* __wrap_mmap(void* address, std::size_t length, int protection, int flags,
                   int descriptor, off_t offset);
 int __wrap_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
@@ -65,6 +78,11 @@ std::atomic<bool> armed{false};
 std::atomic<std::uint64_t> allocations{0};
 std::atomic<std::uint64_t> cycles{0};
 std::atomic<bool> finished{false};
+// The scan thread's minor faults at its first armed sleep, and their count
+// from there to its CYCLES-th; NOT_MEASURED until then.
+constexpr std::uint64_t NOT_MEASURED = std::numeric_limits<std::uint64_t>::max();
+std::atomic<std::uint64_t> faults_at_first{0};
+std::atomic<std::uint64_t> faults{NOT_MEASURED};
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
 // Whether the calling thread is the scan thread, read once per thread when
@@ -101,6 +119,30 @@ void* counted(std::size_t size) {
         throw std::bad_alloc();
     }
     return memory;
+}
+
+// The aligned forms: `aligned_alloc` takes a size that is a multiple of the
+// alignment.
+void* counted_aligned(std::size_t size, std::align_val_t alignment) {
+    count_if_armed();
+    const auto align = static_cast<std::size_t>(alignment);
+    const std::size_t rounded = (size == 0 ? 1 : size) + align - 1;
+    void* memory = __real_aligned_alloc(align, rounded - rounded % align);
+    if (memory == nullptr) {
+        throw std::bad_alloc();
+    }
+    return memory;
+}
+
+// The calling thread's minor faults so far (getrusage(2), RUSAGE_THREAD), or
+// NOT_MEASURED if the call fails.
+std::uint64_t own_minor_faults() noexcept {
+    rusage usage{};
+    if (::getrusage(RUSAGE_THREAD, &usage) != 0) {
+        return NOT_MEASURED;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): the C library declares these fields of rusage inside unions
+    return static_cast<std::uint64_t>(usage.ru_minflt);
 }
 
 void arm(int /*signal*/) noexcept {
@@ -149,10 +191,38 @@ void* __wrap_mmap(void* address, std::size_t length, int protection, int flags,
     count_if_armed();
     return __real_mmap(address, length, protection, flags, descriptor, offset);
 }
+void* __wrap_aligned_alloc(std::size_t alignment, std::size_t size) {
+    count_if_armed();
+    return __real_aligned_alloc(alignment, size);
+}
+int __wrap_posix_memalign(void** memory, std::size_t alignment,
+                          std::size_t size) {
+    count_if_armed();
+    return __real_posix_memalign(memory, alignment, size);
+}
+void* __wrap_memalign(std::size_t alignment, std::size_t size) {
+    count_if_armed();
+    return __real_memalign(alignment, size);
+}
 int __wrap_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
                            timespec* remain) {
     if (armed.load(std::memory_order_relaxed) && on_scan_thread()) {
-        cycles.fetch_add(1, std::memory_order_relaxed);
+        // Only the scan thread reads its faults, at its first armed sleep
+        // and at its CYCLES-th: two system calls in the run, outside the
+        // cycles between them.
+        const std::uint64_t before =
+            cycles.fetch_add(1, std::memory_order_relaxed);
+        if (before == 0) {
+            faults_at_first.store(own_minor_faults(),
+                                  std::memory_order_relaxed);
+        } else if (before + 1 == CYCLES) {
+            const std::uint64_t first =
+                faults_at_first.load(std::memory_order_relaxed);
+            const std::uint64_t now = own_minor_faults();
+            if (first != NOT_MEASURED && now != NOT_MEASURED) {
+                faults.store(now - first, std::memory_order_relaxed);
+            }
+        }
     }
     return __real_clock_nanosleep(clock, flags, request, remain);
 }
@@ -165,6 +235,42 @@ void* operator new(std::size_t size) {
 void* operator new[](std::size_t size) {
     return counted(size);
 }
+void* operator new(std::size_t size, std::align_val_t alignment) {
+    return counted_aligned(size, alignment);
+}
+void* operator new[](std::size_t size, std::align_val_t alignment) {
+    return counted_aligned(size, alignment);
+}
+void* operator new(std::size_t size, const std::nothrow_t& /*tag*/) noexcept {
+    try {
+        return counted(size);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t size, const std::nothrow_t& /*tag*/) noexcept {
+    try {
+        return counted(size);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+void* operator new(std::size_t size, std::align_val_t alignment,
+                   const std::nothrow_t& /*tag*/) noexcept {
+    try {
+        return counted_aligned(size, alignment);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t size, std::align_val_t alignment,
+                     const std::nothrow_t& /*tag*/) noexcept {
+    try {
+        return counted_aligned(size, alignment);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
 void operator delete(void* memory) noexcept {
     std::free(memory);  // NOLINT(scada-banned): the replaced allocator
 }
@@ -175,6 +281,34 @@ void operator delete(void* memory, std::size_t /*size*/) noexcept {
     std::free(memory);  // NOLINT(scada-banned): the replaced allocator
 }
 void operator delete[](void* memory, std::size_t /*size*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete(void* memory, std::align_val_t /*alignment*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete[](void* memory, std::align_val_t /*alignment*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete(void* memory, std::size_t /*size*/,
+                     std::align_val_t /*alignment*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete[](void* memory, std::size_t /*size*/,
+                       std::align_val_t /*alignment*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete(void* memory, const std::nothrow_t& /*tag*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete[](void* memory, const std::nothrow_t& /*tag*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete(void* memory, std::align_val_t /*alignment*/,
+                     const std::nothrow_t& /*tag*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete[](void* memory, std::align_val_t /*alignment*/,
+                       const std::nothrow_t& /*tag*/) noexcept {
     std::free(memory);  // NOLINT(scada-banned): the replaced allocator
 }
 // NOLINTEND(cppcoreguidelines-no-malloc,hicpp-no-malloc,misc-new-delete-overloads,readability-inconsistent-declaration-parameter-name,cppcoreguidelines-owning-memory)
@@ -195,7 +329,13 @@ int main(int argc, char** argv) {
         reporter.join();
     }
     std::cerr << "alloc: cycles=" << cycles.load()
-              << " allocations=" << allocations.load() << "\n"
-              << std::flush;
+              << " allocations=" << allocations.load() << " minflt=";
+    const std::uint64_t scan_faults = faults.load();
+    if (scan_faults == NOT_MEASURED) {
+        std::cerr << "unmeasured";
+    } else {
+        std::cerr << scan_faults;
+    }
+    std::cerr << "\n" << std::flush;
     return status;
 }

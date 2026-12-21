@@ -14,8 +14,10 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -55,9 +57,10 @@ void lock_memory(Logger& logger) {
                 {"ERRNO", errno_name(error)}});
 }
 
-}  // namespace
-
-int run_process(std::span<const char* const> argv, const TestHooks& hooks) {
+// run_process without its catch: may throw std::bad_alloc or
+// std::length_error from the Driver's construction and the strings.
+int run_process_throwing(std::span<const char* const> argv,
+                         const TestHooks& hooks) {
     // First, before the logger's thread (driver.h).
     if (!driver::block_stop_signals().ok()) {
         return driver::EXIT_ERROR;
@@ -95,10 +98,11 @@ int run_process(std::span<const char* const> argv, const TestHooks& hooks) {
     }
     driver::SystemClock clock;
     // Both held so that they are destroyed in the order of D-305: the HAL
-    // (step 6), then the Driver, which detaches (step 7).
+    // (step 6), then the Driver, which detaches (step 7). The Driver is
+    // declared first, so that an exception unwinds in that order too.
+    std::optional<driver::Driver> process;
     std::optional<IoHal> hal;
     hal.emplace(clock, &logger.value());
-    std::optional<driver::Driver> process;
     process.emplace(*hal, clock, settings, &logger.value());
     if (hooks.before_run != nullptr) {
         hooks.before_run();
@@ -118,6 +122,22 @@ int run_process(std::span<const char* const> argv, const TestHooks& hooks) {
     hal.reset();
     process.reset();
     return driver::exit_status(end);
+}
+
+}  // namespace
+
+int run_process(std::span<const char* const> argv,
+                const TestHooks& hooks) noexcept {
+    // No exception leaves the library (coding standard): memory that runs
+    // out before the run is a failed start. What was made is destroyed on
+    // the way out, the HAL before the Driver.
+    try {
+        return run_process_throwing(argv, hooks);
+    } catch (const std::bad_alloc&) {
+        return driver::EXIT_ERROR;
+    } catch (const std::length_error&) {
+        return driver::EXIT_ERROR;
+    }
 }
 
 }  // namespace scada::io

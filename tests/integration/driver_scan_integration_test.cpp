@@ -864,11 +864,15 @@ TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
         err.substr(found + std::string_view("alloc: ").size()));
     std::string cycles_word;
     std::string allocations_word;
-    line >> cycles_word >> allocations_word;
+    std::string faults_word;
+    line >> cycles_word >> allocations_word >> faults_word;
     ASSERT_TRUE(cycles_word.starts_with("cycles=")) << err;
     ASSERT_TRUE(allocations_word.starts_with("allocations=")) << err;
     EXPECT_GE(std::stoull(cycles_word.substr(7)), 10'000U);
     EXPECT_EQ(allocations_word, "allocations=0") << err;
+    // The scan thread's own minor faults over the armed cycles: its stack
+    // prefaulted and its memory locked, nothing it touches is new.
+    EXPECT_EQ(faults_word, "minflt=0") << err;
 }
 #endif
 

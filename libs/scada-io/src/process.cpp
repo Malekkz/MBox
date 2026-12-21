@@ -27,8 +27,9 @@ constexpr std::string_view USAGE =
     "schemas 13.2, 13.5). The scan runs every 10 ms (driver interface 13.1).\n"
     "--base-dir, --retain-dir and --tagd-uid give the tag database's\n"
     "directories and scada-tagd's user id, for tests; by default those of\n"
-    "the tag library. Exit status: 0 stopped on request, 1 could not start\n"
-    "or lost the database, 2 a malformed command line, 4 a stalled scan.\n";
+    "the tag library. Each option is given at most once. Exit status: 0\n"
+    "stopped on request, 1 could not start or lost the database, 2 a\n"
+    "malformed command line, 4 a stalled scan.\n";
 
 // The largest user id a `--tagd-uid` may give.
 constexpr std::int64_t MAX_UID = std::numeric_limits<std::uint32_t>::max();
@@ -81,6 +82,16 @@ std::optional<ProcessOptions> parse_options(std::span<const char* const> argv,
             return refused(std::string(arg) + " needs a value");
         }
         const std::string_view value = argv[++index];
+        // A repeated option is refused rather than the last one winning, so
+        // that a unit and its drop-in cannot disagree unseen. A value is
+        // never empty and a user id never -1, so a set field means given.
+        const bool repeated = (arg == "--store" && !options.store_dir.empty()) ||
+                              (arg == "--base-dir" && !options.base_dir.empty()) ||
+                              (arg == "--retain-dir" && !options.retain_dir.empty()) ||
+                              (arg == "--tagd-uid" && options.tagd_uid != -1);
+        if (repeated) {
+            return refused(std::string(arg) + " is given twice");
+        }
         if (arg == "--store") {
             options.store_dir = std::string(value);
         } else if (arg == "--base-dir") {

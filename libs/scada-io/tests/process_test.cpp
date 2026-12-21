@@ -1,11 +1,16 @@
 // Unit tests of what the executable scada-io wires together (#107): its
 // process name and its command line.
 
+#include "scada/driver/driver.h"
 #include "scada/io/process.h"
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
+#include <new>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -80,11 +85,22 @@ TEST(Process, AMalformedCommandLineIsRefused) {
           {"--store", "s", "--tagd-uid", "4294967296"},
           {"--store", "s", "--tagd-uid", "12x"},
           {"--store", "--help"},
-          {"--store", "s", "--base-dir", "--retain-dir", "r"}}) {
+          {"--store", "s", "--base-dir", "--retain-dir", "r"},
+          {"--store", "s", "--store", "t"},
+          {"--store", "s", "--base-dir", "b", "--base-dir", "b"},
+          {"--store", "s", "--retain-dir", "r", "--retain-dir", "q"},
+          {"--store", "s", "--tagd-uid", "1", "--tagd-uid", "2"}}) {
         const Parsed one = parsed(words);
         EXPECT_FALSE(one.options.has_value()) << one.err;
         EXPECT_NE(one.err.find("usage:"), std::string::npos);
     }
+}
+
+TEST(Process, ARepeatedOptionIsRefusedWithItsReason) {
+    const Parsed twice = parsed({"--store", "s", "--store", "t"});
+    EXPECT_FALSE(twice.options.has_value());
+    EXPECT_NE(twice.err.find("--store is given twice"), std::string::npos)
+        << twice.err;
 }
 
 TEST(Process, TheCheckModeIsRefusedWithItsReason) {
@@ -103,6 +119,29 @@ TEST(Process, HelpNeedsNoStore) {
     EXPECT_TRUE(help.options->help);
     EXPECT_NE(usage().find("--store DIR"), std::string_view::npos);
     EXPECT_NE(usage().find("10 ms"), std::string_view::npos);
+}
+
+// The hook stands for an allocation that fails once the HAL and the Driver
+// are made: it says it ran, then throws.
+void throw_bad_alloc() {
+    static_cast<void>(std::fputs("the hook ran\n", stderr));
+    throw std::bad_alloc();
+}
+
+[[noreturn]] void run_with_a_throwing_hook() {
+    const std::array<const char*, 3> argv{"scada-io", "--store",
+                                          "/nonexistent-scada-store"};
+    std::_Exit(run_process(argv, {.before_run = &throw_bad_alloc}));
+}
+
+// Memory that runs out before the run is a failed start, EXIT_ERROR, and no
+// exception leaves run_process. In a child process, since run_process
+// blocks signals and locks the memory of its process (D-312).
+TEST(ProcessDeathTest, MemoryThatRunsOutIsAFailedStart) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    // NOLINTNEXTLINE(scada-banned): the goto is inside the framework's death-test macro
+    EXPECT_EXIT(run_with_a_throwing_hook(),
+                ::testing::ExitedWithCode(driver::EXIT_ERROR), "the hook ran");
 }
 
 }  // namespace
