@@ -9185,6 +9185,7 @@ Consequences:
   - the slow-call rule counts cycles (`slow_calls`, `scan_engine.h`), which is a matter of granularity only.
 
   The driver's `StallWatch` uses the heartbeat period, not the scan's, and the poll groups' `achieved_period_ns` is not the scan's either: neither changes.
+- **The filter across a re-time** (the SCADA review of the 107-d1 plan, recorded in 107-d1a). The first slice that applies `IoPoint::filter_ns` takes the filter's coefficient from the actual time between the two samples, never from the configured period. That slice ships a test that re-times the scan with a filtered input held steady and shows the filtered value continuous across the change.
 - Slice 107-d1 (code, after #487). Two requirements from the review of PR 488 (the lead, 2026-12-21):
   - **The live swap path comes first.** Since PR 484, every reload of a Driver with a Hal takes the detach and the reattach. Before 107-d1 computes or loads `scan_period`, it builds the live swap path for local channels, so that a reload which changes only the period swaps without a detach. A test shows that a change of the period alone never detaches, never moves a line and writes nothing;
   - **The watchdog reads the current period.** `ScanThread::stall_limit_ns()` reads a fixed `period_ns_`. The live re-time needs that period read atomically, and the straddling cycle's limit of 3 × max(old, new) + 1 s.
@@ -9252,3 +9253,32 @@ Consequences:
   - a worker built with its own copy of the period, not the thread's: the three `ScanThreadRetime` tests fail;
   - `ScanThread::stall_limit_ns()` taken from the period asked for, not the limit's period: the straddle test at the thread fails, with one more.
 - 107-d1a keeps the scan running at a reload of an identical `io` file (D-324). 107-d1c asks for a re-time at a reload whose `io` file differs from the running one only in `process_settings.scan_period`, and logs `io-scan-retimed`. Until then, every other reload of `scada-io` still goes through the detach, and nothing outside tests asks for a re-time.
+
+## D-324: A reload of an identical `io` file keeps the scan running and adopts the new version (#107, 107-d1a)
+
+Date: 2026-12-21
+Phase / issue: 2, #107 (P2-10, slice 107-d1a); the live path D-317 asks for before `scan_period` is loaded, in the order the lead ruled with the committee (107-d1b, D-323; then this; then 107-d1c). Person review: reload behaviour.
+
+Since PR 484, every reload of a Driver with a Hal goes through the detach and the reattach: the channels end, the lines close and reopen, and the outputs take their at-start levels. Most commits change nothing in `scada-io`'s own file. This slice keeps the scan running for those.
+
+Decision:
+- **The identity.** `conf::expanded_identity(text)` is the SHA-256 of an expanded file's text with exactly two members cut out: the outer `config_id`, and `process_settings.scan_period`. Each is cut from its key to the next key or the end of its object. Everything else stays in the identity, `config_hash` and `files` included. The loader thread computes it for a Hal binding only, from the bytes it read, and `CompiledConfig::expanded_identity` keeps it. A file whose text has no `process_settings` has none.
+- **The live path.** `Driver::Impl::reload_loaded` compares the running and the loaded identity before it builds the reload plan. When both exist and are equal:
+  - the running configuration stays (`config_`, which the scan's engine points into); the copy just loaded is dropped;
+  - the Driver adopts the new version: its `config_id`, load context and file size, and `config_state` 1, written to the process tags with one `scada_tag_notify`;
+  - it writes one `driver-reload-applied` record, as any applied reload does;
+  - the configuration epoch is **not** bumped: no thread runs anything new, so none is told.
+- **Everything else detaches**, as before: any other difference, `io_priority` included, and every file without an identity. The fallback reason reads "local channels reload through the detach unless the file is identical (D-324)". The general live hand-over for local channels is 107-d2.
+
+Reason: the lead's ruling on the 107-d1 plan (option I, identical files only). Two members are masked, because only they can differ between two versions whose `io` content is the same and still leave the running scan correct. `config_id` names the version, and the Driver adopts it. `scan_period` is re-timed live (D-323) once 107-d1c loads it. A hash over canonical bytes needs no field-by-field comparison that a later member could slip past. Not bumping the epoch keeps the scan and the channel threads out of a reload that changes nothing they run.
+
+Consequences:
+- **Until 107-d1c, the period-only case cannot arise.** The loader reads `process_settings` as a strict list of keys and refuses `scan_period`. So this slice's process tests reload an identical file (`ScanProcess.AnIdenticalFileReloadsLiveWithoutTouchingAChannel`): the new `config_id` is adopted, no line moves, one `driver-reload-applied` record, `config_state` 1, no fallback, and the HAL is opened and closed once. The period-only tests, `io-scan-retimed` and the "period never swapped" mutant arrive with 107-d1c, which makes the loader accept the key and asks for the re-time on this path.
+- **Members that vary although `io`'s content does not.** Checked on real stage 7 runs of a tree with `io` and a Modbus driver:
+  - a change to the other driver that leaves the tag set alone (a unit address) changes only `config_id`, so the reload stays live (`ExpandedIdentity.AnotherProcessesChangeKeepsIoIdentical`);
+  - a point added to the other driver changes `config_hash`, the whole tag set's hash (TD 13.2), so `io` detaches (`ATagAddedElsewhereIsNotIdentical`). A tag set change is a generation change anyway, not a reload, so this costs nothing;
+  - a line moved in a file `io` shares, such as an outputs file, changes the line and column every node carries (D-192), so `io` detaches (`ALineMovedInASharedFileIsNotIdentical`). This extra detach stays until 107-d2's general live swap removes it;
+  - `writer` changes only when `scada-conf` is upgraded.
+
+  Each of these makes the comparison stricter: a reload detaches that could have stayed live, and never the reverse. The mask stays at two members (the lead, 2026-12-21).
+- Tests: `ExpandedIdentity.*` (eight, `scada-conf-tag-set-test`), the process test above, and `ScanProcess.ALiveReloadGoesThroughTheDetachAndReopens`, which shows that a file that differs still detaches. Mutants: an identity that is always equal fails the detaching reload test; one that is never equal fails the identical reload test.

@@ -14,6 +14,7 @@
 // exactly as validation does (`expanded_diagnostic`).
 
 #include "scada/common/result.h"
+#include "scada/common/sha256.h"
 #include "scada/conf/expand.h"
 
 #include <cstddef>
@@ -252,10 +253,26 @@ struct ExpandedLoadError {
 // byte is read; it is read in full from offset 0, and a file that changes
 // size while it is read is refused. The one read path of the drivers'
 // check mode and run time (D-192). IO_ERROR for a read that fails,
-// FAILED_PRECONDITION for a descriptor that is no regular file.
+// FAILED_PRECONDITION for a descriptor that is no regular file. With
+// `identity`, a file loaded also gives its `expanded_identity` there, taken
+// from the text before it is freed (D-324).
 [[nodiscard]] Result<ExpandedConfig> read_expanded_file(
     int descriptor, std::string_view process,
-    const ExpandedFileLimits& limits = {}, ExpandedLoadError* error = nullptr);
+    const ExpandedFileLimits& limits = {}, ExpandedLoadError* error = nullptr,
+    std::optional<Sha256Digest>* identity = nullptr);
+
+// The identity of an expanded file's text for a live reload (D-324): the
+// SHA-256 of the text with two members cut out, the outer `config_id`,
+// which every version's file carries as its own, and
+// `process_settings.scan_period`; each from its key up to the token that
+// follows its value. Two files of the same process whose texts differ only
+// in those members have the same identity; any other difference, even of
+// one byte, gives another. The text is read as JSON only up to the end of
+// `process_settings`, and the rest is hashed as it is. None for a text that
+// is not a JSON object with an object `process_settings`. Called on the
+// loader thread with the text that `read_expanded_file` read.
+[[nodiscard]] std::optional<Sha256Digest> expanded_identity(
+    std::string_view text);
 
 // Whether a reader takes the expanded file of `process`, a name the loader
 // has already found to be a process name (`is_loading_process`).

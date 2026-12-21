@@ -110,8 +110,9 @@ public:
 // The calls only a protocol driver's thread has: its channel with a
 // protocol and a transport, the kept connection of a generation change
 // (D-226), and the engine hand-over of a live reload (DI 12; D-218). A
-// local channel has no transport, and reloads by an end and an open
-// (107-d).
+// local channel has no transport. It reloads by an end and an open, or
+// keeps running unchanged when the io file is identical (D-324); the
+// general hand-over of local channels is 107-d2.
 class ProtocolThread : public ChannelThread {
 public:
     // Gives the waiting thread its channel, after the checked load; all is

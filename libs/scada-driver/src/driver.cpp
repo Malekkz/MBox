@@ -14,6 +14,7 @@
 #include "scada/common/log.h"
 #include "scada/common/panic.h"
 #include "scada/common/result.h"
+#include "scada/common/sha256.h"
 #include "scada/common/status.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/records.h"
@@ -873,6 +874,17 @@ private:
     [[nodiscard]] Status build_command_reload() noexcept;
     void offer_workers(std::int64_t now) noexcept;
     void finish_reload(std::int64_t now) noexcept;
+    // A reload of local I/O whose expanded file has the running file's
+    // identity (`conf::expanded_identity`: the same text but for the outer
+    // `config_id` and `process_settings.scan_period`; D-324). False for a
+    // protocol driver, and for a file without one.
+    [[nodiscard]] bool identical_local_reload() const noexcept;
+    // The live path of such a reload (D-324): the running configuration
+    // stays `config_`, which the scan's engine points into, and only the
+    // new version is adopted (`config_id`, its context and size, and
+    // `config_state` 1). The copy just loaded is dropped. No thread is told:
+    // none runs anything new, so the configuration epoch stays.
+    void adopt_identical(std::int64_t now) noexcept;
     [[nodiscard]] RunEnd reload_stalled(ChannelThread* worker,
                                         std::string_view what) noexcept;
     // The reload is dropped at a generation change: whatever it holds is
@@ -3546,6 +3558,10 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
     reload_->file_bytes = result.loaded.file_bytes;
     reload_->config_id = result.loaded.config_id;
     reload_->context = std::move(result.context);
+    if (identical_local_reload()) {
+        adopt_identical(scada::monotonic_ns());
+        return;
+    }
     Result<ReloadPlan> plan = reload_plan(*config_, *reload_->config);
     if (!plan.ok()) {
         pass_or_refuse_reload(plan.status());
@@ -3888,6 +3904,38 @@ void Driver::Impl::log_applied(std::int64_t now) noexcept {
     }
 }
 
+bool Driver::Impl::identical_local_reload() const noexcept {
+    if (!scan_ || config_ == nullptr || reload_ == nullptr ||
+        reload_->config == nullptr) {
+        return false;
+    }
+    const std::optional<Sha256Digest>& running = config_->expanded_identity;
+    const std::optional<Sha256Digest>& loaded =
+        reload_->config->expanded_identity;
+    return running.has_value() && loaded.has_value() && *running == *loaded;
+}
+
+void Driver::Impl::adopt_identical(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    reload.config.reset();  // never `config_`: the engine points into it
+    reload.built_ns = reload.loaded_ns;
+    running_id_ = reload.config_id;
+    running_context_ = std::move(reload.context);
+    running_bytes_ = reload.file_bytes;
+    running_state_ = detail::ConfigState::APPLIED;
+    if (process_tags_.has_value() &&
+        process_tags_->configuration(config_id_tag(running_id_).value_or(0),
+                                     running_state_)) {
+        (void)scada_tag_notify(ctx_);
+    }
+    log_applied(now);
+    reload_.reset();
+    // As after a hand-over: an active that moved meanwhile is looked at now.
+    if (active_number() != active_at_load_) {
+        poll_running(Trigger::AFTER_RELOAD);
+    }
+}
+
 void Driver::Impl::finish_reload(std::int64_t now) noexcept {
     LiveReload& reload = *reload_;
     // Every thread acknowledged: what they handed back is freed first (it
@@ -3995,9 +4043,11 @@ void Driver::Impl::drop_reload() noexcept {
 std::optional<std::string_view> Driver::Impl::fallback_reason(
     const ReloadPlan& plan) noexcept {
     if (scan_) {
-        // No live hand-over for the scan before 107-d: a local channel
-        // reloads by an end and an open, here through the detach.
-        return "local channels reload through the detach (107-d)";
+        // The scan hands over live only an identical file (D-324, taken
+        // before the plan); any other change of local I/O reloads by an end
+        // and an open, here through the detach, until 107-d2.
+        return "local channels reload through the detach unless the file is "
+               "identical (D-324)";
     }
     for (const ChannelPlan& channel : plan.channels) {
         if (channel.enable != EnableChange::NONE) {

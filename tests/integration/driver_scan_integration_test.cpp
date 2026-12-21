@@ -554,11 +554,11 @@ TEST_F(ScanProcess, AFailedStartAfterTheAssignClosesWhatItOpened) {
 }
 
 // h. A new active version on the same tag set, with a change a protocol
-// driver hands over live: a scan driver has no live hand-over before
-// 107-d, so it reloads through the detach and reattach (its record names
-// why), runs the new `config_id` and opens the channel again; every open
-// is closed by the stop. A reload that reached the protocols' hand-over
-// would end the process in `protocol_of`.
+// driver hands over live: a scan driver hands over live only an io file
+// identical to the running one (D-324), so this one reloads through the
+// detach and reattach (its record names why), runs the new `config_id` and
+// opens the channel again; every open is closed by the stop. A reload that
+// reached the protocols' hand-over would end the process in `protocol_of`.
 TEST_F(ScanProcess, ALiveReloadGoesThroughTheDetachAndReopens) {
     ASSERT_TRUE(start_inputs({"--input-high", "3"}));
     ASSERT_TRUE(reads("d1.button", 1));
@@ -567,7 +567,7 @@ TEST_F(ScanProcess, ALiveReloadGoesThroughTheDetachAndReopens) {
     EXPECT_TRUE(has_record(
         driver().err(),
         {R"(MESSAGE_ID="driver-reload-fallback")",
-         R"x(REASON="local channels reload through the detach (107-d)")x"}))
+         R"x(REASON="local channels reload through the detach unless the file is identical (D-324)")x"}))
         << driver().err();
     EXPECT_TRUE(eventually(
         handle("sys.proc.io.config_id"),
@@ -586,6 +586,43 @@ TEST_F(ScanProcess, ALiveReloadGoesThroughTheDetachAndReopens) {
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 2U);
     EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// h2. A new active version whose io file is the running one's but for its
+// `config_id`, as a commit that changes only another process's file makes
+// (D-324): reloaded live. The running configuration stays, the new
+// `config_id` and `config_state` 1 are written, and no channel is ended or
+// opened: the HAL counts one open and its close at the stop, and the input
+// reads GOOD through the reload.
+TEST_F(ScanProcess, AnIdenticalFileReloadsLiveWithoutTouchingAChannel) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    add_active(2, ID_B, INPUTS);
+    std::size_t blips = 0;
+    const std::uint32_t button = handle("d1.button");
+    EXPECT_TRUE(eventually(handle("sys.proc.io.config_id"),
+                           [&](const scada_value& value) {
+                               if (!good(read(button), 1)) {
+                                   ++blips;
+                               }
+                               return value.value == ID_B_TAG;
+                           }))
+        << driver().err();
+    EXPECT_EQ(blips, 0U) << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(
+        eventually(handle("sys.proc.io.config_state"),
+                   [](const scada_value& value) { return value.value == 1; }))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
+    constexpr std::string_view OPENED = R"(CHANNEL="c1" STATE="open")";
+    EXPECT_EQ(count_of(driver().err(), OPENED), 1U) << driver().err();
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
     EXPECT_EQ(counts.calls_after_close, 0U);
 }
 
