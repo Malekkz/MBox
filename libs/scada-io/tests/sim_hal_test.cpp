@@ -90,6 +90,7 @@ std::string two_safe_tree() {
 class SteppingClock final : public driver::Clock {
 public:
     SCADA_RT [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
+        race();
         now_ns_ += step_ns_;
         return now_ns_;
     }
@@ -98,10 +99,26 @@ public:
     }
     void set_step(std::int64_t step_ns) noexcept { step_ns_ = step_ns; }
     [[nodiscard]] std::int64_t now() const noexcept { return now_ns_; }
+    // At the next reading, `tool` sets `line` of channel 0 to refuse: the
+    // tool's move between the open's check and its placement (PR 479).
+    void refuse_at_next_reading(SimState& tool, std::uint32_t line) noexcept {
+        racing_tool_ = &tool;
+        racing_line_ = line;
+    }
 
 private:
+    SCADA_RT void race() const noexcept {
+        if (racing_tool_ != nullptr) {
+            racing_tool_->set_write_mode(0, racing_line_,
+                                         sim::WriteMode::REFUSE);
+            racing_tool_ = nullptr;
+        }
+    }
+
     mutable std::int64_t now_ns_ = 1'000'000'000;
     std::int64_t step_ns_ = 0;
+    mutable SimState* racing_tool_ = nullptr;
+    std::uint32_t racing_line_ = 0;
 };
 
 class IoSimHal : public ::testing::Test {
@@ -335,6 +352,38 @@ TEST_F(IoSimHal, ARefusedSafeLevelStoresNoOtherLineAtTheOpen) {
     ASSERT_EQ(report.writes.size(), 3U);
     expect_attempt(report.writes[1], LAMP, Call::SAFE, true);
     expect_attempt(report.writes[2], HORN, Call::SAFE, true);
+}
+
+// The tool sets the horn's line to refuse after the open's check found it
+// applying, as the open places it: the placement's own result fails the
+// open, so a safe level refused is never answered OK (the lead's note on
+// PR 479). The retry, the line applying again, places it.
+TEST_F(IoSimHal, ALineRefusedWhileTheOpenPlacesItFailsTheOpen) {
+    clock().refuse_at_next_reading(tool(), HORN);
+    EXPECT_EQ(open(), HalStatus::FAILED);
+    EXPECT_EQ(state(), nullptr);
+    EXPECT_EQ(tool().levels(0)[HORN].level, std::nullopt);
+    sim::SimReportCopy report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 1U);
+    expect_attempt(report.writes[0], HORN, Call::SAFE, false);
+
+    tool().set_write_mode(0, HORN, sim::WriteMode::APPLY);
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_EQ(tool().levels(0)[HORN].level, true);
+}
+
+// With two safe lines, the race at the first: it is refused, the open
+// fails, and the second is not placed or attempted.
+TEST_F(IoSimHal, NoLineIsPlacedAfterOneRefusedWhileTheOpenPlacesIt) {
+    use_tree(two_safe_tree());
+    clock().refuse_at_next_reading(tool(), LAMP);
+    EXPECT_EQ(open(), HalStatus::FAILED);
+    EXPECT_EQ(state(), nullptr);
+    EXPECT_EQ(tool().levels(0)[LAMP].level, std::nullopt);
+    EXPECT_EQ(tool().levels(0)[HORN].level, std::nullopt);
+    const sim::SimReportCopy report = tool().report(0);
+    ASSERT_EQ(report.writes.size(), 1U);
+    expect_attempt(report.writes[0], LAMP, Call::SAFE, false);
 }
 
 // `hold` writes nothing at the open, so a line that refuses does not stop
