@@ -44,6 +44,7 @@
 #include "scada/common/result.h"
 #include "scada/sim/tag_set.h"
 #include "scada/tag/tag_set.h"
+#include "scada/test/busy_rate.h"
 #include "scada/test/child_process.h"
 #include "scada/test/cpu_affinity.h"
 
@@ -55,7 +56,6 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -82,9 +82,6 @@ constexpr const char* RT_PROCESS = "rtreader";
 constexpr std::uint64_t RATE_PERCENT = 95;
 constexpr std::uint64_t PERCENT = 100;
 constexpr std::uint64_t MILLISECONDS_PER_SECOND = 1000;
-// The criterion of contract section 16 for the read retry limit: fewer
-// than 1 SCADA_E_BUSY in this many reads.
-constexpr double READS_PER_ALLOWED_BUSY = 1'000'000.0;
 // The sweep of scada-tag-rt-reader (D-289): the k-th cycle aims at k x
 // SWEEP_STEP_US of the 1 ms tick; a sweeping reader wakes in every one of
 // its PHASE_BINS bins of BIN_US, each as often as the steps give, within
@@ -95,10 +92,6 @@ constexpr std::uint64_t BIN_US = 50;
 constexpr std::uint64_t PHASE_BINS = TICK_US / BIN_US;
 constexpr std::uint64_t EVEN_PERCENT = 10;
 constexpr std::uint64_t EVEN_WAKES = 2;
-// The run fails when its count of SCADA_E_BUSY is above this quantile of
-// the count a true rate of exactly the criterion would give over its reads
-// (decision D-57).
-constexpr double BUSY_QUANTILE = 0.999;
 
 // The number after `key` in `text`, or nothing.
 std::optional<std::uint64_t> number_after(std::string_view text,
@@ -242,35 +235,6 @@ void expect_reader_counts(const std::string& counts) {
               scada::tag::DEFAULT_REALTIME_HEARTBEAT_TIMEOUT_MS);
 }
 
-// The smallest count k with P(X <= k) >= `quantile` for X Poisson with mean
-// `mean`. Summed in logarithms, so that a mean of thousands does not
-// underflow; the terms far below the mean are 0 and do not matter.
-std::uint64_t poisson_quantile(double mean, double quantile) {
-    double log_term = -mean;  // log P(X = 0)
-    double sum = 0.0;
-    // Far above the quantile of any mean: the loop always ends.
-    const auto last =
-        static_cast<std::uint64_t>(mean + (20.0 * std::sqrt(mean)) + 100.0);
-    for (std::uint64_t k = 0; k < last; ++k) {
-        if (k > 0) {
-            log_term += std::log(mean) - std::log(static_cast<double>(k));
-        }
-        sum += std::exp(log_term);
-        if (sum >= quantile) {
-            return k;
-        }
-    }
-    return last;
-}
-
-// True if CTest says that this build gates on the criterion for
-// SCADA_E_BUSY: an optimised build without a sanitizer (decision D-57).
-bool busy_rate_gates() {
-    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
-    const char* const gate = std::getenv("SCADA_TAG_BUSY_GATE");
-    return gate != nullptr && std::string_view(gate) == "1";
-}
-
 // Where each reader's cycles start against the owners' writes, from the
 // counts of scada-tag-rt-reader, as one line: the distance of its last
 // cycle start from the peak, printed from -499 us to 500 us, and in how
@@ -315,12 +279,11 @@ void expect_busy_rate(const std::string& counts) {
     const std::uint64_t reads = field(counts, "reads");
     const std::uint64_t busy = field(counts, "busy");
     EXPECT_GT(reads, 0U);
-    const bool gates = busy_rate_gates();
-    const std::uint64_t bound = poisson_quantile(
-        static_cast<double>(reads) / READS_PER_ALLOWED_BUSY, BUSY_QUANTILE);
-    const double per_million =
-        static_cast<double>(busy) * READS_PER_ALLOWED_BUSY /
-        static_cast<double>(std::max<std::uint64_t>(reads, 1));
+    const bool gates = scada::test::busy_rate_gates();
+    // The criterion and its statistical bound are shared with conformance
+    // test 27 (D-318).
+    const std::uint64_t bound = scada::test::busy_bound(reads);
+    const double per_million = scada::test::busy_per_million(busy, reads);
     const std::string phase = phase_text(counts);
     std::cout << "busy=" << busy << " reads=" << reads << " bound=" << bound
               << " per_million=" << per_million
@@ -426,9 +389,7 @@ void report_held_rate(const std::string& counts) {
     const std::uint64_t reads = field(counts, "held_reads");
     const std::uint64_t busy = field(counts, "held_busy");
     EXPECT_GT(reads, 0U) << "the readers never held at the peak: " << counts;
-    const double per_million =
-        static_cast<double>(busy) * READS_PER_ALLOWED_BUSY /
-        static_cast<double>(std::max<std::uint64_t>(reads, 1));
+    const double per_million = scada::test::busy_per_million(busy, reads);
     std::cout << "held at the peak: busy=" << busy << " reads=" << reads
               << " per_million=" << per_million << " (reported only)\n";
     ::testing::Test::RecordProperty("held_busy", std::to_string(busy));

@@ -9085,3 +9085,27 @@ Reason: the arithmetic removes the race at its source, where a `tzset()` before 
 Consequences:
 - The driver's heap path no longer depends on which thread reaches the time zone first.
 - Tests: `UtcTime.*` in `scada-common-unit-test`. Known instants (the epoch, leap days, 2100's missing leap day, the last representable instant in 2262); times before 1970 clamped; every 13th day's midnight from 1970 to 2261 and each year's turn and end of February, to the millisecond either side, equal to `gmtime_r`; 200,000 random instants equal to `gmtime_r`. `UtcTime.TheFirstFormatInAProcessLeavesNothingAllocated` starts `scada-common-utc-probe`, a fresh process that formats one time and compares the bytes the C library's heap holds before and after (`mallinfo2`): +0. With a `gmtime_r` call put back (a mutant), it reports +576 bytes held and the test fails, every time. Under asan-ubsan and tsan the check proves nothing: the sanitizers replace malloc, and mallinfo2 sees only the C library's own heap, so it reads +0 either way. Only builds without a sanitizer (dev, release, ARM64) check it.
+
+## D-318: Conformance test 27 counts `read_many`'s SCADA_E_BUSY apart and judges it by test 26's criterion (#384)
+
+Date: 2026-12-21
+Phase / issue: 2, #384; follows D-57 (the criterion for SCADA_E_BUSY and its statistical bound), D-66 and D-289 (conformance test 26)
+Status: accepted (the product owner's ruling on #384, option A, 2026-12-21: https://github.com/Malekkz/MBox/issues/384#issuecomment-7904933691). No review by a person: tests only. No contract change.
+
+Context: conformance test 27 (`Latency.Conformance27ReadAndWriteLatencyUnderTheReferenceLoad`) failed on any call that did not return SCADA_OK. Its `read_many` of 500 load tags, 20,000 calls, reads 10,000,000 values while their owners write them. The contract allows a read to give SCADA_E_BUSY, after 64 attempts against a writer that was mid-write each time (tag database 13 and 16), and conformance test 26 holds its rate to fewer than 1 in 1,000,000 reads. Test 27 failed with `failed` = 1 on ARM64 on PR 380's head (2a3bed5a), and again on `main` at 8929eedd (run 50715299313, `perf (ARM64, share 2 of 3)`): `read_many_500` calls 9602 and 9702 each returned SCADA_E_BUSY, both at item 135. That is 2 in 10,000,000 reads, 0.2 per million.
+
+Decision:
+- An item of test 27's `read_many` that gives SCADA_E_BUSY no longer fails the call. The items are counted apart (`read_many_busy`), against the 10,000,000 item reads of the run.
+- The count is judged by test 26's criterion and mechanism. A run passes when the count is at most the 99.9 % quantile of a Poisson count with the mean that a rate of exactly 1 in 1,000,000 gives over its reads: 21 for 10,000,000 reads. The bound applies where test 26's does, in an optimised build without a sanitizer (SCADA_TAG_BUSY_GATE=1: release and perf, so CI's perf jobs gate). Other builds print the count only.
+- The criterion's functions move from test 26's file into `scada-test-support` (`scada/test/busy_rate.h`), and both tests use them. Test 27's judgement of each call (`judge_read_many`, `busy_run_fails` and the names of the failure messages) lives there too, so that unit tests cover it. `busy_gate` moves from `tests/integration/CMakeLists.txt` to `tests/CMakeLists.txt`, unchanged, so that `tests/perf/` passes it to test 27. Test 26's output, bound and gate are unchanged.
+- Still a failure at once:
+  - any other code from an item of `read_many`;
+  - a `read_many` whose return code disagrees with its items. It must return SCADA_OK when every item is SCADA_OK, and otherwise the code of the first item that was not read (contract 13). Every call is judged, outside the timing, a call that returned SCADA_OK too: one that holds a busy or other non-OK item fails;
+  - any call of `read`, `write`, `write_many` of 500 or of 5,000 that does not return SCADA_OK. That includes a single `read` that gives SCADA_E_BUSY: the ruling covers `read_many` only, and such a result is to be reported to the lead, not counted.
+- The test prints `read_many_busy=`, `read_many_reads=`, `busy_bound=` and `per_million=`, with `(gated)` or `(reported only)`, and records them as properties. Above the bound, its message names the first 20 busy items.
+
+Reason: the contract allows SCADA_E_BUSY from a read, and test 26 already measures its rate under the same load with a statistical bound. Two criteria for the same rate would disagree: a zero bound in test 27 failed runs whose rate, 0.2 per million, test 26 accepts.
+
+Consequences:
+- The recurrence at 8929eedd (2 busy items in 10,000,000 reads) passes; 22 or more busy items in a run fail it where the bound applies.
+- Tests: `scada-test-support-unit-test`, `BusyRate.*`. The bound is 21 for 10,000,000 reads and 35 for 20,000,000, test 26's figure. The recurrence counts 2 and does not fail. Every busy item counts. Any other item code, and a call code that disagrees with its items, fail. A run passes at the bound and fails one above it, and fails only where the build gates. A mean of 8.3056, whose P(X <= 18) is 0.999 - 9e-9, gives 19, so a comparison loosened by 1e-4 is caught. The ledger counts the recurrence and names it without failing, judges every call item by item (an OK call with a busy or other item fails), names a failed call with its items, and names at most 20 of each.
