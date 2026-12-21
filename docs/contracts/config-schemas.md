@@ -3133,14 +3133,27 @@ library type of `libscada-conf`, `ExpandedConfig`, and by nothing else.
     (the range of a task's period). Being computed, it is stored in the
     canonical text `<n>ms` (`10ms`, `250ms`, `3600000ms`), whatever unit
     the task was written in, and the loader gives it in nanoseconds;
+  - the loader accepts only that canonical form: one or more ASCII digits,
+    the first not `0`, then `ms` (`[1-9][0-9]*ms`). No sign, no leading
+    zero, no white space and no other unit. Digits that do not fit 64 bits,
+    or a value whose nanoseconds do not fit a signed 64-bit integer, are
+    out of range and refused, never wrapped;
   - no other key and no command-line option sets it;
   - the loader refuses, as a file outside the encoding (below): an `io`
-    file without `scan_period`; one whose `scan_period` is not such a
-    duration or is outside 10 ms to 1 h; and the file of any other
-    process that has the key. `scada-io` then runs no channel and
-    reports `config_state` 2 (driver interface contract 10), and
-    `scada-conf` reports the apply `failed` (13.6). The process does not
-    exit;
+    file without `scan_period`; one whose `scan_period` is not in that
+    form or is outside 10 ms to 1 h; and the file of any other process
+    that has the key. What a refusal does depends on when it comes, as for
+    every refused file (driver interface contract 10, 12), and the process
+    never exits for it:
+    - **at a start**, `scada-io` runs no channel, requests no line, and
+      reports `config_state` 2; `scada-conf` reports the apply `failed`
+      (13.6);
+    - **at a reload**, the refusal comes at the load, before anything of
+      the running configuration is touched. The running configuration
+      stays in force: its scan goes on at its period, its lines stay
+      requested and driven, and nothing is released. `scada-io` reports
+      `config_state` 2 for the refused version and logs the refusal at
+      ERROR (driver interface contract 12, conformance test 31);
   - a change of the shortest period alone keeps `config_hash` (12.1), so
     it reaches `scada-io` as a reload. `scada-io` carries it by the detach
     and reattach (driver interface contract 12).
@@ -3837,10 +3850,14 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     - `3600000ms` for one task of `1h`.
 
     Each is pinned in the corpus. The expanded file of every other
-    process has no `scan_period`. The loader refuses each of these, and
-    no other check reaches them:
+    process has no `scan_period`. The loader accepts `10ms` and the upper
+    end of the range, `3600000ms`. It refuses each of these, and no other
+    check reaches them:
     - an `io` file without the key;
-    - `scan_period` of `9ms`, `3600001ms`, `1.5s` and `0ms`;
+    - out of range: `9ms`, `3600001ms` and `18446744073709551616ms`
+      (2^64, one more than 64 bits hold);
+    - outside the canonical form: `0ms`, `010ms`, `+10ms`, `-10ms`,
+      `1s` and `1.5s`;
     - a protocol driver's file with the key.
 
 **Fuzz targets** (`CLAUDE.md`: every parser of outside input): the YAML
@@ -4057,7 +4074,7 @@ the reference finds it.
 | 0.25 | 2026-12-19 | A generated tag `sys.proc.tagd.foreign_layout_processes` (12.5), UINT64, owned by `tagd`: the processes left attached to a generation of another layout version, counted as (generation, process) pairs (tag database 2.9, 11.3). Approved by the product owner on 2026-12-19 ([#234](https://github.com/Malekkz/MBox/issues/234), D-304). **Migration:** no file changes: the tag is generated. Every tag set gains this one tag, so every `config_hash` changes. As with 0.21 (D-271), the first start after the upgrade validates the active tree in `scada-conf --observe` (the unit `scada-conf-observe.service`, `TimeoutStartSec=1060s`), finds the new tag and commits the tree again (origin `generated`); no manual commit is needed. That commit causes one generation change at that first start, after `scada-tagd` started on the tag set without the tag; drivers keep their unaltered connections across it (D-226). That first start takes longer, by the validation: 9 s for a tree at the 65,536-point limit and about 90 s for the largest tree accepted, outside reference 15.2's 60 s target, as the product owner ruled for 0.21 (D-271). A rollback to a build before 0.25 commits the tree again without the tag, the same way; `scada-tagd` of this build accepts a tag set without it and writes nothing then. `meta.json` stays format 1. |
 | 0.26 | 2026-12-19 | 0.25 is held by #234. The `io` protocol (Annex B), for `scada-io` (#107; D-305, D-307, D-308): B.1 names the level of an output line that no process drives, per binding (`gpio`: the controller's and the board's for a released line, which the kernel releases at a process's death and on which it promises no level; `iio`: no outputs in phase 2; `simulator`: the level last written or set by the test). B.2: an input cannot read back an output's own line (CF-662), so read-back uses a separate feedback line; a point requested as an output that no output targets is refused, **CF-663**, since it would have no safe state, `on_shutdown` or `on_control_loss`. B.3: the `profile` keys of each type in full, their ranges, the line kinds each takes, and **CF-665** for a profile B.3 does not allow. B.1 and B.5: a channel with `backend: simulator` gives **CW-664** at validation, and `scada-io` logs a WARNING at every start (driver interface contract 0.29, 11.3). All three codes are given by the `io` `configure` at stage 7 (D-123). **Migration:** trees with `io` channels have been accepted at validation since PR 185 (slice 7e-1 of #100), so a stored version, the active one included, may hold a line CF-663 refuses or a profile CF-665 refuses. No released build has run `scada-io` yet, so in practice such a stored tree has never driven a line. Both are codes of the `io` `configure` at stage 7, which the check after an upgrade does not run (D-271 validates stages 1 to 6 again, through `validate_only_in_child` with no stage 7), so `--observe` accepts such a version (D-308). It is found instead: by `scada-io`, whose load of that file is a refusal (driver interface contract 10: `config_state` 2, no channel run, every line released, and `scada-conf` reports the apply `failed`, 13.6); by the stop step, whose compile of the same file gives `io-safe-not-loaded`; and by the next commit, whose stage 7 refuses the tree. That includes `--observe`'s own automatic commit: when an upgrade also changes the generated tags (D-271; for example configuration schemas 0.25), that commit runs stage 7 and is refused, `--observe` exits 4 with its own ERROR, and the active version stays as it is. **Action:** give each such line an output or make it an input, correct each such profile, and commit the corrected tree with `scadactl config commit` before installing a `scada-io`. A tree with a simulator channel stays valid and now carries CW-664. No other protocol, key default or `config_hash` changes. |
 | 0.26.1 (erratum) | 2026-12-19 | B.1 and test 20 already required a chip named by number (`gpiochipN`) to be refused, but B.5 gave no code for it. B.5 now has **CF-666**, `channel {name}: chip {chip}: name the chip by its label, not by number or path`, given by the `io` `configure` at stage 7, as CF-663 and CF-665 are (D-123; #107, D-308). Only the code is added; the rule is unchanged. Two more errata in B.3 (the review of PR 473): the mapping onto `[min, max]` is now written as `r(x)`, with a second form for ends of opposite signs, since `min + (max - min) * x` is not finite for ends such as -1.7e308 and 1.7e308; and `sine` is no longer said to give the same bits on every platform, since `sin` is the C library's. B.1's "not by its label" covers a `/dev/` path as well as a number, and CF-666 refuses both. **Migration:** as for CF-663 in 0.26: a stored tree whose `gpio` channel names its chip by number or path is accepted by the check after an upgrade (stages 1 to 6), and is refused by `scada-io`'s load, by the stop step's compile and by the next commit. No released build has run `scada-io`. **Action:** name each such chip by its label, as the kernel reports it, and commit the tree before installing a `scada-io`. No other key, default or `config_hash` changes. |
-| 0.27 | 2026-12-21 | Ruled by the product owner on 2026-12-21 (#107, option A; D-317; https://github.com/Malekkz/MBox/issues/107#issuecomment-7904933459). `scada-io`'s scan period is computed at validation, not fixed. 9.1 and 13.3: `io`'s `process_settings` gain `scan_period`, written in the canonical text `<n>ms`, 10 ms to 1 h, and in no other process's file. Its value is the shortest period of the tree's tasks. The three default tasks count when there is no `tasks.yaml`. A task with no program counts, and several tasks with the shortest period give that period. With no task at all, it is 10 ms. The loader refuses an `io` file without the key or with a value outside 10 ms to 1 h, and any other process's file with the key: `config_state` 2, the apply `failed`, no exit. A change of the shortest period alone keeps `config_hash` and reaches `scada-io` as a reload, carried by the detach and reattach. Test 24. **Migration:** the expanded format stays 1. A stored version's `io` file has no `scan_period`, so `scada-io`'s load refuses it, and the check after an upgrade (stages 1 to 6, D-271) does not find this. No released build has run `scada-io`. The files of protocol drivers do not change, and neither does any key, default, tag or `config_hash`. **Action:** commit the tree again with `scadactl config commit` before installing a `scada-io`. The new version's `io` file then carries `scan_period`. |
+| 0.27 | 2026-12-21 | Ruled by the product owner on 2026-12-21 (#107, option A; D-317; https://github.com/Malekkz/MBox/issues/107#issuecomment-7904933459). `scada-io`'s scan period is computed at validation, not fixed. 9.1 and 13.3: `io`'s `process_settings` gain `scan_period`, written in the canonical text `<n>ms`, 10 ms to 1 h, and in no other process's file. Its value is the shortest period of the tree's tasks. The three default tasks count when there is no `tasks.yaml`. A task with no program counts, and several tasks with the shortest period give that period. With no task at all, it is 10 ms. The loader accepts only the form `[1-9][0-9]*ms` and refuses a value that overflows, never wrapping it. It refuses an `io` file without the key or with a value outside 10 ms to 1 h, and any other process's file with the key. At a start, no channel runs: `config_state` 2, the apply `failed`, no exit. At a reload, the running configuration stays in force, with its scan and lines. A change of the shortest period alone keeps `config_hash` and reaches `scada-io` as a reload, carried by the detach and reattach. Test 24. **Migration:** the expanded format stays 1. A stored version's `io` file has no `scan_period`, so `scada-io`'s load refuses it, and the check after an upgrade (stages 1 to 6, D-271) does not find this. No released build has run `scada-io`. The files of protocol drivers do not change, and neither does any key, default, tag or `config_hash`. Any later commit writes the key, the automatic commit that `--observe` makes for a change of the generated tags included (D-271). A protocol driver's file that carries the key is refused, so a downgrade that mixes builds is caught at the load and never runs a file the build does not know. **Action:** commit the tree again with `scadactl config commit` before installing a `scada-io`. The new version's `io` file then carries `scan_period`. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

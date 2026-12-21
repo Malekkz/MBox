@@ -9096,6 +9096,7 @@ Context: driver interface 13.1 runs `scada-io`'s scan thread "at the fastest con
 
 Decision (the contract text is configuration schemas 9.1 and 13.3 and driver interface 12 and 13.1):
 - **The field.** `process_settings.scan_period` in `io`'s expanded file, and in no other process's file. It is a duration in whole milliseconds, 10 ms to 1 h, the range of `tasks.<name>.period`. Being computed, it is written in the canonical text `<n>ms`. The loader gives it in nanoseconds, as it gives the other durations of `process_settings`.
+- **The parse rule** (the lead, the committee's review of PR 488). The loader accepts only `[1-9][0-9]*ms`: no sign, no leading zero, no white space, no other unit. Digits that do not fit 64 bits, or nanoseconds that do not fit `int64_t`, are out of range and refused, never wrapped. One form keeps the writer and the loader in step, and a value that wraps could fall back inside the range.
 - **The fastest control task.** The value is the shortest `period` over every task of the tree:
   - without `control/tasks.yaml`, the three default tasks count (`fast` 10 ms, so 10 ms);
   - a task with no program counts, and so does an `rt_required` task;
@@ -9108,14 +9109,20 @@ Decision (the contract text is configuration schemas 9.1 and 13.3 and driver int
   - an `io` file with a `scan_period` that is not a whole-millisecond duration from 10 ms to 1 h;
   - any other process's file that has the key.
 
-  `scada-io` then runs no channel, every line stays released, and it reports `config_state` 2 (driver interface 10). `scada-conf` reports the apply `failed` (configuration schemas 13.6). The process does not exit and raises no alarm of its own: a refused file is reported through `config_state`, as every refused file of every driver is. Slice 107-d1 tests exactly this.
+  What follows depends on when the refusal comes. The process never exits for it, and raises no alarm of its own: a refused file is reported through `config_state`, as every refused file of every driver is.
+  - **At a start**, `scada-io` runs no channel and requests no line, and reports `config_state` 2 (driver interface 10). `scada-conf` reports the apply `failed` (configuration schemas 13.6).
+  - **At a reload**, the refusal comes at the load on the loader thread, before the swap and before any detach. The running configuration stays in force (driver interface 12, conformance test 31): the scan goes on at its period, and the lines stay requested and driven. A new file without `scan_period` never stops the scan or releases a line. `scada-io` reports `config_state` 2 for the refused version and logs the refusal at ERROR.
+
+  Slice 107-d1 tests both cases.
 - **Reload.** The period is not in the tag set, so a change of the shortest period alone keeps `config_hash` and reaches `scada-io` as a reload. A live reload does not carry it, because the scan thread's period and its watchdog are fixed for the life of a run. `scada-io` detaches and reattaches (driver interface 12, D-222), and every channel starts again at the new period.
-- **Format.** The expanded format stays 1. A stored version's `io` file has no `scan_period`, and `scada-io`'s load refuses it. No released build has run `scada-io`, so the action is to commit again before installing one, as configuration schemas 0.26 asked for CF-663.
+- **Format.** The expanded format stays 1. A stored version's `io` file has no `scan_period`, and `scada-io`'s load refuses it. No released build has run `scada-io`, so the action is to commit again before installing one, as configuration schemas 0.26 asked for CF-663. Any later commit writes the key, including the automatic commit that `--observe` makes when the generated tags change (D-271). A protocol driver's file carrying the key is refused, so a downgrade that mixes builds fails at the load instead of running a file the older build does not know.
 
 Reason: the owner chose option A. Putting the value in `process_settings` keeps 13.3's rule that a process loads only its own expanded file, and `io_priority` already sits there for `io` alone. Refusing the file is the contract's existing path for a file outside its form, so it needs no new exit code, alarm or record.
 
 Consequences:
 - At the top of the range, one task of 1 h gives a 1 h scan. The scan thread's watchdog of driver interface 13.1, 3 periods plus 1 s, is then 3 h plus 1 s. Inputs and fail-safe writes are also handled once an hour. This follows the ruling as written. A narrower range for `scan_period` than for a task's period would need the owner's ruling.
+- **`DriverSettings`' bound.** `MAX_SCAN_PERIOD_NS` is 1 s today (`libscada-driver`, `driver.h`), and `DriverSettings` refuses a period above it. 107-d1 sets it to the upper end of `scan_period`'s range as finally ruled, so that every value the loader accepts is one `DriverSettings` accepts. The loader's range and `DriverSettings`' check use the same constants. With the owner's option (A) or (B), the bound is 100 ms or 1 s, at or below today's; with (C), it becomes 1 h. `DriverSettings` keeps its lower bound of any period above 0, for tests; the loader's 10 ms applies to files.
+- **`scada-io-counted` keeps 1 ms.** Its period is `TestHooks::scan_period_ns`, compiled into that test executable only and never installed (D-305, D-312). In 107-d1 the hook replaces the file's `scan_period` at every start of a run, after the load, so conformance test 3 still runs 10,000 cycles in about 10 s. The hook is not checked against the loader's range, since no file carries it. The product's `main` passes no hook.
 - Slice 107-d1 (code, after #487):
   - `scada-conf` computes and writes the value; `ExpandedConfig` writes and loads it, and its loader refuses as above;
   - `scada-io` takes the period from the file in place of the compiled-in 10 ms (D-312), and detaches and reattaches on a change;
