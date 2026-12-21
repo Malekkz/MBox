@@ -12,6 +12,7 @@
 #include "scada/common/clock.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
+#include "scada/common/panic.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/confstore/layout.h"
@@ -88,6 +89,7 @@ using detail::ChannelSignal;
 using detail::ChannelThread;
 using detail::DeviceSignal;
 using detail::PointHandles;
+using detail::ProtocolThread;
 using detail::SystemSlot;
 using detail::SystemTagHandles;
 
@@ -903,6 +905,12 @@ private:
     // The writer of `owner`; for none, a new thread of a channel without a
     // tag. Null if there is none, or it cannot start. Allocates.
     [[nodiscard]] ChannelThread* writer_of(std::optional<std::uint16_t> owner);
+    // `thread` as a protocol driver's thread, for the calls only it has
+    // (channel_thread.h). Every path that reaches here serves a protocol
+    // driver; a runner whose threads have none never takes them, so a null
+    // is a broken invariant and the process ends (coding standard 7).
+    [[nodiscard]] ProtocolThread& protocol_of(
+        ChannelThread& thread) const noexcept;
     // "channel c", or the owner of a writer not given a channel, for a log.
     [[nodiscard]] std::string name_of(const ChannelThread& worker) const;
     // Every owner of this process is the owner of one channel.
@@ -1399,6 +1407,15 @@ ChannelThread* Driver::Impl::writer_of(std::optional<std::uint16_t> owner) {
     return writers_.back().get();
 }
 
+ProtocolThread& Driver::Impl::protocol_of(
+    ChannelThread& thread) const noexcept {
+    ProtocolThread* const found = runner_->protocol(thread);
+    if (found == nullptr) {
+        panic("a protocol-only call on a thread without a protocol");
+    }
+    return *found;
+}
+
 std::string Driver::Impl::name_of(const ChannelThread& worker) const {
     if (worker.assigned()) {
         return "channel " + worker.channel().name;
@@ -1507,10 +1524,11 @@ Status Driver::Impl::assign_channels() noexcept {
         }
         stop_budget_ns_ =
             std::max(stop_budget_ns_, stop_budget_ns(channel, *protocol_));
-        worker->assign(channel, *protocol_, std::move(transport),
-                       caps_of(channel, *protocol_),
-                       stall_limit_ns(channel, *protocol_), kept);
-        worker->set_config_epoch(config_epoch_);
+        ProtocolThread& thread = protocol_of(*worker);
+        thread.assign(channel, *protocol_, std::move(transport),
+                      caps_of(channel, *protocol_),
+                      stall_limit_ns(channel, *protocol_), kept);
+        thread.set_config_epoch(config_epoch_);
         // The process's records per period shared out over its channels,
         // disabled ones too (DI 11.3, D-314). A live reload keeps the
         // channels one for one (reload.cpp refuses a channel added or removed),
@@ -1518,10 +1536,10 @@ Status Driver::Impl::assign_channels() noexcept {
         // the next start.
         worker->set_record_budget(
             detail::channel_record_budget(config_->channels.size()));
-        worker->set_ignore_offers(settings_.reload_ignore_offers);
-        worker->set_offer_with_strings_pending(
+        thread.set_ignore_offers(settings_.reload_ignore_offers);
+        thread.set_offer_with_strings_pending(
             settings_.offer_with_strings_pending);
-        worker->set_offer_gate(settings_.offer_gate);
+        thread.set_offer_gate(settings_.offer_gate);
         workers_.push_back(worker);
     }
     Status every = every_owner_claimed(claimed);
@@ -1543,7 +1561,7 @@ Status Driver::Impl::assign_channels() noexcept {
         return linked;
     }
     for (ChannelThread* worker : workers_) {
-        const Status prepared = worker->prepare();
+        const Status prepared = protocol_of(*worker).prepare();
         if (!prepared.ok()) {
             return fail_start(prepared, "channel " + worker->channel().name +
                                             ": " +
@@ -1830,7 +1848,7 @@ Status Driver::Impl::begin_workers() noexcept {
         if (!resolved.ok()) {
             return resolved;
         }
-        worker.begin(std::move(handles), std::move(system));
+        protocol_of(worker).begin(std::move(handles), std::move(system));
     }
     return {};
 }
@@ -1924,7 +1942,7 @@ Status Driver::Impl::make_links() noexcept {
                                   "channel " + workers_[index]->channel().name +
                                       ": " + std::string(opened.message()));
             }
-            workers_[index]->set_link(links_[index].get());
+            protocol_of(*workers_[index]).set_link(links_[index].get());
         }
     } catch (const std::bad_alloc&) {
         return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
@@ -2343,7 +2361,7 @@ std::optional<RunEnd> Driver::Impl::change_generation(
     // step 1), so an order answered during the drain, before the workers
     // are asked to stop, does not leave its connection kept (#379).
     for (ChannelThread* worker : workers_) {
-        worker->keep_connection_at_stop();
+        protocol_of(*worker).keep_connection_at_stop();
     }
     // Steps 1 to 5: no new request is dispatched, what is queued or taken
     // and not started is answered ABORTED, selections end; step 6: the
@@ -2523,7 +2541,7 @@ Status Driver::Impl::make_log_queues() noexcept {
                 // (#324, D-260).
                 own->hand_over();
             }
-            worker->set_log(own);
+            protocol_of(*worker).set_log(own);
         }
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
@@ -3357,9 +3375,10 @@ Status Driver::Impl::build_handover(std::size_t channel) {
         return resolved;
     }
     handover->system.emplace(ctx_, std::move(system));
-    handover->events.emplace(after, worker->log_queue());
+    ProtocolThread& thread = protocol_of(*worker);
+    handover->events.emplace(after, thread.log_queue());
     if (after.enabled) {
-        Transport* transport = worker->transport();
+        Transport* transport = thread.transport();
         if (plan->reconnect) {
             handover->transport = transport_of(after);
             if (handover->transport == nullptr) {
@@ -3368,7 +3387,7 @@ Status Driver::Impl::build_handover(std::size_t channel) {
             }
             transport = handover->transport.get();
         }
-        TagSink* sink = worker->sink();
+        TagSink* sink = thread.sink();
         if (transport == nullptr || sink == nullptr) {
             return {StatusCode::FAILED_PRECONDITION,
                     "no running transport or tag writer"};
@@ -3460,7 +3479,7 @@ void Driver::Impl::offer_workers(std::int64_t now) noexcept {
                           reload.handovers[channel]->stall_limit_ns});
         // The offer cannot be refused: a reload is offered only once the
         // one before was taken back (`finish_reload`).
-        (void)worker->offer(reload.handovers[channel]);
+        (void)protocol_of(*worker).offer(reload.handovers[channel]);
     }
     reload.step = LiveReload::Step::HANDING;
     reload.deadline_ns = add(now, limit);
@@ -3506,7 +3525,7 @@ std::optional<RunEnd> Driver::Impl::reload_handing(std::int64_t now) noexcept {
     LiveReload& reload = *reload_;
     ChannelThread* late = nullptr;
     for (ChannelThread* worker : reload.workers) {
-        if (worker->acknowledged_epoch() != reload.epoch) {
+        if (protocol_of(*worker).acknowledged_epoch() != reload.epoch) {
             late = worker;
         }
     }
@@ -3584,7 +3603,7 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
         // A reconnect's old transport comes back closed: its worker closed
         // it before its new engine's first step (D-218).
         const std::unique_ptr<detail::EngineHandover> retired =
-            worker->take_retired();
+            protocol_of(*worker).take_retired();
     }
     std::unique_ptr<detail::CommandReload> retired_command;
     if (command_) {
@@ -4246,7 +4265,8 @@ void Driver::Impl::wait_in(StorePhase phase) noexcept {
 void Driver::Impl::collect_kept() noexcept {
     for (ChannelThread* worker : workers_) {
         KeptState counts;
-        std::unique_ptr<Transport> transport = worker->take_kept(counts);
+        std::unique_ptr<Transport> transport =
+            protocol_of(*worker).take_kept(counts);
         if (transport == nullptr) {
             continue;
         }
