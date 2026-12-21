@@ -5,7 +5,10 @@
 // writer thread did that on its first record, at the same moment as the
 // process's own start-up allocations. Prints
 // "utc-probe: <time> in use +<bytes>", or "utc-probe: unavailable" without
-// mallinfo2 (glibc before 2.33), which fails the test. Test code.
+// mallinfo2 (glibc before 2.33), which fails the test. Meaningful only
+// without a sanitizer: asan and tsan replace malloc, and mallinfo2 does
+// not see their allocations, so it reads +0 under them whatever is
+// allocated. Test code.
 
 #include "log_internal.h"
 

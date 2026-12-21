@@ -22,7 +22,9 @@ target_include_directories(scada-common-unit-test
 
 # The first UTC time a fresh process formats, and what it leaves allocated
 # (D-315). mallinfo2 is in glibc from 2.33; without it the probe says so
-# and the test fails, as the driver's heap probe does (D-261).
+# and the test fails, as the driver's heap probe does (D-261). Under the
+# sanitizers, which replace malloc, mallinfo2 reads +0 whatever is
+# allocated: only builds without a sanitizer check it.
 include(CheckSymbolExists)
 check_symbol_exists(mallinfo2 "malloc.h" SCADA_HAVE_MALLINFO2)
 add_executable(scada-common-utc-probe utc_probe_main.cpp)

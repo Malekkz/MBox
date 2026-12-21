@@ -140,8 +140,12 @@ TEST(UtcTime, RandomInstantsAgreeWithTheCLibrary) {
 // The first UTC time a fresh process formats leaves nothing allocated:
 // no time-zone strings, no FILE for /etc/localtime (D-315). With gmtime_r
 // the C library keeps the zone's strings from then on, so the heap in use
-// grows at that first call, on whichever thread makes it.
-TEST(UtcTime, TheFirstFormatInAProcessAllocatesNothing) {
+// grows at that first call, on whichever thread makes it. The probe
+// compares the bytes held before and after. Under asan-ubsan and tsan
+// this proves nothing: the sanitizers replace malloc, and mallinfo2 sees
+// only the C library's own heap, so it reads +0 either way. Builds without
+// a sanitizer (dev, release, ARM64) are the ones that check it.
+TEST(UtcTime, TheFirstFormatInAProcessLeavesNothingAllocated) {
     constexpr std::chrono::seconds WAIT{30};
     const std::array<std::string, 1> command = {SCADA_UTC_PROBE_COMMAND};
     std::optional<scada::test::ChildProcess> probe =
