@@ -2,10 +2,11 @@
 
 #include "scada/common/stack_prefault.h"
 
+#include "scada/common/large_allocator.h"
+
 #include <gtest/gtest.h>
 
 #include <pthread.h>
-#include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -52,10 +53,9 @@ void* prefault_twice(void* context) noexcept {
 // pages touched again fault no more: a cycle that stays within them takes
 // no stack fault.
 TEST(StackPrefault, ThePrefaultedPagesFaultNoMore) {
-    void* const stack = ::mmap(nullptr, STACK_BYTES, PROT_READ | PROT_WRITE,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
-    // NOLINTNEXTLINE(scada-banned,cppcoreguidelines-pro-type-cstyle-cast,cppcoreguidelines-pro-type-reinterpret-cast,performance-no-int-to-ptr): MAP_FAILED is a macro of the operating system that casts -1
-    ASSERT_NE(stack, MAP_FAILED);
+    // The checked helper of D-240: a private anonymous mapping, whole
+    // pages, never touched before; it throws rather than return MAP_FAILED.
+    void* const stack = large_detail::map_block(STACK_BYTES);
     pthread_attr_t attributes{};
     ASSERT_EQ(::pthread_attr_init(&attributes), 0);
     ASSERT_EQ(::pthread_attr_setstack(&attributes, stack, STACK_BYTES), 0);
@@ -66,7 +66,7 @@ TEST(StackPrefault, ThePrefaultedPagesFaultNoMore) {
     (void)::pthread_attr_destroy(&attributes);
     ASSERT_EQ(started, 0);
     ASSERT_EQ(::pthread_join(thread, nullptr), 0);
-    ASSERT_EQ(::munmap(stack, STACK_BYTES), 0);
+    large_detail::unmap_block(stack, STACK_BYTES);
     const long page = ::sysconf(_SC_PAGESIZE);
     ASSERT_GT(page, 0);
     // At least half the pages asked for (a huge page may serve several).
