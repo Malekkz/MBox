@@ -2,6 +2,7 @@
 
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
+#include "scada/common/stack_prefault.h"
 #include "scada/common/status.h"
 #include "scada/driver/realtime_thread.h"
 
@@ -37,6 +38,9 @@ constexpr std::int64_t NS_PER_S = 1'000'000'000;
 // The scan thread's stack (13.1): 256 KiB, a build setting shared with the
 // protocol workers; the sanitizer builds give it more.
 constexpr std::size_t SCAN_STACK_BYTES = SCADA_DRIVER_WORKER_STACK_BYTES;
+// What `run` prefaults of that stack: three quarters, the rest left for
+// the frames above it and for a sanitizer's larger frames.
+constexpr std::size_t PREFAULT_BYTES = SCAN_STACK_BYTES / 4 * 3;
 
 SCADA_RT std::int64_t now_ns() noexcept {
     timespec now{};
@@ -91,6 +95,9 @@ void ScanWorker::run() noexcept {
     if (period_ns_ <= 0) {
         return;
     }
+    // Outside the cycle: the stack's pages are faulted in, and under the
+    // process's MCL_ONFAULT lock locked, before the first cycle (D-312).
+    prefault_stack(PREFAULT_BYTES);
     // Outside the cycle: the scheduling is asked for once, and a refusal
     // leaves the normal scheduler (13.1's fallback mode).
     if (priority_ > 0) {

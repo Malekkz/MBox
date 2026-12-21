@@ -12,6 +12,7 @@ scada_add_test(scada-common-unit-test KIND unit
     realtime_test.cpp
     result_test.cpp
     sha256_test.cpp
+    stack_prefault_test.cpp
     status_test.cpp
     utc_time_test.cpp
   # scada::test-support for its check of a Unix socket path (#435).

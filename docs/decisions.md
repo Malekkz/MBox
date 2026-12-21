@@ -8907,6 +8907,10 @@ Tests: the layout check's absence assertion (107-b onward), widened in 107-b1 (t
 - a channel on that backend that has outputs is logged at ERROR at every start, and fails the apply as `config_state` 2 if DI 10 allows that without a contract change;
 - or 107-e2 waits for 107-g.
 
+**A hard precondition of 107-e2: io's check mode** (the lead's ruling, 2026-12-21). `scada-conf` runs stage 7 for `io` as `scada-io --check`. An installed `scada-io` without a check mode would have stage 7 accept `io` trees unchecked on a real unit. So the check mode, `run_check` with a Hal, lands no later than 107-e2, preferably in 107-d. Until then `scada-io --check` is refused with its reason (107-c1b2). With no `scada-io` installed, stage 7 answers NOT_INSTALLED for `io`, as it does for any driver that is not installed, and the install gate keeps it so.
+
+**The product's scan period** stays DI 13.1's default, 10 ms. No runtime option of `scada-io` sets it (D-312). The test executable `scada-io-counted` (conformance test 3) compiles in a shorter period of its own; it is never installed.
+
 **Notes for 107-g** (the systems review of PR 473; they go into that slice's decision): a second request of a line already requested (EBUSY) is a channel open failure with its record; a label that names more than one chip or line is handled as already planned; a chip or line name longer than the kernel's 31-byte field is a channel open failure with its record, not a validation refusal (a length limit at validation would be a new refusal beyond the contract; it is on #136's list for the next minor version).
 
 **Notes for 107-e1** (the reviews of PR 479): a process test that the simulator state's lock is released when its holder dies, so that a second open then succeeds; and `scada-io` never forks without exec, since a child would share the open file description and so hold the lock after `scada-io` is gone.
@@ -9025,6 +9029,51 @@ Decision:
 Consequences: `libscada-io` can hold the simulator state with the same helpers and the same rules as the tag database; a third user would need another change to section 9.
 
 Tests: `libscada-tag`'s suites unchanged, under the address, undefined-behaviour and thread sanitizers; the layout check's rejected cases (a unit, a drop-in, an environment file, a file under `etc/`); the include rule's self-tests in `scada-check-test`.
+
+## D-312: `scada-io` locks its memory on fault and prefaults the scan stack (#107)
+
+Date: 2026-12-21
+Phase / issue: 2, #107 slice 107-c1b2; follows D-305 (the structure and the install gate) and D-252 (the scan thread's SCHED_FIFO)
+Status: accepted (the lead's plan for #107, C++ item 5 and systems item 3; the lead's ruling on the scan period, 2026-12-21). Review by a person: yes, for restart behaviour and memory locking (the lead, 2026-12-21).
+
+Context: DI 2.4 has a driver process lock its memory only when it has a real-time thread, and in phase 2 only `scada-io` does (2.5). Reference 4.3 runs real-time tasks "with locked memory, pre-faulted stacks, and no heap allocation inside the cycle" when the tier is available, and otherwise under the normal scheduler at the same period, a fallback that "never prevents start-up". Nothing in the tree locked memory or prefaulted a stack before #107.
+
+Decision:
+- **The lock.** `scada::io::run_process` calls `driver::lock_process_memory()` once, after the logger and before the I/O HAL and the Driver, so before any of the Driver's threads: `mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)`. With MCL_ONFAULT a page is locked when first touched. That bounds the physical memory, which is what is touched. It does not bound the RLIMIT_MEMLOCK charge, which is every locked mapping's full size: the kernel charges each mapping to VmLck whole, touched or not (the systems review of PR 487 measured an untouched 64 MiB mapping, and a 64 MiB PROT_NONE reservation, each adding about 64 MiB to VmLck). The outcome is logged once: INFO `io-memory-locked`, or WARNING `io-memory-lock-refused` with `ERRNO` (`ENOMEM` over RLIMIT_MEMLOCK, `EPERM`, `EINVAL`, or `other`).
+- **A refusal** is the fallback mode of DI 2.5 and 13.1: the process starts and scans as usual, at the same period, and the WARNING is the only signal. The standing alarm and the status tag "real-time tier unavailable" of reference 4.3 belong to `scada-control` and come with it in phase 6 (the lead's ruling, 2026-12-21).
+- **The prefault.** Under MCL_ONFAULT a stack page the cycle reaches for the first time would fault, and be locked, inside the cycle. `ScanWorker::run` therefore calls `scada::prefault_stack` (libscada-common, `stack_prefault.h`) before its first cycle, beside its SCHED_FIFO request, for three quarters of the scan thread's stack (`SCADA_DRIVER_WORKER_STACK_BYTES`: 192 KiB of 256 KiB, 6 MiB of 8 MiB under a sanitizer). The quarter left covers the frames above it and a sanitizer's larger frames. `prefault_stack` writes every byte of 4 KiB frames that it calls below each other, in portable C++, with no system call of its own. Each byte is a volatile store of its own, and the inner call goes through a volatile function pointer: with a value-initialised volatile array alone, GCC at -O2 dropped the initialisation and folded three levels into one frame, and the release build's tests failed (CI on PR 487: 86 faults of the 128 expected). It is never called from `SCADA_RT` code. The helper threads' stacks get the same call when they come (107-d).
+- **The scan thread's name** is `io.scan` (`pthread_setname_np`, within the kernel's 15 characters, checked at compile time), so that tools and conformance test 29 find it. A name that cannot be set is logged once, WARNING `io-scan-unnamed` with `ERRNO`, and stops nothing.
+- **`run_process` lets no exception out** (the C++ review of PR 487). It is `noexcept`: a `std::bad_alloc` or `std::length_error` before the run (the Driver's construction, the strings) ends it with EXIT_ERROR, 1. The Driver is declared before the HAL, so that unwinding destroys them in D-305's order, the HAL first.
+- **The command line refuses a repeated option** (`--store is given twice`), so that a unit and its drop-in cannot disagree unseen; before, the last one won.
+- **The scan period** has no option: DI 13.1's default of 10 ms (`DriverSettings::scan_period_ns`). Where a site would set it is a configuration question with the owner; if one is needed it will be a CS key, not a command-line option (the lead's ruling, 2026-12-21).
+- **`scada-io`'s command line** is the unit's: `--store`, and for tests `--base-dir`, `--retain-dir` and `--tagd-uid`. There is no `--heartbeat-ms`. `--check` is refused with its reason until the check mode exists; it is a hard precondition of 107-e2 (D-305).
+- **No install rule** (D-305's install gate): `services/scada-io` builds the executable with `add_executable`, not `scada_add_executable`, which installs. `install-layout` already refuses any `scada-io` program, unit or drop-in.
+
+Reason: MCL_ONFAULT with a prefault locks what the scan needs before its first cycle without locking whole reservations, and needs no per-mapping calls. A refusal must not stop local I/O (reference 4.3).
+
+Consequences:
+- Tests:
+  - `ScanWorkerTest.TheScanStackIsPrefaultedBeforeTheFirstCycle` reads, from the scan thread's first cycle, how much of its stack is resident (`mincore`), and expects at least half.
+  - `StackPrefault.ThePrefaultedPagesFaultNoMore` (`scada-common-unit-test`): on a thread on freshly mapped stack pages, the first prefault of 1 MiB takes at least half its pages' minor faults, and the same prefault again takes none.
+  - `Process.*` in `scada-io-unit-test`: the command line, a period option refused, and `--check` refused with its reason.
+  - `IoProcess.*` in `scada-driver-scan-integration-test`: `scada-io` itself against `scada-tagd` on the simulator. Inputs reach their tags, the scan thread is named `io.scan`, and a stop ends with exit 0; the lock is logged once, and a refusal stops nothing; a HAL read error is BAD with COMM_FAIL until the calls answer again.
+  - **Conformance test 3, the process row:** `IoCountedProcess.TheScanThreadAllocatesNothingIn10000Cycles`. It runs `scada-io-counted`, which is `run_process` with:
+    - a period of 1 ms compiled in, through `TestHooks::scan_period_ns`, which only that executable sets;
+    - the linker's `--wrap` on `malloc`, `calloc`, `realloc`, `aligned_alloc`, `posix_memalign`, `memalign`, `mmap` and `clock_nanosleep`;
+    - every form of `operator new` replaced: plain, array, aligned (which `LargeAllocator` uses) and nothrow.
+
+    A call is counted when it is made on the thread named `io.scan` after SIGUSR1. The test sends SIGUSR1 once the first input reads GOOD, after the scan thread's sinks are built. Each `clock_nanosleep` of that thread is a cycle. The counted cycles include a HAL read error and its recovery, and the stop. Expected: at least 10,000 cycles (about 10 s) and 0 allocations. The scan thread also reads its own minor faults (getrusage, RUSAGE_THREAD) at its first armed sleep and at its 10,000th, two system calls outside the cycles between them, and the test expects 0 (the C++ review of PR 487). Measured on x86-64, three runs: `minflt=0`, `allocations=0`, 10,002 to 10,016 cycles. `scada-io-counted` has no install rule and is not built under a sanitizer.
+- Mutants:
+  - without the prefault, the stack test reads 12 KiB of 256 KiB resident and fails;
+  - one `make_unique` per cycle in `ScanWorker::cycle_loop` makes test 3 read `allocations=10001` and fail.
+- Conformance test 29 at the process level is deferred to slice 107-c1b3, tracked by #107: it needs the shared tracer to follow threads (the lead's ruling: opt-in, with its own self-test). This PR has no process row of test 29.
+- `Process.ARepeatedOptionIsRefusedWithItsReason`, and `ProcessDeathTest.MemoryThatRunsOutIsAFailedStart`: a `before_run` hook that throws `std::bad_alloc` ends `run_process` with EXIT_ERROR, in a child, since `run_process` locks its process's memory. Without the catch, the child is terminated and the test fails.
+- **The memory-lock charge, for 107-e2** (the systems review of PR 487):
+  - a non-root `mlockall` charges every current mapping, so under a small `LimitMEMLOCK` it gets ENOMEM and `scada-io` runs in the fallback mode;
+  - once the lock holds, MCL_FUTURE charges every later mapping in full: thread stacks, the malloc arenas' reservations, and both generations' regions during a generation change. A mapping past the limit fails with EAGAIN;
+  - so `MALLOC_ARENA_MAX=1` stays required in `scada-io`'s unit;
+  - `LimitMEMLOCK` is sized from the measured peak VmLck during a generation change of the largest tree, not from RSS;
+  - 107-e2 adds a root-preset test with RLIMIT_MEMLOCK set, and figures for the scan's lateness under SCHED_FIFO with the lock held, on x86-64 and ARM64, across a generation change.
 
 ## D-314: A budget for a driver's device and channel records, two classes in turn, and one record at the stop (#475 a, DI 0.30)
 
