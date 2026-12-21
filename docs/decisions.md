@@ -9125,7 +9125,7 @@ Decision (the contract text is configuration schemas 9.1 and 13.3 and driver int
 Reason: the owner chose option A. Putting the value in `process_settings` keeps 13.3's rule that a process loads only its own expanded file, and `io_priority` already sits there for `io` alone. Refusing the file is the contract's existing path for a file outside its form, so it needs no new exit code, alarm or record. A live re-time keeps the outputs still across a change that has nothing to do with them.
 
 Consequences:
-- **The fail-safe bound** (the owner's reason for the cap). The scan period also sets the fail-safe reaction to a lost controller (its heartbeat timeout plus one scan), the latency of operator commands, the STALE checks, and the scan's stall watchdog (3 periods plus 1 s, at most 1.3 s). With the cap, a local output goes safe within about 600 ms of the controller's heartbeat stopping, with the default heartbeat timeout of 500 ms, whatever the task periods.
+- **The fail-safe bound** (the owner's reason for the cap). The scan period also sets the fail-safe reaction to a lost controller (its heartbeat timeout plus one scan), the latency of operator commands, the STALE checks, and the scan's stall watchdog (3 periods plus 1 s, at most 1.3 s). With the default heartbeat timeout of 500 ms and `after: 0s`, the local default, a local output goes safe within about 600 ms of the controller's last heartbeat, once the attach grace (`control_attach_grace`, 60 s by default) has passed, whatever the task periods; a configured `after` adds to it.
 - **`DriverSettings`' bound.** `MAX_SCAN_PERIOD_NS` is 1 s (`libscada-driver`, `driver.h`), and `DriverSettings` refuses a period above it. It stays as it is: 1 s is above the contract's range of 10 ms to 100 ms, so every value the loader accepts is one `DriverSettings` accepts, and 107-d1 does not raise it. The loader's own range is 10 ms to 100 ms. `DriverSettings` keeps its lower bound of any period above 0, for tests; the loader's 10 ms applies to files.
 - **`scada-io-counted` keeps 1 ms.** Its period is `TestHooks::scan_period_ns`, compiled into that test executable only and never installed (D-305, D-312). In 107-d1 the hook replaces the file's `scan_period` at every start of a run, after the load, so conformance test 3 still runs 10,000 cycles in about 10 s. The hook is not checked against the loader's range, since no file carries it. The product's `main` passes no hook.
 - **What assumes a fixed scan period in the code today** (on main at 3d8770db), for 107-d1:
@@ -9136,13 +9136,17 @@ Consequences:
   - the slow-call rule counts cycles (`slow_calls`, `scan_engine.h`), which is a matter of granularity only.
 
   The driver's `StallWatch` uses the heartbeat period, not the scan's, and the poll groups' `achieved_period_ns` is not the scan's either: neither changes.
-- Slice 107-d1 (code, after #487):
+- Slice 107-d1 (code, after #487). Two requirements from the review of PR 488 (the lead, 2026-12-21):
+  - **The live swap path comes first.** Since PR 484, every reload of a Driver with a Hal takes the detach and the reattach. Before 107-d1 computes or loads `scan_period`, it builds the live swap path for local channels, so that a reload which changes only the period swaps without a detach. A test shows that a change of the period alone never detaches, never moves a line and writes nothing;
+  - **The watchdog reads the current period.** `ScanThread::stall_limit_ns()` reads a fixed `period_ns_`. The live re-time needs that period read atomically, and the straddling cycle's limit of 3 × max(old, new) + 1 s.
+
+  The rest of the slice:
   - `scada-conf` computes and writes the value; `ExpandedConfig` writes and loads it, and its loader refuses as above;
   - `scada-io` takes the period from the file in place of the compiled-in 10 ms (D-312), and re-times the scan live on a change: the period becomes an atomic of the scan worker and the scan thread, set by the main thread at the swap, and read once per sleep;
   - tests:
     - configuration schemas test 24, and the loader's refusals with a fuzz seed;
     - an `IoProcess` test that runs at a period other than 10 ms, and refuses a file without the key at a start and at a reload (the scan goes on);
-    - a re-time keeps every line's level and writes nothing;
+    - a re-time never detaches, keeps every line's level and writes nothing;
     - a filtered value stays continuous across the change;
     - no false stall on 10 → 100 ms, or on 100 → 10 ms.
 
