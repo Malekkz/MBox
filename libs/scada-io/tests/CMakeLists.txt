@@ -3,6 +3,7 @@ scada_add_test(scada-io-unit-test KIND unit
     corpus_test.cpp
     describe_test.cpp
     hal_test.cpp
+    process_test.cpp
     profile_test.cpp
     sim_command_test.cpp
     sim_hal_test.cpp

@@ -23,15 +23,22 @@
 
 #include <gtest/gtest.h>
 
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -160,6 +167,59 @@ private:
     std::unique_ptr<ScanEngine> engine_;
 };
 
+// The calling thread's stack: its size, and how many of its bytes are in
+// memory (mincore); zero sizes if either cannot be read.
+struct StackResidency {
+    std::size_t size = 0;
+    std::size_t resident = 0;
+};
+
+StackResidency stack_residency() noexcept {
+    StackResidency out;
+    pthread_attr_t attributes{};
+    if (::pthread_getattr_np(::pthread_self(), &attributes) != 0) {
+        return out;
+    }
+    void* base = nullptr;
+    std::size_t size = 0;
+    const bool read = ::pthread_attr_getstack(&attributes, &base, &size) == 0;
+    (void)::pthread_attr_destroy(&attributes);
+    const long page = ::sysconf(_SC_PAGESIZE);
+    if (!read || page <= 0) {
+        return out;
+    }
+    const auto page_bytes = static_cast<std::size_t>(page);
+    std::vector<unsigned char> pages((size + page_bytes - 1) / page_bytes);
+    if (::mincore(base, size, pages.data()) != 0) {
+        return out;
+    }
+    out.size = size;
+    for (const unsigned char flags : pages) {
+        if ((flags & 1U) != 0) {
+            out.resident += page_bytes;
+        }
+    }
+    return out;
+}
+
+// What the cycle hook saw of its thread's stack at the first cycle.
+struct FirstCycle {
+    std::atomic<bool> seen{false};
+    std::atomic<std::size_t> size{0};
+    std::atomic<std::size_t> resident{0};
+};
+
+void record_first_cycle(void* context) noexcept {
+    auto& first = *static_cast<FirstCycle*>(context);
+    if (first.seen.load(std::memory_order_acquire)) {
+        return;
+    }
+    const StackResidency stack = stack_residency();
+    first.size.store(stack.size, std::memory_order_relaxed);
+    first.resident.store(stack.resident, std::memory_order_relaxed);
+    first.seen.store(true, std::memory_order_release);
+}
+
 TEST_F(ScanWorkerTest, ScansEachPeriodUntilStopped) {
     ScanWorker worker(engine(), MILLISECOND_NS, 0);
     ASSERT_TRUE(worker.start().ok());
@@ -245,6 +305,41 @@ TEST_F(ScanWorkerTest, TheRealtimeOutcomeIsLoggedAtStart) {
                                     ? "|APPLIED=true"
                                     : "|APPLIED=false|ERRNO=EPERM";
     EXPECT_NE(line.find(outcome), std::string::npos) << line;
+}
+
+// The scan thread's stack is faulted in before its first cycle (reference
+// 4.3; D-312): under the process's MCL_ONFAULT lock its pages are then
+// locked, and the cycle takes no stack fault. Three quarters are
+// prefaulted; without the prefault only the few pages of the frames in use
+// would be.
+TEST_F(ScanWorkerTest, TheScanStackIsPrefaultedBeforeTheFirstCycle) {
+    ScanWorker worker(engine(), MILLISECOND_NS, 0);
+    FirstCycle first;
+    worker.set_cycle_hook(&record_first_cycle, &first);
+    ASSERT_TRUE(worker.start().ok());
+    ASSERT_TRUE(tags().wait_for_writes(2));
+    worker.request_stop();
+    worker.join();
+    ASSERT_TRUE(first.seen.load());
+    const std::size_t size = first.size.load();
+    ASSERT_GT(size, 0U);
+    EXPECT_GE(first.resident.load(), size / 2)
+        << first.resident.load() << " of " << size << " bytes resident";
+}
+
+TEST(PrefaultStack, FaultsInTheBytesAskedBelowTheCallersFrame) {
+    constexpr std::size_t ASKED = std::size_t{1} << 20U;  // 1 MiB
+    StackResidency before;
+    StackResidency after;
+    std::thread thread([&before, &after] {
+        before = stack_residency();
+        prefault_stack(ASKED);
+        after = stack_residency();
+    });
+    thread.join();
+    ASSERT_GT(after.size, ASKED);
+    EXPECT_LT(before.resident, ASKED / 2);
+    EXPECT_GE(after.resident, ASKED);
 }
 
 TEST(TryRealtime, APriorityOutOfRangeIsRefusedWithoutAsking) {
