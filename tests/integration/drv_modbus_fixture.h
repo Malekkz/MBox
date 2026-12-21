@@ -26,9 +26,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -161,6 +163,37 @@ inline std::optional<scada_write_result> post_and_answer(
 
 class ModbusProcess : public DriverProcess {
 protected:
+    // Every change of the observed owner since the last drain(), up to
+    // now: each change of the ring, not only the last value (test 36).
+    std::vector<scada_change> changes_since_drain() {
+        timespec now{};
+        ::clock_gettime(CLOCK_MONOTONIC, &now);
+        constexpr std::int64_t NS_PER_S = 1'000'000'000;
+        const std::int64_t until = (now.tv_sec * NS_PER_S) + now.tv_nsec;
+        std::vector<scada_change> changes;
+        for (std::optional<scada_change> change =
+                 next_change(std::chrono::milliseconds{1});
+             change.has_value() && change->update_mono_ns <= until;
+             change = next_change(std::chrono::milliseconds{1})) {
+            changes.push_back(*change);
+        }
+        return changes;
+    }
+
+    // Whether any of `changes` stored `name` with a quality other than GOOD
+    // or, when `value` is given, another value.
+    bool left(const std::vector<scada_change>& changes, const std::string& name,
+              std::optional<std::int64_t> value = std::nullopt) {
+        const std::uint32_t tag = handle(name);
+        return std::ranges::any_of(
+            changes, [tag, value](const scada_change& change) {
+                return change.handle == tag &&
+                       (change.quality != SCADA_QUALITY_GOOD ||
+                        (value.has_value() &&
+                         std::bit_cast<std::int64_t>(change.value) != *value));
+            });
+    }
+
     ModbusProcess() {
         process_name = "drv-modbus";
         driver_command = "SCADA_DRV_MODBUS_COMMAND";

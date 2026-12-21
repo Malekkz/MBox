@@ -1250,6 +1250,15 @@ void ChannelEngine::after_bad_frame(const Request& request, End end) noexcept {
         }
         return;
     }
+    if (channel_->transport == TransportKind::RTU_OVER_TCP &&
+        request.side_effect && end != End::BROKEN) {
+        // A lost side-effect read closes the stream to the gateway too
+        // (7.3, D-322): request bytes not yet taken may still reach the
+        // device, whose flags a late read would clear with no one to
+        // receive them. The reconnect discards whatever was in flight.
+        close_own(now, false, CloseReason::SIDE_EFFECT);
+        return;
+    }
     // A serial line, or serial frames over a stream: discard input and keep
     // the quiet time before the next request to any device, and discard
     // again before that request (7.2, 7.3; review P6).

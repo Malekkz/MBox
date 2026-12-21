@@ -1204,6 +1204,15 @@ std::vector<Request> between_polls(const std::string& out, int unit,
     return ::testing::AssertionSuccess();
 }
 
+// Whether `unit` was read on a connection after its first one in `out`.
+bool read_again_on_a_later_connection(const std::string& out, int unit) {
+    const std::vector<Request> requests = requests_to(out, unit);
+    return !requests.empty() &&
+           std::ranges::any_of(requests, [&requests](const Request& request) {
+               return request.client != requests.front().client;
+           });
+}
+
 // In `out`, a read of `unit` covering `address` that was not answered
 // (the next line about the line is another request), and the next read
 // covering it at least one 200 ms poll period later: the lost read was not
@@ -1375,11 +1384,17 @@ TEST_F(ModbusScheduling, AnIdleDeviceGetsAKeepAliveOutsideItsSideEffectRange) {
 }
 
 // Test 14: a read of a `side_effect` range whose answer is lost is never
-// read again on its connection: on TCP the time-out closes the connection
-// at once (7.3), and the next read of the range comes on a new one.
+// read again on its connection. On `tcp` and, since D-322, on
+// `rtu_over_tcp` the time-out closes the connection at once (7.3), and the
+// next read of the range comes on a new one; d4, another unit behind the
+// same gateway, sees the reconnect and keeps its value and RUNNING in every
+// change stored meanwhile (row 36). On `rtu` nothing closes: the range is
+// read at the next poll on the same port.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
 void ModbusConformance::lost_side_effect_read_not_retried() {
     constexpr int UNIT = 3;
+    constexpr int OTHER = 4;
+    constexpr std::int64_t OTHER_VALUE = 9;
     ASSERT_TRUE(run(
         [](std::uint16_t port) {
             return tree(
@@ -1389,17 +1404,21 @@ void ModbusConformance::lost_side_effect_read_not_retried() {
                             "        read: { ranges: [ { kind: "
                             "side_effect, table: holding, first: 1, "
                             "last: 1 } ] }\n",
-                        {point("s", "holding", 1), point("q", "holding", 2)})});
+                        {point("s", "holding", 1), point("q", "holding", 2)}),
+                 device("d4", OTHER, "", {point("v", "holding", 1)})});
         },
         "device gw 3\nset gw 3 holding 1 4 7\nrange gw 3 side_effect holding 1 "
-        "1\n",
-        {"d3.s", "d3.q"}));
+        "1\ndevice gw 4\nset gw 4 holding 1 9\n",
+        {"d3.s", "d3.q", "d4.v"}));
     EXPECT_TRUE(good("d3.q", 7));
+    EXPECT_TRUE(good("d4.v", OTHER_VALUE));
+    EXPECT_TRUE(reaches("sys.dev.d4.state", RUNNING));
+    drain();
     ASSERT_EQ(sim("fault gw 3 silent addresses 1 1 times 1"), "ok");
-    if (channel_type() != "tcp") {
-        // On `rtu_over_tcp` and `rtu` a read time-out closes nothing
-        // (7.2, 7.3): the lost read is never tried again (6.6), and the
-        // range is read at the next poll, on the same connection or port.
+    if (channel_type() == "rtu") {
+        // On a line a read time-out closes nothing (7.2, 7.3): the lost
+        // read is never tried again (6.6), and the range is read at the
+        // next poll on the same port.
         EXPECT_TRUE(sim_says([](std::string_view out) {
             return lost_read_read_at_the_next_poll(std::string(out), UNIT, 1);
         })) << shapes(sim_out(), UNIT);
@@ -1411,9 +1430,19 @@ void ModbusConformance::lost_side_effect_read_not_retried() {
     // The lost read closed the connection; a second one reads again.
     EXPECT_TRUE(counts("sys.drv.c1.connects", 2));
     EXPECT_TRUE(good("d3.q", 7));
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return lost_read_not_tried_again(std::string(out), UNIT, 1, 1);
+    })) << shapes(sim_out(), UNIT);
+    // d4 read again on the new connection, its value and state kept
+    // throughout (row 36).
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return read_again_on_a_later_connection(std::string(out), OTHER);
+    })) << shapes(sim_out(), OTHER);
+    EXPECT_TRUE(good("d4.v", OTHER_VALUE));
+    const std::vector<scada_change> changes = changes_since_drain();
+    EXPECT_FALSE(left(changes, "d4.v", OTHER_VALUE));
+    EXPECT_FALSE(left(changes, "sys.dev.d4.state", RUNNING));
     EXPECT_TRUE(stops());
-    EXPECT_TRUE(lost_read_not_tried_again(sim_out(), UNIT, 1, 1))
-        << shapes(sim_out(), UNIT);
 }
 
 TEST_F(ModbusScheduling, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {
