@@ -11,8 +11,11 @@
 // change that doubles the rate fails most of the time; code at the
 // criterion fails about once in a thousand runs.
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace scada::test {
 
@@ -59,6 +62,54 @@ struct ReadManyTally {
 // returns the code of the first tag that was not read).
 [[nodiscard]] ReadManyTally tally_read_many(int code,
                                             std::span<const int> status);
+
+// True if a run with `busy` SCADA_E_BUSY in `reads` reads fails: only where
+// the build gates (`gates`, busy_rate_gates()), and only above
+// busy_bound(`reads`).
+[[nodiscard]] bool busy_run_fails(std::uint64_t busy, std::uint64_t reads,
+                                  bool gates);
+
+// At most this many failed calls and items, and as many busy items, are
+// named; the counts are exact.
+inline constexpr std::size_t MAX_NAMED = 20;
+
+// The name of the tag library's return code `code`, and the code, as
+// "SCADA_E_BUSY (14)"; "unknown (code)" for a code the library has not.
+[[nodiscard]] std::string code_name(int code);
+
+// The calls of conformance test 27 that fail it and the items of its
+// `read_many` calls (#384, decision D-318). `failed` counts the calls that
+// fail the test and `lines` names the first MAX_NAMED of them and of their
+// items. `reads` counts the items of `read_many` judged, `busy` those that
+// gave SCADA_E_BUSY, and `busy_lines` names the first MAX_NAMED of them.
+struct CallLedger {
+    std::size_t failed = 0;
+    std::vector<std::string> lines;
+    std::uint64_t reads = 0;
+    std::uint64_t busy = 0;
+    std::vector<std::string> busy_lines;
+};
+
+// Records that the call named `what` gave `code` and fails the test.
+void note_failed_call(CallLedger& ledger, const std::string& what, int code);
+
+// Judges one call of scada_tag_read_many, named `what`, that returned `code`
+// with the item codes `status`, whatever `code` is: its items are added to
+// `reads`, its busy items to `busy` and named in `busy_lines`. Returns true
+// if the call fails the test (tally_read_many's `other`); it is then
+// counted in `failed` and named in `lines`, with each item that was not
+// read.
+bool judge_read_many(CallLedger& ledger, const std::string& what, int code,
+                     std::span<const int> status);
+
+// The message of the calls that fail the test: the count and the names. A
+// call of `read_many` may fail with SCADA_OK, when its items disagree.
+[[nodiscard]] std::string failure_text(const CallLedger& ledger);
+
+// The message of a count of SCADA_E_BUSY above `bound`: the count, the
+// reads, the bound and the named busy items.
+[[nodiscard]] std::string busy_text(const CallLedger& ledger,
+                                    std::uint64_t bound);
 
 }  // namespace scada::test
 

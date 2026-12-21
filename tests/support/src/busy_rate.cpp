@@ -3,13 +3,28 @@
 #include "scada/tag/scada_tag.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace scada::test {
+namespace {
+
+// Adds a line for `what` that gave `code` to `lines`, while there is room.
+void note_line(std::vector<std::string>& lines, const std::string& what,
+               int code) {
+    if (lines.size() < MAX_NAMED) {
+        lines.push_back(what + ": " + code_name(code));
+    }
+}
+
+}  // namespace
 
 std::uint64_t poisson_quantile(double mean, double quantile) {
     // Summed in logarithms, so that a mean of thousands does not underflow;
@@ -68,6 +83,75 @@ ReadManyTally tally_read_many(int code, std::span<const int> status) {
         tally.other = true;
     }
     return tally;
+}
+
+bool busy_run_fails(std::uint64_t busy, std::uint64_t reads, bool gates) {
+    return gates && !busy_within_bound(busy, reads);
+}
+
+std::string code_name(int code) {
+    static constexpr std::array<const char*, 15> NAMES{
+        "SCADA_OK",           "SCADA_E_INVALID",   "SCADA_E_LAYOUT",
+        "SCADA_E_NOT_FOUND",  "SCADA_E_NOT_OWNER", "SCADA_E_TYPE",
+        "SCADA_E_FULL",       "SCADA_E_PEER_DOWN", "SCADA_E_GAP",
+        "SCADA_E_TIMEOUT",    "SCADA_E_RETIRING",  "SCADA_E_TAGD_DOWN",
+        "SCADA_E_PERMISSION", "SCADA_E_IO",        "SCADA_E_BUSY"};
+    static_assert(NAMES.size() == SCADA_E_BUSY + 1);
+    const std::string name =
+        code >= 0 && static_cast<std::size_t>(code) < NAMES.size()
+            ? NAMES.at(static_cast<std::size_t>(code))
+            : "unknown";
+    return name + " (" + std::to_string(code) + ")";
+}
+
+void note_failed_call(CallLedger& ledger, const std::string& what, int code) {
+    ++ledger.failed;
+    note_line(ledger.lines, what, code);
+}
+
+bool judge_read_many(CallLedger& ledger, const std::string& what, int code,
+                     std::span<const int> status) {
+    const ReadManyTally tally = tally_read_many(code, status);
+    ledger.reads += status.size();
+    ledger.busy += tally.busy;
+    if (tally.other) {
+        note_failed_call(ledger, what, code);
+    }
+    for (std::size_t item = 0; item < status.size(); ++item) {
+        const int item_code = status[item];
+        if (item_code == SCADA_OK) {
+            continue;
+        }
+        const std::string named = what + " item " + std::to_string(item);
+        if (item_code == SCADA_E_BUSY) {
+            note_line(ledger.busy_lines, named, item_code);
+        }
+        if (tally.other) {
+            note_line(ledger.lines, named, item_code);
+        }
+    }
+    return tally.other;
+}
+
+std::string failure_text(const CallLedger& ledger) {
+    std::string text =
+        std::to_string(ledger.failed) +
+        " calls failed: a code other than SCADA_OK, or one their items "
+        "disagree with";
+    for (const std::string& line : ledger.lines) {
+        text += "\n  " + line;
+    }
+    return text;
+}
+
+std::string busy_text(const CallLedger& ledger, std::uint64_t bound) {
+    std::string text = std::to_string(ledger.busy) + " SCADA_E_BUSY in " +
+                       std::to_string(ledger.reads) + " reads; bound " +
+                       std::to_string(bound);
+    for (const std::string& line : ledger.busy_lines) {
+        text += "\n  " + line;
+    }
+    return text;
 }
 
 }  // namespace scada::test
