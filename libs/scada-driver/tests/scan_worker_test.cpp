@@ -18,6 +18,7 @@
 #include "scada/driver/sample_processing.h"
 #include "scan_engine.h"
 #include "scan_hosts.h"
+#include "scan_runner.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
@@ -27,6 +28,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -250,6 +252,37 @@ TEST(TryRealtime, APriorityOutOfRangeIsRefusedWithoutAsking) {
     EXPECT_FALSE(try_realtime(0).applied);
     EXPECT_EQ(try_realtime(100).error, EINVAL);
     EXPECT_EQ(try_realtime(-1).error, EINVAL);
+}
+
+// The scan thread's stall limit (DI 13.1, 2.6; D-305): 3 periods plus
+// 1 s; a period that is not above 0 leaves the 1 s alone, and a period so
+// long that the sum would overflow saturates instead of wrapping to a
+// limit that is already past.
+TEST(ScanStallLimit, IsThreePeriodsPlusOneSecond) {
+    constexpr std::int64_t SECOND_NS = 1'000 * MILLISECOND_NS;
+    EXPECT_EQ(detail::scan_stall_limit_ns(10 * MILLISECOND_NS),
+              (30 * MILLISECOND_NS) + SECOND_NS);
+    EXPECT_EQ(detail::scan_stall_limit_ns(1), 3 + SECOND_NS);
+    EXPECT_EQ(detail::scan_stall_limit_ns(SECOND_NS), 4 * SECOND_NS);
+}
+
+TEST(ScanStallLimit, APeriodNotAboveZeroIsOneSecond) {
+    constexpr std::int64_t SECOND_NS = 1'000 * MILLISECOND_NS;
+    EXPECT_EQ(detail::scan_stall_limit_ns(0), SECOND_NS);
+    EXPECT_EQ(detail::scan_stall_limit_ns(-1), SECOND_NS);
+    EXPECT_EQ(
+        detail::scan_stall_limit_ns(std::numeric_limits<std::int64_t>::min()),
+        SECOND_NS);
+}
+
+TEST(ScanStallLimit, Saturates) {
+    constexpr std::int64_t MAX = std::numeric_limits<std::int64_t>::max();
+    constexpr std::int64_t SECOND_NS = 1'000 * MILLISECOND_NS;
+    // The largest period whose limit still fits, and the next one.
+    constexpr std::int64_t LARGEST = (MAX - SECOND_NS) / 3;
+    EXPECT_EQ(detail::scan_stall_limit_ns(LARGEST), (3 * LARGEST) + SECOND_NS);
+    EXPECT_EQ(detail::scan_stall_limit_ns(LARGEST + 1), MAX);
+    EXPECT_EQ(detail::scan_stall_limit_ns(MAX), MAX);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

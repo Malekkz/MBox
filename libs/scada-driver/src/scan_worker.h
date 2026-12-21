@@ -44,6 +44,14 @@ public:
         log_ = std::move(queue);
     }
 
+    // Before start() or run(): called on the scan thread after each scan,
+    // with `context`; it must be SCADA_RT (no allocation, no lock, no
+    // system call). None by default. The scan thread of a driver process
+    // publishes its tag sinks' counts from it (107-c1b1, D-305).
+    void set_cycle_hook(void (*hook)(void*) noexcept, void* context) noexcept {
+        hook_ = hook;
+        hook_context_ = context;
+    }
     // Starts the scan thread with a 256 KiB stack (13.1). The calling
     // thread must have blocked the stop signals: the new thread inherits
     // its mask (DI 2.4). INVALID_ARGUMENT for a period of 0 or less, which
@@ -92,6 +100,8 @@ private:
     std::int64_t period_ns_;
     int priority_;
     std::shared_ptr<LogQueue> log_;
+    void (*hook_)(void*) noexcept = nullptr;
+    void* hook_context_ = nullptr;
     pthread_t thread_{};
     bool started_ = false;
     std::atomic<bool> stop_{false};

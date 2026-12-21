@@ -1,0 +1,637 @@
+// A driver of local I/O (#107 slice 107-c1b1, D-305): scada-drv-scan-test
+// runs `Driver(const Hal&, ...)` from a version store on the test HAL with
+// scripted faults, against scada-tagd. Its tags are written by the scan
+// thread (owner `io.scan`), its channels opened and retried by the main
+// thread, and at a stop the channels are closed, then the HAL destroyed,
+// then the tag database detached. Each wait is on a condition with a
+// time-out.
+
+#include "compile_fixture.h"
+#include "driver_fixture.h"
+#include "scada/common/result.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/confstore/layout.h"
+#include "scada/confstore/records.h"
+#include "scada/tag/scada_tag.h"
+#include "scada/tag/tag_set.h"
+#include "scada/tag/tag_set_json.h"
+
+#include <gtest/gtest.h>
+
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGTERM is POSIX's, declared here
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <ios>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::test::driver_it {
+namespace {
+
+namespace fs = std::filesystem;
+
+// NOLINTBEGIN(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers): the test data
+
+constexpr std::string_view ID_A =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+constexpr std::string_view ID_B =
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+constexpr std::uint64_t ID_B_TAG = 0xBBBB'BBBB'BBBB'BBBBU;
+constexpr std::int64_t SOME_TIME_MS = 1'700'000'000'000;
+
+// Channel c1 of the test HAL: input `button` on line 3 and input `other`
+// on line 4, INT64 tags so that the fixture's tag set types them. The
+// back-off (1 s, doubling to 2 s) keeps a failed or absent channel BAD for
+// a second or more, so that a test's reads see it, and still brings the
+// retries of 13.5 within a few seconds.
+constexpr std::string_view INPUTS =
+    "channels:\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c1.yaml\n"
+    "    channel: { name: c1, reconnect: { min: 1s, max: 2s } }\n"
+    "    devices:\n"
+    "      - name: d1\n"
+    "        points:\n"
+    "          - { name: button, value_type: int64, address: { line: 3, "
+    "direction: input } }\n"
+    "          - { name: other, value_type: int64, address: { line: 4, "
+    "direction: input } }\n";
+
+// The same channel with an output line `lamp` on line 5 and the output
+// `lamp_cmd` that targets it, as the test HAL's fixture has it
+// (libs/scada-driver/tests/hal_fixture.h).
+constexpr std::string_view WITH_OUTPUT =
+    "channels:\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c1.yaml\n"
+    "    channel: { name: c1 }\n"
+    "    devices:\n"
+    "      - name: d1\n"
+    "        points:\n"
+    "          - { name: button, value_type: int64, address: { line: 3, "
+    "direction: input } }\n"
+    "          - { name: lamp, access: rw, storage: volatile, address: { "
+    "line: 5, direction: output, at_start: safe } }\n"
+    "outputs:\n"
+    "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+    "target: d1.lamp, no_feedback: true }\n";
+
+// INPUTS with the channel's largest back-off raised from 2 s to 3 s: a
+// change a protocol driver hands over live (DI 3.2), on the same tag set.
+constexpr std::string_view INPUTS_SLOWER_RETRY =
+    "channels:\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c1.yaml\n"
+    "    channel: { name: c1, reconnect: { min: 1s, max: 3s } }\n"
+    "    devices:\n"
+    "      - name: d1\n"
+    "        points:\n"
+    "          - { name: button, value_type: int64, address: { line: 3, "
+    "direction: input } }\n"
+    "          - { name: other, value_type: int64, address: { line: 4, "
+    "direction: input } }\n";
+
+// Channel c1 with `button` and a second local channel c2 with input
+// `knob` on line 6.
+constexpr std::string_view TWO_CHANNELS =
+    "channels:\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c1.yaml\n"
+    "    channel: { name: c1 }\n"
+    "    devices:\n"
+    "      - name: d1\n"
+    "        points:\n"
+    "          - { name: button, value_type: int64, address: { line: 3, "
+    "direction: input } }\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c2.yaml\n"
+    "    channel: { name: c2 }\n"
+    "    devices:\n"
+    "      - name: d2\n"
+    "        points:\n"
+    "          - { name: knob, value_type: int64, address: { line: 6, "
+    "direction: input } }\n";
+
+// The tags of channel c1, all of the scan thread's owner (CS 12.5: every
+// local channel writes `io.scan`), with its system tags; `io` itself is
+// the main thread's, with the `sys.proc.io.*` tags.
+ChannelTags inputs_tags(std::vector<std::string> extra = {}) {
+    ChannelTags channel{
+        .name = "c1", .tags = {"d1.button", "d1.other"}, .owner = "io.scan"};
+    for (std::string& tag : extra) {
+        channel.tags.push_back(std::move(tag));
+    }
+    return channel;
+}
+
+std::string hex(const scada::tag::ConfigHash& hash) {
+    constexpr std::string_view DIGITS = "0123456789abcdef";
+    constexpr unsigned HIGH_SHIFT = 4;
+    constexpr std::uint8_t LOW = 0x0FU;
+    std::string text;
+    for (const std::uint8_t byte : hash) {
+        text += DIGITS[byte >> HIGH_SHIFT];
+        text += DIGITS[byte & LOW];
+    }
+    return text;
+}
+
+// The counts scada-drv-scan-test prints once its HAL is destroyed.
+struct HalCounts {
+    std::uint64_t opens = 0;
+    std::uint64_t closes = 0;
+    std::uint64_t calls_after_close = 0;
+    std::uint64_t attempts = 0;
+};
+
+// The line `scan-test: opens=A closes=B calls_after_close=C attempts=D`
+// of `err`, once, at the start of a line; nothing if it is missing,
+// malformed or printed twice.
+std::optional<HalCounts> hal_counts(std::string_view err) {
+    constexpr std::string_view PREFIX = "\nscan-test: ";
+    const std::size_t found = err.find(PREFIX);
+    if (found == std::string_view::npos ||
+        err.find(PREFIX, found + PREFIX.size()) != std::string_view::npos) {
+        return std::nullopt;
+    }
+    // The counts, after the prefix, to the end of their line.
+    const std::size_t start = found + PREFIX.size();
+    const std::size_t end = err.find('\n', start);
+    std::istringstream line(std::string(
+        err.substr(start, end == std::string_view::npos ? end : end - start)));
+    HalCounts counts;
+    std::string word;
+    int seen = 0;
+    while (line >> word) {
+        const std::size_t equals = word.find('=');
+        if (equals == std::string::npos) {
+            return std::nullopt;
+        }
+        const std::string key = word.substr(0, equals);
+        const std::uint64_t value = std::stoull(word.substr(equals + 1));
+        if (key == "opens") {
+            counts.opens = value;
+        } else if (key == "closes") {
+            counts.closes = value;
+        } else if (key == "calls_after_close") {
+            counts.calls_after_close = value;
+        } else if (key == "attempts") {
+            counts.attempts = value;
+        } else {
+            return std::nullopt;
+        }
+        ++seen;
+    }
+    if (seen != 4) {
+        return std::nullopt;
+    }
+    return counts;
+}
+
+// True when one line of `err` holds every one of `parts`.
+bool has_record(std::string_view err,
+                const std::vector<std::string_view>& parts) {
+    std::size_t start = 0;
+    while (start < err.size()) {
+        std::size_t end = err.find('\n', start);
+        if (end == std::string_view::npos) {
+            end = err.size();
+        }
+        const std::string_view line = err.substr(start, end - start);
+        bool all = true;
+        for (const std::string_view part : parts) {
+            all = all && line.find(part) != std::string_view::npos;
+        }
+        if (all) {
+            return true;
+        }
+        start = end + 1;
+    }
+    return false;
+}
+
+bool good(const scada_value& value, std::int64_t expected) {
+    return good_with(value, expected);
+}
+
+class ScanProcess : public DriverProcess {
+protected:
+    ScanProcess() {
+        process_name = "io";
+        driver_command = "SCADA_DRV_SCAN_TEST_COMMAND";
+    }
+
+    void SetUp() override {
+        DriverProcess::SetUp();
+        store_ = temp_dir() / "store";
+        fs::create_directories(store_ / "versions");
+    }
+
+    // The `config_hash` of the tag set the fixture wrote last.
+    std::string generation_hash() {
+        std::ifstream file(tag_set_file(), std::ios::binary);
+        std::string text(fs::file_size(tag_set_file()), '\0');
+        file.read(text.data(), static_cast<std::streamsize>(text.size()));
+        std::string detail;
+        const scada::Result<scada::tag::TagSet> set =
+            scada::tag::parse_tag_set_json(text, detail);
+        EXPECT_TRUE(set.ok()) << detail;
+        if (!set.ok()) {
+            return {};
+        }
+        const scada::Result<scada::tag::ConfigHash> hash =
+            scada::tag::config_hash(set.value(), detail);
+        EXPECT_TRUE(hash.ok()) << detail;
+        return hash.ok() ? hex(hash.value()) : std::string();
+    }
+
+    // `versions/<number>` with its meta.json and the expanded file of
+    // process io, `expanded/io.json`, as scada-conf writes them, made
+    // `active`.
+    void add_active(scada::confstore::VersionNumber number,
+                    std::string_view config_id, std::string_view yaml) {
+        const fs::path dir =
+            store_ / "versions" / scada::confstore::version_name(number);
+        fs::create_directories(dir / "expanded");
+        scada::confstore::Meta meta;
+        meta.version = number;
+        meta.author = {0, "root"};
+        meta.time_ms = SOME_TIME_MS;
+        meta.config_id = std::string(config_id);
+        meta.config_hash = generation_hash();
+        meta.expanded_format = "1";
+        const scada::Result<std::string> text =
+            scada::confstore::write_meta(meta);
+        ASSERT_TRUE(text.ok());
+        std::ofstream(dir / "meta.json") << text.value();
+        std::optional<scada::conf::ExpandedConfig> file =
+            scada::driver::test::expanded_of(yaml);
+        if (!file.has_value()) {
+            FAIL() << "the YAML did not expand";
+        }
+        file->process = "io";
+        file->config_id = std::string(config_id);
+        file->config_hash = meta.config_hash;
+        for (scada::conf::OutputAuthority& authority : file->authority) {
+            // The file expanded_of parsed the YAML as.
+            authority.at.file = "drivers/modbus/c1.yaml";
+            authority.at.line = 1;
+            authority.at.column = 1;
+        }
+        file->process_settings.generation_change_limit = "5s";
+        file->process_settings.control_attach_grace = "60s";
+        // Required for `io` alone (CS 13.3); the lowest priority, so that
+        // a run as root, where SCHED_FIFO is granted, takes the least from
+        // the other tests while the stall test spins.
+        file->process_settings.io_priority = "2";
+        ASSERT_TRUE(scada::conf::resolve_process_settings(
+            file->process_settings, file->process));
+        const scada::Result<std::string> expanded =
+            scada::conf::write_expanded_config(*file);
+        ASSERT_TRUE(expanded.ok()) << expanded.status().message();
+        std::ofstream(dir / "expanded" / "io.json") << expanded.value();
+        const fs::path temporary = store_ / "active.tmp";
+        fs::remove(temporary);
+        fs::create_symlink(scada::confstore::link_target(number), temporary);
+        fs::rename(temporary, store_ / "active");
+    }
+
+    // scada-drv-scan-test on the store with `extra`; false if it did not
+    // start.
+    bool launch(const std::vector<std::string>& extra = {}) {
+        std::vector<std::string> args{"--store", store_.string()};
+        args.insert(args.end(), extra.begin(), extra.end());
+        std::optional<ChildProcess> driver = start_driver(args);
+        if (!driver.has_value()) {
+            return false;
+        }
+        driver_.emplace(std::move(*driver));
+        return true;
+    }
+
+    // Generation 1 of the inputs tree, scada-tagd on its tag set, and the
+    // driver with `extra`, observed.
+    bool start_inputs(const std::vector<std::string>& extra) {
+        start_tagd({inputs_tags()});
+        add_active(1, ID_A, INPUTS);
+        if (HasFatalFailure() || !launch(extra)) {
+            return false;
+        }
+        observe();
+        return true;
+    }
+
+    ChildProcess& driver() {
+        if (!driver_.has_value()) {
+            std::abort();
+        }
+        return *driver_;
+    }
+
+    // `tag` reads so that `holds` is true. A change made before the
+    // observer subscribed is not in its ring, so a read, not a change, is
+    // what is waited for.
+    ::testing::AssertionResult reads_so(
+        const std::string& tag,
+        const std::function<bool(const scada_value&)>& holds) {
+        // What was read instead, each quality and flags once, for the
+        // message.
+        std::string seen;
+        const auto noted = [&](const scada_value& value) {
+            const std::string each = " " + std::to_string(value.quality) + "/" +
+                                     std::to_string(value.quality_flags);
+            if (seen.find(each) == std::string::npos) {
+                seen += each;
+            }
+            return holds(value);
+        };
+        if (eventually(handle(tag), noted)) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure()
+               << tag << " never read so; read quality/flags" << seen << ": "
+               << driver().err();
+    }
+
+    // `tag` reads `expected`, GOOD.
+    ::testing::AssertionResult reads(const std::string& tag,
+                                     std::int64_t expected) {
+        if (eventually(handle(tag), [expected](const scada_value& value) {
+                return good(value, expected);
+            })) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure()
+               << tag << " never read " << expected
+               << " GOOD: " << driver().err();
+    }
+
+    // SIGTERM ends the driver with exit 0; its HAL's counts. A failure, and
+    // zero counts, if it does not stop so or prints none.
+    HalCounts stop_cleanly() {
+        const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
+        if (!ending.has_value() || ending->by_signal ||
+            ending->number != EXIT_OK) {
+            ADD_FAILURE() << "no clean stop: " << driver().err();
+            return {};
+        }
+        return counts();
+    }
+
+    // The counts the driver printed; a failure, and zero counts, if it
+    // printed none.
+    HalCounts counts() {
+        const std::optional<HalCounts> printed = hal_counts(driver().err());
+        if (!printed.has_value()) {
+            ADD_FAILURE() << "no single scan-test line: " << driver().err();
+            return {};
+        }
+        return *printed;
+    }
+
+private:
+    fs::path store_;
+    std::optional<ChildProcess> driver_;
+};
+
+// a. Each input line reaches its tag, GOOD: the high line 1, the low one 0.
+TEST_F(ScanProcess, EachInputLineReachesItsTag) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3"}));
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("d1.other", 0));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.attempts, 1U);
+}
+
+// b. An open that answers FAILED leaves the channel's points BAD with
+// COMM_FAIL; the main thread retries it at the back-off, and the inputs
+// read GOOD once it opens.
+TEST_F(ScanProcess, AFailedOpenIsRetriedUntilTheInputsReadGood) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--fail-opens", "2"}));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="failed")"));
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) != 0;
+    }));
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("d1.other", 0));
+    const HalCounts counts = stop_cleanly();
+    // Two refused, the third opened; none after it.
+    EXPECT_EQ(counts.attempts, 3U);
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+}
+
+// b. An open that answers ABSENT leaves the points BAD with 5.2's ABSENT:
+// without COMM_FAIL, and NOT_INIT since they were never read (DI 5.2, the
+// outcome table; 13.5). It is retried at the channel's largest back-off,
+// and the inputs then read GOOD.
+TEST_F(ScanProcess, AnAbsentChannelIsBadAbsentUntilItIsFoundAgain) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--absent-opens", "1"}));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="absent")"));
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) == 0 &&
+               (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0;
+    }));
+    EXPECT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.attempts, 2U);
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+}
+
+// c. A scan that stops cycling (a read that never returns, without a
+// system call) is a stall of the scan thread: logged with THREAD `scan
+// thread`, and the process exits EXIT_STALL at once, destroying nothing
+// (no counts printed).
+TEST_F(ScanProcess, AScanThatStopsCyclingEndsTheProcessAsAStall) {
+    ASSERT_TRUE(
+        start_inputs({"--input-high", "3", "--stall-after-reads", "5"}));
+    ASSERT_TRUE(ends_with(driver(), EXIT_STALL));
+    EXPECT_TRUE(has_record(driver().err(), {R"(MESSAGE_ID="driver-stall")",
+                                            R"(THREAD="scan thread")"}))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), "\nscan-test: ")) << driver().err();
+}
+
+// d. A generation change detaches, reattaches and runs the next
+// generation's scan, without aborting (no path reaches `protocol_of`);
+// the channel is closed at the detach and opened again, and every open
+// is closed by the stop.
+TEST_F(ScanProcess, AGenerationChangeRunsTheNextGeneration) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    // Another tag set: a new generation, which retires the running one.
+    prepare_tag_set({inputs_tags({"d1.extra"})});
+    add_active(2, ID_B, INPUTS);
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.io.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("d1.other", 0));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// e. Outputs are not served until 107-c2b (D-305): a configuration with
+// one is refused at the start, naming the output, and nothing is opened.
+TEST_F(ScanProcess, AConfigurationWithAnOutputIsRefused) {
+    // The lamp's tag is BOOL, as a digital line's derived type (4.7).
+    start_tagd({ChannelTags{.name = "c1",
+                            .tags = {"d1.button"},
+                            .owner = "io.scan",
+                            .bool_tags = {"d1.lamp"}}});
+    add_active(1, ID_A, WITH_OUTPUT);
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(ends_with(driver(), EXIT_ERROR));
+    EXPECT_TRUE(has_record(
+        driver().err(),
+        {R"(MESSAGE_ID="io-outputs-not-served")", R"(OUTPUT="lamp_cmd")"}))
+        << driver().err();
+    const HalCounts printed = counts();
+    EXPECT_EQ(printed.attempts, 0U);
+    EXPECT_EQ(printed.opens, 0U);
+    EXPECT_EQ(printed.closes, 0U);
+}
+
+// f. A stop signal: the scan thread is joined, the channel closed, then
+// the HAL destroyed (it prints its counts) and the database detached:
+// exit 0, every open closed, no HAL call after a close.
+TEST_F(ScanProcess, AStopSignalClosesEveryChannelBeforeTheHalGoes) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// f2. The same stop while the scan thread is inside a read: each read
+// after the first five is held for up to 300 ms, or until a channel is
+// closed. The stop joins the scan thread before it closes the channel
+// (D-305: step 3 before step 5), so no held read ever sees its channel
+// closed; a close before the join would end the held read at once and its
+// read would follow the close.
+TEST_F(ScanProcess, AChannelIsClosedOnlyAfterTheScanThreadIsJoined) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--hold-reads-after", "5"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// g. A start that fails after the opener exists (a point's tag missing,
+// found when the scan thread's handles are resolved) ends the run, exit
+// 1, without hanging, with every opened channel closed.
+TEST_F(ScanProcess, AFailedStartAfterTheAssignClosesWhatItOpened) {
+    omit_tag("d1.other");
+    ASSERT_TRUE(start_inputs({"--input-high", "3"}));
+    ASSERT_TRUE(fails_start(driver(), "d1.other"));
+    const HalCounts printed = counts();
+    EXPECT_EQ(printed.closes, printed.opens);
+    EXPECT_EQ(printed.calls_after_close, 0U);
+}
+
+// h. A new active version on the same tag set, with a change a protocol
+// driver hands over live: a scan driver has no live hand-over before
+// 107-d, so it reloads through the detach and reattach (its record names
+// why), runs the new `config_id` and opens the channel again; every open
+// is closed by the stop. A reload that reached the protocols' hand-over
+// would end the process in `protocol_of`.
+TEST_F(ScanProcess, ALiveReloadGoesThroughTheDetachAndReopens) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    add_active(2, ID_B, INPUTS_SLOWER_RETRY);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    EXPECT_TRUE(has_record(
+        driver().err(),
+        {R"(MESSAGE_ID="driver-reload-fallback")",
+         R"x(REASON="local channels reload through the detach (107-d)")x"}))
+        << driver().err();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.io.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }))
+        << driver().err();
+    // The channel opened again by the new attach's opener: its record a
+    // second time (the tags keep their values over the detach, so a read
+    // alone does not tell).
+    constexpr std::string_view OPENED = R"(CHANNEL="c1" STATE="open")";
+    EXPECT_TRUE(driver().wait_for_error(
+        [&](std::string_view err) { return count_of(err, OPENED) >= 2; },
+        WAIT_LIMIT))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("d1.other", 0));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// i. Every local channel is the scan thread's (13.1): two channels whose
+// tags are of two owners fail the start, naming the channel, and nothing
+// is opened.
+TEST_F(ScanProcess, LocalChannelsOfTwoOwnersAreRefused) {
+    start_tagd(
+        {ChannelTags{.name = "c1", .tags = {"d1.button"}, .owner = "io.scan"},
+         ChannelTags{.name = "c2", .tags = {"d2.knob"}, .owner = "io.other"}});
+    add_active(1, ID_A, TWO_CHANNELS);
+    ASSERT_TRUE(launch());
+    EXPECT_TRUE(fails_start(driver(),
+                            "channel c2 writes another owner than the scan "
+                            "thread's"));
+    const HalCounts printed = counts();
+    EXPECT_EQ(printed.attempts, 0U);
+    EXPECT_EQ(printed.opens, 0U);
+}
+
+// i. A local channel whose tags are of the main thread's owner, `io`,
+// fails the start (CS 12.5), and nothing is opened.
+TEST_F(ScanProcess, ALocalChannelOfTheMainThreadsOwnerIsRefused) {
+    start_tagd({ChannelTags{
+        .name = "c1", .tags = {"d1.button", "d1.other"}, .owner = "io"}});
+    add_active(1, ID_A, INPUTS);
+    ASSERT_TRUE(launch());
+    EXPECT_TRUE(fails_start(
+        driver(), "channel c1 writes owner io, the main thread's (CS 12.5)"));
+    const HalCounts printed = counts();
+    EXPECT_EQ(printed.attempts, 0U);
+    EXPECT_EQ(printed.opens, 0U);
+}
+
+// j. A Driver destroyed while its scan thread still runs (a stall, so
+// `joined()` is false) leaves the scan runner, whose opener holds the
+// channel's state: nothing is closed under the scan thread. The process
+// then ends at once (std::_Exit), so the runner left is never reported as
+// a leak.
+TEST_F(ScanProcess, ADriverDestroyedUnjoinedClosesNothingUnderTheScan) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--stall-after-reads", "5",
+                              "--destroy-unjoined"}));
+    ASSERT_TRUE(ends_with(driver(), EXIT_STALL));
+    const HalCounts printed = counts();
+    EXPECT_EQ(printed.opens, 1U);
+    EXPECT_EQ(printed.closes, 0U);
+}
+
+// NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
+
+}  // namespace
+}  // namespace scada::test::driver_it

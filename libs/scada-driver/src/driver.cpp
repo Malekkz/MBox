@@ -23,6 +23,7 @@
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/load.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
@@ -32,6 +33,7 @@
 #include "scada/service/notify.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
+#include "scan_runner.h"
 #include "siphash.h"
 #include "stall_watch.h"
 #include "start_wait.h"
@@ -165,6 +167,11 @@ Status validate(const DriverSettings& settings, bool from_store) noexcept {
     if (settings.reload_fallback_bytes == 0) {
         return {StatusCode::INVALID_ARGUMENT,
                 "the reload's memory bound is out of range"};
+    }
+    if (settings.scan_period_ns <= 0 ||
+        settings.scan_period_ns > MAX_SCAN_PERIOD_NS) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "the scan period is out of range"};
     }
     return {};
 }
@@ -487,6 +494,21 @@ public:
           settings_status_(validate(settings_, from_store_)),
           logger_(logger) {}
 
+    // Local I/O (107-c1b1, D-305): loaded from `settings.store_dir`, every
+    // channel served by the scan thread through `hal`.
+    Impl(const Hal& hal, Clock& clock, DriverSettings settings, Logger* logger)
+        : config_(nullptr),
+          from_store_(true),
+          protocol_(nullptr),
+          hal_(&hal),
+          clock_(&clock),
+          settings_(std::move(settings)),
+          settings_status_(validate(settings_, from_store_)),
+          logger_(logger),
+          scan_(std::make_unique<detail::ScanRunner>(hal,
+                                                     settings_.scan_period_ns)),
+          runner_(scan_.get()) {}
+
     ~Impl() {
         // The command thread first (DI 10): bounded, it closes its queues
         // before the context is detached.
@@ -508,6 +530,9 @@ public:
             for (std::unique_ptr<detail::OrderLink>& link : links_) {
                 [[maybe_unused]] const detail::OrderLink* left = link.release();
             }
+            // The scan thread may still read the opener's slots and the
+            // states it took over: never closed or freed under it.
+            [[maybe_unused]] const detail::ScanRunner* runner = scan_.release();
             return;
         }
         workers_.clear();
@@ -778,7 +803,7 @@ private:
     // --- The reload through the detach and reattach (D-222) ---------------
     // Why the plan cannot be carried live, or nothing: a channel enabled or
     // disabled changes its worker's loop (the owner's (b)).
-    [[nodiscard]] static std::optional<std::string_view> fallback_reason(
+    [[nodiscard]] std::optional<std::string_view> fallback_reason(
         const ReloadPlan& plan) noexcept;
     // The reload loaded, checked and planned goes through slice 9's path:
     // its configuration is kept, and the run loop ends for the drain, the
@@ -891,6 +916,23 @@ private:
     [[nodiscard]] Status await_written() noexcept;
     // Gives each channel of the loaded configuration to its owner's writer.
     [[nodiscard]] Status assign_channels() noexcept;
+    // `assign_channels` for local I/O (107-c1b1): every channel to the scan
+    // thread, the writer of its owner, after refusing an output until
+    // 107-c2b (D-305).
+    [[nodiscard]] Status assign_local() noexcept;
+    // `assign_channels` for protocol channels: each to its owner's writer.
+    [[nodiscard]] Status assign_protocol() noexcept;
+    // Refuses a configuration with a local output until 107-c2b (D-305),
+    // naming the first; logs and fails the start.
+    [[nodiscard]] Status refuse_local_outputs() noexcept;
+    // The one owner every local channel writes, if any channel writes one;
+    // fails the start for the main thread's owner or a second owner.
+    [[nodiscard]] Status scan_owner_of(
+        std::optional<std::uint16_t>& scan_owner) noexcept;
+    // The scan thread's log queue, made once and handed over on reuse;
+    // null without a logger. Allocates.
+    [[nodiscard]] Status scan_log_queue(
+        std::shared_ptr<LogQueue>& queue) noexcept;
     // Records that `channel` writes `owner`; two channels on one owner
     // would be two writers (review M3). Allocates.
     [[nodiscard]] Status claim(
@@ -948,6 +990,12 @@ private:
     // 9.1 walk, its `sys.proc` tags resolved and written (D-146).
     [[nodiscard]] Status take_process_owner() noexcept;
     [[nodiscard]] Status begin_workers() noexcept;
+    // `begin_workers` for local I/O: the handles of every channel to the
+    // scan thread.
+    [[nodiscard]] Status begin_local() noexcept;
+    // Local I/O, after the scan thread is joined (D-305 step 5): the
+    // channels are closed, and the opener freed with them.
+    void close_local() noexcept;
     // With sources: one link per channel and the command thread, made
     // before the workers start, and each worker given its link (D-151).
     [[nodiscard]] Status make_links() noexcept;
@@ -978,6 +1026,9 @@ private:
     [[nodiscard]] ChannelThread* await_stopped(std::int64_t until) noexcept;
     // A stall of `stalled`, or of the command thread when null.
     RunEnd after_stall(ChannelThread* stalled) noexcept;
+    // The record of a stall: of the command thread for null, else of the
+    // scan thread or of `stalled`'s channel.
+    void log_stall(const ChannelThread* stalled) noexcept;
     // The bounded stop of every end but a stall (DI 10, review M1).
     RunEnd finish(RunEnd end) noexcept;
     // True when every worker has stopped and the command thread holds no
@@ -1098,7 +1149,10 @@ private:
     // `answers_dropped` and `stale_outcomes` never go back (D-213).
     std::uint64_t answers_base_ = 0;
     std::uint64_t stale_base_ = 0;
+    // One of the two: a protocol driver's frame protocol, or the HAL of
+    // local I/O (107-c1b1). Both borrowed.
     const FrameProtocol* protocol_;
+    const Hal* hal_ = nullptr;
     TransportFactory transports_;
     Clock* clock_;
     DriverSettings settings_;
@@ -1142,12 +1196,16 @@ private:
     scada_ctx* ctx_ = nullptr;
     // Before the workers, so that they are freed after them.
     std::vector<std::unique_ptr<detail::OrderLink>> links_;  // per channel
+    // Local I/O's runner (107-c1b1, D-305), null for a protocol driver. It
+    // holds the channel opener, whose slots the scan thread reads, so it is
+    // declared before the threads: freed after every one of them.
+    std::unique_ptr<detail::ScanRunner> scan_;
+    // What makes the threads of `writers_` (channel_thread.h; D-305).
+    const detail::ChannelRunner* runner_ = &detail::worker_runner();
     // One per owner of the process but the main thread's, started at the
     // attach (B3), and one more per channel without a tag; they own the
     // threads.
     std::vector<std::unique_ptr<ChannelThread>> writers_;
-    // What makes the threads of `writers_` (channel_thread.h; D-305).
-    const detail::ChannelRunner* runner_ = &detail::worker_runner();
     // The writers given a channel, in the order of the channels.
     std::vector<ChannelThread*> workers_;
     // After the workers: freed first, before them and the links.
@@ -1470,6 +1528,10 @@ Status Driver::Impl::claim(
 }
 
 Status Driver::Impl::assign_channels() noexcept {
+    return scan_ ? assign_local() : assign_protocol();
+}
+
+Status Driver::Impl::assign_protocol() noexcept {
     // Each channel to the writer of its owner, disabled ones too: every tag
     // has one writing thread (TD 13.2), the one that wrote its 9.1. Two
     // channels on one owner would be two writers: refused before either is
@@ -1836,6 +1898,9 @@ Status Driver::Impl::resolve_system(const CompiledChannel& channel,
 }
 
 Status Driver::Impl::begin_workers() noexcept {
+    if (scan_) {
+        return begin_local();
+    }
     for (ChannelThread* each : workers_) {
         ChannelThread& worker = *each;
         PointHandles handles;
@@ -1851,6 +1916,182 @@ Status Driver::Impl::begin_workers() noexcept {
         protocol_of(worker).begin(std::move(handles), std::move(system));
     }
     return {};
+}
+
+Status Driver::Impl::assign_local() noexcept {
+    if (Status refused = refuse_local_outputs(); !refused.ok()) {
+        return refused;
+    }
+    if (config_->channels.empty()) {
+        return {};
+    }
+    std::optional<std::uint16_t> scan_owner;
+    if (Status found = scan_owner_of(scan_owner); !found.ok()) {
+        return found;
+    }
+    std::map<std::uint16_t, const CompiledChannel*> claimed;
+    if (scan_owner.has_value()) {
+        claimed.emplace(*scan_owner, &config_->channels.front());
+    }
+    if (Status every = every_owner_claimed(claimed); !every.ok()) {
+        return every;
+    }
+    ChannelThread* scan = nullptr;
+    try {
+        scan = writer_of(scan_owner);
+    } catch (const std::bad_alloc&) {
+        scan = nullptr;
+    }
+    if (scan == nullptr) {
+        return fail_start({StatusCode::UNAVAILABLE, "no scan thread"},
+                          "no scan thread for the local channels");
+    }
+    workers_.push_back(scan);
+    watch_.start(workers_.size(), scada::monotonic_ns());
+    watched_.reserve(workers_.size());
+    logged_refused_.assign(workers_.size(), 0);
+    const Status queues = make_log_queues();
+    if (!queues.ok()) {
+        return fail_start(queues, "cannot make the log queues");
+    }
+    std::shared_ptr<LogQueue> scan_queue;
+    if (const Status made = scan_log_queue(scan_queue); !made.ok()) {
+        return fail_start(made, "cannot make the log queues");
+    }
+    const Status assigned = scan_->assign(*scan, config_->channels, *clock_,
+                                          config_->io_priority.value_or(0),
+                                          main_queue_, std::move(scan_queue));
+    if (!assigned.ok()) {
+        return fail_start(assigned, "cannot assign the local channels");
+    }
+    return {};
+}
+
+Status Driver::Impl::refuse_local_outputs() noexcept {
+    // Outputs come with 107-c2b (D-305, temporary): until the scan has its
+    // tag-backed fail-safe host and the orderly stop, a configuration with
+    // a local output is refused, before any channel is given or opened.
+    for (const CompiledChannel& channel : config_->channels) {
+        for (const CompiledDevice& device : channel.devices) {
+            if (!device.outputs.empty()) {
+                const std::string& name = device.outputs.front().name;
+                log(LogLevel::ERROR,
+                    "local outputs are not served yet: they come with "
+                    "107-c2b",
+                    {{"MESSAGE_ID", "io-outputs-not-served"},
+                     {"OUTPUT", name},
+                     {"CHANNEL", channel.name}});
+                return fail_start({StatusCode::FAILED_PRECONDITION,
+                                   "local outputs are not served yet"},
+                                  "output " + name +
+                                      ": local outputs come with 107-c2b; the "
+                                      "configuration is refused");
+            }
+        }
+    }
+    return {};
+}
+
+Status Driver::Impl::scan_owner_of(
+    std::optional<std::uint16_t>& scan_owner) noexcept {
+    // Every channel on the scan thread: one writer, so every tag a channel
+    // writes is of its owner, `io.scan` (13.1; scada_tag.h: one thread per
+    // owner). A channel without a tag writes none.
+    for (const CompiledChannel& channel : config_->channels) {
+        if (!channel.not_run.empty()) {
+            log(LogLevel::WARNING, "channel not run",
+                {{"MESSAGE_ID", "driver-channel-not-run"},
+                 {"CHANNEL", channel.name},
+                 {"REASON", channel.not_run}});
+        }
+        std::optional<std::uint16_t> owner;
+        const Status found = owner_of(channel, owner);
+        if (!found.ok()) {
+            return found;
+        }
+        if (!owner.has_value()) {
+            continue;
+        }
+        if (owner == process_owner_) {
+            return fail_start({StatusCode::FAILED_PRECONDITION,
+                               "a channel writes the main thread's owner"},
+                              "channel " + channel.name + " writes owner " +
+                                  settings_.process +
+                                  ", the main thread's (CS 12.5)");
+        }
+        if (scan_owner.has_value() && owner != scan_owner) {
+            return fail_start(
+                {StatusCode::FAILED_PRECONDITION,
+                 "local channels of two owners"},
+                "channel " + channel.name +
+                    " writes another owner than the scan thread's: every "
+                    "local channel is the scan thread's (13.1)");
+        }
+        scan_owner = owner;
+    }
+    return {};
+}
+
+Status Driver::Impl::scan_log_queue(std::shared_ptr<LogQueue>& queue) noexcept {
+    if (logger_ != nullptr) {
+        std::shared_ptr<LogQueue>& own = worker_queues_["scan"];
+        if (!own) {
+            Result<std::shared_ptr<LogQueue>> made =
+                logger_->make_queue(MIN_WORKER_LOG_QUEUE, "scan");
+            if (!made.ok()) {
+                return made.status();
+            }
+            own = std::move(made).value();
+        } else {
+            // Kept from the attach before, whose scan thread was joined in
+            // `release` before this attach began (#324, D-260).
+            own->hand_over();
+        }
+        queue = own;
+    }
+    return {};
+}
+
+Status Driver::Impl::begin_local() noexcept {
+    if (workers_.empty()) {
+        return {};
+    }
+    auto* const scan = dynamic_cast<detail::ScanThread*>(workers_.front());
+    if (scan == nullptr) {
+        panic("local I/O's worker is not its scan thread");
+    }
+    std::vector<detail::ScanBegin> begins;
+    try {
+        begins.reserve(config_->channels.size());
+        for (const CompiledChannel& channel : config_->channels) {
+            detail::ScanBegin each;
+            Status resolved = resolve(channel, scan->owner(), each.points);
+            if (!resolved.ok()) {
+                return resolved;
+            }
+            resolved = resolve_system(channel, scan->owner(), each.system);
+            if (!resolved.ok()) {
+                return resolved;
+            }
+            begins.push_back(std::move(each));
+        }
+    } catch (const std::bad_alloc&) {
+        return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
+                          "no memory for the scan thread's handles");
+    }
+    scan->begin(std::move(begins));
+    return {};
+}
+
+void Driver::Impl::close_local() noexcept {
+    if (!scan_) {
+        return;
+    }
+    scan_->stop_opening();
+    // Inputs only (107-c1b1): no `on_shutdown` to wait for, so a state the
+    // scan thread did not take over is closed as it is.
+    (void)scan_->close_all();
+    scan_->release();
 }
 
 void Driver::Impl::publish_counts() noexcept {
@@ -1884,7 +2125,9 @@ void Driver::Impl::publish_counts() noexcept {
 }
 
 Status Driver::Impl::make_links() noexcept {
-    if (config_->sources.empty()) {
+    // Local I/O takes no order before 107-c2a: no output is accepted until
+    // 107-c2b (D-305), so no command thread is made.
+    if (config_->sources.empty() || scan_) {
         return {};
     }
     try {
@@ -2139,20 +2382,28 @@ ChannelThread* Driver::Impl::stalled(std::int64_t now) noexcept {
     return stuck.has_value() ? workers_[*stuck] : nullptr;
 }
 
-RunEnd Driver::Impl::after_stall(ChannelThread* stalled) noexcept {
+void Driver::Impl::log_stall(const ChannelThread* stalled) noexcept {
     if (stalled == nullptr) {
-        // The command thread is the one that did not answer: not stopped,
-        // which joins it (the committee on PR 271).
         log(LogLevel::ERROR, "command thread stalled",
             {{"MESSAGE_ID", "driver-stall"}, {"THREAD", "command thread"}});
+    } else if (scan_) {
+        // One thread serves every local channel (13.1).
+        log(LogLevel::ERROR, "scan thread stalled",
+            {{"MESSAGE_ID", "driver-stall"}, {"THREAD", "scan thread"}});
     } else {
-        if (command_) {
-            command_->stop();  // bounded; no request is taken any more
-        }
         log(LogLevel::ERROR, "channel stalled",
             {{"MESSAGE_ID", "driver-stall"},
              {"CHANNEL", stalled->channel().name}});
     }
+}
+
+RunEnd Driver::Impl::after_stall(ChannelThread* stalled) noexcept {
+    // The command thread is the one that did not answer when `stalled` is
+    // null: not stopped, which joins it (the committee on PR 271).
+    if (stalled != nullptr && command_) {
+        command_->stop();  // bounded; no request is taken any more
+    }
+    log_stall(stalled);
     if (logger_ != nullptr) {
         // A flush that times out loses only records: the exit goes on.
         (void)logger_->flush(LOG_FLUSH_LIMIT);
@@ -2260,6 +2511,9 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
     if (command_) {
         command_->stop();
     }
+    // Every thread is joined: the local channels are closed (D-305 step
+    // 5), before `main` destroys the HAL (6) and the Driver detaches (7).
+    close_local();
     // The answers dropped during the stop: no heartbeat publishes them
     // after it (found by the test of SHOULD 9 on PR 214).
     publish_counts();
@@ -2360,8 +2614,11 @@ std::optional<RunEnd> Driver::Impl::change_generation(
     // fallback alike. Asked before the drain: the stop begins there (DI 9.2
     // step 1), so an order answered during the drain, before the workers
     // are asked to stop, does not leave its connection kept (#379).
-    for (ChannelThread* worker : workers_) {
-        protocol_of(*worker).keep_connection_at_stop();
+    // A local channel keeps nothing: it is closed and opened again.
+    if (!scan_) {
+        for (ChannelThread* worker : workers_) {
+            protocol_of(*worker).keep_connection_at_stop();
+        }
     }
     // Steps 1 to 5: no new request is dispatched, what is queued or taken
     // and not started is answered ABORTED, selections end; step 6: the
@@ -2425,6 +2682,9 @@ bool Driver::Impl::signalled(std::int64_t until) noexcept {
 }
 
 void Driver::Impl::stop_all() noexcept {
+    if (scan_) {
+        scan_->stop_opening();  // no channel opens during the stop
+    }
     for (const std::unique_ptr<ChannelThread>& worker : writers_) {
         worker->request_stop();
     }
@@ -2515,6 +2775,11 @@ Status Driver::Impl::make_log_queues() noexcept {
         }
         main = std::move(made).value();
     }
+    if (scan_) {
+        // The scan thread's queue is given at its assign (`assign_local`).
+        main_queue_ = std::move(main);
+        return {};
+    }
     try {
         for (ChannelThread* worker : workers_) {
             const std::string& name = worker->channel().name;
@@ -2598,7 +2863,9 @@ void Driver::Impl::drain_logs() noexcept {
 Status Driver::Impl::start() noexcept {
     // Before anything is attached or started (D-181).
     const CompiledOutput* refused = nullptr;
-    Status status = check_writable_outputs(*config_, *protocol_, &refused);
+    Status status = protocol_ == nullptr ? Status{}
+                                         : check_writable_outputs(
+                                               *config_, *protocol_, &refused);
     if (!status.ok()) {
         const std::string name =
             refused == nullptr ? std::string() : refused->name;
@@ -2856,6 +3123,7 @@ Status Driver::Impl::begin_load() noexcept {
                             ? std::string(zone_directory())
                             : settings_.zone_dir,
             .protocol = protocol_,
+            .hal = hal_,
             .hold = settings_.load_hold,
             .open_hold = settings_.load_open_hold,
             .fault = settings_.load_fault};
@@ -3145,6 +3413,7 @@ void Driver::Impl::begin_reload(confstore::VersionNumber active,
                             ? std::string(zone_directory())
                             : settings_.zone_dir,
             .protocol = protocol_,
+            .hal = hal_,
             .hold = settings_.load_hold,
             .open_hold = settings_.load_open_hold,
             .fault = settings_.load_fault};
@@ -3701,6 +3970,11 @@ void Driver::Impl::drop_reload() noexcept {
 
 std::optional<std::string_view> Driver::Impl::fallback_reason(
     const ReloadPlan& plan) noexcept {
+    if (scan_) {
+        // No live hand-over for the scan before 107-d: a local channel
+        // reloads by an end and an open, here through the detach.
+        return "local channels reload through the detach (107-d)";
+    }
     for (const ChannelPlan& channel : plan.channels) {
         if (channel.enable != EnableChange::NONE) {
             return "a channel enabled or disabled";
@@ -4000,6 +4274,7 @@ Status Driver::Impl::begin_held_load() noexcept {
                             ? std::string(zone_directory())
                             : settings_.zone_dir,
             .protocol = protocol_,
+            .hal = hal_,
             .hold = settings_.load_hold,
             .open_hold = settings_.load_open_hold,
             .fault = settings_.load_fault,
@@ -4220,6 +4495,7 @@ bool Driver::Impl::release() noexcept {
         pause_for(settings_.heartbeat_period_ns);
     }
     collect_kept();
+    close_local();
     workers_.clear();
     writers_.clear();
     // A start the generation's retirement cut short (item 2 of the review
@@ -4263,6 +4539,9 @@ void Driver::Impl::wait_in(StorePhase phase) noexcept {
 }
 
 void Driver::Impl::collect_kept() noexcept {
+    if (scan_) {
+        return;  // a local channel keeps no connection
+    }
     for (ChannelThread* worker : workers_) {
         KeptState counts;
         std::unique_ptr<Transport> transport =
@@ -4847,6 +5126,11 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
         if (ChannelThread* worker = stalled(now); worker != nullptr) {
             return after_stall(worker);
         }
+        if (scan_) {
+            // The local channels' opens and retries, outside the cycle
+            // (13.5); their back-off is at least the heartbeat period.
+            (void)scan_->poll(now);
+        }
         if (from_store_ && now >= next_poll) {
             next_poll = add(now, detail::POLL_PERIOD_NS);
             open_watch();  // a lost watch, set up again when it can be
@@ -4891,6 +5175,10 @@ Driver::Driver(const FrameProtocol& protocol, TransportFactory transports,
                Clock& clock, DriverSettings settings, Logger* logger)
     : impl_(std::make_unique<Impl>(nullptr, protocol, std::move(transports),
                                    clock, std::move(settings), logger)) {}
+
+Driver::Driver(const Hal& hal, Clock& clock, DriverSettings settings,
+               Logger* logger)
+    : impl_(std::make_unique<Impl>(hal, clock, std::move(settings), logger)) {}
 
 Driver::~Driver() = default;
 

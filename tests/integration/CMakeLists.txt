@@ -410,6 +410,24 @@ target_include_directories(scada-driver-process-integration-test PRIVATE
   # driver's unit tests write them (compile_fixture.h).
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
 
+# A driver of local I/O (#107 slice 107-c1b1, D-305): scada-drv-scan-test,
+# `Driver(const Hal&, ...)` on the test HAL with scripted faults, from a
+# version store, against scada-tagd.
+scada_test_command(drv_scan_test_command scada-drv-scan-test)
+scada_add_test(scada-driver-scan-integration-test KIND integration
+  SOURCES driver_scan_integration_test.cpp
+  DEPENDS scada::tagd scada::tag scada::service scada::test-support
+    scada::driver scada::conf scada::confstore
+  ENVIRONMENT
+    "SCADA_TAGD_COMMAND=${tagd_command}"
+    "SCADA_DRV_SCAN_TEST_COMMAND=${drv_scan_test_command}")
+add_dependencies(scada-driver-scan-integration-test
+  scada-tagd scada-drv-scan-test)
+# The expanded files are written from YAML as the driver's unit tests
+# write them (compile_fixture.h).
+target_include_directories(scada-driver-scan-integration-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+
 # The Modbus driver process (issue #105, D-257): scada-drv-modbus --store
 # against scada-tagd and scada-modbus-sim.
 scada_test_command(drv_modbus_command scada-drv-modbus)

@@ -1,0 +1,381 @@
+// The runner of local I/O (scan_runner.h; #107 slice 107-c1b1, D-305).
+
+#include "scan_runner.h"
+
+#include "channel_opener.h"
+#include "channel_thread.h"
+#include "pending_texts.h"
+#include "scada/common/fd.h"
+#include "scada/common/log.h"
+#include "scada/common/realtime.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/transport.h"
+#include "scada/tag/scada_tag.h"
+#include "scan_engine.h"
+#include "scan_worker.h"
+#include "system_tags.h"
+#include "tag_writer.h"
+
+#include <poll.h>
+#include <pthread.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <new>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace scada::driver::detail {
+
+namespace {
+
+constexpr std::int64_t NS_PER_S = 1'000'000'000;
+
+// The thread's stack (13.1): 256 KiB, the build setting the protocol
+// workers and the scan worker share; the sanitizer builds give it more.
+constexpr std::size_t SCAN_THREAD_STACK_BYTES = SCADA_DRIVER_WORKER_STACK_BYTES;
+
+void raise(const Fd& descriptor) noexcept {
+    if (!descriptor.valid()) {
+        return;
+    }
+    const std::uint64_t one = 1;
+    if (::write(descriptor.get(), &one, sizeof(one)) < 0) {
+        return;  // EAGAIN: already readable; the flags are read anyway
+    }
+}
+
+// Inputs only until 107-c2b (D-305): no order reaches the scan and the
+// fail-safe table is empty, so this host is asked nothing that matters.
+// Every AUTO order fails check 6 again and every controller reads DOWN,
+// as a host that knows no control would answer.
+class InputsOnlyHost final : public ScanOrderHost {
+public:
+    SCADA_RT [[nodiscard]] bool auto_allowed(
+        std::uint32_t /*device*/, std::uint32_t /*output*/) noexcept override {
+        return false;
+    }
+    SCADA_RT void fail_safe_read(std::uint32_t /*device*/,
+                                 std::uint32_t /*output*/, std::int64_t /*now*/,
+                                 FailSafeRead& out) noexcept override {
+        out = FailSafeRead{};
+    }
+};
+
+InputsOnlyHost& inputs_only_host() noexcept {
+    // Stateless: one for the process.
+    static InputsOnlyHost host;
+    return host;
+}
+
+}  // namespace
+
+std::int64_t scan_stall_limit_ns(std::int64_t period_ns) noexcept {
+    constexpr std::int64_t MAX = std::numeric_limits<std::int64_t>::max();
+    if (period_ns <= 0) {
+        return NS_PER_S;
+    }
+    if (period_ns > (MAX - NS_PER_S) / 3) {
+        return MAX;
+    }
+    return (3 * period_ns) + NS_PER_S;
+}
+
+ScanThread::ScanThread(scada_ctx* ctx, std::optional<std::uint16_t> owner,
+                       Clock& clock, TagWriteFn write, const Hal& hal,
+                       std::int64_t period_ns) noexcept
+    : ctx_(ctx),
+      owner_(owner),
+      clock_(&clock),
+      write_(write),
+      hal_(&hal),
+      period_ns_(period_ns) {}
+
+ScanThread::~ScanThread() {
+    request_stop();
+    // Never a join without a bound: a thread that has not returned is left
+    // to the Driver, which then ends the process (driver.h).
+    if (!join_if_returned()) {
+        // The thread may still use what it owns: leave it all.
+        [[maybe_unused]] const ScanWorker* worker = worker_holder_.release();
+        [[maybe_unused]] const ScanEngine* engine = engine_.release();
+        for (std::unique_ptr<TagWriter>& sink : sinks_) {
+            [[maybe_unused]] const TagWriter* left = sink.release();
+        }
+    }
+}
+
+Status ScanThread::start() noexcept {
+    stop_fd_ = Fd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+    begin_fd_ = Fd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+    if (!stop_fd_.valid() || !begin_fd_.valid()) {
+        return {StatusCode::UNAVAILABLE, "no eventfd for the scan thread"};
+    }
+    pthread_attr_t attributes{};
+    if (::pthread_attr_init(&attributes) != 0) {
+        return {StatusCode::UNAVAILABLE, "no thread attributes"};
+    }
+    const bool sized =
+        ::pthread_attr_setstacksize(&attributes, SCAN_THREAD_STACK_BYTES) == 0;
+    const int created = sized ? ::pthread_create(
+                                    &thread_, &attributes,
+                                    [](void* self) -> void* {
+                                        static_cast<ScanThread*>(self)->run();
+                                        return nullptr;
+                                    },
+                                    this)
+                              : -1;
+    // Destroying attributes that were initialised cannot fail.
+    (void)::pthread_attr_destroy(&attributes);
+    if (created != 0) {
+        return {StatusCode::UNAVAILABLE, "cannot start the scan thread"};
+    }
+    started_ = true;
+    return {};
+}
+
+bool ScanThread::assigned() const noexcept {
+    return assigned_.load(std::memory_order_acquire);
+}
+
+const CompiledChannel& ScanThread::channel() const noexcept {
+    // Only called once assigned (channel_thread.h), with one channel at
+    // least: `Driver::Impl` assigns no thread an empty list.
+    return channels_.front();
+}
+
+void ScanThread::request_stop() noexcept {
+    stop_.store(true, std::memory_order_seq_cst);
+    raise(stop_fd_);
+    // A worker published before the flag was read stops at its next cycle;
+    // one published after reads the flag before its first (run()).
+    ScanWorker* const worker = worker_.load(std::memory_order_seq_cst);
+    if (worker != nullptr) {
+        worker->request_stop();
+    }
+}
+
+bool ScanThread::join_if_returned() noexcept {
+    if (!started_) {
+        return true;
+    }
+    if (!returned()) {
+        return false;
+    }
+    // The thread has stored its last phase and returns at once.
+    (void)::pthread_join(thread_, nullptr);
+    started_ = false;
+    return true;
+}
+
+std::uint64_t ScanThread::progress() const noexcept {
+    const std::uint64_t waits = waits_.load(std::memory_order_relaxed);
+    const ScanWorker* const worker = worker_.load(std::memory_order_acquire);
+    return worker == nullptr ? waits : waits + worker->progress();
+}
+
+bool ScanThread::returned() const noexcept {
+    const Phase now = phase();
+    return now == Phase::FAILED || now == Phase::DONE;
+}
+
+std::int64_t ScanThread::stall_limit_ns() const noexcept {
+    return scan_stall_limit_ns(period_ns_);
+}
+
+std::uint64_t ScanThread::refused_writes() const noexcept {
+    return refused_.load(std::memory_order_relaxed);
+}
+
+void ScanThread::assign(std::span<const CompiledChannel> channels,
+                        ChannelOpener& opener, int priority,
+                        std::shared_ptr<LogQueue> log) noexcept {
+    channels_ = channels;
+    opener_ = &opener;
+    priority_ = priority;
+    log_ = std::move(log);
+    assigned_.store(true, std::memory_order_release);
+}
+
+void ScanThread::begin(std::vector<ScanBegin> channels) noexcept {
+    begins_ = std::move(channels);
+    begun_.store(true, std::memory_order_release);
+    raise(begin_fd_);
+}
+
+ScanCounts ScanThread::counts(std::size_t index) const noexcept {
+    const ScanEngine* const engine =
+        engine_ready_.load(std::memory_order_acquire);
+    return engine == nullptr ? ScanCounts{} : engine->counts(index);
+}
+
+void ScanThread::fail(Status status) noexcept {
+    failure_ = status;
+    phase_.store(Phase::FAILED, std::memory_order_release);
+}
+
+bool ScanThread::await_begin() noexcept {
+    for (;;) {
+        if (stopping()) {
+            return false;
+        }
+        if (begun_.load(std::memory_order_acquire)) {
+            return true;
+        }
+        // No bound, as a protocol worker's: the thread is watched once the
+        // configuration is assigned, and each wake moves its counter.
+        std::array<pollfd, 2> entries{
+            pollfd{.fd = stop_fd_.get(), .events = POLLIN, .revents = 0},
+            pollfd{.fd = begin_fd_.get(), .events = POLLIN, .revents = 0}};
+        // An interrupted or failed wait is a wake like any other.
+        (void)::ppoll(entries.data(), entries.size(), nullptr, nullptr);
+        waits_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+Status ScanThread::build() noexcept {
+    // On this thread: the sinks write the tags of its owner (scada_tag.h:
+    // one thread writes an owner's tags), and the engine's create publishes
+    // each point's first state through them.
+    try {
+        if (begins_.size() != channels_.size()) {
+            return {StatusCode::INTERNAL, "handles for another channel count"};
+        }
+        sinks_.reserve(channels_.size());
+        served_.reserve(channels_.size());
+        for (std::size_t index = 0; index < channels_.size(); ++index) {
+            const CompiledChannel& channel = channels_[index];
+            ScanBegin& each = begins_[index];
+            Result<PendingRoom> room =
+                try_pending_room(channel, {}, each.points.handles.size());
+            if (!room.ok()) {
+                return room.status();
+            }
+            sinks_.push_back(std::make_unique<TagWriter>(
+                ctx_, std::move(each.points), std::move(room).value(),
+                std::move(each.system)));
+            served_.push_back(ScanChannel{.compiled = &channel,
+                                          .state = nullptr,
+                                          .slot = &opener_->slot(index),
+                                          .tags = sinks_.back().get(),
+                                          .link = nullptr,
+                                          .host = &inputs_only_host(),
+                                          .generation = 0,
+                                          .config_epoch = 0});
+        }
+        begins_.clear();
+        Result<std::unique_ptr<ScanEngine>> made =
+            ScanEngine::create(*hal_, served_, *clock_);
+        if (!made.ok()) {
+            return made.status();
+        }
+        engine_ = std::move(made).value();
+        worker_holder_ =
+            std::make_unique<ScanWorker>(*engine_, period_ns_, priority_);
+    } catch (const std::bad_alloc&) {
+        return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the scan"};
+    }
+    worker_holder_->set_log(log_);
+    worker_holder_->set_cycle_hook(&ScanThread::after_cycle, this);
+    engine_ready_.store(engine_.get(), std::memory_order_release);
+    return {};
+}
+
+SCADA_RT void ScanThread::after_cycle(void* self) noexcept {
+    auto* const thread = static_cast<ScanThread*>(self);
+    std::uint64_t refused = 0;
+    for (const std::unique_ptr<TagWriter>& sink : thread->sinks_) {
+        refused += sink->refused();
+    }
+    thread->refused_.store(refused, std::memory_order_relaxed);
+}
+
+void ScanThread::run() noexcept {
+    // 9.1 first, by owner slot, outside SCADA_RT and before anything else,
+    // as a protocol worker does: the first cycle comes only after it
+    // (D-305). Bounded as the worker's: one write per tag of the owner.
+    if (owner_.has_value()) {
+        const Status written =
+            write_owner_not_initialised(ctx_, *owner_, write_);
+        if (!written.ok()) {
+            fail(written);
+            return;
+        }
+    }
+    phase_.store(Phase::WRITTEN, std::memory_order_release);
+    if (!await_begin()) {
+        phase_.store(Phase::DONE, std::memory_order_release);
+        return;
+    }
+    const Status built = build();
+    if (!built.ok()) {
+        fail(built);
+        return;
+    }
+    // Published before the flag is read again: a stop requested from here
+    // on reaches the worker (request_stop()).
+    worker_.store(worker_holder_.get(), std::memory_order_seq_cst);
+    phase_.store(Phase::RUNNING, std::memory_order_release);
+    if (!stop_.load(std::memory_order_seq_cst)) {
+        worker_holder_->run();
+    }
+    phase_.store(Phase::DONE, std::memory_order_release);
+}
+
+std::unique_ptr<ChannelThread> ScanRunner::make_writer(
+    scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
+    TagWriteFn write) const {
+    return std::make_unique<ScanThread>(ctx, owner, clock, write, *hal_,
+                                        period_ns_);
+}
+
+Status ScanRunner::assign(ChannelThread& thread,
+                          std::span<const CompiledChannel> channels,
+                          const Clock& clock, int priority,
+                          std::shared_ptr<LogQueue> main_log,
+                          std::shared_ptr<LogQueue> scan_log) noexcept {
+    auto* const scan = dynamic_cast<ScanThread*>(&thread);
+    if (scan == nullptr || channels.empty()) {
+        return {StatusCode::INVALID_ARGUMENT, "not a scan thread's channels"};
+    }
+    try {
+        opener_ = std::make_unique<ChannelOpener>(*hal_, channels, clock);
+    } catch (const std::bad_alloc&) {
+        return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the opener"};
+    }
+    opener_->set_log(std::move(main_log));
+    scan->assign(channels, *opener_, priority, std::move(scan_log));
+    return {};
+}
+
+std::int64_t ScanRunner::poll(std::int64_t now) noexcept {
+    return opener_ == nullptr ? NEVER_NS : opener_->poll(now);
+}
+
+void ScanRunner::stop_opening() noexcept {
+    if (opener_ != nullptr) {
+        opener_->stop();
+    }
+}
+
+std::size_t ScanRunner::close_all() noexcept {
+    return opener_ == nullptr ? 0 : opener_->close_all();
+}
+
+void ScanRunner::release() noexcept {
+    opener_.reset();
+}
+
+}  // namespace scada::driver::detail

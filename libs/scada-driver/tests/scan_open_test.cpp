@@ -23,8 +23,10 @@
 #include "scada/tag/types.h"
 #include "scan_engine.h"
 #include "scan_hosts.h"
+#include "scan_runner.h"
 #include "scan_worker.h"
 #include "sim_transport.h"
+#include "tag_writer.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
@@ -37,6 +39,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -415,6 +418,50 @@ TEST_F(ScanOpenTest, TheHandOverWhileTheScanThreadRuns) {
     worker.join();
     EXPECT_GT(engine_->counts(0).reads, 0U);
     EXPECT_EQ(opener_->close_all(), 0U);
+}
+
+// --- The scan thread's refused writes (107-c1b1, D-305) -------------------
+
+// The scan thread's refused tag writes reach the count the main thread
+// reads as a worker's (`refused_writes`, logged as driver-writes-refused):
+// its sinks' counts are summed after each cycle, by the worker's cycle
+// hook. A context of none refuses every write (SCADA_E_INVALID), so the
+// first BAD written to the channel not open is refused.
+TEST(ScanThreadCounts, ARefusedTagWriteReachesTheMainThreadsCount) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled =
+        compile_with(hal, test::one_device("          - { name: button, "
+                                           "address: { line: 3, direction: "
+                                           "input } }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    StepClock clock;
+    ChannelOpener opener(hal, compiled.config.channels, clock);
+    detail::ScanThread thread(nullptr, std::nullopt, clock, &scada_tag_write,
+                              hal, 1'000'000);
+    ASSERT_TRUE(thread.start().ok());
+    thread.assign(compiled.config.channels, opener, 0, nullptr);
+    std::vector<detail::ScanBegin> begins(1);
+    detail::PointHandles& points = begins.front().points;
+    points.first = {0};
+    points.handles.push_back(1);  // any handle: the context refuses it
+    points.bit_first.push_back(0);
+    points.panel_first = {0};
+    thread.begin(std::move(begins));
+    const auto deadline = std::chrono::steady_clock::now() + WAIT;
+    while (thread.refused_writes() == 0 && !thread.returned() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_GT(thread.refused_writes(), 0U);
+    EXPECT_FALSE(thread.returned()) << thread.failure().message();
+    thread.request_stop();
+    const auto stopped_by = std::chrono::steady_clock::now() + WAIT;
+    while (!thread.returned() &&
+           std::chrono::steady_clock::now() < stopped_by) {
+        std::this_thread::yield();
+    }
+    EXPECT_TRUE(thread.join_if_returned());
 }
 
 // --- at_start (13.4; conformance test 38's framework rows) ----------------

@@ -615,6 +615,11 @@ Status compile_all(const conf::ExpandedConfig& file,
     built.live_digest = digester.enums(root);
     built.control_attach_grace_ns =
         file.process_settings.control_attach_grace_ns;
+    if (file.process_settings.io_priority_value.has_value()) {
+        // Checked by the loader: 2 to 98 (CS 3).
+        built.io_priority =
+            static_cast<int>(*file.process_settings.io_priority_value);
+    }
     // Each output on its target before `configure`, which compiles its
     // lists of writes (D-180); a refused output never reaches it.
     const std::vector<detail::OutputPlace> outputs =

@@ -84,8 +84,11 @@ void LoaderThread::run() noexcept {
             result_.loaded.reason = "a file cannot be read now (test)";
         } else if (request_.held != nullptr) {
             const DirectoryZones zones(request_.zone_dir);
-            result_.loaded = load_held(*request_.held, request_.process,
-                                       *request_.protocol, zones);
+            result_.loaded = request_.hal != nullptr
+                                 ? load_held(*request_.held, request_.process,
+                                             *request_.hal, zones)
+                                 : load_held(*request_.held, request_.process,
+                                             *request_.protocol, zones);
             result_.context.version = result_.loaded.version;
             result_.context.zone_digest = zones.digest();
             result_.context.zone_names = zones.names();
@@ -102,9 +105,14 @@ void LoaderThread::run() noexcept {
                                     std::string(store.status().message());
         } else {
             const DirectoryZones zones(request_.zone_dir);
-            result_.loaded = load_generation(store.value(), request_.process,
-                                             request_.config_hash,
-                                             *request_.protocol, zones);
+            result_.loaded =
+                request_.hal != nullptr
+                    ? load_generation(store.value(), request_.process,
+                                      request_.config_hash, *request_.hal,
+                                      zones)
+                    : load_generation(store.value(), request_.process,
+                                      request_.config_hash, *request_.protocol,
+                                      zones);
             result_.context.version = result_.loaded.version;
             result_.context.zone_digest = zones.digest();
             result_.context.zone_names = zones.names();
