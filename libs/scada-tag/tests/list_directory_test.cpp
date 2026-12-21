@@ -13,7 +13,6 @@
 #include <gtest/gtest.h>
 
 #include <dirent.h>
-#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -34,9 +33,11 @@ using scada::StatusCode;
 using scada::tag::LIST_BUFFER_BYTES;
 using scada::tag::list_directory;
 using scada::tag::detail::dirent_record_at;
+using scada::tag::detail::DirentRecord;
 using scada::tag::detail::list_directory_up_to;
 using scada::tag::testing::names_in;
 using scada::tag::testing::open_directory;
+using scada::tag::testing::open_file;
 using scada::tag::testing::TempDatabase;
 using scada::tag::testing::touch;
 
@@ -186,9 +187,7 @@ TEST_F(ListDirectory, ADescriptorThatIsNotADirectoryCannotBeOpened) {
     // Every error of the open maps the same way: ENOTDIR here, EACCES
     // too, which a test run as root cannot cause.
     touch(base() / "file");
-    const Fd parent = open_directory(base());
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
-    const Fd regular(::openat(parent.get(), "file", O_RDONLY | O_CLOEXEC));
+    const Fd regular = open_file(base() / "file");
     ASSERT_TRUE(regular.valid());
     std::string detail;
     const auto names = list_directory(regular.get(), detail);
@@ -220,20 +219,22 @@ void put_record(std::span<char> bytes, std::size_t offset, std::size_t length,
     }
 }
 
+// The record at `offset`, or an empty one (length 0) where it is refused.
+DirentRecord record_or_empty(std::span<const char> bytes, std::size_t offset) {
+    return dirent_record_at(bytes, offset).value_or(DirentRecord{});
+}
+
 TEST(DirentRecords, AWellFormedRecordGivesItsLengthAndName) {
     std::array<char, BYTES> bytes{};
     put_record(bytes, 0, RECORD, "abc");
-    const auto record = dirent_record_at(bytes, 0);
-    ASSERT_TRUE(record.has_value());
-    // NOLINTBEGIN(bugprone-unchecked-optional-access): asserted above
-    EXPECT_EQ(record->length, RECORD);
-    EXPECT_EQ(record->name, "abc");
+    const DirentRecord record = record_or_empty(bytes, 0);
+    ASSERT_EQ(record.length, RECORD);
+    EXPECT_EQ(record.name, "abc");
     // The next record starts where this one's length says.
     put_record(bytes, RECORD, RECORD, "de");
-    const auto next = dirent_record_at(bytes, record->length);
-    ASSERT_TRUE(next.has_value());
-    EXPECT_EQ(next->name, "de");
-    // NOLINTEND(bugprone-unchecked-optional-access)
+    const DirentRecord next = record_or_empty(bytes, record.length);
+    ASSERT_EQ(next.length, RECORD);
+    EXPECT_EQ(next.name, "de");
 }
 
 TEST(DirentRecords, ARecordShorterThanItsHeaderIsRefused) {
