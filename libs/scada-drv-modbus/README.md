@@ -89,6 +89,6 @@ golden vectors' bytes half (DI conformance test 5) lives in the shared file
 `libs/scada-driver/tests/golden/driver-vectors.txt`, in the lines with
 `bytes=` and `binding=`. `scada-drv-modbus-alloc-test` checks that
 `configure` and `plan` of a device of 65,536 points take no block of
-128 KiB or more from the heap (not in the sanitizer builds). Each
+64 KiB or more from the heap (not in the sanitizer builds). Each
 fuzz target replays its seed corpus (`fuzz/corpus/<target>`) in every
 build, and fuzzes in the `fuzz` build (`ctest --preset fuzz`).

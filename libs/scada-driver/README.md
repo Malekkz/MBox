@@ -752,7 +752,7 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
   peak of 480 MiB (D-185). The compile frees the file before
   it plans (`compile_config` with a `std::unique_ptr`). Its
   `GenerationChangeMemory.*` runs `scada-drv-test-counted`, scada-drv-test
-  with a counting operator new, and expects no allocation of 128 KiB or
+  with a counting operator new, and expects no allocation of 64 KiB or
   more over the start, the change, a damaged version and its fix: the
   large containers of load, compile and engine build are `LargeVector`s,
   mappings of their own, so a generation change's resident peak does not
