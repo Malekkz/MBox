@@ -21,6 +21,7 @@ std::int64_t minor_faults() noexcept {
     if (::getrusage(RUSAGE_THREAD, &usage) != 0) {
         return -1;
     }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): the C library declares these fields of rusage inside unions
     return usage.ru_minflt;
 }
 
@@ -53,6 +54,7 @@ void* prefault_twice(void* context) noexcept {
 TEST(StackPrefault, ThePrefaultedPagesFaultNoMore) {
     void* const stack = ::mmap(nullptr, STACK_BYTES, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+    // NOLINTNEXTLINE(scada-banned,cppcoreguidelines-pro-type-cstyle-cast,cppcoreguidelines-pro-type-reinterpret-cast,performance-no-int-to-ptr): MAP_FAILED is a macro of the operating system that casts -1
     ASSERT_NE(stack, MAP_FAILED);
     pthread_attr_t attributes{};
     ASSERT_EQ(::pthread_attr_init(&attributes), 0);

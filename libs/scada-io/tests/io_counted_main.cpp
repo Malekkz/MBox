@@ -16,6 +16,7 @@
 
 #include "scada/io/process.h"
 
+#include <linux/prctl.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): sigaction is POSIX's, declared here
 #include <sys/prctl.h>
 #include <sys/types.h>
@@ -69,13 +70,15 @@ std::atomic<bool> finished{false};
 // Whether the calling thread is the scan thread, read once per thread when
 // first asked while armed: the scan thread names itself before anything
 // else, and counting is armed long after.
+// The kernel's 16 bytes of a thread name, with the zero (prctl(2)).
+constexpr std::size_t THREAD_NAME_BYTES = 16;
+
 enum class Kind : std::uint8_t { UNKNOWN, SCAN, OTHER };
 
 bool on_scan_thread() noexcept {
     thread_local Kind kind = Kind::UNKNOWN;
     if (kind == Kind::UNKNOWN) {
-        // The kernel's 16 bytes with the zero (prctl(2)).
-        std::array<char, 16> name{};
+        std::array<char, THREAD_NAME_BYTES> name{};
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): prctl has no other form
         const bool read = ::prctl(PR_GET_NAME, name.data()) == 0;
         kind = read && std::string_view(name.data()) == SCAN_THREAD_NAME
