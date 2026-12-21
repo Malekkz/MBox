@@ -785,15 +785,8 @@ TEST_F(IoProcess, ScadaIoReadsTheSimulatorsInputLines) {
     EXPECT_TRUE(stops());
 }
 
-// i. The memory lock (D-312) is asked for once at the start and its
-// outcome logged once: locked, or refused with its errno, after which the
-// scan runs in the fallback mode (DI 2.5) and the inputs still read.
-TEST_F(IoProcess, TheMemoryLockIsLoggedOnceAndARefusalStopsNothing) {
-    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
-    ASSERT_TRUE(start_io());
-    EXPECT_TRUE(reads("d1.button", 1));
-    ASSERT_TRUE(stops());
-    const std::string& err = driver().err();
+// The memory lock's one record in `err`: locked, or refused with its errno.
+void expect_one_memory_lock_record(const std::string& err) {
     const std::size_t locked = records_with(err, "io-memory-locked");
     const std::size_t refused = records_with(err, "io-memory-lock-refused");
     EXPECT_EQ(locked + refused, 1U) << err;
@@ -802,6 +795,17 @@ TEST_F(IoProcess, TheMemoryLockIsLoggedOnceAndARefusalStopsNothing) {
             err, {R"(MESSAGE_ID="io-memory-lock-refused")", "ERRNO="}))
             << err;
     }
+}
+
+// i. The memory lock (D-312) is asked for once at the start and its
+// outcome logged once: locked, or refused with its errno, after which the
+// scan runs in the fallback mode (DI 2.5) and the inputs still read.
+TEST_F(IoProcess, TheMemoryLockIsLoggedOnceAndARefusalStopsNothing) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    EXPECT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(stops());
+    expect_one_memory_lock_record(driver().err());
 }
 
 // j. A HAL read error (every simulator call FAILED) makes the inputs BAD
@@ -854,10 +858,10 @@ TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
         << driver().err();
     ASSERT_TRUE(stops());
     const std::string& err = driver().err();
-    const std::size_t at = err.find("alloc: cycles=");
-    ASSERT_NE(at, std::string::npos) << err;
+    const std::size_t found = err.find("alloc: cycles=");
+    ASSERT_NE(found, std::string::npos) << err;
     std::istringstream line(
-        err.substr(at + std::string_view("alloc: ").size()));
+        err.substr(found + std::string_view("alloc: ").size()));
     std::string cycles_word;
     std::string allocations_word;
     line >> cycles_word >> allocations_word;

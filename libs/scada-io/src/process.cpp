@@ -3,6 +3,7 @@
 #include "scada/io/process.h"
 
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>

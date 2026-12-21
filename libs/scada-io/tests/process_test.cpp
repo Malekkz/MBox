@@ -37,7 +37,7 @@ TEST(Process, TheProcessIsIo) {
 }
 
 // The unit's command line: the version store only.
-TEST(Process, TheStoreIsRequiredAndEnough) {
+TEST(Process, TheStoreIsEnough) {
     const Parsed store = parsed({"--store", "/var/lib/scada/conf"});
     if (!store.options) {
         FAIL() << store.err;
@@ -46,6 +46,9 @@ TEST(Process, TheStoreIsRequiredAndEnough) {
     EXPECT_TRUE(store.options->base_dir.empty());
     EXPECT_TRUE(store.options->retain_dir.empty());
     EXPECT_EQ(store.options->tagd_uid, -1);
+}
+
+TEST(Process, WithoutTheStoreTheCommandLineIsRefused) {
     const Parsed none = parsed({});
     EXPECT_FALSE(none.options.has_value());
     EXPECT_NE(none.err.find("--store is required"), std::string::npos);
