@@ -268,7 +268,49 @@ TEST_F(RegionsRefusedAsUser, ARefusedQueueIsCountedLoggedAndClearsAgain) {
 // refusal and starts again; this store has no active version, so it idles.
 // The root preset is the only one where a permission can be refused: an
 // unprivileged run owns its store, and root bypasses permissions.
-class StoreUnusableAsUser : public RegionsRefusedAsUser {};
+class StoreUnusableAsUser : public RegionsRefusedAsUser {
+protected:
+    // The refusal: its record with the errno, and state 2 with
+    // `config_id` 0 in the driver's tags.
+    ::testing::AssertionResult refused_unusable(ChildProcess& driver) {
+        if (!logs(driver, R"(CASE="store_unusable")")) {
+            return ::testing::AssertionFailure() << "no refusal";
+        }
+        if (!has(driver.err(), std::generic_category().message(EACCES))) {
+            return ::testing::AssertionFailure()
+                   << "no EACCES: " << driver.err();
+        }
+        observe();
+        if (!eventually(handle("sys.proc.drv-test.config_state"), refused)) {
+            return ::testing::AssertionFailure()
+                   << "not state 2: " << driver.err();
+        }
+        if (read(handle("sys.proc.drv-test.config_id")).value != 0U) {
+            return ::testing::AssertionFailure() << "config_id not 0";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Started again once the store opens: this store has no active
+    // version, so it idles; the refusal was logged once.
+    static ::testing::AssertionResult started_again(ChildProcess& driver) {
+        if (!logs(driver, R"(MESSAGE_ID="driver-idle-no-version")") ||
+            !has(driver.err(), "idle: no active version")) {
+            return ::testing::AssertionFailure()
+                   << "not idle: " << driver.err();
+        }
+        if (count_of(driver.err(), R"(MESSAGE_ID="driver-config-refused")") !=
+            1U) {
+            return ::testing::AssertionFailure()
+                   << "refused more than once: " << driver.err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    static bool refused(const scada_value& value) {
+        return value.quality == SCADA_QUALITY_GOOD && value.value == REFUSED;
+    }
+};
 
 TEST_F(StoreUnusableAsUser, AStoreItMayNotOpenIsRefusedUntilItCan) {
     start_tagd({{.name = "line1", .tags = {"d1.v"}}});
@@ -278,26 +320,15 @@ TEST_F(StoreUnusableAsUser, AStoreItMayNotOpenIsRefusedUntilItCan) {
     std::optional<ChildProcess> driver =
         start_driver({"--store", store.string(), "--endpoint", "line1", "tcp",
                       "127.0.0.1", "1"});
-    ASSERT_TRUE(driver.has_value());
-    ASSERT_TRUE(logs(*driver, R"(CASE="store_unusable")"));
-    EXPECT_TRUE(has(driver->err(), std::generic_category().message(EACCES)))
-        << driver->err();
-    observe();
-    EXPECT_TRUE(eventually(handle("sys.proc.drv-test.config_state"),
-                           [](const scada_value& value) {
-                               return value.quality == SCADA_QUALITY_GOOD &&
-                                      value.value == REFUSED;
-                           }))
-        << driver->err();
-    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, 0U);
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    ChildProcess& process = *driver;
+    ASSERT_TRUE(refused_unusable(process));
     // Usable again: at the next look, within the 5 s poll.
     ASSERT_EQ(::chmod(store.c_str(), RUNNABLE), 0);
-    EXPECT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-idle-no-version")"));
-    EXPECT_TRUE(has(driver->err(), "idle: no active version")) << driver->err();
-    EXPECT_EQ(count_of(driver->err(), R"(MESSAGE_ID="driver-config-refused")"),
-              1U)
-        << driver->err();
-    EXPECT_TRUE(stops_cleanly(*driver));
+    EXPECT_TRUE(started_again(process));
+    EXPECT_TRUE(stops_cleanly(process));
 }
 
 }  // namespace
