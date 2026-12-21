@@ -85,6 +85,42 @@ constexpr std::string_view WITH_OUTPUT =
     "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
     "target: d1.lamp, no_feedback: true }\n";
 
+// INPUTS with the channel's largest back-off raised from 2 s to 3 s: a
+// change a protocol driver hands over live (DI 3.2), on the same tag set.
+constexpr std::string_view INPUTS_SLOWER_RETRY =
+    "channels:\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c1.yaml\n"
+    "    channel: { name: c1, reconnect: { min: 1s, max: 3s } }\n"
+    "    devices:\n"
+    "      - name: d1\n"
+    "        points:\n"
+    "          - { name: button, value_type: int64, address: { line: 3, "
+    "direction: input } }\n"
+    "          - { name: other, value_type: int64, address: { line: 4, "
+    "direction: input } }\n";
+
+// Channel c1 with `button` and a second local channel c2 with input
+// `knob` on line 6.
+constexpr std::string_view TWO_CHANNELS =
+    "channels:\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c1.yaml\n"
+    "    channel: { name: c1 }\n"
+    "    devices:\n"
+    "      - name: d1\n"
+    "        points:\n"
+    "          - { name: button, value_type: int64, address: { line: 3, "
+    "direction: input } }\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c2.yaml\n"
+    "    channel: { name: c2 }\n"
+    "    devices:\n"
+    "      - name: d2\n"
+    "        points:\n"
+    "          - { name: knob, value_type: int64, address: { line: 6, "
+    "direction: input } }\n";
+
 // The tags of channel c1, all of the scan thread's owner (CS 12.5: every
 // local channel writes `io.scan`), with its system tags; `io` itself is
 // the main thread's, with the `sys.proc.io.*` tags.
@@ -512,6 +548,87 @@ TEST_F(ScanProcess, AFailedStartAfterTheAssignClosesWhatItOpened) {
     const HalCounts printed = counts();
     EXPECT_EQ(printed.closes, printed.opens);
     EXPECT_EQ(printed.calls_after_close, 0U);
+}
+
+// h. A new active version on the same tag set, with a change a protocol
+// driver hands over live: a scan driver has no live hand-over before
+// 107-d, so it reloads through the detach and reattach (its record names
+// why), runs the new `config_id` and opens the channel again; every open
+// is closed by the stop. A reload that reached the protocols' hand-over
+// would end the process in `protocol_of`.
+TEST_F(ScanProcess, ALiveReloadGoesThroughTheDetachAndReopens) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    add_active(2, ID_B, INPUTS_SLOWER_RETRY);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    EXPECT_TRUE(has_record(
+        driver().err(),
+        {R"(MESSAGE_ID="driver-reload-fallback")",
+         R"x(REASON="local channels reload through the detach (107-d)")x"}))
+        << driver().err();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.io.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }))
+        << driver().err();
+    // The channel opened again by the new attach's opener: its record a
+    // second time (the tags keep their values over the detach, so a read
+    // alone does not tell).
+    constexpr std::string_view OPENED = R"(CHANNEL="c1" STATE="open")";
+    EXPECT_TRUE(driver().wait_for_error(
+        [&](std::string_view err) { return count_of(err, OPENED) >= 2; },
+        WAIT_LIMIT))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("d1.other", 0));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// i. Every local channel is the scan thread's (13.1): two channels whose
+// tags are of two owners fail the start, naming the channel, and nothing
+// is opened.
+TEST_F(ScanProcess, LocalChannelsOfTwoOwnersAreRefused) {
+    start_tagd(
+        {ChannelTags{.name = "c1", .tags = {"d1.button"}, .owner = "io.scan"},
+         ChannelTags{.name = "c2", .tags = {"d2.knob"}, .owner = "io.other"}});
+    add_active(1, ID_A, TWO_CHANNELS);
+    ASSERT_TRUE(launch());
+    EXPECT_TRUE(fails_start(driver(),
+                            "channel c2 writes another owner than the scan "
+                            "thread's"));
+    const HalCounts printed = counts();
+    EXPECT_EQ(printed.attempts, 0U);
+    EXPECT_EQ(printed.opens, 0U);
+}
+
+// i. A local channel whose tags are of the main thread's owner, `io`,
+// fails the start (CS 12.5), and nothing is opened.
+TEST_F(ScanProcess, ALocalChannelOfTheMainThreadsOwnerIsRefused) {
+    start_tagd({ChannelTags{
+        .name = "c1", .tags = {"d1.button", "d1.other"}, .owner = "io"}});
+    add_active(1, ID_A, INPUTS);
+    ASSERT_TRUE(launch());
+    EXPECT_TRUE(fails_start(
+        driver(), "channel c1 writes owner io, the main thread's (CS 12.5)"));
+    const HalCounts printed = counts();
+    EXPECT_EQ(printed.attempts, 0U);
+    EXPECT_EQ(printed.opens, 0U);
+}
+
+// j. A Driver destroyed while its scan thread still runs (a stall, so
+// `joined()` is false) leaves the scan runner, whose opener holds the
+// channel's state: nothing is closed under the scan thread. The process
+// then ends at once (std::_Exit), so the runner left is never reported as
+// a leak.
+TEST_F(ScanProcess, ADriverDestroyedUnjoinedClosesNothingUnderTheScan) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--stall-after-reads", "5",
+                              "--destroy-unjoined"}));
+    ASSERT_TRUE(ends_with(driver(), EXIT_STALL));
+    const HalCounts printed = counts();
+    EXPECT_EQ(printed.opens, 1U);
+    EXPECT_EQ(printed.closes, 0U);
 }
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)

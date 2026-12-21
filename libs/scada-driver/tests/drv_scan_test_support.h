@@ -45,6 +45,12 @@ struct ScanTestOptions {
     // stop comes, so a channel closed before its join is seen (D-305 step
     // 5 after step 3).
     std::uint32_t hold_reads_after = 0;
+    // `--destroy-unjoined`: a run whose threads are not joined destroys the
+    // Driver anyway, then prints the HAL's counts without destroying the
+    // HAL (a thread may still call it) and ends the process at once. The
+    // Driver's own unjoined path is then run: it must leave what a thread
+    // still uses, the scan runner's opener and its states included.
+    bool destroy_unjoined = false;
     bool help = false;
 };
 
@@ -93,6 +99,9 @@ public:
         const CompiledChannel& channel, HalChannelState& state,
         std::span<const HalWrite> writes,
         std::span<HalWriteResult> results) const noexcept override;
+
+    // Prints the `scan-test:` line, as the destructor does.
+    void print_counts() const;
 
 private:
     // The state a call is given, unwrapped; counts a call on a state that

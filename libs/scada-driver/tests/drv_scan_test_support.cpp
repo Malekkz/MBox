@@ -46,7 +46,7 @@ constexpr std::string_view USAGE =
     "           [--tagd-uid N] [--process NAME] [--heartbeat-ms N]\n"
     "           [--scan-period-ms N] [--input-high LINE]...\n"
     "           [--fail-opens K] [--absent-opens K] [--stall-after-reads K]\n"
-    "           [--hold-reads-after K]\n"
+    "           [--hold-reads-after K] [--destroy-unjoined]\n"
     "A driver of local I/O on the test HAL (D-305), for the integration\n"
     "tests of the scan runner. It loads the configuration of the process\n"
     "(--process, by default io) from the version store DIR.\n"
@@ -57,6 +57,9 @@ constexpr std::string_view USAGE =
     "the scan stalls.\n"
     "--hold-reads-after holds every read after the first K for up to 300 ms,\n"
     "or until a channel is closed, before it touches its channel.\n"
+    "--destroy-unjoined destroys the driver of a run whose threads are not\n"
+    "joined, prints the counts below without destroying the HAL, and ends\n"
+    "the process at once.\n"
     "At the end of a run whose threads are joined, the line `scan-test:\n"
     "opens=A closes=B calls_after_close=C attempts=D` is printed on\n"
     "standard error once the HAL is destroyed, before the tag database is\n"
@@ -198,6 +201,10 @@ private:
         if (arg == "--hold-reads-after") {
             return count(options_.hold_reads_after, MAX_COUNT);
         }
+        if (arg == "--destroy-unjoined") {
+            options_.destroy_unjoined = true;
+            return true;
+        }
         return false;
     }
 
@@ -237,6 +244,10 @@ ScriptedHal::ScriptedHal(TestLines& lines,
       absent_left_(options.absent_opens) {}
 
 ScriptedHal::~ScriptedHal() {
+    print_counts();
+}
+
+void ScriptedHal::print_counts() const {
     // One string, so that the line is one write beside the logger's.
     const std::string line =
         "scan-test: opens=" +
@@ -414,6 +425,13 @@ int scan_test_run(int argc, char** argv) {
         constexpr std::chrono::milliseconds FLUSH_LIMIT{1000};
         // A flush that times out loses only records: the exit goes on.
         (void)logger.value().flush(FLUSH_LIMIT);
+        if (options->destroy_unjoined) {
+            // The Driver's unjoined path (driver.h): it leaves what a thread
+            // still runs on. The HAL stays, as a thread may still call it;
+            // its counts say whether a channel was closed under the scan.
+            process.reset();
+            hal->print_counts();
+        }
         std::_Exit(exit_status(end));
     }
     // D-305's stop order: every channel is closed, then the HAL is
