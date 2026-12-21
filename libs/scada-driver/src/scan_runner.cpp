@@ -209,7 +209,24 @@ bool ScanThread::returned() const noexcept {
 }
 
 std::int64_t ScanThread::stall_limit_ns() const noexcept {
-    return scan_stall_limit_ns(period_ns_);
+    const ScanWorker* const worker = worker_.load(std::memory_order_acquire);
+    return scan_stall_limit_ns(worker == nullptr
+                                   ? period_ns_.load(std::memory_order_acquire)
+                                   : worker->limit_period_ns());
+}
+
+bool ScanThread::set_period(std::int64_t period_ns) noexcept {
+    if (period_ns <= 0) {
+        return false;
+    }
+    // As request_stop(): a worker published before the period was read
+    // takes it here; one published after reads it in `run`.
+    period_ns_.store(period_ns, std::memory_order_seq_cst);
+    ScanWorker* const worker = worker_.load(std::memory_order_seq_cst);
+    if (worker != nullptr) {
+        (void)worker->set_period(period_ns);
+    }
+    return true;
 }
 
 std::uint64_t ScanThread::refused_writes() const noexcept {
@@ -299,8 +316,8 @@ Status ScanThread::build() noexcept {
             return made.status();
         }
         engine_ = std::move(made).value();
-        worker_holder_ =
-            std::make_unique<ScanWorker>(*engine_, period_ns_, priority_);
+        worker_holder_ = std::make_unique<ScanWorker>(
+            *engine_, period_ns_.load(std::memory_order_seq_cst), priority_);
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the scan"};
     }
@@ -362,6 +379,9 @@ void ScanThread::run() noexcept {
         log_unnamed(named);
     }
     worker_.store(worker_holder_.get(), std::memory_order_seq_cst);
+    // A re-time asked for while the worker was built (set_period()).
+    (void)worker_holder_->set_period(
+        period_ns_.load(std::memory_order_seq_cst));
     phase_.store(Phase::RUNNING, std::memory_order_release);
     if (!stop_.load(std::memory_order_seq_cst)) {
         worker_holder_->run();
@@ -392,6 +412,15 @@ Status ScanRunner::assign(ChannelThread& thread,
     }
     opener_->set_log(std::move(main_log));
     scan->assign(channels, *opener_, priority, std::move(scan_log));
+    return {};
+}
+
+Status ScanRunner::retime(ChannelThread& thread,
+                          std::int64_t period_ns) noexcept {
+    auto* const scan = dynamic_cast<ScanThread*>(&thread);
+    if (scan == nullptr || !scan->set_period(period_ns)) {
+        return {StatusCode::INVALID_ARGUMENT, "not a scan thread's period"};
+    }
     return {};
 }
 

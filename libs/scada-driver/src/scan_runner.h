@@ -88,8 +88,14 @@ public:
     [[nodiscard]] const Status& failure() const noexcept override {
         return failure_;
     }
+    // The scan's stall limit (13.1, 2.6) from ScanPeriod's limit period:
+    // 3 × max(old, new) + 1 s for the cycle that straddles a re-time.
     [[nodiscard]] std::int64_t stall_limit_ns() const noexcept override;
     [[nodiscard]] std::uint64_t refused_writes() const noexcept override;
+    // Any thread: the scan period from the scan's next cycle boundary on,
+    // a live re-time (D-323); before the scan runs, its first period. False,
+    // and nothing changes, for a period of 0 or less.
+    bool set_period(std::int64_t period_ns) noexcept;
     // Local channels log no device records yet; kept for 107-c2b's.
     void set_record_budget(std::size_t /*budget*/) noexcept override {}
 
@@ -127,7 +133,9 @@ private:
     Clock* clock_;
     TagWriteFn write_;
     const Hal* hal_;
-    std::int64_t period_ns_;
+    // The period last asked for; the worker is built with it, and a
+    // re-time before the worker is published is passed on by `run`.
+    std::atomic<std::int64_t> period_ns_;
     int priority_ = 0;
 
     std::span<const CompiledChannel> channels_;
@@ -192,6 +200,12 @@ public:
     std::int64_t poll(std::int64_t now) noexcept;
     // Main thread: no open from now on (the start of the stop).
     void stop_opening() noexcept;
+    // Any thread: `thread` (one this runner made) scans at `period_ns` from
+    // its next cycle boundary on (ScanThread::set_period; D-323).
+    // INVALID_ARGUMENT for a thread this runner did not make or a period
+    // of 0 or less.
+    [[nodiscard]] static Status retime(ChannelThread& thread,
+                                       std::int64_t period_ns) noexcept;
     // Main thread, after the scan thread is joined (D-305 step 5): closes
     // every channel opened. Returns how many states the scan thread never
     // took over.

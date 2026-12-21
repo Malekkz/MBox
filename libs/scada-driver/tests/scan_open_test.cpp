@@ -464,6 +464,62 @@ TEST(ScanThreadCounts, ARefusedTagWriteReachesTheMainThreadsCount) {
     EXPECT_TRUE(thread.join_if_returned());
 }
 
+// A re-time of the scan thread (D-323): one asked for before the scan
+// runs is its first period; one asked for while it runs is taken at a
+// cycle boundary; the stall limit follows. ScanRunner::retime refuses a
+// period of 0 or less.
+TEST(ScanThreadRetime, TheStallLimitFollowsTheScanPeriod) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled =
+        compile_with(hal, test::one_device("          - { name: button, "
+                                           "address: { line: 3, direction: "
+                                           "input } }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    StepClock clock;
+    ChannelOpener opener(hal, compiled.config.channels, clock);
+    constexpr std::int64_t MS = 1'000'000;
+    detail::ScanThread thread(nullptr, std::nullopt, clock, &scada_tag_write,
+                              hal, MS);
+    EXPECT_EQ(thread.stall_limit_ns(), detail::scan_stall_limit_ns(MS));
+    EXPECT_EQ(detail::ScanRunner::retime(thread, 0).code(),
+              StatusCode::INVALID_ARGUMENT);
+    ASSERT_TRUE(detail::ScanRunner::retime(thread, 5 * MS).ok());
+    EXPECT_EQ(thread.stall_limit_ns(), detail::scan_stall_limit_ns(5 * MS));
+    ASSERT_TRUE(thread.start().ok());
+    thread.assign(compiled.config.channels, opener, 0, nullptr);
+    std::vector<detail::ScanBegin> begins(1);
+    detail::PointHandles& points = begins.front().points;
+    points.first = {0};
+    points.handles.push_back(1);
+    points.bit_first.push_back(0);
+    points.panel_first = {0};
+    thread.begin(std::move(begins));
+    const auto until = [&](auto done) {
+        const auto deadline = std::chrono::steady_clock::now() + WAIT;
+        while (!done() && !thread.returned() &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        return done();
+    };
+    const std::uint64_t first = thread.progress();
+    EXPECT_TRUE(until([&] { return thread.progress() >= first + 3; }));
+    EXPECT_EQ(thread.stall_limit_ns(), detail::scan_stall_limit_ns(5 * MS));
+    ASSERT_TRUE(detail::ScanRunner::retime(thread, MS).ok());
+    EXPECT_TRUE(until([&] {
+        return thread.stall_limit_ns() == detail::scan_stall_limit_ns(MS);
+    }));
+    EXPECT_FALSE(thread.returned()) << thread.failure().message();
+    thread.request_stop();
+    const auto stopped_by = std::chrono::steady_clock::now() + WAIT;
+    while (!thread.returned() &&
+           std::chrono::steady_clock::now() < stopped_by) {
+        std::this_thread::yield();
+    }
+    EXPECT_TRUE(thread.join_if_returned());
+}
+
 // --- at_start (13.4; conformance test 38's framework rows) ----------------
 
 // Opens the lamp's channel of tree(at_start) with the line found at

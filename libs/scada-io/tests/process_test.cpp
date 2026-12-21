@@ -131,7 +131,9 @@ void throw_bad_alloc() {
 [[noreturn]] void run_with_a_throwing_hook() {
     const std::array<const char*, 3> argv{"scada-io", "--store",
                                           "/nonexistent-scada-store"};
-    std::_Exit(run_process(argv, {.before_run = &throw_bad_alloc}));
+    TestHooks hooks;
+    hooks.before_run = &throw_bad_alloc;
+    std::_Exit(run_process(argv, hooks));
 }
 
 // Memory that runs out before the run is a failed start, EXIT_ERROR, and no

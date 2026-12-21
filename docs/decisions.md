@@ -9222,3 +9222,31 @@ Reason: the contract allows SCADA_E_BUSY from a read, and test 26 already measur
 Consequences:
 - The recurrence at 8929eedd (2 busy items in 10,000,000 reads) passes; 22 or more busy items in a run fail it where the bound applies.
 - Tests: `scada-test-support-unit-test`, `BusyRate.*`. The bound is 21 for 10,000,000 reads and 35 for 20,000,000, test 26's figure. The recurrence counts 2 and does not fail. Every busy item counts. Any other item code, and a call code that disagrees with its items, fail. A run passes at the bound and fails one above it, and fails only where the build gates. A mean of 8.3056, whose P(X <= 18) is 0.999 - 9e-9, gives 19, so a comparison loosened by 1e-4 is caught. The ledger counts the recurrence and names it without failing, judges every call item by item (an OK call with a busy or other item fails), names a failed call with its items, and names at most 20 of each.
+
+## D-323: The scan period is an atomic, taken at a cycle boundary, and the straddling cycle's stall limit is the longer period's (#107, 107-d1b)
+
+Date: 2026-12-21
+Phase / issue: 2, #107 (P2-10, `scada-io`), slice 107-d1b; implements the mechanism of D-317's live re-time (PR 488)
+Status: accepted (the lead's ruling on 107-d1's plan, with the committee, 2026-12-21: d1b first, the live path off until it is in). No contract change: driver interface 13.1 states the re-time (PR 488). Nothing outside tests asks for a re-time yet; 107-d1a does, at a reload.
+
+Context: the scan thread's period was fixed at construction: `ScanWorker::period_ns_`, with the next wake `next += period_ns_`, and `ScanThread::stall_limit_ns()` from its own fixed `period_ns_`. D-317's live re-time changes the period of a running scan, so the period must change under the scan thread without a lock, and the watchdog must not take a stall in the cycle that straddles the change.
+
+Decision:
+- **The period.** `ScanPeriod` (`libs/scada-driver/src/scan_worker.h`) holds it. Another thread asks for a period with one release store (`ScanWorker::set_period`, `ScanThread::set_period`, `ScanRunner::retime`). The scan thread takes it with one acquire load when it computes its next wake, the cycle boundary. The next wake is the last wake plus the new period: no cycle is skipped and none is caught up. A period of 0 or less is refused, and nothing changes.
+- **The stall limit.** Only the scan thread writes the period the limit is taken from. At the boundary that takes a new period, it becomes max(old, new), so the straddling cycle is allowed 3 × max(old, new) + 1 s (`scan_stall_limit_ns`). At the next boundary, after the first full cycle at the new period, it becomes the new period. `ScanThread::stall_limit_ns()` reads it atomically.
+
+  Since no other thread writes it, a re-time asked for while a cycle runs cannot lower the limit under that cycle. When two periods are asked for between two boundaries, only the last is taken, and the straddling cycle gets the longer of it and the period it ran at.
+- **Before the scan runs.** `ScanThread` keeps the period last asked for in an atomic, and builds its worker with it. A re-time that races the worker's publication is not lost. As with the stop flag, both sides use seq_cst: `set_period` stores the period, then reads the worker pointer. `run` publishes the worker, then passes the period on.
+- **For tests only.** `DriverSettings::scan_retimes` lists re-times, each `{after_progress, period_ns}` with a period in (0, MAX_SCAN_PERIOD_NS]. The main thread asks for each in turn, at its first heartbeat wake after the scan thread's progress reaches it. `scada::io::TestHooks::scan_retimes` passes them through for `scada-io-counted` only.
+
+Reason: one release store and one acquire load are the least the cycle can carry. They add no lock, no system call and no allocation, so the scan stays within DI 13.3. Keeping the limit's period the scan thread's own makes the straddle rule hold without a compare-and-swap.
+
+Consequences:
+- Conformance test 3's process row (`IoCountedProcess.TheScanThreadAllocatesNothingIn10000Cycles`) re-times the scan inside the counted cycles, from 1 ms to 2 ms at a progress of 3,000 and back at 3,500. It still expects 0 allocations and `minflt=0`. It also counts the armed sleeps whose deadline is exactly 2 ms after the one before, `retimed=R`, and expects at least 100. One run read `retimed=501`.
+- The watchdog cannot show the straddle rule in a running process. With periods from 1 ms to 100 ms, the fixed limit (3 periods plus 1 s) is always above 1 s, longer than any real gap. The rule is therefore pinned by `ScanPeriodTest.*`, which steps `ScanPeriod` directly, and by `ScanThreadRetime.TheStallLimitFollowsTheScanPeriod` and `ScanWorkerTest.ARunningScanIsRetimedBothWays`, which re-time a running scan both ways.
+- Mutants, each caught:
+  - a fixed limit (never written): 4 tests fail;
+  - the new period's limit at once, with no max: 2 fail;
+  - the period never taken: 6 unit tests fail, and test 3 reads `retimed=0`;
+  - `ScanThread::set_period` not passing the period to a running worker: `ScanThreadRetime` fails.
+- 107-d1a asks for a re-time at a reload whose `io` file differs from the running one only in `process_settings.scan_period` (D-324). Until then, every reload of `scada-io` still goes through the detach.
