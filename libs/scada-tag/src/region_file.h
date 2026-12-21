@@ -39,6 +39,9 @@ inline constexpr mode_t REGION_FILE_MODE = 0640;
 // most 1 + 1,024 + 3 * 1,023 + 4,096 regions; anything beyond this limit is
 // left for the next scan.
 inline constexpr std::size_t MAX_DIRECTORY_ENTRIES = 65'536;
+// The stack buffer a directory read takes (D-319): 8 KiB, room for about a
+// hundred records of the longest names, so a read is a few system calls.
+inline constexpr std::size_t LIST_BUFFER_BYTES = 8192;
 
 // Opens `name` relative to the directory open as `dir_fd` (AT_FDCWD: the
 // working directory, or `name` is absolute) with the flags `flags` of
@@ -135,7 +138,10 @@ struct RegionIdentity {
 
 // The names in the directory open as `dir_fd`, without "." and "..", at
 // most MAX_DIRECTORY_ENTRIES of them, sorted by their bytes. The names are
-// outside input.
+// outside input. Reads with getdents64 into LIST_BUFFER_BYTES on the
+// caller's stack, so that nothing of the read goes to the heap (D-319,
+// #485); never called from SCADA_RT code or a thread with a small stack.
+// IO_ERROR when the directory cannot be opened or read.
 [[nodiscard]] Result<std::vector<std::string>> list_directory(
     int dir_fd, std::string& detail);
 // The same, and `complete` false if the directory held more than
@@ -143,6 +149,25 @@ struct RegionIdentity {
 // (review D1 of #93: a caller that must see every entry can tell).
 [[nodiscard]] Result<std::vector<std::string>> list_directory(
     int dir_fd, std::string& detail, bool& complete);
+
+namespace detail {
+// One record of getdents64: its length in bytes and its name.
+struct DirentRecord {
+    std::size_t length = 0;
+    std::string_view name;
+};
+
+// The record at byte `at` of `records`, the bytes one getdents64 read gave
+// (linux_dirent64: inode, offset, length, type, the name and its NUL), or
+// nothing if its length is shorter than a record or runs past the bytes,
+// or its name has no NUL inside it. The name views `records`.
+[[nodiscard]] std::optional<DirentRecord> dirent_record_at(
+    std::span<const char> records, std::size_t at) noexcept;
+
+// list_directory with a limit of its own, for the tests of the limit.
+[[nodiscard]] Result<std::vector<std::string>> list_directory_up_to(
+    int dir_fd, std::size_t limit, std::string& detail, bool& complete);
+}  // namespace detail
 
 // A region file under construction (section 3.2). It exists under its
 // temporary name until `publish`; if the builder is destroyed before that,
