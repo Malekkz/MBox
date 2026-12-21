@@ -922,21 +922,30 @@ protected:
 
     // Waits until `holds` is true of a read of `tag`, up to `limit`;
     // each wait between reads is for the next change of the observed
-    // owner, at most 50 ms.
+    // owner, at most 50 ms. One read more once `limit` has passed: a last
+    // wait that overran the deadline (a loaded machine) ends with a read
+    // of the tag as it is then, not with none (#326). It passes only if
+    // `holds` is true at that moment.
     bool eventually(std::uint32_t tag,
                     const std::function<bool(const scada_value&)>& holds,
                     milliseconds limit = WAIT_LIMIT) {
         const auto end = SteadyClock::now() + limit;
         while (SteadyClock::now() < end) {
             // A busy read is no answer: wait for the next change.
-            if (const std::optional<scada_value> value = try_read(tag);
-                value.has_value() && holds(*value)) {
+            if (holds_now(tag, holds)) {
                 return true;
             }
             scada_change change{};
             (void)scada_sub_next(sub_, &change, 50);
         }
-        return false;
+        return holds_now(tag, holds);
+    }
+
+    // True if a read of `tag` now holds `holds`; a busy read is false.
+    bool holds_now(std::uint32_t tag,
+                   const std::function<bool(const scada_value&)>& holds) {
+        const std::optional<scada_value> value = try_read(tag);
+        return value.has_value() && holds(*value);
     }
 
     // `channel` never connected, as a disabled one is (DI 3.5): its
