@@ -12,7 +12,15 @@
 // tell the floor. The figures are printed as `key=value` lines and
 // recorded as properties of the test. Every call must return SCADA_OK; the
 // failure message names each call that did not, with its code, and for
-// `read_many` each item that did not (#384).
+// `read_many` each item that did not (#384). One exception (decision D-318,
+// the product owner's ruling on #384): an item of `read_many` may give
+// SCADA_E_BUSY, which the contract allows. Those are counted apart and
+// judged by the criterion of conformance test 26: fewer than 1 in 1,000,000
+// reads, with test 26's statistical bound and its gate (the bound applies
+// in an optimised build without a sanitizer, SCADA_TAG_BUSY_GATE=1; other
+// builds print the count). A call of `read_many` with any other item code,
+// or a code that disagrees with its items, and any other call that does not
+// return SCADA_OK, still fail the test.
 //
 // It fails on a target, each with its source (decision D-57):
 // - the scan of 5,000 tags: median below 0.5 ms (contract section 16, the
@@ -41,6 +49,7 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/types.h"
+#include "scada/test/busy_rate.h"
 #include "scada/test/child_process.h"
 
 #include <gtest/gtest.h>
@@ -147,10 +156,14 @@ void report(const std::string& name, const Figures& figures) {
 }
 
 // The calls that did not return SCADA_OK, for the failure message (#384):
-// `failed` counts them, `lines` names the first MAX_FAILURE_LINES of them.
+// `failed` counts those that fail the test, `lines` names the first
+// MAX_FAILURE_LINES of them. `busy` counts the items of `read_many` that
+// gave SCADA_E_BUSY, `busy_lines` names the first of them (D-318).
 struct Failures {
     std::size_t failed = 0;
     std::vector<std::string> lines;
+    std::uint64_t busy = 0;
+    std::vector<std::string> busy_lines;
 };
 
 // At most this many failed calls and items are named; the count is exact.
@@ -171,11 +184,18 @@ std::string code_name(int code) {
     return name + " (" + std::to_string(code) + ")";
 }
 
+// Records a line for `what` that gave `code` in `lines`, while there is
+// room.
+void note_line(std::vector<std::string>& lines, const std::string& what,
+               int code) {
+    if (lines.size() < MAX_FAILURE_LINES) {
+        lines.push_back(what + ": " + code_name(code));
+    }
+}
+
 // Records a line for `what` that gave `code`, while there is room.
 void note_failure(Failures& failures, const std::string& what, int code) {
-    if (failures.lines.size() < MAX_FAILURE_LINES) {
-        failures.lines.push_back(what + ": " + code_name(code));
-    }
+    note_line(failures.lines, what, code);
 }
 
 // The failure message: the count and the named calls and items.
@@ -188,17 +208,31 @@ std::string failure_text(const Failures& failures) {
     return text;
 }
 
+// The message of a count of SCADA_E_BUSY above the bound: the count and the
+// named items.
+std::string busy_text(const Failures& failures, std::uint64_t reads,
+                      std::uint64_t bound) {
+    std::string text = std::to_string(failures.busy) + " SCADA_E_BUSY in " +
+                       std::to_string(reads) + " reads; bound " +
+                       std::to_string(bound);
+    for (const std::string& line : failures.busy_lines) {
+        text += "\n  " + line;
+    }
+    return text;
+}
+
 // Times `samples` calls of `call`, which is given the number of the call
 // and returns its code, and calls `beat` every CALLS_PER_BEAT calls,
-// outside the timing. Counts the calls that did not return SCADA_OK and
-// names them as `name` and their number; `items`, if set, is then called
-// with that number, outside the timing, to name the items of a call of
-// several tags.
+// outside the timing. A call that did not return SCADA_OK fails the test,
+// and is counted and named as `name` and its number, unless `items` is set:
+// `items` is then called outside the timing with the call's name and code,
+// names the items of a call of several tags, and says whether the call
+// fails the test (D-318).
 Figures time_calls(
     const std::string& name, std::size_t samples,
     const std::function<int(std::size_t)>& call,
     const std::function<void()>& beat, Failures& failures,
-    const std::function<void(std::size_t, const std::string&)>& items = {}) {
+    const std::function<bool(const std::string&, int)>& items = {}) {
     std::vector<std::int64_t> times(samples);
     for (std::size_t i = 0; i < samples; ++i) {
         if (i % CALLS_PER_BEAT == 0) {
@@ -208,11 +242,10 @@ Figures time_calls(
         const int code = call(i);
         times[i] = now_ns() - start;
         if (code != SCADA_OK) {
-            ++failures.failed;
             const std::string what = name + " call " + std::to_string(i);
-            note_failure(failures, what, code);
-            if (items) {
-                items(i, what);
+            if (!items || items(what, code)) {
+                ++failures.failed;
+                note_failure(failures, what, code);
             }
         }
     }
@@ -446,14 +479,25 @@ protected:
                                            values.data(), status.data());
             },
             beat, failures,
-            [&](std::size_t /*call*/, const std::string& what) {
+            [&](const std::string& what, int code) {
+                const scada::test::ReadManyTally tally =
+                    scada::test::tally_read_many(code, status);
+                failures.busy += tally.busy;
                 for (std::size_t item = 0; item < BATCH; ++item) {
-                    if (status.at(item) != SCADA_OK) {
-                        note_failure(failures,
-                                     what + " item " + std::to_string(item),
-                                     status.at(item));
+                    const int item_code = status.at(item);
+                    if (item_code == SCADA_OK) {
+                        continue;
+                    }
+                    const std::string named =
+                        what + " item " + std::to_string(item);
+                    if (item_code == SCADA_E_BUSY) {
+                        note_line(failures.busy_lines, named, item_code);
+                    }
+                    if (tally.other) {
+                        note_failure(failures, named, item_code);
                     }
                 }
+                return tally.other;
             });
         all["write"] = time_calls(
             "write", SINGLE_SAMPLES,
@@ -481,7 +525,31 @@ protected:
             beat, failures);
         const std::size_t failed = failures.failed;
         EXPECT_EQ(failed, 0U) << failure_text(failures);
+        expect_busy_rate(failures, std::uint64_t{BATCH_SAMPLES} * BATCH);
         return all;
+    }
+
+    // The items of `read_many` that gave SCADA_E_BUSY in `reads` item reads,
+    // printed, recorded and, where this build gates (D-57), judged by the
+    // criterion of conformance test 26 (D-318).
+    static void expect_busy_rate(const Failures& failures,
+                                 std::uint64_t reads) {
+        const bool gates = scada::test::busy_rate_gates();
+        const std::uint64_t bound = scada::test::busy_bound(reads);
+        std::cout << "read_many_busy=" << failures.busy
+                  << " read_many_reads=" << reads << " busy_bound=" << bound
+                  << " per_million="
+                  << scada::test::busy_per_million(failures.busy, reads)
+                  << (gates ? " (gated)" : " (reported only)") << "\n";
+        ::testing::Test::RecordProperty("read_many_busy",
+                                        std::to_string(failures.busy));
+        ::testing::Test::RecordProperty("read_many_reads",
+                                        std::to_string(reads));
+        ::testing::Test::RecordProperty("busy_bound", std::to_string(bound));
+        if (gates) {
+            EXPECT_TRUE(scada::test::busy_within_bound(failures.busy, reads))
+                << busy_text(failures, reads, bound);
+        }
     }
 
     // Values of write number `round` for the tags `first` to `first + n`.

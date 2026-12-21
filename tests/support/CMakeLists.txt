@@ -3,12 +3,19 @@
 # Starts real processes for integration tests, traces the system calls of
 # one, talks to a line protocol on a Unix socket, makes temporary directories
 # that a killed test does not leave behind, and runs a test in a network
-# namespace of its own.
+# namespace of its own; holds the criterion for SCADA_E_BUSY of conformance
+# tests 26 and 27.
 scada_add_library(scada-test-support
-  SOURCES src/child_process.cpp src/cpu_affinity.cpp src/exec.cpp
-          src/line_client.cpp src/net_namespace.cpp src/skip.cpp
+  SOURCES src/busy_rate.cpp src/child_process.cpp src/cpu_affinity.cpp
+          src/exec.cpp src/line_client.cpp src/net_namespace.cpp src/skip.cpp
           src/syscall_trace.cpp src/temp_directory.cpp
-  DEPENDS scada::common GTest::gtest)
+  DEPENDS scada::common scada::tag GTest::gtest)
+
+# The criterion for SCADA_E_BUSY that conformance tests 26 and 27 share
+# (decisions D-57, D-318).
+scada_add_test(scada-test-support-unit-test KIND unit
+  SOURCES tests/busy_rate_test.cpp
+  DEPENDS scada::test-support scada::tag)
 
 # The cleaner of TempDirectory. The library starts it by the command below:
 # the emulator of a cross build, if any, then the program, elements

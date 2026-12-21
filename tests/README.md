@@ -139,7 +139,10 @@ of 3)` and `perf (ARM64, share K of 3)`, which the job `perf` sums up
 (conformance test 27) also compares the median of each call with
 `baseline/<processor>.txt` (lines `<call> <median ns>`, as the test prints
 the calls) and fails above `SCADA_PERF_TOLERANCE` times it (2.0). A call the
-baseline does not name is reported only. The baselines are the medians of 10
+baseline does not name is reported only. Its `read_many` items that give
+`SCADA_E_BUSY` are counted apart and judged by the criterion of conformance
+test 26, with the same bound and the same gate (`SCADA_TAG_BUSY_GATE`, set
+in `tests/CMakeLists.txt`); any other error fails it (decision D-318). The baselines are the medians of 10
 runs on fresh runners per architecture (decision D-57,
 `docs/reports/phase-1.md`). Change a baseline only in a pull
 request that says why, with the figures of the runs it comes from.

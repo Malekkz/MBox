@@ -209,14 +209,7 @@ target_link_libraries(scada-tag-rt-reader
   PRIVATE scada::tag scada::sim scada::test-support)
 scada_target_defaults(scada-tag-rt-reader)
 scada_test_command(rt_reader_command scada-tag-rt-reader)
-# The criterion of contract section 16 for SCADA_E_BUSY is a property of the
-# code that ships: an optimised build without a sanitizer gates on it, the
-# other builds report the rate only (decision D-57).
-set(busy_gate 0)
-if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$"
-    AND SCADA_SANITIZER STREQUAL "")
-  set(busy_gate 1)
-endif()
+# busy_gate: see tests/CMakeLists.txt.
 scada_add_test(scada-tag-false-trip-root-test KIND integration
   SOURCES false_trip_root_integration_test.cpp
   DEPENDS scada::tag scada::tagd scada::sim scada::service scada::test-support
