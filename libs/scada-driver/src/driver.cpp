@@ -3161,8 +3161,9 @@ detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
                        detail::StoreOpenVerdict::REFUSE_UNUSABLE) {
             // Present but unusable (a link loop, too long a path, not a
             // directory, no permission): a deployment fault a retry does not
-            // mend. Attached and refused, CASE `store_unusable`, so that
-            // scada-conf sees state 2 (D-320, #442; before, idle as below).
+            // mend. Attached and refused, CASE `store_unusable`: state 2
+            // with `config_id` 0, which scada-conf names in its `incomplete`
+            // (D-320, #442; before, idle as below).
             unusable_ = store_open_reason(settings_.store_dir);
         } else if (!store.ok()) {
             idle_on_store(store.status().code());

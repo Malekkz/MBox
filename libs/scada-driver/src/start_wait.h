@@ -171,7 +171,11 @@ private:
 };
 
 // "YYYY-MM-DDTHH:MM:SSZ" for `realtime_ns` (ns since the epoch, UTC),
-// seconds truncated; years outside 0 to 9999 are clamped to them.
+// seconds truncated; years outside 0 to 9999 are clamped to them. Calendar
+// arithmetic, as the logger's `append_utc_time` (D-315), which formats to
+// the millisecond into its own bounded text in a private header of
+// libscada-common; one shared helper is left for a later change (the C++
+// review of PR 493).
 inline constexpr std::size_t UTC_TEXT_SIZE = 20;
 [[nodiscard]] std::array<char, UTC_TEXT_SIZE> utc_text(
     std::int64_t realtime_ns) noexcept;

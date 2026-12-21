@@ -20,6 +20,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -45,6 +46,9 @@ constexpr mode_t TRAVERSABLE = 0711;
 constexpr mode_t RUNNABLE = 0755;
 constexpr mode_t OWNER_ONLY = 0600;
 constexpr mode_t REGION_MODE = 0640;
+constexpr mode_t OWNER_DIRECTORY = 0700;
+// `config_state` of a refusal (DI 10).
+constexpr std::uint64_t REFUSED = 2;
 // Three log periods of the driver (1 s) in its heartbeats (50 ms).
 constexpr std::uint64_t SEVERAL_LOG_PERIODS_OF_BEATS = 60;
 // How often `heartbeats_pass` looks at the heartbeat.
@@ -254,6 +258,46 @@ TEST_F(RegionsRefusedAsUser, ARefusedQueueIsCountedLoggedAndClearsAgain) {
     EXPECT_EQ(count_of(driver.err(), R"(MESSAGE_ID="driver-regions-refused")"),
               1U)
         << driver.err();
+}
+
+// D-320 (#442; the systems review of PR 493): a store the driver's user may
+// not open (mode 0700, owned by root: PERMISSION_DENIED) is a deployment
+// fault, refused at the start: attached, `config_state` 2 with
+// `config_id` 0 and `driver-config-refused` CASE `store_unusable`, the
+// errno in REASON. Once the store can be opened, the driver leaves the
+// refusal and starts again; this store has no active version, so it idles.
+// The root preset is the only one where a permission can be refused: an
+// unprivileged run owns its store, and root bypasses permissions.
+class StoreUnusableAsUser : public RegionsRefusedAsUser {};
+
+TEST_F(StoreUnusableAsUser, AStoreItMayNotOpenIsRefusedUntilItCan) {
+    start_tagd({{.name = "line1", .tags = {"d1.v"}}});
+    const std::filesystem::path store = base().parent_path() / "store";
+    ASSERT_EQ(::mkdir(store.c_str(), OWNER_DIRECTORY), 0);
+    ASSERT_EQ(::mkdir((store / "versions").c_str(), RUNNABLE), 0);
+    std::optional<ChildProcess> driver =
+        start_driver({"--store", store.string(), "--endpoint", "line1", "tcp",
+                      "127.0.0.1", "1"});
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_TRUE(logs(*driver, R"(CASE="store_unusable")"));
+    EXPECT_TRUE(has(driver->err(), std::generic_category().message(EACCES)))
+        << driver->err();
+    observe();
+    EXPECT_TRUE(eventually(handle("sys.proc.drv-test.config_state"),
+                           [](const scada_value& value) {
+                               return value.quality == SCADA_QUALITY_GOOD &&
+                                      value.value == REFUSED;
+                           }))
+        << driver->err();
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, 0U);
+    // Usable again: at the next look, within the 5 s poll.
+    ASSERT_EQ(::chmod(store.c_str(), RUNNABLE), 0);
+    EXPECT_TRUE(logs(*driver, R"(MESSAGE_ID="driver-idle-no-version")"));
+    EXPECT_TRUE(has(driver->err(), "idle: no active version")) << driver->err();
+    EXPECT_EQ(count_of(driver->err(), R"(MESSAGE_ID="driver-config-refused")"),
+              1U)
+        << driver->err();
+    EXPECT_TRUE(stops_cleanly(*driver));
 }
 
 }  // namespace
