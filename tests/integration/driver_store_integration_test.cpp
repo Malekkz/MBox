@@ -747,7 +747,8 @@ TEST_F(StoreStart, AStoreThroughALinkLoopIsRefusedUntilItCanBeUsed) {
         err, "the version store " + store().string() +
                  " cannot be used: " + std::generic_category().message(ELOOP)))
         << err;
-    EXPECT_TRUE(has(err, R"(MESSAGE_ID="driver-waiting-change")")) << err;
+    // Logged after the refused records: waited for, not read at once.
+    EXPECT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-waiting-change")"));
     EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-idle-no-version")")) << err;
     EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-loading")")) << err;
     observe();
