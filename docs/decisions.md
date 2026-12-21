@@ -9251,4 +9251,4 @@ Consequences:
   - the period never taken: 6 unit tests fail, and test 3 reads `retimed=0`;
   - a worker built with its own copy of the period, not the thread's: the three `ScanThreadRetime` tests fail;
   - `ScanThread::stall_limit_ns()` taken from the period asked for, not the limit's period: the straddle test at the thread fails, with one more.
-- 107-d1a asks for a re-time at a reload whose `io` file differs from the running one only in `process_settings.scan_period` (D-324). Until then, every reload of `scada-io` still goes through the detach.
+- 107-d1a keeps the scan running at a reload of an identical `io` file (D-324). 107-d1c asks for a re-time at a reload whose `io` file differs from the running one only in `process_settings.scan_period`, and logs `io-scan-retimed`. Until then, every other reload of `scada-io` still goes through the detach, and nothing outside tests asks for a re-time.

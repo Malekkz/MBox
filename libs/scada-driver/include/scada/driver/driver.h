@@ -309,7 +309,7 @@ struct DriverSettings {
     // For tests only: re-times of the scan thread, in order, each asked for
     // once by the main thread at its first heartbeat wake after the scan
     // thread's progress reaches it (D-323). The scan takes each at its next
-    // cycle boundary. Empty: none. 107-d1a asks for a re-time at a reload.
+    // cycle boundary. Empty: none. 107-d1c asks for a re-time at a reload.
     std::vector<ScanRetime> scan_retimes;
 };
 
