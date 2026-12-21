@@ -7,6 +7,8 @@
 
 #include "heap_probe.h"
 
+#include "counting_allocator.h"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -33,7 +35,7 @@ constexpr bool HAS_MALLINFO2 = false;
 #endif
 
 // Room for the longest line: the prefix and five figures of 20 digits.
-constexpr std::size_t LINE_BYTES = 256;
+constexpr std::size_t LINE_BYTES = 512;
 
 // A line built without the heap, so that answering does not move it.
 class Line {
@@ -87,6 +89,20 @@ void answer() noexcept {
         line.number(figures.keepcost);
         line.text(" B, free ");
         line.number(figures.fordblks);
+        // DIAGNOSTIC (PR 484, #485; revert before merge).
+        line.text(" B, mmapped ");
+        line.number(figures.hblkhd);
+        line.text(" B in ");
+        line.number(figures.hblks);
+        line.text(", free chunks ");
+        line.number(figures.ordblks);
+        const RecentAllocations recent = take_recent();
+        line.text(", since the last probe: largest ");
+        line.number(recent.largest);
+        line.text(" B, ");
+        line.number(recent.count);
+        line.text(" news of ");
+        line.number(recent.bytes);
         line.text(" B\n");
     } else {
         line.text("unavailable\n");

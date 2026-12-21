@@ -18,6 +18,15 @@ void stop_counting() noexcept;
 [[nodiscard]] std::size_t large_allocations() noexcept;
 [[nodiscard]] std::size_t largest_allocation() noexcept;
 
+// DIAGNOSTIC (PR 484, #485; revert before merge): the allocations of any
+// size through operator new since the last call, and their largest.
+struct RecentAllocations {
+    std::size_t largest = 0;
+    std::size_t bytes = 0;
+    std::size_t count = 0;
+};
+[[nodiscard]] RecentAllocations take_recent() noexcept;
+
 // "<program>: large allocations <n>, largest <bytes>\n", the line a
 // counted build prints to stderr at its end and the perf test reads.
 [[nodiscard]] std::string counted_line(std::string_view program);

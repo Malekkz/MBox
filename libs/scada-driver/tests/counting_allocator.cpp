@@ -29,11 +29,24 @@ namespace {
 std::atomic<bool> counting{false};
 std::atomic<std::size_t> large_count{0};
 std::atomic<std::size_t> largest{0};
+// DIAGNOSTIC (PR 484, #485; revert before merge): every size, since the
+// last heap probe.
+std::atomic<std::size_t> recent_largest{0};
+std::atomic<std::size_t> recent_bytes{0};
+std::atomic<std::size_t> recent_count{0};
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
 void note(std::size_t bytes) noexcept {
-    if (bytes < scada::LARGE_BLOCK_BYTES ||
-        !counting.load(std::memory_order_relaxed)) {
+    if (!counting.load(std::memory_order_relaxed)) {
+        return;
+    }
+    recent_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    recent_count.fetch_add(1, std::memory_order_relaxed);
+    std::size_t recent = recent_largest.load(std::memory_order_relaxed);
+    while (recent < bytes && !recent_largest.compare_exchange_weak(
+                                 recent, bytes, std::memory_order_relaxed)) {
+    }
+    if (bytes < scada::LARGE_BLOCK_BYTES) {
         return;
     }
     large_count.fetch_add(1, std::memory_order_relaxed);
@@ -76,6 +89,13 @@ std::size_t large_allocations() noexcept {
 
 std::size_t largest_allocation() noexcept {
     return largest.load();
+}
+
+RecentAllocations take_recent() noexcept {
+    return RecentAllocations{
+        .largest = recent_largest.exchange(0, std::memory_order_relaxed),
+        .bytes = recent_bytes.exchange(0, std::memory_order_relaxed),
+        .count = recent_count.exchange(0, std::memory_order_relaxed)};
 }
 
 std::string counted_line(std::string_view program) {

@@ -2310,6 +2310,40 @@ std::string config_id_of(std::size_t number) {
     return config_id;
 }
 
+// DIAGNOSTIC (PR 484, #485; revert before merge): the driver's whole
+// /proc/<pid>/maps and VmSize, printed after the changes around change 26,
+// where PR 484's ARM64 run steps.
+void print_driver_maps(int pid, std::size_t change) {
+    std::cout << "DIAG change " << change << ": VmSize "
+              << status_kib_of(pid, "VmSize") << " KiB, VmRSS "
+              << status_kib_of(pid, "VmRSS") << " KiB, maps:\n";
+    std::ifstream maps("/proc/" + std::to_string(pid) + "/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        std::cout << "DIAG   " << line << "\n";
+    }
+}
+
+// DIAGNOSTIC (PR 484, #485; revert before merge): after change `change`,
+// the maps around change 26 and, for a driver with the heap probe that
+// run_changes does not already ask, the probe's line.
+void diagnose_change(scada::test::ChildProcess& driver, std::size_t change,
+                     bool probe) {
+    constexpr std::size_t FIRST_DUMPED = 24;
+    constexpr std::size_t LAST_DUMPED = 28;
+    if (change >= FIRST_DUMPED && change <= LAST_DUMPED) {
+        print_driver_maps(driver.pid(), change);
+    }
+    if (probe || driver_process() == "drv-modbus") {
+        return;
+    }
+    std::int64_t in_use = -1;
+    std::string line;
+    const std::string probed = probe_heap(driver, change, in_use, line);
+    std::cout << "DIAG change " << change << ": "
+              << (probed.empty() ? line : probed) << "\n";
+}
+
 // The driver's start on generation 1 of the tree `make` gives, then
 // `changes` generation changes, the tag set alternating between the first
 // and the second (A, B, A, ...); the figures after each change. The driver
@@ -2318,7 +2352,7 @@ std::string config_id_of(std::size_t number) {
 // scada-drv-test-counted has one, and SIGUSR2 would end another driver).
 ChangesFigures run_changes(std::string (*make)(), std::size_t changes,
                            const std::vector<std::string>& environment = {},
-                           bool probe = false) {
+                           bool probe = false, bool diagnose = false) {
     namespace fs = std::filesystem;
     ChangesFigures figures;
     // A store of its own: an earlier test's damaged version 3 (a directory
@@ -2382,6 +2416,9 @@ ChangesFigures run_changes(std::string (*make)(), std::size_t changes,
         figures.peak_kib.push_back(status_kib_of(driver->pid(), "VmPeak"));
         figures.hwm_kib.push_back(status_kib_of(driver->pid(), "VmHWM"));
         figures.heap_kib.push_back(heap_kib_of(driver->pid()));
+        if (diagnose) {
+            diagnose_change(*driver, change, probe);
+        }
         if (probe) {
             std::int64_t in_use = -1;
             std::string line;
@@ -2692,8 +2729,10 @@ TEST(GenerationChangeMemory,
     constexpr std::int64_t PEAK_ALLOWANCE_KIB = 16;
     const DriverEnvironment environment = deployed_driver_environment();
     ASSERT_EQ(environment.error, "");
-    const ChangesFigures figures = run_changes(
-        converting_one_channel_file, CHANGES, environment.assignments);
+    // DIAGNOSTIC (PR 484, #485; revert before merge): diagnose.
+    const ChangesFigures figures =
+        run_changes(converting_one_channel_file, CHANGES,
+                    environment.assignments, false, true);
     ASSERT_EQ(figures.failure, "");
     report_changes(figures, "the converting tree, deployed");
     ASSERT_EQ(figures.peak_kib.size(), CHANGES);
