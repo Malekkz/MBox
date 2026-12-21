@@ -37,6 +37,8 @@ struct scada_ctx;
 
 namespace scada::driver::detail {
 
+class SpaceNames;
+
 class OrderLink;
 struct EngineHandover;
 
@@ -116,10 +118,11 @@ class ProtocolThread : public ChannelThread {
 public:
     // Gives the waiting thread its channel, after the checked load; all is
     // borrowed but the transport (null for a disabled channel). `kept`: a
-    // connection kept across a generation change (D-226). Once, before
-    // `set_log`, `set_link`, `prepare` and `begin`.
+    // connection kept across a generation change (D-226). `names`: the
+    // protocol's names of its address spaces, read once per driver (D-322).
+    // Once, before `set_log`, `set_link`, `prepare` and `begin`.
     virtual void assign(const CompiledChannel& channel,
-                        const FrameProtocol& protocol,
+                        const FrameProtocol& protocol, const SpaceNames& names,
                         std::unique_ptr<Transport> transport,
                         std::vector<DeviceCaps> caps,
                         std::int64_t stall_limit_ns,

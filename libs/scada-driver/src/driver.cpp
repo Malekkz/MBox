@@ -489,6 +489,7 @@ public:
         : config_(config),
           from_store_(config == nullptr),
           protocol_(&protocol),
+          space_names_(protocol),
           transports_(std::move(transports)),
           clock_(&clock),
           settings_(std::move(settings)),
@@ -1153,6 +1154,9 @@ private:
     // One of the two: a protocol driver's frame protocol, or the HAL of
     // local I/O (107-c1b1). Both borrowed.
     const FrameProtocol* protocol_;
+    // The protocol's names of its address spaces, read once here and
+    // shared by every channel's log (D-322); none for local I/O.
+    detail::SpaceNames space_names_;
     const Hal* hal_ = nullptr;
     TransportFactory transports_;
     Clock* clock_;
@@ -1588,7 +1592,7 @@ Status Driver::Impl::assign_protocol() noexcept {
         stop_budget_ns_ =
             std::max(stop_budget_ns_, stop_budget_ns(channel, *protocol_));
         ProtocolThread& thread = protocol_of(*worker);
-        thread.assign(channel, *protocol_, std::move(transport),
+        thread.assign(channel, *protocol_, space_names_, std::move(transport),
                       caps_of(channel, *protocol_),
                       stall_limit_ns(channel, *protocol_), kept);
         thread.set_config_epoch(config_epoch_);
@@ -3648,7 +3652,7 @@ Status Driver::Impl::build_handover(std::size_t channel) {
     ProtocolThread& thread = protocol_of(*worker);
     handover->events.emplace(after, thread.log_queue(),
                              detail::LOG_LIMIT_PERIOD_NS,
-                             detail::PROCESS_RECORDS_PER_PERIOD, protocol_);
+                             detail::PROCESS_RECORDS_PER_PERIOD, &space_names_);
     if (after.enabled) {
         Transport* transport = thread.transport();
         if (plan->reconnect) {

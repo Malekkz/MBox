@@ -203,16 +203,16 @@ namespace {
 
 // The devices' kinds of record that keep details while their first record
 // waits (D-314), and their place among a device's kept details.
-constexpr std::size_t DETAIL_KINDS = 7;
+// A lost side-effect read keeps its range in `lost_` instead (D-322).
+constexpr std::size_t DETAIL_KINDS = 6;
 constexpr std::size_t NO_DETAIL = DETAIL_KINDS;
 
 // The kinds in the order of their places; the first TEXT_KINDS keep a
 // text too.
 constexpr std::array<DeviceEvent, DETAIL_KINDS> DETAIL_ORDER{
-    DeviceEvent::MISMATCH,        DeviceEvent::MATCH,
-    DeviceEvent::POINT_ABSENT,    DeviceEvent::TEXT_OVER_BOUND,
-    DeviceEvent::ECHO_MISMATCH,   DeviceEvent::STALE_FRAME,
-    DeviceEvent::SIDE_EFFECT_LOST};
+    DeviceEvent::MISMATCH,      DeviceEvent::MATCH,
+    DeviceEvent::POINT_ABSENT,  DeviceEvent::TEXT_OVER_BOUND,
+    DeviceEvent::ECHO_MISMATCH, DeviceEvent::STALE_FRAME};
 
 std::size_t detail_place(DeviceEvent kind) noexcept {
     const auto* found =
@@ -330,9 +330,20 @@ std::size_t held_kinds_text(std::string_view reason,
     return length;
 }
 
+SpaceNames::SpaceNames(const FrameProtocol& protocol) noexcept {
+    for (std::size_t space = 0; space < COUNT; ++space) {
+        names_.at(space) =
+            protocol.space_name(static_cast<std::uint32_t>(space));
+    }
+}
+
+SCADA_RT std::string_view SpaceNames::of(std::uint32_t space) const noexcept {
+    return space < COUNT ? names_.at(space) : std::string_view{};
+}
+
 EventLog::EventLog(const CompiledChannel& channel,
                    std::shared_ptr<LogQueue> queue, std::int64_t period_ns,
-                   std::size_t budget, const FrameProtocol* protocol)
+                   std::size_t budget, const SpaceNames* names)
     : channel_(&channel),
       queue_(std::move(queue)),
       // The devices' kinds, keyed on the device; the channel's, keyless;
@@ -345,14 +356,8 @@ EventLog::EventLog(const CompiledChannel& channel,
       period_ns_(std::max<std::int64_t>(period_ns, 1)),
       budget_(std::max<std::size_t>(budget, 1)),
       folded_(channel.devices.size(), 0),
-      lost_(channel.devices.size()) {
-    if (protocol != nullptr) {
-        for (std::size_t space = 0; space < SPACE_NAMES; ++space) {
-            space_names_.at(space) =
-                protocol->space_name(static_cast<std::uint32_t>(space));
-        }
-    }
-}
+      lost_(channel.devices.size()),
+      names_(names) {}
 
 void EventLog::set_budget(std::size_t budget) noexcept {
     budget_ = std::max<std::size_t>(budget, 1);
@@ -454,14 +459,20 @@ void EventLog::keep_details(std::size_t key, std::size_t kind,
                         .reason = events.reason,
                         .has_details = events.has_details};
     if (kind < DEVICE_EVENTS) {
+        if (static_cast<DeviceEvent>(kind) == DeviceEvent::SIDE_EFFECT_LOST) {
+            if (key < lost_.size()) {
+                lost_[key] = {.first = events.lost.first,
+                              .last = events.lost.last,
+                              .space = events.lost.space,
+                              .has_details = events.has_details};
+            }
+            return;
+        }
         const std::size_t place = detail_place(static_cast<DeviceEvent>(kind));
         if (key >= other_codes_.size() || place == NO_DETAIL) {
             return;
         }
         details_[key * DETAIL_KINDS + place] = detail;
-        if (static_cast<DeviceEvent>(kind) == DeviceEvent::SIDE_EFFECT_LOST) {
-            lost_[key] = events.lost;
-        }
         if (place < TEXT_KINDS) {
             Text& text = texts_[key * TEXT_KINDS + place];
             text.length = std::min(events.length, text.text.size());
@@ -485,6 +496,16 @@ void EventLog::load_details(std::size_t key, std::size_t kind,
     const Detail* detail = nullptr;
     const Text* text = nullptr;
     if (kind < DEVICE_EVENTS) {
+        if (static_cast<DeviceEvent>(kind) == DeviceEvent::SIDE_EFFECT_LOST) {
+            if (key < lost_.size()) {
+                const KeptLoss& kept = lost_[key];
+                out.lost = {.space = kept.space,
+                            .first = kept.first,
+                            .last = kept.last};
+                out.has_details = kept.has_details;
+            }
+            return;
+        }
         const std::size_t place = detail_place(static_cast<DeviceEvent>(kind));
         if (key >= other_codes_.size() || place == NO_DETAIL) {
             return;
@@ -492,9 +513,6 @@ void EventLog::load_details(std::size_t key, std::size_t kind,
         detail = &details_[key * DETAIL_KINDS + place];
         if (place < TEXT_KINDS) {
             text = &texts_[key * TEXT_KINDS + place];
-        }
-        if (static_cast<DeviceEvent>(kind) == DeviceEvent::SIDE_EFFECT_LOST) {
-            out.lost = lost_[key];
         }
     } else if (kind < EXCEPTION_KINDS) {
         detail = &details_[other_codes_.size() * DETAIL_KINDS + kind -
@@ -920,8 +938,8 @@ bool EventLog::push_side_effect_lost(std::string_view name,
         .add("CHANNEL", channel_->name)
         .add("DEVICE", name);
     if (details) {
-        const std::string_view table = events.lost.space < SPACE_NAMES
-                                           ? space_names_.at(events.lost.space)
+        const std::string_view table = names_ != nullptr
+                                           ? names_->of(events.lost.space)
                                            : std::string_view{};
         if (!table.empty()) {
             record.add("TABLE", table);

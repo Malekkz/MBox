@@ -102,12 +102,13 @@ void Worker::set_log(std::shared_ptr<LogQueue> queue) noexcept {
 }
 
 void Worker::assign(const CompiledChannel& channel,
-                    const FrameProtocol& protocol,
+                    const FrameProtocol& protocol, const SpaceNames& names,
                     std::unique_ptr<Transport> transport,
                     std::vector<DeviceCaps> caps, std::int64_t stall_limit_ns,
                     std::optional<KeptState> kept) noexcept {
     channel_ = &channel;
     protocol_ = &protocol;
+    names_ = &names;
     transport_ = std::move(transport);
     caps_ = std::move(caps);
     start_kept_ = transport_ != nullptr ? kept : std::nullopt;
@@ -120,7 +121,7 @@ Status Worker::prepare() noexcept {
         // Its limit's table is allocated here, before the thread uses it,
         // and the table of the orders the engine holds.
         events_.emplace(*channel_, log_queue_, LOG_LIMIT_PERIOD_NS,
-                        PROCESS_RECORDS_PER_PERIOD, protocol_);
+                        PROCESS_RECORDS_PER_PERIOD, names_);
         held_.reserve(link_ == nullptr ? 0 : link_->capacity());
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for a worker's log"};

@@ -321,7 +321,7 @@ them.
 | --- | --- | --- | --- | --- | --- |
 | `configure` | Main, or the check mode (10) | Nothing; allocates | None (outside every cycle) | No | Must |
 | `device_caps`, `point_caps` | Main | Nothing | None | No | Must |
-| `space_name` | Any; read at a worker's set-up | Nothing | Constant | No | Should (Modbus: yes) |
+| `space_name` | Any; read once, when the driver is built | Nothing | Constant | No | Should (Modbus: yes) |
 | `plan` | Main | Nothing; allocates | None | No | Must |
 | `encode` | Worker | Nothing | Pure computation over one request | Yes | Must |
 | `frame_state` | Worker | Nothing | Linear in the bytes received, at most the largest legal frame | Yes | Must |

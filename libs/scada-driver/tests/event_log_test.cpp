@@ -1204,13 +1204,24 @@ TEST(FrameProtocol, ASpaceIsUnnamedByDefault) {
     EXPECT_EQ(protocol.space_name(NamingProtocol::NAMED), "");
 }
 
+TEST(SpaceNames, NamesWhatTheProtocolNamesAndNothingPastTheTable) {
+    // D-322: read once from the protocol; a space it does not name, one past
+    // the table, and every space of the default table have no name.
+    const SpaceNames names{NamingProtocol{}};
+    EXPECT_EQ(names.of(NamingProtocol::NAMED), "holding");
+    EXPECT_EQ(names.of(0), "");
+    EXPECT_EQ(names.of(SpaceNames::COUNT), "");
+    EXPECT_EQ(SpaceNames{}.of(NamingProtocol::NAMED), "");
+    EXPECT_EQ(SpaceNames{TestProtocol{}}.of(NamingProtocol::NAMED), "");
+}
+
 TEST_F(Logged, ASideEffectLossNamesItsTableWhenTheProtocolDoes) {
     // D-322: `driver-side-effect-lost` gives the lost read's table, as the
     // protocol names it, and its first and last address.
     ASSERT_TRUE(start());
-    const NamingProtocol protocol;
+    const SpaceNames names{NamingProtocol{}};
     EventLog named(two_devices_channel(), queue_ptr(), PERIOD,
-                   PROCESS_RECORDS_PER_PERIOD, &protocol);
+                   PROCESS_RECORDS_PER_PERIOD, &names);
     named.add(0, DeviceEvent::SIDE_EFFECT_LOST,
               lost_read(NamingProtocol::NAMED), 0, WALL);
     EXPECT_EQ(lines().back(),
@@ -1224,9 +1235,9 @@ TEST_F(Logged, ASideEffectLossOfAnUnnamedSpaceLeavesTableOut) {
     ASSERT_TRUE(start());
     log().add(1, DeviceEvent::SIDE_EFFECT_LOST,
               lost_read(NamingProtocol::NAMED), 0, WALL);
-    const NamingProtocol protocol;
+    const SpaceNames names{NamingProtocol{}};
     EventLog named(two_devices_channel(), queue_ptr(), PERIOD,
-                   PROCESS_RECORDS_PER_PERIOD, &protocol);
+                   PROCESS_RECORDS_PER_PERIOD, &names);
     constexpr std::uint32_t FAR_SPACE = 1'000;
     named.add(0, DeviceEvent::SIDE_EFFECT_LOST, lost_read(FAR_SPACE), 0, WALL);
     const std::vector<std::string> got = lines();
@@ -1247,8 +1258,8 @@ TEST_F(Logged, AWaitingSideEffectLossGivesTheLatestRangeAndItsTimes) {
     constexpr std::int64_t LAST_AT = 9'000;
     constexpr std::uint64_t LATER_FIRST = 20;
     ASSERT_TRUE(start(CAPACITY, ONE));
-    const NamingProtocol protocol;
-    EventLog named(two_devices_channel(), queue_ptr(), PERIOD, ONE, &protocol);
+    const SpaceNames names{NamingProtocol{}};
+    EventLog named(two_devices_channel(), queue_ptr(), PERIOD, ONE, &names);
     EventRecord one;
     one.count = 1;
     named.add(1, DeviceEvent::RESTART, one, 0, WALL);  // the window's one

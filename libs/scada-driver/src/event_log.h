@@ -81,17 +81,40 @@ std::size_t held_kinds_text(std::string_view reason,
                             std::span<const std::string_view> names,
                             std::span<char> out) noexcept;
 
+// A protocol's names of its address spaces 0 to COUNT - 1
+// (`FrameProtocol::space_name`, D-322), read once at set-up so that a
+// record names its table without calling the protocol. One per driver,
+// shared by its channels' logs: a log holds only a pointer, as a
+// generation change keeps two logs per channel (section 15).
+class SpaceNames {
+public:
+    static constexpr std::size_t COUNT = 16;
+
+    // No space named.
+    SpaceNames() noexcept = default;
+    // The names `protocol` gives. Not real-time: calls the protocol.
+    explicit SpaceNames(const FrameProtocol& protocol) noexcept;
+
+    // The name of `space`; empty for a space past COUNT or one the protocol
+    // does not name.
+    SCADA_RT [[nodiscard]] std::string_view of(
+        std::uint32_t space) const noexcept;
+
+private:
+    std::array<std::string_view, COUNT> names_{};
+};
+
 class EventLog {
 public:
     // The log of `channel`'s devices into `queue`; a null queue logs
     // nothing. At most `budget` records go per period of `period_ns`.
-    // `protocol`, when given, names the address spaces of the records that
-    // name a range, read here once (`FrameProtocol::space_name`, D-322).
-    // `channel` must outlive it. May throw std::bad_alloc.
+    // `names`, when given, names the address spaces of the records that
+    // name a range (D-322). `channel` and `names` must outlive it. May throw
+    // std::bad_alloc.
     EventLog(const CompiledChannel& channel, std::shared_ptr<LogQueue> queue,
              std::int64_t period_ns = LOG_LIMIT_PERIOD_NS,
              std::size_t budget = PROCESS_RECORDS_PER_PERIOD,
-             const FrameProtocol* protocol = nullptr);
+             const SpaceNames* names = nullptr);
 
     // The channel's budget from now on, the current window's records
     // counted against it (D-314). At least 1.
@@ -302,13 +325,20 @@ private:
     Fold fold_;
     LargeVector<std::uint8_t> folded_;  // per device, fixed size
     // The range of each device's latest lost side-effect read, kept while
-    // its first record waits (D-322).
-    LargeVector<LostRange> lost_;
-    // The protocol's names of address spaces 0 to SPACE_NAMES - 1, read at
-    // construction; a space past them, or one the protocol does not name,
-    // has none (D-322).
-    static constexpr std::size_t SPACE_NAMES = 16;
-    std::array<std::string_view, SPACE_NAMES> space_names_{};
+    // its first record waits (D-322). Its own slot, no larger than the
+    // range, not a Detail slot: a generation change keeps two logs, and
+    // their size per device counts towards the change's peak (section 15).
+    struct KeptLoss {
+        std::uint64_t first = 0;
+        std::uint64_t last = 0;
+        std::uint32_t space = 0;
+        bool has_details = false;
+    };
+    static_assert(sizeof(KeptLoss) <= sizeof(LostRange));
+    LargeVector<KeptLoss> lost_;
+    // The protocol's names of its address spaces, borrowed; none: no
+    // record names a table (D-322).
+    const SpaceNames* names_;
     FoldKinds folded_kinds_{};
     // A reload's record, from the log this one replaced, while it waits
     // for room (D-314).
