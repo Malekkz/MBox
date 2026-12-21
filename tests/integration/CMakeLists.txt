@@ -414,15 +414,20 @@ target_include_directories(scada-driver-process-integration-test PRIVATE
 # `Driver(const Hal&, ...)` on the test HAL with scripted faults, from a
 # version store, against scada-tagd.
 scada_test_command(drv_scan_test_command scada-drv-scan-test)
+# scada-io itself on the simulator (107-c1b2), its state made by the tool.
+scada_test_command(io_command scada-io)
+scada_test_command(io_sim_command scada-io-sim)
 scada_add_test(scada-driver-scan-integration-test KIND integration
   SOURCES driver_scan_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
     scada::driver scada::conf scada::confstore
   ENVIRONMENT
     "SCADA_TAGD_COMMAND=${tagd_command}"
-    "SCADA_DRV_SCAN_TEST_COMMAND=${drv_scan_test_command}")
+    "SCADA_DRV_SCAN_TEST_COMMAND=${drv_scan_test_command}"
+    "SCADA_IO_COMMAND=${io_command}"
+    "SCADA_IO_SIM_COMMAND=${io_sim_command}")
 add_dependencies(scada-driver-scan-integration-test
-  scada-tagd scada-drv-scan-test)
+  scada-tagd scada-drv-scan-test scada-io scada-io-sim)
 # The expanded files are written from YAML as the driver's unit tests
 # write them (compile_fixture.h).
 target_include_directories(scada-driver-scan-integration-test PRIVATE
