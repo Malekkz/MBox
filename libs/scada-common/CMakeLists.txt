@@ -13,6 +13,7 @@ scada_add_library(scada-common
     src/mapped_region.cpp
     src/panic.cpp
     src/sha256.cpp
+    src/stack_prefault.cpp
     src/status.cpp
   DEPENDS Threads::Threads)
 

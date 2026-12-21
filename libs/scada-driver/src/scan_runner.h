@@ -112,6 +112,9 @@ private:
     void run() noexcept;
     [[nodiscard]] bool await_begin() noexcept;
     [[nodiscard]] Status build() noexcept;
+    // Logs once that the thread could not be named (`error`), after its
+    // log queue is given; the scan goes on.
+    void log_unnamed(int error) noexcept;
     // After each cycle, on the scan thread: the sinks' refused writes.
     SCADA_RT static void after_cycle(void* self) noexcept;
     void fail(Status status) noexcept;
