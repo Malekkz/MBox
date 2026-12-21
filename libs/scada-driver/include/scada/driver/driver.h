@@ -65,6 +65,9 @@ inline constexpr std::int64_t STOP_BUDGET_NS = 2'000'000'000;
 // fastest control task period, by default 10 ms), and the longest
 // DriverSettings accepts.
 inline constexpr std::int64_t DEFAULT_SCAN_PERIOD_NS = 10'000'000;
+// How often a load that keeps failing for a reason that passes logs its
+// WARNING `driver-load-failing` again (D-320; DI 11.3): 10 min.
+inline constexpr std::int64_t FAILING_WARNING_PERIOD_NS = 600'000'000'000;
 inline constexpr std::int64_t MAX_SCAN_PERIOD_NS = 1'000'000'000;
 // The longest heartbeat period DriverSettings accepts.
 inline constexpr std::int64_t MAX_HEARTBEAT_PERIOD_NS = 10'000'000'000;
@@ -297,6 +300,16 @@ struct DriverSettings {
     // DI 13.1's default, 10 ms; the stall limit of the scan thread is 3
     // periods plus 1 s.
     std::int64_t scan_period_ns = DEFAULT_SCAN_PERIOD_NS;
+    // For tests only, never set by a production command line: how often
+    // the WARNING `driver-load-failing` of a load that keeps failing for a
+    // reason that passes is logged again (D-320; DI 11.3: 10 min). Above 0.
+    std::int64_t failing_warning_period_ns = FAILING_WARNING_PERIOD_NS;
+    // For tests only, never set by a production command line: asked on the
+    // main thread when the running poll of the store mode (every 5 s) is
+    // due; false holds that poll, so that a test tells what the poll does
+    // from what a reload's own steps do (D-320). A look of the watch, a
+    // retry and the look after a reload are not held. Empty: never held.
+    std::function<bool()> running_poll_gate;
 };
 
 // Blocks the stop signals the main thread takes from its signalfd

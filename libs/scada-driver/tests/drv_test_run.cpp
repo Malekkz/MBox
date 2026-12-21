@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -133,6 +134,26 @@ void set_hold_and_start_faults(scada::driver::test::DrvTestOptions& options) {
     }
 }
 
+// A gate that holds while the file at `path` exists.
+std::function<bool()> open_while_absent(std::string path) {
+    return [path = std::move(path)] {
+        std::error_code error;
+        return !std::filesystem::exists(path, error);
+    };
+}
+
+// The main thread's gates on a file: a reload's retry (D-292) and the
+// running poll (D-320).
+void set_file_gates(scada::driver::test::DrvTestOptions& options) {
+    if (!options.gate_retries.empty()) {
+        options.settings.retry_gate = open_while_absent(options.gate_retries);
+    }
+    if (!options.gate_running_polls.empty()) {
+        options.settings.running_poll_gate =
+            open_while_absent(options.gate_running_polls);
+    }
+}
+
 // The loader's holds the options ask for, each on its FIFO.
 void set_holds(scada::driver::test::DrvTestOptions& options) {
     namespace driver = scada::driver;
@@ -166,12 +187,7 @@ void set_holds(scada::driver::test::DrvTestOptions& options) {
             return driver::test::take_fault(path);
         };
     }
-    if (!options.gate_retries.empty()) {
-        options.settings.retry_gate = [path = options.gate_retries] {
-            std::error_code error;
-            return !std::filesystem::exists(path, error);
-        };
-    }
+    set_file_gates(options);
     if (!options.refuse_command_reloads.empty()) {
         options.settings.command_reload_fault =
             [path = options.refuse_command_reloads] {

@@ -109,6 +109,35 @@ bool not_init(const scada_value& value) {
            (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0;
 }
 
+// Receives messages until a status text that starts with `prefix` and ends
+// with `suffix` arrives (a time between them, D-320). Watchdog, READY and
+// other status messages before it are skipped; any other message, or none
+// within WAIT_LIMIT, fails.
+::testing::AssertionResult receives_status(NotifyListener& listener,
+                                           std::string_view prefix,
+                                           std::string_view suffix) {
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline = Clock::now() + WAIT_LIMIT;
+    while (true) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - Clock::now());
+        const std::optional<std::string> message = listener.receive(left);
+        if (!message.has_value()) {
+            return ::testing::AssertionFailure()
+                   << "no '" << prefix << "...' within the time limit";
+        }
+        if (message->starts_with(prefix) && message->ends_with(suffix)) {
+            return ::testing::AssertionSuccess();
+        }
+        if (*message != "WATCHDOG=1" && *message != "READY=1" &&
+            !message->starts_with("STATUS=")) {
+            return ::testing::AssertionFailure()
+                   << "got '" << *message << "' while waiting for '" << prefix
+                   << "'";
+        }
+    }
+}
+
 class StoreStart : public DriverProcess {
 protected:
     void SetUp() override {
@@ -695,53 +724,114 @@ TEST_F(StoreStart, ADamagedActiveIsRefused) {
     EXPECT_TRUE(stops_cleanly());
 }
 
-// #437: a store that cannot be reached as configured (here a link loop)
-// idles at the start, as before #301: the store is opened before the
-// attach (B1), so the driver never attaches and writes no `config_state`.
-// The idle record is a WARNING that names the store and the errno, says
-// the store cannot be opened (not that there is no active version), and is
-// logged once: the idle polls every 5 s and does not repeat it. Making it
-// a refusal (state 2) is the owner's to rule.
-TEST_F(StoreStart, AStoreThroughALinkLoopIdlesWithOneWarning) {
+// D-320 (#442; the owner's question on #437): a store present but
+// unusable at the start (here a link loop, FAILED_PRECONDITION) is a
+// deployment fault a retry does not mend. The driver attaches and refuses:
+// `config_state` 2 with `config_id` 0, since no version could be read, and
+// `driver-config-refused` CASE `store_unusable` with the store and the
+// errno in REASON. Before, it idled without a state (#437). It opens the
+// store again every 5 s, logging nothing while the store stays unusable,
+// and starts once the store can be used.
+TEST_F(StoreStart, AStoreThroughALinkLoopIsRefusedUntilItCanBeUsed) {
     start_tagd(channels());
-    fs::remove_all(store());
+    const fs::path real = temp_dir() / "store-real";
+    fs::rename(store(), real);
     fs::create_symlink(temp_dir() / "loop", store());
     fs::create_symlink(store(), temp_dir() / "loop");
     ASSERT_TRUE(launch());
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-watch-unavailable")"));
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-idle-no-version")"));
-    // A WARNING naming the store and the errno: no channel runs (the SCADA
-    // review of PR 444).
-    EXPECT_TRUE(has(driver().err(),
-                    "WARNING scada-drv-test: idle: the store cannot be "
-                    "opened: FAILED_PRECONDITION"))
-        << driver().err();
-    EXPECT_TRUE(has(driver().err(), "STORE=\"" + store().string() + "\""))
-        << driver().err();
-    EXPECT_TRUE(
-        has(driver().err(),
-            "REASON=\"" + std::generic_category().message(ELOOP) + "\""))
-        << driver().err();
-    EXPECT_FALSE(has(driver().err(), "idle: no active version"));
-    // Past one idle poll (every 5 s): the WARNING is not logged again.
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
+    const std::string err = driver().err();
+    EXPECT_TRUE(has(err, R"(CASE="store_unusable")")) << err;
+    EXPECT_TRUE(has(err, R"(CONFIG_ID="")")) << err;
+    EXPECT_TRUE(has(
+        err, "the version store " + store().string() +
+                 " cannot be used: " + std::generic_category().message(ELOOP)))
+        << err;
+    EXPECT_TRUE(has(err, R"(MESSAGE_ID="driver-waiting-change")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-idle-no-version")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-loading")")) << err;
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == REFUSED; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, 0U);
+    // Past one poll (every 5 s): the store was opened again, and nothing
+    // more was logged (the lead's ruling on the plan of D-320).
     constexpr std::chrono::seconds PAST_A_POLL{6};
     EXPECT_FALSE(driver().wait_for_error(
-        [](std::string_view err) {
-            return count_of(err, R"(MESSAGE_ID="driver-idle-no-version")") > 1;
+        [](std::string_view text) {
+            return count_of(text, R"(MESSAGE_ID="driver-config-refused")") > 1;
         },
         PAST_A_POLL))
         << driver().err();
-    EXPECT_EQ(
-        count_of(driver().err(), R"(MESSAGE_ID="driver-idle-no-version")"), 1U);
-    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-loading")"));
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="driver-config-refused")"),
+              1U);
+    EXPECT_EQ(count_of(sim().out(), "request "), 0U);
+    // The store usable again, with an active version: started at a poll.
+    fs::remove(store());
+    fs::remove(temp_dir() / "loop");
+    fs::rename(real, store());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == APPLIED; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_A_TAG);
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// D-320 (#442): a store path too long to open (ENAMETOOLONG, as
+// FAILED_PRECONDITION) is refused as a link loop is.
+TEST_F(StoreStart, AStorePathTooLongIsRefused) {
+    start_tagd(channels());
+    fs::remove_all(store());
+    constexpr std::size_t PAST_NAME_MAX = 300;
+    fs::create_symlink(temp_dir() / std::string(PAST_NAME_MAX, 'x'), store());
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(CASE="store_unusable")"));
+    EXPECT_TRUE(
+        has(driver().err(), std::generic_category().message(ENAMETOOLONG)))
+        << driver().err();
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_state"),
+        [](const scada_value& value) { return value.value == REFUSED; }));
+    EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, 0U);
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// D-320 (#442, Q1): a store that is missing (NOT_FOUND) still idles, as
+// before: one WARNING naming the store and the errno (#437), no attach, no
+// state, and no repeated WARNING of a failing load, since a missing store
+// is no failure that passes.
+TEST_F(StoreStart, AMissingStoreIdlesWithoutAFailingWarning) {
+    start_tagd(channels());
+    fs::remove_all(store());
+    ASSERT_TRUE(launch({"--failing-warning-ms", "100"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-idle-no-version")"));
+    EXPECT_TRUE(has(driver().err(),
+                    "WARNING scada-drv-test: idle: the store cannot be "
+                    "opened: NOT_FOUND"))
+        << driver().err();
+    EXPECT_TRUE(
+        has(driver().err(),
+            "REASON=\"" + std::generic_category().message(ENOENT) + "\""))
+        << driver().err();
+    // Ten periods of the test's warning, and one idle poll: none.
+    constexpr std::chrono::seconds PAST_A_POLL{6};
+    EXPECT_FALSE(driver().wait_for_error(
+        [](std::string_view err) {
+            return has(std::string(err), "driver-load-failing") ||
+                   count_of(err, R"(MESSAGE_ID="driver-idle-no-version")") > 1;
+        },
+        PAST_A_POLL))
+        << driver().err();
     EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-config-refused")"));
     observe();
-    // Never attached: the read marks the owner down, and nothing was
-    // written.
     const scada_value state = read(handle("sys.proc.drv-test.config_state"));
     EXPECT_EQ(state.quality, SCADA_QUALITY_BAD);
     EXPECT_NE(state.quality_flags & SCADA_FLAG_OWNER_DOWN, 0U);
-    EXPECT_EQ(count_of(sim().out(), "request "), 0U);
     EXPECT_TRUE(stops_cleanly());
 }
 
@@ -1466,14 +1556,21 @@ TEST_F(LiveReload, AStoreThroughALinkLoopAtTheReloadsLoadIsARefusal) {
 // logged once with its cause; the retry applies it. Held at the retry's
 // load, the driver shows state 0. Without the protocol's catch the
 // std::bad_alloc meets a noexcept function and the driver terminates.
+//
+// The running poll is held (D-320): the reload comes from the watch, and
+// `systemctl status` says "running" again as the reload applies, not at
+// the next poll (the C++ review of PR 429). Meanwhile the status text says
+// since when the load fails.
 TEST_F(LiveReload, APlanOutOfMemoryAtAReloadIsRetriedAndThenApplied) {
     const HoldFifo hold(temp_dir() / "hold");
+    const fs::path gate = temp_dir() / "gate-polls";
+    std::ofstream(gate) << "held\n";
     start_tagd(channels());
     add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
     set_active(1);
-    ASSERT_TRUE(
-        launch({"--fail-plan-allocation", "7", "--fail-plan-allocations", "1",
-                "--hold-load", hold.path()}));
+    ASSERT_TRUE(launch({"--fail-plan-allocation", "7",
+                        "--fail-plan-allocations", "1", "--hold-load",
+                        hold.path(), "--gate-running-polls", gate.string()}));
     ASSERT_TRUE(hold.release());  // the start's load
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
     std::string unit_seven = one_device(ONE_POINT);
@@ -1487,8 +1584,10 @@ TEST_F(LiveReload, APlanOutOfMemoryAtAReloadIsRetriedAndThenApplied) {
     ASSERT_TRUE(hold.release());  // version 2's load: out of memory
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-load-retrying")"));
     EXPECT_TRUE(has(driver().err(), "out of memory while loading"));
-    // `systemctl status` says so (the systems review of PR 429).
-    EXPECT_TRUE(receives(listener(), "STATUS=running; a reload is retrying"));
+    // `systemctl status` says so (the systems review of PR 429), and since
+    // when the load fails (D-320).
+    EXPECT_TRUE(receives_status(listener(), "STATUS=load failing since ",
+                                "; running; a reload is retrying"));
     // The retry's load is held: the state while it is retried is read.
     observe();
     EXPECT_TRUE(eventually(
@@ -1507,8 +1606,11 @@ TEST_F(LiveReload, APlanOutOfMemoryAtAReloadIsRetriedAndThenApplied) {
         handle("sys.proc.drv-test.config_state"),
         [](const scada_value& value) { return value.value == APPLIED; }));
     EXPECT_EQ(read(handle("sys.proc.drv-test.config_id")).value, ID_B_TAG);
+    // The poll is held: "running" comes from the apply itself.
     EXPECT_TRUE(receives(listener(), "STATUS=running"));
     EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-refused")"));
+    // Shorter than a period (10 min): no WARNING, so no end is logged.
+    EXPECT_FALSE(has(driver().err(), "driver-load-failing")) << driver().err();
     EXPECT_TRUE(stops_cleanly());
 }
 
@@ -4042,6 +4144,58 @@ std::string field_of_record(std::string_view err, std::string_view line,
     return std::string(record.substr(from, stop - from));
 }
 
+// The records of a load that keeps failing (D-320).
+constexpr std::string_view FAILING = R"(MESSAGE_ID="driver-load-failing")";
+constexpr std::string_view FAILING_ENDED =
+    R"(MESSAGE_ID="driver-load-failing-ended")";
+
+// The records of `driver-load-failing` in `err` (the quote after the name
+// leaves the ended ones out).
+std::size_t failing_count(std::string_view err) {
+    return count_of(err, FAILING);
+}
+
+// The first `driver-load-failing` record whose COUNT is `count`; true if
+// it came within WAIT_LIMIT.
+::testing::AssertionResult warns_with_count(ChildProcess& process,
+                                            std::string_view count) {
+    if (process.wait_for_error(
+            [&](std::string_view err) {
+                for (std::size_t index = 0;; ++index) {
+                    const std::string seen =
+                        field_of_record(err, FAILING, index, "COUNT");
+                    if (seen.empty()) {
+                        return false;
+                    }
+                    if (seen == count) {
+                        return true;
+                    }
+                }
+            },
+            WAIT_LIMIT)) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << "no WARNING with COUNT " << count << " in: " << process.err();
+}
+
+// Every `driver-load-failing` record of `err` has FIRST_TIME_US `first`.
+::testing::AssertionResult all_first_at(std::string_view err,
+                                        const std::string& first) {
+    for (std::size_t index = 0;; ++index) {
+        const std::string seen =
+            field_of_record(err, FAILING, index, "FIRST_TIME_US");
+        if (seen.empty()) {
+            return index > 0 ? ::testing::AssertionSuccess()
+                             : ::testing::AssertionFailure() << "none";
+        }
+        if (seen != first) {
+            return ::testing::AssertionFailure()
+                   << "FIRST_TIME_US " << seen << ", not " << first;
+        }
+    }
+}
+
 // D-266: after each attach the driver logs what the attach did with its
 // retained values. The first attach finds no file; the attach after a
 // generation change restores the values of the generation left, none of
@@ -5056,6 +5210,150 @@ TEST_F(AutoAcrossAReload, EachOutputIsCheckedAgainstItsOwnPanel) {
     observe();
     ASSERT_TRUE(both_run());
     EXPECT_TRUE(only_the_other_panel_is_written(*requester));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// D-320 (#432): a load at the start that keeps failing for a reason that
+// passes logs the WARNING `driver-load-failing` again every period (here
+// 200 ms; 10 min in production) with REASON, COUNT (the failures so far)
+// and FIRST_TIME_US (the first failure's wall time, the same in every
+// record), and `systemctl status` says since when. Once a load applies,
+// the NOTICE `driver-load-failing-ended` says so, with OUTCOME, COUNT and
+// FIRST_TIME_US, and the status text loses its prefix. Each load is held,
+// so that each step is waited for.
+TEST_F(StoreStart, ALoadThatKeepsFailingWarnsUntilItApplies) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    const HoldFifo hold(temp_dir() / "hold");
+    ASSERT_TRUE(launch({"--unreadable-loads", "2", "--hold-load", hold.path(),
+                        "--failing-warning-ms", "200"}));
+    ASSERT_TRUE(receives(listener(), "READY=1")) << driver().err();
+    ASSERT_TRUE(hold.release());  // the first load: unreadable
+    ASSERT_TRUE(warns_with_count(driver(), "1"));
+    EXPECT_TRUE(
+        receives_status(listener(), "STATUS=load failing since ",
+                        "; the configuration cannot be read now: retrying"));
+    const std::string first =
+        field_of_record(driver().err(), FAILING, 0, "FIRST_TIME_US");
+    EXPECT_FALSE(first.empty());
+    EXPECT_FALSE(field_of_record(driver().err(), FAILING, 0, "REASON").empty());
+    // The failing load's `config_id`, as its retry record names it (the
+    // test's fault fires before the version is read: none here).
+    EXPECT_EQ(
+        field_of_record(driver().err(), FAILING, 0, "CONFIG_ID"),
+        field_of_record(driver().err(), R"(MESSAGE_ID="driver-load-retrying")",
+                        0, "CONFIG_ID"));
+    ASSERT_TRUE(hold.release());  // the retry: unreadable again
+    ASSERT_TRUE(warns_with_count(driver(), "2"));
+    ASSERT_TRUE(hold.release());  // the third load applies
+    ASSERT_TRUE(logs(driver(), std::string(FAILING_ENDED)));
+    const std::string err = driver().err();
+    EXPECT_EQ(field_of_record(err, FAILING_ENDED, 0, "OUTCOME"), "applied");
+    EXPECT_EQ(field_of_record(err, FAILING_ENDED, 0, "COUNT"), "2");
+    EXPECT_EQ(field_of_record(err, FAILING_ENDED, 0, "FIRST_TIME_US"), first);
+    EXPECT_TRUE(all_first_at(err, first));
+    EXPECT_GE(failing_count(err), 2U);
+    EXPECT_TRUE(receives(listener(), "STATUS=running"));
+    // Ended: no WARNING after the end.
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    const std::size_t warnings = failing_count(driver().err());
+    constexpr std::chrono::seconds PAST_PERIODS{1};
+    EXPECT_FALSE(driver().wait_for_error(
+        [&](std::string_view text) { return failing_count(text) > warnings; },
+        PAST_PERIODS))
+        << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// D-320: the episode ends at a refusal as at an apply: OUTCOME refused.
+// The version's file is damaged between the first failure and the retry.
+TEST_F(StoreStart, ALoadThatKeepsFailingEndsWithARefusal) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    const HoldFifo hold(temp_dir() / "hold");
+    ASSERT_TRUE(launch({"--unreadable-loads", "1", "--hold-load", hold.path(),
+                        "--failing-warning-ms", "200"}));
+    ASSERT_TRUE(hold.release());  // unreadable
+    ASSERT_TRUE(warns_with_count(driver(), "1"));
+    const fs::path file = store() / "versions" /
+                          scada::confstore::version_name(1) / "expanded" /
+                          "drv-test.json";
+    fs::remove(file);
+    fs::create_directories(file);
+    ASSERT_TRUE(hold.release());  // the retry: damaged, refused
+    ASSERT_TRUE(logs(driver(), std::string(FAILING_ENDED)));
+    const std::string err = driver().err();
+    EXPECT_TRUE(has(err, R"(CASE="damaged_version")")) << err;
+    EXPECT_EQ(field_of_record(err, FAILING_ENDED, 0, "OUTCOME"), "refused");
+    EXPECT_EQ(field_of_record(err, FAILING_ENDED, 0, "COUNT"), "1");
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// D-320: a reload that keeps failing for a reason that passes is an
+// episode too, its WARNING naming the new `config_id`; it ends when the
+// retry applies.
+TEST_F(LiveReload, AReloadThatKeepsFailingWarnsUntilItApplies) {
+    const HoldFifo hold(temp_dir() / "hold");
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(
+        launch({"--fail-plan-allocation", "7", "--fail-plan-allocations", "1",
+                "--hold-load", hold.path(), "--failing-warning-ms", "200"}));
+    ASSERT_TRUE(hold.release());  // the start's load
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    std::string unit_seven = one_device(ONE_POINT);
+    const std::string unit_one = "unit_id: 1\n";
+    const std::size_t found = unit_seven.find(unit_one);
+    ASSERT_NE(found, std::string::npos);
+    unit_seven.replace(found, unit_one.size(), "unit_id: 7\n");
+    add_version(2, ID_B, generation_hash(), unit_seven);
+    set_active(2);
+    ASSERT_TRUE(hold.release());  // version 2's load: out of memory
+    ASSERT_TRUE(warns_with_count(driver(), "1"));
+    EXPECT_EQ(field_of_record(driver().err(), FAILING, 0, "CONFIG_ID"), ID_B);
+    ASSERT_TRUE(hold.release());  // the retry applies
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    ASSERT_TRUE(logs(driver(), std::string(FAILING_ENDED)));
+    EXPECT_EQ(field_of_record(driver().err(), FAILING_ENDED, 0, "OUTCOME"),
+              "applied");
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// D-320 (Q3): ruling 11B's reload that is not applied after the detach is
+// an episode that lasts until `active` moves: the recovery applies the
+// running configuration, not the new one, so the WARNING goes on after it;
+// a version activated later that applies ends it.
+TEST_F(LiveReload, AReloadNotAppliedAfterTheDetachWarnsUntilActiveMoves) {
+    const fs::path faults = temp_dir() / "faults";
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch({"--reload-fallback-bytes", "1", "--fault-loads",
+                        faults.string(), "--failing-warning-ms", "200"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    std::ofstream(faults) << "1\n";
+    add_version(2, ID_B, generation_hash(),
+                one_device(ONE_POINT, "        timeout: 2s\n"));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-recovered")"));
+    const std::size_t at_recovery = failing_count(driver().err());
+    EXPECT_TRUE(driver().wait_for_error(
+        [&](std::string_view err) { return failing_count(err) > at_recovery; },
+        WAIT_LIMIT))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), std::string(FAILING_ENDED)))
+        << driver().err();
+    EXPECT_EQ(field_of_record(driver().err(), FAILING, 0, "CONFIG_ID"), ID_B);
+    const std::string id_3(ID_LENGTH, '3');
+    add_version(3, id_3, generation_hash(), one_device(ONE_POINT));
+    set_active(3);
+    ASSERT_TRUE(applied_through_the_detach(ID_3_TAG, 2));
+    ASSERT_TRUE(logs(driver(), std::string(FAILING_ENDED)));
+    EXPECT_EQ(field_of_record(driver().err(), FAILING_ENDED, 0, "OUTCOME"),
+              "applied");
     EXPECT_TRUE(stops_cleanly());
 }
 

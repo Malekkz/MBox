@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.30 |
+| Contract version | 0.32 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -2158,6 +2158,35 @@ a power cut, is CS 13; this section states the driver's part.
   logged; and the version is tried again only when `active` moves or at
   the next start. A start after the detach that fails for any other reason
   is a refusal.
+- **A load that keeps failing** (0.32, #432). While such a failure lasts,
+  the start's or a reload's retries, the reload not applied after the
+  detach until `active` moves, and the start's idle on a store whose open
+  meets an I/O error or exhaustion (below), the driver logs the WARNING
+  `driver-load-failing` every 10 min and ends it with a NOTICE (11.3).
+  Its service manager status text (`STATUS=`, as `systemctl status`
+  shows it) then starts with `load failing since <UTC time>; `, the time
+  of the first failure as `YYYY-MM-DDTHH:MM:SSZ`. No tag changes: the
+  observer's `incomplete` (CS 13.6) and the records are what a reader
+  sees.
+- **A store present but unusable at the start** (0.32, #442). The driver
+  opens the store before it attaches (it attaches only when the active
+  version names its process). When that open fails:
+  - for a link loop, a path too long, a component that is not a directory
+    (FAILED_PRECONDITION) or no permission (PERMISSION_DENIED), a fault of
+    the deployment that a retry does not mend, the driver attaches and
+    refuses: `config_state` 2 with `config_id` 0, since no version was
+    read, and `driver-config-refused` CASE `store_unusable` (11.3), the
+    store's path and the errno's text in REASON. It runs no channel, opens
+    the store again every 5 s without logging, and once the store opens
+    (or fails otherwise) starts again from the attach. When the generation
+    has no table entry for the process, it idles as any process outside
+    the table does (`driver-idle-not-in-table`);
+  - for an I/O error or exhaustion (IO_ERROR, RESOURCE_EXHAUSTED), which
+    may pass, it idles as before: no attach and no state, one WARNING
+    `driver-idle-no-version` naming the store and the errno, a try every
+    5 s, and the repeated WARNING of a load that keeps failing;
+  - for a store that does not exist (NOT_FOUND) or any other status, it
+    idles with that one WARNING and nothing repeated.
 - **At attach** the driver loads the expanded file whose `config_hash`
   equals the generation's header: the active version's when it matches,
   otherwise the newest version not newer than the active one that carries
@@ -2488,6 +2517,36 @@ log at configure), counts per exception code (the log:
     reload: at N = 1,000, five reloads within 30 s bring the driver to
     9,000 records, 90 %, and a sixth to the limit. Reloads are commits an
     operator makes, so they do not come in bursts of their own.
+- A load that keeps failing (0.32, #432; 10). The main thread counts the
+  failures that pass of one episode: from the first, at the start or at a
+  reload, until a load applies, a load or reload is refused, or the start
+  idles for a reason that is no failure (no active version, no file of
+  the process, no table entry, a missing store). The retries count, as do
+  the start's tries every 5 s on a store whose open meets an I/O error or
+  exhaustion; a reload not applied after the detach counts once and its
+  episode lasts until `active` moves.
+  - `driver-load-failing` (WARNING), 10 min after the first failure and
+    every 10 min after, while the episode lasts: CONFIG_ID and REASON of
+    the latest failure (CONFIG_ID empty when no version was read), COUNT
+    the failures so far, and FIRST_TIME_US the wall time of the first in
+    microseconds since the epoch, the same in each record of the episode.
+    It is outside the channels' budget, as every main-thread record is.
+  - `driver-load-failing-ended` (NOTICE), at the end of an episode in
+    which `driver-load-failing` was logged, and only then: OUTCOME
+    `applied`, `refused` or `cleared` (the start idles for a reason that
+    is no failure), COUNT and FIRST_TIME_US as above.
+  - The first failure keeps its own records (`driver-load-retrying`,
+    `driver-reload-not-applied`, `driver-idle-no-version`), once per
+    reason as before; the episode adds only these two.
+- The CASE of `driver-config-refused` (0.32). A reader treats a value it
+  does not know as a refusal.
+
+  | CASE | When | CONFIG_ID |
+  | --- | --- | --- |
+  | `no_matching_version` | No version up to `active` carries the generation's `config_hash` (10, "At attach") | Empty |
+  | `damaged_version` | The version's `meta.json` or file is missing or refused, or they disagree (CS 13.5) | The version's, when read |
+  | `compile_refused` | The file was read and checked, and the compile refused it | The file's |
+  | `store_unusable` | At the start, the store is present but unusable (10; 0.32) | Empty: no version was read; `config_id` is 0 |
 
 ## 12. Reload
 
@@ -3444,6 +3503,7 @@ match, so these are no longer differences from the reference in force.
 | 0.28 | 2026-12-19 | Ruled by the product owner on 2026-12-19 (#309, option A; D-306). 11.2 and 11.3: the counts per exception code are the record `driver-device-exception` (WARNING; CHANNEL, DEVICE, CODE the protocol's code in two upper-case hex digits, COUNT), for every answer with a protocol code (`raw` not 0), 04 included, on reads, writes and probes; 06, 0A and 0B appear in it while the tags count them in `refusals`, not `exceptions`. It is under the rate limit of 11.3 per device and code: the first record of a code at once, then a summary per 10 s with its CODE and COUNT. Codes 01 to 0B have a limit each; every other code shares one per device, whose record gives the code of its answer and whose summary gives the latest such code with the COUNT of all of them, so it can stand for several codes. The record is also bounded per channel, at most one record or summary per 10 s, and a summary's COUNT includes the answers that bound held back. At a stop, the channel's held summaries go as one record with CHANNEL, DEVICES, CODES and COUNT, and no DEVICE or CODE. The `exceptions` and `refusals` tags are unchanged. **Migration:** a device that answers with exception codes now logs one WARNING per code at once and at most one summary per code per 10 s, and a channel at most one of these per 10 s; nothing else changes. No key, default, tag or `config_hash` changes. |
 | 0.29 | 2026-12-19 | 0.28 is held by #309. For `scada-io` (#107; D-305, D-307). 11.3: the records of local I/O by `MESSAGE_ID`, with their levels and fields: `io-scan-realtime` (emitted by the scan worker since #287, D-252), `io-simulated` (new: a WARNING at every start per simulator channel, with configuration schemas 0.26's CW-664), `io-channel-open`, `io-failsafe`, `io-failsafe-unjournalled`, `io-hal-disagrees`, `io-failsafe-not-applied`, `io-failsafe-stop-failed`, and the stop step's `io-safe-loaded`, `io-safe-not-loaded`, `io-safe-channel`, `io-safe-not-carried-out`, `io-safe-write-failed` and `io-safe-done` (emitted by `libscada-driver` since #287, D-254 and D-274, and named in 11.3 only by what they say until now). `io-failsafe-stop-failed` is now ERROR, as `io-safe-write-failed` is (it was WARNING): it is produced only by a spent write budget, and the stop step skips every output with `write_limits`, so nothing retries it (the committee, D-305); `io-failsafe-not-applied` stays WARNING, since the stop step retries that write. `io-failsafe-end-failed` (ERROR) is new: an `on_shutdown` write that failed when a channel was ended without a process stop, which nothing retries. 14: the `scada-io` simulator: a shared state of fixed layout made by the control tool `scada-io-sim`, found through `SCADA_IO_SIM_STATE` for simulator channels only and checked at open (link, owner recorded in the header, size, counts) and at each use of a shared position, atomics only in the cycle, the control tool's faults, and the write report: one ring per channel written only by the thread serving it, the stop step's writes only once `scada-io` is gone (its lock on the state file), and a sequence number per slot that shows a torn write. **Migration:** no `scada-io` ran before #107; the records already emitted by the library keep their ids and fields, and a journal filter can now name them. `io-failsafe-stop-failed` is logged at ERROR (priority 3) instead of WARNING (4), so a filter by priority at ERROR or above now shows it. `io-simulated` is new and appears only for a simulator channel. No key, default or `config_hash` changes. |
 | 0.30 | 2026-12-19 | Ruled by the product owner on 2026-12-19 (#475 a, option A; D-314; https://github.com/Malekkz/MBox/issues/475#issuecomment-7876239562). 11.3: the device, channel and exception records of a driver process are bounded by a budget of P = 750 records per 10 s, a constant, shared out at each start as B = max(1, ⌊750/N⌋) per channel and window of 10 s; the main thread's records and the stop record are outside it. Two classes, first records and summaries, each oldest first, take turns when both wait (one window each at B = 1, half each above). A record over the budget, or with the queue full, waits and is not dropped: events join a waiting first record, which gives the latest details. A record that waited gains `LAST_TIME_US`, and `FIRST_TIME_US` when COUNT is above 1, as fields while one is free, else in the message (an identity mismatch's first time, and both times of `driver-serial-rs485`). A live reload carries the channel's window over, and gives what the old log holds as one `driver-held-at-stop` record with REASON `reload` (before, a reload lost those counts). At a stop, one `driver-held-at-stop` record per channel (CHANNEL, REASON, KINDS, DEVICES, RECORDS, COUNT, EXCEPTIONS) gives what is held, outside the budget. This replaces 0.28's bound of `driver-device-exception` per channel and its stop record ("exceptions answered, held at the stop"), which has had no consumer. **Migration:** records over a channel's budget are delayed, never lost: 247 devices demoted at once on one channel log the last demotion after about 41 min at B = 1, 21 min at B = 2 (the default 300 channels) and 40 s at B = 75; with summaries waiting, 82 min, 41 min and 70 s; the pathological case, every device, kind and code of a full channel, about 15.8 h, 7.9 h and 13 min (11.3's table). State changes take turns with summaries instead of waiting behind them. The status tags stay current throughout. Every summary now carries `LAST_TIME_US`, and `FIRST_TIME_US` when its COUNT is above 1. The stop logs one `driver-held-at-stop` per channel with held records instead of each held summary, and a live reload one per channel with held records, which waits for room in the queue, where it lost them before. A full thread queue no longer drops a device or channel record while the driver runs. No key, default, tag or `config_hash` changes. |
+| 0.32 | 2026-12-21 | Ruled by the committee at the product owner's request on 2026-12-21 (#432, #442; D-320). 10 and 11.3: a load or reload that keeps failing for a reason that passes, a reload not applied after the detach until `active` moves, and the start's idle on a store whose open meets an I/O error or exhaustion log the WARNING `driver-load-failing` (CONFIG_ID, REASON, COUNT, FIRST_TIME_US) 10 min after the first failure and every 10 min after, and the NOTICE `driver-load-failing-ended` (OUTCOME, COUNT, FIRST_TIME_US) at the end of an episode that logged one; the status text starts with `load failing since <UTC time>; ` meanwhile. 10: at the start, a store present but unusable (FAILED_PRECONDITION: a link loop, a path too long, not a directory; PERMISSION_DENIED) is refused: the driver attaches, writes `config_state` 2 with `config_id` 0, logs `driver-config-refused` CASE `store_unusable`, opens the store again every 5 s without logging, and starts once it can. A missing store, an I/O error or exhaustion still idle. 11.3 lists the CASE values. **Migration:** none for a protocol. A CASE consumer treats an unknown value as a refusal; `scada-conf` now sees state 2 (`failed`) for a driver whose store is unusable, where it saw no report (`incomplete`, CS 13.6); a log reader that took `driver-idle-no-version` with the code FAILED_PRECONDITION or PERMISSION_DENIED for that case finds `driver-config-refused` CASE `store_unusable`. The new records are WARNING and NOTICE on the main thread, at most one per 10 min. Conformance tests 30 and 31 do not change: neither covers the start's store open. No key, default, tag or `config_hash` changes. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |
