@@ -118,7 +118,8 @@ Status Worker::prepare() noexcept {
     try {
         // Its limit's table is allocated here, before the thread uses it,
         // and the table of the orders the engine holds.
-        events_.emplace(*channel_, log_queue_);
+        events_.emplace(*channel_, log_queue_, LOG_LIMIT_PERIOD_NS,
+                        PROCESS_RECORDS_PER_PERIOD, protocol_);
         held_.reserve(link_ == nullptr ? 0 : link_->capacity());
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for a worker's log"};

@@ -6,6 +6,7 @@
 
 #include "channel_builder.h"
 #include "scada/common/log.h"
+#include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
@@ -13,7 +14,9 @@
 #include "scada/driver/connections.h"
 #include "scada/driver/identity_run.h"
 #include "scada/driver/plan.h"
+#include "scada/driver/protocol.h"
 #include "scada/driver/transport.h"
+#include "test_protocol.h"
 
 #include <gtest/gtest.h>
 
@@ -39,6 +42,7 @@ namespace {
 
 using test::make_channel;
 using test::PointSpec;
+using test::TestProtocol;
 
 constexpr std::int64_t PERIOD = 10;
 constexpr std::int64_t WALL = 1'000;
@@ -1131,24 +1135,181 @@ TEST(EventLog, AChannelsBudgetIsItsShareOfTheProcesss) {
     static_assert(PROCESS_RECORDS_PER_PERIOD == RULED);
 }
 
+// A protocol that names one address space, as Modbus names its tables
+// (D-322): space 3 is "holding", every other none.
+class NamingProtocol final : public FrameProtocol {
+public:
+    static constexpr std::uint32_t NAMED = 3;
+
+    [[nodiscard]] std::string_view space_name(
+        std::uint32_t space) const noexcept override {
+        return space == NAMED ? "holding" : std::string_view{};
+    }
+    [[nodiscard]] Status configure(
+        const DriverConfig& /*config*/, CompiledConfig& /*out*/,
+        ConfigErrors& /*errors*/) const noexcept override {
+        return {};
+    }
+    [[nodiscard]] DeviceCaps device_caps(
+        const CompiledDevice& /*device*/) const noexcept override {
+        return {};
+    }
+    [[nodiscard]] PointCaps point_caps(
+        const CompiledPoint& /*point*/) const noexcept override {
+        return {};
+    }
+    [[nodiscard]] Status plan(const CompiledDevice& /*device*/,
+                              const ReadRules& /*rules*/,
+                              ReadPlan& /*out*/) const noexcept override {
+        return {};
+    }
+    SCADA_RT [[nodiscard]] EncodeResult encode(
+        const CompiledDevice& /*device*/, ChannelState& /*channel*/,
+        const Request& /*request*/, Attempt& /*attempt*/,
+        TxBuffer& /*out*/) const noexcept override {
+        return {};
+    }
+    SCADA_RT [[nodiscard]] FrameState frame_state(
+        const Request& /*request*/, const Attempt& /*attempt*/,
+        std::span<const std::byte> /*received*/) const noexcept override {
+        return {};
+    }
+    SCADA_RT [[nodiscard]] DecodeResult decode(
+        const CompiledDevice& /*device*/, DeviceState& /*state*/,
+        const Request& /*request*/, const Attempt& /*attempt*/,
+        std::span<const std::byte> /*frame*/,
+        SampleSink& /*out*/) const noexcept override {
+        return {};
+    }
+};
+
+// A side-effect read of `space` 10 to 12 lost on device `device`.
+EventRecord lost_read(std::uint32_t space, std::uint64_t first = 10) {
+    EventRecord lost;
+    lost.count = 1;
+    lost.has_details = true;
+    lost.lost = {.space = space, .first = first, .last = first + 2};
+    return lost;
+}
+
+TEST(FrameProtocol, ASpaceIsUnnamedByDefault) {
+    // D-322: a protocol that does not name its spaces, the test protocol
+    // here, gives none; its records leave TABLE out.
+    const TestProtocol protocol;
+    EXPECT_EQ(protocol.space_name(0), "");
+    EXPECT_EQ(protocol.space_name(NamingProtocol::NAMED), "");
+}
+
+TEST_F(Logged, ASideEffectLossNamesItsTableWhenTheProtocolDoes) {
+    // D-322: `driver-side-effect-lost` gives the lost read's table, as the
+    // protocol names it, and its first and last address.
+    ASSERT_TRUE(start());
+    const NamingProtocol protocol;
+    EventLog named(two_devices_channel(), queue_ptr(), PERIOD,
+                   PROCESS_RECORDS_PER_PERIOD, &protocol);
+    named.add(0, DeviceEvent::SIDE_EFFECT_LOST,
+              lost_read(NamingProtocol::NAMED), 0, WALL);
+    EXPECT_EQ(lines().back(),
+              "side-effect read lost|MESSAGE_ID=driver-side-effect-lost|"
+              "CHANNEL=line1|DEVICE=d1|TABLE=holding|FIRST=10|LAST=12|COUNT=1");
+}
+
+TEST_F(Logged, ASideEffectLossOfAnUnnamedSpaceLeavesTableOut) {
+    // D-322: without a name, no protocol at all, or a space past the names
+    // read at set-up, TABLE is left out; FIRST and LAST stay.
+    ASSERT_TRUE(start());
+    log().add(1, DeviceEvent::SIDE_EFFECT_LOST,
+              lost_read(NamingProtocol::NAMED), 0, WALL);
+    const NamingProtocol protocol;
+    EventLog named(two_devices_channel(), queue_ptr(), PERIOD,
+                   PROCESS_RECORDS_PER_PERIOD, &protocol);
+    constexpr std::uint32_t FAR_SPACE = 1'000;
+    named.add(0, DeviceEvent::SIDE_EFFECT_LOST, lost_read(FAR_SPACE), 0, WALL);
+    const std::vector<std::string> got = lines();
+    ASSERT_GE(got.size(), 2U);
+    EXPECT_EQ(got[got.size() - 2],
+              "side-effect read lost|MESSAGE_ID=driver-side-effect-lost|"
+              "CHANNEL=line1|DEVICE=d2|FIRST=10|LAST=12|COUNT=1");
+    EXPECT_EQ(got.back(),
+              "side-effect read lost|MESSAGE_ID=driver-side-effect-lost|"
+              "CHANNEL=line1|DEVICE=d1|FIRST=10|LAST=12|COUNT=1");
+}
+
+TEST_F(Logged, AWaitingSideEffectLossGivesTheLatestRangeAndItsTimes) {
+    // D-322, D-314: a loss that waits for the budget joins the next ones;
+    // it gives the latest range, COUNT, and its times. Eight fields with
+    // LAST_TIME_US, so FIRST_TIME_US goes in the message (D-15).
+    constexpr std::int64_t FIRST_AT = 5'000;
+    constexpr std::int64_t LAST_AT = 9'000;
+    constexpr std::uint64_t LATER_FIRST = 20;
+    ASSERT_TRUE(start(CAPACITY, ONE));
+    const NamingProtocol protocol;
+    EventLog named(two_devices_channel(), queue_ptr(), PERIOD, ONE, &protocol);
+    EventRecord one;
+    one.count = 1;
+    named.add(1, DeviceEvent::RESTART, one, 0, WALL);  // the window's one
+    EventRecord lost = lost_read(NamingProtocol::NAMED);
+    lost.time_ns = FIRST_AT;
+    named.add(0, DeviceEvent::SIDE_EFFECT_LOST, lost, 1, WALL);
+    lost = lost_read(NamingProtocol::NAMED, LATER_FIRST);
+    lost.time_ns = LAST_AT;
+    named.add(0, DeviceEvent::SIDE_EFFECT_LOST, lost, 2, WALL);
+    named.due(PERIOD, WALL);
+    EXPECT_EQ(lines().back(),
+              "side-effect read lost (first at 5 us)|"
+              "MESSAGE_ID=driver-side-effect-lost|CHANNEL=line1|DEVICE=d1|"
+              "TABLE=holding|FIRST=20|LAST=22|COUNT=2|LAST_TIME_US=9");
+}
+
 TEST(HeldKindsText, NamesThatDoNotFitAreCountedNeverCut) {
     // D-314: the stop record's message keeps whole names and counts the
-    // rest; with every kind of today, 359 bytes, all fit in 384.
+    // rest. With every kind of today, seventeen with D-322's, 377 bytes at
+    // the stop and 379 at a reload: all fit in 384, the room kept for
+    // ", and <n> more" being n's two digits, not the widest count's.
+    constexpr std::size_t AT_STOP = 377;
+    constexpr std::size_t AT_RELOAD = 379;
     std::vector<std::string_view> names;
     for (std::size_t kind = 0; kind <= DEVICE_EVENTS + CHANNEL_EVENTS; ++kind) {
         names.push_back(held_kind_name(kind));
     }
     std::array<char, LOG_MAX_MESSAGE_BYTES> whole{};
-    const std::size_t length = held_kinds_text("stop", names, whole);
-    const std::string_view all(whole.data(), length);
+    const std::string_view all(whole.data(),
+                               held_kinds_text("stop", names, whole));
+    EXPECT_EQ(all.size(), AT_STOP);
     EXPECT_EQ(all.find("more"), std::string_view::npos);
-    EXPECT_NE(all.find("exception answered"), std::string_view::npos);
+    EXPECT_TRUE(
+        all.ends_with("side-effect lost, connection lost, connect "
+                      "failed, connection closed by the driver, "
+                      "serial port opened, exception answered"));
+    EXPECT_EQ(held_kinds_text("reload", names, whole), AT_RELOAD);
     constexpr std::size_t SMALL = 100;
     std::array<char, SMALL> small{};
     EXPECT_EQ(
         std::string_view(small.data(), held_kinds_text("stop", names, small)),
         "records held at the stop: identity mismatch, identity matched, "
-        "and 14 more");
+        "device restart, and 14 more");
+}
+
+TEST(HeldKindsText, TheCountAlwaysFitsWhenTheNamesDoNot) {
+    // D-322: the room kept for ", and <n> more" is n's digits. Each name
+    // that would leave less is counted instead, so the count is never cut,
+    // whatever the room: here every size from the prefix's to 384.
+    std::vector<std::string_view> names;
+    for (std::size_t kind = 0; kind <= DEVICE_EVENTS + CHANNEL_EVENTS; ++kind) {
+        names.push_back(held_kind_name(kind));
+    }
+    constexpr std::size_t FROM = 40;  // the prefix and a count
+    std::array<char, LOG_MAX_MESSAGE_BYTES> buffer{};
+    for (std::size_t size = FROM; size <= buffer.size(); ++size) {
+        const std::string_view text(
+            buffer.data(),
+            held_kinds_text("reload", names,
+                            std::span<char>(buffer.data(), size)));
+        if (text.find(" more") != std::string_view::npos &&
+            !text.ends_with(" more")) {
+            ADD_FAILURE() << size << ": " << text;
+        }
+    }
 }
 
 TEST_F(Logged, TheExceptionRecordFitsTheFieldLimit) {

@@ -223,8 +223,22 @@ enum class DeviceEvent : std::uint8_t {
     // (STALE, 7.2; DI 0.26): `expected_unit` and `received_unit` hold the
     // last one's.
     STALE_FRAME,
+    // A read of a `side_effect` range timed out on a serial line, where
+    // nothing can be closed: its flags may be lost (7.3; DI 0.33, D-322).
+    // `lost` holds the last one's space and addresses.
+    SIDE_EFFECT_LOST,
 };
-inline constexpr std::size_t DEVICE_EVENTS = 11;
+inline constexpr std::size_t DEVICE_EVENTS = 12;
+
+// The range of a request whose answer was lost: its address space (the
+// protocol's, `FrameProtocol::space_name`) and first and last address.
+struct LostRange {
+    std::uint32_t space = 0;
+    std::uint64_t first = 0;
+    std::uint64_t last = 0;
+
+    friend bool operator==(const LostRange&, const LostRange&) = default;
+};
 
 // The answers of a device that carry a protocol code (`raw` of 2.2), per
 // code, for the record `driver-device-exception` (11.3; DI 0.28, D-306):
@@ -308,6 +322,8 @@ struct EventRecord {
     std::optional<std::uint32_t> received_unit = std::nullopt;
     // SERIAL_OPENED: the port's RS-485 settings.
     Rs485 rs485{};
+    // SIDE_EFFECT_LOST: the lost request's range.
+    LostRange lost{};
     // The fields above (from `time_ns` on) hold an event's details. False
     // when none could be read: the record then gives only the count, and
     // the log leaves REASON, CHECK and VALUE out (PR 177 S4).
@@ -911,6 +927,10 @@ private:
     // Counts an ECHO_MISMATCH of `device`, with `echo` as its details.
     SCADA_RT void note_echo_mismatch(std::uint32_t device,
                                      const WriteEcho& echo) noexcept;
+    // Counts a SIDE_EFFECT_LOST of `device`: `request`, a read of a
+    // `side_effect` range, timed out on a serial line.
+    SCADA_RT void note_side_effect_lost(std::uint32_t device,
+                                        const Request& request) noexcept;
     // Counts an event of `kind` of `device`, with `text` as its details.
     SCADA_RT void note_event(std::uint32_t device, DeviceEvent kind,
                              std::uint8_t reason, std::uint32_t check,

@@ -3645,7 +3645,9 @@ Status Driver::Impl::build_handover(std::size_t channel) {
     }
     handover->system.emplace(ctx_, std::move(system));
     ProtocolThread& thread = protocol_of(*worker);
-    handover->events.emplace(after, thread.log_queue());
+    handover->events.emplace(after, thread.log_queue(),
+                             detail::LOG_LIMIT_PERIOD_NS,
+                             detail::PROCESS_RECORDS_PER_PERIOD, protocol_);
     if (after.enabled) {
         Transport* transport = thread.transport();
         if (plan->reconnect) {

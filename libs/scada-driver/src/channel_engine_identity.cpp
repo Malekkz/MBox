@@ -378,6 +378,17 @@ void ChannelEngine::note_echo_mismatch(std::uint32_t device,
         .echo = echo;
 }
 
+void ChannelEngine::note_side_effect_lost(std::uint32_t device,
+                                          const Request& request) noexcept {
+    note_event(device, DeviceEvent::SIDE_EFFECT_LOST, 0, 0, {});
+    detail::element(devices_[device].events,
+                    static_cast<std::size_t>(DeviceEvent::SIDE_EFFECT_LOST))
+        .lost = {
+        .space = request.space,
+        .first = request.first,
+        .last = request.first + std::max<std::uint64_t>(request.count, 1) - 1};
+}
+
 bool ChannelEngine::take_event(std::uint32_t device, DeviceEvent kind,
                                EventRecord& out) noexcept {
     if (device >= devices_.size()) {

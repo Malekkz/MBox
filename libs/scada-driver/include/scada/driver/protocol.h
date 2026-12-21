@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 
 namespace scada::conf {
 struct ExpandedTree;  // scada/conf/expand.h: only a pointer is passed here
@@ -213,6 +214,18 @@ public:
         const CompiledDevice& device) const noexcept = 0;
     [[nodiscard]] virtual PointCaps point_caps(
         const CompiledPoint& point) const noexcept = 0;
+
+    // Any thread, at set-up: the name of the address space `space` (a
+    // `Request`'s or a point's), as the protocol's configuration names it
+    // (Modbus: "coil", "discrete", "input", "holding"), for the records
+    // that name a range (`driver-side-effect-lost`, 11.3; DI 0.33, D-322).
+    // The view refers to static storage, valid for the life of the
+    // process. Empty for a space the protocol does not name, and by
+    // default: a record then leaves its TABLE out.
+    [[nodiscard]] virtual std::string_view space_name(
+        std::uint32_t /*space*/) const noexcept {
+        return {};
+    }
 
     // The loader thread, or the check mode (the compile). Groups the points
     // of each poll group into requests within the read rules (6.3), each

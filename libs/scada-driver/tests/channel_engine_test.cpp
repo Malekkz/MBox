@@ -352,6 +352,7 @@ struct LostSideEffect {
     std::uint64_t retries = 0;
     int abortive_closes = 0;
     std::uint64_t own_closes = 0;
+    EventRecord lost;  // the device's SIDE_EFFECT_LOST, count 0 if none
 };
 
 LostSideEffect lose_a_side_effect_read(TransportKind transport,
@@ -368,10 +369,13 @@ LostSideEffect lose_a_side_effect_read(TransportKind transport,
     Rig rig(std::move(side), 1);
     rig.bus.fault(1, fault);
     rig.run_until(500 * MILLISECOND);
-    return {.requests = requests_of(rig.bus, 1),
-            .retries = rig.engine.counts().retries,
-            .abortive_closes = rig.transport.abortive_closes(),
-            .own_closes = rig.engine.counts().own_closes};
+    LostSideEffect lost{.requests = requests_of(rig.bus, 1),
+                        .retries = rig.engine.counts().retries,
+                        .abortive_closes = rig.transport.abortive_closes(),
+                        .own_closes = rig.engine.counts().own_closes,
+                        .lost = {}};
+    (void)rig.engine.take_event(0, DeviceEvent::SIDE_EFFECT_LOST, lost.lost);
+    return lost;
 }
 
 TEST(ChannelEngine, ALostSideEffectReadOnTcpClosesAndIsNotReadAgain) {
@@ -393,6 +397,7 @@ TEST(ChannelEngine, ALostSideEffectReadOverAGatewayClosesToo) {
     EXPECT_EQ(lost.retries, 0U);
     EXPECT_EQ(lost.abortive_closes, 1);
     EXPECT_EQ(lost.own_closes, 1U);
+    EXPECT_EQ(lost.lost.count, 0U);  // closed, not lost: no record
 }
 
 TEST(ChannelEngine, ABrokenSideEffectAnswerOverAGatewayClosesNothing) {
@@ -405,6 +410,26 @@ TEST(ChannelEngine, ABrokenSideEffectAnswerOverAGatewayClosesNothing) {
     EXPECT_EQ(lost.retries, 0U);
     EXPECT_EQ(lost.abortive_closes, 0);
     EXPECT_EQ(lost.own_closes, 0U);
+}
+
+TEST(ChannelEngine, ALostSideEffectReadOnASerialLineIsCountedWithItsRange) {
+    // D-322: on a line nothing can be closed; the time-out is counted as a
+    // SIDE_EFFECT_LOST of the device, with the lost request's space and
+    // addresses, for `driver-side-effect-lost`. Neither stream framing
+    // counts one: it closes instead.
+    const LostSideEffect lost = lose_a_side_effect_read(TransportKind::SERIAL);
+    EXPECT_EQ(lost.own_closes, 0U);
+    EXPECT_EQ(lost.lost.count, 1U);
+    EXPECT_TRUE(lost.lost.has_details);
+    EXPECT_EQ(lost.lost.lost, (LostRange{.space = 0, .first = 0, .last = 0}));
+    EXPECT_EQ(lose_a_side_effect_read(TransportKind::TCP).lost.count, 0U);
+}
+
+TEST(ChannelEngine, ABrokenSideEffectAnswerOnASerialLineIsNotCountedLost) {
+    // Only a time-out: a broken answer is no lost read of 7.3's (D-322).
+    EXPECT_EQ(lose_a_side_effect_read(TransportKind::SERIAL, Fault::GARBAGE)
+                  .lost.count,
+              0U);
 }
 
 TEST(ChannelEngine, ALostSideEffectReadOnASerialLineIsNotReadAgain) {

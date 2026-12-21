@@ -1425,6 +1425,14 @@ void ModbusConformance::lost_side_effect_read_not_retried() {
         EXPECT_TRUE(good("d3.q", 7));
         EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
         EXPECT_TRUE(stops());
+        // The flags may be lost: logged once, with the device and the
+        // range's table and first address (7.3; D-322).
+        EXPECT_EQ(count_of(driver_err(),
+                           R"(MESSAGE_ID="driver-side-effect-lost" )"
+                           R"(CHANNEL="c1" DEVICE="d3" TABLE="holding" )"
+                           R"(FIRST="1" )"),
+                  1U)
+            << driver_err();
         return;
     }
     // The lost read closed the connection; a second one reads again.
@@ -1443,6 +1451,9 @@ void ModbusConformance::lost_side_effect_read_not_retried() {
     EXPECT_FALSE(left(changes, "d4.v", OTHER_VALUE));
     EXPECT_FALSE(left(changes, "sys.dev.d4.state", RUNNING));
     EXPECT_TRUE(stops());
+    // Closed, not lost: no loss is logged on a stream (D-322).
+    EXPECT_EQ(count_of(driver_err(), "driver-side-effect-lost"), 0U)
+        << driver_err();
 }
 
 TEST_F(ModbusScheduling, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {

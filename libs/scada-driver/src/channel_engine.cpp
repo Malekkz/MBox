@@ -1283,6 +1283,12 @@ void ChannelEngine::failed(const Choice& choice, End end) noexcept {
         }
     }
     after_bad_frame(request, end);
+    if (request.side_effect && end == End::TIMEOUT &&
+        channel_->transport == TransportKind::SERIAL) {
+        // Nothing to close on a line: the flags may be lost, and the loss
+        // is logged (7.3, D-322).
+        note_side_effect_lost(device, request);
+    }
     const std::int64_t now = clock_->monotonic_ns();
     // The lead's ruling on D-12: a time-out is retried, and on a serial
     // line a broken frame; an exception answer never (a gateway has waited

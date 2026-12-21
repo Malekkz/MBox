@@ -20,6 +20,7 @@
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
+#include "scada/driver/protocol.h"
 
 #include <algorithm>
 #include <array>
@@ -84,10 +85,13 @@ class EventLog {
 public:
     // The log of `channel`'s devices into `queue`; a null queue logs
     // nothing. At most `budget` records go per period of `period_ns`.
+    // `protocol`, when given, names the address spaces of the records that
+    // name a range, read here once (`FrameProtocol::space_name`, D-322).
     // `channel` must outlive it. May throw std::bad_alloc.
     EventLog(const CompiledChannel& channel, std::shared_ptr<LogQueue> queue,
              std::int64_t period_ns = LOG_LIMIT_PERIOD_NS,
-             std::size_t budget = PROCESS_RECORDS_PER_PERIOD);
+             std::size_t budget = PROCESS_RECORDS_PER_PERIOD,
+             const FrameProtocol* protocol = nullptr);
 
     // The channel's budget from now on, the current window's records
     // counted against it (D-314). At least 1.
@@ -218,6 +222,13 @@ private:
                                    const EventRecord& events, bool details,
                                    const RecordTiming& timing,
                                    std::int64_t wall_ns) noexcept;
+    // `driver-side-effect-lost` of the device named `name` (DI 0.33,
+    // D-322): the last lost read's TABLE (when the protocol names its
+    // space), FIRST and LAST when `details`.
+    SCADA_RT bool push_side_effect_lost(std::string_view name,
+                                        const EventRecord& events, bool details,
+                                        const RecordTiming& timing,
+                                        std::int64_t wall_ns) noexcept;
     // `driver-device-exception` (DI 0.28) of `device`: `count` answers of
     // exception slot `slot`.
     SCADA_RT bool push_exceptions(std::size_t device, std::size_t slot,
@@ -290,6 +301,14 @@ private:
     // The stop's one record, while it waits for room in the queue.
     Fold fold_;
     LargeVector<std::uint8_t> folded_;  // per device, fixed size
+    // The range of each device's latest lost side-effect read, kept while
+    // its first record waits (D-322).
+    LargeVector<LostRange> lost_;
+    // The protocol's names of address spaces 0 to SPACE_NAMES - 1, read at
+    // construction; a space past them, or one the protocol does not name,
+    // has none (D-322).
+    static constexpr std::size_t SPACE_NAMES = 16;
+    std::array<std::string_view, SPACE_NAMES> space_names_{};
     FoldKinds folded_kinds_{};
     // A reload's record, from the log this one replaced, while it waits
     // for room (D-314).

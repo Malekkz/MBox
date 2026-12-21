@@ -9,6 +9,7 @@
 #include "scada/driver/exchange.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
+#include "scada/drv_modbus/binding.h"
 #include "scada/drv_modbus/frame.h"
 #include "scada/drv_modbus/protocol.h"
 #include "scada/tag/types.h"
@@ -159,6 +160,21 @@ driver::RawValue sample_of(const Exchange& exchange, std::uint32_t point) {
     }
     ADD_FAILURE() << "no sample of point " << point;
     return driver::RawValue{};
+}
+
+TEST(SpaceName, EachTableIsNamedAsTheConfigurationNamesIt) {
+    // D-322: `driver-side-effect-lost` names a range's table as CS `read:`
+    // and `address` do; a space that is no table has no name.
+    const ModbusProtocol protocol;
+    EXPECT_EQ(protocol.space_name(static_cast<std::uint32_t>(Table::COIL)),
+              "coil");
+    EXPECT_EQ(protocol.space_name(static_cast<std::uint32_t>(Table::DISCRETE)),
+              "discrete");
+    EXPECT_EQ(protocol.space_name(static_cast<std::uint32_t>(Table::INPUT)),
+              "input");
+    EXPECT_EQ(protocol.space_name(static_cast<std::uint32_t>(Table::HOLDING)),
+              "holding");
+    EXPECT_EQ(protocol.space_name(TABLES), "");
 }
 
 TEST(Encode, AReadIsTheFrameOfItsTableFunctionWithTheChannelsNextId) {

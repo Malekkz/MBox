@@ -95,6 +95,19 @@ delays every answer and with it the poll cycle. While the driver runs,
 `ttyUSB0`) reads 1 when the setting was taken. An adapter that keeps a
 longer timer is set on the target, outside this build.
 
+Keep devices whose reads clear flags (a `side_effect` range of CS `read:`:
+latched alarms, event counters, a FIFO read pointer) off plain serial
+lines where those flags matter; put them on `tcp`, or behind a gateway
+(`rtu_over_tcp`). When such a read times out the driver cannot tell
+whether the device answered and cleared its flags: on `tcp` and
+`rtu_over_tcp` it closes the connection, so that no late request reaches
+the device (driver interface contract 7.3, decision D-322), and the range
+is read again on the new one. A serial line has nothing to close, so the
+flags of that read may be lost; each loss is logged as
+`driver-side-effect-lost` with the device, table and addresses. A rise in
+that record on a line means the device answers too slowly for its
+`timeout`, or the line is noisy.
+
 ### The drivers' records and journald's rate limit
 
 journald drops a unit's records past its rate limit, by default 10,000 in
