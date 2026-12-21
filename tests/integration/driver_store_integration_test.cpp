@@ -2751,8 +2751,9 @@ protected:
             return ::testing::AssertionFailure()
                    << "status " << int{first->status} << " and "
                    << int{second->status} << ", protocol_error "
-                   << first->protocol_error << " and "
-                   << second->protocol_error;
+                   << first->protocol_error << " and " << second->protocol_error
+                   << ", request_id " << first->request_id << " and "
+                   << second->request_id;
         }
         return ::testing::AssertionSuccess();
     }
@@ -2878,10 +2879,11 @@ protected:
         if (!logs(driver(), begun)) {
             return ::testing::AssertionFailure() << "no change";
         }
-        if (const ::testing::AssertionResult aborted =
+        if (::testing::AssertionResult aborted =
                 two_aborted(requester, retired);
             !aborted) {
-            return aborted;
+            // The driver's log says what answered each request (#456).
+            return aborted << "\n" << driver().err();
         }
         if (writes() != 1U || !sim().send_signal(SIGUSR1)) {
             return ::testing::AssertionFailure() << sim().out();
@@ -2909,9 +2911,10 @@ protected:
         if (!logs(driver(), R"(MESSAGE_ID="driver-generation-retiring")")) {
             return ::testing::AssertionFailure() << "no change";
         }
-        if (const ::testing::AssertionResult aborted = two_aborted(requester);
+        if (::testing::AssertionResult aborted = two_aborted(requester);
             !aborted) {
-            return aborted;
+            // The driver's log says what answered each request (#456).
+            return aborted << "\n" << driver().err();
         }
         if (!sim().send_signal(SIGUSR1)) {
             return ::testing::AssertionFailure() << sim().out();
@@ -2938,9 +2941,10 @@ protected:
         if (!logs(driver(), R"(MESSAGE_ID="driver-generation-retiring")")) {
             return ::testing::AssertionFailure() << "no change";
         }
-        if (const ::testing::AssertionResult aborted = two_aborted(requester);
+        if (::testing::AssertionResult aborted = two_aborted(requester);
             !aborted) {
-            return aborted;
+            // The driver's log says what answered each request (#456).
+            return aborted << "\n" << driver().err();
         }
         if (!sim().send_signal(SIGUSR1) ||
             !logs(driver(), R"(MESSAGE_ID="driver-commands-stop-late")")) {
