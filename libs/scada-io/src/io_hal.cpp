@@ -233,8 +233,13 @@ bool refused_at_start(const CompiledChannel& channel,
 // Each output's `at_start`: `safe` at its safe state; `hold` keeps the
 // level found, 0 in a channel's fresh private memory. In the shared state a
 // safe level is a SAFE write, reported, so that a test sees it placed.
-void place_at_start(const CompiledChannel& channel, SimulatorChannel& lines,
-                    const driver::Clock& clock) {
+// False at the first placement the shared state refused, with no line
+// placed after it: the tool can set a line to refuse between
+// `refused_at_start` and this write, and the write's own result is what
+// counts (the lead's note on PR 479; D-307). The open then fails.
+[[nodiscard]] bool place_at_start(const CompiledChannel& channel,
+                                  SimulatorChannel& lines,
+                                  const driver::Clock& clock) {
     std::size_t first = 0;
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
@@ -252,10 +257,14 @@ void place_at_start(const CompiledChannel& channel, SimulatorChannel& lines,
                 (void)lines.shared->write(
                     lines.shared_channel, line, sim::Call::SAFE, *level,
                     clock.monotonic_ns(), lines.writer, refused);
+                if (refused) {
+                    return false;
+                }
             }
         }
         first += device.points.size();
     }
+    return true;
 }
 
 }  // namespace
@@ -351,7 +360,11 @@ HalStatus IoHal::open_shared(const CompiledChannel& channel,
             // The tool's doing, as an open fault: the opener records it.
             return HalStatus::FAILED;
         }
-        place_at_start(channel, *lines, *clock_);
+        if (!place_at_start(channel, *lines, *clock_)) {
+            // Refused after the check above: FAILED as well, never OK with a
+            // safe level ignored.
+            return HalStatus::FAILED;
+        }
         lines->opened_ns = clock_->monotonic_ns();
         state = std::move(lines);
     } catch (const std::bad_alloc&) {
@@ -383,7 +396,8 @@ HalStatus IoHal::open_channel(
             points += device.points.size();
         }
         lines->levels.assign(points, 0);
-        place_at_start(channel, *lines, *clock_);
+        // Private memory refuses nothing.
+        (void)place_at_start(channel, *lines, *clock_);
         lines->opened_ns = clock_->monotonic_ns();
         state = std::move(lines);
     } catch (const std::bad_alloc&) {
