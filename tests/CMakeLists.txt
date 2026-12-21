@@ -14,6 +14,16 @@ add_test(NAME scada-conformance-index
     -P "${CMAKE_CURRENT_SOURCE_DIR}/conformance_index_check.cmake")
 set_tests_properties(scada-conformance-index PROPERTIES LABELS unit TIMEOUT 60)
 
+# The criterion of contract section 16 for SCADA_E_BUSY is a property of the
+# code that ships: an optimised build without a sanitizer gates on it, the
+# other builds report the rate only (decision D-57). Conformance tests 26
+# (integration/) and 27 (perf/) read it as SCADA_TAG_BUSY_GATE (D-318).
+set(busy_gate 0)
+if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$"
+    AND SCADA_SANITIZER STREQUAL "")
+  set(busy_gate 1)
+endif()
+
 add_subdirectory(support)
 add_subdirectory(integration)
 add_subdirectory(install)

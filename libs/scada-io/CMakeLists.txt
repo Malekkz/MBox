@@ -5,7 +5,9 @@ scada_add_library(scada-io
   SOURCES
     src/describe.cpp
     src/io_hal.cpp
+    src/process.cpp
     src/profile.cpp
+    src/run.cpp
     src/sim_command.cpp
     src/sim_state.cpp
     src/sim_tool.cpp

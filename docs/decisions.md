@@ -8921,6 +8921,10 @@ Tests: the layout check's absence assertion (107-b onward), widened in 107-b1 (t
 - a channel on that backend that has outputs is logged at ERROR at every start, and fails the apply as `config_state` 2 if DI 10 allows that without a contract change;
 - or 107-e2 waits for 107-g.
 
+**A hard precondition of 107-e2: io's check mode** (the lead's ruling, 2026-12-21). `scada-conf` runs stage 7 for `io` as `scada-io --check`. An installed `scada-io` without a check mode would have stage 7 accept `io` trees unchecked on a real unit. So the check mode, `run_check` with a Hal, lands no later than 107-e2, preferably in 107-d. Until then `scada-io --check` is refused with its reason (107-c1b2). With no `scada-io` installed, stage 7 answers NOT_INSTALLED for `io`, as it does for any driver that is not installed, and the install gate keeps it so.
+
+**The product's scan period** stays DI 13.1's default, 10 ms. No runtime option of `scada-io` sets it (D-312). The test executable `scada-io-counted` (conformance test 3) compiles in a shorter period of its own; it is never installed.
+
 **Notes for 107-g** (the systems review of PR 473; they go into that slice's decision): a second request of a line already requested (EBUSY) is a channel open failure with its record; a label that names more than one chip or line is handled as already planned; a chip or line name longer than the kernel's 31-byte field is a channel open failure with its record, not a validation refusal (a length limit at validation would be a new refusal beyond the contract; it is on #136's list for the next minor version).
 
 **Notes for 107-e1** (the reviews of PR 479): a process test that the simulator state's lock is released when its holder dies, so that a second open then succeeds; and `scada-io` never forks without exec, since a child would share the open file description and so hold the lock after `scada-io` is gone.
@@ -9040,6 +9044,51 @@ Consequences: `libscada-io` can hold the simulator state with the same helpers a
 
 Tests: `libscada-tag`'s suites unchanged, under the address, undefined-behaviour and thread sanitizers; the layout check's rejected cases (a unit, a drop-in, an environment file, a file under `etc/`); the include rule's self-tests in `scada-check-test`.
 
+## D-312: `scada-io` locks its memory on fault and prefaults the scan stack (#107)
+
+Date: 2026-12-21
+Phase / issue: 2, #107 slice 107-c1b2; follows D-305 (the structure and the install gate) and D-252 (the scan thread's SCHED_FIFO)
+Status: accepted (the lead's plan for #107, C++ item 5 and systems item 3; the lead's ruling on the scan period, 2026-12-21). Review by a person: yes, for restart behaviour and memory locking (the lead, 2026-12-21).
+
+Context: DI 2.4 has a driver process lock its memory only when it has a real-time thread, and in phase 2 only `scada-io` does (2.5). Reference 4.3 runs real-time tasks "with locked memory, pre-faulted stacks, and no heap allocation inside the cycle" when the tier is available, and otherwise under the normal scheduler at the same period, a fallback that "never prevents start-up". Nothing in the tree locked memory or prefaulted a stack before #107.
+
+Decision:
+- **The lock.** `scada::io::run_process` calls `driver::lock_process_memory()` once, after the logger and before the I/O HAL and the Driver, so before any of the Driver's threads: `mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)`. With MCL_ONFAULT a page is locked when first touched. That bounds the physical memory, which is what is touched. It does not bound the RLIMIT_MEMLOCK charge, which is every locked mapping's full size: the kernel charges each mapping to VmLck whole, touched or not (the systems review of PR 487 measured an untouched 64 MiB mapping, and a 64 MiB PROT_NONE reservation, each adding about 64 MiB to VmLck). The outcome is logged once: INFO `io-memory-locked`, or WARNING `io-memory-lock-refused` with `ERRNO` (`ENOMEM` over RLIMIT_MEMLOCK, `EPERM`, `EINVAL`, or `other`).
+- **A refusal** is the fallback mode of DI 2.5 and 13.1: the process starts and scans as usual, at the same period, and the WARNING is the only signal. The standing alarm and the status tag "real-time tier unavailable" of reference 4.3 belong to `scada-control` and come with it in phase 6 (the lead's ruling, 2026-12-21).
+- **The prefault.** Under MCL_ONFAULT a stack page the cycle reaches for the first time would fault, and be locked, inside the cycle. `ScanWorker::run` therefore calls `scada::prefault_stack` (libscada-common, `stack_prefault.h`) before its first cycle, beside its SCHED_FIFO request, for three quarters of the scan thread's stack (`SCADA_DRIVER_WORKER_STACK_BYTES`: 192 KiB of 256 KiB, 6 MiB of 8 MiB under a sanitizer). The quarter left covers the frames above it and a sanitizer's larger frames. `prefault_stack` writes every byte of 4 KiB frames that it calls below each other, in portable C++, with no system call of its own. Each byte is a volatile store of its own, and the inner call goes through a volatile function pointer: with a value-initialised volatile array alone, GCC at -O2 dropped the initialisation and folded three levels into one frame, and the release build's tests failed (CI on PR 487: 86 faults of the 128 expected). It is never called from `SCADA_RT` code. The helper threads' stacks get the same call when they come (107-d).
+- **The scan thread's name** is `io.scan` (`pthread_setname_np`, within the kernel's 15 characters, checked at compile time), so that tools and conformance test 29 find it. A name that cannot be set is logged once, WARNING `io-scan-unnamed` with `ERRNO`, and stops nothing.
+- **`run_process` lets no exception out** (the C++ review of PR 487). It is `noexcept`: a `std::bad_alloc` or `std::length_error` before the run (the Driver's construction, the strings) ends it with EXIT_ERROR, 1. The Driver is declared before the HAL, so that unwinding destroys them in D-305's order, the HAL first.
+- **The command line refuses a repeated option** (`--store is given twice`), so that a unit and its drop-in cannot disagree unseen; before, the last one won.
+- **The scan period** has no option: DI 13.1's default of 10 ms (`DriverSettings::scan_period_ns`). Where a site would set it is a configuration question with the owner; if one is needed it will be a CS key, not a command-line option (the lead's ruling, 2026-12-21).
+- **`scada-io`'s command line** is the unit's: `--store`, and for tests `--base-dir`, `--retain-dir` and `--tagd-uid`. There is no `--heartbeat-ms`. `--check` is refused with its reason until the check mode exists; it is a hard precondition of 107-e2 (D-305).
+- **No install rule** (D-305's install gate): `services/scada-io` builds the executable with `add_executable`, not `scada_add_executable`, which installs. `install-layout` already refuses any `scada-io` program, unit or drop-in.
+
+Reason: MCL_ONFAULT with a prefault locks what the scan needs before its first cycle without locking whole reservations, and needs no per-mapping calls. A refusal must not stop local I/O (reference 4.3).
+
+Consequences:
+- Tests:
+  - `ScanWorkerTest.TheScanStackIsPrefaultedBeforeTheFirstCycle` reads, from the scan thread's first cycle, how much of its stack is resident (`mincore`), and expects at least half.
+  - `StackPrefault.ThePrefaultedPagesFaultNoMore` (`scada-common-unit-test`): on a thread on freshly mapped stack pages, the first prefault of 1 MiB takes at least half its pages' minor faults, and the same prefault again takes none.
+  - `Process.*` in `scada-io-unit-test`: the command line, a period option refused, and `--check` refused with its reason.
+  - `IoProcess.*` in `scada-driver-scan-integration-test`: `scada-io` itself against `scada-tagd` on the simulator. Inputs reach their tags, the scan thread is named `io.scan`, and a stop ends with exit 0; the lock is logged once, and a refusal stops nothing; a HAL read error is BAD with COMM_FAIL until the calls answer again.
+  - **Conformance test 3, the process row:** `IoCountedProcess.TheScanThreadAllocatesNothingIn10000Cycles`. It runs `scada-io-counted`, which is `run_process` with:
+    - a period of 1 ms compiled in, through `TestHooks::scan_period_ns`, which only that executable sets;
+    - the linker's `--wrap` on `malloc`, `calloc`, `realloc`, `aligned_alloc`, `posix_memalign`, `memalign`, `mmap` and `clock_nanosleep`;
+    - every form of `operator new` replaced: plain, array, aligned (which `LargeAllocator` uses) and nothrow.
+
+    A call is counted when it is made on the thread named `io.scan` after SIGUSR1. The test sends SIGUSR1 once the first input reads GOOD, after the scan thread's sinks are built. Each `clock_nanosleep` of that thread is a cycle. The counted cycles include a HAL read error and its recovery, and the stop. Expected: at least 10,000 cycles (about 10 s) and 0 allocations. The scan thread also reads its own minor faults (getrusage, RUSAGE_THREAD) at its first armed sleep and at its 10,000th, two system calls outside the cycles between them, and the test expects 0 (the C++ review of PR 487). Measured on x86-64, three runs: `minflt=0`, `allocations=0`, 10,002 to 10,016 cycles. `scada-io-counted` has no install rule and is not built under a sanitizer.
+- Mutants:
+  - without the prefault, the stack test reads 12 KiB of 256 KiB resident and fails;
+  - one `make_unique` per cycle in `ScanWorker::cycle_loop` makes test 3 read `allocations=10001` and fail.
+- Conformance test 29 at the process level is deferred to slice 107-c1b3, tracked by #107: it needs the shared tracer to follow threads (the lead's ruling: opt-in, with its own self-test). This PR has no process row of test 29.
+- `Process.ARepeatedOptionIsRefusedWithItsReason`, and `ProcessDeathTest.MemoryThatRunsOutIsAFailedStart`: a `before_run` hook that throws `std::bad_alloc` ends `run_process` with EXIT_ERROR, in a child, since `run_process` locks its process's memory. Without the catch, the child is terminated and the test fails.
+- **The memory-lock charge, for 107-e2** (the systems review of PR 487):
+  - a non-root `mlockall` charges every current mapping, so under a small `LimitMEMLOCK` it gets ENOMEM and `scada-io` runs in the fallback mode;
+  - once the lock holds, MCL_FUTURE charges every later mapping in full: thread stacks, the malloc arenas' reservations, and both generations' regions during a generation change. A mapping past the limit fails with EAGAIN;
+  - so `MALLOC_ARENA_MAX=1` stays required in `scada-io`'s unit;
+  - `LimitMEMLOCK` is sized from the measured peak VmLck during a generation change of the largest tree, not from RSS;
+  - 107-e2 adds a root-preset test with RLIMIT_MEMLOCK set, and figures for the scan's lateness under SCHED_FIFO with the lock held, on x86-64 and ARM64, across a generation change.
+
 ## D-314: A budget for a driver's device and channel records, two classes in turn, and one record at the stop (#475 a, DI 0.30)
 
 Date: 2026-12-19
@@ -9099,6 +9148,94 @@ Reason: the arithmetic removes the race at its source, where a `tzset()` before 
 Consequences:
 - The driver's heap path no longer depends on which thread reaches the time zone first.
 - Tests: `UtcTime.*` in `scada-common-unit-test`. Known instants (the epoch, leap days, 2100's missing leap day, the last representable instant in 2262); times before 1970 clamped; every 13th day's midnight from 1970 to 2261 and each year's turn and end of February, to the millisecond either side, equal to `gmtime_r`; 200,000 random instants equal to `gmtime_r`. `UtcTime.TheFirstFormatInAProcessLeavesNothingAllocated` starts `scada-common-utc-probe`, a fresh process that formats one time and compares the bytes the C library's heap holds before and after (`mallinfo2`): +0. With a `gmtime_r` call put back (a mutant), it reports +576 bytes held and the test fails, every time. Under asan-ubsan and tsan the check proves nothing: the sanitizers replace malloc, and mallinfo2 sees only the C library's own heap, so it reads +0 either way. Only builds without a sanitizer (dev, release, ARM64) check it.
+
+## D-317: `scada-io`'s scan period is computed at validation as the fastest control task's, capped at 100 ms (#107; configuration schemas 0.27, driver interface 0.31)
+
+Date: 2026-12-21
+Phase / issue: 2, #107 (P2-10, slice 107-d0); follows D-305 (the scan period stays driver interface 13.1's) and D-312 (no option sets the period)
+Status: accepted. These are the product owner's two rulings on #107, both of 2026-12-21: option A (https://github.com/Malekkz/MBox/issues/107#issuecomment-7904933459), and its refinement, the cap at 100 ms (https://github.com/Malekkz/MBox/issues/107#issuecomment-7916054456). Contract changes: configuration schemas 0.26.1 to 0.27 and driver interface 0.30 to 0.31, each with a migration note. The contract text needs the owner's approval before merge. Option B, a fixed 10 ms until phase 6, was not chosen. The committee unanimously rejected leaving the period uncapped (up to 1 h, the range of a task's period); the SCADA reviewer recommended 100 ms, and the owner ruled it. The owner's comment names this D-316 "or the next free number". D-316 is free on main, but the lead assigned D-317 for this work, so D-316 stays unused.
+
+Context: driver interface 13.1 runs `scada-io`'s scan thread "at the fastest control task period (default 10 ms)", but no file carried that period to `scada-io`. `scada-io` only reads its own expanded file (configuration schemas 13.3), and the control tasks are in `control/tasks.yaml`. Slice 107-c1b2 (#487) therefore compiles 10 ms in (D-312, added by #487).
+
+Decision (the contract text is configuration schemas 9.1 and 13.3 and driver interface 12 and 13.1):
+- **The field.** `process_settings.scan_period` in `io`'s expanded file, and in no other process's file. It is a duration in whole milliseconds, 10 ms to 100 ms (the owner's cap). Being computed, it is written in the canonical text `<n>ms`. The loader gives it in nanoseconds, as it gives the other durations of `process_settings`.
+- **The parse rule** (the lead, the committee's review of PR 488). The loader accepts only `[1-9][0-9]*ms`: no sign, no leading zero, no white space, no other unit. Digits that do not fit 64 bits, or nanoseconds that do not fit `int64_t`, are out of range and refused, never wrapped. One form keeps the writer and the loader in step, and a value that wraps could fall back inside the range.
+- **The fastest control task, capped.** The value is min(the shortest `period` over every task of the tree, 100 ms). A control task slower than 100 ms runs less often than the scan. Which tasks count:
+  - without `control/tasks.yaml`, the three default tasks count (`fast` 10 ms, so 10 ms);
+  - a task with no program counts, and so does an `rt_required` task;
+  - when several tasks share the shortest period, it is that period;
+  - a `tasks.yaml` whose `tasks` is empty, which the schema allows, has no task, and the period is then 10 ms.
+
+  Counting a task with no program is the simplest rule. It also matches the defaults: the default `fast` task has no program, and the period without a `tasks.yaml` is still 10 ms.
+- **Missing or out of range.** The loader refuses, as a file outside the encoding, the same path as a file without `process_settings`:
+  - an `io` file without `scan_period`;
+  - an `io` file with a `scan_period` that is not a whole-millisecond duration from 10 ms to 100 ms;
+  - any other process's file that has the key.
+
+  What follows depends on when the refusal comes. The process never exits for it, and raises no alarm of its own: a refused file is reported through `config_state`, as every refused file of every driver is.
+  - **At a start**, `scada-io` runs no channel and requests no line, and reports `config_state` 2 (driver interface 10). `scada-conf` reports the apply `failed` (configuration schemas 13.6).
+  - **At a reload**, the refusal comes at the load on the loader thread, before the swap and before any detach. The running configuration stays in force (driver interface 12, conformance test 31): the scan goes on at its period, and the lines stay requested and driven. A new file without `scan_period` never stops the scan or releases a line. `scada-io` reports `config_state` 2 for the refused version and logs the refusal at ERROR.
+
+  Slice 107-d1 tests both cases.
+- **Reload: a live re-time** (the lead's ruling (ii) on the review of PR 488, with the SCADA reviewer). The period is not in the tag set, so a change of the shortest period alone keeps `config_hash` and reaches `scada-io` as a reload. It is carried live, never by a detach and reattach. A detach would end every channel: each local output would go to its `on_shutdown` value (`safe` by default for `scada-io`, CS test 23), be released to an undefined level and be requested again with `at_start` (driver interface 13.5). That is an output transient on every commit that only changes a task's period. Driver interface 13.1 and 12 state the re-time, which, within the range, changes the period by a factor of 10 at most (10 ms to 100 ms or back):
+  - **the boundary:** the new period comes in at a cycle boundary through the reload's swap. The next wake is the last wake plus the new period, with no skipped cycle and no catch-up burst. No channel ends, no line moves, nothing is written;
+  - **the watchdog:** the cycle that straddles the change is allowed 3 × max(old, new) + 1 s. From the first full cycle at the new period, the new period's limit applies;
+  - **what carries over:** control-loss, fail-safe and STALE timings stay real-time durations, and only their granularity changes. Pending fail-safe writes, orders in flight and the fail-safe table's states carry over. Tag values, qualities and flags carry over, with no reset to NOT_INIT;
+  - **time-based state:** the analog first-order filter (CS annex B, `filter`) uses the actual time between samples, or recomputes its coefficient at the swap, so a filtered value stays continuous. A debounce is a duration. The slow-call rule's window (3 calls in 1,000 cycles) lasts 1,000 of whichever period runs;
+  - **the record:** NOTICE `io-scan-retimed`, with `OLD_PERIOD_NS` and `NEW_PERIOD_NS`.
+- **Format.** The expanded format stays 1. A stored version's `io` file has no `scan_period`, and `scada-io`'s load refuses it. No released build has run `scada-io`, so the action is to commit again before installing one, as configuration schemas 0.26 asked for CF-663. Any later commit writes the key, including the automatic commit that `--observe` makes when the generated tags change (D-271). A protocol driver's file carrying the key is refused, so a downgrade that mixes builds fails at the load instead of running a file the older build does not know.
+
+Reason: the owner chose option A. Putting the value in `process_settings` keeps 13.3's rule that a process loads only its own expanded file, and `io_priority` already sits there for `io` alone. Refusing the file is the contract's existing path for a file outside its form, so it needs no new exit code, alarm or record. A live re-time keeps the outputs still across a change that has nothing to do with them.
+
+Consequences:
+- **The fail-safe bound** (the owner's reason for the cap). The scan period also sets the fail-safe reaction to a lost controller (its heartbeat timeout plus one scan), the latency of operator commands, the STALE checks, and the scan's stall watchdog (3 periods plus 1 s, at most 1.3 s). With the default heartbeat timeout of 500 ms and `after: 0s`, the local default, a local output goes safe within about 600 ms of the controller's last heartbeat, once the attach grace (`control_attach_grace`, 60 s by default) has passed, whatever the task periods; a configured `after` adds to it.
+- **`DriverSettings`' bound.** `MAX_SCAN_PERIOD_NS` is 1 s (`libscada-driver`, `driver.h`), and `DriverSettings` refuses a period above it. It stays as it is: 1 s is above the contract's range of 10 ms to 100 ms, so every value the loader accepts is one `DriverSettings` accepts, and 107-d1 does not raise it. The loader's own range is 10 ms to 100 ms. `DriverSettings` keeps its lower bound of any period above 0, for tests; the loader's 10 ms applies to files.
+- **`scada-io-counted` keeps 1 ms.** Its period is `TestHooks::scan_period_ns`, compiled into that test executable only and never installed (D-305, D-312). In 107-d1 the hook replaces the file's `scan_period` at every start of a run, after the load, so conformance test 3 still runs 10,000 cycles in about 10 s. The hook is not checked against the loader's range, since no file carries it. The product's `main` passes no hook.
+- **What assumes a fixed scan period in the code today** (on main at 3d8770db), for 107-d1:
+  - `ScanWorker` (`libs/scada-driver/src/scan_worker.{h,cpp}`): `period_ns_`, fixed at construction; the loop's next wake is `next += period_ns_`;
+  - `ScanThread` (`scan_runner.cpp`): its own `period_ns_`, from which `stall_limit_ns()` gives the watchdog, `scan_stall_limit_ns(period_ns_)`;
+  - `ScanRunner` (`scan_runner.cpp`): the `period_ns_` it hands each `ScanThread` at `make_writer`. The Driver builds it from `DriverSettings::scan_period_ns` (`driver.cpp`);
+  - `IoPoint::filter_ns` and `debounce_ns` (`libs/scada-io/include/scada/io/binding.h`): parsed by `describe.cpp`, but applied by no decode yet. When the decode comes, the filter must use the time between samples and the debounce must be a duration, as above;
+  - the slow-call rule counts cycles (`slow_calls`, `scan_engine.h`), which is a matter of granularity only.
+
+  The driver's `StallWatch` uses the heartbeat period, not the scan's, and the poll groups' `achieved_period_ns` is not the scan's either: neither changes.
+- Slice 107-d1 (code, after #487). Two requirements from the review of PR 488 (the lead, 2026-12-21):
+  - **The live swap path comes first.** Since PR 484, every reload of a Driver with a Hal takes the detach and the reattach. Before 107-d1 computes or loads `scan_period`, it builds the live swap path for local channels, so that a reload which changes only the period swaps without a detach. A test shows that a change of the period alone never detaches, never moves a line and writes nothing;
+  - **The watchdog reads the current period.** `ScanThread::stall_limit_ns()` reads a fixed `period_ns_`. The live re-time needs that period read atomically, and the straddling cycle's limit of 3 × max(old, new) + 1 s.
+
+  The rest of the slice:
+  - `scada-conf` computes and writes the value; `ExpandedConfig` writes and loads it, and its loader refuses as above;
+  - `scada-io` takes the period from the file in place of the compiled-in 10 ms (D-312), and re-times the scan live on a change: the period becomes an atomic of the scan worker and the scan thread, set by the main thread at the swap, and read once per sleep;
+  - tests:
+    - configuration schemas test 24, and the loader's refusals with a fuzz seed;
+    - an `IoProcess` test that runs at a period other than 10 ms, and refuses a file without the key at a start and at a reload (the scan goes on);
+    - a re-time never detaches, keeps every line's level and writes nothing;
+    - a filtered value stays continuous across the change;
+    - no false stall on 10 → 100 ms, or on 100 → 10 ms.
+
+## D-318: Conformance test 27 counts `read_many`'s SCADA_E_BUSY apart and judges it by test 26's criterion (#384)
+
+Date: 2026-12-21
+Phase / issue: 2, #384; follows D-57 (the criterion for SCADA_E_BUSY and its statistical bound), D-66 and D-289 (conformance test 26)
+Status: accepted (the product owner's ruling on #384, option A, 2026-12-21: https://github.com/Malekkz/MBox/issues/384#issuecomment-7904933691). No review by a person: tests only. No contract change.
+
+Context: conformance test 27 (`Latency.Conformance27ReadAndWriteLatencyUnderTheReferenceLoad`) failed on any call that did not return SCADA_OK. Its `read_many` of 500 load tags, 20,000 calls, reads 10,000,000 values while their owners write them. The contract allows a read to give SCADA_E_BUSY, after 64 attempts against a writer that was mid-write each time (tag database 13 and 16), and conformance test 26 holds its rate to fewer than 1 in 1,000,000 reads. Test 27 failed with `failed` = 1 on ARM64 on PR 380's head (2a3bed5a), and again on `main` at 8929eedd (run 50715299313, `perf (ARM64, share 2 of 3)`): `read_many_500` calls 9602 and 9702 each returned SCADA_E_BUSY, both at item 135. That is 2 in 10,000,000 reads, 0.2 per million.
+
+Decision:
+- An item of test 27's `read_many` that gives SCADA_E_BUSY no longer fails the call. The items are counted apart (`read_many_busy`), against the 10,000,000 item reads of the run.
+- The count is judged by test 26's criterion and mechanism. A run passes when the count is at most the 99.9 % quantile of a Poisson count with the mean that a rate of exactly 1 in 1,000,000 gives over its reads: 21 for 10,000,000 reads. The bound applies where test 26's does, in an optimised build without a sanitizer (SCADA_TAG_BUSY_GATE=1: release and perf, so CI's perf jobs gate). Other builds print the count only.
+- The criterion's functions move from test 26's file into `scada-test-support` (`scada/test/busy_rate.h`), and both tests use them. Test 27's judgement of each call (`judge_read_many`, `busy_run_fails` and the names of the failure messages) lives there too, so that unit tests cover it. `busy_gate` moves from `tests/integration/CMakeLists.txt` to `tests/CMakeLists.txt`, unchanged, so that `tests/perf/` passes it to test 27. Test 26's output, bound and gate are unchanged.
+- Still a failure at once:
+  - any other code from an item of `read_many`;
+  - a `read_many` whose return code disagrees with its items. It must return SCADA_OK when every item is SCADA_OK, and otherwise the code of the first item that was not read (contract 13). Every call is judged, outside the timing, a call that returned SCADA_OK too: one that holds a busy or other non-OK item fails;
+  - any call of `read`, `write`, `write_many` of 500 or of 5,000 that does not return SCADA_OK. That includes a single `read` that gives SCADA_E_BUSY: the ruling covers `read_many` only, and such a result is to be reported to the lead, not counted.
+- The test prints `read_many_busy=`, `read_many_reads=`, `busy_bound=` and `per_million=`, with `(gated)` or `(reported only)`, and records them as properties. Above the bound, its message names the first 20 busy items.
+
+Reason: the contract allows SCADA_E_BUSY from a read, and test 26 already measures its rate under the same load with a statistical bound. Two criteria for the same rate would disagree: a zero bound in test 27 failed runs whose rate, 0.2 per million, test 26 accepts.
+
+Consequences:
+- The recurrence at 8929eedd (2 busy items in 10,000,000 reads) passes; 22 or more busy items in a run fail it where the bound applies.
+- Tests: `scada-test-support-unit-test`, `BusyRate.*`. The bound is 21 for 10,000,000 reads and 35 for 20,000,000, test 26's figure. The recurrence counts 2 and does not fail. Every busy item counts. Any other item code, and a call code that disagrees with its items, fail. A run passes at the bound and fails one above it, and fails only where the build gates. A mean of 8.3056, whose P(X <= 18) is 0.999 - 9e-9, gives 19, so a comparison loosened by 1e-4 is caught. The ledger counts the recurrence and names it without failing, judges every call item by item (an OK call with a busy or other item fails), names a failed call with its items, and names at most 20 of each.
 
 ## D-319: The tag library reads a directory with getdents64 into a buffer on the stack (#485)
 

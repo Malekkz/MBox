@@ -209,14 +209,7 @@ target_link_libraries(scada-tag-rt-reader
   PRIVATE scada::tag scada::sim scada::test-support)
 scada_target_defaults(scada-tag-rt-reader)
 scada_test_command(rt_reader_command scada-tag-rt-reader)
-# The criterion of contract section 16 for SCADA_E_BUSY is a property of the
-# code that ships: an optimised build without a sanitizer gates on it, the
-# other builds report the rate only (decision D-57).
-set(busy_gate 0)
-if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$"
-    AND SCADA_SANITIZER STREQUAL "")
-  set(busy_gate 1)
-endif()
+# busy_gate: see tests/CMakeLists.txt.
 scada_add_test(scada-tag-false-trip-root-test KIND integration
   SOURCES false_trip_root_integration_test.cpp
   DEPENDS scada::tag scada::tagd scada::sim scada::service scada::test-support
@@ -414,19 +407,34 @@ target_include_directories(scada-driver-process-integration-test PRIVATE
 # `Driver(const Hal&, ...)` on the test HAL with scripted faults, from a
 # version store, against scada-tagd.
 scada_test_command(drv_scan_test_command scada-drv-scan-test)
+# scada-io itself on the simulator (107-c1b2), its state made by the tool.
+scada_test_command(io_command scada-io)
+scada_test_command(io_sim_command scada-io-sim)
 scada_add_test(scada-driver-scan-integration-test KIND integration
   SOURCES driver_scan_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
     scada::driver scada::conf scada::confstore
   ENVIRONMENT
     "SCADA_TAGD_COMMAND=${tagd_command}"
-    "SCADA_DRV_SCAN_TEST_COMMAND=${drv_scan_test_command}")
+    "SCADA_DRV_SCAN_TEST_COMMAND=${drv_scan_test_command}"
+    "SCADA_IO_COMMAND=${io_command}"
+    "SCADA_IO_SIM_COMMAND=${io_sim_command}")
 add_dependencies(scada-driver-scan-integration-test
-  scada-tagd scada-drv-scan-test)
+  scada-tagd scada-drv-scan-test scada-io scada-io-sim)
 # The expanded files are written from YAML as the driver's unit tests
 # write them (compile_fixture.h).
 target_include_directories(scada-driver-scan-integration-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+# Conformance test 3's process row on scada-io (D-312): its counted build,
+# which exists only outside the sanitizer builds.
+if(NOT SCADA_SANITIZER)
+  scada_test_command(io_counted_command scada-io-counted)
+  set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
+    ENVIRONMENT "SCADA_IO_COUNTED_COMMAND=${io_counted_command}")
+  target_compile_definitions(scada-driver-scan-integration-test PRIVATE
+    SCADA_IO_COUNTED=1)
+  add_dependencies(scada-driver-scan-integration-test scada-io-counted)
+endif()
 
 # The Modbus driver process (issue #105, D-257): scada-drv-modbus --store
 # against scada-tagd and scada-modbus-sim.

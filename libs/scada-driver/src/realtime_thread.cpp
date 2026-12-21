@@ -2,6 +2,8 @@
 
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
+
 #include <cerrno>
 
 namespace scada::driver {
@@ -21,6 +23,13 @@ RealtimeOutcome try_realtime(int priority) noexcept {
     param.sched_priority = priority;
     const int error = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
     return RealtimeOutcome{.applied = error == 0, .error = error};
+}
+
+int lock_process_memory() noexcept {
+    if (::mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) == 0) {
+        return 0;
+    }
+    return errno;
 }
 
 }  // namespace scada::driver
