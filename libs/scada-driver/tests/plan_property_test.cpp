@@ -625,6 +625,11 @@ TEST(PlanProperty, EveryAcceptedPlanKeepsEveryRule) {
             continue;
         }
         ++accepted;
+        // At most two requests a segment and the keep-alive's (#484,
+        // D-240); a segment is one or more points.
+        ASSERT_LE(plan.requests.size(), (2 * tried.points.size()) + 1)
+            << "case " << index << "\n"
+            << dump(tried);
         const Broken broken = check_plan(tried, plan);
         ASSERT_TRUE(broken.empty())
             << "case " << index << ": " << broken << "\n"
