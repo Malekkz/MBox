@@ -41,13 +41,18 @@ scada_add_test(scada-conf-unit-test KIND unit
 # Stage 6, the tag set (#101): trees of more than 1,000 tasks and channels
 # of 1,000 tags, so an executable of its own with its own time limit; under
 # the thread sanitizer they took the unit tests above past theirs.
+# Under the thread sanitizer the whole executable came to 45 to 51 s of its
+# 60 s (#496), so its two slowest suites are tests of their own. Measured
+# under tsan on x86-64, each as its own process: TagSetBuilder (43 tests)
+# 21 to 23 s, ExpandedFiles (28) 15 to 16 s, the others (72) 12 to 13 s.
 scada_add_test(scada-conf-tag-set-test KIND unit
   SOURCES
     config_id_test.cpp
     expanded_config_test.cpp
     tag_set_builder_test.cpp
     short_names_test.cpp
-  DEPENDS scada::conf scada::test-support)
+  DEPENDS scada::conf scada::test-support
+  SUITES TagSetBuilder ExpandedFiles)
 # tag_set_builder.h and validate_internal.h: stage 6's internal interface.
 target_include_directories(scada-conf-tag-set-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
@@ -74,6 +79,15 @@ target_compile_definitions(scada-conf-expression-differential-test PRIVATE
   "SCADA_CONF_EXPRESSION_FUZZ_CORPUS=\"${CMAKE_CURRENT_SOURCE_DIR}/../fuzz/corpus/expression_fuzz\""
   "SCADA_CONF_CORPUS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/corpus\""
   "SCADA_CONF_CORPUS_BROKEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/corpus_broken\"")
+# The name-pattern matcher against its copy from before #446 (D-326): the
+# same answer and step count over the fuzz corpus, the gate trees' pattern
+# shapes, edge cases and generated pairs. Delete it with
+# ../reference/src/name_pattern_reference.cpp.
+scada_add_test(scada-conf-name-pattern-differential-test KIND unit
+  SOURCES name_pattern_differential_test.cpp
+  DEPENDS scada::conf scada::conf-name-pattern-reference)
+target_compile_definitions(scada-conf-name-pattern-differential-test PRIVATE
+  "SCADA_CONF_NAME_PATTERN_FUZZ_CORPUS=\"${CMAKE_CURRENT_SOURCE_DIR}/../fuzz/corpus/name_pattern_differential_fuzz\"")
 # expression_types.h: the type checker, not part of the public interface.
 target_include_directories(scada-conf-unit-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
