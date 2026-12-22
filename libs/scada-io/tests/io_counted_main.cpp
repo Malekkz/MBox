@@ -14,9 +14,15 @@
 // thread while armed is a cycle. Once 10,000 cycles have been counted,
 // `alloc: cycles-reached` is written to standard error by a thread of its
 // own. After the run, the main thread writes
-// `alloc: cycles=N allocations=M minflt=F`: F is the scan thread's own minor
-// page faults (getrusage, RUSAGE_THREAD) from its first armed sleep to its
-// 10,000th, or `unmeasured` when it did not get there.
+// `alloc: cycles=N allocations=M minflt=F retimed=R`: F is the scan thread's
+// own minor page faults (getrusage, RUSAGE_THREAD) from its first armed sleep
+// to its 10,000th, or `unmeasured` when it did not get there.
+//
+// The scan is re-timed twice inside the counted cycles (D-323): to 2 ms at a
+// progress of 3,000, back to 1 ms at 3,500. R counts the armed sleeps whose
+// deadline is exactly RETIMED_NS after the one before: only a re-time to it
+// spaces deadlines so, since an overrun's reset of the next wake to the
+// present one is never that exact (ScanPeriod).
 
 #include "scada/io/process.h"
 
@@ -71,8 +77,12 @@ int __wrap_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
 namespace {
 
 constexpr std::string_view SCAN_THREAD_NAME = "io.scan";
-constexpr std::int64_t PERIOD_NS = 1'000'000;  // 1 ms
-constexpr std::uint64_t CYCLES = 10'000;       // DI 15, test 3
+constexpr std::int64_t PERIOD_NS = 1'000'000;   // 1 ms
+constexpr std::uint64_t CYCLES = 10'000;        // DI 15, test 3
+constexpr std::int64_t RETIMED_NS = 2'000'000;  // 2 ms
+constexpr std::uint64_t RETIME_AT = 3'000;
+constexpr std::uint64_t RETIME_BACK_AT = 3'500;
+constexpr std::int64_t NS_PER_S = 1'000'000'000;
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables): the counters of this test program, reached from the wrapped allocator
 std::atomic<bool> armed{false};
@@ -85,6 +95,10 @@ constexpr std::uint64_t NOT_MEASURED =
     std::numeric_limits<std::uint64_t>::max();
 std::atomic<std::uint64_t> faults_at_first{0};
 std::atomic<std::uint64_t> faults{NOT_MEASURED};
+// The scan thread's last armed deadline, and the armed sleeps RETIMED_NS
+// after the one before; written by the scan thread only.
+std::atomic<std::int64_t> last_deadline{0};
+std::atomic<std::uint64_t> retimed{0};
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
 // Whether the calling thread is the scan thread, read once per thread when
@@ -225,6 +239,15 @@ int __wrap_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
                 faults.store(now - first, std::memory_order_relaxed);
             }
         }
+        const std::int64_t deadline =
+            (static_cast<std::int64_t>(request->tv_sec) * NS_PER_S) +
+            request->tv_nsec;
+        if (before > 0 &&
+            deadline - last_deadline.load(std::memory_order_relaxed) ==
+                RETIMED_NS) {
+            retimed.fetch_add(1, std::memory_order_relaxed);
+        }
+        last_deadline.store(deadline, std::memory_order_relaxed);
     }
     return __real_clock_nanosleep(clock, flags, request, remain);
 }
@@ -323,9 +346,15 @@ int main(int argc, char** argv) {
         std::cerr << "scada-io-counted: no SIGUSR1 handler\n";
         return EXIT_FAILURE;
     }
+    scada::io::TestHooks hooks;
+    hooks.before_run = &before_run;
+    hooks.scan_period_ns = PERIOD_NS;
+    hooks.scan_retimes = {
+        {.after_progress = RETIME_AT, .period_ns = RETIMED_NS},
+        {.after_progress = RETIME_BACK_AT, .period_ns = PERIOD_NS}};
     const int status = scada::io::run_process(
         std::span<const char* const>(argv, static_cast<std::size_t>(argc)),
-        {.before_run = &before_run, .scan_period_ns = PERIOD_NS});
+        hooks);
     finished.store(true, std::memory_order_release);
     if (reporter.joinable()) {
         reporter.join();
@@ -338,6 +367,6 @@ int main(int argc, char** argv) {
     } else {
         std::cerr << scan_faults;
     }
-    std::cerr << "\n" << std::flush;
+    std::cerr << " retimed=" << retimed.load() << "\n" << std::flush;
     return status;
 }
