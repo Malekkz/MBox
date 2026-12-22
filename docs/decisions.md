@@ -9428,7 +9428,7 @@ Decision:
 - **B is not taken.** It is a second reading of what an expression reads; a difference could miss a cycle (CF-525) or a read. That is a validation-correctness risk for about 11 to 20 % with no shortfall to fix. It is the remaining option if D-205's margin ever falls short.
 - **C is dropped.** Measured: about 2 % on the text tree, nothing on every budget, under the 5 % the lead set. The prototype also raised the every-budget child's peak from about 727,000 KiB (A alone) to 772,052 KiB. Nothing of it is kept.
 - **D-205's RLIMIT_CPU is unchanged.** A makes the gate tree's 625 run-time patterns cheap, because they are runs of `*`. Another shape, such as `*a*a*a…` against names that nearly match, still spends D-117's whole budget of 1e10 units at the old cost per step. A limit set from the gate tree's new figure would no longer cover that shape.
-- **#446 stays open** ("Part of #446"): its "parse once" goal is shown unreachable within D-205 here, and B is the one option left, to be ruled on if the margin is needed.
+- **#446 is closed by this change; nothing actionable stays open** (the lead's ruling, 2026-12-22). Parsing each expression once is shown unreachable within D-205 above. B is the option to take if D-205's margin ever falls short, recorded here so that it can be picked up then.
 
 Measured: perf preset, x86-64, 4 cores, this container. Child CPU from `scada-conf-validation-child-memory-perf-test`, the binary of main d701f80b and the new one alternating, two rounds of every variant; each every-budget run measures 3 children. The gain is the slowest run before over the slowest after, as D-205 sets its limit from the slowest run.
 
