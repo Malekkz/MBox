@@ -4079,6 +4079,17 @@ void Driver::Impl::adopt_identical(std::int64_t now) noexcept {
     LiveReload& reload = *reload_;
     reload.config.reset();  // never `config_`: the engine points into it
     reload.built_ns = reload.loaded_ns;
+    // The running configuration is the new version's now: its own
+    // `config_id` says so, or a later generation change could not reuse it
+    // (`reusable` compares it with the store's; D-213, the C++ review of
+    // PR 500). Written on the main thread, and safe while the scan runs:
+    // only the main thread reads a running configuration's `config_id`
+    // (the loader thread sets it on a configuration it is still building,
+    // and the channel threads never read it). The `config_hash` and the
+    // identity are already the same, by the comparison that led here.
+    if (owned_) {
+        owned_->config_id = reload.config_id;
+    }
     adopt_applied(now);
 }
 

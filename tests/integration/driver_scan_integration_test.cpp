@@ -667,6 +667,39 @@ std::string_view record_of(std::string_view err, std::string_view line) {
     }
 }
 
+// h4. After a live adopt, the running configuration names the new
+// version (the C++ review of PR 500): a new generation of the same tag
+// set then reuses it with no load (D-213), as after any other apply.
+TEST_F(ScanProcess, AnIdenticalReloadThenANewGenerationReusesTheConfiguration) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    add_active(2, ID_B, INPUTS);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    // The same tag set again: a new generation with the same
+    // `config_hash`, whose version is still 2.
+    const fs::path generation = fs::canonical(base() / "current");
+    fs::permissions(generation, fs::perms::owner_all);
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-reused")"));
+    const std::string err = driver().err();
+    EXPECT_TRUE(
+        has(std::string(record_of(err, R"(MESSAGE_ID="driver-config-reused")")),
+            R"(CONFIG_ID=")" + std::string(ID_B) + R"(")"))
+        << err;
+    EXPECT_EQ(count_of(err, R"(MESSAGE_ID="driver-loading")"), 1U) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-config-released")")) << err;
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.io.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, counts.opens);
+}
+
 // h3. The live path settles a failing episode as the hand-over does
 // (D-320, D-324; the systems review of PR 500): the identical file's
 // reload fails for a reason that passes until the WARNING
