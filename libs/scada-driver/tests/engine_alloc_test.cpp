@@ -6,7 +6,7 @@
 // this program is counted while the engine steps, `operator new` and the C
 // library's `malloc`, `calloc` and `realloc` (wrapped by the linker,
 // `--wrap`, D-236), and every `mmap` of the program's own code, which is
-// where LargeAllocator takes a block of 128 KiB or more (D-240): a step
+// where LargeAllocator takes a block of 64 KiB or more (D-240): a step
 // buffer grown past the threshold inside `step()` is counted; the transport,
 // clock, tags and host here allocate nothing themselves. The engine steps on a
 // thread of its own, as a protocol worker's does (DI conformance test 3). Not
@@ -98,7 +98,7 @@ void* __wrap_realloc(void* memory, std::size_t size) {
     count_if_armed();
     return __real_realloc(memory, size);
 }
-// A mapping counts as an allocation: LargeAllocator's blocks of 128 KiB or
+// A mapping counts as an allocation: LargeAllocator's blocks of 64 KiB or
 // more (D-240). Only the calls of this program's code are wrapped; the C
 // library's own mappings (thread stacks, its allocator) are not.
 void* __wrap_mmap(void* address, std::size_t length, int protection, int flags,

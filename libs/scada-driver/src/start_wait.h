@@ -10,8 +10,10 @@
 #include "scada/common/status.h"
 #include "scada/tag/scada_tag.h"
 
+#include <array>
 #include <cstdint>
 #include <new>
+#include <string>
 #include <string_view>
 
 namespace scada::driver::detail {
@@ -103,6 +105,80 @@ template <class String>
         return message.empty() ? START_FAILED : message;
     }
 }
+
+// What a failure to open the store at the start leads to (D-320, #442).
+enum class StoreOpenVerdict : std::uint8_t {
+    // A store present but unusable (a link loop, too long a path, not a
+    // directory, no permission): a deployment fault a retry does not mend.
+    // The driver attaches and refuses, CASE `store_unusable`.
+    REFUSE_UNUSABLE,
+    // An I/O error or exhaustion, which may pass (D-292): idle, counted in
+    // the failing episode with its repeated WARNING.
+    IDLE_PASSING,
+    // No store (NOT_FOUND) or any other status: idle, as before.
+    IDLE,
+};
+
+// The verdict for the code of the store's failed open: FAILED_PRECONDITION
+// and PERMISSION_DENIED refuse, IO_ERROR and RESOURCE_EXHAUSTED pass, any
+// other idles.
+[[nodiscard]] StoreOpenVerdict store_open_verdict(StatusCode code) noexcept;
+
+// A load or reload that keeps failing for a reason that passes (D-320,
+// #432): the consecutive failures, the wall time of the first, the latest
+// reason and `config_id`, and when its WARNING is due. The main thread
+// logs `driver-load-failing` each time `warning_due` says so, the first a
+// period after the first failure, and `driver-load-failing-ended` at the
+// end only when a WARNING was logged. Not thread-safe: the main thread's.
+class FailingEpisode {
+public:
+    // `period_ns`, how often the WARNING is logged, must be positive
+    // (DriverSettings::failing_warning_period_ns, checked by the Driver).
+    explicit FailingEpisode(std::int64_t period_ns) noexcept;
+
+    // A failure at monotonic `now_ns` and wall `wall_ns` (both ns). Begins
+    // an episode when none is active; true then. Keeps the reason and
+    // `config_id` given, or none without the memory.
+    bool failed(std::string_view reason, std::string_view config_id,
+                std::int64_t now_ns, std::int64_t wall_ns) noexcept;
+    [[nodiscard]] bool active() const noexcept { return count_ > 0; }
+    // The monotonic time the next WARNING is due; INT64_MAX when inactive.
+    [[nodiscard]] std::int64_t due_ns() const noexcept;
+    // True when a WARNING is due at `now_ns`; the next one is then due a
+    // period later. False when inactive.
+    [[nodiscard]] bool warning_due(std::int64_t now_ns) noexcept;
+    // Ends the episode. True when a WARNING was logged in it, so that its
+    // end is logged. Inactive afterwards; ending an inactive one is false.
+    bool end() noexcept;
+
+    [[nodiscard]] std::uint64_t count() const noexcept { return count_; }
+    [[nodiscard]] std::int64_t first_wall_ns() const noexcept {
+        return first_wall_ns_;
+    }
+    [[nodiscard]] std::string_view reason() const noexcept { return reason_; }
+    [[nodiscard]] std::string_view config_id() const noexcept {
+        return config_id_;
+    }
+
+private:
+    std::int64_t period_ns_;
+    std::uint64_t count_ = 0;
+    std::int64_t first_wall_ns_ = 0;
+    std::int64_t due_ns_ = 0;
+    bool warned_ = false;
+    std::string reason_;
+    std::string config_id_;
+};
+
+// "YYYY-MM-DDTHH:MM:SSZ" for `realtime_ns` (ns since the epoch, UTC),
+// seconds truncated; years outside 0 to 9999 are clamped to them. Calendar
+// arithmetic, as the logger's `append_utc_time` (D-315), which formats to
+// the millisecond into its own bounded text in a private header of
+// libscada-common; one shared helper is left for a later change (the C++
+// review of PR 493).
+inline constexpr std::size_t UTC_TEXT_SIZE = 20;
+[[nodiscard]] std::array<char, UTC_TEXT_SIZE> utc_text(
+    std::int64_t realtime_ns) noexcept;
 
 }  // namespace scada::driver::detail
 

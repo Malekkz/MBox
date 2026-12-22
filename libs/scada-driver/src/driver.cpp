@@ -98,6 +98,7 @@ using detail::SystemTagHandles;
 
 constexpr std::int64_t NS_PER_S = 1'000'000'000;
 constexpr std::int64_t NS_PER_MS = 1'000'000;
+constexpr std::int64_t NS_PER_US = 1'000;
 constexpr std::int64_t MAX_NS = std::numeric_limits<std::int64_t>::max();
 // While tags are resolved, a heartbeat after this many (as scada-sim).
 constexpr std::size_t HEARTBEAT_EVERY_TAGS = 256;
@@ -173,6 +174,10 @@ Status validate(const DriverSettings& settings, bool from_store) noexcept {
         settings.scan_period_ns > MAX_SCAN_PERIOD_NS) {
         return {StatusCode::INVALID_ARGUMENT,
                 "the scan period is out of range"};
+    }
+    if (settings.failing_warning_period_ns <= 0) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "the failing load's warning period is out of range"};
     }
     for (const ScanRetime& retime : settings.scan_retimes) {
         if (retime.period_ns <= 0 || retime.period_ns > MAX_SCAN_PERIOD_NS) {
@@ -681,11 +686,35 @@ private:
     void waiting_for(std::string_view text, LogLevel level,
                      std::string_view message_id) noexcept;
     // The service manager's status text, once it changed; nothing logged.
-    // True if it changed.
+    // True if it changed. While a load keeps failing, what is sent starts
+    // with "load failing since <UTC>; " (D-320); the change is judged on
+    // `text` alone.
     bool status_text(std::string_view text) noexcept;
+    // Sends the status text again, as the failing episode began or ended.
+    void notify_status() noexcept;
+    // D-320 (#432): a load or reload failed for a reason that passes, or
+    // idles for a store open that may pass; counted in the failing
+    // episode, which begins at the first.
+    void load_failed(std::string_view reason,
+                     std::string_view config_id) noexcept;
+    // D-320: a load reached an outcome (`applied`, `refused`, `cleared`):
+    // the episode ends, its end logged if its WARNING was.
+    void load_settled(std::string_view outcome) noexcept;
+    // The episode's WARNING when it is due at `now`.
+    void warn_if_failing(std::int64_t now) noexcept;
+    // `systemctl status` says "running" again once no reload is under way
+    // and none is to be retried (the systems review of PR 429; D-320).
+    void show_running_when_settled() noexcept;
+    // The refusal of a store present but unusable at the start (D-320,
+    // #442). Allocates.
+    [[nodiscard]] detail::LoadResult unusable_result() const;
     // B1, then the attach, then the main thread's owner and the writers'
     // 9.1 (B3). FAULT sets `failure`.
     detail::AttachVerdict connect(Status& failure) noexcept;
+    // connect's idle on a store that cannot be opened and is not refused
+    // (D-320): its WARNING once, and the failing episode for a failure
+    // that may pass. Allocates.
+    void idle_on_store(StatusCode code);
     // Starts a load of the generation's file on the loader thread.
     [[nodiscard]] Status begin_load() noexcept;
     // The refusal of a damaged `active` found before the attach (B1), and
@@ -1110,6 +1139,10 @@ private:
     // attached, `config_state` 2 with that record (item 4 of the review of
     // PR 254).
     std::optional<std::string> damaged_;
+    // The errno text of a store present but unusable, found before the
+    // attach (D-320, #442): once attached, `config_state` 2 with CASE
+    // `store_unusable`, and the store opened again at each poll.
+    std::optional<std::string> unusable_;
     // The test-only block of `pin_small_block_at_attach` (D-240).
     static constexpr std::size_t PINNED_BYTES = 24;
     std::unique_ptr<std::array<std::byte, PINNED_BYTES>> pinned_;
@@ -1196,6 +1229,11 @@ private:
     // (the memory bound), and the recovery onto the held file (D-223).
     bool fallback_memory_ = false;
     bool recovering_ = false;
+    // A load that keeps failing for a reason that passes (D-320), and an
+    // episode kept through the recovery of 11B, which applies the running
+    // configuration, not the one failing.
+    detail::FailingEpisode failing_{settings_.failing_warning_period_ns};
+    bool failing_until_moved_ = false;
     bool recover_after_attach_ = false;
     bool retry_after_attach_ = false;
     // The start that failed after the detach failed in a way that passes
@@ -3006,11 +3044,89 @@ bool Driver::Impl::status_text(std::string_view text) noexcept {
     } catch (const std::bad_alloc&) {
         waiting_for_.clear();
     }
-    if (notifier_.has_value() && notifier_->enabled()) {
-        // Best effort: the text is for a person.
-        (void)notifier_->set_status_text(text);
-    }
+    notify_status();
     return true;
+}
+
+void Driver::Impl::notify_status() noexcept {
+    if (!notifier_.has_value() || !notifier_->enabled()) {
+        return;
+    }
+    // Best effort: the text is for a person. Without the memory for the
+    // prefix, the text alone.
+    std::string text;
+    if (failing_.active()) {
+        try {
+            const std::array<char, detail::UTC_TEXT_SIZE> since =
+                detail::utc_text(failing_.first_wall_ns());
+            text = "load failing since ";
+            text.append(since.data(), since.size());
+            text.append("; ");
+            text.append(waiting_for_);
+        } catch (const std::bad_alloc&) {
+            text.clear();  // the text alone
+        }
+    }
+    (void)notifier_->set_status_text(text.empty() ? waiting_for_ : text);
+}
+
+void Driver::Impl::load_failed(std::string_view reason,
+                               std::string_view config_id) noexcept {
+    if (failing_.failed(reason, config_id, scada::monotonic_ns(),
+                        scada::realtime_ns())) {
+        notify_status();
+    }
+}
+
+void Driver::Impl::load_settled(std::string_view outcome) noexcept {
+    failing_until_moved_ = false;
+    if (!failing_.active()) {
+        return;
+    }
+    const std::uint64_t count = failing_.count();
+    const std::int64_t first_us = failing_.first_wall_ns() / NS_PER_US;
+    const bool warned = failing_.end();
+    notify_status();
+    if (!warned) {
+        return;
+    }
+    try {
+        log(LogLevel::NOTICE, "the load no longer fails",
+            {{"MESSAGE_ID", "driver-load-failing-ended"},
+             {"OUTCOME", outcome},
+             {"COUNT", std::to_string(count)},
+             {"FIRST_TIME_US", std::to_string(first_us)}});
+    } catch (const std::bad_alloc&) {
+        log(LogLevel::NOTICE, "the load no longer fails",
+            {{"MESSAGE_ID", "driver-load-failing-ended"},
+             {"OUTCOME", outcome}});
+    }
+}
+
+void Driver::Impl::warn_if_failing(std::int64_t now) noexcept {
+    if (!failing_.warning_due(now)) {
+        return;
+    }
+    try {
+        log(LogLevel::WARNING, "the load keeps failing",
+            {{"MESSAGE_ID", "driver-load-failing"},
+             {"CONFIG_ID", failing_.config_id()},
+             {"REASON", failing_.reason()},
+             {"COUNT", std::to_string(failing_.count())},
+             {"FIRST_TIME_US",
+              std::to_string(failing_.first_wall_ns() / NS_PER_US)}});
+    } catch (const std::bad_alloc&) {
+        log(LogLevel::WARNING, "the load keeps failing",
+            {{"MESSAGE_ID", "driver-load-failing"},
+             {"CONFIG_ID", failing_.config_id()},
+             {"REASON", failing_.reason()}});
+    }
+}
+
+void Driver::Impl::show_running_when_settled() noexcept {
+    if (reload_ == nullptr && !reload_retry_.has_value()) {
+        (void)status_text(RUNNING_STATUS);
+    }
 }
 
 std::optional<confstore::VersionNumber> Driver::Impl::active_number()
@@ -3032,11 +3148,38 @@ std::optional<confstore::VersionNumber> Driver::Impl::active_number()
     }
 }
 
+void Driver::Impl::idle_on_store(StatusCode code) {
+    // Not "no active version": the store itself cannot be opened, for an
+    // I/O error or exhaustion, which may pass, or because it is missing.
+    // Idle, not refused (#437, D-292, D-320). A WARNING naming the store and
+    // the errno: no channel runs while it lasts (the SCADA review of PR
+    // 444). The text carries the status's code; its message is the store's
+    // own "the version store cannot be opened".
+    const std::string text =
+        "idle: the store cannot be opened: " + std::string(to_string(code));
+    const std::string reason = store_open_reason(settings_.store_dir);
+    if (status_text(text)) {
+        log(LogLevel::WARNING, text,
+            {{"MESSAGE_ID", "driver-idle-no-version"},
+             {"STORE", settings_.store_dir},
+             {"REASON", reason}});
+    }
+    // A failure that may pass is a failing episode, with its repeated
+    // WARNING; a missing store is not (D-320, Q1).
+    if (detail::store_open_verdict(code) ==
+        detail::StoreOpenVerdict::IDLE_PASSING) {
+        load_failed(reason, "");
+    } else {
+        load_settled("cleared");
+    }
+}
+
 detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
     // B1: the active version holds this process's file, or it has no
     // channel and is in no generation's process table (CS 13.7): idle, and
     // tried again at the poll, before any attach.
     damaged_.reset();
+    unusable_.reset();
     try {
         const Result<confstore::Store> store =
             confstore::Store::open(settings_.store_dir);
@@ -3049,31 +3192,27 @@ detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
             // scada-conf reports it refused (item 4 of the review of PR
             // 254).
             damaged_ = std::string(has.status().message());
+        } else if (!store.ok() &&
+                   detail::store_open_verdict(store.status().code()) ==
+                       detail::StoreOpenVerdict::REFUSE_UNUSABLE) {
+            // Present but unusable (a link loop, too long a path, not a
+            // directory, no permission): a deployment fault a retry does not
+            // mend. Attached and refused, CASE `store_unusable`: state 2
+            // with `config_id` 0, which scada-conf names in its `incomplete`
+            // (D-320, #442; before, idle as below).
+            unusable_ = store_open_reason(settings_.store_dir);
         } else if (!store.ok()) {
-            // Not "no active version": the store itself cannot be opened
-            // (a link loop, too long a path, no permission). Idle, not
-            // refused, as before #301; made visible as state 2 is the
-            // owner's to rule (#437, D-292). A WARNING naming the store and
-            // the errno: no channel runs while it lasts (the SCADA review
-            // of PR 444). The text carries the status's code; its message
-            // is the store's own "the version store cannot be opened".
-            const std::string text =
-                "idle: the store cannot be opened: " +
-                std::string(to_string(store.status().code()));
-            if (status_text(text)) {
-                log(LogLevel::WARNING, text,
-                    {{"MESSAGE_ID", "driver-idle-no-version"},
-                     {"STORE", settings_.store_dir},
-                     {"REASON", store_open_reason(settings_.store_dir)}});
-            }
+            idle_on_store(store.status().code());
             return detail::AttachVerdict::IDLE;
         } else if (!has.ok()) {
             waiting_for("idle: no active version", LogLevel::NOTICE,
                         "driver-idle-no-version");
+            load_settled("cleared");
             return detail::AttachVerdict::IDLE;
         } else if (!has.value()) {
             waiting_for("idle: the active version has no file of this process",
                         LogLevel::NOTICE, "driver-idle-no-file");
+            load_settled("cleared");
             return detail::AttachVerdict::IDLE;
         }
     } catch (const std::bad_alloc&) {
@@ -3113,8 +3252,11 @@ detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
                             "driver-idle-damaged");
                 return verdict;
             }
+            // A store unusable too: no configuration can name this process
+            // while the generation has it in no table; idle as any.
             waiting_for("idle: not in the generation's process table",
                         LogLevel::NOTICE, "driver-idle-not-in-table");
+            load_settled("cleared");
             return verdict;
         case detail::AttachVerdict::FAULT:
             failure =
@@ -3178,6 +3320,15 @@ detail::LoadResult Driver::Impl::damaged_result() const {
     detail::LoadResult result;
     result.loaded.outcome = LoadOutcome::DAMAGED;
     result.loaded.reason = damaged_.value_or(std::string());
+    return result;
+}
+
+detail::LoadResult Driver::Impl::unusable_result() const {
+    // No version was read: CONFIG_ID empty and `config_id` 0 (D-320).
+    detail::LoadResult result;
+    result.loaded.outcome = LoadOutcome::STORE_UNUSABLE;
+    result.loaded.reason = "the version store " + settings_.store_dir +
+                           " cannot be used: " + unusable_.value_or("");
     return result;
 }
 
@@ -3271,6 +3422,7 @@ void Driver::Impl::refuse(const detail::LoadResult& result) noexcept {
     log_removed(CompiledConfig{});
     waiting_for("refused: waiting for a change of the configuration",
                 LogLevel::NOTICE, "driver-waiting-change");
+    load_settled("refused");
 }
 
 detail::LoadResult Driver::Impl::loaded_result(
@@ -3478,6 +3630,7 @@ void Driver::Impl::pass_reload(confstore::VersionNumber active,
     // of PR 429); "running" again once no reload or retry is left
     // (poll_running).
     (void)status_text(RELOAD_RETRYING_STATUS);
+    load_failed(reason, config_id);
     if (reason != reload_passing_) {
         log(LogLevel::NOTICE,
             "reload not applied now; retrying, the running configuration "
@@ -3526,7 +3679,8 @@ void Driver::Impl::refuse_reload(std::string_view reason) noexcept {
          {"CONFIG_ID", config_id},
          {"RUNNING_CONFIG_ID", running_id_},
          {"REASON", reason}});
-    reload_.reset();
+    load_settled("refused");
+    reload_.reset();  // last: `config_id` may be the reload's own
 }
 
 void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
@@ -3979,6 +4133,10 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
     }
     log_applied(now);
     reload_.reset();
+    load_settled("applied");
+    // At once, not at the next poll up to 5 s later (the C++ review of
+    // PR 429; D-320).
+    show_running_when_settled();
     // An active that moved during the hand-over was not recorded: it is
     // looked at now, as by the next poll (the committee on PR 271). The
     // state just written is this `config_id`'s own; the poll writes the
@@ -4214,6 +4372,7 @@ void Driver::Impl::begin_memory_fallback(confstore::VersionNumber active,
              {"CONFIG_ID", config_id},
              {"RUNNING_CONFIG_ID", running_id_},
              {"REASON", hold.reason}});
+        load_settled("refused");
         return;
     }
     try {
@@ -4305,6 +4464,10 @@ void Driver::Impl::start_recovery(std::string_view why, bool passes) noexcept {
              {"RUNNING_CONFIG_ID", held_running_->config_id},
              {"REASON", why},
              {"FALLBACK", "1"}});
+        // The episode lasts until `active` moves: the recovery applies the
+        // running configuration, not this one (D-320, Q3).
+        load_failed(why, refused_id);
+        failing_until_moved_ = true;
     } else {
         if (process_tags_.has_value() &&
             process_tags_->configuration(config_id_tag(refused_id).value_or(0),
@@ -4317,6 +4480,7 @@ void Driver::Impl::start_recovery(std::string_view why, bool passes) noexcept {
              {"RUNNING_CONFIG_ID", held_running_->config_id},
              {"REASON", why},
              {"FALLBACK", "1"}});
+        load_settled("refused");
     }
     log(LogLevel::NOTICE, "loading the running configuration again",
         {{"MESSAGE_ID", "driver-reload-recovering"},
@@ -4482,9 +4646,7 @@ bool Driver::Impl::take_reload_retry(confstore::VersionNumber active,
 }
 
 void Driver::Impl::poll_running(Trigger trigger) noexcept {
-    if (reload_ == nullptr && !reload_retry_.has_value()) {
-        (void)status_text(RUNNING_STATUS);  // a retried reload has ended
-    }
+    show_running_when_settled();  // a retried reload has ended
     // DI 10, Q2: an `active` of another hash is the next generation's:
     // `config_state` 3, the old `config_id` kept; one of the `config_id`
     // running (the link switched back) is 1 again. One of the same hash
@@ -4768,6 +4930,21 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
     }
     backoff_ = 0;
     next_beat_ = now;
+    if (unusable_.has_value()) {
+        // Refused at once, the store opened again at each poll (D-320).
+        release_kept("the version store cannot be used");
+        active_at_load_.reset();
+        try {
+            refuse(unusable_result());
+        } catch (const std::bad_alloc&) {
+            detail::LoadResult bare;  // no reason without the memory
+            bare.loaded.outcome = LoadOutcome::STORE_UNUSABLE;
+            refuse(bare);
+        }
+        wait_in(StorePhase::REFUSED);
+        next_poll_ = add(now, detail::POLL_PERIOD_NS);
+        return std::nullopt;
+    }
     if (damaged_.has_value()) {
         // Refused at once: no load of a damaged version (item 4).
         release_kept("a damaged version");
@@ -4797,6 +4974,7 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
         wait_in(StorePhase::RETRYING);
         waiting_for("both configurations failed: retrying", LogLevel::NOTICE,
                     "driver-load-retrying");
+        load_settled("refused");
         return std::nullopt;
     }
     if (std::optional<detail::LoadResult> reloaded = take_fallback()) {
@@ -4958,6 +5136,7 @@ std::optional<RunEnd> Driver::Impl::loading_step(std::int64_t now,
         // 0 with its `config_id`, one `driver-load-retrying` per reason, and
         // tried again after the back-off; never a refusal of the tree.
         const bool repeated = result->loaded.reason == unreadable_;
+        load_failed(result->loaded.reason, result->loaded.config_id);
         try {
             unreadable_ = result->loaded.reason;
         } catch (const std::bad_alloc&) {
@@ -5023,6 +5202,11 @@ std::optional<RunEnd> Driver::Impl::run_loaded(std::int64_t now,
     if (!failure.ok()) {
         return start_failed(RunEnd::FAILED, failure);
     }
+    if (failing_until_moved_) {
+        failing_until_moved_ = false;  // 11B: the running one, not the new
+    } else {
+        load_settled("applied");
+    }
     log(LogLevel::INFO, "driver running",
         {{"MESSAGE_ID", "driver-running"},
          {"CHANNELS", std::to_string(workers_.size())},
@@ -5054,6 +5238,24 @@ std::optional<RunEnd> Driver::Impl::refused_step(std::int64_t now,
     }
     next_poll_ = add(now, detail::POLL_PERIOD_NS);
     open_watch();  // a lost watch, set up again when it can be
+    if (unusable_.has_value()) {
+        // D-320 (#442): the store is opened again, logged nothing while it
+        // stays unusable. Once it opens, or fails otherwise, the start
+        // begins again from the attach, which judges it afresh.
+        try {
+            const Result<confstore::Store> store =
+                confstore::Store::open(settings_.store_dir);
+            if (!store.ok() &&
+                detail::store_open_verdict(store.status().code()) ==
+                    detail::StoreOpenVerdict::REFUSE_UNUSABLE) {
+                return std::nullopt;
+            }
+        } catch (const std::bad_alloc&) {
+            return std::nullopt;  // the next poll
+        }
+        unusable_.reset();
+        return reconnect(now, failure);
+    }
     // A new `current` comes as RETIRING through the heartbeat; a new
     // `active` is loaded again (Q2).
     if (active_number() == active_at_load_) {
@@ -5090,6 +5292,7 @@ RunEnd Driver::Impl::run_store(Status& failure) noexcept {
             store_phase_ == StorePhase::RETRYING) {
             wake = std::min(wake, next_try_);
         }
+        wake = std::min(wake, failing_.due_ns());  // D-320
         if (signalled(wake)) {
             log(LogLevel::INFO, "driver stopping",
                 {{"MESSAGE_ID", "driver-stopping"}});
@@ -5100,6 +5303,7 @@ RunEnd Driver::Impl::run_store(Status& failure) noexcept {
         }
         feed_watchdog();
         const std::int64_t now = scada::monotonic_ns();
+        warn_if_failing(now);
         if (std::exchange(watch_look_, false)) {
             // Refused or idle: the next look at `active` is now (D-222).
             next_poll_ = now;
@@ -5162,6 +5366,8 @@ RunEnd Driver::Impl::run(Status& failure) noexcept {
 }
 
 std::int64_t Driver::Impl::next_wake(std::int64_t next_beat) const noexcept {
+    // The failing episode's WARNING (D-320) is never later than due.
+    next_beat = std::min(next_beat, failing_.due_ns());
     // A reload in progress is looked at often: its hand-over waits for
     // threads that answer within a boundary.
     if (reload_ != nullptr && reload_->step != LiveReload::Step::LOADING) {
@@ -5190,6 +5396,7 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
             return finish(RunEnd::STOPPED);
         }
         const std::int64_t now = scada::monotonic_ns();
+        warn_if_failing(now);
         if (std::optional<LoopEnd> ended = between_beats(now)) {
             return ended->end;
         }
@@ -5206,7 +5413,8 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
             (void)scan_->poll(now);
             apply_scan_retimes();
         }
-        if (from_store_ && now >= next_poll) {
+        if (from_store_ && now >= next_poll &&
+            (!settings_.running_poll_gate || settings_.running_poll_gate())) {
             next_poll = add(now, detail::POLL_PERIOD_NS);
             open_watch();  // a lost watch, set up again when it can be
             poll_running(Trigger::POLL);

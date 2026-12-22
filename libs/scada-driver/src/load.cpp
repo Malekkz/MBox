@@ -925,6 +925,8 @@ std::vector<StartRecord> refused_records(const Loaded& loaded) {
         // Not a refusal: the driver retries it with `config_state` 0 and
         // logs `driver-load-retrying`, not these records (D-292).
         which = "unreadable";
+    } else if (loaded.outcome == LoadOutcome::STORE_UNUSABLE) {
+        which = "store_unusable";  // D-320 (#442)
     }
     constexpr std::string_view PREFIX = "configuration refused: ";
     const std::string_view reason(

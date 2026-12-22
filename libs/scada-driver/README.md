@@ -58,16 +58,22 @@ the version store (D-207, amending D-142):
 - It tells the service manager READY=1 at once, with a status text, and
   feeds its watchdog while it waits. Running, the text is `running`, or
   `running; a reload is retrying` while a reload that failed for a reason
-  that passes waits for its retry (D-292).
+  that passes waits for its retry, and `running` again as soon as it
+  applies (D-292, D-320). While a load keeps failing for a reason that
+  passes, the text starts with `load failing since <UTC>; ` (D-320).
 - It waits for the tag database (no base directory, no `current`, a
   generation not running, RETIRING) with a back-off of 1 to 10 s, and idles,
   trying again every 5 s, while the active version has no file of the
   process or the process is not in the generation's process table. It
-  also idles while the store itself cannot be opened (a link loop, too
-  long a path, no permission): a WARNING `idle: the store cannot be
-  opened: <code>` with the store (STORE) and the errno's text (REASON);
-  it is not attached, writes no state and runs no channel (D-292, #437). A
-  damaged active version is attached to and refused (`config_state` 2).
+  also idles while the store is missing or its open meets an I/O error or
+  exhaustion: a WARNING `idle: the store cannot be opened: <code>` with
+  the store (STORE) and the errno's text (REASON); it is not attached,
+  writes no state and runs no channel (D-292, #437). A store present but
+  unusable (a link loop, too long a path, not a directory, no permission)
+  is attached to and refused: `config_state` 2 with `config_id` 0, CASE
+  `store_unusable`, the store opened again every 5 s without a record
+  until it can be used (D-320). A damaged active version is attached to
+  and refused (`config_state` 2).
   Other attach errors end the process with exit 1.
 - Once attached, one writer thread per owner writes 9.1 (BAD, NOT_INIT)
   at once; the loader thread loads the generation's file while the main
@@ -91,7 +97,10 @@ the version store (D-207, amending D-142):
   now) is not a refusal: it is retried with the back-off, `config_state`
   0 meanwhile, logged once per reason (`driver-load-retrying`); EACCES is
   a damaged version ("permissions"), and a missing file is tried once more
-  before it is (D-213, D-292).
+  before it is (D-213, D-292). While such failures go on, at the start or
+  at a reload, the WARNING `driver-load-failing` (CONFIG_ID, REASON, COUNT,
+  FIRST_TIME_US) is logged every 10 min, and `driver-load-failing-ended`
+  (NOTICE, OUTCOME) once they end, if one was logged (D-320).
 - Running, `active` is looked at when the store's directory reports a
   rename of it (an inotify watch, D-222) and every 5 s besides: a version
   of another hash sets `config_state` 3. Without the watch
@@ -760,7 +769,7 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
   peak of 480 MiB (D-185). The compile frees the file before
   it plans (`compile_config` with a `std::unique_ptr`). Its
   `GenerationChangeMemory.*` runs `scada-drv-test-counted`, scada-drv-test
-  with a counting operator new, and expects no allocation of 128 KiB or
+  with a counting operator new, and expects no allocation of 64 KiB or
   more over the start, the change, a damaged version and its fix: the
   large containers of load, compile and engine build are `LargeVector`s,
   mappings of their own, so a generation change's resident peak does not

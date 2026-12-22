@@ -358,6 +358,8 @@ std::string_view case_of(LoadOutcome outcome) noexcept {
             return "refused";
         case LoadOutcome::UNREADABLE:
             return "unreadable";
+        case LoadOutcome::STORE_UNUSABLE:  // never from a load (D-320)
+            return "store_unusable";
         case LoadOutcome::DAMAGED:
         case LoadOutcome::LOADED:
             break;
