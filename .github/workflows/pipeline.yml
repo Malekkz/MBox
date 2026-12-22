@@ -57,53 +57,6 @@ jobs:
             echo "prefix=" >> "${GITHUB_OUTPUT}"
           fi
 
-  # DIAGNOSTIC for #485 (fix b), reverted before review: ARM64 figures for
-  # the committee (the settle gate under --repeat, gate 145, the lateness of
-  # the workers and the scan thread across reloads, the page size and
-  # LargeAllocator's munmap count), main at b152aeb against this branch. A
-  # measurement, not a check: nothing here fails the run.
-  diagnostic-485:
-    name: ${{ needs.events.outputs.prefix }}DIAGNOSTIC 485 (ARM64, ${{ matrix.side }})
-    needs: events
-    if: needs.events.outputs.run == 'true'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 150
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        side: [main, branch]
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v5
-        if: matrix.side == 'main'
-        with:
-          persist-credentials: false
-          ref: b152aeb44f7f0a4dffc6eb0f9500df60195c8214
-          path: base
-      - uses: ./.github/actions/setup-build-machine
-      - name: Check the architecture
-        run: test "$(uname -m)" = aarch64
-      - name: Measure (${{ matrix.side }})
-        shell: bash
-        run: |
-          tree=.
-          if [ "${{ matrix.side }}" = main ]; then tree=base; fi
-          cp -r scripts/diag485 "${RUNNER_TEMP}/diag485"
-          "${RUNNER_TEMP}/diag485/run.sh" "${{ matrix.side }}" "${tree}" "${RUNNER_TEMP}/out" | tee diag485.txt
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: diagnostic-485-${{ matrix.side }}
-          path: |
-            diag485.txt
-            ${{ runner.temp }}/out/*.log
-            ${{ runner.temp }}/out/machine.txt
-            ${{ runner.temp }}/out/rt
-          retention-days: 30
-
   # The dev build and its tests, on each architecture, in three shares of
   # their own time limit (decision D-302): `unit` (every test not labelled
   # integration, then the `root` tests), `drivers` (the driver's process
