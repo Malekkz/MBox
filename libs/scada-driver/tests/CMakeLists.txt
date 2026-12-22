@@ -170,7 +170,8 @@ target_compile_options(scada-driver-plan-property-test
 
 # How dead devices share a line with live ones, with the default failure
 # keys (decision D-138; review G7, N1): minutes of a simulated line.
-# 300 s: 114.4 s at most on ARM64, 2.6 times (D-270's rule, #505).
+# 300 s: 114.7 s at most (ARM64; 92.5 s on x86-64), 2.6 times (D-270's
+# rule, #505).
 scada_add_test(scada-driver-line-perf-test KIND perf
   TIMEOUT 300
   SOURCES
@@ -413,7 +414,8 @@ if(SCADA_SANITIZER STREQUAL "")
     add_test(NAME ${gate_test}
       COMMAND scada-driver-compile-memory-perf-test --gtest_filter=${gate})
     # Fails, too, if its name matches no case (#426). 120 s, the floor of
-    # D-270's rule (#505): at most 28.7 s on ARM64 but for the two below.
+    # D-270's rule (#505): at most 30.8 s on either runner but for the two
+    # below.
     set_tests_properties(${gate_test} PROPERTIES
       LABELS perf
       TIMEOUT 120
@@ -426,10 +428,11 @@ if(SCADA_SANITIZER STREQUAL "")
   # hang on the share, not on the test executable, so that share 3, which
   # runs the executable against scada-drv-test only, does not build them
   # (D-303).
-  # At most 97.4 s and 67.7 s on ARM64: 240 s and 180 s, 2.5 and 2.7 times.
+  # At most 106.9 s and 69.2 s, both on x86-64: 270 s and 180 s, 2.5 and
+  # 2.6 times.
   set_tests_properties(
     scada-drv-modbus-memory-perf-test.GenerationChangeMemory.FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst
-    PROPERTIES TIMEOUT 240)
+    PROPERTIES TIMEOUT 270)
   set_tests_properties(
     scada-drv-modbus-memory-perf-test.GenerationChangeMemory.ThirtyChangesOfTheConvertingTreeUnderTheDeployedEnvironmentSettle
     PROPERTIES TIMEOUT 180)
@@ -447,17 +450,16 @@ if(SCADA_SANITIZER STREQUAL "")
     COMMAND scada-driver-compile-memory-perf-test --gtest_filter=${worst_settle_gate})
   add_test(NAME scada-drv-modbus-memory-settle-perf-test
     COMMAND scada-driver-compile-memory-perf-test --gtest_filter=${worst_settle_gate})
-  # Limits (D-270's rule, #505): 195.0 s at most on ARM64 for scada-drv-test,
-  # 480 s (2.5 times); 200.6 s for scada-drv-modbus, 510 s (2.5 times).
+  # Limits (D-270's rule, #505), from the longest time on either runner,
+  # both on x86-64: 215.1 s for scada-drv-test and 221.7 s for
+  # scada-drv-modbus, 540 s each (2.5 and 2.4 times).
   set_tests_properties(scada-drv-test-memory-settle-perf-test
     scada-drv-modbus-memory-settle-perf-test PROPERTIES
     LABELS perf
     FAIL_REGULAR_EXPRESSION "${SCADA_NO_TEST_RUN}"
     RESOURCE_LOCK scada-check-user)
   set_tests_properties(scada-drv-test-memory-settle-perf-test
-    PROPERTIES TIMEOUT 480)
-  set_tests_properties(scada-drv-modbus-memory-settle-perf-test
-    PROPERTIES TIMEOUT 510)
+    scada-drv-modbus-memory-settle-perf-test PROPERTIES TIMEOUT 540)
   set_tests_properties(scada-drv-test-memory-settle-perf-test PROPERTIES
     ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};SCADA_TAGD_COMMAND=${memory_tagd_command};SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-test>;SCADA_DRV_TEST_COUNTED_COMMAND=$<TARGET_FILE:scada-drv-test-counted>")
   set_tests_properties(scada-drv-modbus-memory-settle-perf-test PROPERTIES

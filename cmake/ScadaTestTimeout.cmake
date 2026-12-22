@@ -4,8 +4,9 @@
 # integration or perf): the kind's own, or <timeout> when it is not empty.
 # <timeout> may only lower the kind's limit, never raise it: a limit is there
 # to fail a test that hangs, and is never a way to pass a slow one. A perf
-# test's limit is at least 2.4 times its longest time on the ARM64 runners,
-# rounded up to 30 s, and never below 120 s (decision D-270, #505).
+# test's limit is at least 2.4 times its longest time on either CI runner,
+# ARM64 or x86-64, rounded up to 30 s, and never below 120 s (decision
+# D-270, #505).
 # A configuration error for an unknown kind, or a <timeout> that is not whole
 # seconds or is above the kind's limit.
 function(scada_test_timeout kind timeout out)
