@@ -205,8 +205,12 @@ restarts no other unit (decision D-297).
 Every service, `scada-tagd` included, has one restart limit from the common
 unit template (reference 14.4, decision D-321): `RestartSec=5s`,
 `StartLimitIntervalSec=600` and `StartLimitBurst=5`. A service that
-crashes, stalls or misses its watchdog is started again after 5 s; one that
-fails to start five times within 10 min stays failed while the rest runs.
+crashes, stalls or misses its watchdog is started again after 5 s. A
+service started five times within 10 min is not started a sixth time and
+stays failed while the rest runs; each restart after a crash or a watchdog
+stop counts, and so does an operator's own `systemctl start` or `systemctl
+restart`. Several manual restarts within 10 min while diagnosing a fault
+can therefore leave a unit failed with the same result.
 `systemctl status <unit>` then shows it failed, and `systemctl show -p
 Result <unit>` prints `Result=start-limit-hit`. Find the cause in
 `journalctl -u <unit>`, fix it, and start it again with `systemctl

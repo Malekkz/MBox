@@ -9328,7 +9328,8 @@ Decision:
 Reason: an exempt `scada-tagd` (option A1) would leave the service everything depends on without a limit, against reference 14.4. Waiting in-process is what the drivers already do with no generation (D-207), keeps the journal free of a restart every 91 s, and lets `scada-tagd` recover without a restart once the store can be read.
 
 Consequences:
-- A service that fails to start five times in 10 min stays failed until `systemctl reset-failed` (`docs/install.md`), where before only the drivers did; every service waits 5 s, not 1 s, before a restart.
+- A service started five times in 10 min is not started a sixth time and stays failed until `systemctl reset-failed` (`docs/install.md`), where before only the drivers did. Each restart after a crash or a watchdog stop counts, and so does an operator's `systemctl start` or `systemctl restart` (the systems review of PR 501).
+- Every service waits 5 s, not 1 s, before a restart, so a crash costs about 4 s more downtime. That is acceptable: the services outlive `scada-tagd`'s restarts (D-227), and a driver that stops leaves its outputs under the fail-safe rules (reference 14.4).
 - At boot, a service ordered after `scada-tagd` (D-297) no longer waits up to 90 s for `scada-tagd`'s start job when the store has no `active`: `scada-tagd` is ready at once and the service waits for a generation itself.
 - A site drop-in that changed a service's restart settings fails the layout check; none is installed.
 
