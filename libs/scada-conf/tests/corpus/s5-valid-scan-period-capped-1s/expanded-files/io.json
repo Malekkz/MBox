@@ -1,0 +1,54 @@
+{
+"format":"scada-expanded",
+"format_version":"1",
+"writer":"*",
+"process":"io",
+"config_id":"b5bb720d259bf161c5371c430b906153b26488ef4669d95e58d0e2f48244bdc7",
+"config_hash":null,
+"secrets":[],
+"counts":["32","143","3","14"],
+"files":["areas.yaml","drivers/io/local.yaml","templates/io_b.yaml"],
+"instances":[["1","3","13"]],
+"fail_safe":[],
+"authority":[],
+"sources":["cmd"],
+"process_settings":{"generation_change_limit":"5s","control_attach_grace":"60s","cpus":[],"io_priority":"95","scan_period":"100ms"},
+"root":[
+"mf0:1.1",
+"nP1.1 channels",
+[
+"s1.1",
+[
+"mf1:1.1",
+"nP1.1 protocol",
+"sP1.1 io",
+"nP1.1 file",
+"sP1.1 drivers/io/local.yaml",
+"nP1.1 channel",
+[
+"m1.10",
+"nP1.12 name",
+"sPv1.18 local",
+"nP1.25 backend",
+"sPv1.34 gpio",
+"nP1.40 chip",
+"sPv1.46 board-gpio"
+],
+"nP1.1 devices",
+[
+"s1.1",
+[
+"m3.5",
+"nPi0:3.7 name",
+"sPvi0:3.13 ps1.io",
+"nPi0:3.5 points",
+[
+"s3.5",
+["mf2:i0:4.5","nP4.7 name","sPv4.13 button","nP4.21 address",["m4.30","nP4.32 line","iPv4.38 1","nP4.41 direction","sPv4.52 input"]]
+]
+]
+]
+]
+]
+]
+}

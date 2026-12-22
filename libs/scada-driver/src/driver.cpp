@@ -171,8 +171,9 @@ Status validate(const DriverSettings& settings, bool from_store) noexcept {
         return {StatusCode::INVALID_ARGUMENT,
                 "the reload's memory bound is out of range"};
     }
-    if (settings.scan_period_ns <= 0 ||
-        settings.scan_period_ns > MAX_SCAN_PERIOD_NS) {
+    if (settings.scan_period_ns.has_value() &&
+        (*settings.scan_period_ns <= 0 ||
+         *settings.scan_period_ns > MAX_SCAN_PERIOD_NS)) {
         return {StatusCode::INVALID_ARGUMENT,
                 "the scan period is out of range"};
     }
@@ -519,8 +520,10 @@ public:
           settings_(std::move(settings)),
           settings_status_(validate(settings_, from_store_)),
           logger_(logger),
-          scan_(std::make_unique<detail::ScanRunner>(hal,
-                                                     settings_.scan_period_ns)),
+          // The period of a scan thread until its configuration is loaded;
+          // `assign_local` then gives the file's.
+          scan_(std::make_unique<detail::ScanRunner>(
+              hal, settings_.scan_period_ns.value_or(DEFAULT_SCAN_PERIOD_NS))),
           runner_(scan_.get()) {}
 
     ~Impl() {
@@ -924,7 +927,16 @@ private:
     // new version is adopted (`config_id`, its context and size, and
     // `config_state` 1). The copy just loaded is dropped. No thread is told:
     // none runs anything new, so the configuration epoch stays.
+    // A new `scan_period` is asked of the running scan (`retime_scan`).
     void adopt_identical(std::int64_t now) noexcept;
+    // The period local I/O scans `config` at: the settings' (tests only),
+    // else the file's (13.1, D-317).
+    [[nodiscard]] std::int64_t scan_period_of(
+        const CompiledConfig& config) const noexcept;
+    // Asks the running scan for `new_period_ns` from its next cycle boundary
+    // on (D-323), and logs `io-scan-retimed` (13.1).
+    void retime_scan(std::int64_t old_period_ns,
+                     std::int64_t new_period_ns) noexcept;
     // The end every applied reload shares, both the hand-over's and the
     // identical file's (D-324): the new version adopted (`config_id`, its
     // context and size, `config_state` 1, one notify), `driver-reload-
@@ -2047,6 +2059,13 @@ Status Driver::Impl::assign_local() noexcept {
     std::shared_ptr<LogQueue> scan_queue;
     if (const Status made = scan_log_queue(scan_queue); !made.ok()) {
         return fail_start(made, "cannot make the log queues");
+    }
+    // Before the thread builds its worker, so that its first sleep already
+    // has the file's period (13.1, D-317).
+    if (const Status timed =
+            detail::ScanRunner::retime(*scan, scan_period_of(*config_));
+        !timed.ok()) {
+        return fail_start(timed, "cannot set the scan period");
     }
     const Status assigned = scan_->assign(*scan, config_->channels, *clock_,
                                           config_->io_priority.value_or(0),
@@ -4172,7 +4191,17 @@ bool Driver::Impl::identical_local_reload() const noexcept {
 
 void Driver::Impl::adopt_identical(std::int64_t now) noexcept {
     LiveReload& reload = *reload_;
+    const std::int64_t old_period_ns = scan_period_of(*config_);
+    const std::int64_t new_period_ns = scan_period_of(*reload.config);
+    // As `config_id` below: a later start from the kept configuration (D-213)
+    // scans at the new version's period. Only the main thread reads it.
+    if (owned_) {
+        owned_->scan_period_ns = reload.config->scan_period_ns;
+    }
     reload.config.reset();  // never `config_`: the engine points into it
+    if (new_period_ns != old_period_ns) {
+        retime_scan(old_period_ns, new_period_ns);
+    }
     reload.built_ns = reload.loaded_ns;
     // The running configuration is the new version's now: its own
     // `config_id` says so, or a later generation change could not reuse it
@@ -4186,6 +4215,27 @@ void Driver::Impl::adopt_identical(std::int64_t now) noexcept {
         owned_->config_id = reload.config_id;
     }
     adopt_applied(now);
+}
+
+std::int64_t Driver::Impl::scan_period_of(
+    const CompiledConfig& config) const noexcept {
+    return settings_.scan_period_ns.value_or(
+        config.scan_period_ns.value_or(DEFAULT_SCAN_PERIOD_NS));
+}
+
+void Driver::Impl::retime_scan(std::int64_t old_period_ns,
+                               std::int64_t new_period_ns) noexcept {
+    for (ChannelThread* const worker : workers_) {
+        if (!detail::ScanRunner::retime(*worker, new_period_ns).ok()) {
+            // Every worker of a Driver with a Hal is a scan thread, and the
+            // loader checked the period.
+            panic("a re-time of a thread that is no scan thread");
+        }
+    }
+    log(LogLevel::NOTICE, "the scan period changed",
+        {{"MESSAGE_ID", "io-scan-retimed"},
+         {"OLD_PERIOD_NS", std::to_string(old_period_ns)},
+         {"NEW_PERIOD_NS", std::to_string(new_period_ns)}});
 }
 
 void Driver::Impl::adopt_applied(std::int64_t now) noexcept {

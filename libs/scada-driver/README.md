@@ -214,7 +214,10 @@ file is identical), with one exception (D-324). When the new expanded file
 equals the running one apart from its `config_id` and
 `process_settings.scan_period`, the scan keeps running and no line moves.
 The driver adopts the new `config_id` with `config_state` 1 and logs
-driver-reload-applied.
+driver-reload-applied. A new `scan_period` is taken at the scan's next cycle
+boundary (D-323, D-328), logged as io-scan-retimed with `OLD_PERIOD_NS` and
+`NEW_PERIOD_NS`. A start scans at its own file's period from the first cycle.
+`DriverSettings::scan_period_ns` replaces the file's period, for tests only.
 
 A reload whose two expanded files together reach 56 MiB
 (`RELOAD_FALLBACK_BYTES`, the owner's (a), D-223) goes through the detach

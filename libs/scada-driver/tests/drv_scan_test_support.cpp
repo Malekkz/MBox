@@ -187,7 +187,12 @@ private:
             return millis(settings.heartbeat_period_ns, MAX_HEARTBEAT_MS);
         }
         if (arg == "--scan-period-ms") {
-            return millis(settings.scan_period_ns, MAX_SCAN_PERIOD_MS);
+            std::int64_t period_ns = 0;
+            if (!millis(period_ns, MAX_SCAN_PERIOD_MS)) {
+                return false;
+            }
+            settings.scan_period_ns = period_ns;
+            return true;
         }
         if (arg == "--input-high") {
             std::uint32_t line = 0;

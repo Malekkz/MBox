@@ -498,6 +498,10 @@ struct CompiledConfig {
     // priority of `scada-io`'s scan thread, in the file of `io` only; none
     // for another process and for a configuration built in code.
     std::optional<int> io_priority;
+    // `process_settings.scan_period` of the file (CS 13.3; D-317), in
+    // nanoseconds: the period of `scada-io`'s scan, in the file of `io` only;
+    // none for another process and for a configuration built in code.
+    std::optional<std::int64_t> scan_period_ns;
     // The file's own enumerations (CS 13.3), applied live (D-214).
     RowDigest live_digest{};
 };

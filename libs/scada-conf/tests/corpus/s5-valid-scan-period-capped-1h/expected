@@ -1,0 +1,3 @@
+# The scan period of io (13.3, D-317; test 24): one task of 1h: the cap, 100ms.
+# Invented.
+areas.yaml:2:3: CW-701

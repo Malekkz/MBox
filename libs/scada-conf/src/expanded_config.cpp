@@ -44,7 +44,8 @@
 //   authority [{output, area, local_blocks_auto, panel_input,
 //   panel_active, at "<file>:<line>.<column>"}], sources [names],
 //   process_settings {generation_change_limit, control_attach_grace, cpus
-//   [numbers], io_priority (for `io` only)}, root <node>
+//   [numbers], io_priority and scan_period (both for `io` only)}, root
+//   <node>
 //
 // Every value is a string. A node:
 //   scalar or key   "<type><style>[v]<position> <text>"
@@ -98,7 +99,7 @@ constexpr std::uint64_t MAX_ATTACH_GRACE_MS = 600'000;
 constexpr std::int64_t MAX_CPU = 4095;
 constexpr std::int64_t MIN_IO_PRIORITY = 2;
 constexpr std::int64_t MAX_IO_PRIORITY = 98;
-// The process whose settings carry `io_priority`.
+// The process whose settings carry `io_priority` and `scan_period`.
 constexpr std::string_view IO_PROCESS = "io";
 // The longest key of the header, `generation_change_limit` (23 bytes), with
 // room.
@@ -234,6 +235,30 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
     constexpr std::int64_t NS_PER_MS = 1'000'000;
     return static_cast<std::int64_t>(parse_duration_ms(text).value_or(0)) *
            NS_PER_MS;
+}
+
+// The canonical text of a scan period (13.3, D-317), `[1-9][0-9]*ms`, in
+// nanoseconds, or nothing for another form or a period out of its range. The
+// range is checked on the 64-bit number, so nothing is ever wrapped.
+[[nodiscard]] std::optional<std::int64_t> scan_period_ns_of(
+    std::string_view text) {
+    constexpr std::string_view UNIT = "ms";
+    constexpr std::int64_t NS_PER_MS = 1'000'000;
+    if (!text.ends_with(UNIT)) {
+        return std::nullopt;
+    }
+    const std::string_view digits = text.substr(0, text.size() - UNIT.size());
+    if (digits.empty() || digits.front() < '1' || digits.front() > '9') {
+        return std::nullopt;
+    }
+    std::uint64_t period = 0;
+    const char* const end = digits.data() + digits.size();
+    const auto [stop, error] = std::from_chars(digits.data(), end, period);
+    if (error != std::errc{} || stop != end || period < MIN_SCAN_PERIOD_MS ||
+        period > MAX_SCAN_PERIOD_MS) {
+        return std::nullopt;
+    }
+    return static_cast<std::int64_t>(period) * NS_PER_MS;
 }
 
 // True if `settings` holds the values its text gives for `process`.
@@ -599,6 +624,9 @@ private:
         writer_.end_array();
         if (settings.io_priority) {
             field("io_priority", *settings.io_priority);
+        }
+        if (settings.scan_period) {
+            field("scan_period", *settings.scan_period);
         }
         writer_.end_object();
     }
@@ -1345,8 +1373,29 @@ private:
         return valid_sources(config_.sources) || reason("bad sources");
     }
 
+    // If `token`, just read, is the key `name`, its string into `out` and the
+    // token after it into `token`. False when reading fails.
+    bool optional_field(json::Token& token, std::string_view name,
+                        std::optional<std::string>& out) {
+        if (token != json::Token::KEY || reader_.text() != name) {
+            return true;
+        }
+        std::string value;
+        if (!string(value)) {
+            return false;
+        }
+        const std::optional<json::Token> after = next();
+        if (!after) {
+            return false;
+        }
+        out = std::move(value);
+        token = *after;
+        return true;
+    }
+
     // Required in format 1 (13.3): a file without it is outside the
-    // encoding. `io_priority` closes the object for `io` only.
+    // encoding. `io_priority` and `scan_period` close the object for `io`
+    // only: which process has them is `resolve_process_settings`' to check.
     bool read_process_settings() {
         ProcessSettings& settings = config_.process_settings;
         if (!key("process_settings") || !expect(json::Token::BEGIN_OBJECT) ||
@@ -1373,17 +1422,16 @@ private:
             }
             settings.cpus.emplace_back(reader_.text());
         }
-        const std::optional<json::Token> token = next();
-        if (!token) {
+        const std::optional<json::Token> after_cpus = next();
+        if (!after_cpus) {
             return false;
         }
-        if (*token == json::Token::KEY && reader_.text() == "io_priority") {
-            std::string priority;
-            if (!string(priority) || !expect(json::Token::END_OBJECT)) {
-                return false;
-            }
-            settings.io_priority = std::move(priority);
-        } else if (*token != json::Token::END_OBJECT) {
+        json::Token token = *after_cpus;
+        if (!optional_field(token, "io_priority", settings.io_priority) ||
+            !optional_field(token, "scan_period", settings.scan_period)) {
+            return false;
+        }
+        if (token != json::Token::END_OBJECT) {
             return reason("bad process_settings");
         }
         if (!resolve_process_settings(settings, config_.process)) {
@@ -1924,7 +1972,8 @@ bool resolve_process_settings(ProcessSettings& settings,
     const std::optional<std::int64_t> grace =
         duration_ns_in(settings.control_attach_grace, 0, MAX_ATTACH_GRACE_MS);
     if (!limit || !grace || settings.cpus.size() > EXPANDED_MAX_CPUS ||
-        settings.io_priority.has_value() != (process == IO_PROCESS)) {
+        settings.io_priority.has_value() != (process == IO_PROCESS) ||
+        settings.scan_period.has_value() != (process == IO_PROCESS)) {
         return false;
     }
     std::optional<std::int64_t> priority;
@@ -1932,6 +1981,13 @@ bool resolve_process_settings(ProcessSettings& settings,
         priority =
             integer_in(*settings.io_priority, MIN_IO_PRIORITY, MAX_IO_PRIORITY);
         if (!priority) {
+            return false;
+        }
+    }
+    std::optional<std::int64_t> period;
+    if (settings.scan_period) {
+        period = scan_period_ns_of(*settings.scan_period);
+        if (!period) {
             return false;
         }
     }
@@ -1948,6 +2004,7 @@ bool resolve_process_settings(ProcessSettings& settings,
     settings.control_attach_grace_ns = *grace;
     settings.cpu_numbers = std::move(numbers);
     settings.io_priority_value = priority;
+    settings.scan_period_ns = period;
     return true;
 }
 
