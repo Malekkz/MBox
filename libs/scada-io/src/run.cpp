@@ -96,6 +96,7 @@ int run_process_throwing(std::span<const char* const> argv,
     if (hooks.scan_period_ns > 0) {
         settings.scan_period_ns = hooks.scan_period_ns;
     }
+    settings.scan_retimes = hooks.scan_retimes;
     driver::SystemClock clock;
     // Both held so that they are destroyed in the order of D-305: the HAL
     // (step 6), then the Driver, which detaches (step 7). The Driver is

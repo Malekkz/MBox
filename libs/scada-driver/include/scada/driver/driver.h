@@ -167,6 +167,15 @@ inline constexpr std::size_t DEFAULT_WORKER_LOG_QUEUE = 0;
 [[nodiscard]] std::size_t worker_log_queue_size(std::size_t setting,
                                                 std::size_t devices) noexcept;
 
+// For tests only: one re-time of the scan thread of local I/O (D-323).
+struct ScanRetime {
+    // Once the scan thread's progress (ChannelThread::progress: its waits,
+    // then its cycles) reaches this, the main thread asks for the period.
+    std::uint64_t after_progress = 0;
+    // Above 0 and at most MAX_SCAN_PERIOD_NS.
+    std::int64_t period_ns = DEFAULT_SCAN_PERIOD_NS;
+};
+
 struct DriverSettings {
     // `drv-<protocol>` (CS 12.2): the process name in the tag set.
     std::string process;
@@ -310,6 +319,11 @@ struct DriverSettings {
     // from what a reload's own steps do (D-320). A look of the watch, a
     // retry and the look after a reload are not held. Empty: never held.
     std::function<bool()> running_poll_gate;
+    // For tests only: re-times of the scan thread, in order, each asked for
+    // once by the main thread at its first heartbeat wake after the scan
+    // thread's progress reaches it (D-323). The scan takes each at its next
+    // cycle boundary. Empty: none. 107-d1c asks for a re-time at a reload.
+    std::vector<ScanRetime> scan_retimes;
 };
 
 // Blocks the stop signals the main thread takes from its signalfd

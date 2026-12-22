@@ -178,6 +178,12 @@ Status validate(const DriverSettings& settings, bool from_store) noexcept {
         return {StatusCode::INVALID_ARGUMENT,
                 "the failing load's warning period is out of range"};
     }
+    for (const ScanRetime& retime : settings.scan_retimes) {
+        if (retime.period_ns <= 0 || retime.period_ns > MAX_SCAN_PERIOD_NS) {
+            return {StatusCode::INVALID_ARGUMENT,
+                    "a scan re-time's period is out of range"};
+        }
+    }
     return {};
 }
 
@@ -1049,6 +1055,9 @@ private:
     void feed_watchdog() noexcept;
     // The worker that has stalled, if any (2.6).
     [[nodiscard]] ChannelThread* stalled(std::int64_t now) noexcept;
+    // For tests only: the re-times of DriverSettings::scan_retimes whose
+    // progress the scan thread has reached, asked for in order (D-323).
+    void apply_scan_retimes() noexcept;
     // Waits, with the heartbeat going, until the workers have stopped and
     // their outcomes are answered (null), or one stalls or passes `until`
     // (that one).
@@ -1186,6 +1195,8 @@ private:
     // local I/O (107-c1b1). Both borrowed.
     const FrameProtocol* protocol_;
     const Hal* hal_ = nullptr;
+    // The next of DriverSettings::scan_retimes to ask for (tests only).
+    std::size_t next_retime_ = 0;
     TransportFactory transports_;
     Clock* clock_;
     DriverSettings settings_;
@@ -2395,6 +2406,19 @@ Driver::Impl::Beat Driver::Impl::beat() noexcept {
              {"CODE", std::to_string(code)}});
     }
     return Beat::REFUSED;
+}
+
+void Driver::Impl::apply_scan_retimes() noexcept {
+    const std::vector<ScanRetime>& retimes = settings_.scan_retimes;
+    for (const std::unique_ptr<ChannelThread>& writer : writers_) {
+        while (
+            next_retime_ < retimes.size() &&
+            writer->progress() >= retimes[next_retime_].after_progress &&
+            detail::ScanRunner::retime(*writer, retimes[next_retime_].period_ns)
+                .ok()) {
+            ++next_retime_;
+        }
+    }
 }
 
 ChannelThread* Driver::Impl::stalled(std::int64_t now) noexcept {
@@ -5337,6 +5361,7 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
             // The local channels' opens and retries, outside the cycle
             // (13.5); their back-off is at least the heartbeat period.
             (void)scan_->poll(now);
+            apply_scan_retimes();
         }
         if (from_store_ && now >= next_poll &&
             (!settings_.running_poll_gate || settings_.running_poll_gate())) {
