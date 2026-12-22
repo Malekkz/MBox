@@ -3,6 +3,7 @@
 #include "scada/common/json_strings.h"
 #include "scada/common/large_allocator.h"
 #include "scada/common/result.h"
+#include "scada/common/sha256.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
@@ -1795,12 +1796,16 @@ Result<ExpandedConfig> read_whole(int descriptor,
 
 }  // namespace
 
-Result<ExpandedConfig> read_expanded_file(int descriptor,
-                                          std::string_view process,
-                                          const ExpandedFileLimits& limits,
-                                          ExpandedLoadError* error) {
+Result<ExpandedConfig> read_expanded_file(
+    int descriptor, std::string_view process, const ExpandedFileLimits& limits,
+    ExpandedLoadError* error, std::optional<Sha256Digest>* identity) {
     return read_whole(descriptor, limits, [&](std::string_view text) {
-        return load_expanded_config(text, process, limits, error);
+        Result<ExpandedConfig> loaded =
+            load_expanded_config(text, process, limits, error);
+        if (loaded.ok() && identity != nullptr) {
+            *identity = expanded_identity(text);
+        }
+        return loaded;
     });
 }
 
@@ -1814,6 +1819,101 @@ Result<ExpandedConfig> read_expanded_file(int descriptor,
     return read_whole(descriptor, limits, [&](std::string_view text) {
         return load_expanded_config(text, accepts, limits, error);
     });
+}
+
+namespace {
+
+// Appends `text` to `sha` through a block, as a char is not a byte type the
+// hash takes (ConfigIdStream does the same).
+void hash_text(Sha256& sha, std::string_view text) noexcept {
+    constexpr std::size_t BLOCK_BYTES = 4096;
+    std::array<std::uint8_t, BLOCK_BYTES> block{};
+    std::size_t used = 0;
+    for (const char character : text) {
+        block.at(used) = static_cast<std::uint8_t>(character);
+        if (++used == block.size()) {
+            sha.update(block);
+            used = 0;
+        }
+    }
+    sha.update(std::span<const std::uint8_t>(block).first(used));
+}
+
+// Whether the key `name` at `depth` starts a member that the identity cuts
+// out: the outer `config_id`, or `scan_period` in `process_settings`.
+bool identity_cuts(std::string_view name, std::size_t depth,
+                   bool in_settings) noexcept {
+    constexpr std::size_t OUTER = 1;
+    constexpr std::size_t SETTINGS = 2;
+    return (depth == OUTER && name == "config_id") ||
+           (in_settings && depth == SETTINGS && name == "scan_period");
+}
+
+}  // namespace
+
+std::optional<Sha256Digest> expanded_identity(std::string_view text) {
+    json::ReaderLimits limits;
+    limits.bytes = text.size();
+    limits.depth = EXPANDED_MAX_DEPTH;
+    limits.string_bytes = text.size();
+    limits.key_bytes = text.size();
+    json::Reader reader(text, limits);
+    const auto next = [&reader]() -> std::optional<json::Token> {
+        Result<json::Token> token = reader.next();
+        return token.ok() ? std::optional(token.value()) : std::nullopt;
+    };
+    if (next() != json::Token::BEGIN_OBJECT) {
+        return std::nullopt;
+    }
+    // The members cut out: `config_id` of the outer object (depth 1) and
+    // `scan_period` of `process_settings` (depth 2), each from its key to
+    // the next key of its object or to the object's end. The text is read
+    // up to the end of `process_settings`, which comes after `config_id`.
+    constexpr std::size_t OUTER = 1;
+    struct Cut {
+        std::size_t begin = 0;
+        std::size_t end = 0;
+        std::size_t depth = 0;
+    };
+    std::array<Cut, 2> cuts{};
+    std::size_t made = 0;
+    bool open_cut = false;
+    bool in_settings = false;
+    for (;;) {
+        const std::optional<json::Token> token = next();
+        if (!token || *token == json::Token::END) {
+            return std::nullopt;
+        }
+        const std::size_t depth = reader.depth();
+        const bool key = *token == json::Token::KEY;
+        if (open_cut && ((key && depth == cuts.at(made - 1).depth) ||
+                         (*token == json::Token::END_OBJECT &&
+                          depth == cuts.at(made - 1).depth - 1))) {
+            cuts.at(made - 1).end = reader.offset();
+            open_cut = false;
+        }
+        if (key && made < cuts.size() &&
+            identity_cuts(reader.text(), depth, in_settings)) {
+            cuts.at(made) = Cut{.begin = reader.offset(), .depth = depth};
+            ++made;
+            open_cut = true;
+        }
+        if (key && depth == OUTER) {
+            in_settings = reader.text() == "process_settings";
+        }
+        if (in_settings && *token == json::Token::END_OBJECT &&
+            depth == OUTER) {
+            break;
+        }
+    }
+    Sha256 sha;
+    std::size_t from = 0;
+    for (std::size_t i = 0; i < made; ++i) {
+        hash_text(sha, text.substr(from, cuts.at(i).begin - from));
+        from = cuts.at(i).end;
+    }
+    hash_text(sha, text.substr(from));
+    return sha.finish();
 }
 
 bool resolve_process_settings(ProcessSettings& settings,

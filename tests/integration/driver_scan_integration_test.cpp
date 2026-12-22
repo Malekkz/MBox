@@ -554,11 +554,11 @@ TEST_F(ScanProcess, AFailedStartAfterTheAssignClosesWhatItOpened) {
 }
 
 // h. A new active version on the same tag set, with a change a protocol
-// driver hands over live: a scan driver has no live hand-over before
-// 107-d, so it reloads through the detach and reattach (its record names
-// why), runs the new `config_id` and opens the channel again; every open
-// is closed by the stop. A reload that reached the protocols' hand-over
-// would end the process in `protocol_of`.
+// driver hands over live: a scan driver hands over live only an io file
+// identical to the running one (D-324), so this one reloads through the
+// detach and reattach (its record names why), runs the new `config_id` and
+// opens the channel again; every open is closed by the stop. A reload that
+// reached the protocols' hand-over would end the process in `protocol_of`.
 TEST_F(ScanProcess, ALiveReloadGoesThroughTheDetachAndReopens) {
     ASSERT_TRUE(start_inputs({"--input-high", "3"}));
     ASSERT_TRUE(reads("d1.button", 1));
@@ -567,7 +567,7 @@ TEST_F(ScanProcess, ALiveReloadGoesThroughTheDetachAndReopens) {
     EXPECT_TRUE(has_record(
         driver().err(),
         {R"(MESSAGE_ID="driver-reload-fallback")",
-         R"x(REASON="local channels reload through the detach (107-d)")x"}))
+         R"x(REASON="local channels reload through the detach unless the file is identical (D-324)")x"}))
         << driver().err();
     EXPECT_TRUE(eventually(
         handle("sys.proc.io.config_id"),
@@ -587,6 +587,163 @@ TEST_F(ScanProcess, ALiveReloadGoesThroughTheDetachAndReopens) {
     EXPECT_EQ(counts.opens, 2U);
     EXPECT_EQ(counts.closes, counts.opens);
     EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// h2. A new active version whose io file is the running one's but for its
+// `config_id`, as a commit that changes only another process's file makes
+// (D-324): reloaded live. The running configuration stays, the new
+// `config_id` and `config_state` 1 are written, and no channel is ended or
+// opened: the HAL counts one open and its close at the stop, and the input
+// reads GOOD through the reload.
+TEST_F(ScanProcess, AnIdenticalFileReloadsLiveWithoutTouchingAChannel) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    add_active(2, ID_B, INPUTS);
+    std::size_t blips = 0;
+    const std::uint32_t button = handle("d1.button");
+    EXPECT_TRUE(eventually(handle("sys.proc.io.config_id"),
+                           [&](const scada_value& value) {
+                               if (!good(read(button), 1)) {
+                                   ++blips;
+                               }
+                               return value.value == ID_B_TAG;
+                           }))
+        << driver().err();
+    EXPECT_EQ(blips, 0U) << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(
+        eventually(handle("sys.proc.io.config_state"),
+                   [](const scada_value& value) { return value.value == 1; }))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
+    constexpr std::string_view OPENED = R"(CHANNEL="c1" STATE="open")";
+    EXPECT_EQ(count_of(driver().err(), OPENED), 1U) << driver().err();
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// The record of `err` that holds `line`, the first, or an empty view.
+std::string_view record_of(std::string_view err, std::string_view line) {
+    const std::size_t found = err.find(line);
+    if (found == std::string_view::npos) {
+        return {};
+    }
+    const std::size_t begin = err.rfind('\n', found);
+    const std::size_t from = begin == std::string_view::npos ? 0 : begin + 1;
+    const std::size_t end = err.find('\n', found);
+    return err.substr(from, end == std::string_view::npos
+                                ? std::string_view::npos
+                                : end - from);
+}
+
+// Receives messages until a status text that starts with `prefix`
+// arrives; watchdog, READY and other status messages before it are
+// skipped.
+::testing::AssertionResult receives_status_from(NotifyListener& listener,
+                                                std::string_view prefix) {
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline = Clock::now() + WAIT_LIMIT;
+    while (true) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - Clock::now());
+        const std::optional<std::string> message = listener.receive(left);
+        if (!message.has_value()) {
+            return ::testing::AssertionFailure()
+                   << "no '" << prefix << "...' within the time limit";
+        }
+        if (message->starts_with(prefix)) {
+            return ::testing::AssertionSuccess();
+        }
+        if (*message != "WATCHDOG=1" && *message != "READY=1" &&
+            !message->starts_with("STATUS=")) {
+            return ::testing::AssertionFailure()
+                   << "got '" << *message << "' while waiting for '" << prefix
+                   << "...'";
+        }
+    }
+}
+
+// h4. After a live adopt, the running configuration names the new
+// version (the C++ review of PR 500): a new generation of the same tag
+// set then reuses it with no load (D-213), as after any other apply.
+TEST_F(ScanProcess, AnIdenticalReloadThenANewGenerationReusesTheConfiguration) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    add_active(2, ID_B, INPUTS);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    // The same tag set again: a new generation with the same
+    // `config_hash`, whose version is still 2.
+    const fs::path generation = fs::canonical(base() / "current");
+    fs::permissions(generation, fs::perms::owner_all);
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-reused")"));
+    const std::string err = driver().err();
+    EXPECT_TRUE(
+        has(std::string(record_of(err, R"(MESSAGE_ID="driver-config-reused")")),
+            R"(CONFIG_ID=")" + std::string(ID_B) + R"(")"))
+        << err;
+    EXPECT_EQ(count_of(err, R"(MESSAGE_ID="driver-loading")"), 1U) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-config-released")")) << err;
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.io.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, counts.opens);
+}
+
+// h3. The live path settles a failing episode as the hand-over does
+// (D-320, D-324; the systems review of PR 500): the identical file's
+// reload fails for a reason that passes until the WARNING
+// `driver-load-failing` is logged, then a retry applies it live. The
+// NOTICE `driver-load-failing-ended` says OUTCOME applied, no WARNING
+// follows, and `systemctl status` says "running" again.
+TEST_F(ScanProcess, AnIdenticalReloadThatAppliesEndsTheFailingEpisode) {
+    const fs::path faults = temp_dir() / "faults";
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--fault-loads",
+                              faults.string(), "--failing-warning-ms", "200"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    // Enough failures that the WARNING, due 200 ms into the episode, is
+    // logged before the retry that applies.
+    std::ofstream(faults) << "3\n";
+    add_active(2, ID_B, INPUTS);
+    constexpr std::string_view FAILING = R"(MESSAGE_ID="driver-load-failing")";
+    constexpr std::string_view FAILING_ENDED =
+        R"(MESSAGE_ID="driver-load-failing-ended")";
+    ASSERT_TRUE(logs(driver(), std::string(FAILING)));
+    EXPECT_TRUE(receives_status_from(listener(), "STATUS=load failing since "));
+    ASSERT_TRUE(logs(driver(), std::string(FAILING_ENDED)));
+    const std::string err = driver().err();
+    EXPECT_TRUE(
+        has(std::string(record_of(err, FAILING_ENDED)), R"(OUTCOME="applied")"))
+        << err;
+    EXPECT_TRUE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-fallback")")) << err;
+    EXPECT_TRUE(receives(listener(), "STATUS=running"));
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.io.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }))
+        << driver().err();
+    // Ended: no WARNING after the end.
+    const std::size_t warnings = count_of(driver().err(), FAILING);
+    constexpr std::chrono::seconds PAST_PERIODS{1};
+    EXPECT_FALSE(driver().wait_for_error(
+        [&](std::string_view text) {
+            return count_of(text, FAILING) > warnings;
+        },
+        PAST_PERIODS))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
 }
 
 // i. Every local channel is the scan thread's (13.1): two channels whose

@@ -11,6 +11,7 @@
 // failure handling, writes and diagnostics join it with their slices.
 
 #include "scada/common/large_allocator.h"
+#include "scada/common/sha256.h"
 #include "scada/conf/defaults.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/identity.h"
@@ -478,6 +479,10 @@ struct CompiledConfig {
     // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
     std::string config_id{};
     std::string config_hash{};
+    // The expanded file's identity for a live reload
+    // (`conf::expanded_identity`; D-324); none for a configuration built in
+    // code, or a file read without it.
+    std::optional<Sha256Digest> expanded_identity{};
     // NOLINTEND(readability-redundant-member-init)
     // `data_plane.generation_change_limit` of the file (CS 12.5; reference
     // 5.5): a change of generation that takes longer is logged late (DI
