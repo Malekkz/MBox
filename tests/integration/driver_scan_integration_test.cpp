@@ -702,11 +702,12 @@ std::string_view record_of(std::string_view err, std::string_view line) {
                                 : end - from);
 }
 
-// Receives messages until a status text that starts with `prefix`
-// arrives; watchdog, READY and other status messages before it are
-// skipped.
+// Receives messages until a status text that starts with `prefix` and ends
+// with `suffix` arrives; watchdog, READY and other status messages before it
+// are skipped.
 ::testing::AssertionResult receives_status_from(NotifyListener& listener,
-                                                std::string_view prefix) {
+                                                std::string_view prefix,
+                                                std::string_view suffix = {}) {
     using Clock = std::chrono::steady_clock;
     const Clock::time_point deadline = Clock::now() + WAIT_LIMIT;
     while (true) {
@@ -717,7 +718,7 @@ std::string_view record_of(std::string_view err, std::string_view line) {
             return ::testing::AssertionFailure()
                    << "no '" << prefix << "...' within the time limit";
         }
-        if (message->starts_with(prefix)) {
+        if (message->starts_with(prefix) && message->ends_with(suffix)) {
             return ::testing::AssertionSuccess();
         }
         if (*message != "WATCHDOG=1" && *message != "READY=1" &&
@@ -874,6 +875,34 @@ TEST_F(ScanProcess, ARetimedConfigurationReusedKeepsItsNewPeriod) {
     EXPECT_EQ(count_of(driver().err(), "scan-period: ns=50000000\n"), 1U)
         << driver().err();
     EXPECT_EQ(counts.opens, 2U);
+}
+
+// h7. A start's load that ends while scada-tagd is down is held until it is
+// back (D-327), and only then applied: the scan runs at the period of its
+// file from the first cycle, with nothing logged as a re-time.
+TEST_F(ScanProcess, AStartLoadHeldWhileTagdIsDownScansAtItsPeriod) {
+    const fs::path hold = temp_dir() / "hold-loads";
+    std::ofstream(hold) << "held\n";
+    short_tagd_heartbeat();
+    ASSERT_TRUE(start_inputs(
+        {"--input-high", "3", "--hold-loads", hold.string()}, "30ms"));
+    ASSERT_TRUE(stop_tagd());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-tagd-down")"));
+    fs::remove(hold);
+    ASSERT_TRUE(
+        receives_status_from(listener(), "STATUS=scada-tagd down since ",
+                             "; loaded; waiting for scada-tagd to apply it"));
+    EXPECT_FALSE(has(driver().err(), "scan-period: ")) << driver().err();
+    ASSERT_TRUE(continue_tagd());
+    ASSERT_TRUE(scans_at(30 * NS_PER_MS));
+    EXPECT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    const std::string err = driver().err();
+    // The first period the scan ran at, and the only one.
+    EXPECT_EQ(count_of(err, "scan-period: "), 1U) << err;
+    EXPECT_FALSE(has(err, RETIMED)) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-load-dropped")")) << err;
+    EXPECT_EQ(counts.opens, 1U);
 }
 
 // i. Every local channel is the scan thread's (13.1): two channels whose
