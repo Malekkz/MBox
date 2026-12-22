@@ -557,8 +557,25 @@ protected:
 
     void TearDown() override {
         close_observer();
+        // A test that failed while scada-tagd was stopped must not leave it
+        // stopped: continued first, so that it can stop (D-327).
+        (void)continue_tagd();
         tagd_.reset();
         temp_.reset();
+    }
+
+    // The next tag sets give scada-tagd's own entry the heartbeat timeout
+    // HEARTBEAT_TIMEOUT, so that a stopped scada-tagd is down soon (D-327).
+    void short_tagd_heartbeat() { short_tagd_heartbeat_ = true; }
+    // Stops scada-tagd with SIGSTOP: its heartbeat stops and, after its
+    // timeout, the tag library reports it down (TD 10.1). False if it does
+    // not run or the signal is refused.
+    bool stop_tagd() {
+        return tagd_.has_value() && tagd_->child.send_signal(SIGSTOP);
+    }
+    // Continues a scada-tagd stopped by `stop_tagd`; harmless otherwise.
+    bool continue_tagd() {
+        return tagd_.has_value() && tagd_->child.send_signal(SIGCONT);
     }
 
     void close_observer() {
@@ -1055,9 +1072,14 @@ private:
         std::string queues;
         add_requester(uid, requester, owners, tags, queues);
         std::ofstream file(tag_set_path());
+        const std::string tagd_timeout =
+            short_tagd_heartbeat_
+                ? R"(, "heartbeat_timeout_ms": )" +
+                      std::to_string(HEARTBEAT_TIMEOUT.count())
+                : std::string();
         file << R"({"format": 1, "heartbeat_check_ms": 50, "processes": [)"
-             << R"({"name": "tagd", "uid": )" << uid << "}, " << R"({"name": ")"
-             << process_name << R"(", "uid": )"
+             << R"({"name": "tagd", "uid": )" << uid << tagd_timeout << "}, "
+             << R"({"name": ")" << process_name << R"(", "uid": )"
              << (driver_user_.has_value() ? std::to_string(driver_user_->uid)
                                           : uid)
              << R"(, "heartbeat_timeout_ms": )" << HEARTBEAT_TIMEOUT.count()
@@ -1187,6 +1209,7 @@ private:
     };
     std::optional<DriverUser> driver_user_;
     std::optional<RunningTagd> tagd_;
+    bool short_tagd_heartbeat_ = false;
     std::unique_ptr<NotifyListener> listener_;
     scada_ctx* ctx_ = nullptr;
     scada_sub* sub_ = nullptr;

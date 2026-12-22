@@ -5362,5 +5362,164 @@ TEST_F(LiveReload, AReloadNotAppliedAfterTheDetachWarnsUntilActiveMoves) {
     EXPECT_TRUE(stops_cleanly());
 }
 
+// D-327 (#502): scada-tagd stopped (SIGSTOP) until the tag library reports
+// it down (TD 10.1, its heartbeat timeout HEARTBEAT_TIMEOUT), then
+// continued. The fixture continues it in its teardown, so that a failed
+// test never leaves it stopped.
+class TagdDown : public StoreStart {
+protected:
+    static constexpr std::string_view DOWN = R"(MESSAGE_ID="driver-tagd-down")";
+    static constexpr std::string_view BACK = R"(MESSAGE_ID="driver-tagd-back")";
+
+    void SetUp() override {
+        StoreStart::SetUp();
+        short_tagd_heartbeat();
+    }
+
+    // scada-tagd running with version 1 active.
+    void with_version_one() {
+        start_tagd(channels());
+        add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+        set_active(1);
+    }
+
+    // scada-tagd stopped until the driver warns that it is down.
+    ::testing::AssertionResult tagd_seen_down() {
+        if (!stop_tagd()) {
+            return ::testing::AssertionFailure() << "scada-tagd not stopped";
+        }
+        return logs(driver(), std::string(DOWN));
+    }
+
+    // scada-tagd continued until the driver notices it is back.
+    ::testing::AssertionResult tagd_seen_back() {
+        if (!continue_tagd()) {
+            return ::testing::AssertionFailure() << "scada-tagd not continued";
+        }
+        return logs(driver(), std::string(BACK));
+    }
+};
+
+// The WARNING at once with the first time down, the status text's prefix
+// meanwhile; the driver runs on; the NOTICE when scada-tagd is back, with
+// the same first time, and "running" again.
+TEST_F(TagdDown, AStoppedTagdIsWarnedAndItsReturnNoticed) {
+    with_version_one();
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(tagd_seen_down());
+    EXPECT_TRUE(receives_status(listener(), "STATUS=scada-tagd down since ",
+                                "; running"));
+    const std::string first =
+        field_of_record(driver().err(), DOWN, 0, "FIRST_TIME_US");
+    EXPECT_FALSE(first.empty());
+    EXPECT_FALSE(field_of_record(driver().err(), DOWN, 0, "DOWN_S").empty());
+    ASSERT_TRUE(tagd_seen_back());
+    const std::string err = driver().err();
+    EXPECT_EQ(field_of_record(err, BACK, 0, "FIRST_TIME_US"), first);
+    EXPECT_FALSE(field_of_record(err, BACK, 0, "DOWN_S").empty());
+    EXPECT_EQ(count_of(err, DOWN), 1U) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-load-dropped")")) << err;
+    EXPECT_TRUE(receives(listener(), "STATUS=running"));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The WARNING again every period (here 300 ms) while scada-tagd stays
+// down, each with the same first time.
+TEST_F(TagdDown, TheWarningRepeatsWhileTagdStaysDown) {
+    with_version_one();
+    ASSERT_TRUE(launch({"--failing-warning-ms", "300"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(tagd_seen_down());
+    ASSERT_TRUE(driver().wait_for_error(
+        [](std::string_view err) { return count_of(err, DOWN) >= 2; },
+        WAIT_LIMIT))
+        << driver().err();
+    const std::string err = driver().err();
+    EXPECT_EQ(field_of_record(err, DOWN, 1, "FIRST_TIME_US"),
+              field_of_record(err, DOWN, 0, "FIRST_TIME_US"));
+    ASSERT_TRUE(tagd_seen_back());
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// The start's load, ended while scada-tagd is down, is held, not dropped:
+// nothing runs until scada-tagd is back, and then it applies.
+TEST_F(TagdDown, AStartLoadIsHeldUntilTagdIsBack) {
+    with_version_one();
+    const HoldFifo hold(temp_dir() / "hold");
+    ASSERT_TRUE(launch({"--hold-load", hold.path()}));
+    const int held = hold.wait_held();
+    ASSERT_GE(held, 0);
+    ASSERT_TRUE(tagd_seen_down());
+    ASSERT_TRUE(HoldFifo::let_go(held));
+    ASSERT_TRUE(receives_status(listener(), "STATUS=scada-tagd down since ",
+                                "; loaded; waiting for scada-tagd to apply it"))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-running")"))
+        << driver().err();
+    ASSERT_TRUE(tagd_seen_back());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-load-dropped")"))
+        << driver().err();
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_A_TAG; }));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// A version committed while a load is held replaces it: the held one is
+// dropped, never applied over the newer, and the newer applies once
+// scada-tagd is back (the lead's ruling on #502).
+TEST_F(TagdDown, ANewerVersionReplacesTheHeldLoad) {
+    with_version_one();
+    const HoldFifo hold(temp_dir() / "hold");
+    ASSERT_TRUE(launch({"--hold-load", hold.path()}));
+    const int held = hold.wait_held();
+    ASSERT_GE(held, 0);
+    ASSERT_TRUE(tagd_seen_down());
+    ASSERT_TRUE(HoldFifo::let_go(held));
+    ASSERT_TRUE(receives_status(listener(), "STATUS=scada-tagd down since ",
+                                "; loaded; waiting for scada-tagd to apply it"))
+        << driver().err();
+    add_version(2, ID_B, generation_hash(), one_device(ONE_POINT));
+    set_active(2);
+    ASSERT_TRUE(hold.release());  // version 2's load, held too
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-load-dropped")"));
+    EXPECT_EQ(
+        field_of_record(driver().err(), R"(MESSAGE_ID="driver-load-dropped")",
+                        0, "CONFIG_ID"),
+        ID_A);
+    ASSERT_TRUE(tagd_seen_back());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    EXPECT_TRUE(has(driver().err(),
+                    std::string("CONFIG_ID=\"") + std::string(ID_B) + "\""));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+// A live reload is applied while scada-tagd is down, as before #502: the
+// generation it runs in is unchanged (the lead's ruling on #502, (ii)).
+TEST_F(TagdDown, ALiveReloadIsAppliedWhileTagdIsDown) {
+    with_version_one();
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(tagd_seen_down());
+    add_version(2, ID_B, generation_hash(),
+                one_device(ONE_POINT, "        timeout: 2s\n"));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_FALSE(has(driver().err(), std::string(BACK))) << driver().err();
+    ASSERT_TRUE(tagd_seen_back());
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.drv-test.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }));
+    EXPECT_TRUE(stops_cleanly());
+}
+
 }  // namespace
 }  // namespace scada::test::driver_it

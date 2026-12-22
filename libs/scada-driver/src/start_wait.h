@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -29,6 +30,10 @@ inline constexpr std::int64_t MAX_BACKOFF_NS = 10'000'000'000;
 
 // The poll of `active` and `current` while idle, refused or running (Q2).
 inline constexpr std::int64_t POLL_PERIOD_NS = 5'000'000'000;
+
+// How often the main thread asks the tag library whether scada-tagd is
+// down (D-327, #502): at the heartbeat wake, at most once in this time.
+inline constexpr std::int64_t TAGD_LOOK_PERIOD_NS = 1'000'000'000;
 
 // What the result of an attach means for the start.
 enum class AttachVerdict : std::uint8_t {
@@ -124,17 +129,27 @@ enum class StoreOpenVerdict : std::uint8_t {
 // other idles.
 [[nodiscard]] StoreOpenVerdict store_open_verdict(StatusCode code) noexcept;
 
-// A load or reload that keeps failing for a reason that passes (D-320,
-// #432): the consecutive failures, the wall time of the first, the latest
-// reason and `config_id`, and when its WARNING is due. The main thread
-// logs `driver-load-failing` each time `warning_due` says so, the first a
-// period after the first failure, and `driver-load-failing-ended` at the
-// end only when a WARNING was logged. Not thread-safe: the main thread's.
+// An episode of failures that pass, with a WARNING repeated every period:
+// a load or reload that keeps failing (D-320, #432), or scada-tagd seen
+// down (D-327, #502). It keeps the consecutive failures, the wall and
+// monotonic times of the first, the latest reason and `config_id`, and
+// when its WARNING is due. The main thread logs the WARNING each time
+// `warning_due` says so, and the episode's end only when a WARNING was
+// logged. Not thread-safe: the main thread's.
+//
+// The first WARNING of an episode is due `first_delay_ns` after its first
+// failure (a period for a load, 0 for scada-tagd), but never less than a
+// period after the last WARNING of any episode: an episode that begins
+// and ends again and again warns at most once a period (D-327).
 class FailingEpisode {
 public:
     // `period_ns`, how often the WARNING is logged, must be positive
-    // (DriverSettings::failing_warning_period_ns, checked by the Driver).
-    explicit FailingEpisode(std::int64_t period_ns) noexcept;
+    // (DriverSettings::failing_warning_period_ns, checked by the Driver);
+    // `first_delay_ns`, from 0 to the period; a value outside is clamped.
+    explicit FailingEpisode(std::int64_t period_ns) noexcept
+        : FailingEpisode(period_ns, period_ns) {}
+    FailingEpisode(std::int64_t period_ns,
+                   std::int64_t first_delay_ns) noexcept;
 
     // A failure at monotonic `now_ns` and wall `wall_ns` (both ns). Begins
     // an episode when none is active; true then. Keeps the reason and
@@ -155,6 +170,8 @@ public:
     [[nodiscard]] std::int64_t first_wall_ns() const noexcept {
         return first_wall_ns_;
     }
+    // The monotonic time of the first failure (ns); 0 when inactive.
+    [[nodiscard]] std::int64_t first_ns() const noexcept { return first_ns_; }
     [[nodiscard]] std::string_view reason() const noexcept { return reason_; }
     [[nodiscard]] std::string_view config_id() const noexcept {
         return config_id_;
@@ -162,8 +179,12 @@ public:
 
 private:
     std::int64_t period_ns_;
+    std::int64_t first_delay_ns_;
     std::uint64_t count_ = 0;
     std::int64_t first_wall_ns_ = 0;
+    std::int64_t first_ns_ = 0;
+    // The time of the last WARNING of any episode; none before the first.
+    std::optional<std::int64_t> last_warning_ns_;
     std::int64_t due_ns_ = 0;
     bool warned_ = false;
     std::string reason_;
