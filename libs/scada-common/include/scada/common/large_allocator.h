@@ -26,9 +26,13 @@ namespace scada {
 // whole pages whatever the size; this only rounds the threshold.
 inline constexpr std::size_t LARGE_PAGE_BYTES = std::size_t{16} << 10U;
 
-// Blocks of at least this many bytes are mapped: 128 KiB, a whole number of
-// pages. A fixed constant, never read from the environment (D-240).
-inline constexpr std::size_t LARGE_BLOCK_BYTES = std::size_t{128} << 10U;
+// Blocks of at least this many bytes are mapped: 64 KiB, a whole number of
+// pages, equal to the drivers' deployed MALLOC_MMAP_THRESHOLD_ (D-263). At
+// 128 KiB a block of 64 to 128 KiB went to the C library, which put it in a
+// mapping or on the heap's top as the heap's layout fell, and with it
+// VmPeak (#485); now no size between the two is left to placement. A fixed
+// constant, never read from the environment (D-240, amended 2026-12-21).
+inline constexpr std::size_t LARGE_BLOCK_BYTES = std::size_t{64} << 10U;
 static_assert(LARGE_BLOCK_BYTES % LARGE_PAGE_BYTES == 0);
 
 // The alignment every mapping is sure to have: the smallest base page of the

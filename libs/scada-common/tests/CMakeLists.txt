@@ -20,6 +20,19 @@ scada_add_test(scada-common-unit-test KIND unit
 # log_internal.h: helpers that are not part of the public interface.
 target_include_directories(scada-common-unit-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+# Where LargeAllocator puts a block at its threshold, observed (D-240
+# amended, #485): this program's mmap and munmap are wrapped and counted.
+# In every build, the sanitizer builds too: only this program's own calls
+# are wrapped.
+scada_add_test(scada-common-large-placement-test KIND unit
+  SOURCES large_placement_test.cpp
+  DEPENDS scada::common)
+target_link_options(scada-common-large-placement-test PRIVATE
+  "LINKER:--wrap=mmap,--wrap=munmap")
+# The drivers' drop-in, whose mmap threshold LargeAllocator's equals (D-240
+# amended, D-263).
+target_compile_definitions(scada-common-unit-test PRIVATE
+  "SCADA_DRIVER_ENVIRONMENT_DROPIN=\"${PROJECT_SOURCE_DIR}/deploy/systemd/scada-drv-.service.d/environment.conf\"")
 
 # The first UTC time a fresh process formats, and what it leaves allocated
 # (D-315). mallinfo2 is in glibc from 2.33; without it the probe says so

@@ -6348,6 +6348,20 @@ Over the six runs: passes of 1 ms or more, median 43 on `main` and 46.5 here; bo
 A first version used the aligned form of operator new for small blocks: load and compile were +8 % slower; the plain form removed it.
 Amended by #484 (2026-12-21, the lead's ruling (B) on PR 484's ARM64 settle gate): `ReadPlan::requests` is never grown by doubling. `plan_blocks` reserves it before the groups are planned, to the plan's joined segments plus one: each planned request is one or more whole segments and the keep-alive adds at most one request of its own. `add_split_forms`, when split forms follow, reserves once more, exactly, to the planned requests and their split forms plus one for the keep-alive (it reserved without that one before, so a keep-alive of its own after split forms doubled the buffer, on `main` too). So a plan's requests take at most two allocations, each of an exact size, and at most 2 × segments + 1 requests. Unused capacity: at most (segments − planned + 1) × `sizeof(Request)` before the split forms and one request after them; `sizeof(Request)` is 88 B on x86-64 and on ARM64 (both LP64). Why: grown by doubling, the requests of scada-drv-test's converting tree reached a capacity of 1,024 (90,112 B), under `LARGE_BLOCK_BYTES` and so from operator new; under the deployed environment's 64 KiB mapping threshold that block was placed on the heap top at change 26 of the deployed-settle gate (D-282) on ARM64 only, a step of 52 KiB in VmPeak. #485 covers such blocks in general. Tests: `PlanAllocation.*` in scada-driver-room-alloc-test (one allocation without split forms, two of exact sizes with them, the keep-alive of its own with and without them); the planner tests check the bound on the count.
 
+Amended by #485 (2026-12-21, the lead's ruling on fix (b), with the committee's conditions): `LARGE_BLOCK_BYTES` is 64 KiB (was 128 KiB), equal to the deployed drivers' `MALLOC_MMAP_THRESHOLD_` (D-263), so no block size is left between the two. Why: a block of 64 to 128 KiB came from operator new, and the C library put it in a mapping or on the heap's top as the heap's layout fell, which moved VmPeak (the #484 amendment above; #485). The counted drivers' guard counts from `LARGE_BLOCK_BYTES` on purpose and follows it. `check_companion_rings`' `marks` becomes a `LargeVector<Mark>`: 1 B a point, so a device of 65,536 points makes exactly 64 KiB, which the guard found on the heap at the new threshold. Lands with D-319 (`list_directory` without a heap stream) and was measured with it: the two interact through the heap's top.
+
+- Processes: every process that reaches a `LargeAllocator` block, through libscada-conf, libscada-driver, libscada-tag and the log rings: the drivers (scada-drv-modbus; scada-drv-test in the tests), scada-tagd, scada-conf (its validation child included) and scadactl. Measured: the drivers. scada-tagd maps no `LargeAllocator` block on the measured paths; its one large block, the tag set read into a `std::string`, is the C library's mapping either way.
+- Unchanged: `MappedAllocator` (D-283) maps every block, whatever its size. Allocations through `malloc` stay under `MALLOC_MMAP_THRESHOLD_` and the top's room, as before. No limit or allowance changes.
+- Assumptions: page faults take the mmap lock per VMA from Linux 6.4; on an older kernel the extra `mmap` and `munmap` calls of a change contend with the workers' page faults on the process-wide lock. The target board's page size is open (#41): on a 64 KiB-page kernel every mapping rounds up to 64 KiB.
+- Measured on x86-64 (perf preset, this container), `main` at b152aeb against this change, run alternately:
+  - VMAs (largest line count of `/proc/PID/maps`, sampled every 5 ms): the driver, worst tree 78 and 78, string-channels tree 107 and 107; scada-tagd 51 and 51, 52 and 52.
+  - The driver's `mmap` calls over the start, the change, the damaged version and its fix (strace): worst tree 505 → 568 (`LargeAllocator` 454 → 518); string-channels tree 482 → 521 (387 → 425).
+  - At 64 KiB pages the `LargeAllocator` mappings alive at the driver's peak would take more: worst tree 50 mappings of 415,960 KiB, +808 KiB; string-channels tree 43 of 331,344 KiB, +816 KiB; each 0.12 % of the 660 MiB budget.
+  - Gates (KiB, VmPeak at the start / after the change; all pass): worst 736,560 → 736,448 (drv-test), 727,436 → 727,336 (Modbus); converting 296,416 → 296,844 (drv-test), 288,160 → 288,572 (Modbus), the virtual size of the 64 to 128 KiB blocks now mapped (pending rooms, the log queue, the plan's growth, the directory read), VmHWM 155,136 → 154,836 and 158,124 → 158,476; the deployed settle gates (D-282) end at 182,844 → 182,916 (drv-test; last step at change 7 → 4) and 177,700 → 177,784 (Modbus; last step at change 2 → none after the start), 10 of 10 alternating passes of the drv-test one each side.
+  - Time (median of 3): the worst tree's change 3,107 → 3,319 ms, the live reload at the bound 2,671 → 1,846 ms, through the detach 3,386 → 3,383 ms, the reference reload 473 → 510 ms; their ranges overlap.
+  - Real time (a local probe, not committed; three rounds each): the scan thread at SCHED_FIFO 2 across generation changes and live reloads, wake lateness p99.9 1,491 → 1,032 µs, max 3,034 → 2,228 µs (12,834 and 12,768 cycles); the channel workers across the reference load's live reload, wake lateness max 2,495 → 854 µs, step p99.9 4,129 → 4,916 µs, max 9,770 → 7,797 µs. TLB shootdowns per reference reload, machine-wide, median of 5: 109 → 540.
+  - ARM64 (the pipeline's ARM64 runner: 4 processors, 4 KiB pages, Linux 7.0; `main` at b18191a0 against this change merged with it; one DIAGNOSTIC job each, PR 497): the deployed settle gate passed 10 of 10 on each side (its first run ends at 347,376 → 347,436 KiB, the last step at change 10 → 6); gate 145 5 of 5 on each; `LargeAllocator`'s `mmap` and `munmap` in the driver per reference-load live reload 98 → 722; the scan thread (SCHED_OTHER: the runner refuses SCHED_FIFO) wake lateness p99.9 1,837 → 530 µs, max 3,664 → 1,030 µs (12,481 and 12,438 cycles); the workers' wake lateness max 359 → 410 µs (90 samples each), step p99.9 2,213 → 2,283 µs, max 4,899 → 4,200 µs. TLBI is broadcast on ARM64, so there are no shootdown interrupts to count.
+
 ## D-241: The Modbus protocol's library and its TCP frame (#105, slice a)
 
 Context: issue #105 builds the Modbus TCP driver on `libscada-driver`. Driver interface annex A lists the frame checks of `frame_state` and `decode`; it does not say where the code lives, how many bits of the channel's transaction counter go on the wire, what a well-formed frame with another transaction id is before it is whole, or whether the padding bits after the last coil of an answer are checked. The reference allows libmodbus (LGPL) only after the licensing decision; it also says the protocol is simple enough to write in-house.
@@ -9223,6 +9237,46 @@ Consequences:
 - The recurrence at 8929eedd (2 busy items in 10,000,000 reads) passes; 22 or more busy items in a run fail it where the bound applies.
 - Tests: `scada-test-support-unit-test`, `BusyRate.*`. The bound is 21 for 10,000,000 reads and 35 for 20,000,000, test 26's figure. The recurrence counts 2 and does not fail. Every busy item counts. Any other item code, and a call code that disagrees with its items, fail. A run passes at the bound and fails one above it, and fails only where the build gates. A mean of 8.3056, whose P(X <= 18) is 0.999 - 9e-9, gives 19, so a comparison loosened by 1e-4 is caught. The ledger counts the recurrence and names it without failing, judges every call item by item (an OK call with a busy or other item fails), names a failed call with its items, and names at most 20 of each.
 
+## D-319: The tag library reads a directory with getdents64 into a buffer on the stack (#485)
+
+Date: 2026-12-21
+Phase / issue: 2, part of #485 (the deployed-environment gates' sensitivity to heap layout); lands before #485's fix (b), `LargeAllocator` mapping from 64 KiB (D-240 amended)
+Status: accepted (the lead's ruling on #485, 2026-12-21). The tag library's attach path calls it, but the shared-memory layout and its permissions are unchanged.
+
+Context: with fix (b), `GenerationChangeMemory`'s check that VmPeak after the change is at most VmPeak after the start failed on the worst tree and the strings tree, for scada-drv-test (+116 KiB) and scada-drv-modbus (+112 KiB). The figures come from `strace -f -k` of the counted driver (mmap, munmap, mremap and brk, with stacks), with virtual size rebuilt per call:
+- Both peaks are the same call, a 5 MiB mapping in the `ChannelEngine` constructor, with the same mappings live. The change's is higher by exactly the brk heap: 132 KiB at the start, 244–248 KiB at the change.
+- The heap grows at the change in `list_directory`, called from `remove_stale_temporaries` in the region attach. `fdopendir` mallocs its stream buffer (32 KiB). With no room on the heap, the C library extends the heap by the request and its default top pad of 128 KiB: +144 to +148 KiB. `closedir`'s free gives 32 KiB back.
+- On `main` the check held only because the worker log queue's slots (about 80 KiB, a `LargeVector` under the old 128 KiB threshold) went on the heap during the start, growing it to 340 KiB, and the stream buffer later fitted in that room. Under (b) the queue is a mapping of its own.
+
+Decision:
+- `list_directory` (`libs/scada-tag/src/region_file.cpp`) reads the directory with the C library's `getdents64()` into `LIST_BUFFER_BYTES` (8 KiB) on the caller's stack, instead of `fdopendir` and `readdir`. Nothing of the read goes to the heap; the names it returns still do, as before.
+- The same behaviour as the stream:
+  - the same names, without "." and "..";
+  - at most `MAX_DIRECTORY_ENTRIES`, sorted by their bytes;
+  - `complete` false when one more entry was there;
+  - IO_ERROR "cannot open a directory" or "cannot read a directory", with the error's text in `detail`;
+  - a directory removed while open reads as ended (`getdents64` gives ENOENT, which the C library's `readdir` turned into the end, as POSIX requires);
+  - past the limit, a read error only ends the look for one more entry;
+  - the entry's type is not used, as before.
+- Each record is checked against the bytes read before use (`detail::dirent_record_at`): its length is at least a header and a NUL and runs no further than the bytes read, and the name's NUL lies inside it. A record that fails is IO_ERROR "cannot read a directory". The records are the kernel's, not outside input, so section 10's fuzz target does not apply; the check guards against a misread, not an attacker. Fields are read with copies and `std::bit_cast`, not casts (section 12).
+- The 8 KiB of stack: `list_directory` is reached from the tag library's attach (the driver's main thread, `scada_tag_attach_opts` in `driver.cpp`), from scada-tagd's generation host and retain keeper, and from the retain files. It is not reached from a `SCADA_RT` function or from the drivers' worker and scan threads, whose stack is 256 KiB in release builds.
+- The glibc wrapper `getdents64()` (glibc 2.30 and later), not `syscall(SYS_getdents64)`. The coding standard and the banned-function check have no rule on it.
+
+Reason: the read is the one heap allocation the region attach makes at a generation change that the start's attach does not need room for. On the stack it can no longer move the heap's high-water mark, so the gate's ordering rests on no other block padding the heap first. Making the check looser was ruled out (#485: no limit changes before an explanation).
+
+Consequences:
+- Gates on `main` with this change alone (x86-64, perf preset, figures in the PR): every gate passes, each check unchanged.
+  - VmPeak, start and change equal: worst tree 736,448 KiB (main 736,472) for drv-test and 727,328 (727,352) for Modbus; strings tree 729,288 (729,312) and 720,292 (720,316).
+  - Converting tree +4 KiB; string-channels tree +84 and +80 KiB, measured and not traced (its check holds with start and change equal); VmHWM within ±0.1 %.
+  - These are the new baselines. No allowance changes.
+- With fix (b) on top, the 7 failing gates pass, with start and change VmPeak equal and 112–116 KiB below `main` (#485).
+- Tests: `ListDirectory.*` and `DirentRecords.*` in `scada-tag-unit-test`:
+  - the names sorted without the dot entries; an empty directory;
+  - a directory of 300 names of 200 characters (several reads of 8 KiB);
+  - the limit inside the first read and in a later one; exactly the limit; the dot entries not counted against it;
+  - a directory removed before the read; a descriptor that is not a directory;
+  - records that are well formed, shorter than their header, running past the bytes read, or with no NUL in their room.
+
 ## D-320: A load that keeps failing is logged every 10 min, and a store present but unusable at the start is a refusal (#432, #442, DI 0.32)
 
 Date: 2026-12-21
@@ -9278,3 +9332,27 @@ Consequences:
   - a worker built with its own copy of the period, not the thread's: the three `ScanThreadRetime` tests fail;
   - `ScanThread::stall_limit_ns()` taken from the period asked for, not the limit's period: the straddle test at the thread fails, with one more.
 - 107-d1a keeps the scan running at a reload of an identical `io` file (D-324). 107-d1c asks for a re-time at a reload whose `io` file differs from the running one only in `process_settings.scan_period`, and logs `io-scan-retimed`. Until then, every other reload of `scada-io` still goes through the detach, and nothing outside tests asks for a re-time.
+
+## D-325: The late-answer test counts at least one time-out, not exactly one (#492)
+
+Date: 2026-12-21
+Phase / issue: 2, #492; amends the r-3d consequences of D-288 ("one time-out")
+Status: accepted (the product owner's ruling on #492, option A, 2026-12-21: https://github.com/Malekkz/MBox/issues/492#issuecomment-7929422547). No review by a person: tests only. No contract change, no product change.
+
+Context: `ModbusRtuLateAnswer.ALateAnswerAfterATimeOutIsDiscarded` failed once in a local asan-ubsan run at `-j4`: `sys.dev.d1.timeouts` was 2 where the test expected exactly 1, and the run took 37 s. On main 7211de3 it passed 800 of 800 runs: 200 in asan-ubsan beside 4 busy loops and builds, 200 in asan-ubsan beside the other Modbus suites at `-j3`, 200 in release and 200 in tsan. Stopping the simulator with SIGSTOP for 600 ms about 4 s into a run gives the issue's signature: 2 time-outs, 36.0 s. The 37 s is a normal run of about 6 s plus the 30 s wait of the failing check, not a sign of heavy load. The driver counts a time-out only when no byte has arrived at the deadline: `receive_loop` reads once after every wait, so a stalled driver never makes one. The simulator logs a request when it reads it, so a stall before that read leaves no trace in its timestamps.
+
+Options:
+- A: count at least 1, and print the simulator's log when that check fails.
+- B: keep exactly 1, and accept a rare failure under load.
+- C: A, plus a bound of 1,000 ms from the delayed request to the next request.
+
+Decision: A. The check becomes `counts("sys.dev.d1.timeouts", 1)` and prints `sim_out()` on failure. Every other check is unchanged: no value crossed, both points GOOD, `connects` 1, no `driver-stale-frame`.
+
+Reason: the exact count also asserted that no other request timed out in about 6 s of polling, at 200 ms each. That is a timing assumption, unrelated to late answers. The defect the count guards against is still caught: a late answer taken as the delayed request's own answer. A mutant that gives d1 a time-out of 1 s, so the driver takes the 350 ms answer, ends with `timeouts` 0 and fails this check. The values cannot show it, because the late answer has the request's own shape and value.
+
+Rejected:
+- A bound of at least the quiet time (501.75 ms) from the late answer to the next request. It cannot tell the two cases apart: on this line the turnaround of 500 ms follows every answer, so the mutant's next request also came 502.7 ms after the late answer. Tried, and the mutant passed it.
+- C. Its interval discriminates (1,205.8 ms for a correct driver against 853.2 ms for the mutant), but it starts at the simulator's read of the delayed request. A late read there shortens it, which brings back a failure of its own.
+- Device counters as a timer: they are written once a second (`SystemTags::PERIOD_NS`), and the driver logs no record per time-out.
+
+Consequences: a stall of the simulator over 200 ms elsewhere in the run no longer fails the test. The remaining gap: a driver that takes the late answer, in a run where load also times out another request, would pass. That needs the defect and a stall in the same run. A failure of the count now prints the line's request and answer times.

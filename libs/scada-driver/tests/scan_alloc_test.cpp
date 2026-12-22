@@ -106,7 +106,7 @@ void* __wrap_realloc(void* memory, std::size_t size) {
     count_if_armed();
     return __real_realloc(memory, size);
 }
-// A mapping counts as an allocation: LargeAllocator's blocks of 128 KiB or
+// A mapping counts as an allocation: LargeAllocator's blocks of 64 KiB or
 // more (D-240). Only the calls of this program's code are wrapped; the C
 // library's own mappings (thread stacks, its allocator) are not.
 void* __wrap_mmap(void* address, std::size_t length, int protection, int flags,

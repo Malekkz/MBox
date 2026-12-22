@@ -13,6 +13,7 @@ scada_add_test(scada-tag-unit-test KIND unit
     interrupted_test.cpp
     map_status_test.cpp
     layout_test.cpp
+    list_directory_test.cpp
     name_hash_test.cpp
     observer_test.cpp
     owner_threads_test.cpp
