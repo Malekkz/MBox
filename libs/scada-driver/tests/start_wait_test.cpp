@@ -316,6 +316,56 @@ TEST(FailingEpisode, TheDueTimeSaturates) {
     EXPECT_FALSE(episode.warning_due(LATE));
 }
 
+// scada-tagd's episode (D-327): the first WARNING at once, then a period
+// apart; the first monotonic time kept for the record's DOWN_S.
+TEST(FailingEpisode, WithNoFirstDelayTheWarningIsDueAtOnce) {
+    FailingEpisode episode(PERIOD, 0);
+    EXPECT_TRUE(episode.failed("down", "", 5, SECOND));
+    EXPECT_EQ(episode.first_ns(), 5);
+    EXPECT_EQ(episode.due_ns(), 5);
+    EXPECT_TRUE(episode.warning_due(5));
+    EXPECT_FALSE(episode.warning_due(5 + PERIOD - 1));
+    EXPECT_TRUE(episode.warning_due(5 + PERIOD));
+    EXPECT_TRUE(episode.end());
+    EXPECT_EQ(episode.first_ns(), 0);
+}
+
+// An episode that begins again within a period of the last WARNING waits
+// for the period; one that begins later warns at once (D-327).
+TEST(FailingEpisode, ANewEpisodeWarnsNoSoonerThanAPeriodAfterTheLast) {
+    FailingEpisode episode(PERIOD, 0);
+    EXPECT_TRUE(episode.failed("down", "", 0, 0));
+    EXPECT_TRUE(episode.warning_due(0));
+    EXPECT_TRUE(episode.end());
+    EXPECT_TRUE(episode.failed("down", "", 10, 0));
+    EXPECT_EQ(episode.due_ns(), PERIOD);
+    EXPECT_FALSE(episode.warning_due(PERIOD - 1));
+    EXPECT_FALSE(episode.end());  // no WARNING in it: its end is silent
+    EXPECT_TRUE(episode.failed("down", "", PERIOD + 1, 0));
+    EXPECT_EQ(episode.due_ns(), PERIOD + 1);
+    EXPECT_TRUE(episode.warning_due(PERIOD + 1));
+}
+
+// A load's episode keeps D-320's timing across episodes: a period after
+// each first failure, whatever the last WARNING was.
+TEST(FailingEpisode, ALoadEpisodeKeepsItsDelayAfterAnEarlierWarning) {
+    FailingEpisode episode(PERIOD);
+    EXPECT_TRUE(episode.failed("EIO", "a", 0, 0));
+    EXPECT_TRUE(episode.warning_due(PERIOD));
+    EXPECT_TRUE(episode.end());
+    EXPECT_TRUE(episode.failed("EIO", "a", PERIOD + 1, 0));
+    EXPECT_EQ(episode.due_ns(), 2 * PERIOD + 1);
+}
+
+TEST(FailingEpisode, TheFirstDelayIsClampedToThePeriod) {
+    FailingEpisode longer(PERIOD, 2 * PERIOD);
+    EXPECT_TRUE(longer.failed("down", "", 0, 0));
+    EXPECT_EQ(longer.due_ns(), PERIOD);
+    FailingEpisode negative(PERIOD, -1);
+    EXPECT_TRUE(negative.failed("down", "", 7, 0));
+    EXPECT_EQ(negative.due_ns(), 7);
+}
+
 std::string text_of(const std::array<char, UTC_TEXT_SIZE>& text) {
     return {text.data(), text.size()};
 }

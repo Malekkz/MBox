@@ -311,7 +311,8 @@ struct DriverSettings {
     std::int64_t scan_period_ns = DEFAULT_SCAN_PERIOD_NS;
     // For tests only, never set by a production command line: how often
     // the WARNING `driver-load-failing` of a load that keeps failing for a
-    // reason that passes is logged again (D-320; DI 11.3: 10 min). Above 0.
+    // reason that passes, and `driver-tagd-down` while scada-tagd is down,
+    // are logged again (D-320, D-327; DI 11.3: 10 min). Above 0.
     std::int64_t failing_warning_period_ns = FAILING_WARNING_PERIOD_NS;
     // For tests only, never set by a production command line: asked on the
     // main thread when the running poll of the store mode (every 5 s) is

@@ -128,8 +128,11 @@ std::int64_t saturating_add(std::int64_t base, std::int64_t delta) noexcept {
 
 }  // namespace
 
-FailingEpisode::FailingEpisode(std::int64_t period_ns) noexcept
-    : period_ns_(period_ns) {}
+FailingEpisode::FailingEpisode(std::int64_t period_ns,
+                               std::int64_t first_delay_ns) noexcept
+    : period_ns_(period_ns),
+      first_delay_ns_(std::clamp<std::int64_t>(
+          first_delay_ns, 0, std::max<std::int64_t>(period_ns, 0))) {}
 
 bool FailingEpisode::failed(std::string_view reason, std::string_view config_id,
                             std::int64_t now_ns,
@@ -137,7 +140,13 @@ bool FailingEpisode::failed(std::string_view reason, std::string_view config_id,
     const bool begins = count_ == 0;
     if (begins) {
         first_wall_ns_ = wall_ns;
-        due_ns_ = saturating_add(now_ns, period_ns_);
+        first_ns_ = now_ns;
+        due_ns_ = saturating_add(now_ns, first_delay_ns_);
+        if (last_warning_ns_.has_value()) {
+            // At most one WARNING a period across episodes (D-327).
+            due_ns_ = std::max(due_ns_,
+                               saturating_add(*last_warning_ns_, period_ns_));
+        }
         warned_ = false;
     }
     if (count_ < std::numeric_limits<std::uint64_t>::max()) {
@@ -164,6 +173,7 @@ bool FailingEpisode::warning_due(std::int64_t now_ns) noexcept {
     }
     // From now, not from the time missed: no burst after a long wait.
     due_ns_ = saturating_add(now_ns, period_ns_);
+    last_warning_ns_ = now_ns;
     warned_ = true;
     return true;
 }
@@ -173,6 +183,7 @@ bool FailingEpisode::end() noexcept {
     count_ = 0;
     warned_ = false;
     first_wall_ns_ = 0;
+    first_ns_ = 0;
     due_ns_ = 0;
     return warned;
 }

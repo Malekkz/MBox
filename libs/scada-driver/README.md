@@ -61,6 +61,13 @@ the version store (D-207, amending D-142):
   that passes waits for its retry, and `running` again as soon as it
   applies (D-292, D-320). While a load keeps failing for a reason that
   passes, the text starts with `load failing since <UTC>; ` (D-320).
+- It asks the tag library whether scada-tagd is down at most once a second
+  on the main thread, and logs `driver-tagd-down` (WARNING) at once and
+  every 10 min while it is, `driver-tagd-back` (NOTICE) when it is back;
+  the status text starts with `scada-tagd down since <UTC>; ` meanwhile.
+  A load at the start or after a reattach that ends while scada-tagd is
+  down is held and applied once it is back, or replaced by a newer active
+  version; a live reload is applied (D-327).
 - It waits for the tag database (no base directory, no `current`, a
   generation not running, RETIRING) with a back-off of 1 to 10 s, and idles,
   trying again every 5 s, while the active version has no file of the

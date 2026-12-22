@@ -337,7 +337,7 @@ scada_add_test(scada-driver-process-integration-test KIND integration
     RefusedJournal UnitRestarts Commands KilledWithRequests TagWriterTest
     StoreStart GenerationChange LiveReload LiveReloadCommands
     AutoAcrossAReload ReferenceReload KeptConnection IdleWorker
-    ReloadedStrings)
+    ReloadedStrings TagdDown)
 add_dependencies(scada-driver-process-integration-test
   scada-tagd scada-drv-test scada-driver-test-sim)
 # A driver that cannot map a region of another process (D-271), and one whose

@@ -701,6 +701,12 @@ private:
     void load_settled(std::string_view outcome) noexcept;
     // The episode's WARNING when it is due at `now`.
     void warn_if_failing(std::int64_t now) noexcept;
+    // D-327 (#502): asks the tag library whether scada-tagd is down, at
+    // most once in TAGD_LOOK_PERIOD_NS, on the main thread only (never on
+    // a worker's or the scan's path). While it is, `driver-tagd-down` is
+    // logged at once and then every period; when it is back,
+    // `driver-tagd-back`, if a WARNING was logged. Sets `tagd_looked_`.
+    void watch_tagd(std::int64_t now) noexcept;
     // `systemctl status` says "running" again once no reload is under way
     // and none is to be retried (the systems review of PR 429; D-320).
     void show_running_when_settled() noexcept;
@@ -721,8 +727,11 @@ private:
     [[nodiscard]] detail::LoadResult damaged_result() const;
     void log_damaged() noexcept;
     // B2: the generation attached to is still current and running, and the
-    // load is of its `config_hash`.
-    [[nodiscard]] bool still_current(const detail::LoadResult& result) noexcept;
+    // load is of its `config_hash` (CURRENT); or so, but scada-tagd is down
+    // (TAGD_DOWN: held, D-327); or not (NOT_CURRENT).
+    enum class Currency : std::uint8_t { CURRENT = 1, TAGD_DOWN, NOT_CURRENT };
+    [[nodiscard]] Currency still_current(
+        const detail::LoadResult& result) noexcept;
     // A load that ended without a configuration: `config_state` 2 with its
     // `config_id`, the refused records (Q3); for one that passes
     // (UNREADABLE), state 0 and `driver-load-retrying` instead (D-292).
@@ -1222,6 +1231,15 @@ private:
     // configuration, not the one failing.
     detail::FailingEpisode failing_{settings_.failing_warning_period_ns};
     bool failing_until_moved_ = false;
+    // scada-tagd seen down (D-327): its WARNING at once, then every period,
+    // and at most once a period across episodes.
+    detail::FailingEpisode tagd_down_{settings_.failing_warning_period_ns, 0};
+    std::int64_t next_tagd_look_ = 0;
+    // A look at scada-tagd happened since a held load was judged last.
+    bool tagd_looked_ = false;
+    // A load of the start or after an attach, current but for scada-tagd
+    // being down: held until it is back (D-327).
+    std::optional<detail::LoadResult> held_load_;
     bool recover_after_attach_ = false;
     bool retry_after_attach_ = false;
     // The start that failed after the detach failed in a way that passes
@@ -2393,6 +2411,7 @@ void Driver::Impl::feed_watchdog() noexcept {
 Driver::Impl::Beat Driver::Impl::beat() noexcept {
     const int code = scada_tag_heartbeat(ctx_);
     feed_watchdog();
+    watch_tagd(scada::monotonic_ns());
     if (code == SCADA_OK) {
         return Beat::OK;
     }
@@ -3043,17 +3062,27 @@ void Driver::Impl::notify_status() noexcept {
     // Best effort: the text is for a person. Without the memory for the
     // prefix, the text alone.
     std::string text;
-    if (failing_.active()) {
-        try {
+    try {
+        // scada-tagd's first (D-327), then the load's (D-320).
+        const auto prefix = [&text](std::string_view what,
+                                    const detail::FailingEpisode& episode) {
+            if (!episode.active()) {
+                return;
+            }
             const std::array<char, detail::UTC_TEXT_SIZE> since =
-                detail::utc_text(failing_.first_wall_ns());
-            text = "load failing since ";
+                detail::utc_text(episode.first_wall_ns());
+            text.append(what);
+            text.append(" since ");
             text.append(since.data(), since.size());
             text.append("; ");
+        };
+        prefix("scada-tagd down", tagd_down_);
+        prefix("load failing", failing_);
+        if (!text.empty()) {
             text.append(waiting_for_);
-        } catch (const std::bad_alloc&) {
-            text.clear();  // the text alone
         }
+    } catch (const std::bad_alloc&) {
+        text.clear();  // the text alone
     }
     (void)notifier_->set_status_text(text.empty() ? waiting_for_ : text);
 }
@@ -3108,6 +3137,55 @@ void Driver::Impl::warn_if_failing(std::int64_t now) noexcept {
             {{"MESSAGE_ID", "driver-load-failing"},
              {"CONFIG_ID", failing_.config_id()},
              {"REASON", failing_.reason()}});
+    }
+}
+
+void Driver::Impl::watch_tagd(std::int64_t now) noexcept {
+    if (ctx_ == nullptr || now < next_tagd_look_) {
+        return;
+    }
+    next_tagd_look_ = add(now, detail::TAGD_LOOK_PERIOD_NS);
+    tagd_looked_ = true;
+    scada_status status{};
+    // RETIRING and OK both say scada-tagd is up; beat() sees a retirement.
+    const bool down = scada_tag_status(ctx_, &status) == SCADA_E_TAGD_DOWN;
+    if (down) {
+        if (tagd_down_.failed("", "", now, scada::realtime_ns())) {
+            notify_status();
+        }
+        if (tagd_down_.warning_due(now)) {
+            try {
+                log(LogLevel::WARNING, "scada-tagd is down",
+                    {{"MESSAGE_ID", "driver-tagd-down"},
+                     {"FIRST_TIME_US",
+                      std::to_string(tagd_down_.first_wall_ns() / NS_PER_US)},
+                     {"DOWN_S", std::to_string((now - tagd_down_.first_ns()) /
+                                               NS_PER_S)}});
+            } catch (const std::bad_alloc&) {
+                log(LogLevel::WARNING, "scada-tagd is down",
+                    {{"MESSAGE_ID", "driver-tagd-down"}});
+            }
+        }
+        return;
+    }
+    if (!tagd_down_.active()) {
+        return;
+    }
+    const std::int64_t first_us = tagd_down_.first_wall_ns() / NS_PER_US;
+    const std::int64_t down_s = (now - tagd_down_.first_ns()) / NS_PER_S;
+    const bool warned = tagd_down_.end();
+    notify_status();
+    if (!warned) {
+        return;
+    }
+    try {
+        log(LogLevel::NOTICE, "scada-tagd is back",
+            {{"MESSAGE_ID", "driver-tagd-back"},
+             {"FIRST_TIME_US", std::to_string(first_us)},
+             {"DOWN_S", std::to_string(down_s)}});
+    } catch (const std::bad_alloc&) {
+        log(LogLevel::NOTICE, "scada-tagd is back",
+            {{"MESSAGE_ID", "driver-tagd-back"}});
     }
 }
 
@@ -3332,19 +3410,29 @@ void Driver::Impl::log_damaged() noexcept {
     }
 }
 
-bool Driver::Impl::still_current(const detail::LoadResult& result) noexcept {
+Driver::Impl::Currency Driver::Impl::still_current(
+    const detail::LoadResult& result) noexcept {
     // B2: the generation is still the current one and running, and what
     // was loaded is of its header's hash; otherwise the result is dropped.
+    // With scada-tagd down the status is still filled in: a result that is
+    // otherwise current is held until scada-tagd is back (D-327), never
+    // applied while it is down and never taken for a generation left.
     scada_status status{};
-    if (scada_tag_status(ctx_, &status) != SCADA_OK ||
+    const int code = scada_tag_status(ctx_, &status);
+    if ((code != SCADA_OK && code != SCADA_E_TAGD_DOWN) ||
         status.generation_state != SCADA_GENERATION_RUNNING) {
-        return false;
+        return Currency::NOT_CURRENT;
     }
     const Result<std::string> hash = generation_hash(ctx_);
-    return hash.ok() && result.loaded.config_hash == hash.value() &&
-           (result.loaded.config == nullptr ||
-            (result.loaded.config->config_hash == hash.value() &&
-             result.loaded.config->config_id == result.loaded.config_id));
+    const bool same =
+        hash.ok() && result.loaded.config_hash == hash.value() &&
+        (result.loaded.config == nullptr ||
+         (result.loaded.config->config_hash == hash.value() &&
+          result.loaded.config->config_id == result.loaded.config_id));
+    if (!same) {
+        return Currency::NOT_CURRENT;
+    }
+    return code == SCADA_E_TAGD_DOWN ? Currency::TAGD_DOWN : Currency::CURRENT;
 }
 
 void Driver::Impl::log_record(const StartRecord& record) noexcept {
@@ -4823,8 +4911,9 @@ std::optional<RunEnd> Driver::Impl::reconnect(std::int64_t now,
         return start_failed(RunEnd::STALLED, failure);
     }
     // A load still running is of the generation left: dropped when it
-    // ends (item 3 of the review of PR 254).
+    // ends (item 3 of the review of PR 254). One held is dropped now.
     stale_load_ = loader_.busy();
+    held_load_.reset();
     store_phase_ = StorePhase::CONNECTING;
     next_try_ = now;
     return std::nullopt;
@@ -5042,7 +5131,26 @@ std::optional<RunEnd> Driver::Impl::loading_step(std::int64_t now,
                                                  Status& failure) noexcept {
     std::optional<detail::LoadResult> result = loader_.take();
     if (!result.has_value()) {
-        return std::nullopt;
+        // A result held while scada-tagd was down is judged again after
+        // each look at scada-tagd (D-327).
+        if (!held_load_.has_value() || !std::exchange(tagd_looked_, false)) {
+            return std::nullopt;
+        }
+        result = std::move(held_load_);
+        held_load_.reset();
+        if (active_number() != active_at_load_) {
+            // A newer version was committed meanwhile: it replaces the one
+            // held, which is never applied over it (D-327).
+            log(LogLevel::NOTICE, "load dropped: the active version moved",
+                {{"MESSAGE_ID", "driver-load-dropped"},
+                 {"CONFIG_ID", result->loaded.config_id},
+                 {"REASON", "the active version moved while it was held"}});
+            failure = begin_load();
+            if (!failure.ok()) {
+                return start_failed(RunEnd::FAILED, failure);
+            }
+            return std::nullopt;
+        }
     }
     if (stale_load_) {
         drop_load("of a generation detached from");
@@ -5052,10 +5160,20 @@ std::optional<RunEnd> Driver::Impl::loading_step(std::int64_t now,
         }
         return std::nullopt;
     }
-    if (!still_current(*result)) {
-        // B2: dropped; loaded again after a new attach.
-        drop_load("not of the generation attached to");
-        return reconnect(now, failure);
+    switch (still_current(*result)) {
+        case Currency::CURRENT:
+            break;
+        case Currency::TAGD_DOWN:
+            // Held, not dropped: a new attach cannot bring scada-tagd back
+            // (D-327). Its WARNING says why; the status text too.
+            held_load_ = std::move(result);
+            tagd_looked_ = false;
+            (void)status_text("loaded; waiting for scada-tagd to apply it");
+            return std::nullopt;
+        case Currency::NOT_CURRENT:
+            // B2: dropped; loaded again after a new attach.
+            drop_load("not of the generation attached to");
+            return reconnect(now, failure);
     }
     if (result->loaded.outcome != LoadOutcome::LOADED && recovery_armed()) {
         // The new configuration failed after the detach: back to the
