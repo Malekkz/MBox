@@ -195,6 +195,8 @@ the text:
 | `process not attached` | `0f57ce3d6dbc4891abd0e55e240f04f9` |
 | `the tag set of the active version is refused; the generation is kept` | `0f17a441e3574a45914be43960941ea8` |
 | `the generation change failed; the generation is kept` | `42bd877293a343c29d82226082247f73` |
+| `the wait for a usable version keeps failing` (WARNING; REASON, COUNT, FIRST_TIME_US; D-321) | `99d2384f23364e82ae6d33159def3a0e` |
+| `the wait for a usable version no longer fails` (NOTICE; OUTCOME, COUNT, FIRST_TIME_US; D-321) | `7df8c54b3af3485d9c8cbcea748ebb35` |
 | `audit records left unconsumed in a removed generation`, `records left unconsumed in a removed generation` | `42c8e35948cb467eb6d894d3bb0476a8` |
 | `heartbeat late` | `31aad0d613b645d39a83e7978c4531ec` |
 | `heartbeat late before this check` | `c4de2438d3574ca38f45771de9254e3a` |

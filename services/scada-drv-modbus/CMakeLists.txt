@@ -9,7 +9,7 @@ scada_install_service(scada-drv-modbus
   WATCHDOG_SEC 10
   ARGUMENTS --store /var/lib/scada/conf)
 
-foreach(dropin IN ITEMS restart stop memory)
+foreach(dropin IN ITEMS stop memory)
   install(FILES
     "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-drv-modbus.service.d/${dropin}.conf"
     DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}/scada-drv-modbus.service.d")

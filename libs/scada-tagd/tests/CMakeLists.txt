@@ -1,6 +1,6 @@
 scada_add_test(scada-tagd-unit-test KIND unit
-  SOURCES active_follower_test.cpp active_watch_test.cpp late_log_test.cpp
-    report_log_test.cpp
+  SOURCES active_follower_test.cpp active_watch_test.cpp failing_wait_test.cpp
+    late_log_test.cpp report_log_test.cpp
     suspend_test.cpp tagd_test.cpp wait_test.cpp
   DEPENDS scada::tagd scada::test-support)
 # The headers in src/ are private to the library.
@@ -32,3 +32,10 @@ target_link_libraries(scada-tagd-test-clock-wait PRIVATE scada::tagd scada::tag)
 target_include_directories(scada-tagd-test-clock-wait
   PRIVATE "${PROJECT_SOURCE_DIR}/libs/scada-tag/src")
 scada_target_defaults(scada-tagd-test-clock-wait)
+
+# scada-tagd with a short period for the WARNING of a start's wait that
+# keeps failing, for its integration tests (decision D-321). Test code; not
+# installed.
+add_executable(scada-tagd-test-failing-wait failing_wait/failing_wait_main.cpp)
+target_link_libraries(scada-tagd-test-failing-wait PRIVATE scada::tagd)
+scada_target_defaults(scada-tagd-test-failing-wait)

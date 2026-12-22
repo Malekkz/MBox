@@ -307,14 +307,15 @@ inline bool attached(std::string_view out) {
 
 // Starts scada-tagd on the version store `store_dir`, writing its refusal
 // record to `run_dir` (decision D-227), as `start_tagd_from` does, with
-// the command in SCADA_TAGD_COMMAND. It does not wait for readiness: with
-// no `active`, scada-tagd reports none.
+// the command in the environment variable `command_variable`. It does not
+// wait for readiness, which a test checks with its status (D-321).
 [[nodiscard]] inline std::optional<RunningTagd> start_tagd_on_store(
     const std::string& store_dir, const std::string& run_dir,
     const std::string& base_dir,
     std::chrono::milliseconds watchdog = QUIET_WATCHDOG,
-    const std::vector<std::string>& extra = {}) {
-    return start_tagd_from(command_from("SCADA_TAGD_COMMAND", {}),
+    const std::vector<std::string>& extra = {},
+    const char* command_variable = "SCADA_TAGD_COMMAND") {
+    return start_tagd_from(command_from(command_variable, {}),
                            {"--store", store_dir, "--run-dir", run_dir},
                            base_dir, watchdog, extra);
 }

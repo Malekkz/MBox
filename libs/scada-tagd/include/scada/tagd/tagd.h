@@ -41,6 +41,11 @@ struct RunHooks {
     // the start waits for it (HostOptions::clock_wait_pause); true ends the
     // start as a stop would. Null: the wait on SIGTERM and SIGINT.
     bool (*clock_wait_pause)(std::int64_t timeout_ns) = nullptr;
+    // Tests only: the period of the WARNING while the start's wait for a
+    // usable version keeps failing (D-321). 0: 10 min. Never set by
+    // scada-tagd's own `main`; only the test program
+    // scada-tagd-test-failing-wait sets it.
+    std::int64_t failing_warning_period_ns = 0;
 };
 
 // Runs the `scada-tagd` command. `args` are the command-line arguments

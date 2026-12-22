@@ -14,10 +14,20 @@ Description=@SCADA_SERVICE_DESCRIPTION@
 # its last flush of retained values follows their last writes (tag database
 # contract 12). Ordered only, never Requires=, Requisite=, BindsTo=, PartOf=
 # or Wants= on scada-tagd (D-227): its readiness does not mean a generation
-# exists, it restarts while there is none, and a hard dependency would stop
-# or restart every service with it. Services outlive its restarts on their
-# own. The install layout test checks both.
+# exists (it is ready while it waits for one, D-321), and a hard dependency
+# would stop or restart every service with it. Services outlive its
+# restarts on their own. The install layout test checks both.
 After=@SCADA_SERVICE_AFTER@
+# One restart limit for every service, scada-tagd included (reference 14.4,
+# D-321): a service that crashes, stalls or misses the watchdog is started
+# again after 5 s, and one that fails to start five times in 10 min stays
+# failed (Result=start-limit-hit) while the rest runs, until
+# `systemctl reset-failed` (docs/install.md). scada-tagd reports readiness
+# while it waits for a usable version, so a wait never counts against it.
+# The install layout test checks the three keys and that no drop-in sets
+# them.
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 # The service reports readiness itself and must feed the watchdog, so systemd
@@ -27,7 +37,7 @@ NotifyAccess=main
 ExecStart=@SCADA_SERVICE_COMMAND@
 WatchdogSec=@SCADA_SERVICE_WATCHDOG_SEC@
 Restart=on-failure
-RestartSec=1
+RestartSec=5s
 
 # No swap (D-297): under memory pressure the kernel ends a service, and
 # systemd restarts it, rather than pages it out and lets its cycle stretch.
