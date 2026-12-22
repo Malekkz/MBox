@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -462,6 +463,171 @@ TEST(ScanThreadCounts, ARefusedTagWriteReachesTheMainThreadsCount) {
         std::this_thread::yield();
     }
     EXPECT_TRUE(thread.join_if_returned());
+}
+
+// A re-time of the scan thread (D-323): one asked for before the scan
+// runs is its first period; one asked for while it runs is taken at a
+// cycle boundary; the stall limit follows. ScanRunner::retime refuses a
+// period of 0 or less.
+constexpr std::int64_t MILLI_NS = 1'000'000;
+
+// Waits until `done` holds, the thread has returned, or WAIT passes;
+// whether `done` held.
+template <typename Done>
+[[nodiscard]] bool scan_waits_for(const detail::ScanThread& thread, Done done) {
+    const auto deadline = std::chrono::steady_clock::now() + WAIT;
+    while (!done() && !thread.returned() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    return done();
+}
+
+// Gives `thread` its one channel and a handle, so that it runs.
+void begin_one_channel(detail::ScanThread& thread, const CompiledConfig& config,
+                       ChannelOpener& opener) {
+    thread.assign(config.channels, opener, 0, nullptr);
+    std::vector<detail::ScanBegin> begins(1);
+    detail::PointHandles& points = begins.front().points;
+    points.first = {0};
+    points.handles.push_back(1);
+    points.bit_first.push_back(0);
+    points.panel_first = {0};
+    thread.begin(std::move(begins));
+}
+
+// Stops `thread` and joins it once it has returned.
+void stop_and_join(detail::ScanThread& thread) {
+    thread.request_stop();
+    (void)scan_waits_for(thread, [&] { return thread.returned(); });
+    EXPECT_TRUE(thread.join_if_returned());
+}
+
+// One input channel of the test HAL and a scan thread over it, scanning at
+// `period_ns` once begun.
+class RetimeRig {
+public:
+    explicit RetimeRig(std::int64_t period_ns)
+        : compiled_(compile_with(
+              hal_, test::one_device("          - { name: button, "
+                                     "address: { line: 3, direction: "
+                                     "input } }\n"))),
+          opener_(hal_, compiled_.config.channels, clock_),
+          thread_(nullptr, std::nullopt, clock_, &scada_tag_write, hal_,
+                  period_ns) {}
+    // Starts the thread and gives it its channel: it builds and runs.
+    [[nodiscard]] bool run() {
+        if (!compiled_.status.ok() || !thread_.start().ok()) {
+            return false;
+        }
+        begin_one_channel(thread_, compiled_.config, opener_);
+        return true;
+    }
+    [[nodiscard]] bool limit_is(std::int64_t period_ns) const {
+        return thread_.stall_limit_ns() ==
+               detail::scan_stall_limit_ns(period_ns);
+    }
+    [[nodiscard]] detail::ScanThread& thread() { return thread_; }
+
+private:
+    TestLines lines_;
+    TestHal hal_{lines_};
+    HalCompiled compiled_;
+    StepClock clock_;
+    ChannelOpener opener_;
+    detail::ScanThread thread_;
+};
+
+TEST(ScanThreadRetime, TheStallLimitFollowsTheScanPeriod) {
+    RetimeRig rig(MILLI_NS);
+    EXPECT_TRUE(rig.limit_is(MILLI_NS));
+    EXPECT_EQ(detail::ScanRunner::retime(rig.thread(), 0).code(),
+              StatusCode::INVALID_ARGUMENT);
+    // Asked for before the scan runs: taken at its first cycle boundary.
+    ASSERT_TRUE(detail::ScanRunner::retime(rig.thread(), 5 * MILLI_NS).ok());
+    EXPECT_TRUE(rig.limit_is(MILLI_NS));
+    ASSERT_TRUE(rig.run());
+    EXPECT_TRUE(scan_waits_for(rig.thread(),
+                               [&] { return rig.limit_is(5 * MILLI_NS); }));
+    ASSERT_TRUE(detail::ScanRunner::retime(rig.thread(), MILLI_NS).ok());
+    EXPECT_TRUE(
+        scan_waits_for(rig.thread(), [&] { return rig.limit_is(MILLI_NS); }));
+    EXPECT_FALSE(rig.thread().returned()) << rig.thread().failure().message();
+    stop_and_join(rig.thread());
+}
+
+// The scan thread held once its worker is built, before the worker is
+// published: what the hold sees and when it is released.
+class BuiltHold {
+public:
+    static void hold(void* context) {
+        auto& self = *static_cast<BuiltHold*>(context);
+        std::unique_lock lock(self.mutex_);
+        self.held_ = true;
+        self.changed_.notify_all();
+        (void)self.changed_.wait_for(lock, WAIT,
+                                     [&] { return self.released_; });
+    }
+    [[nodiscard]] bool wait_held() {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, WAIT, [&] { return held_; });
+    }
+    void release() {
+        const std::lock_guard lock(mutex_);
+        released_ = true;
+        changed_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool held_ = false;
+    bool released_ = false;
+};
+
+// A period asked for while the worker is built and not yet published (the
+// C++ review of PR 495): the thread's ScanPeriod is the worker's one
+// source, so that period is the one the scan takes, never lost to one read
+// before it.
+TEST(ScanThreadRetime, APeriodAskedForWhileTheWorkerIsBuiltIsTaken) {
+    RetimeRig rig(MILLI_NS);
+    BuiltHold hold;
+    rig.thread().set_built_hold(&BuiltHold::hold, &hold);
+    ASSERT_TRUE(rig.run());
+    ASSERT_TRUE(hold.wait_held());
+    ASSERT_TRUE(detail::ScanRunner::retime(rig.thread(), 7 * MILLI_NS).ok());
+    hold.release();
+    EXPECT_TRUE(scan_waits_for(rig.thread(),
+                               [&] { return rig.limit_is(7 * MILLI_NS); }));
+    const std::uint64_t taken = rig.thread().progress();
+    EXPECT_TRUE(scan_waits_for(
+        rig.thread(), [&] { return rig.thread().progress() >= taken + 3; }));
+    EXPECT_TRUE(rig.limit_is(7 * MILLI_NS));
+    stop_and_join(rig.thread());
+}
+
+// 100 ms to 10 ms at the thread (the C++ review of PR 495): until the scan
+// has run a full cycle at 10 ms, the limit is 3 × 100 ms + 1 s, never the
+// period merely asked for. The re-time is asked for just after a boundary,
+// so two more cannot pass before the limit is read unless the test thread
+// is held up for over 110 ms; that case alone may read the new limit.
+TEST(ScanThreadRetime, TheStraddlingCycleKeepsTheLongerLimitAtTheThread) {
+    constexpr std::int64_t SLOW_NS = 100 * MILLI_NS;
+    constexpr std::int64_t FAST_NS = 10 * MILLI_NS;
+    RetimeRig rig(SLOW_NS);
+    ASSERT_TRUE(rig.run());
+    const std::uint64_t begun = rig.thread().progress();
+    ASSERT_TRUE(scan_waits_for(
+        rig.thread(), [&] { return rig.thread().progress() > begun + 1; }));
+    const std::uint64_t before = rig.thread().progress();
+    ASSERT_TRUE(detail::ScanRunner::retime(rig.thread(), FAST_NS).ok());
+    const bool slow_limit = rig.limit_is(SLOW_NS);
+    const std::uint64_t after = rig.thread().progress();
+    EXPECT_TRUE(slow_limit || after >= before + 2)
+        << "progress " << before << " to " << after;
+    EXPECT_TRUE(
+        scan_waits_for(rig.thread(), [&] { return rig.limit_is(FAST_NS); }));
+    stop_and_join(rig.thread());
 }
 
 // --- at_start (13.4; conformance test 38's framework rows) ----------------

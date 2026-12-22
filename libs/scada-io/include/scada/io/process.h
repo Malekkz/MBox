@@ -6,12 +6,15 @@
 // framework's Driver. The executable's `main` only hands it the command
 // line; the logic is here, so that it is unit-tested.
 
+#include "scada/driver/driver.h"
+
 #include <cstdint>
 #include <optional>
 #include <ostream>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace scada::io {
 
@@ -50,6 +53,10 @@ struct TestHooks {
     // conformance test 3's 10,000 cycles take seconds (D-305); never a
     // command-line option and never installed.
     std::int64_t scan_period_ns = 0;
+    // Re-times of the scan, each asked for once its progress is reached
+    // (DriverSettings::scan_retimes, D-323); empty: none. Set only by
+    // `scada-io-counted`, so that conformance test 3 counts across them.
+    std::vector<driver::ScanRetime> scan_retimes;
 };
 
 // The process `io`: the options, the logger, the memory lock (D-312), then
