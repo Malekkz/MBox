@@ -2231,5 +2231,169 @@ TEST(ExpandedWriter, StopsAtItsSizeLimit) {
               StatusCode::OUT_OF_RANGE);
 }
 
+// --- The identity of a live reload (D-324) ---------------------------------
+
+// The text of `io`'s expanded file of `files`.
+std::string io_text_of(const Files& files) {
+    const Expanded expanded = expanded_of(files);
+    for (const auto& file : expanded.files) {
+        if (file.process == "io") {
+            return file.text;
+        }
+    }
+    ADD_FAILURE() << "no file of io";
+    return {};
+}
+
+// The text of `io`'s expanded file of the test tree.
+std::string io_text() {
+    return io_text_of(test_tree());
+}
+
+// `text` with `"scan_period":"<period>"` as the first member of
+// `process_settings`, as 107-d1c's writer will put a member there.
+std::string with_period(std::string text, std::string_view period) {
+    constexpr std::string_view SETTINGS = R"("process_settings":{)";
+    const std::size_t settings = text.find(SETTINGS);
+    if (settings == std::string::npos) {
+        ADD_FAILURE() << "no process_settings";
+        return text;
+    }
+    text.insert(settings + SETTINGS.size(),
+                R"("scan_period":")" + std::string(period) + R"(",)");
+    return text;
+}
+
+// The offsets of the first character of a non-empty string value: the
+// first of each member of the outer object but `config_id`, and every one
+// of `process_settings` but the period's.
+std::vector<std::size_t> one_per_section(std::string_view text) {
+    json::ReaderLimits limits;
+    limits.bytes = text.size();
+    limits.string_bytes = text.size();
+    limits.key_bytes = text.size();
+    json::Reader reader(text, limits);
+    std::vector<std::size_t> out;
+    bool wanted = false;
+    bool in_settings = false;
+    bool period = false;
+    for (Result<json::Token> token = reader.next();
+         token.ok() && token.value() != json::Token::END;
+         token = reader.next()) {
+        if (token.value() == json::Token::KEY && reader.depth() == 1) {
+            wanted = reader.text() != "config_id";
+            in_settings = reader.text() == "process_settings";
+            period = false;
+        } else if (token.value() == json::Token::KEY && in_settings &&
+                   reader.depth() == 2) {
+            wanted = true;
+            period = reader.text() == "scan_period";
+        } else if (token.value() == json::Token::STRING && wanted && !period &&
+                   !reader.text().empty()) {
+            out.push_back(reader.offset() + 1);
+            wanted = false;
+        }
+    }
+    return out;
+}
+
+TEST(ExpandedIdentity, TheSameTextHasTheSameIdentity) {
+    const std::string text = io_text();
+    const std::optional<Sha256Digest> first = expanded_identity(text);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(expanded_identity(std::string(text)), first);
+}
+
+// Only the period differs: the same identity, wherever the texts sit.
+TEST(ExpandedIdentity, APeriodOnlyChangeIsIdentical) {
+    const std::string text = io_text();
+    const std::optional<Sha256Digest> ten =
+        expanded_identity(with_period(text, "10ms"));
+    ASSERT_TRUE(ten.has_value());
+    EXPECT_EQ(expanded_identity(with_period(text, "100ms")), ten);
+    EXPECT_EQ(expanded_identity(with_period(text, "25ms")), ten);
+}
+
+// Each version's file carries its own `config_id`: a new version whose
+// file is otherwise the same, its period too, is identical.
+TEST(ExpandedIdentity, AnotherConfigIdIsIdentical) {
+    const std::string plain = io_text();
+    constexpr std::string_view KEY = R"("config_id":")";
+    const std::size_t key = plain.find(KEY);
+    ASSERT_NE(key, std::string::npos);
+    std::string other = plain;
+    const std::size_t first = key + KEY.size();
+    other[first] = other[first] == 'a' ? 'b' : 'a';
+    ASSERT_NE(other, plain);
+    const std::optional<Sha256Digest> base =
+        expanded_identity(with_period(plain, "10ms"));
+    ASSERT_TRUE(base.has_value());
+    EXPECT_EQ(expanded_identity(with_period(other, "10ms")), base);
+    EXPECT_EQ(expanded_identity(with_period(other, "50ms")), base);
+}
+
+// One changed character in each section of the file, the period present
+// in both: never identical.
+TEST(ExpandedIdentity, AnyOtherChangeIsNotIdentical) {
+    const std::string text = with_period(io_text(), "10ms");
+    const std::optional<Sha256Digest> base = expanded_identity(text);
+    ASSERT_TRUE(base.has_value());
+    // How much of the text a failure shows, in bytes.
+    constexpr std::size_t HEAD_BYTES = 400;
+    constexpr std::size_t PLACE_BYTES = 40;
+    const std::vector<std::size_t> places = one_per_section(text);
+    ASSERT_GE(places.size(), 5U) << text.substr(0, HEAD_BYTES);
+    for (const std::size_t place : places) {
+        std::string changed = text;
+        changed[place] = changed[place] == 'x' ? 'y' : 'x';
+        EXPECT_NE(expanded_identity(changed), base)
+            << "at byte " << place << ": " << text.substr(place, PLACE_BYTES);
+    }
+}
+
+// A text that is not such an object has no identity: the reload then
+// takes the detach.
+TEST(ExpandedIdentity, ATextWithoutProcessSettingsHasNone) {
+    EXPECT_FALSE(expanded_identity("").has_value());
+    EXPECT_FALSE(expanded_identity("[]").has_value());
+    EXPECT_FALSE(expanded_identity(R"({"a":"b"})").has_value());
+    EXPECT_FALSE(expanded_identity(R"({"process_settings":"b"})").has_value());
+    EXPECT_FALSE(expanded_identity(R"({"process_settings":{)").has_value());
+    EXPECT_TRUE(expanded_identity(R"({"process_settings":{}})").has_value());
+}
+
+// Another process's change that leaves the tag set alone (a modbus unit
+// address) changes the tree's config_id and nothing else of io's file.
+TEST(ExpandedIdentity, AnotherProcessesChangeKeepsIoIdentical) {
+    Files changed = test_tree();
+    changed["drivers/modbus/line1.yaml"] =
+        channel("  - name: ps1.m1\n    template: meter_b\n    unit_id: 2\n");
+    const std::string before = io_text();
+    const std::string after = io_text_of(changed);
+    ASSERT_NE(before, after);
+    EXPECT_EQ(expanded_identity(before), expanded_identity(after));
+}
+
+// config_hash is the whole tag set's (TD 13.2): a point added to another
+// process changes io's identity, so that reload goes through the detach.
+TEST(ExpandedIdentity, ATagAddedElsewhereIsNotIdentical) {
+    Files changed = test_tree();
+    changed["templates/meter_b.yaml"] =
+        std::string(METER) +
+        "  - { name: extra, address: { table: holding, register: 40, "
+        "type: uint16 } }\n";
+    EXPECT_NE(expanded_identity(io_text()),
+              expanded_identity(io_text_of(changed)));
+}
+
+// Each node of the file carries its line and column (D-192): a line moved
+// in a file io shares, by a comment here, changes io's identity too.
+TEST(ExpandedIdentity, ALineMovedInASharedFileIsNotIdentical) {
+    Files changed = test_tree();
+    changed["outputs/ps1.yaml"] = "# moved\n" + std::string(OUTPUTS);
+    EXPECT_NE(expanded_identity(io_text()),
+              expanded_identity(io_text_of(changed)));
+}
+
 }  // namespace
 }  // namespace scada::conf

@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -51,6 +52,10 @@ struct ScanTestOptions {
     // Driver's own unjoined path is then run: it must leave what a thread
     // still uses, the scan runner's opener and its states included.
     bool destroy_unjoined = false;
+    // `--fault-loads PATH`: while PATH holds a count above 0, each load
+    // takes one and ends UNREADABLE, a failure that passes (D-213, D-320),
+    // as scada-drv-test's option of the same name.
+    std::string fault_loads;
     bool help = false;
 };
 

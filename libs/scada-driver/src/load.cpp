@@ -34,6 +34,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -210,12 +211,15 @@ Loaded load_opened(Loaded out, int opened, std::string_view process,
     }
     conf::ExpandedLoadError where;
     std::unique_ptr<conf::ExpandedConfig> file;
+    std::optional<Sha256Digest> identity;
     {
         // The file's text lives only inside this call (D-192): it is freed
         // before the compile, so that the text, the Document and the
         // compiled configuration are never held together (S3).
-        Result<conf::ExpandedConfig> read =
-            conf::read_expanded_file(opened, process, {}, &where);
+        Result<conf::ExpandedConfig> read = conf::read_expanded_file(
+            opened, process, {}, &where,
+            // Only local I/O reloads live by identity (D-324).
+            std::is_same_v<Binding, Hal> ? &identity : nullptr);
         if (!read.ok() && passing(read.status())) {
             return ending(std::move(out), LoadOutcome::UNREADABLE,
                           std::string(read.status().message()));
@@ -262,6 +266,7 @@ Loaded load_opened(Loaded out, int opened, std::string_view process,
     }
     compiled.config->config_id = out.config_id;
     compiled.config->config_hash = out.config_hash;
+    compiled.config->expanded_identity = identity;
     if (change_limit_ns > 0) {
         compiled.config->generation_change_limit_ns = change_limit_ns;
     }
