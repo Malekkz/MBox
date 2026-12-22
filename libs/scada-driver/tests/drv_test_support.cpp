@@ -135,6 +135,7 @@ constexpr std::string_view USAGE =
     "           [--fail-configure-allocation UNIT]\n"
     "           [--fail-plan-allocation UNIT [--fail-plan-allocations N]]\n"
     "           [--refuse-command-reloads PATH] [--gate-retries PATH]\n"
+    "           [--gate-running-polls PATH] [--failing-warning-ms N]\n"
     "           [--fault-holds (store | store-missing | memory | io | "
     "other-id)\n"
     "               PATH]\n"
@@ -211,6 +212,11 @@ constexpr std::string_view USAGE =
     "offered to it while PATH holds a count above 0, and takes one from\n"
     "the count; the reload is retried.\n"
     "--gate-retries holds a reload's retry that is due while PATH exists.\n"
+    "--gate-running-polls holds the running poll of the store (every\n"
+    "5 s) while PATH exists; a look of the watch, a retry and the look\n"
+    "after a reload still run.\n"
+    "--failing-warning-ms repeats the WARNING of a load that keeps failing\n"
+    "for a reason that passes every N ms instead of every 10 min.\n"
     "--fault-holds does the same to the hold of the running configuration's\n"
     "file at a reload through the detach: the store's open meets an I/O\n"
     "error (store), memory runs out (memory) or the file cannot be read\n"
@@ -406,6 +412,9 @@ public:
             options_.fail_plan_times.has_value() ||
             !options_.refuse_command_reloads.empty() ||
             !options_.gate_retries.empty() || !options_.fault_holds.empty() ||
+            !options_.gate_running_polls.empty() ||
+            options_.settings.failing_warning_period_ns !=
+                FAILING_WARNING_PERIOD_NS ||
             options_.settings.offer_with_strings_pending ||
             options_.settings.pin_small_block_at_attach) {
             *err_ << "scada-drv-test: --base-dir and a --channel are "
@@ -423,6 +432,7 @@ public:
                      "--fail-configure-allocation, --fail-plan-allocation, "
                      "--fail-plan-allocations, --refuse-command-reloads, "
                      "--gate-retries, "
+                     "--gate-running-polls, --failing-warning-ms, "
                      "--fault-holds, "
                      "--offer-with-strings-pending and "
                      "--pin-small-block-at-attach only with --store\n"
@@ -545,6 +555,8 @@ private:
             path = &options_.gate_drain;
         } else if (arg == "--gate-takes") {
             path = &options_.gate_takes;
+        } else if (arg == "--gate-running-polls") {
+            path = &options_.gate_running_polls;
         } else {
             return std::nullopt;
         }
@@ -596,6 +608,9 @@ private:
             return take(options_.settings.reload_fallback_bytes,
                         MAX_FALLBACK_BYTES) &&
                    options_.settings.reload_fallback_bytes > 0;
+        }
+        if (arg == "--failing-warning-ms") {
+            return millis(options_.settings.failing_warning_period_ns);
         }
         if (arg == "--unreadable-loads") {
             return take(options_.unreadable_loads, MAX_UNREADABLE_LOADS) &&
