@@ -421,9 +421,12 @@ jobs:
       # Ends before the job's 30 min (#505, D-270): a step past its limit
       # fails, and the job still ends and keeps its log, which names the test
       # that was running and every test that finished or reached its own
-      # CTest limit. A cancelled job kept no log (PR 504's first run).
+      # CTest limit. A cancelled job kept no log (PR 504's first run). The
+      # step's limit counts from its own start: 30 min less the longest
+      # measured time before it (4.9 min: set-up and share 2's build on
+      # x86-64) less 1.5 min of margin, so 23 min.
       - name: Perf gate (perf, share ${{ matrix.share }})
-        timeout-minutes: 26
+        timeout-minutes: 23
         run: ctest --preset perf -L '^perf-share-${{ matrix.share }}$' --verbose --no-tests=error
 
   perf:
