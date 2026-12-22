@@ -3825,6 +3825,7 @@ Consequences: no behaviour changes; every existing validation and driver test pa
 - **A protocol refusal stops the compile** even when `configure` returns OK: any error it added refuses the file.
 - **The start's heartbeat** during tag resolution counts the bit tags as well as the point tags.
 - **`scada-driver-process-integration-test`** is one CTest test per suite (`scada_add_test(... SUITES ...)`), with `.others` running any suite not named. Together they took 248 to 256 s against the 300 s an integration test has, so the one test failed under load; each suite now has the limit to itself, and the limit is unchanged.
+  - Amended by #496: a named suite's CTest test fails when googletest reports "Running 0 tests" (`FAIL_REGULAR_EXPRESSION`, as a gate of `GATES` does since #426), so that a suite renamed without its `SUITES` entry fails instead of passing with nothing run. `.others` is not guarded: every suite of an executable may be named. `scada-conf-tag-set-test` is split the same way (`SUITES TagSetBuilder ExpandedFiles`): under the thread sanitizer the whole executable took 45 to 51 s of its 60 s; its parts take 21 to 23 s, 15 to 16 s and 12 to 13 s.
 - **The build-and-test jobs' limit** is 40 minutes (D-198).
 
 Consequences (8a-2a):
