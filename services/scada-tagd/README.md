@@ -28,24 +28,36 @@ The tag database daemon (reference section 5): a thin executable over
 - Exit codes: 0 stopped on request (`SIGTERM`, `SIGINT`), 1 error, 2 wrong
   arguments, 3 stopped with retained values possibly unsaved.
 
-### With no `active` version
+### With no `active` version, or one that cannot be read
 
 With no `active` yet, `scada-tagd` logs `no active configuration; waiting`
-with the store's path, feeds its watchdog and waits; it reports readiness
-only once it has built a generation or recorded a refusal (13.5, D-227).
-`scada-conf-recover.service` makes the first commit before `scada-tagd`
-starts, so this happens only with a broken store. Then the unit's start
-timeout (90 s, `scada-tagd.service.d/start.conf`) ends it and systemd starts
-it again, about every 91 s, with the record above in the journal each time.
-systemd's default start limit (5 starts in 10 s) is never reached at that
-pace, so it does not stop the restarts. To recover, make a version active:
-run `scada-conf --recover` (it commits the installed first-start tree when
-the store has none, 13.5), or stage and commit a tree with `scadactl config
-stage` and `scadactl config commit`.
+with the store's path, reports readiness with the status `No active
+configuration; waiting for one`, feeds its watchdog and waits in-process,
+looking at the store on each change and every 5 s (D-321, which revises
+D-227). `scada-conf-recover.service` makes the first commit before
+`scada-tagd` starts, so this happens only with a broken store. The services
+do not take readiness for a generation: they wait for one themselves. To
+recover, make a version active: run `scada-conf --recover` (it commits the
+installed first-start tree when the store has none, 13.5), or stage and
+commit a tree with `scadactl config stage` and `scadactl config commit`.
 
-A `tag-set.json` that cannot be read (an I/O or permission error) is not a
-refusal: it is logged once, no `refused.json` is written, and the version is
-read again every 5 s (D-227).
+A store whose `active` or version cannot be read (a damaged link or
+`meta.json`), and a `tag-set.json` that cannot be read (an I/O or permission
+error, not a regular file), are waited on the same way (D-321): the first
+failure is logged once, readiness is reported with the problem as the
+status, and the store is read again every 5 s, so `scada-tagd` recovers by
+itself once it can be read. While it lasts, `the wait for a usable version
+keeps failing` (WARNING, with REASON, COUNT and FIRST_TIME_US) is logged 10
+min after the first failure and every 10 min after; `the wait for a usable
+version no longer fails` (NOTICE, with OUTCOME `built`, `refused` or
+`no_active`, COUNT and FIRST_TIME_US) when it ends, if a WARNING was logged.
+An unreadable `tag-set.json` is no refusal: no `refused.json` is written, so
+`scada-conf --observe` records the apply `incomplete`, not `failed`.
+
+Like every service, `scada-tagd` is restarted 5 s after a failure, and
+stays failed after five failed starts in 10 min until `systemctl
+reset-failed scada-tagd` (D-321, `docs/install.md`). A wait never counts
+against that limit: it is not a failed start.
 
 ### A new tag set while it runs
 

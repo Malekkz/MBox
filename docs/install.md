@@ -202,6 +202,25 @@ service is ordered after it. Every service but `scada-tagd` is ordered after
 stops the services first, then `scada-tagd`, and a restart of `scada-tagd`
 restarts no other unit (decision D-297).
 
+Every service, `scada-tagd` included, has one restart limit from the common
+unit template (reference 14.4, decision D-321): `RestartSec=5s`,
+`StartLimitIntervalSec=600` and `StartLimitBurst=5`. A service that
+crashes, stalls or misses its watchdog is started again after 5 s. A
+service started five times within 10 min is not started a sixth time and
+stays failed while the rest runs; each restart after a crash or a watchdog
+stop counts, and so does an operator's own `systemctl start` or `systemctl
+restart`. Several manual restarts within 10 min while diagnosing a fault
+can therefore leave a unit failed with the same result.
+`systemctl status <unit>` then shows it failed, and `systemctl show -p
+Result <unit>` prints `Result=start-limit-hit`. Find the cause in
+`journalctl -u <unit>`, fix it, and start it again with `systemctl
+reset-failed <unit>` and `systemctl start <unit>`. No drop-in may change
+the three settings; the install layout test checks that. `scada-tagd`
+reports readiness while it waits for a usable version (no `active` yet, or
+a store or tag set that cannot be read), with the reason as its status
+(`systemctl status scada-tagd` shows it), so a wait never counts against
+the limit; it recovers by itself once the store can be read.
+
 An orderly shutdown of the services takes up to about 80 s: the slowest
 service's stop (`scada-drv-modbus`, up to 65 s), then `scada-tagd`'s (up
 to 15 s), which writes the retained values last. Size a UPS or a
@@ -227,7 +246,7 @@ systemctl show -p MainPID -p NRestarts scada-hello.service
 systemctl kill --signal=SIGUSR1 scada-hello.service
 ```
 
-The watchdog interval is 10 s and the restart delay 1 s. Within about 12 s:
+The watchdog interval is 10 s and the restart delay 5 s. Within about 16 s:
 
 ```
 journalctl -u scada-hello.service -n 20
