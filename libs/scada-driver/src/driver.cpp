@@ -1235,16 +1235,16 @@ private:
     // episode kept through the recovery of 11B, which applies the running
     // configuration, not the one failing.
     detail::FailingEpisode failing_{settings_.failing_warning_period_ns};
-    bool failing_until_moved_ = false;
     // scada-tagd seen down (D-327): its WARNING at once, then every period,
     // and at most once a period across episodes.
     detail::FailingEpisode tagd_down_{settings_.failing_warning_period_ns, 0};
     std::int64_t next_tagd_look_ = 0;
-    // A look at scada-tagd happened since a held load was judged last.
-    bool tagd_looked_ = false;
     // A load of the start or after an attach, current but for scada-tagd
     // being down: held until it is back (D-327).
     std::optional<detail::LoadResult> held_load_;
+    bool failing_until_moved_ = false;
+    // A look at scada-tagd happened since a held load was judged last.
+    bool tagd_looked_ = false;
     bool recover_after_attach_ = false;
     bool retry_after_attach_ = false;
     // The start that failed after the detach failed in a way that passes
