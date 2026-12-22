@@ -927,10 +927,13 @@ private:
     // Counts an ECHO_MISMATCH of `device`, with `echo` as its details.
     SCADA_RT void note_echo_mismatch(std::uint32_t device,
                                      const WriteEcho& echo) noexcept;
-    // Counts a SIDE_EFFECT_LOST of `device`: `request`, a read of a
-    // `side_effect` range, timed out on a serial line.
+    // Counts a SIDE_EFFECT_LOST of `device` if `request` reads a
+    // `side_effect` range and `end` lost its answer: a time-out after it
+    // was sent whole, or a broken answer, on any framing (7.3, D-322).
+    // Nothing for any other request or end.
     SCADA_RT void note_side_effect_lost(std::uint32_t device,
-                                        const Request& request) noexcept;
+                                        const Request& request,
+                                        End end) noexcept;
     // Counts an event of `kind` of `device`, with `text` as its details.
     SCADA_RT void note_event(std::uint32_t device, DeviceEvent kind,
                              std::uint8_t reason, std::uint32_t check,

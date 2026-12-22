@@ -102,11 +102,19 @@ lines where those flags matter; put them on `tcp`, or behind a gateway
 whether the device answered and cleared its flags: on `tcp` and
 `rtu_over_tcp` it closes the connection, so that no late request reaches
 the device (driver interface contract 7.3, decision D-322), and the range
-is read again on the new one. A serial line has nothing to close, so the
-flags of that read may be lost; each loss is logged as
-`driver-side-effect-lost` with the device, table and addresses. A rise in
-that record on a line means the device answers too slowly for its
-`timeout`, or the line is noisy.
+is read again on the new one. A serial line has nothing to close. On
+every framing the flags of a timed-out read, or of a read whose answer
+was broken, may be lost; each loss is logged as `driver-side-effect-lost`
+with the device, table and addresses. A rise in that record means the
+device answers too slowly for its `timeout`, or the line is noisy.
+
+A dead clear-on-read device behind a gateway that stays silent, rather
+than answering exception 0B, makes the driver reconnect to the gateway at
+each poll of the range, and every unit behind it sees the reconnect, until
+the device is demoted (`demote_after` failed requests). A demoted device
+is only probed, never on that range, so the reconnects stop until it
+answers again. Set `demote_after` low for such a device, or configure the
+gateway to answer 0B for a unit that does not respond.
 
 ### The drivers' records and journald's rate limit
 

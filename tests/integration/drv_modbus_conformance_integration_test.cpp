@@ -218,6 +218,7 @@ protected:
     void lost_and_refused_connection();
     void no_two_requests_to_a_device_are_closer_than_its_interval();
     void lost_side_effect_read_not_retried();
+    void broken_side_effect_answer_is_lost();
 
     // scada-tagd with d1.p and d2.p of c1, the simulator with unit 2 and
     // the map lines `more`, the tree `yaml_of(port)` active and the driver
@@ -1213,6 +1214,22 @@ bool read_again_on_a_later_connection(const std::string& out, int unit) {
            });
 }
 
+// Whether `out` has at least three reads of `unit` covering `address`,
+// all on one connection: one before a broken answer, the broken one, and
+// one after, with no reconnect between.
+bool read_again_on_its_connection(const std::string& out, int unit,
+                                  int address) {
+    std::vector<Request> requests = requests_to(out, unit);
+    std::erase_if(requests, [address](const Request& request) {
+        return !covers(request, address, address);
+    });
+    constexpr std::size_t BEFORE_BROKEN_AFTER = 3;
+    return requests.size() >= BEFORE_BROKEN_AFTER &&
+           std::ranges::all_of(requests, [&requests](const Request& request) {
+               return request.client == requests.front().client;
+           });
+}
+
 // In `out`, a read of `unit` covering `address` that was not answered
 // (the next line about the line is another request), and the next read
 // covering it at least one 200 ms poll period later: the lost read was not
@@ -1451,13 +1468,66 @@ void ModbusConformance::lost_side_effect_read_not_retried() {
     EXPECT_FALSE(left(changes, "d4.v", OTHER_VALUE));
     EXPECT_FALSE(left(changes, "sys.dev.d4.state", RUNNING));
     EXPECT_TRUE(stops());
-    // Closed, not lost: no loss is logged on a stream (D-322).
-    EXPECT_EQ(count_of(driver_err(), "driver-side-effect-lost"), 0U)
+    // Closed, and logged as lost: the request may have reached the device,
+    // which then cleared its flags (D-322, round 1).
+    EXPECT_EQ(
+        count_of(driver_err(), R"(MESSAGE_ID="driver-side-effect-lost" )"
+                               R"(CHANNEL="c1" DEVICE="d3" TABLE="holding" )"
+                               R"(FIRST="1" )"),
+        1U)
+        << driver_err();
+}
+
+// Test 14, a broken answer (D-322, round 1): the device answered, so its
+// flags are cleared; the loss is logged once on every framing, and the
+// read is not tried again. Only `tcp` closes, as for any broken frame on
+// it (7.3); `rtu_over_tcp` and `rtu` read the range again on the same
+// connection or port.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusConformance::broken_side_effect_answer_is_lost() {
+    constexpr int UNIT = 3;
+    ASSERT_TRUE(run(
+        [](std::uint16_t port) {
+            return tree(
+                port,
+                {device("d3", UNIT,
+                        std::string(FAILS_FAST) +
+                            "        read: { ranges: [ { kind: "
+                            "side_effect, table: holding, first: 1, "
+                            "last: 1 } ] }\n",
+                        {point("s", "holding", 1), point("q", "holding", 2)})});
+        },
+        "device gw 3\nset gw 3 holding 1 4 7\nrange gw 3 side_effect holding 1 "
+        "1\n",
+        {"d3.s", "d3.q"}));
+    EXPECT_TRUE(good("d3.q", 7));
+    ASSERT_EQ(sim("fault gw 3 broken addresses 1 1 times 1"), "ok");
+    if (channel_type() == "tcp") {
+        EXPECT_TRUE(counts("sys.drv.c1.connects", 2));
+        EXPECT_TRUE(sim_says([](std::string_view out) {
+            return read_again_on_a_later_connection(std::string(out), UNIT);
+        })) << shapes(sim_out(), UNIT);
+    } else {
+        EXPECT_TRUE(sim_says([](std::string_view out) {
+            return read_again_on_its_connection(std::string(out), UNIT, 1);
+        })) << shapes(sim_out(), UNIT);
+    }
+    EXPECT_TRUE(good("d3.q", 7));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(
+        count_of(driver_err(), R"(MESSAGE_ID="driver-side-effect-lost" )"
+                               R"(CHANNEL="c1" DEVICE="d3" TABLE="holding" )"
+                               R"(FIRST="1" )"),
+        1U)
         << driver_err();
 }
 
 TEST_F(ModbusScheduling, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {
     lost_side_effect_read_not_retried();
+}
+
+TEST_F(ModbusScheduling, ABrokenSideEffectAnswerIsLoggedAsLost) {
+    broken_side_effect_answer_is_lost();
 }
 
 // --- Reads on the wire (tests 10, 14, 20, 39; slice e-2a-2b-2) ------------
@@ -2090,6 +2160,10 @@ TEST_F(ModbusRtuOverTcp, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {
     lost_side_effect_read_not_retried();
 }
 
+TEST_F(ModbusRtuOverTcp, ABrokenSideEffectAnswerIsLoggedAsLost) {
+    broken_side_effect_answer_is_lost();
+}
+
 TEST_F(ModbusRtu, AnIllegalAddressSplitsAMergedReadOnce) {
     an_illegal_address_splits_a_merged_read_once();
 }
@@ -2124,6 +2198,10 @@ TEST_F(ModbusRtu, DevicesSharingAUnitIdShareTheirFailureCount) {
 
 TEST_F(ModbusRtu, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {
     lost_side_effect_read_not_retried();
+}
+
+TEST_F(ModbusRtu, ABrokenSideEffectAnswerIsLoggedAsLost) {
+    broken_side_effect_answer_is_lost();
 }
 
 // Over `rtu_over_tcp` only: a gateway's route, and the connection to it,

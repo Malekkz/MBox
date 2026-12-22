@@ -385,6 +385,21 @@ TEST(ChannelEngine, ALostSideEffectReadOnTcpClosesAndIsNotReadAgain) {
     EXPECT_EQ(lost.requests, 1U);
     EXPECT_EQ(lost.retries, 0U);
     EXPECT_EQ(lost.abortive_closes, 1);
+    // D-322, round 1: the device may have cleared its flags; logged too.
+    EXPECT_EQ(lost.lost.count, 1U);
+}
+
+TEST(ChannelEngine, ABrokenSideEffectAnswerOnTcpClosesForTheStreamAndIsLost) {
+    // D-322, round 1: the device answered, so its flags are cleared; the
+    // loss is logged. The close is the stream's for any broken frame
+    // (7.3), counted once, not a second one for the side effect.
+    const LostSideEffect lost =
+        lose_a_side_effect_read(TransportKind::TCP, Fault::GARBAGE);
+    EXPECT_EQ(lost.requests, 1U);
+    EXPECT_EQ(lost.retries, 0U);
+    EXPECT_EQ(lost.own_closes, 1U);
+    EXPECT_EQ(lost.lost.count, 1U);
+    EXPECT_EQ(lost.lost.lost, (LostRange{.space = 0, .first = 0, .last = 0}));
 }
 
 TEST(ChannelEngine, ALostSideEffectReadOverAGatewayClosesToo) {
@@ -397,39 +412,55 @@ TEST(ChannelEngine, ALostSideEffectReadOverAGatewayClosesToo) {
     EXPECT_EQ(lost.retries, 0U);
     EXPECT_EQ(lost.abortive_closes, 1);
     EXPECT_EQ(lost.own_closes, 1U);
-    EXPECT_EQ(lost.lost.count, 0U);  // closed, not lost: no record
+    // Closed, and logged as lost: the gateway may have passed the request
+    // on, and the device cleared its flags (D-322, round 1).
+    EXPECT_EQ(lost.lost.count, 1U);
+    EXPECT_EQ(lost.lost.lost, (LostRange{.space = 0, .first = 0, .last = 0}));
 }
 
 TEST(ChannelEngine, ABrokenSideEffectAnswerOverAGatewayClosesNothing) {
-    // D-322 changes only the time-out: a broken frame on rtu_over_tcp is
-    // discarded as on a serial line (7.2), the stream kept, and a
-    // side-effect read is still not tried again.
+    // A broken frame on rtu_over_tcp is discarded as on a serial line
+    // (7.2), the stream kept, and a side-effect read is still not tried
+    // again; the device answered, so its flags are cleared: logged as lost
+    // (D-322, round 1).
     const LostSideEffect lost =
         lose_a_side_effect_read(TransportKind::RTU_OVER_TCP, Fault::GARBAGE);
     EXPECT_EQ(lost.requests, 1U);
     EXPECT_EQ(lost.retries, 0U);
     EXPECT_EQ(lost.abortive_closes, 0);
     EXPECT_EQ(lost.own_closes, 0U);
+    EXPECT_EQ(lost.lost.count, 1U);
 }
 
 TEST(ChannelEngine, ALostSideEffectReadOnASerialLineIsCountedWithItsRange) {
     // D-322: on a line nothing can be closed; the time-out is counted as a
     // SIDE_EFFECT_LOST of the device, with the lost request's space and
-    // addresses, for `driver-side-effect-lost`. Neither stream framing
-    // counts one: it closes instead.
+    // addresses, for `driver-side-effect-lost`.
     const LostSideEffect lost = lose_a_side_effect_read(TransportKind::SERIAL);
     EXPECT_EQ(lost.own_closes, 0U);
     EXPECT_EQ(lost.lost.count, 1U);
     EXPECT_TRUE(lost.lost.has_details);
     EXPECT_EQ(lost.lost.lost, (LostRange{.space = 0, .first = 0, .last = 0}));
-    EXPECT_EQ(lose_a_side_effect_read(TransportKind::TCP).lost.count, 0U);
 }
 
-TEST(ChannelEngine, ABrokenSideEffectAnswerOnASerialLineIsNotCountedLost) {
-    // Only a time-out: a broken answer is no lost read of 7.3's (D-322).
-    EXPECT_EQ(lose_a_side_effect_read(TransportKind::SERIAL, Fault::GARBAGE)
-                  .lost.count,
-              0U);
+TEST(ChannelEngine, ABrokenSideEffectAnswerOnASerialLineIsCountedLost) {
+    // D-322, round 1: the device answered, so its flags are cleared; a
+    // broken answer is a lost read too, with its range, and nothing closes.
+    const LostSideEffect lost =
+        lose_a_side_effect_read(TransportKind::SERIAL, Fault::GARBAGE);
+    EXPECT_EQ(lost.own_closes, 0U);
+    EXPECT_EQ(lost.retries, 0U);
+    EXPECT_EQ(lost.lost.count, 1U);
+    EXPECT_EQ(lost.lost.lost, (LostRange{.space = 0, .first = 0, .last = 0}));
+}
+
+TEST(ChannelEngine, AnUnreachableUnitBehindAGatewayIsNoLostSideEffect) {
+    // D-322: a gateway's answer that it cannot reach the unit is a valid
+    // frame; the device never got the request, so nothing is logged lost.
+    const LostSideEffect lost = lose_a_side_effect_read(
+        TransportKind::RTU_OVER_TCP, Fault::UNREACHABLE);
+    EXPECT_GE(lost.requests, 1U);
+    EXPECT_EQ(lost.lost.count, 0U);
 }
 
 TEST(ChannelEngine, ALostSideEffectReadOnASerialLineIsNotReadAgain) {

@@ -379,7 +379,15 @@ void ChannelEngine::note_echo_mismatch(std::uint32_t device,
 }
 
 void ChannelEngine::note_side_effect_lost(std::uint32_t device,
-                                          const Request& request) noexcept {
+                                          const Request& request,
+                                          End end) noexcept {
+    // A side-effect read sent whole that ends without a usable answer: the
+    // device may have cleared its flags, on any framing, so the loss is
+    // logged; a stream also closes on the time-out (7.3, D-322). A
+    // gateway's UNREACHABLE is not one: its unit never got the request.
+    if (!request.side_effect || (end != End::TIMEOUT && end != End::BROKEN)) {
+        return;
+    }
     note_event(device, DeviceEvent::SIDE_EFFECT_LOST, 0, 0, {});
     detail::element(devices_[device].events,
                     static_cast<std::size_t>(DeviceEvent::SIDE_EFFECT_LOST))
