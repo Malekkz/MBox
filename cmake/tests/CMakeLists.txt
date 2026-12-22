@@ -180,3 +180,33 @@ scada_add_download_case(missing)
 scada_add_download_case(wrong)
 scada_add_download_case(concurrent)
 scada_add_download_case(disconnected)
+
+# Tests of ScadaTestTimeout.cmake (decision D-270, #505): a test's TIMEOUT
+# may lower its kind's CTest limit, never raise it. Each case runs the
+# module with one KIND and TIMEOUT and expects the limit or the refusal
+# (CMake wraps an error's lines, hence the `[ \n]+`).
+function(scada_add_timeout_case name kind timeout expect)
+  add_test(NAME test-timeout-${name}
+    COMMAND "${CMAKE_COMMAND}"
+      "-DMODULE_DIR=${PROJECT_SOURCE_DIR}/cmake"
+      "-DKIND=${kind}" "-DTIMEOUT=${timeout}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/check_test_timeout.cmake")
+  # The expected output decides, whatever the exit status: a refusal is a
+  # configuration error, and a limit must be the one expected.
+  set_tests_properties(test-timeout-${name} PROPERTIES
+    LABELS unit TIMEOUT 60 PASS_REGULAR_EXPRESSION "${expect}")
+endfunction()
+
+scada_add_timeout_case(perf-default perf "" "limit 600\n")
+scada_add_timeout_case(perf-lowered perf 480 "limit 480\n")
+scada_add_timeout_case(perf-at-limit perf 600 "limit 600\n")
+scada_add_timeout_case(unit-default unit "" "limit 60\n")
+scada_add_timeout_case(integration-lowered integration 120 "limit 120\n")
+scada_add_timeout_case(perf-raised perf 601
+  "TIMEOUT '601' must be whole seconds, at most the perf[ \n]+limit of 600\n")
+scada_add_timeout_case(unit-raised unit 61
+  "TIMEOUT '61' must be whole seconds, at most the unit[ \n]+limit of 60\n")
+scada_add_timeout_case(not-whole perf 1.5
+  "TIMEOUT '1.5' must be whole seconds")
+scada_add_timeout_case(zero perf 0 "TIMEOUT '0' must be whole seconds")
+scada_add_timeout_case(unknown-kind bench "" "KIND must be unit, integration or perf, not 'bench'")

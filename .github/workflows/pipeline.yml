@@ -418,7 +418,12 @@ jobs:
           cmake --build --preset perf --target scada-perf-share-${{ matrix.share }}
       - name: Every perf test in exactly one share
         run: python3 tools/check/perf_shares.py verify --build-dir build/perf --shares 3
+      # Ends before the job's 30 min (#505, D-270): a step past its limit
+      # fails, and the job still ends and keeps its log, which names the test
+      # that was running and every test that finished or reached its own
+      # CTest limit. A cancelled job kept no log (PR 504's first run).
       - name: Perf gate (perf, share ${{ matrix.share }})
+        timeout-minutes: 26
         run: ctest --preset perf -L '^perf-share-${{ matrix.share }}$' --verbose --no-tests=error
 
   perf:

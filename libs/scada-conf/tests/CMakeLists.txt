@@ -295,12 +295,19 @@ if(SCADA_SANITIZER STREQUAL "")
     ValidationChildEveryBudget)
   # Perf share 1 (D-270): its worst case of every budget alone takes about
   # 5 minutes on the CI runners.
+  # Limits (D-270's rule, #505): 120 s each, the floor, for trees of at most
+  # 41.8 s on ARM64 (ValidationChildMostAcceptedText; 2.9 times); 480 s for
+  # ValidationChildEveryBudget, 191.5 s at most (2.5 times), below.
   scada_add_test(scada-conf-validation-child-memory-perf-test KIND perf
     PERF_SHARE 1
+    TIMEOUT 120
     SOURCES validation_child_memory_perf_test.cpp
     DEPENDS scada::conf scada::test-support
     ENVIRONMENT "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"
     SUITES ${validation_child_trees})
+  set_tests_properties(
+    scada-conf-validation-child-memory-perf-test.ValidationChildEveryBudget
+    PROPERTIES TIMEOUT 480)
   target_include_directories(scada-conf-validation-child-memory-perf-test
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
   add_dependencies(scada-conf-validation-child-memory-perf-test scada-conf)

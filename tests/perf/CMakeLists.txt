@@ -31,7 +31,9 @@ add_dependencies(scada-tag-wake-perf-test scada-tagd scada-sim)
 
 # The rate of the simulator writer (issue P1-10): 50,000 updates per second
 # across 10 owners, as threads of one process and as 10 processes.
+# 120 s, the floor of D-270's rule (#505): 20.6 s at most on ARM64.
 scada_add_test(scada-sim-rate-perf-test KIND perf
+  TIMEOUT 120
   SOURCES sim_rate_perf_test.cpp
   DEPENDS scada::tag scada::tagd scada::sim scada::service scada::test-support
   ENVIRONMENT
