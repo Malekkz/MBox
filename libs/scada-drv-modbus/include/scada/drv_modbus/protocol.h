@@ -14,7 +14,9 @@
 #include "scada/driver/protocol.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
+#include <string_view>
 
 namespace scada::drv_modbus {
 
@@ -42,6 +44,11 @@ public:
     // whole (8.4; D-181).
     [[nodiscard]] driver::PointCaps point_caps(
         const driver::CompiledPoint& point) const noexcept override;
+    // A table's name as CS `read:` and `address` name it: "coil",
+    // "discrete", "input" or "holding" (a string literal); empty for a
+    // space that is no table.
+    [[nodiscard]] std::string_view space_name(
+        std::uint32_t space) const noexcept override;
 
     // Plans with `plan_blocks`: a point and its companions form one
     // cluster, each table is a space. A point named twice in a request is

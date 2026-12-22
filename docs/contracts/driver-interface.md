@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.32 |
+| Contract version | 0.33 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -191,6 +191,17 @@ public:
   [[nodiscard]] virtual DeviceCaps device_caps(const CompiledDevice& d) const noexcept = 0;
   [[nodiscard]] virtual PointCaps  point_caps(const CompiledPoint& p) const noexcept = 0;
 
+  // Any thread, read at a worker's set-up (0.33, D-322). The name of an
+  // address space (a request's or a point's `space`) as the protocol's
+  // configuration names it, for the records that name a range
+  // (`driver-side-effect-lost`, 11.3); Modbus: "coil", "discrete",
+  // "input", "holding". The view refers to static storage, valid for the
+  // life of the process. Empty for a space the protocol does not name, and
+  // by default: a record then leaves TABLE out.
+  [[nodiscard]] virtual std::string_view space_name(std::uint32_t space) const noexcept {
+    return {};
+  }
+
   // Main thread. Groups the points of each poll group into requests within
   // the read rules (6.3). Each request carries its split form: the requests
   // it becomes if the device refuses it as a whole. Also names the device's
@@ -310,6 +321,7 @@ them.
 | --- | --- | --- | --- | --- | --- |
 | `configure` | Main, or the check mode (10) | Nothing; allocates | None (outside every cycle) | No | Must |
 | `device_caps`, `point_caps` | Main | Nothing | None | No | Must |
+| `space_name` | Any; read once, when the driver is built | Nothing | Constant | No | Should (Modbus: yes) |
 | `plan` | Main | Nothing; allocates | None | No | Must |
 | `encode` | Worker | Nothing | Pure computation over one request | Yes | Must |
 | `frame_state` | Worker | Nothing | Linear in the bytes received, at most the largest legal frame | Yes | Must |
@@ -1145,8 +1157,24 @@ were ruled by the product owner on 2026-11-23 (R-15, R-17).
   recalled. A frame the kernel does not take whole (a partial send) closes
   the connection the same way.
 - **A read that times out on a `side_effect` range** closes the connection
-  too (on `tcp`): a late read would clear the device's flags with no one to
-  receive them.
+  too, abortively as a write does, on `tcp` and `rtu_over_tcp` (0.33,
+  D-322): a late read would clear the device's flags with no one to receive
+  them. Through a gateway the same holds: request bytes not yet taken can
+  still reach the gateway and then the device. The other units behind the
+  gateway see the reconnect, with their values, state and identity kept
+  (below; conformance test 36). On a serial line (`rtu`) there is nothing
+  to close. On every framing, a side-effect read that does not complete
+  with a valid answer is not tried again (6.6), and its flags may be lost:
+  a time-out after the request was sent whole (the device may have
+  answered into the void), or a broken answer (the device answered, so its
+  flags are cleared). Each such loss is logged once, with the device and
+  the range, in `driver-side-effect-lost` (11.3), under the per-device
+  rate limit and the budget of 0.30. A broken answer closes nothing for
+  the side effect: `tcp` closes for any broken frame (below), and
+  `rtu_over_tcp` and `rtu` keep the connection or port (7.2). A gateway's
+  answer that it could not reach the unit is a valid answer and no loss.
+  Keep clear-on-read devices off plain serial lines where the flags matter
+  (`docs/install.md`).
 - **Consecutive read timeouts** (`tcp` only; R-15). The worker keeps one
   run per connection. A read request that times out after its retries (a
   planned read of a poll group or a keep-alive) adds one to the run and
@@ -1178,9 +1206,9 @@ were ruled by the product owner on 2026-11-23 (R-15, R-17).
   median after 28 s and 53 s, the last after 52 s and 102 s for 50 and
   100 units). Until then a point keeps its last value, STALE by
   `max_age`. A path that is really dead ends sooner by `TCP_USER_TIMEOUT`.
-- **`rtu_over_tcp`:** a read timeout never closes the connection; the worker
-  applies the quiet-time rule of 7.2 before the next request. A write
-  timeout closes, as above. An answer with another unit id than the request
+- **`rtu_over_tcp`:** a read timeout closes nothing, except on a
+  `side_effect` range (above; 0.33); the worker applies the quiet-time rule
+  of 7.2 before the next request. A write timeout closes, as above. An answer with another unit id than the request
   is dropped and counted, as a late answer of an earlier request; it is not
   a broken answer and counts against no unit.
 - **A broken frame on `tcp`** (`FrameState::BROKEN`) closes the connection:
@@ -2337,6 +2365,14 @@ log at configure), counts per exception code (the log:
   the frame's `received_unit`, left out when it has none, of the latest
   one, and COUNT the device's dropped frames the record stands for, under
   the per-device rate limit; 0.26),
+  side-effect read lost (WARNING, `driver-side-effect-lost`: a read of a
+  `side_effect` range of DEVICE did not complete with a valid answer, on
+  any framing: it timed out after it was sent whole, or its answer was
+  broken, so its flags may be lost, 7.3; TABLE is the range's
+  address space as the protocol names it (`space_name`, 2.2), left out
+  when the protocol names none; FIRST and LAST the lost request's first and
+  last address, of the latest one; COUNT the device's losses the record
+  stands for, under the per-device rate limit; 0.33, D-322),
   exception answered (WARNING, `driver-device-exception`: an answer with
   a protocol code (`raw` of 2.2 not 0) from DEVICE, on a read, a write or
   a probe, whatever it decoded to; CODE is that code in two
@@ -2510,8 +2546,11 @@ log at configure), counts per exception code (the log:
     (first records and summaries folded), COUNT (all their events) and
     EXCEPTIONS (the exception answers among them), eight fields. Its
     message is "records held at the stop: " (or "reload: ") and the kinds'
-    names in order; a name that does not fit the message's 384 bytes is
-    counted as ", and <n> more", never cut, and no count is lost. It waits
+    names in order (the name of `driver-side-effect-lost`'s kind is
+    "side-effect lost"); a name that does not fit the message's 384 bytes
+    is counted as ", and <n> more", never cut, and no count is lost. With
+    the seventeen kinds of 0.33 every name fits: 377 bytes at the stop,
+    379 at a reload. It waits
     for room in the queue as the stop waits (D-148), a reload's record
     first; the last flush drops what is left and counts it in
     `log_dropped`.
@@ -3158,7 +3197,12 @@ Scheduling
     range.
 14. Clear-on-read: a `side_effect` range is read once per poll; never
     retried, never read by keep-alive, probe, identity or `READ_NOW`; a lost
-    answer is not followed by a second read.
+    answer is not followed by a second read. On `tcp` and `rtu_over_tcp`
+    its time-out closes the connection, the other units behind a gateway
+    keeping their values and state; on `rtu` nothing closes. A time-out or
+    a broken answer is logged once as `driver-side-effect-lost` on every
+    framing; a broken answer closes only `tcp`, as any broken frame does
+    (7.3; 0.33).
 
 Failure handling
 
@@ -3556,6 +3600,7 @@ match, so these are no longer differences from the reference in force.
 | 0.30 | 2026-12-19 | Ruled by the product owner on 2026-12-19 (#475 a, option A; D-314; https://github.com/Malekkz/MBox/issues/475#issuecomment-7876239562). 11.3: the device, channel and exception records of a driver process are bounded by a budget of P = 750 records per 10 s, a constant, shared out at each start as B = max(1, ⌊750/N⌋) per channel and window of 10 s; the main thread's records and the stop record are outside it. Two classes, first records and summaries, each oldest first, take turns when both wait (one window each at B = 1, half each above). A record over the budget, or with the queue full, waits and is not dropped: events join a waiting first record, which gives the latest details. A record that waited gains `LAST_TIME_US`, and `FIRST_TIME_US` when COUNT is above 1, as fields while one is free, else in the message (an identity mismatch's first time, and both times of `driver-serial-rs485`). A live reload carries the channel's window over, and gives what the old log holds as one `driver-held-at-stop` record with REASON `reload` (before, a reload lost those counts). At a stop, one `driver-held-at-stop` record per channel (CHANNEL, REASON, KINDS, DEVICES, RECORDS, COUNT, EXCEPTIONS) gives what is held, outside the budget. This replaces 0.28's bound of `driver-device-exception` per channel and its stop record ("exceptions answered, held at the stop"), which has had no consumer. **Migration:** records over a channel's budget are delayed, never lost: 247 devices demoted at once on one channel log the last demotion after about 41 min at B = 1, 21 min at B = 2 (the default 300 channels) and 40 s at B = 75; with summaries waiting, 82 min, 41 min and 70 s; the pathological case, every device, kind and code of a full channel, about 15.8 h, 7.9 h and 13 min (11.3's table). State changes take turns with summaries instead of waiting behind them. The status tags stay current throughout. Every summary now carries `LAST_TIME_US`, and `FIRST_TIME_US` when its COUNT is above 1. The stop logs one `driver-held-at-stop` per channel with held records instead of each held summary, and a live reload one per channel with held records, which waits for room in the queue, where it lost them before. A full thread queue no longer drops a device or channel record while the driver runs. No key, default, tag or `config_hash` changes. |
 | 0.31 | 2026-12-21 | Ruled by the product owner on 2026-12-21 (#107: option A, https://github.com/Malekkz/MBox/issues/107#issuecomment-7904933459; the cap at 100 ms, https://github.com/Malekkz/MBox/issues/107#issuecomment-7916054456; D-317), with configuration schemas 0.27. 13.1: `scada-io`'s scan period is `process_settings.scan_period` of its expanded file. Validation computes it as the shortest control task period capped at 100 ms, or 10 ms with no task. Nothing in `scada-io` sets it. A file without it, or with it outside the form `[1-9][0-9]*ms` or 10 ms to 100 ms, is refused (10), with no exit. At a start, no channel runs and `config_state` is 2. At a reload, the running configuration stays in force with its scan and lines (12). The scan watchdog of 13.1 counts in this period. 13.1 and 12: a change of the scan period alone is a live re-time at a cycle boundary through the reload's swap, not a detach and reattach. The next wake is the last plus the new period. The straddling cycle's watchdog is 3 × max(old, new) + 1 s. No channel ends, no line moves, nothing is written, and every state and tag carries over. Filters use the time between samples. The change is logged at NOTICE as `io-scan-retimed`. **Migration:** no released build has run `scada-io`. An `io` file written before configuration schemas 0.27 has no `scan_period` and is refused: commit the tree again before installing a `scada-io` (configuration schemas 0.27). Protocol drivers do not change, and no tag or `config_hash` changes; the record `io-scan-retimed` is new. |
 | 0.32 | 2026-12-21 | Ruled by the committee at the product owner's request on 2026-12-21 (#432, #442; D-320). 10 and 11.3: a load or reload that keeps failing for a reason that passes, a reload not applied after the detach until `active` moves, and the start's idle on a store whose open meets an I/O error or exhaustion log the WARNING `driver-load-failing` (CONFIG_ID, REASON, COUNT, FIRST_TIME_US) 10 min after the first failure and every 10 min after, and the NOTICE `driver-load-failing-ended` (OUTCOME, COUNT, FIRST_TIME_US) at the end of an episode that logged one; the status text starts with `load failing since <UTC time>; ` meanwhile. 10: at the start, a store present but unusable (FAILED_PRECONDITION: a link loop, a path too long, not a directory; PERMISSION_DENIED) is refused: the driver attaches, writes `config_state` 2 with `config_id` 0, logs `driver-config-refused` CASE `store_unusable`, opens the store again every 5 s without logging, and starts once it can. A missing store, an I/O error or exhaustion still idle. 11.3 lists the CASE values. **Migration:** none for a protocol. A CASE consumer treats an unknown value as a refusal; `scada-conf` still reports `incomplete` for a driver whose store is unusable (`config_id` 0 is never a report, CS 13.5 R3), now naming it with `config_state` 2 where the driver was not attached before; a log reader that took `driver-idle-no-version` with the code FAILED_PRECONDITION or PERMISSION_DENIED for that case finds `driver-config-refused` CASE `store_unusable`. The new records are WARNING and NOTICE on the main thread, at most one per 10 min. Conformance tests 30 and 31 do not change: neither covers the start's store open. No key, default, tag or `config_hash` changes. |
+| 0.33 | 2026-12-21 | Ruled by the committee at the owner's request (#459, option A; D-322; https://github.com/Malekkz/MBox/issues/459#issuecomment-7916307536). 0.31 is #107's scan period (PR 488) and 0.32 is #432/#442's load warnings (PR 493). 7.3: a read of a `side_effect` range that times out closes the connection on `rtu_over_tcp` too, abortively, as on `tcp`: request bytes not yet taken can still reach the gateway and the device. On a serial line (`rtu`) nothing is closed. On every framing, a side-effect read that times out after it was sent whole, or whose answer is broken, is logged as lost: its flags may be lost. A broken answer closes nothing for the side effect (`tcp` still closes for any broken frame); a gateway's "unit unreachable" is no loss. 11.3: the record `driver-side-effect-lost` (WARNING; CHANNEL, DEVICE, TABLE when the protocol names the space, FIRST, LAST, COUNT), under the per-device rate limit and the budget of 0.30; its kind's name in `driver-held-at-stop` is "side-effect lost", and with seventeen kinds every name still fits the 384-byte message (377 bytes at the stop, 379 at a reload). 2.2 and 2.3: `FrameProtocol::space_name`, a virtual with a default, the name of an address space as static storage, read once when the driver is built; Modbus names its four tables. Conformance test 14 covers both stream framings. **Migration:** an `rtu_over_tcp` channel now reconnects after a timed-out side-effect read; every unit behind the gateway sees the reconnect, with its values, state and identity kept (conformance test 36), and back-off bounds reconnects. Every framing logs `driver-side-effect-lost` for a timed-out or broken side-effect read, where it was silent before. A protocol built outside this repository that does not override `space_name` compiles unchanged, and its records leave TABLE out. No key, default, tag or `config_hash` changes. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |
@@ -3618,7 +3663,8 @@ the reason of the table, or `BUSY`, `UNREACHABLE` (0A) and `TARGET_SILENT`
 
 **Transport.** As 7.2 and 7.3. RTU framing over TCP (`rtu_over_tcp`) has no
 transaction id: the rules of 7.2 for late answers apply (discard input,
-quiet time), and a read timeout does not close the connection (7.3); a
+quiet time), and a read timeout does not close the connection, except on a
+`side_effect` range (7.3); a
 gateway that forwards with delay may still deliver an answer late, which is
 the residual risk of 7.3.
 

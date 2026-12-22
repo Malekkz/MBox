@@ -121,7 +121,7 @@ public:
     // generation change (`take_kept`, D-226), open and idle, with that
     // worker's counts; the engine starts on it connected.
     void assign(const CompiledChannel& channel, const FrameProtocol& protocol,
-                std::unique_ptr<Transport> transport,
+                const SpaceNames& names, std::unique_ptr<Transport> transport,
                 std::vector<DeviceCaps> caps, std::int64_t stall_limit_ns,
                 std::optional<KeptState> kept) noexcept override;
 
@@ -344,6 +344,7 @@ private:
     // release; read by the worker only after it loads `begun_` with acquire.
     const CompiledChannel* channel_ = nullptr;
     const FrameProtocol* protocol_ = nullptr;
+    const SpaceNames* names_ = nullptr;
     std::unique_ptr<Transport> transport_;
     std::vector<DeviceCaps> caps_;
     // `assign`'s `kept`: the engine starts connected on `transport_`.
