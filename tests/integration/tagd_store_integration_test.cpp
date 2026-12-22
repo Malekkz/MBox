@@ -65,6 +65,47 @@ std::size_t occurrences(std::string_view text, std::string_view part) {
     }
     return count;
 }
+// Waits until the log of `tagd` holds `line` at least `count` times.
+::testing::AssertionResult logs_times(RunningTagd& tagd, std::string_view line,
+                                      std::size_t count) {
+    const bool found = tagd.child.wait_for_error(
+        [&](std::string_view err) { return occurrences(err, line) >= count; },
+        WAIT_LIMIT);
+    if (found) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << "not " << count << " times '" << line << "' in the log:\n"
+           << tagd.child.err();
+}
+
+// Waits for a status message that starts with `start`, past watchdog
+// feeds and other status messages; fails on any other message (a second
+// readiness among them).
+::testing::AssertionResult receives_status(NotifyListener& listener,
+                                           std::string_view start) {
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline = Clock::now() + WAIT_LIMIT;
+    while (true) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - Clock::now());
+        const std::optional<std::string> message = listener.receive(left);
+        if (!message.has_value()) {
+            return ::testing::AssertionFailure()
+                   << "no status starting '" << start
+                   << "' within the time limit";
+        }
+        if (message->starts_with(start)) {
+            return ::testing::AssertionSuccess();
+        }
+        if (*message != "WATCHDOG=1" && !message->starts_with("STATUS=")) {
+            return ::testing::AssertionFailure()
+                   << "got '" << *message << "' while waiting for a status "
+                   << "starting '" << start << "'";
+        }
+    }
+}
+
 // Two `config_id`s that differ in their first 64 bits, as two versions'
 // do.
 constexpr std::string_view FIRST_ID =
@@ -201,9 +242,11 @@ protected:
         fs::rename(temporary, store() / "active");
     }
 
-    RunningTagd& start(std::chrono::milliseconds watchdog = QUIET_WATCHDOG) {
+    RunningTagd& start(std::chrono::milliseconds watchdog = QUIET_WATCHDOG,
+                       const char* command_variable = "SCADA_TAGD_COMMAND") {
         std::optional<RunningTagd> started = start_tagd_on_store(
-            store().string(), run_dir().string(), base().string(), watchdog);
+            store().string(), run_dir().string(), base().string(), watchdog, {},
+            command_variable);
         if (!started.has_value()) {
             ADD_FAILURE() << "scada-tagd did not start";
             std::abort();
@@ -426,19 +469,27 @@ TEST_F(TagdStore, AChangeThatFailsMidwayKeepsTheGenerationAndRunsOn) {
     stop(tagd);
 }
 
-TEST_F(TagdStore, WithoutActiveItWaitsWithoutReadinessThenBuilds) {
+// D-321 (revises D-227): with no `active`, scada-tagd reports readiness
+// with the reason as its status and waits in-process, so that its unit's
+// start limit is never reached by the wait.
+TEST_F(TagdStore, WithoutActiveItIsReadyAndWaitsThenBuilds) {
     add_version(1, tag_set_text(false), FIRST_ID);
     RunningTagd& tagd = start(FAST_WATCHDOG);
+    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
+    ASSERT_TRUE(receives(tagd.listener,
+                         "STATUS=No active configuration; waiting for one"))
+        << tagd.child.err();
     ASSERT_TRUE(logs(tagd, "no active configuration; waiting"));
     EXPECT_NE(tagd.child.err().find(store().string()), std::string::npos)
         << tagd.child.err();
-    // It feeds the watchdog while it waits, and reports no readiness:
-    // `receives` fails on any message but a feed or a status (D-227).
+    // It feeds the watchdog while it waits; readiness is reported once
+    // (`receives` fails on any message but a feed or a status).
     EXPECT_TRUE(feeds_watchdog(tagd, 2));
     set_active(1);
-    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
     ASSERT_TRUE(logs(tagd, "configuration reported"));
     EXPECT_EQ(report().config_id, confcommit::config_id_tag(FIRST_ID));
+    EXPECT_EQ(occurrences(tagd.child.err(), "no longer fails"), 0U)
+        << tagd.child.err();
     stop(tagd);
 }
 
@@ -507,32 +558,79 @@ TEST_F(TagdStore, ARefusedVersionIsBuiltOnceUntilActiveMoves) {
     stop(tagd);
 }
 
-// A tag-set.json that cannot be read is no refusal (13.5): logged once,
-// no record and no readiness, and read again at the next look (the
-// committee on PR 310; as #301). A directory in its place cannot be read,
-// even by root.
-TEST_F(TagdStore, AnUnreadableTagSetIsNoRefusalAndIsReadAgain) {
+// A tag-set.json that cannot be read is no refusal (13.5): logged once and
+// no record, but readiness with the problem as the status, read again at
+// each look, a WARNING every period while it lasts and a NOTICE when it
+// ends (D-321; the committee on PR 310, as #301). A directory in its place
+// cannot be read, even by root. The test program's period is 100 ms, so
+// each failed look after the first is due one.
+TEST_F(TagdStore, AnUnreadableTagSetIsNoRefusalAndIsWaitedOnUntilItCanBeRead) {
     add_version(1, tag_set_text(false), FIRST_ID);
     const fs::path tag_set = store() / "versions" / "1" / "tag-set.json";
     const fs::path kept = root() / "tag-set.json.kept";
     fs::rename(tag_set, kept);
     fs::create_directory(tag_set);
     set_active(1);
-    RunningTagd& tagd = start(FAST_WATCHDOG);
+    RunningTagd& tagd = start(FAST_WATCHDOG, "SCADA_TAGD_FAILING_WAIT_COMMAND");
+    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
+    ASSERT_TRUE(receives_status(tagd.listener,
+                                "STATUS=The tag set of version 1 cannot be "
+                                "read: "))
+        << tagd.child.err();
     ASSERT_TRUE(logs(tagd, "cannot be read; looking again in 5 s"));
-    // Past the next look: no readiness (`receives` fails on READY=1), the
-    // version read again without a second record of the same problem.
-    EXPECT_TRUE(feeds_watchdog(tagd, PAST_A_LOOK_FEEDS));
+    // Two looks later: the WARNING twice, the first record still once.
+    ASSERT_TRUE(
+        logs_times(tagd, "the wait for a usable version keeps failing", 2));
     EXPECT_FALSE(fs::exists(refused()));
     EXPECT_EQ(occurrences(tagd.child.err(), "looking again in 5 s"), 1U)
+        << tagd.child.err();
+    EXPECT_NE(tagd.child.err().find(
+                  "MESSAGE_ID=\"99d2384f23364e82ae6d33159def3a0e\""),
+              std::string::npos)
+        << tagd.child.err();
+    EXPECT_NE(tagd.child.err().find("FIRST_TIME_US="), std::string::npos)
         << tagd.child.err();
     EXPECT_EQ(occurrences(tagd.child.err(), "no active configuration"), 0U)
         << tagd.child.err();
     fs::remove(tag_set);
     fs::rename(kept, tag_set);
-    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
     ASSERT_TRUE(logs(tagd, "configuration reported"));
+    ASSERT_TRUE(logs(tagd, "the wait for a usable version no longer fails"));
+    EXPECT_NE(tagd.child.err().find("OUTCOME=\"built\""), std::string::npos)
+        << tagd.child.err();
     EXPECT_EQ(report().config_id, confcommit::config_id_tag(FIRST_ID));
+    stop(tagd);
+}
+
+// A version store whose active version cannot be read (its meta.json
+// damaged) is waited on in the same way (D-321): readiness with the problem
+// as the status, the WARNING while it lasts, and the NOTICE once the
+// version builds.
+TEST_F(TagdStore, AStoreThatCannotBeReadIsWaitedOnUntilItCanBe) {
+    add_version(1, tag_set_text(false), FIRST_ID);
+    const fs::path meta = store() / "versions" / "1" / "meta.json";
+    const fs::path kept = root() / "meta.json.kept";
+    fs::rename(meta, kept);
+    std::ofstream(meta, std::ios::binary) << "{";
+    set_active(1);
+    RunningTagd& tagd = start(FAST_WATCHDOG, "SCADA_TAGD_FAILING_WAIT_COMMAND");
+    ASSERT_TRUE(receives(tagd.listener, "READY=1")) << tagd.child.err();
+    ASSERT_TRUE(receives_status(tagd.listener,
+                                "STATUS=The version store cannot be read: "))
+        << tagd.child.err();
+    ASSERT_TRUE(logs(tagd, "cannot read the version that active names"));
+    ASSERT_TRUE(
+        logs_times(tagd, "the wait for a usable version keeps failing", 2));
+    EXPECT_EQ(occurrences(tagd.child.err(),
+                          "cannot read the version that active names"),
+              1U)
+        << tagd.child.err();
+    fs::remove(meta);
+    fs::rename(kept, meta);
+    ASSERT_TRUE(logs(tagd, "configuration reported"));
+    ASSERT_TRUE(logs(tagd, "the wait for a usable version no longer fails"));
+    EXPECT_NE(tagd.child.err().find("OUTCOME=\"built\""), std::string::npos)
+        << tagd.child.err();
     stop(tagd);
 }
 

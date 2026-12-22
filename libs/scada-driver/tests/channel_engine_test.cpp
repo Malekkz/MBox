@@ -344,9 +344,19 @@ TEST(ChannelEngine, ARunOfTimeOutsOverEveryUnitClosesTheConnection) {
     EXPECT_NE(rig.state(1), DeviceStatus::DEMOTED);
 }
 
-TEST(ChannelEngine, ALostSideEffectReadOnTcpClosesAndIsNotReadAgain) {
-    // Conformance test 14's last clause: a lost answer to a side-effect read
-    // is not followed by a second read; on tcp the connection closes.
+// A one-device channel on `transport` whose point lies in a side-effect
+// range of the slow poll group, its unit silent for 500 ms: what became of
+// the lost read.
+struct LostSideEffect {
+    std::size_t requests = 0;
+    std::uint64_t retries = 0;
+    int abortive_closes = 0;
+    std::uint64_t own_closes = 0;
+    EventRecord lost;  // the device's SIDE_EFFECT_LOST, count 0 if none
+};
+
+LostSideEffect lose_a_side_effect_read(TransportKind transport,
+                                       Fault fault = Fault::SILENT) {
     ReadRules rules{.max_units = LARGE};
     rules.ranges = {ReadRange{.kind = ReadRange::Kind::SIDE_EFFECT,
                               .unit_id = 1,
@@ -354,13 +364,103 @@ TEST(ChannelEngine, ALostSideEffectReadOnTcpClosesAndIsNotReadAgain) {
                               .last = 0}};
     CompiledChannel side = make_channel(
         {{.name = "d1", .unit_id = 1, .points = adjacent(0, 1, SLOW)}}, rules);
+    side.transport = transport;
     side.devices[0].failure = quick_failure(2, 3);
     Rig rig(std::move(side), 1);
-    rig.bus.fault(1, Fault::SILENT);
+    rig.bus.fault(1, fault);
     rig.run_until(500 * MILLISECOND);
-    EXPECT_EQ(requests_of(rig.bus, 1), 1U);
-    EXPECT_EQ(rig.engine.counts().retries, 0U);
-    EXPECT_EQ(rig.transport.abortive_closes(), 1);
+    LostSideEffect lost{.requests = requests_of(rig.bus, 1),
+                        .retries = rig.engine.counts().retries,
+                        .abortive_closes = rig.transport.abortive_closes(),
+                        .own_closes = rig.engine.counts().own_closes,
+                        .lost = {}};
+    (void)rig.engine.take_event(0, DeviceEvent::SIDE_EFFECT_LOST, lost.lost);
+    return lost;
+}
+
+TEST(ChannelEngine, ALostSideEffectReadOnTcpClosesAndIsNotReadAgain) {
+    // Conformance test 14's last clause: a lost answer to a side-effect read
+    // is not followed by a second read; on tcp the connection closes.
+    const LostSideEffect lost = lose_a_side_effect_read(TransportKind::TCP);
+    EXPECT_EQ(lost.requests, 1U);
+    EXPECT_EQ(lost.retries, 0U);
+    EXPECT_EQ(lost.abortive_closes, 1);
+    // D-322, round 1: the device may have cleared its flags; logged too.
+    EXPECT_EQ(lost.lost.count, 1U);
+}
+
+TEST(ChannelEngine, ABrokenSideEffectAnswerOnTcpClosesForTheStreamAndIsLost) {
+    // D-322, round 1: the device answered, so its flags are cleared; the
+    // loss is logged. The close is the stream's for any broken frame
+    // (7.3), counted once, not a second one for the side effect.
+    const LostSideEffect lost =
+        lose_a_side_effect_read(TransportKind::TCP, Fault::GARBAGE);
+    EXPECT_EQ(lost.requests, 1U);
+    EXPECT_EQ(lost.retries, 0U);
+    EXPECT_EQ(lost.own_closes, 1U);
+    EXPECT_EQ(lost.lost.count, 1U);
+    EXPECT_EQ(lost.lost.lost, (LostRange{.space = 0, .first = 0, .last = 0}));
+}
+
+TEST(ChannelEngine, ALostSideEffectReadOverAGatewayClosesToo) {
+    // D-322 (the committee's ruling on #459): on rtu_over_tcp the time-out
+    // closes the stream to the gateway too, abortively, as on tcp; the read
+    // is not tried again.
+    const LostSideEffect lost =
+        lose_a_side_effect_read(TransportKind::RTU_OVER_TCP);
+    EXPECT_EQ(lost.requests, 1U);
+    EXPECT_EQ(lost.retries, 0U);
+    EXPECT_EQ(lost.abortive_closes, 1);
+    EXPECT_EQ(lost.own_closes, 1U);
+    // Closed, and logged as lost: the gateway may have passed the request
+    // on, and the device cleared its flags (D-322, round 1).
+    EXPECT_EQ(lost.lost.count, 1U);
+    EXPECT_EQ(lost.lost.lost, (LostRange{.space = 0, .first = 0, .last = 0}));
+}
+
+TEST(ChannelEngine, ABrokenSideEffectAnswerOverAGatewayClosesNothing) {
+    // A broken frame on rtu_over_tcp is discarded as on a serial line
+    // (7.2), the stream kept, and a side-effect read is still not tried
+    // again; the device answered, so its flags are cleared: logged as lost
+    // (D-322, round 1).
+    const LostSideEffect lost =
+        lose_a_side_effect_read(TransportKind::RTU_OVER_TCP, Fault::GARBAGE);
+    EXPECT_EQ(lost.requests, 1U);
+    EXPECT_EQ(lost.retries, 0U);
+    EXPECT_EQ(lost.abortive_closes, 0);
+    EXPECT_EQ(lost.own_closes, 0U);
+    EXPECT_EQ(lost.lost.count, 1U);
+}
+
+TEST(ChannelEngine, ALostSideEffectReadOnASerialLineIsCountedWithItsRange) {
+    // D-322: on a line nothing can be closed; the time-out is counted as a
+    // SIDE_EFFECT_LOST of the device, with the lost request's space and
+    // addresses, for `driver-side-effect-lost`.
+    const LostSideEffect lost = lose_a_side_effect_read(TransportKind::SERIAL);
+    EXPECT_EQ(lost.own_closes, 0U);
+    EXPECT_EQ(lost.lost.count, 1U);
+    EXPECT_TRUE(lost.lost.has_details);
+    EXPECT_EQ(lost.lost.lost, (LostRange{.space = 0, .first = 0, .last = 0}));
+}
+
+TEST(ChannelEngine, ABrokenSideEffectAnswerOnASerialLineIsCountedLost) {
+    // D-322, round 1: the device answered, so its flags are cleared; a
+    // broken answer is a lost read too, with its range, and nothing closes.
+    const LostSideEffect lost =
+        lose_a_side_effect_read(TransportKind::SERIAL, Fault::GARBAGE);
+    EXPECT_EQ(lost.own_closes, 0U);
+    EXPECT_EQ(lost.retries, 0U);
+    EXPECT_EQ(lost.lost.count, 1U);
+    EXPECT_EQ(lost.lost.lost, (LostRange{.space = 0, .first = 0, .last = 0}));
+}
+
+TEST(ChannelEngine, AnUnreachableUnitBehindAGatewayIsNoLostSideEffect) {
+    // D-322: a gateway's answer that it cannot reach the unit is a valid
+    // frame; the device never got the request, so nothing is logged lost.
+    const LostSideEffect lost = lose_a_side_effect_read(
+        TransportKind::RTU_OVER_TCP, Fault::UNREACHABLE);
+    EXPECT_GE(lost.requests, 1U);
+    EXPECT_EQ(lost.lost.count, 0U);
 }
 
 TEST(ChannelEngine, ALostSideEffectReadOnASerialLineIsNotReadAgain) {
@@ -380,6 +480,7 @@ TEST(ChannelEngine, ALostSideEffectReadOnASerialLineIsNotReadAgain) {
     rig.run_until(FAST_PERIOD * 3 - MILLISECOND);  // polls at 0, 200, 400
     EXPECT_EQ(requests_of(rig.bus, 1), 3U);
     EXPECT_EQ(rig.engine.counts().retries, 0U);
+    EXPECT_EQ(rig.engine.counts().own_closes, 0U);  // nothing to close
 }
 
 TEST(ChannelEngine, AReadThatTimesOutIsRetriedWithinItsTurn) {

@@ -247,6 +247,7 @@ endif()
 scada_test_command(retainer_command scada-tag-test-retainer)
 scada_test_command(hung_writer_command scada-tagd-test-hung-writer)
 scada_test_command(clock_wait_command scada-tagd-test-clock-wait)
+scada_test_command(failing_wait_command scada-tagd-test-failing-wait)
 scada_add_test(scada-tag-retain-integration-test KIND integration
   SOURCES retain_integration_test.cpp
   DEPENDS scada::tag scada::tagd scada::service scada::test-support
@@ -279,10 +280,12 @@ scada_add_test(scada-tagd-store-integration-test KIND integration
   DEPENDS scada::confcommit scada::confcommit-tag scada::confstore
     scada::driver scada::tag scada::tagd scada::service scada::test-support
   ENVIRONMENT
-    "SCADA_TAGD_COMMAND=${tagd_command}")
+    "SCADA_TAGD_COMMAND=${tagd_command}"
+    "SCADA_TAGD_FAILING_WAIT_COMMAND=${failing_wait_command}|100")
 target_include_directories(scada-tagd-store-integration-test
   PRIVATE "${PROJECT_SOURCE_DIR}/libs/scada-driver/src")
-add_dependencies(scada-tagd-store-integration-test scada-tagd)
+add_dependencies(scada-tagd-store-integration-test scada-tagd
+  scada-tagd-test-failing-wait)
 
 scada_add_test(scada-tag-retiring-queue-integration-test KIND integration
   SOURCES retiring_queue_integration_test.cpp

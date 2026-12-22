@@ -2,6 +2,7 @@
 #include "scada/tagd/suspend.h"
 
 #include "active_follower.h"
+#include "failing_wait.h"
 #include "late_log.h"
 #include "refused_record.h"
 #include "report_log.h"
@@ -65,8 +66,11 @@ constexpr std::string_view USAGE =
     "the liveness of every process in it. Runs until stopped.\n"
     "\n"
     "Tag set: the tag-set.json of the version that the link active of the\n"
-    "version store names. If there is no active yet, it waits for one and\n"
-    "builds from the first it sees. It then follows active (an inotify\n"
+    "version store names. If there is no active yet, it reports readiness\n"
+    "with that as its status, waits for one and builds from the first it\n"
+    "sees; a store or tag set that cannot be read is waited on the same way,\n"
+    "looked at again every 5 s and logged again every 10 min while it lasts.\n"
+    "It then follows active (an inotify\n"
     "watch of the store, and a look every 5 s). A new version with the same\n"
     "tag set (a reload, or a switch back to the version it runs) is reported\n"
     "at once: its config_id in sys.proc.tagd.config_id, with\n"
@@ -1092,6 +1096,98 @@ BuildResult build_from(const confstore::Version& version,
             .host = std::nullopt};
 }
 
+// The start's wait for a usable version (D-321): readiness, the status
+// shown and the episode of a wait that keeps failing. Borrows the notifier,
+// the log and the error stream for its life.
+class StartWait {
+public:
+    StartWait(Notifier& notifier, Logger& logger, std::ostream& err,
+              std::int64_t warning_period_ns)
+        : notifier_(&notifier),
+          logger_(&logger),
+          err_(&err),
+          failing_(warning_period_ns) {}
+
+    [[nodiscard]] Notifier& notifier() noexcept { return *notifier_; }
+
+    // Reports readiness, once, and `text` as the status when it changed.
+    // False, after logging it, if readiness cannot be reported.
+    bool show(std::string text) {
+        if (ready_ && text == status_) {
+            return true;
+        }
+        if (!report_ready(*notifier_, *logger_, *err_, ready_, text)) {
+            return false;
+        }
+        status_ = std::move(text);
+        return true;
+    }
+
+    // A look of the wait failed for `reason`: counted, and the WARNING
+    // logged when it is due. The first failure's own record is the
+    // caller's.
+    void failed(std::string reason) {
+        const std::optional<detail::FailingFields> due =
+            failing_.failed(std::move(reason), monotonic_ns(),
+                            scada::realtime_ns() / NANOSECONDS_PER_MICROSECOND);
+        if (!due.has_value()) {
+            return;
+        }
+        logger_->log(LogLevel::WARNING,
+                     "the wait for a usable version keeps failing",
+                     {{"REASON", due->reason},
+                      {"COUNT", std::to_string(due->count)},
+                      {"FIRST_TIME_US", std::to_string(due->first_time_us)},
+                      {"MESSAGE_ID", MESSAGE_ID_WAIT_FAILING}});
+    }
+
+    // The wait stopped failing with `outcome` (`built`, `refused` or
+    // `no_active`): the NOTICE if a WARNING was logged in the episode.
+    void ended(std::string_view outcome) {
+        const std::optional<detail::FailingFields> fields = failing_.ended();
+        if (!fields.has_value()) {
+            return;
+        }
+        logger_->log(LogLevel::NOTICE,
+                     "the wait for a usable version no longer fails",
+                     {{"OUTCOME", std::string(outcome)},
+                      {"COUNT", std::to_string(fields->count)},
+                      {"FIRST_TIME_US", std::to_string(fields->first_time_us)},
+                      {"MESSAGE_ID", MESSAGE_ID_WAIT_FAILING_ENDED}});
+    }
+
+    // A round of the wait that gave no version: the store could not be
+    // read (`failed_look`, with `detail`), or the follower looked and found
+    // no `active`, which shows `idle_status` if it is not empty. False if
+    // readiness cannot be reported.
+    bool no_version(const ActiveFollower& follower, bool failed_look,
+                    std::string detail, std::string& last_problem,
+                    std::string_view idle_status) {
+        if (failed_look) {
+            if (!show("The version store cannot be read: " + detail +
+                      "; looking again")) {
+                return false;
+            }
+            failed(detail);
+            note_problem(*logger_, last_problem, std::move(detail));
+            return true;
+        }
+        if (!follower.saw_no_active()) {
+            return true;
+        }
+        ended("no_active");
+        return idle_status.empty() || show(std::string(idle_status));
+    }
+
+private:
+    Notifier* notifier_;
+    Logger* logger_;
+    std::ostream* err_;
+    detail::FailingWait failing_;
+    bool ready_ = false;
+    std::string status_;  // the status text last sent
+};
+
 // How the wait for a version ended.
 enum class Waited : std::uint8_t { VERSION, STOP, ERROR };
 
@@ -1104,8 +1200,9 @@ constexpr std::int64_t WAIT_ROUND_NS = 250 * NANOSECONDS_PER_MILLISECOND;
 // not empty, is logged once when the wait starts, with the store's path.
 Waited wait_for_version(ActiveFollower& follower,
                         std::optional<confstore::Version>& version,
-                        Notifier& notifier, Startup& startup,
-                        std::string_view what, const std::string& store) {
+                        StartWait& wait, Startup& startup,
+                        std::string_view what, std::string_view idle_status,
+                        const std::string& store) {
     Logger& logger = startup.logger;
     const std::optional<std::int64_t> feed = feed_period_ns(startup.settings);
     std::int64_t next_feed = monotonic_ns();
@@ -1121,16 +1218,21 @@ Waited wait_for_version(ActiveFollower& follower,
             version = std::move(seen).value();
             return Waited::VERSION;
         }
-        if (!seen.ok()) {
-            note_problem(logger, last_problem, std::move(detail));
-        } else if (!waiting_logged && !what.empty()) {
+        // D-321: ready, with the reason as the status, and waiting
+        // in-process, so that the unit's start limit is never reached by
+        // the wait.
+        if (!wait.no_version(follower, !seen.ok(), std::move(detail),
+                             last_problem, idle_status)) {
+            return Waited::ERROR;
+        }
+        if (seen.ok() && !waiting_logged && !what.empty()) {
             logger.log(LogLevel::NOTICE, what, {{"STORE", store}});
             waiting_logged = true;
         }
         if (feed.has_value() && now >= next_feed) {
             // Best effort, as in the main loop: a watchdog that stays
             // unfed restarts the service.
-            static_cast<void>(notifier.watchdog());
+            static_cast<void>(wait.notifier().watchdog());
             next_feed = now + *feed;
         }
         switch (wait_until(startup.signals, now + WAIT_ROUND_NS)) {
@@ -1180,11 +1282,14 @@ int start_from_store(const Options& options, std::ostream& err,
     const scada::tag::HostOptions host_settings =
         host_options(options, hooks, clock_pause(startup.signals, hooks));
     Notifier notifier(startup.settings);
-    bool ready = false;
-    // D-227: with no `active`, no readiness is reported, so the unit's
-    // start timeout restarts scada-tagd; this record says why at every
-    // start.
+    // D-321 (revises D-227): readiness is reported while scada-tagd waits
+    // for a first `active` or for a store or tag set that cannot be read,
+    // with the reason as the status, so that the unit's start limit is
+    // never reached by a wait; it waits in-process instead of being ended
+    // by its start timeout.
+    StartWait wait(notifier, logger, err, hooks.failing_warning_period_ns);
     std::string_view what = "no active configuration; waiting";
+    std::string_view idle_status = "No active configuration; waiting for one";
     std::string_view logged_what;
     std::string last_unreadable;
     for (;;) {
@@ -1193,8 +1298,8 @@ int start_from_store(const Options& options, std::ostream& err,
         // the same unreadable version.
         const std::string_view to_log = what == logged_what ? "" : what;
         logged_what = what;
-        switch (wait_for_version(follower.value(), version, notifier, startup,
-                                 to_log, options.store_dir)) {
+        switch (wait_for_version(follower.value(), version, wait, startup,
+                                 to_log, idle_status, options.store_dir)) {
             case Waited::VERSION:
                 break;
             case Waited::STOP:
@@ -1216,7 +1321,16 @@ int start_from_store(const Options& options, std::ostream& err,
         }
         if (result.built == Built::UNREADABLE) {
             // Not handled: the next 5 s look gives the version again. No
-            // record and no readiness on its account (D-227).
+            // record (it is no refusal, D-227); ready with the problem as
+            // the status, and the episode of D-321.
+            if (!wait.show("The tag set of version " +
+                           std::to_string(version->number) +
+                           " cannot be read: " + last_unreadable +
+                           "; looking again in 5 s")) {
+                return EXIT_ERROR;
+            }
+            wait.failed(confstore::version_name(version->number) + ": " +
+                        last_unreadable);
             continue;
         }
         follower.value().handled(version->number);
@@ -1224,20 +1338,21 @@ int start_from_store(const Options& options, std::ostream& err,
             // 13.5: --observe's 30 s start once the refusal is recorded.
             // The services do not wait for this: they wait for a
             // generation (D-227).
-            if (!report_ready(
-                    notifier, logger, err, ready,
-                    "Refused version " + std::to_string(version->number))) {
+            wait.ended("refused");
+            if (!wait.show("Refused version " +
+                           std::to_string(version->number))) {
                 return EXIT_ERROR;
             }
             what = "the active version is refused; waiting for the next one";
+            idle_status = {};
             continue;
         }
         GenerationHost& host = *result.host;
         SuspendWatch suspend;
         announce(logger, host, suspend);
         report_config(host, version->meta, logger);
-        if (!report_ready(notifier, logger, err, ready,
-                          "Generation " + std::to_string(host.generation()))) {
+        wait.ended("built");
+        if (!wait.show("Generation " + std::to_string(host.generation()))) {
             return EXIT_ERROR;
         }
         Following following{.follower = std::move(follower).value(),

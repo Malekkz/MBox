@@ -24,9 +24,12 @@ itself (D-227). Its drop-ins in `scada-drv-modbus.service.d/`:
 
 | Drop-in | Settings | Why |
 | --- | --- | --- |
-| `restart.conf` | restarts 5 s apart, at most 5 failed starts in 10 min | reference 14.4 |
 | `stop.conf` | `TimeoutStopSec=65s`, `KillMode=mixed` | a write in flight completes: the 60 s `write_timeout` cap and 5 s for the stop's margin (DI 10, D-257); a stop with no write in flight takes under 2 s |
 | `memory.conf` | `MemoryMax=768M` | the 660 MiB memory gate and room; 537 MiB measured on the worst tree |
+
+Its restarts are every service's, from the common unit template (reference
+14.4, D-321): 5 s apart, and after five failed starts in 10 min it stays
+failed while the rest runs, until `systemctl reset-failed scada-drv-modbus`.
 
 **Shutdown time, for UPS hold-up sizing.** An orderly stop with no write
 in flight takes under 2 s. A stop that arrives while a write is in flight

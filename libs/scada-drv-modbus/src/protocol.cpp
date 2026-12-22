@@ -5,6 +5,7 @@
 
 #include "scada/drv_modbus/protocol.h"
 
+#include "binder.h"
 #include "scada/common/large_allocator.h"
 #include "scada/common/status.h"
 #include "scada/driver/command_check.h"
@@ -1092,6 +1093,16 @@ driver::DeviceCaps ModbusProtocol::device_caps(
         .max_write_units = MAX_WRITE_REGISTERS,
         .max_frame_bytes = frame,
         .max_decoded_text_bytes = converts ? 2 * frame : 0};
+}
+
+std::string_view ModbusProtocol::space_name(
+    std::uint32_t space) const noexcept {
+    for (const detail::Named& table : detail::TABLE_NAMES) {
+        if (table.value == space) {
+            return table.name;
+        }
+    }
+    return {};
 }
 
 driver::PointCaps ModbusProtocol::point_caps(

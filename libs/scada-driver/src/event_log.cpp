@@ -7,6 +7,7 @@
 #include "scada/driver/connections.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/identity_run.h"
+#include "scada/driver/protocol.h"
 #include "scada/driver/transport.h"
 
 #include <algorithm>
@@ -202,6 +203,7 @@ namespace {
 
 // The devices' kinds of record that keep details while their first record
 // waits (D-314), and their place among a device's kept details.
+// A lost side-effect read keeps its range in `lost_` instead (D-322).
 constexpr std::size_t DETAIL_KINDS = 6;
 constexpr std::size_t NO_DETAIL = DETAIL_KINDS;
 
@@ -252,6 +254,8 @@ std::string_view held_kind_name(std::size_t kind) noexcept {
                 return "write echo mismatch";
             case DeviceEvent::STALE_FRAME:
                 return "stale frame dropped";
+            case DeviceEvent::SIDE_EFFECT_LOST:
+                return "side-effect lost";
         }
         return "unknown";
     }
@@ -276,8 +280,19 @@ std::size_t held_kinds_text(std::string_view reason,
                             std::span<char> out) noexcept {
     constexpr std::string_view PREFIX = "records held at the ";
     constexpr std::string_view SEPARATOR = ", ";
-    // ", and 18446744073709551615 more" at most: room kept for it.
+    constexpr std::string_view HEAD = ", and ";
+    constexpr std::string_view TAIL = " more";
+    // ", and 18446744073709551615 more" at most.
     constexpr std::size_t MORE_BYTES = 32;
+    // The room kept for ", and <n> more": n is at most the number of names,
+    // so the room is that number's digits, not the widest count's (D-322:
+    // seventeen kinds' names fit 384 bytes whole).
+    constexpr std::size_t DECIMAL = 10;
+    std::size_t digits = 1;
+    for (std::size_t rest = names.size(); rest >= DECIMAL; rest /= DECIMAL) {
+        ++digits;
+    }
+    const std::size_t more_room = HEAD.size() + digits + TAIL.size();
     std::size_t length = 0;
     const auto put = [&](std::string_view text) noexcept {
         const std::size_t taken = std::min(text.size(), out.size() - length);
@@ -292,20 +307,18 @@ std::size_t held_kinds_text(std::string_view reason,
         const std::size_t extra =
             (at == 0 ? 0 : SEPARATOR.size()) + names[at].size();
         const bool last = at + 1 == names.size();
-        if (length + extra + (last ? 0 : MORE_BYTES) > out.size()) {
+        if (length + extra + (last ? 0 : more_room) > out.size()) {
             // The names that do not fit are counted, never their counts.
             std::array<char, MORE_BYTES> more{};
-            const std::string_view head = ", and ";
-            std::copy(head.begin(), head.end(), more.begin());
+            std::copy(HEAD.begin(), HEAD.end(), more.begin());
             const auto result =
-                std::to_chars(more.data() + head.size(),
+                std::to_chars(more.data() + HEAD.size(),
                               more.data() + more.size(), names.size() - at);
             auto used = static_cast<std::size_t>(result.ptr - more.data());
-            const std::string_view tail = " more";
             const std::size_t room = more.size() - used;
-            std::copy_n(tail.begin(), std::min(tail.size(), room),
+            std::copy_n(TAIL.begin(), std::min(TAIL.size(), room),
                         more.begin() + static_cast<std::ptrdiff_t>(used));
-            used += std::min(tail.size(), room);
+            used += std::min(TAIL.size(), room);
             put({more.data(), used});
             return length;
         }
@@ -317,9 +330,20 @@ std::size_t held_kinds_text(std::string_view reason,
     return length;
 }
 
+SpaceNames::SpaceNames(const FrameProtocol& protocol) noexcept {
+    for (std::size_t space = 0; space < COUNT; ++space) {
+        names_.at(space) =
+            protocol.space_name(static_cast<std::uint32_t>(space));
+    }
+}
+
+SCADA_RT std::string_view SpaceNames::of(std::uint32_t space) const noexcept {
+    return space < COUNT ? names_.at(space) : std::string_view{};
+}
+
 EventLog::EventLog(const CompiledChannel& channel,
                    std::shared_ptr<LogQueue> queue, std::int64_t period_ns,
-                   std::size_t budget)
+                   std::size_t budget, const SpaceNames* names)
     : channel_(&channel),
       queue_(std::move(queue)),
       // The devices' kinds, keyed on the device; the channel's, keyless;
@@ -331,7 +355,9 @@ EventLog::EventLog(const CompiledChannel& channel,
       texts_(channel.devices.size() * TEXT_KINDS),
       period_ns_(std::max<std::int64_t>(period_ns, 1)),
       budget_(std::max<std::size_t>(budget, 1)),
-      folded_(channel.devices.size(), 0) {}
+      folded_(channel.devices.size(), 0),
+      lost_(channel.devices.size()),
+      names_(names) {}
 
 void EventLog::set_budget(std::size_t budget) noexcept {
     budget_ = std::max<std::size_t>(budget, 1);
@@ -433,6 +459,15 @@ void EventLog::keep_details(std::size_t key, std::size_t kind,
                         .reason = events.reason,
                         .has_details = events.has_details};
     if (kind < DEVICE_EVENTS) {
+        if (static_cast<DeviceEvent>(kind) == DeviceEvent::SIDE_EFFECT_LOST) {
+            if (key < lost_.size()) {
+                lost_[key] = {.first = events.lost.first,
+                              .last = events.lost.last,
+                              .space = events.lost.space,
+                              .has_details = events.has_details};
+            }
+            return;
+        }
         const std::size_t place = detail_place(static_cast<DeviceEvent>(kind));
         if (key >= other_codes_.size() || place == NO_DETAIL) {
             return;
@@ -461,6 +496,16 @@ void EventLog::load_details(std::size_t key, std::size_t kind,
     const Detail* detail = nullptr;
     const Text* text = nullptr;
     if (kind < DEVICE_EVENTS) {
+        if (static_cast<DeviceEvent>(kind) == DeviceEvent::SIDE_EFFECT_LOST) {
+            if (key < lost_.size()) {
+                const KeptLoss& kept = lost_[key];
+                out.lost = {.space = kept.space,
+                            .first = kept.first,
+                            .last = kept.last};
+                out.has_details = kept.has_details;
+            }
+            return;
+        }
         const std::size_t place = detail_place(static_cast<DeviceEvent>(kind));
         if (key >= other_codes_.size() || place == NO_DETAIL) {
             return;
@@ -881,6 +926,31 @@ bool EventLog::push_stale_frame(std::string_view name,
                        "stale frame dropped", record, timing, false);
 }
 
+bool EventLog::push_side_effect_lost(std::string_view name,
+                                     const EventRecord& events, bool details,
+                                     const RecordTiming& timing,
+                                     std::int64_t wall_ns) noexcept {
+    const Number count(events.count);
+    const Number first(events.lost.first);
+    const Number last(events.lost.last);
+    Record record;
+    record.add("MESSAGE_ID", "driver-side-effect-lost")
+        .add("CHANNEL", channel_->name)
+        .add("DEVICE", name);
+    if (details) {
+        const std::string_view table = names_ != nullptr
+                                           ? names_->of(events.lost.space)
+                                           : std::string_view{};
+        if (!table.empty()) {
+            record.add("TABLE", table);
+        }
+        record.add("FIRST", first.view()).add("LAST", last.view());
+    }
+    record.add("COUNT", count.view());
+    return send_record(*queue_, LogLevel::WARNING, wall_ns,
+                       "side-effect read lost", record, timing, false);
+}
+
 namespace {
 
 // The RS485 field of `driver-serial-rs485` (DI 0.27).
@@ -1052,6 +1122,9 @@ bool EventLog::push_device(std::size_t device, DeviceEvent kind,
     }
     if (kind == DeviceEvent::STALE_FRAME) {
         return push_stale_frame(name, events, details, timing, wall_ns);
+    }
+    if (kind == DeviceEvent::SIDE_EFFECT_LOST) {
+        return push_side_effect_lost(name, events, details, timing, wall_ns);
     }
     const Number count(events.count);
     const Number check(events.check);

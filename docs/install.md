@@ -95,6 +95,27 @@ delays every answer and with it the poll cycle. While the driver runs,
 `ttyUSB0`) reads 1 when the setting was taken. An adapter that keeps a
 longer timer is set on the target, outside this build.
 
+Keep devices whose reads clear flags (a `side_effect` range of CS `read:`:
+latched alarms, event counters, a FIFO read pointer) off plain serial
+lines where those flags matter; put them on `tcp`, or behind a gateway
+(`rtu_over_tcp`). When such a read times out the driver cannot tell
+whether the device answered and cleared its flags: on `tcp` and
+`rtu_over_tcp` it closes the connection, so that no late request reaches
+the device (driver interface contract 7.3, decision D-322), and the range
+is read again on the new one. A serial line has nothing to close. On
+every framing the flags of a timed-out read, or of a read whose answer
+was broken, may be lost; each loss is logged as `driver-side-effect-lost`
+with the device, table and addresses. A rise in that record means the
+device answers too slowly for its `timeout`, or the line is noisy.
+
+A dead clear-on-read device behind a gateway that stays silent, rather
+than answering exception 0B, makes the driver reconnect to the gateway at
+each poll of the range, and every unit behind it sees the reconnect, until
+the device is demoted (`demote_after` failed requests). A demoted device
+is only probed, never on that range, so the reconnects stop until it
+answers again. Set `demote_after` low for such a device, or configure the
+gateway to answer 0B for a unit that does not respond.
+
 ### The drivers' records and journald's rate limit
 
 journald drops a unit's records past its rate limit, by default 10,000 in
@@ -202,6 +223,25 @@ service is ordered after it. Every service but `scada-tagd` is ordered after
 stops the services first, then `scada-tagd`, and a restart of `scada-tagd`
 restarts no other unit (decision D-297).
 
+Every service, `scada-tagd` included, has one restart limit from the common
+unit template (reference 14.4, decision D-321): `RestartSec=5s`,
+`StartLimitIntervalSec=600` and `StartLimitBurst=5`. A service that
+crashes, stalls or misses its watchdog is started again after 5 s. A
+service started five times within 10 min is not started a sixth time and
+stays failed while the rest runs; each restart after a crash or a watchdog
+stop counts, and so does an operator's own `systemctl start` or `systemctl
+restart`. Several manual restarts within 10 min while diagnosing a fault
+can therefore leave a unit failed with the same result.
+`systemctl status <unit>` then shows it failed, and `systemctl show -p
+Result <unit>` prints `Result=start-limit-hit`. Find the cause in
+`journalctl -u <unit>`, fix it, and start it again with `systemctl
+reset-failed <unit>` and `systemctl start <unit>`. No drop-in may change
+the three settings; the install layout test checks that. `scada-tagd`
+reports readiness while it waits for a usable version (no `active` yet, or
+a store or tag set that cannot be read), with the reason as its status
+(`systemctl status scada-tagd` shows it), so a wait never counts against
+the limit; it recovers by itself once the store can be read.
+
 An orderly shutdown of the services takes up to about 80 s: the slowest
 service's stop (`scada-drv-modbus`, up to 65 s), then `scada-tagd`'s (up
 to 15 s), which writes the retained values last. Size a UPS or a
@@ -227,7 +267,7 @@ systemctl show -p MainPID -p NRestarts scada-hello.service
 systemctl kill --signal=SIGUSR1 scada-hello.service
 ```
 
-The watchdog interval is 10 s and the restart delay 1 s. Within about 12 s:
+The watchdog interval is 10 s and the restart delay 5 s. Within about 16 s:
 
 ```
 journalctl -u scada-hello.service -n 20
