@@ -1,5 +1,5 @@
-// LargeAllocator (decision D-240, #294): blocks of LARGE_BLOCK_BYTES or more
-// are mappings of their own, smaller ones come from operator new, and a
+// LargeAllocator (decision D-240, #294, #485): blocks of LARGE_BLOCK_BYTES or
+// more are mappings of their own, smaller ones come from operator new, and a
 // refusal is std::bad_alloc, never null.
 
 #include "scada/common/large_allocator.h"
@@ -9,10 +9,12 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <limits>
 #include <new>
 #include <numeric>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -54,6 +56,24 @@ TEST(LargeAllocator, ALargeBlockIsAMappingAndASmallOneIsNot) {
     small.back() = MARK;
     EXPECT_EQ(small.back(), MARK);
     allocator.deallocate(small.data(), small.size());
+}
+
+// The threshold equals the drivers' deployed MALLOC_MMAP_THRESHOLD_ (D-263,
+// D-240 amended): below it the C library keeps a block on its heap, at or
+// above it LargeAllocator maps it, so no size is left between the two. Where
+// each block goes at the threshold is observed in large_placement_test.cpp.
+TEST(LargeAllocator, TheThresholdIsTheDriversMmapThreshold) {
+    std::ifstream dropin(SCADA_DRIVER_ENVIRONMENT_DROPIN);
+    ASSERT_TRUE(dropin.is_open());
+    constexpr std::string_view KEY = "Environment=MALLOC_MMAP_THRESHOLD_=";
+    std::string line;
+    std::string value;
+    while (std::getline(dropin, line)) {
+        if (line.starts_with(KEY)) {
+            value = line.substr(KEY.size());
+        }
+    }
+    EXPECT_EQ(value, std::to_string(LARGE_BLOCK_BYTES));
 }
 
 TEST(LargeAllocator, AVectorKeepsItsValuesAcrossTheThresholdBothWays) {

@@ -30,6 +30,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -298,57 +299,94 @@ Result<std::vector<std::string>> list_directory(int dir_fd,
 
 Result<std::vector<std::string>> list_directory(int dir_fd, std::string& detail,
                                                 bool& complete) {
+    return detail::list_directory_up_to(dir_fd, MAX_DIRECTORY_ENTRIES, detail,
+                                        complete);
+}
+
+namespace detail {
+
+std::optional<DirentRecord> dirent_record_at(std::span<const char> records,
+                                             std::size_t offset) noexcept {
+    constexpr std::size_t LENGTH_AT = offsetof(dirent64, d_reclen);
+    constexpr std::size_t NAME_AT = offsetof(dirent64, d_name);
+    using Length = decltype(dirent64{}.d_reclen);
+    if (offset > records.size() || records.size() - offset < NAME_AT + 1) {
+        return std::nullopt;
+    }
+    const std::size_t left = records.size() - offset;
+    // Read with a copy, not a cast (coding standard, section 12).
+    std::array<char, sizeof(Length)> raw{};
+    std::ranges::copy(records.subspan(offset + LENGTH_AT, raw.size()),
+                      raw.begin());
+    const auto length = static_cast<std::size_t>(std::bit_cast<Length>(raw));
+    if (length < NAME_AT + 1 || length > left) {
+        return std::nullopt;
+    }
+    const std::span<const char> name_room =
+        records.subspan(offset + NAME_AT, length - NAME_AT);
+    const auto end = std::ranges::find(name_room, '\0');
+    if (end == name_room.end()) {
+        return std::nullopt;
+    }
+    return DirentRecord{.length = length,
+                        .name = std::string_view(
+                            name_room.data(),
+                            static_cast<std::size_t>(end - name_room.begin()))};
+}
+
+Result<std::vector<std::string>> list_directory_up_to(int dir_fd,
+                                                      std::size_t limit,
+                                                      std::string& detail,
+                                                      bool& complete) {
     complete = true;
-    // A descriptor of its own: the stream takes it over, moves its position
-    // and closes it.
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
-    const int copy = ::openat(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (copy < 0) {
+    // A descriptor of its own, whose position the reads move.
+    const Fd directory =
+        open_at(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (directory.get() < 0) {
         detail = "cannot open the directory: " + errno_text(errno);
         return Status(StatusCode::IO_ERROR, "cannot open a directory");
     }
-    const std::unique_ptr<DIR, DirCloser> stream(::fdopendir(copy));
-    if (stream == nullptr) {
-        const int error = errno;
-        const Fd unused(copy);  // not taken over: closed here
-        detail = "cannot read the directory: " + errno_text(error);
-        return Status(StatusCode::IO_ERROR, "cannot read a directory");
-    }
-
+    // The records go to this buffer on the stack, not to a stream that the
+    // C library would allocate on the heap (D-319, #485).
+    alignas(dirent64) std::array<char, LIST_BUFFER_BYTES> buffer{};
     std::vector<std::string> names;
-    while (names.size() < MAX_DIRECTORY_ENTRIES) {
-        errno = 0;
-        // NOLINTNEXTLINE(concurrency-mt-unsafe): the stream belongs to this call alone; readdir is safe on separate streams
-        const dirent* const entry = ::readdir(stream.get());
-        if (entry == nullptr) {
-            if (errno != 0) {
-                detail = "cannot read the directory: " + errno_text(errno);
+    while (true) {
+        const ssize_t got =
+            ::getdents64(directory.get(), buffer.data(), buffer.size());
+        if (got < 0) {
+            // A directory removed while open reads as ended, as the C
+            // library's readdir had it (POSIX); past the limit, any read
+            // error only ends the look for one more entry, as before.
+            if (errno == ENOENT || names.size() == limit) {
+                break;
+            }
+            detail = "cannot read the directory: " + errno_text(errno);
+            return Status(StatusCode::IO_ERROR, "cannot read a directory");
+        }
+        if (got == 0) {
+            break;
+        }
+        const std::span<const char> records(buffer.data(),
+                                            static_cast<std::size_t>(got));
+        std::size_t offset = 0;
+        while (offset < records.size()) {
+            const std::optional<DirentRecord> record =
+                dirent_record_at(records, offset);
+            if (!record.has_value()) {
+                detail = "cannot read the directory: a malformed record";
                 return Status(StatusCode::IO_ERROR, "cannot read a directory");
             }
-            break;
-        }
-        // d_name is the one C array of the interface; it is NUL-terminated.
-        const std::string_view name(std::data(
-            entry
-                ->d_name));  // NOLINT(bugprone-suspicious-stringview-data-usage,cppcoreguidelines-pro-bounds-array-to-pointer-decay): NUL-terminated by the operating system
-        if (name != "." && name != "..") {
-            names.emplace_back(name);
-        }
-    }
-    // At the limit: one more entry that is not "." or ".." means some were
-    // left out.
-    while (names.size() == MAX_DIRECTORY_ENTRIES) {
-        // NOLINTNEXTLINE(concurrency-mt-unsafe): the stream belongs to this call alone; readdir is safe on separate streams
-        const dirent* const entry = ::readdir(stream.get());
-        if (entry == nullptr) {
-            break;
-        }
-        const std::string_view name(std::data(
-            entry
-                ->d_name));  // NOLINT(bugprone-suspicious-stringview-data-usage,cppcoreguidelines-pro-bounds-array-to-pointer-decay): NUL-terminated by the operating system
-        if (name != "." && name != "..") {
-            complete = false;
-            break;
+            offset += record->length;
+            if (record->name == "." || record->name == "..") {
+                continue;
+            }
+            if (names.size() == limit) {
+                // One more entry: only the first `limit` were returned.
+                complete = false;
+                std::ranges::sort(names);
+                return names;
+            }
+            names.emplace_back(record->name);
         }
     }
     // The operating system gives no order; a fixed one makes what callers
@@ -356,6 +394,8 @@ Result<std::vector<std::string>> list_directory(int dir_fd, std::string& detail,
     std::ranges::sort(names);
     return names;
 }
+
+}  // namespace detail
 
 RegionBuilder::RegionBuilder(int dir_fd, std::string name,
                              std::string temporary, Fd file,

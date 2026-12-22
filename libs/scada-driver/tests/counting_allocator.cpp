@@ -31,6 +31,9 @@ std::atomic<std::size_t> large_count{0};
 std::atomic<std::size_t> largest{0};
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
+// The floor is LARGE_BLOCK_BYTES on purpose, and follows it (64 KiB since
+// #485): a block this large through operator new is one LargeAllocator
+// would have mapped, so any one counted is a container left on the heap.
 void note(std::size_t bytes) noexcept {
     if (bytes < scada::LARGE_BLOCK_BYTES ||
         !counting.load(std::memory_order_relaxed)) {
