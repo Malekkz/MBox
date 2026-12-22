@@ -60,7 +60,7 @@ jobs:
   # DIAGNOSTIC for #485 (fix b), reverted before review: ARM64 figures for
   # the committee (the settle gate under --repeat, gate 145, the lateness of
   # the workers and the scan thread across reloads, the page size and
-  # LargeAllocator's munmap count), main at b18191a0 against this branch. A
+  # LargeAllocator's munmap count), main at b152aeb against this branch. A
   # measurement, not a check: nothing here fails the run.
   diagnostic-485:
     name: ${{ needs.events.outputs.prefix }}DIAGNOSTIC 485 (ARM64, ${{ matrix.side }})
@@ -81,7 +81,7 @@ jobs:
         if: matrix.side == 'main'
         with:
           persist-credentials: false
-          ref: b18191a0426fa6eb7e34c9a2db4079e84df5e446
+          ref: b152aeb44f7f0a4dffc6eb0f9500df60195c8214
           path: base
       - uses: ./.github/actions/setup-build-machine
       - name: Check the architecture
