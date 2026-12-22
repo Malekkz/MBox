@@ -91,6 +91,7 @@ WatchNews ActiveFollower::take_watch_news() noexcept {
 
 Result<std::optional<confstore::Version>> ActiveFollower::poll(
     std::int64_t now_ns, std::string& detail) {
+    saw_no_active_ = false;
     const ActiveWatch::Taken taken = watch_.take();
     const bool due = !next_look_ns_.has_value() || now_ns >= *next_look_ns_;
     if (!taken.look && !due) {
@@ -110,6 +111,7 @@ Result<std::optional<confstore::Version>> ActiveFollower::poll(
     }
     const Result<confstore::VersionNumber> number = store_.active_number();
     if (!number.ok() && number.status().code() == StatusCode::NOT_FOUND) {
+        saw_no_active_ = true;
         return std::optional<confstore::Version>();  // no `active` yet
     }
     if (!number.ok()) {

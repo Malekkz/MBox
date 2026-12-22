@@ -60,6 +60,13 @@ set(rejected_cases
   "dropin-binds-tagd|${unitdir}/scada-drv-modbus.service.d/tagd.conf|CREATE|BindsTo=scada-tagd.service"
   "dropin-empty-after|${unitdir}/scada-drv-modbus.service.d/order.conf|CREATE|After="
   "modbus-swap|${unitdir}/scada-drv-modbus.service|DELETE|^MemorySwapMax=0$"
+  # One restart limit for every service, in the template only (D-321).
+  "tagd-no-start-limit-burst|${unitdir}/scada-tagd.service|DELETE|^StartLimitBurst=5$"
+  "modbus-start-limit-off|${unitdir}/scada-drv-modbus.service|DELETE|^StartLimitIntervalSec=600$|APPEND|StartLimitIntervalSec=0"
+  "tagd-restart-1s|${unitdir}/scada-tagd.service|DELETE|^RestartSec=5s$|APPEND|RestartSec=1"
+  "dropin-start-limit-burst|${unitdir}/scada-tagd.service.d/limit.conf|CREATE|[Unit]<newline>StartLimitBurst=0"
+  "modbus-restart-dropin-back|${unitdir}/scada-drv-modbus.service.d/restart.conf|CREATE|[Unit]<newline>StartLimitIntervalSec=600<newline>StartLimitBurst=10<newline>[Service]<newline>RestartSec=5s"
+  "dropin-start-limit-old-name|${unitdir}/scada-drv-modbus.service.d/legacy.conf|CREATE|[Unit]<newline>StartLimitInterval=0"
   # journald's rate limit pinned in the driver units only, and no drop-in
   # changes it (D-314).
   "modbus-no-log-rate-burst|${unitdir}/scada-drv-modbus.service|DELETE|^LogRateLimitBurst="

@@ -217,6 +217,11 @@ foreach(unit IN LISTS UNITS)
       endif()
     endforeach()
     expect_setting("${unit}" s MemorySwapMax 0)
+    # One restart limit for every service, scada-tagd included (reference
+    # 14.4, D-321).
+    expect_setting("${unit}" s StartLimitIntervalSec 600)
+    expect_setting("${unit}" s StartLimitBurst 5)
+    expect_setting("${unit}" s RestartSec 5s)
   endif()
 endforeach()
 # Nor does a drop-in of a service unit set a dependency on scada-tagd, or
@@ -235,6 +240,14 @@ foreach(dropin IN LISTS service_dropins)
   if(dependency_lines)
     message(SEND_ERROR
       "the drop-in ${dropin} sets a dependency on scada-tagd (D-227): ${dependency_lines}")
+  endif()
+  # The restart limit is the template's alone (D-321): no drop-in loosens,
+  # tightens or removes it, under the key's old name either.
+  file(STRINGS "${STAGE}/${UNITDIR}/${dropin}" limit_lines
+    REGEX "^(StartLimitIntervalSec|StartLimitInterval|StartLimitBurst|RestartSec)=")
+  if(limit_lines)
+    message(SEND_ERROR
+      "the drop-in ${dropin} sets the restart limit (D-321): ${limit_lines}")
   endif()
 endforeach()
 
@@ -611,7 +624,7 @@ if(EXISTS "${STAGE}/${UNITDIR}/scada-drv-modbus.service")
     endif()
   endforeach()
 endif()
-foreach(dropin IN ITEMS restart stop memory)
+foreach(dropin IN ITEMS stop memory)
   expect_file("${UNITDIR}/scada-drv-modbus.service.d/${dropin}.conf")
 endforeach()
 function(expect_modbus_dropin dropin expected)
@@ -624,8 +637,6 @@ function(expect_modbus_dropin dropin expected)
     endif()
   endif()
 endfunction()
-expect_modbus_dropin(restart
-  "[Unit];StartLimitIntervalSec=600;StartLimitBurst=5;[Service];RestartSec=5s")
 # 65 s: the 60 s write_timeout cap and the stop's margin (D-257, the owner's
 # ruling of 2026-12-13 on #105).
 expect_modbus_dropin(stop "[Service];TimeoutStopSec=65s;KillMode=mixed")

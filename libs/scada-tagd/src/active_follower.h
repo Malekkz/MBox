@@ -108,6 +108,11 @@ public:
     [[nodiscard]] Result<std::optional<confstore::Version>> poll(
         std::int64_t now_ns, std::string& detail);
 
+    // Whether the last `poll` looked at the store and found no `active`
+    // (13.5, the first start): not after a round with nothing to look at,
+    // an error or a version. scada-tagd ends a failing wait on it (D-321).
+    [[nodiscard]] bool saw_no_active() const noexcept { return saw_no_active_; }
+
     // Records that the version `number` was handled: `poll` gives it no
     // more, until `active` names another one and then this one again.
     void handled(confstore::VersionNumber number) noexcept {
@@ -138,6 +143,8 @@ private:
     std::optional<confstore::VersionNumber> handled_;
     // Set by the first `poll`.
     std::optional<std::int64_t> next_look_ns_;
+    // What the last `poll` found (`saw_no_active`).
+    bool saw_no_active_ = false;
 };
 
 }  // namespace scada::tagd
