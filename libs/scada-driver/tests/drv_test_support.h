@@ -89,6 +89,10 @@ struct DrvTestOptions {
     // `--gate-retries PATH`: a reload's retry that is due waits while PATH
     // exists (DriverSettings::retry_gate; D-292).
     std::string gate_retries;
+    // `--gate-running-polls PATH`: the running poll of the store mode
+    // (every 5 s) waits while PATH exists
+    // (DriverSettings::running_poll_gate; D-320).
+    std::string gate_running_polls;
     std::string gate_release;
     // `--unreadable-loads N`: the first N loads end UNREADABLE (D-213).
     std::uint32_t unreadable_loads = 0;

@@ -340,8 +340,9 @@ scada_add_test(scada-driver-process-integration-test KIND integration
     ReloadedStrings)
 add_dependencies(scada-driver-process-integration-test
   scada-tagd scada-drv-test scada-driver-test-sim)
-# A driver that cannot map a region of another process (D-271): it runs the
-# driver as another user, so it must run as root, with the label `root`
+# A driver that cannot map a region of another process (D-271), and one whose
+# store it may not open (PERMISSION_DENIED, D-320): it runs the driver as
+# another user, so it must run as root, with the label `root`
 # (`sudo ctest --preset root`), and never in parallel with the other tests
 # that run processes as the users 65533 and 65534.
 scada_add_test(scada-driver-refused-root-test KIND integration

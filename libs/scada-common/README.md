@@ -33,7 +33,7 @@ mapping and the real-time annotation.
 - `LargeAllocator<T>`, `LargeVector<T>`, `LargeString`
   (`large_allocator.h`): a standard allocator for the large containers of
   configuration load, compile and engine build (decision D-240). A block of
-  128 KiB or more is an anonymous mapping of its own, returned whole when
+  64 KiB or more is an anonymous mapping of its own, returned whole when
   freed; a smaller one comes from operator new. It keeps a generation
   change's resident peak independent of where small heap blocks fall. Not
   for real-time code: it makes system calls. Like every standard allocator

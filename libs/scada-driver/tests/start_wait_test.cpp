@@ -10,9 +10,11 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <new>
 #include <string>
 #include <string_view>
@@ -231,6 +233,105 @@ TEST(StartWait, TheStartFailedReasonWithoutMemoryIsTheMessage) {
               "out of memory (test)");
     EXPECT_EQ(start_failed_reason(out, ""), "the start failed");
     EXPECT_TRUE(out.empty());
+}
+
+// D-320 (#442): only a store present but unusable refuses; an I/O error or
+// exhaustion idles in the failing episode; NOT_FOUND and the rest idle.
+// PERMISSION_DENIED is tested here: the root preset bypasses permissions.
+TEST(StartWait, TheStoreOpenVerdictOfEachCode) {
+    EXPECT_EQ(store_open_verdict(StatusCode::FAILED_PRECONDITION),
+              StoreOpenVerdict::REFUSE_UNUSABLE);
+    EXPECT_EQ(store_open_verdict(StatusCode::PERMISSION_DENIED),
+              StoreOpenVerdict::REFUSE_UNUSABLE);
+    EXPECT_EQ(store_open_verdict(StatusCode::IO_ERROR),
+              StoreOpenVerdict::IDLE_PASSING);
+    EXPECT_EQ(store_open_verdict(StatusCode::RESOURCE_EXHAUSTED),
+              StoreOpenVerdict::IDLE_PASSING);
+    for (const StatusCode code :
+         {StatusCode::OK, StatusCode::INVALID_ARGUMENT,
+          StatusCode::OUT_OF_RANGE, StatusCode::NOT_FOUND,
+          StatusCode::ALREADY_EXISTS, StatusCode::UNAVAILABLE,
+          StatusCode::TIMEOUT, StatusCode::DATA_CORRUPT,
+          StatusCode::UNSUPPORTED, StatusCode::INTERNAL}) {
+        EXPECT_EQ(store_open_verdict(code), StoreOpenVerdict::IDLE)
+            << to_string(code);
+    }
+}
+
+constexpr std::int64_t PERIOD = 600 * SECOND;
+
+// D-320 (#432): the WARNING is due a period after the first failure, then
+// every period from when it was logged; COUNT counts every failure and the
+// first wall time stays.
+TEST(FailingEpisode, TheWarningRepeatsEveryPeriodWithTheFirstTime) {
+    FailingEpisode episode(PERIOD);
+    EXPECT_FALSE(episode.active());
+    EXPECT_EQ(episode.due_ns(), std::numeric_limits<std::int64_t>::max());
+    EXPECT_FALSE(episode.warning_due(PERIOD * 4));
+    constexpr std::int64_t WALL = 1'700'000'000 * SECOND;
+    EXPECT_TRUE(episode.failed("EIO", "a", 100, WALL));
+    EXPECT_TRUE(episode.active());
+    EXPECT_FALSE(episode.failed("EIO", "a", 200, WALL + 100));
+    EXPECT_EQ(episode.count(), 2U);
+    EXPECT_EQ(episode.first_wall_ns(), WALL);
+    EXPECT_EQ(episode.due_ns(), 100 + PERIOD);
+    EXPECT_FALSE(episode.warning_due(100 + PERIOD - 1));
+    EXPECT_TRUE(episode.warning_due(100 + PERIOD));
+    EXPECT_FALSE(episode.warning_due(100 + PERIOD));
+    EXPECT_EQ(episode.due_ns(), 100 + 2 * PERIOD);
+    // Late: the next is a period after this one, with no burst.
+    EXPECT_TRUE(episode.warning_due(100 + 5 * PERIOD));
+    EXPECT_FALSE(episode.warning_due(100 + 5 * PERIOD + 1));
+    EXPECT_EQ(episode.due_ns(), 100 + 6 * PERIOD);
+    EXPECT_FALSE(episode.failed("ENOMEM", "b", 300, WALL + 200));
+    EXPECT_EQ(episode.count(), 3U);
+    EXPECT_EQ(episode.first_wall_ns(), WALL);
+    EXPECT_EQ(episode.reason(), "ENOMEM");
+    EXPECT_EQ(episode.config_id(), "b");
+    EXPECT_TRUE(episode.end());
+    EXPECT_FALSE(episode.active());
+    EXPECT_EQ(episode.count(), 0U);
+    EXPECT_FALSE(episode.end());
+    EXPECT_FALSE(episode.warning_due(100 + 6 * PERIOD));
+}
+
+// The end is logged only after a WARNING: an episode shorter than a period
+// ends silently, and the next one starts afresh.
+TEST(FailingEpisode, AnEpisodeWithoutAWarningEndsSilently) {
+    FailingEpisode episode(PERIOD);
+    EXPECT_TRUE(episode.failed("EIO", "a", 0, SECOND));
+    EXPECT_FALSE(episode.warning_due(PERIOD - 1));
+    EXPECT_FALSE(episode.end());
+    EXPECT_TRUE(episode.failed("EIO", "a", 2 * PERIOD, 3 * SECOND));
+    EXPECT_EQ(episode.count(), 1U);
+    EXPECT_EQ(episode.first_wall_ns(), 3 * SECOND);
+    EXPECT_EQ(episode.due_ns(), 3 * PERIOD);
+}
+
+TEST(FailingEpisode, TheDueTimeSaturates) {
+    FailingEpisode episode(PERIOD);
+    constexpr std::int64_t LATE = std::numeric_limits<std::int64_t>::max() - 1;
+    EXPECT_TRUE(episode.failed("EIO", "a", LATE, 0));
+    EXPECT_EQ(episode.due_ns(), std::numeric_limits<std::int64_t>::max());
+    EXPECT_FALSE(episode.warning_due(LATE));
+}
+
+std::string text_of(const std::array<char, UTC_TEXT_SIZE>& text) {
+    return {text.data(), text.size()};
+}
+
+TEST(StartWait, TheUtcTextHasSecondsAndAZ) {
+    EXPECT_EQ(text_of(utc_text(0)), "1970-01-01T00:00:00Z");
+    // 2026-12-21T14:58:02Z, with a fraction that is truncated.
+    constexpr std::int64_t MOMENT = 1'797'865'082;
+    EXPECT_EQ(text_of(utc_text(MOMENT * SECOND + SECOND - 1)),
+              "2026-12-21T14:58:02Z");
+    // 2000-02-29T23:59:59Z, a leap day.
+    EXPECT_EQ(text_of(utc_text(951'868'799 * SECOND)), "2000-02-29T23:59:59Z");
+    // Before the epoch: floored, not rounded towards zero.
+    EXPECT_EQ(text_of(utc_text(-1)), "1969-12-31T23:59:59Z");
+    EXPECT_EQ(text_of(utc_text(std::numeric_limits<std::int64_t>::max())),
+              "2262-04-11T23:47:16Z");
 }
 
 }  // namespace

@@ -1578,7 +1578,10 @@ void companion_times(CompiledDevice& device) {
 void check_companion_rings(Reader& reader, std::span<const NodeId> nodes,
                            const CompiledDevice& device) {
     enum class Mark : std::uint8_t { NEW, OPEN, DONE };
-    std::vector<Mark> marks(device.points.size(), Mark::NEW);
+    // A large container (D-240): 1 B a point, so a device of 65,536 points
+    // makes exactly 64 KiB, which the counted drivers' guard found on the
+    // heap when the threshold came down to 64 KiB (#485).
+    LargeVector<Mark> marks(device.points.size(), Mark::NEW);
     // Iterative depth-first walk: (point, next companion to visit).
     std::vector<std::pair<std::size_t, std::size_t>> stack;
     for (std::size_t start = 0; start < nodes.size(); ++start) {

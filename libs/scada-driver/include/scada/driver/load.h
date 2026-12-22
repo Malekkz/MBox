@@ -99,6 +99,12 @@ enum class LoadOutcome : std::uint8_t {
     // ("permissions"); ENOENT is retried once inside the load (a version
     // removed by retention under it), then DAMAGED.
     UNREADABLE,
+    // Never from a load: at the start, the store is present but cannot be
+    // used (a link loop, too long a path, not a directory, no permission;
+    // D-320, #442). The driver attaches and refuses with CASE
+    // `store_unusable`, `config_id` 0 since no version was read, and opens
+    // the store again every 5 s until it can be used.
+    STORE_UNUSABLE,
 };
 
 // What `load_generation` gives. `config_id` and `version` are what
@@ -341,7 +347,8 @@ inline constexpr std::size_t MAX_ERROR_PARTS = 8;
 // The records of a load that ended without a configuration, all at ERROR
 // (the review of PR 252, S1): first `driver-config-refused` with CASE
 // (`no_matching_version`, `damaged_version`, `compile_refused`,
-// `unreadable` for a load retried, D-213), CONFIG_ID,
+// `unreadable` for a load retried, D-213, `store_unusable`, D-320),
+// CONFIG_ID,
 // VERSION, CONFIG_HASH, REASON (whole in the message) and ERRORS (how many
 // the compile gave); then one `driver-config-refused-error` per kept error,
 // CONFIG_ID and INDEX (from 1), its full text the message. A text longer

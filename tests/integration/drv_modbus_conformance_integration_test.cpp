@@ -2522,7 +2522,12 @@ protected:
 // answer never came unasked. The discard is the only defence here, as a
 // late answer of the same unit and shape cannot be told from the next
 // request's own (DI 7.2, "what remains"), so taking it would write no
-// stale frame either: the change log is the proof.
+// stale frame either: the change log is the proof. The delayed request
+// itself ends as a time-out: d1 counts at least 1, where an answer taken
+// as that request's own, late, counts none, which only this count shows.
+// At least 1, not exactly 1: that also assumed that no other request
+// timed out in about 6 s of polling, which a stall of the simulator over
+// the 200 ms time-out breaks (D-325).
 TEST_F(ModbusRtuLateAnswer, ALateAnswerAfterATimeOutIsDiscarded) {
     ASSERT_TRUE(run(
         [](std::uint16_t port) {
@@ -2542,7 +2547,7 @@ TEST_F(ModbusRtuLateAnswer, ALateAnswerAfterATimeOutIsDiscarded) {
         << as_int(read(handle("d1.p")));
     EXPECT_TRUE(good_with(read(handle("d1.q")), Q_VALUE))
         << as_int(read(handle("d1.q")));
-    EXPECT_TRUE(reaches("sys.dev.d1.timeouts", 1));
+    EXPECT_TRUE(counts("sys.dev.d1.timeouts", 1)) << "\n" << sim_out();
     EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_TRUE(stops());
     EXPECT_EQ(count_of(driver_err(), R"(MESSAGE_ID="driver-stale-frame")"), 0U)
