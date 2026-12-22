@@ -31,7 +31,16 @@ bool matches_name_pattern(std::string_view pattern, std::string_view name,
             ++cursor;
             ++pos;
         } else if (cursor < pattern.size() && pattern[cursor] == '*') {
-            star = cursor++;
+            // A run of `*` is taken at once: name[pos] is not `*` (the
+            // branch above took it), so each `*` of the run would take one
+            // step here, leaving `pos` where it is, and end with `star` on
+            // the run's last. The same state and steps, without the walk
+            // (#446, D-326).
+            const std::size_t end = std::min(
+                pattern.find_first_not_of('*', cursor), pattern.size());
+            steps += end - cursor - 1;  // the first `*` was counted above
+            star = end - 1;
+            cursor = end;
             resume = pos;
         } else if (star != std::string_view::npos && name[resume] != '.') {
             cursor = star + 1;

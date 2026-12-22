@@ -74,6 +74,15 @@ target_compile_definitions(scada-conf-expression-differential-test PRIVATE
   "SCADA_CONF_EXPRESSION_FUZZ_CORPUS=\"${CMAKE_CURRENT_SOURCE_DIR}/../fuzz/corpus/expression_fuzz\""
   "SCADA_CONF_CORPUS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/corpus\""
   "SCADA_CONF_CORPUS_BROKEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/corpus_broken\"")
+# The name-pattern matcher against its copy from before #446 (D-326): the
+# same answer and step count over the fuzz corpus, the gate trees' pattern
+# shapes, edge cases and generated pairs. Delete it with
+# ../reference/src/name_pattern_reference.cpp.
+scada_add_test(scada-conf-name-pattern-differential-test KIND unit
+  SOURCES name_pattern_differential_test.cpp
+  DEPENDS scada::conf scada::conf-name-pattern-reference)
+target_compile_definitions(scada-conf-name-pattern-differential-test PRIVATE
+  "SCADA_CONF_NAME_PATTERN_FUZZ_CORPUS=\"${CMAKE_CURRENT_SOURCE_DIR}/../fuzz/corpus/name_pattern_differential_fuzz\"")
 # expression_types.h: the type checker, not part of the public interface.
 target_include_directories(scada-conf-unit-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")

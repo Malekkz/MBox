@@ -9391,3 +9391,70 @@ Rejected:
 - Device counters as a timer: they are written once a second (`SystemTags::PERIOD_NS`), and the driver logs no record per time-out.
 
 Consequences: a stall of the simulator over 200 ms elsewhere in the run no longer fails the test. The remaining gap: a driver that takes the late answer, in a run where load also times out another request, would pass. That needs the defect and a stall in the same run. A failure of the count now prints the line's request and answer times.
+
+## D-326: A run of `*` in a name pattern is taken in one step of CPU, with the same step count; parsing each expression once is not pursued (#446)
+
+Date: 2026-12-22
+Phase / issue: 2, #446; follows D-296 (#253), D-117 (the pattern budgets' units), D-205 (the validation child's limits)
+Status: accepted (the lead's ruling on #446, 2026-12-22: option A only; B considered and not taken; C measured). No review by a person: no command, safety or security code. No contract change.
+
+Context: #446 asked to parse each expression once instead of three times during validation, and to remove the avoidable cost of `matches_name_pattern`. #446 itself says to take this up only if D-205's margin calls for it; it does not (about 2× on x86-64 and 2.5× on ARM64, #253). Profile of the validation child on main d701f80b (perf preset, x86-64, 4 cores, perf at 99 Hz with DWARF call graphs, each sample attributed to its caller):
+
+| Share of the child's samples | Every budget | Most accepted text |
+| --- | --- | --- |
+| parse in the schema pass (`Validator::type_expression`) | 14.1 % | 24.8 % |
+| parse in `Checker::collect_named` (`inputs_of`) | 14.3 % | 24.6 % |
+| parse in `Checker::type_virtuals` (`tree_of`) | 14.4 % | 25.0 % |
+| `matches_name_pattern`, self | 17.0 % | 0 |
+
+The checks after typing (`check_file`, `export_inputs`) reuse kept results and parse nothing more on these trees.
+
+Options:
+- Parse each expression once. Not reachable within D-205:
+  - the schema pass runs in stage 3, on the source files, before the tag set exists;
+  - the two parses of the checker are far apart. `collect_named` needs every vertex's inputs before the components are found, and typing follows the components' order;
+  - holding the trees in between means holding all of them: about 1,500 nodes of 88 bytes, 130 KB, for a 4,096-byte expression, times about 65,000 such expressions, about 8.5 GB, against RLIMIT_DATA's 1,280 MiB;
+  - a cache under a byte limit gets almost no hits on the gate trees;
+  - finding the inputs during the components' walk would number the pattern vertices in another order, which changes the order of edges, components and diagnostics.
+- A: in `matches_name_pattern`, take a run of `*` at once, with the step count unchanged.
+- B: find a vertex's inputs (`inputs_of`) with the lexer, without building a tree: about 20 % of the text tree and 11 % of every budget, net of the lexer.
+- C: a syntax-only mode of the parser for the schema pass, which builds no children and copies no text.
+
+Decision:
+- **A.** In `matches_name_pattern` (`src/name_pattern.cpp`), the branch that meets a `*` finds the end of its run with `find_first_not_of('*')` and moves there at once:
+  - it adds one step for each `*` of the run, sets `star` to the run's last `*` and `resume` to the name's position;
+  - that is the state and the step count of the loop it replaces. In that loop each `*` of the run takes one step and leaves the position in the name where it is: the name's character there is not `*`, or the branch before would have taken it literally;
+  - the answer, the steps of D-117 and every pattern budget's units are unchanged. So are D-116's, D-120's and D-204's, through `match_sorted_names`, and the driver's compile step (D-185).
+- **B is not taken.** It is a second reading of what an expression reads; a difference could miss a cycle (CF-525) or a read. That is a validation-correctness risk for about 11 to 20 % with no shortfall to fix. It is the remaining option if D-205's margin ever falls short.
+- **C is dropped.** Measured: about 2 % on the text tree, nothing on every budget, under the 5 % the lead set. The prototype also raised the every-budget child's peak from about 727,000 KiB (A alone) to 772,052 KiB. Nothing of it is kept.
+- **D-205's RLIMIT_CPU is unchanged.** A makes the gate tree's 625 run-time patterns cheap, because they are runs of `*`. Another shape, such as `*a*a*a…` against names that nearly match, still spends D-117's whole budget of 1e10 units at the old cost per step. A limit set from the gate tree's new figure would no longer cover that shape.
+- **#446 stays open** ("Part of #446"): its "parse once" goal is shown unreachable within D-205 here, and B is the one option left, to be ruled on if the margin is needed.
+
+Measured: perf preset, x86-64, 4 cores, this container. Child CPU from `scada-conf-validation-child-memory-perf-test`, the binary of main d701f80b and the new one alternating, two rounds of every variant; each every-budget run measures 3 children. The gain is the slowest run before over the slowest after, as D-205 sets its limit from the slowest run.
+
+| Gate tree | Before (main) | After (A) | Gain |
+| --- | --- | --- | --- |
+| Every budget (6 children each) | 80.5 / 81.0 / 81.2 / 81.3 / 82.4 / 82.7 s | 72.4 / 72.5 / 72.6 / 73.9 / 75.2 / 75.4 s | 1.10× (mean 1.11×) |
+| Most accepted text (2 runs each) | 48.0 / 48.4 s | 48.3 / 48.6 s | none (no patterns) |
+
+Peaks unchanged: every budget 727,036 KiB before, 727,040 KiB after; most text about 680,000 KiB both.
+
+Profile of the every-budget child after the change, the same method:
+- `matches_name_pattern`: 9.0 % of the child's samples, from 17.0 %. The rest is the walk back over each name after the run, one step per character, which D-117 counts and which is real work.
+- The three parses: 16.0, 15.3 and 14.5 %. They are unchanged; their shares grow because the whole is smaller.
+
+Equivalence: each of the ten gate trees of `scada-conf-validation-child-memory-perf-test` was validated by both binaries, with the same root side, through a local harness that is not committed. For all 14 child runs, the two binaries gave the same report byte for byte: every diagnostic with its place and message, the counts, `config_id` and `config_hash`. They also gave the same expanded files byte for byte (30 files each). That includes the three trees refused with CF-113 when a pattern budget runs out (run-time patterns, `applies_to` patterns, health rules' patterns): the budget runs out at the same place.
+
+Consequences:
+- `scadactl config validate` and a commit of a tree with runs of `*` in its run-time patterns take less CPU. Every other tree takes the same.
+- The gate trees' figures move as above, and D-205's limits do not.
+- `libs/scada-conf/reference/` now holds two test-only copies, each with its own rule for deletion. The parser's copy goes with the next change to the grammar of 5.6 (D-296). The matcher's copy goes with the next change to the pattern rules of 2.5 or to how D-117 counts a match's steps.
+
+Tests:
+- `scada-conf-name-pattern-differential-test` (`NamePatternDifferential.*`): the library's matcher against its copy from before this change (`reference/src/name_pattern_reference.cpp`, verbatim but for its comment and namespace). Both give the same answer and the same step count, from a count that is not 0, and the two-argument form agrees. The cases:
+  - every pair of 34 edge texts;
+  - the gate trees' shapes: `r.i` and 1 to 625 `*` over `r.i<n>`; `*`, 40 `a`, `b` and a number; `p*`, `z*`;
+  - the fuzz seeds;
+  - 200,000 generated pairs over `a`, `b`, `.`, `*` and `?`, with runs of 1 to 4 `*`, in names too.
+- Each of these mutants fails it: one step too many per run; `star` on the run's first `*`.
+- `name_pattern_differential_fuzz`, seeded with 16 inputs (the gate shapes, `*` and `?` at a `.`, a `*` in the name, backtracking, trailing `*`), checks the same answer and step count.

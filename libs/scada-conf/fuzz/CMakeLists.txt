@@ -65,3 +65,11 @@ scada_add_fuzz_target(check_output_fuzz
 scada_add_fuzz_target(validation_stream_fuzz
   SOURCES validation_stream_fuzz.cpp
   DEPENDS scada::conf)
+
+# The name-pattern matcher against its copy from before #446 (D-326): the
+# same answer and step count. Its seeds are the gate trees' pattern shapes
+# and the edges of `*`, `?` and `.`. Delete it with
+# ../reference/src/name_pattern_reference.cpp.
+scada_add_fuzz_target(name_pattern_differential_fuzz
+  SOURCES name_pattern_differential_fuzz.cpp
+  DEPENDS scada::conf scada::conf-name-pattern-reference)
