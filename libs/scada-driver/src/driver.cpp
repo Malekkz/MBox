@@ -914,6 +914,12 @@ private:
     // `config_state` 1). The copy just loaded is dropped. No thread is told:
     // none runs anything new, so the configuration epoch stays.
     void adopt_identical(std::int64_t now) noexcept;
+    // The end every applied reload shares, both the hand-over's and the
+    // identical file's (D-324): the new version adopted (`config_id`, its
+    // context and size, `config_state` 1, one notify), `driver-reload-
+    // applied`, the failing episode settled and the status "running"
+    // (D-320), and an active that moved meanwhile looked at.
+    void adopt_applied(std::int64_t now) noexcept;
     [[nodiscard]] RunEnd reload_stalled(ChannelThread* worker,
                                         std::string_view what) noexcept;
     // The reload is dropped at a generation change: whatever it holds is
@@ -4073,6 +4079,11 @@ void Driver::Impl::adopt_identical(std::int64_t now) noexcept {
     LiveReload& reload = *reload_;
     reload.config.reset();  // never `config_`: the engine points into it
     reload.built_ns = reload.loaded_ns;
+    adopt_applied(now);
+}
+
+void Driver::Impl::adopt_applied(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
     running_id_ = reload.config_id;
     running_context_ = std::move(reload.context);
     running_bytes_ = reload.file_bytes;
@@ -4084,7 +4095,14 @@ void Driver::Impl::adopt_identical(std::int64_t now) noexcept {
     }
     log_applied(now);
     reload_.reset();
-    // As after a hand-over: an active that moved meanwhile is looked at now.
+    load_settled("applied");
+    // At once, not at the next poll up to 5 s later (the C++ review of
+    // PR 429; D-320).
+    show_running_when_settled();
+    // An active that moved during the hand-over was not recorded: it is
+    // looked at now, as by the next poll (the committee on PR 271). The
+    // state just written is this `config_id`'s own; the poll writes the
+    // next one.
     if (active_number() != active_at_load_) {
         poll_running(Trigger::AFTER_RELOAD);
     }
@@ -4122,28 +4140,7 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
     config_ = owned_.get();
     reload.config.reset();  // the old configuration
     ++config_epoch_;
-    running_id_ = reload.config_id;
-    running_context_ = std::move(reload.context);
-    running_bytes_ = reload.file_bytes;
-    running_state_ = detail::ConfigState::APPLIED;
-    if (process_tags_.has_value() &&
-        process_tags_->configuration(config_id_tag(running_id_).value_or(0),
-                                     running_state_)) {
-        (void)scada_tag_notify(ctx_);
-    }
-    log_applied(now);
-    reload_.reset();
-    load_settled("applied");
-    // At once, not at the next poll up to 5 s later (the C++ review of
-    // PR 429; D-320).
-    show_running_when_settled();
-    // An active that moved during the hand-over was not recorded: it is
-    // looked at now, as by the next poll (the committee on PR 271). The
-    // state just written is this `config_id`'s own; the poll writes the
-    // next one.
-    if (active_number() != active_at_load_) {
-        poll_running(Trigger::AFTER_RELOAD);
-    }
+    adopt_applied(now);
 }
 
 RunEnd Driver::Impl::reload_stalled(ChannelThread* worker,

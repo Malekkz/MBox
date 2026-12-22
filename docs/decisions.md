@@ -9361,7 +9361,8 @@ Consequences:
   - `writer` changes only when `scada-conf` is upgraded.
 
   Each of these makes the comparison stricter: a reload detaches that could have stayed live, and never the reverse. The mask stays at two members (the lead, 2026-12-21).
-- Tests: `ExpandedIdentity.*` (eight, `scada-conf-tag-set-test`), the process test above, and `ScanProcess.ALiveReloadGoesThroughTheDetachAndReopens`, which shows that a file that differs still detaches. Mutants: an identity that is always equal fails the detaching reload test; one that is never equal fails the identical reload test.
+- **The live path is an apply as the hand-over is (D-320; the systems review of PR 500).** `adopt_identical` and `finish_reload` end through one helper, `adopt_applied`: it adopts the version, logs `driver-reload-applied`, ends the failing episode (`load_settled("applied")`, with its NOTICE `driver-load-failing-ended` when its WARNING was logged), and puts "running" back in `systemctl status`. Something added to an apply later goes to both paths. A reload that kept failing for a reason that passes and then applies through the identical path ends the episode as any other applied reload does.
+- Tests: `ExpandedIdentity.*` (eight, `scada-conf-tag-set-test`); the process test above; `ScanProcess.AnIdenticalReloadThatAppliesEndsTheFailingEpisode`: three loads fail as not readable now (`scada-drv-scan-test --fault-loads`), then the identical file applies; it expects OUTCOME applied, "running" again, and no WARNING after the end; and `ScanProcess.ALiveReloadGoesThroughTheDetachAndReopens`, which shows that a file that differs still detaches. Mutants: an identity that is always equal fails the detaching reload test; one that is never equal fails the identical reload test; an identical path that does not settle the episode fails the episode test.
 
 ## D-325: The late-answer test counts at least one time-out, not exactly one (#492)
 

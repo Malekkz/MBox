@@ -22,6 +22,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
+#include <fstream>
+#include <ios>
 #include <iostream>
 #include <memory>
 #include <new>
@@ -39,6 +41,7 @@ constexpr std::int64_t NS_PER_MS = 1'000'000;
 constexpr std::uint32_t MAX_COUNT = 1'000'000;
 constexpr std::uint32_t MAX_HEARTBEAT_MS = 10'000;
 constexpr std::uint32_t MAX_SCAN_PERIOD_MS = 1'000;
+constexpr std::uint32_t MAX_FAILING_WARNING_MS = 3'600'000;
 constexpr std::int64_t MAX_UID = 0xFFFF'FFFE;
 
 constexpr std::string_view USAGE =
@@ -47,6 +50,7 @@ constexpr std::string_view USAGE =
     "           [--scan-period-ms N] [--input-high LINE]...\n"
     "           [--fail-opens K] [--absent-opens K] [--stall-after-reads K]\n"
     "           [--hold-reads-after K] [--destroy-unjoined]\n"
+    "           [--fault-loads PATH] [--failing-warning-ms N]\n"
     "A driver of local I/O on the test HAL (D-305), for the integration\n"
     "tests of the scan runner. It loads the configuration of the process\n"
     "(--process, by default io) from the version store DIR.\n"
@@ -60,6 +64,10 @@ constexpr std::string_view USAGE =
     "--destroy-unjoined destroys the driver of a run whose threads are not\n"
     "joined, prints the counts below without destroying the HAL, and ends\n"
     "the process at once.\n"
+    "--fault-loads makes a load end as one of files not readable now while\n"
+    "PATH holds a count above 0, taking one each time.\n"
+    "--failing-warning-ms repeats the WARNING of a load that keeps failing\n"
+    "every N ms instead of every 10 min.\n"
     "At the end of a run whose threads are joined, the line `scan-test:\n"
     "opens=A closes=B calls_after_close=C attempts=D` is printed on\n"
     "standard error once the HAL is destroyed, before the tag database is\n"
@@ -205,6 +213,13 @@ private:
             options_.destroy_unjoined = true;
             return true;
         }
+        if (arg == "--fault-loads") {
+            return text(options_.fault_loads);
+        }
+        if (arg == "--failing-warning-ms") {
+            return millis(settings.failing_warning_period_ns,
+                          MAX_FAILING_WARNING_MS);
+        }
         return false;
     }
 
@@ -213,6 +228,20 @@ private:
     std::size_t at_ = 0;
     ScanTestOptions options_;
 };
+
+// Takes one from the count in the file at `path`; false if it is missing,
+// unreadable or 0 (as scada-drv-test's `take_fault`).
+bool take_fault(const std::string& path) {
+    std::uint64_t left = 0;
+    {
+        std::ifstream count(path);
+        if (!(count >> left) || left == 0) {
+            return false;
+        }
+    }
+    std::ofstream(path, std::ios::trunc) << (left - 1) << '\n';
+    return true;
+}
 
 // Takes one from `left` if it is above 0.
 bool take_one(std::atomic<std::uint32_t>& left) noexcept {
@@ -408,6 +437,11 @@ int scan_test_run(int argc, char** argv) {
     for (const std::uint32_t line : options->high_lines) {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index): the parser takes 0 to TEST_HAL_LINES - 1 only
         lines.lines[line].level = true;
+    }
+    if (!options->fault_loads.empty()) {
+        options->settings.load_fault = [path = options->fault_loads] {
+            return take_fault(path);
+        };
     }
     std::optional<ScriptedHal> hal;
     hal.emplace(lines, *options);
