@@ -3,6 +3,7 @@
 
 include(ScadaCompileOptions)
 include(ScadaInstall)
+include(ScadaTestTimeout)
 
 # scada_add_library(<name> SOURCES <files...> [DEPENDS <targets...>])
 #
@@ -100,7 +101,8 @@ endfunction()
 # scada_add_test(<name> KIND <unit|integration|perf> SOURCES <files...>
 #                [DEPENDS <targets...>] [ENVIRONMENT <NAME=value...>]
 #                [SUITES <suite...>] [GATES <Suite.Test...>]
-#                [EXCLUDE <Suite.Test...>] [PERF_SHARE <n>])
+#                [EXCLUDE <Suite.Test...>] [PERF_SHARE <n>]
+#                [TIMEOUT <seconds>])
 #
 # Creates a GoogleTest executable and registers it with CTest as one test,
 # labelled with its kind. It is not installed. The framework supplies main().
@@ -130,12 +132,16 @@ endfunction()
 # verdict too). A gate is one exact name: a pattern (`*`, `?`, `-`, `:`)
 # is refused at configure time.
 #
+# TIMEOUT lowers the kind's CTest limit (60 s unit, 300 s integration,
+# 600 s perf) for every test the call registers; it may never raise it
+# (scada_test_timeout, decision D-270, #505).
+#
 # PERF_SHARE, for KIND perf only, puts the test in that perf share
 # (SCADA_PERF_DEFAULT_SHARE if not given; decision D-270). Targets the test
 # runs besides its own executable (add_dependencies of the caller) are built
 # with it, as `scada-perf-share-<n>` depends on the executable.
 function(scada_add_test name)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "" "KIND;PERF_SHARE"
+  cmake_parse_arguments(PARSE_ARGV 1 arg "" "KIND;PERF_SHARE;TIMEOUT"
     "SOURCES;DEPENDS;ENVIRONMENT;SUITES;GATES;EXCLUDE")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_SOURCES OR (arg_SUITES AND arg_GATES)
      OR (arg_EXCLUDE AND NOT arg_GATES))
@@ -146,16 +152,7 @@ function(scada_add_test name)
   endif()
 
   # Seconds. A test that exceeds its limit is a failure, not a slow test.
-  if(arg_KIND STREQUAL "unit")
-    set(timeout 60)
-  elseif(arg_KIND STREQUAL "integration")
-    set(timeout 300)
-  elseif(arg_KIND STREQUAL "perf")
-    set(timeout 600)
-  else()
-    message(FATAL_ERROR
-      "scada_add_test(${name}): KIND must be unit, integration or perf")
-  endif()
+  scada_test_timeout("${arg_KIND}" "${arg_TIMEOUT}" timeout)
 
   set(labels ${arg_KIND})
   if(arg_KIND STREQUAL "perf")
