@@ -113,7 +113,10 @@ endfunction()
 # running `--gtest_filter=<suite>.*`, and `<name>.others` running every
 # suite not named, so that a suite added later is never left out. Each has
 # the kind's own limit: for an executable whose suites together take most
-# of it (decision D-185, the committee on #233).
+# of it (decision D-185, the committee on #233). A named suite that matches
+# no test case, after a rename, would run nothing and pass: each named
+# suite's test fails when googletest reports "Running 0 tests", as a gate
+# does (#496).
 #
 # GATES does the same for single test cases: `<name>.<Suite.Test>` running
 # `--gtest_filter=<Suite.Test>`, and `<name>.others` running every test not
@@ -209,6 +212,7 @@ function(scada_add_test name)
     set_tests_properties(${name}.${suite} PROPERTIES
       LABELS "${labels}"
       TIMEOUT ${timeout}
+      FAIL_REGULAR_EXPRESSION "${SCADA_NO_TEST_RUN}"
       ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
     list(APPEND named "${suite}.*")
   endforeach()
