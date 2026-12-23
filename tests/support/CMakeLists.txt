@@ -13,9 +13,9 @@ scada_add_library(scada-test-support
   DEPENDS scada::common scada::tag GTest::gtest)
 
 # The criterion for SCADA_E_BUSY that conformance tests 26 and 27 share
-# (decisions D-57, D-318).
+# (decisions D-57, D-318), and the load check of the 300-device tree (#108).
 scada_add_test(scada-test-support-unit-test KIND unit
-  SOURCES tests/busy_rate_test.cpp
+  SOURCES tests/busy_rate_test.cpp tests/modbus_300_tree_test.cpp
   DEPENDS scada::test-support scada::tag)
 
 # The tracer's own test, and the program that runs another one under it with

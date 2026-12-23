@@ -1,5 +1,7 @@
 #include "scada/test/modbus_300_tree.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -17,6 +19,23 @@ std::string two_digits(std::size_t number) {
 constexpr std::uint16_t MODBUS_PORT = 502;
 // The first host of the gateways and of the meters in their /24.
 constexpr std::size_t FIRST_HOST = 10;
+
+using std::chrono::milliseconds;
+
+// The gateways' poll groups, and the inverter's requests in each per poll:
+// one block of 10 float32 values in `normal`, one of 2 words in `slow`.
+constexpr milliseconds GATEWAY_NORMAL{1000};
+constexpr milliseconds GATEWAY_SLOW{10000};
+constexpr double INVERTER_REQUESTS_PER_SECOND =
+    1.0 / std::chrono::duration<double>(GATEWAY_NORMAL).count() +
+    1.0 / std::chrono::duration<double>(GATEWAY_SLOW).count();
+
+// The 100 ms channel pacing of the paced gateway.
+constexpr milliseconds PACED_CHANNEL{100};
+
+std::string duration_text(milliseconds duration) {
+    return std::to_string(duration.count()) + "ms";
+}
 
 // The inverter behind a gateway: 10 float32 values in one block, read each
 // second, and two status words read every 10 s.
@@ -73,17 +92,20 @@ std::string gateway_file(std::size_t gateway,
                        "\n  port: " + std::to_string(endpoints.port(name)) +
                        "\n";
     if (name == MODBUS_300_PACED_GATEWAY) {
-        text += "  min_request_interval: 100ms\n";
+        text +=
+            "  min_request_interval: " + duration_text(PACED_CHANNEL) + "\n";
     }
     text +=
-        "  poll_groups:\n"
-        "    normal: { period: 1s, priority: 2 }\n"
-        "    slow: { period: 10s, priority: 3 }\n"
-        "devices:\n";
+        "  poll_groups:\n    normal: { period: " +
+        duration_text(GATEWAY_NORMAL) +
+        ", priority: 2 }\n    slow: { period: " + duration_text(GATEWAY_SLOW) +
+        ", priority: 3 }\ndevices:\n";
     for (std::size_t unit = 1; unit <= MODBUS_300_UNITS_PER_GATEWAY; ++unit) {
-        text += "  - { name: " + name + ".inv" + two_digits(unit) +
-                ", template: inverter, unit_id: " + std::to_string(unit) +
-                ", min_request_interval: 100ms }\n";
+        text +=
+            "  - { name: " + name + ".inv" + two_digits(unit) +
+            ", template: inverter, unit_id: " + std::to_string(unit) +
+            ", min_request_interval: " + duration_text(MODBUS_300_UNIT_PACING) +
+            ", timeout: " + duration_text(MODBUS_300_UNIT_TIMEOUT) + " }\n";
     }
     return text;
 }
@@ -142,6 +164,27 @@ Modbus300Endpoints documentation_endpoints() {
                        std::string(channel);
             },
     };
+}
+
+double modbus_300_unit_load(std::string_view gateway) {
+    const auto seconds = [](milliseconds duration) {
+        return std::chrono::duration<double>(duration).count();
+    };
+    // Each request holds the unit for its pacing, or until a dead unit's
+    // late answer, whichever is longer.
+    const milliseconds held =
+        gateway == MODBUS_300_DEAD_GATEWAY
+            ? std::max(MODBUS_300_UNIT_PACING, MODBUS_300_DEAD_ANSWER)
+            : MODBUS_300_UNIT_PACING;
+    double load = INVERTER_REQUESTS_PER_SECOND * seconds(held);
+    if (gateway == MODBUS_300_PACED_GATEWAY) {
+        // The channel's pacing is shared by every unit behind it.
+        load = std::max(load,
+                        INVERTER_REQUESTS_PER_SECOND *
+                            static_cast<double>(MODBUS_300_UNITS_PER_GATEWAY) *
+                            seconds(PACED_CHANNEL));
+    }
+    return load;
 }
 
 TreeFiles modbus_300_tree(const Modbus300Endpoints& endpoints) {

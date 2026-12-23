@@ -167,12 +167,13 @@ constexpr int RULES_STAGE = 5;
 // meet, Annex A.3), and a key no schema has, on a serial line.
 std::vector<Fault> faults() {
     return {
-        Fault{.name = "wrong type",
-              .file = "drivers/modbus/gw03.yaml",
-              .before = "unit_id: 7, min_request_interval: 100ms",
-              .after = "unit_id: 7, timeout: fast, min_request_interval: 100ms",
-              .code = "CF-206",
-              .stage = SCHEMA_STAGE},
+        Fault{
+            .name = "wrong type",
+            .file = "drivers/modbus/gw03.yaml",
+            .before = "unit_id: 7, min_request_interval: 100ms, timeout: 200ms",
+            .after = "unit_id: 7, min_request_interval: 100ms, timeout: fast",
+            .code = "CF-206",
+            .stage = SCHEMA_STAGE},
         Fault{.name = "loopback host",
               .file = "drivers/modbus/m42.yaml",
               .before = "host: 198.51.100.52",

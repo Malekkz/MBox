@@ -15,12 +15,14 @@
 // - 20 Modbus RTU sensors on 2 serial lines (`line1`, `line2`) of 10 units
 //   each at 19,200 bit/s.
 //
-// Which devices are dead is the simulator's business, not the tree's.
+// Which devices are dead is the simulator's business, not the tree's; the
+// constants below say which, so that the fixture and the load check agree.
 // Hosts, ports and serial devices are parameters: validation refuses a
 // loopback host (CF-622), so a tree that is only validated uses
 // documentation addresses, and one that runs gets the addresses of its
 // simulator. Invented names and addresses only.
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -57,6 +59,31 @@ inline constexpr std::size_t MODBUS_300_DEVICES =
     MODBUS_300_LINES * MODBUS_300_SENSORS_PER_LINE;
 // The gateway whose channel pacing gives CW-606 (D-341).
 inline constexpr std::string_view MODBUS_300_PACED_GATEWAY = "gw10";
+
+// Pacing and time-out of every gateway unit (`min_request_interval` and
+// `timeout` of the device; configuration schemas 5.2).
+inline constexpr std::chrono::milliseconds MODBUS_300_UNIT_PACING{100};
+inline constexpr std::chrono::milliseconds MODBUS_300_UNIT_TIMEOUT{200};
+// The gateway whose 20 units are gone: the gateway itself answers each
+// request for them with exception 0x0B after `MODBUS_300_DEAD_ANSWER`, as a
+// real gateway does after its own time-out, below the units' time-out (the
+// committee's ruling Q1 on #108).
+inline constexpr std::string_view MODBUS_300_DEAD_GATEWAY = "gw01";
+inline constexpr std::chrono::milliseconds MODBUS_300_DEAD_ANSWER{150};
+// The gateway with one silent unit among 19 live ones (driver interface 15,
+// tests 12 and 35).
+inline constexpr std::string_view MODBUS_300_SILENT_GATEWAY = "gw02";
+inline constexpr std::size_t MODBUS_300_SILENT_UNIT = 20;
+
+// The share of its pacing budget that a unit of gateway `gateway` needs to
+// keep every poll group on time: for each paced resource the unit uses (its
+// own pacing, and the channel's when it has one), the requests per second
+// that resource must carry times the time each holds it (the pacing
+// interval, or a dead unit's answer delay when that is longer), as a
+// fraction of one second. Above 1 the groups cannot be served (CW-606).
+// Counts each group's points as one request per poll, which the inverter
+// template's contiguous blocks give.
+[[nodiscard]] double modbus_300_unit_load(std::string_view gateway);
 
 // The tree: path relative to the tree's root, to the file's text.
 using TreeFiles = std::map<std::string, std::string>;
