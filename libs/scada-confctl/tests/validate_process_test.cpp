@@ -2477,6 +2477,11 @@ protected:
         const auto end =
             std::chrono::steady_clock::now() + test::tagd::WAIT_LIMIT;
         while (std::chrono::steady_clock::now() < end) {
+            // TD 11.4 step 5: before each read the observer looks again for
+            // missing regions; scada_sub_next looks only while its own ring
+            // is missing (#514). Its answer is not judged here.
+            scada_status status{};
+            static_cast<void>(scada_tag_status(ctx.get(), &status));
             // A busy read (the owner mid-write) is no answer: wait for the
             // next change.
             if (scada_tag_read(ctx.get(), handle, &value) == SCADA_OK &&

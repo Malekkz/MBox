@@ -118,13 +118,14 @@ bool safe_level(const driver::OrderChoice& choice) noexcept {
 }
 
 // The point at `index` within `channel` (13.5: the channel's devices in
-// order, then each device's points); null past the last.
+// order, then each device's points); null past the last, and for a point of
+// a disabled device, whose lines are not requested (3.5).
 SCADA_RT const CompiledPoint* point_at(const CompiledChannel& channel,
                                        std::uint32_t index) noexcept {
     std::size_t rest = index;
     for (const CompiledDevice& device : channel.devices) {
         if (rest < device.points.size()) {
-            return &device.points[rest];
+            return device.enabled ? &device.points[rest] : nullptr;
         }
         rest -= device.points.size();
     }
@@ -183,15 +184,16 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
     return HalStatus::OK;
 }
 
-// The output's `at_start` safe level, or empty for `hold` or an output
-// that is not one line of the channel; `index` is set to its point.
+// The output's `at_start` safe level, or empty for `hold`, an output that
+// is not one line of the channel, or one of a disabled device, to which
+// nothing is sent (3.5); `index` is set to its point.
 std::optional<bool> safe_at_start(const CompiledDevice& device,
                                   const CompiledOutput& output,
                                   std::size_t first, std::size_t points,
                                   std::size_t& index) noexcept {
     index = first + output.point;
-    if (output.point < device.points.size() && index < points &&
-        output.held.empty() &&
+    if (device.enabled && output.point < device.points.size() &&
+        index < points && output.held.empty() &&
         output.fail_safe.at_start == driver::AtStart::SAFE &&
         output.fail_safe.safe.has_value()) {
         return safe_level(*output.fail_safe.safe);
@@ -340,7 +342,9 @@ HalStatus IoHal::open_shared(const CompiledChannel& channel,
         lines->shared_channel = *index;
         for (const CompiledDevice& device : channel.devices) {
             for (const CompiledPoint& point : device.points) {
-                const PointBinding* binding = point_binding(point);
+                // A disabled device's lines are not looked for (3.5).
+                const PointBinding* binding =
+                    device.enabled ? point_binding(point) : nullptr;
                 std::uint32_t line = NO_LINE;
                 if (binding != nullptr) {
                     const std::optional<std::uint32_t> found =
@@ -428,7 +432,8 @@ SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
         for (const CompiledPoint& point : device.points) {
             const std::uint32_t this_point = index++;
             const PointBinding* binding = point_binding(point);
-            if (binding == nullptr || binding->direction == Direction::OUTPUT) {
+            if (!device.enabled || binding == nullptr ||
+                binding->direction == Direction::OUTPUT) {
                 continue;
             }
             const std::optional<double> set =

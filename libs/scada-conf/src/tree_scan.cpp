@@ -25,7 +25,6 @@
 #include <memory>
 #include <optional>
 #include <ranges>
-#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -107,26 +106,25 @@ struct PendingDirectory {
     std::string path;
 };
 
-// Reads up to `most` bytes of `file` into `content`.
+// Reads up to `most` bytes of `file` into `content`. Each chunk is read
+// into a buffer of its own and appended, so `content` holds about what the
+// file has, not a whole chunk: a tree of 20,000 small files would otherwise
+// keep 64 KiB for each of them (#496).
 Status read_at_most(const Fd& file, std::size_t most, std::string& content) {
+    std::string chunk(READ_CHUNK, '\0');
     while (content.size() < most) {
-        const std::size_t before = content.size();
-        const std::size_t want = std::min(READ_CHUNK, most - before);
-        content.resize(before + want);
-        const std::span<char> space = std::span<char>(content).subspan(before);
-        const ssize_t got = read(file.get(), space.data(), want);
+        const std::size_t want = std::min(READ_CHUNK, most - content.size());
+        const ssize_t got = read(file.get(), chunk.data(), want);
         if (got < 0) {
-            const int error = errno;
-            content.resize(before);
-            if (error == EINTR) {
+            if (errno == EINTR) {
                 continue;
             }
-            return io_failure(error);
+            return io_failure(errno);
         }
-        content.resize(before + static_cast<std::size_t>(got));
         if (got == 0) {
             break;
         }
+        content.append(chunk, 0, static_cast<std::size_t>(got));
     }
     return {};
 }

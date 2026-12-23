@@ -279,6 +279,9 @@ HalStatus TestHal::open_channel(
         return HalStatus::FAILED;
     }
     for (const CompiledDevice& device : channel.devices) {
+        if (!device.enabled) {
+            continue;  // nothing is sent to a disabled device (3.5)
+        }
         for (const CompiledPoint& point : device.points) {
             if (const TestHalPoint* binding = binding_of(point)) {
                 TestLines::Line& line = line_of(*lines_, *binding);
@@ -338,7 +341,7 @@ SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
         for (const CompiledPoint& point : device.points) {
             const std::uint32_t this_point = index++;
             const TestHalPoint* binding = binding_of(point);
-            if (binding == nullptr || binding->output ||
+            if (!device.enabled || binding == nullptr || binding->output ||
                 lines_->omitted_point == this_point) {
                 continue;
             }

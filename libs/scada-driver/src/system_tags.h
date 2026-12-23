@@ -192,6 +192,10 @@ public:
     // every count 0 (9.1: "Diagnostic tags are written with their current
     // values"; D-146). Returns true when it wrote anything. Not real-time.
     bool publish_idle(const CompiledChannel& channel) noexcept;
+    // The same for device `device` alone: a disabled device of a channel
+    // that runs (3.5; #517). False for a device out of range.
+    bool publish_idle_device(const CompiledChannel& channel,
+                             std::size_t device) noexcept;
 
     // Writes `sys.drv.<channel>.state` at once if it changed; true if it
     // wrote.

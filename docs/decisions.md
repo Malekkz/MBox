@@ -9711,6 +9711,36 @@ Consequences:
 - **In dev and release, conformance 26 passes before and after**, and its check of no late beat does not fail without the fix there.
 - **ARM64 dev was not measured.** CI's logs do not show it: the test prints its reader's timing only when it fails, and it passes there (12.87 s in the dev ARM64 root step of main e0b4b2f1).
 
+## D-334: `scada-io` leaves a disabled channel and a disabled device alone (#517)
+
+Date: 2026-12-23
+Phase / issue: 2, #517; found while planning 107-c2a (#107); follows D-244, D-252, D-254 and D-265. A precondition of 107-c2b.
+Status: accepted (the lead's approval of the plan, 2026-12-23). No contract change; an erratum for DI 13.5 is proposed on #136.
+
+Context: DI 3.5 and 12 say that a disabled channel is never connected, that nothing is sent to a disabled device, and that their points are BAD with NOT_INIT and their `state` is 0. The scan of local I/O (D-252) and the channel opener (D-254) never looked at `enabled`. `scada-io` opened a disabled channel and read its inputs GOOD, read a disabled device like any other, and published neither DISABLED. A channel this build cannot run (`not_run`, which the compile makes a disabled channel, D-244) was tried again and again and read COMM_FAIL.
+
+Decision:
+- **The opener** skips a disabled channel: no open, no retry, no `io-channel-open` record.
+- **The scan** never reads, writes or takes over a disabled channel. The points of a disabled channel or device keep what 9.1 wrote (NOT_INIT, or a restored value): no sample, no COMM_FAIL, no STALE. Every device is published DISABLED to the order link, at the build and at the take-over, so check 8 refuses its requests CONFIG_MISMATCH. An order that still reaches the scan ends the same way.
+- **The system tags** of a disabled channel are written once by the scan thread before its first cycle, as a disabled protocol channel's are (`TagWriter::publish_idle`). Those of a disabled device of an open channel are written the same way (`publish_idle_device`). The system tags of enabled local channels are still not written: #518.
+- **The backends.** `open_channel` is given the whole channel, so the lines of a disabled device inside it are the backend's to leave out: not looked for, not requested, no `at_start` level, no sample, and a write that names one is REFUSED. DI 3.5 decides this, since 13.5 is silent. The simulator and the test HAL do it; 107-g and 107-h must.
+
+**What the fail-safe code must do with them (for 107-c2b).** This covers only what is disabled in the configuration a process starts with, and that no earlier configuration was driving. An output of such a channel or device has:
+- no row in the fail-safe table, so no state, no `<output>.failsafe` change and no journal record, NOT_APPLIED included;
+- no `at_start`, no `on_shutdown` and no other fail-safe write;
+- no part in what the orderly stop waits for.
+
+Today `ScanEngine::add_fail_safe_rows` still makes rows for them. The stop step (D-274) skips a disabled channel, but not a disabled device of an enabled one, whose writes the backend would now refuse and the step would log as `io-safe-write-failed`. Neither can happen before 107-c2b, since outputs are refused until then; 107-c2b changes both, with tests.
+
+**Open: disabled while driving (#528).** DI 12 does not say what happens to an energised output when a reload, or a restart with a new configuration, disables its device or channel. That affects safety, so the owner rules on it. Until then this decision says nothing about that case, and 107-c2b may not serve outputs.
+
+Consequences:
+- Tests, each seen to fail before the change: `ScanOrdersTest.ADisabledDevice*` and `.ADisabledChannel*`, `ScanOpenTest.ADisabledChannelIsNeverOpened` and `.ADisabledDeviceStaysDisabledAtTheTakeOver`, `IoSimHal.ADisabledDevicesLinesAreLeftAlone`, and on the real `scada-io` `IoDisabledProcess.*`: a disabled channel, a `gpio` channel that is not run, and a disabled device beside an enabled one.
+- `ScanOpenTest.ADisabledChannelNeverTakesAStateOver`, `IoHal.ADisabledDevicesLinesAreNeitherPlacedNorWrittenNorRead` and `IoSimHal.AnOpenWithoutTheLinesOfADisabledDeviceSucceeds` each isolate one guard that another one hid from the tests above (found by mutants).
+- Mutants: 12 changes, one for each guard; each fails a test.
+- CONFIG_MISMATCH is tested at the engine only (`ScanOrdersTest`), since `scada-io` has no order link yet. 107-c2a, which adds it, brings the process test, for a disabled device and a disabled channel.
+- An `at_start: safe` output of a disabled device is tested at the HAL on the simulator (`IoSimHal`, `IoHal`): never looked for, never driven. `scada-io` itself refuses every configured output today, a disabled device's too (`io-outputs-not-served`), so the same test on the process comes with 107-c2b.
+
 ## D-342: CI runs the root tests under tsan too (#520)
 
 Date: 2026-12-23

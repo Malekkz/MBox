@@ -208,6 +208,9 @@ protected:
         return taken.empty() ? detail::Outcome{} : taken.front();
     }
 
+    // The compiled channel; a change is seen by the next `build`.
+    [[nodiscard]] CompiledChannel& channel() { return config_.channels.at(0); }
+    [[nodiscard]] HalChannelState* state() { return state_.get(); }
     [[nodiscard]] TestLines& lines() { return lines_; }
     [[nodiscard]] RecordingTags& tags() { return tags_; }
     [[nodiscard]] ScanEngine& engine() { return *engine_; }
@@ -355,6 +358,71 @@ TEST_F(ScanOrdersTest, AChannelNotOpenRefusesWithoutAHalCall) {
     EXPECT_FALSE(outcome.sent);
     EXPECT_EQ(lines().write_calls, 0U);
     EXPECT_EQ(engine().counts(0).reads, 0U);
+}
+
+// 8.2 check 8: the command thread refuses a request to a disabled device
+// CONFIG_MISMATCH by the state its channel publishes, so the scan publishes
+// DISABLED, as a protocol channel's worker does.
+TEST_F(ScanOrdersTest, ADisabledDeviceOfAnOpenChannelIsPublishedDisabled) {
+    channel().devices.at(1).enabled = false;
+    build(state());
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
+    EXPECT_EQ(link().device(1).state(), DeviceStatus::DISABLED);
+    engine().scan();
+    EXPECT_EQ(link().device(1).state(), DeviceStatus::DISABLED);
+}
+
+// 11.3, "channel not run": the compile makes a channel its backend cannot
+// run a disabled one, and commands to it are refused as for one. An order
+// that came before the state was published is refused the same way.
+TEST_F(ScanOrdersTest, ADisabledDevicesPointsAreNeverWritten) {
+    channel().devices.at(1).enabled = false;
+    // A sample all the same, as a backend that ignored `enabled` would give
+    // (the test HAL leaves the device out): d2's sensor, point 3.
+    lines().extra_samples = {3};
+    build(state());
+    engine().scan();
+    engine().scan();
+    EXPECT_GT(tags().point(0, 0).writes, 0);  // d1's button, scanned
+    EXPECT_EQ(tags().point(1, 0).writes, 0);
+    EXPECT_EQ(engine().counts(0).missing_samples, 0U);
+    EXPECT_EQ(engine().counts(0).stray_samples, 2U);
+}
+
+// Neither at a channel not open, whose other points turn BAD COMM_FAIL.
+TEST_F(ScanOrdersTest, ADisabledDeviceOfAChannelNotOpenIsNotWrittenCommFail) {
+    channel().devices.at(1).enabled = false;
+    build(nullptr);
+    engine().scan();
+    EXPECT_TRUE(tags().has_flag(0, 0, tag::QualityFlag::COMM_FAIL));
+    EXPECT_EQ(tags().point(1, 0).writes, 0);
+}
+
+// Neither for a channel disabled as a whole: its points keep 9.1's
+// NOT_INIT, without COMM_FAIL (3.5).
+TEST_F(ScanOrdersTest, ADisabledChannelsPointsAreNeverWritten) {
+    channel().enabled = false;
+    build(nullptr);
+    engine().scan();
+    EXPECT_EQ(tags().point(0, 0).writes, 0);
+    EXPECT_EQ(tags().point(0, LAMP).writes, 0);
+    EXPECT_EQ(tags().point(1, 0).writes, 0);
+    EXPECT_EQ(engine().counts(0).reads, 0U);
+}
+
+TEST_F(ScanOrdersTest, ADisabledChannelIsPublishedDisabledAndRefusesItsOrders) {
+    channel().enabled = false;
+    build(nullptr);
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::DISABLED);
+    EXPECT_EQ(link().device(1).state(), DeviceStatus::DISABLED);
+    Order lamp_on = order(LAMP, OrderList::ON);
+    admit(lamp_on);
+    const detail::Outcome outcome = one_outcome();
+    EXPECT_EQ(outcome.status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(outcome.reason,
+              static_cast<std::uint16_t>(Reason::CONFIG_MISMATCH));
+    EXPECT_FALSE(outcome.sent);
+    EXPECT_EQ(lines().write_calls, 0U);
 }
 
 // Check 11 and the execution checks: nothing is written, nothing sent.
