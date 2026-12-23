@@ -254,7 +254,12 @@ loader of the start, runs the same compile (`compile_file`: `configure`,
 CF-641), and writes the diagnostics in the line form of 13.1. Exit 0:
 accepted; 1: refused, at least one error line (the first error is always
 written, its notes cut to what fits); 2: it could not run, the reason on
-standard error, also when a diagnostic's code is outside CF-641 to CF-699.
+standard error, also when a diagnostic's code is one a check may not give:
+outside CF-641 to CF-699 and not the warning CW-606 or CW-608 (CS 0.29).
+The compile gives those two warnings after the plans, per poll group, when
+the channel's pacing or, on a serial line, the line time of one period's
+requests exceeds the group's period (`pacing_warnings.h`, D-341). They never
+refuse a tree.
 It attaches to nothing, starts no thread, opens no port, socket or device,
 reads no standard input and writes no file; conformance test 22 traces its
 system calls and checks each descriptor it opens

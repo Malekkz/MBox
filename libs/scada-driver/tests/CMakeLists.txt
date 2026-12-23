@@ -42,6 +42,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     golden_vectors_test.cpp
     golden_write_test.cpp
     loopback.cpp
+    pacing_warnings_test.cpp
     plan_test.cpp
     reload_test.cpp
     siphash_test.cpp

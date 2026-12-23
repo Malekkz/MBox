@@ -9740,3 +9740,47 @@ Consequences:
 - Mutants: 12 changes, one for each guard; each fails a test.
 - CONFIG_MISMATCH is tested at the engine only (`ScanOrdersTest`), since `scada-io` has no order link yet. 107-c2a, which adds it, brings the process test, for a disabled device and a disabled channel.
 - An `at_start: safe` output of a disabled device is tested at the HAL on the simulator (`IoSimHal`, `IoHal`): never looked for, never driven. `scada-io` itself refuses every configured output today, a disabled device's too (`io-outputs-not-served`), so the same test on the process comes with 107-c2b.
+
+## D-341: CW-606 and CW-608 are the framework's compile's, after the plans, as lower bounds at the scheduler's pacing (#521, CS 0.29)
+
+Date: 2026-12-23
+Phase / issue: 2, #521; completes D-122 (7d-2), which moved both warnings out of stage 5 to the check mode at stage 7.
+Status: accepted. The committee ruled at the product owner's request, unanimously, for option A (https://github.com/Malekkz/MBox/issues/521#issuecomment-7989478668): configuration schemas 0.28 → 0.29.
+
+Context: no code gave CW-606 or CW-608. #108's harness found a gateway with 20 units at 100 ms of pacing, about 2 s per cycle against a 1 s period, accepted with no warning. CS 13.1's line form allowed a check only codes 641 to 699, so a check could not have written either code: `run_check` and `scada-conf`'s parser treat any other code as "could not run". CS 10.6 gives both messages; driver interface contract 6.4 and 7.1 say what pacing and line time are. Neither says how "needs about {needed} per cycle" is counted.
+
+Decision:
+- **CS 0.29.** A check may also write exactly `CW-606` and `CW-608`, by name and as warnings only (13.1, 1.4). `check_code_allowed` (libscada-conf) is the one rule. The parser and `check_mode_lines`, and so `run_check`, both use it. `CF-606`, `CF-608` and every other code outside 641 to 699 still mean "the check could not run" (CF-1012). Both stay warnings and never block a commit (X-13).
+- **Where.** In the framework's compile (`libscada-driver`), after the devices are planned, with no I/O, for every frame protocol. So every protocol's check mode gives them at stage 7, `scada-drv-modbus` among them. The compile at a driver's start adds them to its report too, and nothing logs them there. A HAL's channels have no planned requests and give neither.
+- **CW-606, per poll group of an enabled channel:** the larger of two figures:
+  - the group's planned requests of one period on the channel's enabled devices, times the channel's `min_request_interval`;
+  - the largest, over the channel's units (3.4), of the unit's requests times its interval, the largest of its devices' intervals.
+
+  This is how the scheduler paces (`allowed_from`): the unit's and the channel's intervals each bind, and they are not added. The warning is given when that figure exceeds the group's period.
+- **CW-608, per poll group of an enabled serial channel (`rtu`).** Each request of the group is encoded with the protocol, to learn its length and its longest answer (`expected_max`). The figure is the sum, over those requests, of one exchange each, and each exchange takes at least the channel's `min_request_interval`. An exchange is, at the channel's bit rate and character format (CS 4.11):
+  - the request's frame;
+  - 3.5 characters of silence before the answer;
+  - the answer's frame;
+  - the gap the worker keeps before the next request (`inter_frame_gap_ns`: 3.5 characters, at least 1.75 ms above 19,200 bit/s, plus `turnaround`).
+
+  The warning is given when that sum exceeds the period. On `tcp` and `rtu_over_tcp` the line is not seen (CS 4.11), so neither gives CW-608; CW-606 covers their pacing. A request the protocol does not encode counts nothing.
+- **Lower bounds, as the message's "about" says.** Only the group's own requests of one period are counted: not retries, writes, other groups' requests or the answer's processing.
+- **Exactly at the period is no warning;** above it is.
+- **In the message,** a duration is rounded up to the millisecond and written as the configuration writes it: `2s`, `1025ms`.
+- **Place:** the group's entry in its channel's `poll_groups`, or the channel for the default groups. Both warnings of one group, if both apply, are at that place.
+
+Reason: the scheduler's own rule gives an estimate a user can check by hand. Exact frame sizes avoid warning on a line that fits. A lower bound never warns about a group that fits. Naming the two codes, rather than widening the range, keeps every other code of section 10 out of a check's output.
+
+Consequences:
+- Tests:
+  - `PacingNeed.*`: the channel's and a unit's thresholds, one unit of two devices, disabled devices and channels, the group's own requests, saturation, the issue's gateway.
+  - `LineNeed.*`: 40 and 41 exchanges of 25 ms at 10,000 bit/s 8N1, the silences and `turnaround`, the interval as a floor, streams, an unencodable request.
+  - `PacingWarnings.*`.
+  - `CheckOutput.CW606AndCW608AreReadAsWarnings`, `.TheTwinsAndNeighboursOfCW606AndCW608AreRefused`, `.CheckCodeAllowedNamesTwoWarnings` and `CheckModeLines.CW606AndCW608AreWrittenAsWarnings`, `.CW606AndCW608AsErrorsOrTheirNeighboursAreOutOfRange`: both codes accepted as warnings; `CF-606`, `CF-608`, `CW-605`, `CW-607` and `CW-609` refused.
+  - `CheckMode.AGroupItsPacingCannotServeIsCw606AndExitZero`: `run_check`, exit 0, the line read back.
+  - `PacedGateway.*`: `scadactl config validate` with the real `scada-drv-modbus` at stage 7. CW-606 for the paced gateway only, and none at exactly the period.
+  - Four fuzz seeds of the check output: both codes accepted; `CW-607` and `CF-606` refused.
+- Mutants, each caught:
+  - the two codes not allowed: the parser, line and check-mode tests fail;
+  - `>=` for `>`: six threshold tests fail.
+- #108's harness asserts CW-606 on its paced gateway (gw10) and on no other (the committee's condition; #108's session).

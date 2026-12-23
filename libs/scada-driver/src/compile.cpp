@@ -9,6 +9,7 @@
 #include "compile_outputs.h"
 #include "compile_reader.h"
 #include "compile_rules.h"
+#include "pacing_warnings.h"
 #include "reload_digest.h"
 #include "scada/common/status.h"
 #include "scada/conf/defaults.h"
@@ -25,6 +26,7 @@
 #include "scada/driver/raw_value.h"
 #include "stop_budget_refusal.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -596,6 +598,34 @@ void refuse_stop_budgets(Reader& reader, NodeId root, const Binding& binding,
     }
 }
 
+// The place of each poll group of each channel, in the order of the
+// compiled ones: its entry in the channel's `poll_groups`, or the channel
+// itself for the default groups (CS 4.6). Taken before the file is freed,
+// for the warnings given once the devices are planned (D-341).
+std::vector<std::vector<conf::Diagnostic>> poll_group_places(
+    const Reader& reader, NodeId root, const CompiledConfig& built) {
+    std::vector<std::vector<conf::Diagnostic>> places;
+    for (const NodeId item : reader.items(root, "channels")) {
+        if (places.size() >= built.channels.size()) {
+            break;
+        }
+        const CompiledChannel& channel = built.channels[places.size()];
+        std::vector<conf::Diagnostic>& groups = places.emplace_back();
+        if (const std::optional<NodeId> listed =
+                reader.child(item, "poll_groups")) {
+            for (const conf::Entry& entry :
+                 reader.document().entries(*listed)) {
+                groups.push_back(
+                    reader.diagnostic(detail::WARNING_PACING, entry.key, {}));
+            }
+        } else {
+            groups.assign(channel.poll_groups.size(),
+                          reader.diagnostic(detail::WARNING_PACING, item, {}));
+        }
+    }
+    return places;
+}
+
 // The compile of `file` with the sources and zones of `settings` (whose
 // own `file` is not read). `owner`, when given, holds `file` and is freed
 // once nothing more is read from it, before the devices are planned, so
@@ -675,6 +705,8 @@ Status compile_all(const conf::ExpandedConfig& file,
     if (!reader.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
     }
+    const std::vector<std::vector<conf::Diagnostic>> group_places =
+        poll_group_places(reader, root, built);
     // Nothing below reads the file: `tree`, `root` and `reader` are not
     // used again.
     if (owner != nullptr) {
@@ -683,6 +715,17 @@ Status compile_all(const conf::ExpandedConfig& file,
     if (const Status planned = plan_devices(binding, plans, errors);
         !planned.ok()) {
         return planned;
+    }
+    // CW-606 and CW-608 need the plans (D-122, D-341). A HAL's channels
+    // have no planned requests (13.5).
+    if (const FrameProtocol* protocol = binding.frame_protocol();
+        protocol != nullptr) {
+        for (std::size_t index = 0;
+             index < std::min(built.channels.size(), group_places.size());
+             ++index) {
+            detail::warn_unservable_groups(built.channels[index], *protocol,
+                                           group_places[index], errors);
+        }
     }
     out = std::move(built);
     return {};
