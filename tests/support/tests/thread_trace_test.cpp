@@ -6,10 +6,19 @@
 #include "scada/test/syscall_trace.h"
 
 #include <gtest/gtest.h>
+#include <linux/bpf_common.h>
+#include <linux/filter.h>
+#include <linux/prctl.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <unistd.h>
 
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <string>
@@ -85,6 +94,48 @@ TEST(ThreadTrace, AProgramThatDoesNotStartIsNotTraced) {
     const std::vector<std::string> command{"/nonexistent/program"};
     EXPECT_FALSE(
         scada::test::trace_named_threads(command, "traced", LIMIT).traced);
+}
+
+// One instruction of a classic BPF program (linux/filter.h), built without
+// the kernel's macros, whose C casts the coding standard bans.
+sock_filter bpf(unsigned code, std::uint32_t operand,
+                std::uint8_t if_false = 0) {
+    return sock_filter{.code = static_cast<std::uint16_t>(code),
+                       .jt = 0,
+                       .jf = if_false,
+                       .k = operand};
+}
+
+// Has the kernel refuse ptrace to this process and its children with EPERM,
+// as kernel.yama.ptrace_scope 2 and 3 do. For good: in a child only.
+bool refuse_ptrace() {
+    // NOLINTBEGIN(hicpp-signed-bitwise): the BPF opcode bits of the kernel's interface
+    std::array<sock_filter, 4> program{
+        bpf(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+        bpf(BPF_JMP | BPF_JEQ | BPF_K, SYS_ptrace, 1),
+        bpf(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        bpf(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+    // NOLINTEND(hicpp-signed-bitwise)
+    const sock_fprog filter{.len = program.size(), .filter = program.data()};
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): prctl has no other form
+    return ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
+           ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) == 0;
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+}
+
+// Traces the probe where tracing is refused; exits 0 if it was not traced.
+[[noreturn]] void trace_where_refused() {
+    const bool untraced =
+        refuse_ptrace() &&
+        !scada::test::trace_named_threads(probe({}), "traced", LIMIT).traced;
+    ::_exit(untraced ? 0 : 1);
+}
+
+// The reason is said, not only that the program was not traced.
+TEST(ThreadTraceDeathTest, ARefusedTraceSaysWhy) {
+    // NOLINTNEXTLINE(scada-banned): the goto is inside the framework's death-test macro
+    EXPECT_EXIT(trace_where_refused(), ::testing::ExitedWithCode(0),
+                "refuses to let this process be traced.*ptrace_scope");
 }
 
 // The marked trace still follows the first thread alone.

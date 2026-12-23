@@ -5,7 +5,9 @@
 // the parts it marks. This is the instrumentation behind conformance test
 // 22 of the tag database contract: functions marked real-time safe make no
 // system call. Linux 5.3 or newer; needs permission to trace a child
-// process, which a normal user has.
+// process, which a normal user has unless kernel.yama.ptrace_scope is 2 or 3.
+// If the kernel refuses it, the reason is written to standard error and
+// `traced` is false.
 //
 // The traced program calls `mark_trace_begin()` before and
 // `mark_trace_end()` after the code under test. Each marker is itself a

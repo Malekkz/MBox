@@ -39,6 +39,12 @@ constexpr int END_MARKER_FD = -4243;
 constexpr std::size_t OUTPUT_LIMIT = std::size_t{64} * 1024;
 constexpr std::size_t READ_CHUNK = 4096;
 constexpr int EXIT_NOT_STARTED = 127;
+// Said on standard error by the child, which knows that it was this call
+// that failed.
+constexpr std::string_view TRACE_REFUSED =
+    "syscall_trace: the kernel refuses to let this process be traced "
+    "(PTRACE_TRACEME). If kernel.yama.ptrace_scope is 2, tracing needs "
+    "CAP_SYS_PTRACE; if it is 3, nothing can be traced until a reboot.\n";
 // The stop a traced process makes at a system call, once
 // PTRACE_O_TRACESYSGOOD is set.
 constexpr int SYSCALL_STOP = SIGTRAP | 0x80;
@@ -73,8 +79,12 @@ std::string read_all(int descriptor) {
     // The limit survives exec: a program that hangs is ended by SIGALRM.
     ::alarm(limit_seconds);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): ptrace has no other form
-    if (::ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) == 0 &&
-        ::dup2(output, STDOUT_FILENO) >= 0) {
+    if (::ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) != 0) {
+        // Nothing can be done about a failed write.
+        const ssize_t ignored =
+            ::write(STDERR_FILENO, TRACE_REFUSED.data(), TRACE_REFUSED.size());
+        static_cast<void>(ignored);
+    } else if (::dup2(output, STDOUT_FILENO) >= 0) {
         // Stops with SIGTRAP at the exec, where the tracer takes over.
         ::execvp(arguments.front(), arguments.data());
     }
@@ -222,6 +232,8 @@ int signal_of_stop(int status, bool is_new) {
 // Lets thread `tid` run to its next stop. False if that fails for another
 // reason than the end of the thread, which its next wait status tells: a
 // thread that ends the process ends the stopped ones too.
+// A group-stop is not held (no PTRACE_LISTEN): a SIGSTOP does not stop the
+// program.
 bool resume(pid_t tid, int signal_to_deliver) {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): ptrace has no other form
     return ::ptrace(PTRACE_SYSCALL, tid, nullptr, signal_to_deliver) == 0 ||

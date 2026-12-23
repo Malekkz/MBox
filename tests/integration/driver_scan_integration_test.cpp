@@ -1275,6 +1275,9 @@ TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
 // that adds it adds its futex wake here, as a required call. Writes come with
 // local outputs (107-c2b).
 
+// How often each generation's input changes its level, seen at the tag.
+constexpr std::size_t LEVEL_CHANGES = 10;
+
 // The calls of each thread, of what scada-trace-threads printed: the
 // numbers alone.
 std::vector<std::vector<long>> traced_threads(const std::string& out) {
@@ -1318,9 +1321,13 @@ void expect_only_the_calls_of_13_3(const std::vector<long>& calls) {
     }
     EXPECT_TRUE(outside.empty())
         << "calls outside 13.3, by number: " << outside;
-    // The test makes each generation read three levels one after the other,
-    // so at least three cycles, with a sleep between them.
-    EXPECT_GE(sleeps, 2U);
+    // The floor rests on the levels the test sets, not on the time the run
+    // took: it sets each one only after it has read the one before, so
+    // LEVEL_CHANGES + 1 cycles read a different level each, with a sleep
+    // between any two. A slow machine makes the run longer, not the count
+    // smaller. (On time alone: a level reaches the test up to 100 ms late,
+    // #509, which is up to 10 cycles of 10 ms.)
+    EXPECT_GE(sleeps, LEVEL_CHANGES);
     std::cout << "io.scan: cycles=" << sleeps << "\n";
 }
 
@@ -1352,6 +1359,20 @@ protected:
         return set ? reads("d1.button", value) : set;
     }
 
+    // The input, at 0, changes LEVEL_CHANGES times and is at 0 again.
+    ::testing::AssertionResult follows_level_changes() {
+        static_assert(LEVEL_CHANGES % 2 == 0);
+        for (std::size_t change = 0; change < LEVEL_CHANGES; ++change) {
+            const bool rises = change % 2 == 0;
+            const ::testing::AssertionResult followed =
+                follows(rises ? "1" : "0", rises ? 1 : 0);
+            if (!followed) {
+                return followed;
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // Another tag set: a generation change, which ends the scan thread and
     // starts another.
     ::testing::AssertionResult changes_generation() {
@@ -1376,10 +1397,10 @@ TEST_F(IoTracedProcess, TheScanThreadMakesOnlyTheCallsOf13_3) {
     add_active(2, ID_B, SIM_INPUTS, "20ms");
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
     ASSERT_TRUE(follows("0", 0));
+    ASSERT_TRUE(follows_level_changes());
     ASSERT_TRUE(changes_generation());
     ASSERT_TRUE(reads("d1.button", 0));
-    ASSERT_TRUE(follows("1", 1));
-    ASSERT_TRUE(follows("0", 0));
+    ASSERT_TRUE(follows_level_changes());
     ASSERT_TRUE(stops());
     const std::vector<std::vector<long>> threads =
         traced_threads(driver().out());
