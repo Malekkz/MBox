@@ -22,7 +22,7 @@ if(NOT SCADA_SANITIZER STREQUAL "")
     COMMAND "${CMAKE_COMMAND}" "-DSCADA_NM=${CMAKE_NM}"
       "-DSCADA_FILE=$<TARGET_FILE:scada-confchild-probe>"
       "-DSCADA_FORBIDDEN=${SCADA_SANITIZER_RUNTIME_SYMBOLS}"
-      -DSCADA_UNDEFINED_TOO=ON
+      -DSCADA_UNDEFINED_TOO=ON "-DSCADA_READELF=${CMAKE_READELF}"
       -P "${PROJECT_SOURCE_DIR}/cmake/ForbidSymbols.cmake")
   set_tests_properties(scada-confchild-probe-no-sanitizer-test
     PROPERTIES LABELS unit TIMEOUT 60)

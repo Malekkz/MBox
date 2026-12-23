@@ -248,7 +248,7 @@ else()
     COMMAND "${CMAKE_COMMAND}" "-DSCADA_NM=${CMAKE_NM}"
       "-DSCADA_FILE=$<TARGET_FILE:scada-conf-test-checker>"
       "-DSCADA_FORBIDDEN=${SCADA_SANITIZER_RUNTIME_SYMBOLS}"
-      -DSCADA_UNDEFINED_TOO=ON
+      -DSCADA_UNDEFINED_TOO=ON "-DSCADA_READELF=${CMAKE_READELF}"
       -P "${PROJECT_SOURCE_DIR}/cmake/ForbidSymbols.cmake")
   # The same check on scada-conf, built with the sanitizer, must find the
   # runtime: otherwise the check above proves nothing.
@@ -256,7 +256,7 @@ else()
     COMMAND "${CMAKE_COMMAND}" "-DSCADA_NM=${CMAKE_NM}"
       "-DSCADA_FILE=$<TARGET_FILE:scada-conf>"
       "-DSCADA_FORBIDDEN=${SCADA_SANITIZER_RUNTIME_SYMBOLS}"
-      -DSCADA_UNDEFINED_TOO=ON
+      -DSCADA_UNDEFINED_TOO=ON "-DSCADA_READELF=${CMAKE_READELF}"
       -P "${PROJECT_SOURCE_DIR}/cmake/ForbidSymbols.cmake")
   set_tests_properties(scada-conf-test-checker-no-sanitizer-test
     scada-conf-no-sanitizer-check-bites-test

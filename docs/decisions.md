@@ -9734,6 +9734,7 @@ Decision:
   - In the sanitizer builds, `scada-confchild-probe-no-sanitizer-test` and `scada-conf-test-checker-no-sanitizer-test` (label `unit`) run `cmake/ForbidSymbols.cmake` with `CMAKE_NM` on the probe and the checker.
   - They fail on any symbol that contains `__asan_`, `__tsan_`, `__lsan_`, `__ubsan_` or `__sanitizer_` (`SCADA_SANITIZER_RUNTIME_SYMBOLS`).
   - Undefined symbols count too (`SCADA_UNDEFINED_TOO`): with GCC the runtime is a shared library that the program only references.
+  - Stripping cannot hide a runtime. The check also reads the dynamic symbols (`nm -D`) and, with `CMAKE_READELF`, the libraries the program needs (`readelf -d`): `libasan.`, `libtsan.`, `liblsan.` and `libubsan.` are forbidden there. Each read must work, and a program none of them can read fails the check (the C++ review of PR 537).
   - `scada-conf-no-sanitizer-check-bites-test` runs the same check on `scada-conf`, which has the sanitizer, and passes only if the check finds `__asan_` or `__tsan_`. This shows the check can fail.
 - **Option B: the real validation child under the sanitizers, without 13.1's limits.**
   - `scada-conf-validation-child-sanitizer-test` (label `integration`) is registered in the sanitizer builds only. The other builds compile it, so the check lints it (D-333).
