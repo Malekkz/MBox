@@ -1,0 +1,170 @@
+#include "scada/test/modbus_300_tree.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+namespace scada::test {
+namespace {
+
+// Two digits, for names that sort in order.
+std::string two_digits(std::size_t number) {
+    const std::string text = std::to_string(number);
+    return text.size() < 2 ? "0" + text : text;
+}
+
+constexpr std::uint16_t MODBUS_PORT = 502;
+// The first host of the gateways and of the meters in their /24.
+constexpr std::size_t FIRST_HOST = 10;
+
+// The inverter behind a gateway: 10 float32 values in one block, read each
+// second, and two status words read every 10 s.
+constexpr std::string_view INVERTER = R"(template: inverter
+protocol: modbus
+points:
+  - { name: p_ac, address: { table: holding, register: 1, type: float32 }, poll_group: normal }
+  - { name: q_ac, address: { table: holding, register: 3, type: float32 }, poll_group: normal }
+  - { name: u_l1, address: { table: holding, register: 5, type: float32 }, poll_group: normal }
+  - { name: u_l2, address: { table: holding, register: 7, type: float32 }, poll_group: normal }
+  - { name: u_l3, address: { table: holding, register: 9, type: float32 }, poll_group: normal }
+  - { name: i_l1, address: { table: holding, register: 11, type: float32 }, poll_group: normal }
+  - { name: i_l2, address: { table: holding, register: 13, type: float32 }, poll_group: normal }
+  - { name: i_l3, address: { table: holding, register: 15, type: float32 }, poll_group: normal }
+  - { name: freq, address: { table: holding, register: 17, type: float32 }, poll_group: normal }
+  - { name: temp, address: { table: holding, register: 19, type: float32 }, poll_group: normal }
+  - { name: state, address: { table: holding, register: 101, type: uint16 }, poll_group: slow }
+  - { name: fault, address: { table: holding, register: 102, type: uint16 }, poll_group: slow }
+)";
+
+// A meter on its own connection: 4 values every 100 ms, 6 every second.
+constexpr std::string_view METER = R"(template: meter
+protocol: modbus
+points:
+  - { name: p, address: { table: holding, register: 1, type: float32 }, poll_group: fast }
+  - { name: q, address: { table: holding, register: 3, type: float32 }, poll_group: fast }
+  - { name: i, address: { table: holding, register: 5, type: float32 }, poll_group: fast }
+  - { name: u, address: { table: holding, register: 7, type: float32 }, poll_group: fast }
+  - { name: e_imp, address: { table: holding, register: 21, type: uint32 }, poll_group: normal }
+  - { name: e_exp, address: { table: holding, register: 23, type: uint32 }, poll_group: normal }
+  - { name: pf, address: { table: holding, register: 25, type: float32 }, poll_group: normal }
+  - { name: freq, address: { table: holding, register: 27, type: float32 }, poll_group: normal }
+  - { name: thd_u, address: { table: holding, register: 29, type: float32 }, poll_group: normal }
+  - { name: thd_i, address: { table: holding, register: 31, type: float32 }, poll_group: normal }
+)";
+
+// A sensor on a serial line: 4 input registers every 2 s, its status every
+// 10 s.
+constexpr std::string_view SENSOR = R"(template: sensor
+protocol: modbus
+points:
+  - { name: t_air, address: { table: input, register: 1, type: int16 }, poll_group: normal }
+  - { name: rh, address: { table: input, register: 2, type: uint16 }, poll_group: normal }
+  - { name: wind, address: { table: input, register: 3, type: uint16 }, poll_group: normal }
+  - { name: rain, address: { table: input, register: 4, type: uint16 }, poll_group: normal }
+  - { name: status, address: { table: input, register: 11, type: uint16 }, poll_group: slow }
+)";
+
+std::string gateway_file(std::size_t gateway,
+                         const Modbus300Endpoints& endpoints) {
+    const std::string name = "gw" + two_digits(gateway);
+    std::string text = "channel:\n  name: " + name +
+                       "\n  type: tcp\n  host: " + endpoints.host(name) +
+                       "\n  port: " + std::to_string(endpoints.port(name)) +
+                       "\n";
+    if (name == MODBUS_300_PACED_GATEWAY) {
+        text += "  min_request_interval: 100ms\n";
+    }
+    text +=
+        "  poll_groups:\n"
+        "    normal: { period: 1s, priority: 2 }\n"
+        "    slow: { period: 10s, priority: 3 }\n"
+        "devices:\n";
+    for (std::size_t unit = 1; unit <= MODBUS_300_UNITS_PER_GATEWAY; ++unit) {
+        text += "  - { name: " + name + ".inv" + two_digits(unit) +
+                ", template: inverter, unit_id: " + std::to_string(unit) +
+                ", min_request_interval: 100ms }\n";
+    }
+    return text;
+}
+
+std::string meter_file(std::size_t meter, const Modbus300Endpoints& endpoints) {
+    const std::string name = "m" + two_digits(meter);
+    return "channel:\n  name: " + name +
+           "\n  type: tcp\n  host: " + endpoints.host(name) +
+           "\n  port: " + std::to_string(endpoints.port(name)) +
+           "\n"
+           "  poll_groups:\n"
+           "    fast: { period: 100ms, priority: 1 }\n"
+           "    normal: { period: 1s, priority: 2 }\n"
+           "devices:\n"
+           "  - { name: " +
+           name + ".meter, template: meter, unit_id: 1 }\n";
+}
+
+std::string line_file(std::size_t line, const Modbus300Endpoints& endpoints) {
+    const std::string name = "line" + std::to_string(line);
+    std::string text =
+        "channel:\n  name: " + name +
+        "\n  type: rtu\n  device: " + endpoints.serial_device(name) +
+        "\n"
+        "  baud: 19200\n"
+        "  parity: even\n"
+        "  poll_groups:\n"
+        "    normal: { period: 2s, priority: 2 }\n"
+        "    slow: { period: 10s, priority: 3 }\n"
+        "devices:\n";
+    for (std::size_t unit = 1; unit <= MODBUS_300_SENSORS_PER_LINE; ++unit) {
+        text += "  - { name: " + name + ".s" + two_digits(unit) +
+                ", template: sensor, unit_id: " + std::to_string(unit) +
+                ", timeout: 300ms }\n";
+    }
+    return text;
+}
+
+}  // namespace
+
+Modbus300Endpoints documentation_endpoints() {
+    return Modbus300Endpoints{
+        .host =
+            [](std::string_view channel) {
+                // gwNN in 192.0.2.0/24, mNN in 198.51.100.0/24.
+                const bool gateway = channel.starts_with("gw");
+                const std::size_t number =
+                    std::stoul(std::string(channel.substr(gateway ? 2 : 1)));
+                return std::string(gateway ? "192.0.2." : "198.51.100.") +
+                       std::to_string(FIRST_HOST + number);
+            },
+        .port = [](std::string_view /*channel*/) { return MODBUS_PORT; },
+        .serial_device =
+            [](std::string_view channel) {
+                return "/dev/serial/by-path/platform-serial-" +
+                       std::string(channel);
+            },
+    };
+}
+
+TreeFiles modbus_300_tree(const Modbus300Endpoints& endpoints) {
+    TreeFiles files;
+    files.emplace("system.yaml",
+                  "unit:\n  id: site-0300\n  name: Test 300\n"
+                  "time:\n  timezone: Etc/UTC\n  sync:\n    mode: none\n");
+    files.emplace("templates/inverter.yaml", std::string(INVERTER));
+    files.emplace("templates/meter.yaml", std::string(METER));
+    files.emplace("templates/sensor.yaml", std::string(SENSOR));
+    for (std::size_t gateway = 1; gateway <= MODBUS_300_GATEWAYS; ++gateway) {
+        files.emplace("drivers/modbus/gw" + two_digits(gateway) + ".yaml",
+                      gateway_file(gateway, endpoints));
+    }
+    for (std::size_t meter = 1; meter <= MODBUS_300_METERS; ++meter) {
+        files.emplace("drivers/modbus/m" + two_digits(meter) + ".yaml",
+                      meter_file(meter, endpoints));
+    }
+    for (std::size_t line = 1; line <= MODBUS_300_LINES; ++line) {
+        files.emplace("drivers/modbus/line" + std::to_string(line) + ".yaml",
+                      line_file(line, endpoints));
+    }
+    return files;
+}
+
+}  // namespace scada::test

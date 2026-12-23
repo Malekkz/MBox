@@ -115,3 +115,10 @@ integration test's children run as nobody, as they would as `scada-check`.
 The integration test copies `scada-conf` and the test checker (as each
 driver) into a temporary install tree and is built only without a
 sanitizer, as the validation child's real-child tests are (D-205).
+
+`scada-confctl-modbus-300-test` is the phase 2 acceptance "invalid
+configuration is rejected with file and line" (reference 18.2; #108,
+D-337): the tree of the 300-device test (`scada/test/modbus_300_tree.h`,
+configuration schemas 14) validated and committed with `scada-conf` and the
+real `scada-drv-modbus` as the stage 7 check, accepted as it is, and
+refused with exactly the file, line and code of each fault put into it.
