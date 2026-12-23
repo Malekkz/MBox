@@ -1032,6 +1032,9 @@ protected:
     // Whether `holds` is true of a read of `tag` within WAIT_LIMIT, read
     // every 20 ms after a look for missing regions, without polling the
     // subscription: a ring that a look maps is not followed by it (#514).
+    // It polls instead of waiting on an event because the only event of
+    // a write, the change ring, would be consumed by the wait, and the
+    // test needs the ring left unfollowed until next_change_where.
     bool holds_unfollowed(
         std::uint32_t tag,
         const std::function<bool(const scada_value&)>& holds) {
