@@ -7,6 +7,7 @@
 // Private to libscada-tag.
 
 #include "alive_file.h"
+#include "clock_check.h"
 #include "header_view.h"
 #include "layout.h"
 #include "own_region.h"
@@ -406,6 +407,18 @@ public:
     // refused (every wake is still tried). An observer wakes nobody: it
     // gets SCADA_E_INVALID, and nothing is done. Not real-time.
     [[nodiscard]] int notify();
+
+    // The wakes of `notify` alone (D-331): no look for missing regions and
+    // no clock check, which another thread's `notify` or `status` gives.
+    // Returns as `notify` does. Real-time safe: reads `owners_` and
+    // `queues_`, sized at attach, and makes one futex wake per ring or
+    // queue written since the previous wake and one for the cycle.
+    SCADA_RT [[nodiscard]] int wake() noexcept;
+
+    // Tests only (D-331): the clock check is due at once and then every
+    // `interval_ns` (above 0) instead of once a minute, so that a test can
+    // keep it due while it shows that `wake` never runs it.
+    void set_clock_check_interval(std::int64_t interval_ns) noexcept;
 
     // What the subscriptions and wait sets need (section 8). Each owner or
     // process index must be below the count of the header; another one
@@ -927,6 +940,9 @@ private:
     // Atomic because `status` may run in several threads; relaxed, because
     // each is a value on its own.
     std::atomic<std::int64_t> next_clock_check_mono_ns_{0};
+    // The time between two clock checks: CLOCK_CHECK_INTERVAL_NS, or what
+    // a test set (`set_clock_check_interval`). Relaxed, as above.
+    std::atomic<std::int64_t> clock_check_interval_ns_{CLOCK_CHECK_INTERVAL_NS};
 
     // For an observer: when `current` is read next, how many looks in a
     // row found it unreadable, and whether it was found to name another

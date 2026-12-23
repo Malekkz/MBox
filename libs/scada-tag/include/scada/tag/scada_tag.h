@@ -251,6 +251,24 @@ int scada_tag_heartbeat(scada_ctx* ctx);
 int scada_tag_notify(scada_ctx* ctx);
 
 /*
+ * The wakes of scada_tag_notify and nothing else (section 8.4, TD 2.10,
+ * decision D-331): wakes the consumers of every change ring the calling
+ * thread wrote and every queue it posted to since its previous wake,
+ * increments the cycle counter of the process and wakes the threads that
+ * wait on it. It does not look for missing regions of other processes and
+ * does not check the clocks: another thread of the process must call
+ * scada_tag_notify or scada_tag_status at least once a second for those.
+ *
+ * For a real-time thread, once at the end of each cycle after its last
+ * write and post. Returns as scada_tag_notify does.
+ *
+ * Real-time safe: no allocation, no lock, no mapping; one futex wake, which
+ * does not block, for each ring written and queue posted to since the
+ * previous wake and one for the cycle, and no other system call.
+ */
+int scada_tag_notify_wake(scada_ctx* ctx);
+
+/*
  * Fills `*out` with the state of the attachment. It also looks again, at
  * most once a second each, for regions of other processes that this context
  * asked for and that were missing, and checks the clocks again at most once

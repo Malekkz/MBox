@@ -26,7 +26,7 @@
 
 namespace scada::tag {
 
-int Attachment::notify() {
+SCADA_RT int Attachment::wake() noexcept {
     // An observer wakes nobody and has no cycle counter (section 11.4).
     if (observer()) {
         return SCADA_E_INVALID;
@@ -73,7 +73,20 @@ int Attachment::notify() {
     if (!futex_wake_all(proc_.advance_cycle())) {
         error = errno;
     }
+    if (error != 0) {
+        errno = error;
+        return SCADA_E_IO;
+    }
+    return SCADA_OK;
+}
 
+int Attachment::notify() {
+    const int woken = wake();
+    if (woken == SCADA_E_INVALID) {
+        return woken;
+    }
+    // Kept across the housekeeping below, whose system calls may set it.
+    const int error = errno;
     const std::int64_t now = monotonic_ns();
     // Not waiting for a look of another thread (decision D-51).
     static_cast<void>(peers_.try_refresh(directory_.get(), now));
@@ -81,11 +94,8 @@ int Attachment::notify() {
     if (now >= next_clock_check_mono_ns_.load(std::memory_order_relaxed)) {
         check_clock(now);
     }
-    if (error != 0) {
-        errno = error;
-        return SCADA_E_IO;
-    }
-    return SCADA_OK;
+    errno = error;
+    return woken;
 }
 
 std::optional<std::size_t> Attachment::find_owner(

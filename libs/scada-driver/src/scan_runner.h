@@ -24,6 +24,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/transport.h"
+#include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
 #include "scan_worker.h"
 #include "system_tags.h"
@@ -42,6 +43,9 @@ struct scada_ctx;
 
 namespace scada::driver::detail {
 
+// The wake after a cycle: scada_tag_notify_wake, or a test's stub.
+using TagWakeFn = int (*)(scada_ctx*);
+
 // The stall limit of the scan thread (DI 13.1, 2.6): a scan thread that
 // does not complete a cycle for 3 periods plus 1 s ends the process.
 // Saturates.
@@ -58,10 +62,11 @@ struct ScanBegin {
 class ScanThread final : public ChannelThread {
 public:
     // `ctx`, `clock` and `hal` are borrowed and must outlive the thread.
-    // `period_ns` is above 0.
+    // `period_ns` is above 0. `wake` is called with `ctx` once after every
+    // cycle (DI 2.5, D-331); a test gives a stub.
     ScanThread(scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
-               TagWriteFn write, const Hal& hal,
-               std::int64_t period_ns) noexcept;
+               TagWriteFn write, const Hal& hal, std::int64_t period_ns,
+               TagWakeFn wake = &scada_tag_notify_wake) noexcept;
     // Asks the thread to stop and joins it only if it has returned
     // (channel_thread.h).
     ~ScanThread() override;
@@ -92,6 +97,15 @@ public:
     // 3 × max(old, new) + 1 s for the cycle that straddles a re-time.
     [[nodiscard]] std::int64_t stall_limit_ns() const noexcept override;
     [[nodiscard]] std::uint64_t refused_writes() const noexcept override;
+    // Any thread: the wakes after cycles (D-331), and those the library
+    // refused (a futex wake the kernel refused; the consumers still wake
+    // within 100 ms, TD 8.4).
+    [[nodiscard]] std::uint64_t wakes() const noexcept {
+        return wakes_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::uint64_t refused_wakes() const noexcept {
+        return refused_wakes_.load(std::memory_order_relaxed);
+    }
     // Any thread: the scan period from the scan's next cycle boundary on,
     // a live re-time (D-323); before the scan runs, its first. One store to
     // the thread's ScanPeriod, the one source its worker reads: a period
@@ -130,7 +144,8 @@ private:
     // Logs once that the thread could not be named (`error`), after its
     // log queue is given; the scan goes on.
     void log_unnamed(int error) noexcept;
-    // After each cycle, on the scan thread: the sinks' refused writes.
+    // After each cycle, on the scan thread, so after its last channel: the
+    // wake of the cycle's consumers (D-331), then the sinks' refused writes.
     SCADA_RT static void after_cycle(void* self) noexcept;
     void fail(Status status) noexcept;
     [[nodiscard]] bool stopping() const noexcept {
@@ -141,6 +156,7 @@ private:
     std::optional<std::uint16_t> owner_;
     Clock* clock_;
     TagWriteFn write_;
+    TagWakeFn wake_;
     const Hal* hal_;
     // The one source of the scan period: the worker borrows it (D-323).
     ScanPeriod period_;
@@ -172,6 +188,8 @@ private:
     std::atomic<Phase> phase_{Phase::STARTING};
     std::atomic<std::uint64_t> waits_{0};
     std::atomic<std::uint64_t> refused_{0};
+    std::atomic<std::uint64_t> wakes_{0};
+    std::atomic<std::uint64_t> refused_wakes_{0};
     Status failure_;
 };
 
@@ -181,8 +199,10 @@ private:
 class ScanRunner final : public ChannelRunner {
 public:
     // `hal` is borrowed and outlives the runner. `period_ns` above 0.
-    ScanRunner(const Hal& hal, std::int64_t period_ns) noexcept
-        : hal_(&hal), period_ns_(period_ns) {}
+    // `wake`: the scan threads' wake after each cycle (D-331).
+    ScanRunner(const Hal& hal, std::int64_t period_ns,
+               TagWakeFn wake = &scada_tag_notify_wake) noexcept
+        : hal_(&hal), period_ns_(period_ns), wake_(wake) {}
 
     // A ScanThread. May throw std::bad_alloc.
     [[nodiscard]] std::unique_ptr<ChannelThread> make_writer(
@@ -227,6 +247,7 @@ public:
 private:
     const Hal* hal_;
     std::int64_t period_ns_;
+    TagWakeFn wake_;
     std::unique_ptr<ChannelOpener> opener_;
 };
 

@@ -23,8 +23,18 @@
 // deadline is exactly RETIMED_NS after the one before: only a re-time to it
 // spaces deadlines so, since an overrun's reset of the next wake to the
 // present one is never that exact (ScanPeriod).
+//
+// The wake-only notify (D-331): the tag library's clock check is kept due
+// throughout (TestHooks::clock_check_interval_ns of 1 ns), so a scan
+// thread that ran it would allocate here; `scada_tag_notify_wake` is
+// wrapped by the linker and its calls on the armed scan thread are counted,
+// `wakes=W`. The line then gives the lateness of the scan thread's armed
+// sleeps, the time from each deadline to the return of its
+// `clock_nanosleep`: `late_us=P50/P99/MAX` in microseconds, measured only,
+// for D-331's comparison.
 
 #include "scada/io/process.h"
+#include "scada/tag/scada_tag.h"
 
 #include <linux/prctl.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): sigaction is POSIX's, declared here
@@ -33,6 +43,7 @@
 #include <sys/types.h>
 #include <time.h>  // NOLINT(modernize-deprecated-headers): clock_nanosleep is POSIX's, declared here
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -44,8 +55,10 @@
 #include <limits>
 #include <new>
 #include <span>
+#include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 // NOLINTBEGIN(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp): the linker's names
 extern "C" {
@@ -60,6 +73,8 @@ void* __real_mmap(void* address, std::size_t length, int protection, int flags,
                   int descriptor, off_t offset);
 int __real_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
                            timespec* remain);
+int __real_scada_tag_notify_wake(scada_ctx* ctx);
+int __wrap_scada_tag_notify_wake(scada_ctx* ctx);
 void* __wrap_malloc(std::size_t size);
 void* __wrap_calloc(std::size_t count, std::size_t size);
 void* __wrap_realloc(void* memory, std::size_t size);
@@ -99,6 +114,12 @@ std::atomic<std::uint64_t> faults{NOT_MEASURED};
 // after the one before; written by the scan thread only.
 std::atomic<std::int64_t> last_deadline{0};
 std::atomic<std::uint64_t> retimed{0};
+// The wakes of the armed scan thread, and the lateness of its armed
+// sleeps in ns, by cycle; written by the scan thread only, read by main
+// after the run.
+std::atomic<std::uint64_t> wakes{0};
+std::array<std::int64_t, CYCLES> lateness_ns{};
+std::atomic<std::uint64_t> late_count{0};
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
 // Whether the calling thread is the scan thread, read once per thread when
@@ -187,6 +208,32 @@ void before_run() {
     reporter = std::thread(&report_cycles);
 }
 
+// The median, 99th percentile and maximum of the recorded lateness, in
+// microseconds, as "P50/P99/MAX"; "unmeasured" without a sleep recorded.
+// Main thread, after the run.
+std::string lateness_text() {
+    const std::size_t count = std::min<std::size_t>(
+        late_count.load(std::memory_order_relaxed), lateness_ns.size());
+    if (count == 0) {
+        return "unmeasured";
+    }
+    std::vector<std::int64_t> sorted(
+        lateness_ns.begin(),
+        lateness_ns.begin() + static_cast<std::ptrdiff_t>(count));
+    std::ranges::sort(sorted);
+    constexpr std::int64_t NS_PER_US = 1'000;
+    constexpr std::size_t HUNDRED = 100;
+    constexpr std::size_t MEDIAN = 50;
+    constexpr std::size_t P99 = 99;
+    const auto percentile = [&](std::size_t percent) {
+        return sorted[std::min(count - 1, (count * percent) / HUNDRED)] /
+               NS_PER_US;
+    };
+    return std::to_string(percentile(MEDIAN)) + "/" +
+           std::to_string(percentile(P99)) + "/" +
+           std::to_string(sorted.back() / NS_PER_US);
+}
+
 }  // namespace
 
 // NOLINTBEGIN(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp): the linker's names
@@ -248,8 +295,23 @@ int __wrap_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
             retimed.fetch_add(1, std::memory_order_relaxed);
         }
         last_deadline.store(deadline, std::memory_order_relaxed);
+        const int slept = __real_clock_nanosleep(clock, flags, request, remain);
+        timespec woke{};
+        if (before < CYCLES && ::clock_gettime(CLOCK_MONOTONIC, &woke) == 0) {
+            lateness_ns.at(before) =
+                (static_cast<std::int64_t>(woke.tv_sec) * NS_PER_S) +
+                woke.tv_nsec - deadline;
+            late_count.fetch_add(1, std::memory_order_relaxed);
+        }
+        return slept;
     }
     return __real_clock_nanosleep(clock, flags, request, remain);
+}
+int __wrap_scada_tag_notify_wake(scada_ctx* ctx) {
+    if (armed.load(std::memory_order_relaxed) && on_scan_thread()) {
+        wakes.fetch_add(1, std::memory_order_relaxed);
+    }
+    return __real_scada_tag_notify_wake(ctx);
 }
 // NOLINTEND(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
 
@@ -346,9 +408,13 @@ int main(int argc, char** argv) {
         std::cerr << "scada-io-counted: no SIGUSR1 handler\n";
         return EXIT_FAILURE;
     }
+    // The lateness array's pages faulted in here, so that the scan thread's
+    // first writes to it are no faults of its own.
+    lateness_ns.fill(-1);
     scada::io::TestHooks hooks;
     hooks.before_run = &before_run;
     hooks.scan_period_ns = PERIOD_NS;
+    hooks.clock_check_interval_ns = 1;  // due at every look (D-331)
     hooks.scan_retimes = {
         {.after_progress = RETIME_AT, .period_ns = RETIMED_NS},
         {.after_progress = RETIME_BACK_AT, .period_ns = PERIOD_NS}};
@@ -367,6 +433,8 @@ int main(int argc, char** argv) {
     } else {
         std::cerr << scan_faults;
     }
-    std::cerr << " retimed=" << retimed.load() << "\n" << std::flush;
+    std::cerr << " retimed=" << retimed.load() << " wakes=" << wakes.load()
+              << " late_us=" << lateness_text() << "\n"
+              << std::flush;
     return status;
 }

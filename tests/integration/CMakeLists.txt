@@ -435,8 +435,10 @@ if(NOT SCADA_SANITIZER)
   scada_test_command(io_counted_command scada-io-counted)
   set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
     ENVIRONMENT "SCADA_IO_COUNTED_COMMAND=${io_counted_command}")
+  # SCADA_IO_TIMED: the wake's timing test (D-331), whose timing means
+  # nothing under a sanitizer's runtime.
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE
-    SCADA_IO_COUNTED=1)
+    SCADA_IO_COUNTED=1 SCADA_IO_TIMED=1)
   add_dependencies(scada-driver-scan-integration-test scada-io-counted)
 endif()
 # Conformance test 29's process row on scada-io (107-c1b3): the same

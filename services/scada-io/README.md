@@ -2,8 +2,11 @@
 
 The local I/O process `io` (#107; driver interface contract 13). It scans
 local inputs through the I/O HAL of `libscada-io` on one real-time scan
-thread and writes their tags. Outputs and commands come in later slices
-of #107 (107-c2); a configuration with an output is refused at start.
+thread and writes their tags. After every cycle the scan thread wakes the
+consumers of what it wrote with `scada_tag_notify_wake`, futex wakes only,
+so a consumer of an io tag is woken within a scan period (DI 2.5, D-331).
+Outputs and commands come in later slices of #107 (107-c2); a
+configuration with an output is refused at start.
 
 `main` only hands the command line to `scada::io::run_process`
 (`libs/scada-io/include/scada/io/process.h`). That function:

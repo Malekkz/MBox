@@ -326,6 +326,13 @@ struct DriverSettings {
     // thread's progress reaches it (D-323). The scan takes each at its next
     // cycle boundary. Empty: none.
     std::vector<ScanRetime> scan_retimes;
+    // For tests only, never set by a production command line: above 0, the
+    // tag library's clock check is due at every attach and then every
+    // `clock_check_interval_ns` instead of once a minute
+    // (scada::tag::testing::set_clock_check_interval, D-331), so that a
+    // counted scan shows that the scan thread's wake never runs it. 0: the
+    // library's minute.
+    std::int64_t clock_check_interval_ns = 0;
 };
 
 // Blocks the stop signals the main thread takes from its signalfd
