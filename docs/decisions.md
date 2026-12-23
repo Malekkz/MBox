@@ -9648,7 +9648,7 @@ Consumer wake (test `l`, 20 ms scan, 50 changes): with the wake the gap from a c
 Consequences:
 - A consumer of `io.scan`'s tags (HMI, historian, alarms, `scada-cmd`'s feedback check) is woken within a scan period of the write, not at its wait's 100 ms slice; #509's block on 107-e2 goes.
 - A waiter on `io`'s `cycle_seq` sees every scan cycle, whether or not it wrote.
-- Conformance test 29's process row (PR 511, 107-c1b3) makes the futex wake a required call between the scan thread's sleeps and allows nothing else new; that change lands with this PR once PR 511 is on main.
+- Conformance test 29's process row (PR 511, 107-c1b3; D-329) makes the futex wake a required call: a wake between any two of the scan thread's sleeps, and no other new call. With the wake removed it fails (135 and 64 sleeps with no wake before them, one per generation).
 
 Tests:
 - `scada-tag-wake-alloc-test` (unit; not under the sanitizers): with `io` attached before `web`, so that `web`'s `cmd.io.web` region is missing at `io`'s attach and its look is due again after 1.2 s, and the clock check due at every call, at least 1,000 writes and wakes on a thread of their own make 0 allocations and 0 mappings (every form of `operator new`, and `malloc`, `calloc`, `realloc` and `mmap` wrapped by the linker); one `scada_tag_notify` afterwards maps the region, so the look was due. With `scada_tag_notify` in place of the wake the test fails: 18,811 allocations and 2 mappings. Also: a waiter on `io`'s cycle is woken by the wake, and the wake refuses no context and an observer.

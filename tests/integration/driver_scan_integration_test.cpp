@@ -1450,10 +1450,10 @@ TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
 // first and last clock_nanosleep; what comes before and after is outside it
 // (13.3).
 //
-// The wake of consumers that DI 2.5 asks of each cycle (scada_tag_notify) is
-// missing in the product and tracked in #509, which blocks 107-e2: the change
-// that adds it adds its futex wake here, as a required call. Writes come with
-// local outputs (107-c2b).
+// The wake of consumers that DI 2.5 asks of each cycle is
+// scada_tag_notify_wake (#509, D-331): its futex wakes are a required call,
+// at least one between any two sleeps, and the only one this adds. Writes
+// come with local outputs (107-c2b).
 
 // How often each generation's input changes its level, seen at the tag.
 constexpr std::size_t LEVEL_CHANGES = 10;
@@ -1480,35 +1480,61 @@ std::vector<std::vector<long>> traced_threads(const std::string& out) {
     return threads;
 }
 
+// What a cycle's calls hold, between the first and the last sleep.
+struct CycleCalls {
+    std::size_t sleeps = 0;
+    std::size_t wakes = 0;           // futex calls
+    std::size_t sleeps_unwoken = 0;  // sleeps with no wake since the last
+    std::string outside;             // the numbers of calls outside 13.3
+};
+
+// The calls from the first sleep to the last, `first` and `last` bounding
+// them: sleeps, the futex wakes of scada_tag_notify_wake (D-331), and the
+// two calls that stand for none: restart_syscall, the kernel resuming a
+// clock_nanosleep that a stop of the tracer interrupted, and clock_gettime
+// where the vDSO does not serve it (TD 13.1).
+CycleCalls cycle_calls(std::span<const long> calls) {
+    CycleCalls counted;
+    bool woken = true;  // the first sleep ends the cycle before the trace's
+    for (const long call : calls) {
+        if (call == SYS_clock_nanosleep) {
+            ++counted.sleeps;
+            counted.sleeps_unwoken += woken ? 0 : 1;
+            woken = false;
+        } else if (call == SYS_futex) {
+            ++counted.wakes;
+            woken = true;
+        } else if (call != SYS_restart_syscall && call != SYS_clock_gettime) {
+            counted.outside += std::to_string(call) + " ";
+        }
+    }
+    return counted;
+}
+
 // One generation's scan thread: between its first and its last sleep only
-// sleeps, and the two calls that stand for none: restart_syscall, the
-// kernel resuming a clock_nanosleep that a stop of the tracer interrupted,
-// and clock_gettime where the vDSO does not serve it (TD 13.1).
+// the calls of 13.3, with a futex wake between any two sleeps.
 void expect_only_the_calls_of_13_3(const std::vector<long>& calls) {
     const auto first =
         std::find(calls.begin(), calls.end(), SYS_clock_nanosleep);
     const auto last =
         std::find(calls.rbegin(), calls.rend(), SYS_clock_nanosleep).base();
     ASSERT_NE(first, calls.end()) << "no cycle";
-    std::size_t sleeps = 0;
-    std::string outside;
-    for (const long call : std::span<const long>(first, last)) {
-        if (call == SYS_clock_nanosleep) {
-            ++sleeps;
-        } else if (call != SYS_restart_syscall && call != SYS_clock_gettime) {
-            outside += std::to_string(call) + " ";
-        }
-    }
-    EXPECT_TRUE(outside.empty())
-        << "calls outside 13.3, by number: " << outside;
+    const CycleCalls counted = cycle_calls(std::span<const long>(first, last));
+    const std::size_t sleeps = counted.sleeps;
+    EXPECT_TRUE(counted.outside.empty())
+        << "calls outside 13.3, by number: " << counted.outside;
+    // The wake is required: every cycle wakes before it sleeps (DI 2.5).
+    EXPECT_EQ(counted.sleeps_unwoken, 0U)
+        << "sleeps with no wake before them, of " << sleeps;
+    EXPECT_GE(counted.wakes + 1, sleeps);
     // The floor rests on the levels the test sets, not on the time the run
     // took: it sets each one only after it has read the one before, so
     // LEVEL_CHANGES + 1 cycles read a different level each, with a sleep
     // between any two. A slow machine makes the run longer, not the count
-    // smaller. (On time alone: a level reaches the test up to 100 ms late,
-    // #509, which is up to 10 cycles of 10 ms.)
+    // smaller.
     EXPECT_GE(sleeps, LEVEL_CHANGES);
-    std::cout << "io.scan: cycles=" << sleeps << "\n";
+    std::cout << "io.scan: cycles=" << sleeps << " wakes=" << counted.wakes
+              << "\n";
 }
 
 class IoTracedProcess : public IoProcess {
