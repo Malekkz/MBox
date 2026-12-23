@@ -279,6 +279,46 @@ TEST_F(ScanOpenTest,
     EXPECT_EQ(count_with(logged, "STATE=open|WAS=absent"), 1U);
 }
 
+// 12: a disabled channel is never connected. The opener asks for no retry
+// and logs nothing about it.
+TEST_F(ScanOpenTest, ADisabledChannelIsNeverOpened) {
+    config_.channels.at(0).enabled = false;
+    std::int64_t now = clock_.monotonic_ns();
+    EXPECT_EQ(opener_->poll(now), NEVER_NS);
+    now += 100 * config_.channels.at(0).connection.reconnect_max_ns;
+    EXPECT_EQ(opener_->poll(now), NEVER_NS);
+    EXPECT_EQ(lines_hal_.opens, 0U);
+    EXPECT_EQ(opener_->slot(0).state(), nullptr);
+    EXPECT_EQ(count_with(lines(), "CHANNEL="), 0U);
+}
+
+// Nor taken over by the scan, should an open state ever reach its slot.
+TEST_F(ScanOpenTest, ADisabledChannelNeverTakesAStateOver) {
+    (void)opener_->poll(clock_.monotonic_ns());
+    ASSERT_EQ(opener_->slot(0).status(), OpenStatus::OPEN);
+    config_.channels.at(0).enabled = false;
+    build();
+    engine_->scan();
+    EXPECT_FALSE(opener_->slot(0).adopted());
+    EXPECT_EQ(engine_->counts(0).reads, 0U);
+    EXPECT_EQ(link_.device(0).state(), DeviceStatus::DISABLED);
+    config_.channels.at(0).enabled = true;  // closed as it was opened
+}
+
+// The taken-over channel publishes its disabled device DISABLED too, and its
+// lines are not requested: an output among them would be driven at the open.
+TEST_F(ScanOpenTest, ADisabledDeviceStaysDisabledAtTheTakeOver) {
+    config_.channels.at(0).devices.at(0).enabled = false;
+    build();
+    EXPECT_EQ(link_.device(0).state(), DeviceStatus::DISABLED);
+    (void)opener_->poll(clock_.monotonic_ns());
+    ASSERT_EQ(opener_->slot(0).status(), OpenStatus::OPEN);
+    engine_->scan();
+    EXPECT_EQ(link_.device(0).state(), DeviceStatus::DISABLED);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].requested);
+    EXPECT_EQ(tags_.point(0, BUTTON).writes, 0);
+}
+
 TEST_F(ScanOpenTest, AStoppedOpenerOpensNothing) {
     lines_hal_.failing_open = true;
     (void)opener_->poll(clock_.monotonic_ns());

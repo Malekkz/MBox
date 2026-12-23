@@ -14,6 +14,7 @@
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
@@ -287,7 +288,11 @@ private:
     struct PointRef {
         std::uint32_t device = 0;
         std::uint32_t point = 0;
-        bool input = false;  // read by read_inputs: no output targets it
+        // Read by read_inputs: no output targets it, and it is served.
+        bool input = false;
+        // Neither its device nor its channel is disabled (3.5): the scan
+        // never writes the tag of a point that is not served.
+        bool served = false;
     };
 
     // A channel's counts, written by the scan thread and read by any.
@@ -358,6 +363,10 @@ private:
                               std::uint32_t device, FailSafeBudgets* budgets,
                               std::vector<const CompiledOutput*>& row_outputs);
     static void prepare_link(Channel& channel);
+    // Publishes each device of the channel to its link: DISABLED for one the
+    // configuration disables (3.5; check 8), `open` for the others.
+    SCADA_RT static void publish_devices(Channel& channel,
+                                         DeviceStatus open) noexcept;
     // The start of a channel's cycle: takes over a state handed over
     // through its slot, or writes its points BAD at a change of the slot's
     // status (13.5; D-254).

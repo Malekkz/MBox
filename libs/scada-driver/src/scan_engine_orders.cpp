@@ -169,7 +169,7 @@ SCADA_RT std::optional<Answer> ScanEngine::check_order(
         return Answer{.status = SCADA_RESULT_REJECTED,
                       .reason = Reason::NOT_SUPPORTED};
     }
-    if (!compiled.devices[order.device].enabled) {
+    if (!compiled.enabled || !compiled.devices[order.device].enabled) {
         return Answer{.status = SCADA_RESULT_REJECTED,
                       .reason = Reason::CONFIG_MISMATCH};  // 8.8
     }

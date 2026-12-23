@@ -91,6 +91,24 @@ public:
     }
 };
 
+// The system tags of what the configuration disables (3.5; #517): never
+// connected, `state` 0 and every count 0, as a disabled protocol channel's.
+// Once, before the first cycle: nothing of it changes while the scan runs.
+void publish_disabled(TagWriter& sink,
+                      const CompiledChannel& channel) noexcept {
+    if (!channel.enabled) {
+        sink.publish_idle(channel);
+    } else {
+        for (std::size_t device = 0; device < channel.devices.size();
+             ++device) {
+            if (!channel.devices[device].enabled) {
+                sink.publish_idle_device(channel, device);
+            }
+        }
+    }
+    sink.notify();
+}
+
 InputsOnlyHost& inputs_only_host() noexcept {
     // Stateless: one for the process.
     static InputsOnlyHost host;
@@ -287,6 +305,7 @@ Status ScanThread::build() noexcept {
             sinks_.push_back(std::make_unique<TagWriter>(
                 ctx_, std::move(each.points), std::move(room).value(),
                 std::move(each.system)));
+            publish_disabled(*sinks_.back(), channel);
             served_.push_back(ScanChannel{.compiled = &channel,
                                           .state = nullptr,
                                           .slot = &opener_->slot(index),
