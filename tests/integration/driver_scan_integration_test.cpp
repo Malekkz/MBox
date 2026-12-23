@@ -1694,7 +1694,7 @@ TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
     EXPECT_GE(std::stoull(counter_count_word.substr(15)), 5U) << err;
     std::cout << "scan cycle work, p50/p99/max in us: " << cycle_word.substr(9)
               << "; the " << counter_count_word.substr(15)
-              << " cycles that wrote counters, p50/max in us: "
+              << " cycles that wrote counters, p50/p99/max in us: "
               << counter_word.substr(11) << "\n";
 }
 #endif

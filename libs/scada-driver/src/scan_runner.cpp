@@ -4,6 +4,7 @@
 
 #include "channel_opener.h"
 #include "channel_thread.h"
+#include "log_limit.h"
 #include "pending_texts.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
@@ -489,10 +490,17 @@ Status ScanRunner::assign(ChannelThread& thread,
     }
     try {
         opener_ = std::make_unique<ChannelOpener>(*hal_, channels, clock);
-        seen_.clear();
-        for (const CompiledChannel& channel : channels) {
-            seen_.emplace_back(channel.devices.size());
+        keys_.clear();
+        for (std::size_t index = 0; index < channels.size(); ++index) {
+            for (std::size_t device = 0;
+                 device < channels[index].devices.size(); ++device) {
+                keys_.emplace_back(index, device);
+            }
         }
+        demotions_.emplace(keys_.size());
+        // A look gives at most a record and a summary of each kind per
+        // device.
+        records_.reserve(4 * keys_.size());
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the opener"};
     }
@@ -518,57 +526,101 @@ std::int64_t ScanRunner::poll(std::int64_t now) noexcept {
         return NEVER_NS;
     }
     const std::int64_t next = opener_->poll(now);
-    log_demotions();
+    log_demotions(now);
     return next;
 }
 
-void ScanRunner::log_demotions() noexcept {
-    if (scan_ == nullptr) {
+DemotionLog::DemotionLog(std::size_t devices)
+    : seen_(devices), limit_(2, devices) {}
+
+void DemotionLog::look(std::size_t key, Demotions now, std::int64_t now_ns,
+                       std::vector<Record>& out) {
+    if (key < seen_.size()) {
+        Demotions& seen = seen_[key];
+        // A device is RUNNING again once for each demotion but the one it
+        // is in now.
+        const auto returns = [](const Demotions& demotions) {
+            return demotions.count - (demotions.demoted ? 1U : 0U);
+        };
+        const std::uint64_t demoted = now.count - seen.count;
+        const std::uint64_t recovered = returns(now) - returns(seen);
+        seen = now;
+        if (demoted > 0 && limit_.admit(DEMOTED, key, now_ns, demoted)) {
+            out.push_back(
+                Record{.demoted = true, .key = key, .episodes = demoted});
+        }
+        if (recovered > 0 && limit_.admit(RECOVERED, key, now_ns, recovered)) {
+            out.push_back(
+                Record{.demoted = false, .key = key, .episodes = recovered});
+        }
+    }
+    due(now_ns, out);
+}
+
+void DemotionLog::due(std::int64_t now_ns, std::vector<Record>& out) {
+    LogSummary summary{};
+    while (limit_.next_due(now_ns, summary)) {
+        out.push_back(Record{.demoted = summary.kind == DEMOTED,
+                             .key = summary.key,
+                             .episodes = summary.count});
+    }
+}
+
+void DemotionLog::give_back(const Record& record) noexcept {
+    limit_.give_back(record.demoted ? DEMOTED : RECOVERED, record.key,
+                     record.episodes);
+}
+
+void ScanRunner::log_demotions(std::int64_t now) noexcept {
+    if (scan_ == nullptr || !demotions_.has_value()) {
         return;
     }
-    for (std::size_t index = 0; index < seen_.size(); ++index) {
-        for (std::size_t device = 0; device < seen_[index].size(); ++device) {
-            if (!log_device(index, device)) {
-                return;  // out of memory: the next call logs it
-            }
+    // Room for every record a look can give, two of each kind per device,
+    // was reserved at the assign, so the appends below do not allocate.
+    records_.clear();
+    try {
+        for (std::size_t key = 0; key < keys_.size(); ++key) {
+            const auto [index, device] = keys_[key];
+            demotions_->look(key, scan_->demotions(index, device), now,
+                             records_);
+        }
+    } catch (const std::bad_alloc&) {
+        return;  // not reached: the room was reserved (above)
+    }
+    for (const DemotionLog::Record& record : records_) {
+        if (!log_record(record)) {
+            demotions_->give_back(record);
         }
     }
 }
 
-bool ScanRunner::log_device(std::size_t index, std::size_t device) noexcept {
-    const Demotions now = scan_->demotions(index, device);
-    DemotionSeen& seen = seen_[index][device];
-    if (now.demoted == seen.demoted && now.count == seen.count) {
-        return true;
+bool ScanRunner::log_record(const DemotionLog::Record& record) noexcept {
+    if (log_ == nullptr || clock_ == nullptr || record.key >= keys_.size()) {
+        return true;  // nowhere to log it: dropped, as any record is
     }
-    const std::uint64_t episodes = now.count - seen.count;
-    if (log_ != nullptr && clock_ != nullptr) {
-        try {
-            const std::string count = std::to_string(episodes);
-            const std::string_view channel = scan_->channel_name(index);
-            const std::string_view name = scan_->device_name(index, device);
-            if (now.demoted) {
-                (void)log_->push(LogLevel::WARNING, clock_->realtime_ns(),
-                                 "a local device is DEMOTED: its channel's "
-                                 "HAL call failed",
-                                 {{"MESSAGE_ID", "io-device-demoted"},
-                                  {"CHANNEL", channel},
-                                  {"DEVICE", name},
-                                  {"EPISODES", count}});
-            } else {
-                (void)log_->push(LogLevel::NOTICE, clock_->realtime_ns(),
-                                 "a local device is RUNNING again",
-                                 {{"MESSAGE_ID", "io-device-recovered"},
-                                  {"CHANNEL", channel},
-                                  {"DEVICE", name},
-                                  {"EPISODES", count}});
-            }
-        } catch (const std::bad_alloc&) {
-            return false;
+    const auto [index, device] = keys_[record.key];
+    try {
+        const std::string count = std::to_string(record.episodes);
+        const std::string_view channel = scan_->channel_name(index);
+        const std::string_view name = scan_->device_name(index, device);
+        if (record.demoted) {
+            return log_->push(LogLevel::WARNING, clock_->realtime_ns(),
+                              "a local device was DEMOTED: its channel's "
+                              "HAL call failed",
+                              {{"MESSAGE_ID", "io-device-demoted"},
+                               {"CHANNEL", channel},
+                               {"DEVICE", name},
+                               {"EPISODES", count}});
         }
+        return log_->push(LogLevel::NOTICE, clock_->realtime_ns(),
+                          "a local device is RUNNING again",
+                          {{"MESSAGE_ID", "io-device-recovered"},
+                           {"CHANNEL", channel},
+                           {"DEVICE", name},
+                           {"EPISODES", count}});
+    } catch (const std::bad_alloc&) {
+        return false;
     }
-    seen = DemotionSeen{.demoted = now.demoted, .count = now.count};
-    return true;
 }
 
 void ScanRunner::stop_opening() noexcept {

@@ -39,7 +39,7 @@
 // return of one sleep to the next sleep) and its writes are kept. A cycle
 // with more writes than the median cycle is one that wrote counters. The
 // line ends with `cycle_us=P50/P99/MAX` of every cycle's work,
-// `counter_cycles=K`, and `counter_us=P50/MAX` of those K cycles' work, in
+// `counter_cycles=K`, and `counter_us=P50/P99/MAX` of those K cycles' work, in
 // microseconds, measured only, for the jitter of D-344.
 
 #include "scada/io/process.h"
@@ -255,7 +255,7 @@ std::string lateness_text() {
 }
 
 // P50/P99/MAX of `values` in microseconds; "unmeasured" when empty.
-std::string spread_us(std::vector<std::int64_t> values, bool with_p99) {
+std::string spread_us(std::vector<std::int64_t> values) {
     if (values.empty()) {
         return "unmeasured";
     }
@@ -269,11 +269,9 @@ std::string spread_us(std::vector<std::int64_t> values, bool with_p99) {
                                (values.size() * percent) / HUNDRED)] /
                NS_PER_US;
     };
-    std::string text = std::to_string(percentile(MEDIAN)) + "/";
-    if (with_p99) {
-        text += std::to_string(percentile(P99)) + "/";
-    }
-    return text + std::to_string(values.back() / NS_PER_US);
+    return std::to_string(percentile(MEDIAN)) + "/" +
+           std::to_string(percentile(P99)) + "/" +
+           std::to_string(values.back() / NS_PER_US);
 }
 
 // "cycle_us=... counter_cycles=K counter_us=...": the work of every
@@ -298,9 +296,9 @@ std::string work_text() {
             counters.push_back(all[index]);
         }
     }
-    return "cycle_us=" + spread_us(all, true) +
+    return "cycle_us=" + spread_us(all) +
            " counter_cycles=" + std::to_string(counters.size()) +
-           " counter_us=" + spread_us(counters, false);
+           " counter_us=" + spread_us(counters);
 }
 
 }  // namespace

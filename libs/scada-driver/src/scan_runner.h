@@ -18,6 +18,7 @@
 #include "channel_opener.h"
 #include "channel_thread.h"
 #include "fd_io.h"
+#include "log_limit.h"
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
@@ -38,6 +39,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 struct scada_ctx;
@@ -212,6 +214,42 @@ private:
     Status failure_;
 };
 
+// The records of the devices' demotions and returns (D-344), apart from
+// the thread and the log so that a test drives it with any clock: per
+// device and kind (`io-device-demoted`, `io-device-recovered`), the first
+// record at once, then at most one summary per 10 s (D-148's LogLimit),
+// each with EPISODES, the events it stands for, so that a device flapping
+// for ever writes at most two records of each kind per 10 s and the
+// EPISODES of one kind add up to its events. Main thread.
+class DemotionLog {
+public:
+    struct Record {
+        bool demoted = false;  // `io-device-demoted`, else recovered
+        std::size_t key = 0;   // the device's
+        std::uint64_t episodes = 0;
+    };
+
+    // For `devices` devices, keys 0 to devices - 1. May throw bad_alloc.
+    explicit DemotionLog(std::size_t devices);
+
+    // Device `key` reads `now` at `now_ns` (monotonic): a record of each
+    // kind with new events goes to `out` if the limit admits it, else its
+    // events are held for the summary. Then every summary due goes to
+    // `out`. `out` is appended to.
+    void look(std::size_t key, Demotions now, std::int64_t now_ns,
+              std::vector<Record>& out);
+    // Only the summaries due by `now_ns`.
+    void due(std::int64_t now_ns, std::vector<Record>& out);
+    // A record that could not be logged: its events are held again.
+    void give_back(const Record& record) noexcept;
+
+private:
+    static constexpr std::size_t DEMOTED = 0;
+    static constexpr std::size_t RECOVERED = 1;
+    std::vector<Demotions> seen_;
+    LogLimit limit_;
+};
+
 // The runner of local I/O. Held by its `Driver::Impl`, declared before the
 // threads it makes so that it outlives every one of them; the opener it
 // holds is the main thread's.
@@ -264,20 +302,11 @@ public:
     void release() noexcept;
 
 private:
-    // What the main thread last logged of one device's demotions.
-    struct DemotionSeen {
-        bool demoted = false;
-        std::uint64_t count = 0;
-    };
-
-    // Logs, for each device demoted or recovered since the last call, one
-    // record: `io-device-demoted` if it is DEMOTED now, else
-    // `io-device-recovered`, with CHANNEL, DEVICE and EPISODES, the
-    // demotions since its last record. At most one record per device and
-    // call, so a flapping channel cannot flood the log (D-344).
-    void log_demotions() noexcept;
-    // The record of one device, if it changed; false without memory.
-    bool log_device(std::size_t index, std::size_t device) noexcept;
+    // Logs what `demotions_` gives for every device (D-344): the
+    // demotions and returns since the last look, and the summaries due.
+    void log_demotions(std::int64_t now) noexcept;
+    // One record of `record`; false if it could not be made or queued.
+    bool log_record(const DemotionLog::Record& record) noexcept;
 
     const Hal* hal_;
     std::int64_t period_ns_;
@@ -287,7 +316,10 @@ private:
     ScanThread* scan_ = nullptr;
     const Clock* clock_ = nullptr;
     std::shared_ptr<LogQueue> log_;
-    std::vector<std::vector<DemotionSeen>> seen_;  // by channel, by device
+    std::optional<DemotionLog> demotions_;
+    // Each device's key in `demotions_`: channel, then device.
+    std::vector<std::pair<std::size_t, std::size_t>> keys_;
+    std::vector<DemotionLog::Record> records_;  // one look's, reused
 };
 
 }  // namespace scada::driver::detail

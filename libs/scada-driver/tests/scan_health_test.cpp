@@ -25,6 +25,7 @@
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
 #include "scan_hosts.h"
+#include "scan_runner.h"
 #include "sim_transport.h"
 #include "system_tags.h"
 #include "test_hal.h"
@@ -430,6 +431,90 @@ TEST(ScanHealthOpen, AnAbsentChannelCountsItsPointsUntilTheTakeOver) {
     EXPECT_EQ(local.devices.at(0).state, DeviceStatus::RUNNING);
     EXPECT_EQ(local.devices.at(0).points_absent, 0U);
     EXPECT_EQ(local.devices.at(0).counts.requests, 1U);
+}
+
+// --- The records of demotions (D-344, D-148) -----------------------------
+
+// The records of a device that flaps every 110 ms (one failed read, then
+// the 10 OK reads of its return, at a 10 ms scan) for `flapping_ns`,
+// looked at every 100 ms (a heartbeat), then looked at once more
+// `after_ns` later.
+std::vector<detail::DemotionLog::Record> flap(std::int64_t flapping_ns,
+                                              std::int64_t after_ns,
+                                              std::uint64_t& demotions) {
+    detail::DemotionLog log(2);
+    std::vector<detail::DemotionLog::Record> records;
+    constexpr std::int64_t HEARTBEAT_NS = 100 * MILLISECOND_NS;
+    constexpr std::int64_t EPISODE_NS = 110 * MILLISECOND_NS;
+    std::int64_t now = SECOND_NS;
+    const std::int64_t start = now;
+    for (; now - start < flapping_ns; now += HEARTBEAT_NS) {
+        const std::int64_t into = now - start;
+        // Demoted for the first 100 ms of each episode.
+        const detail::Demotions read{
+            .demoted = (into % EPISODE_NS) < HEARTBEAT_NS,
+            .count = static_cast<std::uint64_t>(into / EPISODE_NS) + 1};
+        log.look(0, read, now, records);
+        log.look(1, detail::Demotions{}, now, records);  // a quiet device
+        demotions = read.count;
+    }
+    const detail::Demotions last{.demoted = false, .count = demotions};
+    log.look(0, last, now + after_ns, records);
+    return records;
+}
+
+// How many records of `demoted`'s kind, and their EPISODES added.
+std::pair<std::size_t, std::uint64_t> of_kind(
+    const std::vector<detail::DemotionLog::Record>& records, bool demoted) {
+    std::size_t count = 0;
+    std::uint64_t episodes = 0;
+    for (const detail::DemotionLog::Record& record : records) {
+        if (record.demoted == demoted && record.key == 0) {
+            ++count;
+            episodes += record.episodes;
+        }
+    }
+    return {count, episodes};
+}
+
+// A device that flaps for 60 s writes the first record of each kind at once
+// and then at most one summary per 10 s: at most 1 + 6 of each. The quiet
+// device writes none.
+TEST(DemotionLog, AFlappingDeviceWritesAtMostOneRecordPer10s) {
+    std::uint64_t demotions = 0;
+    const auto records = flap(60 * SECOND_NS, 0, demotions);
+    EXPECT_GT(demotions, 500U);
+    EXPECT_LE(of_kind(records, true).first, 7U);
+    EXPECT_LE(of_kind(records, false).first, 7U);
+    EXPECT_GE(of_kind(records, true).first, 6U);
+    for (const detail::DemotionLog::Record& record : records) {
+        EXPECT_EQ(record.key, 0U);
+    }
+}
+
+// Once the period after the last episode has passed, the summaries carry
+// what was held: the EPISODES of each kind add up to the demotions and the
+// returns.
+TEST(DemotionLog, TheEpisodesAddUpToTheEvents) {
+    std::uint64_t demotions = 0;
+    const auto records = flap(60 * SECOND_NS, 20 * SECOND_NS, demotions);
+    EXPECT_EQ(of_kind(records, true).second, demotions);
+    EXPECT_EQ(of_kind(records, false).second, demotions);
+}
+
+// A record the log could not take is held again for the next summary.
+TEST(DemotionLog, ARecordGivenBackIsInTheNextSummary) {
+    detail::DemotionLog log(1);
+    std::vector<detail::DemotionLog::Record> records;
+    log.look(0, detail::Demotions{.demoted = true, .count = 1}, SECOND_NS,
+             records);
+    ASSERT_EQ(records.size(), 1U);
+    log.give_back(records[0]);
+    records.clear();
+    log.due(12 * SECOND_NS, records);
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_TRUE(records[0].demoted);
+    EXPECT_EQ(records[0].episodes, 1U);
 }
 
 // --- SystemTags::publish_local -------------------------------------------
