@@ -12,7 +12,7 @@ This contract defines the shared-memory data plane exactly enough that two
 independent implementations would interoperate. All access goes through
 `libscada-tag`; no other code may depend on the binary layout.
 
-This is version 2.4, and layout version 2 is frozen. Layout version 2
+This is version 2.10, and layout version 2 is frozen. Layout version 2
 differs from 1 only in the request id encoding (section 14.2). A later
 change is one of three levels (product owner, 2026-11-22, D-66):
 
@@ -804,6 +804,12 @@ and one for the cycle, and no other system call.
   (D-327's look for scada-tagd). Otherwise a region of another process that
   was missing is not mapped (section 11.2) and the clock check is not
   repeated (section 13.1).
+- If that thread is busy for more than a second (a long compile at a
+  generation change, for example), the look and the clock check are only
+  delayed until its next call: a region of another process is mapped late
+  and the clock is checked late. Neither is a safety issue: every read of a
+  missing region reports the owner down, and the result of the clock check
+  is only reported (section 13.1).
 - `scada_tag_notify` and `scada_tag_notify_wake` share the record of what
   each thread last woke: a ring written once is woken by whichever of the two
   the writing thread calls next.

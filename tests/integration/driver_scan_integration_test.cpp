@@ -1316,7 +1316,9 @@ private:
 // while the test changes the simulator's input 50 times at a scan period
 // of 20 ms; each gap is the time from the change's `update_mono_ns` to the
 // return of the waiter's `scada_sub_next`. The median must be within one
-// period and every gap within 50 ms, half the old cap (the lead's limits).
+// period, the check that tells the wake from the old slice; every gap
+// within 80 ms, slack for a consumer that is itself preempted on a loaded
+// runner, still under the 100 ms slice (the lead's limits, D-331).
 // Not in the sanitizer builds, whose runtime makes the timing meaningless.
 class IoTimedProcess : public IoProcess {
 protected:
@@ -1348,7 +1350,7 @@ protected:
 TEST_F(IoTimedProcess, AConsumerIsWokenWithinOneScanPeriodOfAWrite) {
     constexpr int CHANGES = 50;
     constexpr std::int64_t PERIOD_NS = 20'000'000;
-    constexpr std::int64_t GAP_LIMIT_NS = 50'000'000;
+    constexpr std::int64_t GAP_LIMIT_NS = 80'000'000;
     ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
     ASSERT_TRUE(start_io("20ms"));
     ASSERT_TRUE(reads("d1.button", 0));

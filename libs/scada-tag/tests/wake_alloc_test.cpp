@@ -4,7 +4,8 @@
 // missing now exists, so a look would map it, and the clock check is due at
 // every call (scada::tag::testing::set_clock_check_interval). The same
 // program then shows, with one scada_tag_notify, that the look really was
-// due: that call maps the region.
+// due: that call maps the region; and that scada_tag_status, the call that
+// scada-io's main thread makes once a second, maps it too.
 //
 // Counted while armed, on the calling thread: every form of `operator new`
 // this program replaces, and the C library's `malloc`, `calloc`, `realloc`
@@ -173,6 +174,17 @@ std::uint64_t mappings_of_one_notify(scada_ctx* ctx) {
     return mappings.exchange(0);
 }
 
+// The mappings of one scada_tag_status on `ctx`, armed around it alone.
+std::uint64_t mappings_of_one_status(scada_ctx* ctx) {
+    scada_status status{};
+    armed.store(true);
+    const int code = scada_tag_status(ctx, &status);
+    armed.store(false);
+    EXPECT_EQ(code, SCADA_OK);
+    allocations.store(0);
+    return mappings.exchange(0);
+}
+
 // The result of a wait on the cycle of `io` in `set`, woken by
 // scada_tag_notify_wake on `waker` until the wait returns: the first wake
 // may come before it waits, and then only a later one reaches it.
@@ -252,6 +264,19 @@ TEST_F(WakeAllocTest,
     // The control: scada_tag_notify, on the same context with the same look
     // due, maps the region the wakes left alone.
     EXPECT_GT(mappings_of_one_notify(io()), 0U);
+}
+
+// The look the wakes leave out is scada_tag_status's too, which is what
+// scada-io's main thread calls once a second (watch_tagd; TD 8.4, D-331): after
+// the same wakes with the same look due, one status maps the region.
+TEST_F(WakeAllocTest, TheStatusOfAnotherThreadMapsWhatTheWakesLeftAlone) {
+    ASSERT_TRUE(attach_io_then_web());
+    std::uint32_t level = SCADA_INVALID_HANDLE;
+    ASSERT_EQ(scada_tag_resolve(io(), "plant.level", &level), SCADA_OK);
+    const WakeCounts counts = wake_on_a_thread(
+        io(), level, std::chrono::steady_clock::now() + LOOK_DUE_AFTER);
+    EXPECT_EQ(counts.mappings, 0U);
+    EXPECT_GT(mappings_of_one_status(io()), 0U);
 }
 
 // The wake wakes what scada_tag_notify wakes: a waiter on the cycle counter
