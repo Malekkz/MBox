@@ -28,6 +28,7 @@
 #include <fstream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -148,11 +149,31 @@ private:
 
 class TagProcesses : public ::testing::Test {
 protected:
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a fixture's setting for the fixtures built on it
+    // The test's directory, with the database in it, on tmpfs (/dev/shm),
+    // for a test that counts the page faults of a thread that writes to
+    // the database (D-332). The test fails where /dev/shm is not a tmpfs.
+    bool on_tmpfs = false;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes)
+
     void SetUp() override {
         // Removed by a cleaner process even if the test binary is killed
         // (decision D-48).
+        constexpr std::string_view PREFIX = "scada-tag-it-";
+        std::filesystem::path parent;
+        if (on_tmpfs) {
+            const std::optional<std::filesystem::path> shared_memory =
+                tmpfs_shared_memory();
+            if (!shared_memory.has_value()) {
+                FAIL() << "/dev/shm is not a tmpfs: this test counts page "
+                          "faults on the tag database, which a disk file "
+                          "system's writeback adds (D-332)";
+            }
+            parent = *shared_memory;
+        }
         std::optional<TempDirectory> temp =
-            TempDirectory::create("scada-tag-it-");
+            on_tmpfs ? TempDirectory::create_in(parent, PREFIX)
+                     : TempDirectory::create(PREFIX);
         if (!temp.has_value()) {
             FAIL() << "no temporary directory";
         }
