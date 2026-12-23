@@ -11,8 +11,9 @@
 // threads under SCHED_FIFO, reader i on the i-th processor it may use,
 // modulo their number. Each is a control task: every CYCLE it reads the
 // next SLICE tags with scada_tag_read_many and checks every value, then
-// waits for the start of its next cycle. The main thread, also under
-// SCHED_FIFO, writes the heartbeat every BEAT.
+// waits for the start of its next cycle. The main thread writes the
+// heartbeat every BEAT from its attach on, under SCHED_FIFO once the
+// readers start.
 //
 // <phase> is where in the owners' 1 ms tick the readers wake (#336, D-289):
 // `sweep` moves each reader's wake SWEEP_STEP_NS on at every cycle, so one
@@ -408,11 +409,15 @@ void read_cycles(scada_ctx* ctx, std::span<const std::uint32_t> handles,
     }
 }
 
-// The handles of every tag of the simulation `layout`, or nothing.
+// The handles of every tag of the simulation `layout`, or nothing. Called
+// just after attaching; writes the heartbeat every BEAT_NS meanwhile, as a
+// real-time process must from its attach on: resolving 50,000 names took
+// 500 ms under asan, longer than the timeout of 500 ms (#515, D-333).
 std::optional<std::vector<std::uint32_t>> resolve_all(
     scada_ctx* ctx, const scada::sim::Layout& layout) {
     std::vector<std::uint32_t> handles;
     handles.reserve(layout.tags);
+    std::int64_t last_beat_ns = monotonic_ns();
     for (std::uint32_t owner = 0; owner < layout.owners; ++owner) {
         for (std::uint64_t tag = 0;
              tag < scada::sim::tags_of_owner(layout, owner); ++tag) {
@@ -424,6 +429,10 @@ std::optional<std::vector<std::uint32_t>> resolve_all(
                 return std::nullopt;
             }
             handles.push_back(handle);
+            if (monotonic_ns() - last_beat_ns >= BEAT_NS) {
+                static_cast<void>(scada_tag_heartbeat(ctx));
+                last_beat_ns = monotonic_ns();
+            }
         }
     }
     return handles;
@@ -469,12 +478,15 @@ std::optional<Arguments> parse(std::span<const std::string_view> args) {
     return parsed;
 }
 
-// Writes the heartbeat every BEAT_NS until SIGTERM or `end_ns`, and tells
-// once every reader has done a cycle. False if waiting failed.
+// Writes the heartbeat at once and then every BEAT_NS until SIGTERM or
+// `end_ns`, and tells once every reader has done a cycle. False if waiting
+// failed. The beat at once: the readers' start comes after the last beat of
+// resolve_all, and a wait of BEAT_NS on top would stretch that gap (D-333).
 bool beat_until_stopped(scada_ctx* ctx, const sigset_t& signals,
                         std::int64_t end_ns, std::span<const Counts> counts) {
     const timespec beat = to_timespec(BEAT_NS);
     bool running = false;
+    static_cast<void>(scada_tag_heartbeat(ctx));
     for (std::uint64_t beats = 0; monotonic_ns() < end_ns; ++beats) {
         if (::sigtimedwait(&signals, nullptr, &beat) >= 0) {
             return true;
