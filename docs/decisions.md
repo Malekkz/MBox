@@ -9766,4 +9766,5 @@ Reason:
 Consequences:
 - **Measured locally** (container, 4 cores, x86-64, as root, main 610073b): 12 of 12 passed in 4 of 4 runs, with no tsan report and no skipped case; 107, 114 and 117 s for the whole preset, one test at a time.
   - `scada-tag-huge-pages-root-test` took 74–84 s of that; `scada-drv-modbus-serial-root-test` about 12 s, `scada-driver-refused-root-test` about 9.5 s, `scada-conf-tagd-users-root-test` about 6 s; the other 8 under 3.5 s each.
+- **On the runner** (PR 535, run 51380898058, x86-64): 12 of 12 passed with no tsan report; the step took 120 s, `scada-tag-huge-pages-root-test` 85.9 s of it, the others as locally. The `tsan` `unit` share took 23.1 min of its 40.
 - **The `tsan` `unit` share** took 19–25 min on the 5 green main runs before this change, of its 40 (D-220). If it passes 32 min with this step, the step moves to the `drivers` share (17–20 min there) rather than any limit being raised.
