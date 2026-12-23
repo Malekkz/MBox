@@ -1031,7 +1031,7 @@ protected:
     void SetUp() override {
         ScanProcess::SetUp();
         state_ = (temp_dir() / "io-sim-state").string();
-        ASSERT_TRUE(sim({"create", "c1=3,4"}));
+        ASSERT_TRUE(sim({"create", "c1=3,4", "c2=7"}));
         // The child inherits it; set before any driver starts.
         // NOLINTNEXTLINE(concurrency-mt-unsafe): no driver runs yet
         ASSERT_EQ(::setenv("SCADA_IO_SIM_STATE", state_.c_str(), 1), 0);
@@ -1089,6 +1089,112 @@ protected:
 private:
     std::string state_;
 };
+
+// h0. What the configuration disables is left alone (DI 3.5, 12; #517): the
+// channel is never opened, the points stay BAD with NOT_INIT and without
+// COMM_FAIL, and `sys.dev.<device>.state` reads 0. Beside it something
+// enabled is scanned: once that reads GOOD, the opener has looked at every
+// channel and the scan has run.
+class IoDisabledProcess : public IoProcess {
+protected:
+    // scada-io on `yaml`, whose d1 is disabled, with `beside`, which is not.
+    void start_beside(const std::vector<ChannelTags>& channels,
+                      std::string_view yaml, const std::string& beside) {
+        ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+        ASSERT_TRUE(sim({"set", "c1", "4", "1"}));
+        ASSERT_TRUE(sim({"set", "c2", "7", "1"}));
+        start_tagd(channels);
+        add_active(1, ID_A, yaml);
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(launch());
+        observe();
+        ASSERT_TRUE(reads(beside, 1));
+    }
+
+    void expect_not_init(const std::string& tag) {
+        const scada_value value = read(handle(tag));
+        EXPECT_EQ(value.quality, SCADA_QUALITY_BAD) << tag;
+        EXPECT_NE(value.quality_flags & SCADA_FLAG_NOT_INIT, 0) << tag;
+        EXPECT_EQ(value.quality_flags & SCADA_FLAG_COMM_FAIL, 0) << tag;
+    }
+
+    void expect_state_0(const std::string& tag) {
+        const scada_value value = read(handle(tag));
+        EXPECT_EQ(value.quality, SCADA_QUALITY_GOOD) << tag;
+        EXPECT_EQ(value.value, 0U) << tag;
+    }
+
+    // c1 with `channel` in its keys, beside c2, enabled.
+    void expect_channel_left_alone(std::string_view channel) {
+        std::string yaml(SIM_INPUTS);
+        constexpr std::string_view BACKEND = "backend: simulator";
+        yaml.replace(yaml.find(BACKEND), BACKEND.size(), channel);
+        yaml.append(
+            "  - protocol: io\n"
+            "    file: drivers/io/c2.yaml\n"
+            "    channel: { name: c2, backend: simulator }\n"
+            "    devices:\n"
+            "      - name: d2\n"
+            "        points:\n"
+            "          - { name: sensor, value_type: int64, address: { line: "
+            "7, direction: input } }\n");
+        start_beside({inputs_tags(), ChannelTags{.name = "c2",
+                                                 .tags = {"d2.sensor"},
+                                                 .owner = "io.scan"}},
+                     yaml, "d2.sensor");
+        ASSERT_FALSE(HasFatalFailure());
+        expect_not_init("d1.button");
+        expect_not_init("d1.other");
+        expect_state_0("sys.dev.d1.state");
+        expect_state_0("sys.drv.c1.state");
+        EXPECT_TRUE(stops());
+        const std::string& err = driver().err();
+        EXPECT_FALSE(has_record(
+            err, {R"(MESSAGE_ID="io-channel-open")", R"(CHANNEL="c1")"}))
+            << err;
+        EXPECT_TRUE(has_record(
+            err, {R"(MESSAGE_ID="io-channel-open")", R"(CHANNEL="c2")"}))
+            << err;
+    }
+};
+
+TEST_F(IoDisabledProcess, ADisabledChannelIsNeverOpened) {
+    expect_channel_left_alone("backend: simulator, enabled: false");
+}
+
+// A channel whose backend this build does not have (11.3, "channel not
+// run") is compiled as a disabled one.
+TEST_F(IoDisabledProcess, AChannelNotRunIsNeverOpened) {
+    expect_channel_left_alone("backend: gpio, chip: board-gpio");
+    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-channel-not-run")"))
+        << driver().err();
+}
+
+TEST_F(IoDisabledProcess, ADisabledDeviceOfAnOpenChannelIsNotRead) {
+    start_beside(
+        {ChannelTags{.name = "c1",
+                     .tags = {"d1.button", "d2.other"},
+                     .owner = "io.scan"}},
+        "channels:\n"
+        "  - protocol: io\n"
+        "    file: drivers/io/c1.yaml\n"
+        "    channel: { name: c1, backend: simulator }\n"
+        "    devices:\n"
+        "      - name: d1\n"
+        "        enabled: false\n"
+        "        points:\n"
+        "          - { name: button, value_type: int64, address: { line: 3, "
+        "direction: input } }\n"
+        "      - name: d2\n"
+        "        points:\n"
+        "          - { name: other, value_type: int64, address: { line: 4, "
+        "direction: input } }\n",
+        "d2.other");
+    ASSERT_FALSE(HasFatalFailure());
+    expect_not_init("d1.button");
+    expect_state_0("sys.dev.d1.state");
+    EXPECT_TRUE(stops());
+}
 
 // h. scada-io reads the simulator's input lines into their tags, GOOD, and
 // stops with exit 0 at a stop signal.

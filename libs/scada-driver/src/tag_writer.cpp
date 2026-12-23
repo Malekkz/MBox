@@ -213,6 +213,13 @@ void TagWriter::publish_idle(const CompiledChannel& channel) noexcept {
     }
 }
 
+void TagWriter::publish_idle_device(const CompiledChannel& channel,
+                                    std::size_t device) noexcept {
+    if (system_.publish_idle_device(channel, device)) {
+        written_ = true;
+    }
+}
+
 std::optional<std::size_t> TagWriter::index(
     std::uint32_t device, std::uint32_t point) const noexcept {
     if (device >= handles_.first.size()) {

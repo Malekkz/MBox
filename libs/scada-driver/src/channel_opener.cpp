@@ -58,7 +58,9 @@ std::int64_t ChannelOpener::poll(std::int64_t now) noexcept {
     }
     for (std::size_t index = 0; index < channels_.size(); ++index) {
         Entry& entry = entries_[index];
-        if (entry.state != nullptr) {
+        // A disabled channel, one this build cannot run included (11.3), is
+        // never connected (3.5, 12; #517).
+        if (entry.state != nullptr || !channels_[index].enabled) {
             continue;
         }
         if (now < entry.next_try_ns) {

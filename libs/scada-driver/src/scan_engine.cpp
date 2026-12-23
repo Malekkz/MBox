@@ -1,6 +1,7 @@
 #include "scan_engine.h"
 
 #include "channel_opener.h"
+#include "command_link.h"
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
 
@@ -32,6 +33,13 @@ namespace {
 
 // No companion inputs: a local point has none (CS annex B).
 constexpr std::span<const CompanionInput> NO_COMPANIONS{};
+
+// Whether the scan serves `device`: neither it nor its channel is disabled
+// (3.5; #517).
+SCADA_RT bool serves(const CompiledChannel& channel,
+                     const CompiledDevice& device) noexcept {
+    return channel.enabled && device.enabled;
+}
 
 // Whether an output of `device` targets point `point`.
 bool targeted(const CompiledDevice& device, std::uint32_t point) {
@@ -80,6 +88,20 @@ Status ScanEngine::add_fail_safe_rows(
     return Status{};
 }
 
+SCADA_RT void ScanEngine::publish_devices(Channel& channel,
+                                          DeviceStatus open) noexcept {
+    const CompiledChannel& compiled = *channel.served.compiled;
+    OrderLink& link = *channel.served.link;
+    const std::size_t devices =
+        std::min(compiled.devices.size(), link.devices());
+    for (std::size_t device = 0; device < devices; ++device) {
+        link.device(device).publish(serves(compiled, compiled.devices[device])
+                                        ? open
+                                        : DeviceStatus::DISABLED,
+                                    SCAN_DEVICE_EPOCH);
+    }
+}
+
 void ScanEngine::prepare_link(Channel& channel) {
     const ScanChannel& served = channel.served;
     const std::size_t capacity = served.link->capacity();
@@ -93,14 +115,9 @@ void ScanEngine::prepare_link(Channel& channel) {
     // cycle (13.3, 0.16).
     served.link->set_deferred_wake(true);
     // Only a channel whose open succeeded runs (D-265).
-    const DeviceStatus state = served.state != nullptr
-                                   ? DeviceStatus::RUNNING
-                                   : DeviceStatus::CONNECTING;
-    const std::size_t devices =
-        std::min(served.compiled->devices.size(), served.link->devices());
-    for (std::size_t device = 0; device < devices; ++device) {
-        served.link->device(device).publish(state, SCAN_DEVICE_EPOCH);
-    }
+    publish_devices(channel, served.state != nullptr
+                                 ? DeviceStatus::RUNNING
+                                 : DeviceStatus::CONNECTING);
 }
 
 Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
@@ -123,7 +140,9 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             }
             Channel& channel = engine->channels_.emplace_back();
             channel.served = served;
-            channel.state = served.state;
+            // A disabled channel is never read or written, even if it was
+            // handed an open state (3.5).
+            channel.state = served.compiled->enabled ? served.state : nullptr;
             channel.counters = &engine->counters_[engine->channels_.size() - 1];
             const CompiledChannel& compiled = *served.compiled;
             const auto channel_index =
@@ -143,10 +162,12 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
                 }
                 for (std::uint32_t point = 0; point < each.points.size();
                      ++point) {
-                    channel.points.push_back(
-                        PointRef{.device = device,
-                                 .point = point,
-                                 .input = !targeted(each, point)});
+                    const bool served_point = serves(compiled, each);
+                    channel.points.push_back(PointRef{
+                        .device = device,
+                        .point = point,
+                        .input = served_point && !targeted(each, point),
+                        .served = served_point});
                     channel.delivered_in.push_back(0);
                     PointState& state = channel.states.emplace_back();
                     const tag::TagType type = each.points[point].rules.tag_type;
@@ -248,7 +269,9 @@ FailSafeState ScanEngine::fail_safe_state(std::uint32_t row) const noexcept {
 }
 
 SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
-    if (channel.state != nullptr) {
+    // A disabled channel is never opened, and its points keep 9.1's
+    // NOT_INIT (3.5): not the COMM_FAIL of one that could not be opened.
+    if (channel.state != nullptr || !channel.served.compiled->enabled) {
         return;
     }
     ChannelSlot* const slot = channel.served.slot;
@@ -271,13 +294,7 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     channel.shown_open = OpenStatus::OPEN;
     slot->adopt();
     if (channel.served.link != nullptr) {
-        OrderLink& link = *channel.served.link;
-        const std::size_t devices =
-            std::min(channel.served.compiled->devices.size(), link.devices());
-        for (std::size_t device = 0; device < devices; ++device) {
-            link.device(device).publish(DeviceStatus::RUNNING,
-                                        SCAN_DEVICE_EPOCH);
-        }
+        publish_devices(channel, DeviceStatus::RUNNING);
     }
     // The rows see the device usable at this cycle's evaluation: that edge
     // is the device's return (D-253), so a write still due goes now.
@@ -296,6 +313,9 @@ SCADA_RT void ScanEngine::fail_unopened(Channel& channel,
     // driven, and its level is not known (13.5).
     for (std::uint32_t index = 0; index < channel.points.size(); ++index) {
         const PointRef ref = channel.points[index];
+        if (!ref.served) {
+            continue;  // of a disabled device: NOT_INIT stays (3.5)
+        }
         const CompiledPoint& point =
             channel.served.compiled->devices[ref.device].points[ref.point];
         process_sample(point.rules, channel.states[index], failed,
