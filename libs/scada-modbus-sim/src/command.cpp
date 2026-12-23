@@ -463,8 +463,42 @@ private:
         return std::nullopt;
     }
 
-    // `function F`, `addresses FIRST LAST`, `after N`, `times N`, each at
-    // most once.
+    // The options that take one count: `after N`, `times N`, `late MS`.
+    static bool is_counted_option(std::string_view option) {
+        return option == "after" || option == "times" || option == "late";
+    }
+
+    // Sets counted option `option` of `fault` from `text`, or says why it
+    // cannot: `times` takes a number above 0, and `late` is for an
+    // exception only.
+    static std::optional<std::string> counted_option(std::string_view option,
+                                                     std::string_view text,
+                                                     Fault& fault) {
+        const std::optional<std::uint32_t> count =
+            number(text, std::numeric_limits<std::uint32_t>::max());
+        if (option == "after") {
+            if (!count) {
+                return "after takes a number";
+            }
+            fault.after = *count;
+        } else if (option == "times") {
+            if (!count || *count == 0) {
+                return "times takes a number above 0";
+            }
+            fault.times = count;
+        } else {
+            if (fault.kind != Fault::Kind::EXCEPTION) {
+                return "late is for an exception fault only";
+            }
+            if (!count) {
+                return "late takes a number of ms";
+            }
+            fault.late_ms = *count;
+        }
+        return std::nullopt;
+    }
+
+    // `function F`, `addresses FIRST LAST`, and the counted options.
     Command fault_options(DeviceCommand command, std::size_t index) {
         while (index < words_.size()) {
             const std::string_view option = words_[index];
@@ -489,23 +523,11 @@ private:
                     std::pair{static_cast<std::uint16_t>(*first),
                               static_cast<std::uint16_t>(*last)};
                 index += 3;
-            } else if (option == "after" && has(index + 1)) {
-                const std::optional<std::uint32_t> after =
-                    number(words_[index + 1],
-                           std::numeric_limits<std::uint32_t>::max());
-                if (!after) {
-                    return error("after takes a number");
+            } else if (is_counted_option(option) && has(index + 1)) {
+                if (const std::optional<std::string> why = counted_option(
+                        option, words_[index + 1], command.fault)) {
+                    return error(*why);
                 }
-                command.fault.after = *after;
-                index += 2;
-            } else if (option == "times" && has(index + 1)) {
-                const std::optional<std::uint32_t> times =
-                    number(words_[index + 1],
-                           std::numeric_limits<std::uint32_t>::max());
-                if (!times || *times == 0) {
-                    return error("times takes a number above 0");
-                }
-                command.fault.times = times;
                 index += 2;
             } else {
                 return error("no fault option " + std::string(option));

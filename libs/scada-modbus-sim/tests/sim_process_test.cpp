@@ -321,6 +321,19 @@ TEST(SimProcess, ALateAnswerComesNoEarlierThanItsDelay) {
     EXPECT_GE(monotonic_ns() - sent, 300'000'000);
 }
 
+TEST(SimProcess, ALateExceptionComesNoEarlierThanItsDelay) {
+    std::unique_ptr<Sim> sim = Sim::start();
+    ASSERT_NE(sim, nullptr);
+    EXPECT_EQ(sim->command("device gw 1 gap zero"), "ok");
+    EXPECT_EQ(sim->command("fault gw 1 exception 11 late 300 times 1"), "ok");
+    const UniqueFd peer = sim->connect();
+    ASSERT_TRUE(peer.valid());
+    const std::int64_t sent = monotonic_ns();
+    ASSERT_TRUE(send_all(peer, read_holding(1, 1, 0, 1)));
+    EXPECT_EQ(receive(peer, 9, WAIT), bytes({0, 1, 0, 0, 0, 3, 1, 0x83, 0x0B}));
+    EXPECT_GE(monotonic_ns() - sent, 300'000'000);
+}
+
 // One read answered with exception `code`, set for that read alone.
 void expect_exception(Sim& sim, const UniqueFd& peer, unsigned tid,
                       unsigned code) {
