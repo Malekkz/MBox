@@ -9685,6 +9685,7 @@ Decision:
   - It checks only clean exits of all three processes, no sanitizer report in their standard error ("Sanitizer", "runtime error:"), no false trip (no process down or late, no read of OWNER_DOWN), and that every read was whole (no torn, backwards or failed read, and at least one read).
   - No rate, count of `SCADA_E_BUSY` or timing is checked.
   - `scada-tag-rt-reader` takes three optional arguments for this: `<cycle ms> <slice> fifo|other`. Without them it is conformance 26's reader as before. Conformance 26 and the smoke test share `tests/integration/rt_reader_fixture.h`.
+  - In a build without a sanitizer its executable is compiled but not registered: the check lints the units of the dev build and refuses a source file that is not one of them.
 - **CI runs the tests labelled `root` under asan-ubsan.**
   - The step is `sudo "$(command -v ctest)" --preset root-asan-ubsan`, in the `asan-ubsan` `unit` sanitizer share only, the share whose dev counterpart runs `--preset root`.
   - A step after it, run even on failure, gives `build/asan-ubsan` back to the runner's user.

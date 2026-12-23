@@ -234,6 +234,14 @@ if(scada_conformance_26_timing_build)
   set_tests_properties(scada-tag-false-trip-root-test PROPERTIES LABELS root)
   add_dependencies(scada-tag-false-trip-root-test
     scada-tagd scada-sim scada-tag-rt-reader)
+  # The smoke test below is compiled here too but not registered: the check
+  # lints the units of this build, and must see every source file (D-333).
+  add_executable(scada-tag-rt-reader-sanitizer-smoke-test
+    rt_reader_sanitizer_smoke_integration_test.cpp)
+  target_link_libraries(scada-tag-rt-reader-sanitizer-smoke-test PRIVATE
+    scada::tag scada::tagd scada::sim scada::service scada::test-support
+    GTest::gtest_main)
+  scada_target_defaults(scada-tag-rt-reader-sanitizer-smoke-test)
 else()
   # The memory-safety smoke test of conformance 26's path, not conformance
   # 26 (D-333): the same processes at a quarter of the load, under
