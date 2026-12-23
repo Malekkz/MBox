@@ -537,11 +537,29 @@ protected:
     std::string process_name = "drv-test";
     std::string driver_command = "SCADA_DRV_TEST_COMMAND";
     bool driver_heartbeat_ms = true;
+    // The test's directory, with the tag database in it, on tmpfs
+    // (/dev/shm), for a test that counts the page faults of a thread that
+    // writes to the database (D-332). The test fails where /dev/shm is not
+    // a tmpfs.
+    bool on_tmpfs = false;
     // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes)
 
     void SetUp() override {
+        constexpr std::string_view PREFIX = "scada-driver-it-";
+        std::filesystem::path parent;
+        if (on_tmpfs) {
+            const std::optional<std::filesystem::path> shared_memory =
+                scada::test::tmpfs_shared_memory();
+            if (!shared_memory.has_value()) {
+                FAIL() << "/dev/shm is not a tmpfs: this test counts page "
+                          "faults on the tag database, which a disk file "
+                          "system's writeback adds (D-332)";
+            }
+            parent = *shared_memory;
+        }
         std::optional<scada::test::TempDirectory> temp =
-            scada::test::TempDirectory::create("scada-driver-it-");
+            on_tmpfs ? scada::test::TempDirectory::create_in(parent, PREFIX)
+                     : scada::test::TempDirectory::create(PREFIX);
         if (!temp.has_value()) {
             FAIL() << "no temporary directory";
         }

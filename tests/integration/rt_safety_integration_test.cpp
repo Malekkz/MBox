@@ -117,8 +117,13 @@ std::optional<std::jthread> hold_feeder(const std::string& base_dir,
     return std::jthread(release_late, base_dir, std::ref(feeder));
 }
 
+// The probe's files are on tmpfs, as the tag database is in production:
+// on a disk file system, writeback of the database adds page faults
+// between the markers (D-332).
 class RealTimeSafety : public TagProcesses {
 protected:
+    RealTimeSafety() { on_tmpfs = true; }
+
     // Runs the probe as the process `probe` against a running scada-tagd,
     // a running owner `io` and `feeder`, which posts one request to the
     // probe that expires 1 ms later, with `fault` as its last argument

@@ -4,8 +4,10 @@
 #include "scada/test/child_process.h"
 
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
+#include <sys/statfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -170,7 +172,13 @@ std::optional<TempDirectory> TempDirectory::create(std::string_view prefix) {
     if (error) {
         return std::nullopt;
     }
-    std::string pattern = (temp / prefix).string() + "XXXXXX";
+    return create_in(temp, prefix);
+}
+
+std::optional<TempDirectory> TempDirectory::create_in(
+    const std::filesystem::path& parent, std::string_view prefix) {
+    std::error_code error;
+    std::string pattern = (parent / prefix).string() + "XXXXXX";
     if (::mkdtemp(pattern.data()) == nullptr) {
         return std::nullopt;
     }
@@ -251,6 +259,15 @@ TempDirectory::~TempDirectory() {
         while (read_byte_within_limit(cleaner_out_).has_value()) {
         }
     }
+}
+
+std::optional<std::filesystem::path> tmpfs_shared_memory() {
+    constexpr const char* SHARED_MEMORY = "/dev/shm";
+    struct statfs about {};
+    if (::statfs(SHARED_MEMORY, &about) != 0 || about.f_type != TMPFS_MAGIC) {
+        return std::nullopt;
+    }
+    return std::filesystem::path(SHARED_MEMORY);
 }
 
 }  // namespace scada::test

@@ -27,6 +27,11 @@ public:
     [[nodiscard]] static std::optional<TempDirectory> create(
         std::string_view prefix);
 
+    // As create(), in the existing directory `parent` in place of the
+    // temporary directory of the system. The cleaner removes it as well.
+    [[nodiscard]] static std::optional<TempDirectory> create_in(
+        const std::filesystem::path& parent, std::string_view prefix);
+
     // Removes the directory, then lets the cleaner go and waits until it
     // has ended.
     ~TempDirectory();
@@ -56,6 +61,14 @@ private:
     // end of file once it has ended.
     UniqueFd cleaner_out_;
 };
+
+// The directory of POSIX shared memory, /dev/shm, if it is a tmpfs: the
+// file system the tag database lives on in production. Nothing if it is
+// missing or on another file system. A test that counts the page faults
+// of a thread writing to a shared mapping keeps its files there: on a
+// disk file system, writeback write-protects a written page again, and
+// the next write to it faults (decision D-332).
+[[nodiscard]] std::optional<std::filesystem::path> tmpfs_shared_memory();
 
 }  // namespace scada::test
 
