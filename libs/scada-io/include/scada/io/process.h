@@ -48,7 +48,8 @@ struct ProcessOptions {
 struct TestHooks {
     // Called right before the Driver runs.
     void (*before_run)() = nullptr;
-    // The scan period in ns; 0 keeps DI 13.1's default of 10 ms. Set only
+    // The scan period in ns, in place of the file's `scan_period` at every
+    // start and reload (D-317); 0 keeps the file's. Set only
     // by the test executable `scada-io-counted`, compiled in, so that
     // conformance test 3's 10,000 cycles take seconds (D-305); never a
     // command-line option and never installed.

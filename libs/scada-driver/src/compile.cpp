@@ -620,6 +620,8 @@ Status compile_all(const conf::ExpandedConfig& file,
         built.io_priority =
             static_cast<int>(*file.process_settings.io_priority_value);
     }
+    // Checked by the loader: 10 ms to 100 ms (CS 13.3).
+    built.scan_period_ns = file.process_settings.scan_period_ns;
     // Each output on its target before `configure`, which compiles its
     // lists of writes (D-180); a refused output never reaches it.
     const std::vector<detail::OutputPlace> outputs =

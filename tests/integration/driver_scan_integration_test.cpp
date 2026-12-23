@@ -49,6 +49,9 @@ constexpr std::string_view ID_A =
 constexpr std::string_view ID_B =
     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 constexpr std::uint64_t ID_B_TAG = 0xBBBB'BBBB'BBBB'BBBBU;
+constexpr std::string_view ID_C =
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+constexpr std::uint64_t ID_C_TAG = 0xCCCC'CCCC'CCCC'CCCCU;
 constexpr std::int64_t SOME_TIME_MS = 1'700'000'000'000;
 
 // Channel c1 of the test HAL: input `button` on line 3 and input `other`
@@ -226,6 +229,9 @@ bool good(const scada_value& value, std::int64_t expected) {
     return good_with(value, expected);
 }
 
+constexpr std::int64_t NS_PER_MS = 1'000'000;
+constexpr std::string_view RETIMED = R"(MESSAGE_ID="io-scan-retimed")";
+
 class ScanProcess : public DriverProcess {
 protected:
     ScanProcess() {
@@ -259,9 +265,11 @@ protected:
 
     // `versions/<number>` with its meta.json and the expanded file of
     // process io, `expanded/io.json`, as scada-conf writes them, made
-    // `active`.
+    // `active`. `period` is its `scan_period` (CS 13.3); empty: the file
+    // has none, as a version written before the key was.
     void add_active(scada::confstore::VersionNumber number,
-                    std::string_view config_id, std::string_view yaml) {
+                    std::string_view config_id, std::string_view yaml,
+                    std::string_view period = "10ms") {
         const fs::path dir =
             store_ / "versions" / scada::confstore::version_name(number);
         fs::create_directories(dir / "expanded");
@@ -296,12 +304,21 @@ protected:
         // a run as root, where SCHED_FIFO is granted, takes the least from
         // the other tests while the stall test spins.
         file->process_settings.io_priority = "2";
+        file->process_settings.scan_period =
+            period.empty() ? "10ms" : std::string(period);
         ASSERT_TRUE(scada::conf::resolve_process_settings(
             file->process_settings, file->process));
         const scada::Result<std::string> expanded =
             scada::conf::write_expanded_config(*file);
         ASSERT_TRUE(expanded.ok()) << expanded.status().message();
-        std::ofstream(dir / "expanded" / "io.json") << expanded.value();
+        std::string written = expanded.value();
+        if (period.empty()) {
+            constexpr std::string_view KEY = R"(,"scan_period":"10ms")";
+            const std::size_t key = written.find(KEY);
+            ASSERT_NE(key, std::string::npos);
+            written.erase(key, KEY.size());
+        }
+        std::ofstream(dir / "expanded" / "io.json") << written;
         const fs::path temporary = store_ / "active.tmp";
         fs::remove(temporary);
         fs::create_symlink(scada::confstore::link_target(number), temporary);
@@ -323,9 +340,10 @@ protected:
 
     // Generation 1 of the inputs tree, scada-tagd on its tag set, and the
     // driver with `extra`, observed.
-    bool start_inputs(const std::vector<std::string>& extra) {
+    bool start_inputs(const std::vector<std::string>& extra,
+                      std::string_view period = "10ms") {
         start_tagd({inputs_tags()});
-        add_active(1, ID_A, INPUTS);
+        add_active(1, ID_A, INPUTS, period);
         if (HasFatalFailure() || !launch(extra)) {
             return false;
         }
@@ -376,6 +394,47 @@ protected:
         return ::testing::AssertionFailure()
                << tag << " never read " << expected
                << " GOOD: " << driver().err();
+    }
+
+    // The scan thread sleeps `period_ns` from deadline to deadline, for the
+    // `times`-th time since the start (scan_period_probe.cpp). The probe is
+    // linked into scada-drv-scan-test only, never into a product build.
+    ::testing::AssertionResult scans_at(std::int64_t period_ns,
+                                        std::size_t times = 1) {
+        const std::string line =
+            "scan-period: ns=" + std::to_string(period_ns) + "\n";
+        if (driver().wait_for_error(
+                [&](std::string_view err) {
+                    return count_of(err, line) >= times;
+                },
+                WAIT_LIMIT)) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure()
+               << "no scan at " << period_ns << " ns: " << driver().err();
+    }
+
+    // Waits until `io` publishes `config_id`, reading `tag` at each poll: a
+    // failure if the wait ends without it, or if any read was not `value`,
+    // GOOD.
+    ::testing::AssertionResult adopts_while_good(std::uint64_t config_id,
+                                                 const std::string& tag,
+                                                 std::int64_t value) {
+        const std::uint32_t input = handle(tag);
+        std::size_t blips = 0;
+        const bool adopted = eventually(handle("sys.proc.io.config_id"),
+                                        [&](const scada_value& published) {
+                                            if (!good(read(input), value)) {
+                                                ++blips;
+                                            }
+                                            return published.value == config_id;
+                                        });
+        if (adopted && blips == 0) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure()
+               << (adopted ? "adopted" : "not adopted") << ", " << blips
+               << " reads of " << tag << " not good: " << driver().err();
     }
 
     // SIGTERM ends the driver with exit 0; its HAL's counts. A failure, and
@@ -562,7 +621,7 @@ TEST_F(ScanProcess, AFailedStartAfterTheAssignClosesWhatItOpened) {
 TEST_F(ScanProcess, ALiveReloadGoesThroughTheDetachAndReopens) {
     ASSERT_TRUE(start_inputs({"--input-high", "3"}));
     ASSERT_TRUE(reads("d1.button", 1));
-    add_active(2, ID_B, INPUTS_SLOWER_RETRY);
+    add_active(2, ID_B, INPUTS_SLOWER_RETRY, "20ms");
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
     EXPECT_TRUE(has_record(
         driver().err(),
@@ -583,6 +642,9 @@ TEST_F(ScanProcess, ALiveReloadGoesThroughTheDetachAndReopens) {
         << driver().err();
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
+    // The new start scans at the new file's period: no re-time.
+    EXPECT_TRUE(scans_at(20 * NS_PER_MS));
+    EXPECT_FALSE(has(driver().err(), RETIMED)) << driver().err();
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 2U);
     EXPECT_EQ(counts.closes, counts.opens);
@@ -640,11 +702,12 @@ std::string_view record_of(std::string_view err, std::string_view line) {
                                 : end - from);
 }
 
-// Receives messages until a status text that starts with `prefix`
-// arrives; watchdog, READY and other status messages before it are
-// skipped.
+// Receives messages until a status text that starts with `prefix` and ends
+// with `suffix` arrives; watchdog, READY and other status messages before it
+// are skipped.
 ::testing::AssertionResult receives_status_from(NotifyListener& listener,
-                                                std::string_view prefix) {
+                                                std::string_view prefix,
+                                                std::string_view suffix = {}) {
     using Clock = std::chrono::steady_clock;
     const Clock::time_point deadline = Clock::now() + WAIT_LIMIT;
     while (true) {
@@ -655,7 +718,7 @@ std::string_view record_of(std::string_view err, std::string_view line) {
             return ::testing::AssertionFailure()
                    << "no '" << prefix << "...' within the time limit";
         }
-        if (message->starts_with(prefix)) {
+        if (message->starts_with(prefix) && message->ends_with(suffix)) {
             return ::testing::AssertionSuccess();
         }
         if (*message != "WATCHDOG=1" && *message != "READY=1" &&
@@ -744,6 +807,102 @@ TEST_F(ScanProcess, AnIdenticalReloadThatAppliesEndsTheFailingEpisode) {
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 1U);
     EXPECT_EQ(counts.closes, 1U);
+}
+
+// h5. A new active version that differs only in its scan period, as a
+// commit that changes only the shortest task period makes (D-317): the
+// scan is re-timed live, both ways across the whole range, 10 ms to 100 ms
+// and back. No channel ends or opens, the input reads GOOD throughout, no
+// stall is seen, and `io-scan-retimed` says each change once.
+TEST_F(ScanProcess, APeriodOnlyChangeRetimesTheScanLive) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(scans_at(10 * NS_PER_MS));
+    add_active(2, ID_B, INPUTS, "100ms");
+    EXPECT_TRUE(adopts_while_good(ID_B_TAG, "d1.button", 1));
+    ASSERT_TRUE(scans_at(100 * NS_PER_MS));
+    add_active(3, ID_C, INPUTS, "10ms");
+    EXPECT_TRUE(adopts_while_good(ID_C_TAG, "d1.button", 1));
+    ASSERT_TRUE(scans_at(10 * NS_PER_MS, 2));
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(
+        eventually(handle("sys.proc.io.config_state"),
+                   [](const scada_value& value) { return value.value == 1; }));
+    ASSERT_TRUE(driver().wait_for_error(
+        [](std::string_view err) {
+            return count_of(err, R"(MESSAGE_ID="driver-reload-applied")") == 2;
+        },
+        WAIT_LIMIT))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    const std::string err = driver().err();
+    EXPECT_EQ(count_of(err, RETIMED), 2U) << err;
+    EXPECT_TRUE(has_record(err, {RETIMED, R"(OLD_PERIOD_NS="10000000")",
+                                 R"(NEW_PERIOD_NS="100000000")"}))
+        << err;
+    EXPECT_TRUE(has_record(err, {RETIMED, R"(OLD_PERIOD_NS="100000000")",
+                                 R"(NEW_PERIOD_NS="10000000")"}))
+        << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-fallback")")) << err;
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// h6. After a live re-time, a new generation of the same tag set reuses the
+// running configuration (D-213) and scans at the new version's period, not
+// at the one the configuration was loaded with.
+TEST_F(ScanProcess, ARetimedConfigurationReusedKeepsItsNewPeriod) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3"}, "50ms"));
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(scans_at(50 * NS_PER_MS));
+    add_active(2, ID_B, INPUTS, "20ms");
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    ASSERT_TRUE(scans_at(20 * NS_PER_MS));
+    fs::permissions(fs::canonical(base() / "current"), fs::perms::owner_all);
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-reused")"));
+    // The new generation's scan thread, whose sleeps are noted anew.
+    EXPECT_TRUE(scans_at(20 * NS_PER_MS, 2));
+    // The main thread opens the channel after the scan has started: its
+    // record a second time, so that the stop does not come before it.
+    constexpr std::string_view OPENED = R"(CHANNEL="c1" STATE="open")";
+    EXPECT_TRUE(driver().wait_for_error(
+        [&](std::string_view err) { return count_of(err, OPENED) >= 2; },
+        WAIT_LIMIT))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(count_of(driver().err(), "scan-period: ns=50000000\n"), 1U)
+        << driver().err();
+    EXPECT_EQ(counts.opens, 2U);
+}
+
+// h7. A start's load that ends while scada-tagd is down is held until it is
+// back (D-327), and only then applied: the scan runs at the period of its
+// file from the first cycle, with nothing logged as a re-time.
+TEST_F(ScanProcess, AStartLoadHeldWhileTagdIsDownScansAtItsPeriod) {
+    const fs::path hold = temp_dir() / "hold-loads";
+    std::ofstream(hold) << "held\n";
+    short_tagd_heartbeat();
+    ASSERT_TRUE(start_inputs(
+        {"--input-high", "3", "--hold-loads", hold.string()}, "30ms"));
+    ASSERT_TRUE(stop_tagd());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-tagd-down")"));
+    fs::remove(hold);
+    ASSERT_TRUE(
+        receives_status_from(listener(), "STATUS=scada-tagd down since ",
+                             "; loaded; waiting for scada-tagd to apply it"));
+    EXPECT_FALSE(has(driver().err(), "scan-period: ")) << driver().err();
+    ASSERT_TRUE(continue_tagd());
+    ASSERT_TRUE(scans_at(30 * NS_PER_MS));
+    EXPECT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    const std::string err = driver().err();
+    // The first period the scan ran at, and the only one.
+    EXPECT_EQ(count_of(err, "scan-period: "), 1U) << err;
+    EXPECT_FALSE(has(err, RETIMED)) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-load-dropped")")) << err;
+    EXPECT_EQ(counts.opens, 1U);
 }
 
 // i. Every local channel is the scan thread's (13.1): two channels whose
@@ -902,9 +1061,9 @@ protected:
 
     // Generation 1 of the simulator's inputs tree, scada-tagd on its tag
     // set, and scada-io, observed.
-    bool start_io() {
+    bool start_io(std::string_view period = "10ms") {
         start_tagd({inputs_tags()});
-        add_active(1, ID_A, SIM_INPUTS);
+        add_active(1, ID_A, SIM_INPUTS, period);
         if (HasFatalFailure() || !launch()) {
             return false;
         }
@@ -979,6 +1138,64 @@ TEST_F(IoProcess, AReadErrorMakesTheInputsBadUntilTheCallsAnswerAgain) {
     ASSERT_TRUE(sim({"calls", "c1", "ok"}));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(stops());
+}
+
+// j2. scada-io takes its period from its file (D-317): it runs at 50 ms, and
+// a version that differs only in the period re-times it live.
+TEST_F(IoProcess, ThePeriodComesFromTheFileAndIsRetimedLive) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io("50ms"));
+    ASSERT_TRUE(reads("d1.button", 1));
+    add_active(2, ID_B, SIM_INPUTS, "20ms");
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(
+        has_record(driver().err(), {RETIMED, R"(OLD_PERIOD_NS="50000000")",
+                                    R"(NEW_PERIOD_NS="20000000")"}))
+        << driver().err();
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    EXPECT_TRUE(reads("d1.button", 0));
+    EXPECT_TRUE(stops());
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
+}
+
+// j3. A file without `scan_period` at a start is refused (13.1, D-317): no
+// channel runs, `config_state` is 2, and the process stays. A version that
+// has the key then runs.
+TEST_F(IoProcess, AFileWithoutAPeriodIsRefusedAtAStart) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io(""));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"));
+    EXPECT_TRUE(
+        eventually(handle("sys.proc.io.config_state"),
+                   [](const scada_value& value) { return value.value == 2; }))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), R"(STATE="open")")) << driver().err();
+    add_active(2, ID_B, SIM_INPUTS, "50ms");
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(stops());
+}
+
+// j4. A file without `scan_period` at a reload is refused at its load
+// (conformance test 31): `config_state` 2, one ERROR, and the running
+// configuration stays, its scan and its lines with it.
+TEST_F(IoProcess, AFileWithoutAPeriodAtAReloadLeavesTheScanRunning) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("d1.button", 1));
+    add_active(2, ID_B, SIM_INPUTS, "");
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-refused")"));
+    EXPECT_TRUE(
+        eventually(handle("sys.proc.io.config_state"),
+                   [](const scada_value& value) { return value.value == 2; }))
+        << driver().err();
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    EXPECT_TRUE(reads("d1.button", 0));
+    EXPECT_TRUE(stops());
+    const std::string err = driver().err();
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-fallback")")) << err;
+    EXPECT_FALSE(has(err, RETIMED)) << err;
+    EXPECT_EQ(records_with(err, R"(CHANNEL="c1" STATE="open")"), 1U) << err;
 }
 
 #ifdef SCADA_IO_COUNTED

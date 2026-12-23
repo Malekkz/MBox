@@ -1,0 +1,3 @@
+tasks:
+  slow: { period: 1s }
+  quick: { period: 50ms }

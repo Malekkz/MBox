@@ -128,6 +128,11 @@ struct OutputAuthority {
                            const OutputAuthority&) = default;
 };
 
+// The range of `scan_period` (13.3; the owner's cap, D-317), in ms. The low
+// end is also the period of a tree without a task, and of the default tasks.
+inline constexpr std::uint64_t MIN_SCAN_PERIOD_MS = 10;
+inline constexpr std::uint64_t MAX_SCAN_PERIOD_MS = 100;
+
 // The settings of `system.yaml` that a process acts on (13.3), resolved:
 // each as written in the tree, or its default (`scada/conf/defaults.h`) when
 // the tree does not give it, as text like every other value, so that a
@@ -144,24 +149,32 @@ struct ProcessSettings {
     // `realtime.io_priority`, from 2 to 98: for the process `io` only, and
     // always there for it.
     std::optional<std::string> io_priority;
+    // The period of `scada-io`'s scan, computed at validation (13.3, D-317):
+    // the shortest control task period, capped, in the canonical text
+    // `<n>ms`, from MIN_SCAN_PERIOD_MS to MAX_SCAN_PERIOD_MS. For the
+    // process `io` only, and always there for it.
+    std::optional<std::string> scan_period;
 
     // The same values read and checked from the text by
     // `resolve_process_settings`, which the writer's caller and the loader
     // run, so that a driver parses none of the text itself (a hex CPU read
     // wrongly would pin a real-time thread to another CPU): durations in
-    // nanoseconds, the CPU numbers in their order, the priority.
+    // nanoseconds, the CPU numbers in their order, the priority, the scan
+    // period in nanoseconds.
     std::int64_t generation_change_limit_ns = 0;
     std::int64_t control_attach_grace_ns = 0;
     std::vector<std::uint32_t> cpu_numbers;
     std::optional<std::int64_t> io_priority_value;
+    std::optional<std::int64_t> scan_period_ns;
 
     friend bool operator==(const ProcessSettings&,
                            const ProcessSettings&) = default;
 };
 
 // Checks the text of `settings` for the process `process` (each value in
-// its key's range, section 3; `io_priority` for `io` and no other) and sets
-// the parsed values from it. False, with `settings` unchanged, for a text
+// its key's range, section 3; `io_priority` and `scan_period` for `io` and no
+// other, the period only as `[1-9][0-9]*ms`, 13.3) and sets the parsed values
+// from it. False, with `settings` unchanged, for a text
 // outside its form.
 [[nodiscard]] bool resolve_process_settings(ProcessSettings& settings,
                                             std::string_view process);
@@ -218,14 +231,14 @@ struct ExpandedMeasure {
 // back: a text that is not UTF-8 or holds U+0000, a position outside the
 // file table, an instance outside its table, a fail-safe table that does
 // not pair with `outputs` by name or holds an action the loader refuses,
-// process settings outside their ranges or with `io_priority` given for a
-// process other than `io` or missing for `io`, an authority table that does
-// not pair with `outputs` by name and area or holds a value outside its
-// form, sources outside their form or order, a field of the wrong form; with
-// OUT_OF_RANGE as soon as the text would pass `max_bytes`, so that no more than
-// that is ever held; with RESOURCE_EXHAUSTED when memory runs out. The node and
-// depth limits are not checked here: `scada-conf` compares `measure` with them
-// first.
+// process settings outside their ranges or with `io_priority` or `scan_period`
+// given for a process other than `io` or missing for `io`, an authority table
+// that does not pair with `outputs` by name and area or holds a value outside
+// its form, sources outside their form or order, a field of the wrong form;
+// with OUT_OF_RANGE as soon as the text would pass `max_bytes`, so that no more
+// than that is ever held; with RESOURCE_EXHAUSTED when memory runs out. The
+// node and depth limits are not checked here: `scada-conf` compares `measure`
+// with them first.
 [[nodiscard]] Result<std::string> write_expanded_config(
     const ExpandedConfig& config, std::size_t max_bytes = EXPANDED_MAX_BYTES);
 

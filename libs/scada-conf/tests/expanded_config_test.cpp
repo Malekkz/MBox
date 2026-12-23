@@ -1626,6 +1626,16 @@ TEST(ExpandedWriter, RefusesWhatCannotBeReadBack) {
         [](ExpandedConfig& config) {
             config.process_settings.io_priority.reset();
         },
+        // io without its scan period, or with one past the cap.
+        [](ExpandedConfig& config) {
+            config.process_settings.scan_period.reset();
+        },
+        [](ExpandedConfig& config) {
+            config.process_settings.scan_period = "101ms";
+        },
+        [](ExpandedConfig& config) {
+            config.process_settings.scan_period_ns = 1;
+        },
         // Parsed values that disagree with their text.
         [](ExpandedConfig& config) {
             config.process_settings.cpu_numbers = {2};
@@ -1663,7 +1673,8 @@ constexpr std::int64_t MS_NS = 1'000'000;
 constexpr std::int64_t SECOND_NS = 1'000 * MS_NS;
 
 // The settings of system.yaml a process acts on (13.3), with the defaults
-// of defaults.h when the tree gives none: io alone has io_priority.
+// of defaults.h when the tree gives none: io alone has io_priority and
+// scan_period.
 TEST(ExpandedFiles, ProcessSettingsTakeTheirDefaults) {
     const Expanded expanded = expanded_of(test_tree());
     const ExpandedConfig* remote = config_of(expanded, "drv-modbus");
@@ -1675,19 +1686,23 @@ TEST(ExpandedFiles, ProcessSettingsTakeTheirDefaults) {
                                .control_attach_grace = "60s",
                                .cpus = {},
                                .io_priority = std::nullopt,
+                               .scan_period = std::nullopt,
                                .generation_change_limit_ns = 5 * SECOND_NS,
                                .control_attach_grace_ns = 60 * SECOND_NS,
                                .cpu_numbers = {},
-                               .io_priority_value = std::nullopt}));
+                               .io_priority_value = std::nullopt,
+                               .scan_period_ns = std::nullopt}));
     EXPECT_EQ(local->process_settings,
               (ProcessSettings{.generation_change_limit = "5s",
                                .control_attach_grace = "60s",
                                .cpus = {},
                                .io_priority = "95",
+                               .scan_period = "10ms",
                                .generation_change_limit_ns = 5 * SECOND_NS,
                                .control_attach_grace_ns = 60 * SECOND_NS,
                                .cpu_numbers = {},
-                               .io_priority_value = 95}));
+                               .io_priority_value = 95,
+                               .scan_period_ns = 10 * MS_NS}));
 }
 
 // Each file of `expanded` read back carries the settings in memory.
@@ -1724,37 +1739,46 @@ TEST(ExpandedFiles, ProcessSettingsAreAsWritten) {
                                .control_attach_grace = "10m",
                                .cpus = {"1", "0x2"},
                                .io_priority = std::nullopt,
+                               .scan_period = std::nullopt,
                                .generation_change_limit_ns = 2'500 * MS_NS,
                                .control_attach_grace_ns = 600 * SECOND_NS,
                                .cpu_numbers = {1, 2},
-                               .io_priority_value = std::nullopt}));
+                               .io_priority_value = std::nullopt,
+                               .scan_period_ns = std::nullopt}));
     EXPECT_EQ(local->process_settings,
               (ProcessSettings{.generation_change_limit = "2500ms",
                                .control_attach_grace = "0s",
                                .cpus = {"1", "0x2"},
                                .io_priority = "80",
+                               .scan_period = "10ms",
                                .generation_change_limit_ns = 2'500 * MS_NS,
                                .control_attach_grace_ns = 0,
                                .cpu_numbers = {1, 2},
-                               .io_priority_value = 80}));
+                               .io_priority_value = 80,
+                               .scan_period_ns = 10 * MS_NS}));
     expect_settings_read_back(expanded);
 }
 
 // The section of small_file(), the file of io.
 constexpr std::string_view IO_SETTINGS =
     R"("process_settings":{"generation_change_limit":"5s",)"
-    R"("control_attach_grace":"60s","cpus":[],"io_priority":"95"},)";
+    R"("control_attach_grace":"60s","cpus":[],"io_priority":"95",)"
+    R"("scan_period":"10ms"},)";
 
 // The section with these values; no `io_priority` when `priority` is
-// empty.
+// empty, and no `scan_period` when `period` is.
 std::string settings_with(std::string_view limit, std::string_view grace,
-                          std::string_view cpus, std::string_view priority) {
+                          std::string_view cpus, std::string_view priority,
+                          std::string_view period = "10ms") {
     std::string out = R"("process_settings":{"generation_change_limit":")" +
                       std::string(limit) + R"(","control_attach_grace":")" +
                       std::string(grace) + R"(","cpus":[)" + std::string(cpus) +
                       "]";
     if (!priority.empty()) {
         out += R"(,"io_priority":")" + std::string(priority) + "\"";
+    }
+    if (!period.empty()) {
+        out += R"(,"scan_period":")" + std::string(period) + "\"";
     }
     return out + "},";
 }
@@ -1772,7 +1796,8 @@ TEST(ExpandedLoader, RefusesAFileWithoutProcessSettings) {
         refusal(changed(
             text, IO_SETTINGS,
             R"("process_settings":{"control_attach_grace":"60s",)"
-            R"("generation_change_limit":"5s","cpus":[],"io_priority":"95"},)")),
+            R"("generation_change_limit":"5s","cpus":[],"io_priority":"95",)"
+            R"("scan_period":"10ms"},)")),
         StatusCode::DATA_CORRUPT);
     EXPECT_EQ(
         refusal(changed(text, IO_SETTINGS,
@@ -1823,8 +1848,68 @@ TEST(ExpandedLoader, ProcessSettingsOnePastEachEdge) {
               StatusCode::DATA_CORRUPT);
 }
 
-// io_priority belongs to io's file alone.
-TEST(ExpandedLoader, RefusesAnIoPriorityInADriversFile) {
+// Test 24: the scan period at each end of its range (13.3, D-317).
+TEST(ExpandedLoader, ScanPeriodAtEachEnd) {
+    const std::string text = small_file();
+    for (const auto& [period, period_ns] :
+         std::vector<std::pair<std::string, std::int64_t>>{
+             {"10ms", 10 * MS_NS},
+             {"99ms", 99 * MS_NS},
+             {"100ms", 100 * MS_NS}}) {
+        const Result<ExpandedConfig> loaded = load_expanded_config(
+            changed(text, IO_SETTINGS,
+                    settings_with("5s", "60s", "", "95", period)),
+            "io");
+        ASSERT_TRUE(loaded.ok()) << period;
+        EXPECT_EQ(loaded.value().process_settings.scan_period, period);
+        EXPECT_EQ(loaded.value().process_settings.scan_period_ns, period_ns);
+    }
+}
+
+// Test 24: out of its range, or outside `[1-9][0-9]*ms`. 2^64 + 10 ms would
+// be 10 ms if it wrapped.
+TEST(ExpandedLoader, RefusesAScanPeriodOutsideItsFormOrRange) {
+    const std::string text = small_file();
+    for (const std::string_view period : {"9ms",
+                                          "101ms",
+                                          "3600000ms",
+                                          "18446744073709551616ms",
+                                          "18446744073709551626ms",
+                                          "0ms",
+                                          "010ms",
+                                          "+10ms",
+                                          "-10ms",
+                                          "1s",
+                                          "1.5s",
+                                          "10",
+                                          "ms",
+                                          "10 ms",
+                                          " 10ms",
+                                          "10ms ",
+                                          "10MS",
+                                          "10mss",
+                                          "0x10ms",
+                                          "10.0ms"}) {
+        EXPECT_EQ(
+            refusal(changed(text, IO_SETTINGS,
+                            settings_with("5s", "60s", "", "95", period))),
+            StatusCode::DATA_CORRUPT)
+            << period;
+    }
+    // io's file without the key, and with it before io_priority.
+    EXPECT_EQ(refusal(changed(text, IO_SETTINGS,
+                              settings_with("5s", "60s", "", "95", ""))),
+              StatusCode::DATA_CORRUPT);
+    EXPECT_EQ(
+        refusal(changed(text, IO_SETTINGS,
+                        R"("process_settings":{"generation_change_limit":"5s",)"
+                        R"("control_attach_grace":"60s","cpus":[],)"
+                        R"("scan_period":"10ms","io_priority":"95"},)")),
+        StatusCode::DATA_CORRUPT);
+}
+
+// io_priority and scan_period belong to io's file alone.
+TEST(ExpandedLoader, RefusesIosSettingsInADriversFile) {
     const Expanded expanded = expanded_of(test_tree());
     ASSERT_TRUE(expanded.ok);
     const ExpandedFile* remote = nullptr;
@@ -1837,12 +1922,14 @@ TEST(ExpandedLoader, RefusesAnIoPriorityInADriversFile) {
     constexpr std::string_view OWN =
         R"("control_attach_grace":"60s","cpus":[]})";
     ASSERT_TRUE(load_expanded_config(remote->text, "drv-modbus").ok());
-    const Result<ExpandedConfig> loaded = load_expanded_config(
-        changed(
-            remote->text, OWN,
-            R"("control_attach_grace":"60s","cpus":[],"io_priority":"95"})"),
-        "drv-modbus");
-    EXPECT_EQ(loaded.status().code(), StatusCode::DATA_CORRUPT);
+    for (const std::string_view own : {
+             R"("control_attach_grace":"60s","cpus":[],"io_priority":"95"})",
+             R"("control_attach_grace":"60s","cpus":[],"scan_period":"10ms"})",
+         }) {
+        const Result<ExpandedConfig> loaded =
+            load_expanded_config(changed(remote->text, OWN, own), "drv-modbus");
+        EXPECT_EQ(loaded.status().code(), StatusCode::DATA_CORRUPT) << own;
+    }
 }
 
 // The CPUs are the entries of one sequence at most (1.3).
@@ -2250,17 +2337,16 @@ std::string io_text() {
     return io_text_of(test_tree());
 }
 
-// `text` with `"scan_period":"<period>"` as the first member of
-// `process_settings`, as 107-d1c's writer will put a member there.
+// `text`, an expanded file of io, with the scan period `period`.
 std::string with_period(std::string text, std::string_view period) {
-    constexpr std::string_view SETTINGS = R"("process_settings":{)";
-    const std::size_t settings = text.find(SETTINGS);
-    if (settings == std::string::npos) {
-        ADD_FAILURE() << "no process_settings";
+    constexpr std::string_view KEY = R"("scan_period":")";
+    const std::size_t key = text.find(KEY);
+    if (key == std::string::npos) {
+        ADD_FAILURE() << "no scan_period";
         return text;
     }
-    text.insert(settings + SETTINGS.size(),
-                R"("scan_period":")" + std::string(period) + R"(",)");
+    const std::size_t from = key + KEY.size();
+    text.replace(from, text.find('"', from) - from, period);
     return text;
 }
 
@@ -2312,6 +2398,26 @@ TEST(ExpandedIdentity, APeriodOnlyChangeIsIdentical) {
     ASSERT_TRUE(ten.has_value());
     EXPECT_EQ(expanded_identity(with_period(text, "100ms")), ten);
     EXPECT_EQ(expanded_identity(with_period(text, "25ms")), ten);
+}
+
+// A task's new period, written by validation, changes io's scan period and
+// `config_id` alone: a live re-time (D-317). Past the cap, not even it.
+TEST(ExpandedIdentity, AChangedTaskPeriodIsIdentical) {
+    const auto with_task = [](std::string_view period) {
+        Files files = test_tree();
+        files["control/tasks.yaml"] =
+            "tasks:\n  normal: { period: " + std::string(period) + " }\n";
+        return io_text_of(files);
+    };
+    const std::string fifty = with_task("50ms");
+    const std::string twenty = with_task("20ms");
+    EXPECT_NE(fifty.find(R"("scan_period":"50ms")"), std::string::npos);
+    EXPECT_NE(twenty.find(R"("scan_period":"20ms")"), std::string::npos);
+    const std::optional<Sha256Digest> identity = expanded_identity(fifty);
+    ASSERT_TRUE(identity.has_value());
+    EXPECT_EQ(expanded_identity(twenty), identity);
+    EXPECT_NE(with_task("1s").find(R"("scan_period":"100ms")"),
+              std::string::npos);
 }
 
 // Each version's file carries its own `config_id`: a new version whose

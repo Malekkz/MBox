@@ -278,7 +278,9 @@ system.yaml
 (`process_settings`: the generation change limit, its own
 `control_attach_grace`, `realtime.cpus`, and for `io` its
 `io_priority`), each as written or by its default from
-`include/scada/conf/defaults.h`, the one list of the contract's defaults. `Validation::expanded_files` holds their texts, and
+`include/scada/conf/defaults.h`, the one list of the contract's defaults. For
+`io` they also hold `scan_period`, computed: the shortest period of the
+tree's control tasks, capped at 100 ms, and 10 ms without a task (D-317). `Validation::expanded_files` holds their texts, and
 `Validation::config_id` the tree's `config_id` (12.8, `config_id.h`). A
 file over the limits of 13.3 is CF-1016 at system.yaml.
 

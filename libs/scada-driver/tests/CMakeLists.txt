@@ -243,7 +243,11 @@ target_link_libraries(scada-drv-scan-test-support PUBLIC scada::driver)
 target_include_directories(scada-drv-scan-test-support PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR})
 scada_target_defaults(scada-drv-scan-test-support)
-add_executable(scada-drv-scan-test drv_scan_test_main.cpp)
+# Its scan thread's period is read from its sleeps (scan_period_probe.cpp).
+add_executable(scada-drv-scan-test drv_scan_test_main.cpp
+  scan_period_probe.cpp)
+target_link_options(scada-drv-scan-test PRIVATE
+  "LINKER:--wrap=clock_nanosleep")
 target_link_libraries(scada-drv-scan-test PRIVATE scada-drv-scan-test-support)
 scada_target_defaults(scada-drv-scan-test)
 # The same driver with a counting operator new (D-240): the guard that the

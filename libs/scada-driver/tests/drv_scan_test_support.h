@@ -56,6 +56,9 @@ struct ScanTestOptions {
     // takes one and ends UNREADABLE, a failure that passes (D-213, D-320),
     // as scada-drv-test's option of the same name.
     std::string fault_loads;
+    // `--hold-loads PATH`: while the file PATH exists, a load that ended
+    // waits on the loader thread before its result is taken.
+    std::string hold_loads;
     bool help = false;
 };
 

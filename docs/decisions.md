@@ -9544,3 +9544,34 @@ Consequences:
 - D-320's episode is generalised (amendment note there); its tests pass unchanged.
 - Tests: `scada-driver-unit-test` `FailingEpisode.WithNoFirstDelayTheWarningIsDueAtOnce`, `ANewEpisodeWarnsNoSoonerThanAPeriodAfterTheLast`, `ALoadEpisodeKeepsItsDelayAfterAnEarlierWarning`, `TheFirstDelayIsClampedToThePeriod`. Process tests in `scada-driver-process-integration-test`, suite `TagdDown` (scada-tagd's own heartbeat timeout 1.5 s; SIGSTOP, then SIGCONT; the fixture continues it in its teardown): `AStoppedTagdIsWarnedAndItsReturnNoticed`, `TheWarningRepeatsWhileTagdStaysDown`, `AStartLoadIsHeldUntilTagdIsBack`, `ANewerVersionReplacesTheHeldLoad`, `ALiveReloadIsAppliedWhileTagdIsDown` (pins today's live reload).
 - Mutants, each caught: the first WARNING a period late (4 process tests fail); TAGD_DOWN taken as NOT_CURRENT (the two hold tests); a newer version not replacing the held load (`ANewerVersionReplacesTheHeldLoad`); the cross-episode bound removed (`ANewEpisodeWarnsNoSoonerThanAPeriodAfterTheLast`); an episode's end logged without a WARNING (`AnEpisodeWithoutAWarningEndsSilently` and one more).
+
+## D-328: `scada-io` takes its scan period from its file, and a reload that changes only the period re-times the scan live (#107, 107-d1c)
+
+Date: 2026-12-22
+Phase / issue: 2, #107 (P2-10, slice 107-d1c); implements D-317 on the live path of D-324 with the mechanism of D-323. Person review: reload behaviour.
+Status: accepted (the lead's approval of the plan, 2026-12-22). No contract change: configuration schemas 0.27 (13.3) and driver interface 0.31 (12, 13.1) state all of it.
+
+Context: D-317 puts the scan period in `process_settings.scan_period` of `io`'s expanded file. Until this slice no file carried it, the loader refused it, and `scada-io` ran at a compiled-in 10 ms (D-312).
+
+Decision (what the contracts and D-317 left open):
+- **The key's place.** `scan_period` closes `process_settings`, after `io_priority`. The loader reads the keys in that order only, as it does the others.
+- **The start.** The scan threads are made at the attach, before any configuration is loaded, so they are made with 10 ms. The main thread gives the thread its file's period before the thread builds its worker, so the first sleep is already at that period.
+- **The reload.** `adopt_identical` (D-324) compares the two periods. If they differ, it asks the scan thread for the new one (`ScanRunner::retime`) and logs `io-scan-retimed`; `driver-reload-applied` follows. A reload that differs in anything else detaches as before: its start takes the new file's period, and nothing is logged as a re-time.
+- **The running configuration takes the new period**, beside the new `config_id` and for the same reason: a new generation that reuses it (D-213) would otherwise scan at the period it was first loaded with. Only the main thread reads or writes it.
+- **`DriverSettings::scan_period_ns` is an optional override, for tests only.** The product leaves it unset. While it is set, it replaces the file's period at every start, and a file's change of period neither re-times the scan nor is logged. `scada-io-counted` keeps its 1 ms with it (D-317).
+
+Reason: each is the simplest form that keeps one source of the period, the file, and one place where a reload is adopted.
+
+Consequences:
+- **Required of 107-c2b** (the lead, 2026-12-22). D-317 asks that a re-time moves no line and writes nothing. Local outputs are refused until 107-c2b, so this slice shows it only through inputs that stay GOOD, a HAL opened and closed once, and no detach. 107-c2b ships the output version of the test: across a re-time, an output holds its level and the HAL sees no write.
+- **The filter across a re-time** does not apply yet: `describe.cpp` parses `filter_ns` and `debounce_ns`, and nothing applies them. D-317's condition stays on the first slice that does.
+- **The false stall.** The process test goes from 10 ms to 100 ms and back and must end with exit 0. It cannot show the straddling cycle's limit itself, which D-323's unit tests pin.
+- **The measured period.** `scada-drv-scan-test` prints the distance between the scan thread's sleep deadlines (`scan_period_probe.cpp`, linked with `--wrap=clock_nanosleep`), so that the tests check the period the scan runs at, not only the record. The probe is in that test executable alone, which is never installed.
+- **Stored versions** without the key are refused by `scada-io`'s load, as D-317 says: commit again before installing one.
+- Tests: configuration schemas test 24 in eight corpus cases (`s5-valid-scan-period-*`); `ExpandedLoader.ScanPeriodAtEachEnd`, `.RefusesAScanPeriodOutsideItsFormOrRange` and `.RefusesIosSettingsInADriversFile`; `ExpandedIdentity.AChangedTaskPeriodIsIdentical`; five fuzz seeds (`scan-period-*`); `ScanProcess.APeriodOnlyChangeRetimesTheScanLive`, `.ARetimedConfigurationReusedKeepsItsNewPeriod`, `.ALiveReloadGoesThroughTheDetachAndReopens` and `.AStartLoadHeldWhileTagdIsDownScansAtItsPeriod` (a load held under D-327 takes its file's period when it is applied); `IoProcess.ThePeriodComesFromTheFileAndIsRetimedLive`, `.AFileWithoutAPeriodIsRefusedAtAStart` and `.AFileWithoutAPeriodAtAReloadLeavesTheScanRunning`.
+- Mutants, each caught:
+  - the period never swapped, with the record kept, and the re-time asked for only when nothing changed: the live test fails on the measured period;
+  - the start ignores the file's period: the detaching reload, the reuse and the held load tests fail;
+  - the running configuration keeps its old period: the reuse test fails, and the live test, whose way back is then not seen as a change;
+  - no cap, and the longest period in place of the shortest: the corpus fails;
+  - the key not tied to `io`, no range check, and a leading zero allowed: the loader's refusals fail.

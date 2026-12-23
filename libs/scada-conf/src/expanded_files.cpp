@@ -16,6 +16,7 @@
 #include "tag_names.h"
 #include "tree_reader.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -393,8 +394,35 @@ std::map<std::string, std::vector<Output>, std::less<>> outputs_by_process(
 
 constexpr Status UNREADABLE_SETTING{
     StatusCode::INTERNAL,
-    "a setting of system.yaml that validation did not refuse is out of its "
+    "a process setting that validation did not refuse is out of its "
     "range"};
+
+// The period of `scada-io`'s scan (13.3, D-317): the shortest period of the
+// tree's control tasks, at most MAX_SCAN_PERIOD_MS. MIN_SCAN_PERIOD_MS, the
+// period of the default task `fast` (9.1), without control/tasks.yaml or with
+// one that has no task. A task's program and `rt_required` do not matter.
+[[nodiscard]] std::string scan_period_of(std::span<const CheckedFile> files) {
+    std::optional<std::uint64_t> shortest;
+    for (const CheckedFile& file : files) {
+        if (file.source->path_class.type != FileType::TASKS) {
+            continue;
+        }
+        const Document& document = *file.document;
+        const Reader reader(document);
+        for (const Entry& task : reader.entries(document.root(), "tasks")) {
+            const std::optional<NodeId> text =
+                reader.scalar(task.value, "period");
+            const std::optional<std::uint64_t> period =
+                text ? parse_duration_ms(document.text(*text)) : std::nullopt;
+            if (period) {
+                shortest = std::min(shortest.value_or(*period), *period);
+            }
+        }
+    }
+    return std::to_string(std::min(shortest.value_or(MIN_SCAN_PERIOD_MS),
+                                   MAX_SCAN_PERIOD_MS)) +
+           "ms";
+}
 
 // The settings of system.yaml that `process` acts on (13.3), each as
 // written or by its default (defaults.h). Validation has checked their
@@ -410,10 +438,13 @@ constexpr Status UNREADABLE_SETTING{
         .io_priority =
             is_io ? std::optional<std::string>(defaults::IO_PRIORITY_TEXT)
                   : std::nullopt,
+        .scan_period =
+            is_io ? std::optional(scan_period_of(files)) : std::nullopt,
         .generation_change_limit_ns = 0,
         .control_attach_grace_ns = 0,
         .cpu_numbers = {},
-        .io_priority_value = std::nullopt};
+        .io_priority_value = std::nullopt,
+        .scan_period_ns = std::nullopt};
     for (const CheckedFile& file : files) {
         if (file.source->path_class.type != FileType::SYSTEM) {
             continue;

@@ -304,11 +304,12 @@ struct DriverSettings {
     // (`zone_directory()`, D-185). For tests only: a test changes a zone
     // file between two generations (D-213).
     std::string zone_dir;
-    // The scan period of local I/O (driver interface contract 13.1; a
-    // Driver made with a Hal only): above 0 and at most MAX_SCAN_PERIOD_NS.
-    // DI 13.1's default, 10 ms; the stall limit of the scan thread is 3
-    // periods plus 1 s.
-    std::int64_t scan_period_ns = DEFAULT_SCAN_PERIOD_NS;
+    // For tests only, never set by a production command line: the scan
+    // period of local I/O (a Driver made with a Hal only), above 0 and at
+    // most MAX_SCAN_PERIOD_NS, in place of the file's
+    // `process_settings.scan_period` (driver interface contract 13.1; D-317)
+    // in every start and reload. None, as in the product: the file's.
+    std::optional<std::int64_t> scan_period_ns;
     // For tests only, never set by a production command line: how often
     // the WARNING `driver-load-failing` of a load that keeps failing for a
     // reason that passes, and `driver-tagd-down` while scada-tagd is down,
@@ -323,7 +324,7 @@ struct DriverSettings {
     // For tests only: re-times of the scan thread, in order, each asked for
     // once by the main thread at its first heartbeat wake after the scan
     // thread's progress reaches it (D-323). The scan takes each at its next
-    // cycle boundary. Empty: none. 107-d1c asks for a re-time at a reload.
+    // cycle boundary. Empty: none.
     std::vector<ScanRetime> scan_retimes;
 };
 
@@ -384,9 +385,10 @@ public:
     // driver that loads its configuration from `settings.store_dir` as the
     // first constructor does, compiles its channels with `hal` and serves
     // every channel from one scan thread, the writer of owner `io.scan`,
-    // at `settings.scan_period_ns`. The main thread opens each channel and
-    // retries one that failed (13.5). `hal`, `clock` and `logger` are
-    // borrowed; `hal` must outlive `run()`, and the Driver too when `run()`
+    // at the file's `process_settings.scan_period`, which a reload that
+    // changes nothing else re-times live (13.1). The main thread opens each
+    // channel and retries one that failed (13.5). `hal`, `clock` and `logger`
+    // are borrowed; `hal` must outlive `run()`, and the Driver too when `run()`
     // is not called or `joined()` is false after it. Once `run()` has
     // returned with `joined()` true, every channel is closed and the
     // Driver calls `hal` no more, so `main` may destroy the HAL before the

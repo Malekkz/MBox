@@ -1,0 +1,3 @@
+tasks:
+  a: { period: 50ms }
+  b: { period: 50ms }

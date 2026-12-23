@@ -1,0 +1,4 @@
+template: io_b
+protocol: io
+points:
+  - { name: button, address: { line: 1, direction: input } }
