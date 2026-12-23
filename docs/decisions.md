@@ -9619,26 +9619,62 @@ Consequences:
 - Measured in a container whose kernel has the 16 KiB setting "always", the product's `prefault_stack` of 1 MiB on a fresh 2 MiB thread stack, three runs each (a throwaway program, not committed): with `MADV_HUGEPAGE` 0 faults on the first pass (one huge page was mapped at the thread's start, so the whole stack was resident before the prefault), with the default 67, with `MADV_NOHUGEPAGE` 262; the second pass took 0 faults in every case.
 - The test fails on main in that container (67 faults, 3 of 3 runs) and passes with this change (200 of 200 runs).
 
-## D-333: Conformance test 26's real-time reader beats from its attach on, also while it resolves the names (#515)
+## D-333: Conformance test 26 runs only without a sanitizer; its reader beats from its attach on; a sanitizer smoke test of its path, and the root tests under asan-ubsan in CI (#515)
 
 Date: 2026-12-23
-Phase / issue: 2, #515; follows D-57 and D-289
-Status: accepted for the reader's start (the lead, 2026-12-23). Whether conformance 26 runs under a sanitizer at all is with the owner.
+Phase / issue: 2, #515; follows D-42, D-57 and D-289
+Status: accepted (the owner's ruling on #515, 2026-12-23: option A with the memory-safety smoke test).
 
-Context: `scada-tag-false-trip-root-test` fails every run in the `asan-ubsan` build run as root (CI runs root tests in the dev and release builds only). scada-tagd declared the real-time reader `rtreader` late and then down. Measured with temporary probes on main e0b4b2f1, 4 cores, x86-64, two independent causes:
+Context: `scada-tag-false-trip-root-test` (conformance test 26) failed every run in the `asan-ubsan` build when run as root. CI had never run it there: the sanitizer shares leave out the label `root`, and only the dev and release builds run it with sudo. scada-tagd declared the real-time reader `rtreader` late and then down. Measured with temporary probes on main e0b4b2f1 (4 cores, x86-64, in a container), there were two separate causes:
 
-- **The reader's start.** `scada-tag-rt-reader` resolved all 50,000 names after its attach and before its first beat, and its beat loop then waited 100 ms before beating. Resolving took 8 ms in release, 135 ms in dev and 490 to 530 ms in asan-ubsan (6 runs). The gap after the attach was so about 110 ms, 236 ms and 600 ms; scada-tagd logged 592 to 679 ms under asan, above the 500 ms timeout of a real-time process. No run under asan passed (0 of 17).
-- **The readers' load under asan.** A reader's cycle (5,000 reads in batches of 500) took 7.6 to 8.3 ms of its 10 ms period on average under asan, and about 15% of cycles took 11 to 12 ms, in runs of back-to-back cycles; the longest cycle in dev was 4.2 ms and in release 1.6 ms. After an overrun a reader starts its next cycle at once without blocking (D-289), so a run of about 43 overruns reaches the reader's `RLIMIT_RTTIME` of 500 ms and the process dies by SIGXCPU (seen at a run's start, about 505 ms after the readers start, and in the middle of runs). Runs of up to 46 overruns were measured.
+- **The reader's start.** `scada-tag-rt-reader` resolved all 50,000 names after its attach and before its first beat. Its beat loop then waited 100 ms before beating.
+  - Resolving took 8 ms in release, 135 ms in dev and 490–530 ms in asan-ubsan (6 runs).
+  - The gap after the attach was so about 110 ms, 236 ms and 600 ms. Under asan scada-tagd logged 592–679 ms, above the 500 ms timeout of a real-time process.
+  - No run under asan passed (0 of 17).
+- **The readers' load under asan.** This is the build's speed, not a fault.
+  - A reader's cycle (5,000 reads in batches of 500) took 7.6–8.3 ms of its 10 ms period on average. About 15% of cycles took 11–12 ms, in streaks of back-to-back overruns of 15–46 cycles.
+  - The longest cycle was 4.2 ms in dev and 1.6 ms in release.
+  - After an overrun a reader starts its next cycle at once without blocking (D-289). So a streak of about 43 overruns reaches the reader's `RLIMIT_RTTIME` of 500 ms, and the process dies by SIGXCPU. A probe saw it in 5 of 6 runs, at the start of a run (about 505 ms after the readers start) and in the middle of one.
 
 Prefaulting, memory locking and starvation of the reader by the writer play no part: the reader locks no memory, and the gap is the time it spends resolving.
 
 Decision:
-- **The reader beats from its attach on.** While it resolves the names it writes the heartbeat whenever 100 ms (BEAT) have passed since the last beat or the attach, and its beat loop beats once at its start, before its first wait. The 500 ms timeout, the 100 ms period and the test's checks are unchanged. A real-time process must keep its heartbeat while it starts, however long that takes; the reader now does.
-- **The readers' load is not changed**: not fewer reads, not a longer cycle, not a larger `RLIMIT_RTTIME`, and no skipped cycle after an overrun; each would loosen the test or change D-289's sweep. Whether the test is registered only without a sanitizer, as conformance 22 and `scada-tag-rt-integration-test` are, is with the owner.
+- **The reader beats from its attach on.**
+  - While it resolves the names, it writes the heartbeat whenever 100 ms (BEAT) have passed since the last beat or the attach.
+  - Its beat loop beats once at its start, before its first wait.
+  - The 500 ms timeout, the 100 ms period and the test's checks are unchanged. A real-time process must keep its heartbeat while it starts, however long that takes.
+- **Conformance test 26 is registered only in builds without a sanitizer.**
+  - The condition is `scada_conformance_26_timing_build` in `tests/integration/CMakeLists.txt`, as conformance 22 and `scada-tag-rt-integration-test` already are.
+  - The exclusion is for timing, not a fault: a sanitizer build cannot hold 2,000,000 reads per second in 10 ms cycles beside a 500 ms real-time timeout, for the figures above.
+  - The load, the cycle, the `RLIMIT_RTTIME` limit and the overrun rule are not changed. Each change would loosen the test or change D-289's sweep.
+  - `tests/conformance.md` notes it in row 26.
+- **A memory-safety smoke test of the same path, registered only in a sanitizer build:** `scada-tag-rt-reader-sanitizer-smoke-test`, labelled `integration`. It is not conformance test 26.
+  - The same processes and sweep as conformance 26, at about a quarter of the load. The owners write 12,500 updates per second, 3 rounds of the 50,000 tags (12 s). Each of the 4 readers reads 2,500 tags every 20 ms: 500,000 reads per second.
+  - Every thread of the reader runs under SCHED_OTHER, so there is no real-time CPU limit to reach and no root is needed.
+  - It checks only clean exits of all three processes, no sanitizer report in their standard error ("Sanitizer", "runtime error:"), no false trip (no process down or late, no read of OWNER_DOWN), and that every read was whole (no torn, backwards or failed read, and at least one read).
+  - No rate, count of `SCADA_E_BUSY` or timing is checked.
+  - `scada-tag-rt-reader` takes three optional arguments for this: `<cycle ms> <slice> fifo|other`. Without them it is conformance 26's reader as before. Conformance 26 and the smoke test share `tests/integration/rt_reader_fixture.h`.
+- **CI runs the tests labelled `root` under asan-ubsan.**
+  - The step is `sudo "$(command -v ctest)" --preset root-asan-ubsan`, in the `asan-ubsan` `unit` sanitizer share only, the share whose dev counterpart runs `--preset root`.
+  - A step after it, run even on failure, gives `build/asan-ubsan` back to the runner's user.
+  - The tests take what they need from their own ENVIRONMENT (the sanitizer options among it). None reads the job's variables, which sudo drops.
+  - The resource lock `scada-check-user` of the tests that use it is unchanged.
+- **Root tests under tsan** are a follow-up of their own: #520.
 
-Reason: the gap at the start was the reader's own, a heartbeat it did not write, and grows with the build's speed and the number of tags; the margin in dev was 264 ms of 500.
+Reason:
+- The gap at the start was the reader's own: a heartbeat it did not write. It grows with the build's speed and the number of tags. The margin in dev was 264 ms of 500.
+- The overruns under asan are the build's speed. A timing test that the build cannot meet measures nothing there, while the path's memory safety is still worth checking under the sanitizers.
+- The root tests are the paths that drop privileges and set permissions, where a memory fault would otherwise go unseen.
 
 Consequences:
-- Under asan-ubsan as root, with this change: no late beat in 13 runs; 8 pass. In each of the 5 that fail the reader died 1.2 to 6.1 s after its attach and was declared down without a late beat before; in the 2 of them run with a probe, the death was SIGXCPU about 505 ms after the readers started (the second cause). Without this change every run has the late beat at the start.
-- In dev and release the test passes before and after; its check of no late beat does not fail without this change there, so no CI job shows the difference.
-- ARM64 dev: not measured. CI's logs do not show it, since the test prints its reader's timing only when it fails and it passes there (12.87 s in the dev ARM64 root step of main e0b4b2f1).
+- **Under asan-ubsan as root, with the reader's fix and conformance 26 still registered:**
+  - No late beat in 13 runs, and 8 passed.
+  - In each of the 5 that failed, the reader died 1.2–6.1 s after its attach, declared down without a late beat before. In the 2 of them run with a probe, the death was SIGXCPU about 505 ms after the readers started (the second cause).
+  - Without the fix, every run has the late beat at the start.
+- **The smoke test passed 3 of 3 under asan-ubsan and 3 of 3 under tsan** (19–21 s and 27–29 s).
+  - The reader's longest cycle was 13.6–15.8 ms of 20 under asan, and 26–63 ms under tsan, with 5–8 overruns.
+  - Without the reader's fix it fails under asan on the late beat at the start: 3 of 3 runs, with gaps of 736–847 ms. It is the test in CI that shows that fix.
+- **The tests labelled `root`** passed under asan-ubsan as root (12 tests, 60 s at 2 at a time) and under tsan (12 tests, 133 s one at a time).
+  - The `asan-ubsan` `unit` share took 19 min on main e0b4b2f1, of its 40.
+- **In dev and release, conformance 26 passes before and after**, and its check of no late beat does not fail without the fix there.
+- **ARM64 dev was not measured.** CI's logs do not show it: the test prints its reader's timing only when it fails, and it passes there (12.87 s in the dev ARM64 root step of main e0b4b2f1).

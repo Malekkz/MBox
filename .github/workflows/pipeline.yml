@@ -727,6 +727,19 @@ jobs:
         with:
           preset: ${{ matrix.preset }}
           share: ${{ matrix.share }}
+      # The tests labelled `root` under asan-ubsan, in this one share, as
+      # the dev build's step runs them (#515, D-333): the paths that drop
+      # privileges and set permissions are where a memory fault would hide.
+      # GitHub-hosted runners only, as there. The tests take what they need
+      # from their own ENVIRONMENT, not from the job's, which sudo drops.
+      - name: Test as root (asan-ubsan)
+        if: matrix.preset == 'asan-ubsan' && matrix.share == 'unit'
+        run: sudo "$(command -v ctest)" --preset root-asan-ubsan
+      # Hand back what the tests as root wrote under build/ (CTest's logs
+      # and cost data), so that no later step meets files it cannot write.
+      - name: Give back the files the tests as root wrote
+        if: always() && matrix.preset == 'asan-ubsan' && matrix.share == 'unit'
+        run: sudo chown -R "$(id -u):$(id -g)" build/asan-ubsan
 
   sanitizers:
     name: ${{ needs.events.outputs.prefix }}sanitizers
