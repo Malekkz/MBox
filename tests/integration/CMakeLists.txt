@@ -510,6 +510,44 @@ scada_add_test(scada-drv-modbus-process-integration-test KIND integration
     OfFiveAndTwenty/ModbusRtuGateway ModbusRtuOverTcpProcess ModbusRtuProcess)
 add_dependencies(scada-drv-modbus-process-integration-test
   scada-tagd scada-drv-modbus scada-modbus-sim)
+# The 300-device test of phase 2 (#108, slice 108-a; D-338): the tree of
+# configuration schemas 14, committed through the operator's path with the
+# real validation children, run by scada-drv-modbus and scada-tagd against
+# one scada-modbus-sim serving every channel. A root test: the committed tag
+# set names scada-tagd's and the driver's users, two distinct uids, so the
+# test starts each as its user (D-338). It shares the check user's lock and
+# runs alone: its rate gate measures the driver, not the tests beside it.
+# In a sanitizer build the commit's children cannot run (D-337, #523): the
+# fixture makes the version in-process instead (SCADA_300_SANITIZER_BUILD; D-338).
+# TIMEOUT by D-270's rule: at least 2.4 times the longest time measured,
+# rounded up to 30 s; tsan 100.7 s locally (D-338), so 270 s, to be checked
+# against the CI runners' times.
+scada_add_test(scada-drv-modbus-300-integration-test KIND integration
+  TIMEOUT 270
+  SOURCES drv_modbus_300_integration_test.cpp
+  DEPENDS scada::tagd scada::tag scada::service scada::test-support
+    scada::driver scada::drv-modbus scada::conf scada::confstore
+    scada::confctl
+  ENVIRONMENT
+    "SCADA_TAGD_COMMAND=${tagd_command}"
+    "SCADA_TAGD_AS_USER_COMMAND=${as_user_command}|65534|65534|${tagd_command}"
+    "SCADA_TEST_AS_USER_COMMAND=${as_user_command}"
+    "SCADA_DRV_MODBUS_COMMAND=${drv_modbus_command}"
+    "SCADA_MODBUS_SIM_COMMAND=${modbus_sim_command}"
+    "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"
+    "SCADA_DRV_MODBUS_EXECUTABLE=$<TARGET_FILE:scada-drv-modbus>")
+add_dependencies(scada-drv-modbus-300-integration-test
+  scada-tagd scada-drv-modbus scada-modbus-sim scada-conf scada-test-as-user)
+target_include_directories(scada-drv-modbus-300-integration-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests
+  ${PROJECT_SOURCE_DIR}/libs/scada-confctl/tests
+  ${PROJECT_SOURCE_DIR}/libs/scada-conf/tests
+  ${PROJECT_SOURCE_DIR}/libs/scada-conf/src)
+target_compile_definitions(scada-drv-modbus-300-integration-test PRIVATE
+  "SCADA_300_SANITIZER_BUILD=$<IF:$<STREQUAL:${SCADA_SANITIZER},>,0,1>")
+set_tests_properties(scada-drv-modbus-300-integration-test PROPERTIES
+  LABELS root RESOURCE_LOCK scada-check-user RUN_SERIAL TRUE)
+
 # A port that vanishes during a write (#106, r-3c): the simulator hangs up
 # its pty, which needs root (`sudo ctest --preset root`).
 set_tests_properties(

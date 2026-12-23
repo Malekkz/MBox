@@ -97,7 +97,10 @@ serve and 2 for a usage error or a map line that is not carried out.
 ## Commands
 
 One per line on the control socket, answered `ok` or `error REASON`; a map
-file holds the same lines (`#` starts a comment line). Numbers are decimal
+file holds the same lines (`#` starts a comment line). Commands come only
+from the test's own map file and control socket, never from outside, so
+their parser has no fuzz target (the command line, which is outside input,
+has one). Numbers are decimal
 or `0x` hex. L is a listener's name, U a unit id (0 to 255), TABLE one of
 `coil`, `discrete`, `input`, `holding`.
 

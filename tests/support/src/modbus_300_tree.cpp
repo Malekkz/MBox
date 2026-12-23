@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace scada::test {
 namespace {
@@ -22,10 +23,20 @@ constexpr std::size_t FIRST_HOST = 10;
 
 using std::chrono::milliseconds;
 
-// The gateways' poll groups, and the inverter's requests in each per poll:
-// one block of 10 float32 values in `normal`, one of 2 words in `slow`.
+// The poll groups of each kind of channel (configuration schemas 14: a
+// realistic control period for each kind of device).
 constexpr milliseconds GATEWAY_NORMAL{1000};
 constexpr milliseconds GATEWAY_SLOW{10000};
+constexpr milliseconds METER_FAST{100};
+constexpr milliseconds METER_NORMAL{1000};
+constexpr milliseconds LINE_NORMAL{2000};
+constexpr milliseconds LINE_SLOW{10000};
+constexpr int FAST_PRIORITY = 1;
+constexpr int NORMAL_PRIORITY = 2;
+constexpr int SLOW_PRIORITY = 3;
+
+// The inverter's requests per second: one block of 10 float32 values in
+// `normal`, one of 2 words in `slow`, each one request per poll.
 constexpr double INVERTER_REQUESTS_PER_SECOND =
     1.0 / std::chrono::duration<double>(GATEWAY_NORMAL).count() +
     1.0 / std::chrono::duration<double>(GATEWAY_SLOW).count();
@@ -84,6 +95,18 @@ points:
   - { name: status, address: { table: input, register: 11, type: uint16 }, poll_group: slow }
 )";
 
+// The `poll_groups` map of channel `name`.
+std::string poll_groups_text(std::string_view name) {
+    std::string text = "  poll_groups:\n";
+    for (const Modbus300Group& group : modbus_300_groups(name)) {
+        text += "    ";
+        text += group.name;
+        text += ": { period: " + duration_text(group.period) +
+                ", priority: " + std::to_string(group.priority) + " }\n";
+    }
+    return text;
+}
+
 std::string gateway_file(std::size_t gateway,
                          const Modbus300Endpoints& endpoints) {
     const std::string name = "gw" + two_digits(gateway);
@@ -95,11 +118,7 @@ std::string gateway_file(std::size_t gateway,
         text +=
             "  min_request_interval: " + duration_text(PACED_CHANNEL) + "\n";
     }
-    text +=
-        "  poll_groups:\n    normal: { period: " +
-        duration_text(GATEWAY_NORMAL) +
-        ", priority: 2 }\n    slow: { period: " + duration_text(GATEWAY_SLOW) +
-        ", priority: 3 }\ndevices:\n";
+    text += poll_groups_text(name) + "devices:\n";
     for (std::size_t unit = 1; unit <= MODBUS_300_UNITS_PER_GATEWAY; ++unit) {
         text +=
             "  - { name: " + name + ".inv" + two_digits(unit) +
@@ -114,14 +133,9 @@ std::string meter_file(std::size_t meter, const Modbus300Endpoints& endpoints) {
     const std::string name = "m" + two_digits(meter);
     return "channel:\n  name: " + name +
            "\n  type: tcp\n  host: " + endpoints.host(name) +
-           "\n  port: " + std::to_string(endpoints.port(name)) +
-           "\n"
-           "  poll_groups:\n"
-           "    fast: { period: 100ms, priority: 1 }\n"
-           "    normal: { period: 1s, priority: 2 }\n"
-           "devices:\n"
-           "  - { name: " +
-           name + ".meter, template: meter, unit_id: 1 }\n";
+           "\n  port: " + std::to_string(endpoints.port(name)) + "\n" +
+           poll_groups_text(name) + "devices:\n  - { name: " + name +
+           ".meter, template: meter, unit_id: 1 }\n";
 }
 
 std::string line_file(std::size_t line, const Modbus300Endpoints& endpoints) {
@@ -131,11 +145,8 @@ std::string line_file(std::size_t line, const Modbus300Endpoints& endpoints) {
         "\n  type: rtu\n  device: " + endpoints.serial_device(name) +
         "\n"
         "  baud: 19200\n"
-        "  parity: even\n"
-        "  poll_groups:\n"
-        "    normal: { period: 2s, priority: 2 }\n"
-        "    slow: { period: 10s, priority: 3 }\n"
-        "devices:\n";
+        "  parity: none\n" +
+        poll_groups_text(name) + "devices:\n";
     for (std::size_t unit = 1; unit <= MODBUS_300_SENSORS_PER_LINE; ++unit) {
         text += "  - { name: " + name + ".s" + two_digits(unit) +
                 ", template: sensor, unit_id: " + std::to_string(unit) +
@@ -164,6 +175,19 @@ Modbus300Endpoints documentation_endpoints() {
                        std::string(channel);
             },
     };
+}
+
+std::vector<Modbus300Group> modbus_300_groups(std::string_view channel) {
+    if (channel.starts_with("gw")) {
+        return {{"normal", GATEWAY_NORMAL, NORMAL_PRIORITY},
+                {"slow", GATEWAY_SLOW, SLOW_PRIORITY}};
+    }
+    if (channel.starts_with("line")) {
+        return {{"normal", LINE_NORMAL, NORMAL_PRIORITY},
+                {"slow", LINE_SLOW, SLOW_PRIORITY}};
+    }
+    return {{"fast", METER_FAST, FAST_PRIORITY},
+            {"normal", METER_NORMAL, NORMAL_PRIORITY}};
 }
 
 double modbus_300_unit_load(std::string_view gateway) {

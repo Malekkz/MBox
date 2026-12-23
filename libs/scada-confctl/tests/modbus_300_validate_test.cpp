@@ -188,8 +188,8 @@ std::vector<Fault> faults() {
               .stage = RULES_STAGE},
         Fault{.name = "unknown key",
               .file = "drivers/modbus/line2.yaml",
-              .before = "  parity: even\n",
-              .after = "  parity: even\n  stopbits: 1\n",
+              .before = "  parity: none\n",
+              .after = "  parity: none\n  stopbits: 1\n",
               .code = "CF-201",
               .stage = SCHEMA_STAGE},
     };

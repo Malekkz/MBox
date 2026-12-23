@@ -626,7 +626,7 @@ protected:
     bool write_as_driver(const std::string& name, std::int64_t value) {
         const scada_attach_opts options{.base_dir = base_.c_str(),
                                         .retain_dir = nullptr,
-                                        .tagd_uid = std::int64_t{::geteuid()}};
+                                        .tagd_uid = std::int64_t{tagd_uid()}};
         scada_ctx* ctx = nullptr;
         if (scada_tag_attach_opts(process_name.c_str(), &options, &ctx) !=
             SCADA_OK) {
@@ -646,6 +646,18 @@ protected:
     }
     // The next tag sets have the requester `cmd` (D-151).
     void with_requester(RequesterSetup setup) { requester_ = std::move(setup); }
+    // scada-tagd runs as `uid` through `command` (scada-test-as-user, the
+    // uid and group, then scada-tagd), and the driver and the observer take
+    // `uid` as scada-tagd's: a root test whose tag set names the users
+    // (the 300-device test, #108). Only start_tagd_on uses it.
+    void run_tagd_as(uid_t uid, std::vector<std::string> command) {
+        tagd_as_ = TagdUser{.uid = uid, .command = std::move(command)};
+    }
+    // The uid the driver and the observer take as scada-tagd's.
+    [[nodiscard]] uid_t tagd_uid() const {
+        return tagd_as_.has_value() ? tagd_as_->uid : ::geteuid();
+    }
+
     // The next tag sets give the driver process the user `uid`, and the
     // next drivers run as `uid` in group `gid` through `as_user`
     // (scada-test-as-user) as the command `driver`: the root tests, which
@@ -668,6 +680,33 @@ protected:
         write_tag_set(channels, extra_tags);
         std::optional<RunningTagd> started =
             scada::test::tagd::ready_tagd(tag_set_path(), base_.string());
+        if (!started.has_value()) {
+            FAIL() << "scada-tagd did not start";
+        }
+        tagd_.emplace(std::move(*started));
+    }
+
+    // scada-tagd on a tag set written elsewhere, a committed version's own
+    // (the 300-device test, #108): `tag_set` is copied to the fixture's tag
+    // set path, and `owners` are its owners, the first the one observe()
+    // subscribes to.
+    void start_tagd_on(const std::filesystem::path& tag_set,
+                       std::vector<std::string> owners) {
+        std::filesystem::copy_file(
+            tag_set, tag_set_path(),
+            std::filesystem::copy_options::overwrite_existing);
+        // Readable by a scada-tagd that runs as another user.
+        std::filesystem::permissions(tag_set_path(),
+                                     std::filesystem::perms::owner_read |
+                                         std::filesystem::perms::owner_write |
+                                         std::filesystem::perms::group_read |
+                                         std::filesystem::perms::others_read);
+        owners_ = std::move(owners);
+        std::optional<RunningTagd> started =
+            tagd_as_.has_value()
+                ? scada::test::tagd::ready_tagd_with(
+                      tagd_as_->command, tag_set_path(), base_.string())
+                : scada::test::tagd::ready_tagd(tag_set_path(), base_.string());
         if (!started.has_value()) {
             FAIL() << "scada-tagd did not start";
         }
@@ -741,7 +780,7 @@ protected:
         std::vector<std::string> all{
             "--base-dir",   base_.string(),
             "--retain-dir", scada::test::tagd::retain_dir_for(base_.string()),
-            "--tagd-uid",   std::to_string(::geteuid())};
+            "--tagd-uid",   std::to_string(tagd_uid())};
         if (driver_heartbeat_ms) {
             all.insert(all.end(), {"--heartbeat-ms", "50"});
         }
@@ -771,7 +810,7 @@ protected:
         }
         const scada_attach_opts options{.base_dir = base_.c_str(),
                                         .retain_dir = nullptr,
-                                        .tagd_uid = std::int64_t{::geteuid()}};
+                                        .tagd_uid = std::int64_t{tagd_uid()}};
         ASSERT_EQ(scada_tag_observe_opts(&options, &ctx_), SCADA_OK);
         ASSERT_EQ(scada_sub_open(ctx_, owners_.front().c_str(), &sub_),
                   SCADA_OK);
@@ -1329,6 +1368,11 @@ private:
     };
     std::optional<DriverUser> driver_user_;
     std::optional<RunningTagd> tagd_;
+    struct TagdUser {
+        uid_t uid = 0;
+        std::vector<std::string> command;
+    };
+    std::optional<TagdUser> tagd_as_;
     bool short_tagd_heartbeat_ = false;
     std::unique_ptr<NotifyListener> listener_;
     scada_ctx* ctx_ = nullptr;

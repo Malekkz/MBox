@@ -9840,6 +9840,45 @@ Consequences:
 - New: `tests/support/include/scada/test/modbus_300_tree.h`, `tests/support/src/modbus_300_tree.cpp`, `libs/scada-confctl/tests/modbus_300_validate_test.cpp` (`scada-confctl-modbus-300-test`). The later slices of #108 add to the generator what they need (the load check of the rulings, the simulator's map).
 - Measured on a 4-processor x86-64 container (dev build, 3 runs, with a `check` build running beside them): the test takes 6 to 10 s; a validation that accepts the tree (all seven stages) 3.8 to 4.7 s, one refused at stage 3 or 5 0.3 to 0.7 s.
 
+## D-338: Phase 2 acceptance, 300 simulated Modbus devices polled at their configured rates (#108, slice 108-a)
+
+Date: 2026-12-23
+Phase / issue: 2, #108
+Status: accepted (the committee's rulings on the plan for #108, https://github.com/Malekkz/MBox/issues/108#issuecomment-7987842204; the lead's rulings on 108-a the same day: the endpoint rewrite (R), a root test (A), the sanitizer builds' in-process version, and the rate gate as proposed with the figures below)
+
+Context: reference 18.2 accepts phase 2 when 300 simulated Modbus devices are polled at their configured rates. Configuration schemas 14 fixes the composition (the tree of D-337) and the criterion: each live device's achieved period, `sys.drv.<channel>.period.<group>`, within 10 % of its configured period. The committee ruled that the dead units of one gateway answer 0x0B (Q1), what gates in which build (Q3), and how the rate is read (criterion 1).
+
+Decision:
+- **The version is the operator's.** `scada-drv-modbus-300-integration-test` commits the tree of `scada/test/modbus_300_tree.h` through `run_config` (`config stage`, `config commit`), with the real validation child and the real driver's check (stage 7), as D-337 validates it. The apply's observation is the confctl tests' fake one, as no process runs yet. The version's tag set, names and expanded file are the real ones.
+- **Only the endpoints change.** Validation refuses a loopback host (CF-622), and the tree's serial devices do not exist on a test machine. So the fixture rewrites `host`, `port` and `device` of each channel in the committed `expanded/drv-modbus.json` to the simulator's listeners and ptys. It uses the library's own `load_expanded_config` and `write_expanded_config`, copying the document node for node. It then reads the file back and requires every node to have the committed node's kind, position, type, instance and text, except the endpoint values, and requires the rest of the file to write the committed bytes. Nothing ties the expanded file's text to the version: `config_hash` is the tag set's.
+- **A root test.** Validation wants each service user's uid to be its own and none to be 0 (CF-1005). The uids are an input of `config_hash` (configuration schemas 12.2, O-6), and scada-tagd refuses to run as any user but the tag set's ("the process tagd has uid 900 in the tag set, but scada-tagd runs as user 65534"). So the committed version runs only with scada-tagd and the driver as two different users, and rewriting the uids would forge the version's identity. The test commits with scada-tagd at 65534 and scada-drv-modbus at 65533 in group 65534, the users of the other root tests (D-164, D-271), and the other service users at the test unit's uids. It starts each through `scada-test-as-user`, from copies of the executables in its own directory. The simulator gives its ptys to the driver's user. Label `root` (the pipeline's `sudo ctest --preset root`), the check user's lock, `RUN_SERIAL`.
+- **One simulator.** One `scada-modbus-sim` serves the 90 TCP channels and the 2 ptys. Every unit answers 0 for any register (`gap zero`). The 20 units of `gw01` answer 0x0B 150 ms late, below their 200 ms time-out (ruling Q1). For that the simulator gained `late MS` on its exception fault, which no other fault kind takes; its commands come only from the test's own map and socket, so they have no fuzz target (the lead). Unit 20 of `gw02` is silent. Every gateway unit has a 200 ms time-out and 100 ms pacing. The tree's unit test checks the ruling's load bound: each gateway unit needs at most 70 % of its pacing budget, counting the late 0x0B answers. The live gateways need 11 %, `gw01`'s units 16.5 %, and only `gw10`'s channel exceeds its budget (220 %), on purpose (CW-606).
+- **The serial lines have no parity.** A Linux pty does not keep PARENB: set to 19,200 bit/s with even parity, it reads back the rate and no parity. The driver refuses a port that does not hold the format it set, so an even-parity line on a pty never opens. Configuration schemas 14 fixes the lines' rate only, and every RTU process test already uses `parity: none`. D-337's unknown-key fault moves with the line it anchors on (same CF-201). A pty proves nothing about serial line timing (#41).
+- **An observer looks again (TD 11.4).** A tag resolved before its owner made its region reads BAD and never written until the observer calls `scada_tag_status`, which looks again for missing regions at most once a second. The fixture's waits call it on every pass (`looked_again`, as #526 does).
+- **The run.** Start; wait until every live device is RUNNING and every dead one DEMOTED (at most 120 s, a wait limit); 20 s more (two periods of the longest group); then a window of 60 s, sampling every gated `period.<group>` once a second. The measurements job runs a longer window (108-e).
+- **The rate gate** (criterion 1, the lead's ruling):
+  - Gated channels: all but `gw01`, which has no live device, and `gw10`, which cannot keep its period by design.
+  - Upper side, outside the sanitizer builds (Q3): per gated channel and group, the mean of its `period.<group>` samples at most 1.1 P. The tag is the slowest of the channel's devices, and a demoted device is not counted (measured: `gw02`'s tags stay exact while its unit 20 is demoted). So this bounds every live device from above.
+  - Lower side, every build: the same means at least 0.9 P; and per live device and group, the mean interval of its requests in the simulator's output over the window at least 0.9 P. These are lower bounds on the simulator's times, as D-288 allows, and give each live device its own.
+  - Reported: the worst tag mean, the worst device mean, and the longest single interval.
+- **Tests 12 and 35 on the same run:**
+  - Test 12: over the whole run, no two requests to one gateway unit closer than its 100 ms pacing less 10 ms, the delivery allowance of the existing test-12 process test (D-281).
+  - Test 35: none of `gw02`'s 19 live units leaves RUNNING once it reached it, from the start to the end of the window, its demotion included. `gw01` and `gw02` each keep the one connection they made: `connects` 1, one `accepted` and no `closed` in the simulator's output.
+  - Ruling Q1: no request of a `gw01` unit follows the one before it in the same group within half the group's period, so a 0x0B is never retried.
+  - Also asserted: every live device RUNNING at the end with its first point GOOD; `gw10`'s `period.normal` at least P and its first unit `pacing_limited`.
+- **The sanitizer builds make the version in-process.** There the commit's children cannot run (D-337, #523). The fixture runs stages 1 to 6 in its own process (`validate_and_expand`, the library the validation child runs) and makes the version's files with the calls the child makes (`tag_set_file`, `write_tag_set_names`, the expanded files' text). They are written by `confcommit::commit`, which ends in the same `commit_prepared` as the operator's path, so the layout is the writer's own. Stage 7, the driver's check, is not run there. The rest of the test is the same, upper bounds reported. It runs as root under asan-ubsan (the pipeline's `root-asan-ubsan`).
+
+Consequences:
+- Files: `tests/integration/drv_modbus_300_fixture.h` and `drv_modbus_300_integration_test.cpp`; `DriverProcess` gains `start_tagd_on` and `run_tagd_as`; the generator gains the dead-unit constants, the unit time-out, `modbus_300_groups` and `modbus_300_unit_load`; the simulator gains `late`; the Modbus conformance index names the test in rows 12 and 35.
+- Measured, dev build, x86-64, 4-processor container, 10 runs, 60 samples a tag:
+  - steady state after 9.82 s every time;
+  - worst |tag mean/P − 1| below 0.00005, worst single sample 0.1 %;
+  - worst |device mean interval/P − 1| at most 0.0001, longest single interval 0.8 % to 5.05 % over P (a meter's 100 ms group);
+  - test 12's closest two requests 99.59 to 99.93 ms;
+  - `gw10`'s `normal` 2.003 P, its `slow` starved (2.9 to 8.8 P).
+  - The bounds sit about 10 % from these figures, so no margin is near the 3 % that would stop the gate (the ruling). The CI runners' runs (at least 3 per architecture) are added when the pull request has them.
+- One run takes 94.5 s in dev, 97.0 s in asan-ubsan and 100.7 s in tsan; the rest is waiting, not work. TIMEOUT 270 s by D-270's rule (2.4 × 100.7 s, rounded up to 30 s), to be checked against the CI runners' times.
+
 ## D-341: CW-606 and CW-608 are the framework's compile's, after the plans, as lower bounds at the scheduler's pacing (#521, CS 0.29)
 
 Date: 2026-12-23

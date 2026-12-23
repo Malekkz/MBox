@@ -13,7 +13,9 @@
 //   it, D-341);
 // - 80 Modbus TCP meters with a channel each (`m01` to `m80`);
 // - 20 Modbus RTU sensors on 2 serial lines (`line1`, `line2`) of 10 units
-//   each at 19,200 bit/s.
+//   each at 19,200 bit/s, no parity: the lines run on pseudo-terminals,
+//   which do not keep a parity setting, and the driver refuses a port that
+//   does not hold the format it set (D-338).
 //
 // Which devices are dead is the simulator's business, not the tree's; the
 // constants below say which, so that the fixture and the load check agree.
@@ -29,6 +31,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace scada::test {
 
@@ -74,6 +77,20 @@ inline constexpr std::chrono::milliseconds MODBUS_300_DEAD_ANSWER{150};
 // tests 12 and 35).
 inline constexpr std::string_view MODBUS_300_SILENT_GATEWAY = "gw02";
 inline constexpr std::size_t MODBUS_300_SILENT_UNIT = 20;
+
+// A poll group of the tree: its name, period and priority.
+struct Modbus300Group {
+    std::string_view name;
+    std::chrono::milliseconds period{0};
+    int priority = 0;
+};
+
+// The poll groups of channel `channel` (`gw01`, `m01`, `line1`, ...), as
+// its file names them, in that order: gateways `normal` 1 s and `slow`
+// 10 s, meters `fast` 100 ms and `normal` 1 s, serial lines `normal` 2 s
+// and `slow` 10 s.
+[[nodiscard]] std::vector<Modbus300Group> modbus_300_groups(
+    std::string_view channel);
 
 // The share of its pacing budget that a unit of gateway `gateway` needs to
 // keep every poll group on time: for each paced resource the unit uses (its
