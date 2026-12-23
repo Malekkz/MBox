@@ -39,9 +39,11 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -830,15 +832,24 @@ protected:
         return {};
     }
 
+    // The return code of one scada_sub_next on the observed owner, waiting
+    // at most `timeout_ms`, with no look for missing regions first: what a
+    // wait of the subscription alone does (#514).
+    [[nodiscard]] int sub_next_code(int timeout_ms) {
+        scada_change change{};
+        return scada_sub_next(sub_, &change, timeout_ms);
+    }
+
     // The next change of the observed owner within `limit`, gaps skipped.
     // A change is an entry of its ring: a write that changed value,
     // quality or flags (TD 8). The status call makes the observer look
-    // again for a ring its owner made anew (scada_tag_notify).
+    // again for a ring its owner made anew (scada_tag_notify). It knows no
+    // tags to read again after a gap (TD 8.3): a wait for a change of a
+    // given tag uses next_change_where with that tag.
     std::optional<scada_change> next_change(milliseconds limit = WAIT_LIMIT) {
         const auto end = SteadyClock::now() + limit;
         while (SteadyClock::now() < end) {
-            scada_status status{};
-            (void)scada_tag_status(ctx_, &status);
+            looked_again();
             scada_change change{};
             const int code = scada_sub_next(sub_, &change, 50);
             if (code == SCADA_OK) {
@@ -848,14 +859,63 @@ protected:
         return std::nullopt;
     }
 
-    // The next change of the observed owner for which `wanted` holds.
+    // The next change of the observed owner for which `wanted` holds,
+    // within WAIT_LIMIT in all. After a gap (TD 8.3: whatever the ring
+    // held may be lost; the consumer reads the tags) each tag of `watched`
+    // is read, and judged as the change that read gives, with the update
+    // time its record holds: a change written across the gap is not
+    // missed (#514). Nothing when the limit passes; `seen` then names what
+    // came, for the failure message.
     std::optional<scada_change> next_change_where(
-        const std::function<bool(const scada_change&)>& wanted) {
-        for (;;) {
-            std::optional<scada_change> change = next_change();
-            if (!change.has_value() || wanted(change.value())) {
-                return change;
+        const std::function<bool(const scada_change&)>& wanted,
+        std::span<const std::uint32_t> watched, std::string& seen) {
+        seen.clear();
+        const auto end = SteadyClock::now() + WAIT_LIMIT;
+        while (SteadyClock::now() < end) {
+            looked_again();
+            scada_change change{};
+            const int code = scada_sub_next(sub_, &change, 50);
+            if (code == SCADA_OK) {
+                if (wanted(change)) {
+                    return change;
+                }
+                note_seen(seen, change);
+            } else if (code == SCADA_E_GAP) {
+                seen += "gap ";
+                for (const std::uint32_t tag : watched) {
+                    const std::optional<scada_change> now = as_change(tag);
+                    if (now.has_value() && wanted(*now)) {
+                        return now;
+                    }
+                }
             }
+        }
+        return std::nullopt;
+    }
+
+    // A read of `tag` as the change that would have stored it; nothing
+    // for a busy read.
+    std::optional<scada_change> as_change(std::uint32_t tag) {
+        const std::optional<scada_value> value = try_read(tag);
+        if (!value.has_value()) {
+            return std::nullopt;
+        }
+        return scada_change{.handle = tag,
+                            .type = value->type,
+                            .quality = value->quality,
+                            .quality_flags = value->quality_flags,
+                            .value = value->value,
+                            .source_time_ns = value->source_time_ns,
+                            .update_mono_ns = value->update_mono_ns};
+    }
+
+    // Appends `change` to `seen`, about the first 64 changes only.
+    static void note_seen(std::string& seen, const scada_change& change) {
+        constexpr std::size_t MOST_NOTED_BYTES = 1536;  // about 64 changes
+        if (seen.size() < MOST_NOTED_BYTES) {
+            seen += std::to_string(change.handle) + ":q" +
+                    std::to_string(change.quality) + ":f" +
+                    std::to_string(change.quality_flags) + " ";
         }
     }
 
@@ -961,6 +1021,16 @@ protected:
     // wait that overran the deadline (a loaded machine) ends with a read
     // of the tag as it is then, not with none (#326). It passes only if
     // `holds` is true at that moment.
+    //
+    // A read that does not hold is followed by a look for missing regions
+    // (`looked_again`), then by the wait: a tag resolved before its owner
+    // made its regions reads BAD with OWNER_DOWN until a look finds them,
+    // and scada_sub_next looks only while its own ring is missing (#514).
+    // The wait comes right after the look, so that a ring the look mapped
+    // is followed at once (TD 8.3: the subscription starts at the ring's
+    // end, with a gap), never later, when it would pass over the changes
+    // written in between. A read that holds at once returns without a look
+    // and without taking a change, as before.
     bool eventually(std::uint32_t tag,
                     const std::function<bool(const scada_value&)>& holds,
                     milliseconds limit = WAIT_LIMIT) {
@@ -970,10 +1040,42 @@ protected:
             if (holds_now(tag, holds)) {
                 return true;
             }
+            looked_again();
             scada_change change{};
             (void)scada_sub_next(sub_, &change, 50);
         }
         return holds_now(tag, holds);
+    }
+
+    // Whether `holds` is true of a read of `tag` within WAIT_LIMIT, read
+    // every 20 ms after a look for missing regions, without polling the
+    // subscription: a ring that a look maps is not followed by it (#514).
+    // It polls instead of waiting on an event because the only event of
+    // a write, the change ring, would be consumed by the wait, and the
+    // test needs the ring left unfollowed until next_change_where.
+    bool holds_unfollowed(
+        std::uint32_t tag,
+        const std::function<bool(const scada_value&)>& holds) {
+        constexpr milliseconds POLL{20};
+        const auto end = SteadyClock::now() + WAIT_LIMIT;
+        while (SteadyClock::now() < end) {
+            looked_again();
+            if (holds_now(tag, holds)) {
+                return true;
+            }
+            std::this_thread::sleep_for(POLL);
+        }
+        return false;
+    }
+
+    // TD 11.4 step 5: an observer calls scada_tag_status about once a
+    // second and before it reports what it read; that is where it looks
+    // again, at most once a second each, for the regions it asked for that
+    // were missing. Its answer is not judged here: a test that cares about
+    // a generation change or a down scada-tagd checks it itself.
+    void looked_again() {
+        scada_status status{};
+        (void)scada_tag_status(ctx_, &status);
     }
 
     // True if a read of `tag` now holds `holds`; a busy read is false.
