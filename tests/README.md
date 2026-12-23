@@ -58,6 +58,22 @@ does this for the real-time safe functions of the tag library. It works in
 a native build without a sanitizer only; register such a test as that file
 is registered.
 
+A program that cannot carry the markers is traced by thread name:
+`scada::test::trace_named_threads` follows every thread the program starts and
+returns the system calls of those that take the name, one list per thread.
+The program `scada-trace-threads NAME PROGRAM [ARGUMENT...]`
+(`support/src/trace_threads_main.cpp`) does the same from the command line, so
+that a test can start it in the place of the process it drives: it passes
+SIGTERM on and prints the calls when the process has ended. Conformance test
+29 of the driver interface contract runs `scada-io` this way
+(`IoTracedProcess` in `integration/driver_scan_integration_test.cpp`).
+
+Every traced test needs the kernel's permission to trace a child process. A
+normal user has it, except where `kernel.yama.ptrace_scope` is 2 (tracing
+needs `CAP_SYS_PTRACE`) or 3 (no process can be traced, root's included, until
+a reboot). There these tests fail, rather than skip, and standard error gives
+the reason: `syscall_trace: the kernel refuses to let this process be traced`.
+
 ### Load
 
 The suite is expected to pass on 4 cores with a busy loop on every core,

@@ -19,7 +19,9 @@
 #include <gtest/gtest.h>
 
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGTERM is POSIX's, declared here
+#include <sys/syscall.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -29,7 +31,9 @@
 #include <functional>
 #include <initializer_list>
 #include <ios>
+#include <iostream>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -1258,6 +1262,156 @@ TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
     // (D-323): about 500 sleeps 2 ms apart, so at least 100 of them.
     ASSERT_TRUE(retimed_word.starts_with("retimed=")) << err;
     EXPECT_GE(std::stoull(retimed_word.substr(8)), 100U) << err;
+}
+#endif
+
+#ifdef SCADA_IO_TRACED
+// l. Conformance test 29's process row (DI 2.5, 13.3, 15; D-329): the scan
+// thread of scada-io on the simulator makes no system call in its cycle but
+// the sleep to the next one, over polls, a HAL read error and its recovery,
+// a live re-time and a generation change. scada-io runs under
+// scada-trace-threads, which records the calls of each thread named
+// `io.scan`: one per generation. The cycle is what lies between a thread's
+// first and last clock_nanosleep; what comes before and after is outside it
+// (13.3).
+//
+// The wake of consumers that DI 2.5 asks of each cycle (scada_tag_notify) is
+// missing in the product and tracked in #509, which blocks 107-e2: the change
+// that adds it adds its futex wake here, as a required call. Writes come with
+// local outputs (107-c2b).
+
+// How often each generation's input changes its level, seen at the tag.
+constexpr std::size_t LEVEL_CHANGES = 10;
+
+// The calls of each thread, of what scada-trace-threads printed: the
+// numbers alone.
+std::vector<std::vector<long>> traced_threads(const std::string& out) {
+    std::vector<std::vector<long>> threads;
+    std::istringstream lines(out);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (line == "thread") {
+            threads.emplace_back();
+            continue;
+        }
+        std::istringstream words(line);
+        long number = 0;
+        if (threads.empty() || !(words >> number)) {
+            ADD_FAILURE() << "not a line of the trace: " << line;
+            return {};
+        }
+        threads.back().push_back(number);
+    }
+    return threads;
+}
+
+// One generation's scan thread: between its first and its last sleep only
+// sleeps, and the two calls that stand for none: restart_syscall, the
+// kernel resuming a clock_nanosleep that a stop of the tracer interrupted,
+// and clock_gettime where the vDSO does not serve it (TD 13.1).
+void expect_only_the_calls_of_13_3(const std::vector<long>& calls) {
+    const auto first =
+        std::find(calls.begin(), calls.end(), SYS_clock_nanosleep);
+    const auto last =
+        std::find(calls.rbegin(), calls.rend(), SYS_clock_nanosleep).base();
+    ASSERT_NE(first, calls.end()) << "no cycle";
+    std::size_t sleeps = 0;
+    std::string outside;
+    for (const long call : std::span<const long>(first, last)) {
+        if (call == SYS_clock_nanosleep) {
+            ++sleeps;
+        } else if (call != SYS_restart_syscall && call != SYS_clock_gettime) {
+            outside += std::to_string(call) + " ";
+        }
+    }
+    EXPECT_TRUE(outside.empty())
+        << "calls outside 13.3, by number: " << outside;
+    // The floor rests on the levels the test sets, not on the time the run
+    // took: it sets each one only after it has read the one before, so
+    // LEVEL_CHANGES + 1 cycles read a different level each, with a sleep
+    // between any two. A slow machine makes the run longer, not the count
+    // smaller. (On time alone: a level reaches the test up to 100 ms late,
+    // #509, which is up to 10 cycles of 10 ms.)
+    EXPECT_GE(sleeps, LEVEL_CHANGES);
+    std::cout << "io.scan: cycles=" << sleeps << "\n";
+}
+
+class IoTracedProcess : public IoProcess {
+protected:
+    IoTracedProcess() { driver_command = "SCADA_IO_TRACED_COMMAND"; }
+
+    // A HAL read error: the input goes BAD, and reads `value` again once the
+    // calls answer.
+    ::testing::AssertionResult fails_and_recovers(std::int64_t value) {
+        if (!sim({"calls", "c1", "failed"}) ||
+            !reads_so("d1.button", [](const scada_value& read) {
+                return read.quality == SCADA_QUALITY_BAD &&
+                       (read.quality_flags & SCADA_FLAG_COMM_FAIL) != 0;
+            })) {
+            return ::testing::AssertionFailure()
+                   << "no COMM_FAIL: " << driver().err();
+        }
+        if (!sim({"calls", "c1", "ok"})) {
+            return ::testing::AssertionFailure() << "scada-io-sim failed";
+        }
+        return reads("d1.button", value);
+    }
+
+    // Line 3 set to `level` reaches its tag.
+    ::testing::AssertionResult follows(std::string_view level,
+                                       std::int64_t value) {
+        const ::testing::AssertionResult set = sim({"set", "c1", "3", level});
+        return set ? reads("d1.button", value) : set;
+    }
+
+    // The input, at 0, changes LEVEL_CHANGES times and is at 0 again.
+    ::testing::AssertionResult follows_level_changes() {
+        static_assert(LEVEL_CHANGES % 2 == 0);
+        for (std::size_t change = 0; change < LEVEL_CHANGES; ++change) {
+            const bool rises = change % 2 == 0;
+            const ::testing::AssertionResult followed =
+                follows(rises ? "1" : "0", rises ? 1 : 0);
+            if (!followed) {
+                return followed;
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Another tag set: a generation change, which ends the scan thread and
+    // starts another.
+    ::testing::AssertionResult changes_generation() {
+        prepare_tag_set({inputs_tags({"d1.extra"})});
+        add_active(3, ID_C, SIM_INPUTS);
+        restart_tagd();
+        if (!logs(driver(), R"(MESSAGE_ID="driver-generation-changed")")) {
+            return ::testing::AssertionFailure()
+                   << "no generation change: " << driver().err();
+        }
+        observe();
+        return ::testing::AssertionSuccess();
+    }
+};
+
+TEST_F(IoTracedProcess, TheScanThreadMakesOnlyTheCallsOf13_3) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(fails_and_recovers(1));
+    // A live re-time (D-323), on the same thread.
+    add_active(2, ID_B, SIM_INPUTS, "20ms");
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    ASSERT_TRUE(follows("0", 0));
+    ASSERT_TRUE(follows_level_changes());
+    ASSERT_TRUE(changes_generation());
+    ASSERT_TRUE(reads("d1.button", 0));
+    ASSERT_TRUE(follows_level_changes());
+    ASSERT_TRUE(stops());
+    const std::vector<std::vector<long>> threads =
+        traced_threads(driver().out());
+    ASSERT_EQ(threads.size(), 2U) << driver().err();
+    expect_only_the_calls_of_13_3(threads.front());
+    expect_only_the_calls_of_13_3(threads.back());
 }
 #endif
 

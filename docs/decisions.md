@@ -9079,7 +9079,7 @@ Reason: MCL_ONFAULT with a prefault locks what the scan needs before its first c
 Consequences:
 - Tests:
   - `ScanWorkerTest.TheScanStackIsPrefaultedBeforeTheFirstCycle` reads, from the scan thread's first cycle, how much of its stack is resident (`mincore`), and expects at least half.
-  - `StackPrefault.ThePrefaultedPagesFaultNoMore` (`scada-common-unit-test`): on a thread on freshly mapped stack pages, the first prefault of 1 MiB takes at least half its pages' minor faults, and the same prefault again takes none.
+  - `StackPrefault.ThePrefaultedPagesFaultNoMore` (`scada-common-unit-test`): on a thread on freshly mapped stack pages, the first prefault of 1 MiB takes at least half its pages' minor faults, and the same prefault again takes none. Its stack takes no transparent huge pages since #510 (D-330).
   - `Process.*` in `scada-io-unit-test`: the command line, a period option refused, and `--check` refused with its reason.
   - `IoProcess.*` in `scada-driver-scan-integration-test`: `scada-io` itself against `scada-tagd` on the simulator. Inputs reach their tags, the scan thread is named `io.scan`, and a stop ends with exit 0; the lock is logged once, and a refusal stops nothing; a HAL read error is BAD with COMM_FAIL until the calls answer again.
   - **Conformance test 3, the process row:** `IoCountedProcess.TheScanThreadAllocatesNothingIn10000Cycles`. It runs `scada-io-counted`, which is `run_process` with:
@@ -9091,7 +9091,7 @@ Consequences:
 - Mutants:
   - without the prefault, the stack test reads 12 KiB of 256 KiB resident and fails;
   - one `make_unique` per cycle in `ScanWorker::cycle_loop` makes test 3 read `allocations=10001` and fail.
-- Conformance test 29 at the process level is deferred to slice 107-c1b3, tracked by #107: it needs the shared tracer to follow threads (the lead's ruling: opt-in, with its own self-test). This PR has no process row of test 29.
+- Conformance test 29 at the process level is deferred to slice 107-c1b3, tracked by #107: it needs the shared tracer to follow threads (the lead's ruling: opt-in, with its own self-test). This PR has no process row of test 29. (Done in 107-c1b3, D-329.)
 - `Process.ARepeatedOptionIsRefusedWithItsReason`, and `ProcessDeathTest.MemoryThatRunsOutIsAFailedStart`: a `before_run` hook that throws `std::bad_alloc` ends `run_process` with EXIT_ERROR, in a child, since `run_process` locks its process's memory. Without the catch, the child is terminated and the test fails.
 - **The memory-lock charge, for 107-e2** (the systems review of PR 487):
   - a non-root `mlockall` charges every current mapping, so under a small `LimitMEMLOCK` it gets ENOMEM and `scada-io` runs in the fallback mode;
@@ -9575,6 +9575,49 @@ Consequences:
   - the running configuration keeps its old period: the reuse test fails, and the live test, whose way back is then not seen as a change;
   - no cap, and the longest period in place of the shortest: the corpus fails;
   - the key not tied to `io`, no range check, and a leading zero allowed: the loader's refusals fail.
+
+## D-329: Conformance test 29's process row: the tracer follows threads by name (#107, 107-c1b3)
+
+Date: 2026-12-23
+Phase / issue: 2, #107 (P2-10, slice 107-c1b3); completes what D-312 deferred; follows D-252 and D-265 (the first part of test 29). The gap it found is #509.
+Status: accepted (the lead's rulings: the opt-in tracer, 2026-12-21; no change of the product in this slice, 2026-12-23). Test code only; no contract change.
+
+Context: DI 15, test 29, asks for the system calls of `scada-io`'s scan thread. The tracer of `scada-test-support` follows the first thread of a program and records between markers that the program makes. `scada-io` scans on a thread of its own, a new one for each generation, and carries no markers.
+
+Decision:
+- **`trace_named_threads`**, beside `trace_marked_syscalls`, which does not change what it follows or records. It follows every thread the program starts (PTRACE_O_TRACECLONE) and records those that give themselves a name, each in its own list, from that call on. The scan thread names itself `io.scan` first of all (D-312). A name inherited or given by another thread does not count: nothing here needs it.
+- **`scada-trace-threads`**, a test executable, runs a program under it. The kernel lets only one thread trace, and that thread waits for the traced program; the test must meanwhile drive `scada-tagd` and the simulator. So the tracer is a process of its own, which the test starts in `scada-io`'s place. It passes SIGTERM on. It has no install rule.
+- **The cycle** is what lies between a scan thread's first and last `clock_nanosleep`. The NOT_INIT writes, the wait for the configuration and the end of the thread are outside it (DI 13.3).
+- **What may lie in it today:** `clock_nanosleep` alone. The simulator's exchange makes no system call (DI 14). As in the first part of test 29, `restart_syscall` (an interrupted sleep resumed) and `clock_gettime` (where the vDSO does not serve it) are not failures.
+
+**Found: the scan thread wakes no consumer.** DI 2.5 has it call `scada_tag_notify` once per cycle after its writes. No code in the cycle does, so a consumer of an `io.scan` tag sees a change only when its wait ends by itself, up to 100 ms late (TD 8.4). Nothing is lost. The call is not added here: `scada_tag_notify` also looks for regions once a second and checks the clock once a minute, which allocates, on a thread that must not (#116, point 3). It is tracked in #509, which blocks 107-e2. The change that lands the wake adds it to this test as a required call.
+
+**Where tracing is refused** (`kernel.yama.ptrace_scope` 2 without `CAP_SYS_PTRACE`, or 3), the traced tests fail and the tracer writes the reason to standard error. They do not skip: a conformance test that did not run must not look like one that has no complaint.
+
+Consequences:
+- Test 29 stays partial (`libs/scada-driver/conformance.md`): the wake (#509), writes on `scada-io` (107-c2b) and the hardware backends (#107) are missing.
+- Tests: `ThreadTrace.*` (`scada-test-support-thread-trace-test`), on a program whose threads make calls at the same time: only the named threads' calls, none before the name is taken or after it is given up; a name no thread takes; a program ended by a signal; one that does not start; and the marked trace, which follows no thread. `ThreadTraceDeathTest.ARefusedTraceSaysWhy`: a seccomp filter refuses ptrace, and the reason is said. `IoTracedProcess.TheScanThreadMakesOnlyTheCallsOf13_3`: a HAL read error and its recovery, a live re-time from 10 ms to 20 ms, and a generation change. Each scan thread must show at least 10 cycles, which the test forces with 10 level changes, each seen at the tag before the next. Native builds without a sanitizer only.
+- Mutants, each caught:
+  - in the product, a stray system call per cycle, and `scada_tag_notify` in the cycle: the process row fails;
+  - in the tracer, any thread that names itself recorded, a renamed thread still recorded, the threads not followed, and all named threads in one list: `ThreadTrace` fails.
+
+## D-330: The stack-prefault test maps its stack without huge pages; the scan stack's prefault holds with them (#510)
+
+Date: 2026-12-23
+Phase / issue: 2, #510; follows D-312
+Status: accepted (the lead's plan for #510, 2026-12-23).
+
+Context: `StackPrefault.ThePrefaultedPagesFaultNoMore` (D-312) failed every time on a kernel with 16 KiB anonymous transparent huge pages set to "always" (`/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled`). One first-touch fault then maps 4 pages, so the first prefault of 1 MiB took 67 faults, below the test's bound of at least half the 4 KiB pages (128). The second pass still took 0 faults, so the prefault worked.
+
+Decision:
+- **The test's stack takes no huge pages**: `madvise(MADV_NOHUGEPAGE)` on the stack it maps itself, before its thread starts, so one fault maps one page whatever the kernel's setting. The bound (128 of 256 pages) and the second pass's 0 are unchanged; a refused `madvise` fails the test. The kernel's setting is not changed.
+- **The product's prefault is unchanged.** `prefault_stack` writes every 4 KiB of the range it is given, so every page of that range is resident, and under `scada-io`'s MCL_ONFAULT lock locked, before the scan's first cycle, whatever the size of the folios behind it. Huge pages only make the faults fewer and larger. A folio can bring in pages beside the range, at most one folio's rounding at each end and never past the stack's own mapping; they are locked too, a little more memory and no fault in a cycle. What the scan needs, no stack fault in a cycle within the prefaulted range, holds with or without huge pages. `ScanWorkerTest.TheScanStackIsPrefaultedBeforeTheFirstCycle` counts resident pages (`mincore`), not faults, so huge pages only raise its count.
+
+Reason: the test's first-pass bound counts 4 KiB faults, which only a mapping without huge pages guarantees; the property it guards is the second pass's 0, which holds either way.
+
+Consequences:
+- Measured in a container whose kernel has the 16 KiB setting "always", the product's `prefault_stack` of 1 MiB on a fresh 2 MiB thread stack, three runs each (a throwaway program, not committed): with `MADV_HUGEPAGE` 0 faults on the first pass (one huge page was mapped at the thread's start, so the whole stack was resident before the prefault), with the default 67, with `MADV_NOHUGEPAGE` 262; the second pass took 0 faults in every case.
+- The test fails on main in that container (67 faults, 3 of 3 runs) and passes with this change (200 of 200 runs).
 
 ## D-332: Tests that count page faults on the tag database keep it on tmpfs (#512)
 
