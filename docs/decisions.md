@@ -9757,7 +9757,7 @@ Decision:
   - the largest, over the channel's units (3.4), of the unit's requests times its interval, the largest of its devices' intervals.
 
   This is how the scheduler paces (`allowed_from`): the unit's and the channel's intervals each bind, and they are not added. The warning is given when that figure exceeds the group's period.
-- **CW-608, per poll group of an enabled serial channel (`rtu`).** Each request of the group is encoded with the protocol, to learn its length and its longest answer (`expected_max`). The figure is the sum, over those requests, of one exchange each, and each exchange takes at least the channel's `min_request_interval`. An exchange is, at the channel's bit rate and character format (CS 4.11):
+- **CW-608, per poll group of an enabled serial channel (`rtu`).** Each request of the group is encoded with the protocol, to learn its length and its longest answer (`expected_max`). The figure is the sum, over those requests, of one exchange each. The pacing is not counted: a channel that only its pacing limits gives CW-606 alone, so each warning names one cause (the lead's review of PR 532). An exchange is, at the channel's bit rate and character format (CS 4.11):
   - the request's frame;
   - 3.5 characters of silence before the answer;
   - the answer's frame;
@@ -9774,11 +9774,11 @@ Reason: the scheduler's own rule gives an estimate a user can check by hand. Exa
 Consequences:
 - Tests:
   - `PacingNeed.*`: the channel's and a unit's thresholds, one unit of two devices, disabled devices and channels, the group's own requests, saturation, the issue's gateway.
-  - `LineNeed.*`: 40 and 41 exchanges of 25 ms at 10,000 bit/s 8N1, the silences and `turnaround`, the interval as a floor, streams, an unencodable request.
+  - `LineNeed.*`: 40 and 41 exchanges of 25 ms at 10,000 bit/s 8N1, the silences and `turnaround`, pacing alone giving CW-606 and not CW-608, frames alone giving CW-608 and not CW-606, streams, an unencodable request.
   - `PacingWarnings.*`.
   - `CheckOutput.CW606AndCW608AreReadAsWarnings`, `.TheTwinsAndNeighboursOfCW606AndCW608AreRefused`, `.CheckCodeAllowedNamesTwoWarnings` and `CheckModeLines.CW606AndCW608AreWrittenAsWarnings`, `.CW606AndCW608AsErrorsOrTheirNeighboursAreOutOfRange`: both codes accepted as warnings; `CF-606`, `CF-608`, `CW-605`, `CW-607` and `CW-609` refused.
   - `CheckMode.AGroupItsPacingCannotServeIsCw606AndExitZero`: `run_check`, exit 0, the line read back.
-  - `PacedGateway.*`: `scadactl config validate` with the real `scada-drv-modbus` at stage 7. CW-606 for the paced gateway only, and none at exactly the period.
+  - `PacedGateway.*`: `scadactl config validate` with the real `scada-drv-modbus` at stage 7. CW-606 for the paced gateway only, and none at exactly the period. `PacedGatewayCommit.ATreeWithCw606CommitsAndIsApplied`: that tree commits and is applied (X-13).
   - Four fuzz seeds of the check output: both codes accepted; `CW-607` and `CF-606` refused.
 - Mutants, each caught:
   - the two codes not allowed: the parser, line and check-mode tests fail;

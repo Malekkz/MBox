@@ -98,7 +98,6 @@ void add_line_times(const CompiledChannel& channel,
         channel.line.bit_rate == 0) {
         return;
     }
-    const std::int64_t spacing = channel.pacing.min_request_interval_ns;
     // The silences of one exchange (CS 4.11; DI 7.2): 3.5 characters
     // before the answer, and the gap the worker keeps before the next
     // request, `turnaround` and the fixed gap above 19,200 bit/s included.
@@ -133,8 +132,9 @@ void add_line_times(const CompiledChannel& channel,
                         frame_time_ns(channel.line, encoded.length),
                         frame_time_ns(channel.line, encoded.expected_max)),
                     silences);
-                needs[group].line_ns = saturating_add(
-                    needs[group].line_ns, std::max(exchange, spacing));
+                // The line alone: pacing is CW-606's (D-341).
+                needs[group].line_ns =
+                    saturating_add(needs[group].line_ns, exchange);
             }
         }
     }

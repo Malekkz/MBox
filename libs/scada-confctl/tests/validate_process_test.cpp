@@ -234,63 +234,63 @@ TEST_F(ValidateProcess, AnAcceptedTreeWritesNothing) {
     EXPECT_EQ(tree_at(staging()).size(), files.size());
 }
 
-// #521 (CS 0.29, D-341): stage 7 runs the real scada-drv-modbus check,
-// which gives CW-606 for a gateway its pacing cannot serve, and nothing for
-// one it can. The hosts are documentation addresses; a check connects to
-// nothing.
+// #521 (CS 0.29, D-341): at 100 ms a unit, 10 units fill the 1 s period
+// exactly and 20 need 2 s.
+constexpr int UNITS_AT_THE_PERIOD = 10;
+constexpr int UNITS_OVER_THE_PERIOD = 20;
+constexpr int UNPACED_UNITS = 5;
+
+// A Modbus TCP gateway `name` at `host` with `units` meters of one point in
+// group `fast` (1 s), paced at `pacing`. The hosts are documentation
+// addresses; a check connects to nothing.
+std::string paced_gateway(std::string_view name, std::string_view host,
+                          int units, std::string_view pacing) {
+    std::string text = "channel:\n  name: " + std::string(name) +
+                       "\n  type: tcp\n  host: " + std::string(host) +
+                       "\n  min_request_interval: " + std::string(pacing) +
+                       "\n  poll_groups:\n    fast: { period: 1s, "
+                       "priority: 1 }\ndevices:\n";
+    for (int unit = 1; unit <= units; ++unit) {
+        text += "  - { name: ps1." + std::string(name) + "_" +
+                std::to_string(unit) +
+                ", template: meter_t, unit_id: " + std::to_string(unit) +
+                " }\n";
+    }
+    return text;
+}
+
+// gw10 at `units` units paced at 100 ms, gw01 at 5 units unpaced.
+conf::Files paced_tree(int units) {
+    return {
+        {"system.yaml",
+         "unit: { id: site-0042, name: Test unit }\n"
+         "time: { timezone: Etc/UTC, sync: { mode: none } }\n"},
+        {"areas.yaml", "areas:\n  ps1: { description: Station }\n"},
+        {"templates/meter_t.yaml",
+         "template: meter_t\nprotocol: modbus\npoints:\n"
+         "  - { name: flow, address: { table: holding, register: 1, type: "
+         "uint16 }, poll_group: fast }\n"},
+        {"drivers/modbus/gw10.yaml",
+         paced_gateway("gw10", "192.0.2.10", units, "100ms")},
+        {"drivers/modbus/gw01.yaml",
+         paced_gateway("gw01", "192.0.2.11", UNPACED_UNITS, "0s")},
+    };
+}
+
+// Stage 7 runs the real scada-drv-modbus check, which gives CW-606 for a
+// gateway its pacing cannot serve, and nothing for one it can.
 class PacedGateway : public ValidateProcess {
 protected:
-    // At 100 ms a unit, 10 units fill the 1 s period exactly and 20 need 2 s.
-    static constexpr int UNITS_AT_THE_PERIOD = 10;
-    static constexpr int UNITS_OVER_THE_PERIOD = 20;
-    static constexpr int UNPACED_UNITS = 5;
-
     void SetUp() override {
         ValidateProcess::SetUp();
         fs::copy_file(from_environment("SCADA_DRV_MODBUS_EXECUTABLE"),
                       context().driver_dir / "scada-drv-modbus",
                       fs::copy_options::overwrite_existing);
     }
-
-    // A Modbus TCP gateway `name` at `host` with `units` meters of one
-    // point in group `fast` (1 s), paced at `pacing`.
-    static std::string gateway(std::string_view name, std::string_view host,
-                               int units, std::string_view pacing) {
-        std::string text = "channel:\n  name: " + std::string(name) +
-                           "\n  type: tcp\n  host: " + std::string(host) +
-                           "\n  min_request_interval: " + std::string(pacing) +
-                           "\n  poll_groups:\n    fast: { period: 1s, "
-                           "priority: 1 }\ndevices:\n";
-        for (int unit = 1; unit <= units; ++unit) {
-            text += "  - { name: ps1." + std::string(name) + "_" +
-                    std::to_string(unit) +
-                    ", template: meter_t, unit_id: " + std::to_string(unit) +
-                    " }\n";
-        }
-        return text;
-    }
-
-    // gw10 at `units` units paced at 100 ms, gw01 at 5 units unpaced.
-    static conf::Files tree(int units) {
-        return {
-            {"system.yaml",
-             "unit: { id: site-0042, name: Test unit }\n"
-             "time: { timezone: Etc/UTC, sync: { mode: none } }\n"},
-            {"areas.yaml", "areas:\n  ps1: { description: Station }\n"},
-            {"templates/meter_t.yaml",
-             "template: meter_t\nprotocol: modbus\npoints:\n"
-             "  - { name: flow, address: { table: holding, register: 1, type: "
-             "uint16 }, poll_group: fast }\n"},
-            {"drivers/modbus/gw10.yaml",
-             gateway("gw10", "192.0.2.10", units, "100ms")},
-            {"drivers/modbus/gw01.yaml",
-             gateway("gw01", "192.0.2.11", UNPACED_UNITS, "0s")},
-        };
-    }
 };
 
 TEST_F(PacedGateway, TheRealCheckWarnsCw606ForThePacedGatewayOnly) {
-    ASSERT_EQ(stage_and_validate(tree(UNITS_OVER_THE_PERIOD)), EXIT_OK)
+    ASSERT_EQ(stage_and_validate(paced_tree(UNITS_OVER_THE_PERIOD)), EXIT_OK)
         << out() << err();
     const std::string text = out();
     const std::size_t first = text.find("warning CW-606");
@@ -309,7 +309,7 @@ TEST_F(PacedGateway, TheRealCheckWarnsCw606ForThePacedGatewayOnly) {
 
 TEST_F(PacedGateway, AGatewayThatFillsItsPeriodExactlyIsNotWarned) {
     // 10 units x 100 ms is the 1 s period itself (D-341).
-    ASSERT_EQ(stage_and_validate(tree(UNITS_AT_THE_PERIOD)), EXIT_OK)
+    ASSERT_EQ(stage_and_validate(paced_tree(UNITS_AT_THE_PERIOD)), EXIT_OK)
         << out() << err();
     EXPECT_EQ(out().find("CW-606"), std::string::npos) << out();
     EXPECT_NE(out().find("\naccepted: config_id "), std::string::npos) << out();
@@ -479,6 +479,30 @@ private:
     std::ostringstream commit_out_;
     std::ostringstream commit_err_;
 };
+
+// A tree with CW-606 commits and is applied: the warning never blocks
+// (X-13; CS 0.29, D-341).
+class PacedGatewayCommit : public CommitProcess {
+protected:
+    void SetUp() override {
+        CommitProcess::SetUp();
+        fs::copy_file(from_environment("SCADA_DRV_MODBUS_EXECUTABLE"),
+                      context().driver_dir / "scada-drv-modbus",
+                      fs::copy_options::overwrite_existing);
+    }
+};
+
+TEST_F(PacedGatewayCommit, ATreeWithCw606CommitsAndIsApplied) {
+    report_applied_at_first_wait();
+    ASSERT_EQ(stage_and_commit(paced_tree(UNITS_OVER_THE_PERIOD), true,
+                               "ana: paced gateway", /*json=*/true),
+              EXIT_OK)
+        << said();
+    EXPECT_NE(said().find(R"({"command":"commit","outcome":"applied",)"
+                          R"("version":1,)"),
+              std::string::npos)
+        << said();
+}
 
 // In this build no service reports a new version while it runs: the commit
 // stands, active, and ends incomplete, exit 3 with the Q1 text (the lead's

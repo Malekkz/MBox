@@ -289,21 +289,38 @@ TEST(LineNeed, TheSilencesCountAndTurnaroundOnceAnExchange) {
     EXPECT_EQ(warnings_of(channel, serial_sizes()).size(), 1U);
 }
 
-TEST(LineNeed, TheChannelsIntervalIsTheLeastARequestTakesOnTheLine) {
-    // 40 ms of pacing is longer than a request's 25 ms on the line.
+TEST(LineNeed, PacingAloneIsCw606AndNotCw608) {
+    // 26 requests of 25 ms on the line are 650 ms; paced at 40 ms they
+    // need 1040 ms. The pacing is CW-606's, not the line's (D-341).
     CompiledChannel channel = channel_with(SECOND, 40 * MILLISECOND);
     on_serial(channel);
-    channel.devices.push_back(device_with("d1", 25));
-    EXPECT_EQ(group_needs(channel, serial_sizes()).at(0).line_ns, SECOND);
-    EXPECT_TRUE(warnings_of(channel, serial_sizes()).empty());
-
-    channel.devices.front() = device_with("d1", 26);
-    // Both figures exceed the period: both warnings, at one place.
+    channel.devices.push_back(device_with("d1", 26));
+    const GroupNeed need = group_needs(channel, serial_sizes()).at(0);
+    EXPECT_EQ(need.line_ns, 650 * MILLISECOND);
+    EXPECT_EQ(need.paced_ns, 1040 * MILLISECOND);
     const std::vector<conf::Diagnostic> warnings =
         warnings_of(channel, serial_sizes());
-    ASSERT_EQ(warnings.size(), 2U);
-    EXPECT_EQ(conf::code_text(warnings[0]), "CW-606");
-    EXPECT_EQ(conf::code_text(warnings[1]), "CW-608");
+    ASSERT_EQ(warnings.size(), 1U);
+    EXPECT_EQ(conf::code_text(warnings.front()), "CW-606");
+}
+
+TEST(LineNeed, TheFramesAloneOverThePeriodAreCw608AndNotCw606) {
+    // 200 bytes out and 200 back at 1 ms a character, with 7 ms of
+    // silences: 407 ms an exchange, 3 of them 1221 ms. No pacing.
+    const SizedProtocol long_frames{200, 200};
+    CompiledChannel channel = channel_with(SECOND);
+    on_serial(channel);
+    channel.devices.push_back(device_with("d1", 3));
+    const GroupNeed need = group_needs(channel, long_frames).at(0);
+    EXPECT_EQ(need.line_ns, 1221 * MILLISECOND);
+    EXPECT_EQ(need.paced_ns, 0);
+    const std::vector<conf::Diagnostic> warnings =
+        warnings_of(channel, long_frames);
+    ASSERT_EQ(warnings.size(), 1U);
+    EXPECT_EQ(conf::code_text(warnings.front()), "CW-608");
+    EXPECT_EQ(warnings.front().message,
+              "channel c1: poll group fast needs 1221ms on the line, its "
+              "period is 1s");
 }
 
 TEST(LineNeed, AStreamHasNoLineTime) {

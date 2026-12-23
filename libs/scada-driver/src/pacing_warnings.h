@@ -34,8 +34,8 @@ struct GroupNeed {
     std::int64_t paced_ns = 0;
     // On a serial line (`rtu`), 0 elsewhere (CS 4.11): each request's frame,
     // its longest answer's and the 3.5-character silences after each, at
-    // the channel's bit rate and character format, each request at least
-    // the channel's `min_request_interval`.
+    // the channel's bit rate and character format. The pacing is not
+    // counted here: that is `paced_ns`.
     std::int64_t line_ns = 0;
 };
 
