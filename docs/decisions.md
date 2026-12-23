@@ -9657,6 +9657,8 @@ Tests:
   - `IoCountedProcess.TheScanThreadAllocatesNothingIn10000Cycles` (conformance test 3's process row): the clock check kept due, still `allocations=0` and `minflt=0`, and at least 10,000 wakes (`scada_tag_notify_wake` wrapped by the linker in `scada-io-counted`); it prints the lateness.
   - `IoTimedProcess.AConsumerIsWokenWithinOneScanPeriodOfAWrite` (dev and release builds only, the lead's Q3): median gap at most one period (20 ms), the check that tells the wake from the old 100 ms slice, and every gap at most 80 ms (the review of PR 530; 50 ms before). The 80 ms is slack for CI, not a target: the consumer runs under the normal scheduler and can itself be preempted on a loaded runner, so a single gap may be long while the median stays at microseconds; 80 ms is still under the 100 ms slice the old behaviour sits at. The test prints the median and the max.
 
+Amended by #531 (D-347, 2026-12-23): the pipeline now records the counted test's lateness, the consumer wake gap and the traced cycles and wakes in the log of every integration share, x86-64 and ARM64, dev and release; the paragraph above that says no ARM64 figures are recorded holds for runs before D-347.
+
 ## D-332: Tests that count page faults on the tag database keep it on tmpfs (#512)
 
 Date: 2026-12-23
@@ -9820,3 +9822,24 @@ Tests:
 - Mutants, each failing a test: a disabled device's lines requested; a state that does not release its lines; the bus check skipped for an unknown bus; the debounce attribute left out; `active_low` left out; samples of a read in which a later call failed; a record at every retry.
 - The dependency check's cases: the list accepted and shown in the report, and the four refusals. `scada-check-test`: an unlisted include reported, including in a header and in `#if 0`; the tree's list decides; an unreadable list stops the check.
 - PR 2 of 107-g: the CI runners looked at, read-only, for `gpio-sim` and configfs, and an integration test against `gpio-sim` that is labelled `board` and exits 77 where it is not there. Loading a module or mounting configfs on a runner goes to the committee first.
+
+## D-347: The integration shares print the scan figures from CTest's LastTest.log (#531)
+
+Date: 2026-12-23
+Phase / issue: 2, #531 (from D-331, #509); amends D-331.
+Status: accepted (the lead's approval of the plan, 2026-12-23). No contract change.
+
+Context: `scada-io-counted` measures the scan's sleep lateness (p50, p99, max), the timed test the wake gap of an io-tag consumer (median, max), and conformance test 29's process row the traced scan's cycles and wakes (D-331). Each test prints its figures to its own output, which CTest shows only for a failed test (`--output-on-failure`), and the pipeline uploaded no test log, so a green run recorded none of them, on either architecture.
+
+Decision:
+- **A line in the job log, not an artifact.** `.github/actions/test-share` gains a last step, `Scan figures`, run with `if: always()` on the `integration` share of every preset that uses the action (dev and release on x86-64 and ARM64, and the sanitizer presets, which build no counted test). It reads `build/<preset>/Testing/Temporary/LastTest.log`, where CTest keeps every test's output, a passing test's too, and prints each figure line prefixed with the machine and the preset, for example `aarch64 release: scan sleep lateness, p50/p99/max in us: …`.
+- **Nothing else of the log.** Each pattern (`grep -xE`) matches one whole line of fixed words and digits: `scan sleep lateness, p50/p99/max in us: N/N/N`, `consumer wake gap, median/max in us: N/N`, `io.scan: cycles=N wakes=N`. No other line of the log can match (the lead's condition).
+- **Measured only.** The step never fails the job: a figure the share did not produce (a sanitizer preset, a run that stopped earlier) prints as `not recorded`. No limit is added (D-331, the lead's Q4).
+
+Reason: the job log is kept with the run, is read where the result is read, and costs one `grep` over a local file (under a second of a 40 min share); an artifact needs an upload, a name and a retention period, and is one more place to look.
+
+Consequences:
+- Every run records the figures of both architectures, dev and release. Target-hardware ARM64 figures remain 107-e2's measurement.
+- A test that renames or reformats its figure line makes the step print `not recorded`, which the reader sees; the step does not fail.
+
+Tests: the step's script, run locally against the dev build's `LastTest.log` after `scada-driver-scan-integration-test`, printed the four figure lines and exit 0; against a preset with no log it printed `not recorded` for each figure and exit 0. The pipeline run of this change shows the lines for x86-64 and ARM64, dev and release.
