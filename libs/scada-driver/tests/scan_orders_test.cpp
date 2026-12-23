@@ -171,7 +171,8 @@ protected:
         made.point = point;
         made.output = output_of(point);
         made.list = list;
-        made.epoch = detail::SCAN_DEVICE_EPOCH;
+        // The epoch check 8 read: the one the scan published last.
+        made.epoch = link().device(0).epoch();
         made.request.source = SCADA_SOURCE_OPERATOR;
         made.request.expiry_mono_ns = clock_.monotonic_ns() + 10'000'000'000;
         made.value.written = bool_value(list == OrderList::ON);
@@ -249,9 +250,9 @@ TEST_F(ScanOrdersTest, AnOkWriteSetsTheLineAndAnswersOk) {
     EXPECT_EQ(tags().point(0, LAMP).writes, 1);
     EXPECT_EQ(tags().point(0, LAMP).quality, tag::Quality::UNCERTAIN);
     EXPECT_TRUE(tags().has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
-    // Each device of the open channel runs, with the scan's epoch.
+    // Each device of the open channel runs, with an epoch of its own.
     EXPECT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
-    EXPECT_EQ(link().device(0).epoch(), detail::SCAN_DEVICE_EPOCH);
+    EXPECT_GT(link().device(0).epoch(), 0U);
 }
 
 // 13.5: REFUSED, UNKNOWN and NOT_WRITTEN; all but NOT_WRITTEN use up the
@@ -435,7 +436,7 @@ TEST_F(ScanOrdersTest, TheChecksBeforeTheWriteRefuseWithNothingSent) {
     EXPECT_FALSE(late.sent);
 
     Order moved = order(LAMP, OrderList::ON);
-    moved.epoch = detail::SCAN_DEVICE_EPOCH + 1;
+    moved.epoch = link().device(0).epoch() + 1;
     admit(moved);
     const detail::Outcome restarted = one_outcome();
     EXPECT_EQ(restarted.reason,
@@ -461,6 +462,70 @@ TEST_F(ScanOrdersTest, TheChecksBeforeTheWriteRefuseWithNothingSent) {
               static_cast<std::uint16_t>(Reason::NOT_SUPPORTED));
 
     EXPECT_EQ(lines().write_calls, 0U);
+}
+
+// DI 3.5's local row (0.36; D-344): a failed read_inputs makes the devices
+// DEMOTED; an order checked under that state is refused DEVICE_UNAVAILABLE
+// with nothing sent, as check 8 refuses it.
+TEST_F(ScanOrdersTest, AnOrderToADemotedDeviceIsRefusedWithNothingSent) {
+    lines().failing_reads = 1;
+    engine().scan();
+    ASSERT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
+    Order lamp_on = order(LAMP, OrderList::ON);
+    admit(lamp_on);
+    const detail::Outcome refused = one_outcome();
+    EXPECT_EQ(refused.status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(refused.reason,
+              static_cast<std::uint16_t>(Reason::DEVICE_UNAVAILABLE));
+    EXPECT_FALSE(refused.sent);
+    EXPECT_EQ(lines().write_calls, 0U);
+}
+
+// One failed read, then the OK reads that make the device RUNNING again
+// (D-344).
+void demote_and_return(ScanEngine& engine, TestLines& lines) {
+    lines.failing_reads = 1;
+    engine.scan();
+    for (std::uint32_t cycle = 0; cycle < detail::RECOVERY_CYCLES; ++cycle) {
+        engine.scan();
+    }
+}
+
+// The epoch moves at every change (D-344): an order checked while the
+// device ran is refused after a DEMOTED → RUNNING cycle, though the device
+// runs again.
+TEST_F(ScanOrdersTest, AnOrderCheckedBeforeADemotionIsRefusedAfterTheReturn) {
+    Order before = order(LAMP, OrderList::ON);
+    demote_and_return(engine(), lines());
+    ASSERT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
+    ASSERT_NE(link().device(0).epoch(), before.epoch);
+    admit(before);
+    const detail::Outcome stale = one_outcome();
+    EXPECT_EQ(stale.reason,
+              static_cast<std::uint16_t>(Reason::DEVICE_UNAVAILABLE));
+    EXPECT_FALSE(stale.sent);
+    EXPECT_EQ(lines().write_calls, 0U);
+}
+
+// An order checked after the return carries the new epoch and is written.
+TEST_F(ScanOrdersTest, AnOrderCheckedAfterTheReturnIsWritten) {
+    demote_and_return(engine(), lines());
+    Order after = order(LAMP, OrderList::ON);
+    admit(after);
+    EXPECT_EQ(one_outcome().status, SCADA_RESULT_OK);
+    EXPECT_EQ(lines().write_calls, 1U);
+}
+
+// An order written in the cycle whose read then fails keeps its own write
+// result (13.5; D-344): write_outputs comes before read_inputs.
+TEST_F(ScanOrdersTest, AnOrderWrittenBeforeAFailedReadKeepsItsResult) {
+    Order lamp_on = order(LAMP, OrderList::ON);
+    admit(lamp_on);
+    lines().failing_reads = 1;
+    const detail::Outcome written = one_outcome();
+    EXPECT_EQ(written.status, SCADA_RESULT_OK);
+    EXPECT_TRUE(written.sent);
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
 }
 
 // R-21: check 6 again right before the write.

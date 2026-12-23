@@ -18,6 +18,7 @@
 #include "scada/common/status.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
@@ -160,7 +161,8 @@ protected:
         made.point = point;
         made.output = output;
         made.list = list;
-        made.epoch = detail::SCAN_DEVICE_EPOCH;
+        // The epoch check 8 read: the one the scan published last.
+        made.epoch = link_.device(0).epoch();
         made.request.source = source;
         made.request.expiry_mono_ns = clock_.monotonic_ns() + 10 * SECOND_NS;
         made.value.written = bool_value(list == OrderList::ON);
@@ -707,6 +709,125 @@ TEST_F(ScanTwoOutputsTest, AFailedWriteOutputsThenAGoodReadSendsAtOnce) {
     engine().scan();  // well before the retry
     EXPECT_EQ(engine().counts(0).safe_writes, 2U);
     EXPECT_EQ(safe_writes(), 1U);  // and OK this time
+}
+
+// The asymmetry of DI 0.36 (13.5; D-344, the committee's ruling of
+// 2026-12-23 on #518), with the lamp's control lost while the device's
+// reads fail.
+class ScanDemotedTest : public ScanTwoOutputsTest {
+protected:
+    // `failing` reads fail from the next scan on: the first makes the
+    // device DEMOTED and unusable, then control is lost and the others
+    // fail too. Every failing scan is run.
+    void fail_then_lose_control(std::uint32_t failing) {
+        seen_up();
+        lines_.failing_reads = failing;
+        step();  // the read fails: DEMOTED, not usable
+        host_.set(true, ControlRead::DOWN);
+        for (std::uint32_t cycle = 1; cycle < failing; ++cycle) {
+            step();
+        }
+    }
+
+    // One scan, `by_ns` later.
+    void step(std::int64_t by_ns = 1) {
+        clock_.advance(by_ns);
+        engine().scan();
+    }
+
+    // The device DEMOTED, `sent` safe writes, `refusals_left` refusals of
+    // the test HAL not yet used, and the lamp's `<output>.failsafe` `shown`.
+    ::testing::AssertionResult demoted_with(std::uint64_t sent,
+                                            std::uint32_t refusals_left,
+                                            std::int64_t shown) {
+        const bool right = link_.device(0).state() == DeviceStatus::DEMOTED &&
+                           engine().counts(0).safe_writes == sent &&
+                           lines_.refusing_writes == refusals_left &&
+                           failsafe() == shown;
+        if (right) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure()
+               << "state " << static_cast<int>(link_.device(0).state())
+               << ", safe writes " << engine().counts(0).safe_writes
+               << ", refusals left " << lines_.refusing_writes << ", failsafe "
+               << failsafe();
+    }
+
+    // The one outcome posted: `order` refused DEVICE_UNAVAILABLE, nothing
+    // sent and its line not written.
+    ::testing::AssertionResult refused_unavailable(const Order& order) {
+        const std::vector<detail::Outcome> taken = outcomes();
+        const bool right =
+            taken.size() == 1 && taken[0].ticket == order.ticket &&
+            taken[0].reason ==
+                static_cast<std::uint16_t>(Reason::DEVICE_UNAVAILABLE) &&
+            !taken[0].sent && lines_.lines[HORN_LINE].writes == 0;
+        if (right) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure() << taken.size() << " outcomes";
+    }
+
+    // Every journal record taken.
+    [[nodiscard]] std::vector<FailSafeRecord> journal() {
+        std::vector<FailSafeRecord> records;
+        FailSafeRecord record{};
+        while (engine().take_fail_safe_record(record)) {
+            records.push_back(record);
+        }
+        return records;
+    }
+};
+
+// While the reads fail, a due fail-safe write waits, PENDING, with no write
+// and no refusal counted. The first OK read is the device's return
+// (D-253); its cycle's fail-safe step came before that read, so the write
+// goes out in the next cycle, the first that begins usable, although the
+// device is still DEMOTED, while an operator order in that same cycle is
+// refused DEVICE_UNAVAILABLE.
+TEST_F(ScanDemotedTest, TheSafeWriteGoesInTheCycleAfterTheFirstOkRead) {
+    lines_.refusing_writes = 2;
+    fail_then_lose_control(3);
+    EXPECT_TRUE(demoted_with(0, 2, 2));  // nothing sent or refused; PENDING
+    step();  // the first OK read: the device's return
+    EXPECT_TRUE(demoted_with(0, 2, 2));
+    Order horn_on = order_of(HORN, 1, OrderList::ON, SCADA_SOURCE_OPERATOR);
+    ASSERT_TRUE(link_.admit(horn_on));
+    step();                              // the first cycle that begins usable
+    EXPECT_TRUE(demoted_with(1, 1, 2));  // sent, and refused
+    EXPECT_TRUE(refused_unavailable(horn_on));
+}
+
+// The refusals of those writes count toward failsafe_max_refusals (3) as
+// any other's: two leave the row PENDING, not FAILED, repeated with the
+// back-off, and the next OK write applies it.
+TEST_F(ScanDemotedTest, ItsRefusalsCountAndAnOkWriteAppliesIt) {
+    lines_.refusing_writes = 2;
+    fail_then_lose_control(3);
+    step();          // the first OK read
+    step();          // sent, refused: 1 of 3
+    step(RETRY_NS);  // refused again: 2 of 3
+    EXPECT_TRUE(demoted_with(2, 0, 2));
+    step(2 * RETRY_NS);
+    EXPECT_EQ(failsafe(), 1);  // APPLIED
+    EXPECT_EQ(safe_writes(), 1U);
+    EXPECT_EQ(engine().fail_safe_failures(), 0U);
+}
+
+// The same write's journal: PENDING, the first write, and APPLIED only
+// after the OK write, all while the device is DEMOTED.
+TEST_F(ScanDemotedTest, TheSafeWriteOfADemotedDeviceIsJournalled) {
+    fail_then_lose_control(2);
+    step();  // the first OK read
+    step();  // sent, OK
+    ASSERT_EQ(link_.device(0).state(), DeviceStatus::DEMOTED);
+    const std::vector<FailSafeRecord> records = journal();
+    ASSERT_EQ(records.size(), 3U);  // NONE→PENDING, first write, →APPLIED
+    EXPECT_EQ(records[0].to, FailSafeState::PENDING);
+    EXPECT_EQ(records[1].event, detail::FailSafeEvent::FIRST_WRITE);
+    EXPECT_EQ(records[2].to, FailSafeState::APPLIED);
+    EXPECT_EQ(safe_writes(), 1U);
 }
 
 // --- The journal to the log (8.13.5; D-274) --------------------------------
