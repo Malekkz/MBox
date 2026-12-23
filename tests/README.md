@@ -47,7 +47,9 @@ its directory on tmpfs, as production does: set `on_tmpfs` in the fixture
 (`DriverProcess`, `TagProcesses`), which makes it with
 `TempDirectory::create_in(*tmpfs_shared_memory(), ...)` and fails where
 `/dev/shm` is not a tmpfs. On a disk file system, writeback write-protects a
-written page again, and the next write faults (decision D-332).
+written page again, and the next write faults (decision D-332). These tests,
+`IoCountedProcess` and `RealTimeSafety`, need a `/dev/shm` of normal size: a
+container's default of 64 MiB can fail them with ENOSPC.
 
 To show that code makes no system call, the program under test calls
 `scada::test::mark_trace_begin()` and `mark_trace_end()` around it, and the
