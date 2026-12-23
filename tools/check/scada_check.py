@@ -219,8 +219,12 @@ def shared_memory_includes(source_dir, files):
 # rule, so that a header is checked too; it runs with the banned checks. No
 # NOLINT lifts it.
 SYSTEM_INTERFACE_CHECK = "scada-system-interface"
+# The kernel's interface headers: <linux/...>, <asm/...> and
+# <asm-generic/...>, also when written with quotes, which find the same
+# header once the project's own directories do not have it.
 SYSTEM_INTERFACE_INCLUDE = re.compile(
-    r'^\s*#\s*include\s*<(linux/[^>]+)>')
+    r'^\s*#\s*include\s*(?:<((?:linux|asm|asm-generic)/[^>]+)>'
+    r'|"((?:linux|asm|asm-generic)/[^"]+)")')
 SYSTEM_INTERFACE_LIST = "third-party/system-interfaces.json"
 
 
@@ -253,9 +257,10 @@ def system_interface_includes(source_dir, files):
                 continue
             if listed is None:
                 listed = listed_system_interfaces(source_dir)
-            if match.group(1) not in listed:
+            header = match.group(1) or match.group(2)
+            if header not in listed:
                 reports.append(
-                    f"{path}:{number}:1: error: <{match.group(1)}> is a "
+                    f"{path}:{number}:1: error: <{header}> is a "
                     f"kernel interface header not listed in "
                     f"{SYSTEM_INTERFACE_LIST} (D-345) "
                     f"[{SYSTEM_INTERFACE_CHECK}]")

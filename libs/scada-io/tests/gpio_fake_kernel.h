@@ -15,6 +15,8 @@
 #include <linux/gpio.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -141,7 +143,8 @@ public:
             return request_error;
         }
         if (request.num_lines == 0 || request.num_lines > GPIO_V2_LINES_MAX ||
-            request.config.num_attrs > GPIO_V2_LINE_NUM_ATTRS_MAX) {
+            request.config.num_attrs > GPIO_V2_LINE_NUM_ATTRS_MAX ||
+            !zero_filled(request)) {
             return EINVAL;
         }
         for (std::uint32_t each = 0; each < request.num_lines; ++each) {
@@ -281,6 +284,40 @@ public:
     mutable std::map<int, Live> live;
 
 private:
+    // The kernel refuses a request whose reserved fields are not zero
+    // (`padding` of the request, of its config and of each attribute the
+    // config uses). The bytes of a debounce attribute's union past its
+    // 32-bit period must be zero too: stricter than the kernel, which reads
+    // only the period, so that a request built from memory that was not
+    // cleared fails here.
+    [[nodiscard]] static bool zero_filled(
+        const gpio_v2_line_request& request) noexcept {
+        const auto zero = [](const auto& words) {
+            return std::all_of(std::begin(words), std::end(words),
+                               [](std::uint32_t word) { return word == 0; });
+        };
+        if (!zero(request.padding) || !zero(request.config.padding)) {
+            return false;
+        }
+        const auto used =
+            gpio::attributes(request.config).first(request.config.num_attrs);
+        return std::all_of(used.begin(), used.end(), [](const auto& slot) {
+            if (slot.attr.padding != 0) {
+                return false;
+            }
+            if (slot.attr.id != GPIO_V2_LINE_ATTR_ID_DEBOUNCE) {
+                return true;
+            }
+            // id, padding, then the union; the period is its first member.
+            constexpr std::size_t UPPER = 12;
+            const auto bytes =
+                std::bit_cast<std::array<unsigned char, sizeof slot.attr>>(
+                    slot.attr);
+            return std::all_of(bytes.begin() + UPPER, bytes.end(),
+                               [](unsigned char byte) { return byte == 0; });
+        });
+    }
+
     static constexpr int CHIP_BASE = 100;
     static constexpr int REQUEST_BASE = 1000;
 

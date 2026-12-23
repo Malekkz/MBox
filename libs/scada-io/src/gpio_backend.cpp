@@ -164,6 +164,8 @@ std::string errno_text(int number) {
             return "ENOMEM";
         case ENOTTY:
             return "ENOTTY";
+        case ENXIO:
+            return "ENXIO";
         case EPERM:
             return "EPERM";
         default:
@@ -496,8 +498,30 @@ std::string points_of(const Building& building,
     return text;
 }
 
+// Whether `request` asks for a debounce period.
+bool debounces(const gpio_v2_line_request& request) {
+    const auto used =
+        gpio::attributes(request.config).first(request.config.num_attrs);
+    return std::any_of(used.begin(), used.end(), [](const auto& slot) {
+        return slot.attr.id == GPIO_V2_LINE_ATTR_ID_DEBOUNCE;
+    });
+}
+
+// The reason for a refused debounce, `why` naming the errno and its cause.
+// It stays under a field's 96 bytes.
+std::string no_debounce(std::string_view why) {
+    return "debounce refused: " + std::string(why) +
+           "; no decode debounce yet (#524)";
+}
+
 // The outcome of a refused line request (D-345); `points` names its points.
-GpioOpened refused(int error, std::string points) {
+// ENXIO with a debounce is a controller whose lines give the kernel no
+// interrupt, which its own debounce needs.
+GpioOpened refused(int error, bool debounced, std::string points) {
+    if (error == ENXIO && debounced) {
+        return failed(no_debounce("ENXIO (no interrupt for it)"),
+                      std::move(points));
+    }
     switch (error) {
         case ENOENT:
         case ENODEV:
@@ -516,9 +540,10 @@ GpioOpened refused(int error, std::string points) {
                     " (the device's group or permissions)",
                 std::move(points));
         case EINVAL:
+            // Not a bias: the kernel ignores a pull-up or pull-down the
+            // controller cannot set, and grants the request (D-345).
             return failed(
-                "the kernel refused a bias or debounce; no "
-                "debounce in the decode yet (#524)",
+                no_debounce("EINVAL (an unsupported bias is ignored)"),
                 std::move(points));
         case ENOTTY:
             return failed(std::string(NO_VERSION_2), std::move(points));
@@ -593,7 +618,8 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
         if (const int error =
                 kernel.request_lines(chip.get(), building.request);
             error != 0) {
-            return refused(error, points_of(building, wanted));
+            return refused(error, debounces(building.request),
+                           points_of(building, wanted));
         }
         building.lines.descriptor = building.request.fd;
         try {

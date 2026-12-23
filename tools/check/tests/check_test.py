@@ -211,18 +211,21 @@ class SharedMemoryIncludeCheck(unittest.TestCase):
 
 
 class SystemInterfaceIncludeCheck(unittest.TestCase):
-    """The kernel's interface headers (D-345): an include of <linux/...> only
-    for a header third-party/system-interfaces.json lists."""
+    """The kernel's interface headers (D-345): an include of <linux/...>,
+    <asm/...> or <asm-generic/...>, with angle brackets or quotes, only for a
+    header third-party/system-interfaces.json lists."""
 
     def test_an_unlisted_header_is_rejected(self):
         name = "system_interface_include.cpp"
         result = check_fixture(name, "banned")
         self.assertEqual(result.returncode, EXIT_FINDINGS, result.stderr)
         expected = expected_lines(name, "scada-system-interface")
-        self.assertEqual(len(expected), 2)
+        self.assertEqual(len(expected), 6)
         self.assertEqual(
             reported_lines(result, name, "scada-system-interface"), expected)
         self.assertIn("<linux/kvm.h> is a kernel interface header not listed",
+                      result.stdout)
+        self.assertIn("<asm-generic/ioctl.h> is a kernel interface header",
                       result.stdout)
 
     def test_the_list_of_the_tree_decides(self):

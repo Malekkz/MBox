@@ -320,7 +320,9 @@ void IoHal::refuse(const CompiledChannel& channel,
                    std::string_view why) const noexcept {
     if (logger_ != nullptr) {
         logger_->log(LogLevel::ERROR, "simulator state: channel not opened",
-                     {{"CHANNEL", channel.name}, {"REASON", why}});
+                     {{"MESSAGE_ID", "io-sim-channel-not-opened"},
+                      {"CHANNEL", channel.name},
+                      {"REASON", why}});
     }
 }
 
@@ -410,12 +412,14 @@ HalStatus IoHal::open_gpio(
             last != now) {
             last = std::move(now);
             if (logger_ != nullptr && opened.points.empty()) {
-                logger_->log(
-                    LogLevel::WARNING, "gpio channel not opened",
-                    {{"CHANNEL", channel.name}, {"REASON", opened.reason}});
+                logger_->log(LogLevel::WARNING, "gpio channel not opened",
+                             {{"MESSAGE_ID", "io-gpio-channel-not-opened"},
+                              {"CHANNEL", channel.name},
+                              {"REASON", opened.reason}});
             } else if (logger_ != nullptr) {
                 logger_->log(LogLevel::WARNING, "gpio channel not opened",
-                             {{"CHANNEL", channel.name},
+                             {{"MESSAGE_ID", "io-gpio-channel-not-opened"},
+                              {"CHANNEL", channel.name},
                               {"REASON", opened.reason},
                               {"POINTS", opened.points}});
             }

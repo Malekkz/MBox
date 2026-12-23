@@ -8,8 +8,11 @@
 #include <linux/kvm.h>  // expect: scada-system-interface
 // clang-format off
 #   include   <linux/netfilter/x_tables.h>  // expect: scada-system-interface
+#include "linux/kvm.h"  // expect: scada-system-interface
+#include <asm/byteorder.h>  // expect: scada-system-interface
+#include <asm-generic/ioctl.h>  // expect: scada-system-interface
+#include "asm/unistd.h"  // expect: scada-system-interface
 // clang-format on
-#include "linux/not_a_system_header.h"
 #endif
 
 namespace fixture {

@@ -62,15 +62,22 @@ What it does (slices 107-b1, 107-b2 and 107-g):
     with `active_low`, `bias` and `debounce` in the request. `bias: none`
     leaves the line's bias as it is. Every line a failed open requested is
     released.
+  - **A bias the controller cannot set is ignored, not refused**: the
+    kernel grants the request and the line floats. On such a controller a
+    site that relies on `bias` needs an external pull-up or pull-down
+    resistor.
   - FAILED, never half open: a kernel without GPIO, its character device or
     version 2; two chips with the label; a chip that could not be read when
     none matched; a label or line name longer than the kernel's 31 bytes;
     two lines of one name; two points on one line; a line in use (EBUSY);
-    no permission; a bias or debounce the kernel refuses; a chip that needs
+    no permission; a debounce the kernel refuses (EINVAL, or ENXIO where
+    the line gives the kernel no interrupt); a chip that needs
     a helper thread (`scan: helper`, or `scan: auto` on a chip not on the
     platform bus), which this build has not. ABSENT: no chip of the label,
     no line of the name or offset. One WARNING record, "gpio channel not
-    opened", with CHANNEL, REASON and POINTS, each time the reason changes.
+    opened" (MESSAGE_ID `io-gpio-channel-not-opened`), with CHANNEL, REASON
+    and POINTS, each time the reason changes. The simulator backend's
+    refusal is `io-sim-channel-not-opened`.
   - **Debounce only in the kernel.** A `debounce` the kernel refuses fails
     the open: debounce in the decode, which DI 13.1 asks for where the
     controller cannot, is not built yet (#524). This build is not fully

@@ -423,6 +423,7 @@ class GpioOpenFails : public ::testing::TestWithParam<OpenCase> {};
         each.record_points.empty() ? "" : "POINTS=" + each.record_points;
     const bool right =
         count_in(records, "gpio channel not opened") == 1 &&
+        count_in(records, "MESSAGE_ID=io-gpio-channel-not-opened") == 1 &&
         count_in(records, each.reason) == 1 &&
         count_in(records, "CHANNEL=c1") == 1 &&
         count_in(records, "POINTS=") == (points.empty() ? 0U : 1U) &&
@@ -540,8 +541,30 @@ INSTANTIATE_TEST_SUITE_P(
                      kernel.requests_refused = 2;
                  },
                  HalStatus::FAILED,
-                 "the kernel refused a bias or debounce; no debounce in the "
-                 "decode yet (#524)",
+                 "debounce refused: EINVAL (an unsupported bias is "
+                 "ignored); no decode debounce yet (#524)",
+                 "a"},
+        // A controller whose lines give the kernel no interrupt cannot have
+        // the kernel's own debounce.
+        OpenCase{"ADebounceWithoutAnInterrupt",
+                 input("a", "1", ", debounce: 10ms"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.request_error = ENXIO;
+                     kernel.requests_refused = 2;
+                 },
+                 HalStatus::FAILED,
+                 "debounce refused: ENXIO (no interrupt for it); no decode "
+                 "debounce yet (#524)",
+                 "a"},
+        // ENXIO without a debounce is not about debounce.
+        OpenCase{"AnotherErrorWithoutADebounce", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.request_error = ENXIO;
+                     kernel.requests_refused = 2;
+                 },
+                 HalStatus::FAILED, "the lines could not be requested: ENXIO",
                  "a"},
         OpenCase{"AChipNotMemoryMapped", input("a", "1"), "",
                  [](FakeKernel& kernel) {
