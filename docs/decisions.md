@@ -8026,6 +8026,43 @@ CI times of the first run (PR 372), per job: x86-64 share 1 13.5 min, share 2 17
 
 Consequences: a leak of the deployed drivers on a generation change is gated on the converting and the worst tree, not only on the strings tree of the one-arena gate. A leak smaller than these gates see (below the trim jitter on scada-drv-test's heap where VmPeak is not held, or a slow growth of mapped blocks under VmHWM's 1 MiB on the worst tree) is left to the 7-day soak of phase 10 ("no leaks", reference 18.2), as for D-268. Perf time per x86-64 job, from main's last runs and these figures: share 1 about 7.5 min plus about 2.5 min of build (the memory test and both drivers) and 6.5 min of the worst-tree runs, about 16.5 min; share 2 about 13 to 16 min plus 2 min, about 15 to 18 min. If a share passes 22 min on ARM64, it is split further, not shortened (the lead).
 
+Amended by #485 (2026-12-23, the committee's unanimous ruling on #485, delegated by the owner): the deployed settle gates hold the retained memory, not VmPeak.
+
+- **Why:** a change's VmPeak is its compile's peak plus the brk heap's height at that instant, and the height moves with the free top, the trim slack and the holes, which depend on where blocks happen to land. Three failures on record moved VmPeak late with no byte more in use: #480 (+64 KiB at change 22, ARM64), PR 484 (+48 KiB at change 26, ARM64) and the `getdents64` change measured alone (+68 KiB at change 24, x86-64). In #484's ARM64 case, VmPeak rose 48 KiB at change 26 while the retained memory below moved within 3.9 KiB (183,350.4 to 183,354.3 KiB over changes 24 to 27).
+- **The rule** (`settled_after`, `SettleRule`):
+  - **R** = VmSize − `arena` + `uordblks`, from the heap probe at one moment after each change: every mapping at its size and every heap block in use, without the free top, trim slack and holes. Max R over the later changes ≤ max R over the earlier ones + 16 KiB, the owner's figure of #365, unchanged.
+  - **Heap-height ceiling:** max `arena` over the later changes ≤ max over the earlier ones + 192 KiB, the drop-in's own slack (`MALLOC_TOP_PAD_` 64 KiB plus `MALLOC_TRIM_THRESHOLD_` 128 KiB). It catches a fragmentation ratchet, which keeps R flat. It tolerates one placement shift, and catches creep above about 19 KiB a change on the converting tree.
+  - The heap floor and VmHWM's +1 MiB stay. VmPeak is printed, not held.
+  - Every probe answer must report exactly one malloc arena (`malloc_info`'s heaps), as the drop-in sets; otherwise the gate fails rather than measures.
+  - Both gates: the converting tree (30 changes, settle 20) and, new, the worst tree (20 changes, settle 13), on both drivers.
+- **The probe** (`heap_probe.h`, test code):
+  - Now in `scada-drv-modbus-counted` too, as `scada-drv-test-counted` has it (D-261). The one-arena gate keeps not probing scada-drv-modbus, so its rule is unchanged.
+  - Its line is "heap probe: heap in use <u> B, held <h> B, arena <a> B, free top <t> B, free <f> B, VmSize <v> kB, arenas <n>". VmSize is read from `/proc/self/status` at the same moment as `mallinfo2`.
+  - It reads the allocator on its own thread, which takes SIGUSR2 with `sigwait`, never in a signal handler. That thread has a stack of its own of 64 KiB, or the system's minimum if larger (128 KiB on ARM64), not the default 8 MiB, so that the probe moves no memory gate's VmPeak (the lead's ruling). Answering took 13,544 B of it, measured by a painted stack through the stress gate and both settle gates on x86-64. Answering allocates nothing: the line is built on the stack, and `malloc_info` writes through a stream opened at the start on the probe's own buffers.
+  - `TheHeapProbeAnswersEverySignalDuringAChange` (both drivers) sends SIGUSR2 about every millisecond through a change. Locally, x86-64, two runs a driver: 12,113 to 25,787 signals and 9,463 to 19,554 answers in 19.5 to 34.7 s, every answer whole with one arena; the change made and a clean stop.
+- **Builds:** only without a sanitizer. The memory perf test and the counted drivers are built only then (`mallinfo2` reads 0 under a sanitizer's allocator, D-315).
+- **Measured** (x86-64, perf preset, this container):
+  - Converting tree, 5 runs a driver: R's later highest minus its earlier highest +0.00 KiB (scada-drv-test) and +1.66 KiB (scada-drv-modbus); R's spread over changes 21 to 30 0.34 and 1.62 KiB; the arena +24 and +0 KiB. All five runs gave the same figures.
+  - Worst tree, under load (four busy loops on four processors), 3 runs a driver: R −0.19 to +1.81 KiB (scada-drv-test) and −0.64 to +2.27 KiB (scada-drv-modbus). R moves by up to 11.9 KiB from change to change on scada-drv-modbus (0.75 KiB on scada-drv-test); the arena within 4 KiB. Its allowance, from that spread, is the same 16 KiB.
+- **Mutants** (local patches to the probe's answer path, one per change; the drv-test converting gate):
+
+  | Mutant | R | Arena | Result |
+  |---|---|---|---|
+  | Heap leak, 2 KiB a change | +20.1 KiB | | fails |
+  | Mapping leak, 4 KiB a change | +39.9 KiB | | fails |
+  | Leak into holes, 32 × 64 B a change | +27.1 KiB | | fails |
+  | Fragmentation ratchet | +0.67 KiB | +604 KiB | fails the ceiling only |
+  | 90 KiB block on the heap's top at change 25, mapped at every other change | +0.81 KiB | +80 KiB | passes |
+
+  The ratchet: each change, every heap hole of 80 B or more is filled for a moment, so that a 60 KiB block and then a 64 B pin come from the heap's top; the fillers and the block are freed, the pin is kept above the block's hole. The ruling's simpler form, a pin between freed 64 to 128 KiB blocks, did not ratchet: glibc's best fit put the pin into one of the heap's existing holes (about 2.6 MB of them), and blocks of 64 KiB and more are mapped under the drop-in.
+- **Detection floor:**
+  - A retained leak of more than about 1.6 KiB a change is caught for certain on the converting tree (2.3 KiB on the worst tree), whatever the heap's layout: R rises by exactly the leak, heap blocks and mappings alike, holes included.
+  - A smaller leak, at one generation change a day, stays under 0.6 MiB in a year.
+  - The 7-day soak of phase 10 (reference 18.2) is the backstop.
+  - Not covered: a leak below the floor that the old VmPeak rule could catch only when a heap extension happened to fall after the settle point. That chance was also the source of its false failures.
+- **The allowance:** 16 KiB stays. It is tightened to 8 KiB only in a follow-up, with at least 5 (ideally 10) runs per architecture, and only if ARM64's spread stays within about 4 KiB.
+- **The ARM64 wake-lateness note** of #485's fix (b) (the workers' maximum 359 → 410 µs, SCHED_OTHER, n = 90 a side) is closed as noise. The figure that counts is SCHED_FIFO on the ARM64 target hardware, which 107-e2 already requires.
+
 ## D-277: A log record for retain watches not made (#331)
 Date: 2026-12-09
 Phase / issue: 2, #331; follows D-262
