@@ -12,12 +12,14 @@
 
 #include <gtest/gtest.h>
 
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): kill is declared here, not in <csignal>
 #include <unistd.h>
 
-#include <csignal>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::test::tagd {
@@ -43,35 +45,66 @@ std::optional<int> reported_process(ChildProcess& runner) {
     return parse_pid(out.substr(from, out.find('\n', from) - from));
 }
 
-TEST(KilledTestBinary, LeavesNoProcessOfAnotherUser) {
-    ASSERT_EQ(::geteuid(), 0U) << "a root test: run it with the root preset";
-    ASSERT_TRUE(processes_of_user(AS_USER_UID).empty())
-        << "a process of user " << AS_USER_UID << " runs before the test";
+// Runs the runner's as-user case and returns the process it started as
+// AS_USER_UID, once that runs as the user, with the runner; nothing, after
+// a failure, if either did not start.
+struct Started {
+    ChildProcess runner;
+    int pid = 0;
+};
+
+std::optional<Started> start_runner() {
     const std::vector<std::string> command =
         command_from("SCADA_KILLED_RUNNER_COMMAND",
                      {"--gtest_filter=KilledRunnerAsUser."
                       "StartsAProcessAsAnotherUserAndWaitsToBeKilled"});
     if (command.empty()) {
-        return;
+        return std::nullopt;
     }
     std::optional<ChildProcess> runner = ChildProcess::start(command);
-    ASSERT_TRUE(runner.has_value()) << "could not start " << command.front();
-    const std::optional<int> pid = reported_process(*runner);
-    ASSERT_TRUE(pid.has_value())
-        << "the runner did not report: " << runner->out() << runner->err();
-    // Watched while the runner still waits, so it is known to be alive.
-    const UniqueFd process = watch_process(*pid);
-    ASSERT_TRUE(process.valid()) << "process " << *pid << " is not running";
-
-    kill(*runner);
-
-    const ::testing::AssertionResult ended = ends(process);
-    EXPECT_TRUE(ended) << "process " << *pid << " outlived the runner";
-    if (!ended) {
-        // Not left running for the tests after this one.
-        ::kill(*pid, SIGKILL);
-        EXPECT_TRUE(ends(process));
+    if (!runner.has_value()) {
+        ADD_FAILURE() << "could not start " << command.front();
+        return std::nullopt;
     }
+    const std::optional<int> pid = reported_process(*runner);
+    if (!pid.has_value()) {
+        ADD_FAILURE() << "the runner did not report: " << runner->out()
+                      << runner->err();
+        return std::nullopt;
+    }
+    return Started{.runner = std::move(*runner), .pid = *pid};
+}
+
+// Whether the process `pid`, watched by `process`, ends now that its
+// runner is killed. If it does not, it is killed here, so that it is not
+// left running for the tests after this one.
+::testing::AssertionResult ends_with_the_runner(const UniqueFd& process,
+                                                int pid) {
+    if (ends(process)) {
+        return ::testing::AssertionSuccess();
+    }
+    ::kill(pid, SIGKILL);
+    static_cast<void>(ends(process));
+    return ::testing::AssertionFailure()
+           << "process " << pid << " outlived the runner";
+}
+
+TEST(KilledTestBinary, LeavesNoProcessOfAnotherUser) {
+    ASSERT_EQ(::geteuid(), 0U) << "a root test: run it with the root preset";
+    ASSERT_TRUE(processes_of_user(AS_USER_UID).empty())
+        << "a process of user " << AS_USER_UID << " runs before the test";
+    std::optional<Started> started = start_runner();
+    if (!started.has_value()) {
+        return;
+    }
+    const int pid = started->pid;
+    // Watched while the runner still waits, so it is known to be alive.
+    const UniqueFd process = watch_process(pid);
+    ASSERT_TRUE(process.valid()) << "process " << pid << " is not running";
+
+    kill(started->runner);
+
+    EXPECT_TRUE(ends_with_the_runner(process, pid));
     EXPECT_TRUE(processes_of_user(AS_USER_UID).empty());
 }
 

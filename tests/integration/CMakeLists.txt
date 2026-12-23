@@ -562,6 +562,37 @@ target_compile_definitions(scada-drv-modbus-300-integration-test PRIVATE
   "SCADA_300_SANITIZER_BUILD=$<IF:$<STREQUAL:${SCADA_SANITIZER},>,0,1>")
 set_tests_properties(scada-drv-modbus-300-integration-test PROPERTIES
   LABELS root RESOURCE_LOCK scada-check-user RUN_SERIAL TRUE)
+# The in-process version of the sanitizer builds is the operator's (PR
+# 538's review; D-338): the same tree committed both ways gives the same
+# version directory but for stage 7's checked builds and the validator.
+# Not in the sanitizer builds, where the operator's path cannot run (D-337,
+# #523). Root, as the test above.
+if(NOT SCADA_SANITIZER)
+  scada_add_test(scada-drv-modbus-300-version-root-test KIND integration
+    SOURCES drv_modbus_300_version_root_integration_test.cpp
+    DEPENDS scada::tagd scada::tag scada::service scada::test-support
+      scada::driver scada::drv-modbus scada::conf scada::confstore
+      scada::confctl
+    ENVIRONMENT
+      "SCADA_TAGD_COMMAND=${tagd_command}"
+      "SCADA_TAGD_AS_USER_COMMAND=${as_user_command}|65534|65534|${tagd_command}"
+      "SCADA_TEST_AS_USER_COMMAND=${as_user_command}"
+      "SCADA_DRV_MODBUS_COMMAND=${drv_modbus_command}"
+      "SCADA_MODBUS_SIM_COMMAND=${modbus_sim_command}"
+      "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"
+      "SCADA_DRV_MODBUS_EXECUTABLE=$<TARGET_FILE:scada-drv-modbus>")
+  add_dependencies(scada-drv-modbus-300-version-root-test
+    scada-tagd scada-drv-modbus scada-modbus-sim scada-conf scada-test-as-user)
+  target_include_directories(scada-drv-modbus-300-version-root-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests
+    ${PROJECT_SOURCE_DIR}/libs/scada-confctl/tests
+    ${PROJECT_SOURCE_DIR}/libs/scada-conf/tests
+    ${PROJECT_SOURCE_DIR}/libs/scada-conf/src)
+  target_compile_definitions(scada-drv-modbus-300-version-root-test PRIVATE
+    "SCADA_300_SANITIZER_BUILD=0")
+  set_tests_properties(scada-drv-modbus-300-version-root-test PROPERTIES
+    LABELS root RESOURCE_LOCK scada-check-user)
+endif()
 
 # A port that vanishes during a write (#106, r-3c): the simulator hangs up
 # its pty, which needs root (`sudo ctest --preset root`).

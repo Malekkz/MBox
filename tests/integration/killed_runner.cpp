@@ -92,7 +92,9 @@ TEST(KilledRunnerAsUser, StartsAProcessAsAnotherUserAndWaitsToBeKilled) {
         return;
     }
     std::optional<ChildProcess> process = ChildProcess::start(command);
-    ASSERT_TRUE(process.has_value()) << "could not start " << command.front();
+    if (!process.has_value()) {
+        FAIL() << "could not start " << command.front();
+    }
     const bool started = process->wait_for_output(
         [](std::string_view out) { return out == "started\n"; }, WAIT_LIMIT);
     ASSERT_TRUE(started) << process->out() << process->err();

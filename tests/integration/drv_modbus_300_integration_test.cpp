@@ -51,6 +51,10 @@ constexpr double RATE_TOLERANCE = 0.10;
 // The upper side of the rate gate holds only outside the sanitizer builds
 // (ruling Q3).
 constexpr bool GATES_UPPER_BOUNDS = SCADA_300_SANITIZER_BUILD == 0;
+// So does test 12's spacing (PR 538's review): under a sanitizer the
+// simulator, which stamps the requests, runs slowly too, and a late stamp
+// of one request shrinks the measured gap to the next. Reported there.
+constexpr bool GATES_TEST_12 = SCADA_300_SANITIZER_BUILD == 0;
 // How long the system may take to reach its steady state: a wait limit,
 // not a bound (it reached it in 9.8 s in every dev run of D-338).
 constexpr seconds STEADY_LIMIT{120};
@@ -407,6 +411,8 @@ private:
     ::testing::AssertionResult result = ::testing::AssertionSuccess();
     double worst_tag = 0;
     std::string worst_tag_name;
+    double worst_sample = 0;
+    std::string worst_sample_name;
     for (const auto& [key, values] : window.samples) {
         const double period =
             static_cast<double>(period_of(key.first, key.second).count());
@@ -420,6 +426,14 @@ private:
         const double high =
             *std::max_element(values.begin(), values.end()) / period;
         const std::string name = key.first + "." + key.second;
+        // Each channel's worst single sample, for the per-sample gate the
+        // CI runs decide on (PR 538's review): reported, not gated.
+        std::cout << "sample: period." << name << " highest " << high
+                  << " P, lowest " << low << " P\n";
+        if (high > worst_sample) {
+            worst_sample = high;
+            worst_sample_name = name;
+        }
         if (std::abs(mean - 1) >= worst_tag) {
             worst_tag = std::abs(mean - 1);
             worst_tag_name = name;
@@ -470,6 +484,8 @@ private:
                      << times.size() << " requests";
         }
     }
+    std::cout << "rate: highest single sample " << worst_sample << " P at "
+              << worst_sample_name << "\n";
     std::cout << "rate: worst |tag mean/P - 1| " << worst_tag << " at "
               << worst_tag_name << "; worst |device mean interval/P - 1| "
               << worst_device << " at " << worst_device_name
@@ -482,6 +498,7 @@ private:
 
 // Test 12 (driver interface 15): no two requests to one gateway unit,
 // over the whole run, closer than its pacing, less the delivery jitter.
+// Gated outside the sanitizer builds, reported in them (GATES_TEST_12).
 ::testing::AssertionResult paced(std::string_view out) {
     std::map<std::pair<std::string, int>, std::int64_t> last;
     std::int64_t closest = std::numeric_limits<std::int64_t>::max();
@@ -506,8 +523,10 @@ private:
     std::cout << "test 12: closest two requests to a gateway unit "
               << static_cast<double>(closest) / NS_PER_MS << " ms at "
               << closest_name << ", bound "
-              << static_cast<double>(bound) / NS_PER_MS << " ms\n";
-    if (closest < bound) {
+              << static_cast<double>(bound) / NS_PER_MS << " ms, "
+              << (GATES_TEST_12 ? "gated" : "reported only (sanitizer)")
+              << "\n";
+    if (GATES_TEST_12 && closest < bound) {
         return ::testing::AssertionFailure()
                << closest_name << ": two requests " << closest << " ns apart";
     }

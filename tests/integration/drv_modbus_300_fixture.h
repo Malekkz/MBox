@@ -188,7 +188,7 @@ public:
             .comment = "108-a",
             .config_id = config_id_text,
             .config_hash = config_hash,
-            .expanded_format = "1",
+            .expanded_format = std::string(conf::EXPANDED_FORMAT_VERSION),
             .checked = {},
             .kind = confstore::ApplyKind::RELOAD,
             .not_installed = {},
