@@ -100,8 +100,9 @@ endfunction()
 
 # scada_add_test(<name> KIND <unit|integration|perf> SOURCES <files...>
 #                [DEPENDS <targets...>] [ENVIRONMENT <NAME=value...>]
-#                [SUITES <suite...>] [GATES <Suite.Test...>]
-#                [EXCLUDE <Suite.Test...>] [PERF_SHARE <n>]
+#                [SUITES <suite...> [OTHERS_FIRST <suite...>]]
+#                [GATES <Suite.Test...>] [EXCLUDE <Suite.Test...>]
+#                [PERF_SHARE <n>]
 #                [TIMEOUT <seconds>])
 #
 # Creates a GoogleTest executable and registers it with CTest as one test,
@@ -119,6 +120,14 @@ endfunction()
 # no test case, after a rename, would run nothing and pass: each named
 # suite's test fails when googletest reports "Running 0 tests", as a gate
 # does (#496).
+#
+# OTHERS_FIRST, with SUITES only, splits `<name>.others` in two when the
+# suites not named come near the kind's limit together: `<name>.others-first`
+# runs the suites listed here, and `<name>.others` every suite in neither
+# list, so that each test case still runs in exactly one CTest test and a
+# suite added later lands in `<name>.others` (#496). A listed suite that
+# matches no test case runs in neither and is not missed; the first part
+# fails when googletest reports "Running 0 tests", as a named suite does.
 #
 # GATES does the same for single test cases: `<name>.<Suite.Test>` running
 # `--gtest_filter=<Suite.Test>`, and `<name>.others` running every test not
@@ -142,9 +151,10 @@ endfunction()
 # with it, as `scada-perf-share-<n>` depends on the executable.
 function(scada_add_test name)
   cmake_parse_arguments(PARSE_ARGV 1 arg "" "KIND;PERF_SHARE;TIMEOUT"
-    "SOURCES;DEPENDS;ENVIRONMENT;SUITES;GATES;EXCLUDE")
+    "SOURCES;DEPENDS;ENVIRONMENT;SUITES;GATES;EXCLUDE;OTHERS_FIRST")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_SOURCES OR (arg_SUITES AND arg_GATES)
-     OR (arg_EXCLUDE AND NOT arg_GATES))
+     OR (arg_EXCLUDE AND NOT arg_GATES)
+     OR (arg_OTHERS_FIRST AND NOT arg_SUITES))
     message(FATAL_ERROR "scada_add_test(${name}): bad arguments")
   endif()
   if(arg_PERF_SHARE AND NOT arg_KIND STREQUAL "perf")
@@ -213,6 +223,25 @@ function(scada_add_test name)
       ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
     list(APPEND named "${suite}.*")
   endforeach()
+  if(arg_OTHERS_FIRST)
+    set(first "")
+    foreach(suite IN LISTS arg_OTHERS_FIRST)
+      if(suite MATCHES "[*?:.-]" OR suite IN_LIST arg_SUITES)
+        message(FATAL_ERROR
+          "scada_add_test(${name}): OTHERS_FIRST entry ${suite} is a pattern or a named suite")
+      endif()
+      list(APPEND first "${suite}.*")
+    endforeach()
+    list(JOIN first ":" first_filter)
+    add_test(NAME ${name}.others-first
+      COMMAND ${name} --gtest_filter=${first_filter})
+    set_tests_properties(${name}.others-first PROPERTIES
+      LABELS "${labels}"
+      TIMEOUT ${timeout}
+      FAIL_REGULAR_EXPRESSION "${SCADA_NO_TEST_RUN}"
+      ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
+    list(APPEND named ${first})
+  endif()
   list(JOIN named ":" excluded)
   add_test(NAME ${name}.others COMMAND ${name} --gtest_filter=-${excluded})
   set_tests_properties(${name}.others PROPERTIES
