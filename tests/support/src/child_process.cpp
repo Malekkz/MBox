@@ -76,12 +76,35 @@ bool set_non_blocking(const UniqueFd& descriptor) {
            ::fcntl(descriptor.get(), F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+// The descriptor of ChildOptions::descriptor_3 in the child.
+constexpr int THIRD = 3;
+
+// In the child, between fork and exec: `descriptor` as descriptor 3, open
+// across exec, or nothing for -1. dup2 onto itself would keep
+// close-on-exec, so a descriptor that is already 3 has the flag cleared.
+bool give_descriptor_3(int descriptor) noexcept {
+    if (descriptor < 0) {
+        return true;
+    }
+    if (descriptor == THIRD) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+        return ::fcntl(THIRD, F_SETFD, 0) == 0;
+    }
+    return ::dup2(descriptor, THIRD) == THIRD;
+}
+
 // In the child, between fork and exec: only async-signal-safe calls.
 // Never returns. If the program could not be started, writes one byte to
 // `status` and exits with code 127.
 [[noreturn]] void become_command(const char* program, char* const* argv,
                                  const char* directory, pid_t parent, int out,
-                                 int err, int status) {
+                                 int err, int status, int descriptor_3) {
+    // The status pipe must survive the move to descriptor 3, so that a
+    // failed exec is still reported.
+    if (descriptor_3 >= 0 && status == THIRD) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+        status = ::fcntl(status, F_DUPFD_CLOEXEC, THIRD + 1);
+    }
     // The child gets SIGKILL when the test process ends, however it ends
     // (decision D-48). The setting outlives exec. If the test process ended
     // before it was set, the child has another parent by now and must not
@@ -95,6 +118,7 @@ bool set_non_blocking(const UniqueFd& descriptor) {
         if (input >= 0 && ::dup2(input, STDIN_FILENO) >= 0 &&
             ::dup2(out, STDOUT_FILENO) >= 0 &&
             ::dup2(err, STDERR_FILENO) >= 0 &&
+            give_descriptor_3(descriptor_3) &&
             (directory == nullptr || ::chdir(directory) == 0)) {
             ::execve(program, argv, environ);
         }
@@ -166,7 +190,9 @@ std::optional<ChildProcess> ChildProcess::start(
 
 std::optional<ChildProcess> ChildProcess::start(
     std::span<const std::string> command, const ChildOptions& options) {
-    if (command.empty()) {
+    // 0 to 2 are replaced in the child before descriptor 3 is given.
+    if (command.empty() ||
+        (options.descriptor_3 != -1 && options.descriptor_3 < THIRD)) {
         return std::nullopt;
     }
     std::optional<std::string> program = detail::find_program(command.front());
@@ -214,7 +240,8 @@ std::optional<ChildProcess> ChildProcess::start(
                            ? nullptr
                            : options.working_directory.c_str(),
                        parent, out_pipe->write_end.get(),
-                       err_pipe->write_end.get(), status_pipe->write_end.get());
+                       err_pipe->write_end.get(), status_pipe->write_end.get(),
+                       options.descriptor_3);
     }
 
     // From here on a failure destroys `child`, which kills and reaps the
