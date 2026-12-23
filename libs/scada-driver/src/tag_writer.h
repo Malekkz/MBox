@@ -216,6 +216,16 @@ private:
     std::uint64_t refused_ = 0;
 };
 
+// Check 6 again for an AUTO order of `device`'s output `output`, right
+// before its first byte (8.2 check 11, R-21): true when the area does not
+// block AUTO, or its panel input, read now through `tags`, allows it. Fails
+// closed, an index out of range or a panel tag not found included. The
+// writer's thread.
+SCADA_RT [[nodiscard]] bool auto_allowed_now(const CompiledChannel& channel,
+                                             TagWriter& tags,
+                                             std::uint32_t device,
+                                             std::uint32_t output) noexcept;
+
 // The value of `write` as the tag library takes it, for every type but
 // STRING.
 [[nodiscard]] scada_value to_scada_value(const TagWrite& write) noexcept;

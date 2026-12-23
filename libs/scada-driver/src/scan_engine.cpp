@@ -106,6 +106,7 @@ void ScanEngine::prepare_link(Channel& channel) {
     const ScanChannel& served = channel.served;
     const std::size_t capacity = served.link->capacity();
     channel.pending.reserve(capacity);
+    channel.reads.reserve(capacity);
     channel.held.reserve(capacity);
     channel.writes.reserve(capacity);
     channel.results.reserve(capacity);
@@ -204,12 +205,12 @@ SCADA_RT void ScanEngine::scan() noexcept {
     take_fail_safe_requests(clock_->monotonic_ns());
     for (Channel& channel : channels_) {
         adopt(channel);
-        const bool took = take_orders(channel);
+        const bool took = take_orders(channel, clock_->monotonic_ns());
         const bool wrote = fail_safe_cycle(channel, clock_->monotonic_ns());
-        if (took || wrote) {
+        const bool read = scan_channel(channel);
+        if (took || wrote || read) {
             posted = channel.served.link;
         }
-        scan_channel(channel);
     }
     // A grant asked for wakes the command thread too (D-272), through any
     // link: every link holds the command thread's one eventfd.
@@ -325,9 +326,9 @@ SCADA_RT void ScanEngine::fail_unopened(Channel& channel,
     tags.delivery_ends();
 }
 
-SCADA_RT void ScanEngine::scan_channel(Channel& channel) noexcept {
+SCADA_RT bool ScanEngine::scan_channel(Channel& channel) noexcept {
     if (channel.state == nullptr) {
-        return;  // not open: no HAL call (13.5); adopt() wrote its tags
+        return false;  // not open: no HAL call (13.5); adopt() wrote its tags
     }
     SampleSink sink(
         std::span<DeliveredSample>(samples_).first(channel.points.size()));
@@ -371,6 +372,11 @@ SCADA_RT void ScanEngine::scan_channel(Channel& channel) noexcept {
     }
     tags.delivery_ends();
     check_staleness(channel, times.receive_mono_ns);
+    // After the tags: a requester that sees the OK reads the new value.
+    return !channel.reads.empty() &&
+           answer_reads(channel, status == HalStatus::OK
+                                     ? sink.samples()
+                                     : std::span<const DeliveredSample>());
 }
 
 SCADA_RT void ScanEngine::deliver(Channel& channel,

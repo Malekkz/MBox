@@ -22,12 +22,11 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include <poll.h>
+#include <pthread.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -36,6 +35,12 @@ namespace scada::driver::detail {
 namespace {
 
 constexpr std::string_view PROCESS_PREFIX = "drv-";
+// The thread's name, a literal, so that its data ends with the zero; the
+// kernel keeps 15 characters.
+constexpr std::string_view THREAD_NAME = "commands";
+// The workers' stack, 256 KiB: scada-io locks its memory, and the whole
+// stack counts against its limit (D-312). The sanitizer builds give more.
+constexpr std::size_t STACK_BYTES = SCADA_DRIVER_WORKER_STACK_BYTES;
 // The longest wait: a second, so that held results are posted again and
 // the notify of a reader comes about once a second (TD 8.4).
 constexpr int WAIT_MS = 1000;
@@ -182,16 +187,32 @@ void CommandThread::add_output(const CompiledOutput& output,
 }
 
 Status CommandThread::start() noexcept {
-    try {
-        thread_ = std::jthread([this] { run(); });
-    } catch (const std::system_error&) {
+    pthread_attr_t attributes{};
+    if (::pthread_attr_init(&attributes) != 0) {
+        return {StatusCode::UNAVAILABLE, "no thread attributes"};
+    }
+    const bool sized =
+        ::pthread_attr_setstacksize(&attributes, STACK_BYTES) == 0;
+    const int created = sized
+                            ? ::pthread_create(
+                                  &thread_, &attributes,
+                                  [](void* self) -> void* {
+                                      static_cast<CommandThread*>(self)->run();
+                                      return nullptr;
+                                  },
+                                  this)
+                            : -1;
+    // Destroying attributes that were initialised cannot fail.
+    (void)::pthread_attr_destroy(&attributes);
+    if (created != 0) {
         return {StatusCode::UNAVAILABLE, "cannot start the command thread"};
     }
+    started_ = true;
     return {};
 }
 
 bool CommandThread::begin_drain(bool retiring) noexcept {
-    if (!thread_.joinable()) {
+    if (!started_) {
         return true;
     }
     retiring_.store(retiring, std::memory_order_release);
@@ -214,12 +235,15 @@ void CommandThread::stop() noexcept {
     if (stop_fd_.valid()) {
         raise(stop_fd_.get());
     }
-    if (thread_.joinable()) {
-        thread_.join();
+    if (started_) {
+        (void)::pthread_join(thread_, nullptr);
+        started_ = false;
     }
 }
 
 void CommandThread::run() noexcept {
+    // For tools, as the scan thread's name; one not set stops nothing.
+    (void)::pthread_setname_np(::pthread_self(), THREAD_NAME.data());
     std::array<pollfd, 3> waits{
         {{.fd = waitset_fd_, .events = POLLIN, .revents = 0},
          {.fd = outcome_fd_.get(), .events = POLLIN, .revents = 0},

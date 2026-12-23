@@ -137,6 +137,8 @@ child that drops to nobody when the test runs as root, rather than skip
 Tests that need root have the label `root` instead of `integration`, and
 `sudo ctest --preset root` runs them (decision D-42):
 `scada-tag-observer-users-test` becomes other users;
+`scada-request-queue-users-test` shows that only a requester's own user can
+post to a driver's request queue (D-335);
 `scada-conf-tagd-users-root-test` (conformance test 20 from configuration,
 D-164) starts `scada-tagd` and a client as two users through
 `scada-test-as-user`;

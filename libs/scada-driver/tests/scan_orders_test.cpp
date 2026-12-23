@@ -41,6 +41,7 @@ namespace {
 using detail::NO_OUTPUT;
 using detail::Order;
 using detail::OrderLink;
+using detail::OrderWake;
 using detail::ScanChannel;
 using detail::ScanEngine;
 using detail::ScanOrderHost;
@@ -113,7 +114,8 @@ protected:
         ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
                   HalStatus::OK);
         ASSERT_TRUE(wake_.valid());
-        ASSERT_TRUE(link_.open(wake_.get()).ok());
+        // As the driver opens a scanned channel's link (D-335).
+        ASSERT_TRUE(link_.open(wake_.get(), OrderWake::POLLED).ok());
         build(state_.get());
     }
 
@@ -133,7 +135,7 @@ protected:
     // The engine over two channels of the same configuration, each with its
     // own link to the one command eventfd: the first link, and `second`.
     void build_two(OrderLink& second) {
-        ASSERT_TRUE(second.open(wake_.get()).ok());
+        ASSERT_TRUE(second.open(wake_.get(), OrderWake::POLLED).ok());
         const std::array<ScanChannel, 2> channels{
             ScanChannel{.compiled = &config_.channels.at(0),
                         .state = state_.get(),
@@ -176,6 +178,26 @@ protected:
         made.request.expiry_mono_ns = clock_.monotonic_ns() + 10'000'000'000;
         made.value.written = bool_value(list == OrderList::ON);
         return made;
+    }
+
+    // A READ_NOW of `device`'s point `point`, as the command core queues it.
+    [[nodiscard]] Order read_now(std::uint32_t device, std::uint32_t point) {
+        Order made{};
+        made.ticket = ++tickets_;
+        made.device = device;
+        made.point = point;
+        made.output = NO_OUTPUT;
+        made.request.operation = SCADA_OP_READ_NOW;
+        made.request.expiry_mono_ns = clock_.monotonic_ns() + 10'000'000'000;
+        return made;
+    }
+
+    // Admits `order` and scans once: its outcome.
+    [[nodiscard]] detail::Outcome outcome_of_one(Order order) {
+        EXPECT_TRUE(link_.admit(order));
+        const detail::Outcome outcome = one_outcome();
+        EXPECT_EQ(outcome.ticket, order.ticket);
+        return outcome;
     }
 
     void admit(Order& order) { ASSERT_TRUE(link_.admit(order)); }
@@ -454,12 +476,6 @@ TEST_F(ScanOrdersTest, TheChecksBeforeTheWriteRefuseWithNothingSent) {
     admit(reloaded);
     EXPECT_EQ(one_outcome().status, SCADA_RESULT_ABORTED);
 
-    Order read_now = order(LAMP, OrderList::ON);
-    read_now.output = NO_OUTPUT;
-    admit(read_now);
-    EXPECT_EQ(one_outcome().reason,
-              static_cast<std::uint16_t>(Reason::NOT_SUPPORTED));
-
     EXPECT_EQ(lines().write_calls, 0U);
 }
 
@@ -480,6 +496,131 @@ TEST_F(ScanOrdersTest, AnAutoOrderUnderLocalControlIsNotAuthorised) {
     admit(allowed);
     EXPECT_EQ(one_outcome().status, SCADA_RESULT_OK);
     EXPECT_EQ(host().asked(), 2);
+}
+
+void expect_answer(const detail::Outcome& outcome, std::uint8_t status,
+                   Reason reason) {
+    EXPECT_EQ(outcome.status, status);
+    EXPECT_EQ(outcome.reason, static_cast<std::uint16_t>(reason));
+    EXPECT_FALSE(outcome.sent);
+}
+
+// 8.14: OK once the scan's next read delivered the point, and the tag holds
+// that read's value when the outcome is posted; one wake (13.3).
+TEST_F(ScanOrdersTest, AReadNowOfAnInputIsOkAfterTheNextRead) {
+    engine().scan();
+    const std::uint64_t reads = engine().counts(0).reads;
+    const int writes = tags().point(0, 0).writes;
+    lines().lines[3].level = true;
+    Order read = read_now(0, 0);
+    admit(read);
+    EXPECT_EQ(wakes(), 0U);
+    const detail::Outcome outcome = one_outcome();
+    EXPECT_EQ(outcome.ticket, read.ticket);
+    expect_answer(outcome, SCADA_RESULT_OK, Reason::NONE);
+    EXPECT_EQ(engine().counts(0).reads, reads + 1);
+    EXPECT_GT(tags().point(0, 0).writes, writes);
+    EXPECT_EQ(wakes(), 1U);
+    // Answered once: the next cycles post nothing.
+    engine().scan();
+    EXPECT_TRUE(outcomes().empty());
+    EXPECT_EQ(wakes(), 0U);
+}
+
+// The point is the channel's, not the first device's: d2's sensor.
+TEST_F(ScanOrdersTest, AReadNowNamesItsDevicesPoint) {
+    lines().omitted_point = 0;  // d1's button is not read
+    expect_answer(outcome_of_one(read_now(1, 0)), SCADA_RESULT_OK,
+                  Reason::NONE);
+    expect_answer(outcome_of_one(read_now(0, 0)), SCADA_RESULT_TIMEOUT,
+                  Reason::NO_RESPONSE);
+}
+
+// COMM_FAIL is a time-out (8.14): the whole read failed, the read left the
+// point out, or its sample says so.
+TEST_F(ScanOrdersTest, AReadNowWhoseReadFailedTimesOut) {
+    lines().failing_reads = 1;
+    expect_answer(outcome_of_one(read_now(0, 0)), SCADA_RESULT_TIMEOUT,
+                  Reason::NO_RESPONSE);
+    lines().failing_point = 0;
+    expect_answer(outcome_of_one(read_now(0, 0)), SCADA_RESULT_TIMEOUT,
+                  Reason::NO_RESPONSE);
+    lines().failing_point.reset();
+    expect_answer(outcome_of_one(read_now(0, 0)), SCADA_RESULT_OK,
+                  Reason::NONE);
+}
+
+// Refused before the read: an output's line is never read back (13.2), an
+// index the channel does not have, an expiry passed, and an order of
+// another generation or configuration.
+TEST_F(ScanOrdersTest, AReadNowThatCannotBeReadIsRefused) {
+    expect_answer(outcome_of_one(read_now(0, LAMP)), SCADA_RESULT_REJECTED,
+                  Reason::NOT_SUPPORTED);
+    expect_answer(outcome_of_one(read_now(0, 9)), SCADA_RESULT_REJECTED,
+                  Reason::NOT_SUPPORTED);
+    expect_answer(outcome_of_one(read_now(9, 0)), SCADA_RESULT_REJECTED,
+                  Reason::NOT_SUPPORTED);
+    Order expired = read_now(0, 0);
+    expired.request.expiry_mono_ns = 1;
+    EXPECT_NE(outcome_of_one(expired).status, SCADA_RESULT_OK);
+    Order old = read_now(0, 0);
+    old.generation = 1;
+    expect_answer(outcome_of_one(old), SCADA_RESULT_ABORTED,
+                  Reason::NOT_STARTED);
+    Order reloaded = read_now(0, 0);
+    reloaded.config_epoch = 7;
+    expect_answer(outcome_of_one(reloaded), SCADA_RESULT_ABORTED,
+                  Reason::NOT_STARTED);
+}
+
+TEST_F(ScanOrdersTest, AReadNowOfAChannelNotOpenIsRefusedWithoutAHalCall) {
+    build(nullptr);
+    expect_answer(outcome_of_one(read_now(0, 0)), SCADA_RESULT_REJECTED,
+                  Reason::COMM_FAIL);
+    EXPECT_EQ(engine().counts(0).reads, 0U);
+}
+
+TEST_F(ScanOrdersTest, AReadNowOfADisabledDeviceOrChannelIsAMismatch) {
+    channel().devices.at(1).enabled = false;
+    build(state());
+    expect_answer(outcome_of_one(read_now(1, 0)), SCADA_RESULT_REJECTED,
+                  Reason::CONFIG_MISMATCH);
+    channel().enabled = false;
+    build(nullptr);
+    expect_answer(outcome_of_one(read_now(0, 0)), SCADA_RESULT_REJECTED,
+                  Reason::CONFIG_MISMATCH);
+}
+
+// D-254: from the cycle that takes the stop on, nothing is started.
+TEST_F(ScanOrdersTest, AReadNowAfterTheStopRequestIsAborted) {
+    engine().request_fail_safe_shutdown();
+    expect_answer(outcome_of_one(read_now(0, 0)), SCADA_RESULT_ABORTED,
+                  Reason::NOT_STARTED);
+}
+
+// As many as the link holds are answered by one read, with one wake.
+TEST_F(ScanOrdersTest, AFullLinkOfReadNowsIsAnsweredInOneCycle) {
+    for (std::size_t each = 0; each < CAPACITY; ++each) {
+        Order read = read_now(0, 0);
+        admit(read);
+    }
+    engine().scan();
+    const std::vector<detail::Outcome> taken = outcomes();
+    ASSERT_EQ(taken.size(), CAPACITY);
+    for (const detail::Outcome& outcome : taken) {
+        expect_answer(outcome, SCADA_RESULT_OK, Reason::NONE);
+    }
+    EXPECT_EQ(wakes(), 1U);
+    EXPECT_EQ(link().in_flight(), 0U);
+}
+
+TEST_F(ScanOrdersTest, AReadNowTheStopClaimedFirstIsNotAnswered) {
+    Order read = read_now(0, 0);
+    admit(read);
+    ASSERT_TRUE(link().stop_claim(read.cell, read.sequence));
+    engine().scan();
+    EXPECT_TRUE(outcomes().empty());
+    EXPECT_EQ(wakes(), 0U);
 }
 
 // The stop's claim wins: nothing written, nothing posted by the scan.
@@ -521,7 +662,7 @@ TEST_F(ScanOrdersTest, OneWakePerCycleThatPostedAndNoneOtherwise) {
     admit(expired);
     admit(lamp);
     admit(valve);
-    (void)wakes();  // the admits raised only the order eventfd
+    EXPECT_EQ(wakes(), 0U);  // an admit raises nothing
     engine().scan();
     EXPECT_EQ(outcomes().size(), 3U);
     EXPECT_EQ(wakes(), 1U);

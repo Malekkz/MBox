@@ -423,6 +423,41 @@ TEST(CommandCore, AReadNowIsAnOrderOfItsPointWithNoOutput) {
     EXPECT_EQ(rig.results.posted[0].second.request_id, 9U);
 }
 
+// A point of local I/O has no poll plan (13.2; D-335): the scan reads every
+// input each cycle, so a READ_NOW of one is an order, and one of an output's
+// point is refused, whatever a plan would say.
+TEST(CommandCore, AReadNowOfAScannedPointNeedsNoPlan) {
+    Rig rig(2);
+    rig.config.channels[0].devices[0].plan = {};
+    rig.core.add_target(LEVEL, TargetRef{.channel = 0,
+                                         .device = 0,
+                                         .point = 1,
+                                         .output = NO_OUTPUT,
+                                         .scanned = true});
+    rig.core.add_target(SPEED, TargetRef{.channel = 0,
+                                         .device = 0,
+                                         .point = 0,
+                                         .output = 0,
+                                         .scanned = true});
+    scada_write_request read_now{};
+    read_now.request_id = 9;
+    read_now.target_handle = LEVEL;
+    read_now.operation = SCADA_OP_READ_NOW;
+    read_now.source = SCADA_SOURCE_OPERATOR;
+    read_now.user_id = 1;
+    read_now.expiry_mono_ns = NOW + SECOND;
+    rig.core.take(0, read_now, NOW, WALL);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+    EXPECT_TRUE(rig.results.posted.empty());
+    read_now.request_id = 10;
+    read_now.target_handle = SPEED;
+    rig.core.take(0, read_now, NOW, WALL);
+    EXPECT_EQ(rig.core.in_flight(), 1U);
+    ASSERT_EQ(rig.results.posted.size(), 1U);
+    EXPECT_EQ(rig.results.posted[0].second.request_id, 10U);
+    EXPECT_EQ(rig.results.posted[0].second.status, SCADA_RESULT_REJECTED);
+}
+
 TEST(CommandCore, AReadNowWithBytesSentIsNoWrite) {
     // A READ_NOW reserves nothing at check 9, so its outcome counts
     // nothing, sent or not.

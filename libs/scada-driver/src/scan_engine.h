@@ -194,8 +194,9 @@ public:
     // input point of the channel, an input an OK read left out written
     // COMM_FAIL, then the staleness check. After every channel, if any
     // outcome was posted, one wake of the command thread (13.3, 0.16).
-    // Allocates nothing; the only system calls are the HAL's, the clock's,
-    // one read of each link's order eventfd and that one wake.
+    // A READ_NOW taken in the cycle is answered after the channel's read
+    // (8.14; D-335). Allocates nothing; the only system calls are the
+    // HAL's, the clock's and that one wake.
     SCADA_RT void scan() noexcept;
 
     // The counts of channel `index`; zeros for an index out of range. Any
@@ -329,6 +330,9 @@ private:
         std::vector<HalWrite> writes;
         std::vector<HalWriteResult> results;
         std::vector<std::size_t> batch;
+        // The READ_NOWs taken in this cycle, answered after its read and
+        // empty between cycles (8.14; D-335); reserved as `pending`.
+        std::vector<Order> reads;
         // The indexes into `pending` that leave it after write_orders.
         std::vector<std::size_t> dropped;
         // The fail-safe rows (D-272): the first output of each device by
@@ -353,7 +357,8 @@ private:
         OpenStatus shown_open = OpenStatus::OPEN;
     };
 
-    SCADA_RT void scan_channel(Channel& channel) noexcept;
+    // The channel's read; true when it posted an outcome (a READ_NOW's).
+    SCADA_RT bool scan_channel(Channel& channel) noexcept;
     // scan_engine_fail_safe.cpp. The requests of the stop and the
     // generation limit; the cycle's fail-safe part; the target's tag and
     // `<output>.failsafe` after it.
@@ -385,7 +390,14 @@ private:
     // scan_engine_orders.cpp. Each returns whether it posted an outcome.
     // pick_orders checks the orders and keeps those to be written this
     // cycle in `batch`, unclaimed; write_orders claims and writes them.
-    SCADA_RT static bool take_orders(Channel& channel) noexcept;
+    // take_read keeps a READ_NOW for the cycle's read, or refuses it;
+    // answer_reads answers those kept from the samples of an OK read (none
+    // for a failed one).
+    SCADA_RT bool take_orders(Channel& channel, std::int64_t now) noexcept;
+    SCADA_RT bool take_read(Channel& channel, const Order& order,
+                            std::int64_t now) const noexcept;
+    SCADA_RT static bool answer_reads(
+        Channel& channel, std::span<const DeliveredSample> samples) noexcept;
     SCADA_RT bool pick_orders(Channel& channel, std::int64_t now) noexcept;
     SCADA_RT bool write_orders(Channel& channel) noexcept;
     // write_orders' parts: claim the batch into `writes`, and settle and

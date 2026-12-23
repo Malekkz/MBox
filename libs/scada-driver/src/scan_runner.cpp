@@ -74,21 +74,29 @@ void raise(const Fd& descriptor) noexcept {
     }
 }
 
-// Inputs only until 107-c2b (D-305): no order reaches the scan and the
-// fail-safe table is empty, so this host is asked nothing that matters.
-// Every AUTO order fails check 6 again and every controller reads DOWN,
-// as a host that knows no control would answer.
-class InputsOnlyHost final : public ScanOrderHost {
+// What the scan asks for one channel's orders, answered from the tags
+// (D-335). Check 6 again for an AUTO order (R-21): its area's panel input,
+// whose handle was resolved before the begin, read now on the scan thread;
+// it fails closed. The fail-safe table's reads are 107-c2b's: until then
+// every controller reads DOWN, and no output of a configuration is served
+// (D-305). `channel` and `tags` are borrowed and outlive it.
+class TagHost final : public ScanOrderHost {
 public:
+    TagHost(const CompiledChannel& channel, TagWriter& tags) noexcept
+        : channel_(&channel), tags_(&tags) {}
     SCADA_RT [[nodiscard]] bool auto_allowed(
-        std::uint32_t /*device*/, std::uint32_t /*output*/) noexcept override {
-        return false;
+        std::uint32_t device, std::uint32_t output) noexcept override {
+        return auto_allowed_now(*channel_, *tags_, device, output);
     }
     SCADA_RT void fail_safe_read(std::uint32_t /*device*/,
                                  std::uint32_t /*output*/, std::int64_t /*now*/,
                                  FailSafeRead& out) noexcept override {
         out = FailSafeRead{};
     }
+
+private:
+    const CompiledChannel* channel_;
+    TagWriter* tags_;
 };
 
 // The system tags of what the configuration disables (3.5; #517): never
@@ -107,12 +115,6 @@ void publish_disabled(TagWriter& sink,
         }
     }
     sink.notify();
-}
-
-InputsOnlyHost& inputs_only_host() noexcept {
-    // Stateless: one for the process.
-    static InputsOnlyHost host;
-    return host;
 }
 
 }  // namespace
@@ -149,6 +151,9 @@ ScanThread::~ScanThread() {
         [[maybe_unused]] const ScanEngine* engine = engine_.release();
         for (std::unique_ptr<TagWriter>& sink : sinks_) {
             [[maybe_unused]] const TagWriter* left = sink.release();
+        }
+        for (std::unique_ptr<ScanOrderHost>& host : hosts_) {
+            [[maybe_unused]] const ScanOrderHost* left = host.release();
         }
     }
 }
@@ -294,6 +299,7 @@ Status ScanThread::build() noexcept {
             return {StatusCode::INTERNAL, "handles for another channel count"};
         }
         sinks_.reserve(channels_.size());
+        hosts_.reserve(channels_.size());
         served_.reserve(channels_.size());
         for (std::size_t index = 0; index < channels_.size(); ++index) {
             const CompiledChannel& channel = channels_[index];
@@ -307,14 +313,16 @@ Status ScanThread::build() noexcept {
                 ctx_, std::move(each.points), std::move(room).value(),
                 std::move(each.system)));
             publish_disabled(*sinks_.back(), channel);
+            hosts_.push_back(
+                std::make_unique<TagHost>(channel, *sinks_.back()));
             served_.push_back(ScanChannel{.compiled = &channel,
                                           .state = nullptr,
                                           .slot = &opener_->slot(index),
                                           .tags = sinks_.back().get(),
-                                          .link = nullptr,
-                                          .host = &inputs_only_host(),
-                                          .generation = 0,
-                                          .config_epoch = 0});
+                                          .link = each.link,
+                                          .host = hosts_.back().get(),
+                                          .generation = each.generation,
+                                          .config_epoch = each.config_epoch});
         }
         begins_.clear();
         Result<std::unique_ptr<ScanEngine>> made =

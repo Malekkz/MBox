@@ -66,6 +66,7 @@ using scada::driver::test::TestLines;
 using scada::driver::OrderList;
 using scada::driver::detail::Order;
 using scada::driver::detail::OrderLink;
+using scada::driver::detail::OrderWake;
 using scada::driver::detail::Outcome;
 
 constexpr std::uint64_t CYCLES = 300;
@@ -158,7 +159,7 @@ int main(int argc, char** argv) {
     const scada::Fd wake(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
     OrderLink link(LINK_CAPACITY,
                    compiled.config.channels.at(0).devices.size());
-    if (!wake.valid() || !link.open(wake.get()).ok()) {
+    if (!wake.valid() || !link.open(wake.get(), OrderWake::POLLED).ok()) {
         return 1;
     }
     const std::array<ScanChannel, 1> channels{
@@ -176,6 +177,12 @@ int main(int argc, char** argv) {
     std::uint64_t reads = 0;
     lines.before_read = [&] {
         ++reads;
+        if (with_link) {
+            // The probe's own mark of a cycle, no call of the scan's: the
+            // trace then tells one cycle from the next also where a slow
+            // one skipped its sleep.
+            (void)::getppid();
+        }
         lines.lines[3].level = (reads % 2) == 0;
         if (reads % FAILING_EVERY == 0) {
             lines.failing_reads = 1;

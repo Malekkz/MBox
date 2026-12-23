@@ -11,12 +11,14 @@
 // opens the channels and retries those that failed (ChannelOpener), and
 // closes them after the scan thread is joined (step 5 of D-305's stop).
 //
-// Inputs only until 107-c2b: `Driver::Impl` refuses a configuration with
-// an output before the assign (D-305), so the fail-safe table is empty and
-// no order reaches the scan.
+// No output until 107-c2b: `Driver::Impl` refuses a configuration with one
+// before the assign (D-305), so the fail-safe table is empty. With command
+// sources each channel has its order link (107-c2a, D-335): the orders of a
+// real configuration are READ_NOWs, until outputs are accepted.
 
 #include "channel_opener.h"
 #include "channel_thread.h"
+#include "command_link.h"
 #include "fd_io.h"
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
@@ -52,10 +54,17 @@ using TagWakeFn = int (*)(scada_ctx*);
 [[nodiscard]] std::int64_t scan_stall_limit_ns(std::int64_t period_ns) noexcept;
 
 // What the scan thread is given for one channel at its begin: the handles
-// of its point tags and of its system tags, resolved by the main thread.
+// of its point tags (and its outputs' panel inputs, R-21) and of its system
+// tags, resolved by the main thread; its order link, POLLED, borrowed until
+// the thread is joined, null without command sources; and the generation
+// and configuration epoch its orders are of (DI 9.2 step 7, D-217). A
+// reload that keeps the thread keeps both (D-324); any other joins it.
 struct ScanBegin {
     PointHandles points;
     SystemTagHandles system;
+    OrderLink* link = nullptr;
+    std::uint32_t generation = 0;
+    std::uint64_t config_epoch = 0;
 };
 
 // The thread that writes owner `io.scan` and serves every channel.
@@ -172,6 +181,7 @@ private:
     // Built on the thread at the begin, read by the main thread once
     // `worker_` is published.
     std::vector<std::unique_ptr<TagWriter>> sinks_;
+    std::vector<std::unique_ptr<ScanOrderHost>> hosts_;  // one per channel
     std::vector<ScanChannel> served_;
     std::unique_ptr<ScanEngine> engine_;
     std::unique_ptr<ScanWorker> worker_holder_;
