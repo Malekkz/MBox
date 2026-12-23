@@ -9091,7 +9091,7 @@ Consequences:
 - Mutants:
   - without the prefault, the stack test reads 12 KiB of 256 KiB resident and fails;
   - one `make_unique` per cycle in `ScanWorker::cycle_loop` makes test 3 read `allocations=10001` and fail.
-- Conformance test 29 at the process level is deferred to slice 107-c1b3, tracked by #107: it needs the shared tracer to follow threads (the lead's ruling: opt-in, with its own self-test). This PR has no process row of test 29.
+- Conformance test 29 at the process level is deferred to slice 107-c1b3, tracked by #107: it needs the shared tracer to follow threads (the lead's ruling: opt-in, with its own self-test). This PR has no process row of test 29. (Done in 107-c1b3, D-329.)
 - `Process.ARepeatedOptionIsRefusedWithItsReason`, and `ProcessDeathTest.MemoryThatRunsOutIsAFailedStart`: a `before_run` hook that throws `std::bad_alloc` ends `run_process` with EXIT_ERROR, in a child, since `run_process` locks its process's memory. Without the catch, the child is terminated and the test fails.
 - **The memory-lock charge, for 107-e2** (the systems review of PR 487):
   - a non-root `mlockall` charges every current mapping, so under a small `LimitMEMLOCK` it gets ENOMEM and `scada-io` runs in the fallback mode;
@@ -9575,3 +9575,26 @@ Consequences:
   - the running configuration keeps its old period: the reuse test fails, and the live test, whose way back is then not seen as a change;
   - no cap, and the longest period in place of the shortest: the corpus fails;
   - the key not tied to `io`, no range check, and a leading zero allowed: the loader's refusals fail.
+
+## D-329: Conformance test 29's process row: the tracer follows threads by name (#107, 107-c1b3)
+
+Date: 2026-12-23
+Phase / issue: 2, #107 (P2-10, slice 107-c1b3); completes what D-312 deferred; follows D-252 and D-265 (the first part of test 29). The gap it found is #509.
+Status: accepted (the lead's rulings: the opt-in tracer, 2026-12-21; no change of the product in this slice, 2026-12-23). Test code only; no contract change.
+
+Context: DI 15, test 29, asks for the system calls of `scada-io`'s scan thread. The tracer of `scada-test-support` follows the first thread of a program and records between markers that the program makes. `scada-io` scans on a thread of its own, a new one for each generation, and carries no markers.
+
+Decision:
+- **`trace_named_threads`**, beside `trace_marked_syscalls`, which does not change what it follows or records. It follows every thread the program starts (PTRACE_O_TRACECLONE) and records those that give themselves a name, each in its own list, from that call on. The scan thread names itself `io.scan` first of all (D-312). A name inherited or given by another thread does not count: nothing here needs it.
+- **`scada-trace-threads`**, a test executable, runs a program under it. The kernel lets only one thread trace, and that thread waits for the traced program; the test must meanwhile drive `scada-tagd` and the simulator. So the tracer is a process of its own, which the test starts in `scada-io`'s place. It passes SIGTERM on. It has no install rule.
+- **The cycle** is what lies between a scan thread's first and last `clock_nanosleep`. The NOT_INIT writes, the wait for the configuration and the end of the thread are outside it (DI 13.3).
+- **What may lie in it today:** `clock_nanosleep` alone. The simulator's exchange makes no system call (DI 14). As in the first part of test 29, `restart_syscall` (an interrupted sleep resumed) and `clock_gettime` (where the vDSO does not serve it) are not failures.
+
+**Found: the scan thread wakes no consumer.** DI 2.5 has it call `scada_tag_notify` once per cycle after its writes. No code in the cycle does, so a consumer of an `io.scan` tag sees a change only when its wait ends by itself, up to 100 ms late (TD 8.4). Nothing is lost. The call is not added here: `scada_tag_notify` also looks for regions once a second and checks the clock once a minute, which allocates, on a thread that must not (#116, point 3). It is tracked in #509, which blocks 107-e2. The change that lands the wake adds it to this test as a required call.
+
+Consequences:
+- Test 29 stays partial (`libs/scada-driver/conformance.md`): the wake (#509), writes on `scada-io` (107-c2b) and the hardware backends (#107) are missing.
+- Tests: `ThreadTrace.*` (`scada-test-support-thread-trace-test`), on a program whose threads make calls at the same time: only the named threads' calls, none before the name is taken or after it is given up; a name no thread takes; a program ended by a signal; one that does not start; and the marked trace, which follows no thread. `IoTracedProcess.TheScanThreadMakesOnlyTheCallsOf13_3`: a HAL read error and its recovery, a live re-time from 10 ms to 20 ms, and a generation change. Native builds without a sanitizer only.
+- Mutants, each caught:
+  - in the product, a stray system call per cycle, and `scada_tag_notify` in the cycle: the process row fails;
+  - in the tracer, any thread that names itself recorded, a renamed thread still recorded, the threads not followed, and all named threads in one list: `ThreadTrace` fails.

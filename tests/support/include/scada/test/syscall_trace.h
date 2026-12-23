@@ -11,11 +11,18 @@
 // `mark_trace_end()` after the code under test. Each marker is itself a
 // system call (a seek on a descriptor that cannot exist), which is how the
 // tracer sees it.
+//
+// `trace_named_threads` is a second way to use it, for a program that cannot
+// carry markers (`scada-io`; conformance test 29 of the driver interface
+// contract): it follows every thread and records those of one name. The
+// marked trace does not follow threads.
 
 #include <chrono>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace scada::test {
@@ -49,6 +56,41 @@ struct TraceResult {
 // 64 KiB blocks it until the limit.
 [[nodiscard]] TraceResult trace_marked_syscalls(
     std::span<const std::string> command, std::chrono::seconds limit);
+
+// One system call of a thread followed by name.
+struct ThreadCall {
+    long number = 0;  // the architecture's (<sys/syscall.h>)
+    // Its first argument, the low 32 bits as an int, as in
+    // `TraceResult::first_descriptors`.
+    int first = 0;
+};
+
+// What a run traced by thread name did.
+struct NamedThreadsResult {
+    // False if the program could not be started or traced to its end;
+    // nothing else is to be relied on then.
+    bool traced = false;
+    // The exit code, or nothing if a signal ended the program, which
+    // includes the time limit.
+    std::optional<int> exit_code;
+    // Its standard output, at most 64 KiB, read after its end.
+    std::string out;
+    // One entry for each thread that took the name, in the order they took
+    // it, with every system call it entered from then on.
+    std::vector<std::vector<ThreadCall>> threads;
+};
+
+// Runs `command` as `trace_marked_syscalls` does, but follows every thread
+// it starts, and records each one that gives itself the name `name`
+// (prctl PR_SET_NAME, as pthread_setname_np does on the calling thread), from
+// that moment on. A name inherited from the thread that started it, or given
+// by another thread, does not count. Processes it forks are not followed.
+// `on_start`, if set, is called with the program's process id before the
+// program runs, so that the caller can pass signals on. The calling thread
+// must have no other child process: the tracer waits for all of them.
+[[nodiscard]] NamedThreadsResult trace_named_threads(
+    std::span<const std::string> command, std::string_view name,
+    std::chrono::seconds limit, const std::function<void(int)>& on_start = {});
 
 // The markers, for the traced program. Each makes one system call and
 // nothing else.

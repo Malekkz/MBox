@@ -17,6 +17,24 @@ scada_add_test(scada-test-support-unit-test KIND unit
   SOURCES tests/busy_rate_test.cpp
   DEPENDS scada::test-support scada::tag)
 
+# The tracer's own test, and the program that runs another one under it with
+# its threads followed (107-c1b3). Native builds without a sanitizer only, as
+# the tracer needs. No install rule.
+if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
+  add_executable(scada-thread-trace-probe tests/thread_trace_probe_main.cpp)
+  scada_target_defaults(scada-thread-trace-probe)
+  scada_add_test(scada-test-support-thread-trace-test KIND integration
+    SOURCES tests/thread_trace_test.cpp
+    DEPENDS scada::test-support
+    ENVIRONMENT
+      "SCADA_THREAD_TRACE_PROBE=$<TARGET_FILE:scada-thread-trace-probe>")
+  add_dependencies(scada-test-support-thread-trace-test
+    scada-thread-trace-probe)
+  add_executable(scada-trace-threads src/trace_threads_main.cpp)
+  target_link_libraries(scada-trace-threads PRIVATE scada::test-support)
+  scada_target_defaults(scada-trace-threads)
+endif()
+
 # The cleaner of TempDirectory. The library starts it by the command below:
 # the emulator of a cross build, if any, then the program, elements
 # separated by `|`.
