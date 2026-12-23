@@ -1,8 +1,11 @@
 // scada-test-killed-runner: a test binary that the cleanup test kills
-// (issue #64, decision D-48). Its one test starts scada-tagd and two
+// (issue #64, decision D-48). Each of its tests starts scada-tagd and two
 // simulator processes in the temporary directory of the fixture, prints
 // their process ids, the directory and its cleaner, and then waits to be
-// killed. Not a CTest test itself: on its own it would only wait.
+// killed; the cleanup test runs one of them with --gtest_filter. The
+// second keeps its directory on tmpfs (/dev/shm), as the tests that count
+// page faults do (D-332). Not a CTest test itself: on its own it would
+// only wait.
 
 #include "tag_processes_fixture.h"
 
@@ -24,9 +27,27 @@ namespace {
 // before.
 constexpr std::chrono::minutes UNTIL_KILLED{10};
 
-class KilledRunner : public TagProcesses {};
+class KilledRunner : public TagProcesses {
+protected:
+    // Starts the processes, prints what the cleanup test watches, and
+    // waits to be killed.
+    void run_until_killed();
+};
+
+class KilledRunnerOnTmpfs : public KilledRunner {
+protected:
+    KilledRunnerOnTmpfs() { on_tmpfs = true; }
+};
 
 TEST_F(KilledRunner, StartsProcessesAndWaitsToBeKilled) {
+    run_until_killed();
+}
+
+TEST_F(KilledRunnerOnTmpfs, StartsProcessesAndWaitsToBeKilled) {
+    run_until_killed();
+}
+
+void KilledRunner::run_until_killed() {
     const scada::sim::Layout layout{.prefix = "sim",
                                     .processes = 2,
                                     .owners = 2,

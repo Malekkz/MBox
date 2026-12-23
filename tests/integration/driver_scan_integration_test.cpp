@@ -1206,10 +1206,15 @@ TEST_F(IoProcess, AFileWithoutAPeriodAtAReloadLeavesTheScanRunning) {
 // scada-io with a period of 1 ms compiled in and the allocations of its
 // `io.scan` thread counted from SIGUSR1, sent once the scan runs (its
 // sinks are built, outside the cycle, before its first read is GOOD). Not
-// in the sanitizer builds, whose runtime allocates on every thread.
+// in the sanitizer builds, whose runtime allocates on every thread. Its
+// files are on tmpfs, as the tag database is in production: on a disk
+// file system, writeback of the database adds minor faults (D-332).
 class IoCountedProcess : public IoProcess {
 protected:
-    IoCountedProcess() { driver_command = "SCADA_IO_COUNTED_COMMAND"; }
+    IoCountedProcess() {
+        driver_command = "SCADA_IO_COUNTED_COMMAND";
+        on_tmpfs = true;
+    }
 };
 
 TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {

@@ -41,7 +41,13 @@ from the main thread of the test: a child of `ChildProcess` is killed when
 the thread that started it ends, which is how it dies with a killed test
 binary (decision D-48). Make temporary directories with
 `scada::test::TempDirectory` (`support/include/scada/test/temp_directory.h`),
-whose cleaner removes the directory if the test binary is killed.
+whose cleaner removes the directory if the test binary is killed. A test
+that counts the page faults of a thread writing to the tag database keeps
+its directory on tmpfs, as production does: set `on_tmpfs` in the fixture
+(`DriverProcess`, `TagProcesses`), which makes it with
+`TempDirectory::create_in(*tmpfs_shared_memory(), ...)` and fails where
+`/dev/shm` is not a tmpfs. On a disk file system, writeback write-protects a
+written page again, and the next write faults (decision D-332).
 
 To show that code makes no system call, the program under test calls
 `scada::test::mark_trace_begin()` and `mark_trace_end()` around it, and the

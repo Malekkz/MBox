@@ -150,22 +150,30 @@ RunnerReport parse_report(std::string_view out) {
     return ::testing::AssertionSuccess();
 }
 
-TEST(KilledTestBinary, LeavesNoProcessAndNoDirectory) {
-    const std::vector<std::string> command =
-        command_from("SCADA_KILLED_RUNNER_COMMAND", {});
+// Runs the runner's test `test`, kills the runner once its processes are
+// up, and checks that they and the cleaner end and that the directory is
+// gone. Returns the directory, empty if the runner was not started.
+std::filesystem::path killed_runner_leaves_nothing(std::string_view test) {
+    const std::vector<std::string> command = command_from(
+        "SCADA_KILLED_RUNNER_COMMAND", {"--gtest_filter=" + std::string(test)});
     if (command.empty()) {
-        return;
+        return {};
     }
     std::optional<ChildProcess> runner = ChildProcess::start(command);
     if (!runner.has_value()) {
-        FAIL() << "could not start " << command.front();
+        ADD_FAILURE() << "could not start " << command.front();
+        return {};
     }
     RunnerReport report;
-    ASSERT_TRUE(reports(*runner, report));
+    if (!reports(*runner, report)) {
+        ADD_FAILURE() << "the runner did not report: " << runner->out()
+                      << runner->err();
+        return {};
+    }
     // Watched while the runner still waits, so each is known to be alive.
     // The cleaner is the last.
     std::vector<UniqueFd> watched;
-    ASSERT_TRUE(watch_all(report, watched));
+    EXPECT_TRUE(watch_all(report, watched));
 
     kill(*runner);
 
@@ -177,6 +185,23 @@ TEST(KilledTestBinary, LeavesNoProcessAndNoDirectory) {
     EXPECT_FALSE(std::filesystem::exists(report.directory, error))
         << report.directory;
     EXPECT_FALSE(error) << error.message();
+    return report.directory;
+}
+
+TEST(KilledTestBinary, LeavesNoProcessAndNoDirectory) {
+    (void)killed_runner_leaves_nothing(
+        "KilledRunner.StartsProcessesAndWaitsToBeKilled");
+}
+
+// The same for a test whose directory is on tmpfs (D-332): a killed test
+// leaves nothing in /dev/shm.
+TEST(KilledTestBinary, LeavesNothingInDevShm) {
+    const std::filesystem::path directory = killed_runner_leaves_nothing(
+        "KilledRunnerOnTmpfs.StartsProcessesAndWaitsToBeKilled");
+    if (!directory.empty()) {
+        EXPECT_EQ(directory.parent_path(), std::filesystem::path("/dev/shm"))
+            << directory;
+    }
 }
 
 TEST(TempDirectory, IsRemovedAndItsCleanerEndsWhenDestroyed) {
@@ -198,6 +223,40 @@ TEST(TempDirectory, IsRemovedAndItsCleanerEndsWhenDestroyed) {
     }
     EXPECT_FALSE(std::filesystem::exists(path));
     EXPECT_TRUE(ends(cleaner));
+}
+
+TEST(TempDirectory, IsMadeInTheParentItIsGivenAndRemovedFromIt) {
+    const std::optional<std::filesystem::path> shared_memory =
+        tmpfs_shared_memory();
+    if (!shared_memory.has_value()) {
+        FAIL() << "/dev/shm is not a tmpfs";
+    }
+    const std::filesystem::path& parent = *shared_memory;
+    std::filesystem::path path;
+    bool existed = false;
+    UniqueFd cleaner;
+    {
+        const std::optional<TempDirectory> temp =
+            TempDirectory::create_in(parent, "scada-cleanup-it-");
+        if (!temp.has_value()) {
+            FAIL() << "no directory in " << parent;
+        }
+        path = temp->path();
+        existed = std::filesystem::is_directory(path);
+        cleaner = watch_process(temp->cleaner_pid());
+    }
+    EXPECT_EQ(path.parent_path(), parent);
+    EXPECT_TRUE(path.filename().string().starts_with("scada-cleanup-it-"));
+    EXPECT_TRUE(existed) << path;
+    EXPECT_FALSE(std::filesystem::exists(path));
+    // An invalid descriptor fails here too, at the wait's limit.
+    EXPECT_TRUE(ends(cleaner));
+}
+
+TEST(TempDirectory, IsNotMadeInAParentThatDoesNotExist) {
+    const std::optional<TempDirectory> temp = TempDirectory::create_in(
+        "/nonexistent-scada-parent", "scada-cleanup-it-");
+    EXPECT_FALSE(temp.has_value());
 }
 
 TEST(TempDirectory, NamesAreUnique) {
