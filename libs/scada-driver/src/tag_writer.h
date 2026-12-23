@@ -145,6 +145,10 @@ public:
     // The system tags of a channel that has no engine, a disabled one
     // (SystemTags::publish_idle).
     void publish_idle(const CompiledChannel& channel) noexcept;
+    // The same for one disabled device of a channel that runs
+    // (SystemTags::publish_idle_device).
+    void publish_idle_device(const CompiledChannel& channel,
+                             std::size_t device) noexcept;
 
     // When `publish_system` next writes the counters.
     [[nodiscard]] std::int64_t system_due_ns() const noexcept {

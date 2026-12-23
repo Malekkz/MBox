@@ -37,7 +37,15 @@ scada_add_test(scada-conf-unit-test KIND unit
   DEPENDS scada::conf scada::test-support
   # Their own processes, each within the unit timeout: in the tsan build
   # the whole binary passed its 60 s (PR 250); these two take 19 s and 5 s.
-  SUITES TreeScan ValidationStream)
+  SUITES TreeScan ValidationStream
+  # The rest, 679 tests in 40 suites, came to 52 to 55 s of its 60 s under
+  # tsan on a 4-processor x86-64 machine (#496), with no suite above 6.5 s:
+  # in two parts of about 26 s each, split by the suites' measured times.
+  OTHERS_FIRST
+    ChannelRules CheckRun CheckValue ChecksFromFiles Diagnostic
+    ExecutableBuild Expand Expression MergedPoints Names Read References
+    RunTimeExpressions RunTimeTypes Schema TagNames TaskRules
+    ValidationReport)
 # Stage 6, the tag set (#101): trees of more than 1,000 tasks and channels
 # of 1,000 tags, so an executable of its own with its own time limit; under
 # the thread sanitizer they took the unit tests above past theirs.

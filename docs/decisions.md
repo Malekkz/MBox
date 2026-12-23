@@ -9619,6 +9619,46 @@ Consequences:
 - Measured in a container whose kernel has the 16 KiB setting "always", the product's `prefault_stack` of 1 MiB on a fresh 2 MiB thread stack, three runs each (a throwaway program, not committed): with `MADV_HUGEPAGE` 0 faults on the first pass (one huge page was mapped at the thread's start, so the whole stack was resident before the prefault), with the default 67, with `MADV_NOHUGEPAGE` 262; the second pass took 0 faults in every case.
 - The test fails on main in that container (67 faults, 3 of 3 runs) and passes with this change (200 of 200 runs).
 
+## D-331: `scada_tag_notify_wake`, the wakes alone, and `scada-io`'s scan thread wakes after every cycle (#509, TD 2.10, DI 0.35)
+
+Date: 2026-12-23
+Phase / issue: 2, #509 (found by 107-c1b3's trace; #116 point 3); blocks 107-e2. Person review: required (the real-time path).
+Status: accepted (the product owner's ruling, option A, 2026-12-23: https://github.com/Malekkz/MBox/issues/509#issuecomment-7981827215; the lead's approval of the plan and answers to its questions, the same day). Tag database 2.9 to 2.10, driver interface 0.34 to 0.35, each with a migration note.
+
+Context: DI 2.5 had `scada-io`'s scan thread call `scada_tag_notify` once per cycle, but nothing in the cycle did, so a consumer of an `io.scan` tag was woken only at its wait's 100 ms slice. `scada_tag_notify` cannot simply be added: besides its futex wakes it looks for missing regions of other processes (which can map and populate one) and, once a minute, repeats the clock check (which allocates and makes a few hundred system calls), neither allowed on the `SCHED_FIFO` scan thread (CLAUDE.md, DI 13.3).
+
+Decision:
+- **The library.** `Attachment::notify` is split: `wake()` (`SCADA_RT`, `noexcept`) holds its wakes unchanged, one futex wake per ring and queue the calling thread wrote since its previous wake and one on `cycle_seq`; `notify()` is `wake()` and then the look and the clock check, so its behaviour is unchanged. The C function `scada_tag_notify_wake(ctx)` calls `wake()` with no exception guard: SCADA_E_INVALID for no context or an observer, SCADA_E_IO with errno for a refused wake, SCADA_OK otherwise. `futex_wake_all` is `SCADA_RT`.
+- **The scan thread.** `ScanThread::after_cycle`, the `SCADA_RT` hook that `ScanWorker` calls after `ScanEngine::scan()` and so after the last channel, calls the wake once per cycle, every cycle (the ruling's option A), and counts the wakes and those refused. The wake is a `TagWakeFn` given to `ScanThread` and `ScanRunner` (default `&scada_tag_notify_wake`), as the write is a `TagWriteFn`, so a unit test gives a stub. Protocol drivers are unchanged: their channel workers run under the normal scheduler and keep `scada_tag_notify` after each delivery, and the scan thread's `notify` at a channel's CONNECTING stays outside the cycle.
+- **Where the look and the clock check run** (the lead's Q1; the ruling's wording corrected). The ruling named `scada_tag_heartbeat`, but the heartbeat is real-time safe by TD 13 ("no allocation, no lock, no system call") and control tasks rely on it, so it stays untouched. `scada-io`'s main thread already calls `scada_tag_status`, which does both, once a second: `beat()` calls `watch_tagd`, which looks for `scada-tagd` once per `TAGD_LOOK_PERIOD_NS` (1 s, D-327). TD 8.4 now requires a process that calls the wake to call `scada_tag_notify` or `scada_tag_status` from another thread at least once a second. Two `static_assert`s in `driver.cpp` pin it: `TAGD_LOOK_PERIOD_NS` and the default heartbeat period, at which `scada-io` beats with no option to change it, are at most 1 s.
+- **CLAUDE.md** (the lead's Q2): unchanged. Its exception for "one `scada_tag_notify` per cycle" covers the wake, a strict subset; naming it there is a later change for the owner.
+- **Test seam.** `scada::tag::testing::set_clock_check_interval(ctx, ns)` (header `scada/tag/testing.h`, not installed) makes the clock check due at once and then every `ns`; `DriverSettings::clock_check_interval_ns` and `scada::io::TestHooks::clock_check_interval_ns` pass it on after each attach. Only test programs set them (`scada-io-counted` sets 1 ns), never a production command line.
+
+Measurements (x86-64, this container, 4 cores, normal scheduler: `SCHED_FIFO` is refused here; `scada-io-counted`, 1 ms scan, 10,000 counted cycles, the lateness of each armed sleep from its deadline to the return of `clock_nanosleep`, three runs each). The lead's Q4: measured only, no perf limit.
+
+| | p50 | p99 | max |
+| --- | --- | --- | --- |
+| Without the wake (today) | 35 to 38 us | 121 to 142 us | 1.5 to 2.3 ms |
+| With the wake | 43 to 47 us | 138 to 146 us | 1.7 to 4.4 ms |
+
+The max is the scheduler's on a shared host and varies run to run in both; the medians differ by about 8 us. No ARM64 figures are recorded: the counted test prints its `scan sleep lateness` line only to its own output, which the pipeline shows for a failed test alone and does not keep, so a run on an ARM64 machine is needed to measure them. #531 records the figures where the pipeline keeps them, on both architectures; the ARM64 figures on target hardware remain 107-e2's measurement.
+
+Consumer wake (test `l`, 20 ms scan, 50 changes): with the wake the gap from a change's `update_mono_ns` to the waiter's return was 99 us median, 279 us max; with the wake removed, 92.5 ms median and 96.8 ms max, so the test fails as it should.
+
+Consequences:
+- A consumer of `io.scan`'s tags (HMI, historian, alarms, `scada-cmd`'s feedback check) is woken within a scan period of the write, not at its wait's 100 ms slice; #509's block on 107-e2 goes.
+- A waiter on `io`'s `cycle_seq` sees every scan cycle, whether or not it wrote.
+- Conformance test 29's process row (PR 511, 107-c1b3; D-329) makes the futex wake a required call: a wake between any two of the scan thread's sleeps, and no other new call. With the wake removed it fails (135 and 64 sleeps with no wake before them, one per generation).
+
+Tests:
+- `scada-tag-wake-alloc-test` (unit; not under the sanitizers): with `io` attached before `web`, so that `web`'s `cmd.io.web` region is missing at `io`'s attach and its look is due again after 1.2 s, and the clock check due at every call, at least 1,000 writes and wakes on a thread of their own make 0 allocations and 0 mappings (every form of `operator new`, and `malloc`, `calloc`, `realloc` and `mmap` wrapped by the linker); one `scada_tag_notify` afterwards maps the region, so the look was due; and after the same wakes one `scada_tag_status`, the call `scada-io`'s main thread makes once a second, maps it too (the review of PR 530, in place of a process test: `scada-io`'s test tag set gives `io` no region of another process to look for). With `scada_tag_notify` in place of the wake the test fails: 18,811 allocations and 2 mappings. Also: a waiter on `io`'s cycle is woken by the wake, and the wake refuses no context and an observer.
+- `scada-driver-unit-test` `ScanThreadWake.TheScanWakesOnceAfterEveryCycle`: a stub wake, refusing every third call, is called once after each cycle; refusals are counted apart from refused writes.
+- `scada-driver-scan-integration-test`:
+  - `IoCountedProcess.TheScanThreadAllocatesNothingIn10000Cycles` (conformance test 3's process row): the clock check kept due, still `allocations=0` and `minflt=0`, and at least 10,000 wakes (`scada_tag_notify_wake` wrapped by the linker in `scada-io-counted`); it prints the lateness.
+  - `IoTimedProcess.AConsumerIsWokenWithinOneScanPeriodOfAWrite` (dev and release builds only, the lead's Q3): median gap at most one period (20 ms), the check that tells the wake from the old 100 ms slice, and every gap at most 80 ms (the review of PR 530; 50 ms before). The 80 ms is slack for CI, not a target: the consumer runs under the normal scheduler and can itself be preempted on a loaded runner, so a single gap may be long while the median stays at microseconds; 80 ms is still under the 100 ms slice the old behaviour sits at. The test prints the median and the max.
+
+Amended by #531 (D-347, 2026-12-23): the pipeline now records the counted test's lateness, the consumer wake gap and the traced cycles and wakes in the log of every integration share, x86-64 and ARM64, dev and release; the paragraph above that says no ARM64 figures are recorded holds for runs before D-347.
+
 ## D-332: Tests that count page faults on the tag database keep it on tmpfs (#512)
 
 Date: 2026-12-23
@@ -9711,6 +9751,36 @@ Consequences:
 - **In dev and release, conformance 26 passes before and after**, and its check of no late beat does not fail without the fix there.
 - **ARM64 dev was not measured.** CI's logs do not show it: the test prints its reader's timing only when it fails, and it passes there (12.87 s in the dev ARM64 root step of main e0b4b2f1).
 
+## D-334: `scada-io` leaves a disabled channel and a disabled device alone (#517)
+
+Date: 2026-12-23
+Phase / issue: 2, #517; found while planning 107-c2a (#107); follows D-244, D-252, D-254 and D-265. A precondition of 107-c2b.
+Status: accepted (the lead's approval of the plan, 2026-12-23). No contract change; an erratum for DI 13.5 is proposed on #136.
+
+Context: DI 3.5 and 12 say that a disabled channel is never connected, that nothing is sent to a disabled device, and that their points are BAD with NOT_INIT and their `state` is 0. The scan of local I/O (D-252) and the channel opener (D-254) never looked at `enabled`. `scada-io` opened a disabled channel and read its inputs GOOD, read a disabled device like any other, and published neither DISABLED. A channel this build cannot run (`not_run`, which the compile makes a disabled channel, D-244) was tried again and again and read COMM_FAIL.
+
+Decision:
+- **The opener** skips a disabled channel: no open, no retry, no `io-channel-open` record.
+- **The scan** never reads, writes or takes over a disabled channel. The points of a disabled channel or device keep what 9.1 wrote (NOT_INIT, or a restored value): no sample, no COMM_FAIL, no STALE. Every device is published DISABLED to the order link, at the build and at the take-over, so check 8 refuses its requests CONFIG_MISMATCH. An order that still reaches the scan ends the same way.
+- **The system tags** of a disabled channel are written once by the scan thread before its first cycle, as a disabled protocol channel's are (`TagWriter::publish_idle`). Those of a disabled device of an open channel are written the same way (`publish_idle_device`). The system tags of enabled local channels are still not written: #518.
+- **The backends.** `open_channel` is given the whole channel, so the lines of a disabled device inside it are the backend's to leave out: not looked for, not requested, no `at_start` level, no sample, and a write that names one is REFUSED. DI 3.5 decides this, since 13.5 is silent. The simulator and the test HAL do it; 107-g and 107-h must.
+
+**What the fail-safe code must do with them (for 107-c2b).** This covers only what is disabled in the configuration a process starts with, and that no earlier configuration was driving. An output of such a channel or device has:
+- no row in the fail-safe table, so no state, no `<output>.failsafe` change and no journal record, NOT_APPLIED included;
+- no `at_start`, no `on_shutdown` and no other fail-safe write;
+- no part in what the orderly stop waits for.
+
+Today `ScanEngine::add_fail_safe_rows` still makes rows for them. The stop step (D-274) skips a disabled channel, but not a disabled device of an enabled one, whose writes the backend would now refuse and the step would log as `io-safe-write-failed`. Neither can happen before 107-c2b, since outputs are refused until then; 107-c2b changes both, with tests.
+
+**Open: disabled while driving (#528).** DI 12 does not say what happens to an energised output when a reload, or a restart with a new configuration, disables its device or channel. That affects safety, so the owner rules on it. Until then this decision says nothing about that case, and 107-c2b may not serve outputs.
+
+Consequences:
+- Tests, each seen to fail before the change: `ScanOrdersTest.ADisabledDevice*` and `.ADisabledChannel*`, `ScanOpenTest.ADisabledChannelIsNeverOpened` and `.ADisabledDeviceStaysDisabledAtTheTakeOver`, `IoSimHal.ADisabledDevicesLinesAreLeftAlone`, and on the real `scada-io` `IoDisabledProcess.*`: a disabled channel, a `gpio` channel that is not run, and a disabled device beside an enabled one.
+- `ScanOpenTest.ADisabledChannelNeverTakesAStateOver`, `IoHal.ADisabledDevicesLinesAreNeitherPlacedNorWrittenNorRead` and `IoSimHal.AnOpenWithoutTheLinesOfADisabledDeviceSucceeds` each isolate one guard that another one hid from the tests above (found by mutants).
+- Mutants: 12 changes, one for each guard; each fails a test.
+- CONFIG_MISMATCH is tested at the engine only (`ScanOrdersTest`), since `scada-io` has no order link yet. 107-c2a, which adds it, brings the process test, for a disabled device and a disabled channel.
+- An `at_start: safe` output of a disabled device is tested at the HAL on the simulator (`IoSimHal`, `IoHal`): never looked for, never driven. `scada-io` itself refuses every configured output today, a disabled device's too (`io-outputs-not-served`), so the same test on the process comes with 107-c2b.
+
 ## D-343: The children of the sanitizer builds: an audit of the exit-status coincidence, a guard that they have no sanitizer runtime, and the real validation child tested without 13.1's limits (#523)
 
 Date: 2026-12-23
@@ -9755,3 +9825,24 @@ Consequences:
 - With a leak put in the child's `main()` path by hand, the new test fails under asan in every case. In the refused case the status was still 1, and the standard-error check was what failed it. Without the leak it passes under asan-ubsan and tsan.
 - 13.1's limits on a real child stay tested where they can hold: dev, release and the `root` label.
 - A real driver's check mode with a sanitizer is still not run as a child (D-203). Its code is tested in-process.
+
+## D-347: The integration shares print the scan figures from CTest's LastTest.log (#531)
+
+Date: 2026-12-23
+Phase / issue: 2, #531 (from D-331, #509); amends D-331.
+Status: accepted (the lead's approval of the plan, 2026-12-23). No contract change.
+
+Context: `scada-io-counted` measures the scan's sleep lateness (p50, p99, max), the timed test the wake gap of an io-tag consumer (median, max), and conformance test 29's process row the traced scan's cycles and wakes (D-331). Each test prints its figures to its own output, which CTest shows only for a failed test (`--output-on-failure`), and the pipeline uploaded no test log, so a green run recorded none of them, on either architecture.
+
+Decision:
+- **A line in the job log, not an artifact.** `.github/actions/test-share` gains a last step, `Scan figures`, run with `if: always()` on the `integration` share of every preset that uses the action (dev and release on x86-64 and ARM64, and the sanitizer presets, which build no counted test). It reads `build/<preset>/Testing/Temporary/LastTest.log`, where CTest keeps every test's output, a passing test's too, and prints each figure line prefixed with the machine and the preset, for example `aarch64 release: scan sleep lateness, p50/p99/max in us: …`.
+- **Nothing else of the log.** Each pattern (`grep -xE`) matches one whole line of fixed words and digits: `scan sleep lateness, p50/p99/max in us: N/N/N`, `consumer wake gap, median/max in us: N/N`, `io.scan: cycles=N wakes=N`. No other line of the log can match (the lead's condition).
+- **Measured only.** The step never fails the job: a figure the share did not produce (a sanitizer preset, a run that stopped earlier) prints as `not recorded`. No limit is added (D-331, the lead's Q4).
+
+Reason: the job log is kept with the run, is read where the result is read, and costs one `grep` over a local file (under a second of a 40 min share); an artifact needs an upload, a name and a retention period, and is one more place to look.
+
+Consequences:
+- Every run records the figures of both architectures, dev and release. Target-hardware ARM64 figures remain 107-e2's measurement.
+- A test that renames or reformats its figure line makes the step print `not recorded`, which the reader sees; the step does not fail.
+
+Tests: the step's script, run locally against the dev build's `LastTest.log` after `scada-driver-scan-integration-test`, printed the four figure lines and exit 0; against a preset with no log it printed `not recorded` for each figure and exit 0. The pipeline run of this change shows the lines for x86-64 and ARM64, dev and release.

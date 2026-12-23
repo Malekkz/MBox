@@ -61,9 +61,11 @@ struct Opened {
     std::unique_ptr<HalChannelState> state;
 };
 
-void open(Opened& out, const std::string& lamp_at_start = "hold") {
+void open(Opened& out, const std::string& lamp_at_start = "hold",
+          bool device_enabled = true) {
     out.compiled = compile_io(sim_tree(lamp_at_start));
     ASSERT_TRUE(out.compiled.status.ok()) << out.compiled.errors;
+    out.compiled.config.channels.at(0).devices.at(0).enabled = device_enabled;
     out.hal = std::make_unique<IoHal>(out.clock);
     ASSERT_EQ(
         out.hal->open_channel(out.compiled.config.channels.at(0), out.state),
@@ -104,6 +106,25 @@ TEST(IoHal, AtStartPlacesTheOutputLinesAtTheOpen) {
     EXPECT_EQ(level(safe, 2), true);  // lamp: safe state on
     EXPECT_EQ(level(safe, 3), true);
     EXPECT_EQ(level(safe, 4), std::nullopt);
+}
+
+// Nothing is sent to a disabled device (DI 3.5; #517): its `safe` outputs
+// are not placed at the open, a write to one is refused and stores nothing,
+// and it has no sample.
+TEST(IoHal, ADisabledDevicesLinesAreNeitherPlacedNorWrittenNorRead) {
+    Opened opened;
+    open(opened, "safe", false);
+    EXPECT_EQ(level(opened, 2), false);  // its safe state is on
+    EXPECT_EQ(level(opened, 3), false);
+    const std::array<HalWrite, 1> writes{
+        HalWrite{.point = 2, .value = driver::raw_bool(true)}};
+    std::array<HalWriteResult, 1> results{};
+    ASSERT_EQ(opened.hal->write_outputs(opened.compiled.config.channels.at(0),
+                                        *opened.state, writes, results),
+              HalStatus::OK);
+    EXPECT_EQ(results[0], HalWriteResult::REFUSED);
+    EXPECT_EQ(level(opened, 2), false);
+    EXPECT_EQ(read(opened), (std::array<double, 4>{-1, -1, -1, -1}));
 }
 
 TEST(IoHal, TheInputsFollowTheirProfilesFromTheOpen) {

@@ -155,6 +155,11 @@ protected:
         return compiled_.config.channels.at(0);
     }
 
+    // The channel's one device, disabled in the configuration.
+    void disable_the_device() {
+        compiled_.config.channels.at(0).devices.at(0).enabled = false;
+    }
+
     [[nodiscard]] HalStatus open() {
         return hal_->open_channel(channel(), state_);
     }
@@ -232,6 +237,22 @@ TEST_F(IoSimHal, TheOpenPlacesTheSafeLevelsAsReportedSafeWrites) {
     EXPECT_EQ(report.writes[0].line, HORN);
     EXPECT_EQ(report.writes[0].call, Call::SAFE);
     EXPECT_TRUE(report.writes[0].value);
+}
+
+// DI 3.5: nothing is sent to a disabled device. The open places no safe
+// level on its lines, not even one the tool refuses, and does not look for
+// them; a read has no sample of it; a write to it is refused.
+TEST_F(IoSimHal, ADisabledDevicesLinesAreLeftAlone) {
+    disable_the_device();
+    tool().set_write_mode(0, HORN, sim::WriteMode::REFUSE);
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_TRUE(tool().report(0).writes.empty());
+    const std::vector<sim::SimLevel> levels = tool().levels(0);
+    ASSERT_EQ(levels.size(), 4U);
+    EXPECT_EQ(levels[HORN].level, std::nullopt);  // at_start safe: not driven
+    EXPECT_EQ(read(), (std::array<double, 4>{-1, -1, -1, -1}));
+    EXPECT_EQ(write(LAMP, true), HalWriteResult::REFUSED);
+    EXPECT_TRUE(tool().report(0).writes.empty());
 }
 
 TEST_F(IoSimHal, AnInputTheToolSetReplacesItsProfileUntilCleared) {
@@ -437,6 +458,17 @@ TEST_F(IoSimHal, AnOpenWithoutItsChannelOrLinesFails) {
     ASSERT_TRUE(SimState::create(state_path(), channels, RING).ok());
     EXPECT_EQ(open(), HalStatus::FAILED);
     EXPECT_EQ(state(), nullptr);
+}
+
+// A disabled device's lines need not exist (DI 3.5): they are not requested.
+TEST_F(IoSimHal, AnOpenWithoutTheLinesOfADisabledDeviceSucceeds) {
+    std::filesystem::remove(state_path());
+    const std::vector<sim::SimChannelSpec> channels{
+        {.name = "c1", .lines = {"level", "1", "2"}},  // no line 3
+    };
+    ASSERT_TRUE(SimState::create(state_path(), channels, RING).ok());
+    disable_the_device();
+    EXPECT_EQ(open(), HalStatus::OK);
 }
 
 TEST_F(IoSimHal, AnOpenWithoutAStateFileFails) {

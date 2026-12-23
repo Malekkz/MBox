@@ -579,11 +579,36 @@ TEST_F(TreeScan, TwentyThousandFilesAreReadAndOneMoreIsCF113) {
     }
     EXPECT_EQ(scan(), Lines{});
     EXPECT_EQ(tree().files.size(), MAX_TREE_FILES);
+    // The tree keeps about what its files hold, all empty here: at most a
+    // few bytes of room each, not a read chunk of 64 KiB (#496: 1.25 GiB).
+    constexpr std::size_t ROOM_PER_FILE = 64;
+    std::size_t kept = 0;
+    for (const TreeFile& file : tree().files) {
+        kept += file.content.capacity();
+    }
+    EXPECT_LE(kept, MAX_TREE_FILES * ROOM_PER_FILE);
     touch(root() / "tags" / "one_more.yaml");
     // The 20,001st file in path order is the last name of tags/.
     EXPECT_EQ(scan(), Lines{"tags/t9999.yaml:1:1: error CF-113: the tree "
                             "exceeds its limit of 20000 files"});
     EXPECT_EQ(error_count(), 1U);
+}
+
+// #496: a kept file holds about its own size, not a whole read chunk of
+// 64 KiB. Each did before, so a tree of 20,000 small files took more than
+// 1.2 GiB to scan (and ran a ThreadSanitizer build out of mappings).
+TEST_F(TreeScan, AKeptFileHoldsAboutItsOwnSizeNotAReadChunk) {
+    constexpr std::size_t SMALL_FILE = 1000;
+    constexpr std::size_t KEPT_BOUND = 4096;
+    write("system.yaml", "");
+    write("tags/a.yaml", "a");
+    write_size("tags/b.yaml", SMALL_FILE);
+    EXPECT_EQ(scan(), Lines{});
+    ASSERT_EQ(tree().files.size(), 3U);
+    for (const TreeFile& file : tree().files) {
+        EXPECT_LT(file.content.capacity(), KEPT_BOUND) << file.path;
+    }
+    EXPECT_EQ(tree().files.at(2).content.size(), SMALL_FILE);
 }
 
 TEST_F(TreeScan, RefusedEntriesCountTowardTheLimit) {

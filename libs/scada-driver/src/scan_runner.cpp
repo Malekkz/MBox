@@ -91,6 +91,24 @@ public:
     }
 };
 
+// The system tags of what the configuration disables (3.5; #517): never
+// connected, `state` 0 and every count 0, as a disabled protocol channel's.
+// Once, before the first cycle: nothing of it changes while the scan runs.
+void publish_disabled(TagWriter& sink,
+                      const CompiledChannel& channel) noexcept {
+    if (!channel.enabled) {
+        sink.publish_idle(channel);
+    } else {
+        for (std::size_t device = 0; device < channel.devices.size();
+             ++device) {
+            if (!channel.devices[device].enabled) {
+                sink.publish_idle_device(channel, device);
+            }
+        }
+    }
+    sink.notify();
+}
+
 InputsOnlyHost& inputs_only_host() noexcept {
     // Stateless: one for the process.
     static InputsOnlyHost host;
@@ -112,11 +130,12 @@ std::int64_t scan_stall_limit_ns(std::int64_t period_ns) noexcept {
 
 ScanThread::ScanThread(scada_ctx* ctx, std::optional<std::uint16_t> owner,
                        Clock& clock, TagWriteFn write, const Hal& hal,
-                       std::int64_t period_ns) noexcept
+                       std::int64_t period_ns, TagWakeFn wake) noexcept
     : ctx_(ctx),
       owner_(owner),
       clock_(&clock),
       write_(write),
+      wake_(wake),
       hal_(&hal),
       period_(period_ns) {}
 
@@ -287,6 +306,7 @@ Status ScanThread::build() noexcept {
             sinks_.push_back(std::make_unique<TagWriter>(
                 ctx_, std::move(each.points), std::move(room).value(),
                 std::move(each.system)));
+            publish_disabled(*sinks_.back(), channel);
             served_.push_back(ScanChannel{.compiled = &channel,
                                           .state = nullptr,
                                           .slot = &opener_->slot(index),
@@ -316,6 +336,15 @@ Status ScanThread::build() noexcept {
 
 SCADA_RT void ScanThread::after_cycle(void* self) noexcept {
     auto* const thread = static_cast<ScanThread*>(self);
+    // Every cycle, whether it wrote or not (DI 2.5, D-331): the consumers of
+    // the rings written wake now, not at their wait's 100 ms cap, and a
+    // waiter on the cycle counter sees each cycle. Futex wakes only.
+    if (thread->wake_ != nullptr) {
+        if (thread->wake_(thread->ctx_) != SCADA_OK) {
+            thread->refused_wakes_.fetch_add(1, std::memory_order_relaxed);
+        }
+        thread->wakes_.fetch_add(1, std::memory_order_relaxed);
+    }
     std::uint64_t refused = 0;
     for (const std::unique_ptr<TagWriter>& sink : thread->sinks_) {
         refused += sink->refused();
@@ -380,7 +409,7 @@ std::unique_ptr<ChannelThread> ScanRunner::make_writer(
     scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
     TagWriteFn write) const {
     return std::make_unique<ScanThread>(ctx, owner, clock, write, *hal_,
-                                        period_ns_);
+                                        period_ns_, wake_);
 }
 
 Status ScanRunner::assign(ChannelThread& thread,

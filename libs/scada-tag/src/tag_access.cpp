@@ -231,10 +231,19 @@ void Attachment::append_change_of(std::uint32_t handle, const TagRef& tag,
 
 void Attachment::check_clock(std::int64_t now_mono_ns) noexcept {
     // Relaxed: see the declaration.
-    next_clock_check_mono_ns_.store(now_mono_ns + CLOCK_CHECK_INTERVAL_NS,
-                                    std::memory_order_relaxed);
+    next_clock_check_mono_ns_.store(
+        now_mono_ns + clock_check_interval_ns_.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
     clock_syscall_.store(clock_reads_enter_kernel_now(),
                          std::memory_order_relaxed);
+}
+
+void Attachment::set_clock_check_interval(std::int64_t interval_ns) noexcept {
+    // Relaxed: see the declarations.
+    clock_check_interval_ns_.store(
+        interval_ns > 0 ? interval_ns : CLOCK_CHECK_INTERVAL_NS,
+        std::memory_order_relaxed);
+    next_clock_check_mono_ns_.store(0, std::memory_order_relaxed);
 }
 
 bool Attachment::change_valid(std::size_t owner_index,

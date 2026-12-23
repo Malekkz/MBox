@@ -34,6 +34,7 @@
 #include "scada/driver/transport.h"
 #include "scada/service/notify.h"
 #include "scada/tag/scada_tag.h"
+#include "scada/tag/testing.h"
 #include "scada/tag/types.h"
 #include "scan_runner.h"
 #include "siphash.h"
@@ -688,6 +689,9 @@ private:
     // What the attach just made did with retained values (TD 12), once
     // per attach: the record `driver-retained` (D-266). Not real-time.
     void log_retained() noexcept;
+    // Tests only: the settings' clock check interval, if any, given to the
+    // context just attached (D-331).
+    void apply_clock_check_interval() noexcept;
     void waiting_for(std::string_view text, LogLevel level,
                      std::string_view message_id) noexcept;
     // The service manager's status text, once it changed; nothing logged.
@@ -1413,8 +1417,16 @@ Status Driver::Impl::attach() noexcept {
                           "attach as " + settings_.process +
                               " failed with code " + std::to_string(code));
     }
+    apply_clock_check_interval();
     log_retained();
     return {};
+}
+
+void Driver::Impl::apply_clock_check_interval() noexcept {
+    if (settings_.clock_check_interval_ns > 0) {
+        scada::tag::testing::set_clock_check_interval(
+            ctx_, settings_.clock_check_interval_ns);
+    }
 }
 
 Status Driver::Impl::owner_of(const CompiledChannel& channel,
@@ -3182,6 +3194,17 @@ void Driver::Impl::warn_if_failing(std::int64_t now) noexcept {
     }
 }
 
+// The scan thread of local I/O wakes with scada_tag_notify_wake alone
+// (D-331): the look for missing regions and the clock check it leaves out
+// run here, on the main thread, through scada_tag_status, and the tag
+// library needs them at least once a second (TD 8.4). watch_tagd runs at
+// every beat and looks once per TAGD_LOOK_PERIOD_NS; scada-io beats at the
+// default period, which no option of it changes.
+static_assert(detail::TAGD_LOOK_PERIOD_NS <= NS_PER_S,
+              "the main thread's scada_tag_status must come once a second");
+static_assert(DEFAULT_HEARTBEAT_PERIOD_NS <= NS_PER_S,
+              "scada-io's beats must come at least once a second");
+
 void Driver::Impl::watch_tagd(std::int64_t now) noexcept {
     if (ctx_ == nullptr || now < next_tagd_look_) {
         return;
@@ -3345,6 +3368,7 @@ detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
     switch (verdict) {
         case detail::AttachVerdict::ATTACHED:
             pin_small_block();
+            apply_clock_check_interval();
             log_retained();
             break;
         case detail::AttachVerdict::WAIT:

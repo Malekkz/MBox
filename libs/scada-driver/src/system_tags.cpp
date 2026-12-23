@@ -451,21 +451,29 @@ bool SystemTags::publish_idle(const CompiledChannel& channel) noexcept {
          ++slot) {
         wrote = put(slot, 0, true) || wrote;
     }
-    for (std::size_t device = 0;
-         device < handles_.devices && device < channel.devices.size();
-         ++device) {
-        for (std::size_t signal = 0; signal < DEVICE_SIGNALS; ++signal) {
-            const auto which = static_cast<DeviceSignal>(signal);
-            if (which == DeviceSignal::IDENTITY_OK ||
-                which == DeviceSignal::IDENTITY) {
-                continue;  // no verdict: NOT_INIT from the walk of 9.1
-            }
-            const std::uint64_t bits =
-                which == DeviceSignal::REQUESTS_PER_SCAN
-                    ? requests_per_scan(channel.devices[device].plan)
-                    : 0;
-            wrote = put(device_slot(device, which), bits, true) || wrote;
+    for (std::size_t device = 0; device < channel.devices.size(); ++device) {
+        wrote = publish_idle_device(channel, device) || wrote;
+    }
+    return wrote;
+}
+
+bool SystemTags::publish_idle_device(const CompiledChannel& channel,
+                                     std::size_t device) noexcept {
+    if (device >= handles_.devices || device >= channel.devices.size()) {
+        return false;
+    }
+    bool wrote = false;
+    for (std::size_t signal = 0; signal < DEVICE_SIGNALS; ++signal) {
+        const auto which = static_cast<DeviceSignal>(signal);
+        if (which == DeviceSignal::IDENTITY_OK ||
+            which == DeviceSignal::IDENTITY) {
+            continue;  // no verdict: NOT_INIT from the walk of 9.1
         }
+        const std::uint64_t bits =
+            which == DeviceSignal::REQUESTS_PER_SCAN
+                ? requests_per_scan(channel.devices[device].plan)
+                : 0;
+        wrote = put(device_slot(device, which), bits, true) || wrote;
     }
     return wrote;
 }

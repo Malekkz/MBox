@@ -14,6 +14,7 @@
 
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): POSIX signal numbers are declared here, not in <csignal>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -275,7 +276,8 @@ TEST_F(DriverProcess, APeerCloseOfAnIdleConnectionIsSeenAtOnce) {
         FAIL() << "no driver";
     }
     observe();
-    ASSERT_TRUE(eventually(handle("d1.v"), [](const scada_value& value) {
+    const std::uint32_t value_tag = handle("d1.v");
+    ASSERT_TRUE(eventually(value_tag, [](const scada_value& value) {
         return good_with(value, 8);
     }));
     const std::int64_t killed_ns =
@@ -283,14 +285,60 @@ TEST_F(DriverProcess, APeerCloseOfAnIdleConnectionIsSeenAtOnce) {
             SteadyClock::now().time_since_epoch())
             .count();
     ASSERT_TRUE(end_with(*sim, SIGKILL).has_value());
-    const std::optional<scada_change> failed =
-        next_change_where([](const scada_change& change) {
-            return (change.quality_flags & SCADA_FLAG_COMM_FAIL) != 0;
-        });
+    std::string seen;
+    const std::array<std::uint32_t, 1> watched{value_tag};
+    const std::optional<scada_change> failed = next_change_where(
+        [value_tag](const scada_change& change) {
+            return change.handle == value_tag &&
+                   (change.quality_flags & SCADA_FLAG_COMM_FAIL) != 0;
+        },
+        watched, seen);
     if (!failed.has_value()) {
-        FAIL() << driver->err();
+        FAIL() << "changes seen: " << seen << "\n" << driver->err();
     }
     EXPECT_LT(failed->update_mono_ns - killed_ns, 600'000'000);
+    EXPECT_TRUE(stops_cleanly(*driver));
+}
+
+// TD 8.3 (#514): the observer subscribes before the driver has made its
+// change ring, so its subscription starts at the ring's end, with a gap,
+// the first time it is polled after the ring is mapped. d1.v is written
+// GOOD 8 before that poll, and the driver writes it again only at its next
+// poll, 10 s later, with the same value: no change of it follows the gap.
+// next_change_where reads its watched tag after the gap and finds the
+// value; skipping the gap, it would wait for a change that never comes.
+TEST_F(DriverProcess, AChangeWrittenBeforeTheRingIsFollowedIsSeenAfterTheGap) {
+    start_tagd({{.name = "line1", .tags = {"d1.v"}}});
+    auto sim = start_sim({"--set", "1", "0", "0", "8"});
+    if (!sim.has_value()) {
+        FAIL() << "no simulator";
+    }
+    observe();
+    const std::uint32_t value_tag = handle("d1.v");
+    auto driver = start_driver(
+        joined(tcp_channel("line1", port_of(*sim)), device("d1", 1, "2")));
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    // Read without polling the subscription: the ring the look maps is not
+    // followed yet.
+    ASSERT_TRUE(holds_unfollowed(value_tag, [](const scada_value& value) {
+        return good_with(value, 8);
+    })) << driver->err();
+    std::string seen;
+    const std::array<std::uint32_t, 1> watched{value_tag};
+    const std::optional<scada_change> found = next_change_where(
+        [value_tag](const scada_change& change) {
+            return change.handle == value_tag &&
+                   change.quality == SCADA_QUALITY_GOOD && change.value == 8;
+        },
+        watched, seen);
+    if (!found.has_value()) {
+        FAIL() << "changes seen: " << seen;
+    }
+    // It came through the gap: the read's update time is the write's.
+    EXPECT_NE(seen.find("gap"), std::string::npos) << seen;
+    EXPECT_GT(found->update_mono_ns, 0);
     EXPECT_TRUE(stops_cleanly(*driver));
 }
 
