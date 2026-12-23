@@ -103,6 +103,11 @@ jobs:
       - name: Test as root (dev)
         if: matrix.share == 'unit'
         run: sudo "$(command -v ctest)" --preset root
+      # The 300-device test's figures from that run (D-338).
+      - uses: ./.github/actions/rate-figures
+        if: always() && matrix.share == 'unit'
+        with:
+          build-dir: build/dev
 
   build-test-x86-64:
     name: ${{ needs.events.outputs.prefix }}build and test (x86-64)
@@ -160,6 +165,11 @@ jobs:
       - name: Test as root (dev)
         if: matrix.share == 'unit'
         run: sudo "$(command -v ctest)" --preset root
+      # The 300-device test's figures from that run (D-338).
+      - uses: ./.github/actions/rate-figures
+        if: always() && matrix.share == 'unit'
+        with:
+          build-dir: build/dev
 
   build-test-arm64:
     name: ${{ needs.events.outputs.prefix }}build and test (ARM64)
@@ -740,6 +750,11 @@ jobs:
       - name: Give back the files the tests as root wrote
         if: always() && matrix.preset == 'asan-ubsan' && matrix.share == 'unit'
         run: sudo chown -R "$(id -u):$(id -g)" build/asan-ubsan
+      # The 300-device test's figures from that run (D-338).
+      - uses: ./.github/actions/rate-figures
+        if: always() && matrix.preset == 'asan-ubsan' && matrix.share == 'unit'
+        with:
+          build-dir: build/asan-ubsan
 
   sanitizers:
     name: ${{ needs.events.outputs.prefix }}sanitizers

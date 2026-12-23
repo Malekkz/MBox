@@ -159,7 +159,7 @@ else:
 
 | Check | Runs | Machine |
 | --- | --- | --- |
-| `build and test (A, S)` | For A `x86-64` and `ARM64`, S `unit`, `drivers` and `integration`: builds `dev`, checks that its three shares hold every test of `dev` once, and runs share S (`ctest --preset dev-share-S`); the `unit` share then runs the `root` tests with sudo | A, natively |
+| `build and test (A, S)` | For A `x86-64` and `ARM64`, S `unit`, `drivers` and `integration`: builds `dev`, checks that its three shares hold every test of `dev` once, and runs share S (`ctest --preset dev-share-S`); the `unit` share then runs the `root` tests with sudo and prints the 300-device test's rate figures from that run (`.github/actions/rate-figures`, D-338) | A, natively |
 | `build and test (A)` | Passes only if the three `build and test (A, S)` shares passed | x86-64 |
 | `release build and test (A, S)` | The same for `release`; the `unit` share then runs conformance test 26 with sudo and makes the staged install tree and the licence report | A, natively |
 | `release build and test (A)` | Passes only if the three `release build and test (A, S)` shares passed | x86-64 |
@@ -167,7 +167,7 @@ else:
 | `perf (ARM64, share K of 3)` | The same, built and run natively | ARM64 |
 | `perf` | Passes only if all six perf shares (three on each architecture) passed | x86-64 |
 | `check` | Passes only if `check (format)`, both `check (banned, rt, share K of 2)` and every `check (tidy K of 8)` passed, the two banned and rt shares together checked every translation unit exactly once, and the eight tidy shares together linted every selected unit exactly once; prints the totals and each share's seconds | x86-64 |
-| `sanitizers (P, S)` | For P `asan-ubsan` and `tsan`, S `unit`, `drivers` and `integration`: builds the preset, checks that its three shares hold every test of P once, and runs share S (`ctest --preset P-share-S`); the `asan-ubsan` `unit` share then runs the tests labelled `root` with sudo (`ctest --preset root-asan-ubsan`) and gives the files they wrote under `build/asan-ubsan` back to the runner's user | x86-64 |
+| `sanitizers (P, S)` | For P `asan-ubsan` and `tsan`, S `unit`, `drivers` and `integration`: builds the preset, checks that its three shares hold every test of P once, and runs share S (`ctest --preset P-share-S`); the `asan-ubsan` `unit` share then runs the tests labelled `root` with sudo (`ctest --preset root-asan-ubsan`) and gives the files they wrote under `build/asan-ubsan` back to the runner's user, then prints the 300-device test's rate figures from that run (D-338) | x86-64 |
 | `sanitizers` | Passes only if all six sanitizer shares passed | x86-64 |
 | `fuzz` | `fuzz`: builds only the fuzz targets, checks that each fuzz test's executable was built (`tools/check/fuzz_targets.py`), and runs every fuzz target for 60 s | x86-64 |
 | `model check` | herd7 builds; `ctest --preset model` (conformance test 4) | x86-64 |
