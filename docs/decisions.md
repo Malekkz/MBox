@@ -9641,7 +9641,7 @@ Measurements (x86-64, this container, 4 cores, normal scheduler: `SCHED_FIFO` is
 | Without the wake (today) | 35 to 38 us | 121 to 142 us | 1.5 to 2.3 ms |
 | With the wake | 43 to 47 us | 138 to 146 us | 1.7 to 4.4 ms |
 
-The max is the scheduler's on a shared host and varies run to run in both; the medians differ by about 8 us. The ARM64 figures are in the pipeline's log of the counted test (`scan sleep lateness`).
+The max is the scheduler's on a shared host and varies run to run in both; the medians differ by about 8 us. No ARM64 figures are recorded: the counted test prints its `scan sleep lateness` line only to its own output, which the pipeline shows for a failed test alone and does not keep, so a run on an ARM64 machine is needed to measure them.
 
 Consumer wake (test `l`, 20 ms scan, 50 changes): with the wake the gap from a change's `update_mono_ns` to the waiter's return was 99 us median, 279 us max; with the wake removed, 92.5 ms median and 96.8 ms max, so the test fails as it should.
 
