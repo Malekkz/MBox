@@ -26,6 +26,11 @@ set(SCADA_FUZZ_SECONDS 60 CACHE STRING
 # was started.
 set(SCADA_TEST_ENVIRONMENT)
 
+# Texts that a program with a sanitizer runtime defines or references, for
+# ForbidSymbols.cmake: the children started under 13.1's limits in the
+# sanitizer builds must have none (#523, D-343).
+set(SCADA_SANITIZER_RUNTIME_SYMBOLS "__asan_|__tsan_|__lsan_|__ubsan_|__sanitizer_")
+
 if(SCADA_SANITIZER STREQUAL "")
   return()
 endif()

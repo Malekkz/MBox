@@ -15,6 +15,17 @@ scada_target_defaults(scada-confchild-probe)
 if(NOT SCADA_SANITIZER STREQUAL "")
   target_compile_options(scada-confchild-probe PRIVATE -fno-sanitize=all)
   target_link_options(scada-confchild-probe PRIVATE -fno-sanitize=all)
+  # A test that fails if the probe ever links a sanitizer runtime, which
+  # could not run under the limits above (#523, D-343). Undefined symbols
+  # count too, since a shared runtime is only referenced.
+  add_test(NAME scada-confchild-probe-no-sanitizer-test
+    COMMAND "${CMAKE_COMMAND}" "-DSCADA_NM=${CMAKE_NM}"
+      "-DSCADA_FILE=$<TARGET_FILE:scada-confchild-probe>"
+      "-DSCADA_FORBIDDEN=${SCADA_SANITIZER_RUNTIME_SYMBOLS}"
+      -DSCADA_UNDEFINED_TOO=ON
+      -P "${PROJECT_SOURCE_DIR}/cmake/ForbidSymbols.cmake")
+  set_tests_properties(scada-confchild-probe-no-sanitizer-test
+    PROPERTIES LABELS unit TIMEOUT 60)
 endif()
 set(probe_command ${CMAKE_CROSSCOMPILING_EMULATOR}
   "$<TARGET_FILE:scada-confchild-probe>")

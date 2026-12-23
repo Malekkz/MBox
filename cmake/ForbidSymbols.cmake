@@ -1,18 +1,27 @@
 # cmake -DSCADA_NM=<nm> -DSCADA_FILE=<binary> -DSCADA_FORBIDDEN=<a|b|...>
-#       -P ForbidSymbols.cmake
+#       [-DSCADA_UNDEFINED_TOO=ON] -P ForbidSymbols.cmake
 #
 # Fails if <binary> defines a symbol whose demangled name contains one of
-# the FORBIDDEN texts. The link test of a driver executable (D-185; the
-# review of 8a-3, Q5): the parser, the validator and the expansion of
-# libscada-conf stay out of `scada-drv-*`, which link only the expanded
-# file's reader.
+# the FORBIDDEN texts; with SCADA_UNDEFINED_TOO, if it defines or references
+# one. Two uses:
+# - the link test of a driver executable (D-185; the review of 8a-3, Q5):
+#   the parser, the validator and the expansion of libscada-conf stay out of
+#   `scada-drv-*`, which link only the expanded file's reader;
+# - in the sanitizer builds, the children started under 13.1's limits have
+#   no sanitizer runtime (#523, D-343). A shared runtime is only referenced,
+#   hence SCADA_UNDEFINED_TOO.
 foreach(variable SCADA_NM SCADA_FILE SCADA_FORBIDDEN)
   if(NOT ${variable})
     message(FATAL_ERROR "ForbidSymbols.cmake: ${variable} is not set")
   endif()
 endforeach()
+if(SCADA_UNDEFINED_TOO)
+  set(which "")
+else()
+  set(which --defined-only)
+endif()
 execute_process(
-  COMMAND "${SCADA_NM}" -C --defined-only "${SCADA_FILE}"
+  COMMAND "${SCADA_NM}" -C ${which} "${SCADA_FILE}"
   OUTPUT_VARIABLE symbols
   ERROR_VARIABLE errors
   RESULT_VARIABLE result)
@@ -31,6 +40,11 @@ foreach(text IN LISTS forbidden)
   endif()
 endforeach()
 if(found)
+  # One line each, which CMake does not wrap, for a test that expects a
+  # finding (PASS_REGULAR_EXPRESSION).
+  foreach(text IN LISTS found)
+    message(STATUS "forbidden: ${text}")
+  endforeach()
   list(JOIN found ", " names)
   message(FATAL_ERROR "${SCADA_FILE} defines forbidden symbols: ${names}")
 endif()
