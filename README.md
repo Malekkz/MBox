@@ -92,6 +92,7 @@ end of a run.
 | `ctest --preset unit` | Unit tests only (uses the `dev` build) |
 | `ctest --preset integration` | Integration tests only (uses the `dev` build) |
 | `sudo ctest --preset root` | Tests that must run as root to become other users (label `root`, uses the `dev` build); the other presets leave them out. Run by hand, it leaves `build/dev/Testing` owned by root, so that a later unprivileged `ctest --preset dev` cannot write its log there: `sudo chown -R "$USER" build/dev/Testing` afterwards. The pipeline runs it on GitHub-hosted runners only, which are discarded after the job; a self-hosted runner must not run it |
+| `sudo ctest --preset root-asan-ubsan` | The same tests in the `asan-ubsan` build (decision D-333). Conformance test 26 is not among them: it runs only in builds without a sanitizer, and the `asan-ubsan` build has `scada-tag-rt-reader-sanitizer-smoke-test` in its place, which needs no root. Afterwards `sudo chown -R "$USER" build/asan-ubsan`, as above |
 | `ctest --preset perf` | Performance tests, in the `perf` build |
 | `ctest --preset model` | Model check of the sequence lock, the change ring and the repair after an owner restart (conformance test 4); needs herd7, see `tests/model/README.md`. Only this preset runs it. |
 | `ctest --preset asan-ubsan` | Unit and integration tests under AddressSanitizer with leak detection and UndefinedBehaviorSanitizer |
@@ -166,7 +167,7 @@ else:
 | `perf (ARM64, share K of 3)` | The same, built and run natively | ARM64 |
 | `perf` | Passes only if all six perf shares (three on each architecture) passed | x86-64 |
 | `check` | Passes only if `check (format)`, both `check (banned, rt, share K of 2)` and every `check (tidy K of 8)` passed, the two banned and rt shares together checked every translation unit exactly once, and the eight tidy shares together linted every selected unit exactly once; prints the totals and each share's seconds | x86-64 |
-| `sanitizers (P, S)` | For P `asan-ubsan` and `tsan`, S `unit`, `drivers` and `integration`: builds the preset, checks that its three shares hold every test of P once, and runs share S (`ctest --preset P-share-S`) | x86-64 |
+| `sanitizers (P, S)` | For P `asan-ubsan` and `tsan`, S `unit`, `drivers` and `integration`: builds the preset, checks that its three shares hold every test of P once, and runs share S (`ctest --preset P-share-S`); the `asan-ubsan` `unit` share then runs the tests labelled `root` with sudo (`ctest --preset root-asan-ubsan`) and gives the files they wrote under `build/asan-ubsan` back to the runner's user | x86-64 |
 | `sanitizers` | Passes only if all six sanitizer shares passed | x86-64 |
 | `fuzz` | `fuzz`: builds only the fuzz targets, checks that each fuzz test's executable was built (`tools/check/fuzz_targets.py`), and runs every fuzz target for 60 s | x86-64 |
 | `model check` | herd7 builds; `ctest --preset model` (conformance test 4) | x86-64 |

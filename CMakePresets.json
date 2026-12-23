@@ -202,6 +202,17 @@
       }
     },
     {
+      "name": "root-asan-ubsan",
+      "displayName": "Tests that must run as root (asan-ubsan build): sudo ctest --preset root-asan-ubsan",
+      "inherits": "base",
+      "configurePreset": "asan-ubsan",
+      "filter": {
+        "include": {
+          "label": "root"
+        }
+      }
+    },
+    {
       "name": "release",
       "inherits": "functional",
       "configurePreset": "release"

@@ -3,7 +3,7 @@
 // installed.
 //
 // Usage: scada-tag-rt-reader <base dir> <process> <prefix> <owners> <tags>
-//            <readers> <max seconds> <phase>
+//            <readers> <max seconds> <phase> [<cycle ms> <slice> fifo|other]
 //
 // Attaches as <process>, which the tag set marks REALTIME, resolves the
 // <tags> tags of the simulation <prefix> with <owners> owners in one
@@ -11,8 +11,15 @@
 // threads under SCHED_FIFO, reader i on the i-th processor it may use,
 // modulo their number. Each is a control task: every CYCLE it reads the
 // next SLICE tags with scada_tag_read_many and checks every value, then
-// waits for the start of its next cycle. The main thread, also under
-// SCHED_FIFO, writes the heartbeat every BEAT.
+// waits for the start of its next cycle. The main thread writes the
+// heartbeat every BEAT from its attach on, under SCHED_FIFO once the
+// readers start.
+//
+// The last three arguments, all or none, change that load for the
+// sanitizer smoke test (D-333), which is not conformance test 26: a cycle
+// of <cycle ms> instead of 10 ms, <slice> tags per cycle instead of 5,000,
+// and `other` to run every thread under SCHED_OTHER, without the privilege
+// for SCHED_FIFO; `fifo` is the default.
 //
 // <phase> is where in the owners' 1 ms tick the readers wake (#336, D-289):
 // `sweep` moves each reader's wake SWEEP_STEP_NS on at every cycle, so one
@@ -90,12 +97,17 @@ namespace {
 constexpr int EXIT_FAILED = 1;
 constexpr int EXIT_USAGE = 2;
 constexpr std::size_t ARGUMENTS = 9;
+constexpr std::size_t ARGUMENTS_WITH_LOAD = 12;
 constexpr std::size_t PHASE_ARGUMENT = 8;  // the index of <phase>
 // A fast task (reference 15.2: 10 ms).
 constexpr std::int64_t CYCLE_NS = 10'000'000;
 // Tags one reader reads in one cycle, READ_BATCH at a time: with 4 readers
 // and 50,000 tags every tag is read about every 25 cycles.
 constexpr std::size_t SLICE = 5000;
+// The bounds of <cycle ms> and <slice>.
+constexpr std::uint64_t MAX_CYCLE_MS = 1000;
+constexpr std::uint64_t MAX_SLICE = 1'000'000;
+constexpr std::int64_t NS_PER_MS = 1'000'000;
 constexpr std::size_t READ_BATCH = 500;
 // The heartbeat period: below a third of the 500 ms timeout of a real-time
 // process (section 10.1).
@@ -140,6 +152,14 @@ constexpr std::uint64_t HOLD_AFTER = 200;
 constexpr std::uint64_t SAMPLE_EVERY = 61;
 
 enum class Phase : std::uint8_t { SWEEP, HELD };
+
+// What each reader does in a cycle, and under which policy every thread
+// runs: conformance test 26's by default.
+struct Load {
+    std::int64_t cycle_ns = CYCLE_NS;
+    std::size_t slice = SLICE;
+    bool fifo = true;  // SCHED_FIFO, or SCHED_OTHER
+};
 
 std::optional<std::uint64_t> parse_number(std::string_view text,
                                           std::uint64_t max) {
@@ -212,12 +232,15 @@ struct Counts {
     std::atomic<std::uint64_t> cycles{0};
 };
 
-// Puts the calling thread under SCHED_FIFO at `priority`, on `cpu` if it is
-// not negative.
-bool make_real_time(int priority, int cpu) {
+// Puts the calling thread on `cpu` if it is not negative, and under
+// SCHED_FIFO at `priority` if `fifo`.
+bool make_real_time(int priority, int cpu, bool fifo) {
     const std::array<int, 1> only{cpu};
     if (cpu >= 0 && !scada::test::pin_this_thread(only)) {
         return false;
+    }
+    if (!fifo) {
+        return true;
     }
     const sched_param parameter{.sched_priority = priority};
     return ::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &parameter) ==
@@ -257,14 +280,15 @@ void judge(int status, const scada_value& value, std::uint64_t& last,
 // cycle, long after its start, when the owners write on their own
 // schedule. A write the readers delayed lands after their cycles, wherever
 // the readers woke, and would make the peak follow the readers.
-void sample_update_time(int status, const scada_value& value, Counts& counts) {
+void sample_update_time(int status, const scada_value& value,
+                        std::int64_t cycle_ns, Counts& counts) {
     // A value not yet written, before the owners start, has no update time
     // of theirs.
     if (status != SCADA_OK ||
         (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0 ||
         value.update_time_ns == 0 ||
         phase_of(value.update_time_ns - counts.cycle_start_realtime_ns,
-                 CYCLE_NS) < CYCLE_NS / 2) {
+                 cycle_ns) < cycle_ns / 2) {
         return;
     }
     // In range: phase_of gives 0 to TICK_NS - 1.
@@ -272,22 +296,23 @@ void sample_update_time(int status, const scada_value& value, Counts& counts) {
         phase_of(value.update_time_ns, TICK_NS) / NS_PER_US));
 }
 
-// Reads SLICE tags of `handles` from `next` on, wrapping at the end, and
-// judges every value. Returns where the next slice begins.
+// Reads `load.slice` tags of `handles` from `next` on, wrapping at the
+// end, and judges every value. Returns where the next slice begins.
 std::size_t read_slice(scada_ctx* ctx, std::span<const std::uint32_t> handles,
                        std::size_t next, std::span<std::uint64_t> last,
-                       Counts& counts) {
+                       const Load& load, Counts& counts) {
     std::array<scada_value, READ_BATCH> values{};
     std::array<int, READ_BATCH> status{};
-    for (std::size_t done = 0; done < SLICE;) {
+    for (std::size_t done = 0; done < load.slice;) {
         const std::size_t count =
-            std::min({READ_BATCH, SLICE - done, handles.size() - next});
+            std::min({READ_BATCH, load.slice - done, handles.size() - next});
         static_cast<void>(
             scada_tag_read_many(ctx, handles.subspan(next, count).data(), count,
                                 values.data(), status.data()));
         for (std::size_t i = 0; i < count; ++i) {
             if (counts.reads % SAMPLE_EVERY == 0) {
-                sample_update_time(status.at(i), values.at(i), counts);
+                sample_update_time(status.at(i), values.at(i), load.cycle_ns,
+                                   counts);
             }
             judge(status.at(i), values.at(i), last[next + i], counts);
         }
@@ -328,8 +353,9 @@ std::int64_t writes_peak_of(std::span<const Counts> counts) {
 // minus CLOCK_MONOTONIC. Starts holding at the peak in `held` once
 // HOLD_AFTER cycles were swept.
 std::int64_t next_cycle_start(std::int64_t cycle_start, std::int64_t offset_ns,
-                              Phase phase, Counts& counts) {
-    const std::int64_t next = cycle_start + CYCLE_NS;
+                              Phase phase, std::int64_t cycle_ns,
+                              Counts& counts) {
+    const std::int64_t next = cycle_start + cycle_ns;
     if (phase == Phase::HELD && !counts.holding &&
         counts.cycles.load(std::memory_order_relaxed) >= HOLD_AFTER) {
         counts.holding = true;
@@ -353,12 +379,13 @@ std::int64_t next_cycle_start(std::int64_t cycle_start, std::int64_t offset_ns,
            phase_of(target - phase_of(next + offset_ns, TICK_NS), TICK_NS);
 }
 
-// One reader: a control task that reads SLICE tags every CYCLE_NS, its
-// wake moved in the tick by `phase`, from tag `first` on, until `stop` is
-// set or `end_ns` passes.
+// One reader: a control task that reads `load.slice` tags every
+// `load.cycle_ns`, its wake moved in the tick by `phase`, from tag `first`
+// on, until `stop` is set or `end_ns` passes.
 void read_cycles(scada_ctx* ctx, std::span<const std::uint32_t> handles,
                  std::size_t first, std::int64_t end_ns, Phase phase,
-                 const std::atomic<bool>& stop, Counts& counts) {
+                 const Load& load, const std::atomic<bool>& stop,
+                 Counts& counts) {
     std::vector<std::uint64_t> last(handles.size(), 0);
     std::size_t next = first % handles.size();
     std::int64_t cycle_start = monotonic_ns();
@@ -386,12 +413,13 @@ void read_cycles(scada_ctx* ctx, std::span<const std::uint32_t> handles,
         if (counts.aim_ns < 0) {
             ++counts.strays;
         }
-        next = read_slice(ctx, handles, next, last, counts);
+        next = read_slice(ctx, handles, next, last, load, counts);
         const std::int64_t took = monotonic_ns() - cycle_start;
         counts.longest_cycle_ns = std::max(counts.longest_cycle_ns, took);
         // Relaxed: the main thread only waits for the count to grow.
         counts.cycles.fetch_add(1, std::memory_order_relaxed);
-        cycle_start = next_cycle_start(cycle_start, offset_ns, phase, counts);
+        cycle_start = next_cycle_start(cycle_start, offset_ns, phase,
+                                       load.cycle_ns, counts);
         if (monotonic_ns() > cycle_start) {
             // The cycle overran its period: start the next one now.
             ++counts.overruns;
@@ -408,11 +436,15 @@ void read_cycles(scada_ctx* ctx, std::span<const std::uint32_t> handles,
     }
 }
 
-// The handles of every tag of the simulation `layout`, or nothing.
+// The handles of every tag of the simulation `layout`, or nothing. Called
+// just after attaching; writes the heartbeat every BEAT_NS meanwhile, as a
+// real-time process must from its attach on: resolving 50,000 names took
+// 500 ms under asan, longer than the timeout of 500 ms (#515, D-333).
 std::optional<std::vector<std::uint32_t>> resolve_all(
     scada_ctx* ctx, const scada::sim::Layout& layout) {
     std::vector<std::uint32_t> handles;
     handles.reserve(layout.tags);
+    std::int64_t last_beat_ns = monotonic_ns();
     for (std::uint32_t owner = 0; owner < layout.owners; ++owner) {
         for (std::uint64_t tag = 0;
              tag < scada::sim::tags_of_owner(layout, owner); ++tag) {
@@ -424,6 +456,10 @@ std::optional<std::vector<std::uint32_t>> resolve_all(
                 return std::nullopt;
             }
             handles.push_back(handle);
+            if (monotonic_ns() - last_beat_ns >= BEAT_NS) {
+                static_cast<void>(scada_tag_heartbeat(ctx));
+                last_beat_ns = monotonic_ns();
+            }
         }
     }
     return handles;
@@ -436,10 +472,11 @@ struct Arguments {
     std::size_t readers = 0;
     std::uint64_t max_seconds = 0;
     Phase phase = Phase::SWEEP;
+    Load load;
 };
 
 std::optional<Arguments> parse(std::span<const std::string_view> args) {
-    if (args.size() != ARGUMENTS) {
+    if (args.size() != ARGUMENTS && args.size() != ARGUMENTS_WITH_LOAD) {
         return std::nullopt;
     }
     const std::optional<std::uint64_t> owners =
@@ -466,15 +503,34 @@ std::optional<Arguments> parse(std::span<const std::string_view> args) {
     parsed.readers = *readers;
     parsed.max_seconds = *seconds;
     parsed.phase = args[PHASE_ARGUMENT] == "held" ? Phase::HELD : Phase::SWEEP;
+    if (args.size() == ARGUMENTS_WITH_LOAD) {
+        const std::optional<std::uint64_t> cycle_ms =
+            parse_number(args[PHASE_ARGUMENT + 1], MAX_CYCLE_MS);
+        const std::optional<std::uint64_t> slice =
+            parse_number(args[PHASE_ARGUMENT + 2], MAX_SLICE);
+        const std::string_view policy = args[PHASE_ARGUMENT + 3];
+        if (!cycle_ms || !slice || *cycle_ms == 0 || *slice == 0 ||
+            (policy != "fifo" && policy != "other")) {
+            return std::nullopt;
+        }
+        // In range: at most MAX_CYCLE_MS and MAX_SLICE.
+        parsed.load = {
+            .cycle_ns = static_cast<std::int64_t>(*cycle_ms) * NS_PER_MS,
+            .slice = static_cast<std::size_t>(*slice),
+            .fifo = policy == "fifo"};
+    }
     return parsed;
 }
 
-// Writes the heartbeat every BEAT_NS until SIGTERM or `end_ns`, and tells
-// once every reader has done a cycle. False if waiting failed.
+// Writes the heartbeat at once and then every BEAT_NS until SIGTERM or
+// `end_ns`, and tells once every reader has done a cycle. False if waiting
+// failed. The beat at once: the readers' start comes after the last beat of
+// resolve_all, and a wait of BEAT_NS on top would stretch that gap (D-333).
 bool beat_until_stopped(scada_ctx* ctx, const sigset_t& signals,
                         std::int64_t end_ns, std::span<const Counts> counts) {
     const timespec beat = to_timespec(BEAT_NS);
     bool running = false;
+    static_cast<void>(scada_tag_heartbeat(ctx));
     for (std::uint64_t beats = 0; monotonic_ns() < end_ns; ++beats) {
         if (::sigtimedwait(&signals, nullptr, &beat) >= 0) {
             return true;
@@ -566,7 +622,8 @@ int run(std::span<const std::string_view> args) {
     const std::optional<Arguments> parsed = parse(args);
     if (!parsed.has_value()) {
         std::cerr << "usage: scada-tag-rt-reader <base dir> <process> <prefix> "
-                     "<owners> <tags> <readers> <max seconds> sweep|held\n";
+                     "<owners> <tags> <readers> <max seconds> sweep|held "
+                     "[<cycle ms> <slice> fifo|other]\n";
         return EXIT_USAGE;
     }
     // The watchdog of a real-time thread that does not block.
@@ -599,7 +656,7 @@ int run(std::span<const std::string_view> args) {
         resolve_all(ctx, parsed->layout);
     const std::vector<int> cpus = scada::test::allowed_cpus();
     if (!handles.has_value() || cpus.empty() ||
-        !make_real_time(MAIN_PRIORITY, -1)) {
+        !make_real_time(MAIN_PRIORITY, -1, parsed->load.fifo)) {
         std::cerr << "scada-tag-rt-reader: cannot resolve or cannot run under "
                      "SCHED_FIFO\n";
         scada_tag_detach(ctx);
@@ -622,12 +679,13 @@ int run(std::span<const std::string_view> args) {
             const std::size_t first = i * (handles->size() / parsed->readers);
             readers.emplace_back([ctx, &handles, first, end_ns, cpu, &stop,
                                   &failed, phase = parsed->phase,
-                                  &count = counts.at(i)] {
-                if (!make_real_time(READER_PRIORITY, cpu)) {
+                                  &load = parsed->load, &count = counts.at(i)] {
+                if (!make_real_time(READER_PRIORITY, cpu, load.fifo)) {
                     failed.fetch_add(1);
                     return;
                 }
-                read_cycles(ctx, *handles, first, end_ns, phase, stop, count);
+                read_cycles(ctx, *handles, first, end_ns, phase, load, stop,
+                            count);
             });
         }
         good = beat_until_stopped(ctx, signals, end_ns, counts);

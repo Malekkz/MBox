@@ -209,18 +209,53 @@ target_link_libraries(scada-tag-rt-reader
   PRIVATE scada::tag scada::sim scada::test-support)
 scada_target_defaults(scada-tag-rt-reader)
 scada_test_command(rt_reader_command scada-tag-rt-reader)
-# busy_gate: see tests/CMakeLists.txt.
-scada_add_test(scada-tag-false-trip-root-test KIND integration
-  SOURCES false_trip_root_integration_test.cpp
-  DEPENDS scada::tag scada::tagd scada::sim scada::service scada::test-support
-  ENVIRONMENT
-    "SCADA_TAGD_COMMAND=${tagd_command}"
-    "SCADA_SIM_COMMAND=${sim_command}"
-    "SCADA_TAG_RT_READER_COMMAND=${rt_reader_command}"
-    "SCADA_TAG_BUSY_GATE=${busy_gate}")
-set_tests_properties(scada-tag-false-trip-root-test PROPERTIES LABELS root)
-add_dependencies(scada-tag-false-trip-root-test
-  scada-tagd scada-sim scada-tag-rt-reader)
+# Conformance 26 is a timing test: 2,000,000 reads per second in 10 ms
+# cycles beside a 500 ms real-time heartbeat timeout. Under asan-ubsan a
+# reader's cycle took 7.6 to 8.3 ms of its 10 ms on average and 11 to 12 ms
+# in runs of up to 46, and RLIMIT_RTTIME then ended the reader in 5 of 6
+# runs (D-333). That is the build's speed, not a fault, so the test runs
+# only in builds without a sanitizer, as conformance 22 does; a sanitizer
+# build runs the smoke test below on the same path instead.
+if(SCADA_SANITIZER STREQUAL "")
+  set(scada_conformance_26_timing_build ON)
+else()
+  set(scada_conformance_26_timing_build OFF)
+endif()
+if(scada_conformance_26_timing_build)
+  # busy_gate: see tests/CMakeLists.txt.
+  scada_add_test(scada-tag-false-trip-root-test KIND integration
+    SOURCES false_trip_root_integration_test.cpp
+    DEPENDS scada::tag scada::tagd scada::sim scada::service scada::test-support
+    ENVIRONMENT
+      "SCADA_TAGD_COMMAND=${tagd_command}"
+      "SCADA_SIM_COMMAND=${sim_command}"
+      "SCADA_TAG_RT_READER_COMMAND=${rt_reader_command}"
+      "SCADA_TAG_BUSY_GATE=${busy_gate}")
+  set_tests_properties(scada-tag-false-trip-root-test PROPERTIES LABELS root)
+  add_dependencies(scada-tag-false-trip-root-test
+    scada-tagd scada-sim scada-tag-rt-reader)
+  # The smoke test below is compiled here too but not registered: the check
+  # lints the units of this build, and must see every source file (D-333).
+  add_executable(scada-tag-rt-reader-sanitizer-smoke-test
+    rt_reader_sanitizer_smoke_integration_test.cpp)
+  target_link_libraries(scada-tag-rt-reader-sanitizer-smoke-test PRIVATE
+    scada::tag scada::tagd scada::sim scada::service scada::test-support
+    GTest::gtest_main)
+  scada_target_defaults(scada-tag-rt-reader-sanitizer-smoke-test)
+else()
+  # The memory-safety smoke test of conformance 26's path, not conformance
+  # 26 (D-333): the same processes at a quarter of the load, under
+  # SCHED_OTHER, so it needs no root; no rate or timing is checked.
+  scada_add_test(scada-tag-rt-reader-sanitizer-smoke-test KIND integration
+    SOURCES rt_reader_sanitizer_smoke_integration_test.cpp
+    DEPENDS scada::tag scada::tagd scada::sim scada::service scada::test-support
+    ENVIRONMENT
+      "SCADA_TAGD_COMMAND=${tagd_command}"
+      "SCADA_SIM_COMMAND=${sim_command}"
+      "SCADA_TAG_RT_READER_COMMAND=${rt_reader_command}")
+  add_dependencies(scada-tag-rt-reader-sanitizer-smoke-test
+    scada-tagd scada-sim scada-tag-rt-reader)
+endif()
 
 # Conformance test 22: the real-time safe functions make no system call and
 # no allocation. The probe is traced as a child process. That shows nothing
