@@ -2,6 +2,7 @@
 // #64, decision D-48): the children of ChildProcess die with the test
 // process, and the cleaner of TempDirectory removes its directory.
 
+#include "process_watch.h"
 #include "tagd_fixture.h"
 
 #include "scada/test/child_process.h"
@@ -9,13 +10,8 @@
 
 #include <gtest/gtest.h>
 
-#include <sys/poll.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
-#include <cerrno>
-#include <charconv>
-#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <optional>
@@ -32,46 +28,6 @@ using scada::test::UniqueFd;
 
 // scada-tagd and the two simulator processes.
 constexpr std::size_t RUNNER_PROCESSES = 3;
-
-// A descriptor that becomes readable when the process `pid` ends, whether
-// or not it is a child of the test. Invalid if the process is already gone.
-UniqueFd watch_process(int pid) {
-    const auto pidfd =
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
-        ::syscall(SYS_pidfd_open, pid, 0U);
-    return UniqueFd(static_cast<int>(pidfd));
-}
-
-// Waits until the process watched by `pidfd` has ended.
-::testing::AssertionResult ends(const UniqueFd& pidfd) {
-    using Clock = std::chrono::steady_clock;
-    const Clock::time_point deadline = Clock::now() + WAIT_LIMIT;
-    while (true) {
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - Clock::now());
-        if (left.count() < 0) {
-            return ::testing::AssertionFailure() << "still running";
-        }
-        pollfd wait{.fd = pidfd.get(), .events = POLLIN, .revents = 0};
-        const int ready = ::poll(&wait, 1, static_cast<int>(left.count()) + 1);
-        if (ready > 0) {
-            return ::testing::AssertionSuccess();
-        }
-        if (ready < 0 && errno != EINTR) {
-            return ::testing::AssertionFailure() << "poll failed";
-        }
-    }
-}
-
-std::optional<int> parse_pid(std::string_view text) {
-    int pid = 0;
-    const auto [end, error] =
-        std::from_chars(text.data(), text.data() + text.size(), pid);
-    if (error != std::errc{} || end != text.data() + text.size() || pid <= 0) {
-        return std::nullopt;
-    }
-    return pid;
-}
 
 // What the killed runner printed.
 struct RunnerReport {

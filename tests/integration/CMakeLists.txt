@@ -351,6 +351,21 @@ scada_add_test(scada-test-cleanup-integration-test KIND integration
 add_dependencies(scada-test-cleanup-integration-test
   scada-tagd scada-sim scada-test-killed-runner)
 
+# The same for a process started as another user through scada-test-as-user
+# (PR 538's review): the helper changes its user, which clears the
+# parent-death signal ChildProcess set, and must set it again. Root, to
+# start a process as another user.
+scada_add_test(scada-test-as-user-cleanup-root-test KIND integration
+  SOURCES as_user_cleanup_root_integration_test.cpp
+  DEPENDS scada::tagd scada::service scada::test-support
+  ENVIRONMENT
+    "SCADA_KILLED_RUNNER_COMMAND=${killed_runner_command}"
+    "SCADA_TEST_AS_USER_COMMAND=${as_user_command}")
+set_tests_properties(scada-test-as-user-cleanup-root-test PROPERTIES
+  LABELS root RESOURCE_LOCK scada-check-user)
+add_dependencies(scada-test-as-user-cleanup-root-test
+  scada-test-killed-runner scada-test-as-user)
+
 # The driver process through real tags (decision D-142): scada-tagd, the
 # test protocol's simulator and the test protocol's driver process.
 scada_test_command(tagd_command scada-tagd)
