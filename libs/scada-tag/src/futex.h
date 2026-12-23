@@ -12,6 +12,8 @@
 // `cycle_seq`. The targets are little-endian (contract, section 1), so the
 // low 32 bits of a 64-bit field lie at the address of the field.
 
+#include "scada/common/realtime.h"
+
 #include <bit>
 #include <cstdint>
 #include <span>
@@ -57,9 +59,10 @@ struct FutexWaiter {
 
 // Wakes every thread of every process that waits on the word at `word`.
 // `process_private` as in FutexWaiter. Returns false with errno set if the
-// kernel refused. One system call that does not block; not real-time.
-[[nodiscard]] bool futex_wake_all(const void* word,
-                                  bool process_private = false) noexcept;
+// kernel refused. One system call that does not block and nothing else:
+// the one call a real-time caller may make here (D-331).
+SCADA_RT [[nodiscard]] bool futex_wake_all(
+    const void* word, bool process_private = false) noexcept;
 
 // The futex word of a 64-bit counter: its low 32 bits, which is what a
 // waiter passes as expected value.

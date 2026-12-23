@@ -8,6 +8,7 @@
 
 #include "compile_fixture.h"
 #include "driver_fixture.h"
+#include "scada/common/clock.h"
 #include "scada/common/result.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/confstore/layout.h"
@@ -20,9 +21,12 @@
 
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGTERM is POSIX's, declared here
 #include <sys/syscall.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -32,12 +36,14 @@
 #include <initializer_list>
 #include <ios>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1308,6 +1314,164 @@ TEST_F(IoProcess, AFileWithoutAPeriodAtAReloadLeavesTheScanRunning) {
     EXPECT_EQ(records_with(err, R"(CHANNEL="c1" STATE="open")"), 1U) << err;
 }
 
+#ifdef SCADA_IO_TIMED
+// A thread that waits on the changes of one owner and, for each change of
+// one tag's value, records the time from its `update_mono_ns` to its own
+// return from `scada_sub_next` (1 s cap). Stopped and joined at its end.
+class ChangeGaps {
+public:
+    // `sub` is borrowed and outlives it; `last` is the tag's value now,
+    // from which the first change is a change.
+    ChangeGaps(scada_sub* sub, std::uint32_t tag, std::uint64_t last)
+        : sub_(sub), tag_(tag), last_(last), thread_([this] { run(); }) {}
+    ~ChangeGaps() {
+        stop_.store(true);
+        thread_.join();
+    }
+    ChangeGaps(const ChangeGaps&) = delete;
+    ChangeGaps& operator=(const ChangeGaps&) = delete;
+    ChangeGaps(ChangeGaps&&) = delete;
+    ChangeGaps& operator=(ChangeGaps&&) = delete;
+
+    [[nodiscard]] std::size_t count() {
+        const std::scoped_lock lock(mutex_);
+        return gaps_.size();
+    }
+    // Whether more than `before` gaps came within `limit`.
+    [[nodiscard]] bool grows_beyond(std::size_t before,
+                                    std::chrono::seconds limit) {
+        std::unique_lock lock(mutex_);
+        return grown_.wait_for(lock, limit,
+                               [&] { return gaps_.size() > before; });
+    }
+    // The gaps so far, in ns, sorted.
+    [[nodiscard]] std::vector<std::int64_t> sorted() {
+        std::vector<std::int64_t> copy;
+        {
+            const std::scoped_lock lock(mutex_);
+            copy = gaps_;
+        }
+        std::ranges::sort(copy);
+        return copy;
+    }
+
+private:
+    void run() {
+        while (!stop_.load()) {
+            scada_change change{};
+            const int code = scada_sub_next(sub_, &change, 1'000);
+            const std::int64_t now = scada::monotonic_ns();
+            if (code != SCADA_OK || change.handle != tag_ ||
+                change.value == last_) {
+                continue;
+            }
+            last_ = change.value;
+            {
+                const std::scoped_lock lock(mutex_);
+                gaps_.push_back(now - change.update_mono_ns);
+            }
+            grown_.notify_all();
+        }
+    }
+
+    scada_sub* sub_;
+    std::uint32_t tag_;
+    std::uint64_t last_;
+    std::mutex mutex_;
+    std::condition_variable grown_;
+    std::vector<std::int64_t> gaps_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;  // last: started once the rest is built
+};
+
+// An observer of the database under `base` and its subscription to `owner`,
+// closed at its end.
+class Observed {
+public:
+    Observed(const std::filesystem::path& base, const char* owner) {
+        const std::string base_dir = base.string();
+        const scada_attach_opts options{.base_dir = base_dir.c_str(),
+                                        .retain_dir = nullptr,
+                                        .tagd_uid = std::int64_t{::geteuid()}};
+        EXPECT_EQ(scada_tag_observe_opts(&options, &ctx_), SCADA_OK);
+        if (ctx_ != nullptr) {
+            EXPECT_EQ(scada_sub_open(ctx_, owner, &sub_), SCADA_OK) << owner;
+        }
+    }
+    ~Observed() {
+        scada_sub_close(sub_);
+        scada_tag_detach(ctx_);
+    }
+    Observed(const Observed&) = delete;
+    Observed& operator=(const Observed&) = delete;
+    Observed(Observed&&) = delete;
+    Observed& operator=(Observed&&) = delete;
+
+    [[nodiscard]] scada_ctx* ctx() const { return ctx_; }
+    [[nodiscard]] scada_sub* sub() const { return sub_; }
+
+private:
+    scada_ctx* ctx_ = nullptr;
+    scada_sub* sub_ = nullptr;
+};
+
+// l. A consumer of an io tag is woken within one scan period of the scan's
+// write (DI 2.5, D-331): the scan thread's wake after every cycle. Without
+// it a waiting consumer wakes only at its wait's slice, SCADA_WAIT_SLICE_MS
+// (100 ms). An observer thread waits on `io.scan`'s changes with a 1 s cap
+// while the test changes the simulator's input 50 times at a scan period
+// of 20 ms; each gap is the time from the change's `update_mono_ns` to the
+// return of the waiter's `scada_sub_next`. The median must be within one
+// period, the check that tells the wake from the old slice; every gap
+// within 80 ms, slack for a consumer that is itself preempted on a loaded
+// runner, still under the 100 ms slice (the lead's limits, D-331).
+// Not in the sanitizer builds, whose runtime makes the timing meaningless.
+class IoTimedProcess : public IoProcess {
+protected:
+    // The button's gaps over `changes` changes of the simulator's line 3,
+    // each seen within 5 s; empty on a failure, which is recorded.
+    std::vector<std::int64_t> gaps_of_changes(const Observed& observed,
+                                              int changes) {
+        std::uint32_t button = SCADA_INVALID_HANDLE;
+        scada_value current{};
+        if (scada_tag_resolve(observed.ctx(), "d1.button", &button) !=
+                SCADA_OK ||
+            scada_tag_read(observed.ctx(), button, &current) != SCADA_OK) {
+            ADD_FAILURE() << "d1.button cannot be read";
+            return {};
+        }
+        ChangeGaps gaps(observed.sub(), button, current.value);
+        for (int change = 1; change <= changes; ++change) {
+            const std::size_t before = gaps.count();
+            if (!sim({"set", "c1", "3", change % 2 == 1 ? "1" : "0"}) ||
+                !gaps.grows_beyond(before, std::chrono::seconds(5))) {
+                ADD_FAILURE() << "change " << change << " not seen";
+                return {};
+            }
+        }
+        return gaps.sorted();
+    }
+};
+
+TEST_F(IoTimedProcess, AConsumerIsWokenWithinOneScanPeriodOfAWrite) {
+    constexpr int CHANGES = 50;
+    constexpr std::int64_t PERIOD_NS = 20'000'000;
+    constexpr std::int64_t GAP_LIMIT_NS = 80'000'000;
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    ASSERT_TRUE(start_io("20ms"));
+    ASSERT_TRUE(reads("d1.button", 0));
+    const Observed observed(base(), "io.scan");
+    const std::vector<std::int64_t> sorted = gaps_of_changes(observed, CHANGES);
+    ASSERT_EQ(sorted.size(), static_cast<std::size_t>(CHANGES));
+    const std::int64_t median = sorted[sorted.size() / 2];
+    std::cout << "consumer wake gap, median/max in us: " << median / 1'000
+              << "/" << sorted.back() / 1'000 << "\n";
+    EXPECT_LE(median, PERIOD_NS);
+    EXPECT_LE(sorted.back(), GAP_LIMIT_NS);
+    EXPECT_TRUE(stops());
+}
+#endif
+
 #ifdef SCADA_IO_COUNTED
 // k. Conformance test 3's process row (DI 2.5, 15; D-312): the scan thread
 // of scada-io allocates nothing over 10,000 cycles, through a HAL read
@@ -1356,7 +1520,10 @@ TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
     std::string allocations_word;
     std::string faults_word;
     std::string retimed_word;
-    line >> cycles_word >> allocations_word >> faults_word >> retimed_word;
+    std::string wakes_word;
+    std::string late_word;
+    line >> cycles_word >> allocations_word >> faults_word >> retimed_word >>
+        wakes_word >> late_word;
     ASSERT_TRUE(cycles_word.starts_with("cycles=")) << err;
     ASSERT_TRUE(allocations_word.starts_with("allocations=")) << err;
     EXPECT_GE(std::stoull(cycles_word.substr(7)), 10'000U);
@@ -1368,6 +1535,16 @@ TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
     // (D-323): about 500 sleeps 2 ms apart, so at least 100 of them.
     ASSERT_TRUE(retimed_word.starts_with("retimed=")) << err;
     EXPECT_GE(std::stoull(retimed_word.substr(8)), 100U) << err;
+    // The wake-only notify once per cycle (DI 2.5, D-331), with the tag
+    // library's clock check due throughout: the allocations above are 0
+    // with it. Every counted cycle wakes, so at least 10,000 wakes.
+    ASSERT_TRUE(wakes_word.starts_with("wakes=")) << err;
+    EXPECT_GE(std::stoull(wakes_word.substr(6)), 10'000U) << err;
+    // The lateness of the scan's sleeps, measured only (D-331): printed
+    // for the record of each architecture's run, never judged.
+    ASSERT_TRUE(late_word.starts_with("late_us=")) << err;
+    std::cout << "scan sleep lateness, p50/p99/max in us: "
+              << late_word.substr(8) << "\n";
 }
 #endif
 
@@ -1381,10 +1558,10 @@ TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
 // first and last clock_nanosleep; what comes before and after is outside it
 // (13.3).
 //
-// The wake of consumers that DI 2.5 asks of each cycle (scada_tag_notify) is
-// missing in the product and tracked in #509, which blocks 107-e2: the change
-// that adds it adds its futex wake here, as a required call. Writes come with
-// local outputs (107-c2b).
+// The wake of consumers that DI 2.5 asks of each cycle is
+// scada_tag_notify_wake (#509, D-331): its futex wakes are a required call,
+// at least one between any two sleeps, and the only one this adds. Writes
+// come with local outputs (107-c2b).
 
 // How often each generation's input changes its level, seen at the tag.
 constexpr std::size_t LEVEL_CHANGES = 10;
@@ -1411,35 +1588,61 @@ std::vector<std::vector<long>> traced_threads(const std::string& out) {
     return threads;
 }
 
+// What a cycle's calls hold, between the first and the last sleep.
+struct CycleCalls {
+    std::size_t sleeps = 0;
+    std::size_t wakes = 0;           // futex calls
+    std::size_t sleeps_unwoken = 0;  // sleeps with no wake since the last
+    std::string outside;             // the numbers of calls outside 13.3
+};
+
+// The calls from the first sleep to the last, `first` and `last` bounding
+// them: sleeps, the futex wakes of scada_tag_notify_wake (D-331), and the
+// two calls that stand for none: restart_syscall, the kernel resuming a
+// clock_nanosleep that a stop of the tracer interrupted, and clock_gettime
+// where the vDSO does not serve it (TD 13.1).
+CycleCalls cycle_calls(std::span<const long> calls) {
+    CycleCalls counted;
+    bool woken = true;  // the first sleep ends the cycle before the trace's
+    for (const long call : calls) {
+        if (call == SYS_clock_nanosleep) {
+            ++counted.sleeps;
+            counted.sleeps_unwoken += woken ? 0 : 1;
+            woken = false;
+        } else if (call == SYS_futex) {
+            ++counted.wakes;
+            woken = true;
+        } else if (call != SYS_restart_syscall && call != SYS_clock_gettime) {
+            counted.outside += std::to_string(call) + " ";
+        }
+    }
+    return counted;
+}
+
 // One generation's scan thread: between its first and its last sleep only
-// sleeps, and the two calls that stand for none: restart_syscall, the
-// kernel resuming a clock_nanosleep that a stop of the tracer interrupted,
-// and clock_gettime where the vDSO does not serve it (TD 13.1).
+// the calls of 13.3, with a futex wake between any two sleeps.
 void expect_only_the_calls_of_13_3(const std::vector<long>& calls) {
     const auto first =
         std::find(calls.begin(), calls.end(), SYS_clock_nanosleep);
     const auto last =
         std::find(calls.rbegin(), calls.rend(), SYS_clock_nanosleep).base();
     ASSERT_NE(first, calls.end()) << "no cycle";
-    std::size_t sleeps = 0;
-    std::string outside;
-    for (const long call : std::span<const long>(first, last)) {
-        if (call == SYS_clock_nanosleep) {
-            ++sleeps;
-        } else if (call != SYS_restart_syscall && call != SYS_clock_gettime) {
-            outside += std::to_string(call) + " ";
-        }
-    }
-    EXPECT_TRUE(outside.empty())
-        << "calls outside 13.3, by number: " << outside;
+    const CycleCalls counted = cycle_calls(std::span<const long>(first, last));
+    const std::size_t sleeps = counted.sleeps;
+    EXPECT_TRUE(counted.outside.empty())
+        << "calls outside 13.3, by number: " << counted.outside;
+    // The wake is required: every cycle wakes before it sleeps (DI 2.5).
+    EXPECT_EQ(counted.sleeps_unwoken, 0U)
+        << "sleeps with no wake before them, of " << sleeps;
+    EXPECT_GE(counted.wakes + 1, sleeps);
     // The floor rests on the levels the test sets, not on the time the run
     // took: it sets each one only after it has read the one before, so
     // LEVEL_CHANGES + 1 cycles read a different level each, with a sleep
     // between any two. A slow machine makes the run longer, not the count
-    // smaller. (On time alone: a level reaches the test up to 100 ms late,
-    // #509, which is up to 10 cycles of 10 ms.)
+    // smaller.
     EXPECT_GE(sleeps, LEVEL_CHANGES);
-    std::cout << "io.scan: cycles=" << sleeps << "\n";
+    std::cout << "io.scan: cycles=" << sleeps << " wakes=" << counted.wakes
+              << "\n";
 }
 
 class IoTracedProcess : public IoProcess {

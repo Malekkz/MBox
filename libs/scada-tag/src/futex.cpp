@@ -80,7 +80,7 @@ FutexWait futex_wait_any(std::span<const FutexWaiter> waiters,
     return result >= 0 ? FutexWait::WOKEN : wait_result_of(errno);
 }
 
-bool futex_wake_all(const void* word, bool process_private) noexcept {
+SCADA_RT bool futex_wake_all(const void* word, bool process_private) noexcept {
     const int operation =
         process_private ? (FUTEX_WAKE | FUTEX_PRIVATE_FLAG) : FUTEX_WAKE;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the futex system call has no other form

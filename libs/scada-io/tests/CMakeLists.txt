@@ -44,5 +44,5 @@ if(NOT SCADA_SANITIZER)
   target_link_libraries(scada-io-counted PRIVATE scada::io)
   scada_target_defaults(scada-io-counted)
   target_link_options(scada-io-counted PRIVATE
-    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=aligned_alloc,--wrap=posix_memalign,--wrap=memalign,--wrap=mmap,--wrap=clock_nanosleep")
+    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=aligned_alloc,--wrap=posix_memalign,--wrap=memalign,--wrap=mmap,--wrap=clock_nanosleep,--wrap=scada_tag_notify_wake")
 endif()
