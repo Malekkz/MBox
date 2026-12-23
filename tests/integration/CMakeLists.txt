@@ -439,6 +439,15 @@ if(NOT SCADA_SANITIZER)
     SCADA_IO_COUNTED=1)
   add_dependencies(scada-driver-scan-integration-test scada-io-counted)
 endif()
+# Conformance test 29's process row on scada-io (107-c1b3): the same
+# executable, run by the tracer that follows its thread `io.scan`.
+if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
+  set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
+    ENVIRONMENT "SCADA_IO_TRACED_COMMAND=$<TARGET_FILE:scada-trace-threads>|io.scan|${io_command}")
+  target_compile_definitions(scada-driver-scan-integration-test PRIVATE
+    SCADA_IO_TRACED=1)
+  add_dependencies(scada-driver-scan-integration-test scada-trace-threads)
+endif()
 
 # The Modbus driver process (issue #105, D-257): scada-drv-modbus --store
 # against scada-tagd and scada-modbus-sim.
