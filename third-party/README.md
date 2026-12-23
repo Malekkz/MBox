@@ -7,6 +7,7 @@ third-party code (reference 13.6, 16.3; decisions D-20 to D-22).
 | --- | --- |
 | `dependencies.json` | Every third-party dependency, with version and licence. |
 | `licence-allowlist.json` | The licences a dependency may have. |
+| `system-interfaces.json` | The kernel's interface headers the code includes (`linux/…`), with licence and purpose (D-345). |
 | `<name>/` | Vendored code of the dependency `<name>`, if it is vendored. |
 
 ## What the build does
@@ -71,6 +72,26 @@ Reviewers must check these.
 
 Unknown keys are errors. The compiler, its runtime libraries and the C library
 are part of the toolchain and are not listed (D-21).
+
+## The kernel's interface headers
+
+A header of the Linux kernel's interface to user space (`<linux/…>`) is a
+system interface under `GPL-2.0 WITH Linux-syscall-note`: included, not
+linked, and not a dependency (the product owner's ruling of 2026-12-19 on
+#107; D-345). Each one the code includes is listed in
+`system-interfaces.json`:
+
+```json
+{ "header": "linux/gpio.h", "licence": "GPL-2.0 WITH Linux-syscall-note",
+  "purpose": "What it is used for, one line" }
+```
+
+The build refuses an entry that is not a `linux/<name>.h` header, has
+another licence, is listed twice, or has another key, and writes the list
+as the section "System interfaces" of the licence report. The `check`
+target refuses an include of a `<linux/…>` header the list does not have
+(`scada-system-interface`). The ruling covers these headers only;
+GPL-licensed code stays excluded everywhere else.
 
 ## Changing the allow-list
 

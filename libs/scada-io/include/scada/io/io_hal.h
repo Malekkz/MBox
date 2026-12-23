@@ -27,12 +27,17 @@
 #include "scada/io/sim_state.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 
 namespace scada::io {
+
+namespace gpio {
+class Kernel;
+}  // namespace gpio
 
 // The codes of configuration schemas contract B.5 (0.26.1) and the
 // framework's second-line codes of DI 17.1 that the `io` compile gives.
@@ -54,10 +59,12 @@ public:
     // if not null, gets the reason a simulator channel's open fails. Both
     // borrowed; they must outlive the HAL. `writer` is the process the
     // simulator's report names for each write attempt: `scada-io`, or its
-    // stop step `scada-io-safe` (DI 13.4, 14).
+    // stop step `scada-io-safe` (DI 13.4, 14). `gpio`, if not null, is the
+    // kernel the `gpio` backend uses, borrowed (a test's); null is the
+    // kernel itself. Ignored in a build without the backend.
     explicit IoHal(const driver::Clock& clock, Logger* logger = nullptr,
-                   sim::SimWriter writer = sim::SimWriter::IO) noexcept
-        : clock_(&clock), logger_(logger), writer_(writer) {}
+                   sim::SimWriter writer = sim::SimWriter::IO,
+                   const gpio::Kernel* gpio = nullptr) noexcept;
 
     // Main thread, loader thread or check mode. Compiles each channel's
     // and point's keys into their bindings, each output's `at_start` and
@@ -89,6 +96,12 @@ public:
     // placed before it keeps its safe level (a real line request is one
     // call; the simulator places line by line). FAILED for a channel of another
     // backend (it is not run).
+    //
+    // A `gpio` channel (inputs only, D-345): the chip found by its label
+    // and its input lines requested, those of disabled devices left out
+    // (3.5). FAILED or ABSENT as `gpio_backend.h` says, with one WARNING
+    // record of the reason ("gpio channel not opened", CHANNEL and REASON)
+    // each time the reason changes, not at every retry.
     [[nodiscard]] driver::HalStatus open_channel(
         const driver::CompiledChannel& channel,
         std::unique_ptr<driver::HalChannelState>& state)
@@ -99,17 +112,23 @@ public:
     void close_channel(const driver::CompiledChannel& channel,
                        driver::HalChannelState& state) const noexcept override;
 
-    // Scan thread. One sample per input: the value the tool set, else its
-    // profile at the time since the channel's open. With the shared state,
-    // FAILED if the tool made every call fail, and first the delay the tool
-    // set, waited by reading the clock. Allocates nothing.
+    // Scan thread. A `gpio` channel: one `get values` call per line
+    // request, one sample per input line; FAILED, with no sample, if a call
+    // fails.
+    //
+    // A simulator channel: one sample per input: the value the tool set,
+    // else its profile at the time since the channel's open. With the shared
+    // state, FAILED if the tool made every call fail, and first the delay the
+    // tool set, waited by reading the clock. Allocates nothing.
     SCADA_RT [[nodiscard]] driver::HalStatus read_inputs(
         const driver::CompiledChannel& channel, driver::HalChannelState& state,
         driver::SampleSink& out) const noexcept override;
 
-    // Scan thread. Stores each write's level and, with the shared state,
-    // reports it; REFUSED for a write that does not name an output line of
-    // the channel, and REFUSED, reported as refused, for one whose line the
+    // Scan thread. A `gpio` channel has no output: FAILED.
+    //
+    // A simulator channel: stores each write's level and, with the shared
+    // state, reports it; REFUSED for a write that does not name an output line
+    // of the channel, and REFUSED, reported as refused, for one whose line the
     // tool set to refuse. Failures and delays
     // as `read_inputs`. Allocates nothing.
     SCADA_RT [[nodiscard]] driver::HalStatus write_outputs(
@@ -132,11 +151,18 @@ private:
         const std::string& path) const noexcept;
     void refuse(const driver::CompiledChannel& channel,
                 std::string_view why) const noexcept;
+    [[nodiscard]] driver::HalStatus open_gpio(
+        const driver::CompiledChannel& channel,
+        std::unique_ptr<driver::HalChannelState>& state) const noexcept;
 
     const driver::Clock* clock_;
     Logger* logger_;
     sim::SimWriter writer_;
     mutable std::shared_ptr<sim::SimState> shared_;
+    const gpio::Kernel* gpio_;
+    // The reason of each `gpio` channel's last failed open, by channel:
+    // its record is written once per change. Main thread only.
+    mutable std::map<std::string, std::string> gpio_reasons_;
 };
 
 }  // namespace scada::io

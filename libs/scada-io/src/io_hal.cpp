@@ -1,6 +1,7 @@
 #include "scada/io/io_hal.h"
 
 #include "describe.h"
+#include "gpio_backend.h"
 #include "scada/common/cpu_relax.h"
 #include "scada/common/log.h"
 #include "scada/common/mapped_region.h"
@@ -15,6 +16,7 @@
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
 #include "scada/io/binding.h"
+#include "scada/io/gpio_kernel.h"
 #include "scada/io/profile.h"
 #include "scada/io/sim_command.h"
 #include "scada/io/sim_state.h"
@@ -135,6 +137,11 @@ SCADA_RT const CompiledPoint* point_at(const CompiledChannel& channel,
 SCADA_RT bool simulated(const CompiledChannel& channel) noexcept {
     const ChannelBinding* binding = channel_binding(channel);
     return binding != nullptr && binding->backend == Backend::SIMULATOR;
+}
+
+SCADA_RT bool on_gpio(const CompiledChannel& channel) noexcept {
+    const ChannelBinding* binding = channel_binding(channel);
+    return binding != nullptr && binding->backend == Backend::GPIO;
 }
 
 // The writes of either call: each level stored, REFUSED for a write that
@@ -289,6 +296,16 @@ const PointBinding* point_binding(const driver::CompiledPoint& point) noexcept {
     return dynamic_cast<const PointBinding*>(point.protocol.get());
 }
 
+IoHal::IoHal(const driver::Clock& clock, Logger* logger, sim::SimWriter writer,
+             const gpio::Kernel* gpio) noexcept
+    : clock_(&clock), logger_(logger), writer_(writer), gpio_(gpio) {
+#if SCADA_IO_GPIO_V2
+    if (gpio_ == nullptr) {
+        gpio_ = &gpio::system_kernel();
+    }
+#endif
+}
+
 Status IoHal::describe_channels(const driver::DriverConfig& config,
                                 driver::CompiledConfig& out,
                                 driver::ConfigErrors& errors) const noexcept {
@@ -377,9 +394,50 @@ HalStatus IoHal::open_shared(const CompiledChannel& channel,
     return HalStatus::OK;
 }
 
+HalStatus IoHal::open_gpio(
+    const CompiledChannel& channel,
+    std::unique_ptr<HalChannelState>& state) const noexcept {
+#if SCADA_IO_GPIO_V2
+    detail::GpioOpened opened = detail::gpio_open(*gpio_, channel, state);
+    try {
+        if (opened.status == HalStatus::OK) {
+            gpio_reasons_.erase(channel.name);
+            return opened.status;
+        }
+        // Once per change of the reason, not at every retry (13.5).
+        std::string& last = gpio_reasons_[channel.name];
+        if (std::string now = opened.reason + "|" + opened.points;
+            last != now) {
+            last = std::move(now);
+            if (logger_ != nullptr && opened.points.empty()) {
+                logger_->log(
+                    LogLevel::WARNING, "gpio channel not opened",
+                    {{"CHANNEL", channel.name}, {"REASON", opened.reason}});
+            } else if (logger_ != nullptr) {
+                logger_->log(LogLevel::WARNING, "gpio channel not opened",
+                             {{"CHANNEL", channel.name},
+                              {"REASON", opened.reason},
+                              {"POINTS", opened.points}});
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        // The record is lost; the outcome stands.
+        return opened.status;
+    }
+    return opened.status;
+#else
+    (void)channel;
+    (void)state;
+    return HalStatus::FAILED;  // the backend is not in this build
+#endif
+}
+
 HalStatus IoHal::open_channel(
     const CompiledChannel& channel,
     std::unique_ptr<HalChannelState>& state) const noexcept {
+    if (on_gpio(channel)) {
+        return open_gpio(channel, state);
+    }
     if (!simulated(channel)) {
         return HalStatus::FAILED;  // its backend is not in this build
     }
@@ -410,14 +468,29 @@ HalStatus IoHal::open_channel(
     return HalStatus::OK;
 }
 
-void IoHal::close_channel(const CompiledChannel& /*channel*/,
-                          HalChannelState& /*state*/) const noexcept {
-    // The private memory goes with the state, which the framework frees.
+void IoHal::close_channel(const CompiledChannel& channel,
+                          HalChannelState& state) const noexcept {
+#if SCADA_IO_GPIO_V2
+    if (on_gpio(channel)) {
+        detail::gpio_close(state);  // the lines are released
+        return;
+    }
+#else
+    (void)channel;
+    (void)state;
+#endif
+    // A simulator's private memory goes with the state, which the framework
+    // frees.
 }
 
 SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
                                       HalChannelState& state,
                                       driver::SampleSink& out) const noexcept {
+#if SCADA_IO_GPIO_V2
+    if (on_gpio(channel)) {
+        return detail::gpio_read(state, out);
+    }
+#endif
     const auto* lines = dynamic_cast<const SimulatorChannel*>(&state);
     if (lines == nullptr || !simulated(channel)) {
         return HalStatus::FAILED;

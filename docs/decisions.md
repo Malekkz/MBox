@@ -9740,3 +9740,45 @@ Consequences:
 - Mutants: 12 changes, one for each guard; each fails a test.
 - CONFIG_MISMATCH is tested at the engine only (`ScanOrdersTest`), since `scada-io` has no order link yet. 107-c2a, which adds it, brings the process test, for a disabled device and a disabled channel.
 - An `at_start: safe` output of a disabled device is tested at the HAL on the simulator (`IoSimHal`, `IoHal`): never looked for, never driven. `scada-io` itself refuses every configured output today, a disabled device's too (`io-outputs-not-served`), so the same test on the process comes with 107-c2b.
+
+## D-345: The `gpio` backend reads inputs through the GPIO character device, version 2; the kernel's interface headers are a listed system interface (#107, slice 107-g)
+
+Date: 2026-12-23
+Phase / issue: 2, #107 (slice 107-g, PR 1 of 2); driver interface contract 13 (13.1, 13.3, 13.5), configuration schemas contract annex B; D-305, D-334
+Status: accepted (the lead's approval of the plan and its answers, 2026-12-23). The owner's ruling of 2026-12-19 on kernel uapi headers is recorded here: it was meant for D-309, which went to the simulator-state record of 107-b2a, and was never written down.
+
+Context: `IoHal` compiled `gpio` channels and never ran them (`not_run`, DI 11.3). 107-g adds the backend's input side; outputs come with 107-c2b's fail-safe rules. No test machine has a GPIO chip: this container's kernel has no GPIO at all, and whether the CI runners' kernels have `gpio-sim` is not known yet (PR 2 of 107-g looks, read-only).
+
+Decision:
+- **The owner's ruling, 2026-12-19 (#107, plan question 3).** A header of the Linux kernel's interface to user space (`<linux/…>`, `GPL-2.0 WITH Linux-syscall-note`) is a system interface, not linked GPL code. It is allowed: `<linux/gpio.h>` for this backend, and the 10 the tree already includes (`bpf_common`, `capability`, `filter`, `futex`, `magic`, `openat2`, `prctl`, `seccomp`, `securebits`, `serial`). CLAUDE.md's GPL rule stands for everything else until the decision of reference section 16.
+  - They are listed in `third-party/system-interfaces.json`, not in the dependency list, and their licence is not added to the allow-list. The build refuses an entry that is not a `linux/<name>.h` header, has another licence, is listed twice or has another key, and writes the list as the section "System interfaces" of the licence report. The bill of materials does not list them.
+  - The `check` target refuses an include of a `<linux/…>` header the list does not have (`scada-system-interface`, run with the banned checks, over headers too; no suppression lifts it; a list that cannot be read stops the check).
+- **Built only with version 2.** CMake checks that `<linux/gpio.h>` has the version 2 interface (Linux 5.10 or later); the option `SCADA_IO_GPIO` (on) can turn it off. Without it a `gpio` channel stays `not_run` with that reason.
+- **Inputs only.** A `gpio` channel with an output point is `not_run` ("the gpio backend has no outputs in this build yet"): none of its lines is requested, so no level is driven.
+- **The kernel behind a seam.** `scada/io/gpio_kernel.h` holds the calls the backend makes: whether the kernel has GPIO and its character device (the `gpio` bus, each chip's `dev`), the chips' character devices, opening a chip read-only, the chip and line info, the line request, a chip's bus, close, and `get values`. Production uses the kernel; the unit tests use a model of chips that answers as version 2 does.
+- **The open** (main thread, outside the cycle; DI 13.5):
+  - The chip is found by its label among the chips' character devices (B.1), never by number. No chip of the label is ABSENT. Two chips of the label are FAILED, naming both. A chip that could not be opened or read when none matched is FAILED: it might have been the one.
+  - The kernel lacking GPIO, its character device, or version 2 (a line-info call answered ENOTTY or EINVAL) is FAILED with its reason; ABSENT would promise that a device plugged in could fix it.
+  - A label or line name of 32 bytes or more is FAILED: the kernel's fields hold 31 (the note on #136). A line offset beyond the chip, or a name on no line, is ABSENT: a board variant without that line. A name on two lines, and two points on one line (one by name, one by offset, which validation cannot see), are FAILED.
+  - The lines of a disabled device are not requested and not read (DI 3.5; the #517 erratum to 13.5, D-334).
+  - Each input line is requested with its flags: INPUT, ACTIVE_LOW for `active_low`, BIAS_PULL_UP or BIAS_PULL_DOWN for `bias`; `bias: none` gives no bias flag, which leaves the line's bias as the firmware or device tree set it. `debounce` is the DEBOUNCE attribute in microseconds. One request takes at most 64 lines and 10 attributes; lines past either go to the next request. The consumer is `scada-io`.
+  - A refused request: EBUSY, EPERM or EACCES, EINVAL (a bias or debounce the kernel refuses) and any other errno are FAILED; ENOENT or ENODEV are ABSENT. Every request made before it is released, and the open returns no state (13.5's strong guarantee).
+  - **A chip that needs a helper thread refuses to open** (the lead's answer 1): `scan: helper`, or `scan: auto` on a chip some device above which is on another bus than `platform`, or whose bus cannot be read. Helper threads are not built yet; no I2C or SPI expander runs on the real-time thread. An explicit `every_cycle` is taken as given (CW-660).
+  - **The record.** `IoHal` logs one WARNING, "gpio channel not opened", with CHANNEL, REASON (at most 96 bytes, a field's limit) and POINTS when the reason concerns points, each time the reason changes, not at every retry; an OK open ends it. The opener's `io-channel-open` stays the record of the open's state. DI 11.3 can name the record by a MESSAGE_ID in its next revision.
+- **Debounce only in the kernel** (the lead's answer 2). DI 13.1 asks for debounce in the decode where the controller cannot do it; that is not built. A `debounce` the kernel refuses fails the open, with a reason naming #524. 107-g is **not fully conformant on debounce** until #524.
+- **The read** (`read_inputs`, the scan thread; 13.3): one `get values` call per request, with the mask built at the open; every request first, then one sample per line, so that a failed call gives no sample at all. No allocation, no other system call. A chip removed after the open (ENODEV) stays FAILED until `scada-io` restarts; reopening it is framework work (#525, the lead's answer 6).
+
+Notes for the output side (107-c2b):
+- `at_start: hold` needs a request with neither direction flag (the line as it is), a read of the level, then `GPIO_V2_LINE_SET_CONFIG_IOCTL` to output at that level: two calls, with no other level between them.
+- `at_start: safe` is one request with the OUTPUT flag and the `output_values` attribute.
+- With several requests a channel, a failure on a later request after an earlier one succeeded is UNKNOWN for the later request's lines only.
+- Releasing a line is closing its request's descriptor; the kernel promises no level after that (B.4). `scada-io-safe` uses the same backend.
+
+Consequences: a `gpio` channel of inputs on a memory-mapped controller runs on the scan thread. Nothing is installed (D-305's install gate). CS annex B and DI 13 are unchanged.
+
+Tests:
+- `gpio_backend_test.cpp` on the kernel model: reads by line offset and by name and their samples by point index; each line's settings in its request; 70 lines in two requests, and eleven debounce periods in two; a disabled device's lines; each refusal above (20 cases, FAILED or ABSENT as listed), with nothing left held, no chip left open and one record per reason; a refused second request releasing the first; `every_cycle` taken as given; a failed read with no sample; writes refused; a channel with an output not run.
+- `gpio_alloc_test.cpp` (`scada-io-gpio-alloc-test`, not in the sanitizer builds): 10,000 reads of 70 lines in two requests, with levels changing and failed reads, allocate nothing (conformance test 3 for a `gpio` channel's read).
+- Mutants, each failing a test: a disabled device's lines requested; a state that does not release its lines; the bus check skipped for an unknown bus; the debounce attribute left out; `active_low` left out; samples of a read in which a later call failed; a record at every retry.
+- The dependency check's cases: the list accepted and shown in the report, and the four refusals. `scada-check-test`: an unlisted include reported, including in a header and in `#if 0`; the tree's list decides; an unreadable list stops the check.
+- PR 2 of 107-g: the CI runners looked at, read-only, for `gpio-sim` and configfs, and an integration test against `gpio-sim` that is labelled `board` and exits 77 where it is not there. Loading a module or mounting configfs on a runner goes to the committee first.

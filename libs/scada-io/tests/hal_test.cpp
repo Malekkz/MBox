@@ -173,10 +173,11 @@ TEST(IoHal, TheWritesOfBothCallsAreStoredOnOutputLinesOnly) {
     opened.hal->close_channel(channel, *opened.state);
 }
 
+// `iio` (107-h); the `gpio` backend's own refusals are gpio_backend_test's.
 TEST(IoHal, AChannelOfABackendNotBuiltFailsToOpen) {
     const IoCompiled compiled = compile_io(test::io_tree(
-        "backend: gpio, chip: board-gpio",
-        "          - { name: a, address: { line: 1, direction: input } }\n"));
+        "backend: iio, device: adc0",
+        "          - { name: v, address: { channel: in_voltage0 } }\n"));
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     const TestClock clock;
     const IoHal hal(clock);

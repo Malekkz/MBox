@@ -156,15 +156,25 @@ inline constexpr std::array<SystemTag, 2> UNWRITTEN_DEVICE_TAGS{{
     {.signal = "last_command_stage", .type = "int64"},
 }};
 
-// The devices of a channel's point tags, in order of first appearance.
+// The devices of a channel's point tags, in order of first appearance:
+// its INT64 tags, then its BOOL tags, then its tags of other types.
 inline std::vector<std::string> devices_of(const ChannelTags& channel) {
     std::vector<std::string> devices;
-    for (const std::string& tag : channel.tags) {
+    const auto add = [&devices](const std::string& tag) {
         std::string device = tag.substr(0, tag.find('.'));
         if (std::find(devices.begin(), devices.end(), device) ==
             devices.end()) {
             devices.push_back(std::move(device));
         }
+    };
+    for (const std::string& tag : channel.tags) {
+        add(tag);
+    }
+    for (const std::string& tag : channel.bool_tags) {
+        add(tag);
+    }
+    for (const auto& [tag, type] : channel.typed_tags) {
+        add(tag);
     }
     return devices;
 }

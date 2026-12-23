@@ -80,6 +80,91 @@ function(_scada_json_string_array out json key where problems_var)
   set(${problems_var} "${problems}" PARENT_SCOPE)
 endfunction()
 
+# The kernel's interface headers (D-345, the owner's ruling of 2026-12-19 on
+# #107): a header of the Linux kernel's interface to user space is a system
+# interface under GPL-2.0 WITH Linux-syscall-note, included and not linked.
+# It is listed in its own file, not as a dependency, and its licence is not
+# on the allow-list. Reads `file` into the report rows `out`; problems are
+# appended to the list named by `problems_var`.
+set(_SCADA_SYSTEM_INTERFACE_KEYS header licence purpose)
+set(_SCADA_SYSTEM_INTERFACE_LICENCE "GPL-2.0 WITH Linux-syscall-note")
+function(_scada_system_interfaces out file problems_var)
+  set(problems "${${problems_var}}")
+  set(rows "")
+  set(headers "")
+  _scada_read_json_file(json "${file}")
+  string(JSON type ERROR_VARIABLE error TYPE "${json}" system_interfaces)
+  if(error OR NOT type STREQUAL "ARRAY")
+    list(APPEND problems
+      "system interfaces: \"system_interfaces\" must be an array")
+    set(${problems_var} "${problems}" PARENT_SCOPE)
+    set(${out} "" PARENT_SCOPE)
+    return()
+  endif()
+  string(JSON count LENGTH "${json}" system_interfaces)
+  if(count GREATER 0)
+    math(EXPR last "${count} - 1")
+    foreach(index RANGE ${last})
+      set(where "system interface ${index}")
+      string(JSON type TYPE "${json}" system_interfaces ${index})
+      if(NOT type STREQUAL "OBJECT")
+        list(APPEND problems "${where}: must be an object")
+        continue()
+      endif()
+      string(JSON entry GET "${json}" system_interfaces ${index})
+      foreach(key IN LISTS _SCADA_SYSTEM_INTERFACE_KEYS)
+        unset(field_${key})
+      endforeach()
+      set(entry_ok TRUE)
+      string(JSON member_count LENGTH "${entry}")
+      if(member_count GREATER 0)
+        math(EXPR member_last "${member_count} - 1")
+        foreach(member_index RANGE ${member_last})
+          string(JSON key MEMBER "${entry}" ${member_index})
+          string(JSON type TYPE "${entry}" "${key}")
+          string(JSON value GET "${entry}" "${key}")
+          if(NOT key IN_LIST _SCADA_SYSTEM_INTERFACE_KEYS)
+            list(APPEND problems "${where}: unknown key \"${key}\"")
+            set(entry_ok FALSE)
+          elseif(NOT type STREQUAL "STRING" OR value STREQUAL ""
+                 OR value MATCHES "[;|\n\r\t]")
+            list(APPEND problems
+              "${where}: \"${key}\" must be a non-empty string without ';', '|' or control characters")
+            set(entry_ok FALSE)
+          else()
+            set(field_${key} "${value}")
+          endif()
+        endforeach()
+      endif()
+      foreach(key IN LISTS _SCADA_SYSTEM_INTERFACE_KEYS)
+        if(NOT DEFINED field_${key})
+          list(APPEND problems "${where}: \"${key}\" is missing")
+          set(entry_ok FALSE)
+        endif()
+      endforeach()
+      if(NOT entry_ok)
+        continue()
+      endif()
+      if(NOT field_header MATCHES "^linux/[a-z0-9_]+(/[a-z0-9_]+)*\\.h$")
+        list(APPEND problems
+          "${where}: '${field_header}' is not a header of the kernel's interface (linux/<name>.h)")
+      endif()
+      if(NOT field_licence STREQUAL _SCADA_SYSTEM_INTERFACE_LICENCE)
+        list(APPEND problems
+          "${where}: licence '${field_licence}' must be '${_SCADA_SYSTEM_INTERFACE_LICENCE}'")
+      endif()
+      if(field_header IN_LIST headers)
+        list(APPEND problems "${where}: '${field_header}' is listed more than once")
+      endif()
+      list(APPEND headers "${field_header}")
+      string(APPEND rows
+        "| `${field_header}` | ${field_licence} | ${field_purpose} |\n")
+    endforeach()
+  endif()
+  set(${problems_var} "${problems}" PARENT_SCOPE)
+  set(${out} "${rows}" PARENT_SCOPE)
+endfunction()
+
 # Quotes `text` as a JSON string. Control characters are rejected earlier.
 function(_scada_json_quote out text)
   string(REPLACE "\\" "\\\\" text "${text}")
@@ -87,7 +172,8 @@ function(_scada_json_quote out text)
   set(${out} "\"${text}\"" PARENT_SCOPE)
 endfunction()
 
-# scada_dependencies(LIST <file> ALLOWLIST <file> OUTPUT_DIR <dir>)
+# scada_dependencies(LIST <file> ALLOWLIST <file> OUTPUT_DIR <dir>
+#                    [SYSTEM_INTERFACES <file>])
 #
 # Call once, from the top-level CMakeLists.txt, before any target is created.
 # Stops the configuration if
@@ -97,10 +183,14 @@ endfunction()
 #   - a directory next to LIST (vendored code) is not named after an entry,
 #   - at the end of the configuration, a target of this project links
 #     something that is neither a target of this project, nor a link name of
-#     an entry, nor a platform library.
+#     an entry, nor a platform library,
+#   - an entry of SYSTEM_INTERFACES is malformed, is not a header of the
+#     kernel's interface (linux/<name>.h), or has another licence than
+#     GPL-2.0 WITH Linux-syscall-note (D-345).
 # Writes <dir>/licence-report.md and <dir>/sbom.cdx.json (CycloneDX 1.5).
 function(scada_dependencies)
-  cmake_parse_arguments(PARSE_ARGV 0 arg "" "LIST;ALLOWLIST;OUTPUT_DIR" "")
+  cmake_parse_arguments(PARSE_ARGV 0 arg ""
+    "LIST;ALLOWLIST;OUTPUT_DIR;SYSTEM_INTERFACES" "")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_LIST OR NOT arg_ALLOWLIST
      OR NOT arg_OUTPUT_DIR)
     message(FATAL_ERROR "scada_dependencies: bad arguments")
@@ -112,6 +202,10 @@ function(scada_dependencies)
 
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${arg_LIST}" "${arg_ALLOWLIST}")
+  if(arg_SYSTEM_INTERFACES)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${arg_SYSTEM_INTERFACES}")
+  endif()
 
   # A failed check must not leave earlier output behind that looks valid.
   set(report_file "${arg_OUTPUT_DIR}/licence-report.md")
@@ -313,6 +407,11 @@ function(scada_dependencies)
     endif()
   endforeach()
 
+  set(system_rows "")
+  if(arg_SYSTEM_INTERFACES)
+    _scada_system_interfaces(system_rows "${arg_SYSTEM_INTERFACES}" problems)
+  endif()
+
   if(problems)
     _scada_dependency_fail("${arg_LIST}" ${problems})
   endif()
@@ -342,6 +441,22 @@ function(scada_dependencies)
     string(APPEND report "No third-party dependencies.\n")
   endif()
   string(APPEND report "\nAllowed licences: ${allowed_text}\n")
+  if(arg_SYSTEM_INTERFACES)
+    string(APPEND report
+      "\n## System interfaces\n\n"
+      "Headers of the Linux kernel's interface to user space, from "
+      "`third-party/system-interfaces.json`: included, not linked, and not "
+      "dependencies (decision D-345). Their licence is not on the "
+      "allow-list, which is for dependencies.\n\n")
+    if(system_rows)
+      string(APPEND report
+        "| Header | Licence | Purpose |\n"
+        "| --- | --- | --- |\n"
+        "${system_rows}")
+    else()
+      string(APPEND report "None.\n")
+    endif()
+  endif()
   file(WRITE "${report_file}" "${report}")
 
   # Bill of materials. No timestamp or serial number: the same input gives

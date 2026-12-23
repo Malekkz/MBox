@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "system_interfaces": [
+    {
+      "header": "linux/bpf_common.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "Tests only: the instructions of a seccomp filter that traces a test's threads"
+    },
+    {
+      "header": "linux/capability.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "scada-confchild: the capabilities it drops"
+    },
+    {
+      "header": "linux/filter.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "Tests only: a seccomp filter that traces a test's threads"
+    },
+    {
+      "header": "linux/futex.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "libscada-tag: the futex wake and wait of scada_tag_notify"
+    },
+    {
+      "header": "linux/gpio.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "libscada-io: the GPIO character device, version 2, of the gpio backend"
+    },
+    {
+      "header": "linux/magic.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "Tests only: the tmpfs magic number of a test's directory"
+    },
+    {
+      "header": "linux/openat2.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "libscada-driver: the resolve flags of openat2, which opens a zone file beneath its directory"
+    },
+    {
+      "header": "linux/prctl.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "scada-confchild: the process settings it fixes before it runs"
+    },
+    {
+      "header": "linux/seccomp.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "Tests only: a seccomp filter that traces a test's threads"
+    },
+    {
+      "header": "linux/securebits.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "Tests only: the secure bits scada-confchild sets"
+    },
+    {
+      "header": "linux/serial.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "libscada-driver: a serial port's low latency and RS-485 settings"
+    }
+  ]
+}
