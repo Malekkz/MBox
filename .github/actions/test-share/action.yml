@@ -76,3 +76,37 @@ runs:
       run: |
         set -euo pipefail
         ctest --preset "${PRESET}-share-${SHARE}" --no-tests=error
+
+    # The scan figures of the share's tests (#531, D-347), measured only:
+    # the lateness of scada-io's scan sleeps (p50/p99/max), the wake gap of
+    # an io-tag consumer (median/max) and the traced scan's cycles and wakes
+    # (D-331). CTest keeps every test's output in LastTest.log, a passing
+    # test's too, and the job log keeps this step's lines with the run. Each
+    # pattern matches a whole line of digits and fixed words only, so nothing
+    # else of the log is printed. Always run, never failing; a figure the
+    # share did not produce (another share, a sanitizer build, a test that
+    # did not get there) prints as not recorded.
+    - name: Scan figures (${{ inputs.share }} share)
+      if: always() && inputs.share == 'integration'
+      shell: bash
+      env:
+        PRESET: ${{ inputs.preset }}
+      run: |
+        log="build/${PRESET}/Testing/Temporary/LastTest.log"
+        machine="$(uname -m)"
+        figure() {
+          local found=""
+          if [ -f "${log}" ]; then
+            found="$(grep -xE "$2" "${log}" || true)"
+          fi
+          if [ -z "${found}" ]; then
+            echo "${machine} ${PRESET}: $1: not recorded"
+          else
+            printf '%s\n' "${found}" | sed "s/^/${machine} ${PRESET}: /"
+          fi
+        }
+        figure "scan sleep lateness" \
+          'scan sleep lateness, p50/p99/max in us: [0-9]+/[0-9]+/[0-9]+'
+        figure "consumer wake gap" \
+          'consumer wake gap, median/max in us: [0-9]+/[0-9]+'
+        figure "traced scan" 'io\.scan: cycles=[0-9]+ wakes=[0-9]+'
