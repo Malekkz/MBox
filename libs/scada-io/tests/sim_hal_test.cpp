@@ -247,6 +247,9 @@ TEST_F(IoSimHal, ADisabledDevicesLinesAreLeftAlone) {
     tool().set_write_mode(0, HORN, sim::WriteMode::REFUSE);
     ASSERT_EQ(open(), HalStatus::OK);
     EXPECT_TRUE(tool().report(0).writes.empty());
+    const std::vector<sim::SimLevel> levels = tool().levels(0);
+    ASSERT_EQ(levels.size(), 4U);
+    EXPECT_EQ(levels[HORN].level, std::nullopt);  // at_start safe: not driven
     EXPECT_EQ(read(), (std::array<double, 4>{-1, -1, -1, -1}));
     EXPECT_EQ(write(LAMP, true), HalWriteResult::REFUSED);
     EXPECT_TRUE(tool().report(0).writes.empty());
