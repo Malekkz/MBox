@@ -1126,6 +1126,37 @@ TEST_F(SystemTags, ADeadDeviceShowsItsTimeoutsAndItsDemotion) {
     EXPECT_TRUE(stops_cleanly(*driver));
 }
 
+// #514: the observer asks for the driver's change ring, then, 250 ms
+// later, for its tags region, both before the driver has made them. The
+// look of scada_sub_next that finds the ring comes before the tags region
+// is due for its own look again (a second after its ask), and after that
+// scada_sub_next looks no more. Only the observer's own looks
+// (scada_tag_status, TD 11.4 step 5) find the tags: without them d1.state
+// reads BAD with OWNER_DOWN for the whole wait.
+TEST_F(SystemTags, AnObserverThatAskedBeforeTheDriverStartedSeesItsState) {
+    constexpr int SPACING_MS = 250;
+    start_tagd({{.name = "line1", .tags = {"d1.v", "d2.v"}}});
+    auto sim = start_sim({"--set", "2", "0", "0", "7", "--silent", "1"});
+    if (!sim.has_value()) {
+        FAIL() << "no simulator";
+    }
+    observe();
+    // The ring is missing, so the wait ends without a change: the spacing
+    // of the two asks is checked, not assumed.
+    ASSERT_EQ(sub_next_code(SPACING_MS), SCADA_E_TIMEOUT);
+    const std::uint32_t state = handle("sys.dev.d1.state");
+    auto driver =
+        start_driver(joined(tcp_channel("line1", port_of(*sim)),
+                            device("d1", 1, "0", "100"), device("d2", 2, "0")));
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    EXPECT_TRUE(eventually(state, [](const auto& value) {
+        return good(value) && as_i64(value) == 4;
+    })) << driver->err();
+    EXPECT_TRUE(stops_cleanly(*driver));
+}
+
 TEST_F(SystemTags, AKilledDriversTagsAreOwnerDownAndTheNextLifeCountsAgain) {
     // A kill writes nothing: the tags read OWNER_DOWN. The next life starts
     // its counts again from 0 and connects once (review S4).

@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| Contract version | 2.9 |
+| Contract version | 2.10 |
 | Layout version | 2 |
-| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. 2.4 approved by the product owner on 2026-12-09 (issue #351, D-279): the precedence of retain files by provable recency, and an ambiguous restore made visible. 2.5 approved by the product owner on 2026-12-09 (issue #331, D-277): the log record of retain watches not made. 2.6 approved by the product owner on 2026-12-13 (issue #394, D-287): a retain or alive file replaced between its open and its checks is opened again. 2.7 approved by the product owner on 2026-12-14 (issue #357, D-291): `scada_region_info`, the file name and writer of a region. 2.8 approved by the product owner on 2026-12-14 (issue #336, D-289): conformance test 26 measures a swept and a held phase. 2.9 approved by the product owner on 2026-12-19 (issue #234, D-304): a retired generation of another layout version is kept while any of its `proc` regions is locked. |
+| Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. 2.4 approved by the product owner on 2026-12-09 (issue #351, D-279): the precedence of retain files by provable recency, and an ambiguous restore made visible. 2.5 approved by the product owner on 2026-12-09 (issue #331, D-277): the log record of retain watches not made. 2.6 approved by the product owner on 2026-12-13 (issue #394, D-287): a retain or alive file replaced between its open and its checks is opened again. 2.7 approved by the product owner on 2026-12-14 (issue #357, D-291): `scada_region_info`, the file name and writer of a region. 2.8 approved by the product owner on 2026-12-14 (issue #336, D-289): conformance test 26 measures a swept and a held phase. 2.9 approved by the product owner on 2026-12-19 (issue #234, D-304): a retired generation of another layout version is kept while any of its `proc` regions is locked. 2.10 approved by the product owner on 2026-12-23 (issue #509, D-331): `scada_tag_notify_wake`, the wakes of `scada_tag_notify` alone, for a real-time thread. |
 | Implements | Reference architecture 1.1, section 5 |
 | Owners of this contract | `scada-tagd`, `libscada-tag` |
 
@@ -12,7 +12,7 @@ This contract defines the shared-memory data plane exactly enough that two
 independent implementations would interoperate. All access goes through
 `libscada-tag`; no other code may depend on the binary layout.
 
-This is version 2.4, and layout version 2 is frozen. Layout version 2
+This is version 2.10, and layout version 2 is frozen. Layout version 2
 differs from 1 only in the request id encoding (section 14.2). A later
 change is one of three levels (product owner, 2026-11-22, D-66):
 
@@ -788,6 +788,32 @@ system call. Instead a thread calls `scada_tag_notify()`:
   (a result, an event, a request), so that a slow scan does not delay a
   command or a result.
 
+`scada_tag_notify_wake()` (2.10, D-331) does the first two points alone: the
+same wakes and the same increment of `cycle_seq`, and nothing else. It does
+not look for missing regions and does not repeat the clock check, so it never
+allocates, maps or touches a file; it makes one futex wake, which does not
+block, for each ring or queue the calling thread wrote since its previous wake
+and one for the cycle, and no other system call.
+
+- It is for a real-time thread whose cycle may make those futex wakes but
+  must not run the looks and the clock check: `scada-io`'s scan thread (DI
+  2.5, 13.3) calls it once at the end of every cycle.
+- A process that calls it must also call `scada_tag_notify` or
+  `scada_tag_status` from another thread of the same context at least once a
+  second; `scada-io`'s main thread calls `scada_tag_status` once a second
+  (D-327's look for scada-tagd). Otherwise a region of another process that
+  was missing is not mapped (section 11.2) and the clock check is not
+  repeated (section 13.1).
+- If that thread is busy for more than a second (a long compile at a
+  generation change, for example), the look and the clock check are only
+  delayed until its next call: a region of another process is mapped late
+  and the clock is checked late. Neither is a safety issue: every read of a
+  missing region reports the owner down, and the result of the clock check
+  is only reported (section 13.1).
+- `scada_tag_notify` and `scada_tag_notify_wake` share the record of what
+  each thread last woke: a ring written once is woken by whichever of the two
+  the writing thread calls next.
+
 A consumer's wait always has a timeout. The library caps it at 100 ms and
 checks `write_seq` on waking, so a missed notify delays delivery but cannot
 lose it.
@@ -1289,8 +1315,9 @@ its whole life. A second process with the same name fails to attach with
 
 `cycle_seq` lets another process run in step: a control task bound to a
 synchronous scan waits for the I/O process's `cycle_seq` to change, whether or
-not any tag changed in that scan. It counts the `scada_tag_notify` calls of
-the whole process, from any of its threads; there is none per owner.
+not any tag changed in that scan. It counts the `scada_tag_notify` and
+`scada_tag_notify_wake` calls of the whole process, from any of its threads;
+there is none per owner.
 
 ### 10.1 Liveness
 
@@ -2157,6 +2184,7 @@ int  scada_tag_observe_opts(const scada_attach_opts *opts, scada_ctx **out);    
 void scada_tag_detach(scada_ctx *ctx);
 int  scada_tag_heartbeat(scada_ctx *ctx);              /* RT-safe */
 int  scada_tag_notify(scada_ctx *ctx);                 /* wake consumers; bounded, not RT-safe */
+int  scada_tag_notify_wake(scada_ctx *ctx);            /* the wakes alone, 8.4; futex wakes only; 2.10 */
 int  scada_tag_status(scada_ctx *ctx, scada_status *out);
 int  scada_tag_config_hash(scada_ctx *ctx, uint8_t *out);                                /* 2.1 */
 int  scada_tag_retain_status(scada_ctx *ctx, scada_retain_status_t *out);        /* section 12 */
@@ -2578,7 +2606,8 @@ They may read `CLOCK_REALTIME` and `CLOCK_MONOTONIC`, which both targets
 normally serve from the vDSO without a system call. Some clock sources (certain
 ARM timers, a time-stamp counter the kernel has demoted) make the read a real
 system call. The library checks at attach, and again inside
-`scada_tag_notify()` once a minute, by reading the kernel's current clock
+`scada_tag_notify()` and `scada_tag_status()` once a minute (never inside
+`scada_tag_notify_wake()`, section 8.4), by reading the kernel's current clock
 source name and comparing the time of a clock read through the library with
 the time of a raw `clock_gettime` system call. The read counts as a system
 call when the source is not one the vDSO reads, or when the read takes more
@@ -2608,8 +2637,8 @@ because the real-time rule no longer holds on that unit.
   (section 10.1).
 - All writes to the tags of one owner come from one thread. A `scada_sub`, a
   `scada_queue` and a `scada_waitset` are each used by one thread.
-- `scada_tag_notify` acts for the calling thread: it wakes the consumers of
-  what that thread wrote.
+- `scada_tag_notify` and `scada_tag_notify_wake` act for the calling
+  thread: they wake the consumers of what that thread wrote.
 - The library does not lock to enforce these rules. A debug build checks them
   and stops the process on a violation.
 
@@ -3026,6 +3055,7 @@ Smaller points where this contract adds to or narrows the reference:
 | 2.7 | 2026-12-14 | Issue #357 (D-291), approved by the product owner on 2026-12-14. Section 13: `scada_region_info` and `scada_region_info_t` (96 bytes, `SCADA_REGION_NAME_SIZE` 48): the file name and the writing process of a region by its kind and index, as `scada_map_status` gives them; `SCADA_E_INVALID` for a region that does not exist, such as the `STRINGS` region of an owner with no string slots. Section 3.3 cites it. **Migration:** none; it adds a function and a structure, and no layout, existing structure, existing function or return code changes. A known change outside this contract: libscada-driver's `regions refused` record now gives REGION as the region's file name (`tags.<owner>`, where it gave the bare owner name) and PROCESS for a queue (its producer, where it was empty). Nothing else changes. |
 | 2.8 | 2026-12-14 | Issue #336 (D-289), approved by the product owner on 2026-12-14. Section 15, test 26: two phases of the readers' wakes against the owners' writes. Swept: each reader's wake moves on at every cycle and one run covers every phase; the criterion of section 16 applies to that average, and CI gates on it. Held: the readers wake at the peak of the owners' writes; its rate is measured and reported, not gated, in the 10-minute measurement runs and on the target board (#41). Section 16: the retry-limit row says which figures were of which kind. **Migration:** none for implementations; a measurement before 2.8 is of one fixed phase per run and is comparable with neither figure. Nothing else changes. |
 | 2.9 | 2026-12-19 | Issue #234 (D-304), approved by the product owner on 2026-12-19. 11.3 step 3: a retired generation whose header has another layout version (read with D-300's 12-byte read, never mapped) is kept while any of its `proc` regions is locked, or a lock cannot be tried, or its directory cannot be listed (D-45), where 2.8 unlinked it 30 s after it was retired. It is reported once per start of `scada-tagd` at that timeout (WARNING `retired generation kept`), in place of the timeout's records; it is removed at the first check after its last lock is released, with a NOTICE, and the abandonment bound of 3.3 counts from that release. A missing or short header and a generation of this layout version keep the 30 s removal. **Migration:** no structure, file, name, mode or layout changes; the layout version stays 2 and the retain file format stays 2. A system upgraded by the installation guide's step (all units stopped first) never has such a generation. One that skipped it keeps the old generation's directory, and the memory of its regions in `/dev/shm`, until those processes stop or the system reboots, where 2.8 unlinked the directory after 30 s; size a dedicated `/dev/shm/scada` for it (installation guide, section 10). |
+| 2.10 | 2026-12-23 | Issue #509 (D-331), approved by the product owner on 2026-12-23. 8.4: `scada_tag_notify_wake`, the wakes and the increment of `cycle_seq` of `scada_tag_notify` without its look for missing regions and its clock check; a process that calls it calls `scada_tag_notify` or `scada_tag_status` from another thread at least once a second. 10: `cycle_seq` counts both calls. 13: the function in the interface; 13.1: the clock check is repeated in `scada_tag_notify` and `scada_tag_status`, never in the wake; 13.2: both act for the calling thread. Layout unchanged. Migration: none; an addition. A real-time caller that used `scada_tag_notify` may move to the wake, and must then have another thread of the context call `scada_tag_notify` or `scada_tag_status` at least once a second. |
 | 2.8.1 | 2026-12-15 | Editorial (#234, D-300): the migration note of 2.0 points at the upgrade step in `docs/install.md` and at `scada-tagd`'s record of a process attached to a generation of another layout version, where it said that nothing enforces the step. No rule changes. |
 
 Migration, 2.5 to 2.6: none for data or code. No structure, layout, file

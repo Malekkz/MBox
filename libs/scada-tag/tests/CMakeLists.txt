@@ -64,6 +64,20 @@ set_tests_properties(
 target_include_directories(scada-tag-unit-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 
+# scada_tag_notify_wake neither allocates nor maps (D-331): a program of its
+# own, which replaces the global allocator and wraps the C library's
+# allocator and mmap to count. Not in the sanitizer builds, whose runtime
+# allocates on its own.
+if(NOT SCADA_SANITIZER)
+  scada_add_test(scada-tag-wake-alloc-test KIND unit
+    SOURCES wake_alloc_test.cpp
+    DEPENDS scada::tag)
+  target_include_directories(scada-tag-wake-alloc-test
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+  target_link_options(scada-tag-wake-alloc-test PRIVATE
+    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=mmap")
+endif()
+
 # The observer of the MapStatus unit tests (#117): a program of its own,
 # run by fork and exec, so that its heap does not depend on the tests run
 # before it (#321). Not installed.
