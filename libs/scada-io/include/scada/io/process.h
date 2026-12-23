@@ -58,6 +58,11 @@ struct TestHooks {
     // (DriverSettings::scan_retimes, D-323); empty: none. Set only by
     // `scada-io-counted`, so that conformance test 3 counts across them.
     std::vector<driver::ScanRetime> scan_retimes;
+    // The tag library's clock check interval in ns, above 0: due at every
+    // attach and then at that interval (DriverSettings::
+    // clock_check_interval_ns, D-331); 0: once a minute. Set only by
+    // `scada-io-counted`, to keep the check due through the counted cycles.
+    std::int64_t clock_check_interval_ns = 0;
 };
 
 // The process `io`: the options, the logger, the memory lock (D-312), then

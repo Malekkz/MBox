@@ -18,6 +18,7 @@
 #include "scada/tag/handle.h"
 #include "scada/tag/liveness.h"
 #include "scada/tag/tag_set.h"
+#include "scada/tag/testing.h"
 #include "scada/tag/types.h"
 
 #include <string.h>  // NOLINT(modernize-deprecated-headers): strnlen is POSIX, declared here, not in <cstring>
@@ -371,6 +372,17 @@ int guarded(Call&& call) noexcept {
 
 }  // namespace
 
+namespace scada::tag::testing {
+
+void set_clock_check_interval(scada_ctx* ctx,
+                              std::int64_t interval_ns) noexcept {
+    if (ctx != nullptr) {
+        ctx->attachment->set_clock_check_interval(interval_ns);
+    }
+}
+
+}  // namespace scada::tag::testing
+
 extern "C" {
 
 int scada_tag_attach(const char* process_name, scada_ctx** out) {
@@ -424,6 +436,13 @@ int scada_tag_notify(scada_ctx* ctx) {
         return SCADA_E_INVALID;
     }
     return guarded([&] { return ctx->attachment->notify(); });
+}
+
+SCADA_RT int scada_tag_notify_wake(scada_ctx* ctx) {
+    if (ctx == nullptr) {
+        return SCADA_E_INVALID;
+    }
+    return ctx->attachment->wake();
 }
 
 int scada_tag_status(scada_ctx* ctx, scada_status* out) {

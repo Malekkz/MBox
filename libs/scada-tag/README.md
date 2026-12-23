@@ -590,6 +590,16 @@ its waiters. A real-time task calls it once at the end of a cycle; other
 code after each batch of writes. It also looks again for missing regions
 and repeats the clock check, as `scada_tag_status` does.
 
+`scada_tag_notify_wake` (contract 8.4, 2.10; D-331) makes the same wakes and
+the same increment of `cycle_seq`, and nothing else: no look, no clock
+check, no allocation, no mapping, only the futex wakes. It is for a
+real-time thread, `scada-io`'s scan thread, once at the end of every cycle.
+A process that calls it calls `scada_tag_notify` or `scada_tag_status` from
+another thread at least once a second, for the looks and the clock check.
+`scada::tag::testing::set_clock_check_interval` (`scada/tag/testing.h`,
+tests only) keeps the clock check due, so that a test can show the wake
+never runs it.
+
 | Function | What it does |
 | --- | --- |
 | `scada_sub_open` | Subscribes to the ring of one owner, from its end on. A ring that is not there yet is no error |

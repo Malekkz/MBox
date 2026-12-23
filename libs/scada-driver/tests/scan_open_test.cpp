@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -541,6 +542,45 @@ void stop_and_join(detail::ScanThread& thread) {
     thread.request_stop();
     (void)scan_waits_for(thread, [&] { return thread.returned(); });
     EXPECT_TRUE(thread.join_if_returned());
+}
+
+// The wake after every cycle (DI 2.5, D-331): a stub in place of
+// scada_tag_notify_wake counts its calls and refuses every third. The
+// thread calls it once after each cycle, cycles that wrote nothing
+// included, with its context, and counts the refusals apart from the
+// refused writes.
+// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables): the stub's counter, reached from a function pointer
+std::atomic<std::uint64_t> stub_wakes{0};
+// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
+
+int counting_wake(scada_ctx* /*ctx*/) {
+    const std::uint64_t calls = stub_wakes.fetch_add(1) + 1;
+    return calls % 3 == 0 ? SCADA_E_IO : SCADA_OK;
+}
+
+TEST(ScanThreadWake, TheScanWakesOnceAfterEveryCycle) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled =
+        compile_with(hal, test::one_device("          - { name: button, "
+                                           "address: { line: 3, direction: "
+                                           "input } }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    StepClock clock;
+    ChannelOpener opener(hal, compiled.config.channels, clock);
+    stub_wakes.store(0);
+    detail::ScanThread thread(nullptr, std::nullopt, clock, &scada_tag_write,
+                              hal, MILLI_NS, &counting_wake);
+    ASSERT_TRUE(thread.start().ok());
+    begin_one_channel(thread, compiled.config, opener);
+    EXPECT_TRUE(scan_waits_for(thread, [&] { return thread.wakes() >= 30; }));
+    stop_and_join(thread);
+    // One wake per cycle: the thread's count is the stub's, and the
+    // progress (the waits before the first cycle, then the cycles) is at
+    // least as large.
+    EXPECT_EQ(thread.wakes(), stub_wakes.load());
+    EXPECT_GE(thread.progress(), thread.wakes());
+    EXPECT_EQ(thread.refused_wakes(), thread.wakes() / 3);
 }
 
 // One input channel of the test HAL and a scan thread over it, scanning at
