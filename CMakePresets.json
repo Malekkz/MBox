@@ -213,6 +213,17 @@
       }
     },
     {
+      "name": "root-tsan",
+      "displayName": "Tests that must run as root (tsan build): sudo ctest --preset root-tsan",
+      "inherits": "base",
+      "configurePreset": "tsan",
+      "filter": {
+        "include": {
+          "label": "root"
+        }
+      }
+    },
+    {
       "name": "release",
       "inherits": "functional",
       "configurePreset": "release"

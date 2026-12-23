@@ -159,6 +159,7 @@ ctest --preset unit         # unit tests only (dev build)
 ctest --preset integration  # integration tests only (dev build)
 sudo ctest --preset root    # tests that become other users (dev build)
 sudo ctest --preset root-asan-ubsan   # the same in the asan-ubsan build
+sudo ctest --preset root-tsan         # the same in the tsan build
 ctest --preset perf         # performance tests
 ctest --preset model        # model check, conformance test 4 (needs herd7)
 cmake --install build/dev --prefix stage   # staged install tree
