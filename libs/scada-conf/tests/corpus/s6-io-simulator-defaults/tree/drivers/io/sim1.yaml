@@ -1,0 +1,7 @@
+channel: { name: sim1, backend: simulator }
+devices:
+  - name: ps1.s1
+    points:
+      - { name: button, address: { line: 3, direction: input } }
+      - { name: level, address: { channel: in0 } }
+      - { name: lamp, access: rw, storage: volatile, address: { line: 5, direction: output, at_start: safe } }

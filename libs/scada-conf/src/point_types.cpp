@@ -101,7 +101,14 @@ std::string io_value_type(const Document& document, NodeId point,
     if (!given.empty()) {
         return given;
     }
-    return backend == "gpio" ? "bool" : "float64";
+    // A digital line (`line`) is BOOL on `gpio` and on the simulator (B.3:
+    // "as for `gpio`"); an analog input (`channel`) is FLOAT64. The driver's
+    // compile derives the same from the backend's raw kind (D-361).
+    const std::optional<NodeId> address = child(document, point, "address");
+    const bool line = address && document.kind(*address) == NodeKind::MAP &&
+                      child(document, *address, "line").has_value();
+    return backend == "gpio" || (backend == "simulator" && line) ? "bool"
+                                                                 : "float64";
 }
 
 }  // namespace scada::conf

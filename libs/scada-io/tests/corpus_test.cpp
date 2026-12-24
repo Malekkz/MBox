@@ -195,9 +195,9 @@ std::map<std::string, std::string> targets_in(
     return out;
 }
 
-constexpr std::array<const char*, 3> CORPUS = {"s3-valid-pump-with-fail-safe",
-                                               "s5-valid-fail-safe-defaults",
-                                               "s5-valid-process-settings"};
+constexpr std::array<const char*, 4> CORPUS = {
+    "s3-valid-pump-with-fail-safe", "s5-valid-fail-safe-defaults",
+    "s5-valid-process-settings", "s6-io-simulator-defaults"};
 
 // Each compiled output by its name.
 std::map<std::string, const driver::CompiledOutput*> outputs_by_name(

@@ -599,8 +599,9 @@ TEST(TagNames, TheGeneratedTagsAndTheirTypes) {
         expected);
 }
 
-// S7: an `io` channel's process is `io`; an `io` point is `bool` on
-// `gpio`, `float64` on another backend; a local output has a fail-safe tag
+// S7: an `io` channel's process is `io`; an `io` point is `bool` on a
+// digital line (`gpio`, a simulator `line`) and `float64` on an analog
+// input (D-361); a local output has a fail-safe tag
 // by default, a `step` none; a fail-safe key with `safe` or `release` makes
 // one; `refresh_failures` needs a refreshed output. The step and setpoint
 // outputs write number registers of ps1.m2 (D-124: a step or setpoint

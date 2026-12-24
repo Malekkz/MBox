@@ -24,7 +24,9 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   An output without `at_start` is refused by the framework (CF-642, DI 13.5).
 - The simulator backend (`backend: simulator`) runs from the process's own
   memory. Each input follows its profile (B.3; `scada/io/profile.h`) from the
-  channel's latest open. A simulator has no kernel, so a digital input's
+  channel's latest open; an input without one is `constant` 0, and an output
+  takes none (CF-665). A `line` point is a digital line, a BOOL tag unless it
+  gives `value_type`, as on `gpio`; a `channel` point is FLOAT64 (D-361). A simulator has no kernel, so a digital input's
   `debounce` is always done in the decode, as below (D-350). Each output line keeps the last level written, from
   `at_start` at the open: `safe` drives the output's safe state, `hold` keeps
   the level found (0 in fresh memory).
@@ -153,6 +155,9 @@ ctest --preset integration -R scada-io-sim
   refused open, positions checked at each use, the ring, refused attempts
   and writers, a slot changed by something other than a writer, the lock.
 - `sim_hal_test.cpp`: the backend on the shared state.
+- `tag_type_test.cpp`: the tag set and the compile give every `io` point
+  without `value_type` one type: a tree validated by `scada-conf`, its `io`
+  file compiled with the I/O HAL (D-361).
 - `sim_command_test.cpp`, `sim_tool_test.cpp`: the tool's commands and its
   arguments.
 - `sim_process_test.cpp` (`scada-io-sim-process-test`, integration): the

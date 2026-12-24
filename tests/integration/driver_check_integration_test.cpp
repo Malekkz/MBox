@@ -11,6 +11,7 @@
 #include "scada/common/result.h"
 #include "scada/conf/check_output.h"
 #include "scada/conf/check_run.h"
+#include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/confchild/check_user.h"
 #include "scada/confchild/child.h"
@@ -22,6 +23,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -102,6 +104,13 @@ std::string expanded_text(std::string_view yaml,
     file->process = std::string(process);
     file->config_id = std::string(CONFIG_ID);
     file->config_hash.reset();
+    // Each output's authority entry is placed, as the writer places it, in
+    // the file the fixture parses the tree as (compile_fixture.h).
+    for (conf::OutputAuthority& authority : file->authority) {
+        authority.at.file = "drivers/modbus/c1.yaml";
+        authority.at.line = 1;
+        authority.at.column = 1;
+    }
     file->process_settings.generation_change_limit = "5s";
     file->process_settings.control_attach_grace = "60s";
     if (process == "io") {
@@ -265,6 +274,24 @@ TEST_F(StageSeven, WhatTheCheckCannotRunOnIsExitTwo) {
         << runner().last_errors();
 }
 
+// A simulator tree whose output line gives a `profile`, which B.3 refuses
+// (CF-665 at stage 7; validation leaves it to this check, D-361).
+std::string sim_output_with_profile() {
+    return "channels:\n"
+           "  - protocol: io\n"
+           "    file: drivers/io/c1.yaml\n"
+           "    channel: { name: c1, backend: simulator }\n"
+           "    devices:\n"
+           "      - name: d1\n"
+           "        points:\n"
+           "          - { name: lamp, access: rw, storage: volatile, address: "
+           "{ line: 5, direction: output, at_start: hold, profile: { type: "
+           "constant } } }\n"
+           "outputs:\n"
+           "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.lamp, no_feedback: true }\n";
+}
+
 // scada-io's check mode (D-358) on stage 7's runner: a gpio and an iio
 // channel accepted where neither device exists, by process io.
 TEST_F(StageSeven, IosValidTreeIsAccepted) {
@@ -286,6 +313,27 @@ TEST_F(StageSeven, IosRefusalIsReadByTheParser) {
     ASSERT_TRUE(parsed.ok) << parsed.reason << "\n" << run.output;
     ASSERT_EQ(parsed.output.diagnostics.size(), 1U) << run.output;
     EXPECT_EQ(parsed.output.diagnostics.front().code, 666);
+}
+
+// The real `scada-io --check` gives CF-665 for a profile on an output, and
+// scada-conf's parser reads it (B.3, B.5; #564, D-361).
+TEST_F(StageSeven, IosProfileOnAnOutputIsCf665) {
+    const std::string text = expanded_text(sim_output_with_profile(), "io");
+    const conf::CheckRun run = check(text, "io");
+    ASSERT_EQ(run.kind, conf::CheckRun::Kind::RAN) << run.reason;
+    ASSERT_EQ(run.exit_status, 1) << runner().last_errors();
+    const conf::CheckParse parsed = conf::parse_check_output(
+        run.output, run.exit_status, files_of(text, "io"));
+    ASSERT_TRUE(parsed.ok) << parsed.reason << "\n" << run.output;
+    // The one error is CF-665; the simulator's CW-664 warning stands beside
+    // it.
+    std::vector<std::uint16_t> errors;
+    for (const conf::Diagnostic& each : parsed.output.diagnostics) {
+        if (each.severity == conf::Severity::ERROR) {
+            errors.push_back(each.code);
+        }
+    }
+    EXPECT_EQ(errors, std::vector<std::uint16_t>{665}) << run.output;
 }
 
 // Test 22's trace: the real check mode, traced from its first execve

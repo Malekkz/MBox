@@ -1,0 +1,77 @@
+{
+"format":"scada-expanded",
+"format_version":"1",
+"writer":"*",
+"process":"io",
+"config_id":"fa36d8001c7110da3705315b71fe40417cb3e064948d49dd6501b69f7b18ff44",
+"config_hash":null,
+"secrets":[],
+"counts":["69","319","6","31"],
+"files":["areas.yaml","drivers/io/sim1.yaml","outputs/ps1.yaml"],
+"instances":[["1","3","11"]],
+"fail_safe":[["ps1.lamp","safe","safe","0s","hold","5s","3"]],
+"authority":[{"output":"ps1.lamp","area":"ps1","local_blocks_auto":"false","panel_input":"","panel_active":"","at":"0:2.3"}],
+"sources":["cmd"],
+"process_settings":{"generation_change_limit":"5s","control_attach_grace":"60s","cpus":[],"io_priority":"95","scan_period":"10ms"},
+"root":[
+"mf0:1.1",
+"nP1.1 channels",
+[
+"s1.1",
+[
+"mf1:1.1",
+"nP1.1 protocol",
+"sP1.1 io",
+"nP1.1 file",
+"sP1.1 drivers/io/sim1.yaml",
+"nP1.1 channel",
+[
+"m1.10",
+"nP1.12 name",
+"sPv1.18 sim1",
+"nP1.24 backend",
+"sPv1.33 simulator"
+],
+"nP1.1 devices",
+[
+"s1.1",
+[
+"m3.5",
+"nPi0:3.5 name",
+"sPvi0:3.11 ps1.s1",
+"nPi0:3.5 points",
+[
+"s3.5",
+["mi0:5.9","nP5.11 name","sPv5.17 button","nP5.25 address",["m5.34","nP5.36 line","iPv5.42 3","nP5.45 direction","sPv5.56 input"]],
+["mi0:6.9","nP6.11 name","sPv6.17 level","nP6.24 address",["m6.33","nP6.35 channel","sPv6.44 in0"]],
+["mi0:7.9","nP7.11 name","sPv7.17 lamp","nP7.23 access","sPv7.31 rw","nP7.35 storage","sPv7.44 volatile","nP7.54 address",["m7.63","nP7.65 line","iPv7.71 5","nP7.74 direction","sPv7.85 output","nP7.93 at_start","sPv7.103 safe"]]
+]
+]
+]
+]
+],
+"nPf2:1.1 outputs",
+[
+"sf2:2.3",
+[
+"m2.5",
+"nP2.7 name",
+"sPv2.13 ps1.lamp",
+"nP2.23 area",
+"sPv2.29 ps1",
+"nP2.34 kind",
+"sPv2.40 single",
+"nP2.48 target",
+"sPv2.56 ps1.s1.lamp",
+"nP2.69 no_feedback",
+"bPv2.82 true",
+"nP2.88 interlocks",
+[
+"s2.100"
+],
+"nP2.104 safe_state",
+"sPv2.116 off"
+]
+]
+]
+}

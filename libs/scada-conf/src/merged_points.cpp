@@ -699,13 +699,10 @@ private:
             }
         } else if (backend_ == "iio") {
             need(address, "the address", {"channel"});
-        } else if (backend_ == "simulator") {
-            need(address, "the address", {"profile"});
-            if (const std::optional<NodeId> profile =
-                    child_map(address, "profile")) {
-                need(*profile, "the profile", {"type"});
-            }
         }
+        // The simulator needs no key here: a point without `profile` is
+        // `constant` 0 (B.3), and a profile without `type` or on an output
+        // is CF-665, given by io's `configure` at stage 7 (B.5; D-361).
     }
 
     // --- Value types ---------------------------------------------------------

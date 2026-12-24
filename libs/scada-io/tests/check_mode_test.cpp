@@ -267,6 +267,31 @@ TEST_F(IoCheckMode, AnOutputLineNoOutputTargetsIsCf663) {
     EXPECT_TRUE(ran.out.starts_with("CF-663\t")) << ran.out;
 }
 
+// CF-665 (B.3, B.5) at stage 7: a `profile` on an output, and one without
+// `type`. Validation leaves both to this check (D-361), as it does every
+// code of B.5.
+TEST_F(IoCheckMode, AProfileOnAnOutputOrWithoutTypeIsCf665) {
+    const Ran output = check(io_tree(
+        SIM,
+        "          - { name: lamp, access: rw, storage: volatile, address: { "
+        "line: 5, direction: output, at_start: hold, profile: { type: "
+        "constant } } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"));
+    EXPECT_EQ(output.status, driver::CHECK_REFUSED) << output.err;
+    EXPECT_TRUE(output.out.starts_with("CF-665\t")) << output.out;
+    EXPECT_NE(output.out.find("an output takes none"), std::string::npos)
+        << output.out;
+    const Ran untyped = check(io_tree(
+        SIM,
+        "          - { name: level, address: { channel: in0, profile: { "
+        "period: 1s } } }\n"));
+    EXPECT_EQ(untyped.status, driver::CHECK_REFUSED) << untyped.err;
+    EXPECT_TRUE(untyped.out.starts_with("CF-665\t")) << untyped.out;
+    EXPECT_NE(untyped.out.find("type is missing"), std::string::npos)
+        << untyped.out;
+}
+
 // A gpio and an iio channel compile without any device being opened: the
 // check runs where no GPIO or IIO exists (this container has neither).
 TEST_F(IoCheckMode, GpioAndIioChannelsAreCheckedWithoutTheirDevices) {
