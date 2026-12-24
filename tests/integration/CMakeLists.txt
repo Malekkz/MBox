@@ -568,6 +568,10 @@ target_compile_definitions(scada-drv-modbus-300-integration-test PRIVATE
 set_tests_properties(scada-drv-modbus-300-integration-test.others
   scada-drv-modbus-300-integration-test.Modbus300Demotion PROPERTIES
   LABELS root RESOURCE_LOCK scada-check-user RUN_SERIAL TRUE)
+# The demotion test's own TIMEOUT by D-270's rule: 2.4 times the longest
+# tsan run measured (39.5 s), rounded up to 30 s, at least 120 s (D-339).
+set_tests_properties(scada-drv-modbus-300-integration-test.Modbus300Demotion
+  PROPERTIES TIMEOUT 120)
 # The in-process version of the sanitizer builds is the operator's (PR
 # 538's review; D-338): the same tree committed both ways gives the same
 # version directory but for stage 7's checked builds and the validator.
