@@ -297,7 +297,11 @@ TEST_F(PacedGateway, TheRealCheckWarnsCw606ForThePacedGatewayOnly) {
     ASSERT_NE(first, std::string::npos) << text;
     EXPECT_EQ(text.find("warning CW-606", first + 1), std::string::npos)
         << text;
-    EXPECT_NE(text.find("drivers/modbus/gw10.yaml"), std::string::npos) << text;
+    // At the entry `fast:` of the channel's `poll_groups`, line 7 column 5
+    // of paced_gateway's text (D-341, #546), not the channel at 1:1.
+    EXPECT_NE(text.find("drivers/modbus/gw10.yaml:7:5: warning CW-606"),
+              std::string::npos)
+        << text;
     EXPECT_NE(text.find("channel gw10: poll group fast needs about 2s per "
                         "cycle at the configured pacing, its period is 1s"),
               std::string::npos)
@@ -305,6 +309,39 @@ TEST_F(PacedGateway, TheRealCheckWarnsCw606ForThePacedGatewayOnly) {
     EXPECT_EQ(text.find("channel gw01"), std::string::npos) << text;
     EXPECT_NE(text.find("\naccepted: config_id "), std::string::npos) << text;
     EXPECT_TRUE(written().empty());
+}
+
+// A serial line at 1200 bit/s whose group `fast` has 100 ms: one request
+// and its answer of each meter take longer on the line alone. The device
+// path is a placeholder; a check opens nothing.
+conf::Files slow_line_tree() {
+    std::string line =
+        "channel:\n  name: line1\n  type: rtu\n"
+        "  device: /dev/serial/by-path/platform-serial1\n  baud: 1200\n"
+        "  poll_groups:\n    fast: { period: 100ms, priority: 1 }\n"
+        "devices:\n";
+    for (int unit = 1; unit <= UNPACED_UNITS; ++unit) {
+        line += "  - { name: ps1.line1_" + std::to_string(unit) +
+                ", template: meter_t, unit_id: " + std::to_string(unit) +
+                " }\n";
+    }
+    conf::Files files = paced_tree(UNITS_AT_THE_PERIOD);
+    files.erase("drivers/modbus/gw10.yaml");
+    files.erase("drivers/modbus/gw01.yaml");
+    files.emplace("drivers/modbus/line1.yaml", std::move(line));
+    return files;
+}
+
+// CW-608 shares CW-606's place (D-341, #546): at the group's entry, line 7
+// column 5 of the channel's file.
+TEST_F(PacedGateway, ALineTooSlowForItsGroupIsCw608AtTheGroup) {
+    ASSERT_EQ(stage_and_validate(slow_line_tree()), EXIT_OK) << out() << err();
+    const std::string text = out();
+    EXPECT_NE(text.find("drivers/modbus/line1.yaml:7:5: warning CW-608: "
+                        "channel line1: poll group fast needs "),
+              std::string::npos)
+        << text;
+    EXPECT_NE(text.find("\naccepted: config_id "), std::string::npos) << text;
 }
 
 TEST_F(PacedGateway, AGatewayThatFillsItsPeriodExactlyIsNotWarned) {

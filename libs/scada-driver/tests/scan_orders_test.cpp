@@ -11,11 +11,13 @@
 #include "hal_fixture.h"
 #include "scada/common/fd.h"
 #include "scada/common/realtime.h"
+#include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
@@ -77,6 +79,13 @@ std::string tree() {
            "target: d1.valve, no_feedback: true }\n";
 }
 
+void expect_answer(const detail::Outcome& outcome, std::uint8_t status,
+                   Reason reason) {
+    EXPECT_EQ(outcome.status, status);
+    EXPECT_EQ(outcome.reason, static_cast<std::uint16_t>(reason));
+    EXPECT_FALSE(outcome.sent);
+}
+
 // REJECTED COMM_FAIL, nothing sent: NOT_WRITTEN's answer (13.5).
 void expect_not_written(const detail::Outcome& outcome) {
     EXPECT_EQ(outcome.status, SCADA_RESULT_REJECTED);
@@ -105,6 +114,33 @@ private:
     int asked_ = 0;
 };
 
+// Tags that take, as soon as a delivery's answers are posted, what the
+// command thread could take then, and the state it would read with it.
+class AnswerWatch final : public TagSink {
+public:
+    explicit AnswerWatch(OrderLink& link) : link_(&link) {}
+    SCADA_RT void write_point(
+        std::uint32_t /*device*/, std::uint32_t /*point*/,
+        const ProcessedSample& /*sample*/) noexcept override {}
+    SCADA_RT void device_state(std::uint32_t /*device*/,
+                               DeviceStatus /*state*/) noexcept override {}
+    SCADA_RT void delivery_ends() noexcept override {
+        detail::Outcome outcome{};
+        while (link_->take_outcome(outcome)) {
+            ++answers_;
+            state_ = link_->device(0).state();
+        }
+    }
+    [[nodiscard]] int answers() const noexcept { return answers_; }
+    // The first device's state at the last answer.
+    [[nodiscard]] DeviceStatus state() const noexcept { return state_; }
+
+private:
+    OrderLink* link_;
+    int answers_ = 0;
+    DeviceStatus state_ = DeviceStatus::CONNECTING;
+};
+
 class ScanOrdersTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -120,11 +156,12 @@ protected:
     }
 
     // The engine over the channel, open (`state`) or not (null).
-    void build(HalChannelState* state) {
+    void build(HalChannelState* state) { build(state, tags_); }
+    void build(HalChannelState* state, TagSink& tags) {
         const std::array<ScanChannel, 1> channels{
             ScanChannel{.compiled = &config_.channels.at(0),
                         .state = state,
-                        .tags = &tags_,
+                        .tags = &tags,
                         .link = &link_,
                         .host = &host_}};
         auto made = ScanEngine::create(hal_, channels, clock_);
@@ -547,6 +584,44 @@ TEST_F(ScanOrdersTest, AnOrderWrittenBeforeAFailedReadKeepsItsResult) {
     EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
 }
 
+// A failed write_outputs demotes the device as a failed read does (3.5,
+// 13.5; D-344, D-353): before its order is answered, with a later order
+// refused DEVICE_UNAVAILABLE, until ten OK reads in a row, the read of the
+// same cycle the first of them.
+TEST_F(ScanOrdersTest, AFailedWriteDemotesTheDeviceUntilTenOkReads) {
+    lines().failing_writes = 1;
+    expect_not_written(outcome_of_one(order(LAMP, OrderList::ON)));
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
+    EXPECT_EQ(link().device(1).state(), DeviceStatus::DEMOTED);
+    const std::uint32_t calls = lines().write_calls;
+    expect_answer(outcome_of_one(order(LAMP, OrderList::ON)),
+                  SCADA_RESULT_REJECTED, Reason::DEVICE_UNAVAILABLE);
+    EXPECT_EQ(lines().write_calls, calls);
+    for (std::uint32_t read = 2; read < detail::RECOVERY_CYCLES - 1; ++read) {
+        engine().scan();
+    }
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);  // nine reads
+    engine().scan();
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
+    EXPECT_EQ(outcome_of_one(order(LAMP, OrderList::ON)).status,
+              SCADA_RESULT_OK);
+}
+
+// The refusal is posted after the device's state: whoever sees the answer
+// reads DEMOTED with it (3.5; D-344).
+TEST_F(ScanOrdersTest, TheAnswerOfAFailedWriteFindsTheDeviceDemoted) {
+    AnswerWatch watch(link());
+    build(state(), watch);
+    engine().scan();
+    ASSERT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
+    lines().failing_writes = 1;
+    Order lamp_on = order(LAMP, OrderList::ON);
+    admit(lamp_on);
+    engine().scan();
+    EXPECT_EQ(watch.answers(), 1);
+    EXPECT_EQ(watch.state(), DeviceStatus::DEMOTED);
+}
+
 // R-21: check 6 again right before the write.
 TEST_F(ScanOrdersTest, AnAutoOrderUnderLocalControlIsNotAuthorised) {
     host().allow(false);
@@ -564,13 +639,6 @@ TEST_F(ScanOrdersTest, AnAutoOrderUnderLocalControlIsNotAuthorised) {
     admit(allowed);
     EXPECT_EQ(one_outcome().status, SCADA_RESULT_OK);
     EXPECT_EQ(host().asked(), 2);
-}
-
-void expect_answer(const detail::Outcome& outcome, std::uint8_t status,
-                   Reason reason) {
-    EXPECT_EQ(outcome.status, status);
-    EXPECT_EQ(outcome.reason, static_cast<std::uint16_t>(reason));
-    EXPECT_FALSE(outcome.sent);
 }
 
 // 8.14: OK once the scan's next read delivered the point, and the tag holds

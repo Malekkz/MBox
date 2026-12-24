@@ -59,7 +59,11 @@ Status ScanEngine::add_fail_safe_rows(
     const CompiledDevice& each = channel.served.compiled->devices[device];
     for (std::uint32_t output = 0; output < each.outputs.size(); ++output) {
         const CompiledOutput& out = each.outputs[output];
-        if (out.point >= each.points.size() ||
+        // What the configuration disables has no fail-safe state (3.5,
+        // D-334): no row, so no write, no `<output>.failsafe` and no
+        // journal record, and the stop does not wait for it.
+        if (!serves(*channel.served.compiled, each) ||
+            out.point >= each.points.size() ||
             (!out.fail_safe.safe && !out.fail_safe.release)) {
             channel.row_of.push_back(NO_FAIL_SAFE_ROW);
             continue;
@@ -267,6 +271,7 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
         engine->shown_.assign(row_outputs.size(), NOT_SHOWN);
         engine->published_ =
             std::vector<std::atomic<std::uint8_t>>(row_outputs.size());
+        engine->end_rows_.assign(row_outputs.size(), 0);
         return engine;
     } catch (const std::bad_alloc&) {
         return Status{StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
@@ -542,14 +547,10 @@ SCADA_RT void ScanEngine::note_read(Channel& channel, HalStatus status,
         }
     }
     // The state (3.5, 0.36; D-344): DEMOTED at a failed call, RUNNING again
-    // after RECOVERY_CYCLES OK calls in a row; at most one change a cycle.
+    // after RECOVERY_CYCLES OK reads in a row; at most one change a cycle,
+    // since a failed write_outputs of this cycle has emptied the count.
     if (!answered) {
-        channel.ok_streak = 0;
-        if (channel.demoted) {
-            return;
-        }
-        channel.demoted = true;
-        publish_devices(channel, DeviceStatus::DEMOTED);
+        demote(channel);
         return;
     }
     if (!channel.demoted) {
@@ -562,6 +563,15 @@ SCADA_RT void ScanEngine::note_read(Channel& channel, HalStatus status,
     channel.demoted = false;
     channel.ok_streak = 0;
     publish_devices(channel, DeviceStatus::RUNNING);
+}
+
+SCADA_RT void ScanEngine::demote(Channel& channel) noexcept {
+    channel.ok_streak = 0;
+    if (channel.demoted) {
+        return;
+    }
+    channel.demoted = true;
+    publish_devices(channel, DeviceStatus::DEMOTED);
 }
 
 SCADA_RT void ScanEngine::deliver(Channel& channel,

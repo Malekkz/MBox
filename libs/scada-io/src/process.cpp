@@ -20,6 +20,7 @@ namespace {
 constexpr std::string_view USAGE =
     "usage: scada-io --store DIR [--base-dir DIR] [--retain-dir DIR]\n"
     "                [--tagd-uid N]\n"
+    "       scada-io --check\n"
     "       scada-io --help\n"
     "\n"
     "The local I/O process (process io). --store runs the configuration of\n"
@@ -29,7 +30,14 @@ constexpr std::string_view USAGE =
     "directories and scada-tagd's user id, for tests; by default those of\n"
     "the tag library. Each option is given at most once. Exit status: 0\n"
     "stopped on request, 1 could not start or lost the database, 2 a\n"
-    "malformed command line, 4 a stalled scan.\n";
+    "malformed command line, 4 a stalled scan.\n"
+    "\n"
+    "--check is the check mode of configuration validation (configuration\n"
+    "schemas 13.1): it reads process io's expanded file on descriptor 3,\n"
+    "compiles it as the start does, writes its diagnostics to standard\n"
+    "output and exits 0 (accepted), 1 (refused) or 2 (it could not run).\n"
+    "It opens no device and attaches to nothing; it takes no other\n"
+    "argument.\n";
 
 // The largest user id a `--tagd-uid` may give.
 constexpr std::int64_t MAX_UID = std::numeric_limits<std::uint32_t>::max();
@@ -63,6 +71,10 @@ constexpr std::int64_t MAX_UID = std::numeric_limits<std::uint32_t>::max();
 
 }  // namespace
 
+bool io_process(std::string_view process) noexcept {
+    return process == PROCESS;
+}
+
 std::string_view usage() noexcept {
     return USAGE;
 }
@@ -81,11 +93,9 @@ std::optional<ProcessOptions> parse_options(std::span<const char* const> argv,
             continue;
         }
         if (arg == "--check") {
-            // scada-conf's stage 7 runs it once the check mode exists; until
-            // then an installed scada-io would accept trees unchecked, so
-            // it comes before 107-e2 installs scada-io (D-305).
-            return refused(
-                "--check: the check mode of process io is not built yet");
+            // run_process takes `--check` first, alone (D-358); here it
+            // came after another argument.
+            return refused("--check must be the only argument");
         }
         if (arg != "--store" && arg != "--base-dir" && arg != "--retain-dir" &&
             arg != "--tagd-uid") {

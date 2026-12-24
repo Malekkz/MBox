@@ -198,6 +198,17 @@ public:
     // `on_shutdown`, over any other condition, until the process ends.
     SCADA_RT void shutdown(std::int64_t now) noexcept;
 
+    // The channel of `row` ends while the process goes on (a reload or a
+    // generation change; the committee on 107-c2b, Q4; D-353): the row takes
+    // `on_shutdown` as at the stop, but its write is sent once, whatever the
+    // device's last call said, since the line is released right after it
+    // and there is no later chance. An answer other than OK ends it FAILED,
+    // with a NOT_APPLIED record. Kept until `attach`.
+    SCADA_RT void end(std::uint32_t row, std::int64_t now) noexcept;
+    [[nodiscard]] bool ending(std::uint32_t row) const noexcept {
+        return rows_[row].ending;
+    }
+
     // The writer's own measure of the generation limit passed after the
     // RETIRING it saw (8.13.2 "Generation change"; CS 13.5, G6): every row
     // goes safe, `hold` outputs included, until the writer reattaches.
@@ -210,7 +221,8 @@ public:
                            const FailSafeInput& input) noexcept;
 
     // True, with `out` filled, if a write of `row` is to be sent now: the
-    // row is PENDING, its device read usable at the last `evaluate`, its
+    // row is PENDING, its device read usable at the last `evaluate` (a row
+    // that ends is sent once without it), its
     // output is written by its protocol (no `held` reason), and its repeat
     // time has come. The caller sends it,
     // then reports `result`. Journals the first write of the condition.
@@ -292,6 +304,7 @@ private:
         bool lost_armed = false;         // rules 1 and 2 hold after the grace
         bool device_usable = false;      // at the last evaluate
         bool first_written = false;
+        bool ending = false;  // `end`: one attempt, then the line goes
         std::uint8_t refusals = 0;
         std::int64_t lost_since_ns = 0;  // when lost_armed became true
         std::int64_t next_send_ns = 0;
@@ -304,6 +317,8 @@ private:
                         FailSafeCondition condition, std::int64_t now) noexcept;
     SCADA_RT void set_state(std::uint32_t index, Row& row, FailSafeState next,
                             std::int64_t now) noexcept;
+    SCADA_RT void journal_not_applied(std::uint32_t index, const Row& row,
+                                      std::int64_t now) noexcept;
     SCADA_RT void journal(const FailSafeRecord& record) noexcept;
 
     std::vector<Row> rows_;

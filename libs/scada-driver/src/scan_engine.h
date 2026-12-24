@@ -240,6 +240,13 @@ public:
     void request_generation_limit() noexcept {
         generation_requested_.store(true, std::memory_order_release);
     }
+    // The main thread, once, when the channels end while the process goes
+    // on (a reload or a generation change; D-353): from the next cycle on
+    // every order is ended ABORTED NOT_STARTED, as at the stop, and each row
+    // set in `rows` (one per fail-safe row; empty: every row) writes its
+    // `on_shutdown` in one attempt (FailSafeTable::end). `stop_settled` then
+    // waits for those rows only. Rows beyond the table are ignored.
+    void request_channel_end(std::span<const bool> rows) noexcept;
 
     // The channels and the name of channel `index` (empty out of range);
     // any thread.
@@ -283,6 +290,10 @@ public:
     // The main thread logs it once when it starts and once when it stops
     // (the SCADA ruling on PR 349; D-272). Any thread.
     [[nodiscard]] bool hal_disagrees(std::size_t index) const noexcept;
+
+    // Whether row `row` is one of `request_channel_end`'s, once applied.
+    // After the scan thread has ended.
+    [[nodiscard]] bool fail_safe_ending(std::uint32_t row) const noexcept;
 
     // The orderly stop (13.4; D-254). From the cycle that applies the stop
     // request on, every order is ended ABORTED NOT_STARTED with nothing
@@ -436,6 +447,10 @@ private:
     SCADA_RT static void set_device_state(Channel& channel,
                                           std::uint32_t device,
                                           DeviceStatus state) noexcept;
+    // A HAL call of the open channel failed, `read_inputs` or
+    // `write_outputs` (3.5; D-344): its devices DEMOTED, if they are not,
+    // and the count of OK reads starts again.
+    SCADA_RT static void demote(Channel& channel) noexcept;
     // After a read_inputs call of an open channel: the counters of each
     // device it reads, and its state by the hysteresis of D-344.
     SCADA_RT static void note_read(Channel& channel, HalStatus status,
@@ -533,6 +548,11 @@ private:
     std::atomic<std::uint64_t> failures_{0};
     std::atomic<bool> shutdown_requested_{false};
     std::atomic<bool> generation_requested_{false};
+    // The rows of `request_channel_end`, written before its flag; and
+    // whether the scan thread has taken it.
+    std::vector<std::uint8_t> end_rows_;
+    std::atomic<bool> end_requested_{false};
+    bool ending_ = false;
 };
 
 }  // namespace scada::driver::detail

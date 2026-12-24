@@ -537,6 +537,10 @@ struct RequesterSetup {
     // Powers of two (TD 9.1).
     std::uint32_t result_capacity = 1024;
     std::uint32_t request_capacity = 1024;
+    // Tags of a second process, `control`, as scada-control owns the
+    // `<output>.req_auto` tags. Empty: no such process.
+    // NOLINTNEXTLINE(readability-redundant-member-init): as `tags`
+    std::vector<std::pair<std::string, std::string>> control_tags{};
 };
 
 class DriverProcess : public ::testing::Test {
@@ -1315,6 +1319,14 @@ private:
         add_owner(owners, "cmd", false, LEAST_RING, "cmd");
         for (const auto& [name, type] : requester_->tags) {
             add_tag(tags, name, "cmd", type, false);
+        }
+        if (!requester_->control_tags.empty()) {
+            process += R"(, {"name": "control", "uid": )" + uid +
+                       R"(, "heartbeat_timeout_ms": 600000})";
+            add_owner(owners, "control", false, LEAST_RING, "control");
+            for (const auto& [name, type] : requester_->control_tags) {
+                add_tag(tags, name, "control", type, false);
+            }
         }
         for (const std::string& source : requester_->sources) {
             add_queue(queues, "cmd." + short_name() + "." + source, "cmd",

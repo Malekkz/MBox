@@ -16,9 +16,16 @@
 #include "command_core.h"
 #include "command_link.h"
 #include "command_thread.h"
+#include "fail_safe.h"
+#include "pending_texts.h"
+#include "scan_engine.h"
 #include "scan_runner.h"
+#include "system_tags.h"
+#include "tag_host.h"
 #include "tag_writer.h"
 
+#include "scada/common/log.h"
+#include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
@@ -32,12 +39,14 @@
 #include <sched.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -50,15 +59,26 @@ namespace {
 using scada::driver::CompiledConfig;
 using scada::driver::CompiledOutput;
 using scada::driver::ControlModel;
+using scada::driver::FailSafeAction;
 using scada::driver::Reason;
 using scada::driver::SystemClock;
+using scada::driver::detail::ChannelWatch;
 using scada::driver::detail::CommandThread;
+using scada::driver::detail::ControlRead;
+using scada::driver::detail::FailSafeRead;
 using scada::driver::detail::OrderLink;
 using scada::driver::detail::OrderWake;
 using scada::driver::detail::OutputHandles;
+using scada::driver::detail::OutputWatch;
+using scada::driver::detail::PendingRoom;
+using scada::driver::detail::PointHandles;
+using scada::driver::detail::RefusalHandover;
 using scada::driver::detail::ScanBegin;
 using scada::driver::detail::ScanRunner;
 using scada::driver::detail::ScanThread;
+using scada::driver::detail::SystemTagHandles;
+using scada::driver::detail::TagHost;
+using scada::driver::detail::TagWriter;
 using scada::driver::detail::TargetRef;
 using scada::driver::test::HalCompiled;
 using scada::driver::test::TestHal;
@@ -74,6 +94,8 @@ constexpr std::size_t CAPACITY = 3;
 constexpr std::chrono::milliseconds NO_MORE{100};
 constexpr std::chrono::milliseconds SHORT_LIFETIME{200};
 constexpr unsigned REASON_SHIFT = 16;  // of protocol_error (8.7)
+constexpr std::int64_t NONE = 0;       // `<output>.failsafe` (8.13.3)
+constexpr std::int64_t APPLIED = 1;
 
 // What a test changes of the wiring before it runs.
 struct Wiring {
@@ -84,6 +106,48 @@ struct Wiring {
     // `area.panel` always.
     std::string scan_panel = "area.panel";
     bool open_fails = false;
+    // The process whose heartbeat the fail-safe table judges; empty: the
+    // output's request tag has no owner the driver could resolve.
+    std::string controller = "control";
+    std::int64_t grace_ns = 0;
+};
+
+// Every record as `|KEY=VALUE` fields, for the tests of what is logged.
+class RecordLines {
+public:
+    void add(std::string line) {
+        const std::scoped_lock lock(mutex_);
+        lines_.push_back(std::move(line));
+    }
+    // A record holds every one of `parts`.
+    [[nodiscard]] bool has(const std::vector<std::string>& parts) {
+        const std::scoped_lock lock(mutex_);
+        return std::ranges::any_of(lines_, [&](const std::string& line) {
+            return std::ranges::all_of(parts, [&](const std::string& part) {
+                return line.find("|" + part + "|") != std::string::npos;
+            });
+        });
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::string> lines_;
+};
+
+class RecordSink final : public LogSink {
+public:
+    explicit RecordSink(RecordLines& lines) : lines_(&lines) {}
+    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
+        std::string line = "|";
+        for (const LogField& field : record.fields) {
+            line.append(field.key).append("=").append(field.value).append("|");
+        }
+        lines_->add(std::move(line));
+        return {};
+    }
+
+private:
+    RecordLines* lines_;
 };
 
 class ScanCommands : public DriverProcess {
@@ -95,9 +159,10 @@ protected:
         with_requester({.sources = {"cmd"},
                         .tags = {{"lamp_cmd.mode", "int64"},
                                  {"area.panel", "bool"},
-                                 {"area.number", "int64"}}});
+                                 {"area.number", "int64"}},
+                        .control_tags = {{"lamp_cmd.req_auto", "bool"}}});
         start_tagd({ChannelTags{.name = "c1",
-                                .tags = {},
+                                .tags = {"lamp_cmd.failsafe"},
                                 .owner = "io.scan",
                                 .bool_tags = {"d1.button", "d1.lamp"}}});
         ASSERT_FALSE(HasFatalFailure());
@@ -106,9 +171,34 @@ protected:
         ASSERT_TRUE(requester_->write_int("lamp_cmd.mode", MANUAL));
         ASSERT_TRUE(requester_->write_bool("area.panel", false));
         ASSERT_TRUE(requester_->write_int("area.number", 0));
+        control_starts();
+        make_log();
         lines_.before_read = [this] { in_read(); };
     }
 
+private:
+    // Up, so that no test but the ones about it loses control.
+    void control_starts() {
+        const scada_attach_opts options{.base_dir = base().c_str(),
+                                        .retain_dir = nullptr,
+                                        .tagd_uid = std::int64_t{::geteuid()}};
+        ASSERT_EQ(scada_tag_attach_opts("control", &options, &control_),
+                  SCADA_OK);
+        ASSERT_EQ(scada_tag_heartbeat(control_), SCADA_OK);
+    }
+    // The main thread's log queue, whose records `logged` finds.
+    void make_log() {
+        constexpr std::size_t RECORDS = 64;
+        Result<Logger> made = Logger::create(
+            std::make_unique<RecordSink>(records_), {.component = "test"});
+        ASSERT_TRUE(made.ok());
+        logger_ = std::make_unique<Logger>(std::move(made).value());
+        Result<std::shared_ptr<LogQueue>> queue = logger_->make_queue(RECORDS);
+        ASSERT_TRUE(queue.ok());
+        main_log_ = std::move(queue).value();
+    }
+
+protected:
     void TearDown() override {
         release_scan();
         stop();
@@ -123,7 +213,77 @@ protected:
             scada_tag_detach(ctx_io_);
         }
         requester_.reset();
+        control_ends();
         DriverProcess::TearDown();
+    }
+
+    // The control process ends: it reads down from here on (TD 10.1).
+    void control_ends() {
+        if (control_ != nullptr) {
+            scada_tag_detach(std::exchange(control_, nullptr));
+        }
+    }
+    // scada-cmd's stand-in ends too, so the mode tag reads OWNER_DOWN.
+    void requester_ends() { requester_.reset(); }
+
+    // `lamp_cmd.failsafe` as the scan writes it (8.13.3).
+    [[nodiscard]] std::int64_t fail_safe() {
+        scada_value read{};
+        const int code =
+            scada_tag_read(ctx_io_, io_handle("lamp_cmd.failsafe"), &read);
+        return code == SCADA_OK && read.quality == SCADA_QUALITY_GOOD
+                   ? static_cast<std::int64_t>(read.value)
+                   : -1;
+    }
+    // A look of the main thread, as its loop makes one per heartbeat: the
+    // refused regions it saw, then the journal into the log.
+    void main_thread_looks(std::uint64_t refused_now) {
+        scada_map_status seen{};
+        seen.refused_now = static_cast<decltype(seen.refused_now)>(refused_now);
+        runner_->feed_refusal(SCADA_OK, seen, clock_.monotonic_ns());
+        (void)runner_->poll(clock_.monotonic_ns());
+    }
+    // The main thread closes the channels, after `stop`.
+    [[nodiscard]] std::size_t close_all() { return runner_->close_all(); }
+    [[nodiscard]] bool logged(const std::vector<std::string>& parts) {
+        EXPECT_TRUE(logger_->flush(std::chrono::seconds(30)).ok());
+        return records_.has(parts);
+    }
+    // The scan has completed `count` more cycles, whole ones.
+    [[nodiscard]] bool scans(std::uint64_t count) {
+        const std::uint64_t end = thread_->progress() + count + 1;
+        return until([&] { return thread_->progress() >= end; });
+    }
+    // The fail-safe writes that reached the lamp's line. Stops both
+    // threads, as `writes`.
+    [[nodiscard]] std::uint32_t safe_writes() {
+        release_scan();
+        stop();
+        return lines_.lines[LAMP_LINE].safe_writes;
+    }
+
+    // The scan's host for one device whose two outputs share the control
+    // process, for the test's thread: both threads are stopped, since the
+    // context is one thread's at a time.
+    [[nodiscard]] std::unique_ptr<TagHost> host_of_two_outputs() {
+        stop();
+        std::uint16_t process = 0;
+        EXPECT_EQ(scada_proc_resolve(ctx_io_, "control", &process), SCADA_OK);
+        const OutputWatch watch{.mode = io_handle("lamp_cmd.mode"),
+                                .controller = process};
+        no_tags_ = std::make_unique<TagWriter>(
+            ctx_io_, PointHandles{}, PendingRoom{}, SystemTagHandles{});
+        return std::make_unique<TagHost>(
+            ctx_io_, config_.channels.at(0), *no_tags_,
+            ChannelWatch{.first = {0}, .outputs = {watch, watch}},
+            no_refusals_);
+    }
+    [[nodiscard]] static ControlRead control_read(TagHost& host,
+                                                  std::uint32_t output,
+                                                  std::int64_t now) {
+        FailSafeRead read{};
+        host.fail_safe_read(0, output, now, read);
+        return read.control;
     }
 
     // The driver's threads over the test HAL, running.
@@ -145,6 +305,9 @@ private:
         lamp.local_blocks_auto = true;
         lamp.panel_input = "area.panel";
         lamp.panel_active = true;
+        // The local defaults of 8.13.1: safe at once, and at the stop.
+        lamp.fail_safe.on_control_loss = FailSafeAction::SAFE;
+        lamp.fail_safe.control_loss_after_ns = 0;
         const scada_attach_opts options{.base_dir = base().c_str(),
                                         .retain_dir = nullptr,
                                         .tagd_uid = std::int64_t{::geteuid()}};
@@ -334,8 +497,8 @@ private:
         [[maybe_unused]] const auto* const same = made.release();
         thread_.reset(scan_thread);
         ASSERT_TRUE(runner_
-                        ->assign(*thread_, config_.channels, clock_, 0, nullptr,
-                                 nullptr)
+                        ->assign(*thread_, config_.channels, clock_, 0,
+                                 main_log_, nullptr)
                         .ok());
         ASSERT_TRUE(thread_->start().ok());
         link_ = std::make_unique<OrderLink>(CAPACITY, 1);
@@ -343,18 +506,9 @@ private:
             ctx_io_, config_, std::vector<OrderLink*>{link_.get()}, clock_);
         ASSERT_TRUE(
             link_->open(command_->outcome_wake(), OrderWake::POLLED).ok());
-        ScanBegin begin;
-        begin.points.first = {0};
-        begin.points.handles = {button, lamp};
-        begin.points.bit_first = {0, 0};
-        begin.points.panel_first = {0};
-        begin.points.panels = {io_handle(wiring.scan_panel)};
-        begin.link = link_.get();
-        begin.generation = wiring.scan_generation;
-        begin.config_epoch = wiring.scan_epoch;
         std::vector<ScanBegin> begins;
-        begins.push_back(std::move(begin));
-        thread_->begin(std::move(begins));
+        begins.push_back(begin_of(wiring, button, lamp));
+        thread_->begin(std::move(begins), wiring.grace_ns);
         (void)runner_->poll(clock_.monotonic_ns());
         using scada::driver::DeviceStatus;
         const DeviceStatus wanted = wiring.open_fails ? DeviceStatus::CONNECTING
@@ -364,6 +518,32 @@ private:
             return thread_->progress() >= scanning &&
                    link_->device(0).state() == wanted;
         }));
+    }
+
+    // What the main thread resolves for the scan.
+    [[nodiscard]] ScanBegin begin_of(const Wiring& wiring, std::uint32_t button,
+                                     std::uint32_t lamp) {
+        ScanBegin begin;
+        begin.points.first = {0};
+        begin.points.handles = {button, lamp};
+        begin.points.bit_first = {0, 0};
+        begin.points.panel_first = {0};
+        begin.points.panels = {io_handle(wiring.scan_panel)};
+        begin.points.fail_safes = {io_handle("lamp_cmd.failsafe")};
+        begin.watch.first = {0};
+        begin.watch.outputs = {
+            OutputWatch{.mode = io_handle("lamp_cmd.mode"), .controller = {}}};
+        if (!wiring.controller.empty()) {
+            std::uint16_t process = 0;
+            EXPECT_EQ(scada_proc_resolve(ctx_io_, wiring.controller.c_str(),
+                                         &process),
+                      SCADA_OK);
+            begin.watch.outputs.front().controller = process;
+        }
+        begin.link = link_.get();
+        begin.generation = wiring.scan_generation;
+        begin.config_epoch = wiring.scan_epoch;
+        return begin;
     }
 
     void start_commands() {
@@ -399,12 +579,18 @@ private:
         ASSERT_TRUE(command_->start().ok());
     }
 
+    RecordLines records_;
+    std::unique_ptr<Logger> logger_;
+    std::shared_ptr<LogQueue> main_log_;
     TestLines lines_;
     TestHal hal_{lines_};
     SystemClock clock_;
     CompiledConfig config_;
     std::unique_ptr<Requester> requester_;
     scada_ctx* ctx_io_ = nullptr;
+    scada_ctx* control_ = nullptr;  // scada-control's stand-in
+    std::unique_ptr<TagWriter> no_tags_;
+    RefusalHandover no_refusals_;
     std::unique_ptr<ScanRunner> runner_;
     std::unique_ptr<OrderLink> link_;
     std::unique_ptr<ScanThread> thread_;
@@ -589,6 +775,107 @@ TEST_P(PanelOfTheScan, AnUnknownPanelIsNotRemote) {
 
 INSTANTIATE_TEST_SUITE_P(MissingOrInt64, PanelOfTheScan,
                          ::testing::Values("area.none", "area.number"));
+
+// 8.13.2, the reads of rules 1 and 2 on the real tags (D-353). In AUTO, the
+// control process that ends sends the output safe at once, and its
+// `<output>.failsafe` says APPLIED; before that it said NONE.
+TEST_F(ScanCommands, ControlLostSendsAnAutoOutputSafe) {
+    ASSERT_TRUE(requester().write_int("lamp_cmd.mode", AUTO));
+    ASSERT_TRUE(runs());
+    post(request(SCADA_OP_DIRECT, true, SCADA_SOURCE_AUTO));
+    ASSERT_TRUE(answers_ok());
+    ASSERT_TRUE(scans(3));
+    EXPECT_EQ(fail_safe(), NONE);
+    control_ends();
+    EXPECT_TRUE(until([this] { return fail_safe() == APPLIED; }));
+    EXPECT_EQ(safe_writes(), 1U);
+    EXPECT_FALSE(level());
+}
+
+// The journal of the action reaches the log through the main thread's look
+// (8.13.5, D-274). With a region refused at that look the controller reads
+// down for a cause that is not known, and the record says so (#308); the
+// output goes safe all the same.
+TEST_F(ScanCommands, TheMainThreadLogsTheActionAndWhyControlReadDown) {
+    ASSERT_TRUE(requester().write_int("lamp_cmd.mode", AUTO));
+    ASSERT_TRUE(runs());
+    ASSERT_TRUE(holds_scan());
+    main_thread_looks(1);
+    control_ends();
+    release_scan();
+    ASSERT_TRUE(until([this] { return fail_safe() == APPLIED; }));
+    main_thread_looks(1);
+    EXPECT_TRUE(logged({"MESSAGE_ID=io-failsafe", "OUTPUT=lamp_cmd",
+                        "CONDITION=control_lost", "CONTROL=not_known"}));
+    EXPECT_TRUE(logged(
+        {"MESSAGE_ID=io-failsafe", "OUTPUT=lamp_cmd", "EVENT=first_write"}));
+}
+
+// What the main thread has not looked at yet is logged before the lines are
+// released (the owner's ruling on #528).
+TEST_F(ScanCommands, ClosingTheChannelsLogsTheRestOfTheJournalFirst) {
+    ASSERT_TRUE(requester().write_int("lamp_cmd.mode", AUTO));
+    ASSERT_TRUE(runs());
+    control_ends();
+    ASSERT_TRUE(until([this] { return fail_safe() == APPLIED; }));
+    stop();
+    EXPECT_FALSE(logged({"MESSAGE_ID=io-failsafe", "EVENT=first_write"}));
+    EXPECT_EQ(close_all(), 0U);
+    EXPECT_TRUE(logged({"MESSAGE_ID=io-failsafe", "EVENT=first_write"}));
+}
+
+// The stored AUTO of a mode whose owner is down counts too (ruling O-2).
+TEST_F(ScanCommands, ControlLostIsSeenWithTheModesOwnerDownToo) {
+    ASSERT_TRUE(requester().write_int("lamp_cmd.mode", AUTO));
+    ASSERT_TRUE(runs());
+    requester_ends();
+    ASSERT_TRUE(scans(3));
+    EXPECT_EQ(fail_safe(), NONE);
+    control_ends();
+    EXPECT_TRUE(until([this] { return fail_safe() == APPLIED; }));
+}
+
+// Two outputs that share a controller see one read of it per cycle: a
+// controller that ends between their reads is up for both in that cycle,
+// and down for both in the next.
+TEST_F(ScanCommands, OutputsOfOneControllerSeeOneReadOfItPerCycle) {
+    ASSERT_TRUE(runs());
+    const std::unique_ptr<TagHost> host = host_of_two_outputs();
+    constexpr std::int64_t CYCLE = 1'000'000'000;
+    EXPECT_EQ(control_read(*host, 0, CYCLE), ControlRead::UP);
+    control_ends();
+    EXPECT_EQ(control_read(*host, 1, CYCLE), ControlRead::UP);
+    EXPECT_EQ(control_read(*host, 0, CYCLE + 1), ControlRead::DOWN);
+    EXPECT_EQ(control_read(*host, 1, CYCLE + 1), ControlRead::DOWN);
+}
+
+// In MANUAL the control process is not in charge: nothing is written.
+TEST_F(ScanCommands, ControlLostLeavesAManualOutputAlone) {
+    ASSERT_TRUE(runs());
+    post(request(SCADA_OP_DIRECT, true));
+    ASSERT_TRUE(answers_ok());
+    control_ends();
+    ASSERT_TRUE(scans(5));
+    EXPECT_EQ(fail_safe(), NONE);
+    EXPECT_EQ(safe_writes(), 0U);
+    EXPECT_TRUE(level());
+}
+
+// A request tag whose owner could not be resolved reads DOWN, the safe
+// side, but only after the grace (8.13.2 rule 3).
+TEST_F(ScanCommands, AnUnknownControllerIsDownOnceTheGraceHasPassed) {
+    ASSERT_TRUE(requester().write_int("lamp_cmd.mode", AUTO));
+    ASSERT_TRUE(runs({.controller = ""}));
+    EXPECT_TRUE(until([this] { return fail_safe() == APPLIED; }));
+}
+TEST_F(ScanCommands, AnUnknownControllerIsNotLostWithinTheGrace) {
+    constexpr std::int64_t HOUR_NS = 3'600'000'000'000;
+    ASSERT_TRUE(requester().write_int("lamp_cmd.mode", AUTO));
+    ASSERT_TRUE(runs({.controller = "", .grace_ns = HOUR_NS}));
+    ASSERT_TRUE(scans(5));
+    EXPECT_EQ(fail_safe(), NONE);
+    EXPECT_EQ(safe_writes(), 0U);
+}
 
 // DI 9.2 step 7, D-217: an order of another generation or configuration
 // than the scan runs is ended with nothing written.

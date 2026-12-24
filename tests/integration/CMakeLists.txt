@@ -427,7 +427,8 @@ set_tests_properties(
 scada_perf_share(SHARE 2 TARGETS scada-driver-process-integration-test
   TESTS scada-driver-process-integration-test.ReferenceReload)
 # The check mode of the real scada-drv-test (CS 13.1, conformance test 22;
-# D-211): stage 7's runner on it, and its system calls traced. Not in a
+# D-211), and of scada-io (D-358): stage 7's runner on each, and their
+# system calls traced. Not in a
 # sanitizer build: no program built with a sanitizer runs as a check child
 # (D-203). It drops children to one user, as the check runner's tests do.
 if(SCADA_SANITIZER STREQUAL "")
@@ -437,9 +438,10 @@ if(SCADA_SANITIZER STREQUAL "")
     DEPENDS scada::driver scada::conf scada::confchild scada::test-support
     ENVIRONMENT
       "SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-test>"
+      "SCADA_IO_COMMAND=$<TARGET_FILE:scada-io>"
       "SCADA_CHECK_TRACE_PROBE=$<TARGET_FILE:scada-driver-check-trace-probe>")
   add_dependencies(scada-driver-check-integration-test scada-drv-test
-    scada-driver-check-trace-probe)
+    scada-io scada-driver-check-trace-probe)
   target_include_directories(scada-driver-check-integration-test PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
   set_tests_properties(scada-driver-check-integration-test
@@ -578,7 +580,7 @@ scada_add_test(scada-drv-modbus-process-integration-test KIND integration
     "SCADA_MODBUS_SIM_COMMAND=${modbus_sim_command}"
   # One CTest test per suite: the conformance tests against the simulator
   # (libs/scada-drv-modbus/conformance.md) run apart from the process tests.
-  SUITES ModbusProcess ModbusConformance ModbusScheduling ModbusWrites
+  SUITES ModbusProcess ModbusConformance ModbusScheduling ModbusMerging ModbusWrites
     ModbusCommands OfFiveAndTwenty/ModbusGateway ModbusRtuOverTcp
     ModbusRtuOverTcpWrites ModbusRtuOverTcpCommands ModbusRtu ModbusRtuWrites
     ModbusRtuCommands ModbusRtuPortVanish Rates/ModbusRtuLine
@@ -598,9 +600,13 @@ add_dependencies(scada-drv-modbus-process-integration-test
 # TIMEOUT by D-270's rule: at least 2.4 times the longest time measured,
 # rounded up to 30 s; tsan 100.7 s locally (D-338), so 270 s, to be checked
 # against the CI runners' times.
+# Two CTest tests: `.others`, the rate test (108-a, D-338), and
+# `.Modbus300Demotion`, two units dying and coming back during the run
+# (108-b, D-339), with a TIMEOUT of its own below.
 scada_add_test(scada-drv-modbus-300-integration-test KIND integration
   TIMEOUT 270
   SOURCES drv_modbus_300_integration_test.cpp
+    drv_modbus_300_demotion_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
     scada::driver scada::drv-modbus scada::conf scada::confstore
     scada::confctl
@@ -611,7 +617,8 @@ scada_add_test(scada-drv-modbus-300-integration-test KIND integration
     "SCADA_DRV_MODBUS_COMMAND=${drv_modbus_command}"
     "SCADA_MODBUS_SIM_COMMAND=${modbus_sim_command}"
     "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"
-    "SCADA_DRV_MODBUS_EXECUTABLE=$<TARGET_FILE:scada-drv-modbus>")
+    "SCADA_DRV_MODBUS_EXECUTABLE=$<TARGET_FILE:scada-drv-modbus>"
+  SUITES Modbus300Demotion)
 add_dependencies(scada-drv-modbus-300-integration-test
   scada-tagd scada-drv-modbus scada-modbus-sim scada-conf scada-test-as-user)
 target_include_directories(scada-drv-modbus-300-integration-test PRIVATE
@@ -621,8 +628,13 @@ target_include_directories(scada-drv-modbus-300-integration-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-conf/src)
 target_compile_definitions(scada-drv-modbus-300-integration-test PRIVATE
   "SCADA_300_SANITIZER_BUILD=$<IF:$<STREQUAL:${SCADA_SANITIZER},>,0,1>")
-set_tests_properties(scada-drv-modbus-300-integration-test PROPERTIES
+set_tests_properties(scada-drv-modbus-300-integration-test.others
+  scada-drv-modbus-300-integration-test.Modbus300Demotion PROPERTIES
   LABELS root RESOURCE_LOCK scada-check-user RUN_SERIAL TRUE)
+# The demotion test's own TIMEOUT by D-270's rule: 2.4 times the longest
+# tsan run measured (39.5 s), rounded up to 30 s, at least 120 s (D-339).
+set_tests_properties(scada-drv-modbus-300-integration-test.Modbus300Demotion
+  PROPERTIES TIMEOUT 120)
 # The in-process version of the sanitizer builds is the operator's (PR
 # 538's review; D-338): the same tree committed both ways gives the same
 # version directory but for stage 7's checked builds and the validator.
