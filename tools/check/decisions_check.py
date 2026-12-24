@@ -55,8 +55,9 @@ STATUS_WORDS = ("accepted", "proposed", "approved", "decided", "deferred",
 FIELDS = ("Date", "Phase / issue", "Status", "Context", "Decision",
           "Consequences")
 # A field as a line: "Context:", "**Context:**", "- **Context:**",
-# "**Context**:".
-_FIELD_LINE = r"^(?:- )?(?:\*\*)?{}(?:\*\*)?:(?:\*\*)?"
+# "**Context**:", and with a qualifier before the colon, "Decision (by the
+# product owner):" or "Decision, part 1 (this pull request):" (#549).
+_FIELD_LINE = r"^(?:- )?(?:\*\*)?{}(?:\*\*)?(?:[ ,][^:\n]*)?:(?:\*\*)?"
 FIELD_LINES = {field: re.compile(_FIELD_LINE.format(re.escape(field)), re.M)
                for field in ("Context", "Decision", "Consequences")}
 DATE_LINE = re.compile(r"^Date: ([0-9]{4}-[0-9]{2}-[0-9]{2})\b", re.M)
