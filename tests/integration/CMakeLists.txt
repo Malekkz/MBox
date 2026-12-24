@@ -482,13 +482,14 @@ if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
   endif()
   add_test(NAME scada-io-gpio-sim-root-test
     COMMAND scada-driver-scan-integration-test "--gtest_filter=IoGpioSim.*")
-  # 300 s until the first CI times are known; then the rule of D-270's
-  # amendment (2.4 times the longest CI time, at least 120 s).
+  # D-270's rule as amended (2.4 times the longest CI time, rounded up to
+  # 30 s, at least 120 s): 8.07 s on ARM64 and 8.05 s on x86-64 in the
+  # first run (D-348) give 120 s.
   # RESOURCE_LOCK: one gpio-sim test at a time on a machine, without
   # holding every other test back as RUN_SERIAL would.
   set_tests_properties(scada-io-gpio-sim-root-test PROPERTIES
     LABELS "root;board"
-    TIMEOUT 300
+    TIMEOUT 120
     RESOURCE_LOCK gpio-sim
     ENVIRONMENT "${scan_env}"
     SKIP_RETURN_CODE 77)
