@@ -18,7 +18,7 @@
 
 #include <gtest/gtest.h>
 
-#include <time.h>
+#include <ctime>
 
 #include <algorithm>
 #include <array>
@@ -2730,6 +2730,37 @@ std::int64_t planned_requests(const Merged& device) {
 
 class ModbusMerging : public ModbusMergingBase {
 protected:
+    // The change count of each point of `device`, in point order.
+    std::vector<std::uint32_t> change_counts(const Merged& device) {
+        std::vector<std::uint32_t> changes;
+        changes.reserve(static_cast<std::size_t>(MERGE_POINTS));
+        for (int point = 0; point < MERGE_POINTS; ++point) {
+            changes.push_back(
+                read(handle(merge_point_name(device, point))).change_count);
+        }
+        return changes;
+    }
+
+    // Point `point` of `device` written after `started` with its change
+    // count still `changes`.
+    ::testing::AssertionResult written_unchanged(const Merged& device,
+                                                 int point,
+                                                 std::int64_t started,
+                                                 std::uint32_t changes) {
+        const std::string name = merge_point_name(device, point);
+        const scada_value value = read(handle(name));
+        if (value.update_mono_ns <= started) {
+            return ::testing::AssertionFailure()
+                   << name << " not written since " << started;
+        }
+        if (value.change_count != changes) {
+            return ::testing::AssertionFailure()
+                   << name << " changed: " << changes << " to "
+                   << value.change_count;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // Every point of `device` its own register's value, so no bridged
     // register is decoded or published; `requests_per_scan` the rule's
     // count; at least MERGE_CYCLES + 1 polls made.
@@ -2756,24 +2787,16 @@ protected:
     void check_delivered(const Merged& device) {
         SCOPED_TRACE(device.name);
         constexpr std::int64_t WINDOW_POLLS = 2;
-        std::vector<std::uint32_t> changes;
-        for (int point = 0; point < MERGE_POINTS; ++point) {
-            changes.push_back(
-                read(handle(merge_point_name(device, point))).change_count);
-        }
+        const std::vector<std::uint32_t> changes = change_counts(device);
         const std::int64_t started = monotonic_ns();
         const std::string requests = "sys.dev." + device.name + ".requests";
         const std::int64_t sent = as_int(read(handle(requests)));
         ASSERT_TRUE(
             counts(requests, sent + (planned_requests(device) * WINDOW_POLLS)));
         for (int point = 0; point < MERGE_POINTS; ++point) {
-            const scada_value value =
-                read(handle(merge_point_name(device, point)));
-            EXPECT_GT(value.update_mono_ns, started)
-                << merge_point_name(device, point) << " not written";
-            EXPECT_EQ(value.change_count,
-                      changes[static_cast<std::size_t>(point)])
-                << merge_point_name(device, point);
+            EXPECT_TRUE(
+                written_unchanged(device, point, started,
+                                  changes[static_cast<std::size_t>(point)]));
         }
         EXPECT_EQ(as_int(read(handle("sys.dev." + device.name + ".invalid"))),
                   0);

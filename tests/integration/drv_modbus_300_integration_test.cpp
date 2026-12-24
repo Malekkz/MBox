@@ -43,6 +43,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -603,19 +604,22 @@ constexpr std::int64_t LINE_SILENCE_NS = static_cast<std::int64_t>(
     ((7 * LINE_BITS_PER_CHAR * static_cast<std::uint64_t>(NS_PER_S)) +
      (2 * LINE_BIT_RATE) - 1) /
     (2 * LINE_BIT_RATE));
-static_assert(LINE_SILENCE_NS == 1'822'917);
+// The figure above, for a reader: 35 bits at 19,200 bit/s, rounded up.
+constexpr std::int64_t LINE_SILENCE_FIGURE_NS = 1'822'917;
+static_assert(LINE_SILENCE_NS == LINE_SILENCE_FIGURE_NS);
 
 // SCADA_300_WINDOW_SECONDS, or WINDOW when it is not set; nothing if it
 // is set to anything but a whole number of seconds from WINDOW to
 // LONGEST_WINDOW.
 std::optional<seconds> window_length() {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
     const char* text = std::getenv("SCADA_300_WINDOW_SECONDS");
     if (text == nullptr) {
         return WINDOW;
     }
-    std::istringstream in(text);
+    std::istringstream words(text);
     std::int64_t value = 0;
-    if (!(in >> value) || !in.eof() || value < WINDOW.count() ||
+    if (!(words >> value) || !words.eof() || value < WINDOW.count() ||
         value > LONGEST_WINDOW.count()) {
         return std::nullopt;
     }
@@ -625,14 +629,15 @@ std::optional<seconds> window_length() {
 // One `kB` field of /proc/<pid>/<file>, such as `Pss:` of smaps_rollup.
 std::optional<std::uint64_t> proc_kb(int pid, std::string_view file,
                                      std::string_view field) {
-    std::ifstream in("/proc/" + std::to_string(pid) + "/" + std::string(file));
+    std::ifstream proc("/proc/" + std::to_string(pid) + "/" +
+                       std::string(file));
     std::string line;
-    while (std::getline(in, line)) {
+    while (std::getline(proc, line)) {
         if (line.starts_with(field)) {
             std::istringstream words(line.substr(field.size()));
-            std::uint64_t kb = 0;
-            if (words >> kb) {
-                return kb;
+            std::uint64_t value = 0;
+            if (words >> value) {
+                return value;
             }
         }
     }
@@ -642,9 +647,9 @@ std::optional<std::uint64_t> proc_kb(int pid, std::string_view file,
 // The processor time `pid` has used, user and system, in clock ticks
 // (fields 14 and 15 of /proc/<pid>/stat, after the command's parenthesis).
 std::optional<std::uint64_t> cpu_ticks(int pid) {
-    std::ifstream in("/proc/" + std::to_string(pid) + "/stat");
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
     std::string text;  // one line
-    if (!std::getline(in, text)) {
+    if (!std::getline(stat, text)) {
         return std::nullopt;
     }
     const std::size_t close = text.rfind(')');
@@ -786,6 +791,7 @@ TEST_F(Modbus300Perf, TheTreeKeepsItsRatesMemoryAndSilences) {
     ASSERT_TRUE(length.has_value())
         << "SCADA_300_WINDOW_SECONDS: whole seconds from " << WINDOW.count()
         << " to " << LONGEST_WINDOW.count();
+    const seconds window_length_s = length.value_or(WINDOW);
     ASSERT_TRUE(start_system());
     resolve_states();
     ASSERT_TRUE(wait_for_steady_state())
@@ -794,9 +800,9 @@ TEST_F(Modbus300Perf, TheTreeKeepsItsRatesMemoryAndSilences) {
     const std::optional<std::uint64_t> ticks_before =
         cpu_ticks(driver_process().pid());
     ASSERT_TRUE(ticks_before.has_value());
-    const Window window = sample_window(*length);
+    const Window window = sample_window(window_length_s);
     Use use;
-    ASSERT_TRUE(measure(use, *ticks_before)) << "/proc not readable";
+    ASSERT_TRUE(measure(use, ticks_before.value_or(0))) << "/proc not readable";
     const std::int64_t per_scan = planned_per_scan();
     const std::uint64_t database = bytes_in(base());
 
@@ -815,7 +821,7 @@ TEST_F(Modbus300Perf, TheTreeKeepsItsRatesMemoryAndSilences) {
     std::int64_t least_silence_ns = 0;
     EXPECT_TRUE(silences_kept(window.sim_out, least_silence_ns));
 
-    const double window_s = static_cast<double>(length->count());
+    const auto window_s = static_cast<double>(window_length_s.count());
     const auto ticks_per_s = static_cast<double>(::sysconf(_SC_CLK_TCK));
     const auto processors =
         static_cast<double>(::sysconf(_SC_NPROCESSORS_ONLN));
@@ -825,7 +831,7 @@ TEST_F(Modbus300Perf, TheTreeKeepsItsRatesMemoryAndSilences) {
     const double requests_per_s =
         static_cast<double>(requests_in(window.sim_out).size()) / window_s;
     constexpr double KB_PER_MB = 1024.0;
-    std::cout << "perf 300: window " << length->count() << " s\n"
+    std::cout << "perf 300: window " << window_length_s.count() << " s\n"
               << "perf 300: memory (partial: the services this harness runs): "
               << (use.driver_pss_kb + use.tagd_pss_kb) << " kB PSS, bound "
               << ALL_SERVICES_BYTES / BYTES_PER_KB
