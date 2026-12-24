@@ -3,6 +3,7 @@
 
 #include "scada/common/log.h"
 #include "scada/common/result.h"
+#include "scada/common/thread_policy.h"
 #include "scada/driver/check.h"
 #include "scada/driver/connections.h"
 #include "scada/driver/driver.h"
@@ -66,6 +67,8 @@ int run_process(std::span<const char* const> argv, void (*before_run)()) {
     if (!logger.ok()) {
         return driver::EXIT_ERROR;
     }
+    record_kept_scheduler_policy(logger.value(),
+                                 "driver-thread-policy-inherited");
     driver::DriverSettings settings;
     settings.process = std::string(PROCESS);
     settings.store_dir = options->store_dir;

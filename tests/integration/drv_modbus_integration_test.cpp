@@ -9,8 +9,10 @@
 #include "requester.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/test/child_process.h"
+#include "scada/test/scheduling.h"
 
 #include <gtest/gtest.h>
+#include <sched.h>
 
 #include <chrono>
 #include <csignal>
@@ -69,6 +71,37 @@ TEST_F(ModbusProcess, ATcpChannelRunsAndASerialChannelWithoutItsPortWaits) {
     // c2 runs, and waits for its port.
     EXPECT_TRUE(waits_for_its_port("c2", "d2", "d2.p"));
     EXPECT_TRUE(stops_cleanly(*driver));
+}
+
+// Started under SCHED_BATCH (no privilege needed; it stands for a real-time
+// policy), the driver puts its main thread under the normal scheduler
+// first, so no thread of it stays under the policy it was started with
+// (#545, D-360). Every thread is checked; no record of a kept policy.
+TEST_F(ModbusProcess, EveryThreadLeavesThePolicyTheDriverWasStartedWith) {
+    start_tagd({{.name = "c1", .tags = {"d1.p"}}});
+    const std::uint16_t port = start_modbus_sim();
+    ASSERT_NE(port, 0);
+    activate("channels:\n" + channel("c1",
+                                     "type: tcp, host: 127.0.0.1, port: " +
+                                         std::to_string(port),
+                                     "d1"));
+    // Started from this thread under SCHED_BATCH, which then leaves it.
+    std::optional<ChildProcess> driver = [&] {
+        const UnderPolicy batch(SCHED_BATCH);
+        return batch.set() ? start_driver({"--store", store().string()})
+                           : std::nullopt;
+    }();
+    if (!driver.has_value()) {
+        FAIL() << "no driver";
+    }
+    ASSERT_TRUE(receives(listener(), "READY=1")) << driver->err();
+    observe();
+    EXPECT_TRUE(reads_the_simulator());
+    EXPECT_EQ(threads_off_the_normal_scheduler(driver->pid()),
+              std::vector<std::string>{});
+    EXPECT_TRUE(stops_cleanly(*driver));
+    EXPECT_FALSE(has(driver->err(), "thread-policy-inherited"))
+        << driver->err();
 }
 
 // The driver runs, and its start log holds no output.

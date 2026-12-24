@@ -7,6 +7,7 @@
 
 #include "scada/common/log.h"
 #include "scada/common/result.h"
+#include "scada/common/thread_policy.h"
 #include "scada/conf/validation_child.h"
 #include "scada/confchild/child.h"
 #include "scada/confctl/boot.h"
@@ -73,6 +74,8 @@ int oneshot(Run run) {
         std::cerr << "scada-conf: no log: " << log.status().message() << '\n';
         return scada::confctl::BOOT_FAILED;
     }
+    scada::record_kept_scheduler_policy(log.value(),
+                                        "conf-thread-policy-inherited");
     const int code = run(log.value());
     static_cast<void>(log.value().flush(LOG_FLUSH_WAIT));
     return code;
@@ -81,6 +84,10 @@ int oneshot(Run run) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+    // First, before any thread exists, so that none inherits the policy the
+    // process was started with (#545, D-360); a refusal is recorded once a
+    // mode's logger exists; the validation child has none and records nothing.
+    (void)scada::use_normal_scheduler();
     // argv is the one C array the language hands us; wrap it with its length
     // at once so that nothing below indexes a raw pointer.
     const std::span<char*> raw_args(

@@ -1177,6 +1177,11 @@ protected:
     }
 
     [[nodiscard]] const std::filesystem::path& base() const { return base_; }
+
+    // scada-tagd's process id, -1 before start_tagd (#545).
+    [[nodiscard]] int tagd_pid() const {
+        return tagd_.has_value() ? tagd_->child.pid() : -1;
+    }
     // Writes the tag set without starting scada-tagd, for a test that
     // starts the driver first (8a-3b).
     void prepare_tag_set(const std::vector<ChannelTags>& channels) {

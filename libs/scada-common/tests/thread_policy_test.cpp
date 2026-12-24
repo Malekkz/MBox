@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
+#include <optional>
 #include <thread>
 
 namespace {
@@ -167,6 +168,54 @@ TEST(ThreadPolicy, WhereSchedIdleCannotBeLeftTheThreadInheritsIt) {
     EXPECT_EQ(started.policy, ThreadPolicy::INHERITED);
     EXPECT_EQ(started.seen, SCHED_IDLE);
     EXPECT_EQ(refused, EPERM);
+}
+
+// A service's main thread after `use_normal_scheduler()` (#545, D-360):
+// under SCHED_OTHER nothing is kept, so no record.
+TEST(KeptSchedulerPolicy, NoneUnderTheNormalScheduler) {
+    std::optional<int> kept = SCHED_FIFO;
+    std::thread normal([&] {
+        ASSERT_EQ(use_normal_scheduler(), 0);
+        kept = scada::kept_scheduler_policy();
+    });
+    normal.join();
+    EXPECT_EQ(kept, std::nullopt);
+}
+
+// A thread left under another policy says which (the false side of the
+// inference: here the call was never made, so nothing was refused, and
+// the helper still only reports the policy it finds).
+TEST(KeptSchedulerPolicy, AnotherPolicyIsNamed) {
+    std::optional<int> kept;
+    ASSERT_TRUE(
+        run_under(SCHED_BATCH, [&] { kept = scada::kept_scheduler_policy(); }));
+    ASSERT_EQ(kept, std::optional<int>{SCHED_BATCH});
+    EXPECT_EQ(scada::scheduler_name(*kept), "SCHED_BATCH");
+}
+
+// The refusal the record is for: SCHED_IDLE that may not be left.
+TEST(KeptSchedulerPolicy, ARefusedLeaveOfSchedIdleIsKept) {
+    const NiceLimit limit(0);
+    ASSERT_TRUE(limit.ok());
+    std::optional<int> kept;
+    int refused = 0;
+    ASSERT_TRUE(run_under(SCHED_IDLE, [&] {
+        if (!drop_sys_nice()) {
+            return;
+        }
+        refused = use_normal_scheduler();
+        kept = scada::kept_scheduler_policy();
+    }));
+    EXPECT_EQ(refused, EPERM);
+    ASSERT_EQ(kept, std::optional<int>{SCHED_IDLE});
+    EXPECT_EQ(scada::scheduler_name(*kept), "SCHED_IDLE");
+}
+
+TEST(KeptSchedulerPolicy, EachPolicyHasItsName) {
+    EXPECT_EQ(scada::scheduler_name(SCHED_OTHER), "SCHED_OTHER");
+    EXPECT_EQ(scada::scheduler_name(SCHED_FIFO), "SCHED_FIFO");
+    EXPECT_EQ(scada::scheduler_name(SCHED_RR), "SCHED_RR");
+    EXPECT_EQ(scada::scheduler_name(-1), "unknown");
 }
 
 // Its own suite and program: skipped (77) where neither CAP_SYS_NICE nor

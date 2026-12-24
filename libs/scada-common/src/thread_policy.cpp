@@ -3,6 +3,7 @@
 
 #include "scada/common/thread_policy.h"
 
+#include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 
@@ -11,6 +12,9 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
 
 namespace scada {
 
@@ -68,6 +72,54 @@ Result<ThreadPolicy> start_normal_thread(pthread_t& thread,
 int use_normal_scheduler() noexcept {
     const sched_param normal{};
     return ::pthread_setschedparam(::pthread_self(), SCHED_OTHER, &normal);
+}
+
+std::optional<int> kept_scheduler_policy() noexcept {
+    int policy = SCHED_OTHER;
+    sched_param parameters{};
+    if (::pthread_getschedparam(::pthread_self(), &policy, &parameters) != 0 ||
+        policy == SCHED_OTHER) {
+        return std::nullopt;
+    }
+    return policy;
+}
+
+void record_kept_scheduler_policy(Logger& logger,
+                                  std::string_view message_id) noexcept {
+    const std::optional<int> kept = kept_scheduler_policy();
+    if (!kept) {
+        return;
+    }
+    try {
+        const std::string reason =
+            "the normal scheduler was refused: the process runs under " +
+            std::string(scheduler_name(*kept)) + " and may not leave it";
+        logger.log(LogLevel::WARNING,
+                   "the main thread runs under the process's own scheduling "
+                   "policy",
+                   {{"MESSAGE_ID", message_id},
+                    {"THREAD", "main"},
+                    {"REASON", reason}});
+    } catch (...) {
+        // No memory for the reason: the record is lost, the process runs.
+    }
+}
+
+std::string_view scheduler_name(int policy) noexcept {
+    switch (policy) {
+        case SCHED_OTHER:
+            return "SCHED_OTHER";
+        case SCHED_BATCH:
+            return "SCHED_BATCH";
+        case SCHED_IDLE:
+            return "SCHED_IDLE";
+        case SCHED_FIFO:
+            return "SCHED_FIFO";
+        case SCHED_RR:
+            return "SCHED_RR";
+        default:
+            return "unknown";
+    }
 }
 
 }  // namespace scada

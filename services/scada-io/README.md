@@ -10,6 +10,11 @@ With command sources in its configuration it takes requests (D-335): a
 with a later slice of #107 (107-c2b); until then a configuration with an
 output is refused at start.
 
+Its `main()` first puts its own thread under the normal scheduler
+(SCHED_OTHER), whatever policy the process was started with, before any
+thread exists. Where it may not leave SCHED_IDLE it runs on under it and
+logs one WARNING, `driver-thread-policy-inherited` with THREAD `main` (D-360).
+
 `main` only hands the command line to `scada::io::run_process`
 (`libs/scada-io/include/scada/io/process.h`). With `--check` that function
 runs the check mode and returns before anything else (D-358). Otherwise it:
