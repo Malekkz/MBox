@@ -9884,6 +9884,34 @@ Consequences:
   - `>=` for `>`: six threshold tests fail.
 - #108's harness asserts CW-606 on its paced gateway (gw10) and on no other (the committee's condition; #108's session).
 
+## D-342: CI runs the root tests under tsan too (#520)
+
+Date: 2026-12-23
+Phase / issue: 2, #520; follows D-220 and D-333
+Status: accepted (the lead's ruling on #520, 2026-12-23: run them, in the tsan `unit` share)
+
+Context: with D-333 the tests labelled `root` run in CI in the dev build and under asan-ubsan, not under tsan. The processes they start as root or as other users (scada-tagd, scada-sim, the drivers, scada-conf's child) are tsan builds in the `tsan` build, so no job could find a data race on those paths.
+
+Options:
+- Leave them out under tsan, as before: no cost, no race found on those paths.
+- Run them in the tsan `unit` share, as asan-ubsan does: about 2 min there.
+- Run them in the tsan `drivers` share, the shortest: the same cost, in a share whose dev counterpart does not run them.
+
+Decision:
+- A test preset `root-tsan`, the same as `root-asan-ubsan` on the `tsan` build.
+- In the `tsan` `unit` sanitizer share only, a step `sudo "$(command -v ctest)" --preset root-tsan`, and after it, run even on failure, a step that gives `build/tsan` back to the runner's user. The same share as the asan-ubsan step, for D-333's reason: it is the share whose dev counterpart runs `--preset root`.
+- Every root test carries `TSAN_OPTIONS=halt_on_error=1` in its own ENVIRONMENT (`cmake/ScadaSanitizers.cmake`), so sudo dropping the job's variables changes nothing.
+- No test is left out, and no limit changes.
+
+Reason:
+- tsan is the one build that sees a race. The cost is about 2 min in one share.
+
+Consequences:
+- **Measured locally** (container, 4 cores, x86-64, as root, main 610073b): 12 of 12 passed in 4 of 4 runs, with no tsan report and no skipped case; 107, 114 and 117 s for the whole preset, one test at a time.
+  - `scada-tag-huge-pages-root-test` took 74–84 s of that; `scada-drv-modbus-serial-root-test` about 12 s, `scada-driver-refused-root-test` about 9.5 s, `scada-conf-tagd-users-root-test` about 6 s; the other 8 under 3.5 s each.
+- **On the runner** (PR 535, run 51380898058, x86-64): 12 of 12 passed with no tsan report; the step took 120 s, `scada-tag-huge-pages-root-test` 85.9 s of it, the others as locally. The `tsan` `unit` share took 23.1 min of its 40.
+- **The `tsan` `unit` share** took 19–25 min on the 5 green main runs before this change, of its 40 (D-220). If it passes 32 min with this step, the step moves to the `drivers` share (17–20 min there) rather than any limit being raised.
+
 ## D-343: The children of the sanitizer builds: an audit of the exit-status coincidence, a guard that they have no sanitizer runtime, and the real validation child tested without 13.1's limits (#523)
 
 Date: 2026-12-23
