@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.35 |
+| Contract version | 0.36 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -633,9 +633,13 @@ Published as `sys.dev.<device>.state` (INT64):
 | 4 | `DEMOTED` | Failures reached `demote_after` (7.4) | BAD, COMM_FAIL |
 | 5 | `MISMATCH` | Identity check failed with `on_mismatch: refuse` (3.6) | BAD, no COMM_FAIL; writes refused |
 | 6 | `REFUSING` | Answers on an open connection that refuse service (a whole-answer `DEVICE_INVALID` marked `REJECTED_MODE`, 2.2): a server function off, a device not started (annex A: exception 04 on every request of a full poll period: the longest period of the channel's poll groups, not of the device's own points, as for the restart grace). Probed at `backoff`; recovers through `INITIALISING` (7.4). A gateway with no route to its unit is `COMM_FAIL` and demotes that unit (annex A) | BAD, no COMM_FAIL |
+| 4 | `DEMOTED`, local channel (13; 0.36) | A HAL call of an open local channel failed: `read_inputs` (from 107-c2b also `write_outputs`). Every device the channel serves at once, at most one change per scan. RUNNING again after 10 OK `read_inputs` calls in a row; a failed call starts the count again (D-344). No `demote_after`, identity check or grace, so no INITIALISING | BAD, COMM_FAIL |
 
 Only the framework changes the state; the worker publishes it in the tag
-and in an atomic the command thread reads (2.4). A refused TCP connection
+and in an atomic the command thread reads (2.4). The scan of local I/O
+publishes each change at once, with a new epoch: when the state gets worse
+the atomic first, then the tag; when it becomes RUNNING the tag first, then
+the atomic (0.36; D-344). A refused TCP connection
 is `CONNECTING` with COMM_FAIL and is counted apart
 (`sys.drv.<channel>.refused_connects`): a rebooting device refuses
 connections too, and its tags must keep COMM_FAIL.
@@ -2347,6 +2351,24 @@ Per device, `sys.dev.<device>.<signal>`, owner its channel's worker:
 | `last_command_stage` | INT64 | | 1 sent, 2 accepted, 3 completed (8.8) |
 | `refresh_failures` | UINT64 | count | Phase 5, devices with a refreshed output (8.12) |
 
+For a local channel (13; 0.36, D-344) the scan thread writes them, owner
+`io.scan`, at the same rates and with no allocation: `state` 2 once the
+channel's open is taken over, else 0; `connects` the opens taken over;
+`requests_per_s` from the `read_inputs` calls; every `period.<group>` is
+the scan's achieved period over its last 10 completed `read_inputs` calls,
+OK or failed, since a local channel gets the default poll groups and every
+group is read at every scan (so it shows the scan keeping time while
+`state` shows a failure). A device's `requests` and `errors` count those calls and
+the failed ones, for a device with an input point; `last_ok_time` is the
+last OK one; `response_ms` averages their durations; `requests_per_scan`
+is 1 for a device with an input point, else 0; `last_status` is the failed
+call's HAL status; `sentinels` and `invalid` count the samples so marked;
+`points_absent` counts the device's points while its channel's open is
+ABSENT. `refused_connects`, `timeouts`, `exceptions`, `refusals` and
+`restarts` stay 0, `secured` and `pacing_limited` false; a local device has
+no `identify`. A device or channel the configuration disables is written
+once with every count 0 (#517).
+
 The device's "connection state, last successful poll time, actual poll
 period per group, request count, error count, timeout count and average
 response time" of reference 6.3 are `state`, `last_ok_time`,
@@ -2464,6 +2486,15 @@ log at configure), counts per exception code (the log:
   - `io-channel-open`: a channel's open changed (13.5): CHANNEL, STATE
     and WAS, each `not tried`, `failed`, `absent` or `open`; INFO for
     `open`, WARNING otherwise; once per change, not per retry.
+  - `io-device-demoted` (WARNING) and `io-device-recovered` (NOTICE): a
+    device of an open channel became DEMOTED after a failed HAL call, or
+    RUNNING again (3.5, 13.5; 0.36): CHANNEL, DEVICE, and EPISODES, the
+    demotions or returns the record stands for. The main thread looks at
+    each heartbeat and limits them as the driver's device records (D-148):
+    per device and kind, the first at once, then at most one summary per
+    10 s carrying the events held since, so a device that flaps for ever
+    writes at most two of each kind per 10 s, and the EPISODES of each kind
+    add up to its events.
   - `io-failsafe`: a fail-safe action, a state change of the table, or a
     late or refused one (8.13.5): OUTPUT, EVENT, CONDITION, FROM and TO
     for a state change, CONTROL for a control loss, MONO_NS.
@@ -2781,7 +2812,16 @@ CS annex B.
 Requests reach the scan thread as orders (2.4) and are written by
 `write_outputs` at the next cycle (or by the helper, one helper cycle
 later); the checks of 8.2 apply, with check 8 reading the channel state. A
-local output is never refreshed.
+local output is never refreshed. A device of an open channel whose HAL call
+failed is DEMOTED (3.5, 0.36): check 8 refuses requests to it with
+DEVICE_UNAVAILABLE, and an order taken before the change is refused at its
+execution, since the device's epoch moved. An order already written keeps
+the result of its own write. A `READ_NOW` to a DEMOTED local device passes
+check 8, as 8.2 lets it for any demoted device, and is answered after the
+channel's next scan read: OK if that read succeeds, TIMEOUT `NO_RESPONSE`
+if it fails (the read's outcome is COMM_FAIL, 8.14). It sends nothing of
+its own, the scan reads every cycle anyway, so 8.14's limit of one probe
+per device in 10 s does not apply.
 
 A local write whose result is UNKNOWN (13.5):
 
@@ -3035,6 +3075,23 @@ public:
     REFUSED and UNKNOWN count toward `failsafe_max_refusals`; UNKNOWN is
     never APPLIED, it stays PENDING and is repeated; NOT_WRITTEN stays
     PENDING and is repeated.
+- **A failed call on an open channel** (0.36; D-344). Its devices are
+  DEMOTED (3.5) and its inputs BAD with COMM_FAIL; check 8 refuses requests
+  to them (13.2). After 10 OK `read_inputs` calls in a row the devices are
+  RUNNING again. The main thread logs `io-device-demoted` and
+  `io-device-recovered` (11.3), each limited per device to one at once and
+  one summary per 10 s, so a channel that fails on and off cannot flood the
+  log.
+- **Fail-safe writes and orders of a DEMOTED device are not alike**
+  (0.36; the committee's ruling of 2026-12-23 on #518). A due fail-safe
+  write stays PENDING only while the HAL calls fail: it goes out on its
+  normal path in the cycle after the first OK call, the first that begins
+  with the channel usable (D-253), without waiting for the 10 OK calls that
+  end DEMOTED, with no extra system call and no allocation. Only an OK
+  write makes it APPLIED; a REFUSED or UNKNOWN result stays PENDING with
+  8.13's back-off, counts toward `failsafe_max_refusals`, and is journalled.
+  Requests and orders stay refused (DEVICE_UNAVAILABLE) until the device is
+  RUNNING.
 - **A channel `open_channel` could not open.**
   - Each output of it is not driven, and its level is not known: it is the
     kernel's or the hardware's default; CS annex B is to name it per
@@ -3641,6 +3698,7 @@ match, so these are no longer differences from the reference in force.
 | 0.33 | 2026-12-21 | Ruled by the committee at the owner's request (#459, option A; D-322; https://github.com/Malekkz/MBox/issues/459#issuecomment-7916307536). 0.31 is #107's scan period (PR 488) and 0.32 is #432/#442's load warnings (PR 493). 7.3: a read of a `side_effect` range that times out closes the connection on `rtu_over_tcp` too, abortively, as on `tcp`: request bytes not yet taken can still reach the gateway and the device. On a serial line (`rtu`) nothing is closed. On every framing, a side-effect read that times out after it was sent whole, or whose answer is broken, is logged as lost: its flags may be lost. A broken answer closes nothing for the side effect (`tcp` still closes for any broken frame); a gateway's "unit unreachable" is no loss. 11.3: the record `driver-side-effect-lost` (WARNING; CHANNEL, DEVICE, TABLE when the protocol names the space, FIRST, LAST, COUNT), under the per-device rate limit and the budget of 0.30; its kind's name in `driver-held-at-stop` is "side-effect lost", and with seventeen kinds every name still fits the 384-byte message (377 bytes at the stop, 379 at a reload). 2.2 and 2.3: `FrameProtocol::space_name`, a virtual with a default, the name of an address space as static storage, read once when the driver is built; Modbus names its four tables. Conformance test 14 covers both stream framings. **Migration:** an `rtu_over_tcp` channel now reconnects after a timed-out side-effect read; every unit behind the gateway sees the reconnect, with its values, state and identity kept (conformance test 36), and back-off bounds reconnects. Every framing logs `driver-side-effect-lost` for a timed-out or broken side-effect read, where it was silent before. A protocol built outside this repository that does not override `space_name` compiles unchanged, and its records leave TABLE out. No key, default, tag or `config_hash` changes. |
 | 0.34 | 2026-12-22 | Ruled by the lead on 2026-12-22 (#502, the SCADA review of PR 501; D-327), an interim signal until the alarm service (#490). 10 and 11.3: the main thread asks whether `scada-tagd` is down (TD 10.1) at most once a second; while it is, the WARNING `driver-tagd-down` (FIRST_TIME_US, DOWN_S) at once and every 10 min, at most one per 10 min across episodes, and the NOTICE `driver-tagd-back` (FIRST_TIME_US, DOWN_S) when it is back, if a WARNING was logged; the status text starts with `scada-tagd down since <UTC time>; ` meanwhile, before the prefix of 0.32. 10: a load at the start or after a reattach that ends while `scada-tagd` is down is held until it is back, then applied, or dropped if a newer version became active; a live reload is applied, because the generation it runs in is unchanged. **Migration:** none for a protocol. Two new records, WARNING and NOTICE, at most one each per 10 min. A start or reattach load that ended while `scada-tagd` was down was dropped with `driver-load-dropped` REASON `not of the generation attached to` and loaded again after a new attach, as long as `scada-tagd` stayed down; it is now held and applied once `scada-tagd` is back, and `driver-load-dropped` names it only when a newer version replaced it (REASON `the active version moved while it was held`). A driver still never applies such a load while `scada-tagd` is down. No key, default, tag or `config_hash` changes. |
 | 0.35 | 2026-12-23 | Approved by the product owner on 2026-12-23 (#509, option A; D-331), with TD 2.10. 2.5: `scada-io`'s scan thread calls `scada_tag_notify_wake` once per cycle, every cycle, after its last channel, in place of `scada_tag_notify`; the looks and the clock check it leaves out run on the main thread through `scada_tag_status` once a second; the open item of #116 point 3 is closed. 13.3: the row of `scada_tag_notify` becomes the futex wake of `scada_tag_notify_wake`. Migration: none for a protocol driver, whose channel workers keep `scada_tag_notify` after each delivery; `scada-io`'s scan thread changes its call, and a consumer of `io.scan`'s tags is woken within a scan period, not at its wait's 100 ms slice. |
+| 0.36 | 2026-12-23 | Ruled by the product owner on 2026-12-23 (#518; https://github.com/Malekkz/MBox/issues/518#issuecomment-7991177591; D-344). 0.35 is #509's. 3.5: a local-channel row. A device of an open local channel whose HAL call fails (`read_inputs`; from 107-c2b `write_outputs`) is DEMOTED, its points BAD with COMM_FAIL, and RUNNING again after 10 OK `read_inputs` calls in a row; it skips INITIALISING. The scan publishes each change with a new epoch: the atomic first when the state gets worse, the tag first when it becomes RUNNING. 13.2 and 13.5: check 8 refuses requests to such a device with DEVICE_UNAVAILABLE; an order taken before the change is refused at its execution; an order already written keeps its own result; a `READ_NOW` to such a device is answered after the channel's next scan read: OK if it succeeds, TIMEOUT `NO_RESPONSE` if it fails (the read's outcome COMM_FAIL, 8.14); it sends no probe of its own, so 8.14's one probe per 10 s does not apply. 13.5, ruled by the committee on 2026-12-23 at the owner's delegation (https://github.com/Malekkz/MBox/issues/518#issuecomment-7999019499): a due fail-safe write is held only while the HAL calls fail and goes out in the cycle after the first OK call, while orders stay refused until RUNNING. 11.3: `io-device-demoted` (WARNING) and `io-device-recovered` (NOTICE), CHANNEL, DEVICE and EPISODES, per device and kind the first at once and then at most one summary per 10 s. 11.1, by the same ruling: what each signal means for a local channel, `period.<group>` the scan's achieved period over its last 10 completed `read_inputs` calls. **Migration:** none for a protocol driver. `scada-io` now publishes DEMOTED on a HAL failure where it kept RUNNING, so a request to such a device ends REJECTED DEVICE_UNAVAILABLE at check 8 where it was written by `write_outputs`; and it now writes the system tags of 11.1 for its channels and devices, `period.<group>` included, which read BAD NOT_INIT before (#518), with the local meanings 11.1 now gives. No key, default or `config_hash` changes. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |

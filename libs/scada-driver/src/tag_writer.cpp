@@ -6,6 +6,7 @@
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
@@ -203,6 +204,22 @@ void TagWriter::flush_system(ChannelEngine& engine,
 
 void TagWriter::stopped_system(const CompiledChannel& channel) noexcept {
     if (system_.stopped(channel)) {
+        written_ = true;
+    }
+}
+
+SCADA_RT void TagWriter::device_state(std::uint32_t device,
+                                      DeviceStatus state) noexcept {
+    if (states_at_once_ && system_.device_state(device, state)) {
+        written_ = true;
+    }
+}
+
+SCADA_RT void TagWriter::publish_local(LocalChannel& local,
+                                       const CompiledChannel& channel,
+                                       std::int64_t now_ns, bool all,
+                                       bool counters_now) noexcept {
+    if (system_.publish_local(local, channel, now_ns, all, counters_now)) {
         written_ = true;
     }
 }

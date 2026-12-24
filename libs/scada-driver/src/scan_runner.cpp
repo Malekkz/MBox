@@ -4,6 +4,7 @@
 
 #include "channel_opener.h"
 #include "channel_thread.h"
+#include "log_limit.h"
 #include "pending_texts.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
@@ -36,6 +37,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -255,6 +257,25 @@ void ScanThread::begin(std::vector<ScanBegin> channels) noexcept {
     raise(begin_fd_);
 }
 
+std::string_view ScanThread::device_name(std::size_t index,
+                                         std::size_t device) const noexcept {
+    return index < channels_.size() && device < channels_[index].devices.size()
+               ? std::string_view(channels_[index].devices[device].name)
+               : std::string_view();
+}
+
+Demotions ScanThread::demotions(std::size_t index,
+                                std::size_t device) const noexcept {
+    const ScanEngine* const engine =
+        engine_ready_.load(std::memory_order_acquire);
+    return engine == nullptr ? Demotions{} : engine->demotions(index, device);
+}
+
+std::string_view ScanThread::channel_name(std::size_t index) const noexcept {
+    return index < channels_.size() ? std::string_view(channels_[index].name)
+                                    : std::string_view();
+}
+
 ScanCounts ScanThread::counts(std::size_t index) const noexcept {
     const ScanEngine* const engine =
         engine_ready_.load(std::memory_order_acquire);
@@ -307,6 +328,8 @@ Status ScanThread::build() noexcept {
                 ctx_, std::move(each.points), std::move(room).value(),
                 std::move(each.system)));
             publish_disabled(*sinks_.back(), channel);
+            // The engine writes each device's state as it changes (D-344).
+            sinks_.back()->write_states_at_once();
             served_.push_back(ScanChannel{.compiled = &channel,
                                           .state = nullptr,
                                           .slot = &opener_->slot(index),
@@ -323,6 +346,12 @@ Status ScanThread::build() noexcept {
             return made.status();
         }
         engine_ = std::move(made).value();
+        // Every system tag with its value before the first cycle (9.1;
+        // #518), outside the cycle.
+        publish_system(true, false);
+        for (const std::unique_ptr<TagWriter>& sink : sinks_) {
+            sink->notify();
+        }
         worker_holder_ =
             std::make_unique<ScanWorker>(*engine_, period_, priority_);
     } catch (const std::bad_alloc&) {
@@ -334,8 +363,44 @@ Status ScanThread::build() noexcept {
     return {};
 }
 
+SCADA_RT void ScanThread::publish_system(bool all, bool counters_now) noexcept {
+    const std::int64_t now = clock_->monotonic_ns();
+    for (std::size_t index = 0; index < sinks_.size(); ++index) {
+        LocalChannel* const local = engine_->local(index);
+        if (local != nullptr) {
+            sinks_[index]->publish_local(*local, channels_[index], now, all,
+                                         counters_now);
+        }
+    }
+}
+
+void ScanThread::publish_stopped() noexcept {
+    // The counters' last values, then the states after the stop: the tags
+    // left after it do not say "connected" (D-146; #518).
+    publish_system(false, true);
+    bool wrote = false;
+    for (std::size_t index = 0; index < sinks_.size(); ++index) {
+        if (channels_[index].enabled) {
+            sinks_[index]->stopped_system(channels_[index]);
+        }
+        sinks_[index]->write_pending();
+        wrote = sinks_[index]->take_written() || wrote;
+    }
+    // One wake if anything was written, the cycle's wake-only form (D-331):
+    // the full notify's peer refresh and clock check belong to the main
+    // thread, and may allocate. Not a cycle's wake, so not counted in
+    // wakes() or refused_wakes(): a refused one leaves the consumers to
+    // wake within 100 ms (TD 8.4).
+    if (wrote && wake_ != nullptr) {
+        (void)wake_(ctx_);
+    }
+}
+
 SCADA_RT void ScanThread::after_cycle(void* self) noexcept {
     auto* const thread = static_cast<ScanThread*>(self);
+    // The system tags, before the cycle's wake (#509), so that it covers
+    // them: states as they change, counters once a second (11.1; #518).
+    thread->publish_system(false, false);
     // Every cycle, whether it wrote or not (DI 2.5, D-331): the consumers of
     // the rings written wake now, not at their wait's 100 ms cap, and a
     // waiter on the cycle counter sees each cycle. Futex wakes only.
@@ -402,6 +467,8 @@ void ScanThread::run() noexcept {
     if (!stop_.load(std::memory_order_seq_cst)) {
         worker_holder_->run();
     }
+    // Outside the cycle: the loop has ended.
+    publish_stopped();
     phase_.store(Phase::DONE, std::memory_order_release);
 }
 
@@ -423,9 +490,23 @@ Status ScanRunner::assign(ChannelThread& thread,
     }
     try {
         opener_ = std::make_unique<ChannelOpener>(*hal_, channels, clock);
+        keys_.clear();
+        for (std::size_t index = 0; index < channels.size(); ++index) {
+            for (std::size_t device = 0;
+                 device < channels[index].devices.size(); ++device) {
+                keys_.emplace_back(index, device);
+            }
+        }
+        demotions_.emplace(keys_.size());
+        // A look gives at most a record and a summary of each kind per
+        // device.
+        records_.reserve(4 * keys_.size());
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the opener"};
     }
+    scan_ = scan;
+    clock_ = &clock;
+    log_ = main_log;
     opener_->set_log(std::move(main_log));
     scan->assign(channels, *opener_, priority, std::move(scan_log));
     return {};
@@ -441,7 +522,105 @@ Status ScanRunner::retime(ChannelThread& thread,
 }
 
 std::int64_t ScanRunner::poll(std::int64_t now) noexcept {
-    return opener_ == nullptr ? NEVER_NS : opener_->poll(now);
+    if (opener_ == nullptr) {
+        return NEVER_NS;
+    }
+    const std::int64_t next = opener_->poll(now);
+    log_demotions(now);
+    return next;
+}
+
+DemotionLog::DemotionLog(std::size_t devices)
+    : seen_(devices), limit_(2, devices) {}
+
+void DemotionLog::look(std::size_t key, Demotions now, std::int64_t now_ns,
+                       std::vector<Record>& out) {
+    if (key < seen_.size()) {
+        Demotions& seen = seen_[key];
+        // A device is RUNNING again once for each demotion but the one it
+        // is in now.
+        const auto returns = [](const Demotions& demotions) {
+            return demotions.count - (demotions.demoted ? 1U : 0U);
+        };
+        const std::uint64_t demoted = now.count - seen.count;
+        const std::uint64_t recovered = returns(now) - returns(seen);
+        seen = now;
+        if (demoted > 0 && limit_.admit(DEMOTED, key, now_ns, demoted)) {
+            out.push_back(
+                Record{.demoted = true, .key = key, .episodes = demoted});
+        }
+        if (recovered > 0 && limit_.admit(RECOVERED, key, now_ns, recovered)) {
+            out.push_back(
+                Record{.demoted = false, .key = key, .episodes = recovered});
+        }
+    }
+    due(now_ns, out);
+}
+
+void DemotionLog::due(std::int64_t now_ns, std::vector<Record>& out) {
+    LogSummary summary{};
+    while (limit_.next_due(now_ns, summary)) {
+        out.push_back(Record{.demoted = summary.kind == DEMOTED,
+                             .key = summary.key,
+                             .episodes = summary.count});
+    }
+}
+
+void DemotionLog::give_back(const Record& record) noexcept {
+    limit_.give_back(record.demoted ? DEMOTED : RECOVERED, record.key,
+                     record.episodes);
+}
+
+void ScanRunner::log_demotions(std::int64_t now) noexcept {
+    if (scan_ == nullptr || !demotions_.has_value()) {
+        return;
+    }
+    // Room for every record a look can give, two of each kind per device,
+    // was reserved at the assign, so the appends below do not allocate.
+    records_.clear();
+    try {
+        for (std::size_t key = 0; key < keys_.size(); ++key) {
+            const auto [index, device] = keys_[key];
+            demotions_->look(key, scan_->demotions(index, device), now,
+                             records_);
+        }
+    } catch (const std::bad_alloc&) {
+        return;  // not reached: the room was reserved (above)
+    }
+    for (const DemotionLog::Record& record : records_) {
+        if (!log_record(record)) {
+            demotions_->give_back(record);
+        }
+    }
+}
+
+bool ScanRunner::log_record(const DemotionLog::Record& record) noexcept {
+    if (log_ == nullptr || clock_ == nullptr || record.key >= keys_.size()) {
+        return true;  // nowhere to log it: dropped, as any record is
+    }
+    const auto [index, device] = keys_[record.key];
+    try {
+        const std::string count = std::to_string(record.episodes);
+        const std::string_view channel = scan_->channel_name(index);
+        const std::string_view name = scan_->device_name(index, device);
+        if (record.demoted) {
+            return log_->push(LogLevel::WARNING, clock_->realtime_ns(),
+                              "a local device was DEMOTED: its channel's "
+                              "HAL call failed",
+                              {{"MESSAGE_ID", "io-device-demoted"},
+                               {"CHANNEL", channel},
+                               {"DEVICE", name},
+                               {"EPISODES", count}});
+        }
+        return log_->push(LogLevel::NOTICE, clock_->realtime_ns(),
+                          "a local device is RUNNING again",
+                          {{"MESSAGE_ID", "io-device-recovered"},
+                           {"CHANNEL", channel},
+                           {"DEVICE", name},
+                           {"EPISODES", count}});
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
 }
 
 void ScanRunner::stop_opening() noexcept {

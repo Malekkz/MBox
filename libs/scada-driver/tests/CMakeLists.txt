@@ -35,6 +35,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     scan_worker_test.cpp
     scan_fail_safe_test.cpp
     scan_open_test.cpp
+    scan_health_test.cpp
     local_stop_test.cpp
     stop_step_test.cpp
   scan_orders_test.cpp
