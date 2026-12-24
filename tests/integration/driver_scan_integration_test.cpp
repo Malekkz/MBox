@@ -2769,6 +2769,11 @@ protected:
         return *sim_;
     }
 
+    // The device's `live`, set as GpioSim::live does.
+    [[nodiscard]] bool set_live(bool plugged) {
+        return sim_.has_value() && sim_->live(plugged);
+    }
+
     // scada-io on channel c1 of bank 0's chip, with `points` of device d1,
     // named `tags`, against scada-tagd.
     bool start_io(const std::vector<std::string>& tags,
@@ -2955,6 +2960,42 @@ TEST_F(IoGpioSim, ActiveLowAndBiasAreAppliedByTheKernel) {
     ASSERT_TRUE(sim().pull(0, 1, true));
     EXPECT_TRUE(reads("d1.low", 0));
     EXPECT_TRUE(stops());
+}
+
+// A chip unplugged under the running backend, and plugged in again (#525
+// part A, DI 13.5, D-346), on the runner's own kernel: with `live` at 0
+// the line request answers ENODEV, so the read is GONE and the channel is
+// ended; its reopen finds no chip of the label, ABSENT. With `live` at 1
+// the chip is back with the same label, maybe under another number, and
+// the channel is opened again and reads, with no restart of scada-io.
+TEST_F(IoGpioSim, AChipUnpluggedIsGoneThenAbsentThenReadAgainWithoutARestart) {
+    ASSERT_TRUE(sim().pull(0, 3, true));
+    ASSERT_TRUE(start_io({"button"}, gpio_input("button", "3")));
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(set_live(false));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="gone" WAS="open")"));
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) == 0;
+    }));
+    // The reopen while unplugged: no chip of the label (ABSENT).
+    const std::string absent = "no GPIO chip is labelled " + sim().label(0);
+    ASSERT_TRUE(driver().wait_for_error(
+        [&absent](std::string_view err) {
+            return has_record(err, {"io-gpio-channel-not-opened", absent});
+        },
+        WAIT_LIMIT))
+        << driver().err();
+    ASSERT_TRUE(set_live(true));
+    ASSERT_TRUE(sim().pull(0, 3, true));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open" WAS="gone")"));
+    EXPECT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(sim().pull(0, 3, false));
+    EXPECT_TRUE(reads("d1.button", 0));
+    // The same process throughout: it stops cleanly, from SIGTERM.
+    EXPECT_TRUE(stops());
+    EXPECT_FALSE(has_record(driver().err(), {R"(STATE="failed")"}))
+        << driver().err();
 }
 
 // Whether the kernel did the debounce: the open was not refused, and the
