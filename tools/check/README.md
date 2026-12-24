@@ -14,6 +14,7 @@ what changed".
 | `tidy` | clang-tidy | `.clang-tidy`; every finding is an error | the clang-tidy check name |
 | `banned` | clang-query | Coding standard, section 12 | `scada-banned` |
 | `banned` | text scan | Coding standard, section 9: who includes `scada/common/shared_memory.h` | `scada-shared-memory` |
+| `banned` | text scan | The kernel's interface headers: an include of `<linux/…>` only for a header `third-party/system-interfaces.json` lists | `scada-system-interface` |
 | `rt` | clang-query | Deny-list for `SCADA_RT` functions | `scada-rt` |
 
 - It checks every `.h`, `.hpp`, `.cpp`, `.cc` and `.cxx` file under `libs/`,
@@ -22,6 +23,12 @@ what changed".
 - With `banned`, every file checked, headers too, is scanned for an include
   of `scada/common/shared_memory.h` outside `libs/scada-tag/` and
   `libs/scada-io/src/sim_state.cpp` (D-309). No suppression lifts it.
+- With `banned`, every file checked, headers too, is scanned for an include
+  of a kernel interface header, `<linux/…>`, that
+  `third-party/system-interfaces.json` does not list (D-345). Such a header
+  is a system interface under `GPL-2.0 WITH Linux-syscall-note`, shown in
+  the licence report. No suppression lifts it; a list that cannot be read
+  stops the check.
 - `tidy`, `banned` and `rt` use the compile commands of the build directory.
   A source file that is not part of the build, or does not compile with
   Clang, fails the check. Headers are checked through the files that include

@@ -250,6 +250,27 @@ TEST(SimCommand, WriteFaultsAndTheWritesQueryParse) {
     EXPECT_EQ(writes.address, 7);
 }
 
+// An exception answered late, as a gateway answers 0x0B for a unit that is
+// gone after its own time-out (#108).
+TEST(SimCommand, ALateExceptionParses) {
+    const DeviceCommand late =
+        device_command("fault gw 1 exception 11 late 150 times 2");
+    EXPECT_EQ(late.fault.kind, Fault::Kind::EXCEPTION);
+    EXPECT_EQ(late.fault.value, 11U);
+    EXPECT_EQ(late.fault.late_ms, 150U);
+    EXPECT_EQ(late.fault.times, 2U);
+    EXPECT_EQ(device_command("fault gw 1 exception 11").fault.late_ms, 0U);
+}
+
+TEST(SimCommand, ALateOfTheWrongShapeSaysWhy) {
+    for (const std::string_view line :
+         {"fault gw 1 delay 100 late 50", "fault gw 1 silent late 50",
+          "fault gw 1 exception 11 late", "fault gw 1 exception 11 late x"}) {
+        const Command parsed = parse_command(line);
+        EXPECT_NE(std::get_if<CommandError>(&parsed), nullptr) << line;
+    }
+}
+
 TEST(SimCommand, AWriteFaultOrQueryOfTheWrongShapeSaysWhy) {
     for (const std::string_view line :
          {"fault gw 1 clamp 100 10", "fault gw 1 clamp 10 65536",

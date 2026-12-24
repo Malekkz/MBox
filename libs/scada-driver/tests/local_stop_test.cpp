@@ -200,7 +200,8 @@ protected:
         made.point = point;
         made.output = output;
         made.list = OrderList::ON;
-        made.epoch = detail::SCAN_DEVICE_EPOCH;
+        // The epoch check 8 read: the one the scan published last.
+        made.epoch = link_.device(0).epoch();
         made.request.source = SCADA_SOURCE_OPERATOR;
         made.request.expiry_mono_ns = clock_.monotonic_ns() + 10 * SECOND_NS;
         made.value.written = bool_value(true);

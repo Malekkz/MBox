@@ -210,6 +210,66 @@ class SharedMemoryIncludeCheck(unittest.TestCase):
             self.assertIn("libs/scada-io/src/io_hal.h:1:1:", result.stdout)
 
 
+class SystemInterfaceIncludeCheck(unittest.TestCase):
+    """The kernel's interface headers (D-345): an include of <linux/...>,
+    <asm/...> or <asm-generic/...>, with angle brackets or quotes, only for a
+    header third-party/system-interfaces.json lists."""
+
+    def test_an_unlisted_header_is_rejected(self):
+        name = "system_interface_include.cpp"
+        result = check_fixture(name, "banned")
+        self.assertEqual(result.returncode, EXIT_FINDINGS, result.stderr)
+        expected = expected_lines(name, "scada-system-interface")
+        self.assertEqual(len(expected), 6)
+        self.assertEqual(
+            reported_lines(result, name, "scada-system-interface"), expected)
+        self.assertIn("<linux/kvm.h> is a kernel interface header not listed",
+                      result.stdout)
+        self.assertIn("<asm-generic/ioctl.h> is a kernel interface header",
+                      result.stdout)
+
+    def test_the_list_of_the_tree_decides(self):
+        listed = {"schema_version": 1, "system_interfaces": [
+            {"header": "linux/futex.h",
+             "licence": "GPL-2.0 WITH Linux-syscall-note",
+             "purpose": "The futex"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            source = root / "libs/demo/src/demo.h"
+            source.parent.mkdir(parents=True)
+            source.write_text("#include <linux/futex.h>\n"
+                              "#include <linux/kvm.h>\n", encoding="utf-8")
+            # Without the list, no header is listed.
+            result = run_check("--only=banned", "--compile-flag=-std=c++20",
+                               source_dir=root)
+            self.assertEqual(result.returncode, EXIT_FINDINGS, result.stderr)
+            self.assertIn("demo.h:1:1:", result.stdout)
+            self.assertIn("demo.h:2:1:", result.stdout)
+
+            (root / "third-party").mkdir()
+            (root / "third-party/system-interfaces.json").write_text(
+                json.dumps(listed), encoding="utf-8")
+            result = run_check("--only=banned", "--compile-flag=-std=c++20",
+                               source_dir=root)
+            self.assertEqual(result.returncode, EXIT_FINDINGS, result.stderr)
+            self.assertNotIn("demo.h:1:1:", result.stdout)
+            self.assertIn("demo.h:2:1:", result.stdout)
+
+            source.write_text("#include <linux/futex.h>\n", encoding="utf-8")
+            result = run_check("--only=banned", "--compile-flag=-std=c++20",
+                               source_dir=root)
+            self.assertEqual(result.returncode, EXIT_CLEAN,
+                             result.stdout + result.stderr)
+
+            # A list that cannot be read stops the check, never passes it.
+            (root / "third-party/system-interfaces.json").write_text(
+                "{", encoding="utf-8")
+            result = run_check("--only=banned", "--compile-flag=-std=c++20",
+                               source_dir=root)
+            self.assertEqual(result.returncode, EXIT_CANNOT_RUN,
+                             result.stdout + result.stderr)
+
+
 class RealTimeCheck(unittest.TestCase):
     def test_allocation_lock_and_output_are_reported(self):
         name = "rt_violations.cpp"

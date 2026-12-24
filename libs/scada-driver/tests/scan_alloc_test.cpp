@@ -30,6 +30,7 @@
 #include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
 #include "scan_hosts.h"
+#include "system_tags.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
@@ -215,21 +216,27 @@ std::string scanned_tree() {
            "target: d1.lamp, no_feedback: true }\n";
 }
 
-// What each read of the 10,000 cycles does: it moves the clock; every 7th
-// read fails, and reads 3,000 to 3,099 all fail, past `max_age`; the inputs
-// change level. The stop comes from the loop's own HAL call at the 10,000th
-// read, so the stop path is inside the count.
+// What each read of the 10,000 cycles does: it moves the clock; every
+// `fail_every`th read fails (7 by default: the devices are DEMOTED at the
+// first and never get the RECOVERY_CYCLES OK reads they need to return),
+// and reads 3,000 to 3,099 all fail, past `max_age`; the inputs change
+// level. The stop comes from the loop's own HAL call at the 10,000th read,
+// so the stop path is inside the count.
 class ReadPattern {
 public:
-    ReadPattern(TestLines& lines, ReadClock& clock, ScanWorker& worker)
-        : lines_(&lines), clock_(&clock), worker_(&worker) {}
+    ReadPattern(TestLines& lines, ReadClock& clock, ScanWorker& worker,
+                std::uint64_t fail_every = 7)
+        : lines_(&lines),
+          clock_(&clock),
+          worker_(&worker),
+          fail_every_(fail_every) {}
 
     void operator()() noexcept {
         clock_->tick();
         ++reads_;
         lines_->lines[3].level = (reads_ % 2) == 0;
         lines_->lines[7].level = (reads_ % 3) == 0;
-        if (reads_ % 7 == 0 || (reads_ >= 3'000 && reads_ < 3'100)) {
+        if (reads_ % fail_every_ == 0 || (reads_ >= 3'000 && reads_ < 3'100)) {
             lines_->failing_reads = 1;
         }
         if (reads_ >= CYCLES) {
@@ -241,8 +248,59 @@ private:
     TestLines* lines_;
     ReadClock* clock_;
     ScanWorker* worker_;
+    std::uint64_t fail_every_;
     std::uint64_t reads_ = 0;
 };
+
+// The system tags' writes of the cycle hook below, counted.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): a plain write function reaches it
+std::atomic<std::uint64_t> system_writes{0};
+
+int count_system_write(scada_ctx* /*ctx*/, std::uint32_t /*handle*/,
+                       const scada_value* /*value*/) {
+    system_writes.fetch_add(1, std::memory_order_relaxed);
+    return SCADA_OK;
+}
+
+// What the scan thread of `scada-io` does after each scan (#518): the
+// channel's system tags, states as they change and counters once a second
+// of the read clock. Its slots and the engine's diagnostics are sized
+// before the count.
+struct SystemPublish {
+    detail::SystemTags* tags = nullptr;
+    ScanEngine* engine = nullptr;
+    const CompiledChannel* channel = nullptr;
+    const ReadClock* clock = nullptr;
+
+    static void after_cycle(void* self) noexcept {
+        auto* const publish = static_cast<SystemPublish*>(self);
+        detail::LocalChannel* const local = publish->engine->local(0);
+        if (local != nullptr) {
+            (void)publish->tags->publish_local(*local, *publish->channel,
+                                               publish->clock->monotonic_ns(),
+                                               false, false);
+        }
+    }
+};
+
+// The slots of every system tag of `channel`, each with a handle, written
+// by count_system_write.
+detail::SystemTagHandles counted_system_handles(
+    const CompiledChannel& channel) {
+    detail::SystemTagHandles handles;
+    handles.groups = channel.poll_groups.size();
+    handles.devices = channel.devices.size();
+    handles.identity_texts.resize(handles.devices);
+    handles.write = &count_system_write;
+    const std::size_t slots = detail::CHANNEL_SIGNALS + handles.groups +
+                              (handles.devices * detail::DEVICE_SIGNALS);
+    for (std::size_t slot = 0; slot < slots; ++slot) {
+        handles.slots.push_back(
+            detail::SystemSlot{.handle = static_cast<std::uint32_t>(slot + 1),
+                               .type = SCADA_TYPE_UINT64});
+    }
+    return handles;
+}
 
 TEST(ScanAllocation, TheCounterSeesAnAllocation) {
     const std::uint64_t counted = allocations_on_a_thread([] {
@@ -296,6 +354,53 @@ TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     EXPECT_EQ(counted, 0U);
     EXPECT_EQ(worker.progress(), CYCLES);
     EXPECT_GT(engine->counts(0).read_failures, 1'000U);
+}
+
+// The allocations of `worker`'s run on a counted thread, with the system
+// tags of `channel` published after each scan by count_system_write.
+std::uint64_t counted_with_system_tags(ScanWorker& worker, ScanEngine& engine,
+                                       const CompiledChannel& channel,
+                                       const ReadClock& clock) {
+    detail::SystemTags system(nullptr, counted_system_handles(channel));
+    SystemPublish publish{.tags = &system,
+                          .engine = &engine,
+                          .channel = &channel,
+                          .clock = &clock};
+    worker.set_cycle_hook(&SystemPublish::after_cycle, &publish);
+    system_writes.store(0, std::memory_order_relaxed);
+    return allocations_on_a_thread([&worker] { worker.run(); });
+}
+
+// The same cycles with the system tags written after each scan, as
+// `scada-io`'s scan thread writes them (#518, D-344): 10,000 reads of 1 ms
+// make the counters due 10 times, and every 13th read fails, so the
+// devices go DEMOTED and come back, inside the count.
+TEST(ScanAllocation, TenThousandCyclesWithTheSystemTagsAllocateNothing) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled = compile_with(hal, scanned_tree());
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    const CompiledChannel& channel = compiled.config.channels.at(0);
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(channel, state), HalStatus::OK);
+    ReadClock clock;
+    NullTags tags;
+    const std::array<ScanChannel, 1> channels{
+        ScanChannel{.compiled = &channel,
+                    .state = state.get(),
+                    .tags = &tags,
+                    .host = &test::no_control()}};
+    auto made = ScanEngine::create(hal, channels, clock);
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    ScanWorker worker(*engine, 1, 0);
+    lines.before_read = ReadPattern(lines, clock, worker, 13);
+    EXPECT_EQ(counted_with_system_tags(worker, *engine, channel, clock), 0U);
+    EXPECT_EQ(worker.progress(), CYCLES);
+    // About 770 episodes, and the counters written more than once.
+    EXPECT_GT(engine->demotions(0, 0).count, 500U);
+    EXPECT_GT(system_writes.load(std::memory_order_relaxed),
+              2 * detail::CHANNEL_SIGNALS);
 }
 
 // The cycles of the late-open test: ABSENT at 2,000, the state handed
@@ -375,6 +480,8 @@ public:
             Order next = order_;
             next.ticket = ++tickets_;
             next.list = (tickets_ % 2) == 0 ? OrderList::OFF : OrderList::ON;
+            // The epoch check 8 would read now.
+            next.epoch = link_->device(next.device).epoch();
             if (!link_->admit(next)) {
                 break;
             }
@@ -397,7 +504,6 @@ Order lamp_order() {
     Order order{};
     order.device = 0;
     order.output = 0;
-    order.epoch = detail::SCAN_DEVICE_EPOCH;
     order.request.source = SCADA_SOURCE_OPERATOR;
     order.request.expiry_mono_ns = std::numeric_limits<std::int64_t>::max();
     return order;
@@ -446,15 +552,21 @@ TEST_F(FullOrderQueue, TenThousandCyclesAllocateNothing) {
     ASSERT_TRUE(made.ok());
     const std::unique_ptr<ScanEngine> engine = std::move(made).value();
     ScanWorker worker(*engine, 1, 0);
-    // Set before the count: assigning a std::function may allocate.
-    lines().before_read =
-        OrderFeeder(link(), lamp_order(), ReadPattern(lines(), clock, worker));
+    // Set before the count: assigning a std::function may allocate. Every
+    // 23rd read fails, so the devices go DEMOTED and come back after
+    // RECOVERY_CYCLES OK reads, over and over, inside the count (D-344).
+    lines().before_read = OrderFeeder(link(), lamp_order(),
+                                      ReadPattern(lines(), clock, worker, 23));
     const std::uint64_t counted =
         allocations_on_a_thread([&worker] { worker.run(); });
     EXPECT_EQ(counted, 0U);
     EXPECT_EQ(worker.progress(), CYCLES);
-    // One line: one order written per cycle, every cycle but the first.
-    EXPECT_GE(engine->counts(0).orders_written, CYCLES - 1);
+    // About 430 episodes, and the last read was OK.
+    EXPECT_GT(engine->demotions(0, 0).count, 400U);
+    // One line: one order written per cycle while the device runs, about
+    // 10 cycles in 23; refused while it is DEMOTED and in the cycle after
+    // its return, whose orders carry the old epoch.
+    EXPECT_GT(engine->counts(0).orders_written, CYCLES / 4);
 }
 
 // The stop at cycle 9,000 with the queue kept full (D-254): its on_shutdown

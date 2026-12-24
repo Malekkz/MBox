@@ -49,6 +49,14 @@ a driver whose tag set lacks one does not start. `identity` and
 the check has a verdict. The device tags of slices not built yet
 (`selections_lost`, `last_command_stage`) read NOT_INIT.
 
+For local I/O the scan thread (owner `io.scan`) writes the same tags from
+its own counts (DI 11.1, 0.36; D-344): states as they change, inside the
+cycle, counters once a second, all channels in the same cycle. A failed HAL
+call of an open channel makes its devices DEMOTED, and 10 OK reads in a row
+make them RUNNING again; each change moves the device's epoch. The main
+thread logs `io-device-demoted` and `io-device-recovered` at most once per
+channel per heartbeat.
+
 ## Starting from the version store
 
 A driver made without a configuration (`Driver(protocol, transports,

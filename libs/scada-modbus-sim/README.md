@@ -97,7 +97,10 @@ serve and 2 for a usage error or a map line that is not carried out.
 ## Commands
 
 One per line on the control socket, answered `ok` or `error REASON`; a map
-file holds the same lines (`#` starts a comment line). Numbers are decimal
+file holds the same lines (`#` starts a comment line). Commands come only
+from the test's own map file and control socket, never from outside, so
+their parser has no fuzz target (the command line, which is outside input,
+has one). Numbers are decimal
 or `0x` hex. L is a listener's name, U a unit id (0 to 255), TABLE one of
 `coil`, `discrete`, `input`, `holding`.
 
@@ -114,7 +117,7 @@ replaced; a socket in use, or any other file at the path, is refused
 | `range L U atomic TABLE FIRST LAST` | A read or a write covering part of it is refused with 03: a value split, a write of the wrong quantity (6) |
 | `range L U side_effect TABLE FIRST LAST` | Read once per client, then 0 for that client until set again (7) |
 | `range L U write_only TABLE FIRST LAST` | Never read: 02; written as any other address (7) |
-| `fault L U KIND [VALUE] [function F] [addresses FIRST LAST] [after N] [times N]` | Below; the first fault that matches decides, after letting its first `after` matching requests pass untouched (2, 4, 8) |
+| `fault L U KIND [VALUE] [function F] [addresses FIRST LAST] [after N] [times N] [late MS]` | Below; the first fault that matches decides, after letting its first `after` matching requests pass untouched (2, 4, 8). `late MS` only with `exception`: the exception answered MS ms late |
 | `clear L U` | Removes the device's faults |
 | `restart L U MS` | Silent for MS ms, then the first values set again; writes still to be applied late are dropped (2, 10) |
 | `writes L U TABLE ADDRESS` | Answered `writes N`: the writes the device answered as done that covered the address, ignored ones included (8) |
@@ -125,7 +128,9 @@ replaced; a socket in use, or any other file at the path, is refused
 | `listener L idle_close MS` | A connection idle for MS ms is closed; 0 never (5) |
 | `listener L max_connections N` | A connection past N open ones is closed at once (5) |
 
-Fault kinds: `delay MS` (answer late), `silent`, `exception CODE`,
+Fault kinds: `delay MS` (answer late), `silent`, `exception CODE` (with
+`late MS`, answered that late: a gateway's 0x0B for a unit that is gone,
+after its own time-out; #108),
 `broken` (TCP: protocol id 1; RTU: both CRC bytes inverted), `short` (a
 read's answer one data byte short, its byte count and length lowered to
 match), `other_tid` (no effect on RTU, which has no transaction id),

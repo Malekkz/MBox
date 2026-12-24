@@ -3,6 +3,7 @@
 // the tool's settings reach the calls, and every write is reported.
 
 #include "io_fixture.h"
+#include "scada/common/log.h"
 #include "scada/common/mapped_region.h"
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
@@ -204,6 +205,24 @@ protected:
         ASSERT_TRUE(compiled_.status.ok()) << compiled_.errors;
     }
 
+    // A HAL whose records go to `sink`, in place of the first.
+    void use_logger(std::unique_ptr<LogSink> sink) {
+        Result<Logger> made = Logger::create(
+            std::move(sink), LoggerOptions{.component = "scada-io-test",
+                                           .min_level = LogLevel::DEBUG});
+        ASSERT_TRUE(made.ok());
+        logger_.emplace(std::move(made).value());
+        hal_ = std::make_unique<IoHal>(clock_, &*logger_);
+    }
+
+    // Ends the HAL and its logger, so that every record has reached the
+    // sink.
+    void end_logger() {
+        state_.reset();
+        hal_.reset();
+        logger_.reset();
+    }
+
     // A HAL that reports its writes as `writer`'s, in place of the first.
     void use_writer(sim::SimWriter writer) {
         hal_ = std::make_unique<IoHal>(clock_, nullptr, writer);
@@ -220,8 +239,31 @@ private:
     SimState tool_;
     test::IoCompiled compiled_;
     SteppingClock clock_;
+    std::optional<Logger> logger_;
     std::unique_ptr<IoHal> hal_;
     std::unique_ptr<HalChannelState> state_;
+};
+
+// Each record a logger delivered, as "message|KEY=value|...".
+class LinesSink final : public LogSink {
+public:
+    explicit LinesSink(std::vector<std::string>& lines) : lines_(&lines) {}
+    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
+        try {
+            std::string line(record.message);
+            for (const LogField& field : record.fields) {
+                line.append("|").append(field.key).append("=").append(
+                    field.value);
+            }
+            lines_->push_back(std::move(line));
+        } catch (...) {
+            return {StatusCode::RESOURCE_EXHAUSTED, "no memory"};
+        }
+        return {};
+    }
+
+private:
+    std::vector<std::string>* lines_;
 };
 
 TEST_F(IoSimHal, TheOpenPlacesTheSafeLevelsAsReportedSafeWrites) {
@@ -458,6 +500,25 @@ TEST_F(IoSimHal, AnOpenWithoutItsChannelOrLinesFails) {
     ASSERT_TRUE(SimState::create(state_path(), channels, RING).ok());
     EXPECT_EQ(open(), HalStatus::FAILED);
     EXPECT_EQ(state(), nullptr);
+}
+
+// The refusal's record has its MESSAGE_ID (DI 11.3), the channel and the
+// reason.
+TEST_F(IoSimHal, ARefusedOpenIsRecordedWithItsMessageId) {
+    std::vector<std::string> lines;
+    use_logger(std::make_unique<LinesSink>(lines));
+    std::filesystem::remove(state_path());
+    const std::vector<sim::SimChannelSpec> channels{
+        {.name = "other", .lines = {"0"}},
+    };
+    ASSERT_TRUE(SimState::create(state_path(), channels, RING).ok());
+    EXPECT_EQ(open(), HalStatus::FAILED);
+    end_logger();
+    ASSERT_EQ(lines.size(), 1U);
+    EXPECT_EQ(lines[0],
+              "simulator state: channel not opened"
+              "|MESSAGE_ID=io-sim-channel-not-opened|CHANNEL=c1"
+              "|REASON=no channel of this name");
 }
 
 // A disabled device's lines need not exist (DI 3.5): they are not requested.

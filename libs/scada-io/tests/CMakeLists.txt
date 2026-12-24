@@ -11,6 +11,10 @@ scada_add_test(scada-io-unit-test KIND unit
     sim_state_test.cpp
     sim_tool_test.cpp
   DEPENDS scada::io scada::driver scada::conf scada::test-support)
+# The `gpio` backend's tests, where it is built (D-345).
+if(scada_io_gpio_built)
+  target_sources(scada-io-unit-test PRIVATE gpio_backend_test.cpp)
+endif()
 # The framework's compile fixture (`compile_fixture.h`) reads YAML into an
 # expanded file; `src/` holds the simulator's test hook (simulator.h).
 target_include_directories(scada-io-unit-test PRIVATE
@@ -34,6 +38,21 @@ target_include_directories(scada-io-sim-process-test PRIVATE
 target_compile_definitions(scada-io-sim-process-test PRIVATE
   "SCADA_CONF_CORPUS_DIR=\"${PROJECT_SOURCE_DIR}/libs/scada-conf/tests/corpus\"")
 
+# The `gpio` backend's read allocates nothing (conformance test 3 for a
+# `gpio` channel; #107 slice 107-g, D-345): a program of its own, which
+# replaces the global allocator to count. Not in the sanitizer builds,
+# whose runtime allocates on its own.
+if(scada_io_gpio_built AND NOT SCADA_SANITIZER)
+  scada_add_test(scada-io-gpio-alloc-test KIND unit
+    SOURCES gpio_alloc_test.cpp
+    DEPENDS scada::io scada::driver scada::conf scada::test-support)
+  target_include_directories(scada-io-gpio-alloc-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+  target_link_options(scada-io-gpio-alloc-test PRIVATE
+    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=mmap")
+endif()
+
 # scada-io with its scan thread's allocations counted and a period of 1 ms
 # compiled in: the process row of conformance test 3 (DI 2.5; D-305,
 # D-312), run by scada-driver-scan-integration-test. A test executable: no
@@ -44,5 +63,5 @@ if(NOT SCADA_SANITIZER)
   target_link_libraries(scada-io-counted PRIVATE scada::io)
   scada_target_defaults(scada-io-counted)
   target_link_options(scada-io-counted PRIVATE
-    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=aligned_alloc,--wrap=posix_memalign,--wrap=memalign,--wrap=mmap,--wrap=clock_nanosleep,--wrap=scada_tag_notify_wake")
+    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=aligned_alloc,--wrap=posix_memalign,--wrap=memalign,--wrap=mmap,--wrap=clock_nanosleep,--wrap=scada_tag_notify_wake,--wrap=scada_tag_write")
 endif()

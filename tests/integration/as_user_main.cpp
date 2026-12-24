@@ -6,13 +6,20 @@
 // It sets its supplementary groups to <gid> alone, its group to <gid> and
 // its user to <uid>, checks that it is that user and group in every id and,
 // unless <uid> is root, that root cannot be taken back, and runs <command>
-// from the PATH. Exit code 2: wrong arguments; 126: the user could not be
-// taken; 127: the command could not be run.
+// from the PATH. The kernel clears the parent-death signal when the ids
+// change, so the helper sets SIGKILL again after the change, and does not
+// run the command if its parent has ended by then: a test process that is
+// killed takes the command with it (decision D-48; PR 538's review).
+// Exit code 2: wrong arguments; 126: the user could not be taken, or the
+// parent-death signal not set again, or the parent is gone; 127: the
+// command could not be run.
 
 #include <grp.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 #include <charconv>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -49,6 +56,17 @@ constexpr int EXIT_USAGE = 2;
 constexpr int EXIT_NO_USER = 126;
 constexpr int EXIT_NO_COMMAND = 127;
 constexpr std::size_t FIRST_COMMAND_ARGUMENT = 3;
+// Sets the parent-death signal to SIGKILL again, since changing the ids
+// cleared it, and checks that the parent is still `parent`: if it ended
+// before the signal was set, the helper has another parent now and must
+// not run the command.
+bool dies_with(pid_t parent) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,misc-include-cleaner): prctl has no other form; PR_SET_PDEATHSIG and SIGKILL are from <sys/prctl.h> and <csignal>, which the check does not map
+    return ::prctl(PR_SET_PDEATHSIG, static_cast<unsigned long>(SIGKILL)) ==
+               0 &&
+           ::getppid() == parent;
+}
+
 // The largest uid or gid, below the "no user" value.
 constexpr std::uint64_t MAX_ID = 0xFFFF'FFFEU;
 
@@ -66,6 +84,8 @@ std::optional<std::uint32_t> parse_id(std::string_view text) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+    // Before the ids change: the parent whose end must end the command.
+    const pid_t parent = ::getppid();
     // argv is the one C array the language hands us; wrap it with its length
     // at once so that nothing below indexes a raw pointer.
     const std::span<char*> args(argv,
@@ -82,6 +102,10 @@ int main(int argc, char* argv[]) {
     }
     if (!become(*uid, *gid)) {
         std::cerr << "scada-test-as-user: cannot become user " << *uid << "\n";
+        return EXIT_NO_USER;
+    }
+    if (!dies_with(parent)) {
+        std::cerr << "scada-test-as-user: cannot die with its parent\n";
         return EXIT_NO_USER;
     }
     // The arguments of the command, ending with the null pointer execvp

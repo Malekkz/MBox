@@ -6,9 +6,12 @@
 // owns them with the channel's point tags, and those of the process,
 // written by the main thread as the owner named like the process (CS 12.5).
 
+#include "element.h"
+#include "scada/common/realtime.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
+#include "scada/driver/failure.h"
 #include "scada/tag/scada_tag.h"
 
 #include <array>
@@ -119,10 +122,12 @@ using TagWriteTextFn = int (*)(scada_ctx*, std::uint32_t, const char*,
 
 // Writes `bits` to `slot` by `write`, GOOD with no flags and source time 0,
 // if it differs from the value last written or with `all`; true if it
-// wrote. A write the library refuses is counted in `refused`. Not
-// real-time.
-bool write_slot(TagWriteFn write, scada_ctx* ctx, SystemSlot& slot,
-                std::uint64_t bits, bool all, std::uint64_t& refused) noexcept;
+// wrote. A write the library refuses is counted in `refused`. Allowed in
+// real-time code: it compares and calls `write` once, and the library's
+// `scada_tag_write` is real-time safe (#518).
+SCADA_RT bool write_slot(TagWriteFn write, scada_ctx* ctx, SystemSlot& slot,
+                         std::uint64_t bits, bool all,
+                         std::uint64_t& refused) noexcept;
 
 // The slots of a channel: CHANNEL_SIGNALS, then one `period.<group>` per
 // poll group, then DEVICE_SIGNALS per device of the channel (disabled ones
@@ -153,6 +158,67 @@ struct SystemTagHandles {
 // is the double nearest the tenth: 0.7, not 0.7000000000000001.
 inline constexpr double TENTHS_PER_MS = 10.0;
 [[nodiscard]] double rounded_ms(double average_ms) noexcept;
+
+// The diagnostics of one device of a local channel (#518, D-344), kept by
+// the scan engine on the scan thread and published by the same thread
+// (owner `io.scan`). Sized before the first cycle; nothing here allocates.
+struct LocalDevice {
+    // The state published (3.5) and its epoch, which moves at every change
+    // (D-181); `published` false until the first.
+    DeviceStatus state = DeviceStatus::CONNECTING;
+    std::uint64_t epoch = 0;
+    bool published = false;
+    // `requests`, `errors`, `sentinels`, `invalid`, `last_ok_time` and
+    // `last_status`; the other counts stay 0 for a local device.
+    DeviceCounts counts;
+    ResponseWindow response;              // read_inputs calls that were OK
+    std::uint64_t points_absent = 0;      // while the open is ABSENT
+    std::uint64_t requests_per_scan = 0;  // 1 with an input point, else 0
+};
+
+// The achieved period of the scan of one channel over its last PERIODS
+// reads (`period.<group>`, 11.1): every group of a local channel is read
+// at every scan, so each group's period is the scan's (D-344).
+class ReadPeriods {
+public:
+    static constexpr std::size_t PERIODS = 10;
+
+    // A read_inputs call at `mono_ns`.
+    SCADA_RT void add(std::int64_t mono_ns) noexcept {
+        element(times_, next_) = mono_ns;
+        next_ = (next_ + 1) % times_.size();
+        if (count_ < times_.size()) {
+            ++count_;
+        }
+    }
+
+    // The average time between the last reads, up to PERIODS of them; 0
+    // before the second read.
+    [[nodiscard]] SCADA_RT std::int64_t achieved_ns() const noexcept {
+        if (count_ < 2) {
+            return 0;
+        }
+        const std::size_t newest = (next_ + times_.size() - 1) % times_.size();
+        const std::size_t oldest =
+            (next_ + times_.size() - count_) % times_.size();
+        return (element(times_, newest) - element(times_, oldest)) /
+               static_cast<std::int64_t>(count_ - 1);
+    }
+
+private:
+    std::array<std::int64_t, PERIODS + 1> times_{};
+    std::size_t next_ = 0;
+    std::size_t count_ = 0;
+};
+
+// The diagnostics of one local channel (#518, D-344).
+struct LocalChannel {
+    ChannelLink link = ChannelLink::DISCONNECTED;
+    std::uint64_t connects = 0;        // open states taken over
+    RateWindow requests;               // read_inputs calls
+    ReadPeriods periods;               // the same calls' times
+    std::vector<LocalDevice> devices;  // one per device of the channel
+};
 
 class SystemTags {
 public:
@@ -201,6 +267,23 @@ public:
     // wrote.
     bool link(ChannelLink link) noexcept;
 
+    // Writes `sys.dev.<device>.state` at once if it changed; true if it
+    // wrote. The scan thread, inside its cycle (D-344).
+    SCADA_RT bool device_state(std::size_t device, DeviceStatus state) noexcept;
+
+    // The system tags of a local channel that runs (#518, D-344), from
+    // `local`: the channel's states at every call, its counters, times and
+    // averages at most once every PERIOD_NS of `now_ns`, or at once with
+    // `counters_now`; with `all`, every signal, changed or not (9.1). The
+    // devices' `state` is written by `device_state` when it changes, and
+    // here only with `all`. A device the configuration disables is left to
+    // `publish_idle_device`; a disabled channel writes nothing. True when it
+    // wrote anything. The scan thread, inside its cycle.
+    SCADA_RT bool publish_local(LocalChannel& local,
+                                const CompiledChannel& channel,
+                                std::int64_t now_ns, bool all,
+                                bool counters_now) noexcept;
+
     // The monotonic time at which `publish` next writes the counters.
     [[nodiscard]] std::int64_t next_due_ns() const noexcept { return due_ns_; }
 
@@ -210,7 +293,12 @@ public:
 private:
     // Writes `bits` of the slot's type if it differs from the last value,
     // or with `all`; true if it wrote.
-    bool put(std::size_t slot, std::uint64_t bits, bool all) noexcept;
+    SCADA_RT bool put(std::size_t slot, std::uint64_t bits, bool all) noexcept;
+    // publish_local's counters, times and averages of the channel and of
+    // each device it serves.
+    SCADA_RT bool put_local_counters(LocalChannel& local,
+                                     const CompiledChannel& channel,
+                                     std::int64_t now_ns, bool all) noexcept;
     // Writes `text` to a STRING slot if it differs from `kept`, the text
     // last written, byte by byte, or with `all`, and keeps it there; true
     // if it wrote. Without `kept`, written at every call.
@@ -223,8 +311,8 @@ private:
                     std::int64_t now_ns, bool all) noexcept;
     bool put_counters(ChannelEngine& engine, const CompiledChannel& channel,
                       std::int64_t now_ns, bool all) noexcept;
-    [[nodiscard]] std::size_t device_slot(std::size_t device,
-                                          DeviceSignal signal) const noexcept;
+    [[nodiscard]] SCADA_RT std::size_t device_slot(
+        std::size_t device, DeviceSignal signal) const noexcept;
 
     scada_ctx* ctx_;
     TagWriteFn write_;
