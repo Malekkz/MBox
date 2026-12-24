@@ -1,9 +1,10 @@
 // The check mode of a real driver executable (configuration schemas 13.1,
-// conformance test 22; slice 8a-4, D-211): `scada-drv-test --check` run as
-// stage 7 runs it, by scada-conf's own ProcessCheckRunner, as a child with
-// the limits of 13.1 and the expanded file on descriptor 3. Not in a
-// sanitizer build: no program built with a sanitizer runs as a check child
-// (13.1, D-203); there the check runs in its unit tests' process.
+// conformance test 22; slice 8a-4, D-211), and of scada-io (D-358):
+// `scada-drv-test --check` and `scada-io --check` run as stage 7 runs them, by
+// scada-conf's own ProcessCheckRunner, as a child with the limits of 13.1 and
+// the expanded file on descriptor 3. Not in a sanitizer build: no program built
+// with a sanitizer runs as a check child (13.1, D-203); there the check runs in
+// its unit tests' process.
 
 #include "check_trace.h"
 #include "compile_fixture.h"
@@ -82,7 +83,15 @@ fs::path drv_test() {
     return path == nullptr ? fs::path() : fs::path(path);
 }
 
-// The expanded file of `yaml` for `process`, as stage 7 writes it.
+// `scada-io` as CTest gives it.
+fs::path io_executable() {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* path = std::getenv("SCADA_IO_COMMAND");
+    return path == nullptr ? fs::path() : fs::path(path);
+}
+
+// The expanded file of `yaml` for `process`, as stage 7 writes it; for
+// process io with the settings only io has (CS 13.3).
 std::string expanded_text(std::string_view yaml,
                           std::string_view process = "drv-test") {
     std::optional<conf::ExpandedConfig> file =
@@ -95,6 +104,10 @@ std::string expanded_text(std::string_view yaml,
     file->config_hash.reset();
     file->process_settings.generation_change_limit = "5s";
     file->process_settings.control_attach_grace = "60s";
+    if (process == "io") {
+        file->process_settings.scan_period = "10ms";
+        file->process_settings.io_priority = "80";
+    }
     EXPECT_TRUE(
         conf::resolve_process_settings(file->process_settings, file->process));
     const Result<std::string> text = conf::write_expanded_config(*file);
@@ -117,9 +130,37 @@ std::string devices_in_no_zone(std::size_t count) {
     return yaml;
 }
 
-std::vector<std::string> files_of(std::string_view text) {
+// A tree for process io with a gpio channel and an iio channel, inputs
+// only; `chip` names the gpio channel's chip.
+std::string io_tree(std::string_view chip = "board") {
+    std::string yaml =
+        "channels:\n"
+        "  - protocol: io\n"
+        "    file: drivers/io/c1.yaml\n"
+        "    channel: { name: c1, backend: gpio, chip: ";
+    yaml += chip;
+    yaml +=
+        " }\n"
+        "    devices:\n"
+        "      - name: d1\n"
+        "        points:\n"
+        "          - { name: button, address: { line: 3, direction: input } "
+        "}\n"
+        "  - protocol: io\n"
+        "    file: drivers/io/c2.yaml\n"
+        "    channel: { name: c2, backend: iio, device: adc0 }\n"
+        "    devices:\n"
+        "      - name: d2\n"
+        "        points:\n"
+        "          - { name: level, value_type: float64, address: { "
+        "channel: in_voltage0, direction: input } }\n";
+    return yaml;
+}
+
+std::vector<std::string> files_of(std::string_view text,
+                                  std::string_view process = "drv-test") {
     const Result<conf::ExpandedConfig> file =
-        conf::load_expanded_config(text, "drv-test");
+        conf::load_expanded_config(text, process);
     if (!file.ok()) {
         return {};
     }
@@ -131,8 +172,9 @@ std::vector<std::string> files_of(std::string_view text) {
 class StageSeven : public ::testing::Test {
 protected:
     void SetUp() override {
-        if (!temp_.has_value() || drv_test().empty()) {
-            FAIL() << "no temporary directory or no scada-drv-test";
+        if (!temp_.has_value() || drv_test().empty() ||
+            io_executable().empty()) {
+            FAIL() << "no temporary directory, scada-drv-test or scada-io";
         }
         base_ = temp_.value().path();
         // The check user reaches its executable through these directories,
@@ -144,6 +186,7 @@ protected:
         fs::create_directories(base_ / "bin");
         // A copy, not a link: the check user may not enter the build tree.
         fs::copy_file(drv_test(), base_ / "bin" / "scada-drv-test");
+        fs::copy_file(io_executable(), base_ / "bin" / "scada-io");
         const Result<std::string> lock = confchild::test_build_lock_file();
         ASSERT_TRUE(lock.ok());
         Result<std::unique_ptr<conf::ProcessCheckRunner>> runner =
@@ -220,6 +263,29 @@ TEST_F(StageSeven, WhatTheCheckCannotRunOnIsExitTwo) {
         << broken.reason;
     EXPECT_NE(runner().last_errors().find("refused"), std::string::npos)
         << runner().last_errors();
+}
+
+// scada-io's check mode (D-358) on stage 7's runner: a gpio and an iio
+// channel accepted where neither device exists, by process io.
+TEST_F(StageSeven, IosValidTreeIsAccepted) {
+    const conf::CheckRun run = check(expanded_text(io_tree(), "io"), "io");
+    ASSERT_EQ(run.kind, conf::CheckRun::Kind::RAN) << run.reason;
+    EXPECT_EQ(run.exit_status, 0) << runner().last_errors();
+    EXPECT_EQ(run.output, "");
+}
+
+// io's own code, read by scada-conf's parser: CF-666 for a chip named by
+// number (B.1).
+TEST_F(StageSeven, IosRefusalIsReadByTheParser) {
+    const std::string text = expanded_text(io_tree("gpiochip0"), "io");
+    const conf::CheckRun run = check(text, "io");
+    ASSERT_EQ(run.kind, conf::CheckRun::Kind::RAN) << run.reason;
+    ASSERT_EQ(run.exit_status, 1) << runner().last_errors();
+    const conf::CheckParse parsed = conf::parse_check_output(
+        run.output, run.exit_status, files_of(text, "io"));
+    ASSERT_TRUE(parsed.ok) << parsed.reason << "\n" << run.output;
+    ASSERT_EQ(parsed.output.diagnostics.size(), 1U) << run.output;
+    EXPECT_EQ(parsed.output.diagnostics.front().code, 666);
 }
 
 // Test 22's trace: the real check mode, traced from its first execve
@@ -342,6 +408,43 @@ TEST(CheckTrace, TheCheckOpensOnlyAllowedFiles) {
         << opened;
     // The zone's file was read: the allowlist was tried.
     EXPECT_NE(opened.find("Paris"), std::string::npos) << opened;
+}
+
+// Each file `traced` opened under /dev or /sys, one a line.
+std::string device_opens(const TraceResult& traced) {
+    std::string found;
+    for (const std::string& file : traced.opened) {
+        if (file.starts_with("/dev/") || file.starts_with("/sys/")) {
+            found += file + "\n";
+        }
+    }
+    return found;
+}
+
+// `scada-io --check` traced on `one`: its exit, no call outside the
+// allowlist, and no open under /dev or /sys.
+void expect_io_trace_clean(const TraceCase& one) {
+    const TraceResult traced = trace_check(io_executable(), one.text);
+    ASSERT_TRUE(traced.ran) << one.name << ": " << traced.failure;
+    EXPECT_EQ(traced.exit_status, one.status) << one.name << traced.error;
+    EXPECT_TRUE(traced.violations.empty()) << one.name << ":\n"
+                                           << violations_of(traced);
+    EXPECT_GT(traced.calls, 0U) << one.name;
+    EXPECT_EQ(device_opens(traced), "") << one.name;
+}
+
+// scada-io's check (D-358) traced as test 22 traces a driver's, on a gpio
+// and an iio channel: the allowlist holds, and nothing under /dev or /sys
+// is opened, so the check never reaches the devices it describes.
+TEST(CheckTrace, IosCheckOpensNoDevice) {
+    const std::array<TraceCase, 3> cases{{
+        {"valid", expanded_text(io_tree(), "io"), 0},
+        {"refused", expanded_text(io_tree("gpiochip0"), "io"), 1},
+        {"broken", "{\"format\": 1}", 2},
+    }};
+    for (const TraceCase& one : cases) {
+        expect_io_trace_clean(one);
+    }
 }
 
 }  // namespace

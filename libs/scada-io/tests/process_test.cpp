@@ -72,8 +72,9 @@ TEST(Process, TheTagDatabaseOptionsAreTaken) {
     EXPECT_EQ(all.options->tagd_uid, 1000);
 }
 
-// Among the refused: a scan period, which no option sets (D-312), and the
-// check mode, which scada-io has not yet.
+// Among the refused: a scan period, which no option sets (D-312), and
+// `--check` reaching the option parser: run_process takes it first, alone
+// (D-358).
 TEST(Process, AMalformedCommandLineIsRefused) {
     for (const std::initializer_list<const char*> words :
          {std::initializer_list<const char*>{"--store"},
@@ -103,12 +104,15 @@ TEST(Process, ARepeatedOptionIsRefusedWithItsReason) {
         << twice.err;
 }
 
-TEST(Process, TheCheckModeIsRefusedWithItsReason) {
-    const Parsed check = parsed({"--check"});
+// run_process takes `--check` before the option parser (D-358); one that
+// reaches it came after another argument.
+TEST(Process, CheckAmongOtherOptionsIsRefusedWithItsReason) {
+    const Parsed check = parsed({"--store", "s", "--check"});
     EXPECT_FALSE(check.options.has_value());
-    EXPECT_NE(check.err.find("check mode of process io is not built yet"),
+    EXPECT_NE(check.err.find("--check must be the only argument"),
               std::string::npos)
         << check.err;
+    EXPECT_NE(usage().find("scada-io --check"), std::string_view::npos);
 }
 
 TEST(Process, HelpNeedsNoStore) {

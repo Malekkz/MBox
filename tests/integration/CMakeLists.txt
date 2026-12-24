@@ -427,7 +427,8 @@ set_tests_properties(
 scada_perf_share(SHARE 2 TARGETS scada-driver-process-integration-test
   TESTS scada-driver-process-integration-test.ReferenceReload)
 # The check mode of the real scada-drv-test (CS 13.1, conformance test 22;
-# D-211): stage 7's runner on it, and its system calls traced. Not in a
+# D-211), and of scada-io (D-358): stage 7's runner on each, and their
+# system calls traced. Not in a
 # sanitizer build: no program built with a sanitizer runs as a check child
 # (D-203). It drops children to one user, as the check runner's tests do.
 if(SCADA_SANITIZER STREQUAL "")
@@ -437,9 +438,10 @@ if(SCADA_SANITIZER STREQUAL "")
     DEPENDS scada::driver scada::conf scada::confchild scada::test-support
     ENVIRONMENT
       "SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-test>"
+      "SCADA_IO_COMMAND=$<TARGET_FILE:scada-io>"
       "SCADA_CHECK_TRACE_PROBE=$<TARGET_FILE:scada-driver-check-trace-probe>")
   add_dependencies(scada-driver-check-integration-test scada-drv-test
-    scada-driver-check-trace-probe)
+    scada-io scada-driver-check-trace-probe)
   target_include_directories(scada-driver-check-integration-test PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
   set_tests_properties(scada-driver-check-integration-test

@@ -7,6 +7,8 @@
 #include "scada/conf/check_output.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
+#include "scada/driver/compile.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/load.h"
 #include "scada/driver/protocol.h"
 
@@ -16,6 +18,7 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <new>
 #include <span>
@@ -61,9 +64,15 @@ bool read_only(int descriptor) noexcept {
     return flags >= 0 && (flags & O_ACCMODE) == O_RDONLY;
 }
 
-int check(std::span<const std::string_view> arguments,
-          const FrameProtocol& protocol, conf::ProcessPredicate accepts,
-          const CheckDescriptors& descriptors) {
+// The compile of the start, on a file the check has loaded: a protocol's or
+// a HAL's (`compile_file`'s two forms).
+using Compile = std::function<FileCompile(std::unique_ptr<conf::ExpandedConfig>,
+                                          const ZoneSource&)>;
+
+// The check, whichever compile it runs: the same arguments, loader, zones,
+// range of codes and exit statuses for a protocol and a HAL (D-358).
+int check(std::span<const std::string_view> arguments, const Compile& compile,
+          conf::ProcessPredicate accepts, const CheckDescriptors& descriptors) {
     if (arguments.size() != 1 || arguments.front() != "--check") {
         // A path is refused too: the file comes as descriptor 3 (the
         // review of 8a-4, Q6).
@@ -92,9 +101,8 @@ int check(std::span<const std::string_view> arguments,
     }
     // The zones of the start (8a-3; the review of 8a-3, Q4).
     const DirectoryZones zones{std::string(zone_directory())};
-    FileCompile compiled = compile_file(
-        std::make_unique<conf::ExpandedConfig>(std::move(read.value())),
-        protocol, zones);
+    FileCompile compiled = compile(
+        std::make_unique<conf::ExpandedConfig>(std::move(read.value())), zones);
     if (compiled.status.code() == StatusCode::RESOURCE_EXHAUSTED) {
         return not_run(descriptors, "out of memory");
     }
@@ -128,18 +136,43 @@ int check(std::span<const std::string_view> arguments,
     return refused ? CHECK_REFUSED : CHECK_ACCEPTED;
 }
 
-}  // namespace
-
-int run_check(std::span<const std::string_view> arguments,
-              const FrameProtocol& protocol, conf::ProcessPredicate accepts,
-              const CheckDescriptors& descriptors) noexcept {
+// `check` with its faults as statuses: never throws.
+int guarded_check(std::span<const std::string_view> arguments,
+                  const Compile& compile, conf::ProcessPredicate accepts,
+                  const CheckDescriptors& descriptors) noexcept {
     try {
-        return check(arguments, protocol, accepts, descriptors);
+        return check(arguments, compile, accepts, descriptors);
     } catch (const std::bad_alloc&) {
         return not_run(descriptors, "out of memory");
     } catch (...) {
         return not_run(descriptors, "an internal fault");
     }
+}
+
+}  // namespace
+
+int run_check(std::span<const std::string_view> arguments,
+              const FrameProtocol& protocol, conf::ProcessPredicate accepts,
+              const CheckDescriptors& descriptors) noexcept {
+    return guarded_check(
+        arguments,
+        [&protocol](std::unique_ptr<conf::ExpandedConfig> file,
+                    const ZoneSource& zones) {
+            return compile_file(std::move(file), protocol, zones);
+        },
+        accepts, descriptors);
+}
+
+int run_check(std::span<const std::string_view> arguments, const Hal& hal,
+              conf::ProcessPredicate accepts,
+              const CheckDescriptors& descriptors) noexcept {
+    return guarded_check(
+        arguments,
+        [&hal](std::unique_ptr<conf::ExpandedConfig> file,
+               const ZoneSource& zones) {
+            return compile_file(std::move(file), hal, zones);
+        },
+        accepts, descriptors);
 }
 
 bool asks_for_check(std::span<const std::string_view> arguments) noexcept {

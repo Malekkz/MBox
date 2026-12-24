@@ -3,6 +3,7 @@
 
 #include "scada/common/log.h"
 #include "scada/common/result.h"
+#include "scada/driver/check.h"
 #include "scada/driver/connections.h"
 #include "scada/driver/driver.h"
 #include "scada/driver/realtime_thread.h"
@@ -19,7 +20,9 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace scada::io {
 
@@ -57,10 +60,31 @@ void lock_memory(Logger& logger) {
                 {"ERRNO", errno_name(error)}});
 }
 
+// The check mode's exit status if the arguments ask for it, run before
+// anything else: no signals, no logger, no memory lock, no thread (CS 13.1;
+// D-358). The HAL is only compiled with: `run_check` calls its
+// `describe_channels`, which opens no device (DI 13.5).
+std::optional<int> check_mode(std::span<const char* const> argv) {
+    std::vector<std::string_view> arguments;
+    arguments.reserve(argv.size());
+    for (const char* const argument : argv.subspan(argv.empty() ? 0 : 1)) {
+        arguments.emplace_back(argument == nullptr ? "" : argument);
+    }
+    if (!driver::asks_for_check(arguments)) {
+        return std::nullopt;
+    }
+    const driver::SystemClock clock;
+    const IoHal hal(clock, nullptr);
+    return driver::run_check(arguments, hal, &io_process);
+}
+
 // run_process without its catch: may throw std::bad_alloc or
 // std::length_error from the Driver's construction and the strings.
 int run_process_throwing(std::span<const char* const> argv,
                          const TestHooks& hooks) {
+    if (const std::optional<int> checked = check_mode(argv)) {
+        return *checked;
+    }
     // First, before the logger's thread (driver.h).
     if (!driver::block_stop_signals().ok()) {
         return driver::EXIT_ERROR;
