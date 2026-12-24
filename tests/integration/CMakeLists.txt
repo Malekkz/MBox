@@ -598,9 +598,10 @@ add_dependencies(scada-drv-modbus-process-integration-test
 # TIMEOUT by D-270's rule: at least 2.4 times the longest time measured,
 # rounded up to 30 s; tsan 100.7 s locally (D-338), so 270 s, to be checked
 # against the CI runners' times.
-# Two CTest tests: `.others`, the rate test (108-a, D-338), and
+# Three CTest tests: `.others`, the rate test (108-a, D-338),
 # `.Modbus300Demotion`, two units dying and coming back during the run
-# (108-b, D-339), with a TIMEOUT of its own below.
+# (108-b, D-339), with a TIMEOUT of its own below, and `.Modbus300Perf`,
+# the performance form (108-e, D-340), below the others.
 scada_add_test(scada-drv-modbus-300-integration-test KIND integration
   TIMEOUT 270
   SOURCES drv_modbus_300_integration_test.cpp
@@ -616,7 +617,7 @@ scada_add_test(scada-drv-modbus-300-integration-test KIND integration
     "SCADA_MODBUS_SIM_COMMAND=${modbus_sim_command}"
     "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"
     "SCADA_DRV_MODBUS_EXECUTABLE=$<TARGET_FILE:scada-drv-modbus>"
-  SUITES Modbus300Demotion)
+  SUITES Modbus300Demotion Modbus300Perf)
 add_dependencies(scada-drv-modbus-300-integration-test
   scada-tagd scada-drv-modbus scada-modbus-sim scada-conf scada-test-as-user)
 target_include_directories(scada-drv-modbus-300-integration-test PRIVATE
@@ -633,6 +634,37 @@ set_tests_properties(scada-drv-modbus-300-integration-test.others
 # tsan run measured (39.5 s), rounded up to 30 s, at least 120 s (D-339).
 set_tests_properties(scada-drv-modbus-300-integration-test.Modbus300Demotion
   PROPERTIES TIMEOUT 120)
+# The performance form (108-e, D-340): run by `ctest --preset perf`, with
+# the release flags, as root, and by no functional run. The label
+# `perf-root` lets the perf jobs run it with sudo and the rest without (a
+# pipeline change, on D-338's precedent). Its window is
+# SCADA_300_PERF_WINDOW_SECONDS long: 60 s in the pipeline, 600 s in the
+# measurements job, which configures its own build. Its TIMEOUT by D-270's
+# rule: 2.4 times the window plus SCADA_300_PERF_OVERHEAD_SECONDS, the
+# longest time measured around the window (start, steady state, settling
+# and stop), rounded up to 30 s, at least 120 s.
+set(SCADA_300_PERF_WINDOW_SECONDS 60 CACHE STRING
+  "Window of the 300-device perf test, in s (60 to 700; D-340)")
+if(NOT SCADA_300_PERF_WINDOW_SECONDS MATCHES "^[0-9]+$"
+   OR SCADA_300_PERF_WINDOW_SECONDS LESS 60
+   OR SCADA_300_PERF_WINDOW_SECONDS GREATER 700)
+  message(FATAL_ERROR "SCADA_300_PERF_WINDOW_SECONDS: 60 to 700")
+endif()
+set(SCADA_300_PERF_OVERHEAD_SECONDS 40)
+math(EXPR scada_300_perf_timeout
+  "((((${SCADA_300_PERF_WINDOW_SECONDS} + ${SCADA_300_PERF_OVERHEAD_SECONDS}) * 24 / 10) + 29) / 30) * 30")
+if(scada_300_perf_timeout LESS 120)
+  set(scada_300_perf_timeout 120)
+endif()
+set_tests_properties(scada-drv-modbus-300-integration-test.Modbus300Perf
+  PROPERTIES LABELS "perf;perf-root" RESOURCE_LOCK scada-check-user
+  RUN_SERIAL TRUE TIMEOUT ${scada_300_perf_timeout})
+set_property(TEST scada-drv-modbus-300-integration-test.Modbus300Perf APPEND
+  PROPERTY ENVIRONMENT
+  "SCADA_300_WINDOW_SECONDS=${SCADA_300_PERF_WINDOW_SECONDS}")
+scada_perf_share(SHARE 3 TARGETS scada-drv-modbus-300-integration-test
+  scada-tagd scada-drv-modbus scada-modbus-sim scada-conf scada-test-as-user
+  TESTS scada-drv-modbus-300-integration-test.Modbus300Perf)
 # The in-process version of the sanitizer builds is the operator's (PR
 # 538's review; D-338): the same tree committed both ways gives the same
 # version directory but for stage 7's checked builds and the validator.
