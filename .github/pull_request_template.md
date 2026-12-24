@@ -15,7 +15,7 @@ Closes #
 - [ ] Formatter and linter clean
 - [ ] Documentation updated in this pull request
 - [ ] No contract changed, or version bumped with a migration note
-- [ ] Open choices recorded in `docs/decisions.md`
+- [ ] Open choices recorded in `docs/decisions/` (one file per decision)
 
 ## Needs review by a person
 

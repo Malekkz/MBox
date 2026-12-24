@@ -57,9 +57,20 @@ if(SCADA_CHECK_TIDY_BASE)
   set(scada_check_tidy_base --tidy-base "${SCADA_CHECK_TIDY_BASE}")
 endif()
 
+# A revision: the `decisions` check also fails if a file of docs/decisions/
+# that the revision has was deleted or renamed (D-352). The pipeline sets it
+# to the base of a pull request, or to the commit before a push.
+set(SCADA_CHECK_DECISIONS_BASE "" CACHE STRING
+  "check: decision files of this revision may not be deleted or renamed (empty: not checked)")
+set(scada_check_decisions_base "")
+if(SCADA_CHECK_DECISIONS_BASE)
+  set(scada_check_decisions_base --decisions-base "${SCADA_CHECK_DECISIONS_BASE}")
+endif()
+
 # For the pipeline, which runs the checks in several jobs (D-68). Empty, the
 # default: every check, and clang-tidy lints all of its units in one run.
-# SCADA_CHECK_ONLY runs only the listed checks (format, tidy, banned, rt).
+# SCADA_CHECK_ONLY runs only the listed checks (format, tidy, banned, rt,
+# decisions).
 # SCADA_CHECK_TIDY_SHARE "K/N" lints only share K of N of the units, needs
 # SCADA_CHECK_ONLY "tidy", and writes what it linted to
 # SCADA_CHECK_TIDY_RECORD if set. SCADA_CHECK_QUERY_SHARE "K/N" runs the
@@ -67,7 +78,7 @@ endif()
 # SCADA_CHECK_ONLY "banned;rt", and writes what it checked to
 # SCADA_CHECK_QUERY_RECORD if set (D-303).
 set(SCADA_CHECK_ONLY "" CACHE STRING
-  "check: run only these checks, a list of format, tidy, banned and rt (empty: all)")
+  "check: run only these checks, a list of format, tidy, banned, rt and decisions (empty: all)")
 set(SCADA_CHECK_TIDY_SHARE "" CACHE STRING
   "check: lint only share K/N of the units clang-tidy lints (empty: all)")
 set(SCADA_CHECK_TIDY_RECORD "" CACHE FILEPATH
@@ -113,9 +124,10 @@ add_custom_target(check
     --build-dir "${PROJECT_BINARY_DIR}"
     ${scada_check_excludes}
     ${scada_check_tidy_base}
+    ${scada_check_decisions_base}
     ${scada_check_split}
     ${scada_check_tools}
-  COMMENT "Checking format, lint, banned functions and SCADA_RT"
+  COMMENT "Checking format, lint, banned functions, SCADA_RT and the decisions log"
   USES_TERMINAL
   VERBATIM)
 
@@ -128,6 +140,12 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_test.py" ${scada_check_tools})
   # About 15 s, most of it in clang-tidy; longer on a loaded machine.
   set_tests_properties(scada-check-test PROPERTIES LABELS unit TIMEOUT 300)
+  # The decisions check and the split of the log (D-352): no tool but Python.
+  add_test(NAME scada-check-decisions-test
+    COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/decisions_test.py")
+  set_tests_properties(scada-check-decisions-test PROPERTIES
+    LABELS unit TIMEOUT 60)
   # The selection of the units clang-tidy lints on a pull request. It
   # compiles small files with the C++ compiler of this build to get their
   # dependencies.
