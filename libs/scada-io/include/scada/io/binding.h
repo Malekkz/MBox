@@ -7,6 +7,7 @@
 // scan thread once compiled: plain values, nothing that allocates.
 
 #include "scada/driver/compiled.h"
+#include "scada/driver/driver.h"
 #include "scada/io/profile.h"
 
 #include <cstdint>
@@ -33,6 +34,11 @@ struct ChannelBinding final : driver::ProtocolData {
     std::string chip;    // `gpio`: the chip's label
     std::string device;  // `iio`: the device's name
     Scan scan = Scan::AUTO;
+    // The scan period of the configuration the channel is opened with
+    // (`process_settings.scan_period`, D-317), for the record of a debounce
+    // in the decode (D-350). A live re-time keeps the running compiled
+    // channel, so this is not the period the scan runs at after one.
+    std::int64_t scan_period_ns = driver::DEFAULT_SCAN_PERIOD_NS;
 };
 
 // A point's keys (B.2, B.3). A digital line (`line`) or an analog input

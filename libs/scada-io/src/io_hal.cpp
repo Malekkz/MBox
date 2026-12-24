@@ -9,6 +9,7 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/driver.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/protocol.h"
@@ -16,6 +17,7 @@
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
 #include "scada/io/binding.h"
+#include "scada/io/debounce.h"
 #include "scada/io/gpio_kernel.h"
 #include "scada/io/profile.h"
 #include "scada/io/sim_command.h"
@@ -52,6 +54,12 @@ using driver::HalWriteResult;
 constexpr std::uint32_t NO_LINE = UINT32_MAX;
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 
+// The record's note when a duration debounced in the decode is shorter than
+// the scan period (D-350, the committee's Q6).
+constexpr std::string_view DEBOUNCE_BELOW_SCAN =
+    "a debounce shorter than the scan period: bounces shorter than the scan "
+    "period are not seen";
+
 // A simulator channel: the time of the open, which `t` of B.3 counts from,
 // and its lines. Without `SCADA_IO_SIM_STATE`, the level of each output
 // line in the process's own memory, by the point's index within the
@@ -64,7 +72,32 @@ struct SimulatorChannel final : HalChannelState {
     std::uint32_t shared_channel = 0;
     sim::SimWriter writer = sim::SimWriter::IO;  // the report's, from the HAL
     std::vector<std::uint32_t> line_of_point;
+    // Each digital input's debounce, by the point's index: a simulator has
+    // no kernel, so every `debounce` is done in the decode (DI 13.1; the
+    // committee's Q5 on #524, D-350). Sized at the open.
+    std::vector<LineDebounce> debounce;
 };
+
+// Each digital input of an enabled device with a `debounce` gets its
+// debounce in the decode; the others pass their samples as they are.
+void debounce_inputs(const CompiledChannel& channel, SimulatorChannel& lines) {
+    std::size_t points = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        points += device.points.size();
+    }
+    lines.debounce.assign(points, LineDebounce{});
+    std::size_t index = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        for (const CompiledPoint& point : device.points) {
+            const PointBinding* binding = point_binding(point);
+            if (device.enabled && binding != nullptr && binding->digital &&
+                binding->direction == Direction::INPUT) {
+                lines.debounce[index] = LineDebounce(binding->debounce_ns);
+            }
+            ++index;
+        }
+    }
+}
 
 // The key that names a point's line in the shared state: a `line`'s name,
 // or else its offset in decimal; an analog input's `channel`.
@@ -379,6 +412,7 @@ HalStatus IoHal::open_shared(const CompiledChannel& channel,
         }
         lines->writer = writer_;
         lines->levels.assign(lines->line_of_point.size(), 0);
+        debounce_inputs(channel, *lines);
         if (refused_at_start(channel, *lines, *clock_)) {
             // The tool's doing, as an open fault: the opener records it.
             return HalStatus::FAILED;
@@ -396,6 +430,49 @@ HalStatus IoHal::open_shared(const CompiledChannel& channel,
     return HalStatus::OK;
 }
 
+#if SCADA_IO_GPIO_V2
+void IoHal::note_decode(const CompiledChannel& channel,
+                        const detail::GpioOpened& opened) const {
+    if (opened.decode_points.empty()) {
+        gpio_decodes_.erase(channel.name);
+        return;
+    }
+    // Once per change of the reason and points, not at every reopen.
+    std::string& last = gpio_decodes_[channel.name];
+    std::string now = opened.decode_reason + "|" + opened.decode_points;
+    if (last == now) {
+        return;
+    }
+    last = std::move(now);
+    if (logger_ == nullptr) {
+        return;
+    }
+    const ChannelBinding* binding = channel_binding(channel);
+    const std::int64_t scan_ns = binding != nullptr
+                                     ? binding->scan_period_ns
+                                     : driver::DEFAULT_SCAN_PERIOD_NS;
+    const std::string scan = std::to_string(scan_ns / NS_PER_MS) + "ms";
+    if (opened.decode_below_scan) {
+        logger_->log(LogLevel::NOTICE, "gpio debounce in the decode",
+                     {{"MESSAGE_ID", "io-gpio-debounce-in-decode"},
+                      {"CHANNEL", channel.name},
+                      {"POINTS", opened.decode_points},
+                      {"REASON", opened.decode_reason},
+                      {"PERIOD", opened.decode_periods},
+                      {"SCAN_PERIOD", scan},
+                      {"NOTE", DEBOUNCE_BELOW_SCAN}});
+    } else {
+        logger_->log(LogLevel::NOTICE, "gpio debounce in the decode",
+                     {{"MESSAGE_ID", "io-gpio-debounce-in-decode"},
+                      {"CHANNEL", channel.name},
+                      {"POINTS", opened.decode_points},
+                      {"REASON", opened.decode_reason},
+                      {"PERIOD", opened.decode_periods},
+                      {"SCAN_PERIOD", scan}});
+    }
+}
+#endif
+
 HalStatus IoHal::open_gpio(
     const CompiledChannel& channel,
     std::unique_ptr<HalChannelState>& state) const noexcept {
@@ -404,6 +481,7 @@ HalStatus IoHal::open_gpio(
     try {
         if (opened.status == HalStatus::OK) {
             gpio_reasons_.erase(channel.name);
+            note_decode(channel, opened);
             return opened.status;
         }
         // Once per change of the reason, not at every retry (13.5).
@@ -462,6 +540,7 @@ HalStatus IoHal::open_channel(
             points += device.points.size();
         }
         lines->levels.assign(points, 0);
+        debounce_inputs(channel, *lines);
         // Private memory refuses nothing.
         (void)place_at_start(channel, *lines, *clock_);
         lines->opened_ns = clock_->monotonic_ns();
@@ -492,18 +571,24 @@ SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
                                       driver::SampleSink& out) const noexcept {
 #if SCADA_IO_GPIO_V2
     if (on_gpio(channel)) {
-        return detail::gpio_read(state, out);
+        return detail::gpio_read(state, *clock_, out);
     }
 #endif
-    const auto* lines = dynamic_cast<const SimulatorChannel*>(&state);
+    auto* lines = dynamic_cast<SimulatorChannel*>(&state);
     if (lines == nullptr || !simulated(channel)) {
         return HalStatus::FAILED;
     }
     if (const HalStatus before = before_call(*lines, sim::Call::READ, *clock_);
         before != HalStatus::OK) {
+        // As at the open: the next good sample is taken at once (D-350).
+        for (LineDebounce& line : lines->debounce) {
+            line.reset();
+        }
         return before;
     }
-    const std::int64_t elapsed = clock_->monotonic_ns() - lines->opened_ns;
+    // One read of the clock: the profiles' time and the debounce's.
+    const std::int64_t now_ns = clock_->monotonic_ns();
+    const std::int64_t elapsed = now_ns - lines->opened_ns;
     std::uint32_t index = 0;
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledPoint& point : device.points) {
@@ -521,8 +606,12 @@ SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
                     : std::nullopt;
             const double value =
                 set.value_or(profile_value(binding->profile, elapsed));
+            bool level = value != 0;
+            if (binding->digital && this_point < lines->debounce.size()) {
+                level = lines->debounce[this_point].apply(level, now_ns);
+            }
             const driver::RawValue raw = binding->digital
-                                             ? driver::raw_bool(value != 0)
+                                             ? driver::raw_bool(level)
                                              : driver::raw_float64(value);
             (void)out.add(this_point,
                           driver::RawSample{.outcome = driver::Outcome::VALUE,
