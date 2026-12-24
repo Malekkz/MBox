@@ -41,6 +41,7 @@
 #include "stall_watch.h"
 #include "start_wait.h"
 #include "system_tags.h"
+#include "tag_host.h"
 #include "tag_writer.h"
 #include "worker.h"
 
@@ -1073,6 +1074,16 @@ private:
     // `begin_workers` for local I/O: the handles of every channel to the
     // scan thread.
     [[nodiscard]] Status begin_local() noexcept;
+    // For the scan thread: each output's `<output>.failsafe`, which it
+    // writes, and what control lost is read from (8.13.2; D-353). May throw
+    // std::bad_alloc.
+    [[nodiscard]] Status resolve_outputs(const CompiledChannel& channel,
+                                         std::optional<std::uint16_t> owner,
+                                         detail::ScanBegin& out);
+    // The process that owns the tag `name`, resolved for scada_proc_status;
+    // nothing, logged, when the tag or its process is not found.
+    [[nodiscard]] std::optional<std::uint16_t> controller_of(
+        const std::string& name) noexcept;
     // Local I/O, after the scan thread is joined (D-305 step 5): the
     // channels are closed, and the opener freed with them.
     void close_local() noexcept;
@@ -2197,6 +2208,10 @@ Status Driver::Impl::begin_local() noexcept {
             if (!resolved.ok()) {
                 return resolved;
             }
+            resolved = resolve_outputs(channel, scan->owner(), each);
+            if (!resolved.ok()) {
+                return resolved;
+            }
             if (index < links_.size()) {  // none without sources
                 each.link = links_[index].get();
                 each.generation = order_generation_;
@@ -2209,8 +2224,63 @@ Status Driver::Impl::begin_local() noexcept {
         return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
                           "no memory for the scan thread's handles");
     }
-    scan->begin(std::move(begins));
+    scan->begin(std::move(begins), config_->control_attach_grace_ns);
     return {};
+}
+
+Status Driver::Impl::resolve_outputs(const CompiledChannel& channel,
+                                     std::optional<std::uint16_t> owner,
+                                     detail::ScanBegin& out) {
+    for (const CompiledDevice& device : channel.devices) {
+        out.watch.first.push_back(out.watch.outputs.size());
+        for (const CompiledOutput& output : device.outputs) {
+            std::uint32_t shown = SCADA_INVALID_HANDLE;
+            detail::OutputWatch watch;
+            // The tag exists for an output with a `safe` or `release` key
+            // only (CS 12.5), and only such an output has a row.
+            if (output.fail_safe.safe || output.fail_safe.release) {
+                const Status found =
+                    resolve_owned(channel, owner, output.name + ".failsafe",
+                                  tag::TagType::INT64, shown);
+                if (!found.ok()) {
+                    return found;
+                }
+                watch.mode = read_handle(output.name + ".mode");
+                watch.controller = controller_of(output.name + ".req_auto");
+            }
+            out.points.fail_safes.push_back(shown);
+            out.watch.outputs.push_back(watch);
+        }
+    }
+    return {};
+}
+
+std::optional<std::uint16_t> Driver::Impl::controller_of(
+    const std::string& name) noexcept {
+    const std::uint32_t handle = read_handle(name);
+    scada_tag_info_t info{};
+    if (handle == SCADA_INVALID_HANDLE ||
+        scada_tag_info(ctx_, handle, &info) != SCADA_OK) {
+        return std::nullopt;
+    }
+    // An unresolved process still gives its name, by which it is resolved.
+    scada_proc_status_t status{};
+    (void)scada_proc_status(ctx_, info.process_index, &status);
+    std::uint16_t process = 0;
+    const std::span<const char> field = status.name;
+    const std::string_view text(field.data(), field.size());
+    try {
+        const std::string process_name(text.substr(0, text.find('\0')));
+        if (scada_proc_resolve(ctx_, process_name.c_str(), &process) ==
+            SCADA_OK) {
+            return process;
+        }
+    } catch (const std::bad_alloc&) {
+        return std::nullopt;  // reads DOWN: the safe side (rule 2)
+    }
+    log(LogLevel::WARNING, "the process of an output's auto request is missing",
+        {{"MESSAGE_ID", "driver-check-tag-missing"}, {"TAG", name}});
+    return std::nullopt;
 }
 
 void Driver::Impl::close_local() noexcept {
@@ -2233,7 +2303,12 @@ void Driver::Impl::publish_counts() noexcept {
     // down (TD 3.3, 2.2; D-271). Not real-time: the main thread, once a
     // heartbeat period.
     bool regions = false;
-    if (scada_tag_map_status(ctx_, &map_status_) == SCADA_OK) {
+    const int looked = scada_tag_map_status(ctx_, &map_status_);
+    if (scan_) {
+        // The scan judges the look's age by its own clock.
+        scan_->feed_refusal(looked, map_status_, clock_->monotonic_ns());
+    }
+    if (looked == SCADA_OK) {
         regions = process_tags_->regions_refused(map_status_.refused_now);
         // A rise is kept until log_map_refusals logs it, so that one
         // between two of its looks, even 0 to 1 to 0, is logged (the C++

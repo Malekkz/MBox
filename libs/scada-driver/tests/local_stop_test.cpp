@@ -11,6 +11,7 @@
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
 #include "hal_fixture.h"
+#include "log_limit.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
@@ -30,6 +31,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -296,6 +298,152 @@ TEST_F(LocalStopTest, TheStopWritesSafeLeavesHoldThenClosesTheLines) {
     EXPECT_EQ(lines_hal_.calls_after_close, 0U);
     EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].requested);
     EXPECT_GT(report.journalled, 0U);
+}
+
+// --- A channel that ends while the process goes on (Q4 of 107-c2b; D-353) ---
+
+// One attempt although the last call failed, which D-253 would hold back:
+// the line is released right after it. An OK is the end state.
+TEST_F(LocalStopTest, AnEndWritesOnceEvenAfterAFailedCall) {
+    build();
+    open_and_run();
+    // Every read from here on, so that the device never returns.
+    lines_hal_.failing_reads = 1000;
+    engine_->scan();
+    EXPECT_EQ(link_.device(0).state(), DeviceStatus::DEMOTED);
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, {}, failures);
+    const LocalStopReport report = run_stop();
+    EXPECT_FALSE(report.timed_out);
+    EXPECT_EQ(report.failed + report.not_applied, 0U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 0U);  // hold
+}
+
+// A refused end write is not tried again: FAILED, a NOT_APPLIED record in
+// the journal, one ERROR record, and the lines are released all the same.
+TEST_F(LocalStopTest, AFailedEndWriteIsNotRepeatedAndIsLogged) {
+    build();
+    open_and_run();
+    lines_hal_.refusing_writes = 5;
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, {}, failures);
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        engine_->scan();
+        clock_.advance(100 * SECOND_NS);
+    }
+    std::vector<FailSafeRecord> records;
+    const LocalStopReport report = run_stop(&records);
+    EXPECT_EQ(lines_hal_.refusing_writes, 4U);  // one attempt
+    EXPECT_EQ(report.failed, 1U);
+    EXPECT_EQ(std::ranges::count(records, detail::FailSafeEvent::NOT_APPLIED,
+                                 &FailSafeRecord::event),
+              1);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_EQ(count_with(logged(), "io-failsafe-end-failed"), 1U);
+}
+
+// Only the rows named end: another keeps its line as it is, and the end does
+// not wait for it. Every order is ended, as at the stop.
+TEST_F(LocalStopTest, ARowNotNamedIsNotWritten) {
+    build();
+    open_and_run();
+    Order lamp_on = order_of(LAMP, 0);
+    ASSERT_TRUE(link_.admit(lamp_on));
+    detail::EndFailureLimit failures;
+    const std::array<bool, 1> none{false};
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, none, failures);
+    engine_->scan();
+    EXPECT_TRUE(stop_->step(clock_.monotonic_ns()));
+    const std::optional<detail::Outcome> outcome = one_outcome();
+    ASSERT_TRUE(outcome.has_value());
+    EXPECT_TRUE(aborted(outcome.value_or(detail::Outcome{})));
+    const LocalStopReport report = stop_->finish({});
+    EXPECT_EQ(report.failed + report.not_applied, 0U);
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+}
+
+// A row not named whose own condition is PENDING, held back because its
+// device is not usable (D-253), does not hold up the end: the end waits for
+// its own rows only.
+TEST_F(LocalStopTest, AnEndDoesNotWaitForAPendingRowNotNamed) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    ASSERT_EQ(lamp.name, "lamp_cmd");
+    lamp.fail_safe.on_control_loss = FailSafeAction::SAFE;
+    lamp.fail_safe.control_loss_after_ns = 0;
+    build();
+    open_and_run();
+    lines_hal_.failing_reads = 1000;
+    engine_->scan();
+    host_.set(true, detail::ControlRead::DOWN);
+    clock_.advance(SECOND_NS);
+    engine_->scan();
+    constexpr auto PENDING = static_cast<std::int64_t>(FailSafeState::PENDING);
+    ASSERT_EQ(tags_.fail_safe(0, 0), PENDING);
+    detail::EndFailureLimit failures;
+    const std::array<bool, 1> none{false};
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, none, failures);
+    engine_->scan();
+    EXPECT_TRUE(stop_->step(clock_.monotonic_ns()));
+    EXPECT_EQ(tags_.fail_safe(0, 0), PENDING);
+    const LocalStopReport report = stop_->finish({});
+    EXPECT_FALSE(report.timed_out);
+    EXPECT_EQ(report.failed + report.not_applied, 0U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+}
+
+constexpr std::int64_t START = 1000;
+constexpr std::int64_t END = START + detail::LOG_LIMIT_PERIOD_NS;
+
+// D-148's rule by output: the first at once, and the rest of the period
+// held back.
+TEST(EndFailureLimit, HoldsTheRepeatsOfAnOutputForAPeriod) {
+    detail::EndFailureLimit limit;
+    EXPECT_TRUE(limit.admit("a", START));
+    EXPECT_TRUE(limit.admit("b", START));
+    EXPECT_FALSE(limit.admit("a", START + 1));
+    EXPECT_FALSE(limit.admit("a", END - 1));
+    EXPECT_FALSE(limit.due(END - 1).has_value());
+}
+
+// The held ones come in one summary, which starts a period of its own; an
+// output that was quiet for a period starts afresh.
+TEST(EndFailureLimit, SummarisesTheHeldRepeatsOnce) {
+    detail::EndFailureLimit limit;
+    ASSERT_TRUE(limit.admit("a", START));
+    ASSERT_TRUE(limit.admit("b", START));
+    ASSERT_FALSE(limit.admit("a", START + 1));
+    ASSERT_FALSE(limit.admit("a", END - 1));
+    const detail::EndFailureLimit::Held held =
+        limit.due(END).value_or(detail::EndFailureLimit::Held{});
+    EXPECT_EQ(held.output, "a");
+    EXPECT_EQ(held.count, 2U);
+    EXPECT_FALSE(limit.due(END).has_value());
+    EXPECT_FALSE(limit.admit("a", END + 1));  // the summary's own period
+    EXPECT_TRUE(limit.admit("b", END + 1));
+}
+
+// The write, then the journal, then the release (the owner's ruling on
+// #528): every record is handed out while the lines are still requested.
+TEST_F(LocalStopTest, TheJournalIsTakenBeforeTheLinesAreReleased) {
+    build();
+    open_and_run();
+    stop_->begin(clock_.monotonic_ns(), 10 * SECOND_NS);
+    engine_->scan();
+    ASSERT_TRUE(stop_->step(clock_.monotonic_ns()));
+    std::size_t taken = 0;
+    std::size_t in_order = 0;  // written before it, and not yet released
+    (void)stop_->finish([&](const FailSafeRecord& /*record*/) {
+        ++taken;
+        const bool held =
+            lines_hal_.closes == 0 && lines_hal_.lines[LAMP_LINE].requested;
+        in_order += held && lines_hal_.last_safe_call > 0 ? 1U : 0U;
+    });
+    EXPECT_GT(taken, 0U);
+    EXPECT_EQ(in_order, taken);
+    EXPECT_EQ(lines_hal_.closes, 1U);
 }
 
 TEST_F(LocalStopTest, TheBoundIsTheSmallerOfFiveSecondsAndTheBudgetLeft) {
