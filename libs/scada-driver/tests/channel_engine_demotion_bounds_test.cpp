@@ -317,9 +317,9 @@ private:
                 last_good = request.time_ns + LATENCY;
             }
         }
-        EXPECT_TRUE(within("STALE after the last good read",
-                           died_ + seen_.stale - last_good, max_age,
-                           max_age + OBSERVATION));
+        EXPECT_TRUE(within(
+            "STALE after the last good read", died_ + seen_.stale - last_good,
+            max_age, scada::test::stale_latest(keys_, max_age, OBSERVATION)));
         EXPECT_LT(seen_.stale, seen_.comm_fail);
     }
 

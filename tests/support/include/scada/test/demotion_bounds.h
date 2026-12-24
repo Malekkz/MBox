@@ -172,6 +172,15 @@ struct FailureKeys {
     return keys.period + one_failure(keys) / 3;
 }
 
+// The latest a point is STALE after its last good read: its `max_age`,
+// then the exchange in flight, at most one time-out, since STALE is checked
+// at every transaction boundary (DI 7.5), and the observation step.
+[[nodiscard]] inline Duration stale_latest(const FailureKeys& keys,
+                                           Duration max_age,
+                                           Duration observation) {
+    return max_age + keys.timeout + observation;
+}
+
 // The back-off before probe `index` (0 for the first after demotion):
 // `backoff`, doubling at each failed probe, at most `backoff_max`.
 [[nodiscard]] inline Duration probe_backoff(const FailureKeys& keys,

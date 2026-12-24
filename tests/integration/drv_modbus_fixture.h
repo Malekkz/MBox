@@ -330,18 +330,10 @@ protected:
     std::vector<std::uint16_t> start_listeners(
         const std::vector<std::string>& names, std::string_view more = {}) {
         const fs::path map = temp_dir() / "devices.txt";
-        // The control socket is named relative to the simulator's working
-        // directory, the test's temporary one, and reached through this
-        // process's descriptor of that directory: a Unix socket's path holds
-        // at most 107 bytes, which a long TMPDIR would exceed (#435).
-        if (!temp_dir_fd_.valid()) {
-            temp_dir_fd_ = open_path(temp_dir());
-        }
-        if (!temp_dir_fd_.valid()) {
-            ADD_FAILURE() << "cannot open " << temp_dir();
+        std::vector<std::string> args = control_arguments();
+        if (args.empty()) {
             return {};
         }
-        std::vector<std::string> args{"--control", std::string(CONTROL_NAME)};
         {
             std::ofstream lines(map);
             for (const std::string& name : names) {
@@ -356,8 +348,6 @@ protected:
             args.insert(args.end(),
                         {"--pty-owner", std::to_string(*pty_owner_)});
         }
-        control_.emplace("/proc/self/fd/" + std::to_string(temp_dir_fd_.get()) +
-                         "/" + std::string(CONTROL_NAME));
         std::optional<ChildProcess> sim =
             ChildProcess::start(command_from("SCADA_MODBUS_SIM_COMMAND", args),
                                 {.working_directory = temp_dir().string()});
@@ -470,6 +460,26 @@ protected:
         return eventually(handle("d1.p"), [](const scada_value& value) {
             return good_with(value, SIM_VALUE);
         });
+    }
+
+    // The simulator's `--control` arguments, and the client that `sim`
+    // sends through. The control socket is named relative to the
+    // simulator's working directory, the test's temporary one, and reached
+    // through this process's descriptor of that directory: a Unix socket's
+    // path holds at most 107 bytes, which a long TMPDIR would exceed
+    // (#435). Empty, with a failure added, if the directory cannot be
+    // opened.
+    std::vector<std::string> control_arguments() {
+        if (!temp_dir_fd_.valid()) {
+            temp_dir_fd_ = open_path(temp_dir());
+        }
+        if (!temp_dir_fd_.valid()) {
+            ADD_FAILURE() << "cannot open " << temp_dir();
+            return {};
+        }
+        control_.emplace("/proc/self/fd/" + std::to_string(temp_dir_fd_.get()) +
+                         "/" + std::string(CONTROL_NAME));
+        return {"--control", std::string(CONTROL_NAME)};
     }
 
     // Sends the control command `line` to the simulator; its reply, `ok`

@@ -660,6 +660,59 @@ inline ::testing::AssertionResult make_tagd_directory(const fs::path& dir) {
 // channel, scada-tagd on the version's tag set as TAGD_UID and
 // scada-drv-modbus on the version as DRIVER_UID. A root test (label
 // `root`): only root starts the two as their users (D-338).
+// One `request` line of the simulator: `request TIME NAME CLIENT UNIT
+// FUNCTION ADDRESS ...`, TIME its CLOCK_MONOTONIC arrival in ns.
+struct Request {
+    std::int64_t time_ns = 0;
+    std::string listener;
+    int unit = 0;
+    int function = 0;
+    int address = 0;
+};
+
+inline std::vector<Request> requests_in(std::string_view out) {
+    std::vector<Request> found;
+    std::istringstream lines{std::string(out)};
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string kind;
+        Request request;
+        int client = 0;
+        if (words >> kind >> request.time_ns >> request.listener >> client >>
+                request.unit >> request.function >> request.address &&
+            kind == "request") {
+            found.push_back(std::move(request));
+        }
+    }
+    return found;
+}
+
+// The number of lines of kind `kind` the simulator wrote for listener
+// `listener`: `accepted NAME CLIENT` or `closed TIME NAME CLIENT WHY`.
+inline std::size_t connection_lines(std::string_view out, std::string_view kind,
+                             std::string_view listener) {
+    std::size_t count = 0;
+    std::istringstream lines{std::string(out)};
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string word;
+        std::string name;
+        if (!(words >> word) || word != kind) {
+            continue;
+        }
+        if (kind == "closed") {
+            std::int64_t time_ns = 0;
+            words >> time_ns;
+        }
+        if (words >> name && name == listener) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 class Modbus300 : public driver_it::ModbusProcess {
 protected:
     void SetUp() override {
@@ -764,7 +817,12 @@ private:
     ::testing::AssertionResult start_sim() {
         const fs::path map = temp_dir() / "sim-300.txt";
         std::ofstream(map, std::ios::binary) << sim_map();
-        std::vector<std::string> args;
+        // The control socket: the demotion test makes units die and come
+        // back through it (D-339).
+        std::vector<std::string> args = control_arguments();
+        if (args.empty()) {
+            return ::testing::AssertionFailure() << "no control socket";
+        }
         for (const std::string& channel : channel_names()) {
             args.insert(
                 args.end(),
