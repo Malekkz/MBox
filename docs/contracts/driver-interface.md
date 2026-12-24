@@ -3156,8 +3156,8 @@ public:
     the channel's back-off.
   - The reopen is an open: its state is handed over and taken over as
     any. Each point's input state starts again, as at an attach (9.1):
-    filters, STALE timers and a debounce of the framework's, once it has
-    one (#524). Its points stay as the end left them, ABSENT, until the
+    filters and STALE timers; a debounce in the decode (D-350) is the
+    backend's and starts again with the new state. Its points stay as the end left them, ABSENT, until the
     reopened channel's first `read_inputs`, which writes them as any read
     does. `connects` counts the reopen.
   - The end and the return are logged (11.3, `io-channel-open` STATE
