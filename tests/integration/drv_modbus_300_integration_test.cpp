@@ -401,12 +401,51 @@ private:
     std::set<std::string> left_running_;
 };
 
+// One gated tag's samples over the window, in P.
+struct TagFigures {
+    double mean = 0;
+    double low = 0;
+    double high = 0;
+};
+
+TagFigures figures_of(const std::vector<double>& values, double period) {
+    double sum = 0;
+    for (const double value : values) {
+        sum += value;
+    }
+    return TagFigures{
+        .mean = sum / static_cast<double>(values.size()) / period,
+        .low = *std::min_element(values.begin(), values.end()) / period,
+        .high = *std::max_element(values.begin(), values.end()) / period};
+}
+
+// The tag `period.<name>`'s side of the rate gate: its mean within
+// RATE_TOLERANCE of P, and, outside the sanitizer builds, no sample above
+// (1 + RATE_TOLERANCE) P.
+::testing::AssertionResult tag_within(const std::string& name,
+                                      const TagFigures& tag,
+                                      std::size_t samples) {
+    if (tag.mean < 1 - RATE_TOLERANCE ||
+        (GATES_UPPER_BOUNDS && tag.mean > 1 + RATE_TOLERANCE)) {
+        return ::testing::AssertionFailure()
+               << "period." << name << ": mean " << tag.mean << " P over "
+               << samples << " samples";
+    }
+    if (GATES_UPPER_BOUNDS && tag.high > 1 + RATE_TOLERANCE) {
+        return ::testing::AssertionFailure()
+               << "period." << name << ": a sample of " << tag.high << " P";
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // The rate gate (configuration schemas 14; the lead's ruling on criterion
 // 1, D-338). Upper side: per gated channel and group, the mean of its
 // `period.<group>` samples, the slowest of its devices, at most
-// (1 + RATE_TOLERANCE) P. Lower side: the same mean, and per live device
-// and group the mean interval of its requests in the window, at least
-// (1 - RATE_TOLERANCE) P. Reports each figure that decides.
+// (1 + RATE_TOLERANCE) P, and each single sample at most that too (the
+// lead's ruling on PR 538, from the CI runs' worst samples). Lower side: the
+// same mean, and per live device and group the mean interval of its
+// requests in the window, at least (1 - RATE_TOLERANCE) P. Reports each
+// figure that decides.
 ::testing::AssertionResult rates_within(const Window& window) {
     ::testing::AssertionResult result = ::testing::AssertionSuccess();
     double worst_tag = 0;
@@ -414,20 +453,15 @@ private:
     double worst_sample = 0;
     std::string worst_sample_name;
     for (const auto& [key, values] : window.samples) {
-        const double period =
-            static_cast<double>(period_of(key.first, key.second).count());
-        double sum = 0;
-        for (const double value : values) {
-            sum += value;
-        }
-        const double mean = sum / static_cast<double>(values.size()) / period;
-        const double low =
-            *std::min_element(values.begin(), values.end()) / period;
-        const double high =
-            *std::max_element(values.begin(), values.end()) / period;
+        const TagFigures tag = figures_of(
+            values,
+            static_cast<double>(period_of(key.first, key.second).count()));
+        const double mean = tag.mean;
+        const double low = tag.low;
+        const double high = tag.high;
         const std::string name = key.first + "." + key.second;
-        // Each channel's worst single sample, for the per-sample gate the
-        // CI runs decide on (PR 538's review): reported, not gated.
+        // Each channel's worst single sample: gated with the upper side,
+        // reported in every build.
         std::cout << "sample: period." << name << " highest " << high
                   << " P, lowest " << low << " P\n";
         if (high > worst_sample) {
@@ -443,11 +477,10 @@ private:
             worst_tag_name += std::to_string(high);
             worst_tag_name += ")";
         }
-        if (mean < 1 - RATE_TOLERANCE ||
-            (GATES_UPPER_BOUNDS && mean > 1 + RATE_TOLERANCE)) {
-            result = ::testing::AssertionFailure()
-                     << "period." << name << ": mean " << mean << " P over "
-                     << values.size() << " samples";
+        if (const ::testing::AssertionResult within =
+                tag_within(name, tag, values.size());
+            !within) {
+            result = within;
         }
     }
     double worst_device = 0;
