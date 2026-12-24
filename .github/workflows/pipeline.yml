@@ -755,6 +755,22 @@ jobs:
         if: always() && matrix.preset == 'asan-ubsan' && matrix.share == 'unit'
         with:
           build-dir: build/asan-ubsan
+      # The same tests under tsan, in the tsan `unit` share, for the same
+      # reason of place (#520, D-342): the processes these tests start as
+      # root or as other users (scada-tagd, scada-sim and the like) are tsan
+      # builds too, so a race on those paths is reported here and nowhere
+      # else.
+      - name: Test as root (tsan)
+        if: matrix.preset == 'tsan' && matrix.share == 'unit'
+        run: sudo "$(command -v ctest)" --preset root-tsan
+      - name: Give back the files the tests as root wrote (tsan)
+        if: always() && matrix.preset == 'tsan' && matrix.share == 'unit'
+        run: sudo chown -R "$(id -u):$(id -g)" build/tsan
+      # The 300-device test's figures from that run (D-338).
+      - uses: ./.github/actions/rate-figures
+        if: always() && matrix.preset == 'tsan' && matrix.share == 'unit'
+        with:
+          build-dir: build/tsan
 
   sanitizers:
     name: ${{ needs.events.outputs.prefix }}sanitizers
