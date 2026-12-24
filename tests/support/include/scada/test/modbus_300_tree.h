@@ -9,8 +9,8 @@
 // - 200 Modbus TCP inverters on 10 gateway channels (`gw01` to `gw10`) of
 //   20 units each, with 100 ms device pacing; `gw10` also has 100 ms
 //   channel pacing, which cannot serve its `normal` group, so that CW-606
-//   is meant to show for it alone (configuration schemas 14; given once
-//   #521 adds it to the Modbus check);
+//   shows for it alone (configuration schemas 14; the Modbus check gives
+//   it, D-341);
 // - 80 Modbus TCP meters with a channel each (`m01` to `m80`);
 // - 20 Modbus RTU sensors on 2 serial lines (`line1`, `line2`) of 10 units
 //   each at 19,200 bit/s.
@@ -55,14 +55,14 @@ inline constexpr std::size_t MODBUS_300_SENSORS_PER_LINE = 10;
 inline constexpr std::size_t MODBUS_300_DEVICES =
     MODBUS_300_GATEWAYS * MODBUS_300_UNITS_PER_GATEWAY + MODBUS_300_METERS +
     MODBUS_300_LINES * MODBUS_300_SENSORS_PER_LINE;
-// The gateway whose channel pacing is to give CW-606 (#521).
+// The gateway whose channel pacing gives CW-606 (D-341).
 inline constexpr std::string_view MODBUS_300_PACED_GATEWAY = "gw10";
 
 // The tree: path relative to the tree's root, to the file's text.
 using TreeFiles = std::map<std::string, std::string>;
 
-// The whole tree with `endpoints`. It validates with no error; once #521
-// lands, with one warning, CW-606 on the paced gateway's channel file.
+// The whole tree with `endpoints`. It validates with no error and one
+// warning, CW-606 on the paced gateway's channel file.
 [[nodiscard]] TreeFiles modbus_300_tree(const Modbus300Endpoints& endpoints);
 
 }  // namespace scada::test

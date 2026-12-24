@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -84,6 +85,56 @@ std::set<Located> diagnostics_of(const std::string& output,
                       code);
     }
     return found;
+}
+
+// One error line of the output, in its order: (file, line, column, code),
+// the order configuration schemas 1.4 sorts the report in.
+using Placed = std::tuple<std::string, std::size_t, std::size_t, std::string>;
+
+// The error lines of `output` in the order they are printed.
+std::vector<Placed> errors_in_order(const std::string& output) {
+    std::vector<Placed> found;
+    std::istringstream lines(output);
+    std::string line;
+    constexpr std::string_view MARK = ": error ";
+    while (std::getline(lines, line)) {
+        const std::size_t mark = line.find(MARK);
+        if (mark == std::string::npos) {
+            continue;
+        }
+        const std::string where = line.substr(0, mark);
+        const std::size_t column_colon = where.rfind(':');
+        const std::size_t line_colon =
+            column_colon == std::string::npos || column_colon == 0
+                ? std::string::npos
+                : where.rfind(':', column_colon - 1);
+        if (line_colon == std::string::npos) {
+            found.emplace_back(where, 0, 0, "unlocated");
+            continue;
+        }
+        const std::string rest = line.substr(mark + MARK.size());
+        found.emplace_back(where.substr(0, line_colon),
+                           std::stoul(where.substr(
+                               line_colon + 1, column_colon - line_colon - 1)),
+                           std::stoul(where.substr(column_colon + 1)),
+                           rest.substr(0, rest.find(':')));
+    }
+    return found;
+}
+
+// Whether `output` prints `count` errors, in the report's order: path,
+// line, column, code (configuration schemas 1.4).
+::testing::AssertionResult in_report_order(const std::string& output,
+                                           std::size_t count) {
+    const std::vector<Placed> printed = errors_in_order(output);
+    if (printed.size() != count) {
+        return ::testing::AssertionFailure()
+               << printed.size() << " errors, not " << count << ": " << output;
+    }
+    if (!std::is_sorted(printed.begin(), printed.end())) {
+        return ::testing::AssertionFailure() << "out of order: " << output;
+    }
+    return ::testing::AssertionSuccess();
 }
 
 std::set<Located> errors_of(const std::string& output) {
@@ -376,12 +427,22 @@ TEST_F(Modbus300Validate, TheTreeIsAccepted) {
         << out() << err();
     EXPECT_NE(out().find("accepted: config_id "), std::string::npos) << out();
     EXPECT_TRUE(errors_of(out()).empty()) << out();
-    // TODO(#521): configuration schemas 14 wants CW-606 on the paced
-    // gateway (test::MODBUS_300_PACED_GATEWAY), from the Modbus check mode
-    // at stage 7 (D-122), which does not give it yet. #521 implements it
-    // and adds its (file, line, "CW-606") here.
-    const std::set<Located> expected_warnings;
+    // Configuration schemas 14: CW-606 on the paced gateway alone, from the
+    // Modbus check mode at stage 7 (D-122, D-341). Its points use the
+    // default group, so the warning is at the channel, the file's first
+    // line. No serial line gives CW-608, and no other channel CW-606.
+    const std::string paced_file = "drivers/modbus/" +
+                                   std::string(test::MODBUS_300_PACED_GATEWAY) +
+                                   ".yaml";
+    const std::set<Located> expected_warnings{{paced_file, 1, "CW-606"}};
     EXPECT_EQ(warnings_of(out()), expected_warnings) << out();
+    EXPECT_NE(out().find(paced_file + ":1:1: warning CW-606: channel " +
+                         std::string(test::MODBUS_300_PACED_GATEWAY) +
+                         ": poll group normal needs about 2s per cycle at "
+                         "the configured pacing, its period is 1s\n"),
+              std::string::npos)
+        << out();
+    EXPECT_EQ(out().find("CW-608"), std::string::npos) << out();
     EXPECT_TRUE(written().empty());
 }
 
@@ -411,6 +472,7 @@ TEST_F(Modbus300Validate, TheFaultsOfOneStageAreReportedTogether) {
         ASSERT_EQ(stage_and_run(changed, ConfigCommand::VALIDATE), EXIT_FAILED)
             << out() << err();
         EXPECT_EQ(errors_of(out()), expected) << out();
+        EXPECT_TRUE(in_report_order(out(), expected.size()));
     }
 }
 
