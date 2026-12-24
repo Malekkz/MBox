@@ -37,7 +37,9 @@ import subprocess
 import sys
 
 HEADING = re.compile(rb"^## D-([0-9]+): ")
-FENCE = re.compile(rb"^(```|~~~)")
+# A fence opens with three or more backticks or tildes; only a line of the
+# same character, at least as many, closes it.
+FENCE = re.compile(rb"^(`{3,}|~{3,})")
 LOG = pathlib.Path("docs/decisions.md")
 DIRECTORY = pathlib.Path("docs/decisions")
 
@@ -50,15 +52,24 @@ def entries_of(text):
     """The text before the first entry, and each entry as (number, bytes)."""
     lines = text.splitlines(keepends=True)
     starts = []
-    fenced = False
+    opening = None
     for index, line in enumerate(lines):
-        if FENCE.match(line):
-            fenced = not fenced
+        marker = FENCE.match(line)
+        if opening is None and marker:
+            opening = marker.group(1)
             continue
-        if not fenced:
-            match = HEADING.match(line)
-            if match:
-                starts.append((index, int(match.group(1))))
+        if opening is not None:
+            if (marker and marker.group(1)[:1] == opening[:1] and
+                    len(marker.group(1)) >= len(opening) and
+                    not line[len(marker.group(1)):].strip()):
+                opening = None
+            continue
+        match = HEADING.match(line)
+        if match:
+            starts.append((index, int(match.group(1))))
+    if opening is not None:
+        # Every entry after it would stay in the log unseen.
+        raise RuntimeError("an unclosed code fence; nothing split")
     if not starts:
         return text, []
     head = b"".join(lines[:starts[0][0]])

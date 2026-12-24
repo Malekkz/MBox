@@ -207,11 +207,15 @@ reports:
 2. a missing field: `Date:` (ISO), `Phase / issue:`, `Status:` beginning with
    `accepted`, `proposed`, `approved`, `decided`, `deferred`, `ruled` or
    `superseded`, `Context:`, `Decision:`, `Consequences:`;
-3. an entry left in `docs/decisions.md`;
+3. an entry left in `docs/decisions.md`, or a line there that looks like a
+   decision heading but is malformed (`## D-997 - title`);
 4. a `D-<number>` cited anywhere (but `third-party/` and this check's
    fixtures) that has no file and is not in the table "Reserved numbers" of
    `docs/decisions.md`, and a reserved number that has a file;
 5. a supersession or amendment stated on one side only;
+- in `docs/decisions.md` and in a decision file, a code fence left open: it
+  would hide every entry after it. A fence closes only with a line of the
+  character that opened it, at least as many (a ``` line inside ~~~ is text);
 6. with `--decisions-base` (CMake `SCADA_CHECK_DECISIONS_BASE`), a file of that
    revision deleted or renamed. The pipeline gives the base of a pull request,
    or the commit before a push.

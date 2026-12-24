@@ -41,7 +41,12 @@ KNOWN = pathlib.Path(__file__).resolve().parent / "decisions_known.json"
 
 NAME = re.compile(r"D-([1-9][0-9]*)\.md")
 HEADING = re.compile(r"^## D-([0-9]+): ", re.M)
-FENCE = re.compile(r"^(```|~~~)")
+# A fence opens with three or more backticks or tildes, and only a line of
+# the same character, at least as many, closes it (CommonMark): a ``` line
+# inside a ~~~ block is text.
+FENCE = re.compile(r"^(`{3,}|~{3,})")
+# Rule 3: anything that looks like a heading of a decision.
+LOOSE_HEADING = re.compile(r"^#{1,6}\s*D-[0-9]+")
 CITATION = re.compile(r"\bD-([0-9]+)\b")
 RESERVED_ROW = re.compile(r"^\|\s*D-([0-9]+)\s*\|", re.M)
 
@@ -66,17 +71,31 @@ FORWARD = re.compile(r"(?i)\b(?:supersedes|amends|revises)\b([^.;:\n]*)")
 NOT_CITING = ("third-party/", "tools/check/tests/fixtures/")
 
 
-def outside_fences(text):
-    """`text` with every line inside a fenced code block blanked."""
+def fences(text):
+    """`text` with every line of a fenced code block blanked, and whether a
+    fence was left open at the end (which would hide all that follows)."""
     kept = []
-    fenced = False
+    opening = None
     for line in text.splitlines(keepends=True):
-        if FENCE.match(line):
-            fenced = not fenced
+        marker = FENCE.match(line)
+        if opening is None and marker:
+            opening = marker.group(1)
             kept.append("\n")
             continue
-        kept.append("\n" if fenced else line)
-    return "".join(kept)
+        if (opening is not None and marker and
+                marker.group(1)[0] == opening[0] and
+                len(marker.group(1)) >= len(opening) and
+                not line[len(marker.group(1)):].strip()):
+            opening = None
+            kept.append("\n")
+            continue
+        kept.append("\n" if opening is not None else line)
+    return "".join(kept), opening is not None
+
+
+def outside_fences(text):
+    """`text` with every line inside a fenced code block blanked."""
+    return fences(text)[0]
 
 
 def load_known(path=KNOWN):
@@ -104,7 +123,10 @@ def read_decisions(source):
             continue
         number = int(match.group(1))
         text = path.read_text(encoding="utf-8")
-        headings = [int(n) for n in HEADING.findall(outside_fences(text))]
+        body, unclosed = fences(text)
+        if unclosed:
+            findings.append(f"{where}: unclosed code fence")
+        headings = [int(n) for n in HEADING.findall(body)]
         if len(headings) != 1:
             findings.append(f"{where}: {len(headings)} headings "
                             "'## D-<number>: ', not one")
@@ -178,9 +200,22 @@ def check_log(source):
     log = source / LOG
     if not log.is_file():
         return [f"{LOG}: missing"]
-    left = HEADING.findall(outside_fences(log.read_text(encoding="utf-8")))
-    return [f"{LOG}: holds the entry D-{n}; move it into {DIRECTORY} with "
-            "tools/decisions/split_decisions.py split" for n in left]
+    body, unclosed = fences(log.read_text(encoding="utf-8"))
+    findings = []
+    if unclosed:
+        findings.append(f"{LOG}: unclosed code fence; it hides every entry "
+                        "after it from this check and from the split")
+    for line in body.splitlines():
+        entry = HEADING.match(line)
+        if entry:
+            findings.append(f"{LOG}: holds the entry D-{entry.group(1)}; move "
+                            f"it into {DIRECTORY} with "
+                            "tools/decisions/split_decisions.py split")
+        elif LOOSE_HEADING.match(line):
+            findings.append(f"{LOG}: a malformed decision heading, "
+                            f"'{line.strip()}'; an entry begins "
+                            "'## D-<number>: <title>' and is its own file")
+    return findings
 
 
 def reserved_numbers(source):

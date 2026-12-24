@@ -167,6 +167,34 @@ class DecisionsCheck(unittest.TestCase):
         log.write_text(LOG + entry(5))
         self.assertIn("holds the entry D-5", self.repo.check()[0])
 
+    def test_an_unclosed_fence_in_the_log_is_refused(self):
+        log = self.repo.root / "docs" / "decisions.md"
+        log.write_text(LOG + "```\nsome code\n" + entry(5))
+        self.assertIn("docs/decisions.md: unclosed code fence; it hides "
+                      "every entry after it from this check and from the "
+                      "split", self.repo.check())
+
+    def test_a_backtick_line_inside_a_tilde_fence_does_not_close_it(self):
+        log = self.repo.root / "docs" / "decisions.md"
+        log.write_text(LOG + "~~~\n```\n~~~\n" + entry(5))
+        findings = self.repo.check()
+        self.assertTrue(any("holds the entry D-5" in f for f in findings),
+                        findings)
+        self.assertFalse(any("unclosed" in f for f in findings), findings)
+
+    def test_a_malformed_heading_in_the_log_is_named(self):
+        log = self.repo.root / "docs" / "decisions.md"
+        log.write_text(LOG + "## D-9 - a title without a colon\n")
+        findings = self.repo.check()
+        self.assertTrue(any("a malformed decision heading, '## D-9 - a "
+                            "title without a colon'" in f for f in findings),
+                        findings)
+
+    def test_an_unclosed_fence_in_a_decision_file_is_refused(self):
+        self.repo.add(3, text=entry(3, extra="```\ncode\n"))
+        self.assertIn("docs/decisions/D-3.md: unclosed code fence",
+                      self.repo.check())
+
     # Rule 4.
     def test_a_citation_without_a_file_is_refused(self):
         self.repo.write("libs/a.cpp", "// as D-7 says\n")
@@ -267,6 +295,16 @@ class Split(unittest.TestCase):
         self.repo.add(2, text=entry(2, title="another"))
         self.assertEqual(split_decisions.split(self.repo.root), 1)
         self.assertEqual(self.log.read_text(), self.old)
+
+    def test_an_unclosed_fence_stops_the_split(self):
+        self.log.write_text(LOG + entry(1) + "```\n" + entry(2))
+        with self.assertRaises(RuntimeError):
+            split_decisions.split(self.repo.root)
+        self.assertEqual(self.log.read_text(), LOG + entry(1) + "```\n" +
+                         entry(2))
+        self.assertEqual(
+            split_decisions.main(["split", "--source-dir",
+                                  str(self.repo.root)]), 2)
 
     def test_verify_finds_a_changed_byte(self):
         split_decisions.split(self.repo.root)
