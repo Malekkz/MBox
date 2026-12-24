@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace scada::driver::detail {
 
@@ -73,9 +74,30 @@ SCADA_RT void ScanEngine::take_fail_safe_requests(std::int64_t now) noexcept {
         table_->shutdown(now);
         stopping_ = true;
     }
+    if (end_requested_.exchange(false, std::memory_order_acq_rel)) {
+        for (std::uint32_t row = 0; row < end_rows_.size(); ++row) {
+            if (end_rows_[row] != 0) {
+                table_->end(row, now);
+            }
+        }
+        ending_ = true;
+        stopping_ = true;
+    }
     if (generation_requested_.exchange(false, std::memory_order_acq_rel)) {
         table_->generation_limit(now);
     }
+}
+
+void ScanEngine::request_channel_end(std::span<const bool> rows) noexcept {
+    for (std::size_t row = 0; row < end_rows_.size(); ++row) {
+        end_rows_[row] =
+            rows.empty() || (row < rows.size() && rows[row]) ? 1 : 0;
+    }
+    end_requested_.store(true, std::memory_order_release);
+}
+
+bool ScanEngine::fail_safe_ending(std::uint32_t row) const noexcept {
+    return row < places_.size() && table_->ending(row);
 }
 
 SCADA_RT void ScanEngine::publish_stop() noexcept {
@@ -94,7 +116,10 @@ SCADA_RT void ScanEngine::publish_stop() noexcept {
             continue;
         }
         for (const std::uint32_t row : channel.rows) {
-            if (table_->state(row) == FailSafeState::PENDING) {
+            // A row that does not end keeps its own condition, which the
+            // end of its channel does not wait for.
+            if (table_->state(row) == FailSafeState::PENDING &&
+                (!ending_ || table_->ending(row))) {
                 settled = false;
             }
         }
@@ -111,7 +136,8 @@ const CompiledOutput* ScanEngine::fail_safe_output(
 std::size_t ScanEngine::journal_not_applied(std::int64_t now) noexcept {
     std::size_t count = 0;
     for (std::uint32_t row = 0; row < places_.size(); ++row) {
-        if (table_->not_applied(row, now)) {
+        if ((!ending_ || table_->ending(row)) &&
+            table_->not_applied(row, now)) {
             ++count;
         }
     }

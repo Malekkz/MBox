@@ -56,6 +56,7 @@ scada_add_library(scada-driver
     src/system_tags.cpp
     src/text_pattern.cpp
     src/pending_texts.cpp
+    src/tag_host.cpp
     src/tag_writer.cpp
     src/tcp_transport.cpp
     src/tzif.cpp

@@ -115,6 +115,7 @@ void FailSafeTable::attach(std::int64_t now) noexcept {
         row.superseded = false;
         row.lost_armed = false;
         row.first_written = false;
+        row.ending = false;
         row.condition = FailSafeCondition::NONE;
         set_state(static_cast<std::uint32_t>(i), row, FailSafeState::NONE, now);
     }
@@ -128,6 +129,17 @@ void FailSafeTable::shutdown(std::int64_t now) noexcept {
             enter(static_cast<std::uint32_t>(i), row,
                   FailSafeCondition::SHUTDOWN, now);
         }
+    }
+}
+
+void FailSafeTable::end(std::uint32_t row_index, std::int64_t now) noexcept {
+    Row& row = rows_[row_index];
+    if (row.ending) {
+        return;
+    }
+    row.ending = true;
+    if (row.condition != FailSafeCondition::SHUTDOWN) {
+        enter(row_index, row, FailSafeCondition::SHUTDOWN, now);
     }
 }
 
@@ -201,7 +213,7 @@ void FailSafeTable::evaluate(std::uint32_t row_index, std::int64_t now,
     row.device_usable = input.device_usable;
     const bool lost = control_lost(row, now, input);
     FailSafeCondition condition = FailSafeCondition::NONE;
-    if (shutdown_) {
+    if (shutdown_ || row.ending) {
         condition = FailSafeCondition::SHUTDOWN;
     } else if (generation_) {
         condition = FailSafeCondition::GENERATION;
@@ -236,8 +248,11 @@ void FailSafeTable::enter(std::uint32_t index, Row& row,
 bool FailSafeTable::would_send(std::uint32_t row_index,
                                std::int64_t now) const noexcept {
     const Row& row = rows_[row_index];
-    return row.state == FailSafeState::PENDING && row.device_usable &&
-           row.output->held.empty() && now >= row.next_send_ns &&
+    // A row that ends is sent whatever its device's last call said; its
+    // first answer takes it out of PENDING, so it is sent once.
+    return row.state == FailSafeState::PENDING &&
+           (row.ending || (row.device_usable && now >= row.next_send_ns)) &&
+           row.output->held.empty() &&
            action_of(*row.output, row.condition) != nullptr;
 }
 
@@ -271,6 +286,12 @@ void FailSafeTable::result(std::uint32_t row_index, std::int64_t now,
                            HalWriteResult result) noexcept {
     Row& row = rows_[row_index];
     if (row.state != FailSafeState::PENDING) {
+        return;
+    }
+    if (row.ending && result != HalWriteResult::OK) {
+        // No second attempt: the line is released next.
+        journal_not_applied(row_index, row, now);
+        set_state(row_index, row, FailSafeState::FAILED, now);
         return;
     }
     switch (result) {
@@ -379,14 +400,19 @@ bool FailSafeTable::not_applied(std::uint32_t row_index,
     if (row.state != FailSafeState::PENDING) {
         return false;
     }
+    journal_not_applied(row_index, row, now);
+    return true;
+}
+
+void FailSafeTable::journal_not_applied(std::uint32_t index, const Row& row,
+                                        std::int64_t now) noexcept {
     journal(FailSafeRecord{.mono_ns = now,
-                           .row = row_index,
+                           .row = index,
                            .event = FailSafeEvent::NOT_APPLIED,
                            .from = row.state,
                            .to = row.state,
                            .condition = row.condition,
                            .control = row.control});
-    return true;
 }
 
 void FailSafeTable::journal(const FailSafeRecord& record) noexcept {

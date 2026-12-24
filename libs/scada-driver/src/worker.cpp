@@ -10,6 +10,7 @@
 #include "scada/common/fd.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 #include "scada/driver/carry_types.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
@@ -135,25 +136,19 @@ Status Worker::start() noexcept {
     if (!stop_fd_.valid() || !begin_fd_.valid()) {
         return {StatusCode::UNAVAILABLE, "no eventfd for a worker"};
     }
-    pthread_attr_t attributes{};
-    if (::pthread_attr_init(&attributes) != 0) {
-        return {StatusCode::UNAVAILABLE, "no thread attributes"};
-    }
-    const bool sized =
-        ::pthread_attr_setstacksize(&attributes, WORKER_STACK_BYTES) == 0;
-    const int created = sized ? ::pthread_create(
-                                    &thread_, &attributes,
-                                    [](void* self) -> void* {
-                                        static_cast<Worker*>(self)->run();
-                                        return nullptr;
-                                    },
-                                    this)
-                              : -1;
-    // Destroying attributes that were initialised cannot fail.
-    (void)::pthread_attr_destroy(&attributes);
-    if (created != 0) {
+    // The normal scheduler, whatever the creator's: a worker does I/O and
+    // allocates, never beside the scan (DI 2.5; D-349).
+    const Result<ThreadPolicy> started = start_normal_thread(
+        thread_, WORKER_STACK_BYTES,
+        [](void* self) -> void* {
+            static_cast<Worker*>(self)->run();
+            return nullptr;
+        },
+        this);
+    if (!started.ok()) {
         return {StatusCode::UNAVAILABLE, "cannot start the worker thread"};
     }
+    policy_ = started.value();
     started_ = true;
     return {};
 }

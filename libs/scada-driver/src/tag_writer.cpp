@@ -155,20 +155,43 @@ void TagWriter::sample_begins(std::uint32_t device, std::uint32_t point,
     texts_.sample_begins(index(device, point).value_or(NO_PENDING), text_bytes);
 }
 
-TagReading TagWriter::panel(std::uint32_t device,
-                            std::uint32_t output) noexcept {
-    TagReading reading{};
+std::optional<std::size_t> TagWriter::output_index(
+    std::uint32_t device, std::uint32_t output) const noexcept {
     if (device >= handles_.panel_first.size()) {
-        return reading;
+        return std::nullopt;
     }
     const std::size_t first = handles_.panel_first[device];
     const std::size_t end = device + 1 < handles_.panel_first.size()
                                 ? handles_.panel_first[device + 1]
                                 : handles_.panels.size();
     if (output >= end - first) {
+        return std::nullopt;
+    }
+    return first + output;
+}
+
+void TagWriter::fail_safe_state(std::uint32_t device, std::uint32_t output,
+                                std::int64_t state) noexcept {
+    const std::optional<std::size_t> index = output_index(device, output);
+    if (!index.has_value() || *index >= handles_.fail_safes.size() ||
+        handles_.fail_safes[*index] == SCADA_INVALID_HANDLE) {
+        return;
+    }
+    scada_value value{};
+    value.type = SCADA_TYPE_INT64;
+    value.quality = SCADA_QUALITY_GOOD;
+    value.value = std::bit_cast<std::uint64_t>(state);
+    write_value(handles_.fail_safes[*index], value);
+}
+
+TagReading TagWriter::panel(std::uint32_t device,
+                            std::uint32_t output) noexcept {
+    TagReading reading{};
+    const std::optional<std::size_t> index = output_index(device, output);
+    if (!index.has_value()) {
         return reading;
     }
-    const std::uint32_t handle = handles_.panels[first + output];
+    const std::uint32_t handle = handles_.panels[*index];
     if (handle == SCADA_INVALID_HANDLE) {
         return reading;
     }

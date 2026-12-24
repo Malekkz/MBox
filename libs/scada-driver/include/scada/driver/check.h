@@ -2,8 +2,9 @@
 #define SCADA_DRIVER_CHECK_H
 
 // The check mode of a driver executable (configuration schemas 13.1, driver
-// interface contract 10; slice 8a-4, D-211): `scada-conf` runs
-// `scada-drv-<protocol> --check` as a child process at validation, with the
+// interface contract 10; slice 8a-4, D-211; for a HAL, D-358): `scada-conf`
+// runs `scada-drv-<protocol> --check`, or `scada-io --check`, as a child
+// process at validation, with the
 // expanded file on descriptor 3. The check loads it with the loader of the
 // start, runs the compile of the start (`compile_file`: `configure`, `plan`
 // and the framework's own checks) and writes its diagnostics to standard
@@ -12,6 +13,7 @@
 // file.
 
 #include "scada/conf/expanded_config.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/protocol.h"
 
 #include <span>
@@ -45,6 +47,15 @@ struct CheckDescriptors {
 [[nodiscard]] int run_check(std::span<const std::string_view> arguments,
                             const FrameProtocol& protocol,
                             conf::ProcessPredicate accepts,
+                            const CheckDescriptors& descriptors = {}) noexcept;
+
+// As above for a driver of local I/O (`scada-io`, D-358): the compile is the
+// HAL's (`compile_file` with `hal`, the start's), and everything else is the
+// same: the arguments, the loader, the range of codes and the statuses.
+// Only `describe_channels` of `hal` is called, which opens no device (driver
+// interface contract 13.5).
+[[nodiscard]] int run_check(std::span<const std::string_view> arguments,
+                            const Hal& hal, conf::ProcessPredicate accepts,
                             const CheckDescriptors& descriptors = {}) noexcept;
 
 // True when `arguments` (after the program's name) ask for the check mode:

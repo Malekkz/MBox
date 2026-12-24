@@ -9,6 +9,7 @@
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
@@ -16,6 +17,7 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/realtime_thread.h"
 #include "scada/driver/sample_processing.h"
+#include "scada/test/scheduling.h"
 #include "scan_engine.h"
 #include "scan_hosts.h"
 #include "scan_runner.h"
@@ -24,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -325,6 +328,48 @@ TEST_F(ScanWorkerTest, TheScanStackIsPrefaultedBeforeTheFirstCycle) {
     ASSERT_GT(size, 0U);
     EXPECT_GE(first.resident.load(), size / 2)
         << first.resident.load() << " of " << size << " bytes resident";
+}
+
+// The policy the scan thread runs under, recorded after each cycle.
+void record_policy(void* seen) noexcept {
+    static_cast<std::atomic<int>*>(seen)->store(::sched_getscheduler(0));
+}
+
+// D-349: the scan thread is created under the normal scheduler whatever
+// its creator's, then asks for SCHED_FIFO itself: it runs under that when
+// granted, else under the normal one (13.1's fallback mode), never under
+// its creator's. SCHED_BATCH stands for a creator's real-time policy.
+TEST_F(ScanWorkerTest, WithoutAPriorityItRunsUnderTheNormalScheduler) {
+    ScanWorker worker(engine(), MILLISECOND_NS, 0);
+    std::atomic<int> seen{-1};
+    worker.set_cycle_hook(&record_policy, &seen);
+    bool started = false;
+    ASSERT_TRUE(scada::test::run_under(SCHED_BATCH,
+                                       [&] { started = worker.start().ok(); }));
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(tags().wait_for_writes(2));
+    worker.request_stop();
+    worker.join();
+    EXPECT_EQ(worker.policy(), ThreadPolicy::NORMAL);
+    EXPECT_EQ(seen.load(), SCHED_OTHER);
+}
+
+TEST_F(ScanWorkerTest, WithAPriorityItRunsUnderFifoOrTheNormalScheduler) {
+    constexpr int PRIORITY = 95;
+    ScanWorker worker(engine(), MILLISECOND_NS, PRIORITY);
+    std::atomic<int> seen{-1};
+    worker.set_cycle_hook(&record_policy, &seen);
+    bool started = false;
+    ASSERT_TRUE(scada::test::run_under(SCHED_BATCH,
+                                       [&] { started = worker.start().ok(); }));
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(tags().wait_for_writes(2));
+    worker.request_stop();
+    worker.join();
+    // Granted where the process may take SCHED_FIFO (root, or RLIMIT_RTPRIO),
+    // refused with EPERM elsewhere: either way not SCHED_BATCH.
+    EXPECT_EQ(seen.load(),
+              scada::test::fifo_allowed(PRIORITY) ? SCHED_FIFO : SCHED_OTHER);
 }
 
 TEST(TryRealtime, APriorityOutOfRangeIsRefusedWithoutAsking) {

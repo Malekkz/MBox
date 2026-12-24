@@ -2,8 +2,10 @@
 
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
+#include "scada/common/result.h"
 #include "scada/common/stack_prefault.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 #include "scada/driver/realtime_thread.h"
 
 #include <pthread.h>
@@ -68,25 +70,21 @@ Status ScanWorker::start() noexcept {
     if (started_) {
         return {StatusCode::UNAVAILABLE, "the scan thread was started"};
     }
-    pthread_attr_t attributes{};
-    if (::pthread_attr_init(&attributes) != 0) {
-        return {StatusCode::UNAVAILABLE, "no thread attributes"};
-    }
-    const bool sized =
-        ::pthread_attr_setstacksize(&attributes, SCAN_STACK_BYTES) == 0;
-    const int created = sized ? ::pthread_create(
-                                    &thread_, &attributes,
-                                    [](void* self) -> void* {
-                                        static_cast<ScanWorker*>(self)->run();
-                                        return nullptr;
-                                    },
-                                    this)
-                              : -1;
-    // Destroying attributes that were initialised cannot fail.
-    (void)::pthread_attr_destroy(&attributes);
-    if (created != 0) {
+    // Under the normal scheduler until `run` asks for SCHED_FIFO: a
+    // refusal, or a priority of 0, leaves that one, never the creator's
+    // unless SCHED_IDLE may not be left (INHERITED) (13.1's fallback mode;
+    // D-252, D-349).
+    const Result<ThreadPolicy> started = start_normal_thread(
+        thread_, SCAN_STACK_BYTES,
+        [](void* self) -> void* {
+            static_cast<ScanWorker*>(self)->run();
+            return nullptr;
+        },
+        this);
+    if (!started.ok()) {
         return {StatusCode::UNAVAILABLE, "cannot start the scan thread"};
     }
+    policy_ = started.value();
     started_ = true;
     return {};
 }

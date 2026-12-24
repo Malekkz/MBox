@@ -17,6 +17,7 @@
 #include "scada/common/result.h"
 #include "scada/common/sha256.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
@@ -41,6 +42,7 @@
 #include "stall_watch.h"
 #include "start_wait.h"
 #include "system_tags.h"
+#include "tag_host.h"
 #include "tag_writer.h"
 #include "worker.h"
 
@@ -597,6 +599,23 @@ private:
     // S1). A flush that times out loses only records, and those it left
     // undelivered count as dropped (S5).
     void drain_logs() noexcept;
+    // One WARNING per process the first time a thread had to keep the
+    // process's own scheduling policy, because the kernel refused the
+    // normal one (SCHED_IDLE that may not be left; D-349). `thread` names
+    // it.
+    void note_policy(ThreadPolicy policy, std::string_view thread) noexcept {
+        if (policy != ThreadPolicy::INHERITED || policy_noted_) {
+            return;
+        }
+        policy_noted_ = true;
+        log(LogLevel::WARNING,
+            "a thread runs under the process's own scheduling policy",
+            {{"MESSAGE_ID", "driver-thread-policy-inherited"},
+             {"THREAD", thread},
+             {"REASON",
+              "the normal scheduler was refused: the process runs under "
+              "SCHED_IDLE and may not leave it"}});
+    }
     // The queues: the main thread's, and one per worker given before its
     // start. Without a logger, none.
     [[nodiscard]] Status make_log_queues() noexcept;
@@ -1073,6 +1092,16 @@ private:
     // `begin_workers` for local I/O: the handles of every channel to the
     // scan thread.
     [[nodiscard]] Status begin_local() noexcept;
+    // For the scan thread: each output's `<output>.failsafe`, which it
+    // writes, and what control lost is read from (8.13.2; D-353). May throw
+    // std::bad_alloc.
+    [[nodiscard]] Status resolve_outputs(const CompiledChannel& channel,
+                                         std::optional<std::uint16_t> owner,
+                                         detail::ScanBegin& out);
+    // The process that owns the tag `name`, resolved for scada_proc_status;
+    // nothing, logged, when the tag or its process is not found.
+    [[nodiscard]] std::optional<std::uint16_t> controller_of(
+        const std::string& name) noexcept;
     // Local I/O, after the scan thread is joined (D-305 step 5): the
     // channels are closed, and the opener freed with them.
     void close_local() noexcept;
@@ -1164,6 +1193,8 @@ private:
     // driver detached from: its result is dropped when it comes (item 3 of
     // the review of PR 254).
     bool stale_load_ = false;
+    // A thread's inherited policy was logged (note_policy).
+    bool policy_noted_ = false;
     // The generation retired during the start: the heartbeat of the wait
     // for the 9.1 writes or for the workers said RETIRING. The store mode
     // detaches and attaches again; it never ends the run (Q1).
@@ -1527,6 +1558,7 @@ Status Driver::Impl::make_writers() noexcept {
                                                text_of(info.name) + ": " +
                                                std::string(started.message()));
             }
+            note_policy(writers_.back()->policy(), "channel");
         }
     } catch (const std::bad_alloc&) {
         return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
@@ -1578,6 +1610,7 @@ ChannelThread* Driver::Impl::writer_of(std::optional<std::uint16_t> owner) {
     if (!writers_.back()->start().ok()) {
         return nullptr;
     }
+    note_policy(writers_.back()->policy(), "channel");
     return writers_.back().get();
 }
 
@@ -2197,6 +2230,10 @@ Status Driver::Impl::begin_local() noexcept {
             if (!resolved.ok()) {
                 return resolved;
             }
+            resolved = resolve_outputs(channel, scan->owner(), each);
+            if (!resolved.ok()) {
+                return resolved;
+            }
             if (index < links_.size()) {  // none without sources
                 each.link = links_[index].get();
                 each.generation = order_generation_;
@@ -2209,8 +2246,63 @@ Status Driver::Impl::begin_local() noexcept {
         return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
                           "no memory for the scan thread's handles");
     }
-    scan->begin(std::move(begins));
+    scan->begin(std::move(begins), config_->control_attach_grace_ns);
     return {};
+}
+
+Status Driver::Impl::resolve_outputs(const CompiledChannel& channel,
+                                     std::optional<std::uint16_t> owner,
+                                     detail::ScanBegin& out) {
+    for (const CompiledDevice& device : channel.devices) {
+        out.watch.first.push_back(out.watch.outputs.size());
+        for (const CompiledOutput& output : device.outputs) {
+            std::uint32_t shown = SCADA_INVALID_HANDLE;
+            detail::OutputWatch watch;
+            // The tag exists for an output with a `safe` or `release` key
+            // only (CS 12.5), and only such an output has a row.
+            if (output.fail_safe.safe || output.fail_safe.release) {
+                const Status found =
+                    resolve_owned(channel, owner, output.name + ".failsafe",
+                                  tag::TagType::INT64, shown);
+                if (!found.ok()) {
+                    return found;
+                }
+                watch.mode = read_handle(output.name + ".mode");
+                watch.controller = controller_of(output.name + ".req_auto");
+            }
+            out.points.fail_safes.push_back(shown);
+            out.watch.outputs.push_back(watch);
+        }
+    }
+    return {};
+}
+
+std::optional<std::uint16_t> Driver::Impl::controller_of(
+    const std::string& name) noexcept {
+    const std::uint32_t handle = read_handle(name);
+    scada_tag_info_t info{};
+    if (handle == SCADA_INVALID_HANDLE ||
+        scada_tag_info(ctx_, handle, &info) != SCADA_OK) {
+        return std::nullopt;
+    }
+    // An unresolved process still gives its name, by which it is resolved.
+    scada_proc_status_t status{};
+    (void)scada_proc_status(ctx_, info.process_index, &status);
+    std::uint16_t process = 0;
+    const std::span<const char> field = status.name;
+    const std::string_view text(field.data(), field.size());
+    try {
+        const std::string process_name(text.substr(0, text.find('\0')));
+        if (scada_proc_resolve(ctx_, process_name.c_str(), &process) ==
+            SCADA_OK) {
+            return process;
+        }
+    } catch (const std::bad_alloc&) {
+        return std::nullopt;  // reads DOWN: the safe side (rule 2)
+    }
+    log(LogLevel::WARNING, "the process of an output's auto request is missing",
+        {{"MESSAGE_ID", "driver-check-tag-missing"}, {"TAG", name}});
+    return std::nullopt;
 }
 
 void Driver::Impl::close_local() noexcept {
@@ -2233,7 +2325,12 @@ void Driver::Impl::publish_counts() noexcept {
     // down (TD 3.3, 2.2; D-271). Not real-time: the main thread, once a
     // heartbeat period.
     bool regions = false;
-    if (scada_tag_map_status(ctx_, &map_status_) == SCADA_OK) {
+    const int looked = scada_tag_map_status(ctx_, &map_status_);
+    if (scan_) {
+        // The scan judges the look's age by its own clock.
+        scan_->feed_refusal(looked, map_status_, clock_->monotonic_ns());
+    }
+    if (looked == SCADA_OK) {
         regions = process_tags_->regions_refused(map_status_.refused_now);
         // A rise is kept until log_map_refusals logs it, so that one
         // between two of its looks, even 0 to 1 to 0, is logged (the C++
@@ -2398,6 +2495,7 @@ Status Driver::Impl::start_commands() noexcept {
     if (!started.ok()) {
         return fail_start(started, "cannot start the command thread");
     }
+    note_policy(command_->policy(), "commands");
     log(LogLevel::INFO, "command thread running",
         {{"MESSAGE_ID", "driver-commands-running"},
          {"SOURCES", std::to_string(config_->sources.size())}});

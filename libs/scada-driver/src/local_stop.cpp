@@ -2,29 +2,115 @@
 
 #include "channel_opener.h"
 #include "fail_safe.h"
+#include "log_limit.h"
 #include "scada/common/log.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/transport.h"
 #include "scan_engine.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <new>
+#include <optional>
+#include <span>
+#include <string>
 #include <string_view>
 
 namespace scada::driver::detail {
+
+bool EndFailureLimit::admit(std::string_view output,
+                            std::int64_t now_ns) noexcept {
+    try {
+        const auto [found, added] =
+            outputs_.try_emplace(std::string(output), Entry{});
+        Entry& entry = found->second;
+        if (!added && now_ns < entry.until_ns) {
+            ++entry.held;
+            return false;
+        }
+        entry.until_ns = now_ns + LOG_LIMIT_PERIOD_NS;
+        return true;
+    } catch (const std::bad_alloc&) {
+        return true;
+    }
+}
+
+std::optional<EndFailureLimit::Held> EndFailureLimit::due(std::int64_t now_ns) {
+    for (auto each = outputs_.begin(); each != outputs_.end();) {
+        Entry& entry = each->second;
+        if (now_ns < entry.until_ns) {
+            ++each;
+            continue;
+        }
+        if (entry.held > 0) {
+            Held out{.output = each->first, .count = entry.held};
+            entry = Entry{.until_ns = now_ns + LOG_LIMIT_PERIOD_NS, .held = 0};
+            return out;
+        }
+        // Quiet for a period: forgotten, so that outputs of configurations
+        // long gone do not pile up.
+        each = outputs_.erase(each);
+    }
+    return std::nullopt;
+}
+
+void log_end_failed(LogQueue* log, const Clock& clock, std::string_view output,
+                    std::uint64_t count) noexcept {
+    if (log == nullptr) {
+        return;
+    }
+    constexpr std::string_view MESSAGE =
+        "output's fail-safe write failed at the end of its channel: its line "
+        "is released as it is";
+    constexpr std::size_t DIGITS = 20;  // of a 64-bit count
+    std::array<char, DIGITS> text{};
+    const char* const end =
+        std::to_chars(text.data(), text.data() + text.size(), count).ptr;
+    const std::string_view number(text.data(), end);
+    if (count > 1) {
+        (void)log->push(LogLevel::ERROR, clock.realtime_ns(), MESSAGE,
+                        {{"MESSAGE_ID", "io-failsafe-end-failed"},
+                         {"OUTPUT", output},
+                         {"COUNT", number}});
+        return;
+    }
+    (void)log->push(
+        LogLevel::ERROR, clock.realtime_ns(), MESSAGE,
+        {{"MESSAGE_ID", "io-failsafe-end-failed"}, {"OUTPUT", output}});
+}
 
 void LocalStop::begin(std::int64_t now,
                       std::int64_t remaining_budget_ns) noexcept {
     if (begun_) {
         return;
     }
+    start(now, remaining_budget_ns);
+    engine_->request_fail_safe_shutdown();
+}
+
+void LocalStop::begin_end(std::int64_t now, std::int64_t remaining_budget_ns,
+                          std::span<const bool> rows,
+                          EndFailureLimit& failures) noexcept {
+    if (begun_) {
+        return;
+    }
+    start(now, remaining_budget_ns);
+    failures_ = &failures;
+    engine_->request_channel_end(rows);
+}
+
+void LocalStop::start(std::int64_t now,
+                      std::int64_t remaining_budget_ns) noexcept {
     begun_ = true;
     // No open from now on, before the close loop (E): a channel that opens
     // during the stop would be closed without its on_shutdown writes.
     opener_->stop();
     deadline_ns_ = now + std::clamp<std::int64_t>(remaining_budget_ns, 0,
                                                   LOCAL_STOP_BOUND_NS);
-    engine_->request_fail_safe_shutdown();
 }
 
 bool LocalStop::step(std::int64_t now) noexcept {
@@ -55,6 +141,17 @@ LocalStopReport LocalStop::finish(
     const auto rows = static_cast<std::uint32_t>(engine_->fail_safe_rows());
     for (std::uint32_t row = 0; row < rows; ++row) {
         const FailSafeState state = engine_->fail_safe_state(row);
+        if (failures_ != nullptr) {
+            // A row still PENDING had no attempt: its channel was never
+            // open, or its backend holds it. Its line was not driven, and
+            // the journal says NOT_APPLIED.
+            if (engine_->fail_safe_ending(row) &&
+                state == FailSafeState::FAILED) {
+                ++report.failed;
+                end_failed(row);
+            }
+            continue;
+        }
         if (state == FailSafeState::FAILED) {
             ++report.failed;
             log_row(row, true);
@@ -65,9 +162,8 @@ LocalStopReport LocalStop::finish(
     // The scan thread has ended: the journal's one producer is now this
     // thread (D-253).
     report.not_applied = engine_->journal_not_applied(now);
-    // close_channel only after set_safe_state (13.5): every state the stop
-    // cycles took over had its on_shutdown written or left PENDING.
-    report.unadopted = opener_->close_all();
+    // The write, then the journal, then the release (the owner's ruling on
+    // #528). The journal is best-effort and holds nothing back (8.13.5).
     FailSafeRecord taken{};
     while (engine_->take_fail_safe_record(taken)) {
         ++report.journalled;
@@ -75,7 +171,18 @@ LocalStopReport LocalStop::finish(
             record(taken);
         }
     }
+    // close_channel only after set_safe_state (13.5): every state the stop
+    // cycles took over had its on_shutdown written or left PENDING.
+    report.unadopted = opener_->close_all();
     return report;
+}
+
+void LocalStop::end_failed(std::uint32_t row) noexcept {
+    const CompiledOutput* output = engine_->fail_safe_output(row);
+    if (output != nullptr &&
+        failures_->admit(output->name, clock_->monotonic_ns())) {
+        log_end_failed(log_.get(), *clock_, output->name, 1);
+    }
 }
 
 void LocalStop::log_row(std::uint32_t row, bool failed) noexcept {

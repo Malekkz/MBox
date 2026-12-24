@@ -48,6 +48,10 @@ struct PointHandles {
     // (8.2 check 11, R-21).
     LargeVector<std::uint32_t> panels{};
     std::vector<std::size_t> panel_first{};  // one per device of the channel
+    // A local channel's `<output>.failsafe` (CS 12.5), one per entry of
+    // `panels`: SCADA_INVALID_HANDLE for an output with no fail-safe action.
+    // Empty for a protocol channel.
+    std::vector<std::uint32_t> fail_safes{};
     // NOLINTEND(readability-redundant-member-init)
 };
 
@@ -127,6 +131,11 @@ public:
     // so that the scan orders it against the order link (D-344).
     SCADA_RT void device_state(std::uint32_t device,
                                DeviceStatus state) noexcept override;
+
+    // `<output>.failsafe` of a local output (8.13.3), at once; an output
+    // without the tag is skipped.
+    SCADA_RT void fail_safe_state(std::uint32_t device, std::uint32_t output,
+                                  std::int64_t state) noexcept override;
 
     // Before the scan engine is built on this writer: `device_state` writes
     // the tag at once (#518, D-344). The scan thread.
@@ -225,6 +234,9 @@ private:
         std::uint32_t device, std::uint32_t point) const noexcept;
     [[nodiscard]] std::uint32_t handle(std::uint32_t device,
                                        std::uint32_t point) const noexcept;
+    // The index of the output in `panels` and `fail_safes`, or nothing.
+    SCADA_RT [[nodiscard]] std::optional<std::size_t> output_index(
+        std::uint32_t device, std::uint32_t output) const noexcept;
     SCADA_RT void write_bits(std::size_t point,
                              const ProcessedSample& sample) noexcept;
     SCADA_RT void write_value(std::uint32_t target,

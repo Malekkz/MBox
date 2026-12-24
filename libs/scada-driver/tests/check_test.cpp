@@ -15,10 +15,12 @@
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/load.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/protocol.h"
 #include "scada/test/temp_directory.h"
+#include "test_hal.h"
 #include "test_protocol.h"
 
 #include <gtest/gtest.h>
@@ -75,6 +77,10 @@ constexpr mode_t OWNER_READ_WRITE = 0600;
 constexpr std::string_view ONE_POINT =
     "          - { name: p, address: { table: holding, register: 1, type: "
     "uint16 } }\n";
+
+// One input of the test HAL (test_hal.h), for the HAL's overload (D-358).
+constexpr std::string_view HAL_POINT =
+    "          - { name: p, address: { line: 1, direction: input } }\n";
 
 // A device whose local time is in a zone no directory holds: one CF-641.
 constexpr std::string_view NO_ZONE =
@@ -158,6 +164,26 @@ protected:
     // The check on `source` with `arguments`; its outputs through files.
     Ran run(int source, const std::vector<std::string_view>& arguments,
             const FrameProtocol& protocol) {
+        return run_with(source, [&](const CheckDescriptors& descriptors) {
+            return run_check(arguments, protocol, &takes_drv_test, descriptors);
+        });
+    }
+    // As above through the HAL's overload (D-358).
+    Ran run_hal(int source, const std::vector<std::string_view>& arguments,
+                const Hal& hal) {
+        return run_with(source, [&](const CheckDescriptors& descriptors) {
+            return run_check(arguments, hal, &takes_drv_test, descriptors);
+        });
+    }
+    Ran run_hal_text(std::string_view text, const Hal& hal) {
+        const Fd source = input(text);
+        EXPECT_TRUE(source.valid());
+        return run_hal(source.get(), {"--check"}, hal);
+    }
+
+    // `check` on `source`, given the descriptors; its outputs through files.
+    template <class Check>
+    Ran run_with(int source, const Check& check) {
         const fs::path out_path = dir_ / ("out" + std::to_string(++files_));
         const fs::path err_path = dir_ / ("err" + std::to_string(files_));
         // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
@@ -167,9 +193,8 @@ protected:
                             OWNER_READ_WRITE));
         // NOLINTEND(cppcoreguidelines-pro-type-vararg)
         Ran ran;
-        ran.status = run_check(
-            arguments, protocol, &takes_drv_test,
-            {.input = source, .output = out.get(), .error = err.get()});
+        ran.status =
+            check({.input = source, .output = out.get(), .error = err.get()});
         ran.out = slurp(out_path);
         ran.err = slurp(err_path);
         return ran;
@@ -772,6 +797,129 @@ TEST_F(CheckMode, ARefusalWithNoErrorLineIsExitTwo) {
         << ran.err;
 }
 
+// The test HAL with a `describe_channels` that gives a diagnostic of
+// `code` after its own: the HAL's overload of the check judges codes as the
+// protocol's does (D-358).
+class FaultyHal final : public Hal {
+public:
+    explicit FaultyHal(std::uint16_t code,
+                       conf::Severity severity = conf::Severity::ERROR)
+        : code_(code), severity_(severity) {}
+
+    [[nodiscard]] Status describe_channels(
+        const DriverConfig& config, CompiledConfig& out,
+        ConfigErrors& errors) const noexcept override {
+        const Status status = inner_.describe_channels(config, out, errors);
+        if (!status.ok()) {
+            return status;
+        }
+        try {
+            const conf::Location place{
+                .file = "drivers/test/c1.yaml", .line = 1, .column = 1};
+            if (severity_ == conf::Severity::WARNING) {
+                errors.warning(code_, place,
+                               "a code the HAL may or may not give");
+            } else {
+                errors.error(code_, place,
+                             "a code the HAL may or may not give");
+            }
+        } catch (const std::bad_alloc&) {
+            return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+        }
+        return {};
+    }
+    [[nodiscard]] HalStatus open_channel(
+        const CompiledChannel& channel,
+        std::unique_ptr<HalChannelState>& state) const noexcept override {
+        return inner_.open_channel(channel, state);
+    }
+    void close_channel(const CompiledChannel& channel,
+                       HalChannelState& state) const noexcept override {
+        inner_.close_channel(channel, state);
+    }
+    SCADA_RT [[nodiscard]] HalStatus read_inputs(
+        const CompiledChannel& channel, HalChannelState& state,
+        SampleSink& out) const noexcept override {
+        return inner_.read_inputs(channel, state, out);
+    }
+    SCADA_RT [[nodiscard]] HalStatus write_outputs(
+        const CompiledChannel& channel, HalChannelState& state,
+        std::span<const HalWrite> writes,
+        std::span<HalWriteResult> results) const noexcept override {
+        return inner_.write_outputs(channel, state, writes, results);
+    }
+    SCADA_RT [[nodiscard]] HalStatus set_safe_state(
+        const CompiledChannel& channel, HalChannelState& state,
+        std::span<const HalWrite> writes,
+        std::span<HalWriteResult> results) const noexcept override {
+        return inner_.set_safe_state(channel, state, writes, results);
+    }
+
+private:
+    mutable test::TestLines lines_;
+    test::TestHal inner_{lines_};
+    std::uint16_t code_;
+    conf::Severity severity_;
+};
+
+// A HAL's tree that compiles is accepted with no line, and nothing of the
+// HAL but its compile is called: no line is requested (D-358; DI 13.5).
+TEST_F(CheckMode, AHalsValidFileIsAcceptedWithNoLine) {
+    test::TestLines lines;
+    const test::TestHal hal(lines);
+    const Ran ran = run_hal_text(expanded_text(one_device(HAL_POINT)), hal);
+    EXPECT_EQ(ran.status, CHECK_ACCEPTED) << ran.err;
+    EXPECT_EQ(ran.out, "");
+    for (const test::TestLines::Line& line : lines.lines) {
+        EXPECT_FALSE(line.requested);
+    }
+}
+
+// The range of codes is the same for both overloads (the lead, D-358):
+// outside it, exit 2 with nothing written; each end, exit 1 with its line.
+TEST_F(CheckMode, TheHalsCodesAreJudgedAsAProtocolsAre) {
+    const std::string text = expanded_text(one_device(HAL_POINT));
+    EXPECT_TRUE(not_run_for(run_hal_text(text, FaultyHal(0)), 0));
+    EXPECT_TRUE(not_run_for(run_hal_text(text, FaultyHal(113)), 113));
+    EXPECT_TRUE(not_run_for(run_hal_text(text, FaultyHal(640)), 640));
+    EXPECT_TRUE(not_run_for(run_hal_text(text, FaultyHal(700)), 700));
+    const Ran first = run_hal_text(text, FaultyHal(641));
+    EXPECT_EQ(first.status, CHECK_REFUSED) << first.err;
+    EXPECT_TRUE(first.out.starts_with("CF-641\t")) << first.out;
+    const Ran last = run_hal_text(text, FaultyHal(699));
+    EXPECT_EQ(last.status, CHECK_REFUSED) << last.err;
+    EXPECT_TRUE(last.out.starts_with("CF-699\t")) << last.out;
+}
+
+// The two warnings outside the range, CW-606 and CW-608, are allowed
+// through the HAL's overload as through the protocol's, and only as
+// warnings: the same codes as errors are a fault (exit 2).
+TEST_F(CheckMode, TheHalsCw606AndCw608AreAllowedAsWarningsOnly) {
+    const std::string text = expanded_text(one_device(HAL_POINT));
+    for (const std::uint16_t code : {std::uint16_t{606}, std::uint16_t{608}}) {
+        const std::string name = "CW-" + std::to_string(code) + "\t";
+        const Ran warned =
+            run_hal_text(text, FaultyHal(code, conf::Severity::WARNING));
+        EXPECT_EQ(warned.status, CHECK_ACCEPTED) << code << warned.err;
+        EXPECT_TRUE(warned.out.starts_with(name)) << warned.out;
+        EXPECT_TRUE(not_run_for(run_hal_text(text, FaultyHal(code)), code));
+    }
+}
+
+// The HAL's overload takes `--check` alone, as the protocol's does.
+TEST_F(CheckMode, TheHalsCheckTakesCheckAlone) {
+    test::TestLines lines;
+    const test::TestHal hal(lines);
+    const std::string text = expanded_text(one_device(HAL_POINT));
+    const Fd source = input(text);
+    ASSERT_TRUE(source.valid());
+    const Ran extra = run_hal(source.get(), {"--check", "extra"}, hal);
+    EXPECT_EQ(extra.status, CHECK_NOT_RUN);
+    EXPECT_EQ(extra.out, "");
+    const Ran none = run_hal(source.get(), {}, hal);
+    EXPECT_EQ(none.status, CHECK_NOT_RUN);
+}
+
 #if !defined(SCADA_TEST_SANITIZER)
 
 // A child that could not set its limits.
@@ -880,6 +1028,25 @@ TEST_F(CheckMode, TheCheckStartsNoThread) {
     };
     EXPECT_EQ(in_limited_child(check(valid.get())), CHECK_ACCEPTED);
     EXPECT_EQ(in_limited_child(check(refused.get())), CHECK_REFUSED);
+}
+
+// The HAL's overload too (D-358): `scada-io --check` runs under the same
+// RLIMIT_NPROC 1.
+TEST_F(CheckMode, TheHalsCheckStartsNoThread) {
+    const Fd valid = input(expanded_text(one_device(HAL_POINT)));
+    const fs::path out_path = dir() / "nproc-hal-out";
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd out(::open(out_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC,
+                        OWNER_READ_WRITE));
+    EXPECT_EQ(in_limited_child([&out, source = valid.get()] {
+                  test::TestLines lines;
+                  const test::TestHal hal(lines);
+                  const std::vector<std::string_view> arguments{"--check"};
+                  return run_check(
+                      arguments, hal, &takes_drv_test,
+                      {.input = source, .output = out.get(), .error = 2});
+              }),
+              CHECK_ACCEPTED);
 }
 
 #endif  // !SCADA_TEST_SANITIZER

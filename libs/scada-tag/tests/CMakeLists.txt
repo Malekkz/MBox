@@ -39,7 +39,8 @@ scada_add_test(scada-tag-unit-test KIND unit
   # The longest suites as CTest tests of their own: together the binary
   # took 129 s against its 120 s limit on a loaded host (PR 373).
   SUITES EveryPath/MoveSweep MovedKeeper Keeper
-  DEPENDS scada::tag)
+  # scada::test-support: the scheduling policy of the retain writer (#544).
+  DEPENDS scada::tag scada::test-support)
 # The count limits of a tag set: a time limit of their own, apart from the
 # unit tests above (#164).
 scada_add_test(scada-tag-limits-test KIND unit

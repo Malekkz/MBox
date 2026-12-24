@@ -425,6 +425,9 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
             channel.hal_ok = false;
             std::fill(channel.results.begin(), channel.results.end(),
                       HalWriteResult::NOT_WRITTEN);
+            // Before the orders are answered, so that a requester that sees
+            // the refusal finds the device DEMOTED (3.5, D-344).
+            demote(channel);
         }
         posted = answer_writes(channel, status, first_sent, last_sent);
     }

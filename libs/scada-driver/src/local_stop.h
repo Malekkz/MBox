@@ -18,9 +18,9 @@
 //   3. The main thread stops and joins the scan thread.
 //   4. finish(): each row still PENDING is journalled NOT_APPLIED and logged
 //      (the stop step `scada-io-safe` repeats it after the process ends),
-//      each FAILED row is logged, every opened channel is closed after its
-//      set_safe_state (13.5), and the journal is drained after the last
-//      stop cycle (E).
+//      each FAILED row is logged, the journal is drained after the last
+//      stop cycle (E), and only then is every opened channel closed: the
+//      write, the journal, the release (13.5; #528).
 
 #include "channel_opener.h"
 #include "fail_safe.h"
@@ -31,7 +31,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
 
 namespace scada::driver::detail {
 
@@ -51,6 +56,37 @@ struct LocalStopReport {
     bool timed_out = false;      // the bound ended the wait
     std::size_t journalled = 0;  // journal records drained by finish()
 };
+
+// The rate limit of `io-failsafe-end-failed` (11.3; D-148's rule): per
+// output, the first failure at once, those within the next 10 s held and
+// counted, then one summary. Kept by the main thread across the ends, so
+// that reloads in a row do not flood the log; by the output's name, since
+// each end has its own configuration.
+class EndFailureLimit {
+public:
+    // A failure of `output` at `now_ns`: true to log it now, else it is
+    // held. Without memory for the name it is logged.
+    bool admit(std::string_view output, std::int64_t now_ns) noexcept;
+    // Takes one summary due by `now_ns`: the output and how many failures
+    // were held. Nothing when none is due.
+    struct Held {
+        std::string output;
+        std::uint64_t count = 0;
+    };
+    [[nodiscard]] std::optional<Held> due(std::int64_t now_ns);
+
+private:
+    struct Entry {
+        std::int64_t until_ns = 0;
+        std::uint64_t held = 0;
+    };
+    std::map<std::string, Entry, std::less<>> outputs_;
+};
+
+// The record of failed ends of `output`; COUNT when it stands for `count`
+// above 1. `log` may be null.
+void log_end_failed(LogQueue* log, const Clock& clock, std::string_view output,
+                    std::uint64_t count) noexcept;
 
 class LocalStop {
 public:
@@ -74,6 +110,14 @@ public:
     // joined. `remaining_budget_ns` is what is left of the stop budget.
     void begin(std::int64_t now, std::int64_t remaining_budget_ns) noexcept;
 
+    // Instead of begin(): the channels end while the process goes on (a
+    // reload or a generation change; the committee on 107-c2b, Q4; D-353).
+    // Each row set in `rows` (ScanEngine::request_channel_end; empty: every
+    // row) writes its `on_shutdown` once. `failures` outlives the stop.
+    void begin_end(std::int64_t now, std::int64_t remaining_budget_ns,
+                   std::span<const bool> rows,
+                   EndFailureLimit& failures) noexcept;
+
     // Main thread: true once the stop's writes are done or its bound has
     // passed; then stop and join the scan thread, and call finish().
     [[nodiscard]] bool step(std::int64_t now) noexcept;
@@ -85,6 +129,9 @@ public:
 
 private:
     void log_row(std::uint32_t row, bool failed) noexcept;
+    // A row of an end whose one write was not answered OK.
+    void end_failed(std::uint32_t row) noexcept;
+    void start(std::int64_t now, std::int64_t remaining_budget_ns) noexcept;
 
     ScanEngine* engine_;
     ChannelOpener* opener_;
@@ -94,6 +141,7 @@ private:
     std::int64_t deadline_ns_ = 0;
     bool begun_ = false;
     bool timed_out_ = false;
+    EndFailureLimit* failures_ = nullptr;  // set by begin_end
 };
 
 }  // namespace scada::driver::detail

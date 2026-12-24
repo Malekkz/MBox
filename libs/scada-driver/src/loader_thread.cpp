@@ -4,6 +4,7 @@
 
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 #include "scada/confstore/store.h"
 #include "scada/driver/load.h"
 
@@ -57,6 +58,10 @@ std::optional<LoadResult> LoaderThread::take() noexcept {
 }
 
 void LoaderThread::serve(const std::stop_token& stop) noexcept {
+    // The normal scheduler, whatever its creator's: std::jthread takes no
+    // attributes, so this is the thread's first statement (D-349). A
+    // refusal (SCHED_IDLE that may not be left) keeps the creator's.
+    (void)use_normal_scheduler();
     for (;;) {
         {
             std::unique_lock lock(mutex_);

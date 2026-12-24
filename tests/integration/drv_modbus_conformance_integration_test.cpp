@@ -13,6 +13,7 @@
 #include "driver_fixture.h"
 #include "requester.h"
 #include "scada/tag/scada_tag.h"
+#include "scada/test/block_merging.h"
 #include "scada/test/child_process.h"
 
 #include <gtest/gtest.h>
@@ -25,7 +26,10 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <iostream>
 #include <iterator>
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -2552,6 +2556,215 @@ TEST_F(ModbusRtuLateAnswer, ALateAnswerAfterATimeOutIsDiscarded) {
     EXPECT_TRUE(stops());
     EXPECT_EQ(count_of(driver_err(), R"(MESSAGE_ID="driver-stale-frame")"), 0U)
         << driver_err();
+}
+
+// The block-read merging factor of phase 2's acceptance (reference 18.2;
+// issue #108, slice 108-c; D-340), on the wire: two devices of one shape,
+// MERGE_POINTS single-register points MERGE_SPACING registers apart, the
+// device answering zeros for unmapped registers (`gap_policy:
+// reads_zero`), the largest request MERGE_MAX_REGISTERS registers; one
+// with `max_gap: 0`, one with `max_gap: 1`. Each poll reads exactly the
+// planner's blocks (`merged_requests`, the planner's documented rule, DI
+// 6.3), every request one of them and nothing outside them; the plan's
+// count is published as `requests_per_scan`; every point reads its own
+// register and none a bridged one (CS A.4: bridged registers are never
+// decoded). PlanMerging.* checks the same rule over a grid.
+class ModbusMergingBase : public ModbusConformance {};
+
+// 126 points: the planner's rule gives 2 requests with `max_gap: 1`,
+// ceil(126 / floor((125 + 1) / 2)), where ceil((2N - 1) / 125) would give
+// 3 (the committee's ruling on PR c).
+constexpr int MERGE_POINTS = 126;
+constexpr int MERGE_SPACING = 2;
+constexpr int MERGE_MAX_REGISTERS = 125;
+// The first point's register; the points sit at the odd registers 1 to
+// 251, the gaps at the even ones between.
+constexpr int MERGE_FIRST = 1;
+// What the simulator holds: a point's register its address plus
+// POINT_BASE, a bridged register its address plus GAP_BASE, a value no
+// point holds.
+constexpr int POINT_BASE = 1000;
+constexpr int GAP_BASE = 30000;
+// The poll cycles watched: each reads every block once.
+constexpr std::int64_t MERGE_CYCLES = 10;
+// The two devices: unit, name, `max_gap`.
+struct Merged {
+    int unit = 0;
+    std::string name;
+    int max_gap = 0;
+};
+const std::array<Merged, 2>& merged_devices() {
+    static const std::array<Merged, 2> DEVICES{
+        Merged{.unit = 3, .name = "m0", .max_gap = 0},
+        Merged{.unit = 4, .name = "m1", .max_gap = 1}};
+    return DEVICES;
+}
+
+int merge_register(int point) {
+    return MERGE_FIRST + (point * MERGE_SPACING);
+}
+
+std::string merge_point_name(const Merged& device, int point) {
+    return device.name + ".r" + std::to_string(point);
+}
+
+// The device text of `device`, its MERGE_POINTS points in the fast group.
+std::string merged_device_text(const Merged& device) {
+    std::string text = "      - name: " + device.name +
+                       "\n        unit_id: " + std::to_string(device.unit) +
+                       "\n        read: { max_registers: " +
+                       std::to_string(MERGE_MAX_REGISTERS) +
+                       ", max_gap: " + std::to_string(device.max_gap) +
+                       ", gap_policy: reads_zero }\n        points:\n";
+    for (int index = 0; index < MERGE_POINTS; ++index) {
+        text += point("r" + std::to_string(index), "holding",
+                      merge_register(index));
+    }
+    return text;
+}
+
+// The simulator's map: both units, every register from the first point's
+// to the last's set, the points' and the gaps' apart.
+std::string merged_map() {
+    std::string map;
+    for (const Merged& device : merged_devices()) {
+        const std::string unit = std::to_string(device.unit);
+        map += "device gw ";
+        map += unit;
+        map += " gap zero\nset gw ";
+        map += unit;
+        map += " holding ";
+        map += std::to_string(MERGE_FIRST);
+        for (int reg = MERGE_FIRST; reg <= merge_register(MERGE_POINTS - 1);
+             ++reg) {
+            const bool is_point = (reg - MERGE_FIRST) % MERGE_SPACING == 0;
+            map +=
+                " " + std::to_string(reg + (is_point ? POINT_BASE : GAP_BASE));
+        }
+        map += "\n";
+    }
+    return map;
+}
+
+// The blocks the planner makes for `device`, by its rule: in address
+// order, each as long as MERGE_MAX_REGISTERS allows, bridging a gap only
+// within `max_gap`. Each as (first register, quantity).
+std::vector<std::pair<int, int>> expected_blocks(const Merged& device) {
+    std::vector<std::pair<int, int>> blocks;
+    const bool bridges = MERGE_SPACING - 1 <= device.max_gap;
+    int first = merge_register(0);
+    int last = first;
+    for (int point = 1; point < MERGE_POINTS; ++point) {
+        const int reg = merge_register(point);
+        if (bridges && reg - first + 1 <= MERGE_MAX_REGISTERS) {
+            last = reg;
+            continue;
+        }
+        blocks.emplace_back(first, last - first + 1);
+        first = reg;
+        last = reg;
+    }
+    blocks.emplace_back(first, last - first + 1);
+    return blocks;
+}
+
+// Every request to `device` is one of its blocks, each block is read as
+// often as every other (within the one cycle the window may cut), and at
+// least MERGE_CYCLES times.
+::testing::AssertionResult reads_exactly_its_blocks(const std::string& out,
+                                                    const Merged& device) {
+    const std::vector<std::pair<int, int>> blocks = expected_blocks(device);
+    std::map<std::pair<int, int>, std::int64_t> seen;
+    for (const Request& request : requests_to(out, device.unit)) {
+        const std::pair<int, int> shape{request.address, request.quantity};
+        if (request.function != 3 ||
+            std::find(blocks.begin(), blocks.end(), shape) == blocks.end()) {
+            return ::testing::AssertionFailure()
+                   << device.name << ": a request of " << request.quantity
+                   << " at " << request.address << ", function "
+                   << request.function << ", which is no block of the plan";
+        }
+        ++seen[shape];
+    }
+    std::int64_t least = std::numeric_limits<std::int64_t>::max();
+    std::int64_t most = 0;
+    for (const auto& block : blocks) {
+        least = std::min(least, seen[block]);
+        most = std::max(most, seen[block]);
+    }
+    if (least < MERGE_CYCLES || most - least > 1) {
+        return ::testing::AssertionFailure()
+               << device.name << ": each of the " << blocks.size()
+               << " blocks read " << least << " to " << most << " times";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The point tags of both devices.
+std::vector<std::string> merged_tags() {
+    std::vector<std::string> tags;
+    for (const Merged& device : merged_devices()) {
+        for (int point = 0; point < MERGE_POINTS; ++point) {
+            tags.push_back(merge_point_name(device, point));
+        }
+    }
+    return tags;
+}
+
+// The requests of one poll of `device` by the planner's rule.
+std::int64_t planned_requests(const Merged& device) {
+    return static_cast<std::int64_t>(scada::test::merged_requests(
+        MERGE_POINTS, MERGE_SPACING, MERGE_MAX_REGISTERS,
+        static_cast<std::uint64_t>(device.max_gap)));
+}
+
+class ModbusMerging : public ModbusMergingBase {
+protected:
+    // Every point of `device` its own register's value, so no bridged
+    // register is decoded or published; `requests_per_scan` the rule's
+    // count; at least MERGE_CYCLES + 1 polls made.
+    void check_device(const Merged& device) {
+        SCOPED_TRACE(device.name);
+        const std::int64_t planned = planned_requests(device);
+        ASSERT_EQ(static_cast<std::int64_t>(expected_blocks(device).size()),
+                  planned);
+        for (int point = 0; point < MERGE_POINTS; ++point) {
+            EXPECT_TRUE(good(merge_point_name(device, point),
+                             merge_register(point) + POINT_BASE));
+        }
+        EXPECT_TRUE(
+            reaches("sys.dev." + device.name + ".requests_per_scan", planned));
+        EXPECT_TRUE(counts("sys.dev." + device.name + ".requests",
+                           planned * (MERGE_CYCLES + 1)));
+    }
+};
+
+TEST_F(ModbusMerging, EachPollReadsThePlannersBlocksAndNothingElse) {
+    ASSERT_TRUE(run(
+        [](std::uint16_t port) {
+            const auto& devices = merged_devices();
+            return tree(port, {merged_device_text(devices[0]),
+                               merged_device_text(devices[1])});
+        },
+        merged_map(), merged_tags()));
+    for (const Merged& device : merged_devices()) {
+        check_device(device);
+    }
+    EXPECT_TRUE(stops());
+    const std::string out = sim_out();
+    for (const Merged& device : merged_devices()) {
+        EXPECT_TRUE(reads_exactly_its_blocks(out, device))
+            << shapes(out, device.unit);
+    }
+    const auto& devices = merged_devices();
+    std::cout << "merging: " << MERGE_POINTS << " points " << MERGE_SPACING
+              << " apart, max_registers " << MERGE_MAX_REGISTERS
+              << ": max_gap 0 " << planned_requests(devices[0])
+              << " requests a poll, max_gap 1 " << planned_requests(devices[1])
+              << ", factor "
+              << static_cast<double>(planned_requests(devices[0])) /
+                     static_cast<double>(planned_requests(devices[1]))
+              << "\n";
 }
 
 }  // namespace

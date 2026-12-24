@@ -4,6 +4,8 @@
 
 #include "channel_opener.h"
 #include "channel_thread.h"
+#include "fail_safe.h"
+#include "fail_safe_log.h"
 #include "log_limit.h"
 #include "pending_texts.h"
 #include "scada/common/fd.h"
@@ -11,6 +13,7 @@
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
@@ -19,6 +22,7 @@
 #include "scan_engine.h"
 #include "scan_worker.h"
 #include "system_tags.h"
+#include "tag_host.h"
 #include "tag_writer.h"
 
 #include <poll.h>
@@ -75,31 +79,6 @@ void raise(const Fd& descriptor) noexcept {
         return;  // EAGAIN: already readable; the flags are read anyway
     }
 }
-
-// What the scan asks for one channel's orders, answered from the tags
-// (D-335). Check 6 again for an AUTO order (R-21): its area's panel input,
-// whose handle was resolved before the begin, read now on the scan thread;
-// it fails closed. The fail-safe table's reads are 107-c2b's: until then
-// every controller reads DOWN, and no output of a configuration is served
-// (D-305). `channel` and `tags` are borrowed and outlive it.
-class TagHost final : public ScanOrderHost {
-public:
-    TagHost(const CompiledChannel& channel, TagWriter& tags) noexcept
-        : channel_(&channel), tags_(&tags) {}
-    SCADA_RT [[nodiscard]] bool auto_allowed(
-        std::uint32_t device, std::uint32_t output) noexcept override {
-        return auto_allowed_now(*channel_, *tags_, device, output);
-    }
-    SCADA_RT void fail_safe_read(std::uint32_t /*device*/,
-                                 std::uint32_t /*output*/, std::int64_t /*now*/,
-                                 FailSafeRead& out) noexcept override {
-        out = FailSafeRead{};
-    }
-
-private:
-    const CompiledChannel* channel_;
-    TagWriter* tags_;
-};
 
 // The system tags of what the configuration disables (3.5; #517): never
 // connected, `state` 0 and every count 0, as a disabled protocol channel's.
@@ -166,25 +145,22 @@ Status ScanThread::start() noexcept {
     if (!stop_fd_.valid() || !begin_fd_.valid()) {
         return {StatusCode::UNAVAILABLE, "no eventfd for the scan thread"};
     }
-    pthread_attr_t attributes{};
-    if (::pthread_attr_init(&attributes) != 0) {
-        return {StatusCode::UNAVAILABLE, "no thread attributes"};
-    }
-    const bool sized =
-        ::pthread_attr_setstacksize(&attributes, SCAN_THREAD_STACK_BYTES) == 0;
-    const int created = sized ? ::pthread_create(
-                                    &thread_, &attributes,
-                                    [](void* self) -> void* {
-                                        static_cast<ScanThread*>(self)->run();
-                                        return nullptr;
-                                    },
-                                    this)
-                              : -1;
-    // Destroying attributes that were initialised cannot fail.
-    (void)::pthread_attr_destroy(&attributes);
-    if (created != 0) {
+    // Created under the normal scheduler whatever the creator's; the
+    // thread asks for SCHED_FIFO itself at its start (ScanWorker::run), so
+    // its policy is that, or the normal one if it is refused or not asked:
+    // never the creator's, unless SCHED_IDLE may not be left (INHERITED)
+    // (13.1's fallback mode; D-252, D-349).
+    const Result<ThreadPolicy> started = start_normal_thread(
+        thread_, SCAN_THREAD_STACK_BYTES,
+        [](void* self) -> void* {
+            static_cast<ScanThread*>(self)->run();
+            return nullptr;
+        },
+        this);
+    if (!started.ok()) {
         return {StatusCode::UNAVAILABLE, "cannot start the scan thread"};
     }
+    policy_ = started.value();
     started_ = true;
     return {};
 }
@@ -256,8 +232,10 @@ void ScanThread::assign(std::span<const CompiledChannel> channels,
     assigned_.store(true, std::memory_order_release);
 }
 
-void ScanThread::begin(std::vector<ScanBegin> channels) noexcept {
+void ScanThread::begin(std::vector<ScanBegin> channels,
+                       std::int64_t control_attach_grace_ns) noexcept {
     begins_ = std::move(channels);
+    grace_ns_ = control_attach_grace_ns;
     begun_.store(true, std::memory_order_release);
     raise(begin_fd_);
 }
@@ -337,7 +315,8 @@ Status ScanThread::build() noexcept {
             // The engine writes each device's state as it changes (D-344).
             sinks_.back()->write_states_at_once();
             hosts_.push_back(
-                std::make_unique<TagHost>(channel, *sinks_.back()));
+                std::make_unique<TagHost>(ctx_, channel, *sinks_.back(),
+                                          std::move(each.watch), refusals_));
             served_.push_back(ScanChannel{.compiled = &channel,
                                           .state = nullptr,
                                           .slot = &opener_->slot(index),
@@ -348,8 +327,8 @@ Status ScanThread::build() noexcept {
                                           .config_epoch = each.config_epoch});
         }
         begins_.clear();
-        Result<std::unique_ptr<ScanEngine>> made =
-            ScanEngine::create(*hal_, served_, *clock_);
+        Result<std::unique_ptr<ScanEngine>> made = ScanEngine::create(
+            *hal_, served_, *clock_, FailSafeSettings{.grace_ns = grace_ns_});
         if (!made.ok()) {
             return made.status();
         }
@@ -535,7 +514,32 @@ std::int64_t ScanRunner::poll(std::int64_t now) noexcept {
     }
     const std::int64_t next = opener_->poll(now);
     log_demotions(now);
+    drain_journal();
     return next;
+}
+
+void ScanRunner::feed_refusal(int code, const scada_map_status& status,
+                              std::int64_t now) noexcept {
+    if (opener_ != nullptr && scan_ != nullptr) {
+        detail::feed_refusal(scan_->refusals(), code, status, now);
+    }
+}
+
+void ScanRunner::drain_journal() noexcept {
+    ScanEngine* const engine = scan_ == nullptr ? nullptr : scan_->engine();
+    if (engine == nullptr || engine->fail_safe_rows() == 0) {
+        return;
+    }
+    if (journal_ == nullptr) {
+        Result<std::unique_ptr<FailSafeLog>> made =
+            FailSafeLog::create(*engine, *clock_);
+        if (!made.ok()) {
+            return;  // tried again at the next look; the ring keeps them
+        }
+        journal_ = std::move(made).value();
+        journal_->set_log(log_);
+    }
+    (void)journal_->drain(*engine);
 }
 
 DemotionLog::DemotionLog(std::size_t devices)
@@ -638,11 +642,20 @@ void ScanRunner::stop_opening() noexcept {
 }
 
 std::size_t ScanRunner::close_all() noexcept {
-    return opener_ == nullptr ? 0 : opener_->close_all();
+    if (opener_ == nullptr) {
+        return 0;
+    }
+    // The journal before the lines are released (the owner's ruling on
+    // #528). It is best-effort and holds nothing back (8.13.5).
+    drain_journal();
+    return opener_->close_all();
 }
 
 void ScanRunner::release() noexcept {
     opener_.reset();
+    // The engine it reads goes with the scan thread.
+    journal_.reset();
+    scan_ = nullptr;
 }
 
 }  // namespace scada::driver::detail

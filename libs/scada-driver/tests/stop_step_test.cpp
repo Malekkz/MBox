@@ -207,6 +207,19 @@ TEST_F(StopStepTest, OnShutdownSafeIsWrittenAndHoldIsLeftAlone) {
     EXPECT_EQ(count_with(logged(), "io-safe-done"), 1U);
 }
 
+// D-334: the lines of a disabled device are not in the open, so the step
+// writes nothing to them and logs nothing about them.
+TEST_F(StopStepTest, ADisabledDeviceOfAnEnabledChannelIsSkipped) {
+    config_.channels.at(0).devices.at(0).enabled = false;
+    lines_high();
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.opened, 1U);
+    EXPECT_EQ(report.written + report.not_written + report.held, 0U);
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+    EXPECT_EQ(count_with(logged(), "lamp_cmd"), 0U);
+}
+
 // Every output is requested as hold whatever its `at_start`: the horn's
 // `at_start: safe` would drive it low at the open, and its on_shutdown is
 // hold, so the step must leave it high.

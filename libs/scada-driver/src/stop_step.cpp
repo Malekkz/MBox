@@ -163,6 +163,9 @@ void plan_channel(CompiledChannel& channel, std::vector<Planned>& planned,
     for (CompiledDevice& device : channel.devices) {
         for (CompiledOutput& output : device.outputs) {
             output.fail_safe.at_start = AtStart::HOLD;
+            if (!device.enabled) {
+                continue;  // its lines are not in the open (D-334)
+            }
             const OrderChoice* choice = nullptr;
             const Skip why = choose(device, output, choice);
             if (why == Skip::HOLD) {
