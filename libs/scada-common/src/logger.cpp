@@ -5,6 +5,7 @@
 #include "scada/common/panic.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 
 #include <algorithm>
 #include <array>
@@ -333,6 +334,10 @@ private:
     // polls (PR 182 S3). After a stop request it delivers what is queued
     // anywhere, then returns.
     void run(const std::stop_token& stop) noexcept {
+        // The normal scheduler, whatever its creator's: std::jthread takes
+        // no attributes, so this is the thread's first statement (D-349). A
+        // refusal (SCHED_IDLE that may not be left) keeps the creator's.
+        (void)use_normal_scheduler();
         Slot slot;
         for (;;) {
             rounds_.fetch_add(1, std::memory_order_relaxed);

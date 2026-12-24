@@ -17,6 +17,7 @@
 #include "scada/common/result.h"
 #include "scada/common/sha256.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 #include "scada/confstore/layout.h"
 #include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
@@ -597,6 +598,23 @@ private:
     // S1). A flush that times out loses only records, and those it left
     // undelivered count as dropped (S5).
     void drain_logs() noexcept;
+    // One WARNING per process the first time a thread had to keep the
+    // process's own scheduling policy, because the kernel refused the
+    // normal one (SCHED_IDLE that may not be left; D-349). `thread` names
+    // it.
+    void note_policy(ThreadPolicy policy, std::string_view thread) noexcept {
+        if (policy != ThreadPolicy::INHERITED || policy_noted_) {
+            return;
+        }
+        policy_noted_ = true;
+        log(LogLevel::WARNING,
+            "a thread runs under the process's own scheduling policy",
+            {{"MESSAGE_ID", "driver-thread-policy-inherited"},
+             {"THREAD", thread},
+             {"REASON",
+              "the normal scheduler was refused: the process runs under "
+              "SCHED_IDLE and may not leave it"}});
+    }
     // The queues: the main thread's, and one per worker given before its
     // start. Without a logger, none.
     [[nodiscard]] Status make_log_queues() noexcept;
@@ -1164,6 +1182,8 @@ private:
     // driver detached from: its result is dropped when it comes (item 3 of
     // the review of PR 254).
     bool stale_load_ = false;
+    // A thread's inherited policy was logged (note_policy).
+    bool policy_noted_ = false;
     // The generation retired during the start: the heartbeat of the wait
     // for the 9.1 writes or for the workers said RETIRING. The store mode
     // detaches and attaches again; it never ends the run (Q1).
@@ -1527,6 +1547,7 @@ Status Driver::Impl::make_writers() noexcept {
                                                text_of(info.name) + ": " +
                                                std::string(started.message()));
             }
+            note_policy(writers_.back()->policy(), "channel");
         }
     } catch (const std::bad_alloc&) {
         return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
@@ -1578,6 +1599,7 @@ ChannelThread* Driver::Impl::writer_of(std::optional<std::uint16_t> owner) {
     if (!writers_.back()->start().ok()) {
         return nullptr;
     }
+    note_policy(writers_.back()->policy(), "channel");
     return writers_.back().get();
 }
 
@@ -2398,6 +2420,7 @@ Status Driver::Impl::start_commands() noexcept {
     if (!started.ok()) {
         return fail_start(started, "cannot start the command thread");
     }
+    note_policy(command_->policy(), "commands");
     log(LogLevel::INFO, "command thread running",
         {{"MESSAGE_ID", "driver-commands-running"},
          {"SOURCES", std::to_string(config_->sources.size())}});

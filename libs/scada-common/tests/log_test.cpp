@@ -5,15 +5,19 @@
 #include "scada/common/clock.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/test/scheduling.h"
 
 #include <gtest/gtest.h>
+#include <sched.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -359,6 +363,40 @@ TEST(Logger, ConcurrentCallers) {
         ordered = ordered && next == PER_THREAD;
     }
     EXPECT_TRUE(ordered) << "concurrent: per-thread order is kept";
+}
+
+// A sink that records the scheduling policy it is called under: the
+// logger's worker thread's.
+class PolicySink final : public scada::LogSink {
+public:
+    explicit PolicySink(std::atomic<int>& seen) : seen_(seen) {}
+    [[nodiscard]] scada::Status write(
+        const scada::LogRecord& /*record*/) noexcept override {
+        seen_.store(::sched_getscheduler(0));
+        return {};
+    }
+
+private:
+    std::atomic<int>& seen_;
+};
+
+// D-349: the worker thread runs under the normal scheduler whatever its
+// creator's (std::jthread takes no attributes: its first statement puts
+// it there). SCHED_BATCH stands for a creator's real-time policy.
+TEST(LoggerPolicy, TheWorkerIsTheNormalOneWhateverTheCreators) {
+    std::atomic<int> seen{-1};
+    std::optional<Logger> logger;
+    ASSERT_TRUE(scada::test::run_under(SCHED_BATCH, [&] {
+        Result<Logger> created =
+            Logger::create(std::make_unique<PolicySink>(seen), {"unit-test"});
+        if (created.ok()) {
+            logger.emplace(std::move(created).value());
+        }
+    }));
+    ASSERT_TRUE(logger.has_value());
+    logger->log(LogLevel::INFO, "one record");
+    logger.reset();  // delivers what is queued, then joins
+    EXPECT_EQ(seen.load(), SCHED_OTHER);
 }
 
 }  // namespace

@@ -3,12 +3,13 @@
 # Starts real processes for integration tests, traces the system calls of
 # one, talks to a line protocol on a Unix socket, makes temporary directories
 # that a killed test does not leave behind, and runs a test in a network
-# namespace of its own; holds the criterion for SCADA_E_BUSY of conformance
-# tests 26 and 27, and the tree of the 300-device test of phase 2 (#108).
+# namespace of its own; starts threads under a given scheduling policy
+# (#544); holds the criterion for SCADA_E_BUSY of conformance tests 26 and
+# 27, and the tree of the 300-device test of phase 2 (#108).
 scada_add_library(scada-test-support
   SOURCES src/busy_rate.cpp src/child_process.cpp src/cpu_affinity.cpp
           src/exec.cpp src/line_client.cpp src/modbus_300_tree.cpp
-          src/net_namespace.cpp src/skip.cpp
+          src/net_namespace.cpp src/scheduling.cpp src/skip.cpp
           src/syscall_trace.cpp src/temp_directory.cpp
   DEPENDS scada::common scada::tag GTest::gtest)
 

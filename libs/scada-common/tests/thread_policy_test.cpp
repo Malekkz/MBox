@@ -1,0 +1,191 @@
+// The scheduling policy of the threads that are not real-time (#544,
+// D-349). SCHED_BATCH stands for a creator's real-time policy: it needs no
+// privilege. SCHED_IDLE is the one a thread may not always leave.
+
+#include "scada/common/thread_policy.h"
+#include "scada/test/scheduling.h"
+#include "scada/test/skip.h"
+
+#include <gtest/gtest.h>
+#include <linux/capability.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstddef>
+#include <thread>
+
+namespace {
+
+using scada::start_normal_thread;
+using scada::ThreadPolicy;
+using scada::use_normal_scheduler;
+using scada::test::run_under;
+
+// The stack of the threads these tests start.
+constexpr std::size_t STACK_BYTES = 256 * 1024;
+// RLIMIT_NICE's value that lets a thread at nice 0 leave SCHED_IDLE
+// (sched(7): the limit is 20 less the lowest nice value allowed).
+constexpr rlim_t NICE_LIMIT_FOR_NICE_ZERO = 20;
+constexpr unsigned CAPABILITY_BITS = 32;
+
+// A thread body that records the policy it runs under.
+void* record_policy(void* seen) {
+    static_cast<std::atomic<int>*>(seen)->store(::sched_getscheduler(0),
+                                                std::memory_order_release);
+    return nullptr;
+}
+
+// The calling thread's effective capability words (pid 0: this thread).
+bool capabilities(std::array<__user_cap_data_struct, 2>& data) {
+    __user_cap_header_struct header{.version = _LINUX_CAPABILITY_VERSION_3,
+                                    .pid = 0};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
+    return ::syscall(SYS_capget, &header, data.data()) == 0;
+}
+
+bool holds_sys_nice() {
+    std::array<__user_cap_data_struct, 2> data{};
+    return capabilities(data) &&
+           (data.at(CAP_SYS_NICE / CAPABILITY_BITS).effective &
+            (1U << (CAP_SYS_NICE % CAPABILITY_BITS))) != 0;
+}
+
+// Drops CAP_SYS_NICE from the calling thread's effective set, so that the
+// kernel's rule for leaving SCHED_IDLE holds for it even as root. Only this
+// thread is changed: capabilities are per thread.
+bool drop_sys_nice() {
+    std::array<__user_cap_data_struct, 2> data{};
+    if (!capabilities(data)) {
+        return false;
+    }
+    data.at(CAP_SYS_NICE / CAPABILITY_BITS).effective &=
+        ~(1U << (CAP_SYS_NICE % CAPABILITY_BITS));
+    __user_cap_header_struct header{.version = _LINUX_CAPABILITY_VERSION_3,
+                                    .pid = 0};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall has no other form
+    return ::syscall(SYS_capset, &header, data.data()) == 0;
+}
+
+// Sets RLIMIT_NICE's soft limit for the test's life, and restores it.
+class NiceLimit {
+public:
+    explicit NiceLimit(rlim_t soft) {
+        ok_ = ::getrlimit(RLIMIT_NICE, &saved_) == 0;
+        rlimit changed = saved_;
+        changed.rlim_cur = soft;
+        ok_ = ok_ && soft <= saved_.rlim_max &&
+              ::setrlimit(RLIMIT_NICE, &changed) == 0;
+    }
+    ~NiceLimit() { (void)::setrlimit(RLIMIT_NICE, &saved_); }
+    NiceLimit(const NiceLimit&) = delete;
+    NiceLimit& operator=(const NiceLimit&) = delete;
+    NiceLimit(NiceLimit&&) = delete;
+    NiceLimit& operator=(NiceLimit&&) = delete;
+
+    [[nodiscard]] bool ok() const { return ok_; }
+
+private:
+    rlimit saved_{};
+    bool ok_ = false;
+};
+
+// Starts a thread from the calling one and joins it: what it returned, and
+// the policy the thread ran under (-1 if it did not run).
+struct Started {
+    bool ok = false;
+    ThreadPolicy policy = ThreadPolicy::NORMAL;
+    int seen = -1;
+};
+
+Started start_and_join() {
+    std::atomic<int> seen{-1};
+    pthread_t thread{};
+    const auto started =
+        start_normal_thread(thread, STACK_BYTES, &record_policy, &seen);
+    Started result;
+    if (started.ok()) {
+        (void)::pthread_join(thread, nullptr);
+        result.ok = true;
+        result.policy = started.value();
+        result.seen = seen.load(std::memory_order_acquire);
+    }
+    return result;
+}
+
+TEST(ThreadPolicy, ANormalThreadIsNormalWhateverItsCreators) {
+    Started started;
+    ASSERT_TRUE(run_under(SCHED_BATCH, [&] { started = start_and_join(); }));
+    ASSERT_TRUE(started.ok);
+    EXPECT_EQ(started.policy, ThreadPolicy::NORMAL);
+    EXPECT_EQ(started.seen, SCHED_OTHER);
+}
+
+TEST(ThreadPolicy, AThreadPutsItselfUnderTheNormalScheduler) {
+    int returned = -1;
+    int seen = -1;
+    ASSERT_TRUE(run_under(SCHED_BATCH, [&] {
+        // A thread created with default attributes inherits SCHED_BATCH.
+        std::thread inheriting([&] {
+            returned = use_normal_scheduler();
+            seen = ::sched_getscheduler(0);
+        });
+        inheriting.join();
+    }));
+    EXPECT_EQ(returned, 0);
+    EXPECT_EQ(seen, SCHED_OTHER);
+}
+
+// Condition 1 of the plan's review: a creator that may not leave
+// SCHED_IDLE still starts its threads, under SCHED_IDLE, and is told so.
+TEST(ThreadPolicy, WhereSchedIdleCannotBeLeftTheThreadInheritsIt) {
+    const NiceLimit limit(0);
+    ASSERT_TRUE(limit.ok());
+    Started started;
+    int refused = 0;
+    ASSERT_TRUE(run_under(SCHED_IDLE, [&] {
+        if (!drop_sys_nice()) {
+            return;
+        }
+        started = start_and_join();
+        refused = use_normal_scheduler();
+    }));
+    ASSERT_TRUE(started.ok);
+    EXPECT_EQ(started.policy, ThreadPolicy::INHERITED);
+    EXPECT_EQ(started.seen, SCHED_IDLE);
+    EXPECT_EQ(refused, EPERM);
+}
+
+// Its own suite and program: skipped (77) where neither CAP_SYS_NICE nor
+// RLIMIT_NICE's hard limit lets a thread at nice 0 leave SCHED_IDLE.
+class ThreadPolicyLeavingIdle : public ::testing::Test {
+protected:
+    static void SetUpTestSuite() {
+        rlimit limit{};
+        const bool room = ::getrlimit(RLIMIT_NICE, &limit) == 0 &&
+                          (limit.rlim_max == RLIM_INFINITY ||
+                           limit.rlim_max >= NICE_LIMIT_FOR_NICE_ZERO);
+        scada::test::skip_program_if(
+            !holds_sys_nice() && !room,
+            "leaving SCHED_IDLE needs CAP_SYS_NICE or RLIMIT_NICE of 20");
+    }
+};
+
+TEST_F(ThreadPolicyLeavingIdle, WhereSchedIdleCanBeLeftTheThreadIsNormal) {
+    rlimit limit{};
+    ASSERT_EQ(::getrlimit(RLIMIT_NICE, &limit), 0);
+    const NiceLimit room(limit.rlim_max);
+    ASSERT_TRUE(room.ok());
+    Started started;
+    ASSERT_TRUE(run_under(SCHED_IDLE, [&] { started = start_and_join(); }));
+    ASSERT_TRUE(started.ok);
+    EXPECT_EQ(started.policy, ThreadPolicy::NORMAL);
+    EXPECT_EQ(started.seen, SCHED_OTHER);
+}
+
+}  // namespace

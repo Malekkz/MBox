@@ -79,6 +79,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     load_test.cpp
     loader_thread_test.cpp
     log_limit_test.cpp
+    worker_policy_test.cpp
     scheduling_test.cpp
     sim_transport.cpp
     active_watch_test.cpp

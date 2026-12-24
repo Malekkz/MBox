@@ -4,7 +4,9 @@
 #include "command_link.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
+#include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 #include "scada/driver/carry_types.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
@@ -27,7 +29,6 @@
 
 #include <poll.h>
 #include <pthread.h>
-#include <sched.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -188,34 +189,20 @@ void CommandThread::add_output(const CompiledOutput& output,
 }
 
 Status CommandThread::start() noexcept {
-    pthread_attr_t attributes{};
-    if (::pthread_attr_init(&attributes) != 0) {
-        return {StatusCode::UNAVAILABLE, "no thread attributes"};
-    }
     // The normal scheduler, whatever the creator's: by default a thread
     // inherits, so a process started under a real-time policy would run its
-    // commands beside the scan (D-335).
-    const sched_param normal{};
-    const bool prepared =
-        ::pthread_attr_setstacksize(&attributes, STACK_BYTES) == 0 &&
-        ::pthread_attr_setinheritsched(&attributes, PTHREAD_EXPLICIT_SCHED) ==
-            0 &&
-        ::pthread_attr_setschedpolicy(&attributes, SCHED_OTHER) == 0 &&
-        ::pthread_attr_setschedparam(&attributes, &normal) == 0;
-    const int created = prepared
-                            ? ::pthread_create(
-                                  &thread_, &attributes,
-                                  [](void* self) -> void* {
-                                      static_cast<CommandThread*>(self)->run();
-                                      return nullptr;
-                                  },
-                                  this)
-                            : -1;
-    // Destroying attributes that were initialised cannot fail.
-    (void)::pthread_attr_destroy(&attributes);
-    if (created != 0) {
+    // commands beside the scan (D-335, D-349).
+    const Result<ThreadPolicy> started = start_normal_thread(
+        thread_, STACK_BYTES,
+        [](void* self) -> void* {
+            static_cast<CommandThread*>(self)->run();
+            return nullptr;
+        },
+        this);
+    if (!started.ok()) {
         return {StatusCode::UNAVAILABLE, "cannot start the command thread"};
     }
+    policy_ = started.value();
     started_ = true;
     return {};
 }

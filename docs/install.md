@@ -438,6 +438,10 @@ it cannot take SCHED_FIFO. No service of this tree has an entry yet;
 `scada-io` gets its own with its unit. A limit raised by a drop-in under
 `/etc/systemd/system/<service>.service.d/` is not in `unit-limits.json`.
 
+The units must not set `CPUSchedulingPolicy` or `CPUSchedulingPriority`,
+in a drop-in either: each real-time thread raises itself to SCHED_FIFO,
+and the other threads run under the normal scheduler (decision D-349).
+
 The size of a queue file is 128 bytes plus its capacity times its record
 size (256 bytes for events, 64 for requests, 32 for results). These are
 upper bounds: a queue file is replaced only after damage or removal.
