@@ -1,16 +1,18 @@
-# The figures of the 300-device test (#108, slice 108-a; D-338), printed
-# from the root run's CTest log, as the scan figures are (D-347): the
-# highest single `period.<group>` sample of each gated channel and group,
-# the highest of them all, the worst means and test 12's closest spacing.
-# They decide whether a per-sample gate is added (PR 538's review). CTest
+# The figures of the 300-device test (#108, slices 108-a and 108-b; D-338,
+# D-339), printed from the root run's CTest log, as the scan figures are
+# (D-347): the highest single `period.<group>` sample of each gated channel
+# and group, the highest of them all, the worst means and test 12's
+# closest spacing (they decided the per-sample gate, PR 538's review); and
+# each dying unit's verdict, demotion, STALE, probe and recovery times with
+# their bounds (108-b; the lead's request on PR 556). CTest
 # keeps a passing test's output in LastTest.log, which the root run writes
 # as root: read with sudo. Each pattern matches a whole line of fixed words,
 # names and numbers only, so nothing else of the log is printed. Never
 # failing; a figure the run did not produce prints as not recorded.
 name: Rate figures
 description: >
-  Prints the 300-device test's rate figures from the LastTest.log of the
-  root tests' run in a build directory.
+  Prints the 300-device test's rate, demotion and recovery figures from the
+  LastTest.log of the root tests' run in a build directory.
 
 inputs:
   build-dir:
@@ -48,3 +50,5 @@ runs:
           "test 12: closest two requests to a gateway unit ${number} ms at ${name}/[0-9]+, bound ${number} ms, ${gate}"
         figure "samples per channel" \
           "sample: period\.${name}\.[a-z]+ highest ${number} P, lowest ${number} P"
+        figure "demotion and recovery" \
+          "gw[0-9]+\.inv[0-9]+ (verdict \(COMM_FAIL\)|demotion|[a-z_]+ STALE after the last good request|probe [0-9]+ after its due time|recovery after the due probe): -?${number} s, bounds \[-?${number}, -?${number}\] s(, upper reported only \(sanitizer\))?"

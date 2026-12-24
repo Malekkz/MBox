@@ -16,7 +16,6 @@
 
 #include <array>
 #include <cstdint>
-#include <string>
 #include <vector>
 
 namespace scada::driver {
@@ -78,26 +77,33 @@ std::uint64_t requests_of(const std::vector<PlanPoint>& points,
     return status.ok() && !plan.by_group.empty() ? plan.by_group[0].size() : 0;
 }
 
+// Every count of `counts_for` with `max_units`, `spacing` and `max_gap`
+// takes exactly `merged_requests` requests.
+::testing::AssertionResult grid_case(std::uint64_t max_units,
+                                     std::uint64_t spacing,
+                                     std::uint64_t max_gap) {
+    const ReadRules rules{.max_units = max_units, .max_gap = max_gap};
+    const std::uint64_t per_request = ((max_units - 1) / spacing) + 1;
+    for (const std::uint64_t count : counts_for(per_request)) {
+        const std::uint64_t planned =
+            requests_of(spaced(count, spacing), rules);
+        const std::uint64_t expected =
+            merged_requests(count, spacing, max_units, max_gap);
+        if (count != 0 && planned != expected) {
+            return ::testing::AssertionFailure()
+                   << count << " points " << spacing << " apart, max_units "
+                   << max_units << ", max_gap " << max_gap << ": " << planned
+                   << " requests, the rule gives " << expected;
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
 TEST(PlanMerging, EvenlySpacedPointsTakeTheFormulasRequests) {
     for (const std::uint64_t max_units : SIZES) {
         for (const std::uint64_t spacing : {1U, 2U, 3U}) {
-            for (const std::uint64_t max_gap : {0U, 1U}) {
-                const std::uint64_t per_request =
-                    ((max_units - 1) / spacing) + 1;
-                for (const std::uint64_t count : counts_for(per_request)) {
-                    if (count == 0) {
-                        continue;
-                    }
-                    const ReadRules rules{.max_units = max_units,
-                                          .max_gap = max_gap};
-                    ASSERT_EQ(
-                        requests_of(spaced(count, spacing), rules),
-                        merged_requests(count, spacing, max_units, max_gap))
-                        << count << " points " << spacing
-                        << " apart, max_units " << max_units << ", max_gap "
-                        << max_gap;
-                }
-            }
+            EXPECT_TRUE(grid_case(max_units, spacing, 0));
+            EXPECT_TRUE(grid_case(max_units, spacing, 1));
         }
     }
 }
@@ -119,35 +125,44 @@ TEST(PlanMerging, TheOddLargestRequestHolds63PointsTwoApart) {
     EXPECT_NE((2 * POINTS - 1 + MAX_REGISTERS - 1) / MAX_REGISTERS, 2U);
 }
 
+// 10 points 2 apart, 0 to 18, with a range of `kind` on the gap at 9: two
+// requests, the one below ending at 8 and the one above starting at 10.
+constexpr std::uint64_t RANGE_POINTS = 10;
+constexpr std::uint64_t IN_GAP = 9;
+
+::testing::AssertionResult split_at(Kind kind) {
+    ReadRules rules{.max_units = MAX_REGISTERS, .max_gap = 1};
+    rules.ranges = {ReadRange{.kind = kind,
+                              .space = 0,
+                              .unit_id = 1,
+                              .first = IN_GAP,
+                              .last = IN_GAP}};
+    ReadPlan plan;
+    if (!plan_blocks(spaced(RANGE_POINTS, 2), rules, 1, plan).ok() ||
+        plan.by_group.size() != 1 || plan.by_group[0].size() != 2) {
+        return ::testing::AssertionFailure()
+               << "kind " << static_cast<int>(kind) << ": not two requests";
+    }
+    const Request& low = plan.requests[plan.by_group[0][0]];
+    const Request& high = plan.requests[plan.by_group[0][1]];
+    if (low.first + low.count - 1 != IN_GAP - 1 || high.first != IN_GAP + 1) {
+        return ::testing::AssertionFailure()
+               << "kind " << static_cast<int>(kind) << ": requests at "
+               << low.first << "+" << low.count << " and " << high.first;
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // A range of any kind inside a gap is never bridged, though `max_gap`
 // would allow the gap (CS A.4; `bridgeable`): the points on each side are
 // read by requests of their own.
 TEST(PlanMerging, ARangeInsideAGapIsNeverBridged) {
-    // 10 points 2 apart, 0 to 18; the gap at 9 holds the range.
-    constexpr std::uint64_t POINTS = 10;
-    constexpr std::uint64_t IN_GAP = 9;
-    const std::vector<PlanPoint> points = spaced(POINTS, 2);
-    const ReadRules open{.max_units = MAX_REGISTERS, .max_gap = 1};
-    ASSERT_EQ(requests_of(points, open), 1U);
+    ASSERT_EQ(requests_of(spaced(RANGE_POINTS, 2),
+                          ReadRules{.max_units = MAX_REGISTERS, .max_gap = 1}),
+              1U);
     for (const Kind kind :
          {Kind::NO_READ, Kind::ATOMIC, Kind::EXCLUSIVE, Kind::SIDE_EFFECT}) {
-        ReadRules rules = open;
-        rules.ranges = {ReadRange{.kind = kind,
-                                  .space = 0,
-                                  .unit_id = 1,
-                                  .first = IN_GAP,
-                                  .last = IN_GAP}};
-        ReadPlan plan;
-        ASSERT_TRUE(plan_blocks(points, rules, 1, plan).ok())
-            << static_cast<int>(kind);
-        ASSERT_EQ(plan.by_group.size(), 1U);
-        // The five points below the range, then the five above it.
-        ASSERT_EQ(plan.by_group[0].size(), 2U) << static_cast<int>(kind);
-        const Request& low = plan.requests[plan.by_group[0][0]];
-        const Request& high = plan.requests[plan.by_group[0][1]];
-        EXPECT_EQ(low.first + low.count - 1, IN_GAP - 1)
-            << static_cast<int>(kind);
-        EXPECT_EQ(high.first, IN_GAP + 1) << static_cast<int>(kind);
+        EXPECT_TRUE(split_at(kind));
     }
 }
 
