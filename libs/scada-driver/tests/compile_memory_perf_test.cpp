@@ -81,9 +81,11 @@
 #include <new>
 #include <optional>
 #include <sstream>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -2227,12 +2229,22 @@ struct ChangesFigures {
     std::vector<std::int64_t> peak_kib;
     std::vector<std::int64_t> hwm_kib;
     std::vector<std::int64_t> heap_kib;
-    // Per change, the bytes in use in the heap (HeapProbe, #400, D-261),
-    // and the probe's whole line; empty for a
-    // driver without the probe (scada-drv-modbus-counted, D-268).
+    // Per change, when the run asks the heap probe (HeapProbe, #400, D-261;
+    // #485, D-282): the bytes in use in the heap, the bytes the heap holds
+    // from the system (`arena`), VmSize of the same moment, the number of
+    // malloc arenas, and the probe's whole line; empty otherwise.
     std::vector<std::int64_t> in_use_bytes;
+    std::vector<std::int64_t> arena_bytes;
+    std::vector<std::int64_t> vm_size_kib;
+    std::vector<std::int64_t> arenas;
     std::vector<std::string> probe_lines;
     std::int64_t large_allocations = -1;
+    // The SIGUSR2 sent while the changes ran (`storm`, run_changes), and
+    // every probe line the driver wrote, whether asked by a storm or not.
+    std::size_t storm_signals = 0;
+    std::vector<std::string> storm_lines;
+    // How the driver ended after its SIGTERM; nothing if it did not.
+    std::optional<scada::test::ChildEnding> ending;
 };
 
 // The size of the process's heap (its brk area) in KiB; 0 without one.
@@ -2258,12 +2270,57 @@ std::int64_t heap_kib_of(int pid) {
     return 0;
 }
 
+// One answer of the heap probe (HeapProbe's line, after its prefix).
+struct ProbeFigures {
+    std::int64_t in_use = -1;
+    std::int64_t arena = -1;
+    std::int64_t vm_size_kib = -1;
+    std::int64_t arenas = -1;
+};
+
+// The figure after `label` in the probe's line `figures`; -1 without one.
+std::int64_t probe_figure(std::string_view figures, std::string_view label) {
+    const std::size_t found = figures.find(label);
+    if (found == std::string_view::npos) {
+        return -1;
+    }
+    const std::string_view rest = figures.substr(found + label.size());
+    std::int64_t value = -1;
+    const std::from_chars_result read =
+        std::from_chars(rest.data(), rest.data() + rest.size(), value);
+    return read.ec == std::errc{} ? value : -1;
+}
+
+// The figures of a probe line `line` (with its prefix); nullopt unless
+// each was given, the bytes in use, the arena and VmSize above 0.
+std::optional<ProbeFigures> parse_probe_line(std::string_view line) {
+    const std::string_view prefix = scada::driver::test::HEAP_PROBE_PREFIX;
+    if (!line.starts_with(prefix)) {
+        return std::nullopt;
+    }
+    const std::string_view figures = line.substr(prefix.size());
+    ProbeFigures parsed;
+    const std::from_chars_result read = std::from_chars(
+        figures.data(), figures.data() + figures.size(), parsed.in_use);
+    if (read.ec != std::errc{}) {
+        return std::nullopt;
+    }
+    parsed.arena = probe_figure(figures, ", arena ");
+    parsed.vm_size_kib = probe_figure(figures, ", VmSize ");
+    parsed.arenas = probe_figure(figures, ", arenas ");
+    if (parsed.in_use <= 0 || parsed.arena <= 0 || parsed.vm_size_kib <= 0 ||
+        parsed.arenas < 0) {
+        return std::nullopt;
+    }
+    return parsed;
+}
+
 // The `number`th answer of the driver's heap probe (HeapProbe) in its
-// stderr, after asking for it with SIGUSR2: the line, and in `in_use` the
-// bytes in use in the heap; a failure without an answer, or when the probe has
-// no mallinfo2 (the gate fails, never passes, without the figure).
+// stderr, after asking for it with SIGUSR2: the line, and in `figures` its
+// figures; a failure without an answer, or when the probe has no mallinfo2
+// (the gate fails, never passes, without the figures).
 std::string probe_heap(scada::test::ChildProcess& driver, std::size_t number,
-                       std::int64_t& in_use, std::string& line) {
+                       ProbeFigures& figures, std::string& line) {
     const std::string_view prefix = scada::driver::test::HEAP_PROBE_PREFIX;
     if (!driver.send_signal(SIGUSR2)) {
         return "the heap probe could not be asked";
@@ -2290,13 +2347,11 @@ std::string probe_heap(scada::test::ChildProcess& driver, std::size_t number,
     const std::string err = driver.err();
     const std::size_t end = err.find('\n', place);
     line = err.substr(place, end - place);
-    const std::string_view figures =
-        std::string_view(line).substr(prefix.size());
-    const std::from_chars_result read = std::from_chars(
-        figures.data(), figures.data() + figures.size(), in_use);
-    if (read.ec != std::errc{} || in_use <= 0) {
-        return "the heap probe gave no figure: " + line;
+    const std::optional<ProbeFigures> parsed = parse_probe_line(line);
+    if (!parsed.has_value()) {
+        return "the heap probe gave no figures: " + line;
     }
+    figures = *parsed;
     return "";
 }
 
@@ -2310,15 +2365,68 @@ std::string config_id_of(std::size_t number) {
     return config_id;
 }
 
+// With `wanted`, sends SIGUSR2 to `pid` about every millisecond until stopped,
+// counting in `sent` what was sent (run_changes' `storm`); without, no
+// thread. A pace, not a wait: the signals keep coming while a change runs.
+std::jthread signal_storm(bool wanted, int pid, std::size_t& sent) {
+    if (!wanted) {
+        return {};
+    }
+    return std::jthread([pid, &sent](const std::stop_token& stop) {
+        constexpr auto PACE = std::chrono::milliseconds(1);
+        while (!stop.stop_requested()) {
+            if (::kill(pid, SIGUSR2) == 0) {
+                ++sent;
+            }
+            std::this_thread::sleep_for(PACE);
+        }
+    });
+}
+
+// Every heap probe line in the driver's stderr `err`.
+std::vector<std::string> probe_lines_of(const std::string& err) {
+    const std::string_view prefix = scada::driver::test::HEAP_PROBE_PREFIX;
+    std::vector<std::string> lines;
+    for (std::size_t found = err.find(prefix); found != std::string::npos;
+         found = err.find(prefix, found + 1)) {
+        const std::size_t end = err.find('\n', found);
+        lines.push_back(
+            err.substr(found, end == std::string::npos ? end : end - found));
+    }
+    return lines;
+}
+
+// Asks the probe for change `change`'s answer and keeps its figures in
+// `figures`; the failure, empty when there is none.
+std::string record_probe(scada::test::ChildProcess& driver, std::size_t change,
+                         ChangesFigures& figures) {
+    ProbeFigures probed;
+    std::string line;
+    std::string unanswered = probe_heap(driver, change, probed, line);
+    if (!unanswered.empty()) {
+        return unanswered;
+    }
+    figures.in_use_bytes.push_back(probed.in_use);
+    figures.arena_bytes.push_back(probed.arena);
+    figures.vm_size_kib.push_back(probed.vm_size_kib);
+    figures.arenas.push_back(probed.arenas);
+    figures.probe_lines.push_back(std::move(line));
+    return "";
+}
+
 // The driver's start on generation 1 of the tree `make` gives, then
 // `changes` generation changes, the tag set alternating between the first
 // and the second (A, B, A, ...); the figures after each change. The driver
 // runs with `environment` (NAME=value) added to its own.
-// `probe`: ask the driver's heap probe after each change (HeapProbe; only
-// scada-drv-test-counted has one, and SIGUSR2 would end another driver).
+// `probe`: ask the driver's heap probe after each change (HeapProbe; the
+// counted drivers have one, and SIGUSR2 would end another driver).
+// `storm`, without `probe`: send SIGUSR2 about every millisecond while each
+// change runs, from its preparation until the driver logs it, and keep
+// every probe line the driver wrote (#485: the probe never answers from a
+// signal handler, and answering does not disturb a change).
 ChangesFigures run_changes(std::string (*make)(), std::size_t changes,
                            const std::vector<std::string>& environment = {},
-                           bool probe = false) {
+                           bool probe = false, bool storm = false) {
     namespace fs = std::filesystem;
     ChangesFigures figures;
     // A store of its own: an earlier test's damaged version 3 (a directory
@@ -2362,6 +2470,8 @@ ChangesFigures run_changes(std::string (*make)(), std::size_t changes,
         const confstore::VersionNumber number = change + 1;
         const Run run =
             change % 2 == 1 ? Run::DRIVER_TAGS_MORE : Run::DRIVER_TAGS;
+        std::jthread storming =
+            signal_storm(storm, driver->pid(), figures.storm_signals);
         std::string failure;
         if (prepare_generation(number, run, config_id_of(number), failure, make)
                 .empty()) {
@@ -2373,8 +2483,11 @@ ChangesFigures run_changes(std::string (*make)(), std::size_t changes,
             failed("scada-tagd did not start again");
             break;
         }
-        if (!driver_logs_times(
-                *driver, R"(MESSAGE_ID="driver-generation-changed")", change)) {
+        const bool changed = driver_logs_times(
+            *driver, R"(MESSAGE_ID="driver-generation-changed")", change);
+        // Stops and joins the storm, if there is one.
+        storming = std::jthread();
+        if (!changed) {
             failed("no change " + std::to_string(change) + ": " +
                    driver->err());
             break;
@@ -2383,28 +2496,34 @@ ChangesFigures run_changes(std::string (*make)(), std::size_t changes,
         figures.hwm_kib.push_back(status_kib_of(driver->pid(), "VmHWM"));
         figures.heap_kib.push_back(heap_kib_of(driver->pid()));
         if (probe) {
-            std::int64_t in_use = -1;
-            std::string line;
-            std::string probed = probe_heap(*driver, change, in_use, line);
-            if (!probed.empty()) {
-                failed(std::move(probed));
+            std::string unanswered = record_probe(*driver, change, figures);
+            if (!unanswered.empty()) {
+                failed(std::move(unanswered));
                 break;
             }
-            figures.in_use_bytes.push_back(in_use);
-            figures.probe_lines.push_back(std::move(line));
         }
     }
     (void)driver->send_signal(SIGTERM);
-    (void)driver->wait_for_ending(CHANGE_WAIT);
+    figures.ending = driver->wait_for_ending(CHANGE_WAIT);
     if (tagd.has_value()) {
         scada::test::tagd::stop(*tagd);
     }
     figures.large_allocations = large_allocations_of(driver->err());
+    figures.storm_lines = probe_lines_of(driver->err());
     fs::remove_all(change_base_dir(), error);
     // Versions past the fourth would outlive this run and be the active
     // one's neighbours in a later test's store: none is left.
     fs::remove_all(change_store(), error);
     return figures;
+}
+
+// The retained memory of change `change` in bytes, from its heap probe
+// answer: VmSize - arena + the heap's bytes in use (#485, D-282;
+// settled_after).
+std::int64_t retained_bytes(const ChangesFigures& figures, std::size_t change) {
+    constexpr std::int64_t KIB = 1024;
+    return (figures.vm_size_kib[change] * KIB) - figures.arena_bytes[change] +
+           figures.in_use_bytes[change];
 }
 
 void report_changes(const ChangesFigures& figures, std::string_view tree) {
@@ -2429,6 +2548,13 @@ void report_changes(const ChangesFigures& figures, std::string_view tree) {
                 "change_" + number + "_heap_in_use_bytes",
                 std::to_string(figures.in_use_bytes[index]));
             std::cout << "    " << figures.probe_lines[index] << "\n";
+        }
+        if (index < figures.vm_size_kib.size()) {
+            const std::int64_t retained = retained_bytes(figures, index);
+            ::testing::Test::RecordProperty(
+                "change_" + number + "_retained_bytes",
+                std::to_string(retained));
+            std::cout << "    retained " << retained << " B\n";
         }
     }
 }
@@ -2596,28 +2722,41 @@ bool mapping_within(const ChangesFigures& figures, std::size_t change,
     return result;
 }
 
-// #365 (D-282): with one arena the free lists settle over the first changes
-// (the converting tree's last step at change 15 in every trace), so a gate
-// under the deployed environment holds the later changes to the earlier
-// ones instead of to the first. VmPeak, the main catch of a leak: its
-// highest over changes `settle` + 1 to the last at most its highest over
-// changes 1 to `settle` plus `peak_allowance_kib`. The heap: the pinned trim
-// moves the break with the last free block at the top, by up to 56 KiB on
-// scada-drv-test from change to change, so its lowest over the later changes is
-// held to its highest over the earlier ones, exactly: a leak fails it once it
-// lifts the floor above that ceiling. VmHWM within 1 MiB of change 1.
-enum class SettledPeak : std::uint8_t {
-    HELD,     // VmPeak of the later changes at most the earlier ones'
-    NOT_HELD  // only the heap and VmHWM (the worst tree; D-282)
+// #365, #485 (D-282): with one arena the free lists settle over the first
+// changes (the converting tree's last step at change 15 in every trace), so
+// a gate under the deployed environment holds the later changes to the
+// earlier ones instead of to the first.
+//
+// The catch of a leak is the retained memory R = VmSize - arena + the
+// heap's bytes in use, from the heap probe at one moment after each change:
+// every mapping at its size and every heap block in use, without the
+// heap's free top, trim slack and holes, which move with where blocks
+// happen to land (#485). Its highest over changes `settle` + 1 to the last
+// is at most its highest over changes 1 to `settle` plus
+// `retained_allowance_kib`. VmPeak, which the gate held before #485, is
+// the compile's peak plus the heap's height at that instant: it is printed,
+// not held.
+//
+// A fragmentation ratchet keeps R flat and lifts the heap: the arena's
+// highest over the later changes is at most its highest over the earlier
+// ones plus `arena_ceiling_kib`, the drop-in's own slack (MALLOC_TOP_PAD_
+// 64 KiB and MALLOC_TRIM_THRESHOLD_ 128 KiB). The heap's floor: its lowest
+// over the later changes at most its highest over the earlier ones,
+// exactly (the pinned trim moves the break by up to 56 KiB on
+// scada-drv-test). VmHWM within 1 MiB of change 1. Every probe answer must
+// report exactly one malloc arena, as the drop-in sets: with more, the
+// figures would not be the one heap's, and the gate fails rather than
+// measures.
+struct SettleRule {
+    std::int64_t retained_allowance_kib = 0;
+    std::int64_t arena_ceiling_kib = 0;
 };
 
-// `peak_allowance_kib`: how far the later changes' VmPeak may rise above
-// the earlier changes' highest (the owner's 16 KiB for the converting tree:
-// a late page or few on ARM64, D-282).
 ::testing::AssertionResult settled_after(const ChangesFigures& figures,
-                                         std::size_t settle, SettledPeak peak,
-                                         std::int64_t peak_allowance_kib) {
+                                         std::size_t settle,
+                                         const SettleRule& rule) {
     constexpr std::int64_t HWM_DRIFT_KIB = 1024;
+    constexpr std::int64_t KIB = 1024;
     if (const ::testing::AssertionResult read = every_sample_read(figures);
         !read) {
         return read;
@@ -2627,31 +2766,60 @@ enum class SettledPeak : std::uint8_t {
         return ::testing::AssertionFailure()
                << "settle " << settle << " of " << count << " changes";
     }
+    if (figures.in_use_bytes.size() != count ||
+        figures.arena_bytes.size() != count ||
+        figures.vm_size_kib.size() != count || figures.arenas.size() != count) {
+        return ::testing::AssertionFailure()
+               << "heap probe answers for " << figures.in_use_bytes.size()
+               << " of " << count << " changes";
+    }
+    for (std::size_t change = 0; change < count; ++change) {
+        if (figures.arenas[change] != 1) {
+            return ::testing::AssertionFailure()
+                   << "change " << change + 1 << ": " << figures.arenas[change]
+                   << " malloc arenas, not the drop-in's one ("
+                   << figures.probe_lines[change] << ")";
+        }
+    }
     const auto highest = [](const std::vector<std::int64_t>& values,
                             std::size_t first, std::size_t end) {
         return *std::max_element(
             values.begin() + static_cast<std::ptrdiff_t>(first),
             values.begin() + static_cast<std::ptrdiff_t>(end));
     };
-    const std::int64_t peak_before = highest(figures.peak_kib, 0, settle);
-    const std::int64_t peak_after = highest(figures.peak_kib, settle, count);
+    std::vector<std::int64_t> retained(count);
+    for (std::size_t change = 0; change < count; ++change) {
+        retained[change] = retained_bytes(figures, change);
+    }
+    const std::int64_t retained_before = highest(retained, 0, settle);
+    const std::int64_t retained_after = highest(retained, settle, count);
+    const std::int64_t arena_before = highest(figures.arena_bytes, 0, settle);
+    const std::int64_t arena_after =
+        highest(figures.arena_bytes, settle, count);
     const std::int64_t heap_before = highest(figures.heap_kib, 0, settle);
     const std::int64_t heap_floor_after = *std::min_element(
         figures.heap_kib.begin() + static_cast<std::ptrdiff_t>(settle),
         figures.heap_kib.end());
     const std::int64_t hwm_most = highest(figures.hwm_kib, 0, count);
-    const bool peak_grew = peak == SettledPeak::HELD &&
-                           peak_after > peak_before + peak_allowance_kib;
-    if (peak_grew || heap_floor_after > heap_before ||
+    if (retained_after >
+            retained_before + (rule.retained_allowance_kib * KIB) ||
+        arena_after > arena_before + (rule.arena_ceiling_kib * KIB) ||
+        heap_floor_after > heap_before ||
         hwm_most > figures.hwm_kib[0] + HWM_DRIFT_KIB) {
         return ::testing::AssertionFailure()
                << "changes " << settle + 1 << " to " << count
-               << ": VmPeak up to " << peak_after << " KiB (changes 1 to "
-               << settle << " " << peak_before << " + " << peak_allowance_kib
-               << "), heap at least " << heap_floor_after
-               << " KiB (changes 1 to " << settle << " up to " << heap_before
-               << "); VmHWM up to " << hwm_most << " KiB (change 1 "
-               << figures.hwm_kib[0] << " + " << HWM_DRIFT_KIB << ")";
+               << ": retained up to " << retained_after << " B (changes 1 to "
+               << settle << " " << retained_before << " + "
+               << rule.retained_allowance_kib << " KiB), arena up to "
+               << arena_after << " B (" << arena_before << " + "
+               << rule.arena_ceiling_kib << " KiB), heap at least "
+               << heap_floor_after << " KiB (changes 1 to " << settle
+               << " up to " << heap_before << "); VmHWM up to " << hwm_most
+               << " KiB (change 1 " << figures.hwm_kib[0] << " + "
+               << HWM_DRIFT_KIB << "); VmPeak, not held, up to "
+               << highest(figures.peak_kib, settle, count)
+               << " KiB (changes 1 to " << settle << " "
+               << highest(figures.peak_kib, 0, settle) << ")";
     }
     return ::testing::AssertionSuccess();
 }
@@ -2679,51 +2847,105 @@ TEST(GenerationChangeMemory,
     EXPECT_EQ(figures.large_allocations, 0);
 }
 
-// #365 (D-282): the converting tree as the drivers are deployed, one arena
-// and the heap's growth pinned (their drop-in): 30 changes, the last 10
-// held to the first 20 (settled_after), VmPeak within the owner's 16 KiB
-// (a one-page step at change 21 on ARM64). The five-changes gate above keeps
-// the default arenas, under which nothing settles to wait for.
+// #365, #485 (D-282): the converting tree as the drivers are deployed, one
+// arena and the heap's growth pinned (their drop-in): 30 changes, the last
+// 10 held to the first 20 (settled_after): the retained memory within the
+// owner's 16 KiB, the arena within the drop-in's 192 KiB. The five-changes
+// gate above keeps the default arenas, under which nothing settles to wait
+// for; it holds VmPeak exactly, change to change.
 TEST(GenerationChangeMemory,
      ThirtyChangesOfTheConvertingTreeUnderTheDeployedEnvironmentSettle) {
     constexpr std::size_t CHANGES = 30;
     constexpr std::size_t SETTLE = 20;
-    // The owner's ruling on #365 (D-282): a late page or few of VmPeak.
-    constexpr std::int64_t PEAK_ALLOWANCE_KIB = 16;
+    // The owner's 16 KiB (#365), held on the retained memory since #485.
+    constexpr SettleRule RULE{.retained_allowance_kib = 16,
+                              .arena_ceiling_kib = 192};
     const DriverEnvironment environment = deployed_driver_environment();
     ASSERT_EQ(environment.error, "");
-    const ChangesFigures figures = run_changes(
-        converting_one_channel_file, CHANGES, environment.assignments);
+    const ChangesFigures figures =
+        run_changes(converting_one_channel_file, CHANGES,
+                    environment.assignments, /*probe=*/true);
     ASSERT_EQ(figures.failure, "");
     report_changes(figures, "the converting tree, deployed");
     ASSERT_EQ(figures.peak_kib.size(), CHANGES);
-    EXPECT_TRUE(
-        settled_after(figures, SETTLE, SettledPeak::HELD, PEAK_ALLOWANCE_KIB));
+    EXPECT_TRUE(settled_after(figures, SETTLE, RULE));
     // No large container went back to the heap (D-240).
     EXPECT_EQ(figures.large_allocations, 0);
 }
 
-// #365 (D-282): the worst tree likewise, 20 changes with the last 7 held
-// to the first 13 (its last growth at change 9 unloaded): the heap's floor
-// and VmHWM only. Under load its VmPeak took a last step of 4 to 8 KiB as
-// late as change 19 (the moment the old generation's memory is freed
-// moves with the workers' timing), within a few KiB of the same plateau;
-// VmPeak is held by the converting tree's gate (16 KiB). A leak of mapped
-// blocks (64 KiB and more) shows here only in VmHWM, at 1 MiB. Its own
-// CTest tests in perf share 1, one per driver, as a change of this tree
-// takes about 9.5 s.
+// The storm's answers (TheHeapProbeAnswersEverySignalDuringAChange): at
+// least one, at most one a signal, each whole with one arena.
+::testing::AssertionResult storm_answers_whole(const ChangesFigures& figures) {
+    if (figures.storm_lines.empty() ||
+        figures.storm_lines.size() > figures.storm_signals) {
+        return ::testing::AssertionFailure()
+               << figures.storm_lines.size() << " answers to "
+               << figures.storm_signals << " signals";
+    }
+    for (const std::string& line : figures.storm_lines) {
+        const std::optional<ProbeFigures> parsed = parse_probe_line(line);
+        if (!parsed.has_value() || parsed->arenas != 1) {
+            return ::testing::AssertionFailure() << "answer: " << line;
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// #485 (D-282): the heap probe of the settle gates reads the allocator on
+// its own thread, which takes SIGUSR2 with sigwait, never in a signal
+// handler. A change of the converting tree under the deployed environment
+// with SIGUSR2 about every millisecond while it runs: the change is made,
+// the driver ends cleanly on SIGTERM, and every answer is whole, with its
+// figures and the drop-in's one arena. Signals sent while one is pending
+// are merged, so there are at most as many answers as signals. One change:
+// thousands of answers slow it, and two took 52 to 55 s in the serial perf
+// run, near scada-drv-modbus's 120 s limit (D-270).
+TEST(GenerationChangeMemory, TheHeapProbeAnswersEverySignalDuringAChange) {
+    constexpr std::size_t CHANGES = 1;
+    const DriverEnvironment environment = deployed_driver_environment();
+    ASSERT_EQ(environment.error, "");
+    const ChangesFigures figures =
+        run_changes(converting_one_channel_file, CHANGES,
+                    environment.assignments, /*probe=*/false, /*storm=*/true);
+    ASSERT_EQ(figures.failure, "");
+    EXPECT_EQ(figures.peak_kib.size(), CHANGES);
+    // Ended by itself with 0 on SIGTERM; nothing, or a signal, fails.
+    const scada::test::ChildEnding ending = figures.ending.value_or(
+        scada::test::ChildEnding{.by_signal = true, .number = -1});
+    EXPECT_FALSE(ending.by_signal) << ending.number;
+    EXPECT_EQ(ending.number, 0);
+    std::cout << "SIGUSR2 sent: " << figures.storm_signals
+              << ", probe answers: " << figures.storm_lines.size() << "\n";
+    EXPECT_GT(figures.storm_signals, CHANGES);
+    EXPECT_TRUE(storm_answers_whole(figures));
+}
+
+// #365, #485 (D-282): the worst tree likewise, 20 changes with the last 7
+// held to the first 13 (its last growth at change 9 unloaded), by the same
+// rule (settled_after). Measured under load (four busy loops on four
+// processors, x86-64, three runs a driver): the retained memory's highest
+// over changes 14 to 20 was -0.19 to +2.27 KiB from its highest over
+// changes 1 to 13, and it moved by up to 11.9 KiB from change to change on
+// scada-drv-modbus (0.75 KiB on scada-drv-test); the arena within 4 KiB.
+// So the converting tree's 16 KiB, above that spread: a leak of more than
+// about 2.3 KiB a change over the 7 later changes fails, mapped blocks
+// included, which this gate saw before #485 only in VmHWM, at 1 MiB. Its
+// own CTest tests in perf share 1, one per driver, as a change of this
+// tree takes about 9.5 s.
 TEST(GenerationChangeMemory,
      TwentyChangesOfTheWorstTreeUnderTheDeployedEnvironmentSettle) {
     constexpr std::size_t CHANGES = 20;
     constexpr std::size_t SETTLE = 13;
     const DriverEnvironment environment = deployed_driver_environment();
     ASSERT_EQ(environment.error, "");
-    const ChangesFigures figures =
-        run_changes(worst_file, CHANGES, environment.assignments);
+    constexpr SettleRule RULE{.retained_allowance_kib = 16,
+                              .arena_ceiling_kib = 192};
+    const ChangesFigures figures = run_changes(
+        worst_file, CHANGES, environment.assignments, /*probe=*/true);
     ASSERT_EQ(figures.failure, "");
     report_changes(figures, "the worst tree, deployed");
     ASSERT_EQ(figures.peak_kib.size(), CHANGES);
-    EXPECT_TRUE(settled_after(figures, SETTLE, SettledPeak::NOT_HELD, 0));
+    EXPECT_TRUE(settled_after(figures, SETTLE, RULE));
     // No large container went back to the heap (D-240).
     EXPECT_EQ(figures.large_allocations, 0);
 }

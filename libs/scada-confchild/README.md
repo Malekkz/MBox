@@ -135,6 +135,8 @@ sudo ctest --preset root -R scada-confchild    # the drop to a real user
   is built without sanitizers: ThreadSanitizer's runtime writes a file at
   start-up, which RLIMIT_FSIZE 0 forbids, and LeakSanitizer's starts a
   process at exit, which RLIMIT_NPROC 1 forbids (D-202).
+  `scada-confchild-probe-no-sanitizer-test` fails if it ever links one
+  (D-343).
 - `scada-confchild-root-test` (label `root`): the drop to nobody, with
   supplementary groups in the caller; a target of uid or gid 0 and a root
   test build refused by the verification; capabilities kept by secure bits

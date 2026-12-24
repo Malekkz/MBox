@@ -261,19 +261,25 @@ if(NOT SCADA_SANITIZER)
   target_include_directories(scada-counting-allocator PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR})
   scada_target_defaults(scada-counting-allocator)
-  add_executable(scada-drv-test-counted drv_test_counted_main.cpp
-    heap_probe.cpp)
-  target_link_libraries(scada-drv-test-counted PRIVATE scada-drv-test-support
-    scada-counting-allocator)
-  scada_target_defaults(scada-drv-test-counted)
-  # The heap probe's figures come from mallinfo2 (glibc 2.33 and later);
-  # without it the probe answers "unavailable" and the gate fails (D-261).
+  # The heap probe of both counted drivers (#400, D-261; #485, D-282), an
+  # object library as the counting allocator is. Its figures come from
+  # mallinfo2 (glibc 2.33 and later); without it the probe answers
+  # "unavailable" and the gates fail.
+  add_library(scada-heap-probe OBJECT heap_probe.cpp)
+  target_link_libraries(scada-heap-probe PUBLIC scada::common)
+  target_include_directories(scada-heap-probe PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR})
+  scada_target_defaults(scada-heap-probe)
   include(CheckSymbolExists)
   check_symbol_exists(mallinfo2 "malloc.h" SCADA_HAVE_MALLINFO2)
   if(SCADA_HAVE_MALLINFO2)
-    target_compile_definitions(scada-drv-test-counted PRIVATE
+    target_compile_definitions(scada-heap-probe PRIVATE
       SCADA_HAVE_MALLINFO2=1)
   endif()
+  add_executable(scada-drv-test-counted drv_test_counted_main.cpp)
+  target_link_libraries(scada-drv-test-counted PRIVATE scada-drv-test-support
+    scada-counting-allocator scada-heap-probe)
+  scada_target_defaults(scada-drv-test-counted)
 endif()
 
 # The order path allocates nothing (DI 2.5, conformance test 3; D-180): a
@@ -346,6 +352,7 @@ if(SCADA_SANITIZER STREQUAL "")
     GenerationChangeMemory.TheConvertingTreeToTheConvertingTreeAddsNoMemory
     GenerationChangeMemory.FiveChangesOfTheConvertingTreeAddNothingAfterTheFirst
     GenerationChangeMemory.ThirtyChangesOfTheConvertingTreeUnderTheDeployedEnvironmentSettle
+    GenerationChangeMemory.TheHeapProbeAnswersEverySignalDuringAChange
     GenerationChangeMemory.AWorstTreeChangeWithASmallBlockPinnedAtAttachAddsNoMemory
     GenerationChangeMemory.TheStringsTreeToTheStringsTreeAddsNoMemory
     GenerationChangeMemory.TheStringChannelsTreeToItselfAddsNoMemory
@@ -409,6 +416,7 @@ if(SCADA_SANITIZER STREQUAL "")
     GenerationChangeMemory.TheStringChannelsTreeToItselfAddsNoMemory
     GenerationChangeMemory.FiveChangesOfTheStringChannelsTreeWithOneArenaAddNothingAfterTheFirst
     GenerationChangeMemory.ThirtyChangesOfTheConvertingTreeUnderTheDeployedEnvironmentSettle
+    GenerationChangeMemory.TheHeapProbeAnswersEverySignalDuringAChange
     ReloadMemory.TheWorstShapeJustUnderTheBoundReloadsLiveWithinTheBudget
     ReloadMemory.TheConvertingTreeJustUnderTheBoundReloadsLiveWithinTheBudget
     ReloadMemory.TheWorstTreeReloadsThroughTheDetachWithinTheBudget

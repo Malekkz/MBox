@@ -248,6 +248,29 @@ else()
     "SCADA_CONF_VERSION=\"${PROJECT_VERSION}\"")
   target_compile_options(scada-conf-test-checker PRIVATE -fno-sanitize=all)
   target_link_options(scada-conf-test-checker PRIVATE -fno-sanitize=all)
+  # The stage-7 tests tell a refusal from a sanitizer's abort only because
+  # the checker has no sanitizer runtime (both end with status 1): a test
+  # that fails if it ever links one (#523, D-343). Undefined symbols count
+  # too, since a shared runtime is only referenced.
+  add_test(NAME scada-conf-test-checker-no-sanitizer-test
+    COMMAND "${CMAKE_COMMAND}" "-DSCADA_NM=${CMAKE_NM}"
+      "-DSCADA_FILE=$<TARGET_FILE:scada-conf-test-checker>"
+      "-DSCADA_FORBIDDEN=${SCADA_SANITIZER_RUNTIME_SYMBOLS}"
+      -DSCADA_UNDEFINED_TOO=ON "-DSCADA_READELF=${CMAKE_READELF}"
+      -P "${PROJECT_SOURCE_DIR}/cmake/ForbidSymbols.cmake")
+  # The same check on scada-conf, built with the sanitizer, must find the
+  # runtime: otherwise the check above proves nothing.
+  add_test(NAME scada-conf-no-sanitizer-check-bites-test
+    COMMAND "${CMAKE_COMMAND}" "-DSCADA_NM=${CMAKE_NM}"
+      "-DSCADA_FILE=$<TARGET_FILE:scada-conf>"
+      "-DSCADA_FORBIDDEN=${SCADA_SANITIZER_RUNTIME_SYMBOLS}"
+      -DSCADA_UNDEFINED_TOO=ON "-DSCADA_READELF=${CMAKE_READELF}"
+      -P "${PROJECT_SOURCE_DIR}/cmake/ForbidSymbols.cmake")
+  set_tests_properties(scada-conf-test-checker-no-sanitizer-test
+    scada-conf-no-sanitizer-check-bites-test
+    PROPERTIES LABELS unit TIMEOUT 60)
+  set_tests_properties(scada-conf-no-sanitizer-check-bites-test PROPERTIES
+    PASS_REGULAR_EXPRESSION "-- forbidden: __(asan|tsan)_\n")
 endif()
 scada_target_defaults(scada-conf-test-checker)
 
@@ -276,6 +299,29 @@ add_dependencies(scada-conf-check-run-root-test scada-conf-test-checker)
 # parallel with them (RLIMIT_NPROC 1, D-202).
 set_tests_properties(scada-conf-check-run-test scada-conf-check-run-root-test
   PROPERTIES RESOURCE_LOCK scada-check-user)
+
+# The real `scada-conf --validate-child` under the sanitizers, started by
+# the test itself and not through libscada-confchild, so without 13.1's
+# limits, which the sanitizer runtimes cannot run under (#523, D-343). It
+# covers main(), the stream on a real pipe and the sanitizer's checks at
+# exit. The other builds compile it but do not register it, so that the
+# check lints it.
+if(SCADA_SANITIZER STREQUAL "")
+  add_executable(scada-conf-validation-child-sanitizer-test
+    validation_child_sanitizer_test.cpp)
+  target_link_libraries(scada-conf-validation-child-sanitizer-test PRIVATE
+    scada::conf scada::test-support GTest::gtest_main)
+  scada_target_defaults(scada-conf-validation-child-sanitizer-test)
+else()
+  scada_add_test(scada-conf-validation-child-sanitizer-test KIND integration
+    SOURCES validation_child_sanitizer_test.cpp
+    DEPENDS scada::conf scada::test-support
+    ENVIRONMENT "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>")
+  add_dependencies(scada-conf-validation-child-sanitizer-test scada-conf)
+endif()
+# tag_set_cases.h reaches the stage 6 builder.
+target_include_directories(scada-conf-validation-child-sanitizer-test
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 
 # The validation child as a real child, `scada-conf --validate-child` (13.1;
 # D-205). Not in a sanitizer build, where its code runs in-process instead
