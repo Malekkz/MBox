@@ -2,7 +2,8 @@
 
 The `check` build target (coding standard, section 13): it runs the formatter,
 the linter, the banned-function check and the `SCADA_RT` check over all C++
-sources and fails on any finding. Given a base revision, clang-tidy lints
+sources, and the decisions check over `docs/decisions/`, and fails on any
+finding. Given a base revision, clang-tidy lints
 only the translation units a change could have affected; see "Linting only
 what changed".
 
@@ -16,6 +17,7 @@ what changed".
 | `banned` | text scan | Coding standard, section 9: who includes `scada/common/shared_memory.h` | `scada-shared-memory` |
 | `banned` | text scan | The kernel's interface headers: an include of `<linux/…>` only for a header `third-party/system-interfaces.json` lists | `scada-system-interface` |
 | `rt` | clang-query | Deny-list for `SCADA_RT` functions | `scada-rt` |
+| `decisions` | Python only | The decisions log, one file per decision (D-352): see "The decisions check" | the file and the rule |
 
 - It checks every `.h`, `.hpp`, `.cpp`, `.cc` and `.cxx` file under `libs/`,
   `services/`, `tools/` and `tests/`, except the fixtures of its own tests
@@ -47,7 +49,8 @@ what changed".
   `SCADA_RT` is not reported, but that class is, so the chain is caught.
 - `rt` finds direct calls only. It does not follow calls into other
   functions, and it does not yet know blocking calls, system calls or C++
-  stream output (`docs/decisions.md`, D-9).
+  stream output (D-9 in `docs/decisions/`; one file per decision, format
+  in `docs/decisions.md`).
 - It does not change any file. To apply the layout, run
   `clang-format -i <file>`.
 
@@ -193,6 +196,32 @@ for 7 days as the artifacts `query-share-<K>`.
 Without these options, the `check` target is one run of all checks, and
 clang-tidy lints all of its units.
 
+## The decisions check
+
+`decisions_check.py`, `--only decisions` (D-352). It reads
+`docs/decisions/`, `docs/decisions.md` and the repository's files, and
+reports:
+
+1. a file not named `D-<number>.md` (no leading zero), or without exactly one
+   heading `## D-<number>: ` of that number outside fenced code;
+2. a missing field: `Date:` (ISO), `Phase / issue:`, `Status:` beginning with
+   `accepted`, `proposed`, `approved`, `decided`, `deferred`, `ruled` or
+   `superseded`, `Context:`, `Decision:`, `Consequences:`;
+3. an entry left in `docs/decisions.md`;
+4. a `D-<number>` cited anywhere (but `third-party/` and this check's
+   fixtures) that has no file and is not in the table "Reserved numbers" of
+   `docs/decisions.md`, and a reserved number that has a file;
+5. a supersession or amendment stated on one side only;
+6. with `--decisions-base` (CMake `SCADA_CHECK_DECISIONS_BASE`), a file of that
+   revision deleted or renamed. The pipeline gives the base of a pull request,
+   or the commit before a push.
+
+`decisions_known.json` lists what the log held when it was split and breaks
+rule 2, 4 or 5; an entry is not edited to pass. An exception that no longer
+applies is reported, so the list only shrinks. A new entry is written in its
+own file; a branch that still adds it to `docs/decisions.md` moves it with
+`python3 tools/decisions/split_decisions.py split`.
+
 ## Suppressing a finding
 
 Only on the line of the finding, naming the check and giving a reason (coding
@@ -234,7 +263,8 @@ Exit status: 0 no findings, 1 findings, 2 the checks could not run.
 
 - Layout: `.clang-format`. Lint checks and naming: `.clang-tidy`. A disabled
   clang-tidy check needs a one-line reason there and an entry in
-  `docs/decisions.md`.
+  `docs/decisions/` (one file per decision; format in
+  `docs/decisions.md`).
 - Banned list and `SCADA_RT` deny-list: `BANNED_RULES` and `RT_RULES` in
   `scada_check.py`. Add a line to a fixture in `tests/fixtures/` for every new
   rule.
@@ -247,6 +277,16 @@ ctest --preset dev -R scada-check-test
 
 The test runs the script on the files in `tests/fixtures/`, which break the
 rules on purpose. It takes about 15 s, most of it in clang-tidy.
+
+```
+ctest --preset dev -R scada-check-decisions-test
+```
+
+The self-test of the decisions check and of the split
+(`tests/decisions_test.py`): a made-up log in a temporary directory for each
+rule, failing on the fault and passing without it, each kind of known
+exception refused once it no longer applies, and the split's idempotence and
+byte-exact `verify`. Under a second.
 
 ```
 ctest --preset dev -R scada-check-selection-test

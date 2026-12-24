@@ -17,7 +17,7 @@ liveness (`scada-tagd`), and the simulator writer (`scada-sim`).
 | --- | --- |
 | `docs/reference-architecture.md` | The design baseline. Start here. |
 | `docs/contracts/` | Interface contracts between the parts. |
-| `docs/decisions.md` | Log of decisions taken during the build. |
+| `docs/decisions/` | Log of decisions taken during the build, one file per decision; format in `docs/decisions.md`. |
 | `docs/coding-standard.md` | C++ coding standard, focused on memory safety. |
 | `docs/install.md` | Installing the staged tree on a test machine by hand. |
 | `libs/` | Libraries, one directory each (`lib<name>`). All logic lives here. |

@@ -548,15 +548,25 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          # The decisions check compares docs/decisions/ with the base.
+          fetch-depth: 0
       - uses: ./.github/actions/setup-build-machine
+      # The formatter and the decisions check (D-352). A decision file of
+      # the base of a pull request, or of the commit before a push, may not
+      # be deleted or renamed; a new branch's push has no such commit.
       - name: Configure (dev)
-        run: cmake --preset dev -DSCADA_CHECK_ONLY=format
-      # The self-tests of the selection and of the splits.
-      - name: Self-test of the lint selection and of the split
+        env:
+          DECISIONS_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || '' }}
         run: >-
-          ctest --preset dev -R '^scada-check-(selection|shares)-test$'
+          cmake --preset dev "-DSCADA_CHECK_ONLY=format;decisions"
+          -DSCADA_CHECK_DECISIONS_BASE="${DECISIONS_BASE}"
+      # The self-tests of the selection, of the splits and of the decisions
+      # check.
+      - name: Self-test of the lint selection, the split and the decisions check
+        run: >-
+          ctest --preset dev -R '^scada-check-(selection|shares|decisions)-test$'
           --output-on-failure --no-tests=error
-      - name: Formatter
+      - name: Formatter and decisions check
         run: cmake --build --preset dev --target check
 
   # The banned-function and SCADA_RT checks, one clang-query parse per unit
