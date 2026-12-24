@@ -34,10 +34,10 @@ struct ChannelBinding final : driver::ProtocolData {
     std::string chip;    // `gpio`: the chip's label
     std::string device;  // `iio`: the device's name
     Scan scan = Scan::AUTO;
-    // The scan period of the configuration this channel was compiled from
+    // The scan period of the configuration the channel is opened with
     // (`process_settings.scan_period`, D-317), for the record of a debounce
     // in the decode (D-350). A live re-time keeps the running compiled
-    // channel, so this stays the period it was compiled with.
+    // channel, so this is not the period the scan runs at after one.
     std::int64_t scan_period_ns = driver::DEFAULT_SCAN_PERIOD_NS;
 };
 

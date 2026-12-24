@@ -86,8 +86,10 @@ What it does (slices 107-b1, 107-b2 and 107-g):
     attribute. If it is granted, those lines are debounced in the decode
     and the open is OK, with one NOTICE, "gpio debounce in the decode"
     (MESSAGE_ID `io-gpio-debounce-in-decode`), with CHANNEL, POINTS, REASON
-    (the errno), PERIOD and SCAN_PERIOD, and NOTE when a duration is shorter
-    than the scan period; once per change, not at every reopen. If it is
+    (the errno), PERIOD and SCAN_PERIOD (the scan period of the
+    configuration the channel was opened with, so not a later live
+    re-time's), and NOTE when a duration is shorter than it; once per
+    change, not at every reopen. If it is
     refused, the open fails with that refusal's own reason. All the
     debounced lines of a refused request go to the decode.
   - **The decode's debounce** (`scada/io/debounce.h`): a duration on
