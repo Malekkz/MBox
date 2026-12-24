@@ -691,7 +691,7 @@ inline std::vector<Request> requests_in(std::string_view out) {
 // The number of lines of kind `kind` the simulator wrote for listener
 // `listener`: `accepted NAME CLIENT` or `closed TIME NAME CLIENT WHY`.
 inline std::size_t connection_lines(std::string_view out, std::string_view kind,
-                             std::string_view listener) {
+                                    std::string_view listener) {
     std::size_t count = 0;
     std::istringstream lines{std::string(out)};
     std::string line;
