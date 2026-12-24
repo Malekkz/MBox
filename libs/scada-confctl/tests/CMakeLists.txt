@@ -90,6 +90,29 @@ if(SCADA_SANITIZER STREQUAL "")
     PROPERTIES RESOURCE_LOCK scada-check-user)
 endif()
 
+# Phase 2 acceptance, invalid configuration rejected with file and line, on
+# the tree of the 300-device test (#108, slice 108-d; D-337): validate and
+# commit with real children and the real Modbus driver's check in stage 7.
+# Not in a sanitizer build: the real child's limits of 13.1 stop both
+# runtimes (RLIMIT_NPROC 1 makes LeakSanitizer abort at exit, RLIMIT_FSIZE
+# kills ThreadSanitizer with SIGXFSZ; D-337, #523). It shares the check
+# user's lock.
+if(SCADA_SANITIZER STREQUAL "")
+  scada_add_test(scada-confctl-modbus-300-test
+    KIND integration
+    SOURCES modbus_300_validate_test.cpp
+    DEPENDS scada::confctl scada::test-support
+    ENVIRONMENT
+      "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"
+      "SCADA_DRV_MODBUS_EXECUTABLE=$<TARGET_FILE:scada-drv-modbus>")
+  target_include_directories(scada-confctl-modbus-300-test PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/scada-conf/tests"
+    "${PROJECT_SOURCE_DIR}/libs/scada-conf/src")
+  add_dependencies(scada-confctl-modbus-300-test scada-conf scada-drv-modbus)
+  set_tests_properties(scada-confctl-modbus-300-test
+    PROPERTIES RESOURCE_LOCK scada-check-user)
+endif()
+
 # As root (sudo ctest --preset root): the built scadactl run as nobody, and
 # the group of the staged tree. Not in a sanitizer build, whose scadactl
 # could not run as nobody under the sanitizer's own files.
