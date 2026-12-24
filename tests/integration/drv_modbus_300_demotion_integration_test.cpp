@@ -89,19 +89,45 @@ std::int64_t now_ns() {
     return ::testing::AssertionSuccess();
 }
 
-// STALE seen at `stale_ns`, no earlier than `max_age` after the last good
-// write at `good_ns`, and no later than `stale_latest`.
+// STALE seen at `stale_ns`. The driver counts `max_age` from its last good
+// read, which lies between the simulator's stamp of that read's request,
+// `read_ns`, and the tag's last good write, `write_ns`: so STALE comes no
+// earlier than `max_age` after `read_ns`, and no later than `stale_latest`
+// after `write_ns`. Printed from `read_ns`.
 ::testing::AssertionResult stale_at(const std::string& what,
-                                    std::int64_t stale_ns, std::int64_t good_ns,
-                                    Duration max_age, const FailureKeys& keys) {
-    if (stale_ns < 0 || good_ns < 0) {
+                                    std::int64_t stale_ns, std::int64_t read_ns,
+                                    std::int64_t write_ns, Duration max_age,
+                                    const FailureKeys& keys) {
+    if (stale_ns < 0 || read_ns < 0 || write_ns < read_ns) {
         return ::testing::AssertionFailure()
-               << what << ": never seen (STALE " << stale_ns << ", last good "
-               << good_ns << ")";
+               << what << ": never seen (STALE " << stale_ns
+               << ", last good request " << read_ns << ", write " << write_ns
+               << ")";
     }
-    return within(what + " after the last good read", ns(max_age),
-                  stale_ns - good_ns,
-                  ns(stale_latest(keys, max_age, OBSERVATION)));
+    return within(
+        what + " after the last good request", ns(max_age), stale_ns - read_ns,
+        ns(stale_latest(keys, max_age, OBSERVATION)) + (write_ns - read_ns));
+}
+
+// The inverter reads its `normal` group from register 1 and its `slow`
+// group from register 100 on (the tree's inverter template).
+constexpr int INVERTER_SLOW_FIRST = 100;
+
+// The simulator's stamp of the last `normal` request of `unit` of
+// `gateway` in `out` before `before_ns`; -1 if none.
+std::int64_t last_normal_request(std::string_view out,
+                                 const std::string& gateway, std::size_t unit,
+                                 std::int64_t before_ns) {
+    std::int64_t last = -1;
+    for (const Request& request : requests_in(out)) {
+        if (request.listener == gateway &&
+            request.unit == static_cast<int>(unit) &&
+            request.address < INVERTER_SLOW_FIRST &&
+            request.time_ns < before_ns) {
+            last = request.time_ns;
+        }
+    }
+    return last;
 }
 
 // A moment the test caused through the control socket: the clock just
@@ -385,16 +411,21 @@ private:
 
     // Each point STALE at its own `max_age` after its last good read: the
     // default's, 3 periods (CS 4.7), on every point but the silent unit's
-    // one with the tree's; that one STALE before COMM_FAIL (ruling Q2).
-    static void check_stale(const Dying& unit) {
+    // one with the tree's; that one STALE before COMM_FAIL (ruling Q2). The
+    // last good read's request is the last `normal` one the simulator saw
+    // before the death's first moment: every one before it was answered.
+    void check_stale(const Dying& unit) const {
         const Duration default_max_age =
             DEFAULT_MAX_AGE_PERIODS * unit.keys.period;
         const bool silent = unit.keys.mode == FailureMode::SILENT;
+        const std::int64_t read = last_normal_request(
+            all_, unit.gateway, MODBUS_300_DYING_UNIT, unit.died.before);
         EXPECT_TRUE(stale_at(unit.device + " q_ac STALE", unit.other_stale,
-                             unit.other_point_good, default_max_age,
+                             read, unit.other_point_good, default_max_age,
                              unit.keys));
         EXPECT_TRUE(stale_at(
-            unit.device + " p_ac STALE", unit.stale, unit.stale_point_good,
+            unit.device + " p_ac STALE", unit.stale, read,
+            unit.stale_point_good,
             silent ? stale_max_age(unit.keys) : default_max_age, unit.keys));
         if (silent) {
             EXPECT_LT(unit.stale, unit.comm_fail);
