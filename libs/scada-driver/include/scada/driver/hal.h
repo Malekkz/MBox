@@ -60,11 +60,20 @@ struct HalPlacement {
     bool helper = false;
     // The longest one of those calls may take on the channel, derived by
     // the backend from what the open found: for a bus, the messages per
-    // call times the bus's own timeout per message times its tries, and
-    // for SPI the transfer's length at its speed. Greater than 0. The
-    // stall bound and the join bound of 13.1 are this plus 1 s.
+    // call times the bus's own timeout per message times its tries; for
+    // SPI, the kernel's own wait for each transfer (about twice the
+    // transfer's time at its speed, plus 200 ms), summed over the call's
+    // transfers, so that the stall rule never fires before the kernel
+    // gives up. Greater than 0 and at most MAX_CALL_BOUND_NS. The stall
+    // bound and the join bound of 13.1 are this plus 1 s.
     std::int64_t call_bound_ns = 0;
 };
+
+// The cap on a call bound (0.37): 5 s. A channel whose derived bound is
+// above it fails its open: the framework closes the state and treats the
+// open as FAILED, with a reason naming the bound and the cap. So the stop
+// budget is fixed (13.4).
+inline constexpr std::int64_t MAX_CALL_BOUND_NS = 5'000'000'000;
 
 // A channel's open lines: the backend's state, a class derived from this.
 // Created by open_channel on the main thread and owned by the framework,

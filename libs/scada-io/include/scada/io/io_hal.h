@@ -55,12 +55,13 @@ inline constexpr std::uint16_t CF_CHIP_NUMBER = 666;
 
 // The call bounds of `IoHal::placement` (DI 13.5; D-359). A memory-mapped
 // GPIO controller's ioctl takes microseconds; 10 ms leaves room for a
-// preempted call. A simulator call waits at most the longest delay its tool
-// can set (`sim::MAX_DELAY_MS`), plus that same 10 ms.
+// preempted call. A simulator call waits at most the delay its tool set,
+// `sim::MAX_DELAY_MS`, plus that same 10 ms. Both are under the cap.
 inline constexpr std::int64_t GPIO_PLATFORM_CALL_BOUND_NS = 10'000'000;
 inline constexpr std::int64_t SIM_CALL_BOUND_NS =
     static_cast<std::int64_t>(sim::MAX_DELAY_MS) * 1'000'000 +
     GPIO_PLATFORM_CALL_BOUND_NS;
+static_assert(SIM_CALL_BOUND_NS <= driver::MAX_CALL_BOUND_NS);
 
 class IoHal final : public driver::Hal {
 public:
