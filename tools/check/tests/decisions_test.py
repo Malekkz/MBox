@@ -140,6 +140,12 @@ class DecisionsCheck(unittest.TestCase):
         self.repo.add(3, text=text)
         self.assertEqual(self.repo.check(), [])
 
+    def test_a_field_with_a_qualifier_counts(self):
+        text = (entry(3).replace("Decision:", "Decision (by the owner):")
+                .replace("Consequences:", "Consequences, part 1 (this PR):"))
+        self.repo.add(3, text=text)
+        self.assertEqual(self.repo.check(), [])
+
     def test_a_status_of_another_word_is_refused_unless_known(self):
         self.repo.add(3, text=entry(3, status="For review by a person"))
         self.assertIn("Status begins with none", self.repo.check()[0])

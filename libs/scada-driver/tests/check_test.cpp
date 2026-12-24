@@ -38,6 +38,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -311,6 +312,35 @@ std::string paced_gateway(int units) {
     return text;
 }
 
+// The same gateway with no `poll_groups`: the default groups (CS 4.6).
+std::string unlisted_gateway(int units) {
+    std::string text = paced_gateway(units);
+    const std::string listed =
+        ", poll_groups: { fast: { period: 1s, priority: 1 } }";
+    text.erase(text.find(listed), listed.size());
+    return text;
+}
+
+// A place in a text, counted from 1 as a diagnostic counts it.
+struct Place {
+    std::uint32_t line = 0;
+    std::uint32_t column = 0;
+};
+
+// The place of the first `word` that follows the first `after` in `text`.
+Place place_of(std::string_view text, std::string_view after,
+               std::string_view word) {
+    const std::size_t found = text.find(word, text.find(after));
+    const std::size_t line_start = text.rfind('\n', found);
+    const auto lines = std::count(
+        text.begin(), text.begin() + static_cast<std::ptrdiff_t>(found), '\n');
+    return Place{
+        .line = static_cast<std::uint32_t>(lines + 1),
+        .column = static_cast<std::uint32_t>(
+            line_start == std::string_view::npos ? found + 1
+                                                 : found - line_start)};
+}
+
 // CW-606 is a warning of the check (CS 0.29, 13.1): exit 0, its line read
 // back by scada-conf's parser at the group's place. 10 units fill the
 // period exactly and give nothing; 20 need about 2 s.
@@ -333,6 +363,32 @@ TEST_F(CheckMode, AGroupItsPacingCannotServeIsCw606AndExitZero) {
               "channel c1: poll group fast needs about 2s per cycle at the "
               "configured pacing, its period is 1s");
     EXPECT_EQ(warning.location.file, "drivers/modbus/c1.yaml");
+    // At the group's entry in the channel's `poll_groups` (D-341, #546).
+    const Place group = place_of(paced_gateway(20), "poll_groups: { ", "fast");
+    EXPECT_EQ(warning.location.line, group.line) << ran.out;
+    EXPECT_EQ(warning.location.column, group.column) << ran.out;
+}
+
+// A channel with the default groups gets CW-606 at the channel itself
+// (D-341, #546): 20 units at 100 ms need about 2 s, more than the default
+// group `fast` (200 ms).
+TEST_F(CheckMode, TheDefaultGroupsAreWarnedAtTheChannel) {
+    const std::string yaml = unlisted_gateway(20);
+    const std::string text = expanded_text(yaml);
+    const Ran ran = run_text(text);
+    ASSERT_EQ(ran.status, CHECK_ACCEPTED) << ran.err;
+    const conf::CheckParse parsed =
+        conf::parse_check_output(ran.out, ran.status, files_of(text));
+    ASSERT_TRUE(parsed.ok) << parsed.reason << "\n" << ran.out;
+    ASSERT_EQ(parsed.output.diagnostics.size(), 1U) << ran.out;
+    const conf::Diagnostic& warning = parsed.output.diagnostics.front();
+    EXPECT_EQ(conf::code_text(warning), "CW-606");
+    EXPECT_EQ(warning.message,
+              "channel c1: poll group fast needs about 2s per cycle at the "
+              "configured pacing, its period is 200ms");
+    const Place channel = place_of(yaml, "  - ", "protocol");
+    EXPECT_EQ(warning.location.line, channel.line) << ran.out;
+    EXPECT_EQ(warning.location.column, channel.column) << ran.out;
 }
 
 // An output only the framework's check of shapes refuses: CF-641 at its

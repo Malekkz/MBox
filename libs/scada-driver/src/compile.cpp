@@ -601,7 +601,9 @@ void refuse_stop_budgets(Reader& reader, NodeId root, const Binding& binding,
 // The place of each poll group of each channel, in the order of the
 // compiled ones: its entry in the channel's `poll_groups`, or the channel
 // itself for the default groups (CS 4.6). Taken before the file is freed,
-// for the warnings given once the devices are planned (D-341).
+// for the warnings given once the devices are planned (D-341). The groups
+// are read where `compile_poll_groups` reads them, under the item's
+// `channel` (#546: read on the item itself, they were never found).
 std::vector<std::vector<conf::Diagnostic>> poll_group_places(
     const Reader& reader, NodeId root, const CompiledConfig& built) {
     std::vector<std::vector<conf::Diagnostic>> places;
@@ -611,8 +613,9 @@ std::vector<std::vector<conf::Diagnostic>> poll_group_places(
         }
         const CompiledChannel& channel = built.channels[places.size()];
         std::vector<conf::Diagnostic>& groups = places.emplace_back();
+        const std::optional<NodeId> keys = reader.child(item, "channel");
         if (const std::optional<NodeId> listed =
-                reader.child(item, "poll_groups")) {
+                keys ? reader.child(*keys, "poll_groups") : std::nullopt) {
             for (const conf::Entry& entry :
                  reader.document().entries(*listed)) {
                 groups.push_back(

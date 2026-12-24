@@ -9,8 +9,8 @@
 scada_add_library(scada-test-support
   SOURCES src/busy_rate.cpp src/child_process.cpp src/cpu_affinity.cpp
           src/exec.cpp src/line_client.cpp src/modbus_300_tree.cpp
-          src/net_namespace.cpp src/scheduling.cpp src/skip.cpp
-          src/syscall_trace.cpp src/temp_directory.cpp
+          src/net_namespace.cpp src/remove_tree.cpp src/scheduling.cpp
+          src/skip.cpp src/syscall_trace.cpp src/temp_directory.cpp
   DEPENDS scada::common scada::tag GTest::gtest)
 
 # The criterion for SCADA_E_BUSY that conformance tests 26 and 27 share
@@ -40,8 +40,12 @@ endif()
 # The cleaner of TempDirectory. The library starts it by the command below:
 # the emulator of a cross build, if any, then the program, elements
 # separated by `|`.
-add_executable(scada-test-cleaner src/cleaner_main.cpp)
+add_executable(scada-test-cleaner src/cleaner_main.cpp src/remove_tree.cpp)
 scada_target_defaults(scada-test-cleaner)
+# Only the header's TempDirectory::Removal: the cleaner links nothing of
+# the library.
+target_include_directories(scada-test-cleaner PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(cleaner_command ${CMAKE_CROSSCOMPILING_EMULATOR}
   "$<TARGET_FILE:scada-test-cleaner>")
 list(JOIN cleaner_command "|" cleaner_command)

@@ -206,7 +206,8 @@ reports:
    heading `## D-<number>: ` of that number outside fenced code;
 2. a missing field: `Date:` (ISO), `Phase / issue:`, `Status:` beginning with
    `accepted`, `proposed`, `approved`, `decided`, `deferred`, `ruled` or
-   `superseded`, `Context:`, `Decision:`, `Consequences:`;
+   `superseded`, `Context:`, `Decision:`, `Consequences:` (also bold, as a list
+   item, or with a qualifier before the colon, "Decision (by the owner):");
 3. an entry left in `docs/decisions.md`, or a line there that looks like a
    decision heading but is malformed (`## D-<number> - title`);
 4. a `D-<number>` cited anywhere (but `third-party/` and this check's
