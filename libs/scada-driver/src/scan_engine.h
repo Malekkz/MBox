@@ -154,6 +154,9 @@ struct ScanCounts {
     std::uint64_t write_failures = 0;  // write_outputs calls FAILED
     std::uint64_t safe_writes = 0;     // writes in a set_safe_state call
     std::uint64_t safe_failures = 0;   // set_safe_state calls FAILED
+    // read_inputs calls that answered GONE on a channel without outputs:
+    // the channel ended and was handed back to be opened again (D-346).
+    std::uint64_t gone = 0;
 };
 
 // One device's demotions (D-344), for the main thread's records: DEMOTED
@@ -199,14 +202,15 @@ public:
     // fail-safe row is evaluated and its write sent if due
     // (set_safe_state); the orders written (write_outputs, D-265), a line
     // with a fail-safe write in this cycle left out; then read_inputs, each
-    // sample processed and written, a read other than OK (FAILED, or an ABSENT
-    // that 13.5 allows from open_channel only) written COMM_FAIL to every
-    // input point of the channel, an input an OK read left out written
-    // COMM_FAIL, then the staleness check. After every channel, if any
-    // outcome was posted, one wake of the command thread (13.3, 0.16).
-    // A READ_NOW taken in the cycle is answered after the channel's read
-    // (8.14; D-335). Allocates nothing; the only system calls are the
-    // HAL's, the clock's and that one wake.
+    // sample processed and written, a read other than OK (FAILED, an ABSENT
+    // that 13.5 allows from open_channel only, or GONE on a channel with
+    // outputs) written COMM_FAIL to every input point of the channel, an
+    // input an OK read left out written COMM_FAIL, then the staleness
+    // check. A GONE read of a channel without outputs ends it (end_gone).
+    // After every channel, if any outcome was posted, one wake of the
+    // command thread (13.3, 0.16). A READ_NOW taken in the cycle is answered
+    // after the channel's read (8.14; D-335). Allocates nothing; the only
+    // system calls are the HAL's, the clock's and that one wake.
     SCADA_RT void scan() noexcept;
 
     // The counts of channel `index`; zeros for an index out of range. Any
@@ -329,6 +333,7 @@ private:
         std::atomic<std::uint64_t> write_failures{0};
         std::atomic<std::uint64_t> safe_writes{0};
         std::atomic<std::uint64_t> safe_failures{0};
+        std::atomic<std::uint64_t> gone{0};
         std::atomic<bool> disagrees{false};
     };
 
@@ -392,10 +397,23 @@ private:
         // (D-344).
         bool demoted = false;
         std::uint32_t ok_streak = 0;
+        // A served device of the channel has an output: GONE is then a
+        // FAILED call, and the channel is not ended (D-346; the outputs'
+        // rules are D-351's).
+        bool has_outputs = false;
+        // The channel was ended as GONE and its state handed back: the
+        // state taken over next is a reopen, whose points start again
+        // (13.5).
+        bool gone = false;
     };
 
     // The channel's read; true when it posted an outcome (a READ_NOW's).
     SCADA_RT bool scan_channel(Channel& channel) noexcept;
+    // A read_inputs that answered GONE on a channel without outputs whose
+    // state came through its slot (13.5; D-346): its devices CONNECTING,
+    // a new epoch each, its points 5.2's ABSENT, no HAL call from now on,
+    // and the state handed back to the main thread, last.
+    SCADA_RT void end_gone(Channel& channel) noexcept;
     // scan_engine_fail_safe.cpp. The requests of the stop and the
     // generation limit; the cycle's fail-safe part; the target's tag and
     // `<output>.failsafe` after it.

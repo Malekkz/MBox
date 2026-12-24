@@ -105,8 +105,11 @@ What it does (slices 107-b1, 107-b2 and 107-g):
     pending change keeps its time. The clock is read once a cycle, only on
     a channel with such a line; nothing is allocated.
   - The read of the cycle is one `get values` call per request, and
-    allocates nothing. A failed call gives no sample; a chip removed after
-    the open stays FAILED until `scada-io` restarts (#525).
+    allocates nothing. A failed call gives no sample. A chip removed after
+    the open makes the read answer GONE (ENODEV, DI 13.5): a channel with
+    inputs only is closed and opened again by its chip's label when the
+    chip is back, without a restart; a channel with an output stays FAILED
+    until #525's second part (D-346, D-351).
 - An `iio` channel is compiled and checked, and marked as not run until its
   backend is built (slice 107-h). Opening one is FAILED.
 

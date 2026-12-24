@@ -62,6 +62,11 @@ struct ScanTestOptions {
     // `--gate-takes PATH`: the command thread takes no request while PATH
     // exists (D-335).
     std::string gate_takes;
+    // `--gone-after-reads K`: once K reads answered OK, the reads answer
+    // GONE, as a chip unplugged, until the channel is closed (0: never);
+    // `--absent-reopens K`: then the next K opens answer ABSENT (#525).
+    std::uint32_t gone_after_reads = 0;
+    std::uint32_t absent_reopens = 0;
     bool help = false;
 };
 

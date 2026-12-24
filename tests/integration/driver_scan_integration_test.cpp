@@ -545,6 +545,56 @@ TEST_F(ScanProcess, AnAbsentChannelIsBadAbsentUntilItIsFoundAgain) {
     EXPECT_EQ(counts.closes, 1U);
 }
 
+// b2. A channel whose chip goes away after the open (#525, DI 13.5,
+// D-346): its reads answer GONE, the scan ends it and hands it back, the
+// main thread closes it and opens it again as ABSENT at its largest
+// back-off. Meanwhile its points read 5.2's ABSENT (BAD, no COMM_FAIL),
+// its device CONNECTING and the channel's state 0. The chip is still away
+// at the first reopen, then back: the channel reads again with no restart,
+// and each change is logged once.
+TEST_F(ScanProcess, AGoneChannelIsAbsentThenComesBackWithoutARestart) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--gone-after-reads", "20",
+                              "--absent-reopens", "1"}));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="gone" WAS="open")"));
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) == 0;
+    }));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 1));  // CONNECTING
+    EXPECT_TRUE(reads("sys.drv.c1.state", 0));
+    EXPECT_TRUE(reads("sys.dev.d1.points_absent", 2));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open" WAS="gone")"));
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
+    EXPECT_TRUE(reads("sys.drv.c1.connects", 2));
+    EXPECT_TRUE(reads("sys.dev.d1.points_absent", 0));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, 2U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+    EXPECT_EQ(counts.attempts, 3U);  // the first, the ABSENT one, the reopen
+    EXPECT_EQ(count_of(driver().err(), R"(STATE="absent")"), 0U)
+        << driver().err();
+}
+
+// b3. A live re-time while the channel is gone (DI 12, D-323): the reload
+// is applied, and the channel opened again scans at the new period.
+TEST_F(ScanProcess, AChannelGoneDuringARetimeComesBackAtTheNewPeriod) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--gone-after-reads", "5",
+                              "--absent-reopens", "1"},
+                             "50ms"));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="gone" WAS="open")"));
+    add_active(2, ID_B, INPUTS, "20ms");
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open" WAS="gone")"));
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(scans_at(20 * NS_PER_MS));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, 2U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
 // c. A scan that stops cycling (a read that never returns, without a
 // system call) is a stall of the scan thread: logged with THREAD `scan
 // thread`, and the process exits EXIT_STALL at once, destroying nothing

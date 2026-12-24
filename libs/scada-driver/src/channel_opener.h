@@ -10,6 +10,15 @@
 // opened state is handed over with one release store that the scan thread
 // reads with acquire; the main thread takes no lock the cycle takes. Each
 // change between not tried, failed, absent and open is logged once.
+//
+// A channel whose device went away after the open (a read_inputs answered
+// GONE; #525, D-346) is handed back the same way in the other direction:
+// the scan thread stops using the state, clears it in the slot and stores
+// GONE with release; the main thread reads GONE with acquire, closes the
+// channel and destroys the state, then opens it again as ABSENT, at the
+// maximum back-off. Its end and its return are logged per channel, the
+// first at once and then at most one summary of each per 10 s (D-344's
+// limit), so that a device that comes and goes writes few records.
 
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
@@ -17,9 +26,12 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/transport.h"
 
+#include "log_limit.h"
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -31,6 +43,9 @@ enum class OpenStatus : std::uint8_t {
     FAILED = 1,  // open_channel answered FAILED: its tags are BAD COMM_FAIL
     ABSENT = 2,  // open_channel answered ABSENT: its tags are 5.2's ABSENT
     OPEN = 3,    // the state was handed over
+    // The scan thread handed the state back: the device went away (13.5,
+    // GONE). Its points read 5.2's ABSENT, as for an ABSENT open.
+    GONE = 4,
 };
 
 // One channel's hand-over between the main thread and the scan thread.
@@ -40,9 +55,10 @@ public:
     void failed(OpenStatus status) noexcept {
         status_.store(status, std::memory_order_release);
     }
-    // Main thread, once: the open succeeded; the scan thread owns `state`
-    // from its next cycle. One release store of each word, the state
-    // first, so that a scan thread that reads OPEN reads the state too.
+    // Main thread: the open succeeded; the scan thread owns `state` from
+    // its next cycle. One release store of each word, the state first, so
+    // that a scan thread that reads OPEN reads the state too. Once, or
+    // again after `reclaim`.
     void hand_over(HalChannelState* state) noexcept {
         state_.store(state, std::memory_order_release);
         status_.store(OpenStatus::OPEN, std::memory_order_release);
@@ -64,6 +80,21 @@ public:
     }
     [[nodiscard]] bool adopted() const noexcept {
         return adopted_.load(std::memory_order_acquire);
+    }
+    // Scan thread, after its last use of the state it took over: the
+    // device is gone (13.5). The state word is cleared first, so that the
+    // scan thread's next look takes nothing over, then GONE is stored with
+    // release: a main thread that reads GONE with acquire may close the
+    // state, which this thread never touches again.
+    SCADA_RT void give_back() noexcept {
+        state_.store(nullptr, std::memory_order_release);
+        status_.store(OpenStatus::GONE, std::memory_order_release);
+    }
+    // Main thread, after it closed the state given back: the slot is ready
+    // for the next hand_over. The scan thread touches no word of the slot
+    // meanwhile: it holds no state, and only reads the status.
+    void reclaim() noexcept {
+        adopted_.store(false, std::memory_order_release);
     }
 
 private:
@@ -96,11 +127,14 @@ public:
     }
     [[nodiscard]] std::size_t size() const noexcept { return slots_.size(); }
 
-    // Main thread, outside the cycle: opens every channel that is not open
+    // Main thread, outside the cycle: first takes back every state the scan
+    // thread gave back (GONE: closed, destroyed, its end logged, its retry
+    // at the maximum back-off), then opens every channel that is not open
     // and whose retry is due at `now` (CLOCK_MONOTONIC), handing each state
-    // that opens to the scan thread. Returns the earliest retry still to
-    // come, NEVER_NS when every channel is open or the opener is stopped.
-    // Allocates (open_channel does); nothing after stop().
+    // that opens to the scan thread, and logs the limited records' summaries
+    // due. Returns the earliest retry still to come, NEVER_NS when every
+    // channel is open or the opener is stopped. Allocates (open_channel
+    // does); nothing after stop().
     std::int64_t poll(std::int64_t now) noexcept;
 
     // Main thread: no open from now on (the stop, before the close loop;
@@ -108,10 +142,12 @@ public:
     void stop() noexcept { stopped_ = true; }
 
     // Main thread, after stop() and after the scan thread is joined:
-    // close_channel for every channel whose state was handed over, then the
-    // state is destroyed (13.5: after its on_shutdown writes). Returns how
-    // many of them the scan thread never took over: 0 in an orderly stop,
-    // whose stop cycles take over every state handed over before stop().
+    // close_channel for every channel whose state was handed over and not
+    // closed yet (one given back and not taken back included, once), then
+    // the state is destroyed (13.5: after its on_shutdown writes). Returns
+    // how many of them the scan thread never took over: 0 in an orderly
+    // stop, whose stop cycles take over every state handed over before
+    // stop().
     std::size_t close_all() noexcept;
 
 private:
@@ -120,8 +156,34 @@ private:
         std::int64_t next_try_ns = 0;
         std::int64_t backoff_ns = 0;
         OpenStatus logged = OpenStatus::NOT_TRIED;
+        // Its device went away and it is not open again yet: an ABSENT
+        // retry is not a change to log (13.5), and the open that succeeds
+        // is its return.
+        bool gone = false;
     };
+    // The kinds of the limited records (D-346).
+    static constexpr std::size_t WENT = 0;
+    static constexpr std::size_t RETURNED = 1;
     void note(std::size_t index, OpenStatus status) noexcept;
+    // Opens channel `index`, due at `now`: true if its state was handed
+    // over, else its next try is set (13.5).
+    bool try_open(std::size_t index, std::int64_t now) noexcept;
+    // One event of record type `type` (WENT or RETURNED) for channel
+    // `channel` at `now`, logged if the limit admits it, else held for its
+    // summary (D-346).
+    void note_limited(std::size_t type, std::size_t channel, std::int64_t now,
+                      OpenStatus was) noexcept;
+    // A state the scan thread gave back: closed and destroyed, its retry
+    // set, its end logged (13.5; D-346).
+    void take_back(std::size_t index, std::int64_t now) noexcept;
+    // One limited record of `kind` for channel `index`, standing for
+    // `episodes` events; no `was` for a summary. False if it could not be
+    // queued.
+    bool log_limited(std::size_t kind, std::size_t index,
+                     std::uint64_t episodes,
+                     std::optional<OpenStatus> was) noexcept;
+    // The summaries due at `now`.
+    void log_due(std::int64_t now) noexcept;
 
     const Hal* hal_;
     std::span<const CompiledChannel> channels_;
@@ -129,6 +191,7 @@ private:
     std::vector<std::unique_ptr<ChannelSlot>> slots_;
     std::vector<Entry> entries_;
     std::shared_ptr<LogQueue> log_;
+    LogLimit limit_;
     bool stopped_ = false;
 };
 
