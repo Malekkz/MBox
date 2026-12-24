@@ -748,6 +748,14 @@ ctest --preset dev -R 'scada-conf|_fuzz-corpus'
   `tests/validation_child_process_test.cpp`
   (`scada-conf-validation-child-test`, no sanitizer) runs the real
   `scada-conf --validate-child`; as root it runs as nobody.
+  `tests/validation_child_sanitizer_test.cpp`
+  (`scada-conf-validation-child-sanitizer-test`, sanitizer builds only)
+  starts the same executable itself, without 13.1's limits, which the
+  sanitizer runtimes cannot run under. It checks the stream, the exit
+  status and that no sanitizer reported anything (D-343).
+  `scada-conf-test-checker-no-sanitizer-test` fails if the test checker of
+  a sanitizer build links a sanitizer runtime: its exit 1 must stay a
+  refusal, never a sanitizer's abort (D-343).
   `tests/validation_child_memory_perf_test.cpp` (perf) is the gate of the
   child's limits on the largest tree of 1.3. To measure by hand, set
   `SCADA_VALIDATION_DEVICES` and `SCADA_VALIDATION_DATA_MIB`.

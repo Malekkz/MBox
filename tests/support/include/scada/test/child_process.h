@@ -51,6 +51,10 @@ struct ChildOptions {
     // given or found on PATH, is taken from the test's working directory,
     // not from this one.
     std::string working_directory;
+    // A descriptor of the test, above 2, that the child gets as its
+    // descriptor 3 (the input of a validation or check child, 13.1); -1 for
+    // none. The test keeps its own copy.
+    int descriptor_3 = -1;
 };
 
 // A child process whose standard output and standard error are captured.

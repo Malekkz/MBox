@@ -154,6 +154,40 @@ TEST(CheckOutput, CodesInTheirRangesOnly) {
     }
 }
 
+// CW-606 and CW-608 are read by name and as warnings only (CS 0.29, 13.1;
+// D-341): their CF twins and their neighbours stay outside, so that no
+// other code of section 10 comes in with them.
+TEST(CheckOutput, CW606AndCW608AreReadAsWarnings) {
+    for (const std::string_view code : {"CW-606", "CW-608"}) {
+        const CheckParse read = parse(std::string(code) + "\t\t0\t0\tm\n", 0);
+        ASSERT_TRUE(read.ok) << code << ": " << read.reason;
+        ASSERT_EQ(read.output.diagnostics.size(), 1U);
+        EXPECT_EQ(read.output.diagnostics.front().severity, Severity::WARNING);
+    }
+}
+
+TEST(CheckOutput, TheTwinsAndNeighboursOfCW606AndCW608AreRefused) {
+    for (const std::string_view code :
+         {"CF-606", "CF-608", "CW-605", "CW-607", "CW-609", "CW-600", "CW-640",
+          "CW-700"}) {
+        const std::string text = std::string(code) + "\t\t0\t0\tm\n";
+        EXPECT_TRUE(refused(text, 0)) << code;
+        EXPECT_TRUE(refused(text, 1)) << code;
+    }
+}
+
+TEST(CheckOutput, CheckCodeAllowedNamesTwoWarnings) {
+    EXPECT_TRUE(check_code_allowed(606, Severity::WARNING));
+    EXPECT_TRUE(check_code_allowed(608, Severity::WARNING));
+    EXPECT_FALSE(check_code_allowed(606, Severity::ERROR));
+    EXPECT_FALSE(check_code_allowed(608, Severity::ERROR));
+    EXPECT_FALSE(check_code_allowed(607, Severity::WARNING));
+    EXPECT_TRUE(check_code_allowed(641, Severity::ERROR));
+    EXPECT_TRUE(check_code_allowed(699, Severity::WARNING));
+    EXPECT_FALSE(check_code_allowed(640, Severity::WARNING));
+    EXPECT_FALSE(check_code_allowed(700, Severity::WARNING));
+}
+
 // A diagnostic line at `file`, `row` and `column`.
 std::string line(std::string_view file, std::string_view row,
                  std::string_view column) {
@@ -674,6 +708,30 @@ TEST(CheckModeLines, EachEndOfTheRangeIsWritten) {
     const CheckLines last = check_mode_lines(with_code(699, false));
     EXPECT_FALSE(last.code_out_of_range.has_value());
     EXPECT_TRUE(parse(last.text, 1).ok) << last.text;
+}
+
+// CW-606 and CW-608 are written as warnings and read back; as errors, or
+// a neighbour, they are a fault of the driver (CS 0.29; D-341).
+TEST(CheckModeLines, CW606AndCW608AreWrittenAsWarnings) {
+    for (const std::uint16_t code : {std::uint16_t{606}, std::uint16_t{608}}) {
+        Report written;
+        written.warnings.push_back(check_error("w", Severity::WARNING, code));
+        written.warning_count = 1;
+        const CheckLines lines = check_mode_lines(written);
+        EXPECT_FALSE(lines.code_out_of_range.has_value()) << code;
+        EXPECT_TRUE(parse(lines.text, 0).ok) << lines.text;
+    }
+}
+
+TEST(CheckModeLines, CW606AndCW608AsErrorsOrTheirNeighboursAreOutOfRange) {
+    for (const std::uint16_t code : {std::uint16_t{606}, std::uint16_t{608}}) {
+        const CheckLines as_error = check_mode_lines(with_code(code, false));
+        EXPECT_EQ(as_error.code_out_of_range, code);
+        EXPECT_TRUE(as_error.text.empty());
+    }
+    EXPECT_TRUE(refused_code(605));
+    EXPECT_TRUE(refused_code(607));
+    EXPECT_TRUE(refused_code(609));
 }
 
 TEST(CheckModeLines, NothingToSayIsNoLine) {

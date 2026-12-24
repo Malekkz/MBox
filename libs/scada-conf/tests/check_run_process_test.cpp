@@ -436,9 +436,16 @@ TEST_F(CheckRunProcess, TheCheckedFileIsRemoved) {
     EXPECT_TRUE(passed(checked("accept")));
     std::error_code error;
     EXPECT_TRUE(fs::is_empty(check_dir(), error));
-    EXPECT_FALSE(passed(checked("crash")));
-    EXPECT_FALSE(passed(checked("refuse")));
-    EXPECT_FALSE(passed(checked("flood")));
+    // Each told by its record, not only by not passing: a refusal and a
+    // check that could not run both fail to pass (#523).
+    expect_cf1012(checked("crash"), "it ended by signal 6");
+    const Report refused = checked("refuse");
+    EXPECT_FALSE(passed(refused));
+    EXPECT_TRUE(format(only_error(refused))
+                    .starts_with("drivers/modbus/refuse.yaml:2:9: error "
+                                 "CF-650: no block plan for this channel"))
+        << format(only_error(refused));
+    expect_cf1012(checked("flood"), "it wrote more than 1048576 bytes");
     EXPECT_TRUE(fs::is_empty(check_dir(), error));
 }
 
