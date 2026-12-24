@@ -12,8 +12,9 @@ needs the port's group: the install option `SCADA_SERIAL_GROUP`
 
 Its `main()` first puts its own thread under the normal scheduler
 (SCHED_OTHER), whatever policy the process was started with, before any
-thread exists. Where it may not leave SCHED_IDLE it runs on under it and
-logs one WARNING, `driver-thread-policy-inherited` with THREAD `main` (D-360).
+thread exists; not in the check mode (`--check`), which inherits it from
+scada-conf's validation. Where it may not leave SCHED_IDLE it runs on under
+it and logs one WARNING, `driver-thread-policy-inherited` with THREAD `main` (D-360).
 
 ## Running it
 
