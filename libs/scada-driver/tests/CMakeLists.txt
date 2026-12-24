@@ -153,18 +153,28 @@ if(NOT SCADA_SANITIZER STREQUAL "")
     SCADA_TEST_SANITIZER)
 endif()
 # The compile at the edges of the contract and past them: trees of 65,536
-# entries (the review of PR 248). About 70 s under the thread sanitizer and
-# load, so a program of its own, a CTest test for the companions' trees and
-# one for the rest, each with a limit of 120 s.
+# entries (the review of PR 248), a program of its own. Each companion case
+# is a CTest test of its own (#552, D-356): together they took 42-62 s under
+# the thread sanitizer on CI and came near 120 s beside other tests; the
+# work and the assertions are unchanged. `.others` holds the CompileBounds
+# cases. Limits by D-270's rule on the slower of CI's two kinds of tsan
+# runner (D-356): a case about 42 s there (27.2 s and 28.5 s on a fast one),
+# so 120 s; `.others` at most 23.8 s, so 60 s.
 scada_add_test(scada-driver-compile-bounds-test KIND unit
   SOURCES
     compile_bounds_test.cpp
     test_protocol.cpp
     test_protocol_configure.cpp
   DEPENDS scada::driver
-  SUITES CompanionBounds)
-set_tests_properties(scada-driver-compile-bounds-test.CompanionBounds
-  scada-driver-compile-bounds-test.others PROPERTIES TIMEOUT 120)
+  GATES
+    CompanionBounds.MoreCompanionsThanASlotHoldsAreRefused
+    CompanionBounds.AHealthPointPastWhatASlotHoldsIsRefused)
+set_tests_properties(
+  scada-driver-compile-bounds-test.CompanionBounds.MoreCompanionsThanASlotHoldsAreRefused
+  scada-driver-compile-bounds-test.CompanionBounds.AHealthPointPastWhatASlotHoldsIsRefused
+  PROPERTIES TIMEOUT 120)
+set_tests_properties(scada-driver-compile-bounds-test.others
+  PROPERTIES TIMEOUT 60)
 scada_add_test(scada-driver-plan-property-test KIND unit
   SOURCES plan_property_test.cpp
   DEPENDS scada::driver)
