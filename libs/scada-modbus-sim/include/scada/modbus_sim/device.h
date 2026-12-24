@@ -105,6 +105,10 @@ struct Fault {
     // The first `after` requests that match pass untouched: a list whose
     // first steps are applied and the rest not (DI 14, item 8).
     std::uint32_t after = 0;
+    // EXCEPTION: the answer held this many ms, as a gateway answers 0x0B
+    // for a unit that is gone only after its own time-out (#108, ruling
+    // Q1).
+    std::uint32_t late_ms = 0;
 };
 
 // What the device does with one request.

@@ -167,12 +167,13 @@ constexpr int RULES_STAGE = 5;
 // meet, Annex A.3), and a key no schema has, on a serial line.
 std::vector<Fault> faults() {
     return {
-        Fault{.name = "wrong type",
-              .file = "drivers/modbus/gw03.yaml",
-              .before = "unit_id: 7, min_request_interval: 100ms",
-              .after = "unit_id: 7, timeout: fast, min_request_interval: 100ms",
-              .code = "CF-206",
-              .stage = SCHEMA_STAGE},
+        Fault{
+            .name = "wrong type",
+            .file = "drivers/modbus/gw03.yaml",
+            .before = "unit_id: 7, min_request_interval: 100ms, timeout: 200ms",
+            .after = "unit_id: 7, min_request_interval: 100ms, timeout: fast",
+            .code = "CF-206",
+            .stage = SCHEMA_STAGE},
         Fault{.name = "loopback host",
               .file = "drivers/modbus/m42.yaml",
               .before = "host: 198.51.100.52",
@@ -187,8 +188,8 @@ std::vector<Fault> faults() {
               .stage = RULES_STAGE},
         Fault{.name = "unknown key",
               .file = "drivers/modbus/line2.yaml",
-              .before = "  parity: even\n",
-              .after = "  parity: even\n  stopbits: 1\n",
+              .before = "  parity: none\n",
+              .after = "  parity: none\n  stopbits: 1\n",
               .code = "CF-201",
               .stage = SCHEMA_STAGE},
     };
@@ -428,15 +429,20 @@ TEST_F(Modbus300Validate, TheTreeIsAccepted) {
     EXPECT_NE(out().find("accepted: config_id "), std::string::npos) << out();
     EXPECT_TRUE(errors_of(out()).empty()) << out();
     // Configuration schemas 14: CW-606 on the paced gateway alone, from the
-    // Modbus check mode at stage 7 (D-122, D-341). Its points use the
-    // default group, so the warning is at the channel, the file's first
-    // line. No serial line gives CW-608, and no other channel CW-606.
+    // Modbus check mode at stage 7 (D-122, D-341), for its `normal` group.
+    // No serial line gives CW-608, and no other channel CW-606.
+    // TODO(#546): D-341 places the warning at the group's entry in the
+    // channel's `poll_groups` (`normal`, line 8, column 5 of the paced
+    // gateway's file); the check gives 1:1 today. The fix for #546 asserts
+    // that exact place here; until then the line is not asserted.
     const std::string paced_file = "drivers/modbus/" +
                                    std::string(test::MODBUS_300_PACED_GATEWAY) +
                                    ".yaml";
-    const std::set<Located> expected_warnings{{paced_file, 1, "CW-606"}};
-    EXPECT_EQ(warnings_of(out()), expected_warnings) << out();
-    EXPECT_NE(out().find(paced_file + ":1:1: warning CW-606: channel " +
+    const std::set<Located> warnings = warnings_of(out());
+    ASSERT_EQ(warnings.size(), 1U) << out();
+    EXPECT_EQ(std::get<0>(*warnings.begin()), paced_file) << out();
+    EXPECT_EQ(std::get<2>(*warnings.begin()), "CW-606") << out();
+    EXPECT_NE(out().find(": warning CW-606: channel " +
                          std::string(test::MODBUS_300_PACED_GATEWAY) +
                          ": poll group normal needs about 2s per cycle at "
                          "the configured pacing, its period is 1s\n"),
