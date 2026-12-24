@@ -123,10 +123,16 @@ jobs:
         if: matrix.share == 'unit'
         run: sudo "$(command -v ctest)" --preset root
       # What the gpio-sim test left in configfs, for the record: nothing,
-      # when its teardown removed its chips (D-348). Never fails.
+      # when its teardown removed its chips (D-348); and, from CTest's log
+      # of the root tests (it prints nothing of a test that passes), the
+      # kernel it ran on and each IoGpioSim test's outcome and time. Fixed
+      # patterns only, as D-347's figures. Never fails.
       - name: gpio-sim devices left (record)
         if: always() && matrix.share == 'unit'
-        run: ls -la /sys/kernel/config/gpio-sim || true
+        run: |
+          ls -la /sys/kernel/config/gpio-sim || true
+          sudo grep -E '^gpio-sim test kernel: |^\[ +(OK|FAILED) +\] IoGpioSim\.' \
+            build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
 
   build-test-x86-64:
     name: ${{ needs.events.outputs.prefix }}build and test (x86-64)
@@ -204,10 +210,16 @@ jobs:
         if: matrix.share == 'unit'
         run: sudo "$(command -v ctest)" --preset root
       # What the gpio-sim test left in configfs, for the record: nothing,
-      # when its teardown removed its chips (D-348). Never fails.
+      # when its teardown removed its chips (D-348); and, from CTest's log
+      # of the root tests (it prints nothing of a test that passes), the
+      # kernel it ran on and each IoGpioSim test's outcome and time. Fixed
+      # patterns only, as D-347's figures. Never fails.
       - name: gpio-sim devices left (record)
         if: always() && matrix.share == 'unit'
-        run: ls -la /sys/kernel/config/gpio-sim || true
+        run: |
+          ls -la /sys/kernel/config/gpio-sim || true
+          sudo grep -E '^gpio-sim test kernel: |^\[ +(OK|FAILED) +\] IoGpioSim\.' \
+            build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
 
   build-test-arm64:
     name: ${{ needs.events.outputs.prefix }}build and test (ARM64)
