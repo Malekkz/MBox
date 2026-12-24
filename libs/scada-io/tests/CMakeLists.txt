@@ -1,6 +1,7 @@
 scada_add_test(scada-io-unit-test KIND unit
   SOURCES
     corpus_test.cpp
+    debounce_test.cpp
     describe_test.cpp
     hal_test.cpp
     process_test.cpp

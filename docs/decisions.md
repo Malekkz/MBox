@@ -10128,6 +10128,8 @@ Tests:
 - The dependency check's cases: the list accepted and shown in the report, and the four refusals. `scada-check-test`: an unlisted include reported, including in a header and in `#if 0`, in quotes, and of `asm` and `asm-generic` headers; the tree's list decides; an unreadable list stops the check.
 - PR 2 of 107-g: the CI runners looked at, read-only, for `gpio-sim` and configfs, and an integration test against `gpio-sim` that is labelled `board` and exits 77 where it is not there. Loading a module or mounting configfs on a runner goes to the committee first.
 
+Superseded in part by D-350 (#524): a debounce the kernel refuses no longer fails the open. The request is made again with a debounce of 0, then with none, and the lines are debounced in the decode; 107-g's "not fully conformant on debounce" no longer holds. A refusal of that retry fails the open with the retry's own reason. The rest stands.
+
 ## D-347: The integration shares print the scan figures from CTest's LastTest.log (#531)
 
 Date: 2026-12-23
@@ -10205,3 +10207,61 @@ Consequences:
 
 The ARM64 dev maximum, 1074 µs, is about 10.7 % of the 10 ms default period. It is one cycle that was both the slowest counter cycle and the slowest of the whole run, on a shared CI virtual machine: a preemption, not the writes' cost, which the counter cycles' p50 of 16 µs and ARM64 release's 13 µs at most show. The lead ruled (2026-12-23) that the counter writes stay in one cycle a second: the trigger of the ruling's condition 6, about 10 % of the period, is judged on the measured target hardware, and that measurement is 107-e2's.  (D-347) now also prints the counted test's `scan cycle work` line, so each pipeline run records both architectures.
 - `scada-io` has no order link until 107-c2a; the process test of a request refused at check 8 comes with it.
+
+## D-350: Debounce in the decode where the kernel refuses it; the `gpio` open retries without the kernel's debounce (#524)
+
+Date: 2026-12-24
+Phase / issue: 2, #524 (follow-up of #107 slice 107-g); driver interface contract 13.1 (the decode, the live re-time), 13.3; configuration schemas contract B.2, B.3; supersedes D-345 in part; D-317, D-324, D-328
+Status: accepted (the committee's approval of the plan, SCADA and systems, 2026-12-24, with its rulings on the six questions and its change (d))
+
+Context: DI 13.1 says "Digital inputs: debounce (CS), in the kernel where the controller supports it, else in the decode", and a debounce is "a duration, not a count of cycles", carried across a live re-time. D-345 built only the kernel's half: a `debounce` the kernel refused (EINVAL, or ENXIO where the line has no interrupt for the kernel's software debounce) failed the open, and 107-g was not fully conformant on debounce. The simulator ignored `debounce`.
+
+Options:
+- Debounce in the driver framework's sample processing, kept per point across a reload: a framework change for a key only local I/O has.
+- Debounce in the backend's read, kept in the channel's open state, which a live re-time does not touch (chosen).
+- Split a refused request line by line to find the lines the kernel cannot debounce: up to 64 more requests an open. Not taken: the request is retried whole, and all its debounced lines go to the decode.
+
+Decision:
+- **Where.** `scada::io::LineDebounce` (`scada/io/debounce.h`), one per point, in the channel's open state (`HalChannelState`). The open sizes it on the main thread; the read only uses it. No change to `driver::Hal` or to any contract.
+- **The rule** (the committee's rulings):
+  - Q1: a duration on CLOCK_MONOTONIC, measured from the first sample at the new level. The level changes when every sample since then has held it and at least the duration has passed. One sample back at the old level cancels the change. So a change is seen after at most the duration plus one scan period, and a bounce shorter than the scan period is not seen at all, as the decode samples once a cycle.
+  - Q2: the first sample after an open is taken at once, as the kernel does at a line request.
+  - Q3: while a change is pending, the old level is delivered, GOOD.
+  - Q4: a failed read, or a close, starts the line again as just opened: the pending change is dropped, and the next good sample is taken at once.
+  - A `debounce` of 0 passes every sample as it is.
+  - **Timestamp:** a change is stamped at the cycle that takes it, as any sample (the framework stamps). It is not the time of the first sample at the new level.
+- **Real time.** One `clock_gettime` (CLOCK_MONOTONIC, not COARSE; vDSO, DI 13.3) per `read_inputs`, and only on a channel with a line debounced in the decode; the rest is compares on state sized at the open. Nothing is allocated (conformance test 3).
+- **The live re-time** (D-324, D-328) ends no channel, so the open state and each pending change carry over, and a duration does not depend on the period.
+- **The `gpio` open** (supersedes D-345's "Debounce only in the kernel"):
+  - A line request with a debounce attribute that the kernel refuses with EINVAL or ENXIO is made again, once, the same but with a debounce of 0 on those lines. Change (d): the kernel sets the lines' debounce in turn and may have set the controller's debounce on earlier lines before it refused a later one; closing the refused request does not undo that, and 0 clears it. On a controller without hardware debounce, 0 is no change.
+  - Only if that is refused with EINVAL, once more with no debounce attribute at all; the record's REASON says so.
+  - If the retry is granted, the request's lines that asked for a debounce are debounced in the decode with their configured duration, and the open is OK. If it is refused, the open fails with the retry's own reason (`refused`), which does not blame the debounce: a bias or a busy line, for example. EINVAL without a debounce is now "the lines' settings were refused: EINVAL".
+  - Per request, never split (the committee's condition).
+  - **The record** (Q6): one NOTICE, "gpio debounce in the decode", MESSAGE_ID `io-gpio-debounce-in-decode`, with CHANNEL, POINTS, REASON (the errno name, and the third request if made), PERIOD (one duration, or each point's when they differ) and SCAN_PERIOD. NOTE is added when a duration is shorter than the scan period. Written once per change of the reason and points, by channel, as D-345's records, not at every reopen; an open without it ends it.
+  - SCAN_PERIOD is the scan period of the configuration the channel was opened with: `process_settings.scan_period` of that version's file, copied into `ChannelBinding::scan_period_ns` at `describe_channels`. A live re-time keeps the running compiled channel, so a reopen after a re-time names that version's period, not the period the scan runs at since (the lead's ruling: no framework change for a log field). So after a live re-time SCAN_PERIOD and NOTE can be stale, by this definition, until the channel's next open writes the record again. The tests' own period (`DriverSettings::scan_period_ns`, never set in production; D-317) is not in it.
+- **The simulator** (Q5): a simulator has no kernel, so every digital input with `debounce` is debounced in the decode, always, through the same `LineDebounce`. Its read already reads the clock once; the same reading is used.
+- **CI with gpio-sim** (the committee's condition for 107-g part 2, #542: a refused debounce is a test failure there): gpio-sim grants the kernel's software debounce. Its tests also check that no `io-gpio-debounce-in-decode` record is written, so a debounce the kernel refuses there is still a test failure.
+
+Reason: DI 13.1 asks for exactly this, and the channel's open state is the one place that lives as long as the lines, survives a re-time and is sized off the scan thread.
+
+Consequences:
+- 107-g is conformant on debounce. The scada-io README says so, with the bound of the decode's debounce.
+- A site whose controller cannot debounce gets the decode's: bounces faster than the scan period are not filtered there. The NOTICE names the points and the scan period, and NOTE marks a duration shorter than it.
+- The simulator's digital inputs with `debounce` now give their debounced level; no test or example tree set one before.
+
+Tests:
+- `debounce_test.cpp`: the first sample at once; the duration less 1 ns refused and the duration taken; one opposite sample cancels; a change back debounced too; 0 passes; the reset; durations below, equal to and above the scan period; a re-time from 10 ms to 100 ms and from 100 ms to 10 ms while a change is pending, taken at the same time; a bounce at every sample never through; a time before the pending start.
+- `gpio_backend_test.cpp` on the kernel model, which now sets each debounced line's controller debounce in turn, refuses at a line that cannot have one (ENXIO or EINVAL) with the earlier lines keeping theirs, clears one on a debounce of 0, and can refuse a debounce of 0:
+  - ENXIO and EINVAL: the retry asks 0 of the line, the open is OK, one NOTICE whole (fields above), none at a reopen.
+  - A refusal at the second of two debounced lines: the retry asks 0 of both, and no controller debounce is left.
+  - EINVAL to 0 too: a third request without the attribute, its flags as asked, and the REASON saying so.
+  - Each point's duration, SCAN_PERIOD from the file (50 ms) and NOTE.
+  - A line the kernel debounces is read as it is.
+  - A bouncing line filtered at 20 ms, taken at the duration and not 1 ns before, with an undebounced line beside it.
+  - The reset of a failed read.
+  - The clock read once per read with a decoded line, never without.
+  - Failures of the retry: refused with EBUSY ("a line is in use"), and EINVAL three times ("the lines' settings were refused: EINVAL"), nothing left held, one record.
+- `hal_test.cpp`: a simulator line chattering every 10 ms never through 30 ms; a steady change taken 100 ms after its first sample, not 1 ns before. `sim_hal_test.cpp`: a failed call drops a pending change.
+- `gpio_alloc_test.cpp`: 10,000 reads of 70 lines, every other one debounced in the decode, with the clock moving 10 ms a read, changing levels and failed reads, allocate nothing.
+- `driver_scan_integration_test.cpp`, `IoProcess.ADebouncedInputKeepsItsDurationAcrossALiveRetime`: scada-io with a debounced simulator input of 1 s and a live re-time from 50 ms to 20 ms while a change is pending; the change is never seen before 1 s after it was set. Only that lower bound is checked, on the test's clock: a debounce started again by the re-time would take the next sample at once and fail it.
+- Mutants, each failing a test: the 0 attribute dropped (straight to none); the retry asking the same debounce again; a decode without the retry's verdict; cycles instead of time; no cancel on a bounce back; the first sample waiting; `>` for `>=`; no reset on a failed read (gpio, and the simulator's); the clock read on every read; the record at every reopen; the decode applied to lines the kernel debounces; the simulator skipping its debounce.

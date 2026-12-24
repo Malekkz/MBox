@@ -14,7 +14,9 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
+#include "scada/driver/transport.h"
 #include "scada/io/binding.h"
+#include "scada/io/debounce.h"
 #include "scada/io/gpio_kernel.h"
 
 #include <linux/gpio.h>
@@ -22,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <memory>
@@ -83,6 +86,28 @@ public:
     // std::bad_alloc, after which the caller still holds `request`.
     void add(const Request& request) { requests_.push_back(request); }
 
+    // One debounce in the decode per point of the channel, each passing its
+    // samples as they are until `debounce_in_decode` (D-350): sized here, at
+    // the open, so that the read never allocates. May throw std::bad_alloc.
+    void size_points(std::size_t points) {
+        debounce_.assign(points, LineDebounce{});
+    }
+
+    // The point's line is debounced in the decode for `period_ns`.
+    void debounce_in_decode(std::uint32_t point,
+                            std::int64_t period_ns) noexcept {
+        if (point < debounce_.size() && period_ns > 0) {
+            debounce_[point] = LineDebounce(period_ns);
+            decodes_ = true;
+        }
+    }
+
+    // Whether a line of the channel is debounced in the decode.
+    [[nodiscard]] bool decodes() const noexcept { return decodes_; }
+    [[nodiscard]] std::span<LineDebounce> debounce() noexcept {
+        return debounce_;
+    }
+
     [[nodiscard]] const gpio::Kernel& kernel() const noexcept {
         return *kernel_;
     }
@@ -91,6 +116,8 @@ public:
 private:
     const gpio::Kernel* kernel_;
     std::vector<Request> requests_;
+    std::vector<LineDebounce> debounce_;  // by the point's index
+    bool decodes_ = false;
 };
 
 // A chip descriptor held while the open runs.
@@ -125,24 +152,31 @@ struct Wanted {
     std::uint32_t offset = 0;
     std::uint64_t flags = 0;
     std::uint32_t debounce_us = 0;
+    std::int64_t debounce_ns = 0;  // the configured duration, for the decode
     std::uint32_t point = 0;
     std::string_view name;  // the point's, for the records
 };
 
 GpioOpened failed(std::string reason, std::string points = {}) {
-    return {.status = HalStatus::FAILED,
-            .reason = std::move(reason),
-            .points = std::move(points)};
+    GpioOpened outcome;
+    outcome.status = HalStatus::FAILED;
+    outcome.reason = std::move(reason);
+    outcome.points = std::move(points);
+    return outcome;
 }
 
 GpioOpened absent(std::string reason, std::string points = {}) {
-    return {.status = HalStatus::ABSENT,
-            .reason = std::move(reason),
-            .points = std::move(points)};
+    GpioOpened outcome;
+    outcome.status = HalStatus::ABSENT;
+    outcome.reason = std::move(reason);
+    outcome.points = std::move(points);
+    return outcome;
 }
 
 GpioOpened opened() {
-    return {.status = HalStatus::OK, .reason = {}, .points = {}};
+    GpioOpened outcome;
+    outcome.status = HalStatus::OK;
+    return outcome;
 }
 
 // The errno values a record names; others by number.
@@ -347,6 +381,7 @@ GpioOpened wanted_lines(ChipLines& chip, const CompiledChannel& channel,
                         .flags = input_flags(*binding),
                         .debounce_us = static_cast<std::uint32_t>(
                             binding->debounce_ns / NS_PER_US),
+                        .debounce_ns = binding->debounce_ns,
                         .point = this_point,
                         .name = point.name};
             if (GpioOpened found = resolve(chip, point, *binding, line.offset);
@@ -507,21 +542,10 @@ bool debounces(const gpio_v2_line_request& request) {
     });
 }
 
-// The reason for a refused debounce, `why` naming the errno and its cause.
-// It stays under a field's 96 bytes.
-std::string no_debounce(std::string_view why) {
-    return "debounce refused: " + std::string(why) +
-           "; no decode debounce yet (#524)";
-}
-
 // The outcome of a refused line request (D-345); `points` names its points.
-// ENXIO with a debounce is a controller whose lines give the kernel no
-// interrupt, which its own debounce needs.
-GpioOpened refused(int error, bool debounced, std::string points) {
-    if (error == ENXIO && debounced) {
-        return failed(no_debounce("ENXIO (no interrupt for it)"),
-                      std::move(points));
-    }
+// A refused debounce never comes here: the open retries without it
+// (D-350), and a refusal of the retry is the retry's own.
+GpioOpened refused(int error, std::string points) {
     switch (error) {
         case ENOENT:
         case ENODEV:
@@ -542,15 +566,134 @@ GpioOpened refused(int error, bool debounced, std::string points) {
         case EINVAL:
             // Not a bias: the kernel ignores a pull-up or pull-down the
             // controller cannot set, and grants the request (D-345).
-            return failed(
-                no_debounce("EINVAL (an unsupported bias is ignored)"),
-                std::move(points));
+            return failed("the lines' settings were refused: EINVAL",
+                          std::move(points));
         case ENOTTY:
             return failed(std::string(NO_VERSION_2), std::move(points));
         default:
             return failed(
                 "the lines could not be requested: " + errno_text(error),
                 std::move(points));
+    }
+}
+
+// Every debounce attribute of `request` set to `period_us`; 0 clears a
+// debounce the kernel may have set on the controller before it refused the
+// request, and is no change on a controller without one (D-350).
+void set_debounces(gpio_v2_line_request& request,
+                   std::uint32_t period_us) noexcept {
+    for (gpio_v2_line_config_attribute& slot :
+         gpio::attributes(request.config).first(request.config.num_attrs)) {
+        if (slot.attr.id == GPIO_V2_LINE_ATTR_ID_DEBOUNCE) {
+            gpio::set_debounce(slot.attr, period_us);
+        }
+    }
+}
+
+// The debounce attributes of `request` taken out, the others kept in their
+// order; the slots freed are zeroed, as the kernel wants of unused room.
+void drop_debounces(gpio_v2_line_request& request) noexcept {
+    const auto slots = gpio::attributes(request.config);
+    std::uint32_t kept = 0;
+    for (std::uint32_t each = 0; each < request.config.num_attrs; ++each) {
+        if (slots[each].attr.id != GPIO_V2_LINE_ATTR_ID_DEBOUNCE) {
+            if (kept != each) {
+                slots[kept] = slots[each];
+            }
+            ++kept;
+        }
+    }
+    for (std::uint32_t each = kept; each < request.config.num_attrs; ++each) {
+        slots[each] = gpio_v2_line_config_attribute{};
+    }
+    request.config.num_attrs = kept;
+}
+
+// A duration for a record, in the largest of ms, us and ns that holds it
+// whole.
+std::string duration_text(std::int64_t duration_ns) {
+    constexpr std::int64_t NS_PER_MS = 1'000'000;
+    if (duration_ns % NS_PER_MS == 0) {
+        return std::to_string(duration_ns / NS_PER_MS) + "ms";
+    }
+    if (duration_ns % NS_PER_US == 0) {
+        return std::to_string(duration_ns / NS_PER_US) + "us";
+    }
+    return std::to_string(duration_ns) + "ns";
+}
+
+// The lines a channel debounces in the decode, gathered over its requests
+// for the record (D-350).
+struct Decoded {
+    std::string points;
+    std::string reason;
+    std::string each_period;  // "point duration, ..."
+    std::int64_t first_ns = 0;
+    bool same = true;
+    bool below_scan = false;
+};
+
+// The kernel refused `first` (EINVAL or ENXIO) for `building`, which asks
+// for a debounce: the request again with a debounce of 0 on those lines,
+// and on EINVAL to that, with no debounce attribute (the committee's
+// change (d) on #524). On OK `building.request` is the request granted and
+// `why` says what was asked; otherwise the refusal of the last retry, which
+// names no debounce.
+int retry_without_debounce(const gpio::Kernel& kernel, int chip,
+                           Building& building,
+                           const gpio_v2_line_request& asked, int first,
+                           std::string& why) {
+    gpio_v2_line_request zero = asked;
+    set_debounces(zero, 0);
+    int error = kernel.request_lines(chip, zero);
+    why = errno_text(first);
+    if (error == 0) {
+        building.request = zero;
+        return 0;
+    }
+    if (error != EINVAL) {
+        return error;
+    }
+    gpio_v2_line_request none = asked;
+    drop_debounces(none);
+    error = kernel.request_lines(chip, none);
+    if (error == 0) {
+        building.request = none;
+        why += "; a debounce of 0 refused too (EINVAL): asked with none";
+    }
+    return error;
+}
+
+// The lines of `building` that ask for a debounce, now debounced in the
+// decode: into `held` and the record.
+void note_decoded(const Building& building, const std::vector<Wanted>& wanted,
+                  std::int64_t scan_period_ns, GpioChannel& held,
+                  std::string_view why, Decoded& decoded) {
+    for (std::uint32_t bit = 0; bit < building.request.num_lines; ++bit) {
+        const std::uint32_t point = building.lines.point.at(bit);
+        const auto line = std::find_if(
+            wanted.begin(), wanted.end(),
+            [point](const Wanted& each) { return each.point == point; });
+        if (line == wanted.end() || line->debounce_us == 0) {
+            continue;
+        }
+        held.debounce_in_decode(point, line->debounce_ns);
+        if (!decoded.points.empty()) {
+            decoded.points += ", ";
+            decoded.each_period += ", ";
+        } else {
+            decoded.first_ns = line->debounce_ns;
+        }
+        decoded.points += line->name;
+        decoded.each_period +=
+            std::string(line->name) + " " + duration_text(line->debounce_ns);
+        decoded.same = decoded.same && line->debounce_ns == decoded.first_ns;
+        decoded.below_scan =
+            decoded.below_scan || line->debounce_ns < scan_period_ns;
+    }
+    if (decoded.reason.find(why) == std::string::npos) {
+        decoded.reason += decoded.reason.empty() ? "" : ", ";
+        decoded.reason += why;
     }
 }
 
@@ -614,12 +757,28 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
         return found;
     }
     auto held = std::make_unique<GpioChannel>(kernel);
+    std::size_t points = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        points += device.points.size();
+    }
+    held->size_points(points);
+    Decoded decoded;
     for (Building& building : pack(wanted)) {
-        if (const int error =
-                kernel.request_lines(chip.get(), building.request);
-            error != 0) {
-            return refused(error, debounces(building.request),
-                           points_of(building, wanted));
+        const gpio_v2_line_request asked = building.request;
+        int error = kernel.request_lines(chip.get(), building.request);
+        std::string why;
+        const bool retried =
+            (error == EINVAL || error == ENXIO) && debounces(asked);
+        if (retried) {
+            error = retry_without_debounce(kernel, chip.get(), building, asked,
+                                           error, why);
+        }
+        if (error != 0) {
+            return refused(error, points_of(building, wanted));
+        }
+        if (retried) {
+            note_decoded(building, wanted, binding->scan_period_ns, *held, why,
+                         decoded);
         }
         building.lines.descriptor = building.request.fd;
         try {
@@ -630,7 +789,16 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
         }
     }
     state = std::move(held);
-    return opened();
+    GpioOpened outcome = opened();
+    outcome.decode_points = std::move(decoded.points);
+    outcome.decode_reason = std::move(decoded.reason);
+    outcome.decode_periods = decoded.same ? duration_text(decoded.first_ns)
+                                          : std::move(decoded.each_period);
+    if (outcome.decode_points.empty()) {
+        outcome.decode_periods.clear();
+    }
+    outcome.decode_below_scan = decoded.below_scan;
+    return outcome;
 }
 
 }  // namespace
@@ -652,7 +820,7 @@ void gpio_close(HalChannelState& state) noexcept {
     }
 }
 
-SCADA_RT HalStatus gpio_read(HalChannelState& state,
+SCADA_RT HalStatus gpio_read(HalChannelState& state, const driver::Clock& clock,
                              driver::SampleSink& out) noexcept {
     auto* lines = dynamic_cast<GpioChannel*>(&state);
     if (lines == nullptr) {
@@ -663,16 +831,27 @@ SCADA_RT HalStatus gpio_read(HalChannelState& state,
         gpio_v2_line_values values{};
         values.mask = request.mask;
         if (lines->kernel().get_values(request.descriptor, values) != 0) {
+            // As at the open: the next good sample is taken at once (D-350).
+            for (LineDebounce& line : lines->debounce()) {
+                line.reset();
+            }
             return HalStatus::FAILED;
         }
         request.bits = values.bits;
     }
+    // One read of the clock, and only where a line is debounced here.
+    const bool decodes = lines->decodes();
+    const std::int64_t now_ns = decodes ? clock.monotonic_ns() : 0;
+    const std::span<LineDebounce> debounce = lines->debounce();
     for (const Request& request : lines->requests()) {
         const std::span<const std::uint32_t> points =
             std::span(request.point).first(request.lines);
         std::uint32_t bit = 0;
         for (const std::uint32_t point : points) {
-            const bool high = ((request.bits >> bit++) & 1U) != 0;
+            bool high = ((request.bits >> bit++) & 1U) != 0;
+            if (decodes && point < debounce.size()) {
+                high = debounce[point].apply(high, now_ns);
+            }
             (void)out.add(point,
                           driver::RawSample{.outcome = driver::Outcome::VALUE,
                                             .raw = driver::raw_bool(high)});
