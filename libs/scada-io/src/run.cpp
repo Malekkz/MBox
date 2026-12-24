@@ -3,7 +3,6 @@
 
 #include "scada/common/log.h"
 #include "scada/common/result.h"
-#include "scada/common/thread_policy.h"
 #include "scada/driver/check.h"
 #include "scada/driver/connections.h"
 #include "scada/driver/driver.h"
@@ -111,8 +110,6 @@ int run_process_throwing(std::span<const char* const> argv,
     if (!logger.ok()) {
         return driver::EXIT_ERROR;
     }
-    record_kept_scheduler_policy(logger.value(),
-                                 "driver-thread-policy-inherited");
     // Before the Driver's threads, so that every stack and heap page they
     // touch is locked as it is touched (MCL_FUTURE, MCL_ONFAULT). The
     // logger's thread, started above, is locked from here on too.
