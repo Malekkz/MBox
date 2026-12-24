@@ -20,6 +20,7 @@
 
 #include "scada/common/log.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/protocol.h"
@@ -68,8 +69,14 @@ public:
 
     // Starts the thread, which writes every tag of its owner at once (9.1)
     // and waits. The caller must have blocked the stop signals (DI 2.4).
-    // UNAVAILABLE if the thread cannot be had.
+    // UNAVAILABLE if the thread cannot be had. The thread is created under
+    // the normal scheduler (SCHED_OTHER) whatever the caller's policy, or
+    // under the caller's where the kernel refuses that (D-349).
     [[nodiscard]] virtual Status start() noexcept = 0;
+
+    // How the started thread was created (D-349): INHERITED only where the
+    // caller may not leave SCHED_IDLE. Main thread, after `start`.
+    [[nodiscard]] virtual ThreadPolicy policy() const noexcept = 0;
 
     // Whether `assign` gave it a channel.
     [[nodiscard]] virtual bool assigned() const noexcept = 0;

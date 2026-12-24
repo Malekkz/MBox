@@ -10,6 +10,7 @@
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 #include "scada/driver/realtime_thread.h"
 #include "scan_engine.h"
 
@@ -125,12 +126,16 @@ public:
         hook_ = hook;
         hook_context_ = context;
     }
-    // Starts the scan thread with a 256 KiB stack (13.1). The calling
-    // thread must have blocked the stop signals: the new thread inherits
-    // its mask (DI 2.4). INVALID_ARGUMENT for a period of 0 or less, which
-    // would make the loop spin; UNAVAILABLE if the thread cannot be had,
-    // or if it was started before.
+    // Starts the scan thread with a 256 KiB stack (13.1), created under the
+    // normal scheduler whatever the caller's policy (or the caller's where
+    // the kernel refuses that, `policy`); it asks for SCHED_FIFO itself at
+    // its start (D-252, D-349). The calling thread must have blocked the
+    // stop signals: the new thread inherits its mask (DI 2.4). INVALID_ARGUMENT
+    // for a period of 0 or less, which would make the loop spin; UNAVAILABLE if
+    // the thread cannot be had, or if it was started before.
     [[nodiscard]] Status start() noexcept;
+    // How `start` created the thread (D-349). Main thread, after `start`.
+    [[nodiscard]] ThreadPolicy policy() const noexcept { return policy_; }
 
     // The cycle loop on the calling thread until a stop: for a probe that
     // traces one thread's system calls (conformance test 29). start()
@@ -189,6 +194,7 @@ private:
     void* hook_context_ = nullptr;
     pthread_t thread_{};
     bool started_ = false;
+    ThreadPolicy policy_ = ThreadPolicy::NORMAL;  // main thread
     std::atomic<bool> stop_{false};
     std::atomic<bool> running_{false};
     std::atomic<bool> realtime_applied_{false};

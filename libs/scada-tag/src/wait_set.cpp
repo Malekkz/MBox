@@ -320,6 +320,11 @@ int WaitSet::fd(int& out) {
         try {
             // The thread is joined by the destructor, before `event_` and
             // `stop_` go; the references stay valid for its whole life.
+            // It inherits its creator's scheduling policy on purpose
+            // (D-349): it sits on the path that wakes its creator, so the
+            // creator decides how promptly it runs. Its work is bounded: a
+            // futex wait, a look at the words, one eventfd write. In a
+            // driver its creator is the command thread, which is normal.
             watcher_ = std::jthread(
                 [&attachment = attachment_, watches = std::move(watches),
                  seen = std::move(seen), event_fd = event.get(),

@@ -9,11 +9,14 @@
 #include "retain_keeper.h"
 
 #include "scada/tag/types.h"
+#include "scada/test/scheduling.h"
 
 #include <gtest/gtest.h>
 
+#include <sched.h>
 #include <sys/types.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -22,6 +25,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -225,6 +229,47 @@ TEST(RetainWriter, ARemovalGoesThroughTheFileOperations) {
     EXPECT_TRUE(done.at(0).written);
     EXPECT_EQ(done.at(0).removed, std::vector<std::string>{"old.owner.bin"});
     EXPECT_EQ(ops.unlinked(), std::vector<std::string>{"old.owner.bin"});
+}
+
+// File operations that record the scheduling policy they are called under
+// (the writer thread's) and create no file.
+class PolicyOps final : public RetainFileOps {
+public:
+    explicit PolicyOps(std::atomic<int>& seen) : seen_(seen) {}
+    int create(int /*dir_fd*/, const std::string& /*name*/,
+               std::unique_ptr<RetainWriteFile>& /*out*/) override {
+        seen_.store(::sched_getscheduler(0));
+        return EIO;
+    }
+    int rename(int /*dir_fd*/, const std::string& /*from*/,
+               const std::string& /*target*/) noexcept override {
+        return 0;
+    }
+    int sync_directory(int /*dir_fd*/) noexcept override { return 0; }
+    int unlink(int /*dir_fd*/, const std::string& /*name*/) noexcept override {
+        return 0;
+    }
+
+private:
+    std::atomic<int>& seen_;
+};
+
+// D-349: the writer thread, which writes and fsyncs the retain files, runs
+// under the normal scheduler whatever its creator's (std::jthread takes no
+// attributes: its first statement puts it there). SCHED_BATCH stands for a
+// creator's real-time policy.
+TEST(RetainWriterPolicy, IsTheNormalOneWhateverTheCreators) {
+    std::atomic<int> seen{-1};
+    PolicyOps ops(seen);
+    std::optional<RetainWriter> writer;
+    ASSERT_TRUE(scada::test::run_under(
+        SCHED_BATCH, [&] { writer.emplace(NO_DIRECTORY, ops); }));
+    if (!writer.has_value()) {
+        FAIL() << "no writer";
+    }
+    writer->submit("io", one_value(1), 1);
+    ASSERT_TRUE(writer->wait_idle(LIMIT));
+    EXPECT_EQ(seen.load(), SCHED_OTHER);
 }
 
 }  // namespace

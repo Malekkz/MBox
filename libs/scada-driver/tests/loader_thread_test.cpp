@@ -6,10 +6,13 @@
 
 #include "scada/common/status.h"
 #include "scada/driver/load.h"
+#include "scada/test/scheduling.h"
 #include "test_protocol.h"
 
 #include <gtest/gtest.h>
+#include <sched.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <future>
@@ -148,6 +151,33 @@ TEST(LoaderThread, EveryLoadRunsOnTheSameThread) {
     EXPECT_NE(first, std::optional<pid_t>(::gettid()));
     EXPECT_EQ(thread_of_a_load(loader, protocol), first);
     EXPECT_EQ(thread_of_a_load(loader, protocol), first);
+}
+
+// D-349: the loader thread runs under the normal scheduler whatever its
+// creator's (std::jthread takes no attributes: its first statement puts
+// it there). SCHED_BATCH stands for a creator's real-time policy.
+TEST(LoaderThreadPolicy, IsTheNormalOneWhateverTheCreators) {
+    const test::TestProtocol protocol;
+    LoaderThread loader;
+    std::atomic<int> seen{-1};
+    bool begun = false;
+    ASSERT_TRUE(scada::test::run_under(SCHED_BATCH, [&] {
+        begun = loader
+                    .begin(LoadRequest{
+                        .store_dir = "/nonexistent/store",
+                        .process = "drv-test",
+                        .config_hash = std::string(64, '1'),
+                        .zone_dir = "/zones",
+                        .protocol = &protocol,
+                        .hold = {},
+                        .open_hold =
+                            [&seen] { seen.store(::sched_getscheduler(0)); },
+                        .fault = {}})
+                    .ok();
+    }));
+    ASSERT_TRUE(begun);
+    EXPECT_EQ(take_within(loader).loaded.outcome, LoadOutcome::DAMAGED);
+    EXPECT_EQ(seen.load(), SCHED_OTHER);
 }
 
 }  // namespace

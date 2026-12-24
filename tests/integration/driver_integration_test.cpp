@@ -873,6 +873,14 @@ TEST_F(SystemTags, ShowTheChannelAndItsDevices) {
     if (!run.has_value()) {
         FAIL() << "no simulator or no driver";
     }
+    // The rate counts complete seconds only, and the counters are written
+    // once a second (D-146): three requests can be seen in the same second
+    // as a rate of 0, so the rate is waited for, not read once.
+    EXPECT_TRUE(eventually(handle("sys.drv.line1.requests_per_s"),
+                           [](const scada_value& value) {
+                               return good(value) && as_f64(value) > 0.0;
+                           }))
+        << "requests_per_s stayed 0";
     // The channel: connected (2) once, never refused.
     EXPECT_TRUE(
         all({is_i64("sys.drv.line1.state", 2), is("sys.drv.line1.connects", 1),

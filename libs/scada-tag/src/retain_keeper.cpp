@@ -16,6 +16,7 @@
 #include "scada/common/mapped_region.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 #include "scada/tag/generation_host.h"
 #include "scada/tag/liveness.h"
 #include "scada/tag/scada_tag.h"
@@ -278,6 +279,10 @@ RetainWriter::Done RetainWriter::remove_files(
 }
 
 void RetainWriter::run(const std::stop_token& stop) {
+    // The normal scheduler, whatever its creator's: std::jthread takes no
+    // attributes, so this is the thread's first statement (D-349). A
+    // refusal (SCHED_IDLE that may not be left) keeps the creator's.
+    (void)use_normal_scheduler();
     std::unique_lock lock(mutex_);
     for (;;) {
         const bool ready = changed_.wait(lock, stop, [this] {

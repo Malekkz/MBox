@@ -15,6 +15,7 @@ scada_add_library(scada-common
     src/sha256.cpp
     src/stack_prefault.cpp
     src/status.cpp
+    src/thread_policy.cpp
   DEPENDS Threads::Threads)
 
 # The pause instruction of `scada::cpu_relax()` on ARM64 (decision D-31):
