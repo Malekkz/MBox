@@ -24,6 +24,8 @@
 // documentation addresses, and one that runs gets the addresses of its
 // simulator. Invented names and addresses only.
 
+#include "scada/test/demotion_bounds.h"
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -77,6 +79,27 @@ inline constexpr std::chrono::milliseconds MODBUS_300_DEAD_ANSWER{150};
 // tests 12 and 35).
 inline constexpr std::string_view MODBUS_300_SILENT_GATEWAY = "gw02";
 inline constexpr std::size_t MODBUS_300_SILENT_UNIT = 20;
+
+// The two units that die during the run and come back (slice 108-b,
+// D-339): unit 5 of `gw04` falls silent, unit 5 of `gw05` is answered by
+// its gateway with exception 0x0B `MODBUS_300_DEAD_ANSWER` late. Both live
+// until the test makes them die; the tree gives them the keys below, and
+// the silent one's `MODBUS_300_STALE_POINT` a `max_age` that makes it STALE
+// between its last good read and the verdict (`stale_max_age`).
+inline constexpr std::string_view MODBUS_300_SILENT_DYING_GATEWAY = "gw04";
+inline constexpr std::string_view MODBUS_300_LATE_DYING_GATEWAY = "gw05";
+inline constexpr std::size_t MODBUS_300_DYING_UNIT = 5;
+inline constexpr std::string_view MODBUS_300_STALE_POINT = "p_ac";
+inline constexpr std::chrono::milliseconds MODBUS_300_DYING_BACKOFF{2000};
+inline constexpr std::chrono::milliseconds MODBUS_300_DYING_BACKOFF_MAX{8000};
+inline constexpr std::int64_t MODBUS_300_DYING_RETRIES = 2;
+inline constexpr std::int64_t MODBUS_300_DYING_DEMOTE_AFTER = 3;
+
+// The keys of a dying unit in `mode`, for the bounds of
+// `scada/test/demotion_bounds.h`: its gateway's 20 units, its `normal`
+// group's period, and two requests in one period, the `normal` one and, at
+// most, the 10 s `slow` one, since failures count across groups (DI 7.4).
+[[nodiscard]] FailureKeys modbus_300_dying_keys(FailureMode mode);
 
 // A poll group of the tree: its name, period and priority.
 struct Modbus300Group {
