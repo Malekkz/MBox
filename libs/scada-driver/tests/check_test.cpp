@@ -837,6 +837,11 @@ public:
                        HalChannelState& state) const noexcept override {
         inner_.close_channel(channel, state);
     }
+    [[nodiscard]] HalPlacement placement(
+        const CompiledChannel& channel,
+        const HalChannelState& state) const noexcept override {
+        return inner_.placement(channel, state);
+    }
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,
         SampleSink& out) const noexcept override {

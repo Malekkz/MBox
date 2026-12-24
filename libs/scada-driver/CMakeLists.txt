@@ -39,6 +39,7 @@ scada_add_library(scada-driver
     src/fail_safe.cpp
     src/fail_safe_budget.cpp
     src/helper_mailbox.cpp
+    src/helper_thread.cpp
     src/scan_engine.cpp
     src/scan_engine_fail_safe.cpp
     src/channel_opener.cpp

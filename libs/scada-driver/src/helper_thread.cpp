@@ -1,0 +1,229 @@
+#include "helper_thread.h"
+
+#include <pthread.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <ctime>
+#include <string_view>
+#include "helper_mailbox.h"
+#include "scada/common/log.h"
+#include "scada/common/realtime.h"
+#include "scada/common/result.h"
+#include "scada/common/stack_prefault.h"
+#include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/realtime_thread.h"
+
+namespace scada::driver::detail {
+
+namespace {
+
+constexpr std::int64_t NS_PER_S = 1'000'000'000;
+
+// The helper's stack (13.1): 256 KiB, the scan's build setting; the
+// sanitizer builds give it more. Three quarters are prefaulted, as the
+// scan's (D-312), so that #557's fix covers helpers too.
+constexpr std::size_t HELPER_STACK_BYTES = SCADA_DRIVER_WORKER_STACK_BYTES;
+constexpr std::size_t PREFAULT_BYTES = HELPER_STACK_BYTES / 4 * 3;
+
+// The kernel's limit on a thread name, without its terminating zero.
+constexpr std::size_t THREAD_NAME_LIMIT = 15;
+// `io.h` and at most ten digits of a 32-bit index.
+constexpr std::size_t INDEX_DIGITS = 10;
+static_assert(HELPER_NAME_PREFIX.size() + INDEX_DIGITS <= THREAD_NAME_LIMIT);
+
+std::string_view errno_name(int error) noexcept {
+    switch (error) {
+        case EPERM:
+            return "EPERM";
+        case EINVAL:
+            return "EINVAL";
+        default:
+            return "other";
+    }
+}
+
+SCADA_RT std::int64_t now_ns() noexcept {
+    timespec now{};
+    (void)::clock_gettime(CLOCK_MONOTONIC, &now);
+    return (static_cast<std::int64_t>(now.tv_sec) * NS_PER_S) + now.tv_nsec;
+}
+
+SCADA_RT timespec to_timespec(std::int64_t time_ns) noexcept {
+    return timespec{.tv_sec = static_cast<time_t>(time_ns / NS_PER_S),
+                    .tv_nsec = static_cast<long>(time_ns % NS_PER_S)};
+}
+
+std::int64_t wall_ns() noexcept {
+    timespec wall{};
+    (void)::clock_gettime(CLOCK_REALTIME, &wall);
+    return (static_cast<std::int64_t>(wall.tv_sec) * NS_PER_S) + wall.tv_nsec;
+}
+
+// Names the calling thread `io.h<index>`: 0, or the error.
+int name_helper(std::uint32_t index) noexcept {
+    std::array<char, THREAD_NAME_LIMIT + 1> name{};
+    std::copy(HELPER_NAME_PREFIX.begin(), HELPER_NAME_PREFIX.end(),
+              name.begin());
+    char* const digits = name.data() + HELPER_NAME_PREFIX.size();
+    const auto made =
+        std::to_chars(digits, name.data() + THREAD_NAME_LIMIT, index);
+    *made.ptr = '\0';
+    return ::pthread_setname_np(::pthread_self(), name.data());
+}
+
+}  // namespace
+
+HelperPriority helper_priority(int scan_priority, bool scan_realtime) noexcept {
+    if (!scan_realtime) {
+        return {.priority = 0, .reason = HelperRealtime::SCAN_NOT_REALTIME};
+    }
+    const int below = scan_priority - 1;
+    if (below < 1) {
+        return {.priority = 0, .reason = HelperRealtime::CLAMPED};
+    }
+    return {.priority = below, .reason = HelperRealtime::APPLIED};
+}
+
+HelperThread::~HelperThread() {
+    request_stop();
+    join();
+}
+
+Status HelperThread::start() noexcept {
+    if (setup_.hal == nullptr || setup_.channel == nullptr ||
+        setup_.mailbox == nullptr || setup_.clock == nullptr ||
+        setup_.period == nullptr) {
+        return {StatusCode::INVALID_ARGUMENT, "a helper needs its whole setup"};
+    }
+    if (started_) {
+        return {StatusCode::UNAVAILABLE, "the helper thread was started"};
+    }
+    const Result<ThreadPolicy> started = start_normal_thread(
+        thread_, HELPER_STACK_BYTES,
+        [](void* self) -> void* {
+            static_cast<HelperThread*>(self)->run();
+            return nullptr;
+        },
+        this);
+    if (!started.ok()) {
+        return {StatusCode::UNAVAILABLE, "cannot start a helper thread"};
+    }
+    policy_ = started.value();
+    started_ = true;
+    return {};
+}
+
+void HelperThread::join() noexcept {
+    if (!started_) {
+        return;
+    }
+    (void)::pthread_join(thread_, nullptr);
+    started_ = false;
+}
+
+void HelperThread::run() noexcept {
+    const int named = name_helper(setup_.index);
+    // Outside the cycle: the stack is faulted in, and under the process's
+    // MCL_ONFAULT lock locked, before the first cycle (D-312).
+    prefault_stack(PREFAULT_BYTES);
+    const HelperPriority wanted =
+        helper_priority(setup_.scan_priority, setup_.scan_realtime);
+    RealtimeOutcome outcome{};
+    if (wanted.priority > 0) {
+        outcome = try_realtime(wanted.priority);
+    }
+    realtime_.store(wanted.priority > 0 && !outcome.applied
+                        ? HelperRealtime::REFUSED
+                        : wanted.reason,
+                    std::memory_order_relaxed);
+    log_start(wanted, outcome, named);
+    running_.store(true, std::memory_order_release);
+    cycle_loop();
+}
+
+SCADA_RT void HelperThread::cycle_loop() noexcept {
+    std::int64_t next = now_ns();
+    while (!stop_.load(std::memory_order_acquire)) {
+        HalChannelState* const state = state_.load(std::memory_order_acquire);
+        if (state != nullptr &&
+            serve_request(*setup_.hal, *setup_.channel, *state, *setup_.mailbox,
+                          *setup_.clock)) {
+            served_.fetch_add(1, std::memory_order_relaxed);
+        }
+        progress_.fetch_add(1, std::memory_order_relaxed);
+        // The scan's period as last asked for (a live re-time reaches the
+        // helper at its next cycle, D-359).
+        next += setup_.period->wanted_ns();
+        const std::int64_t now = now_ns();
+        if (next <= now) {
+            // Overran: counted, and the next starts at once, not caught up.
+            overruns_.fetch_add(1, std::memory_order_relaxed);
+            next = now;
+            continue;
+        }
+        const timespec until = to_timespec(next);
+        while (::clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until,
+                                 nullptr) == EINTR) {
+        }
+    }
+}
+
+void HelperThread::log_start(const HelperPriority& wanted,
+                             const RealtimeOutcome& outcome,
+                             int named) noexcept {
+    if (log_ == nullptr) {
+        return;
+    }
+    const std::int64_t now = wall_ns();
+    const std::string_view channel = setup_.channel->name;
+    {
+        if (named != 0) {
+            (void)log_->push(LogLevel::WARNING, now,
+                             "helper thread not named: tools cannot find it "
+                             "by name",
+                             {{"MESSAGE_ID", "io-helper-unnamed"},
+                              {"CHANNEL", channel},
+                              {"ERRNO", named == ERANGE ? "ERANGE" : "other"}});
+        }
+        // The priority fits 0 to 98, two digits.
+        std::array<char, 4> digits{};
+        const auto made = std::to_chars(
+            digits.data(), digits.data() + digits.size(), wanted.priority);
+        const std::string_view priority(
+            digits.data(), static_cast<std::size_t>(made.ptr - digits.data()));
+        if (wanted.priority > 0 && outcome.applied) {
+            (void)log_->push(LogLevel::INFO, now,
+                             "helper thread runs under SCHED_FIFO",
+                             {{"MESSAGE_ID", "io-helper-realtime"},
+                              {"CHANNEL", channel},
+                              {"RT_PRIORITY", priority},
+                              {"APPLIED", "true"}});
+            return;
+        }
+        std::string_view reason = "scan-not-realtime";
+        if (wanted.priority > 0) {
+            reason = "refused";
+        } else if (wanted.reason == HelperRealtime::CLAMPED) {
+            reason = "clamped";
+        }
+        (void)log_->push(
+            LogLevel::WARNING, now,
+            "helper thread runs under the normal scheduler",
+            {{"MESSAGE_ID", "io-helper-realtime"},
+             {"CHANNEL", channel},
+             {"RT_PRIORITY", priority},
+             {"APPLIED", "false"},
+             {"REASON", reason},
+             {"ERRNO",
+              wanted.priority > 0 ? errno_name(outcome.error) : "none"}});
+    }
+}
+
+}  // namespace scada::driver::detail
