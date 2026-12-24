@@ -156,7 +156,9 @@ endif()
 # is a CTest test of its own (#552, D-356): together they took 42-62 s under
 # the thread sanitizer on CI and came near 120 s beside other tests; the
 # work and the assertions are unchanged. `.others` holds the CompileBounds
-# cases. Each keeps 120 s until CI times each case (D-356).
+# cases. Limits by D-270's rule from PR 553's CI, whose tsan times were the
+# longest of every build: 27.2 s and 28.5 s per case, 90 s each (2.4 times,
+# rounded up to 30 s); 22.1 s for `.others`, 60 s (D-356).
 scada_add_test(scada-driver-compile-bounds-test KIND unit
   SOURCES
     compile_bounds_test.cpp
@@ -169,7 +171,9 @@ scada_add_test(scada-driver-compile-bounds-test KIND unit
 set_tests_properties(
   scada-driver-compile-bounds-test.CompanionBounds.MoreCompanionsThanASlotHoldsAreRefused
   scada-driver-compile-bounds-test.CompanionBounds.AHealthPointPastWhatASlotHoldsIsRefused
-  scada-driver-compile-bounds-test.others PROPERTIES TIMEOUT 120)
+  PROPERTIES TIMEOUT 90)
+set_tests_properties(scada-driver-compile-bounds-test.others
+  PROPERTIES TIMEOUT 60)
 scada_add_test(scada-driver-plan-property-test KIND unit
   SOURCES plan_property_test.cpp
   DEPENDS scada::driver)
