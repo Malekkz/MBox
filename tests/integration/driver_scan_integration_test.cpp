@@ -1487,6 +1487,7 @@ constexpr int REASON_SHIFT = 16;
 constexpr std::int32_t UNKNOWN_TARGET = 10 << REASON_SHIFT;
 constexpr std::int32_t CONFIG_MISMATCH = 17 << REASON_SHIFT;
 constexpr std::int32_t BUSY = 19 << REASON_SHIFT;
+constexpr std::int32_t COMM_FAIL = 25 << REASON_SHIFT;
 constexpr std::int32_t NOT_STARTED = 60 << REASON_SHIFT;
 constexpr std::int32_t NO_RESPONSE = 40 << REASON_SHIFT;
 constexpr std::string_view COMMANDS_RUNNING =
@@ -1561,11 +1562,15 @@ protected:
             posted != SCADA_OK) {
             return ::testing::AssertionFailure() << "post: " << posted;
         }
+        last_status_ = SCADA_RESULT_OK;
+        last_code_ = 0;
         const std::optional<scada_write_result> got = requester_->result(0);
         if (!got.has_value()) {
             return ::testing::AssertionFailure()
                    << "no result: " << this->driver().err();
         }
+        last_status_ = got->status;
+        last_code_ = got->protocol_error;
         if (got->status != status || got->protocol_error != code) {
             return ::testing::AssertionFailure()
                    << "status " << int{got->status} << ", code "
@@ -1576,6 +1581,22 @@ protected:
     // A READ_NOW of `tag` is answered OK.
     ::testing::AssertionResult reads_now(const std::string& tag) {
         return answers(read_now(requester_->handle(tag)), SCADA_RESULT_OK, 0);
+    }
+
+    // A READ_NOW of `tag` is answered OK once its channel is open: until
+    // then the driver, which takes requests before the first open ends,
+    // answers REJECTED COMM_FAIL (DI 8.2 check 11, D-335), and nothing else.
+    ::testing::AssertionResult reads_now_once_open(const std::string& tag) {
+        const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (std::chrono::steady_clock::now() < end) {
+            const ::testing::AssertionResult read = reads_now(tag);
+            if (read || last_code_ != COMM_FAIL ||
+                last_status_ != SCADA_RESULT_REJECTED) {
+                return read;
+            }
+        }
+        return ::testing::AssertionFailure()
+               << "never open: " << this->driver().err();
     }
 
     // A READ_NOW of `tag` is rejected with CONFIG_MISMATCH.
@@ -1612,6 +1633,9 @@ protected:
 
 private:
     std::unique_ptr<Requester> requester_;
+    // The last answer `answers` took.
+    std::uint8_t last_status_ = SCADA_RESULT_OK;
+    std::int32_t last_code_ = 0;
 };
 
 using IoCommands = WithCommands<IoProcess>;
@@ -1700,7 +1724,7 @@ TEST_F(IoCommands, ALiveReloadKeepsTakingRequests) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     start_commands({inputs_tags()}, SIM_INPUTS);
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(reads_now("d1.button"));
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
     add_active(2, ID_B, SIM_INPUTS, "20ms");
     ASSERT_TRUE(reads_now_until("d1.button", RETIMED).has_value());
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
@@ -1746,7 +1770,9 @@ protected:
         // One round trip first: the requester, attached before the driver,
         // finds its result queue only at its next look, up to a second
         // later (TD 8.4), and the orders of the burst would be done by then.
-        ASSERT_TRUE(reads_now("d1.button"));
+        // And the channel is open: after a reload the value may be the one
+        // read before it.
+        ASSERT_TRUE(reads_now_once_open("d1.button"));
         const std::uint32_t button = requester().handle("d1.button");
         ASSERT_EQ(requester().post_all(0, std::vector<scada_write_request>(
                                               PENDING + 1, read_now(button))),
@@ -1765,9 +1791,11 @@ protected:
         expect_answers(PENDING + 1);
         EXPECT_EQ(busy_, 1U);
         EXPECT_EQ(by_library_, 0U);  // the driver had taken every one
+        EXPECT_EQ(not_open_, 0U);    // the channel was open
     }
 
-    // `posted` requests were answered, each once and as above.
+    // `posted` requests were answered, each once: as above, or COMM_FAIL
+    // by a driver that runs again and has not opened the channel yet.
     void expect_answers(std::size_t posted) {
         while (answered_.size() < posted) {
             ASSERT_TRUE(take_one()) << answered_.size() << " answers of "
@@ -1777,9 +1805,10 @@ protected:
             requester().result(0, std::chrono::milliseconds(200)).has_value());
         const std::set<std::uint64_t> each(answered_.begin(), answered_.end());
         EXPECT_EQ(each.size(), posted) << "an id answered twice";
-        EXPECT_EQ(strange_, 0U);
+        EXPECT_EQ(strange_, "");
         std::cout << "answered: ok=" << ok_ << " aborted=" << aborted_
-                  << " busy=" << busy_ << " by_library=" << by_library_ << "\n";
+                  << " busy=" << busy_ << " by_library=" << by_library_
+                  << " not_open=" << not_open_ << "\n";
     }
 
     // Posts READ_NOWs, each a few ms after the one before, and takes the
@@ -1877,7 +1906,8 @@ protected:
 
     void forget_answers() {
         answered_.clear();
-        busy_ = ok_ = aborted_ = by_library_ = strange_ = 0;
+        busy_ = ok_ = aborted_ = by_library_ = not_open_ = 0;
+        strange_.clear();
     }
 
 private:
@@ -1899,8 +1929,12 @@ private:
         } else if (got->status == SCADA_RESULT_ABORTED &&
                    got->protocol_error == 0) {
             ++by_library_;  // never handed to the driver (TD 9.5)
+        } else if (got->status == SCADA_RESULT_REJECTED &&
+                   got->protocol_error == COMM_FAIL) {
+            ++not_open_;  // before the channel's open (8.2 check 11, D-335)
         } else {
-            ++strange_;
+            strange_ += "status " + std::to_string(got->status) + " code " +
+                        std::to_string(got->protocol_error) + "; ";
         }
         return true;
     }
@@ -1910,7 +1944,8 @@ private:
     std::size_t ok_ = 0;
     std::size_t aborted_ = 0;
     std::size_t by_library_ = 0;
-    std::size_t strange_ = 0;
+    std::size_t not_open_ = 0;
+    std::string strange_;  // every other answer
 };
 
 // m5. DI 10, Q5: SIGTERM with orders taken and waiting: each answered once,
@@ -1976,7 +2011,7 @@ TEST_F(ScanCommandsProcess, ADetachingReloadAnswersEveryQueuedRequestOnce) {
     EXPECT_EQ(by_library(), 0U);
     ASSERT_TRUE(commands_ran(2)) << driver().err();
     fs::remove(gate);
-    EXPECT_TRUE(reads_now("d1.button"));
+    EXPECT_TRUE(reads_now_once_open("d1.button"));
     (void)stop_cleanly();
 }
 
@@ -1985,7 +2020,7 @@ TEST_F(ScanCommandsProcess, ADetachingReloadAnswersEveryQueuedRequestOnce) {
 TEST_F(ScanCommandsProcess, RequestsPostedAcrossADetachingReloadAreAnswered) {
     start_held();
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(reads_now("d1.button"));
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
     const std::optional<std::size_t> posted = post_across([this] {
         add_active(2, ID_B, few_pending("3s"));
         return commands_ran(2);
@@ -1994,7 +2029,19 @@ TEST_F(ScanCommandsProcess, RequestsPostedAcrossADetachingReloadAreAnswered) {
     EXPECT_GT(posted.value_or(0), 0U);
     expect_answers(posted.value_or(0));
     ASSERT_FALSE(HasFatalFailure());
-    EXPECT_TRUE(reads_now("d1.button"));
+    EXPECT_TRUE(reads_now_once_open("d1.button"));
+    (void)stop_cleanly();
+}
+
+// A channel whose open fails, and one not opened yet, answers a READ_NOW
+// REJECTED COMM_FAIL (DI 8.2 check 11, D-335): the answer the reloads above
+// may give between the start of the command thread and the channel's open.
+TEST_F(ScanCommandsProcess, AReadNowOfAChannelNotOpenIsCommFail) {
+    start_commands({inputs_tags()}, few_pending(),
+                   {"--input-high", "3", "--fail-opens", "1000"});
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(answers(read_now(requester().handle("d1.button")),
+                        SCADA_RESULT_REJECTED, COMM_FAIL));
     (void)stop_cleanly();
 }
 
