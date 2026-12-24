@@ -3,23 +3,29 @@
 // handling.
 //
 // Each cycle, per channel, before read_inputs: the orders queued are taken
-// with one read of the order eventfd, then checked again right before
-// write_outputs (the device's state and epoch, the expiry, check 6 for an
-// AUTO order), claimed, and written in one write_outputs call; two orders of
-// one line in a cycle are written in two cycles, in the order they were
-// taken. Every order claimed is answered: a refusal, or its HAL result.
-// "No audit, no action" stays with the command thread, which journals each
-// request before it queues the order (2.4): nothing here bypasses it.
+// from the link's ring, with no system call (13.3; D-335), then checked
+// again right before write_outputs (the device's state and epoch, the expiry,
+// check 6 for an AUTO order), claimed, and written in one write_outputs call;
+// two orders of one line in a cycle are written in two cycles, in the order
+// they were taken. Every order claimed is answered: a refusal, or its HAL
+// result. A READ_NOW of an input is answered after the cycle's read_inputs
+// (8.14). "No audit, no action" is the requester's: it posts the request's
+// event record before the request (TD 9.3, DI 8). The driver never sees that
+// record and cannot check it, and it posts no event record of its own: the
+// command thread posts the answer to the `result` queue (D-335, which
+// corrects D-265).
 
 #include "scada/common/realtime.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
+#include "scada/driver/transport.h"
 #include "scada/driver/write_outcome.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
@@ -34,6 +40,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 
 namespace scada::driver::detail {
 
@@ -66,6 +73,19 @@ SCADA_RT WriteAnswer answer_of(HalWriteResult result) noexcept {
     return {.answer = Answer{.status = SCADA_RESULT_REJECTED,
                              .reason = Reason::COMM_FAIL},
             .sent = false};
+}
+
+// Whether the read of an input by a READ_NOW was answered by the device
+// (8.14): the last sample of `point` in an OK read, unless COMM_FAIL.
+SCADA_RT bool was_read(std::span<const DeliveredSample> samples,
+                       std::uint32_t point) noexcept {
+    bool read = false;
+    for (const DeliveredSample& sample : samples) {
+        if (sample.point == point) {
+            read = sample.sample.outcome != driver::Outcome::COMM_FAIL;
+        }
+    }
+    return read;
 }
 
 // The output an order names, or null when the configuration has none.
@@ -113,22 +133,15 @@ SCADA_RT RawValue raw_of(const Order& order, const WriteStep& step) noexcept {
 
 }  // namespace
 
-SCADA_RT bool ScanEngine::take_orders(Channel& channel) noexcept {
+SCADA_RT bool ScanEngine::take_orders(Channel& channel,
+                                      std::int64_t now) noexcept {
     OrderLink* link = channel.served.link;
     if (link == nullptr) {
         return false;
     }
-    // One read of the order eventfd per channel and cycle (13.3): an order
-    // queued after it wakes the next cycle's read.
-    link->clear_order_wake();
     bool posted = false;
     Order order{};
     while (link->next_order(order)) {
-        if (order.output == NO_OUTPUT) {
-            // A READ_NOW (8.14): a local input is read every cycle anyway.
-            posted |= link->refuse(order, Reason::NOT_SUPPORTED);
-            continue;
-        }
         // An order of another generation or configuration ends with
         // nothing sent (D-218); 0 is of the running configuration.
         if (order.generation != channel.served.generation ||
@@ -136,6 +149,10 @@ SCADA_RT bool ScanEngine::take_orders(Channel& channel) noexcept {
              order.config_epoch != channel.served.config_epoch)) {
             posted |=
                 link->refuse(order, SCADA_RESULT_ABORTED, Reason::NOT_STARTED);
+            continue;
+        }
+        if (order.output == NO_OUTPUT) {
+            posted |= take_read(channel, order, now);
             continue;
         }
         // 2.4: the command thread admits no more than the link holds; a
@@ -147,6 +164,54 @@ SCADA_RT bool ScanEngine::take_orders(Channel& channel) noexcept {
         }
         channel.pending.push_back(order);
     }
+    return posted;
+}
+
+SCADA_RT bool ScanEngine::take_read(Channel& channel, const Order& order,
+                                    std::int64_t now) const noexcept {
+    OrderLink& link = *channel.served.link;
+    const CompiledChannel& compiled = *channel.served.compiled;
+    if (order.device >= compiled.devices.size() ||
+        order.point >= compiled.devices[order.device].points.size()) {
+        return link.refuse(order, Reason::NOT_SUPPORTED);
+    }
+    if (!compiled.enabled || !compiled.devices[order.device].enabled) {
+        return link.refuse(order, Reason::CONFIG_MISMATCH);  // check 8
+    }
+    if (!channel.points[channel.first_point[order.device] + order.point]
+             .input) {
+        // An output's line is never read back (13.2).
+        return link.refuse(order, Reason::NOT_SUPPORTED);
+    }
+    if (stopping_) {
+        return link.refuse(order, SCADA_RESULT_ABORTED, Reason::NOT_STARTED);
+    }
+    if (channel.state == nullptr) {
+        return link.refuse(order, Reason::COMM_FAIL);  // no HAL call (13.5)
+    }
+    if (now >= order.request.expiry_mono_ns) {
+        const Answer expired =
+            judge_step(0, 1, StepEnd::EXPIRED, DecodeResult{}).answer;
+        return link.refuse(order, expired.status, expired.reason);
+    }
+    if (channel.reads.size() >= channel.reads.capacity()) {
+        return link.refuse(order, Reason::BUSY);  // check 10 broken (2.4)
+    }
+    channel.reads.push_back(order);
+    return false;
+}
+
+SCADA_RT bool ScanEngine::answer_reads(
+    Channel& channel, std::span<const DeliveredSample> samples) noexcept {
+    bool posted = false;
+    for (const Order& order : channel.reads) {
+        const bool read =
+            was_read(samples, channel.first_point[order.device] + order.point);
+        posted |= read ? channel.served.link->answer_read(order)
+                       : channel.served.link->refuse(
+                             order, SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE);
+    }
+    channel.reads.clear();
     return posted;
 }
 

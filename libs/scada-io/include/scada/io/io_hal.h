@@ -38,6 +38,9 @@ namespace scada::io {
 namespace gpio {
 class Kernel;
 }  // namespace gpio
+namespace detail {
+struct GpioOpened;
+}  // namespace detail
 
 // The codes of configuration schemas contract B.5 (0.26.1) and the
 // framework's second-line codes of DI 17.1 that the `io` compile gives.
@@ -113,11 +116,14 @@ public:
                        driver::HalChannelState& state) const noexcept override;
 
     // Scan thread. A `gpio` channel: one `get values` call per line
-    // request, one sample per input line; FAILED, with no sample, if a call
-    // fails.
+    // request, one sample per input line, a line whose debounce the kernel
+    // refused debounced in the decode (D-350); FAILED, with no sample, if a
+    // call fails.
     //
     // A simulator channel: one sample per input: the value the tool set,
-    // else its profile at the time since the channel's open. With the shared
+    // else its profile at the time since the channel's open; a digital
+    // input with `debounce` gives its level debounced in the decode, as a
+    // `gpio` line the kernel cannot debounce does (D-350). With the shared
     // state, FAILED if the tool made every call fail, and first the delay the
     // tool set, waited by reading the clock. Allocates nothing.
     SCADA_RT [[nodiscard]] driver::HalStatus read_inputs(
@@ -154,6 +160,10 @@ private:
     [[nodiscard]] driver::HalStatus open_gpio(
         const driver::CompiledChannel& channel,
         std::unique_ptr<driver::HalChannelState>& state) const noexcept;
+    // After a `gpio` open that succeeded: the NOTICE of its lines debounced
+    // in the decode, once per change (D-350). May throw std::bad_alloc.
+    void note_decode(const driver::CompiledChannel& channel,
+                     const detail::GpioOpened& opened) const;
 
     const driver::Clock* clock_;
     Logger* logger_;
@@ -163,6 +173,10 @@ private:
     // The reason of each `gpio` channel's last failed open, by channel:
     // its record is written once per change. Main thread only.
     mutable std::map<std::string, std::string> gpio_reasons_;
+    // The reason and points of each `gpio` channel's debounce in the decode
+    // at its last open, by channel: its NOTICE is written once per change,
+    // not at every reopen (D-350). Main thread only.
+    mutable std::map<std::string, std::string> gpio_decodes_;
 };
 
 }  // namespace scada::io

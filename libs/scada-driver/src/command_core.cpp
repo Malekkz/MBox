@@ -172,8 +172,15 @@ CommandCore::CommandCore(const CompiledConfig& config,
 
 void CommandCore::add_target(std::uint32_t handle, TargetRef target) {
     // Once, at the start: never per READ_NOW (PR 219 S10).
-    if (target.channel < config_->channels.size() &&
-        target.device < config_->channels[target.channel].devices.size()) {
+    if (target.scanned) {
+        // An input of local I/O; an output's line is never read back
+        // (13.2). check_read_now refuses a wo point.
+        target.read_now = target.output == NO_OUTPUT
+                              ? std::optional<std::uint32_t>(0)
+                              : std::nullopt;
+    } else if (target.channel < config_->channels.size() &&
+               target.device <
+                   config_->channels[target.channel].devices.size()) {
         // One table per device, one pass over its plan (8a-2c-1): one call
         // per target would be quadratic in the plan.
         const CompiledDevice& device =

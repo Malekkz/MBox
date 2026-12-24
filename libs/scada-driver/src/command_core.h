@@ -76,6 +76,9 @@ struct TargetRef {
     // start (PR 219 S10).
     // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers may omit it (-Wmissing-field-initializers)
     std::optional<std::uint32_t> read_now{};
+    // A point the scan of local I/O reads every cycle (13.2): it has no
+    // poll plan, and a READ_NOW of it waits for the next read (D-335).
+    bool scanned = false;
 };
 
 // Where results go: the `result` queue of a source.
