@@ -11,7 +11,8 @@ with a later slice of #107 (107-c2b); until then a configuration with an
 output is refused at start.
 
 `main` only hands the command line to `scada::io::run_process`
-(`libs/scada-io/include/scada/io/process.h`). That function:
+(`libs/scada-io/include/scada/io/process.h`). With `--check` that function
+runs the check mode and returns before anything else (D-358). Otherwise it:
 
 1. locks the memory (D-312);
 2. runs the framework's `Driver` over an `IoHal` in store mode;
@@ -21,8 +22,18 @@ output is refused at start.
 
 ```
 scada-io --store DIR [--base-dir DIR] [--retain-dir DIR] [--tagd-uid N]
+scada-io --check
 scada-io --help
 ```
+
+`scada-io --check` is io's check mode, run by `scada-conf` at stage 7
+(configuration schemas 13.1; D-358). It reads process io's expanded file
+from descriptor 3, compiles it with the I/O HAL's compile and writes the
+diagnostics in the line form on standard output. It opens no device, starts
+no thread and writes no log. Exit 0: accepted; 1: refused, with at least one
+error line; 2: not run (for one, `--check` with another argument). It
+refuses only what the compile refuses: a configuration with a local output
+passes the check while the start still refuses it, until 107-c2b (D-358).
 
 The scan runs every 10 ms. No option changes the period (D-312). Each
 option is given at most once; a repeated one is refused.
@@ -45,7 +56,11 @@ Exit status:
 ```
 ctest --preset unit -R scada-io-unit-test
 ctest --preset integration -R scada-driver-scan-integration-test
+ctest --preset integration -R scada-driver-check-integration-test
 ```
 
 The integration test's `IoProcess` and `IoCommands` cases run `scada-io`
-against `scada-tagd` on the simulator.
+against `scada-tagd` on the simulator. The check integration test runs
+`scada-io --check` by `scada-conf`'s stage 7 runner, and traces it (not in
+the sanitizer builds, D-203); `libs/scada-io/tests/check_mode_test.cpp`
+runs the check mode in the unit test's process.
