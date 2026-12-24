@@ -311,6 +311,7 @@ bool panel_allows(const TagReading& panel, bool active) noexcept {
     return panel.code == SCADA_OK && panel.value.type == SCADA_TYPE_BOOL &&
            panel.value.quality == SCADA_QUALITY_GOOD &&
            value_flags(panel.value.quality_flags) == 0 &&
+           panel.value.value <= 1 &&  // neither state: unknown, so closed
            (panel.value.value != 0) != active;
 }
 

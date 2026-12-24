@@ -346,8 +346,12 @@ SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
                 continue;
             }
             const bool level = line_of(*lines_, *binding).level;
-            (void)out.add(this_point, RawSample{.outcome = Outcome::VALUE,
-                                                .raw = raw_bool(level)});
+            (void)out.add(
+                this_point,
+                RawSample{.outcome = lines_->failing_point == this_point
+                                         ? Outcome::COMM_FAIL
+                                         : Outcome::VALUE,
+                          .raw = raw_bool(level)});
         }
     }
     for (const std::uint32_t extra : lines_->extra_samples) {

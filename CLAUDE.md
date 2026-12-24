@@ -9,7 +9,8 @@ change, whoever or whatever makes it.
    decides what the system is. Do not contradict it.
 2. `docs/contracts/` holds the interface contracts. A contract decides how two
    parts talk to each other. Code must match the contract, never the reverse.
-3. `docs/decisions.md` records every choice the reference document left open.
+3. `docs/decisions/` (one file per decision; format in `docs/decisions.md`)
+   records every choice the reference document left open.
 4. `docs/coding-standard.md` is the C++ coding standard. Read it before
    writing or reviewing C++.
 
@@ -47,7 +48,8 @@ A pull request is ready only when all of these hold:
 - [ ] Interface or behaviour changes are reflected in the documentation in the
       same pull request.
 - [ ] No contract changed without a version bump and a migration note.
-- [ ] Any choice the documents left open is recorded in `docs/decisions.md`.
+- [ ] Any choice the documents left open is recorded in `docs/decisions/`
+      (one file per decision; format in `docs/decisions.md`).
 - [ ] The pull request description lists what was tested and how.
 
 Never mark work as done with failing or skipped tests. If a test cannot pass
@@ -143,7 +145,8 @@ Stop, write down the question in the issue, and wait for an answer when:
 - the task turns out to be much larger than the issue describes.
 
 For anything else that is unspecified, choose the simplest option that fits the
-reference document, record it in `docs/decisions.md`, and continue.
+reference document, record it in `docs/decisions/` (one file per decision;
+format in `docs/decisions.md`), and continue.
 
 ## Commands
 

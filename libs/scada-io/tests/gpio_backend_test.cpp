@@ -15,6 +15,7 @@
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
+#include "scada/driver/transport.h"
 #include "scada/io/gpio_kernel.h"
 #include "scada/io/io_hal.h"
 #include "scada/io/sim_state.h"
@@ -22,6 +23,7 @@
 #include <gtest/gtest.h>
 #include <linux/gpio.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -115,8 +117,10 @@ struct Fixture {
                      std::string_view channel = CHANNEL)
         : Fixture(Tree{test::io_tree(channel, points)}) {}
 
-    explicit Fixture(const Tree& tree) {
-        compiled = compile_io(tree.yaml);
+    explicit Fixture(
+        const Tree& tree,
+        std::optional<std::int64_t> scan_period_ns = std::nullopt) {
+        compiled = compile_io(tree.yaml, scan_period_ns);
         Result<Logger> made =
             Logger::create(std::make_unique<RecordsSink>(records),
                            LoggerOptions{.component = "scada-io-test",
@@ -534,28 +538,29 @@ INSTANTIATE_TEST_SUITE_P(
                  "may not be requested: EACCES (the device's group or "
                  "permissions)",
                  "a"},
-        OpenCase{"ASettingRefused", input("a", "1", ", debounce: 10ms"), "",
-                 [](FakeKernel& kernel) {
-                     board_of_8(kernel);
-                     kernel.request_error = EINVAL;
-                     kernel.requests_refused = 2;
-                 },
-                 HalStatus::FAILED,
-                 "debounce refused: EINVAL (an unsupported bias is "
-                 "ignored); no decode debounce yet (#524)",
-                 "a"},
-        // A controller whose lines give the kernel no interrupt cannot have
-        // the kernel's own debounce.
-        OpenCase{"ADebounceWithoutAnInterrupt",
+        // A refused debounce is retried without it (D-350); a retry refused
+        // for another reason fails the open with that reason, which does
+        // not blame the debounce. Two opens: attempts 0 to 3.
+        OpenCase{"ARetryRefusedForAnotherReason",
                  input("a", "1", ", debounce: 10ms"), "",
                  [](FakeKernel& kernel) {
                      board_of_8(kernel);
-                     kernel.request_error = ENXIO;
-                     kernel.requests_refused = 2;
+                     kernel.attempt_errors = {
+                         {0, ENXIO}, {1, EBUSY}, {2, ENXIO}, {3, EBUSY}};
                  },
-                 HalStatus::FAILED,
-                 "debounce refused: ENXIO (no interrupt for it); no decode "
-                 "debounce yet (#524)",
+                 HalStatus::FAILED, "a line is in use by another consumer",
+                 "a"},
+        // EINVAL to a debounce, to a debounce of 0, and to the request
+        // without one: a setting refused, not a debounce. Attempts 0 to 5.
+        OpenCase{"ASettingRefused", input("a", "1", ", debounce: 10ms"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.chip_model[0].lines[1].can_debounce = false;
+                     kernel.no_debounce_error = EINVAL;
+                     kernel.zero_debounce_refused = true;
+                     kernel.attempt_errors = {{2, EINVAL}, {5, EINVAL}};
+                 },
+                 HalStatus::FAILED, "the lines' settings were refused: EINVAL",
                  "a"},
         // ENXIO without a debounce is not about debounce.
         OpenCase{"AnotherErrorWithoutADebounce", input("a", "1"), "",
@@ -646,6 +651,306 @@ TEST(GpioBackend, AFailedReadGivesNoSample) {
     fixture.kernel.get_error = 0;
     EXPECT_EQ(fixture.read(status).size(), 66U);
     EXPECT_EQ(status, HalStatus::OK);
+}
+
+// The debounce in the decode, where the kernel refuses it (DI 13.1; #524,
+// D-350).
+
+constexpr std::int64_t NS_MS = 1'000'000;
+
+// The debounce period each line of `request` asks for, by offset; lines
+// without a debounce attribute are not in it.
+std::map<std::uint32_t, std::uint32_t> debounce_asked(
+    const gpio_v2_line_request& request) {
+    std::map<std::uint32_t, std::uint32_t> out;
+    for (std::uint32_t bit = 0; bit < request.num_lines; ++bit) {
+        const std::uint64_t mask = std::uint64_t{1} << bit;
+        for (std::uint32_t slot = 0; slot < request.config.num_attrs; ++slot) {
+            const gpio_v2_line_config_attribute& attribute =
+                gpio::attributes(request.config)[slot];
+            if (attribute.attr.id == GPIO_V2_LINE_ATTR_ID_DEBOUNCE &&
+                (attribute.mask & mask) != 0) {
+                out[gpio::offsets(request)[bit]] =
+                    gpio::debounce_of(attribute.attr);
+            }
+        }
+    }
+    return out;
+}
+
+// The levels of lines 1 and 2 of the first chip set, the clock at `ms`
+// after `start`, and one read; its samples by point.
+std::map<std::uint32_t, bool> read_at(Fixture& fixture, std::int64_t start,
+                                      std::int64_t after_ms, bool one,
+                                      bool two) {
+    fixture.clock.now_ns = start + after_ms * NS_MS;
+    fixture.kernel.chip_model[0].lines[1].high = one;
+    fixture.kernel.chip_model[0].lines[2].high = two;
+    HalStatus status = HalStatus::FAILED;
+    std::map<std::uint32_t, bool> out = fixture.read(status);
+    EXPECT_EQ(status, HalStatus::OK);
+    return out;
+}
+
+// One record holds each of `parts`.
+::testing::AssertionResult one_record_with(
+    const std::vector<std::string>& records,
+    const std::vector<std::string>& parts) {
+    std::size_t found = 0;
+    for (const std::string& line : records) {
+        if (std::all_of(parts.begin(), parts.end(), [&line](const auto& part) {
+                return line.find(part) != std::string::npos;
+            })) {
+            ++found;
+        }
+    }
+    if (found != 1) {
+        return ::testing::AssertionFailure()
+               << found << " records: " << ::testing::PrintToString(records);
+    }
+    return ::testing::AssertionSuccess();
+}
+
+class GpioDecodeDebounce : public ::testing::TestWithParam<int> {};
+
+// Two attempts: the first asked 20 ms of line 1, the retry 0 of it.
+::testing::AssertionResult retried_with_zero(const FakeKernel& kernel) {
+    using Asked = std::map<std::uint32_t, std::uint32_t>;
+    if (kernel.attempts_made.size() != 2 ||
+        debounce_asked(kernel.attempts_made[0]) != Asked{{1, 20'000}} ||
+        debounce_asked(kernel.attempts_made[1]) != Asked{{1, 0}}) {
+        return ::testing::AssertionFailure()
+               << kernel.attempts_made.size() << " attempts";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The one NOTICE of point `a` debounced in the decode for `errno_name`,
+// whole, and no other record of the debounce or of a failed open.
+::testing::AssertionResult only_the_decode_record(
+    const std::vector<std::string>& records, const std::string& errno_name) {
+    const ::testing::AssertionResult whole = one_record_with(
+        records, {"5|gpio debounce in the decode|",
+                  "|MESSAGE_ID=io-gpio-debounce-in-decode|", "|CHANNEL=c1|",
+                  "|POINTS=a|", "|REASON=" + errno_name + "|", "|PERIOD=20ms|",
+                  "|SCAN_PERIOD=10ms"});
+    if (!whole) {
+        return whole;
+    }
+    if (count_in(records, "io-gpio-debounce-in-decode") != 1 ||
+        count_in(records, "NOTE=") != 0 ||
+        count_in(records, "gpio channel not opened") != 0) {
+        return ::testing::AssertionFailure()
+               << ::testing::PrintToString(records);
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// ENXIO (no interrupt for the kernel's own debounce) or EINVAL: the
+// request is made again with a debounce of 0 on the line, the open is OK,
+// and one NOTICE says so, not one per reopen.
+TEST_P(GpioDecodeDebounce, ARefusedDebounceIsDoneInTheDecode) {
+    Fixture fixture(input("a", "1", ", debounce: 20ms") + input("b", "2"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    fixture.kernel.chip_model[0].lines[1].can_debounce = false;
+    fixture.kernel.no_debounce_error = GetParam();
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    EXPECT_TRUE(retried_with_zero(fixture.kernel));
+    EXPECT_EQ(fixture.kernel.held_offsets(0), (std::set<std::uint32_t>{1, 2}));
+    fixture.hal->close_channel(fixture.channel(), *fixture.state);
+    fixture.state.reset();
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    EXPECT_TRUE(only_the_decode_record(
+        fixture.records_now(), GetParam() == ENXIO ? "ENXIO" : "EINVAL"));
+}
+
+INSTANTIATE_TEST_SUITE_P(Errors, GpioDecodeDebounce,
+                         ::testing::Values(ENXIO, EINVAL),
+                         [](const ::testing::TestParamInfo<int>& param) {
+                             return param.param == ENXIO
+                                        ? std::string("ENXIO")
+                                        : std::string("EINVAL");
+                         });
+
+// The kernel sets the debounce of a request's lines in turn and may refuse
+// it at a later line, after an earlier one's controller took its debounce;
+// closing the refused request does not undo it. The retry asks a debounce of
+// 0 of every debounced line of the request, which clears it (the
+// committee's change (d) on #524).
+TEST(GpioBackend, ARetryClearsADebounceLeftOnTheController) {
+    Fixture fixture(input("a", "1", ", debounce: 10ms") +
+                    input("b", "2", ", debounce: 10ms"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    fixture.kernel.chip_model[0].lines[2].can_debounce = false;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    ASSERT_EQ(fixture.kernel.attempts_made.size(), 2U);
+    EXPECT_EQ(debounce_asked(fixture.kernel.attempts_made[1]),
+              (std::map<std::uint32_t, std::uint32_t>{{1, 0}, {2, 0}}));
+    EXPECT_TRUE(fixture.kernel.controller_debounce.empty());
+    EXPECT_TRUE(
+        one_record_with(fixture.records_now(),
+                        {"|POINTS=a, b|", "|REASON=ENXIO|", "|PERIOD=10ms|"}));
+}
+
+// EINVAL to the debounce of 0 too: the request once more with no debounce
+// attribute, and the record says so.
+TEST(GpioBackend, ADebounceOfZeroRefusedIsAskedWithNone) {
+    Fixture fixture(input("a", "1", ", debounce: 10ms, bias: pull_up") +
+                    input("b", "2"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    fixture.kernel.chip_model[0].lines[1].can_debounce = false;
+    fixture.kernel.no_debounce_error = EINVAL;
+    fixture.kernel.zero_debounce_refused = true;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    ASSERT_EQ(fixture.kernel.attempts_made.size(), 3U);
+    const gpio_v2_line_request& last = fixture.kernel.attempts_made[2];
+    EXPECT_TRUE(debounce_asked(last).empty());
+    // The flags of the lines are as asked the first time.
+    EXPECT_EQ(settings_of(fixture.kernel, 3)[1].first,
+              GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_BIAS_PULL_UP);
+    EXPECT_EQ(settings_of(fixture.kernel, 3)[2].first, GPIO_V2_LINE_FLAG_INPUT);
+    EXPECT_TRUE(one_record_with(
+        fixture.records_now(),
+        {"|POINTS=a|",
+         "|REASON=EINVAL; a debounce of 0 refused too (EINVAL): asked with "
+         "none|"}));
+}
+
+// The record gives each point's duration when they differ, the scan period
+// of the file, and a note when a duration is shorter than it (the
+// committee's Q6).
+TEST(GpioBackend, TheRecordGivesEachDurationAndANoteBelowTheScanPeriod) {
+    Fixture fixture(
+        Tree{test::io_tree(CHANNEL, input("a", "1", ", debounce: 5ms") +
+                                        input("b", "2", ", debounce: 60ms"))},
+        50 * NS_MS);
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    fixture.kernel.chip_model[0].lines[1].can_debounce = false;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    EXPECT_TRUE(one_record_with(
+        fixture.records_now(),
+        {"|POINTS=a, b|", "|PERIOD=a 5ms, b 60ms|", "|SCAN_PERIOD=50ms|",
+         "|NOTE=a debounce shorter than the scan period: bounces shorter "
+         "than the scan period are not seen"}));
+}
+
+// A line the kernel debounces is read as the kernel gives it: no second
+// debounce here, and no record.
+TEST(GpioBackend, ALineTheKernelDebouncesIsReadAsItIs) {
+    Fixture fixture(input("a", "1", ", debounce: 20ms"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    EXPECT_EQ(fixture.kernel.attempts_made.size(), 1U);
+    const std::int64_t start = fixture.clock.now_ns;
+    EXPECT_EQ(read_at(fixture, start, 0, false, false),
+              (std::map<std::uint32_t, bool>{{0, false}}));
+    EXPECT_EQ(read_at(fixture, start, 0, true, false),
+              (std::map<std::uint32_t, bool>{{0, true}}));
+    EXPECT_EQ(count_in(fixture.records_now(), "debounce"), 0U);
+}
+
+// A line debounced in the decode: a bounce at each 10 ms read never gets
+// through a 20 ms debounce; a level held from its first sample is taken at
+// 20 ms after it, not 1 ns before. A line without a debounce beside it
+// changes at once.
+TEST(GpioBackend, ABouncingLineIsFilteredAtItsDuration) {
+    Fixture fixture(input("a", "1", ", debounce: 20ms") + input("b", "2"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    fixture.kernel.chip_model[0].lines[1].can_debounce = false;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    const std::int64_t start = fixture.clock.now_ns;
+    using Levels = std::map<std::uint32_t, bool>;
+    EXPECT_EQ(read_at(fixture, start, 0, false, false),
+              (Levels{{0, false}, {1, false}}));
+    EXPECT_EQ(read_at(fixture, start, 10, true, true),
+              (Levels{{0, false}, {1, true}}));
+    EXPECT_EQ(read_at(fixture, start, 20, false, false),
+              (Levels{{0, false}, {1, false}}));
+    EXPECT_EQ(read_at(fixture, start, 30, true, false),
+              (Levels{{0, false}, {1, false}}));
+    EXPECT_EQ(read_at(fixture, start, 40, true, false),
+              (Levels{{0, false}, {1, false}}));
+    fixture.clock.now_ns = start + 50 * NS_MS - 1;
+    HalStatus status = HalStatus::FAILED;
+    EXPECT_EQ(fixture.read(status), (Levels{{0, false}, {1, false}}));
+    EXPECT_EQ(read_at(fixture, start, 50, true, false),
+              (Levels{{0, true}, {1, false}}));
+}
+
+// A failed read drops the pending change: the next good sample is taken at
+// once, not debounced against the level before the failure (the
+// committee's Q4).
+TEST(GpioBackend, AFailedReadStartsTheDecodeDebounceAgain) {
+    Fixture fixture(input("a", "1", ", debounce: 20ms"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    fixture.kernel.chip_model[0].lines[1].can_debounce = false;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    const std::int64_t start = fixture.clock.now_ns;
+    using Levels = std::map<std::uint32_t, bool>;
+    EXPECT_EQ(read_at(fixture, start, 0, false, false), (Levels{{0, false}}));
+    EXPECT_EQ(read_at(fixture, start, 10, true, false), (Levels{{0, false}}));
+    fixture.kernel.get_error = EIO;
+    HalStatus status = HalStatus::OK;
+    EXPECT_TRUE(fixture.read(status).empty());
+    EXPECT_EQ(status, HalStatus::FAILED);
+    fixture.kernel.get_error = 0;
+    EXPECT_EQ(read_at(fixture, start, 15, true, false), (Levels{{0, true}}));
+    // And from there debounced again.
+    EXPECT_EQ(read_at(fixture, start, 25, false, false), (Levels{{0, true}}));
+}
+
+// A clock that counts its reads.
+class CountingClock final : public driver::Clock {
+public:
+    SCADA_RT [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
+        ++reads;
+        return now_ns;
+    }
+    SCADA_RT [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
+        ++reads;
+        return now_ns;
+    }
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a test's clock
+    std::int64_t now_ns = 1'000'000'000;
+    mutable std::size_t reads = 0;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes)
+};
+
+// The clock is read once per read, and only on a channel with a line
+// debounced in the decode (the committee's condition).
+// The clock's reads over three reads of a channel whose line 1 asks a
+// debounce, with the kernel refusing it (`decode`) or granting it; nullopt
+// if the channel did not open or a read failed.
+std::optional<std::size_t> clock_reads(bool decode) {
+    CountingClock clock;  // outlives the HAL that borrows it
+    Fixture fixture(input("a", "1", ", debounce: 20ms") + input("b", "2"));
+    fixture.hal = std::make_unique<IoHal>(clock, nullptr, sim::SimWriter::IO,
+                                          &fixture.kernel);
+    board_of_8(fixture.kernel);
+    fixture.kernel.chip_model[0].lines[1].can_debounce = !decode;
+    if (!fixture.compiled.status.ok() || fixture.open() != HalStatus::OK) {
+        return std::nullopt;
+    }
+    clock.reads = 0;
+    for (int each = 0; each < 3; ++each) {
+        HalStatus status = HalStatus::FAILED;
+        if (fixture.read(status).size() != 2 || status != HalStatus::OK) {
+            return std::nullopt;
+        }
+    }
+    return clock.reads;
+}
+
+TEST(GpioBackend, TheClockIsReadOncePerReadAndOnlyForTheDecode) {
+    EXPECT_EQ(clock_reads(false), std::optional<std::size_t>{0});
+    EXPECT_EQ(clock_reads(true), std::optional<std::size_t>{3});
 }
 
 // A `gpio` channel has no output in this build: a write reaches nothing.

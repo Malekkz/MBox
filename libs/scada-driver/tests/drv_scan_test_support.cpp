@@ -53,7 +53,7 @@ constexpr std::string_view USAGE =
     "           [--fail-opens K] [--absent-opens K] [--stall-after-reads K]\n"
     "           [--hold-reads-after K] [--destroy-unjoined]\n"
     "           [--fault-loads PATH] [--hold-loads PATH]\n"
-    "           [--failing-warning-ms N]\n"
+    "           [--gate-takes PATH] [--failing-warning-ms N]\n"
     "A driver of local I/O on the test HAL (D-305), for the integration\n"
     "tests of the scan runner. It loads the configuration of the process\n"
     "(--process, by default io) from the version store DIR.\n"
@@ -70,6 +70,8 @@ constexpr std::string_view USAGE =
     "--fault-loads makes a load end as one of files not readable now while\n"
     "PATH holds a count above 0, taking one each time.\n"
     "--hold-loads keeps the result of a load back while the file PATH\n"
+    "exists.\n"
+    "--gate-takes makes the command thread take no request while PATH\n"
     "exists.\n"
     "--failing-warning-ms repeats the WARNING of a load that keeps failing\n"
     "every N ms instead of every 10 min.\n"
@@ -228,6 +230,9 @@ private:
         }
         if (arg == "--hold-loads") {
             return text(options_.hold_loads);
+        }
+        if (arg == "--gate-takes") {
+            return text(options_.gate_takes);
         }
         if (arg == "--failing-warning-ms") {
             return millis(settings.failing_warning_period_ns,
@@ -454,6 +459,12 @@ int scan_test_run(int argc, char** argv) {
     if (!options->fault_loads.empty()) {
         options->settings.load_fault = [path = options->fault_loads] {
             return take_fault(path);
+        };
+    }
+    if (!options->gate_takes.empty()) {
+        options->settings.take_gate = [path = options->gate_takes] {
+            std::error_code error;
+            return !std::filesystem::exists(path, error);
         };
     }
     if (!options->hold_loads.empty()) {

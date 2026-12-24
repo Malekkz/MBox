@@ -34,6 +34,11 @@ struct FakeLine {
     std::string name;
     bool high = false;  // the level the read gives, after `active_low`
     bool used = false;  // held by another consumer: EBUSY
+    // Whether the kernel can debounce the line (in the controller, or in
+    // software on its interrupt). A request that asks one of a line that
+    // cannot is refused with `FakeKernel::no_debounce_error` when the
+    // request reaches it, after the lines before it got theirs (#524).
+    bool can_debounce = true;
 };
 
 struct FakeChip {
@@ -138,6 +143,16 @@ public:
         if (found == nullptr) {
             return EBADF;
         }
+        const std::size_t attempt = attempts_made.size();
+        try {
+            attempts_made.push_back(request);
+        } catch (...) {
+            return ENOMEM;
+        }
+        if (const auto planned = attempt_errors.find(attempt);
+            planned != attempt_errors.end()) {
+            return planned->second;
+        }
         if (requests_refused > 0 && requests_made.size() >= first_refused) {
             --requests_refused;
             return request_error;
@@ -155,6 +170,14 @@ public:
             if (found->lines[offset].used || held(chip, offset)) {
                 return EBUSY;
             }
+        }
+        try {
+            if (const int error = set_debounces(chip, *found, request);
+                error != 0) {
+                return error;
+            }
+        } catch (...) {
+            return ENOMEM;
         }
         try {
             const int descriptor = next_request_++;
@@ -272,8 +295,26 @@ public:
     mutable std::size_t requests_refused = 0;
     int get_error = 0;
 
-    // What the backend did.
+    // From the attempt numbered `n` (0 the first, refused ones counted), the
+    // error the test plans for it.
+    std::map<std::size_t, int> attempt_errors;
+    // The error for a debounce asked of a line that cannot have one: ENXIO
+    // (no interrupt for the kernel's own) or EINVAL.
+    int no_debounce_error = ENXIO;
+    // A debounce of 0 refused with EINVAL, as a kernel that took 0 as a
+    // setting it cannot make would.
+    bool zero_debounce_refused = false;
+
+    // What the backend did: every attempt, refused ones too, and the
+    // requests granted.
+    mutable std::vector<gpio_v2_line_request> attempts_made;
     mutable std::vector<gpio_v2_line_request> requests_made;
+    // The debounce each line's controller holds, by chip index and offset:
+    // set by a request that asked one, kept when a later line of the same
+    // request is refused and after the request ends, cleared by a debounce
+    // of 0 (the systems review on #524).
+    mutable std::map<std::pair<std::size_t, std::uint32_t>, std::uint32_t>
+        controller_debounce;
     mutable int open_chips = 0;
     mutable std::size_t reads = 0;
 
@@ -316,6 +357,41 @@ private:
             return std::all_of(bytes.begin() + UPPER, bytes.end(),
                                [](unsigned char byte) { return byte == 0; });
         });
+    }
+
+    // The debounce of each line of `request` that asks one, in the
+    // request's order, as the kernel sets them: a line that cannot have one
+    // refuses the request there, the lines before it keeping theirs.
+    [[nodiscard]] int set_debounces(int chip, const FakeChip& found,
+                                    const gpio_v2_line_request& request) const {
+        const auto index = static_cast<std::size_t>(chip - CHIP_BASE);
+        const auto used =
+            gpio::attributes(request.config).first(request.config.num_attrs);
+        for (std::uint32_t bit = 0; bit < request.num_lines; ++bit) {
+            const std::uint64_t mask = std::uint64_t{1} << bit;
+            const auto slot = std::find_if(
+                used.begin(), used.end(), [mask](const auto& each) {
+                    return each.attr.id == GPIO_V2_LINE_ATTR_ID_DEBOUNCE &&
+                           (each.mask & mask) != 0;
+                });
+            if (slot == used.end()) {
+                continue;
+            }
+            const std::uint32_t offset = gpio::offsets(request)[bit];
+            const std::uint32_t period = gpio::debounce_of(slot->attr);
+            if (period == 0) {
+                if (zero_debounce_refused) {
+                    return EINVAL;
+                }
+                controller_debounce.erase({index, offset});
+                continue;
+            }
+            if (!found.lines[offset].can_debounce) {
+                return no_debounce_error;
+            }
+            controller_debounce[{index, offset}] = period;
+        }
+        return 0;
     }
 
     static constexpr int CHIP_BASE = 100;

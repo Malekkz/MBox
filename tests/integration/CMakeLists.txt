@@ -168,6 +168,13 @@ scada_add_test(scada-tag-observer-users-test KIND integration
   DEPENDS scada::tag)
 set_tests_properties(scada-tag-observer-users-test PROPERTIES LABELS root)
 
+# Who may post to a driver's request queue, with real users (107-c2a, D-335;
+# tag database contract 3.1): the producer's user alone.
+scada_add_test(scada-request-queue-users-test KIND integration
+  SOURCES request_queue_root_integration_test.cpp
+  DEPENDS scada::tag)
+set_tests_properties(scada-request-queue-users-test PROPERTIES LABELS root)
+
 # These two run processes as nobody (65534), the user the root tests of
 # stage 7 drop their check children to under RLIMIT_NPROC 1, which counts
 # every process of the user on the host: never in parallel with them
@@ -500,6 +507,21 @@ if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
     SCADA_IO_TRACED=1)
   add_dependencies(scada-driver-scan-integration-test scada-trace-threads)
 endif()
+
+# The orders of local I/O from a request to the line (107-c2a, D-335): the
+# driver's own threads in the test, over the test HAL and scada-tagd, with
+# the outputs that scada-io refuses until 107-c2b.
+scada_add_test(scada-scan-commands-integration-test KIND integration
+  SOURCES scan_commands_integration_test.cpp
+  DEPENDS scada::tagd scada::tag scada::service scada::test-support
+    scada::driver scada::conf scada-drv-scan-test-support
+  ENVIRONMENT "SCADA_TAGD_COMMAND=${tagd_command}")
+add_dependencies(scada-scan-commands-integration-test scada-tagd)
+target_include_directories(scada-scan-commands-integration-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/src
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+target_compile_definitions(scada-scan-commands-integration-test PRIVATE
+  "SCADA_DRIVER_WORKER_STACK_BYTES=$<TARGET_PROPERTY:libscada-driver,SCADA_DRIVER_WORKER_STACK_BYTES>")
 
 # The Modbus driver process (issue #105, D-257): scada-drv-modbus --store
 # against scada-tagd and scada-modbus-sim.
