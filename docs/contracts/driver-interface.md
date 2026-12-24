@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.36 |
+| Contract version | 0.37 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -2486,6 +2486,16 @@ log at configure), counts per exception code (the log:
   - `io-channel-open`: a channel's open changed (13.5): CHANNEL, STATE
     and WAS, each `not tried`, `failed`, `absent` or `open`; INFO for
     `open`, WARNING otherwise; once per change, not per retry.
+  - `io-channel-placement` (INFO, 0.37): once per OK open, CHANNEL,
+    PLACEMENT (`scan` or `helper`), WHY (`scan: helper`, `iio`, `auto`
+    and the chip's bus, `every_cycle`, or moved by 13.1's slow-call rule)
+    and CALL_BOUND_NS (13.5, `placement`).
+  - `io-helper-started` (INFO, 0.37): a helper thread started, CHANNEL
+    and THREAD.
+  - `io-helper-stuck` (ERROR, 0.37): a helper did not return within its
+    channel's call bound plus 1 s at a stop or a channel end (13.1):
+    CHANNEL, BUS and CALL (`read_inputs`, `write_outputs` or
+    `set_safe_state`); the process then ends with the stall's exit status.
   - `io-device-demoted` (WARNING) and `io-device-recovered` (NOTICE): a
     device of an open channel became DEMOTED after a failed HAL call, or
     RUNNING again (3.5, 13.5; 0.36): CHANNEL, DEVICE, and EPISODES, the
@@ -2778,6 +2788,13 @@ CS annex B.
     multi-function device, sleeps on the bus with the adapter's timeout): a
     helper thread;
   - every IIO channel: a helper thread in phase 2.
+
+  The backend answers which of these applies to a channel, and the
+  longest one of its HAL calls may take there (its call bound), through
+  `placement` (13.5; 0.37), on the main thread after each OK
+  `open_channel`. The framework logs each placement with its reason
+  (`io-channel-placement`, 11.3) and hands the state to the scan thread
+  or to the channel's helper accordingly.
 - **Slow calls on the scan thread.** A HAL call that takes longer than 1 ms
   is counted. Under `SCHED_FIFO`, 3 such calls in 1,000 cycles move the
   channel to a helper until `scada-io` next starts, with a log record and
@@ -2789,7 +2806,8 @@ CS annex B.
 - A helper reads and writes its channels at their own period and hands
   samples to the scan thread through the bounded queue of 2.7; orders and
   safe states of those channels go through the helper too, one helper cycle
-  later.
+  later. A helper never writes a tag, and takes no lock the scan thread
+  takes.
 - Phase 2 reads single values. IIO analog outputs and buffered capture are
   reserved (CS annex B).
 - Digital inputs: debounce (CS), in the kernel where the controller
@@ -2798,10 +2816,26 @@ CS annex B.
 - The channel watchdog of 2.6 applies to the scan thread: a scan thread
   that does not complete a cycle for 3 periods plus 1 s ends the process,
   and the stop step (13.4) applies the safe states. A helper has a progress
-  counter too; a helper that does not complete a cycle within its bus
-  timeout plus 1 s leaves its points STALE and raises its channel's state,
-  without ending the process (its channel's outputs then cannot be written,
-  and their fail-safe writes are pending, 8.13).
+  counter too; a helper that does not complete a cycle within its
+  channel's call bound (13.5, `placement`) plus 1 s leaves its points STALE
+  and raises its channel's state, without ending the process (its
+  channel's outputs then cannot be written, and their fail-safe writes are
+  pending, 8.13).
+- **A helper stuck at a stop or a channel end** (0.37; the product
+  owner's ruling of 2026-12-24 on #107, C2). An orderly stop, and a
+  reload or generation change that ends a helper's channel, wait for the
+  helper to return for at most its channel's call bound plus 1 s. Past
+  that bound the process logs `io-helper-stuck` (ERROR, 11.3) and ends
+  with the stall's exit status (2.6), and the stop step (13.4) applies
+  the safe states:
+  - the stuck channel's fail-safe rows still PENDING are journalled
+    NOT_APPLIED (8.13.5), and its channel is not closed;
+  - a channel state a helper still holds is never freed or closed by
+    another thread;
+  - a thread blocked in the kernel ends only when its call returns, so
+    the process finishes exiting only then. The stop step retries a line
+    still held, or a bus still blocked, within its 5 s bound, and the
+    unit's stop timeout covers the whole budget (#107).
 - Thread stacks: 256 KiB for the scan thread and helpers, a build setting
   (larger under the sanitizer builds); with locked memory every stack is
   locked whole, so no thread of `scada-io` keeps the 8 MiB default. The
@@ -2858,7 +2892,9 @@ Opening lines, reload and detach run outside the cycle.
   unconditionally and journalled best-effort. The safe state is the
   output's `safe_state` (CS 7.2), applied without `scada-cmd` running.
 - **Orderly stop.** `on_shutdown` (default `safe`, 8.13), then the lines
-  are released.
+  are released. A channel served by a helper is waited for at most its
+  call bound plus 1 s; a helper stuck past it ends the process as 13.1
+  says, and the stop step applies its safe states.
 - **Crash.** The kernel releases a GPIO line when its descriptor closes and
   promises no level afterwards; most controllers keep the last level, some
   do not. The process that died cannot apply a safe state. The install tree
@@ -2902,7 +2938,8 @@ no mutable state. No exception crosses the interface in either direction
 - **Time.** "Microseconds" holds for GPIO lines on a memory-mapped
   controller only. An I2C or SPI device, behind GPIO or IIO, can block in
   the kernel for milliseconds, so such a backend runs on a helper (13.1)
-  with a deadline per call, and past it the stall rule of 13.1 applies.
+  with a bound per call, the call bound that `placement` reports, and
+  past it the stall rule of 13.1 applies.
   `set_safe_state` cannot overtake a transfer hung in the kernel: a
   fail-safe write to a channel whose helper is stuck stays PENDING until
   the transfer returns or the helper is ended.
@@ -2938,6 +2975,21 @@ enum class HalWriteResult : std::uint8_t {
     REFUSED,      // the backend or the line refused it; the line is as before
     NOT_WRITTEN,  // nothing was written (the channel was not usable)
     UNKNOWN       // the call failed part way; the line's level is not known
+};
+
+// Where a channel's calls run, and how long one may take (13.1; 0.37).
+struct HalPlacement {
+    // True: read_inputs, write_outputs and set_safe_state of the channel
+    // run on a helper thread (`scan: helper`, every `iio` channel, an
+    // `auto` GPIO chip with an ancestor off the platform bus); false: on
+    // the scan thread.
+    bool helper = false;
+    // The longest one of those calls may take on the channel, derived by
+    // the backend from what the open found: for a bus, the messages per
+    // call times the bus's own timeout per message times its tries, and
+    // for SPI the transfer's length at its speed. Greater than 0. The
+    // stall bound and the join bound of 13.1 are this plus 1 s.
+    std::int64_t call_bound_ns = 0;
 };
 
 // A channel's open lines: the backend's state, a class derived from this.
@@ -3003,6 +3055,16 @@ public:
     virtual void close_channel(const CompiledChannel& channel,
                                HalChannelState& state) const noexcept = 0;
 
+    // Main thread, after open_channel answered OK on `state`, before the
+    // state is handed over (13.1; 0.37). Makes no system call and
+    // allocates nothing: what the answer needs (the chip's bus, the bus's
+    // timeout) is found by open_channel and kept in `state`. The answer is
+    // the same for the same state, until the channel is closed and opened
+    // again.
+    [[nodiscard]] virtual HalPlacement placement(
+        const CompiledChannel& channel,
+        const HalChannelState& state) const noexcept = 0;
+
     // Scan thread, or the channel's helper (13.1). Reads every input point
     // of `channel` once, one sample each, into `out`; a sample's `point`
     // is the point's index within the channel, as HalWrite's. Allocates
@@ -3064,8 +3126,9 @@ public:
   5. after every channel, `clock_nanosleep` to the next period.
 
   No call allocates, and none makes a system call outside 13.3. A helper
-  holds nothing that `set_safe_state` needs. A helper stuck past its bus
-  timeout leaves both its orders and its fail-safe writes PENDING.
+  holds nothing that `set_safe_state` needs. A helper stuck past its call
+  bound plus 1 s leaves both its orders and its fail-safe writes PENDING;
+  at a stop or a channel end, 13.1's bounded wait applies.
 - **Results.**
   - An order's write (8.8): OK answers OK; REFUSED answers DEVICE_ERROR
     `DEVICE_FAULT`; NOT_WRITTEN answers REJECTED `COMM_FAIL`; UNKNOWN
@@ -3699,6 +3762,7 @@ match, so these are no longer differences from the reference in force.
 | 0.34 | 2026-12-22 | Ruled by the lead on 2026-12-22 (#502, the SCADA review of PR 501; D-327), an interim signal until the alarm service (#490). 10 and 11.3: the main thread asks whether `scada-tagd` is down (TD 10.1) at most once a second; while it is, the WARNING `driver-tagd-down` (FIRST_TIME_US, DOWN_S) at once and every 10 min, at most one per 10 min across episodes, and the NOTICE `driver-tagd-back` (FIRST_TIME_US, DOWN_S) when it is back, if a WARNING was logged; the status text starts with `scada-tagd down since <UTC time>; ` meanwhile, before the prefix of 0.32. 10: a load at the start or after a reattach that ends while `scada-tagd` is down is held until it is back, then applied, or dropped if a newer version became active; a live reload is applied, because the generation it runs in is unchanged. **Migration:** none for a protocol. Two new records, WARNING and NOTICE, at most one each per 10 min. A start or reattach load that ended while `scada-tagd` was down was dropped with `driver-load-dropped` REASON `not of the generation attached to` and loaded again after a new attach, as long as `scada-tagd` stayed down; it is now held and applied once `scada-tagd` is back, and `driver-load-dropped` names it only when a newer version replaced it (REASON `the active version moved while it was held`). A driver still never applies such a load while `scada-tagd` is down. No key, default, tag or `config_hash` changes. |
 | 0.35 | 2026-12-23 | Approved by the product owner on 2026-12-23 (#509, option A; D-331), with TD 2.10. 2.5: `scada-io`'s scan thread calls `scada_tag_notify_wake` once per cycle, every cycle, after its last channel, in place of `scada_tag_notify`; the looks and the clock check it leaves out run on the main thread through `scada_tag_status` once a second; the open item of #116 point 3 is closed. 13.3: the row of `scada_tag_notify` becomes the futex wake of `scada_tag_notify_wake`. Migration: none for a protocol driver, whose channel workers keep `scada_tag_notify` after each delivery; `scada-io`'s scan thread changes its call, and a consumer of `io.scan`'s tags is woken within a scan period, not at its wait's 100 ms slice. |
 | 0.36 | 2026-12-23 | Ruled by the product owner on 2026-12-23 (#518; https://github.com/Malekkz/MBox/issues/518#issuecomment-7991177591; D-344). 0.35 is #509's. 3.5: a local-channel row. A device of an open local channel whose HAL call fails (`read_inputs`; from 107-c2b `write_outputs`) is DEMOTED, its points BAD with COMM_FAIL, and RUNNING again after 10 OK `read_inputs` calls in a row; it skips INITIALISING. The scan publishes each change with a new epoch: the atomic first when the state gets worse, the tag first when it becomes RUNNING. 13.2 and 13.5: check 8 refuses requests to such a device with DEVICE_UNAVAILABLE; an order taken before the change is refused at its execution; an order already written keeps its own result; a `READ_NOW` to such a device is answered after the channel's next scan read: OK if it succeeds, TIMEOUT `NO_RESPONSE` if it fails (the read's outcome COMM_FAIL, 8.14); it sends no probe of its own, so 8.14's one probe per 10 s does not apply. 13.5, ruled by the committee on 2026-12-23 at the owner's delegation (https://github.com/Malekkz/MBox/issues/518#issuecomment-7999019499): a due fail-safe write is held only while the HAL calls fail and goes out in the cycle after the first OK call, while orders stay refused until RUNNING. 11.3: `io-device-demoted` (WARNING) and `io-device-recovered` (NOTICE), CHANNEL, DEVICE and EPISODES, per device and kind the first at once and then at most one summary per 10 s. 11.1, by the same ruling: what each signal means for a local channel, `period.<group>` the scan's achieved period over its last 10 completed `read_inputs` calls. **Migration:** none for a protocol driver. `scada-io` now publishes DEMOTED on a HAL failure where it kept RUNNING, so a request to such a device ends REJECTED DEVICE_UNAVAILABLE at check 8 where it was written by `write_outputs`; and it now writes the system tags of 11.1 for its channels and devices, `period.<group>` included, which read BAD NOT_INIT before (#518), with the local meanings 11.1 now gives. No key, default or `config_hash` changes. |
+| 0.37 | 2026-12-24 | Approved by the product owner on 2026-12-24 (#107, items C1 and C2 of the 107-f plan; https://github.com/Malekkz/MBox/issues/107#issuecomment-8039923491; D-359). 13.5: a new `Hal` call, `placement`, on the main thread after each OK `open_channel` and before the hand-over, makes no system call and allocates nothing; it returns `HalPlacement`: whether the channel's calls run on a helper thread, and its call bound, the longest one HAL call may take on the channel, derived by the backend and greater than 0; the answer is fixed until the channel is opened again. 13.1: the placement decides the scan thread or a helper; the helper's stall bound is the call bound plus 1 s, where it was "its bus timeout" plus 1 s; a helper never writes a tag and takes no lock the scan takes; a helper stuck at an orderly stop, or at a reload or generation change that ends its channel, is waited for at most the call bound plus 1 s, then the process logs `io-helper-stuck` and ends with the stall's exit status, its PENDING rows journalled NOT_APPLIED, its channel not closed and its state never freed by another thread; the process finishes exiting only when the stuck call returns, and the stop step retries within its 5 s. 13.4 and 13.5 cite it. 11.3: `io-channel-placement`, `io-helper-started` and `io-helper-stuck`. **Migration:** none for a protocol driver, a key, a default, a tag or a `config_hash`. Every `Hal` backend implements `placement`: the test HAL and the simulator from the channel's `scan`, the `gpio` backend from the binding and the chip's bus that its open found, the `iio` backend (107-h) with `helper` true. The code follows in 107-f1a, which adds the call to `scada/driver/hal.h` and the backends; until then a channel that needs a helper is refused at its open, as before, so no tree behaves differently. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |
