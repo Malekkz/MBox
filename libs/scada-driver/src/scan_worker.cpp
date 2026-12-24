@@ -72,7 +72,8 @@ Status ScanWorker::start() noexcept {
     }
     // Under the normal scheduler until `run` asks for SCHED_FIFO: a
     // refusal, or a priority of 0, leaves that one, never the creator's
-    // (13.1's fallback mode; D-252, D-349).
+    // unless SCHED_IDLE may not be left (INHERITED) (13.1's fallback mode;
+    // D-252, D-349).
     const Result<ThreadPolicy> started = start_normal_thread(
         thread_, SCAN_STACK_BYTES,
         [](void* self) -> void* {

@@ -170,7 +170,8 @@ Status ScanThread::start() noexcept {
     // Created under the normal scheduler whatever the creator's; the
     // thread asks for SCHED_FIFO itself at its start (ScanWorker::run), so
     // its policy is that, or the normal one if it is refused or not asked:
-    // never the creator's (13.1's fallback mode; D-252, D-349).
+    // never the creator's, unless SCHED_IDLE may not be left (INHERITED)
+    // (13.1's fallback mode; D-252, D-349).
     const Result<ThreadPolicy> started = start_normal_thread(
         thread_, SCAN_THREAD_STACK_BYTES,
         [](void* self) -> void* {
