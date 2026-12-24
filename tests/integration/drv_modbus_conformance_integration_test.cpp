@@ -18,6 +18,8 @@
 
 #include <gtest/gtest.h>
 
+#include <time.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -2571,6 +2573,14 @@ TEST_F(ModbusRtuLateAnswer, ALateAnswerAfterATimeOutIsDiscarded) {
 // decoded). PlanMerging.* checks the same rule over a grid.
 class ModbusMergingBase : public ModbusConformance {};
 
+// CLOCK_MONOTONIC now, in ns: the clock of a tag's `update_mono_ns`.
+std::int64_t monotonic_ns() {
+    timespec now{};
+    ::clock_gettime(CLOCK_MONOTONIC, &now);
+    constexpr std::int64_t NS_PER_S = 1'000'000'000;
+    return (static_cast<std::int64_t>(now.tv_sec) * NS_PER_S) + now.tv_nsec;
+}
+
 // 126 points: the planner's rule gives 2 requests with `max_gap: 1`,
 // ceil(126 / floor((125 + 1) / 2)), where ceil((2N - 1) / 125) would give
 // 3 (the committee's ruling on PR c).
@@ -2737,6 +2747,39 @@ protected:
         EXPECT_TRUE(counts("sys.dev." + device.name + ".requests",
                            planned * (MERGE_CYCLES + 1)));
     }
+
+    // Every point of `device` delivered at every poll (SCADA's review of
+    // PR 562): from a window's start, at least WINDOW_POLLS polls later,
+    // each point was written within the window (its update time is later
+    // than the window's start) and kept its value (its change count is
+    // unchanged); the device counted no invalid and no sentinel sample.
+    void check_delivered(const Merged& device) {
+        SCOPED_TRACE(device.name);
+        constexpr std::int64_t WINDOW_POLLS = 2;
+        std::vector<std::uint32_t> changes;
+        for (int point = 0; point < MERGE_POINTS; ++point) {
+            changes.push_back(
+                read(handle(merge_point_name(device, point))).change_count);
+        }
+        const std::int64_t started = monotonic_ns();
+        const std::string requests = "sys.dev." + device.name + ".requests";
+        const std::int64_t sent = as_int(read(handle(requests)));
+        ASSERT_TRUE(
+            counts(requests, sent + (planned_requests(device) * WINDOW_POLLS)));
+        for (int point = 0; point < MERGE_POINTS; ++point) {
+            const scada_value value =
+                read(handle(merge_point_name(device, point)));
+            EXPECT_GT(value.update_mono_ns, started)
+                << merge_point_name(device, point) << " not written";
+            EXPECT_EQ(value.change_count,
+                      changes[static_cast<std::size_t>(point)])
+                << merge_point_name(device, point);
+        }
+        EXPECT_EQ(as_int(read(handle("sys.dev." + device.name + ".invalid"))),
+                  0);
+        EXPECT_EQ(as_int(read(handle("sys.dev." + device.name + ".sentinels"))),
+                  0);
+    }
 };
 
 TEST_F(ModbusMerging, EachPollReadsThePlannersBlocksAndNothingElse) {
@@ -2749,6 +2792,9 @@ TEST_F(ModbusMerging, EachPollReadsThePlannersBlocksAndNothingElse) {
         merged_map(), merged_tags()));
     for (const Merged& device : merged_devices()) {
         check_device(device);
+    }
+    for (const Merged& device : merged_devices()) {
+        check_delivered(device);
     }
     EXPECT_TRUE(stops());
     const std::string out = sim_out();
