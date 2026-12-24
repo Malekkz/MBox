@@ -5,8 +5,10 @@ local inputs through the I/O HAL of `libscada-io` on one real-time scan
 thread and writes their tags. After every cycle the scan thread wakes the
 consumers of what it wrote with `scada_tag_notify_wake`, futex wakes only,
 so a consumer of an io tag is woken within a scan period (DI 2.5, D-331).
-Outputs and commands come in later slices of #107 (107-c2); a
-configuration with an output is refused at start.
+With command sources in its configuration it takes requests (D-335): a
+`READ_NOW` of an input is answered after the scan's next read. Outputs come
+with a later slice of #107 (107-c2b); until then a configuration with an
+output is refused at start.
 
 `main` only hands the command line to `scada::io::run_process`
 (`libs/scada-io/include/scada/io/process.h`). That function:
@@ -45,5 +47,5 @@ ctest --preset unit -R scada-io-unit-test
 ctest --preset integration -R scada-driver-scan-integration-test
 ```
 
-The integration test's `IoProcess` cases run `scada-io` against
-`scada-tagd` on the simulator.
+The integration test's `IoProcess` and `IoCommands` cases run `scada-io`
+against `scada-tagd` on the simulator.

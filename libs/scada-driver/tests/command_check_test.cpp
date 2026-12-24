@@ -587,6 +587,10 @@ TEST(CommandCheck, TheWorkersCheck6RefusesEveryPanelThatIsNotGoodAndRemote) {
     EXPECT_FALSE(auto_allowed_by(output, flagged(remote, SCADA_FLAG_STALE)));
     EXPECT_FALSE(
         auto_allowed_by(output, flagged(remote, SCADA_FLAG_OWNER_DOWN)));
+    EXPECT_FALSE(auto_allowed_by(output, flagged(remote, SCADA_FLAG_NOT_INIT)));
+    TagReading neither = remote;
+    neither.value.value = 2;  // no BOOL: known as neither state
+    EXPECT_FALSE(auto_allowed_by(output, neither));
     TagReading missing = remote;
     missing.code = SCADA_E_NOT_FOUND;  // no handle: TagWriter::panel
     EXPECT_FALSE(auto_allowed_by(output, missing));
@@ -605,6 +609,8 @@ TEST(CommandCheck, TheWorkersCheck6RefusesEveryPanelThatIsNotGoodAndRemote) {
     output.panel_active = false;
     EXPECT_FALSE(auto_allowed_by(output, remote));
     EXPECT_TRUE(auto_allowed_by(output, Reads::good_bool(true)));
+    // Not remote only because it is not the value that reads local.
+    EXPECT_FALSE(auto_allowed_by(output, neither));
 }
 
 TEST(CommandCheck, Check5IgnoresLocalTimeOnly) {

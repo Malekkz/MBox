@@ -8,6 +8,7 @@
 
 #include "compile_fixture.h"
 #include "driver_fixture.h"
+#include "requester.h"
 #include "scada/common/clock.h"
 #include "scada/common/result.h"
 #include "scada/conf/expanded_config.h"
@@ -19,6 +20,7 @@
 
 #include <gtest/gtest.h>
 
+#include <sched.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGTERM is POSIX's, declared here
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -37,8 +39,10 @@
 #include <initializer_list>
 #include <ios>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <sstream>
 #include <string>
@@ -245,6 +249,11 @@ constexpr std::string_view RETIMED = R"(MESSAGE_ID="io-scan-retimed")";
 
 class ScanProcess : public DriverProcess {
 protected:
+    // The command sources of the next `add_active` (CS 12.3); none: no
+    // command thread runs.
+    // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a fixture's setting for the fixtures built on it
+    std::vector<std::string> sources;
+
     ScanProcess() {
         process_name = "io";
         driver_command = "SCADA_DRV_SCAN_TEST_COMMAND";
@@ -303,6 +312,7 @@ protected:
         file->process = "io";
         file->config_id = std::string(config_id);
         file->config_hash = meta.config_hash;
+        file->sources = sources;
         for (scada::conf::OutputAuthority& authority : file->authority) {
             // The file expanded_of parsed the YAML as.
             authority.at.file = "drivers/modbus/c1.yaml";
@@ -1626,6 +1636,620 @@ TEST_F(IoTimedProcess, AConsumerIsWokenWithinOneScanPeriodOfAWrite) {
 }
 #endif
 
+// m. Requests to local I/O (107-c2a, D-335), from the requester `cmd`.
+constexpr int REASON_SHIFT = 16;
+constexpr std::int32_t UNKNOWN_TARGET = 10 << REASON_SHIFT;
+constexpr std::int32_t CONFIG_MISMATCH = 17 << REASON_SHIFT;
+constexpr std::int32_t BUSY = 19 << REASON_SHIFT;
+constexpr std::int32_t COMM_FAIL = 25 << REASON_SHIFT;
+constexpr std::int32_t NOT_STARTED = 60 << REASON_SHIFT;
+constexpr std::int32_t NO_RESPONSE = 40 << REASON_SHIFT;
+constexpr std::string_view COMMANDS_RUNNING =
+    R"(MESSAGE_ID="driver-commands-running")";
+
+scada_write_request read_now(std::uint32_t target) {
+    scada_write_request request{};
+    request.target_handle = target;
+    request.operation = SCADA_OP_READ_NOW;
+    request.source = SCADA_SOURCE_OPERATOR;
+    request.value_type = SCADA_TYPE_INT64;
+    request.user_id = 1;
+    return request;
+}
+
+scada_write_request direct(std::uint32_t target, std::uint64_t value) {
+    scada_write_request request = read_now(target);
+    request.operation = SCADA_OP_DIRECT;
+    request.value = value;
+    return request;
+}
+
+// The scheduling policy of the thread `name` of process `pid`; -1: none.
+int policy_of(int pid, std::string_view name) {
+    std::error_code error;
+    const fs::path tasks = fs::path("/proc") / std::to_string(pid) / "task";
+    for (const fs::directory_entry& task :
+         fs::directory_iterator(tasks, error)) {
+        std::ifstream comm(task.path() / "comm");
+        std::string line;
+        if (std::getline(comm, line) && line == name) {
+            return ::sched_getscheduler(
+                std::stoi(task.path().filename().string()));
+        }
+    }
+    return -1;
+}
+
+// `Process` with the requester `cmd` attached before the driver starts, as
+// scada-cmd is.
+template <typename Process>
+class WithCommands : public Process {
+protected:
+    // Generation 1 of `channels`, whose configuration is `yaml`, and the
+    // driver with `extra`, observed, taking requests.
+    void start_commands(const std::vector<ChannelTags>& channels,
+                        std::string_view yaml,
+                        const std::vector<std::string>& extra = {}) {
+        this->sources = {"cmd"};
+        this->with_requester({.sources = {"cmd"}});
+        this->start_tagd(channels);
+        this->add_active(1, ID_A, yaml);
+        ASSERT_FALSE(this->HasFatalFailure());
+        requester_ = Requester::attach(this->base().string(), {"cmd"}, "io");
+        ASSERT_NE(requester_, nullptr);
+        ASSERT_TRUE(this->launch(extra));
+        this->observe();
+        ASSERT_TRUE(logs(this->driver(), COMMANDS_RUNNING))
+            << this->driver().err();
+    }
+
+    // The requester of another generation, once `io` runs in it.
+    void attach_again() {
+        requester_ = Requester::attach(this->base().string(), {"cmd"}, "io");
+        ASSERT_NE(requester_, nullptr);
+    }
+
+    // `request` is answered `status` with `code`.
+    ::testing::AssertionResult answers(const scada_write_request& request,
+                                       std::uint8_t status, std::int32_t code) {
+        if (const int posted = requester_->post(0, request);
+            posted != SCADA_OK) {
+            return ::testing::AssertionFailure() << "post: " << posted;
+        }
+        last_status_ = SCADA_RESULT_OK;
+        last_code_ = 0;
+        const std::optional<scada_write_result> got = requester_->result(0);
+        if (!got.has_value()) {
+            return ::testing::AssertionFailure()
+                   << "no result: " << this->driver().err();
+        }
+        last_status_ = got->status;
+        last_code_ = got->protocol_error;
+        if (got->status != status || got->protocol_error != code) {
+            return ::testing::AssertionFailure()
+                   << "status " << int{got->status} << ", code "
+                   << got->protocol_error;
+        }
+        return ::testing::AssertionSuccess();
+    }
+    // A READ_NOW of `tag` is answered OK.
+    ::testing::AssertionResult reads_now(const std::string& tag) {
+        return answers(read_now(requester_->handle(tag)), SCADA_RESULT_OK, 0);
+    }
+
+    // A READ_NOW of `tag` is answered OK once its channel is open: until
+    // then the driver, which takes requests before the first open ends,
+    // answers REJECTED COMM_FAIL (DI 8.2 check 11, D-335), and nothing else.
+    ::testing::AssertionResult reads_now_once_open(const std::string& tag) {
+        const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (std::chrono::steady_clock::now() < end) {
+            const ::testing::AssertionResult read = reads_now(tag);
+            if (read || last_code_ != COMM_FAIL ||
+                last_status_ != SCADA_RESULT_REJECTED) {
+                return read;
+            }
+        }
+        return ::testing::AssertionFailure()
+               << "never open: " << this->driver().err();
+    }
+
+    // A READ_NOW of `tag` is rejected with CONFIG_MISMATCH.
+    ::testing::AssertionResult answers_mismatch(const std::string& tag) {
+        return answers(read_now(requester_->handle(tag)), SCADA_RESULT_REJECTED,
+                       CONFIG_MISMATCH);
+    }
+    // READ_NOWs of `tag`, one after the other, each answered OK until the
+    // driver has logged `record`, within a minute: how many there were, or
+    // nothing after a failure, which is recorded.
+    std::optional<std::size_t> reads_now_until(const std::string& tag,
+                                               std::string_view record) {
+        const auto end =
+            std::chrono::steady_clock::now() + std::chrono::minutes(1);
+        std::size_t answered = 0;
+        while (!has(this->driver().err(), record)) {
+            const ::testing::AssertionResult read = reads_now(tag);
+            if (!read || std::chrono::steady_clock::now() >= end) {
+                ADD_FAILURE() << "after " << answered << ": " << read.message()
+                              << this->driver().err();
+                return std::nullopt;
+            }
+            ++answered;
+        }
+        return answered;
+    }
+
+    Requester& requester() { return *requester_; }
+
+    void TearDown() override {
+        requester_.reset();
+        Process::TearDown();
+    }
+
+private:
+    std::unique_ptr<Requester> requester_;
+    // The last answer `answers` took.
+    std::uint8_t last_status_ = SCADA_RESULT_OK;
+    std::int32_t last_code_ = 0;
+};
+
+using IoCommands = WithCommands<IoProcess>;
+
+// m1. The whole way: queue, checks, order, the scan's next read, outcome,
+// result; and what no scan is asked for: a write to an input. The command
+// thread is an ordinary thread, whatever the scan's scheduling (D-335).
+TEST_F(IoCommands, AReadNowIsAnsweredAfterTheScansNextRead) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    start_commands({inputs_tags()}, SIM_INPUTS);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads_now("d1.button"));
+    EXPECT_TRUE(answers(direct(requester().handle("d1.button"), 1),
+                        SCADA_RESULT_REJECTED, UNKNOWN_TARGET));
+    // The tag has the read's value by the time the OK is there (8.14).
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    ASSERT_TRUE(reads_now("d1.button"));
+    EXPECT_TRUE(good(read(handle("d1.button")), 0));
+    EXPECT_EQ(policy_of(driver().pid(), "commands"), SCHED_OTHER);
+    EXPECT_TRUE(stops());
+}
+
+// m2. The HAL's read fails and the device is DEMOTED: check 8 lets the
+// READ_NOW through, TIMEOUT (8.14, 13.2), and OK again once it answers.
+TEST_F(IoCommands, AReadNowOfAFailedReadTimesOut) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    start_commands({inputs_tags()}, SIM_INPUTS);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(sim({"calls", "c1", "failed"}));
+    ASSERT_TRUE(reads("sys.dev.d1.state", 4));  // DEMOTED
+    EXPECT_TRUE(answers(read_now(requester().handle("d1.button")),
+                        SCADA_RESULT_TIMEOUT, NO_RESPONSE));
+    ASSERT_TRUE(sim({"calls", "c1", "ok"}));
+    EXPECT_TRUE(reads_now("d1.button"));
+    EXPECT_TRUE(stops());
+}
+
+// Two devices, `d1` disabled, and a disabled channel.
+constexpr std::string_view SOME_DISABLED =
+    "channels:\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c1.yaml\n"
+    "    channel: { name: c1, backend: simulator }\n"
+    "    devices:\n"
+    "      - name: d1\n"
+    "        enabled: false\n"
+    "        points:\n"
+    "          - { name: button, value_type: int64, address: { "
+    "line: 3, direction: input } }\n"
+    "      - name: d2\n"
+    "        points:\n"
+    "          - { name: other, value_type: int64, address: { "
+    "line: 4, direction: input } }\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c2.yaml\n"
+    "    channel: { name: c2, backend: simulator, enabled: "
+    "false }\n"
+    "    devices:\n"
+    "      - name: d3\n"
+    "        points:\n"
+    "          - { name: sensor, value_type: int64, address: { "
+    "line: 7, direction: input } }\n";
+
+// m3. D-334's case across the order link: a disabled device beside an
+// enabled one, and a disabled channel, are answered CONFIG_MISMATCH (8.2
+// check 8), a READ_NOW as well.
+TEST_F(IoCommands, WhatIsDisabledAnswersConfigMismatch) {
+    ASSERT_TRUE(sim({"set", "c1", "4", "1"}));
+    start_commands(
+        {ChannelTags{.name = "c1",
+                     .tags = {"d1.button", "d2.other"},
+                     .owner = "io.scan"},
+         ChannelTags{.name = "c2", .tags = {"d3.sensor"}, .owner = "io.scan"}},
+        SOME_DISABLED);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("d2.other", 1));
+    EXPECT_TRUE(answers_mismatch("d1.button"));
+    EXPECT_TRUE(answers_mismatch("d3.sensor"));
+    EXPECT_TRUE(reads_now("d2.other"));
+    EXPECT_TRUE(stops());
+}
+
+// m4. DI 12, D-324: an identical and a period-only reload keep the command
+// thread and its links; requests are answered before, across and after.
+TEST_F(IoCommands, ALiveReloadKeepsTakingRequests) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    start_commands({inputs_tags()}, SIM_INPUTS);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    add_active(2, ID_B, SIM_INPUTS, "20ms");
+    ASSERT_TRUE(reads_now_until("d1.button", RETIMED).has_value());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(reads_now("d1.button"));
+    add_active(3, ID_C, SIM_INPUTS, "20ms");
+    ASSERT_TRUE(eventually(handle("sys.proc.io.config_id"),
+                           [](const scada_value& published) {
+                               return published.value == ID_C_TAG;
+                           }));
+    EXPECT_TRUE(reads_now("d1.button"));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(records_with(driver().err(), COMMANDS_RUNNING), 1U)
+        << driver().err();
+}
+
+// The test HAL's driver with each read held up to 300 ms, so that orders
+// wait in the links when the driver ends or changes.
+class ScanCommandsProcess : public WithCommands<ScanProcess> {
+protected:
+    static constexpr std::size_t PENDING = 4;
+
+    // INPUTS with `max_pending_writes` PENDING, and `retry` its largest
+    // back-off.
+    static std::string few_pending(const std::string& retry = "2s") {
+        std::string yaml(INPUTS);
+        constexpr std::string_view KEY = "max: 2s }";
+        yaml.replace(yaml.find(KEY), KEY.size(),
+                     "max: " + retry +
+                         " }, max_pending_writes: " + std::to_string(PENDING));
+        return yaml;
+    }
+
+    void start_held() {
+        start_commands({inputs_tags()}, few_pending(),
+                       {"--input-high", "3", "--hold-reads-after", "5"});
+    }
+
+    // One more READ_NOW than the link holds, in one wake: once the BUSY
+    // answer is there, the others are taken, and none is left in the queue.
+    // Their ids, in `posted_`; the BUSY one is in `answered_`.
+    void post_a_full_link() {
+        ASSERT_TRUE(reads("d1.button", 1));
+        // One round trip first: the requester, attached before the driver,
+        // finds its result queue only at its next look, up to a second
+        // later (TD 8.4), and the orders of the burst would be done by then.
+        // And the channel is open: after a reload the value may be the one
+        // read before it.
+        ASSERT_TRUE(reads_now_once_open("d1.button"));
+        const std::uint32_t button = requester().handle("d1.button");
+        ASSERT_EQ(requester().post_all(0, std::vector<scada_write_request>(
+                                              PENDING + 1, read_now(button))),
+                  SCADA_OK);
+        while (busy_ == 0) {
+            ASSERT_TRUE(take_one());
+        }
+    }
+
+    // Every request posted was answered once: OK, or ABORTED with nothing
+    // started, or the one BUSY. Which of the first two depends on when the
+    // driver was told to end; the counts are printed. That the stop answers
+    // what is queued is shown with the scan held for sure in
+    // ScanCommands.TheStopAnswersEveryQueuedOrderOnce.
+    void expect_each_answered_once() {
+        expect_answers(PENDING + 1);
+        EXPECT_EQ(busy_, 1U);
+        EXPECT_EQ(by_library_, 0U);  // the driver had taken every one
+        EXPECT_EQ(not_open_, 0U);    // the channel was open
+    }
+
+    // `posted` requests were answered, each once: as above, or COMM_FAIL
+    // by a driver that runs again and has not opened the channel yet.
+    void expect_answers(std::size_t posted) {
+        while (answered_.size() < posted) {
+            ASSERT_TRUE(take_one()) << answered_.size() << " answers of "
+                                    << posted << ": " << driver().err();
+        }
+        EXPECT_FALSE(
+            requester().result(0, std::chrono::milliseconds(200)).has_value());
+        const std::set<std::uint64_t> each(answered_.begin(), answered_.end());
+        EXPECT_EQ(each.size(), posted) << "an id answered twice";
+        EXPECT_EQ(strange_, "");
+        std::cout << "answered: ok=" << ok_ << " aborted=" << aborted_
+                  << " busy=" << busy_ << " by_library=" << by_library_
+                  << " not_open=" << not_open_ << "\n";
+    }
+
+    // Posts READ_NOWs, each a few ms after the one before, and takes the
+    // answers that are there, until `done`; how many were posted. A refused
+    // post is not one (the generation retired, or `io` is down).
+    std::size_t keep_posting(const std::atomic<bool>& done) {
+        const std::uint32_t button = requester().handle("d1.button");
+        std::size_t posted = 0;
+        while (!done.load(std::memory_order_acquire)) {
+            if (requester().post(0, read_now(button)) == SCADA_OK) {
+                ++posted;
+            }
+            (void)take_one(std::chrono::milliseconds(5));
+        }
+        return posted;
+    }
+
+    // The generation changes while requests go on: how many were posted, or
+    // nothing if it did not change. The change goes on beside the posts: one
+    // thread posts to a queue (TD 13.2), and it is this one.
+    std::optional<std::size_t> post_across_a_change() {
+        return post_across([this] {
+            restart_tagd();
+            return logs(driver(), R"(MESSAGE_ID="driver-generation-changed")");
+        });
+    }
+    // The same across `changes`, which makes the change and says whether it
+    // came.
+    std::optional<std::size_t> post_across(
+        const std::function<bool()>& changes) {
+        std::atomic<bool> done{false};
+        bool changed = false;
+        std::thread change([&] {
+            changed = changes();
+            done.store(true, std::memory_order_release);
+        });
+        const std::size_t posted = keep_posting(done);
+        change.join();
+        return changed ? std::optional(posted) : std::nullopt;
+    }
+
+    // Posts `request` again and again until the driver has ended; its
+    // ending, or nothing after WAIT_LIMIT. A post is refused while `io` is
+    // not attached (TD 9.3) and taken by the queue in the moment it is, if
+    // the driver has not ended by then.
+    std::optional<ChildEnding> post_until_ended(
+        const scada_write_request& request) {
+        std::optional<ChildEnding> ending;
+        const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (!ending.has_value() && std::chrono::steady_clock::now() < end) {
+            (void)requester().post(0, request);
+            ending = driver().wait_for_ending(std::chrono::milliseconds(1));
+        }
+        return ending;
+    }
+
+    // The driver, launched with a configuration that has an output, in
+    // manual mode, and command sources.
+    void launch_with_an_output() {
+        sources = {"cmd"};
+        with_requester(
+            {.sources = {"cmd"}, .tags = {{"lamp_cmd.mode", "int64"}}});
+        start_tagd({ChannelTags{.name = "c1",
+                                .tags = {"d1.button"},
+                                .owner = "io.scan",
+                                .bool_tags = {"d1.lamp"}}});
+        add_active(1, ID_A, WITH_OUTPUT);
+        attach_again();
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(requester().write_int("lamp_cmd.mode", 2));  // MANUAL
+        ASSERT_TRUE(launch());
+    }
+
+    // Requests that the command thread, its gate closed, leaves in the
+    // queue.
+    void post_untaken(std::size_t count) {
+        ASSERT_EQ(requester().post_all(
+                      0, std::vector<scada_write_request>(
+                             count, read_now(requester().handle("d1.button")))),
+                  SCADA_OK);
+    }
+    // The answers ABORTED by the driver, nothing started, and those the
+    // library gave for it.
+    [[nodiscard]] std::size_t aborted() const { return aborted_; }
+    [[nodiscard]] std::size_t by_library() const { return by_library_; }
+
+    // The driver has started its command thread `times` times.
+    bool commands_ran(std::size_t times) {
+        return driver().wait_for_error(
+            [times](std::string_view err) {
+                return records_with(err, COMMANDS_RUNNING) == times;
+            },
+            WAIT_LIMIT);
+    }
+
+    void forget_answers() {
+        answered_.clear();
+        busy_ = ok_ = aborted_ = by_library_ = not_open_ = 0;
+        strange_.clear();
+    }
+
+private:
+    bool take_one(std::chrono::milliseconds limit = Requester::DEFAULT_WAIT) {
+        const std::optional<scada_write_result> got =
+            requester().result(0, limit);
+        if (!got.has_value()) {
+            return false;
+        }
+        answered_.push_back(got->request_id);
+        if (got->status == SCADA_RESULT_OK) {
+            ++ok_;
+        } else if (got->status == SCADA_RESULT_REJECTED &&
+                   got->protocol_error == BUSY) {
+            ++busy_;
+        } else if (got->status == SCADA_RESULT_ABORTED &&
+                   got->protocol_error == NOT_STARTED) {
+            ++aborted_;
+        } else if (got->status == SCADA_RESULT_ABORTED &&
+                   got->protocol_error == 0) {
+            ++by_library_;  // never handed to the driver (TD 9.5)
+        } else if (got->status == SCADA_RESULT_REJECTED &&
+                   got->protocol_error == COMM_FAIL) {
+            ++not_open_;  // before the channel's open (8.2 check 11, D-335)
+        } else {
+            strange_ += "status " + std::to_string(got->status) + " code " +
+                        std::to_string(got->protocol_error) + "; ";
+        }
+        return true;
+    }
+
+    std::vector<std::uint64_t> answered_;
+    std::size_t busy_ = 0;
+    std::size_t ok_ = 0;
+    std::size_t aborted_ = 0;
+    std::size_t by_library_ = 0;
+    std::size_t not_open_ = 0;
+    std::string strange_;  // every other answer
+};
+
+// m5. DI 10, Q5: SIGTERM with orders taken and waiting: each answered once,
+// exit 0 within the stop's budget, every channel closed after the scan.
+TEST_F(ScanCommandsProcess, AStopAnswersEveryRequestTakenOnce) {
+    start_held();
+    ASSERT_FALSE(HasFatalFailure());
+    post_a_full_link();
+    ASSERT_FALSE(HasFatalFailure());
+    // The budget the driver runs with. A stop that left the queued orders to
+    // the end of it would answer them too, but take all of it: the orders
+    // are answered at its start, and the held read (300 ms at most) ends it.
+    constexpr std::chrono::milliseconds BUDGET{2000};
+    ASSERT_TRUE(has(driver().err(), R"(STOP_BUDGET_MS="2000")"))
+        << driver().err();
+    const auto asked = std::chrono::steady_clock::now();
+    const HalCounts printed = stop_cleanly();
+    EXPECT_LT(std::chrono::steady_clock::now() - asked, BUDGET);
+    EXPECT_EQ(printed.closes, printed.opens);
+    EXPECT_EQ(printed.calls_after_close, 0U);
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-stop-overrun")"))
+        << driver().err();
+    expect_each_answered_once();
+}
+
+// m6. A reload through the detach (DI 12): the same, and the requests of the
+// attach after it are answered.
+TEST_F(ScanCommandsProcess, ADetachingReloadAnswersEveryRequestTakenOnce) {
+    start_held();
+    ASSERT_FALSE(HasFatalFailure());
+    post_a_full_link();
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, few_pending("3s"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    expect_each_answered_once();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(commands_ran(2)) << driver().err();
+    forget_answers();
+    post_a_full_link();
+    ASSERT_FALSE(HasFatalFailure());
+    expect_each_answered_once();
+    (void)stop_cleanly();
+}
+
+// The same reload with requests still in the queue, the command thread held
+// from taking them: the detach drains the queue as a generation change does
+// (`begin_retire`), so the driver answers each, once, ABORTED NOT_STARTED,
+// and leaves none for the library to answer at the attach after it.
+TEST_F(ScanCommandsProcess, ADetachingReloadAnswersEveryQueuedRequestOnce) {
+    const fs::path gate = temp_dir() / "gate-takes";
+    std::ofstream(gate) << "held\n";
+    start_commands({inputs_tags()}, few_pending(),
+                   {"--input-high", "3", "--gate-takes", gate.string()});
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("d1.button", 1));
+    post_untaken(PENDING);
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, few_pending("3s"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    expect_answers(PENDING);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(aborted(), PENDING);
+    EXPECT_EQ(by_library(), 0U);
+    ASSERT_TRUE(commands_ran(2)) << driver().err();
+    fs::remove(gate);
+    EXPECT_TRUE(reads_now_once_open("d1.button"));
+    (void)stop_cleanly();
+}
+
+// And with requests posted all through it: every one accepted is answered
+// once, by the driver or, posted after its drain, by the library (TD 9.2).
+TEST_F(ScanCommandsProcess, RequestsPostedAcrossADetachingReloadAreAnswered) {
+    start_held();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    const std::optional<std::size_t> posted = post_across([this] {
+        add_active(2, ID_B, few_pending("3s"));
+        return commands_ran(2);
+    });
+    ASSERT_TRUE(posted.has_value()) << driver().err();
+    EXPECT_GT(posted.value_or(0), 0U);
+    expect_answers(posted.value_or(0));
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(reads_now_once_open("d1.button"));
+    (void)stop_cleanly();
+}
+
+// A channel whose open fails, and one not opened yet, answers a READ_NOW
+// REJECTED COMM_FAIL (DI 8.2 check 11, D-335): the answer the reloads above
+// may give between the start of the command thread and the channel's open.
+TEST_F(ScanCommandsProcess, AReadNowOfAChannelNotOpenIsCommFail) {
+    start_commands({inputs_tags()}, few_pending(),
+                   {"--input-high", "3", "--fail-opens", "1000"});
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(answers(read_now(requester().handle("d1.button")),
+                        SCADA_RESULT_REJECTED, COMM_FAIL));
+    (void)stop_cleanly();
+}
+
+// m7. A generation change (DI 9.2) with the link full and requests going on:
+// every one accepted is answered once, by the driver or, still in the queue, by
+// the library (TD 9.5), and the new generation takes requests. The links
+// and eventfds close only after both threads are joined (run under tsan
+// too).
+TEST_F(ScanCommandsProcess, AGenerationChangeAnswersEveryRequestOnce) {
+    start_held();
+    ASSERT_FALSE(HasFatalFailure());
+    post_a_full_link();
+    ASSERT_FALSE(HasFatalFailure());
+    prepare_tag_set({inputs_tags({"d1.extra"})});
+    add_active(2, ID_B, few_pending());
+    ASSERT_FALSE(HasFatalFailure());
+    const std::optional<std::size_t> posted = post_across_a_change();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(posted.has_value());
+    expect_answers(PENDING + 1 + posted.value_or(0));
+    ASSERT_FALSE(HasFatalFailure());
+    attach_again();
+    ASSERT_FALSE(HasFatalFailure());
+    observe();
+    forget_answers();
+    post_a_full_link();
+    ASSERT_FALSE(HasFatalFailure());
+    expect_each_answered_once();
+    (void)stop_cleanly();
+}
+
+// m8. Outputs come with 107-c2b (D-305; the committee's Q2): with command
+// sources too, a configuration with one is refused at the start, and a
+// DIRECT to it waiting in the queue is not taken: nothing reaches the HAL.
+TEST_F(ScanCommandsProcess, ADirectToAConfiguredOutputReachesNoHal) {
+    launch_with_an_output();
+    ASSERT_FALSE(HasFatalFailure());
+    scada_write_request lamp_on = direct(requester().handle("d1.lamp"), 1);
+    lamp_on.value_type = SCADA_TYPE_BOOL;
+    const std::optional<ChildEnding> ending = post_until_ended(lamp_on);
+    ASSERT_TRUE(ending.has_value()) << driver().err();
+    EXPECT_EQ(ending.value_or(ChildEnding{}).number, EXIT_ERROR);
+    EXPECT_TRUE(has_record(
+        driver().err(),
+        {R"(MESSAGE_ID="io-outputs-not-served")", R"(OUTPUT="lamp_cmd")"}))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), COMMANDS_RUNNING)) << driver().err();
+    EXPECT_EQ(counts().attempts, 0U);
+    EXPECT_FALSE(
+        requester().result(0, std::chrono::milliseconds(200)).has_value());
+}
+
 #ifdef SCADA_IO_COUNTED
 // k. Conformance test 3's process row (DI 2.5, 15; D-312): the scan thread
 // of scada-io allocates nothing over 10,000 cycles, through a HAL read
@@ -1643,6 +2267,11 @@ protected:
         driver_command = "SCADA_IO_COUNTED_COMMAND";
         on_tmpfs = true;
     }
+
+    // scada-io-counted stops, having run its 10,000 counted cycles without
+    // an allocation or a minor fault of the scan thread, and re-timed twice
+    // within them.
+    void expect_nothing_counted();
 };
 
 TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
@@ -1664,56 +2293,96 @@ TEST_F(IoCountedProcess, TheScanThreadAllocatesNothingIn10000Cycles) {
         },
         std::chrono::seconds(60)))
         << driver().err();
+    expect_nothing_counted();
+}
+
+// The value of `NAME=value` in the count's line of `err`; empty without it.
+std::string counted_word(const std::string& err, const std::string& name) {
+    constexpr std::string_view LABEL = "alloc: ";
+    const std::size_t found = err.find("alloc: cycles=");
+    if (found == std::string::npos) {
+        return {};
+    }
+    std::string text;
+    std::istringstream lines(err.substr(found + LABEL.size()));
+    std::getline(lines, text);
+    std::istringstream words(text);
+    for (std::string word; words >> word;) {
+        if (word.starts_with(name + "=")) {
+            return word.substr(name.size() + 1);
+        }
+    }
+    return {};
+}
+
+// The same as a number; 0 for anything else.
+std::uint64_t counted(const std::string& err, const std::string& name) {
+    std::istringstream word(counted_word(err, name));
+    std::uint64_t number = 0;
+    return word >> number ? number : 0;
+}
+
+// The lateness of the scan's sleeps, measured only (D-331): printed for the
+// record of each architecture's run, never judged.
+void print_lateness(const std::string& err) {
+    const std::string late = counted_word(err, "late_us");
+    EXPECT_FALSE(late.empty()) << err;
+    std::cout << "scan sleep lateness, p50/p99/max in us: " << late << "\n";
+}
+
+// The work of each cycle, and of the cycles that wrote the system tags'
+// counters (#518, D-344): once a second, all channels in one cycle, so about
+// one in a thousand here. The times are measured only: printed for the record.
+void print_cycle_work(const std::string& err) {
+    const std::string cycle = counted_word(err, "cycle_us");
+    const std::string counter = counted_word(err, "counter_us");
+    EXPECT_FALSE(cycle.empty()) << err;
+    EXPECT_FALSE(counter.empty()) << err;
+    EXPECT_GE(counted(err, "counter_cycles"), 5U) << err;
+    std::cout << "scan cycle work, p50/p99/max in us: " << cycle << "; the "
+              << counted_word(err, "counter_cycles")
+              << " cycles that wrote counters, p50/p99/max in us: " << counter
+              << "\n";
+}
+
+void IoCountedProcess::expect_nothing_counted() {
     ASSERT_TRUE(stops());
     const std::string& err = driver().err();
-    const std::size_t found = err.find("alloc: cycles=");
-    ASSERT_NE(found, std::string::npos) << err;
-    std::istringstream line(
-        err.substr(found + std::string_view("alloc: ").size()));
-    std::string cycles_word;
-    std::string allocations_word;
-    std::string faults_word;
-    std::string retimed_word;
-    std::string wakes_word;
-    std::string late_word;
-    std::string cycle_word;
-    std::string counter_count_word;
-    std::string counter_word;
-    line >> cycles_word >> allocations_word >> faults_word >> retimed_word >>
-        wakes_word >> late_word >> cycle_word >> counter_count_word >>
-        counter_word;
-    ASSERT_TRUE(cycles_word.starts_with("cycles=")) << err;
-    ASSERT_TRUE(allocations_word.starts_with("allocations=")) << err;
-    EXPECT_GE(std::stoull(cycles_word.substr(7)), 10'000U);
-    EXPECT_EQ(allocations_word, "allocations=0") << err;
+    EXPECT_GE(counted(err, "cycles"), 10'000U) << err;
+    EXPECT_EQ(counted_word(err, "allocations"), "0") << err;
     // The scan thread's own minor faults over the armed cycles: its stack
     // prefaulted and its memory locked, nothing it touches is new.
-    EXPECT_EQ(faults_word, "minflt=0") << err;
+    EXPECT_EQ(counted_word(err, "minflt"), "0") << err;
     // Two re-times inside the counted cycles, 1 ms to 2 ms and back
     // (D-323): about 500 sleeps 2 ms apart, so at least 100 of them.
-    ASSERT_TRUE(retimed_word.starts_with("retimed=")) << err;
-    EXPECT_GE(std::stoull(retimed_word.substr(8)), 100U) << err;
+    EXPECT_GE(counted(err, "retimed"), 100U) << err;
     // The wake-only notify once per cycle (DI 2.5, D-331), with the tag
     // library's clock check due throughout: the allocations above are 0
     // with it. Every counted cycle wakes, so at least 10,000 wakes.
-    ASSERT_TRUE(wakes_word.starts_with("wakes=")) << err;
-    EXPECT_GE(std::stoull(wakes_word.substr(6)), 10'000U) << err;
-    // The lateness of the scan's sleeps, measured only (D-331): printed
-    // for the record of each architecture's run, never judged.
-    ASSERT_TRUE(late_word.starts_with("late_us=")) << err;
-    std::cout << "scan sleep lateness, p50/p99/max in us: "
-              << late_word.substr(8) << "\n";
-    // The work of each cycle, and of the cycles that wrote the system tags'
-    // counters (#518, D-344): once a second, all channels in one cycle, so
-    // about one in a thousand here. Measured only: printed for the record.
-    ASSERT_TRUE(cycle_word.starts_with("cycle_us=")) << err;
-    ASSERT_TRUE(counter_count_word.starts_with("counter_cycles=")) << err;
-    ASSERT_TRUE(counter_word.starts_with("counter_us=")) << err;
-    EXPECT_GE(std::stoull(counter_count_word.substr(15)), 5U) << err;
-    std::cout << "scan cycle work, p50/p99/max in us: " << cycle_word.substr(9)
-              << "; the " << counter_count_word.substr(15)
-              << " cycles that wrote counters, p50/p99/max in us: "
-              << counter_word.substr(11) << "\n";
+    EXPECT_GE(counted(err, "wakes"), 10'000U) << err;
+    print_lateness(err);
+    print_cycle_work(err);
+}
+
+// k2. The same with a command source and requests flowing over the whole
+// count (107-c2a, D-335): taking an order, keeping it for the read and
+// posting its outcome allocate nothing and touch no new page either.
+class IoCountedCommands : public WithCommands<IoCountedProcess> {};
+
+TEST_F(IoCountedCommands, TheScanThreadAllocatesNothingWithRequestsFlowing) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    start_commands({inputs_tags()}, SIM_INPUTS);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("d1.button", 1));
+    // The result queue is found (TD 8.4) before the count starts.
+    ASSERT_TRUE(reads_now("d1.button"));
+    ASSERT_TRUE(driver().send_signal(SIGUSR1));
+    const std::size_t answered =
+        reads_now_until("d1.button", "alloc: cycles-reached").value_or(0);
+    EXPECT_GT(answered, 100U);
+    std::cout << "io.scan: requests answered while counted: " << answered
+              << "\n";
+    expect_nothing_counted();
 }
 #endif
 
@@ -1762,14 +2431,16 @@ struct CycleCalls {
     std::size_t sleeps = 0;
     std::size_t wakes = 0;           // futex calls
     std::size_t sleeps_unwoken = 0;  // sleeps with no wake since the last
+    std::size_t writes = 0;          // write calls: the command thread's wake
     std::string outside;             // the numbers of calls outside 13.3
 };
 
 // The calls from the first sleep to the last, `first` and `last` bounding
-// them: sleeps, the futex wakes of scada_tag_notify_wake (D-331), and the
-// two calls that stand for none: restart_syscall, the kernel resuming a
-// clock_nanosleep that a stop of the tracer interrupted, and clock_gettime
-// where the vDSO does not serve it (TD 13.1).
+// them: sleeps, the futex wakes of scada_tag_notify_wake (D-331), the
+// writes that wake the command thread (D-335), and the two calls that stand
+// for none: restart_syscall, the kernel resuming a clock_nanosleep that a
+// stop of the tracer interrupted, and clock_gettime where the vDSO does not
+// serve it (TD 13.1).
 CycleCalls cycle_calls(std::span<const long> calls) {
     CycleCalls counted;
     bool woken = true;  // the first sleep ends the cycle before the trace's
@@ -1781,6 +2452,8 @@ CycleCalls cycle_calls(std::span<const long> calls) {
         } else if (call == SYS_futex) {
             ++counted.wakes;
             woken = true;
+        } else if (call == SYS_write) {
+            ++counted.writes;
         } else if (call != SYS_restart_syscall && call != SYS_clock_gettime) {
             counted.outside += std::to_string(call) + " ";
         }
@@ -1789,8 +2462,12 @@ CycleCalls cycle_calls(std::span<const long> calls) {
 }
 
 // One generation's scan thread: between its first and its last sleep only
-// the calls of 13.3, with a futex wake between any two sleeps.
-void expect_only_the_calls_of_13_3(const std::vector<long>& calls) {
+// the calls of 13.3, with a futex wake between any two sleeps; and, where
+// `answered` requests were answered one after the other, one `write` for
+// each, its cycle's one wake of the command thread: no more, so a cycle
+// without an outcome made none (13.3).
+void expect_only_the_calls_of_13_3(const std::vector<long>& calls,
+                                   std::size_t answered = 0) {
     const auto first =
         std::find(calls.begin(), calls.end(), SYS_clock_nanosleep);
     const auto last =
@@ -1804,14 +2481,17 @@ void expect_only_the_calls_of_13_3(const std::vector<long>& calls) {
     EXPECT_EQ(counted.sleeps_unwoken, 0U)
         << "sleeps with no wake before them, of " << sleeps;
     EXPECT_GE(counted.wakes + 1, sleeps);
+    EXPECT_EQ(counted.writes, answered);
     // The floor rests on the levels the test sets, not on the time the run
     // took: it sets each one only after it has read the one before, so
     // LEVEL_CHANGES + 1 cycles read a different level each, with a sleep
     // between any two. A slow machine makes the run longer, not the count
     // smaller.
     EXPECT_GE(sleeps, LEVEL_CHANGES);
+    // The first line is one the pipeline looks for, whole (D-347).
     std::cout << "io.scan: cycles=" << sleeps << " wakes=" << counted.wakes
-              << "\n";
+              << "\n"
+              << "io.scan: writes=" << counted.writes << "\n";
 }
 
 class IoTracedProcess : public IoProcess {
@@ -1890,6 +2570,45 @@ TEST_F(IoTracedProcess, TheScanThreadMakesOnlyTheCallsOf13_3) {
     ASSERT_EQ(threads.size(), 2U) << driver().err();
     expect_only_the_calls_of_13_3(threads.front());
     expect_only_the_calls_of_13_3(threads.back());
+}
+
+// l2. The same with a command source (107-c2a, D-335): an idle cycle makes
+// no call to look for an order, and one that answers a request makes one
+// `write`. The last request of each generation is answered well before its
+// thread's last sleep, since inputs are followed after it.
+class IoTracedCommands : public WithCommands<IoTracedProcess> {
+protected:
+    // `count` READ_NOWs, each answered before the next.
+    ::testing::AssertionResult reads_now_times(std::size_t count) {
+        for (std::size_t each = 0; each < count; ++each) {
+            if (const auto read = reads_now("d1.button"); !read) {
+                return read;
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+};
+
+TEST_F(IoTracedCommands, OrdersAddOneWakeForEachCycleThatAnswered) {
+    constexpr std::size_t REQUESTS = 25;
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    start_commands({inputs_tags()}, SIM_INPUTS);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("d1.button", 0));
+    ASSERT_TRUE(reads_now_times(REQUESTS));
+    ASSERT_TRUE(follows_level_changes());
+    ASSERT_TRUE(changes_generation());
+    attach_again();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("d1.button", 0));
+    ASSERT_TRUE(reads_now_times(REQUESTS));
+    ASSERT_TRUE(follows_level_changes());
+    ASSERT_TRUE(stops());
+    const std::vector<std::vector<long>> threads =
+        traced_threads(driver().out());
+    ASSERT_EQ(threads.size(), 2U) << driver().err();
+    expect_only_the_calls_of_13_3(threads.front(), REQUESTS);
+    expect_only_the_calls_of_13_3(threads.back(), REQUESTS);
 }
 #endif
 

@@ -7321,11 +7321,11 @@ Decision:
   - `OrderLink::set_deferred_wake`, set once by `ScanEngine::create` before the scan thread runs: while it is set, `answer` (and so `refuse` and `HeldOrders::end`) posts the outcome without raising the eventfd.
   - After every channel of a cycle, if any outcome was posted, the scan thread makes one `write` of 8 bytes to the command thread's eventfd (`OrderLink::wake_command`), after the last outcome is stored; none in a cycle that posted nothing.
   - EAGAIN (the counter is full, so the eventfd is readable already) counts as a wake and is not retried. Any other error is counted in `ScanEngine::wake_errors`, a relaxed counter, and never logged.
-  - The order eventfd is read once per channel per cycle (`clear_order_wake`), then the ring is emptied (`next_order`). The protocol worker's `take_order` is unchanged.
+  - The order eventfd is read once per channel per cycle (`clear_order_wake`), then the ring is emptied (`next_order`). The protocol worker's `take_order` is unchanged. **Changed by D-335:** a scan's link has no order eventfd, and the cycle makes no call to look for orders.
   - Two phrases of DI 0.16's 13.3 rows are committee conditions, adopted under the product owner's ruling to go with the committee's recommendation: "after the last outcome is stored" (the `write` row) and "one per channel per cycle" (the `read` row).
   - **For 287-d:** once a link defers its wake (`set_deferred_wake`), code that posts an outcome outside the scan cycle (the stop, the hand-over) must call `wake_command` itself. Nothing else raises the command thread's eventfd for that link.
 - **Taking an order.**
-  - A READ_NOW is refused REJECTED `NOT_SUPPORTED`: a local input is read every cycle.
+  - A READ_NOW is refused REJECTED `NOT_SUPPORTED`: a local input is read every cycle. **Corrected by D-335:** DI 8.14 has it answered OK, after the next read.
   - An order of another `generation`, or of another `config_epoch` (0 is the running one), is ended ABORTED `NOT_STARTED` (as D-218).
   - An order that finds the claim table or the pending list full is refused BUSY. It cannot happen while the command thread keeps check 10, because both are sized to the link's capacity (`max_pending_writes`).
 - **Right before `write_outputs`**, in the order taken, each order is checked again:
@@ -7360,7 +7360,7 @@ Decision:
   - A channel whose open failed (a null state in `ScanChannel`) is published CONNECTING, is not read, and refuses its orders as above.
   - The hand-over of an opened state to the scan thread, its retry and the tags of a channel not open are 287-d's.
 - **Every order claimed is answered**, by a refusal or by its HAL result; none is dropped once claimed. 287-d (stop, reload, hand-over) must keep this rule. R-22 stays in force: the command thread refuses an output whose fail-safe is not compiled, before any order reaches the scan thread.
-- **Audit.** "No audit, no action" stays with the command thread, which journals each request before it queues the order (2.4). The scan thread has no way around it.
+- **Audit.** "No audit, no action" stays with the command thread, which journals each request before it queues the order (2.4). The scan thread has no way around it. **Corrected by D-335:** the command thread journals no request. The record is the requester's, posted before the request (TD 9.3, DI 8), and a driver cannot check it.
 - **Not in b2:** `set_safe_state` and the rule that an accepted order ends the fail-safe condition first (8.13.2), which are 287-c's; `at_start`, stop and the hand-over, which are 287-d's.
 
 Tests:
@@ -8953,6 +8953,7 @@ Decision:
     7. the tag context is detached last.
 
     Orders in flight at the join are answered or left unanswered as DI 9.3 allows at a process stop: the requester reports a taken, unanswered request as failed with its outcome unknown (TD 9.5). Three cases are left unanswered: an outcome the scan posted that the command thread had not yet collected; the ABORTED `NOT_STARTED` outcomes of the stop cycles after the join; and the orders still in the command-to-scan ring, which `CommandCore::abandon` counts in `unanswered_` and does not post.
+    **Until 107-c2b** (D-335; the committee's Q5 on 107-c2a), a process stop keeps the protocol drivers' order: drain, stop and join the scan, then join the command thread. With no output there is no `on_shutdown` to run, and every order taken is answered. 107-c2b changes to the order above together with `LocalStop`. It keeps "answered, or counted in `unanswered_`", and logs that count.
   - **A generation change** (107-d) follows the protocol drivers' order, which DI 9.2 step 3 requires there: the channels drain, the scan and the helpers stop, and then the command thread is joined, so every order in flight is answered.
   - Each step is tested under the address and thread sanitizers in the slices that add it (107-c1, 107-c2b, 107-d, 107-f). 107-c2b tests that at a process stop every order is either answered or counted in `unanswered_`, none is answered twice, and none is carried out after its ABORTED answer. 107-d tests that every order in flight at a generation change is answered.
 - **The levels of a failed `on_shutdown` write** (the committee on PR 468, 2026-12-19, by the owner's delegation of small decisions). `io-failsafe-stop-failed` is ERROR, as the stop step's `io-safe-write-failed` is: a row ends FAILED at the orderly stop only through a spent write budget (8.9), and the stop step skips every output with `write_limits` (D-274, D-275), so nothing retries it and the record is final (unreachable while CF-623 refuses limits on local outputs, but its meaning must be right). `io-failsafe-not-applied` stays WARNING: a write not applied by the bound is retried by the stop step after the process exits, and the stop step's own record is the final outcome. `io-failsafe-end-failed` (ERROR) is new: an `on_shutdown` write that failed when a channel was ended without a process stop (a reload, a detach, or outputs removed at a generation change), where `scada-io` keeps running and no stop step follows. 107-d emits and tests it, with a mutant that logs it at WARNING (DI 0.29, 11.3; `local_stop.cpp`).
@@ -9817,6 +9818,73 @@ Consequences:
 - Mutants: 12 changes, one for each guard; each fails a test.
 - CONFIG_MISMATCH is tested at the engine only (`ScanOrdersTest`), since `scada-io` has no order link yet. 107-c2a, which adds it, brings the process test, for a disabled device and a disabled channel.
 - An `at_start: safe` output of a disabled device is tested at the HAL on the simulator (`IoSimHal`, `IoHal`): never looked for, never driven. `scada-io` itself refuses every configured output today, a disabled device's too (`io-outputs-not-served`), so the same test on the process comes with 107-c2b.
+
+## D-335: Requests reach the scan of local I/O; READ_NOW is answered after the next read, and who may post a request (#107, slice 107-c2a)
+
+Date: 2026-12-23
+Phase / issue: 2, #107 slice 107-c2a; follows D-181, D-252, D-265, D-305, D-324 and D-334
+Status: accepted (the committee's rulings on the plan, #107, 2026-12-23). Review by a person: command handling. No contract change; the erratum for DI 13.5 (a channel not open is refused at check 11, not 8) is proposed on #136.
+
+Context: the command thread, the order link and the scan's order path existed, each tested alone. In `scada-io` nothing joined them: with command sources in its file, no command thread ran and no request was taken.
+
+Decision:
+- **The wiring.** With command sources, `Driver::Impl::make_links` makes the links and the command thread for a Driver with a HAL as for a protocol. The scan thread is given each channel's link, the generation and the configuration epoch at its begin (`ScanBegin`). Without sources nothing changes. The command path is the protocol drivers' own: there is no second one.
+- **No system call for an order (13.3).** A scan's link is opened `OrderWake::POLLED`: it has no order eventfd. An admit raises nothing and the scan reads nothing, since it looks at the ring every cycle anyway. A cycle without an outcome makes no call for the orders; one with an outcome makes one `write`, the wake of the command thread, beside the wake of consumers that every cycle makes (D-331). 13.3's `read` row is an allowance and is not used.
+- **READ_NOW (8.14).** One of an input is kept for the cycle's `read_inputs` and answered after it, once the tags are written: OK when the read delivered the point, TIMEOUT `NO_RESPONSE` when it did not (the call failed, the sample is missing or COMM_FAIL). It writes nothing and adds no call. Refused before the read:
+  - an output's point: `NOT_SUPPORTED`, since a local output is never read back (13.2);
+  - a disabled device or channel: `CONFIG_MISMATCH`; a channel not open: `COMM_FAIL`;
+  - an expired order, one of another generation or configuration, and one after the stop request, as a write is.
+  Of a DEMOTED device (D-344; DI 13.2, 0.36) it is answered in the same way: check 8 lets it through, and the scan looks at neither the device's state nor its epoch for it. The scan's own next read answers, OK or TIMEOUT, so nothing extra is sent and 8.14's one probe in 10 s does not apply. A write is refused at check 8, or at its execution by the device's state and epoch (`check_order`).
+- **Check 6 again (R-21).** `TagHost` answers the scan for an AUTO order: the panel input's handle is resolved before the begin, and the tag is read on the scan thread only when an AUTO order is checked, by the function the protocol workers use (`auto_allowed_now`). It fails closed on any code but `SCADA_OK`, any quality but GOOD, any flag but LOCAL_TIME, another type and an unresolved handle. **New for every driver:** a BOOL whose stored value is neither 0 nor 1 is unknown, so it blocks AUTO too; before, it counted as true, which allowed AUTO where the panel reads local as false.
+- **The command thread** is a `pthread` named `commands` with the workers' stack size (256 KiB), not the C library's 8 MiB, in every driver: `scada-io` locks its memory, and a stack is charged whole (D-312). It is started with SCHED_OTHER set explicitly, in place of the default that inherits the creator's policy: a process started under a real-time policy would otherwise run its commands beside the scan (the systems review of PR 543). It shares only atomics and the rings with the scan, no lock.
+- **The stop** stays as it is until 107-c2b (D-305, amended there).
+- **Reloads.** An identical and a period-only file keep the scan, the links and the command thread (D-324), so a selection and an order live through them. Any other reload detaches, through the same drain as a generation change (`begin_retire`, before the scan is asked to stop): what is taken or still queued is answered by the driver first, and a request posted after the drain by the library at the next attach (TD 9.2). Each is answered once.
+
+**Who may post a request (corrects D-265).** TD 9.3 and DI 8 put a request's event record on its requester, and the library does not check the pairing. Neither does the driver, which never sees that record and posts no event record of its own; it posts the answer to the `result` queue. So a driver acts on whatever its request queue holds, and what matters is who can write that queue:
+- The tag set names one producer for each queue: `scada-cmd` for `cmd.<driver>.cmd`, `scada-control` for the queues of its tasks (AUTO). No other process is a producer of a `cmd` queue.
+- The producer makes the queue file at its attach, as its own user, mode 0640, group `scada` (TD 3.1). Each service has its own user (`deploy/sysusers.d/scada-processes.conf`), so another service can read the file but not write it. The generation directory is sticky, so it cannot remove or replace it either. A file under the name whose owner is not the producer's user is missing to the driver.
+- `scada-request-queue-users-test` (label `root`) shows each of these with real users.
+- That `scada-cmd` posts the record before the request is #516.
+
+**Outputs stay refused** (`io-outputs-not-served`, D-305), without a test-only way around it (the committee's Q2). DIRECT, SELECT, OPERATE, CANCEL and the authority checks are therefore shown on the product's own threads over the test HAL. The same cases on `scada-io` with real outputs are merge conditions of 107-c2b.
+
+**The merge conditions of 107-c2b.** One list (the lead, on the SCADA review of PR 543), gathered from the decisions named. 107-c2b may not lift `io-outputs-not-served` until each is met:
+1. Commands on `scada-io` with real outputs, as process tests:
+   - [ ] DIRECT, SELECT, OPERATE, CANCEL and the authority checks (this decision);
+   - [ ] a SELECT before an identical reload and its OPERATE after it (this decision);
+   - [ ] check 6: an AUTO order is refused while the panel is local, not GOOD or unknown, and when it changes after the order was queued;
+   - [ ] a write to a DEMOTED device is refused DEVICE_UNAVAILABLE at check 8. D-344 left this process test to 107-c2a, but it needs an output that `scada-io` serves; here it is shown over the test HAL.
+2. An output disabled while it is driven (the owner's ruling on #528, 2026-12-23, as DI 0.37, with its migration note):
+   - [ ] a live reload that disables a device or channel with outputs goes through the detach, for the protocol drivers too;
+   - [ ] the outgoing `on_shutdown` is written once with `set_safe_state`, then journalled, and only then are the lines released; a journal that cannot be written never delays the write;
+   - [ ] a safe write that fails is tried once, gives an ERROR record and a count, and the lines are released anyway;
+   - [ ] `scada-io-safe` uses the configuration that the ended process was running, not the newest one;
+   - [ ] the ruling's tests: a device and a channel disabled live, with the order write, journal, release seen on the simulator and the line not driven again after the attach; a generation change that disables an output; a failed safe write; a crash after a commit and before its apply; and a mutant that releases before it writes.
+3. Outputs disabled in the configuration a process starts with (D-334):
+   - [ ] `ScanEngine::add_fail_safe_rows` makes no row for them;
+   - [ ] the stop step skips a disabled device of an enabled channel;
+   - [ ] a process test that an `at_start: safe` output of a disabled device is not driven.
+4. The process stop (D-305):
+   - [ ] the order of D-305 with `LocalStop`: the command thread is joined before the `on_shutdown` writes;
+   - [ ] every order is answered or counted in `unanswered_`, none twice, none carried out after its ABORTED answer; the count is logged.
+5. The device state and the counters (D-344, PR 540):
+   - [ ] a failed `write_outputs` makes the channel's devices DEMOTED, as a failed `read_inputs` does;
+   - [ ] the tests of the fail-safe asymmetry are extended to write failures;
+   - [ ] writes and fail-safe writes are counted in the system tags.
+6. A chip that is gone (#525):
+   - [ ] 107-c2b may not serve outputs on any backend that can return GONE (gpio, and the simulator if it gains GONE) until #525's PR B (D-351, the fail-safe rules for a gone channel) has merged, or that PR merges together with 107-c2b (the committee's ruling on #525).
+
+The driver interface version of item 2: 0.38 instead of 0.37 if #525's PR A merges first and takes 0.37.
+
+For 107-e2's `LimitMEMLOCK` (D-312): with command sources, the tag library's wait set starts a thread with the default stack, 8 MiB as a rule, all of it charged.
+
+Consequences:
+- Tests:
+  - `ScanCommands.*`, `PanelAfterQueueing` and `PanelOfTheScan` (`scada-scan-commands-integration-test`): requests over the real queues, command thread, link and scan thread to the test HAL's line and back. The scan is held in a read where an order must wait. `.ADemotedDeviceRefusesWritesAndAnswersReadNows` covers check 8 of a DEMOTED device.
+  - `IoCommands.*` on `scada-io` with the simulator: READ_NOW, a write to an input, a READ_NOW of a DEMOTED device while its reads fail and once they answer, a disabled device and channel (`CONFIG_MISMATCH`, D-334), and requests across live reloads. `ScanCommandsProcess.*` on the scan's test driver: a stop, a detaching reload and a generation change answer every request taken exactly once; so are the requests still queued at a detaching reload (by the driver) and those posted all through one; and a DIRECT to a configured output reaches no HAL.
+  - `ScanOrdersTest.AReadNow*` and `.AFullLinkOfReadNowsIsAnsweredInOneCycle`, `OrderLink.APolledLinkHasNoOrderEventfd`, `CommandCore.AReadNowOfAScannedPointNeedsNoPlan`, `CommandThreadPolicy.IsTheNormalOneWhateverTheCreators` (started from a SCHED_BATCH thread).
+  - Conformance 3 with requests flowing, `IoCountedCommands.*`: 0 allocations and `minflt=0` over 10,000 cycles, with about 10,000 requests answered. Conformance 29, `IoTracedCommands.*` and `ScanTrace.*`.
+- Mutants: 25 changes, each fails a test; among them the link, the generation or the epoch not given to the scan, check 6 always true, a panel that is not GOOD or is neither 0 nor 1 taken as remote, a READ_NOW answered before the read or OK after a failed one, no drain at the stop, no wake after a READ_NOW, a wake for each outcome, the double stack, the creator's scheduling policy inherited, a detaching reload without `begin_retire`, and a READ_NOW of a DEMOTED device refused at check 8, by the scan for its state, or by the scan for its epoch.
 
 ## D-337: Phase 2 acceptance, invalid configuration rejected with file and line, on the 300-device tree (#108, slice 108-d)
 

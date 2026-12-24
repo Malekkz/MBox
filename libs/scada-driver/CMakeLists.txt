@@ -90,6 +90,9 @@ endif()
 target_compile_definitions(libscada-driver PRIVATE
   "SCADA_ZONEINFO_DIR=\"${SCADA_ZONEINFO_DIR}\""
   "SCADA_DRIVER_WORKER_STACK_BYTES=${SCADA_DRIVER_WORKER_STACK_BYTES}")
+# For the test that reads a thread's stack (D-335).
+set_property(TARGET libscada-driver PROPERTY
+  SCADA_DRIVER_WORKER_STACK_BYTES ${SCADA_DRIVER_WORKER_STACK_BYTES})
 
 # Scaling and value conversion give the same bits on both architectures only
 # without floating-point contraction (decision D-98): GCC contracts a
