@@ -172,8 +172,9 @@ public:
     void set_test_ports(TestPorts ports) { test_ports_ = std::move(ports); }
 
     // Starts the thread. The calling thread must have blocked the stop
-    // signals (2.4) and runs under the normal scheduler, which the thread
-    // inherits; its stack is the build setting of the workers' (D-335).
+    // signals (2.4). The thread runs under the normal scheduler
+    // (SCHED_OTHER) whatever the calling thread's policy; its stack is the
+    // build setting of the workers' (D-335).
     // UNAVAILABLE if it cannot be started.
     [[nodiscard]] Status start() noexcept;
 

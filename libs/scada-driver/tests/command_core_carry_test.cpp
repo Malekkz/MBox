@@ -52,6 +52,8 @@
 #include <utility>
 #include <vector>
 
+#include <pthread.h>
+#include <sched.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -1171,6 +1173,43 @@ TEST(CommandThreadReload, OneReloadIsOfferedAtATime) {
     EXPECT_EQ(thread.take_retired(), nullptr);
     // Not started: nothing is taken over, and the destructor frees it.
     EXPECT_EQ(thread.acknowledged_epoch(), OLD_EPOCH);
+}
+
+// D-335: the command thread runs under the normal scheduler whatever its
+// creator does; a process started under a real-time policy must not run it
+// so. SCHED_BATCH stands for such a policy: it needs no privilege.
+TEST(CommandThreadPolicy, IsTheNormalOneWhateverTheCreators) {
+    const CompiledConfig config = make_config();
+    OrderLink link(4, 2);
+    const test::SimClock clock;
+    CommandThread thread(nullptr, config, {&link}, clock);
+    std::atomic<int> seen{-1};
+    thread.set_take_gate([&seen] {
+        seen.store(::sched_getscheduler(0), std::memory_order_release);
+        return true;
+    });
+    int creators = -1;
+    bool started = false;
+    std::thread creator([&] {
+        const sched_param none{};
+        (void)::pthread_setschedparam(::pthread_self(), SCHED_BATCH, &none);
+        creators = ::sched_getscheduler(0);
+        started = thread.start().ok();
+    });
+    creator.join();
+    ASSERT_EQ(creators, SCHED_BATCH);
+    ASSERT_TRUE(started);
+    // A wake, so that the gate is asked at once.
+    const std::uint64_t one = 1;
+    ASSERT_EQ(::write(thread.outcome_wake(), &one, sizeof(one)),
+              static_cast<ssize_t>(sizeof(one)));
+    const auto limit =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (seen.load(std::memory_order_acquire) < 0 &&
+           std::chrono::steady_clock::now() < limit) {
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(seen.load(), SCHED_OTHER);
 }
 
 // A started command thread over one link and no queues; its take gate

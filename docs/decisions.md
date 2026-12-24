@@ -9798,9 +9798,9 @@ Decision:
   - a disabled device or channel: `CONFIG_MISMATCH`; a channel not open: `COMM_FAIL`;
   - an expired order, one of another generation or configuration, and one after the stop request, as a write is.
 - **Check 6 again (R-21).** `TagHost` answers the scan for an AUTO order: the panel input's handle is resolved before the begin, and the tag is read on the scan thread only when an AUTO order is checked, by the function the protocol workers use (`auto_allowed_now`). It fails closed on any code but `SCADA_OK`, any quality but GOOD, any flag but LOCAL_TIME, another type and an unresolved handle. **New for every driver:** a BOOL whose stored value is neither 0 nor 1 is unknown, so it blocks AUTO too; before, it counted as true, which allowed AUTO where the panel reads local as false.
-- **The command thread** is a `pthread` named `commands` with the workers' stack size (256 KiB), not the C library's 8 MiB, in every driver: `scada-io` locks its memory, and a stack is charged whole (D-312). It inherits the main thread's SCHED_OTHER. It shares only atomics and the rings with the scan, no lock.
+- **The command thread** is a `pthread` named `commands` with the workers' stack size (256 KiB), not the C library's 8 MiB, in every driver: `scada-io` locks its memory, and a stack is charged whole (D-312). It is started with SCHED_OTHER set explicitly, in place of the default that inherits the creator's policy: a process started under a real-time policy would otherwise run its commands beside the scan (the systems review of PR 543). It shares only atomics and the rings with the scan, no lock.
 - **The stop** stays as it is until 107-c2b (D-305, amended there).
-- **Reloads.** An identical and a period-only file keep the scan, the links and the command thread (D-324), so a selection and an order live through them. Any other reload detaches: what is taken is answered first.
+- **Reloads.** An identical and a period-only file keep the scan, the links and the command thread (D-324), so a selection and an order live through them. Any other reload detaches, through the same drain as a generation change (`begin_retire`, before the scan is asked to stop): what is taken or still queued is answered by the driver first, and a request posted after the drain by the library at the next attach (TD 9.2). Each is answered once.
 
 **Who may post a request (corrects D-265).** TD 9.3 and DI 8 put a request's event record on its requester, and the library does not check the pairing. Neither does the driver, which never sees that record and posts no event record of its own; it posts the answer to the `result` queue. So a driver acts on whatever its request queue holds, and what matters is who can write that queue:
 - The tag set names one producer for each queue: `scada-cmd` for `cmd.<driver>.cmd`, `scada-control` for the queues of its tasks (AUTO). No other process is a producer of a `cmd` queue.
@@ -9808,17 +9808,42 @@ Decision:
 - `scada-request-queue-users-test` (label `root`) shows each of these with real users.
 - That `scada-cmd` posts the record before the request is #516.
 
-**Outputs stay refused** (`io-outputs-not-served`, D-305), without a test-only way around it (the committee's Q2). DIRECT, SELECT, OPERATE, CANCEL and the authority checks are therefore shown on the product's own threads over the test HAL. The same cases on `scada-io` with real outputs are a merge condition of 107-c2b, with a SELECT before an identical reload and its OPERATE after it.
+**Outputs stay refused** (`io-outputs-not-served`, D-305), without a test-only way around it (the committee's Q2). DIRECT, SELECT, OPERATE, CANCEL and the authority checks are therefore shown on the product's own threads over the test HAL. The same cases on `scada-io` with real outputs are merge conditions of 107-c2b.
+
+**The merge conditions of 107-c2b.** One list (the lead, on the SCADA review of PR 543), gathered from the decisions named. 107-c2b may not lift `io-outputs-not-served` until each is met:
+1. Commands on `scada-io` with real outputs, as process tests:
+   - [ ] DIRECT, SELECT, OPERATE, CANCEL and the authority checks (this decision);
+   - [ ] a SELECT before an identical reload and its OPERATE after it (this decision);
+   - [ ] check 6: an AUTO order is refused while the panel is local, not GOOD or unknown, and when it changes after the order was queued.
+2. An output disabled while it is driven (the owner's ruling on #528, 2026-12-23, as DI 0.37, with its migration note):
+   - [ ] a live reload that disables a device or channel with outputs goes through the detach, for the protocol drivers too;
+   - [ ] the outgoing `on_shutdown` is written once with `set_safe_state`, then journalled, and only then are the lines released; a journal that cannot be written never delays the write;
+   - [ ] a safe write that fails is tried once, gives an ERROR record and a count, and the lines are released anyway;
+   - [ ] `scada-io-safe` uses the configuration that the ended process was running, not the newest one;
+   - [ ] the ruling's tests: a device and a channel disabled live, with the order write, journal, release seen on the simulator and the line not driven again after the attach; a generation change that disables an output; a failed safe write; a crash after a commit and before its apply; and a mutant that releases before it writes.
+3. Outputs disabled in the configuration a process starts with (D-334):
+   - [ ] `ScanEngine::add_fail_safe_rows` makes no row for them;
+   - [ ] the stop step skips a disabled device of an enabled channel;
+   - [ ] a process test that an `at_start: safe` output of a disabled device is not driven.
+4. The process stop (D-305):
+   - [ ] the order of D-305 with `LocalStop`: the command thread is joined before the `on_shutdown` writes;
+   - [ ] every order is answered or counted in `unanswered_`, none twice, none carried out after its ABORTED answer; the count is logged.
+5. The device state and the counters (D-344, PR 540):
+   - [ ] a failed `write_outputs` makes the channel's devices DEMOTED, as a failed `read_inputs` does;
+   - [ ] the tests of the fail-safe asymmetry are extended to write failures;
+   - [ ] writes and fail-safe writes are counted in the system tags.
+6. A chip that is gone (#525):
+   - [ ] its fail-safe rules, if they are ruled by then; if not, 107-c2b's decision says that it does not cover a chip that is gone.
 
 For 107-e2's `LimitMEMLOCK` (D-312): with command sources, the tag library's wait set starts a thread with the default stack, 8 MiB as a rule, all of it charged.
 
 Consequences:
 - Tests:
   - `ScanCommands.*`, `PanelAfterQueueing` and `PanelOfTheScan` (`scada-scan-commands-integration-test`): requests over the real queues, command thread, link and scan thread to the test HAL's line and back. The scan is held in a read where an order must wait.
-  - `IoCommands.*` on `scada-io` with the simulator: READ_NOW, a write to an input, a failed read, a disabled device and channel (`CONFIG_MISMATCH`, D-334), and requests across live reloads. `ScanCommandsProcess.*` on the scan's test driver: a stop, a detaching reload and a generation change answer every request taken exactly once, and a DIRECT to a configured output reaches no HAL.
-  - `ScanOrdersTest.AReadNow*` and `.AFullLinkOfReadNowsIsAnsweredInOneCycle`, `OrderLink.APolledLinkHasNoOrderEventfd`, `CommandCore.AReadNowOfAScannedPointNeedsNoPlan`.
+  - `IoCommands.*` on `scada-io` with the simulator: READ_NOW, a write to an input, a failed read, a disabled device and channel (`CONFIG_MISMATCH`, D-334), and requests across live reloads. `ScanCommandsProcess.*` on the scan's test driver: a stop, a detaching reload and a generation change answer every request taken exactly once; so are the requests still queued at a detaching reload (by the driver) and those posted all through one; and a DIRECT to a configured output reaches no HAL.
+  - `ScanOrdersTest.AReadNow*` and `.AFullLinkOfReadNowsIsAnsweredInOneCycle`, `OrderLink.APolledLinkHasNoOrderEventfd`, `CommandCore.AReadNowOfAScannedPointNeedsNoPlan`, `CommandThreadPolicy.IsTheNormalOneWhateverTheCreators` (started from a SCHED_BATCH thread).
   - Conformance 3 with requests flowing, `IoCountedCommands.*`: 0 allocations and `minflt=0` over 10,000 cycles, with about 10,000 requests answered. Conformance 29, `IoTracedCommands.*` and `ScanTrace.*`.
-- Mutants: 20 changes, each fails a test; among them the link, the generation or the epoch not given to the scan, check 6 always true, a panel that is not GOOD or is neither 0 nor 1 taken as remote, a READ_NOW answered before the read or OK after a failed one, no drain at the stop, no wake after a READ_NOW, a wake for each outcome, and the double stack.
+- Mutants: 22 changes, each fails a test; among them the link, the generation or the epoch not given to the scan, check 6 always true, a panel that is not GOOD or is neither 0 nor 1 taken as remote, a READ_NOW answered before the read or OK after a failed one, no drain at the stop, no wake after a READ_NOW, a wake for each outcome, the double stack, the creator's scheduling policy inherited, and a detaching reload without `begin_retire`.
 
 ## D-343: The children of the sanitizer builds: an audit of the exit-status coincidence, a guard that they have no sanitizer runtime, and the real validation child tested without 13.1's limits (#523)
 

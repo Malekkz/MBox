@@ -1801,12 +1801,19 @@ protected:
     // nothing if it did not change. The change goes on beside the posts: one
     // thread posts to a queue (TD 13.2), and it is this one.
     std::optional<std::size_t> post_across_a_change() {
+        return post_across([this] {
+            restart_tagd();
+            return logs(driver(), R"(MESSAGE_ID="driver-generation-changed")");
+        });
+    }
+    // The same across `changes`, which makes the change and says whether it
+    // came.
+    std::optional<std::size_t> post_across(
+        const std::function<bool()>& changes) {
         std::atomic<bool> done{false};
         bool changed = false;
         std::thread change([&] {
-            restart_tagd();
-            changed =
-                logs(driver(), R"(MESSAGE_ID="driver-generation-changed")");
+            changed = changes();
             done.store(true, std::memory_order_release);
         });
         const std::size_t posted = keep_posting(done);
@@ -1844,6 +1851,28 @@ protected:
         ASSERT_FALSE(HasFatalFailure());
         ASSERT_TRUE(requester().write_int("lamp_cmd.mode", 2));  // MANUAL
         ASSERT_TRUE(launch());
+    }
+
+    // Requests that the command thread, its gate closed, leaves in the
+    // queue.
+    void post_untaken(std::size_t count) {
+        ASSERT_EQ(requester().post_all(
+                      0, std::vector<scada_write_request>(
+                             count, read_now(requester().handle("d1.button")))),
+                  SCADA_OK);
+    }
+    // The answers ABORTED by the driver, nothing started, and those the
+    // library gave for it.
+    [[nodiscard]] std::size_t aborted() const { return aborted_; }
+    [[nodiscard]] std::size_t by_library() const { return by_library_; }
+
+    // The driver has started its command thread `times` times.
+    bool commands_ran(std::size_t times) {
+        return driver().wait_for_error(
+            [times](std::string_view err) {
+                return records_with(err, COMMANDS_RUNNING) == times;
+            },
+            WAIT_LIMIT);
     }
 
     void forget_answers() {
@@ -1918,16 +1947,54 @@ TEST_F(ScanCommandsProcess, ADetachingReloadAnswersEveryRequestTakenOnce) {
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
     expect_each_answered_once();
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(driver().wait_for_error(
-        [](std::string_view err) {
-            return records_with(err, COMMANDS_RUNNING) == 2;
-        },
-        WAIT_LIMIT))
-        << driver().err();
+    ASSERT_TRUE(commands_ran(2)) << driver().err();
     forget_answers();
     post_a_full_link();
     ASSERT_FALSE(HasFatalFailure());
     expect_each_answered_once();
+    (void)stop_cleanly();
+}
+
+// The same reload with requests still in the queue, the command thread held
+// from taking them: the detach drains the queue as a generation change does
+// (`begin_retire`), so the driver answers each, once, ABORTED NOT_STARTED,
+// and leaves none for the library to answer at the attach after it.
+TEST_F(ScanCommandsProcess, ADetachingReloadAnswersEveryQueuedRequestOnce) {
+    const fs::path gate = temp_dir() / "gate-takes";
+    std::ofstream(gate) << "held\n";
+    start_commands({inputs_tags()}, few_pending(),
+                   {"--input-high", "3", "--gate-takes", gate.string()});
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("d1.button", 1));
+    post_untaken(PENDING);
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, few_pending("3s"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    expect_answers(PENDING);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(aborted(), PENDING);
+    EXPECT_EQ(by_library(), 0U);
+    ASSERT_TRUE(commands_ran(2)) << driver().err();
+    fs::remove(gate);
+    EXPECT_TRUE(reads_now("d1.button"));
+    (void)stop_cleanly();
+}
+
+// And with requests posted all through it: every one accepted is answered
+// once, by the driver or, posted after its drain, by the library (TD 9.2).
+TEST_F(ScanCommandsProcess, RequestsPostedAcrossADetachingReloadAreAnswered) {
+    start_held();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads_now("d1.button"));
+    const std::optional<std::size_t> posted = post_across([this] {
+        add_active(2, ID_B, few_pending("3s"));
+        return commands_ran(2);
+    });
+    ASSERT_TRUE(posted.has_value()) << driver().err();
+    EXPECT_GT(posted.value_or(0), 0U);
+    expect_answers(posted.value_or(0));
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(reads_now("d1.button"));
     (void)stop_cleanly();
 }
 

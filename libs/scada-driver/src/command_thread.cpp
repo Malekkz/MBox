@@ -27,6 +27,7 @@
 
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -191,9 +192,17 @@ Status CommandThread::start() noexcept {
     if (::pthread_attr_init(&attributes) != 0) {
         return {StatusCode::UNAVAILABLE, "no thread attributes"};
     }
-    const bool sized =
-        ::pthread_attr_setstacksize(&attributes, STACK_BYTES) == 0;
-    const int created = sized
+    // The normal scheduler, whatever the creator's: by default a thread
+    // inherits, so a process started under a real-time policy would run its
+    // commands beside the scan (D-335).
+    const sched_param normal{};
+    const bool prepared =
+        ::pthread_attr_setstacksize(&attributes, STACK_BYTES) == 0 &&
+        ::pthread_attr_setinheritsched(&attributes, PTHREAD_EXPLICIT_SCHED) ==
+            0 &&
+        ::pthread_attr_setschedpolicy(&attributes, SCHED_OTHER) == 0 &&
+        ::pthread_attr_setschedparam(&attributes, &normal) == 0;
+    const int created = prepared
                             ? ::pthread_create(
                                   &thread_, &attributes,
                                   [](void* self) -> void* {
