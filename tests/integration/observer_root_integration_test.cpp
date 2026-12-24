@@ -11,6 +11,8 @@
 // - a user that is in group DB_GID but in no entry of the process table
 //   observes and reads, through read-only mappings only.
 
+#include "run_as.h"
+
 #include "scada/common/result.h"
 #include "scada/tag/generation_host.h"
 #include "scada/tag/scada_tag.h"
@@ -35,13 +37,16 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
-#include <optional>
 #include <sstream>
 #include <string>
 #include <system_error>
 #include <vector>
 
 namespace {
+
+using scada::test::become;
+using scada::test::CHILD_NO_USER;
+using scada::test::run_as;
 
 // The users of the test. None needs to exist in the user database.
 constexpr uid_t DB_UID = 65534;        // scada-tagd and io
@@ -58,16 +63,9 @@ constexpr std::int64_t NS_PER_S = 1'000'000'000;
 
 // Exit codes of the children.
 constexpr int CHILD_OK = 0;
-constexpr int CHILD_NO_USER = 100;
 constexpr int CHILD_FAILED = 101;
 constexpr int CHILD_WRONG_VALUE = 102;
 constexpr int CHILD_WRITABLE_MAPPING = 103;
-
-// Becomes `uid` with primary group `gid` and the supplementary `groups`.
-bool become(uid_t uid, gid_t gid, const std::vector<gid_t>& groups) {
-    return ::setgroups(groups.size(), groups.data()) == 0 &&
-           ::setgid(gid) == 0 && ::setuid(uid) == 0 && ::geteuid() == uid;
-}
 
 scada_attach_opts options_for(const std::string& base) {
     return {.base_dir = base.c_str(),
@@ -117,25 +115,6 @@ int observe_and_read(const std::string& base) {
     }
     scada_tag_detach(ctx);
     return result;
-}
-
-// Runs `body` in a child that has become `uid`, `gid`, `groups`, and
-// returns its exit code, or nothing if it did not exit.
-template <typename Body>
-std::optional<int> run_as(uid_t uid, gid_t gid,
-                          const std::vector<gid_t>& groups, Body body) {
-    const pid_t child = ::fork();
-    if (child < 0) {
-        return std::nullopt;
-    }
-    if (child == 0) {
-        ::_exit(become(uid, gid, groups) ? body() : CHILD_NO_USER);
-    }
-    int status = 0;
-    if (::waitpid(child, &status, 0) != child || !WIFEXITED(status)) {
-        return std::nullopt;
-    }
-    return WEXITSTATUS(status);
 }
 
 scada::tag::TagSet tag_set() {

@@ -13,6 +13,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/transport.h"
 #include "scada/io/gpio_kernel.h"
 
 #include <memory>
@@ -27,14 +28,31 @@ struct GpioOpened {
     driver::HalStatus status = driver::HalStatus::FAILED;
     std::string reason;
     std::string points;
+    // On OK, the lines debounced in the decode because the kernel refused
+    // their debounce (DI 13.1, D-350), for the NOTICE record
+    // `io-gpio-debounce-in-decode`; all empty when the kernel debounces
+    // every line that asks for it. `decode_reason`: the kernel's errno, and
+    // what the retry asked for; `decode_periods`: the durations, one value
+    // when they are all the same, else each point's; `decode_below_scan`:
+    // a duration is shorter than the channel's scan period.
+    std::string decode_points;
+    std::string decode_reason;
+    std::string decode_periods;
+    bool decode_below_scan = false;
 };
 
 // Main thread, outside the cycle (DI 13.5). Finds the chip by its label,
 // checks that the kernel has what the backend needs, and requests the
 // input lines of the channel's enabled devices (3.5): one request per at
 // most 64 lines and 10 attribute sets, with `active_low`, `bias` and
-// `debounce` in the request (D-345). On OK sets `state`; on FAILED or
-// ABSENT every line it requested is released and `state` stays empty.
+// `debounce` in the request (D-345). A request whose debounce the kernel
+// refuses (EINVAL, or ENXIO) is made once more with a debounce of 0 on
+// those lines, which clears a debounce the kernel may have set on the
+// controller before refusing; on EINVAL to that, once more with no debounce
+// attribute. If the request is then granted, its debounced lines are
+// debounced in the decode (D-350); if not, the open fails with that retry's
+// own reason. On OK sets `state`; on FAILED or ABSENT every line it
+// requested is released and `state` stays empty.
 // FAILED for a channel that needs a helper thread (13.1), which this build
 // has not. Allocates.
 [[nodiscard]] GpioOpened gpio_open(
@@ -45,10 +63,14 @@ struct GpioOpened {
 void gpio_close(driver::HalChannelState& state) noexcept;
 
 // Scan thread. One `get values` call per line request, then one sample per
-// input line, by the point's index within the channel. FAILED, with no
-// sample, if a call fails. Allocates nothing.
+// input line, by the point's index within the channel; a line debounced in
+// the decode gives its debounced level (D-350), with one read of `clock`
+// per call, and only on a channel that has such a line. FAILED, with no
+// sample, if a call fails: the decode debounce then starts again as at the
+// open. Allocates nothing.
 SCADA_RT [[nodiscard]] driver::HalStatus gpio_read(
-    driver::HalChannelState& state, driver::SampleSink& out) noexcept;
+    driver::HalChannelState& state, const driver::Clock& clock,
+    driver::SampleSink& out) noexcept;
 
 }  // namespace scada::io::detail
 

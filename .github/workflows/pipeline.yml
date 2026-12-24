@@ -133,6 +133,11 @@ jobs:
           ls -la /sys/kernel/config/gpio-sim || true
           sudo grep -E '^gpio-sim test kernel: |^\[ +(OK|FAILED) +\] IoGpioSim\.' \
             build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
+      # The 300-device test's figures from that run (D-338).
+      - uses: ./.github/actions/rate-figures
+        if: always() && matrix.share == 'unit'
+        with:
+          build-dir: build/dev
 
   build-test-x86-64:
     name: ${{ needs.events.outputs.prefix }}build and test (x86-64)
@@ -220,6 +225,11 @@ jobs:
           ls -la /sys/kernel/config/gpio-sim || true
           sudo grep -E '^gpio-sim test kernel: |^\[ +(OK|FAILED) +\] IoGpioSim\.' \
             build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
+      # The 300-device test's figures from that run (D-338).
+      - uses: ./.github/actions/rate-figures
+        if: always() && matrix.share == 'unit'
+        with:
+          build-dir: build/dev
 
   build-test-arm64:
     name: ${{ needs.events.outputs.prefix }}build and test (ARM64)
@@ -608,15 +618,25 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          # The decisions check compares docs/decisions/ with the base.
+          fetch-depth: 0
       - uses: ./.github/actions/setup-build-machine
+      # The formatter and the decisions check (D-352). A decision file of
+      # the base of a pull request, or of the commit before a push, may not
+      # be deleted or renamed; a new branch's push has no such commit.
       - name: Configure (dev)
-        run: cmake --preset dev -DSCADA_CHECK_ONLY=format
-      # The self-tests of the selection and of the splits.
-      - name: Self-test of the lint selection and of the split
+        env:
+          DECISIONS_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || '' }}
         run: >-
-          ctest --preset dev -R '^scada-check-(selection|shares)-test$'
+          cmake --preset dev "-DSCADA_CHECK_ONLY=format;decisions"
+          -DSCADA_CHECK_DECISIONS_BASE="${DECISIONS_BASE}"
+      # The self-tests of the selection, of the splits and of the decisions
+      # check.
+      - name: Self-test of the lint selection, the split and the decisions check
+        run: >-
+          ctest --preset dev -R '^scada-check-(selection|shares|decisions)-test$'
           --output-on-failure --no-tests=error
-      - name: Formatter
+      - name: Formatter and decisions check
         run: cmake --build --preset dev --target check
 
   # The banned-function and SCADA_RT checks, one clang-query parse per unit
@@ -800,6 +820,11 @@ jobs:
       - name: Give back the files the tests as root wrote
         if: always() && matrix.preset == 'asan-ubsan' && matrix.share == 'unit'
         run: sudo chown -R "$(id -u):$(id -g)" build/asan-ubsan
+      # The 300-device test's figures from that run (D-338).
+      - uses: ./.github/actions/rate-figures
+        if: always() && matrix.preset == 'asan-ubsan' && matrix.share == 'unit'
+        with:
+          build-dir: build/asan-ubsan
       # The same tests under tsan, in the tsan `unit` share, for the same
       # reason of place (#520, D-342): the processes these tests start as
       # root or as other users (scada-tagd, scada-sim and the like) are tsan
@@ -811,6 +836,11 @@ jobs:
       - name: Give back the files the tests as root wrote (tsan)
         if: always() && matrix.preset == 'tsan' && matrix.share == 'unit'
         run: sudo chown -R "$(id -u):$(id -g)" build/tsan
+      # The 300-device test's figures from that run (D-338).
+      - uses: ./.github/actions/rate-figures
+        if: always() && matrix.preset == 'tsan' && matrix.share == 'unit'
+        with:
+          build-dir: build/tsan
 
   sanitizers:
     name: ${{ needs.events.outputs.prefix }}sanitizers

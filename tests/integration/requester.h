@@ -96,8 +96,10 @@ public:
         return write(name, SCADA_TYPE_INT64,
                      std::bit_cast<std::uint64_t>(value));
     }
-    bool write_bool(const std::string& name, bool value) {
-        return write(name, SCADA_TYPE_BOOL, value ? 1U : 0U);
+    // With another `quality`: a value its owner does not vouch for.
+    bool write_bool(const std::string& name, bool value,
+                    std::uint8_t quality = SCADA_QUALITY_GOOD) {
+        return write(name, SCADA_TYPE_BOOL, value ? 1U : 0U, quality);
     }
 
     // Posts `request` to the queue of source `source` with an expiry
@@ -162,11 +164,12 @@ private:
         return (static_cast<std::int64_t>(now.tv_sec) * S_NS) + now.tv_nsec;
     }
 
-    bool write(const std::string& name, std::uint8_t type, std::uint64_t bits) {
+    bool write(const std::string& name, std::uint8_t type, std::uint64_t bits,
+               std::uint8_t quality = SCADA_QUALITY_GOOD) {
         scada_value written{};
         written.type = type;
         written.value = bits;
-        written.quality = SCADA_QUALITY_GOOD;
+        written.quality = quality;
         const std::uint32_t tag = handle(name);
         return tag != SCADA_INVALID_HANDLE &&
                scada_tag_write(ctx_, tag, &written) == SCADA_OK &&

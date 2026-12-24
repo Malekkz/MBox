@@ -548,16 +548,8 @@ bool Worker::claim(std::uint64_t ticket) noexcept {
 bool Worker::auto_allowed(std::uint32_t device, std::uint32_t output) noexcept {
     // The output as the running configuration has it: an order moved over
     // a reload is checked under the new entry (R-23).
-    if (channel_ == nullptr || device >= channel_->devices.size() ||
-        output >= channel_->devices[device].outputs.size()) {
-        return false;  // fail closed
-    }
-    const CompiledOutput& out = channel_->devices[device].outputs[output];
-    if (!out.local_blocks_auto) {
-        return true;
-    }
-    return writer_.has_value() &&
-           auto_allowed_by(out, writer_->panel(device, output));
+    return channel_ != nullptr && writer_.has_value() &&
+           auto_allowed_now(*channel_, *writer_, device, output);
 }
 
 void Worker::ended(const OrderEnd& end) noexcept {

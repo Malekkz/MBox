@@ -59,6 +59,9 @@ struct ScanTestOptions {
     // `--hold-loads PATH`: while the file PATH exists, a load that ended
     // waits on the loader thread before its result is taken.
     std::string hold_loads;
+    // `--gate-takes PATH`: the command thread takes no request while PATH
+    // exists (D-335).
+    std::string gate_takes;
     bool help = false;
 };
 

@@ -13,10 +13,13 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace scada::io {
 namespace {
@@ -139,6 +142,72 @@ TEST(IoHal, TheInputsFollowTheirProfilesFromTheOpen) {
     values = read(opened);
     EXPECT_DOUBLE_EQ(values[0], 6);
     EXPECT_EQ(values[1], 0);
+}
+
+// A simulator has no kernel: every `debounce` of a digital input is done in
+// the decode (DI 13.1; the committee's Q5 on #524, D-350). The channel of
+// `points`, opened.
+void open_points(Opened& out, std::string_view points) {
+    out.compiled = compile_io(test::io_tree("backend: simulator", points));
+    ASSERT_TRUE(out.compiled.status.ok()) << out.compiled.errors;
+    out.hal = std::make_unique<IoHal>(out.clock);
+    ASSERT_EQ(
+        out.hal->open_channel(out.compiled.config.channels.at(0), out.state),
+        HalStatus::OK);
+}
+
+constexpr std::int64_t NS_MS = 1'000'000;
+
+// The first point read every 5 ms for `until_ms` from the open: the times
+// at which it was not `expected(ms)`.
+template <typename Expected>
+std::vector<std::int64_t> read_every_5ms(Opened& opened, std::int64_t until_ms,
+                                         std::size_t point, Expected expected) {
+    std::vector<std::int64_t> wrong;
+    const std::int64_t start = opened.clock.now_ns;
+    for (std::int64_t after_ms = 0; after_ms <= until_ms; after_ms += 5) {
+        opened.clock.now_ns = start + after_ms * NS_MS;
+        if (read(opened).at(point) != expected(after_ms)) {
+            wrong.push_back(after_ms);
+        }
+    }
+    return wrong;
+}
+
+// A square of 20 ms (high 10 ms, low 10 ms) behind a 30 ms debounce never
+// leaves its first level.
+TEST(IoHal, ASimulatorInputChatteringFasterThanItsDebounceStaysPut) {
+    Opened opened;
+    open_points(opened,
+                "          - { name: chatter, address: { line: 1, direction: "
+                "input, debounce: 30ms, profile: { type: square, period: 20ms "
+                "} } }\n");
+    EXPECT_TRUE(read_every_5ms(opened, 700, 0, [](std::int64_t) {
+                    return 1.0;
+                }).empty());
+}
+
+// High for 500 ms then low, behind 100 ms: low 100 ms after its first low
+// sample, not 1 ns before.
+TEST(IoHal, ASimulatorInputChangesAtItsDebounce) {
+    const std::string slow =
+        "          - { name: slow, address: { line: 2, direction: input, "
+        "debounce: 100ms, profile: { type: square, period: 1s } } }\n";
+    Opened every;
+    open_points(every, slow);
+    EXPECT_TRUE(read_every_5ms(every, 700, 0, [](std::int64_t after_ms) {
+                    return after_ms < 600 ? 1.0 : 0.0;
+                }).empty());
+    Opened exact;
+    open_points(exact, slow);
+    const std::int64_t from = exact.clock.now_ns;
+    for (const std::int64_t offset_ns :
+         {std::int64_t{0}, 500 * NS_MS, 600 * NS_MS - 1}) {
+        exact.clock.now_ns = from + offset_ns;
+        EXPECT_EQ(read(exact)[0], 1) << offset_ns << " ns";
+    }
+    exact.clock.now_ns = from + 600 * NS_MS;
+    EXPECT_EQ(read(exact)[0], 0);
 }
 
 TEST(IoHal, TheWritesOfBothCallsAreStoredOnOutputLinesOnly) {

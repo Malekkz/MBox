@@ -168,6 +168,13 @@ scada_add_test(scada-tag-observer-users-test KIND integration
   DEPENDS scada::tag)
 set_tests_properties(scada-tag-observer-users-test PROPERTIES LABELS root)
 
+# Who may post to a driver's request queue, with real users (107-c2a, D-335;
+# tag database contract 3.1): the producer's user alone.
+scada_add_test(scada-request-queue-users-test KIND integration
+  SOURCES request_queue_root_integration_test.cpp
+  DEPENDS scada::tag)
+set_tests_properties(scada-request-queue-users-test PROPERTIES LABELS root)
+
 # These two run processes as nobody (65534), the user the root tests of
 # stage 7 drop their check children to under RLIMIT_NPROC 1, which counts
 # every process of the user on the host: never in parallel with them
@@ -351,6 +358,21 @@ scada_add_test(scada-test-cleanup-integration-test KIND integration
 add_dependencies(scada-test-cleanup-integration-test
   scada-tagd scada-sim scada-test-killed-runner)
 
+# The same for a process started as another user through scada-test-as-user
+# (PR 538's review): the helper changes its user, which clears the
+# parent-death signal ChildProcess set, and must set it again. Root, to
+# start a process as another user.
+scada_add_test(scada-test-as-user-cleanup-root-test KIND integration
+  SOURCES as_user_cleanup_root_integration_test.cpp
+  DEPENDS scada::tagd scada::service scada::test-support
+  ENVIRONMENT
+    "SCADA_KILLED_RUNNER_COMMAND=${killed_runner_command}"
+    "SCADA_TEST_AS_USER_COMMAND=${as_user_command}")
+set_tests_properties(scada-test-as-user-cleanup-root-test PROPERTIES
+  LABELS root RESOURCE_LOCK scada-check-user)
+add_dependencies(scada-test-as-user-cleanup-root-test
+  scada-test-killed-runner scada-test-as-user)
+
 # The driver process through real tags (decision D-142): scada-tagd, the
 # test protocol's simulator and the test protocol's driver process.
 scada_test_command(tagd_command scada-tagd)
@@ -525,6 +547,21 @@ if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
   add_dependencies(scada-driver-scan-integration-test scada-trace-threads)
 endif()
 
+# The orders of local I/O from a request to the line (107-c2a, D-335): the
+# driver's own threads in the test, over the test HAL and scada-tagd, with
+# the outputs that scada-io refuses until 107-c2b.
+scada_add_test(scada-scan-commands-integration-test KIND integration
+  SOURCES scan_commands_integration_test.cpp
+  DEPENDS scada::tagd scada::tag scada::service scada::test-support
+    scada::driver scada::conf scada-drv-scan-test-support
+  ENVIRONMENT "SCADA_TAGD_COMMAND=${tagd_command}")
+add_dependencies(scada-scan-commands-integration-test scada-tagd)
+target_include_directories(scada-scan-commands-integration-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/src
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+target_compile_definitions(scada-scan-commands-integration-test PRIVATE
+  "SCADA_DRIVER_WORKER_STACK_BYTES=$<TARGET_PROPERTY:libscada-driver,SCADA_DRIVER_WORKER_STACK_BYTES>")
+
 # The Modbus driver process (issue #105, D-257): scada-drv-modbus --store
 # against scada-tagd and scada-modbus-sim.
 scada_test_command(drv_modbus_command scada-drv-modbus)
@@ -549,6 +586,75 @@ scada_add_test(scada-drv-modbus-process-integration-test KIND integration
     OfFiveAndTwenty/ModbusRtuGateway ModbusRtuOverTcpProcess ModbusRtuProcess)
 add_dependencies(scada-drv-modbus-process-integration-test
   scada-tagd scada-drv-modbus scada-modbus-sim)
+# The 300-device test of phase 2 (#108, slice 108-a; D-338): the tree of
+# configuration schemas 14, committed through the operator's path with the
+# real validation children, run by scada-drv-modbus and scada-tagd against
+# one scada-modbus-sim serving every channel. A root test: the committed tag
+# set names scada-tagd's and the driver's users, two distinct uids, so the
+# test starts each as its user (D-338). It shares the check user's lock and
+# runs alone: its rate gate measures the driver, not the tests beside it.
+# In a sanitizer build the commit's children cannot run (D-337, #523): the
+# fixture makes the version in-process instead (SCADA_300_SANITIZER_BUILD; D-338).
+# TIMEOUT by D-270's rule: at least 2.4 times the longest time measured,
+# rounded up to 30 s; tsan 100.7 s locally (D-338), so 270 s, to be checked
+# against the CI runners' times.
+scada_add_test(scada-drv-modbus-300-integration-test KIND integration
+  TIMEOUT 270
+  SOURCES drv_modbus_300_integration_test.cpp
+  DEPENDS scada::tagd scada::tag scada::service scada::test-support
+    scada::driver scada::drv-modbus scada::conf scada::confstore
+    scada::confctl
+  ENVIRONMENT
+    "SCADA_TAGD_COMMAND=${tagd_command}"
+    "SCADA_TAGD_AS_USER_COMMAND=${as_user_command}|65534|65534|${tagd_command}"
+    "SCADA_TEST_AS_USER_COMMAND=${as_user_command}"
+    "SCADA_DRV_MODBUS_COMMAND=${drv_modbus_command}"
+    "SCADA_MODBUS_SIM_COMMAND=${modbus_sim_command}"
+    "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"
+    "SCADA_DRV_MODBUS_EXECUTABLE=$<TARGET_FILE:scada-drv-modbus>")
+add_dependencies(scada-drv-modbus-300-integration-test
+  scada-tagd scada-drv-modbus scada-modbus-sim scada-conf scada-test-as-user)
+target_include_directories(scada-drv-modbus-300-integration-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests
+  ${PROJECT_SOURCE_DIR}/libs/scada-confctl/tests
+  ${PROJECT_SOURCE_DIR}/libs/scada-conf/tests
+  ${PROJECT_SOURCE_DIR}/libs/scada-conf/src)
+target_compile_definitions(scada-drv-modbus-300-integration-test PRIVATE
+  "SCADA_300_SANITIZER_BUILD=$<IF:$<STREQUAL:${SCADA_SANITIZER},>,0,1>")
+set_tests_properties(scada-drv-modbus-300-integration-test PROPERTIES
+  LABELS root RESOURCE_LOCK scada-check-user RUN_SERIAL TRUE)
+# The in-process version of the sanitizer builds is the operator's (PR
+# 538's review; D-338): the same tree committed both ways gives the same
+# version directory but for stage 7's checked builds and the validator.
+# Not in the sanitizer builds, where the operator's path cannot run (D-337,
+# #523). Root, as the test above.
+if(NOT SCADA_SANITIZER)
+  scada_add_test(scada-drv-modbus-300-version-root-test KIND integration
+    SOURCES drv_modbus_300_version_root_integration_test.cpp
+    DEPENDS scada::tagd scada::tag scada::service scada::test-support
+      scada::driver scada::drv-modbus scada::conf scada::confstore
+      scada::confctl
+    ENVIRONMENT
+      "SCADA_TAGD_COMMAND=${tagd_command}"
+      "SCADA_TAGD_AS_USER_COMMAND=${as_user_command}|65534|65534|${tagd_command}"
+      "SCADA_TEST_AS_USER_COMMAND=${as_user_command}"
+      "SCADA_DRV_MODBUS_COMMAND=${drv_modbus_command}"
+      "SCADA_MODBUS_SIM_COMMAND=${modbus_sim_command}"
+      "SCADA_CONF_EXECUTABLE=$<TARGET_FILE:scada-conf>"
+      "SCADA_DRV_MODBUS_EXECUTABLE=$<TARGET_FILE:scada-drv-modbus>")
+  add_dependencies(scada-drv-modbus-300-version-root-test
+    scada-tagd scada-drv-modbus scada-modbus-sim scada-conf scada-test-as-user)
+  target_include_directories(scada-drv-modbus-300-version-root-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests
+    ${PROJECT_SOURCE_DIR}/libs/scada-confctl/tests
+    ${PROJECT_SOURCE_DIR}/libs/scada-conf/tests
+    ${PROJECT_SOURCE_DIR}/libs/scada-conf/src)
+  target_compile_definitions(scada-drv-modbus-300-version-root-test PRIVATE
+    "SCADA_300_SANITIZER_BUILD=0")
+  set_tests_properties(scada-drv-modbus-300-version-root-test PROPERTIES
+    LABELS root RESOURCE_LOCK scada-check-user)
+endif()
+
 # A port that vanishes during a write (#106, r-3c): the simulator hangs up
 # its pty, which needs root (`sudo ctest --preset root`).
 set_tests_properties(

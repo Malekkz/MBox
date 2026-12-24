@@ -1326,6 +1326,8 @@ private:
     // until the enclosing class is complete, which std::optional asks.
     std::unique_ptr<LiveReload> reload_;
     std::uint64_t config_epoch_ = 1;
+    // The generation the orders are of, set by `make_links` (DI 9.2 step 7).
+    std::uint32_t order_generation_ = 0;
     // A reload going through the detach and reattach (D-222): the
     // configuration loaded for it, kept until the attach; when the reload
     // began, until it is applied (0: none); and the run loop's cue to end.
@@ -2085,7 +2087,7 @@ Status Driver::Impl::assign_local() noexcept {
     if (!assigned.ok()) {
         return fail_start(assigned, "cannot assign the local channels");
     }
-    return {};
+    return make_links();
 }
 
 Status Driver::Impl::refuse_local_outputs() noexcept {
@@ -2184,6 +2186,7 @@ Status Driver::Impl::begin_local() noexcept {
     std::vector<detail::ScanBegin> begins;
     try {
         begins.reserve(config_->channels.size());
+        std::size_t index = 0;
         for (const CompiledChannel& channel : config_->channels) {
             detail::ScanBegin each;
             Status resolved = resolve(channel, scan->owner(), each.points);
@@ -2194,6 +2197,12 @@ Status Driver::Impl::begin_local() noexcept {
             if (!resolved.ok()) {
                 return resolved;
             }
+            if (index < links_.size()) {  // none without sources
+                each.link = links_[index].get();
+                each.generation = order_generation_;
+                each.config_epoch = config_epoch_;
+            }
+            ++index;
             begins.push_back(std::move(each));
         }
     } catch (const std::bad_alloc&) {
@@ -2246,9 +2255,7 @@ void Driver::Impl::publish_counts() noexcept {
 }
 
 Status Driver::Impl::make_links() noexcept {
-    // Local I/O takes no order before 107-c2a: no output is accepted until
-    // 107-c2b (D-305), so no command thread is made.
-    if (config_->sources.empty() || scan_) {
+    if (config_->sources.empty()) {
         return {};
     }
     try {
@@ -2272,7 +2279,8 @@ Status Driver::Impl::make_links() noexcept {
         }
         command_ = std::make_unique<detail::CommandThread>(
             ctx_, *config_, std::move(borrowed), *clock_);
-        command_->set_generation(*generation);
+        order_generation_ = *generation;
+        command_->set_generation(order_generation_);
         command_->set_config_epoch(config_epoch_);
         command_->set_take_gate(settings_.take_gate);
         command_->set_drain_hold(settings_.drain_hold);
@@ -2299,14 +2307,19 @@ Status Driver::Impl::make_links() noexcept {
             command_->set_log(command_queue_);
         }
         for (std::size_t index = 0; index < links_.size(); ++index) {
-            const Status opened = links_[index]->open(command_->outcome_wake());
+            // The scan looks at its links every cycle: no order wake (13.3).
+            const Status opened = links_[index]->open(
+                command_->outcome_wake(),
+                scan_ ? detail::OrderWake::POLLED : detail::OrderWake::EVENTFD);
             if (!opened.ok()) {
                 // The message is made here, in the try: it allocates.
-                return fail_start(opened,
-                                  "channel " + workers_[index]->channel().name +
-                                      ": " + std::string(opened.message()));
+                return fail_start(
+                    opened, "channel " + config_->channels[index].name + ": " +
+                                std::string(opened.message()));
             }
-            protocol_of(*workers_[index]).set_link(links_[index].get());
+            if (!scan_) {
+                protocol_of(*workers_[index]).set_link(links_[index].get());
+            }  // the scan thread is given its links at its begin
         }
     } catch (const std::bad_alloc&) {
         return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
@@ -2370,8 +2383,10 @@ Status Driver::Impl::start_commands() noexcept {
                  ++device) {
                 for (std::uint32_t point = 0;
                      point < compiled.devices[device].points.size(); ++point) {
-                    add_target(detail::TargetRef{
-                        .channel = channel, .device = device, .point = point});
+                    add_target(detail::TargetRef{.channel = channel,
+                                                 .device = device,
+                                                 .point = point,
+                                                 .scanned = scan_ != nullptr});
                 }
             }
         }

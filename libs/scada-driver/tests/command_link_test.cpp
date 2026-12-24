@@ -5,6 +5,7 @@
 #include "../src/command_link.h"
 #include "../src/spsc_ring.h"
 
+#include "scada/common/fd.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/failure.h"
@@ -128,6 +129,27 @@ TEST(OrderLink, AdmitsUpToItsCapacityOfOrdersInFlight) {
     ASSERT_TRUE(link.take_outcome(outcome));
     EXPECT_EQ(link.in_flight(), 1U);
     EXPECT_TRUE(link.admit(order));
+}
+
+// The scan thread's link (13.3; D-335): no order eventfd, so an admit makes
+// no call for the scan, which finds the order in the ring; the outcome's
+// wake is as any link's.
+TEST(OrderLink, APolledLinkHasNoOrderEventfd) {
+    const Fd outcome_wake(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+    ASSERT_TRUE(outcome_wake.valid());
+    OrderLink link(2, 1);
+    ASSERT_TRUE(link.open(outcome_wake.get(), OrderWake::POLLED).ok());
+    EXPECT_EQ(link.order_wake(), -1);
+    Order order{};
+    order.slot = 3;
+    ASSERT_TRUE(link.admit(order));
+    Order taken{};
+    ASSERT_TRUE(link.next_order(taken));
+    EXPECT_EQ(taken.slot, 3U);
+    EXPECT_FALSE(link.next_order(taken));
+    EXPECT_FALSE(readable(outcome_wake.get()));
+    EXPECT_TRUE(link.answer(Outcome{.slot = 3}));
+    EXPECT_TRUE(readable(outcome_wake.get()));
 }
 
 TEST(OrderLink, AnOrderWakesTheWorkerAndAnOutcomeTheCommandThread) {

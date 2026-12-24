@@ -469,6 +469,28 @@ TEST_F(IoSimHal, EveryCallFailsWhileTheToolSaysSo) {
     EXPECT_EQ(write(LAMP, true), HalWriteResult::OK);
 }
 
+// A failed call drops a pending change of a debounced input (D-350, the
+// committee's Q4): the next good sample is taken at once. The clock moves
+// on 5 ms at each read.
+TEST_F(IoSimHal, AFailedCallStartsTheDecodeDebounceAgain) {
+    std::string debounced = tree();
+    const std::string button = "line: 1, direction: input, ";
+    ASSERT_NE(debounced.find(button), std::string::npos);
+    debounced.insert(debounced.find(button) + button.size(),
+                     "debounce: 30ms, ");
+    use_tree(debounced);
+    ASSERT_EQ(open(), HalStatus::OK);
+    clock().set_step(5'000'000);
+    tool().set_input(0, BUTTON, 0.0);
+    EXPECT_EQ(read()[BUTTON], 0);  // the first sample, at once
+    tool().set_input(0, BUTTON, 1.0);
+    EXPECT_EQ(read()[BUTTON], 0);  // pending for 30 ms
+    tool().set_calls_failed(0, true);
+    (void)read(HalStatus::FAILED);
+    tool().set_calls_failed(0, false);
+    EXPECT_EQ(read()[BUTTON], 1);  // at once, 5 ms later
+}
+
 TEST_F(IoSimHal, ACallTakesTheDelayTheToolSet) {
     ASSERT_EQ(open(), HalStatus::OK);
     constexpr std::uint32_t DELAY_MS = 30;
