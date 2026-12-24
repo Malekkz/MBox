@@ -664,7 +664,8 @@ set_property(TEST scada-drv-modbus-300-integration-test.Modbus300Perf APPEND
   "SCADA_300_WINDOW_SECONDS=${SCADA_300_PERF_WINDOW_SECONDS}")
 scada_perf_share(SHARE 3 TARGETS scada-drv-modbus-300-integration-test
   scada-tagd scada-drv-modbus scada-modbus-sim scada-conf scada-test-as-user
-  TESTS scada-drv-modbus-300-integration-test.Modbus300Perf)
+  TESTS scada-drv-modbus-300-integration-test.Modbus300Perf
+  ROOT_TESTS scada-drv-modbus-300-integration-test.Modbus300Perf)
 # The in-process version of the sanitizer builds is the operator's (PR
 # 538's review; D-338): the same tree committed both ways gives the same
 # version directory but for stage 7's checked builds and the validator.

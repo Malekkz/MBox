@@ -64,13 +64,17 @@ set(SCADA_PERF_DEFAULT_SHARE 2)
 # cannot leave it passing with nothing run.
 set(SCADA_NO_TEST_RUN "Running 0 tests")
 
-# scada_perf_share(SHARE <n> TARGETS <targets...> TESTS <tests...>)
+# scada_perf_share(SHARE <n> TARGETS <targets...> TESTS <tests...>
+#                  [ROOT_TESTS <tests...>])
 #
 # Puts the tests, which carry the label `perf` and were registered by hand,
 # in perf share <n>: adds its label to them and the targets they run to
-# what `scada-perf-share-<n>` builds.
+# what `scada-perf-share-<n>` builds. ROOT_TESTS names those of them that
+# must run as root: it does not label them `perf-root` (their registration
+# does), so that `tools/check/perf_shares.py` can fail a share whose
+# `perf-root` tests are not exactly these (#108, D-340).
 function(scada_perf_share)
-  cmake_parse_arguments(PARSE_ARGV 0 arg "" "SHARE" "TARGETS;TESTS")
+  cmake_parse_arguments(PARSE_ARGV 0 arg "" "SHARE" "TARGETS;TESTS;ROOT_TESTS")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_SHARE OR NOT arg_TESTS
      OR arg_SHARE LESS 1 OR arg_SHARE GREATER SCADA_PERF_SHARES)
     message(FATAL_ERROR "scada_perf_share: bad arguments")
@@ -79,15 +83,36 @@ function(scada_perf_share)
     perf-share-${arg_SHARE})
   set_property(GLOBAL APPEND PROPERTY SCADA_PERF_SHARE_${arg_SHARE}_TARGETS
     ${arg_TARGETS})
+  set_property(GLOBAL APPEND PROPERTY SCADA_PERF_SHARE_${arg_SHARE}_ROOT
+    ${arg_ROOT_TESTS})
 endfunction()
 
 # scada_perf_share_targets()
 #
-# Called once, after every directory: the targets `scada-perf-share-<n>`.
+# Called once, after every directory: the targets `scada-perf-share-<n>`,
+# and `perf-root-tests.json` in the build directory, each share's
+# ROOT_TESTS, for `tools/check/perf_shares.py`.
 # A share can be empty in a build that leaves its tests out (the sanitizer
 # builds); in the `perf` build, `tools/check/perf_shares.py verify` fails a
 # share that selects no test.
 function(scada_perf_share_targets)
+  set(root_json "{")
+  foreach(share RANGE 1 ${SCADA_PERF_SHARES})
+    get_property(root GLOBAL PROPERTY SCADA_PERF_SHARE_${share}_ROOT)
+    set(names "")
+    foreach(test IN LISTS root)
+      if(names)
+        string(APPEND names ", ")
+      endif()
+      string(APPEND names "\"${test}\"")
+    endforeach()
+    if(share GREATER 1)
+      string(APPEND root_json ", ")
+    endif()
+    string(APPEND root_json "\"${share}\": [${names}]")
+  endforeach()
+  string(APPEND root_json "}\n")
+  file(WRITE "${PROJECT_BINARY_DIR}/perf-root-tests.json" "${root_json}")
   foreach(share RANGE 1 ${SCADA_PERF_SHARES})
     add_custom_target(scada-perf-share-${share})
     get_property(targets GLOBAL PROPERTY SCADA_PERF_SHARE_${share}_TARGETS)

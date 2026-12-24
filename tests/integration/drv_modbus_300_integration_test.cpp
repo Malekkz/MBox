@@ -24,6 +24,7 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -588,9 +589,15 @@ TEST_F(Modbus300Rates, TheLiveDevicesKeepTheirPeriods) {
 // The performance form (108-e; D-340's amendment).
 
 // Reference 15.2: "Memory use of all services: under 1.5 GB" (decimal).
-// This harness runs two of them, so the sum gated is partial.
+// This harness runs two of them, so the sum gated is partial. What is
+// summed (Systems' review of PR 568): each service's Pss_Anon and Pss_File,
+// which leave out its share of shared memory, and the tag database's files
+// once, by the blocks they hold. PSS alone would give part of the
+// database's pages to the test process, which maps them too, and count no
+// page of it that no one has mapped.
 constexpr std::uint64_t ALL_SERVICES_BYTES = 1'500'000'000;
-constexpr std::uint64_t BYTES_PER_KB = 1024;  // /proc's kB
+constexpr std::uint64_t BYTES_PER_KB = 1024;    // /proc's kB
+constexpr std::uint64_t BYTES_PER_BLOCK = 512;  // stat's st_blocks
 // The serial lines' keys in the tree: 19,200 bit/s, 8 data bits, no
 // parity, 1 stop bit, so 10 bits a character.
 constexpr std::uint64_t LINE_BIT_RATE = 19'200;
@@ -684,6 +691,23 @@ std::uint64_t bytes_in(const fs::path& dir) {
     return total;
 }
 
+// The bytes the regular files under `dir` hold, by their blocks: the tag
+// database's memory, which a file on tmpfs keeps whether mapped or not.
+std::uint64_t allocated_in(const fs::path& dir) {
+    std::uint64_t total = 0;
+    std::error_code error;
+    for (const fs::directory_entry& entry :
+         fs::recursive_directory_iterator(dir, error)) {
+        struct stat status {};
+        if (entry.is_regular_file(error) &&
+            ::stat(entry.path().c_str(), &status) == 0) {
+            total +=
+                static_cast<std::uint64_t>(status.st_blocks) * BYTES_PER_BLOCK;
+        }
+    }
+    return total;
+}
+
 // Driver interface 7.2 from below: on each serial line, every request the
 // simulator stamped after an answer of that line came at least
 // LINE_SILENCE_NS after it. The answer's stamp is its first byte's write
@@ -737,14 +761,35 @@ std::uint64_t bytes_in(const fs::path& dir) {
 
 class Modbus300Perf : public Modbus300Rates {
 protected:
+    // The tag database on tmpfs, as scada-tagd's default /dev/shm/scada
+    // puts it in a deployment: its pages are then shared memory, which the
+    // memory gate counts once, by the blocks of its files, and not on disk,
+    // where each mapping process's Pss_File would count a share of them.
+    Modbus300Perf() { on_tmpfs = true; }
+
     // What the window measured of the services, besides Window.
     struct Use {
         std::uint64_t driver_pss_kb = 0;
         std::uint64_t driver_rss_kb = 0;
         std::uint64_t driver_hwm_kb = 0;
         std::uint64_t tagd_pss_kb = 0;
+        // Pss_Anon + Pss_File: without the share of shared memory.
+        std::uint64_t driver_own_kb = 0;
+        std::uint64_t tagd_own_kb = 0;
         std::uint64_t driver_ticks = 0;
     };
+
+    // Pss_Anon + Pss_File of `pid`.
+    static std::optional<std::uint64_t> own_kb(int pid) {
+        const std::optional<std::uint64_t> anon =
+            proc_kb(pid, "smaps_rollup", "Pss_Anon:");
+        const std::optional<std::uint64_t> file =
+            proc_kb(pid, "smaps_rollup", "Pss_File:");
+        if (!anon || !file) {
+            return std::nullopt;
+        }
+        return *anon + *file;
+    }
 
     // The services' memory at the window's end, and the driver's processor
     // time over it; false if /proc could not be read.
@@ -758,14 +803,19 @@ protected:
             proc_kb(driver, "status", "VmHWM:");
         const std::optional<std::uint64_t> tagd =
             proc_kb(tagd_pid(), "smaps_rollup", "Pss:");
+        const std::optional<std::uint64_t> driver_own = own_kb(driver);
+        const std::optional<std::uint64_t> tagd_own = own_kb(tagd_pid());
         const std::optional<std::uint64_t> ticks = cpu_ticks(driver);
-        if (!pss || !rss || !hwm || !tagd || !ticks) {
+        if (!pss || !rss || !hwm || !tagd || !driver_own || !tagd_own ||
+            !ticks) {
             return false;
         }
         use = Use{.driver_pss_kb = *pss,
                   .driver_rss_kb = *rss,
                   .driver_hwm_kb = *hwm,
                   .tagd_pss_kb = *tagd,
+                  .driver_own_kb = *driver_own,
+                  .tagd_own_kb = *tagd_own,
                   .driver_ticks = *ticks - ticks_before};
         return true;
     }
@@ -805,6 +855,7 @@ TEST_F(Modbus300Perf, TheTreeKeepsItsRatesMemoryAndSilences) {
     ASSERT_TRUE(measure(use, ticks_before.value_or(0))) << "/proc not readable";
     const std::int64_t per_scan = planned_per_scan();
     const std::uint64_t database = bytes_in(base());
+    const std::uint64_t database_held = allocated_in(base());
 
     // Criterion 1 and test 12, as the integration form gates them.
     EXPECT_TRUE(rates_within(window));
@@ -814,9 +865,10 @@ TEST_F(Modbus300Perf, TheTreeKeepsItsRatesMemoryAndSilences) {
 
     // Reference 15.2, partial: the services this harness runs.
     const std::uint64_t services_bytes =
-        (use.driver_pss_kb + use.tagd_pss_kb) * BYTES_PER_KB;
+        ((use.driver_own_kb + use.tagd_own_kb) * BYTES_PER_KB) + database_held;
     EXPECT_LE(services_bytes, ALL_SERVICES_BYTES)
-        << "scada-drv-modbus and scada-tagd, PSS";
+        << "scada-drv-modbus and scada-tagd (Pss_Anon + Pss_File) and the "
+           "tag database's blocks";
 
     std::int64_t least_silence_ns = 0;
     EXPECT_TRUE(silences_kept(window.sim_out, least_silence_ns));
@@ -833,9 +885,11 @@ TEST_F(Modbus300Perf, TheTreeKeepsItsRatesMemoryAndSilences) {
     constexpr double KB_PER_MB = 1024.0;
     std::cout << "perf 300: window " << window_length_s.count() << " s\n"
               << "perf 300: memory (partial: the services this harness runs): "
-              << (use.driver_pss_kb + use.tagd_pss_kb) << " kB PSS, bound "
-              << ALL_SERVICES_BYTES / BYTES_PER_KB
-              << " kB (reference 15.2, all services)\n"
+              << services_bytes << " bytes, bound " << ALL_SERVICES_BYTES
+              << " bytes (reference 15.2, all services): Pss_Anon + Pss_File "
+              << use.driver_own_kb << " kB (scada-drv-modbus) and "
+              << use.tagd_own_kb << " kB (scada-tagd), tag database blocks "
+              << database_held << " bytes\n"
               << "perf 300: scada-drv-modbus PSS " << use.driver_pss_kb
               << " kB, RSS " << use.driver_rss_kb << " kB, high-water RSS "
               << use.driver_hwm_kb << " kB; scada-tagd PSS " << use.tagd_pss_kb
