@@ -31,6 +31,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     hal_test.cpp
     fail_safe_test.cpp
     fail_safe_budget_test.cpp
+    helper_mailbox_test.cpp
     scan_engine_test.cpp
     scan_worker_test.cpp
     scan_fail_safe_test.cpp

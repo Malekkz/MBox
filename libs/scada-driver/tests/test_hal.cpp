@@ -325,6 +325,11 @@ void TestHal::close_channel(const CompiledChannel& channel,
     }
 }
 
+HalPlacement TestHal::placement(const CompiledChannel& /*channel*/,
+                                const HalChannelState& /*state*/) const noexcept {
+    return lines_->placement;
+}
+
 SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
                                         HalChannelState& /*state*/,
                                         SampleSink& out) const noexcept {

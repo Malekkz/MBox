@@ -1,0 +1,204 @@
+// The exchange between the scan thread and a helper (driver interface
+// contract 2.7, 13.1, 13.5; D-359): one exchange in flight, results taken
+// only by their own sequence, the helper's calls in 13.5's order.
+#include "helper_mailbox.h"
+
+#include "compile_fixture.h"
+#include "hal_fixture.h"
+#include "sim_transport.h"
+#include "test_hal.h"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <cstdint>
+#include <thread>
+
+namespace scada::driver::detail {
+namespace {
+
+using scada::driver::test::HalCompiled;
+using scada::driver::test::SimClock;
+using scada::driver::test::TestHal;
+using scada::driver::test::TestLines;
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+// One device: input `button` (line 3, point 0) and output `lamp` (line 5,
+// point 1), opened on the test HAL.
+class Opened {
+public:
+    explicit Opened(TestHal& hal) {
+        HalCompiled compiled = test::compile_with(
+            hal, test::one_device(
+                     "          - { name: button, address: { line: 3, "
+                     "direction: input } }\n"
+                     "          - { name: lamp, access: rw, storage: volatile, "
+                     "address: { line: 5, direction: output, at_start: hold } "
+                     "}\n") +
+                     "outputs:\n"
+                     "  - { name: lamp_cmd, area: a, safe_state: off, kind: "
+                     "single, target: d1.lamp, no_feedback: true }\n");
+        EXPECT_TRUE(compiled.status.ok()) << compiled.errors;
+        config_ = std::move(compiled.config);
+        EXPECT_EQ(hal.open_channel(config_.channels.at(0), state_),
+                  HalStatus::OK);
+    }
+    [[nodiscard]] const CompiledChannel& channel() const {
+        return config_.channels.at(0);
+    }
+    [[nodiscard]] HalChannelState& state() { return *state_; }
+    [[nodiscard]] const Clock& clock() const { return clock_; }
+
+private:
+    CompiledConfig config_;
+    std::unique_ptr<HalChannelState> state_;
+    SimClock clock_;
+};
+
+constexpr std::uint32_t LAMP = 1;  // the output's point within the channel
+
+TEST(HelperMailbox, OneExchangeIsInFlightUntilItsResultIsTaken) {
+    HelperMailbox mailbox(2, 4);
+    EXPECT_FALSE(mailbox.in_flight());
+    EXPECT_EQ(mailbox.posted_at(), 0);
+    EXPECT_EQ(mailbox.take(), nullptr);   // nothing posted
+    EXPECT_EQ(mailbox.next(), nullptr);   // nothing to serve
+
+    HelperRequest& request = mailbox.request();
+    request.read = true;
+    mailbox.post(1'000);
+    EXPECT_TRUE(mailbox.in_flight());
+    EXPECT_EQ(mailbox.posted_at(), 1'000);
+    EXPECT_EQ(mailbox.take(), nullptr);  // not answered yet
+
+    const HelperRequest* served = mailbox.next();
+    ASSERT_NE(served, nullptr);
+    EXPECT_TRUE(served->read);
+    EXPECT_EQ(mailbox.next(), nullptr);  // one request is served once
+    mailbox.result().sample_count = 3;
+    mailbox.answer();
+
+    const HelperResult* result = mailbox.take();
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->sample_count, 3U);
+    EXPECT_FALSE(mailbox.in_flight());
+    EXPECT_EQ(mailbox.posted_at(), 0);
+    EXPECT_EQ(mailbox.take(), nullptr);  // taken once
+}
+
+TEST(HelperMailbox, ANewRequestStartsEmpty) {
+    HelperMailbox mailbox(2, 1);
+    HelperRequest& first = mailbox.request();
+    first.safe_count = 1;
+    first.write_count = 2;
+    first.read = true;
+    mailbox.post(1);
+    (void)mailbox.next();
+    mailbox.answer();
+    ASSERT_NE(mailbox.take(), nullptr);
+    const HelperRequest& second = mailbox.request();
+    EXPECT_EQ(second.safe_count, 0U);
+    EXPECT_EQ(second.write_count, 0U);
+    EXPECT_FALSE(second.read);
+    EXPECT_EQ(mailbox.outputs(), 2U);
+    EXPECT_EQ(mailbox.points(), 1U);
+}
+
+// Two threads, 10^5 exchanges: every result the scan takes is its own
+// request's, none is taken twice and none is missed. The thread sanitizer
+// checks the ownership windows.
+TEST(HelperMailbox, TwoThreadsExchangeInOrder) {
+    constexpr std::uint64_t EXCHANGES = 100'000;
+    HelperMailbox mailbox(1, 1);
+    std::atomic<bool> done{false};
+    std::thread helper([&] {
+        while (!done.load(std::memory_order_acquire)) {
+            const HelperRequest* request = mailbox.next();
+            if (request == nullptr) {
+                std::this_thread::yield();
+                continue;
+            }
+            // Echo the request's write value into the result.
+            HelperResult& result = mailbox.result();
+            result.sample_count = request->write_count;
+            result.dropped = request->writes[0].value.pattern;
+            mailbox.answer();
+        }
+    });
+    std::uint64_t taken = 0;
+    for (std::uint64_t each = 1; each <= EXCHANGES; ++each) {
+        HelperRequest& request = mailbox.request();
+        request.writes[0].value.pattern = each;
+        request.write_count = 1;
+        mailbox.post(static_cast<std::int64_t>(each));
+        const HelperResult* result = nullptr;
+        while ((result = mailbox.take()) == nullptr) {
+            std::this_thread::yield();
+        }
+        ASSERT_EQ(result->dropped, each);
+        ASSERT_EQ(result->sample_count, 1U);
+        ++taken;
+    }
+    done.store(true, std::memory_order_release);
+    helper.join();
+    EXPECT_EQ(taken, EXCHANGES);
+}
+
+TEST(HelperMailbox, TheHelperCallsInTheContractsOrder) {
+    TestLines lines;
+    TestHal hal(lines);
+    lines.lines[3].level = true;
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+
+    HelperRequest& request = mailbox.request();
+    request.safe[0] = HalWrite{.point = LAMP, .value = RawValue{}};
+    request.safe_count = 1;
+    request.writes[0] =
+        HalWrite{.point = LAMP, .value = RawValue{.pattern = 1, .number_u = 1}};
+    request.write_count = 1;
+    request.read = true;
+    mailbox.post(1);
+    ASSERT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                              setup.clock()));
+    EXPECT_FALSE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                               setup.clock()));  // served once
+
+    const HelperResult* result = mailbox.take();
+    ASSERT_NE(result, nullptr);
+    ASSERT_TRUE(result->safe.made);
+    ASSERT_TRUE(result->write.made);
+    ASSERT_TRUE(result->read.made);
+    EXPECT_EQ(result->safe.status, HalStatus::OK);
+    EXPECT_EQ(result->write.status, HalStatus::OK);
+    EXPECT_EQ(result->read.status, HalStatus::OK);
+    EXPECT_EQ(result->safe_results[0], HalWriteResult::OK);
+    EXPECT_EQ(result->write_results[0], HalWriteResult::OK);
+    EXPECT_EQ(result->sample_count, 1U);  // the one input
+    EXPECT_TRUE(lines.lines[5].level);      // the order's write came last
+    // 13.5: set_safe_state before write_outputs.
+    EXPECT_LT(lines.last_safe_call, lines.last_write_call);
+}
+
+TEST(HelperMailbox, ARequestWithNothingMakesNoCall) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+    (void)mailbox.request();
+    mailbox.post(1);
+    ASSERT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                              setup.clock()));
+    const HelperResult* result = mailbox.take();
+    ASSERT_NE(result, nullptr);
+    EXPECT_FALSE(result->safe.made);
+    EXPECT_FALSE(result->write.made);
+    EXPECT_FALSE(result->read.made);
+    EXPECT_EQ(lines.write_calls, 0U);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::driver::detail

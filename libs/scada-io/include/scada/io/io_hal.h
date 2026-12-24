@@ -53,6 +53,15 @@ inline constexpr std::uint16_t CW_SIMULATED = 664;
 inline constexpr std::uint16_t CF_PROFILE = 665;
 inline constexpr std::uint16_t CF_CHIP_NUMBER = 666;
 
+// The call bounds of `IoHal::placement` (DI 13.5; D-359). A memory-mapped
+// GPIO controller's ioctl takes microseconds; 10 ms leaves room for a
+// preempted call. A simulator call waits at most the longest delay its tool
+// can set (`sim::MAX_DELAY_MS`), plus that same 10 ms.
+inline constexpr std::int64_t GPIO_PLATFORM_CALL_BOUND_NS = 10'000'000;
+inline constexpr std::int64_t SIM_CALL_BOUND_NS =
+    static_cast<std::int64_t>(sim::MAX_DELAY_MS) * 1'000'000 +
+    GPIO_PLATFORM_CALL_BOUND_NS;
+
 class IoHal final : public driver::Hal {
 public:
     // The environment variable that names the simulator's shared state.
@@ -114,6 +123,15 @@ public:
     // with it).
     void close_channel(const driver::CompiledChannel& channel,
                        driver::HalChannelState& state) const noexcept override;
+
+    // Main thread, after an OK open (DI 13.1, 13.5; D-359). A `gpio`
+    // channel: on the scan thread, as only a chip on the platform bus opens
+    // in this build, bounded by GPIO_PLATFORM_CALL_BOUND_NS. A simulator
+    // channel: on a helper for `scan: helper`, else on the scan thread,
+    // bounded by SIM_CALL_BOUND_NS. No system call, no allocation.
+    [[nodiscard]] driver::HalPlacement placement(
+        const driver::CompiledChannel& channel,
+        const driver::HalChannelState& state) const noexcept override;
 
     // Scan thread. A `gpio` channel: one `get values` call per line
     // request, one sample per input line, a line whose debounce the kernel

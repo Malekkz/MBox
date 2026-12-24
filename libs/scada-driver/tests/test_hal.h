@@ -72,6 +72,9 @@ struct TestLines {
     // Called at the start of each read_inputs when set: a test moves its
     // clock here to make the call slow.
     std::function<void()> before_read;
+    // What placement answers after an OK open (13.1, 13.5; D-359): the
+    // test's choice of the scan thread or a helper, and the call bound.
+    HalPlacement placement{.helper = false, .call_bound_ns = 10'000'000};
     std::uint32_t opens = 0;
     std::uint32_t closes = 0;
     std::uint32_t write_calls = 0;  // write_outputs calls
@@ -104,6 +107,9 @@ public:
         std::unique_ptr<HalChannelState>& state) const noexcept override;
     void close_channel(const CompiledChannel& channel,
                        HalChannelState& state) const noexcept override;
+    [[nodiscard]] HalPlacement placement(
+        const CompiledChannel& channel,
+        const HalChannelState& state) const noexcept override;
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,
         SampleSink& out) const noexcept override;

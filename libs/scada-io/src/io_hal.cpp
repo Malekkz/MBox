@@ -566,6 +566,24 @@ void IoHal::close_channel(const CompiledChannel& channel,
     // frees.
 }
 
+driver::HalPlacement IoHal::placement(
+    const CompiledChannel& channel,
+    const HalChannelState& /*state*/) const noexcept {
+    if (on_gpio(channel)) {
+        // Only a chip on the platform bus opens in this build (D-345): its
+        // calls are the scan thread's (DI 13.1), and one is a memory-mapped
+        // controller's ioctl (D-359).
+        return driver::HalPlacement{.helper = false,
+                                    .call_bound_ns = GPIO_PLATFORM_CALL_BOUND_NS};
+    }
+    // A simulator channel by its `scan` (B.1): only an explicit `helper`
+    // runs on a helper. A call waits at most the delay the tool may set.
+    const ChannelBinding* const binding = channel_binding(channel);
+    return driver::HalPlacement{
+        .helper = binding != nullptr && binding->scan == Scan::HELPER,
+        .call_bound_ns = SIM_CALL_BOUND_NS};
+}
+
 SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
                                       HalChannelState& state,
                                       driver::SampleSink& out) const noexcept {

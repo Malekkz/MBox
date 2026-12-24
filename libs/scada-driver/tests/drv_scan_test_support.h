@@ -99,6 +99,9 @@ public:
         std::unique_ptr<HalChannelState>& state) const noexcept override;
     void close_channel(const CompiledChannel& channel,
                        HalChannelState& state) const noexcept override;
+    [[nodiscard]] HalPlacement placement(
+        const CompiledChannel& channel,
+        const HalChannelState& state) const noexcept override;
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,
         SampleSink& out) const noexcept override;
