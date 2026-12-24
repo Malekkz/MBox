@@ -1132,10 +1132,22 @@ protected:
     }
 
     // c1 with `channel` in its keys, beside c2, enabled.
-    void expect_channel_left_alone(std::string_view channel) {
+    // `analog`: the points as IIO channels, for a channel of `iio`.
+    void expect_channel_left_alone(std::string_view channel,
+                                   bool analog = false) {
         std::string yaml(SIM_INPUTS);
         constexpr std::string_view BACKEND = "backend: simulator";
         yaml.replace(yaml.find(BACKEND), BACKEND.size(), channel);
+        for (const auto& [line, iio] :
+             {std::pair<std::string_view, std::string_view>{
+                  "value_type: int64, address: { line: 3, direction: input",
+                  "value_type: float64, address: { channel: in_voltage3"},
+              {"value_type: int64, address: { line: 4, direction: input",
+               "value_type: float64, address: { channel: in_voltage4"}}) {
+            if (analog) {
+                yaml.replace(yaml.find(line), line.size(), iio);
+            }
+        }
         yaml.append(
             "  - protocol: io\n"
             "    file: drivers/io/c2.yaml\n"
@@ -1145,9 +1157,15 @@ protected:
             "        points:\n"
             "          - { name: sensor, value_type: int64, address: { line: "
             "7, direction: input } }\n");
-        start_beside({inputs_tags(), ChannelTags{.name = "c2",
-                                                 .tags = {"d2.sensor"},
-                                                 .owner = "io.scan"}},
+        ChannelTags first = inputs_tags();
+        if (analog) {
+            first.tags.clear();
+            first.typed_tags = {{"d1.button", "float64"},
+                                {"d1.other", "float64"}};
+        }
+        start_beside({first, ChannelTags{.name = "c2",
+                                         .tags = {"d2.sensor"},
+                                         .owner = "io.scan"}},
                      yaml, "d2.sensor");
         ASSERT_FALSE(HasFatalFailure());
         expect_not_init("d1.button");
@@ -1170,9 +1188,9 @@ TEST_F(IoDisabledProcess, ADisabledChannelIsNeverOpened) {
 }
 
 // A channel whose backend this build does not have (11.3, "channel not
-// run") is compiled as a disabled one.
+// run") is compiled as a disabled one: `iio` until 107-h.
 TEST_F(IoDisabledProcess, AChannelNotRunIsNeverOpened) {
-    expect_channel_left_alone("backend: gpio, chip: board-gpio");
+    expect_channel_left_alone("backend: iio, device: adc0", true);
     EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-channel-not-run")"))
         << driver().err();
 }

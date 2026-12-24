@@ -1,0 +1,351 @@
+#ifndef SCADA_IO_TESTS_GPIO_FAKE_KERNEL_H
+#define SCADA_IO_TESTS_GPIO_FAKE_KERNEL_H
+
+// A kernel with GPIO chips that are not there, for the `gpio` backend's
+// tests (#107 slice 107-g, D-345): this container and the test runners
+// have no GPIO chip. It answers the calls of `scada/io/gpio_kernel.h` as the
+// kernel's version 2 interface does, keeps every request it was given, and
+// fails a call when a test says so. Descriptors are numbers of its own,
+// never real ones.
+
+#include "gpio_uapi.h"
+#include "scada/common/realtime.h"
+#include "scada/io/gpio_kernel.h"
+
+#include <linux/gpio.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::io::test {
+
+struct FakeLine {
+    std::string name;
+    bool high = false;  // the level the read gives, after `active_low`
+    bool used = false;  // held by another consumer: EBUSY
+};
+
+struct FakeChip {
+    std::string device;  // `gpiochipN`
+    std::string label;
+    std::vector<FakeLine> lines;
+    gpio::Placement placement = gpio::Placement::PLATFORM;
+    int open_error = 0;
+    int info_error = 0;
+};
+
+// NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a test's model, set and read by the test
+class FakeKernel final : public gpio::Kernel {
+public:
+    // The chip `label` with `count` lines named `name<offset>`.
+    FakeChip& add_chip(std::string device, std::string label,
+                       std::uint32_t count) {
+        FakeChip chip{.device = std::move(device),
+                      .label = std::move(label),
+                      .lines = {}};
+        for (std::uint32_t offset = 0; offset < count; ++offset) {
+            chip.lines.push_back(
+                FakeLine{.name = "line" + std::to_string(offset)});
+        }
+        chip_model.push_back(std::move(chip));
+        return chip_model.back();
+    }
+
+    [[nodiscard]] gpio::Support support() const noexcept override {
+        return support_is;
+    }
+
+    [[nodiscard]] int chips_of(std::vector<std::string>& names) const {
+        for (const FakeChip& chip : chip_model) {
+            names.push_back(chip.device);
+        }
+        return list_error;
+    }
+
+    [[nodiscard]] int chips(
+        std::vector<std::string>& names) const noexcept override {
+        try {
+            return chips_of(names);
+        } catch (...) {
+            return ENOMEM;
+        }
+    }
+
+    [[nodiscard]] int open_chip(std::string_view name,
+                                int& chip) const noexcept override {
+        for (std::size_t each = 0; each < chip_model.size(); ++each) {
+            if (chip_model[each].device == name) {
+                if (chip_model[each].open_error != 0) {
+                    return chip_model[each].open_error;
+                }
+                chip = CHIP_BASE + static_cast<int>(each);
+                ++open_chips;
+                return 0;
+            }
+        }
+        return ENOENT;
+    }
+
+    [[nodiscard]] int chip_info(int chip,
+                                gpiochip_info& info) const noexcept override {
+        const FakeChip* found = chip_of(chip);
+        if (found == nullptr) {
+            return EBADF;
+        }
+        if (found->info_error != 0) {
+            return found->info_error;
+        }
+        info = {};
+        gpio::set_name(info.name, found->device);
+        gpio::set_name(info.label, found->label);
+        info.lines = static_cast<std::uint32_t>(found->lines.size());
+        return 0;
+    }
+
+    [[nodiscard]] int line_info(
+        int chip, gpio_v2_line_info& info) const noexcept override {
+        const FakeChip* found = chip_of(chip);
+        if (found == nullptr) {
+            return EBADF;
+        }
+        if (line_info_error != 0) {
+            return line_info_error;
+        }
+        if (info.offset >= found->lines.size()) {
+            return EINVAL;
+        }
+        const std::uint32_t offset = info.offset;
+        info = {};
+        info.offset = offset;
+        gpio::set_name(info.name, found->lines[offset].name);
+        return 0;
+    }
+
+    [[nodiscard]] int request_lines(
+        int chip, gpio_v2_line_request& request) const noexcept override {
+        const FakeChip* found = chip_of(chip);
+        if (found == nullptr) {
+            return EBADF;
+        }
+        if (requests_refused > 0 && requests_made.size() >= first_refused) {
+            --requests_refused;
+            return request_error;
+        }
+        if (request.num_lines == 0 || request.num_lines > GPIO_V2_LINES_MAX ||
+            request.config.num_attrs > GPIO_V2_LINE_NUM_ATTRS_MAX ||
+            !zero_filled(request)) {
+            return EINVAL;
+        }
+        for (std::uint32_t each = 0; each < request.num_lines; ++each) {
+            const std::uint32_t offset = gpio::offsets(request)[each];
+            if (offset >= found->lines.size()) {
+                return EINVAL;
+            }
+            if (found->lines[offset].used || held(chip, offset)) {
+                return EBUSY;
+            }
+        }
+        try {
+            const int descriptor = next_request_++;
+            request.fd = descriptor;
+            requests_made.push_back(request);
+            live[descriptor] = Live{.chip = chip, .request = request};
+        } catch (...) {
+            return ENOMEM;
+        }
+        return 0;
+    }
+
+    [[nodiscard]] gpio::Placement placement(
+        std::string_view name) const noexcept override {
+        for (const FakeChip& chip : chip_model) {
+            if (chip.device == name) {
+                return chip.placement;
+            }
+        }
+        return gpio::Placement::UNKNOWN;
+    }
+
+    void close(int descriptor) const noexcept override {
+        if (descriptor >= CHIP_BASE && descriptor < REQUEST_BASE) {
+            --open_chips;
+            return;
+        }
+        live.erase(descriptor);
+    }
+
+    SCADA_RT [[nodiscard]] int get_values(
+        int request, gpio_v2_line_values& values) const noexcept override {
+        ++reads;
+        if (get_error != 0) {
+            return get_error;
+        }
+        const auto found_request = live.find(request);
+        if (found_request == live.end()) {
+            return EBADF;
+        }
+        const FakeChip* found = chip_of(found_request->second.chip);
+        std::uint64_t bits = 0;
+        for (std::uint32_t each = 0;
+             each < found_request->second.request.num_lines; ++each) {
+            const std::uint64_t bit = std::uint64_t{1} << each;
+            if ((values.mask & bit) != 0 &&
+                found->lines[gpio::offsets(found_request->second.request)[each]]
+                    .high) {
+                bits |= bit;
+            }
+        }
+        values.bits = bits;
+        return 0;
+    }
+
+    // The flags the request that holds `offset` of `chip` gives it, and its
+    // debounce period; false if no request holds it.
+    [[nodiscard]] bool settings_of(std::size_t chip, std::uint32_t offset,
+                                   std::uint64_t& flags,
+                                   std::uint32_t& debounce_us) const {
+        for (const auto& [descriptor, each] : live) {
+            if (each.chip != CHIP_BASE + static_cast<int>(chip)) {
+                continue;
+            }
+            const gpio_v2_line_request& request = each.request;
+            for (std::uint32_t bit = 0; bit < request.num_lines; ++bit) {
+                if (gpio::offsets(request)[bit] != offset) {
+                    continue;
+                }
+                const std::uint64_t mask = std::uint64_t{1} << bit;
+                flags = request.config.flags;
+                debounce_us = 0;
+                for (std::uint32_t slot = 0; slot < request.config.num_attrs;
+                     ++slot) {
+                    const gpio_v2_line_config_attribute& attribute =
+                        gpio::attributes(request.config)[slot];
+                    if ((attribute.mask & mask) == 0) {
+                        continue;
+                    }
+                    if (attribute.attr.id == GPIO_V2_LINE_ATTR_ID_FLAGS) {
+                        flags = gpio::flags_of(attribute.attr);
+                    } else if (attribute.attr.id ==
+                               GPIO_V2_LINE_ATTR_ID_DEBOUNCE) {
+                        debounce_us = gpio::debounce_of(attribute.attr);
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The offsets held by a live request on chip `chip`.
+    [[nodiscard]] std::set<std::uint32_t> held_offsets(std::size_t chip) const {
+        std::set<std::uint32_t> out;
+        for (const auto& [descriptor, each] : live) {
+            if (each.chip == CHIP_BASE + static_cast<int>(chip)) {
+                for (std::uint32_t bit = 0; bit < each.request.num_lines;
+                     ++bit) {
+                    out.insert(gpio::offsets(each.request)[bit]);
+                }
+            }
+        }
+        return out;
+    }
+
+    gpio::Support support_is = gpio::Support::OK;
+    std::vector<FakeChip> chip_model;
+    int list_error = 0;
+    int line_info_error = 0;
+    // From the request numbered `first_refused` (0 the first) on, the next
+    // `requests_refused` requests end with `request_error`.
+    int request_error = 0;
+    std::size_t first_refused = 0;
+    mutable std::size_t requests_refused = 0;
+    int get_error = 0;
+
+    // What the backend did.
+    mutable std::vector<gpio_v2_line_request> requests_made;
+    mutable int open_chips = 0;
+    mutable std::size_t reads = 0;
+
+    struct Live {
+        int chip = 0;
+        gpio_v2_line_request request{};
+    };
+    mutable std::map<int, Live> live;
+
+private:
+    // The kernel refuses a request whose reserved fields are not zero
+    // (`padding` of the request, of its config and of each attribute the
+    // config uses). The bytes of a debounce attribute's union past its
+    // 32-bit period must be zero too: stricter than the kernel, which reads
+    // only the period, so that a request built from memory that was not
+    // cleared fails here.
+    [[nodiscard]] static bool zero_filled(
+        const gpio_v2_line_request& request) noexcept {
+        const auto zero = [](const auto& words) {
+            return std::all_of(std::begin(words), std::end(words),
+                               [](std::uint32_t word) { return word == 0; });
+        };
+        if (!zero(request.padding) || !zero(request.config.padding)) {
+            return false;
+        }
+        const auto used =
+            gpio::attributes(request.config).first(request.config.num_attrs);
+        return std::all_of(used.begin(), used.end(), [](const auto& slot) {
+            if (slot.attr.padding != 0) {
+                return false;
+            }
+            if (slot.attr.id != GPIO_V2_LINE_ATTR_ID_DEBOUNCE) {
+                return true;
+            }
+            // id, padding, then the union; the period is its first member.
+            constexpr std::size_t UPPER = 12;
+            const auto bytes =
+                std::bit_cast<std::array<unsigned char, sizeof slot.attr>>(
+                    slot.attr);
+            return std::all_of(bytes.begin() + UPPER, bytes.end(),
+                               [](unsigned char byte) { return byte == 0; });
+        });
+    }
+
+    static constexpr int CHIP_BASE = 100;
+    static constexpr int REQUEST_BASE = 1000;
+
+    [[nodiscard]] const FakeChip* chip_of(int chip) const noexcept {
+        const int index = chip - CHIP_BASE;
+        return index >= 0 && static_cast<std::size_t>(index) < chip_model.size()
+                   ? &chip_model[static_cast<std::size_t>(index)]
+                   : nullptr;
+    }
+
+    [[nodiscard]] bool held(int chip, std::uint32_t offset) const noexcept {
+        for (const auto& [descriptor, each] : live) {
+            if (each.chip != chip) {
+                continue;
+            }
+            for (std::uint32_t bit = 0; bit < each.request.num_lines; ++bit) {
+                if (gpio::offsets(each.request)[bit] == offset) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    mutable int next_request_ = REQUEST_BASE;
+};
+// NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes)
+
+}  // namespace scada::io::test
+
+#endif  // SCADA_IO_TESTS_GPIO_FAKE_KERNEL_H

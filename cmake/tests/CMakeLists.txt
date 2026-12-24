@@ -10,13 +10,14 @@ set(scada_real_allowlist
 
 # scada_add_dependency_case(<name> LIST <case> [LINKS <names...>]
 #   [USES_VERSION_OF <dependency>] [EXPECT_ERROR <regex>]
-#   [CHECK_SCRIPT <file>] [ALLOWLIST <case>])
+#   [CHECK_SCRIPT <file>] [ALLOWLIST <case>] [SYSTEM_INTERFACES <case>])
 #
 # In LINKS, write a generator expression as "@<...>": add_test would evaluate
 # "$<...>" itself. run_case.cmake turns it back.
 function(scada_add_dependency_case name)
   cmake_parse_arguments(PARSE_ARGV 1 arg ""
-    "LIST;EXPECT_ERROR;CHECK_SCRIPT;USES_VERSION_OF;ALLOWLIST" "LINKS")
+    "LIST;EXPECT_ERROR;CHECK_SCRIPT;USES_VERSION_OF;ALLOWLIST;SYSTEM_INTERFACES"
+    "LINKS")
   list(JOIN arg_LINKS "|" links)
   set(allowlist "${scada_real_allowlist}")
   if(DEFINED arg_ALLOWLIST)
@@ -32,6 +33,10 @@ function(scada_add_dependency_case name)
     "-DALLOWLIST=${allowlist}"
     "-DLINKS=${links}"
     "-DUSES_VERSION_OF=${arg_USES_VERSION_OF}")
+  if(DEFINED arg_SYSTEM_INTERFACES)
+    list(APPEND arguments
+      "-DSYSTEM_INTERFACES=${CMAKE_CURRENT_SOURCE_DIR}/cases/${arg_SYSTEM_INTERFACES}/system-interfaces.json")
+  endif()
   if(DEFINED arg_EXPECT_ERROR)
     list(APPEND arguments "-DEXPECT_ERROR=${arg_EXPECT_ERROR}")
   endif()
@@ -210,3 +215,26 @@ scada_add_timeout_case(not-whole perf 1.5
   "TIMEOUT '1.5' must be whole seconds")
 scada_add_timeout_case(zero perf 0 "TIMEOUT '0' must be whole seconds")
 scada_add_timeout_case(unknown-kind bench "" "KIND must be unit, integration or perf, not 'bench'")
+
+# The kernel's interface headers (D-345): listed apart, shown in the report,
+# and refused when they are not the kernel's, carry another licence, are
+# listed twice or have an unknown key.
+scada_add_dependency_case(system-interfaces LIST system-interfaces
+  SYSTEM_INTERFACES system-interfaces
+  CHECK_SCRIPT check_system_interfaces.cmake)
+scada_add_dependency_case(system-interface-not-kernel
+  LIST system-interface-not-kernel
+  SYSTEM_INTERFACES system-interface-not-kernel
+  EXPECT_ERROR "system interface 0: 'sys/ioctl.h' is not a header of the kernel's interface")
+scada_add_dependency_case(system-interface-licence
+  LIST system-interface-licence
+  SYSTEM_INTERFACES system-interface-licence
+  EXPECT_ERROR "system interface 0: licence 'GPL-2.0-only' must be 'GPL-2.0 WITH Linux-syscall-note'")
+scada_add_dependency_case(system-interface-twice
+  LIST system-interface-twice
+  SYSTEM_INTERFACES system-interface-twice
+  EXPECT_ERROR "system interface 1: 'linux/gpio.h' is listed more than once")
+scada_add_dependency_case(system-interface-unknown-key
+  LIST system-interface-unknown-key
+  SYSTEM_INTERFACES system-interface-unknown-key
+  EXPECT_ERROR "system interface 0: unknown key \"version\"")

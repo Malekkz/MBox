@@ -50,9 +50,18 @@ constexpr std::int64_t MAX_PERIOD_NS = 3600 * NS_PER_S;
 constexpr std::int64_t MAX_SEED = 0xFFFF'FFFF;
 constexpr unsigned ANALOG_WIDTH = 64;
 
-// Why this build does not run a channel of `backend` yet (DI 11.3).
+// Why this build does not run a channel of `backend` yet (DI 11.3). The
+// `gpio` backend reads inputs where <linux/gpio.h> has the character
+// device's version 2; outputs come with 107-c2b (D-345).
+#if SCADA_IO_GPIO_V2
+constexpr std::string_view GPIO_OUTPUTS_NOT_RUN =
+    "the gpio backend has no outputs in this build yet; they come with "
+    "their fail-safe rules (#107)";
+#else
 constexpr std::string_view GPIO_NOT_RUN =
-    "the gpio backend is not in this build yet (#107)";
+    "the gpio backend is not in this build: its <linux/gpio.h> has no "
+    "version 2 of the GPIO character device (Linux 5.10 or later)";
+#endif
 constexpr std::string_view IIO_NOT_RUN =
     "the iio backend is not in this build yet (#107)";
 
@@ -486,10 +495,16 @@ void describe_channel(Describer& describer, NodeId item,
                        "channel " + channel.name +
                            ": simulated: inputs are not read from and "
                            "outputs are not written to hardware");
-    } else if (channel.enabled && channel.not_run.empty()) {
-        channel.not_run =
-            std::string(*backend == Backend::GPIO ? GPIO_NOT_RUN : IIO_NOT_RUN);
+    } else if (*backend == Backend::IIO && channel.enabled &&
+               channel.not_run.empty()) {
+        channel.not_run = std::string(IIO_NOT_RUN);
     }
+#if !SCADA_IO_GPIO_V2
+    if (*backend == Backend::GPIO && channel.enabled &&
+        channel.not_run.empty()) {
+        channel.not_run = std::string(GPIO_NOT_RUN);
+    }
+#endif
     channel.protocol = std::move(binding);
 }
 
@@ -798,6 +813,28 @@ private:
     std::map<std::string, std::string> used_;
 };
 
+// A `gpio` channel with an output line is not run until the outputs and
+// their fail-safe rules come (107-c2b; D-345): none of its lines is
+// requested, so no level is driven.
+void refuse_gpio_outputs([[maybe_unused]] CompiledChannel& channel) {
+#if SCADA_IO_GPIO_V2
+    const ChannelBinding* binding = channel_binding(channel);
+    if (binding == nullptr || binding->backend != Backend::GPIO ||
+        !channel.enabled || !channel.not_run.empty()) {
+        return;
+    }
+    for (const CompiledDevice& device : channel.devices) {
+        for (const CompiledPoint& point : device.points) {
+            const PointBinding* line = point_binding(point);
+            if (line != nullptr && line->direction == Direction::OUTPUT) {
+                channel.not_run = std::string(GPIO_OUTPUTS_NOT_RUN);
+                return;
+            }
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
@@ -830,6 +867,7 @@ Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
             }
             describe_outputs(describer, points, device);
         }
+        refuse_gpio_outputs(channel);
         ++channel_index;
     }
     if (!describer.ok()) {

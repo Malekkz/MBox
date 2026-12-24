@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "system_interfaces": [
+    {
+      "header": "linux/gpio.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "The GPIO character device"
+    },
+    {
+      "header": "linux/can/raw.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "A header in a subdirectory"
+    }
+  ]
+}

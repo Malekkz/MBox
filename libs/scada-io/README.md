@@ -1,11 +1,12 @@
 # libscada-io
 
 The I/O HAL of `scada-io` (driver interface contract 13 and 14,
-configuration schemas contract annex B; #107, D-305, D-307, D-308). It is the
+configuration schemas contract annex B; #107, D-305, D-307, D-308,
+D-345). It is the
 one place of the code that knows a backend; `libscada-driver` sees only
 `driver::Hal`.
 
-What it does (slices 107-b1 and 107-b2):
+What it does (slices 107-b1, 107-b2 and 107-g):
 
 - `IoHal::describe_channels` compiles the `io` keys of every backend into
   `ChannelBinding` and `PointBinding` (`scada/io/binding.h`): `backend`,
@@ -47,8 +48,45 @@ What it does (slices 107-b1 and 107-b2):
   mapped memory (coding standard section 9, D-309).
 - `scada/io/sim_tool.h` is the tool's logic; `services/scada-io-sim` is its
   thin executable. Its usage: `scada-io-sim --help`.
-- A `gpio` or `iio` channel is compiled and checked, and marked as not run
-  until its backend is built (slices 107-g and 107-h). Opening one is FAILED.
+- The `gpio` backend, inputs only (slice 107-g, D-345; `src/gpio_backend.cpp`
+  over `scada/io/gpio_kernel.h`), through the GPIO character device's
+  version 2:
+  - It is built where `<linux/gpio.h>` has version 2 (Linux 5.10 or later;
+    CMake option `SCADA_IO_GPIO`, on by default). Without it a `gpio` channel
+    is not run, and its `driver-channel-not-run` record says why.
+  - A `gpio` channel with an output is not run in this build: outputs come
+    with their fail-safe rules (107-c2b). None of its lines is requested.
+  - The open finds the chip by its label among the chips' character
+    devices, never by number, and requests the input lines of the enabled
+    devices (DI 3.5): at most 64 lines and 10 attribute sets a request,
+    with `active_low`, `bias` and `debounce` in the request. `bias: none`
+    leaves the line's bias as it is. Every line a failed open requested is
+    released.
+  - **A bias the controller cannot set is ignored, not refused**: the
+    kernel grants the request and the line floats. On such a controller a
+    site that relies on `bias` needs an external pull-up or pull-down
+    resistor.
+  - FAILED, never half open: a kernel without GPIO, its character device or
+    version 2; two chips with the label; a chip that could not be read when
+    none matched; a label or line name longer than the kernel's 31 bytes;
+    two lines of one name; two points on one line; a line in use (EBUSY);
+    no permission; a debounce the kernel refuses (EINVAL, or ENXIO where
+    the line gives the kernel no interrupt); a chip that needs
+    a helper thread (`scan: helper`, or `scan: auto` on a chip not on the
+    platform bus), which this build has not. ABSENT: no chip of the label,
+    no line of the name or offset. One WARNING record, "gpio channel not
+    opened" (MESSAGE_ID `io-gpio-channel-not-opened`), with CHANNEL, REASON
+    and POINTS, each time the reason changes. The simulator backend's
+    refusal is `io-sim-channel-not-opened`.
+  - **Debounce only in the kernel.** A `debounce` the kernel refuses fails
+    the open: debounce in the decode, which DI 13.1 asks for where the
+    controller cannot, is not built yet (#524). This build is not fully
+    conformant on debounce.
+  - The read of the cycle is one `get values` call per request, and
+    allocates nothing. A failed call gives no sample; a chip removed after
+    the open stays FAILED until `scada-io` restarts (#525).
+- An `iio` channel is compiled and checked, and marked as not run until its
+  backend is built (slice 107-h). Opening one is FAILED.
 
 Not in this library: the `scada-io` and `scada-io-safe` programs and their
 unit. Neither is installed before slice 107-e2 (D-305, the install gate);
@@ -71,6 +109,13 @@ ctest --preset integration -R scada-io-sim
   SplitMix64's published outputs.
 - `hal_test.cpp`: the simulator's open, reads and writes; FAILED for a
   backend not built.
+- `gpio_backend_test.cpp`: the `gpio` backend on a made-up kernel
+  (`gpio_fake_kernel.h`; no test machine has a GPIO chip): the chip found by
+  its label, each line's settings in its request, the split into requests,
+  disabled devices, every refusal with its record, the release of every
+  line, the reads.
+- `gpio_alloc_test.cpp` (`scada-io-gpio-alloc-test`, not in the sanitizer
+  builds): 10,000 reads of a `gpio` channel allocate nothing.
 - `sim_layout_test.cpp`, `sim_state_test.cpp`: the state's layout, each
   refused open, positions checked at each use, the ring, refused attempts
   and writers, a slot changed by something other than a writer, the lock.
