@@ -109,6 +109,9 @@ public:
     // its mask (DI 2.4). UNAVAILABLE if the thread or an eventfd cannot be
     // had.
     [[nodiscard]] Status start() noexcept override;
+    [[nodiscard]] ThreadPolicy policy() const noexcept override {
+        return policy_;
+    }
 
     // Gives the waiting thread its channel, after the checked load. All is
     // borrowed but the transport, and must outlive the worker. `transport`
@@ -421,6 +424,7 @@ private:
     // A POSIX thread, for its stack size (DI 2.4).
     pthread_t thread_{};
     bool started_ = false;
+    ThreadPolicy policy_ = ThreadPolicy::NORMAL;  // main thread
 };
 
 }  // namespace scada::driver::detail

@@ -39,6 +39,11 @@ mapping and the real-time annotation.
   for real-time code: it makes system calls. Like every standard allocator
   it throws `std::bad_alloc` when memory runs out; the code that uses it
   catches it at its own boundary.
+- `thread_policy.h`: the normal scheduler for a thread that is not real
+  time, whatever its creator's policy: `start_normal_thread` creates one
+  under SCHED_OTHER (or its creator's, said so, where SCHED_IDLE may not
+  be left), and `use_normal_scheduler` is a std::jthread's first statement
+  (D-349).
 - `panic()`: ends the process after a broken invariant.
 - `SCADA_RT`: the annotation that marks a function as real-time (`CLAUDE.md`,
   "Real-time code"). The library does not enforce the real-time rules itself;

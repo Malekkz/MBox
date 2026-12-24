@@ -6,7 +6,9 @@
 // command queue, which the driver consumes, is made readable by its owner
 // alone, so the driver's `open` fails with EACCES. It must run as root to
 // start the driver as another user: the CTest label `root` keeps it out of
-// the presets that run unprivileged (`sudo ctest --preset root`).
+// the presets that run unprivileged (`sudo ctest --preset root`). The same
+// way, a driver started under SCHED_IDLE by a user who may not leave it
+// runs and says its threads inherit the policy (#544, D-349).
 
 #include "driver_fixture.h"
 #include "requester.h"
@@ -16,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <sched.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -25,8 +28,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -172,6 +177,12 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
+    // The options of scada-test-as-user before the user, for a fixture
+    // that starts the driver in another way.
+    [[nodiscard]] virtual std::vector<std::string> as_user_options() const {
+        return {};
+    }
+
     static bool at_least_one(const scada_value& value) {
         return value.quality == SCADA_QUALITY_GOOD && value.value >= 1;
     }
@@ -205,6 +216,8 @@ private:
         if (!as_user.has_value() || !driver.has_value()) {
             return false;
         }
+        const std::vector<std::string> options = as_user_options();
+        as_user->insert(as_user->end(), options.begin(), options.end());
         run_driver_as(DRIVER_UID, DB_GID, std::move(*as_user),
                       std::move(*driver));
         return true;
@@ -329,6 +342,126 @@ TEST_F(StoreUnusableAsUser, AStoreItMayNotOpenIsRefusedUntilItCan) {
     ASSERT_EQ(::chmod(store.c_str(), RUNNABLE), 0);
     EXPECT_TRUE(started_again(process));
     EXPECT_TRUE(stops_cleanly(process));
+}
+
+// #544 (D-349): a driver started under SCHED_IDLE by a user who may not
+// leave it (RLIMIT_NICE 0, no CAP_SYS_NICE) still runs: its threads that
+// would be put under the normal scheduler are refused it, start with the
+// process's own policy, and the driver says so once. scada-test-as-user
+// sets this up as the driver's user (`--idle`), with no privilege.
+class IdleDriverAsUser : public RegionsRefusedAsUser {
+protected:
+    [[nodiscard]] std::vector<std::string> as_user_options() const override {
+        return {"--idle"};
+    }
+
+    static constexpr std::string_view RECORD =
+        R"(MESSAGE_ID="driver-thread-policy-inherited")";
+
+    struct Started {
+        ChildProcess sim;
+        ChildProcess driver;
+    };
+
+    // scada-tagd, the simulator and the driver, started as its user under
+    // SCHED_IDLE; nothing if the simulator or the driver did not start.
+    std::optional<Started> start_idle_driver() {
+        start_tagd({{.name = "line1", .tags = {"d1.v"}}});
+        std::optional<ChildProcess> sim =
+            start_sim({"--set", "1", "0", "0", "5"});
+        if (!sim.has_value()) {
+            return std::nullopt;
+        }
+        std::optional<ChildProcess> driver = start_driver(
+            joined(tcp_channel("line1", port_of(*sim)), device("d1", 1, "0")));
+        if (!driver.has_value()) {
+            return std::nullopt;
+        }
+        return Started{.sim = std::move(*sim), .driver = std::move(*driver)};
+    }
+
+    static bool good(const scada_value& value) {
+        return value.quality == SCADA_QUALITY_GOOD;
+    }
+
+    // It runs: the device's value is read, and the heartbeat goes on over
+    // several log periods. Every thread is under SCHED_IDLE, as the record
+    // says.
+    ::testing::AssertionResult runs_idle(ChildProcess& driver) {
+        observe();
+        if (!eventually(handle("d1.v"), good)) {
+            return ::testing::AssertionFailure()
+                   << "the value is not read: " << driver.err();
+        }
+        if (!heartbeats_pass(SEVERAL_LOG_PERIODS_OF_BEATS)) {
+            return ::testing::AssertionFailure() << "no heartbeat";
+        }
+        return all_idle(driver.pid());
+    }
+
+    // Every thread of `pid` under SCHED_IDLE.
+    static ::testing::AssertionResult all_idle(int pid) {
+        const std::optional<std::vector<int>> policies = thread_policies(pid);
+        if (!policies.has_value() || policies->empty()) {
+            return ::testing::AssertionFailure() << "no thread policies";
+        }
+        for (const int policy : *policies) {
+            if (policy != SCHED_IDLE) {
+                return ::testing::AssertionFailure()
+                       << "a thread under policy " << policy;
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The policies of the threads of `pid`, as /proc/<pid>/task/*/stat
+    // gives them (field 41, after the parenthesised name); nothing if a
+    // thread's cannot be read.
+    static std::optional<std::vector<int>> thread_policies(int pid) {
+        // Fields 3 to 40 come before it.
+        constexpr int FIELDS_BEFORE_POLICY = 38;
+        std::vector<int> policies;
+        std::error_code error;
+        const std::filesystem::path tasks =
+            std::filesystem::path("/proc") / std::to_string(pid) / "task";
+        for (const auto& task :
+             std::filesystem::directory_iterator(tasks, error)) {
+            std::ifstream file(task.path() / "stat");
+            std::string stat;
+            std::getline(file, stat);
+            const std::size_t name_end = stat.rfind(')');
+            if (name_end == std::string::npos) {
+                return std::nullopt;
+            }
+            std::istringstream fields(stat.substr(name_end + 1));
+            std::string field;
+            for (int index = 0; index < FIELDS_BEFORE_POLICY; ++index) {
+                fields >> field;
+            }
+            int policy = -1;
+            if (!(fields >> policy)) {
+                return std::nullopt;
+            }
+            policies.push_back(policy);
+        }
+        if (error) {
+            return std::nullopt;
+        }
+        return policies;
+    }
+};
+
+TEST_F(IdleDriverAsUser, RunsAndSaysOnceThatItsThreadsInheritThePolicy) {
+    std::optional<Started> started = start_idle_driver();
+    if (!started.has_value()) {
+        FAIL() << "no simulator or driver";
+    }
+    ChildProcess& process = started->driver;
+    ASSERT_TRUE(logs(process, RECORD));
+    EXPECT_TRUE(has(process.err(), R"(THREAD="channel")")) << process.err();
+    EXPECT_TRUE(runs_idle(process));
+    EXPECT_TRUE(stops_cleanly(process));
+    EXPECT_EQ(count_of(process.err(), RECORD), 1U) << process.err();
 }
 
 }  // namespace

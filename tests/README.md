@@ -142,6 +142,8 @@ post to a driver's request queue (D-335);
 `scada-conf-tagd-users-root-test` (conformance test 20 from configuration,
 D-164) starts `scada-tagd` and a client as two users through
 `scada-test-as-user`;
+`scada-driver-refused-root-test` runs the driver as another user, once
+under SCHED_IDLE that it may not leave (`scada-test-as-user --idle`, D-349);
 `scada-tag-full-shm-root-test` (conformance test 11) mounts a small tmpfs
 in a mount namespace of its own and never touches `/dev/shm`;
 `scada-tag-false-trip-root-test` (conformance test 26) runs the readers of

@@ -54,7 +54,6 @@ this table; a number leaves it when its file is added.
 | Number | Reserved for |
 | --- | --- |
 | D-346 | #525 part A |
-| D-349 | #544 |
 | D-351 | #525 part B |
 
 ## Decisions

@@ -14,6 +14,7 @@
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
@@ -21,6 +22,7 @@
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
+#include "scada/test/scheduling.h"
 #include "scan_engine.h"
 #include "scan_hosts.h"
 #include "scan_runner.h"
@@ -30,6 +32,7 @@
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
+#include <sched.h>
 #include <sys/eventfd.h>
 
 #include <algorithm>
@@ -582,6 +585,71 @@ TEST(ScanThreadWake, TheScanWakesOnceAfterEveryCycle) {
     EXPECT_EQ(thread.wakes(), stub_wakes.load());
     EXPECT_GE(thread.progress(), thread.wakes());
     EXPECT_EQ(thread.refused_wakes(), thread.wakes() / 3);
+}
+
+// D-349: the scan thread is created under the normal scheduler whatever
+// its creator's, then asks for SCHED_FIFO itself: it runs under that when
+// granted, else under the normal one (13.1's fallback mode), never under
+// its creator's. SCHED_BATCH stands for a creator's real-time policy; a
+// stub in place of scada_tag_notify_wake records the policy after each
+// cycle, on the scan thread.
+// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables): the stub's record, reached from a function pointer
+std::atomic<int> scan_policy{-1};
+// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
+
+int policy_wake(scada_ctx* /*ctx*/) {
+    scan_policy.store(::sched_getscheduler(0));
+    return SCADA_OK;
+}
+
+// Runs a scan thread started from a SCHED_BATCH creator with `priority`
+// until it has scanned: how it was created, and the policy it ran under.
+std::pair<ThreadPolicy, int> scan_policy_at(int priority) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled =
+        compile_with(hal, test::one_device("          - { name: button, "
+                                           "address: { line: 3, direction: "
+                                           "input } }\n"));
+    EXPECT_TRUE(compiled.status.ok()) << compiled.errors;
+    StepClock clock;
+    ChannelOpener opener(hal, compiled.config.channels, clock);
+    scan_policy.store(-1);
+    detail::ScanThread thread(nullptr, std::nullopt, clock, &scada_tag_write,
+                              hal, MILLI_NS, &policy_wake);
+    bool started = false;
+    EXPECT_TRUE(scada::test::run_under(SCHED_BATCH,
+                                       [&] { started = thread.start().ok(); }));
+    if (!started) {
+        return {thread.policy(), -1};
+    }
+    thread.assign(compiled.config.channels, opener, priority, nullptr);
+    std::vector<detail::ScanBegin> begins(1);
+    detail::PointHandles& points = begins.front().points;
+    points.first = {0};
+    points.handles.push_back(1);
+    points.bit_first.push_back(0);
+    points.panel_first = {0};
+    thread.begin(std::move(begins));
+    EXPECT_TRUE(scan_waits_for(thread, [] { return scan_policy.load() >= 0; }));
+    stop_and_join(thread);
+    return {thread.policy(), scan_policy.load()};
+}
+
+TEST(ScanThreadPolicy, WithoutAPriorityItRunsUnderTheNormalScheduler) {
+    const auto [created, ran] = scan_policy_at(0);
+    EXPECT_EQ(created, ThreadPolicy::NORMAL);
+    EXPECT_EQ(ran, SCHED_OTHER);
+}
+
+TEST(ScanThreadPolicy, WithAPriorityItRunsUnderFifoOrTheNormalScheduler) {
+    constexpr int PRIORITY = 95;
+    const auto [created, ran] = scan_policy_at(PRIORITY);
+    EXPECT_EQ(created, ThreadPolicy::NORMAL);
+    // Granted where the process may take SCHED_FIFO (root, or RLIMIT_RTPRIO),
+    // refused with EPERM elsewhere: either way not SCHED_BATCH.
+    EXPECT_EQ(ran,
+              scada::test::fifo_allowed(PRIORITY) ? SCHED_FIFO : SCHED_OTHER);
 }
 
 // One input channel of the test HAL and a scan thread over it, scanning at

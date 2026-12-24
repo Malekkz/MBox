@@ -95,6 +95,9 @@ public:
     ScanThread& operator=(ScanThread&&) = delete;
 
     [[nodiscard]] Status start() noexcept override;
+    [[nodiscard]] ThreadPolicy policy() const noexcept override {
+        return policy_;
+    }
     [[nodiscard]] bool assigned() const noexcept override;
     [[nodiscard]] std::optional<std::uint16_t> owner() const noexcept override {
         return owner_;
@@ -231,6 +234,7 @@ private:
     Fd begin_fd_;
     pthread_t thread_{};
     bool started_ = false;
+    ThreadPolicy policy_ = ThreadPolicy::NORMAL;  // main thread
     std::atomic<bool> assigned_{false};
     std::atomic<bool> begun_{false};
     std::atomic<bool> stop_{false};
