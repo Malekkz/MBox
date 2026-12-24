@@ -23,6 +23,7 @@
 #include "command_link.h"
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
+#include "system_tags.h"
 
 #include <atomic>
 #include <cstddef>
@@ -104,9 +105,11 @@ struct ScanChannel {
     std::uint64_t config_epoch = 0;
 };
 
-// The epoch a scanned device is published with: a local device has no
-// restart, so its epoch never moves while the engine lives (D-265).
-inline constexpr std::uint64_t SCAN_DEVICE_EPOCH = 1;
+// The OK read_inputs calls in a row after which a DEMOTED device of an
+// open local channel is RUNNING again (DI 3.5, 0.36; D-344): 100 ms at the
+// default 10 ms scan, 1 s at the 100 ms cap. A FAILED call starts the count
+// again.
+inline constexpr std::uint32_t RECOVERY_CYCLES = 10;
 
 // The fail-safe journal's default capacity in records (D-272).
 inline constexpr std::size_t FAIL_SAFE_JOURNAL_CAPACITY = 64;
@@ -151,6 +154,13 @@ struct ScanCounts {
     std::uint64_t write_failures = 0;  // write_outputs calls FAILED
     std::uint64_t safe_writes = 0;     // writes in a set_safe_state call
     std::uint64_t safe_failures = 0;   // set_safe_state calls FAILED
+};
+
+// One device's demotions (D-344), for the main thread's records: DEMOTED
+// now, and how many times it became so since the engine was built.
+struct Demotions {
+    bool demoted = false;
+    std::uint64_t count = 0;
 };
 
 class ScanEngine {
@@ -203,6 +213,18 @@ public:
     // thread: the main thread publishes them as the channel's diagnostics
     // (13.1's slow calls; #107) while the scan thread counts.
     [[nodiscard]] ScanCounts counts(std::size_t index) const noexcept;
+
+    // The demotions of device `device` of channel `index`; none out of
+    // range. Any thread.
+    [[nodiscard]] Demotions demotions(std::size_t index,
+                                      std::size_t device) const noexcept;
+
+    // The diagnostics of channel `index` (#518, D-344), for its system
+    // tags; null for an index out of range. The scan thread only, between
+    // its scans, or once the scan has ended.
+    SCADA_RT [[nodiscard]] LocalChannel* local(std::size_t index) noexcept {
+        return index < channels_.size() ? &channels_[index].local : nullptr;
+    }
 
     // Any thread: the writer's stop signal (8.13.2 "Shutdown") and its own
     // measure of the generation limit passed (CS 13.5, G6). Each is applied
@@ -310,6 +332,12 @@ private:
         std::atomic<bool> disagrees{false};
     };
 
+    // One device's demotions, written by the scan thread and read by any.
+    struct DeviceHealth {
+        std::atomic<bool> demoted{false};
+        std::atomic<std::uint64_t> count{0};
+    };
+
     struct Channel {
         ScanChannel served{};
         std::vector<PointRef> points;  // by index within the channel
@@ -355,6 +383,15 @@ private:
         HalChannelState* state = nullptr;
         // The slot status last written to the channel's points.
         OpenStatus shown_open = OpenStatus::OPEN;
+        // The diagnostics behind the system tags, each device's state and
+        // epoch included (#518, D-344), and each device's demotions for the
+        // main thread, one per device.
+        LocalChannel local;
+        std::span<DeviceHealth> health;
+        // The open channel's last read_inputs failed, and the OK calls since
+        // (D-344).
+        bool demoted = false;
+        std::uint32_t ok_streak = 0;
     };
 
     // The channel's read; true when it posted an outcome (a READ_NOW's).
@@ -368,10 +405,24 @@ private:
                               std::uint32_t device, FailSafeBudgets* budgets,
                               std::vector<const CompiledOutput*>& row_outputs);
     static void prepare_link(Channel& channel);
-    // Publishes each device of the channel to its link: DISABLED for one the
+    // create()'s part: the diagnostics of the channel and its devices.
+    static void prepare_local(Channel& channel);
+    // Publishes each device of the channel: DISABLED for one the
     // configuration disables (3.5; check 8), `open` for the others.
     SCADA_RT static void publish_devices(Channel& channel,
                                          DeviceStatus open) noexcept;
+    // Publishes `state` for `device` of the channel if it changed (D-344):
+    // its epoch moves, and the order link's atomic and the tag are written,
+    // the atomic first when the device gets worse, the tag first when it
+    // becomes RUNNING, so that no reader sees it usable before it is.
+    SCADA_RT static void set_device_state(Channel& channel,
+                                          std::uint32_t device,
+                                          DeviceStatus state) noexcept;
+    // After a read_inputs call of an open channel: the counters of each
+    // device it reads, and its state by the hysteresis of D-344.
+    SCADA_RT static void note_read(Channel& channel, HalStatus status,
+                                   std::int64_t duration_ns,
+                                   const SampleTimes& times) noexcept;
     // The start of a channel's cycle: takes over a state handed over
     // through its slot, or writes its points BAD at a change of the slot's
     // status (13.5; D-254).
@@ -440,6 +491,7 @@ private:
     std::vector<Channel> channels_;
     // Sized once in create() and never resized: atomics cannot move.
     std::vector<Counters> counters_;
+    std::vector<DeviceHealth> health_;  // every device of every channel
     std::vector<DeliveredSample> samples_;
     ProcessedSample processed_{};
     std::atomic<std::uint64_t> wake_errors_{0};

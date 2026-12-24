@@ -4,12 +4,14 @@
 #include "command_link.h"
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
+#include "system_tags.h"
 
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/diagnostics.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
@@ -88,17 +90,72 @@ Status ScanEngine::add_fail_safe_rows(
     return Status{};
 }
 
+SCADA_RT void ScanEngine::set_device_state(Channel& channel,
+                                           std::uint32_t device,
+                                           DeviceStatus state) noexcept {
+    if (device >= channel.local.devices.size()) {
+        return;
+    }
+    LocalDevice& each = channel.local.devices[device];
+    if (each.published && each.state == state) {
+        return;
+    }
+    // The demotions the main thread logs (D-344).
+    DeviceHealth& health = channel.health[device];
+    if (state == DeviceStatus::DEMOTED) {
+        health.count.fetch_add(1, std::memory_order_relaxed);
+        health.demoted.store(true, std::memory_order_relaxed);
+    } else if (each.state == DeviceStatus::DEMOTED) {
+        health.demoted.store(false, std::memory_order_relaxed);
+    }
+    each.state = state;
+    each.published = true;
+    // Moved at every change, so that an order checked under one state is
+    // refused at its execution under another (D-180, D-181; D-344).
+    ++each.epoch;
+    OrderLink* const link = channel.served.link;
+    DeviceView* const view = link != nullptr && device < link->devices()
+                                 ? &link->device(device)
+                                 : nullptr;
+    TagSink& tags = *channel.served.tags;
+    // Better: the tag first, then the atomic that lets orders through.
+    // Worse: the atomic first, so that check 8 stops orders before the tag
+    // says why (D-344).
+    if (state == DeviceStatus::RUNNING) {
+        tags.device_state(device, state);
+        if (view != nullptr) {
+            view->publish(state, each.epoch);
+        }
+    } else {
+        if (view != nullptr) {
+            view->publish(state, each.epoch);
+        }
+        tags.device_state(device, state);
+    }
+}
+
 SCADA_RT void ScanEngine::publish_devices(Channel& channel,
                                           DeviceStatus open) noexcept {
     const CompiledChannel& compiled = *channel.served.compiled;
-    OrderLink& link = *channel.served.link;
-    const std::size_t devices =
-        std::min(compiled.devices.size(), link.devices());
-    for (std::size_t device = 0; device < devices; ++device) {
-        link.device(device).publish(serves(compiled, compiled.devices[device])
-                                        ? open
-                                        : DeviceStatus::DISABLED,
-                                    SCAN_DEVICE_EPOCH);
+    for (std::size_t device = 0; device < compiled.devices.size(); ++device) {
+        set_device_state(channel, static_cast<std::uint32_t>(device),
+                         serves(compiled, compiled.devices[device])
+                             ? open
+                             : DeviceStatus::DISABLED);
+    }
+}
+
+void ScanEngine::prepare_local(Channel& channel) {
+    // A device with an input point is read once per scan (#518, D-344).
+    channel.local.devices.resize(channel.served.compiled->devices.size());
+    for (const PointRef& ref : channel.points) {
+        if (ref.input) {
+            channel.local.devices[ref.device].requests_per_scan = 1;
+        }
+    }
+    if (channel.state != nullptr) {
+        channel.local.link = ChannelLink::CONNECTED;
+        channel.local.connects = 1;
     }
 }
 
@@ -115,10 +172,6 @@ void ScanEngine::prepare_link(Channel& channel) {
     // The scan thread raises the command thread's eventfd itself, once per
     // cycle (13.3, 0.16).
     served.link->set_deferred_wake(true);
-    // Only a channel whose open succeeded runs (D-265).
-    publish_devices(channel, served.state != nullptr
-                                 ? DeviceStatus::RUNNING
-                                 : DeviceStatus::CONNECTING);
 }
 
 Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
@@ -132,6 +185,14 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
         std::vector<const CompiledOutput*> row_outputs;
         engine->channels_.reserve(channels.size());
         engine->counters_ = std::vector<Counters>(channels.size());
+        std::size_t devices = 0;
+        for (const ScanChannel& served : channels) {
+            devices += served.compiled == nullptr
+                           ? 0
+                           : served.compiled->devices.size();
+        }
+        engine->health_ = std::vector<DeviceHealth>(devices);
+        std::size_t next_health = 0;
         for (const ScanChannel& served : channels) {
             if (served.compiled == nullptr || served.tags == nullptr ||
                 served.host == nullptr) {
@@ -145,6 +206,10 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             // handed an open state (3.5).
             channel.state = served.compiled->enabled ? served.state : nullptr;
             channel.counters = &engine->counters_[engine->channels_.size() - 1];
+            channel.health =
+                std::span<DeviceHealth>(engine->health_)
+                    .subspan(next_health, served.compiled->devices.size());
+            next_health += served.compiled->devices.size();
             const CompiledChannel& compiled = *served.compiled;
             const auto channel_index =
                 static_cast<std::uint32_t>(engine->channels_.size() - 1);
@@ -177,6 +242,7 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
                 }
             }
             largest = std::max(largest, channel.points.size());
+            prepare_local(channel);
             channel.safe_writes.reserve(channel.rows.size());
             channel.safe_results.reserve(channel.rows.size());
             channel.safe_rows.reserve(channel.rows.size());
@@ -185,6 +251,10 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             if (served.link != nullptr) {
                 prepare_link(channel);
             }
+            // Only a channel whose open succeeded runs (D-265).
+            publish_devices(channel, channel.state != nullptr
+                                         ? DeviceStatus::RUNNING
+                                         : DeviceStatus::CONNECTING);
         }
         engine->samples_.resize(largest);
         engine->budgets_ = fail_safe.budgets;
@@ -256,6 +326,17 @@ ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
             counters.safe_failures.load(std::memory_order_relaxed)};
 }
 
+Demotions ScanEngine::demotions(std::size_t index,
+                                std::size_t device) const noexcept {
+    if (index >= channels_.size() ||
+        device >= channels_[index].local.devices.size()) {
+        return {};
+    }
+    const DeviceHealth& health = channels_[index].health[device];
+    return Demotions{.demoted = health.demoted.load(std::memory_order_relaxed),
+                     .count = health.count.load(std::memory_order_relaxed)};
+}
+
 bool ScanEngine::hal_disagrees(std::size_t index) const noexcept {
     return index < channels_.size() &&
            channels_[index].counters->disagrees.load(std::memory_order_relaxed);
@@ -294,9 +375,12 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     channel.hal_ok = true;
     channel.shown_open = OpenStatus::OPEN;
     slot->adopt();
-    if (channel.served.link != nullptr) {
-        publish_devices(channel, DeviceStatus::RUNNING);
+    channel.local.link = ChannelLink::CONNECTED;
+    ++channel.local.connects;
+    for (LocalDevice& device : channel.local.devices) {
+        device.points_absent = 0;
     }
+    publish_devices(channel, DeviceStatus::RUNNING);
     // The rows see the device usable at this cycle's evaluation: that edge
     // is the device's return (D-253), so a write still due goes now.
 }
@@ -309,6 +393,10 @@ SCADA_RT void ScanEngine::fail_unopened(Channel& channel,
     const SampleTimes times{.receive_time_ns = clock_->realtime_ns(),
                             .receive_mono_ns = clock_->monotonic_ns()};
     TagSink& tags = *channel.served.tags;
+    // `points_absent` (11.1): every point the scan serves, while ABSENT.
+    for (LocalDevice& device : channel.local.devices) {
+        device.points_absent = 0;
+    }
     tags.delivery_begins();
     // Every point, outputs included: an output of a channel not open is not
     // driven, and its level is not known (13.5).
@@ -316,6 +404,9 @@ SCADA_RT void ScanEngine::fail_unopened(Channel& channel,
         const PointRef ref = channel.points[index];
         if (!ref.served) {
             continue;  // of a disabled device: NOT_INIT stays (3.5)
+        }
+        if (status == OpenStatus::ABSENT) {
+            ++channel.local.devices[ref.device].points_absent;
         }
         const CompiledPoint& point =
             channel.served.compiled->devices[ref.device].points[ref.point];
@@ -347,6 +438,7 @@ SCADA_RT bool ScanEngine::scan_channel(Channel& channel) noexcept {
         }
     }
     channel.hal_ok = status == HalStatus::OK;
+    note_read(channel, status, times.receive_mono_ns - before, times);
     if (times.receive_mono_ns - before > SLOW_HAL_CALL_NS) {
         channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
     }
@@ -379,6 +471,48 @@ SCADA_RT bool ScanEngine::scan_channel(Channel& channel) noexcept {
                                      : std::span<const DeliveredSample>());
 }
 
+SCADA_RT void ScanEngine::note_read(Channel& channel, HalStatus status,
+                                    std::int64_t duration_ns,
+                                    const SampleTimes& times) noexcept {
+    const bool answered = status == HalStatus::OK;
+    channel.local.requests.add(times.receive_mono_ns);
+    channel.local.periods.add(times.receive_mono_ns);
+    for (LocalDevice& device : channel.local.devices) {
+        if (device.requests_per_scan == 0) {
+            continue;  // no input of it is read: disabled, or outputs only
+        }
+        ++device.counts.requests;
+        if (answered) {
+            device.counts.last_ok_time_ns = times.receive_time_ns;
+            device.response.add(duration_ns);
+        } else {
+            ++device.counts.errors;
+            device.counts.last_status = static_cast<std::int64_t>(status);
+        }
+    }
+    // The state (3.5, 0.36; D-344): DEMOTED at a failed call, RUNNING again
+    // after RECOVERY_CYCLES OK calls in a row; at most one change a cycle.
+    if (!answered) {
+        channel.ok_streak = 0;
+        if (channel.demoted) {
+            return;
+        }
+        channel.demoted = true;
+        publish_devices(channel, DeviceStatus::DEMOTED);
+        return;
+    }
+    if (!channel.demoted) {
+        return;
+    }
+    ++channel.ok_streak;
+    if (channel.ok_streak < RECOVERY_CYCLES) {
+        return;
+    }
+    channel.demoted = false;
+    channel.ok_streak = 0;
+    publish_devices(channel, DeviceStatus::RUNNING);
+}
+
 SCADA_RT void ScanEngine::deliver(Channel& channel,
                                   std::span<const DeliveredSample> samples,
                                   const SampleTimes& times) noexcept {
@@ -392,6 +526,12 @@ SCADA_RT void ScanEngine::deliver(Channel& channel,
         const PointRef ref = channel.points[sample.point];
         const CompiledPoint& point =
             channel.served.compiled->devices[ref.device].points[ref.point];
+        DeviceCounts& counted = channel.local.devices[ref.device].counts;
+        if (sample.sample.outcome == driver::Outcome::NO_VALUE) {
+            ++counted.sentinels;
+        } else if (sample.sample.outcome == driver::Outcome::DEVICE_INVALID) {
+            ++counted.invalid;
+        }
         process_sample(point.rules, channel.states[sample.point], sample.sample,
                        NO_COMPANIONS, times, processed_);
         channel.delivered_in[sample.point] = channel.scans;

@@ -115,7 +115,7 @@ std::uint64_t command(OrderLink& link, int wake, bool read_wake,
             order.output = 0;
             order.point = point;
             order.list = (tickets % 2) == 0 ? OrderList::OFF : OrderList::ON;
-            order.epoch = scada::driver::detail::SCAN_DEVICE_EPOCH;
+            order.epoch = link.device(0).epoch();
             order.request.source = SCADA_SOURCE_OPERATOR;
             order.request.expiry_mono_ns = clock.monotonic_ns() + ORDER_LIFE_NS;
             if (!link.admit(order)) {

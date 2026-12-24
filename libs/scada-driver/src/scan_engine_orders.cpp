@@ -20,7 +20,6 @@
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
-#include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
@@ -33,6 +32,7 @@
 
 #include "command_link.h"
 #include "scan_engine.h"
+#include "system_tags.h"
 
 #include <algorithm>
 #include <atomic>
@@ -246,8 +246,12 @@ SCADA_RT std::optional<Answer> ScanEngine::check_order(
     if (now_ns >= order.request.expiry_mono_ns) {
         return judge_step(0, 1, StepEnd::EXPIRED, DecodeResult{}).answer;
     }
-    if (const auto refused = refuse_at_execution(
-            DeviceStatus::RUNNING, order.epoch != SCAN_DEVICE_EPOCH)) {
+    // The device's state and epoch as the scan last published them (3.5,
+    // 0.36; D-344): DEMOTED after a failed call, and a new epoch at every
+    // change, so an order checked before a change is refused.
+    const LocalDevice& device = channel.local.devices[order.device];
+    if (const auto refused =
+            refuse_at_execution(device.state, order.epoch != device.epoch)) {
         return refused;
     }
     // Check 6 again, right before the write (8.2 check 11, R-21): local

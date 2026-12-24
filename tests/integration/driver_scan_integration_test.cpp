@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -1227,6 +1228,17 @@ TEST_F(IoProcess, ScadaIoReadsTheSimulatorsInputLines) {
     EXPECT_TRUE(stops());
 }
 
+// One demotion and one return of d1 of c1 in `err`, each logged once
+// (D-344).
+void expect_one_episode(const std::string& err) {
+    EXPECT_EQ(records_with(err, "io-device-demoted"), 1U) << err;
+    EXPECT_EQ(records_with(err, "io-device-recovered"), 1U) << err;
+    EXPECT_TRUE(
+        has_record(err, {R"(MESSAGE_ID="io-device-demoted")", R"(CHANNEL="c1")",
+                         R"(DEVICE="d1")", R"(EPISODES="1")"}))
+        << err;
+}
+
 // The memory lock's one record in `err`: locked, or refused with its errno.
 void expect_one_memory_lock_record(const std::string& err) {
     const std::size_t locked = records_with(err, "io-memory-locked");
@@ -1264,6 +1276,130 @@ TEST_F(IoProcess, AReadErrorMakesTheInputsBadUntilTheCallsAnswerAgain) {
     ASSERT_TRUE(sim({"calls", "c1", "ok"}));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(stops());
+}
+
+// A read GOOD whose value `holds`.
+std::function<bool(const scada_value&)> good_so(
+    std::function<bool(std::uint64_t)> holds) {
+    return [holds = std::move(holds)](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_GOOD && holds(value.value);
+    };
+}
+
+// A read of a process that is gone (BAD with OWNER_DOWN, TD 10.1) whose
+// stored value is `expected`.
+std::function<bool(const scada_value&)> stored(std::uint64_t expected) {
+    return [expected](const scada_value& value) {
+        return (value.quality_flags & SCADA_FLAG_OWNER_DOWN) != 0 &&
+               value.value == expected;
+    };
+}
+
+// j1. The system tags of a local channel and its device (DI 11.1; #518,
+// D-344): GOOD with their values while scada-io runs, each counter within
+// a second or so of its change.
+TEST_F(IoProcess, TheSystemTagsReadGoodWhileRunning) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("sys.drv.c1.state", 2));  // connected
+    EXPECT_TRUE(reads("sys.drv.c1.connects", 1));
+    EXPECT_TRUE(reads("sys.drv.c1.secured", 0));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
+    EXPECT_TRUE(reads("sys.dev.d1.requests_per_scan", 1));
+    EXPECT_TRUE(reads("sys.dev.d1.errors", 0));
+    EXPECT_TRUE(reads("sys.dev.d1.pacing_limited", 0));
+    EXPECT_TRUE(stops());
+}
+
+// j1a. The counters, times and averages move at most once a second: 10 ms
+// reads, 1 s writes.
+TEST_F(IoProcess, TheCountersMoveWhileRunning) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    EXPECT_TRUE(
+        reads_so("sys.dev.d1.requests",
+                 good_so([](std::uint64_t value) { return value > 10; })));
+    EXPECT_TRUE(
+        reads_so("sys.dev.d1.last_ok_time", good_so([](std::uint64_t value) {
+                     return std::bit_cast<std::int64_t>(value) > 0;
+                 })));
+    EXPECT_TRUE(
+        reads_so("sys.drv.c1.requests_per_s", good_so([](std::uint64_t value) {
+                     return std::bit_cast<double>(value) > 0.0;
+                 })));
+    EXPECT_TRUE(
+        reads_so("sys.drv.c1.period.fast", good_so([](std::uint64_t value) {
+                     return std::bit_cast<double>(value) > 0.0;
+                 })));
+    EXPECT_TRUE(stops());
+}
+
+// A `period.<group>` read within tolerance of `period_ms`: the scan's
+// achieved period over its last 10 reads (DI 11.1, 0.36; D-344). The scan
+// sleeps to absolute deadlines, so a late wake does not lengthen the
+// average; the tolerance is for a loaded runner.
+std::function<bool(const scada_value&)> near_period(double period_ms) {
+    return good_so([period_ms](std::uint64_t value) {
+        const auto read = std::bit_cast<double>(value);
+        return read >= 0.9 * period_ms && read <= 1.5 * period_ms;
+    });
+}
+
+// j1a2. Every group's period is the scan period, and follows a live
+// re-time (the committee's ruling on #518, condition (2)).
+TEST_F(IoProcess, EachGroupsPeriodIsTheScanPeriodAcrossARetime) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io("50ms"));
+    EXPECT_TRUE(reads_so("sys.drv.c1.period.fast", near_period(50.0)));
+    EXPECT_TRUE(reads_so("sys.drv.c1.period.slow", near_period(50.0)));
+    add_active(2, ID_B, SIM_INPUTS, "20ms");
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(reads_so("sys.drv.c1.period.fast", near_period(20.0)));
+    EXPECT_TRUE(reads_so("sys.drv.c1.period.slow", near_period(20.0)));
+    EXPECT_TRUE(stops());
+}
+
+// j1b. After the stop: the channel not connected, the device CONNECTING
+// and the counters' last values, stored under the OWNER_DOWN of a process
+// that is gone.
+TEST_F(IoProcess, TheStopLeavesTheChannelNotConnectedAndTheLastCounts) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(
+        reads_so("sys.dev.d1.requests",
+                 good_so([](std::uint64_t value) { return value > 0; })));
+    const std::uint64_t running = read(handle("sys.dev.d1.requests")).value;
+    ASSERT_TRUE(stops());
+    EXPECT_TRUE(reads_so("sys.drv.c1.state", stored(0)));  // disconnected
+    EXPECT_TRUE(reads_so("sys.dev.d1.state", stored(1)));  // CONNECTING
+    // Flushed at the stop: never less than what was read while running.
+    EXPECT_GE(read(handle("sys.dev.d1.requests")).value, running);
+}
+
+// j1c. A HAL error makes the device DEMOTED (DI 3.5, 0.36; D-344), logged
+// once, with its errors counted; once the calls answer again it is RUNNING
+// after RECOVERY_CYCLES OK reads, and that is logged once too.
+TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("sys.dev.d1.state", 3));
+    ASSERT_TRUE(sim({"calls", "c1", "failed"}));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 4));  // DEMOTED
+    EXPECT_TRUE(reads("sys.drv.c1.state", 2));  // the channel stays open
+    EXPECT_TRUE(reads_so("sys.dev.d1.errors", good_so([](std::uint64_t value) {
+                             return value > 0;
+                         })));
+    EXPECT_TRUE(
+        reads_so("sys.dev.d1.last_status",
+                 good_so([](std::uint64_t value) { return value != 0; })));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-device-demoted")"));
+    ASSERT_TRUE(sim({"calls", "c1", "ok"}));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));
+    EXPECT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-device-recovered")"));
+    ASSERT_TRUE(stops());
+    expect_one_episode(driver().err());
 }
 
 // j2. scada-io takes its period from its file (D-317): it runs at 50 ms, and
@@ -1659,13 +1795,15 @@ TEST_F(IoCommands, AReadNowIsAnsweredAfterTheScansNextRead) {
     EXPECT_TRUE(stops());
 }
 
-// m2. The HAL's read fails: TIMEOUT (8.14), and OK again once it answers.
+// m2. The HAL's read fails and the device is DEMOTED: check 8 lets the
+// READ_NOW through, TIMEOUT (8.14, 13.2), and OK again once it answers.
 TEST_F(IoCommands, AReadNowOfAFailedReadTimesOut) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     start_commands({inputs_tags()}, SIM_INPUTS);
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(reads("d1.button", 1));
     ASSERT_TRUE(sim({"calls", "c1", "failed"}));
+    ASSERT_TRUE(reads("sys.dev.d1.state", 4));  // DEMOTED
     EXPECT_TRUE(answers(read_now(requester().handle("d1.button")),
                         SCADA_RESULT_TIMEOUT, NO_RESPONSE));
     ASSERT_TRUE(sim({"calls", "c1", "ok"}));
@@ -2174,6 +2312,21 @@ void print_lateness(const std::string& err) {
     std::cout << "scan sleep lateness, p50/p99/max in us: " << late << "\n";
 }
 
+// The work of each cycle, and of the cycles that wrote the system tags'
+// counters (#518, D-344): once a second, all channels in one cycle, so about
+// one in a thousand here. The times are measured only: printed for the record.
+void print_cycle_work(const std::string& err) {
+    const std::string cycle = counted_word(err, "cycle_us");
+    const std::string counter = counted_word(err, "counter_us");
+    EXPECT_FALSE(cycle.empty()) << err;
+    EXPECT_FALSE(counter.empty()) << err;
+    EXPECT_GE(counted(err, "counter_cycles"), 5U) << err;
+    std::cout << "scan cycle work, p50/p99/max in us: " << cycle << "; the "
+              << counted_word(err, "counter_cycles")
+              << " cycles that wrote counters, p50/p99/max in us: " << counter
+              << "\n";
+}
+
 void IoCountedProcess::expect_nothing_counted() {
     ASSERT_TRUE(stops());
     const std::string& err = driver().err();
@@ -2190,6 +2343,7 @@ void IoCountedProcess::expect_nothing_counted() {
     // with it. Every counted cycle wakes, so at least 10,000 wakes.
     EXPECT_GE(counted(err, "wakes"), 10'000U) << err;
     print_lateness(err);
+    print_cycle_work(err);
 }
 
 // k2. The same with a command source and requests flowing over the whole

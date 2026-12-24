@@ -9834,6 +9834,7 @@ Decision:
   - an output's point: `NOT_SUPPORTED`, since a local output is never read back (13.2);
   - a disabled device or channel: `CONFIG_MISMATCH`; a channel not open: `COMM_FAIL`;
   - an expired order, one of another generation or configuration, and one after the stop request, as a write is.
+  Of a DEMOTED device (D-344; DI 13.2, 0.36) it is answered in the same way: check 8 lets it through, and the scan looks at neither the device's state nor its epoch for it. The scan's own next read answers, OK or TIMEOUT, so nothing extra is sent and 8.14's one probe in 10 s does not apply. A write is refused at check 8, or at its execution by the device's state and epoch (`check_order`).
 - **Check 6 again (R-21).** `TagHost` answers the scan for an AUTO order: the panel input's handle is resolved before the begin, and the tag is read on the scan thread only when an AUTO order is checked, by the function the protocol workers use (`auto_allowed_now`). It fails closed on any code but `SCADA_OK`, any quality but GOOD, any flag but LOCAL_TIME, another type and an unresolved handle. **New for every driver:** a BOOL whose stored value is neither 0 nor 1 is unknown, so it blocks AUTO too; before, it counted as true, which allowed AUTO where the panel reads local as false.
 - **The command thread** is a `pthread` named `commands` with the workers' stack size (256 KiB), not the C library's 8 MiB, in every driver: `scada-io` locks its memory, and a stack is charged whole (D-312). It is started with SCHED_OTHER set explicitly, in place of the default that inherits the creator's policy: a process started under a real-time policy would otherwise run its commands beside the scan (the systems review of PR 543). It shares only atomics and the rings with the scan, no lock.
 - **The stop** stays as it is until 107-c2b (D-305, amended there).
@@ -9851,7 +9852,8 @@ Decision:
 1. Commands on `scada-io` with real outputs, as process tests:
    - [ ] DIRECT, SELECT, OPERATE, CANCEL and the authority checks (this decision);
    - [ ] a SELECT before an identical reload and its OPERATE after it (this decision);
-   - [ ] check 6: an AUTO order is refused while the panel is local, not GOOD or unknown, and when it changes after the order was queued.
+   - [ ] check 6: an AUTO order is refused while the panel is local, not GOOD or unknown, and when it changes after the order was queued;
+   - [ ] a write to a DEMOTED device is refused DEVICE_UNAVAILABLE at check 8. D-344 left this process test to 107-c2a, but it needs an output that `scada-io` serves; here it is shown over the test HAL.
 2. An output disabled while it is driven (the owner's ruling on #528, 2026-12-23, as DI 0.37, with its migration note):
    - [ ] a live reload that disables a device or channel with outputs goes through the detach, for the protocol drivers too;
    - [ ] the outgoing `on_shutdown` is written once with `set_safe_state`, then journalled, and only then are the lines released; a journal that cannot be written never delays the write;
@@ -9870,17 +9872,19 @@ Decision:
    - [ ] the tests of the fail-safe asymmetry are extended to write failures;
    - [ ] writes and fail-safe writes are counted in the system tags.
 6. A chip that is gone (#525):
-   - [ ] its fail-safe rules, if they are ruled by then; if not, 107-c2b's decision says that it does not cover a chip that is gone.
+   - [ ] 107-c2b may not serve outputs on any backend that can return GONE (gpio, and the simulator if it gains GONE) until #525's PR B (D-351, the fail-safe rules for a gone channel) has merged, or that PR merges together with 107-c2b (the committee's ruling on #525).
+
+The driver interface version of item 2: 0.38 instead of 0.37 if #525's PR A merges first and takes 0.37.
 
 For 107-e2's `LimitMEMLOCK` (D-312): with command sources, the tag library's wait set starts a thread with the default stack, 8 MiB as a rule, all of it charged.
 
 Consequences:
 - Tests:
-  - `ScanCommands.*`, `PanelAfterQueueing` and `PanelOfTheScan` (`scada-scan-commands-integration-test`): requests over the real queues, command thread, link and scan thread to the test HAL's line and back. The scan is held in a read where an order must wait.
-  - `IoCommands.*` on `scada-io` with the simulator: READ_NOW, a write to an input, a failed read, a disabled device and channel (`CONFIG_MISMATCH`, D-334), and requests across live reloads. `ScanCommandsProcess.*` on the scan's test driver: a stop, a detaching reload and a generation change answer every request taken exactly once; so are the requests still queued at a detaching reload (by the driver) and those posted all through one; and a DIRECT to a configured output reaches no HAL.
+  - `ScanCommands.*`, `PanelAfterQueueing` and `PanelOfTheScan` (`scada-scan-commands-integration-test`): requests over the real queues, command thread, link and scan thread to the test HAL's line and back. The scan is held in a read where an order must wait. `.ADemotedDeviceRefusesWritesAndAnswersReadNows` covers check 8 of a DEMOTED device.
+  - `IoCommands.*` on `scada-io` with the simulator: READ_NOW, a write to an input, a READ_NOW of a DEMOTED device while its reads fail and once they answer, a disabled device and channel (`CONFIG_MISMATCH`, D-334), and requests across live reloads. `ScanCommandsProcess.*` on the scan's test driver: a stop, a detaching reload and a generation change answer every request taken exactly once; so are the requests still queued at a detaching reload (by the driver) and those posted all through one; and a DIRECT to a configured output reaches no HAL.
   - `ScanOrdersTest.AReadNow*` and `.AFullLinkOfReadNowsIsAnsweredInOneCycle`, `OrderLink.APolledLinkHasNoOrderEventfd`, `CommandCore.AReadNowOfAScannedPointNeedsNoPlan`, `CommandThreadPolicy.IsTheNormalOneWhateverTheCreators` (started from a SCHED_BATCH thread).
   - Conformance 3 with requests flowing, `IoCountedCommands.*`: 0 allocations and `minflt=0` over 10,000 cycles, with about 10,000 requests answered. Conformance 29, `IoTracedCommands.*` and `ScanTrace.*`.
-- Mutants: 22 changes, each fails a test; among them the link, the generation or the epoch not given to the scan, check 6 always true, a panel that is not GOOD or is neither 0 nor 1 taken as remote, a READ_NOW answered before the read or OK after a failed one, no drain at the stop, no wake after a READ_NOW, a wake for each outcome, the double stack, the creator's scheduling policy inherited, and a detaching reload without `begin_retire`.
+- Mutants: 25 changes, each fails a test; among them the link, the generation or the epoch not given to the scan, check 6 always true, a panel that is not GOOD or is neither 0 nor 1 taken as remote, a READ_NOW answered before the read or OK after a failed one, no drain at the stop, no wake after a READ_NOW, a wake for each outcome, the double stack, the creator's scheduling policy inherited, a detaching reload without `begin_retire`, and a READ_NOW of a DEMOTED device refused at check 8, by the scan for its state, or by the scan for its epoch.
 
 ## D-337: Phase 2 acceptance, invalid configuration rejected with file and line, on the 300-device tree (#108, slice 108-d)
 
@@ -9948,6 +9952,34 @@ Consequences:
   - `>=` for `>`: six threshold tests fail.
 - #108's harness asserts CW-606 on its paced gateway (gw10) and on no other (the committee's condition; #108's session).
 
+## D-342: CI runs the root tests under tsan too (#520)
+
+Date: 2026-12-23
+Phase / issue: 2, #520; follows D-220 and D-333
+Status: accepted (the lead's ruling on #520, 2026-12-23: run them, in the tsan `unit` share)
+
+Context: with D-333 the tests labelled `root` run in CI in the dev build and under asan-ubsan, not under tsan. The processes they start as root or as other users (scada-tagd, scada-sim, the drivers, scada-conf's child) are tsan builds in the `tsan` build, so no job could find a data race on those paths.
+
+Options:
+- Leave them out under tsan, as before: no cost, no race found on those paths.
+- Run them in the tsan `unit` share, as asan-ubsan does: about 2 min there.
+- Run them in the tsan `drivers` share, the shortest: the same cost, in a share whose dev counterpart does not run them.
+
+Decision:
+- A test preset `root-tsan`, the same as `root-asan-ubsan` on the `tsan` build.
+- In the `tsan` `unit` sanitizer share only, a step `sudo "$(command -v ctest)" --preset root-tsan`, and after it, run even on failure, a step that gives `build/tsan` back to the runner's user. The same share as the asan-ubsan step, for D-333's reason: it is the share whose dev counterpart runs `--preset root`.
+- Every root test carries `TSAN_OPTIONS=halt_on_error=1` in its own ENVIRONMENT (`cmake/ScadaSanitizers.cmake`), so sudo dropping the job's variables changes nothing.
+- No test is left out, and no limit changes.
+
+Reason:
+- tsan is the one build that sees a race. The cost is about 2 min in one share.
+
+Consequences:
+- **Measured locally** (container, 4 cores, x86-64, as root, main 610073b): 12 of 12 passed in 4 of 4 runs, with no tsan report and no skipped case; 107, 114 and 117 s for the whole preset, one test at a time.
+  - `scada-tag-huge-pages-root-test` took 74–84 s of that; `scada-drv-modbus-serial-root-test` about 12 s, `scada-driver-refused-root-test` about 9.5 s, `scada-conf-tagd-users-root-test` about 6 s; the other 8 under 3.5 s each.
+- **On the runner** (PR 535, run 51380898058, x86-64): 12 of 12 passed with no tsan report; the step took 120 s, `scada-tag-huge-pages-root-test` 85.9 s of it, the others as locally. The `tsan` `unit` share took 23.1 min of its 40.
+- **The `tsan` `unit` share** took 19–25 min on the 5 green main runs before this change, of its 40 (D-220). If it passes 32 min with this step, the step moves to the `drivers` share (17–20 min there) rather than any limit being raised.
+
 ## D-343: The children of the sanitizer builds: an audit of the exit-status coincidence, a guard that they have no sanitizer runtime, and the real validation child tested without 13.1's limits (#523)
 
 Date: 2026-12-23
@@ -10013,3 +10045,60 @@ Consequences:
 - A test that renames or reformats its figure line makes the step print `not recorded`, which the reader sees; the step does not fail.
 
 Tests: the step's script, run locally against the dev build's `LastTest.log` after `scada-driver-scan-integration-test`, printed the four figure lines and exit 0; against a preset with no log it printed `not recorded` for each figure and exit 0. The pipeline run of this change shows the lines for x86-64 and ARM64, dev and release.
+
+## D-344: `scada-io` writes the system tags of its channels and devices, and a failed HAL call makes its devices DEMOTED (#518)
+
+Date: 2026-12-23
+Phase / issue: 2, #518; found by the #517 session; follows D-146, D-180, D-181, D-252, D-265 and D-334. Must be done before 107-e2.
+Status: accepted. The owner's ruling on #518 (https://github.com/Malekkz/MBox/issues/518#issuecomment-7991177591) for the state on a HAL failure, as driver interface 0.36; the committee's ruling at the owner's delegation (https://github.com/Malekkz/MBox/issues/518#issuecomment-7999019499) for the fail-safe writes of a DEMOTED device and the local meaning of each signal; the lead's approval of the plan, 2026-12-23, for the rest. Review by a person: check 8 reads the state.
+
+Context: DI 11.1 and CS 12.5 give every channel and device, local ones included, system tags owned by the channel's writer, `io.scan` for `scada-io`. `scada-io` resolved them and never wrote them: `sys.dev.d1.state`, `sys.drv.c1.state` and the counters stayed BAD with NOT_INIT while `d1.button` read GOOD. The scan also kept its devices RUNNING through a failed `read_inputs`, with a constant epoch (`SCAN_DEVICE_EPOCH`), so an order to a device whose calls failed was still written.
+
+Decision:
+- **Who writes.** The scan thread, the only writer of owner `io.scan` (TD: one thread per owner). `scada_tag_write` is real-time safe, so the writes are inside the cycle and add no system call to DI 13.3. The engine keeps the counts in fixed arrays sized at the build (`LocalChannel`, `LocalDevice`); `SystemTags::publish_local` writes them. Nothing allocates in the cycle.
+- **When.**
+  - Before the first cycle, every signal with its value (9.1), and one notify.
+  - A device's `state` at its change, from `ScanEngine::set_device_state`.
+  - The channel's `state`, `secured` and each device's `pacing_limited` at every cycle, when they changed.
+  - Counters, times and averages at most once a second (`SystemTags::PERIOD_NS`), for all channels in the same cycle (the lead's choice).
+  - After the last cycle, outside it: the counters' last values, then the states of a stopped channel (channel 0, devices CONNECTING, disabled ones DISABLED), then one notify per channel.
+  - The publish runs in `ScanThread::after_cycle`, before the cycle's one wake of #509 (D-331), so that wake covers it.
+- **What each signal means for a local channel** (DI 11.1, 0.36):
+  - `sys.drv.<c>.state`: 2 once the open is taken over, else 0. `connects`: the opens taken over. `refused_connects` 0, `secured` false.
+  - `requests_per_s`: from the `read_inputs` calls. Every `period.<group>`: the scan's achieved period over its last 10 completed `read_inputs` calls, OK or failed. A local channel gets the default poll groups from the compile and every group is read at every scan, so each group's period is the scan's, and it shows the scan keeping time while `state` shows a failure.
+  - A device's `requests` and `errors`: the `read_inputs` calls and the failed ones, for a device with an input point. `last_ok_time`: the receive time of the last OK call. `response_ms`: the average duration of the last 100 OK calls. `requests_per_scan`: 1 for a device with an input point, else 0. `last_status`: the failed call's `HalStatus`. `sentinels` and `invalid`: the NO_VALUE and DEVICE_INVALID samples. `points_absent`: the device's served points while its channel's open is ABSENT.
+  - `timeouts`, `exceptions`, `refusals` and `restarts` stay 0, and `pacing_limited` false: a local device has none. No local device has `identify`.
+  - Writes and fail-safe writes are not counted yet: 107-c2b counts them (the lead, Q2).
+  - A disabled channel or device is `publish_idle`'s, once (D-334); `publish_local` leaves it alone.
+- **The state on a HAL failure** (DI 3.5's local row, 0.36). A failed `read_inputs` of an open channel makes every device the channel serves DEMOTED at once. They are RUNNING again after `RECOVERY_CYCLES` = 10 OK `read_inputs` calls in a row:
+  - 100 ms at the default 10 ms scan, 1 s at the 100 ms cap. Long enough that a line that fails every few cycles stays DEMOTED, so order acceptance does not toggle at the scan's rate; short enough that an operator sees the return within about a second.
+  - It is a count of cycles, as the ruling asks, not a duration: a live re-time (D-323) changes how long the return takes, within 10 times, as for the slow-call window of 13.1.
+  - A failed call during the count starts it again, with no new state and no new record. At most one change per cycle.
+  - No INITIALISING: a local device has no `demote_after`, identity check or grace.
+  - From 107-c2b, a failed `write_outputs` does the same; it is not wired here.
+- **Epoch and order** (the ruling's conditions 2 and 3). Each device has its own epoch, which moves at every published change; `SCAN_DEVICE_EPOCH` is gone. The execution check (`check_order`) reads the device's state and epoch, so an order checked while the device ran is refused DEVICE_UNAVAILABLE after a DEMOTED → RUNNING cycle. `set_device_state` stores the atomic (release) before the tag when the state gets worse, and the tag before the atomic when it becomes RUNNING; it does both on change only, through the channel's one `TagWriter`.
+- **Orders and fail-safe writes** (condition 4, and the committee's addition (1)). An order already written in the cycle whose read then fails keeps its own write result (`write_outputs` comes before `read_inputs`, 13.5). The fail-safe table's use of the channel (`hal_ok`, D-253) does not change, and the asymmetry is stated in DI 13.5:
+  - a due fail-safe write stays PENDING while the calls fail: nothing is sent and no refusal is counted;
+  - the first OK `read_inputs` is the device's return (D-253). The cycle's fail-safe step came before that read (13.5's order), so the write goes out on its normal path in the next cycle, the first that begins with the channel usable: one scan period after the first OK call, and 9 cycles before RUNNING;
+  - only an OK result makes it APPLIED; REFUSED and UNKNOWN stay PENDING with 8.13's back-off and count toward `failsafe_max_refusals`, each journalled;
+  - requests and orders stay refused DEVICE_UNAVAILABLE until RUNNING;
+  - a `READ_NOW` to a DEMOTED device (DI 8.14, 13.2) is answered after the channel's next scan read: OK if it succeeds, TIMEOUT `NO_RESPONSE` if it fails (the read's outcome is COMM_FAIL; the answer is 8.14's, corrected at the SCADA review of 107-c2a, PR 543). It sends no probe of its own, since the scan reads every cycle, so 8.14's one probe per device in 10 s does not apply (the SCADA review of PR 540; 107-c2a's ruling on its Q3(b) builds it: the scan of this PR still refuses a `READ_NOW` NOT_SUPPORTED, as on main).
+- **Records** (condition 1; per device, the lead; the rate, the committee's review of PR 540). Nothing logs on the scan thread. Per device, the scan thread keeps "demoted now" and the count of demotions in atomics, set by `set_device_state`. The main thread looks at each heartbeat (`ScanRunner::poll`, `DemotionLog`): a device's new demotions give `io-device-demoted` (WARNING) and its new returns `io-device-recovered` (NOTICE), each with CHANNEL, DEVICE and EPISODES, the events it stands for. They are limited as the driver's device records are (D-148's `LogLimit`): per device and kind, the first record at once, then events held and one summary per 10 s, so a device that flaps for ever writes at most two records of each kind per 10 s, 1 + 6 per kind in 60 s, and the EPISODES of each kind add up to its events. A record the log queue refuses is held again for the next summary. D-314's budget counts a protocol channel's records and does not cover these; the per-device limit bounds them instead. The devices of a channel share its `read_inputs`, so they change together and a failing channel gives one record of each kind per device.
+
+Consequences:
+- Tests: `ScanHealthTest.*`, `ScanHealthOpen.*`, `PublishLocalTest.*` and `DemotionLog.*` (a device flapping for 60 s: at most 1 + 6 records of each kind, EPISODES adding up to the demotions and returns) (unit, on the test HAL); `ScanDemotedTest.TheSafeWriteGoesInTheCycleAfterTheFirstOkRead`, `.ItsRefusalsCountAndAnOkWriteAppliesIt` and `.TheSafeWriteOfADemotedDeviceIsJournalled` for the fail-safe asymmetry (the lead confirmed the cycle after the first OK call, 2026-12-23); `ScanOrdersTest.AnOrderToADemotedDeviceIsRefusedWithNothingSent`, `.AnOrderCheckedBeforeADemotionIsRefusedAfterTheReturn`, `.AnOrderCheckedAfterTheReturnIsWritten` and `.AnOrderWrittenBeforeAFailedReadKeepsItsResult`, across a real `OrderLink`; on the real `scada-io` with the simulator, `IoProcess.TheSystemTagsReadGoodWhileRunning`, `.TheCountersMoveWhileRunning`, `.TheStopLeavesTheChannelNotConnectedAndTheLastCounts`, `.EachGroupsPeriodIsTheScanPeriodAcrossARetime` (50 ms, then 20 ms by a live re-time, each within 0.9 to 1.5 times) and `.AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain`.
+- A new counted scan test, `ScanAllocation.TenThousandCyclesWithTheSystemTagsAllocateNothing`, runs `publish_local` after every scan, with the counters due ten times and a failed read every 13th (about 770 demotions and returns), and counts 0 allocations. Conformance tests 3 and 29 on the real `scada-io` (`IoCountedProcess`, `IoTracedProcess`) pass with the tags written. `FullOrderQueue.TenThousandCyclesAllocateNothing` fails every 23rd read instead of every 7th, so that the devices go DEMOTED and come back about 430 times inside the count; its orders are written only while the device runs, so it asks for more than a quarter of the cycles where it asked for all of them.
+- The tests that build orders take the epoch from the order link, as check 8 does, instead of the constant.
+- Mutants: 17 changes, each failing a test: the epoch not moved; the atomic always before the tag; the return one cycle early; the count kept across a failure; the execution check reading RUNNING; the fail-safe write waiting for RUNNING (the committee's mutant, failing four tests); a device without inputs counted; `points_absent` not counted; the stop's flush ignored; a disabled device's counters written; the period from OK reads only; a demotion not counted; no DEMOTED on a failure; no publish after a cycle; no publish at the stop; no records; the device state not written at its change.
+- The stop ends with the wake-only notify (D-331), not `scada_tag_notify`: with the tag library's clock check due, a full notify on the scan thread after its last cycle allocated, which the counted process test (conformance 3) saw.
+- Jitter (the ruling's condition 6), the counted process on x86-64 in a 4-core container, normal scheduler, 1 ms scan, 10,000 cycles, three runs: a cycle's work (from a sleep's return to the next sleep) had p50 36 to 41 µs; the cycles that wrote counters, p50 49 to 61 µs. The counter writes cost about 15 to 20 µs, 0.2 % of the 10 ms default period, far from the 10 % that would call for the round-robin fallback, which is not built. The maxima of 0.8 to 2.4 ms were the container's preemption: in two runs the slowest counter cycle was the slowest cycle of all, and in the third it was 87 µs. After the review of PR 540, three more runs with p99 (the C++ reviewer): the counter-writing cycles' p50/p99/max were 46/99/99, 38/56/56 and 52/90/90 µs (16 to 22 cycles each; with so few, p99 is the maximum), against every cycle's 36/86/369, 29/61/273 and 30/83/604 µs. The configuration measured, the largest one here, is the counted test's: one channel, one device, two inputs. The counter writes grow with the devices, about 15 slots each, most unchanged and not written; a tree of many local devices is not measured. The pipeline's "Scan figures" step (D-347) on 8a30c5f8, counted process, 1 ms scan, work p50/p99/max in µs:
+
+| | every cycle | the cycles that wrote counters |
+| --- | --- | --- |
+| x86-64 dev | 10/24/45 | 17/26/26 (14 cycles) |
+| x86-64 release | 1/8/45 | 3/11/11 (13 cycles) |
+| ARM64 dev | 6/33/1074 | 16/1074/1074 (16 cycles) |
+| ARM64 release | 1/5/23 | 5/13/13 (14 cycles) |
+
+The ARM64 dev maximum, 1074 µs, is about 10.7 % of the 10 ms default period. It is one cycle that was both the slowest counter cycle and the slowest of the whole run, on a shared CI virtual machine: a preemption, not the writes' cost, which the counter cycles' p50 of 16 µs and ARM64 release's 13 µs at most show. The lead ruled (2026-12-23) that the counter writes stay in one cycle a second: the trigger of the ruling's condition 6, about 10 % of the period, is judged on the measured target hardware, and that measurement is 107-e2's.  (D-347) now also prints the counted test's `scan cycle work` line, so each pipeline run records both architectures.
+- `scada-io` has no order link until 107-c2a; the process test of a request refused at check 8 comes with it.

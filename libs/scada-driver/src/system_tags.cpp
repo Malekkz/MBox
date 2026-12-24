@@ -131,8 +131,9 @@ bool holds(const SystemSlot& slot, std::uint64_t bits) noexcept {
 
 }  // namespace
 
-bool write_slot(TagWriteFn write, scada_ctx* ctx, SystemSlot& slot,
-                std::uint64_t bits, bool all, std::uint64_t& refused) noexcept {
+SCADA_RT bool write_slot(TagWriteFn write, scada_ctx* ctx, SystemSlot& slot,
+                         std::uint64_t bits, bool all,
+                         std::uint64_t& refused) noexcept {
     if (slot.handle == SCADA_INVALID_HANDLE ||
         (!all && slot.written && slot.last == bits)) {
         return false;
@@ -258,13 +259,14 @@ SystemTags::SystemTags(scada_ctx* ctx, SystemTagHandles handles) noexcept
       write_text_(handles.write_text),
       handles_(std::move(handles)) {}
 
-std::size_t SystemTags::device_slot(std::size_t device,
-                                    DeviceSignal signal) const noexcept {
+SCADA_RT std::size_t SystemTags::device_slot(
+    std::size_t device, DeviceSignal signal) const noexcept {
     return CHANNEL_SIGNALS + handles_.groups + (device * DEVICE_SIGNALS) +
            static_cast<std::size_t>(signal);
 }
 
-bool SystemTags::put(std::size_t slot, std::uint64_t bits, bool all) noexcept {
+SCADA_RT bool SystemTags::put(std::size_t slot, std::uint64_t bits,
+                              bool all) noexcept {
     if (slot >= handles_.slots.size()) {
         return false;
     }
@@ -474,6 +476,111 @@ bool SystemTags::publish_idle_device(const CompiledChannel& channel,
                 ? requests_per_scan(channel.devices[device].plan)
                 : 0;
         wrote = put(device_slot(device, which), bits, true) || wrote;
+    }
+    return wrote;
+}
+
+SCADA_RT bool SystemTags::device_state(std::size_t device,
+                                       DeviceStatus state) noexcept {
+    if (device >= handles_.devices) {
+        return false;
+    }
+    return put(device_slot(device, DeviceSignal::STATE),
+               bits_of(static_cast<std::int64_t>(state)), false);
+}
+
+SCADA_RT bool SystemTags::put_local_counters(LocalChannel& local,
+                                             const CompiledChannel& channel,
+                                             std::int64_t now_ns,
+                                             bool all) noexcept {
+    // A local channel is never refused a connection, and no device of it
+    // answers with an exception, a refusal, a timeout or a restart (D-344):
+    // those counts stay 0, written so that they read GOOD.
+    bool wrote = put(index_of(ChannelSignal::CONNECTS), local.connects, all);
+    wrote = put(index_of(ChannelSignal::REFUSED_CONNECTS), 0, all) || wrote;
+    wrote = put(index_of(ChannelSignal::REQUESTS_PER_S),
+                bits_of(local.requests.per_second(now_ns)), all) ||
+            wrote;
+    // Every group is read at every scan: each has the scan's period.
+    const double period_ms =
+        static_cast<double>(local.periods.achieved_ns()) / NS_PER_MS;
+    for (std::size_t group = 0;
+         group < handles_.groups && group < channel.poll_groups.size();
+         ++group) {
+        wrote =
+            put(CHANNEL_SIGNALS + group, bits_of(rounded_ms(period_ms)), all) ||
+            wrote;
+    }
+    const std::size_t devices = std::min(
+        {handles_.devices, channel.devices.size(), local.devices.size()});
+    for (std::size_t device = 0; device < devices; ++device) {
+        if (!channel.devices[device].enabled) {
+            continue;  // publish_idle_device's (#517)
+        }
+        const LocalDevice& each = local.devices[device];
+        const DeviceCounts& diag = each.counts;
+        const auto slot = [&](DeviceSignal signal) {
+            return device_slot(device, signal);
+        };
+        wrote = put(slot(DeviceSignal::LAST_OK_TIME),
+                    bits_of(diag.last_ok_time_ns), all) ||
+                wrote;
+        wrote = put(slot(DeviceSignal::REQUESTS), diag.requests, all) || wrote;
+        wrote = put(slot(DeviceSignal::ERRORS), diag.errors, all) || wrote;
+        wrote = put(slot(DeviceSignal::TIMEOUTS), 0, all) || wrote;
+        wrote = put(slot(DeviceSignal::RESPONSE_MS),
+                    bits_of(rounded_ms(each.response.average_ms())), all) ||
+                wrote;
+        wrote = put(slot(DeviceSignal::REQUESTS_PER_SCAN),
+                    each.requests_per_scan, all) ||
+                wrote;
+        wrote = put(slot(DeviceSignal::LAST_STATUS), bits_of(diag.last_status),
+                    all) ||
+                wrote;
+        wrote = put(slot(DeviceSignal::EXCEPTIONS), 0, all) || wrote;
+        wrote = put(slot(DeviceSignal::REFUSALS), 0, all) || wrote;
+        wrote =
+            put(slot(DeviceSignal::SENTINELS), diag.sentinels, all) || wrote;
+        wrote = put(slot(DeviceSignal::INVALID), diag.invalid, all) || wrote;
+        wrote =
+            put(slot(DeviceSignal::POINTS_ABSENT), each.points_absent, all) ||
+            wrote;
+        wrote = put(slot(DeviceSignal::RESTARTS), 0, all) || wrote;
+    }
+    return wrote;
+}
+
+SCADA_RT bool SystemTags::publish_local(LocalChannel& local,
+                                        const CompiledChannel& channel,
+                                        std::int64_t now_ns, bool all,
+                                        bool counters_now) noexcept {
+    if (!channel.enabled) {
+        return false;  // publish_idle's, once (#517)
+    }
+    bool wrote = put(index_of(ChannelSignal::STATE),
+                     bits_of(static_cast<std::int64_t>(local.link)), all);
+    // No phase 2 channel is authenticated and encrypted (reference 13.3).
+    wrote = put(index_of(ChannelSignal::SECURED), bits_of(false), all) || wrote;
+    const std::size_t devices = std::min(
+        {handles_.devices, channel.devices.size(), local.devices.size()});
+    for (std::size_t device = 0; device < devices; ++device) {
+        if (!channel.devices[device].enabled) {
+            continue;
+        }
+        const LocalDevice& each = local.devices[device];
+        if (all && each.published) {
+            wrote = put(device_slot(device, DeviceSignal::STATE),
+                        bits_of(static_cast<std::int64_t>(each.state)), true) ||
+                    wrote;
+        }
+        // The scan has no pacing (6.4).
+        wrote = put(device_slot(device, DeviceSignal::PACING_LIMITED),
+                    bits_of(false), all) ||
+                wrote;
+    }
+    if (all || counters_now || now_ns >= due_ns_) {
+        wrote = put_local_counters(local, channel, now_ns, all) || wrote;
+        due_ns_ = now_ns > MAX_NS - PERIOD_NS ? MAX_NS : now_ns + PERIOD_NS;
     }
     return wrote;
 }

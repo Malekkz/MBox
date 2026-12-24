@@ -32,6 +32,15 @@
 // sleeps, the time from each deadline to the return of its
 // `clock_nanosleep`: `late_us=P50/P99/MAX` in microseconds, measured only,
 // for D-331's comparison.
+//
+// The system tags of the channels and devices (#518, D-344): their
+// counters are written once a second, all channels in the same cycle.
+// `scada_tag_write` is wrapped too, and each armed cycle's work (from the
+// return of one sleep to the next sleep) and its writes are kept. A cycle
+// with more writes than the median cycle is one that wrote counters. The
+// line ends with `cycle_us=P50/P99/MAX` of every cycle's work,
+// `counter_cycles=K`, and `counter_us=P50/P99/MAX` of those K cycles' work, in
+// microseconds, measured only, for the jitter of D-344.
 
 #include "scada/io/process.h"
 #include "scada/tag/scada_tag.h"
@@ -75,6 +84,10 @@ int __real_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
                            timespec* remain);
 int __real_scada_tag_notify_wake(scada_ctx* ctx);
 int __wrap_scada_tag_notify_wake(scada_ctx* ctx);
+int __real_scada_tag_write(scada_ctx* ctx, std::uint32_t handle,
+                           const scada_value* value);
+int __wrap_scada_tag_write(scada_ctx* ctx, std::uint32_t handle,
+                           const scada_value* value);
 void* __wrap_malloc(std::size_t size);
 void* __wrap_calloc(std::size_t count, std::size_t size);
 void* __wrap_realloc(void* memory, std::size_t size);
@@ -120,6 +133,13 @@ std::atomic<std::uint64_t> retimed{0};
 std::atomic<std::uint64_t> wakes{0};
 std::array<std::int64_t, CYCLES> lateness_ns{};
 std::atomic<std::uint64_t> late_count{0};
+// Each armed cycle's work in ns and its tag writes, by cycle; the writes
+// of the cycle under way, and the time its sleep returned. The scan thread
+// only, read by main after the run.
+std::array<std::int64_t, CYCLES> work_ns{};
+std::array<std::uint32_t, CYCLES> cycle_writes{};
+std::atomic<std::uint32_t> writes_now{0};
+std::atomic<std::int64_t> woke_ns{0};
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
 // Whether the calling thread is the scan thread, read once per thread when
@@ -234,6 +254,53 @@ std::string lateness_text() {
            std::to_string(sorted.back() / NS_PER_US);
 }
 
+// P50/P99/MAX of `values` in microseconds; "unmeasured" when empty.
+std::string spread_us(std::vector<std::int64_t> values) {
+    if (values.empty()) {
+        return "unmeasured";
+    }
+    std::ranges::sort(values);
+    constexpr std::int64_t NS_PER_US = 1'000;
+    constexpr std::size_t HUNDRED = 100;
+    constexpr std::size_t MEDIAN = 50;
+    constexpr std::size_t P99 = 99;
+    const auto percentile = [&](std::size_t percent) {
+        return values[std::min(values.size() - 1,
+                               (values.size() * percent) / HUNDRED)] /
+               NS_PER_US;
+    };
+    return std::to_string(percentile(MEDIAN)) + "/" +
+           std::to_string(percentile(P99)) + "/" +
+           std::to_string(values.back() / NS_PER_US);
+}
+
+// "cycle_us=... counter_cycles=K counter_us=...": the work of every
+// recorded cycle, and of those that wrote more tags than the median cycle.
+// Main thread, after the run.
+std::string work_text() {
+    const std::size_t count = std::min<std::size_t>(
+        late_count.load(std::memory_order_relaxed), work_ns.size());
+    std::vector<std::int64_t> all;
+    std::vector<std::uint32_t> writes;
+    // The first cycle has no work before it.
+    for (std::size_t cycle = 1; cycle < count; ++cycle) {
+        all.push_back(work_ns.at(cycle));
+        writes.push_back(cycle_writes.at(cycle));
+    }
+    std::vector<std::uint32_t> sorted = writes;
+    std::ranges::sort(sorted);
+    const std::uint32_t median = sorted.empty() ? 0 : sorted[sorted.size() / 2];
+    std::vector<std::int64_t> counters;
+    for (std::size_t index = 0; index < writes.size(); ++index) {
+        if (writes[index] > median) {
+            counters.push_back(all[index]);
+        }
+    }
+    return "cycle_us=" + spread_us(all) +
+           " counter_cycles=" + std::to_string(counters.size()) +
+           " counter_us=" + spread_us(counters);
+}
+
 }  // namespace
 
 // NOLINTBEGIN(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp): the linker's names
@@ -295,17 +362,38 @@ int __wrap_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
             retimed.fetch_add(1, std::memory_order_relaxed);
         }
         last_deadline.store(deadline, std::memory_order_relaxed);
+        // The work of the cycle that ends here, and its writes (#518).
+        timespec start{};
+        const std::int64_t woke_before =
+            woke_ns.load(std::memory_order_relaxed);
+        if (before < CYCLES && woke_before > 0 &&
+            ::clock_gettime(CLOCK_MONOTONIC, &start) == 0) {
+            work_ns.at(before) =
+                (static_cast<std::int64_t>(start.tv_sec) * NS_PER_S) +
+                start.tv_nsec - woke_before;
+            cycle_writes.at(before) =
+                writes_now.exchange(0, std::memory_order_relaxed);
+        }
         const int slept = __real_clock_nanosleep(clock, flags, request, remain);
         timespec woke{};
         if (before < CYCLES && ::clock_gettime(CLOCK_MONOTONIC, &woke) == 0) {
-            lateness_ns.at(before) =
+            const std::int64_t woke_at =
                 (static_cast<std::int64_t>(woke.tv_sec) * NS_PER_S) +
-                woke.tv_nsec - deadline;
+                woke.tv_nsec;
+            lateness_ns.at(before) = woke_at - deadline;
+            woke_ns.store(woke_at, std::memory_order_relaxed);
             late_count.fetch_add(1, std::memory_order_relaxed);
         }
         return slept;
     }
     return __real_clock_nanosleep(clock, flags, request, remain);
+}
+int __wrap_scada_tag_write(scada_ctx* ctx, std::uint32_t handle,
+                           const scada_value* value) {
+    if (armed.load(std::memory_order_relaxed) && on_scan_thread()) {
+        writes_now.fetch_add(1, std::memory_order_relaxed);
+    }
+    return __real_scada_tag_write(ctx, handle, value);
 }
 int __wrap_scada_tag_notify_wake(scada_ctx* ctx) {
     if (armed.load(std::memory_order_relaxed) && on_scan_thread()) {
@@ -411,6 +499,8 @@ int main(int argc, char** argv) {
     // The lateness array's pages faulted in here, so that the scan thread's
     // first writes to it are no faults of its own.
     lateness_ns.fill(-1);
+    work_ns.fill(-1);
+    cycle_writes.fill(0);
     scada::io::TestHooks hooks;
     hooks.before_run = &before_run;
     hooks.scan_period_ns = PERIOD_NS;
@@ -434,7 +524,7 @@ int main(int argc, char** argv) {
         std::cerr << scan_faults;
     }
     std::cerr << " retimed=" << retimed.load() << " wakes=" << wakes.load()
-              << " late_us=" << lateness_text() << "\n"
+              << " late_us=" << lateness_text() << " " << work_text() << "\n"
               << std::flush;
     return status;
 }

@@ -121,10 +121,23 @@ public:
     SCADA_RT void sample_begins(std::uint32_t device, std::uint32_t point,
                                 std::size_t text_bytes) noexcept override;
 
-    // `sys.dev.<device>.state` is written by `publish_system` after the
-    // step that changed it (D-146).
-    SCADA_RT void device_state(std::uint32_t /*device*/,
-                               DeviceStatus /*state*/) noexcept override {}
+    // `sys.dev.<device>.state`: for a protocol channel written by
+    // `publish_system` after the step that changed it (D-146); for a local
+    // channel, once `write_states_at_once` was called, written here at once,
+    // so that the scan orders it against the order link (D-344).
+    SCADA_RT void device_state(std::uint32_t device,
+                               DeviceStatus state) noexcept override;
+
+    // Before the scan engine is built on this writer: `device_state` writes
+    // the tag at once (#518, D-344). The scan thread.
+    void write_states_at_once() noexcept { states_at_once_ = true; }
+
+    // The system tags of a local channel (SystemTags::publish_local). The
+    // scan thread, inside its cycle.
+    SCADA_RT void publish_local(LocalChannel& local,
+                                const CompiledChannel& channel,
+                                std::int64_t now_ns, bool all,
+                                bool counters_now) noexcept;
 
     // `sys.drv.<channel>.state` at once; CONNECTING also wakes the readers
     // at once, since the connect that follows blocks the worker up to its
@@ -172,6 +185,15 @@ public:
     // engine, whose texts they view, is still alive. Not real-time.
     void write_pending() noexcept;
 
+    // Whether anything was written since the last notify or call of this,
+    // and forgets it: for a writer whose wake is not `notify` (the scan
+    // thread's wake-only form, D-331).
+    [[nodiscard]] bool take_written() noexcept {
+        const bool wrote = written_;
+        written_ = false;
+        return wrote;
+    }
+
     // A STRING write waits for write_pending (for a test hook, D-238).
     [[nodiscard]] bool has_pending() const noexcept { return !texts_.empty(); }
 
@@ -213,6 +235,7 @@ private:
     PendingTexts texts_;  // the pending STRING writes (D-237, D-238)
     SystemTags system_;
     bool written_ = false;
+    bool states_at_once_ = false;
     std::uint64_t refused_ = 0;
 };
 

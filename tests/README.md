@@ -155,8 +155,9 @@ builds without a sanitizer (decision D-333). A sanitizer build registers
 the same processes at a quarter of the load, every thread under
 SCHED_OTHER, so it needs no root. It checks clean exits, no sanitizer
 report, no false trip and whole reads, and no rate or timing; it is not
-conformance test 26. `sudo ctest --preset root-asan-ubsan` runs the tests
-labelled `root` in the `asan-ubsan` build. `scada-tag-huge-pages-root-test` (in
+conformance test 26. `sudo ctest --preset root-asan-ubsan` and
+`sudo ctest --preset root-tsan` run the tests labelled `root` in the
+`asan-ubsan` and `tsan` builds (decisions D-333, D-342). `scada-tag-huge-pages-root-test` (in
 `tests/perf/`) reads one owner of 50,000 tags while it is written, with the
 database on a tmpfs mounted `huge=never` and on one mounted `huge=always`,
 and checks that the second really maps the region with huge pages; it

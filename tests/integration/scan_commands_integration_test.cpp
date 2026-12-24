@@ -164,6 +164,14 @@ protected:
     }
     void release_scan() { hold_.store(false, std::memory_order_release); }
 
+    // From the read the scan is held in on, `count` reads fail. Only while
+    // it is held: the scan thread counts them.
+    void fail_reads(std::uint32_t count) { lines_.failing_reads = count; }
+    // The device's state, as check 8 reads it.
+    [[nodiscard]] scada::driver::DeviceStatus device_state() const {
+        return link_->device(0).state();
+    }
+
     // Every request posted was taken: `count` orders are with the scan.
     [[nodiscard]] bool dispatched(std::size_t count) {
         return until([&] { return command_->held_by_workers() >= count; });
@@ -426,6 +434,37 @@ TEST_F(ScanCommands, AReadNowIsAnsweredForAnInputOnly) {
     read.target_handle = requester().handle("d1.button");
     post(read);
     EXPECT_TRUE(answers_ok());
+    EXPECT_EQ(writes(), 0U);
+}
+
+// Check 8 with a DEMOTED device (3.5, 13.2; 0.36, D-344): a write is refused
+// there; a READ_NOW passes and is answered by the scan's next read, TIMEOUT
+// while the reads fail and OK once they answer.
+TEST_F(ScanCommands, ADemotedDeviceRefusesWritesAndAnswersReadNows) {
+    using scada::driver::DeviceStatus;
+    constexpr std::uint32_t ALL = 1'000'000;
+    ASSERT_TRUE(runs());
+    ASSERT_TRUE(holds_scan());
+    fail_reads(ALL);
+    release_scan();
+    ASSERT_TRUE(
+        until([this] { return device_state() == DeviceStatus::DEMOTED; }));
+    post(request(SCADA_OP_DIRECT, true));
+    EXPECT_TRUE(answers(SCADA_RESULT_REJECTED, Reason::DEVICE_UNAVAILABLE));
+    scada_write_request read = request(SCADA_OP_READ_NOW, false);
+    read.target_handle = requester().handle("d1.button");
+    post(read);
+    EXPECT_TRUE(answers(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    // Check 8 lets the next one through while the scan stands in a read, so
+    // the device is DEMOTED for certain; the reads answer from there on.
+    ASSERT_TRUE(holds_scan());
+    fail_reads(0);
+    post(read);
+    ASSERT_TRUE(dispatched(1));
+    EXPECT_EQ(device_state(), DeviceStatus::DEMOTED);
+    release_scan();
+    EXPECT_TRUE(answers_ok());
+    EXPECT_TRUE(nothing_more());
     EXPECT_EQ(writes(), 0U);
 }
 

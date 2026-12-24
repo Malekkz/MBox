@@ -20,6 +20,7 @@
 #include "channel_thread.h"
 #include "command_link.h"
 #include "fd_io.h"
+#include "log_limit.h"
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
 #include "scada/common/status.h"
@@ -39,6 +40,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 struct scada_ctx;
@@ -145,6 +148,17 @@ public:
     void begin(std::vector<ScanBegin> channels) noexcept;
     // The scan's counts of channel `index`, for its diagnostics. Any thread.
     [[nodiscard]] ScanCounts counts(std::size_t index) const noexcept;
+    // The name of channel `index`; empty out of range. Any thread, once
+    // assigned.
+    [[nodiscard]] std::string_view channel_name(
+        std::size_t index) const noexcept;
+    // The name of device `device` of channel `index`; empty out of range.
+    [[nodiscard]] std::string_view device_name(
+        std::size_t index, std::size_t device) const noexcept;
+    // The demotions of that device (D-344); none before the engine is built.
+    // Any thread.
+    [[nodiscard]] Demotions demotions(std::size_t index,
+                                      std::size_t device) const noexcept;
 
 private:
     void run() noexcept;
@@ -154,8 +168,15 @@ private:
     // log queue is given; the scan goes on.
     void log_unnamed(int error) noexcept;
     // After each cycle, on the scan thread, so after its last channel: the
-    // wake of the cycle's consumers (D-331), then the sinks' refused writes.
+    // system tags (#518), the wake of the cycle's consumers (D-331), then
+    // the sinks' refused writes.
     SCADA_RT static void after_cycle(void* self) noexcept;
+    // The system tags of every channel (TagWriter::publish_local), on the
+    // scan thread once the engine is built.
+    SCADA_RT void publish_system(bool all, bool counters_now) noexcept;
+    // After the last cycle: the counters' last values, the states after the
+    // stop, and one wake-only notify (D-331). Not real-time.
+    void publish_stopped() noexcept;
     void fail(Status status) noexcept;
     [[nodiscard]] bool stopping() const noexcept {
         return stop_.load(std::memory_order_acquire);
@@ -203,6 +224,42 @@ private:
     Status failure_;
 };
 
+// The records of the devices' demotions and returns (D-344), apart from
+// the thread and the log so that a test drives it with any clock: per
+// device and kind (`io-device-demoted`, `io-device-recovered`), the first
+// record at once, then at most one summary per 10 s (D-148's LogLimit),
+// each with EPISODES, the events it stands for, so that a device flapping
+// for ever writes at most two records of each kind per 10 s and the
+// EPISODES of one kind add up to its events. Main thread.
+class DemotionLog {
+public:
+    struct Record {
+        bool demoted = false;  // `io-device-demoted`, else recovered
+        std::size_t key = 0;   // the device's
+        std::uint64_t episodes = 0;
+    };
+
+    // For `devices` devices, keys 0 to devices - 1. May throw bad_alloc.
+    explicit DemotionLog(std::size_t devices);
+
+    // Device `key` reads `now` at `now_ns` (monotonic): a record of each
+    // kind with new events goes to `out` if the limit admits it, else its
+    // events are held for the summary. Then every summary due goes to
+    // `out`. `out` is appended to.
+    void look(std::size_t key, Demotions now, std::int64_t now_ns,
+              std::vector<Record>& out);
+    // Only the summaries due by `now_ns`.
+    void due(std::int64_t now_ns, std::vector<Record>& out);
+    // A record that could not be logged: its events are held again.
+    void give_back(const Record& record) noexcept;
+
+private:
+    static constexpr std::size_t DEMOTED = 0;
+    static constexpr std::size_t RECOVERED = 1;
+    std::vector<Demotions> seen_;
+    LogLimit limit_;
+};
+
 // The runner of local I/O. Held by its `Driver::Impl`, declared before the
 // threads it makes so that it outlives every one of them; the opener it
 // holds is the main thread's.
@@ -235,8 +292,8 @@ public:
                                 std::shared_ptr<LogQueue> main_log,
                                 std::shared_ptr<LogQueue> scan_log) noexcept;
     // Main thread, outside the cycle: the opener's opens and retries
-    // (13.5). Returns the earliest retry still to come, NEVER_NS without
-    // an opener.
+    // (13.5), then the devices' demotions logged (D-344). Returns the
+    // earliest retry still to come, NEVER_NS without an opener.
     std::int64_t poll(std::int64_t now) noexcept;
     // Main thread: no open from now on (the start of the stop).
     void stop_opening() noexcept;
@@ -255,10 +312,24 @@ public:
     void release() noexcept;
 
 private:
+    // Logs what `demotions_` gives for every device (D-344): the
+    // demotions and returns since the last look, and the summaries due.
+    void log_demotions(std::int64_t now) noexcept;
+    // One record of `record`; false if it could not be made or queued.
+    bool log_record(const DemotionLog::Record& record) noexcept;
+
     const Hal* hal_;
     std::int64_t period_ns_;
     TagWakeFn wake_;
     std::unique_ptr<ChannelOpener> opener_;
+    // Set at the assign.
+    ScanThread* scan_ = nullptr;
+    const Clock* clock_ = nullptr;
+    std::shared_ptr<LogQueue> log_;
+    std::optional<DemotionLog> demotions_;
+    // Each device's key in `demotions_`: channel, then device.
+    std::vector<std::pair<std::size_t, std::size_t>> keys_;
+    std::vector<DemotionLog::Record> records_;  // one look's, reused
 };
 
 }  // namespace scada::driver::detail
