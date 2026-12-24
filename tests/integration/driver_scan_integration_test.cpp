@@ -2419,24 +2419,58 @@ void IoCountedProcess::expect_nothing_counted() {
     print_kernel_settings(err);
 }
 
-// k1. The capture of a fault's source (#557) names a fault it is
-// shown: with SCADA_IO_COUNTED_TOUCH set, the scan thread writes, at its
-// 5,000th counted sleep, one page that nothing touched before. The count
-// must see the fault, and the capture must list that page as new.
+// The page `fault-test: touched=` names in `err`, as the capture writes
+// addresses; empty without it.
+std::string touched_page(const std::string& err) {
+    constexpr std::string_view TOUCHED = "fault-test: touched=";
+    const std::size_t found = err.find(TOUCHED);
+    if (found == std::string::npos) {
+        return {};
+    }
+    const std::size_t begin = found + TOUCHED.size();
+    return err.substr(begin, err.find('\n', begin) - begin);
+}
+
+// The capture's lines of `err`, for the record of a run.
+void print_capture(const std::string& err) {
+    std::istringstream lines(err);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (line.starts_with("minflt-source: ")) {
+            std::cout << line << "\n";
+        }
+    }
+}
+
+// SCADA_IO_COUNTED_TOUCH in the environment while it lives: the child
+// inherits it, so it is set before the driver starts and unset however the
+// test ends.
+class TouchSet {
+public:
+    TouchSet()
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): no driver runs yet
+        : set_(::setenv("SCADA_IO_COUNTED_TOUCH", "1", 1) == 0) {}
+    TouchSet(const TouchSet&) = delete;
+    TouchSet(TouchSet&&) = delete;
+    TouchSet& operator=(const TouchSet&) = delete;
+    TouchSet& operator=(TouchSet&&) = delete;
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): the driver has its copy
+    ~TouchSet() { ::unsetenv("SCADA_IO_COUNTED_TOUCH"); }
+
+    [[nodiscard]] bool set() const { return set_; }
+
+private:
+    bool set_;
+};
+
+// k1. The capture of a fault's source (#557) names a fault it is shown:
+// with SCADA_IO_COUNTED_TOUCH set, the scan thread of scada-io-counted (a
+// test program; nothing of the product's scan path) writes, at its 5,000th
+// counted sleep, one page that nothing touched before. The count must see
+// the fault, and the capture must list that page as new.
 TEST_F(IoCountedProcess, TheCaptureNamesAFaultOfTheScanThread) {
-    // The child inherits it; set before the driver starts, unset however
-    // the test ends.
-    // NOLINTNEXTLINE(concurrency-mt-unsafe): no driver runs yet
-    ASSERT_EQ(::setenv("SCADA_IO_COUNTED_TOUCH", "1", 1), 0);
-    struct Unset {
-        Unset() = default;
-        Unset(const Unset&) = delete;
-        Unset(Unset&&) = delete;
-        Unset& operator=(const Unset&) = delete;
-        Unset& operator=(Unset&&) = delete;
-        // NOLINTNEXTLINE(concurrency-mt-unsafe): the driver has its copy
-        ~Unset() { ::unsetenv("SCADA_IO_COUNTED_TOUCH"); }
-    } const unset;
+    const TouchSet touch;
+    ASSERT_TRUE(touch.set());
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io());
     ASSERT_TRUE(reads("d1.button", 1));
@@ -2450,22 +2484,10 @@ TEST_F(IoCountedProcess, TheCaptureNamesAFaultOfTheScanThread) {
     ASSERT_TRUE(stops());
     const std::string& err = driver().err();
     EXPECT_GE(counted(err, "minflt"), 1U) << err;
-    constexpr std::string_view TOUCHED = "fault-test: touched=";
-    const std::size_t found = err.find(TOUCHED);
-    ASSERT_NE(found, std::string::npos) << err;
-    const std::size_t begin = found + TOUCHED.size();
-    const std::string page = err.substr(begin, err.find('\n', begin) - begin);
-    EXPECT_NE(err.find("minflt-source: page new: " + page + " "),
-              std::string::npos)
-        << err;
-    // The capture as a fault shows it, for the record.
-    std::istringstream lines(err);
-    std::string line;
-    while (std::getline(lines, line)) {
-        if (line.starts_with("minflt-source: ")) {
-            std::cout << line << "\n";
-        }
-    }
+    const std::string page = touched_page(err);
+    ASSERT_FALSE(page.empty()) << err;
+    EXPECT_TRUE(has(err, "minflt-source: page new: " + page + " ")) << err;
+    print_capture(err);
 }
 
 // k2. The same with a command source and requests flowing over the whole

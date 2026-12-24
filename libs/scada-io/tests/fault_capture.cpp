@@ -4,6 +4,7 @@
 #include "fault_capture.h"
 
 #include <fcntl.h>
+#include <sys/types.h>
 #include <time.h>  // NOLINT(modernize-deprecated-headers): clock_gettime is POSIX's, declared here
 #include <unistd.h>
 
@@ -22,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace scada::io::counted {
@@ -37,6 +39,8 @@ constexpr std::int64_t NS_PER_MS = 1'000'000;
 constexpr std::size_t PAGES_LISTED = 32;
 // The ticks shown before each tick in which the scan thread faulted.
 constexpr std::size_t TICKS_BEFORE = 3;
+constexpr int DECIMAL = 10;
+constexpr int HEXADECIMAL = 16;
 
 std::int64_t now_ns() {
     timespec now{};
@@ -47,8 +51,8 @@ std::int64_t now_ns() {
 }
 
 // `text` as a number in `base`, whole; false otherwise.
-bool parse(std::string_view text, std::uint64_t& value, int base = 10) {
-    if (base == 16 && text.starts_with("0x")) {
+bool parse(std::string_view text, std::uint64_t& value, int base = DECIMAL) {
+    if (base == HEXADECIMAL && text.starts_with("0x")) {
         text.remove_prefix(2);
     }
     const char* const end = text.data() + text.size();
@@ -58,21 +62,21 @@ bool parse(std::string_view text, std::uint64_t& value, int base = 10) {
 
 std::vector<std::string_view> words(std::string_view line) {
     std::vector<std::string_view> found;
-    std::size_t at = 0;
-    while (at < line.size()) {
-        const std::size_t begin = line.find_first_not_of(' ', at);
+    std::size_t position = 0;
+    while (position < line.size()) {
+        const std::size_t begin = line.find_first_not_of(' ', position);
         if (begin == std::string_view::npos) {
             break;
         }
         const std::size_t end = std::min(line.find(' ', begin), line.size());
         found.push_back(line.substr(begin, end - begin));
-        at = end;
+        position = end;
     }
     return found;
 }
 
 std::string read_file(const std::string& path) {
-    std::ifstream file(path);
+    const std::ifstream file(path);
     if (!file) {
         return {};
     }
@@ -91,9 +95,9 @@ bool parse_header(std::string_view line, Mapping& mapping) {
     }
     const std::size_t dash = fields[0].find('-');
     if (dash == std::string_view::npos ||
-        !parse(fields[0].substr(0, dash), mapping.start, 16) ||
-        !parse(fields[0].substr(dash + 1), mapping.end, 16) ||
-        !parse(fields[2], mapping.offset, 16)) {
+        !parse(fields[0].substr(0, dash), mapping.start, HEXADECIMAL) ||
+        !parse(fields[0].substr(dash + 1), mapping.end, HEXADECIMAL) ||
+        !parse(fields[2], mapping.offset, HEXADECIMAL)) {
         return false;
     }
     mapping.perms = std::string(fields[1]);
@@ -131,7 +135,9 @@ std::vector<Mapping> read_mappings() {
 // /proc/self/pagemap, open for reading, closed with the object.
 class Pagemap {
 public:
-    Pagemap() : descriptor_(::open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC)) {}
+    Pagemap()
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open(2) has no other form
+        : descriptor_(::open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC)) {}
     Pagemap(const Pagemap&) = delete;
     Pagemap(Pagemap&&) = delete;
     Pagemap& operator=(const Pagemap&) = delete;
@@ -145,12 +151,12 @@ public:
     [[nodiscard]] bool open() const { return descriptor_ >= 0; }
 
     // Reads `bytes.size()` bytes at `offset`; false on a short read.
-    bool read(std::uint64_t offset, std::span<char> bytes) const {
+    [[nodiscard]] bool read(std::uint64_t offset, std::span<char> bytes) const {
         std::size_t done = 0;
         while (done < bytes.size()) {
-            const ssize_t got = ::pread(
-                descriptor_, bytes.subspan(done).data(), bytes.size() - done,
-                static_cast<off_t>(offset + done));
+            const ssize_t got =
+                ::pread(descriptor_, bytes.subspan(done).data(),
+                        bytes.size() - done, static_cast<off_t>(offset + done));
             if (got <= 0) {
                 return false;
             }
@@ -173,12 +179,12 @@ void walk(const Pagemap& pagemap, Mapping& mapping) {
     mapping.present.assign(pages, false);
     std::array<char, PAGEMAP_CHUNK * PAGEMAP_ENTRY_BYTES> chunk{};
     for (std::uint64_t page = 0; page < pages; page += PAGEMAP_CHUNK) {
-        const std::uint64_t count = std::min<std::uint64_t>(
-            PAGEMAP_CHUNK, pages - page);
+        const std::uint64_t count =
+            std::min<std::uint64_t>(PAGEMAP_CHUNK, pages - page);
         const std::uint64_t entry = (mapping.start / PAGE_BYTES) + page;
-        if (!pagemap.read(entry * PAGEMAP_ENTRY_BYTES,
-                          std::span<char>(chunk).first(
-                              count * PAGEMAP_ENTRY_BYTES))) {
+        if (!pagemap.read(
+                entry * PAGEMAP_ENTRY_BYTES,
+                std::span<char>(chunk).first(count * PAGEMAP_ENTRY_BYTES))) {
             mapping.present.clear();
             return;
         }
@@ -201,22 +207,22 @@ std::uint64_t thread_sp(int tid) {
         read_file("/proc/self/task/" + std::to_string(tid) + "/syscall");
     const std::vector<std::string_view> fields = words(text);
     constexpr std::size_t SP_WORD = 7;
-    std::uint64_t sp = 0;
+    std::uint64_t stack_pointer = 0;
     if (fields.size() > SP_WORD) {
         std::string_view word = fields[SP_WORD];
         if (word.ends_with('\n')) {
             word.remove_suffix(1);
         }
-        parse(word, sp, 16);
+        parse(word, stack_pointer, HEXADECIMAL);
     }
-    return sp;
+    return stack_pointer;
 }
 
 // The threads whose stack pointer lies in `mapping`, as " (stack of a, b)".
 std::string stack_of(const Mapping& mapping, const Snapshot& snapshot) {
     std::string names;
-    for (const auto& [name, sp] : snapshot.thread_sps) {
-        if (mapping.start <= sp && sp < mapping.end) {
+    for (const auto& [name, stack_pointer] : snapshot.thread_stack_pointers) {
+        if (mapping.start <= stack_pointer && stack_pointer < mapping.end) {
             names += (names.empty() ? "" : ", ") + name;
         }
     }
@@ -241,7 +247,8 @@ bool same(const Mapping& left, const Mapping& right) {
 const Mapping* find_same(const std::vector<Mapping>& mappings,
                          const Mapping& wanted) {
     const auto found = std::ranges::find_if(
-        mappings, [&](const Mapping& mapping) { return same(mapping, wanted); });
+        mappings,
+        [&](const Mapping& mapping) { return same(mapping, wanted); });
     return found == mappings.end() ? nullptr : &*found;
 }
 
@@ -294,8 +301,8 @@ bool report_pages(std::ostream& out, const Snapshot& armed,
             before->locked_kb != after.locked_kb) {
             out << "minflt-source: smaps changed: " << describe(after, armed)
                 << " rss_kb=" << before->rss_kb << "->" << after.rss_kb
-                << " locked_kb=" << before->locked_kb << "->"
-                << after.locked_kb << "\n";
+                << " locked_kb=" << before->locked_kb << "->" << after.locked_kb
+                << "\n";
         }
         if (!before->walked || !after.walked ||
             before->present.size() != after.present.size()) {
@@ -311,8 +318,9 @@ bool report_pages(std::ostream& out, const Snapshot& armed,
                 const std::uint64_t address = after.start + (page * PAGE_BYTES);
                 out << "minflt-source: page new: 0x" << std::hex << address
                     << " (mapping offset +0x" << (page * PAGE_BYTES)
-                    << ", file offset 0x" << (after.offset + (page * PAGE_BYTES))
-                    << std::dec << ") in " << describe(after, armed) << "\n";
+                    << ", file offset 0x"
+                    << (after.offset + (page * PAGE_BYTES)) << std::dec
+                    << ") in " << describe(after, armed) << "\n";
             }
         }
     }
@@ -332,8 +340,8 @@ void report_stack(std::ostream& out, const Snapshot& armed,
         return;
     }
     const Mapping* const after = find_same(reached.mappings, *stack);
-    out << "minflt-source: io.scan stack: " << describe(*stack, armed) << ", sp 0x"
-        << std::hex << armed.scan_sp << std::dec << " at "
+    out << "minflt-source: io.scan stack: " << describe(*stack, armed)
+        << ", sp 0x" << std::hex << armed.scan_sp << std::dec << " at "
         << (stack->end - armed.scan_sp) << " bytes below its top; present "
         << present_count(*stack) << " of " << stack->present.size()
         << " pages when armed, "
@@ -438,13 +446,13 @@ Snapshot take_snapshot(int scan_tid, std::uint64_t cycles) {
         }
         // The calling thread is running, so its syscall file has no stack
         // pointer: the address of a local of its stands in.
-        const std::uint64_t sp =
+        const std::uint64_t stack_pointer =
             entry.path().filename() == self.filename()
                 ? std::bit_cast<std::uintptr_t>(&tid)
                 : thread_sp(static_cast<int>(tid));
-        if (sp != 0) {
-            snapshot.thread_sps.emplace_back(comm + "/" + std::to_string(tid),
-                                             sp);
+        if (stack_pointer != 0) {
+            snapshot.thread_stack_pointers.emplace_back(
+                comm + "/" + std::to_string(tid), stack_pointer);
         }
     }
     thread_minflt(scan_tid, snapshot.scan_minflt);
@@ -460,7 +468,7 @@ Snapshot take_snapshot(int scan_tid, std::uint64_t cycles) {
 }
 
 const std::vector<std::string>& vmstat_names() {
-    static const std::vector<std::string> names = [] {
+    static const std::vector<std::string> NAMES = [] {
         std::vector<std::string> kept;
         std::istringstream lines(read_file("/proc/vmstat"));
         std::string line;
@@ -474,7 +482,7 @@ const std::vector<std::string>& vmstat_names() {
         }
         return kept;
     }();
-    return names;
+    return NAMES;
 }
 
 Tick take_tick(int scan_tid, std::uint64_t cycles) {
@@ -526,11 +534,10 @@ void report(std::ostream& out, const Snapshot& armed, const Snapshot& reached,
         return;
     }
     out << "minflt-source: window faults " << window_faults
-        << "; of them before the armed snapshot (cycle " << armed.cycles
-        << ") " << (armed.scan_minflt - window_first)
+        << "; of them before the armed snapshot (cycle " << armed.cycles << ") "
+        << (armed.scan_minflt - window_first)
         << ", which its pages cannot name; reached snapshot at cycle "
-        << reached.cycles << ", "
-        << ((reached.at_ns - armed.at_ns) / NS_PER_MS)
+        << reached.cycles << ", " << ((reached.at_ns - armed.at_ns) / NS_PER_MS)
         << " ms later; the snapshots hold every thread's pages, the "
            "reporter's own too, and the ticks place the scan thread's\n";
     const bool mappings_changed = report_mappings(out, armed, reached);

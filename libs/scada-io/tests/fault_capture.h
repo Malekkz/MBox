@@ -48,14 +48,14 @@ struct Mapping {
 
 struct Snapshot {
     bool taken = false;
-    std::int64_t at_ns = 0;            // CLOCK_MONOTONIC
-    std::uint64_t cycles = 0;          // counted cycles when it was taken
-    std::uint64_t scan_minflt = 0;     // the scan thread's own, then
-    std::uint64_t scan_sp = 0;         // its stack pointer, 0 if unread
+    std::int64_t at_ns = 0;         // CLOCK_MONOTONIC
+    std::uint64_t cycles = 0;       // counted cycles when it was taken
+    std::uint64_t scan_minflt = 0;  // the scan thread's own, then
+    std::uint64_t scan_sp = 0;      // its stack pointer, 0 if unread
     std::vector<Mapping> mappings;
     // Each thread's name and stack pointer, where it could be read: a
     // mapping that holds one is labelled as that thread's stack.
-    std::vector<std::pair<std::string, std::uint64_t>> thread_sps;
+    std::vector<std::pair<std::string, std::uint64_t>> thread_stack_pointers;
 };
 
 // One 20 ms tick: the scan thread's minor faults and the kernel's counters.

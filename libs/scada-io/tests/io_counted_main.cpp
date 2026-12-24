@@ -80,6 +80,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // NOLINTBEGIN(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp): the linker's names
@@ -274,8 +275,8 @@ void report_cycles() {
         const std::uint64_t counted_cycles =
             cycles.load(std::memory_order_relaxed);
         if (scan_tid == 0 && armed.load(std::memory_order_relaxed)) {
-            scan_tid = scada::io::counted::find_thread(
-                std::string(SCAN_THREAD_NAME));
+            scan_tid =
+                scada::io::counted::find_thread(std::string(SCAN_THREAD_NAME));
         }
         if (scan_tid != 0 && counted_cycles > 0 && !armed_snapshot.taken) {
             // A tick first, discarded: its first run maps and allocates
@@ -611,13 +612,13 @@ int main(int argc, char** argv) {
               << "\n";
     if (touch.load()) {
         std::cerr << "fault-test: touched=0x" << std::hex
-                  << std::bit_cast<std::uintptr_t>(untouched.data())
-                  << std::dec << "\n";
+                  << std::bit_cast<std::uintptr_t>(untouched.data()) << std::dec
+                  << "\n";
     }
     if (scan_faults != NOT_MEASURED && scan_faults != 0) {
-        scada::io::counted::report(std::cerr, armed_snapshot,
-                                   reached_snapshot, ticks_in_order(),
-                                   faults_at_first.load(), scan_faults);
+        scada::io::counted::report(std::cerr, armed_snapshot, reached_snapshot,
+                                   ticks_in_order(), faults_at_first.load(),
+                                   scan_faults);
     }
     std::cerr << std::flush;
     return status;
