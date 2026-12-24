@@ -7,7 +7,7 @@ added in the same pull request that acts on the decision, with the number
 the lead assigned. The `decisions` check of `check` keeps the files in the
 format below (`tools/check/decisions_check.py`).
 
-Until the merge of PR NNN, every entry was in this file. Their bytes are
+Until the merge of PR 550, every entry was in this file. Their bytes are
 unchanged in their files; their history before the split is
 `git log -- docs/decisions.md` up to that merge.
 
