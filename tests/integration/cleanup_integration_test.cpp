@@ -1,6 +1,7 @@
 // A killed test binary leaves no process and no directory behind (issue
 // #64, decision D-48): the children of ChildProcess die with the test
-// process, and the cleaner of TempDirectory removes its directory.
+// process, and the cleaner of TempDirectory removes its directory, also a
+// configfs item (#107 slice 107-g).
 
 #include "tagd_fixture.h"
 
@@ -9,15 +10,20 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
 #include <sys/poll.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -290,6 +296,163 @@ TEST(ChildProcess, ItsPipesHoldWhatItWritesWhileTheTestReadsNothing) {
     constexpr std::size_t WRITTEN = 200'000;
     EXPECT_EQ(child->out().size(), WRITTEN);
     EXPECT_EQ(child->err().size(), WRITTEN);
+}
+
+// A configfs item, such as a gpio-sim chip (TempDirectory::Removal::
+// CONFIGFS): its directories go, deepest first, `live` is set to 0 first,
+// and no file is ever unlinked; configfs removes the attributes with their
+// directory and refuses to unlink them. Any file system shows it: here a
+// file keeps its directory, as an attribute would not.
+using Removal = TempDirectory::Removal;
+
+std::string first_line(const std::filesystem::path& file) {
+    std::ifstream text(file);
+    std::string line;
+    std::getline(text, line);
+    return line;
+}
+
+// A gpio-sim chip's shape: two banks of lines, a `hog` below a line, and,
+// if `attributes`, the files `live` (1) and `bank0/label`.
+void make_item(const std::filesystem::path& top, bool attributes) {
+    std::filesystem::create_directories(top / "bank0" / "line3" / "hog");
+    std::filesystem::create_directories(top / "bank1" / "line0");
+    if (attributes) {
+        std::ofstream(top / "live") << "1\n";
+        std::ofstream(top / "bank0" / "label") << "board\n";
+    }
+}
+
+// What is left of an item made with attributes once it was removed: its
+// attributes, `live` set to 0, and no directory but those that hold them.
+::testing::AssertionResult only_attributes_left(
+    const std::filesystem::path& top) {
+    if (first_line(top / "live") != "0") {
+        return ::testing::AssertionFailure() << "live is not 0";
+    }
+    if (first_line(top / "bank0" / "label") != "board") {
+        return ::testing::AssertionFailure() << "a file was unlinked";
+    }
+    if (std::filesystem::exists(top / "bank0" / "line3") ||
+        std::filesystem::exists(top / "bank1")) {
+        return ::testing::AssertionFailure() << "a directory was left";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST(TempDirectoryConfigfs, EveryDirectoryIsRemovedDeepestFirst) {
+    std::filesystem::path path;
+    {
+        const std::optional<TempDirectory> item =
+            TempDirectory::create_in(std::filesystem::temp_directory_path(),
+                                     "scada-cleanup-it-", Removal::CONFIGFS);
+        if (!item.has_value()) {
+            FAIL() << "no temporary directory";
+        }
+        path = item->path();
+        make_item(path, false);
+    }
+    std::error_code error;
+    EXPECT_FALSE(std::filesystem::exists(path, error)) << path;
+}
+
+TEST(TempDirectoryConfigfs, AFileIsNeverUnlinkedAndLiveIsSetToZero) {
+    const std::optional<TempDirectory> outer =
+        TempDirectory::create("scada-cleanup-it-");
+    if (!outer.has_value()) {
+        FAIL() << "no temporary directory";
+    }
+    std::filesystem::path path;
+    {
+        const std::optional<TempDirectory> item =
+            TempDirectory::create_in(outer->path(), "item-", Removal::CONFIGFS);
+        if (!item.has_value()) {
+            FAIL() << "no item";
+        }
+        path = item->path();
+        make_item(path, true);
+    }
+    EXPECT_TRUE(only_attributes_left(path));
+}
+
+// In a child: makes a configfs item with attributes in `parent`, writes
+// "<cleaner pid> <path>" to `report` and ends without running any
+// destructor, as a killed test process does.
+[[noreturn]] void make_item_and_vanish(const std::filesystem::path& parent,
+                                       int report) {
+    const std::optional<TempDirectory> item =
+        TempDirectory::create_in(parent, "item-", Removal::CONFIGFS);
+    if (!item.has_value()) {
+        ::_exit(1);
+    }
+    make_item(item->path(), true);
+    const std::string text =
+        std::to_string(item->cleaner_pid()) + " " + item->path().string();
+    const bool sent = ::write(report, text.data(), text.size()) ==
+                      static_cast<ssize_t>(text.size());
+    ::_exit(sent ? 0 : 1);
+}
+
+// Forks a child that runs make_item_and_vanish in `parent`, and reads
+// the cleaner's process id and the item's path from its report.
+::testing::AssertionResult vanished_item(const std::filesystem::path& parent,
+                                         int& cleaner,
+                                         std::filesystem::path& path) {
+    std::array<int, 2> pipe_ends{-1, -1};
+    if (::pipe2(pipe_ends.data(), O_CLOEXEC) != 0) {
+        return ::testing::AssertionFailure() << "no pipe";
+    }
+    const UniqueFd from_child(pipe_ends[0]);
+    UniqueFd to_parent(pipe_ends[1]);
+    // NOLINTNEXTLINE(misc-include-cleaner): from <sys/types.h>, which the check does not map
+    const pid_t child = ::fork();
+    if (child == 0) {
+        make_item_and_vanish(parent, to_parent.get());
+    }
+    to_parent.reset();
+    int status = 0;
+    while (child > 0 && ::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    }
+    // NOLINTNEXTLINE(misc-include-cleaner): from <sys/wait.h>, which the check does not map
+    if (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return ::testing::AssertionFailure() << "the child failed";
+    }
+    constexpr std::size_t REPORT_BYTES = 4096;
+    std::array<char, REPORT_BYTES> bytes{};
+    const ssize_t count = ::read(from_child.get(), bytes.data(), bytes.size());
+    const std::string_view text(
+        bytes.data(), count > 0 ? static_cast<std::size_t>(count) : 0U);
+    const std::size_t space = text.find(' ');
+    const std::optional<int> pid = space == std::string_view::npos
+                                       ? std::nullopt
+                                       : parse_pid(text.substr(0, space));
+    if (!pid.has_value()) {
+        return ::testing::AssertionFailure() << "a bad report: " << text;
+    }
+    cleaner = *pid;
+    path = text.substr(space + 1);
+    return ::testing::AssertionSuccess();
+}
+
+// The cleaner removes a configfs item the same way when its test process
+// ends first. The item holds files, so that a cleaner that removed
+// everything fails the test; this one gives up after its 5 s (D-48).
+TEST(TempDirectoryConfigfs, TheCleanerRemovesTheItemOfAVanishedTest) {
+    const std::optional<TempDirectory> outer =
+        TempDirectory::create("scada-cleanup-it-");
+    if (!outer.has_value()) {
+        FAIL() << "no temporary directory";
+    }
+    int cleaner = -1;
+    std::filesystem::path path;
+    ASSERT_TRUE(vanished_item(outer->path(), cleaner, path));
+    // The cleaner ends once it has removed what it can; if it has
+    // already ended, there is nothing to watch.
+    const UniqueFd watched = watch_process(cleaner);
+    if (watched.valid()) {
+        EXPECT_TRUE(ends(watched));
+    }
+    EXPECT_TRUE(only_attributes_left(path));
 }
 
 }  // namespace

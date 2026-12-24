@@ -1,14 +1,20 @@
-// scada-test-cleaner <directory>: removes <directory> once the test process
-// that started it has ended without removing it itself. Started by
-// TempDirectory (scada/test/temp_directory.h); not meant to be run by hand.
+// scada-test-cleaner [--configfs] <directory>: removes <directory> once the
+// test process that started it has ended without removing it itself; with
+// --configfs, as a configfs item (TempDirectory::Removal::CONFIGFS). Started
+// by TempDirectory (scada/test/temp_directory.h); not meant to be run by
+// hand.
 //
 // Standard input is a pipe from the test process. A byte in it means the
 // test process has removed the directory: the cleaner ends. End of file
 // without a byte means the test process is gone: the cleaner removes the
 // directory. Writes one byte to standard output once it runs.
 
+#include "remove_tree.h"
+#include "scada/test/temp_directory.h"
+
 #include <poll.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): sigset_t and pthread_sigmask are declared here, not in <csignal>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -16,7 +22,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <span>
-#include <system_error>
+#include <string_view>
 
 namespace {
 
@@ -31,7 +37,9 @@ constexpr int EXIT_USAGE = 2;
 constexpr int REMOVE_ATTEMPTS = 500;
 constexpr int REMOVE_PAUSE_MS = 10;
 
-int clean(const std::filesystem::path& directory) {
+using Removal = scada::test::TempDirectory::Removal;
+
+int clean(const std::filesystem::path& directory, Removal removal) {
     char byte = 0;
     ssize_t count = ::read(STDIN_FILENO, &byte, 1);
     while (count < 0 && errno == EINTR) {
@@ -41,9 +49,7 @@ int clean(const std::filesystem::path& directory) {
         return EXIT_OK;
     }
     for (int attempt = 0; attempt < REMOVE_ATTEMPTS; ++attempt) {
-        std::error_code error;
-        std::filesystem::remove_all(directory, error);
-        if (!std::filesystem::exists(directory, error) && !error) {
+        if (scada::test::detail::remove_tree(directory, removal)) {
             return EXIT_OK;
         }
         // Not a wait for a condition: nothing announces that the last child
@@ -64,7 +70,13 @@ int main(int argc, char** argv) {
         ::pthread_sigmask(SIG_BLOCK, &blocked, nullptr) != 0) {
         return EXIT_USAGE;
     }
-    const std::span<char*> arguments(argv, static_cast<std::size_t>(argc));
+    std::span<char*> arguments(argv, static_cast<std::size_t>(argc));
+    Removal removal = Removal::EVERYTHING;
+    if (arguments.size() == 3 &&
+        std::string_view(arguments[1]) == "--configfs") {
+        removal = Removal::CONFIGFS;
+        arguments = arguments.subspan(1);
+    }
     if (arguments.size() != 2) {
         return EXIT_USAGE;
     }
@@ -76,5 +88,5 @@ int main(int argc, char** argv) {
     if (::write(STDOUT_FILENO, &runs, 1) != 1) {
         return EXIT_USAGE;
     }
-    return clean(directory);
+    return clean(directory, removal);
 }

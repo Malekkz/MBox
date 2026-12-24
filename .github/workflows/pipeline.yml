@@ -82,6 +82,10 @@ jobs:
       # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
       # (D-294, amended for #439).
       SCADA_REQUIRE_IPV6: "1"
+      # The gpio-sim test fails here rather than skip (D-348). Read when the
+      # build is configured, into the test's CTest environment, since sudo
+      # drops the job's.
+      SCADA_REQUIRE_GPIO_SIM: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -96,6 +100,21 @@ jobs:
           preset: dev
           share: ${{ matrix.share }}
           machine: x86_64
+      # Whether the runner's kernel can give the gpio-sim test a chip
+      # (#107 slice 107-g, D-345): read only, never fails the job.
+      - name: Probe for gpio-sim (read only)
+        if: matrix.share == 'unit'
+        run: bash scripts/probe-gpio-sim.sh
+      # The kernel's GPIO simulator for scada-io-gpio-sim-root-test (D-348,
+      # the committee's approval): loaded on GitHub-hosted runners only,
+      # which are discarded after the job, so it is never unloaded. A
+      # self-hosted runner or real hardware must not load it. The job fails
+      # if the module does not load or gives no configfs directory.
+      - name: Load gpio-sim (hosted runners only)
+        if: matrix.share == 'unit'
+        run: |
+          sudo modprobe gpio-sim
+          test -d /sys/kernel/config/gpio-sim
       # Tests that become other users (label `root`): who may observe the
       # tag database (decision D-42). The runner user has sudo without a
       # password. For GitHub-hosted runners only, which are discarded after
@@ -103,6 +122,11 @@ jobs:
       - name: Test as root (dev)
         if: matrix.share == 'unit'
         run: sudo "$(command -v ctest)" --preset root
+      # What the gpio-sim test left in configfs, for the record: nothing,
+      # when its teardown removed its chips (D-348). Never fails.
+      - name: gpio-sim devices left (record)
+        if: always() && matrix.share == 'unit'
+        run: ls -la /sys/kernel/config/gpio-sim || true
 
   build-test-x86-64:
     name: ${{ needs.events.outputs.prefix }}build and test (x86-64)
@@ -139,6 +163,10 @@ jobs:
       # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
       # (D-294, amended for #439).
       SCADA_REQUIRE_IPV6: "1"
+      # The gpio-sim test fails here rather than skip (D-348). Read when the
+      # build is configured, into the test's CTest environment, since sudo
+      # drops the job's.
+      SCADA_REQUIRE_GPIO_SIM: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -153,6 +181,21 @@ jobs:
           preset: dev
           share: ${{ matrix.share }}
           machine: aarch64
+      # Whether the runner's kernel can give the gpio-sim test a chip
+      # (#107 slice 107-g, D-345): read only, never fails the job.
+      - name: Probe for gpio-sim (read only)
+        if: matrix.share == 'unit'
+        run: bash scripts/probe-gpio-sim.sh
+      # The kernel's GPIO simulator for scada-io-gpio-sim-root-test (D-348,
+      # the committee's approval): loaded on GitHub-hosted runners only,
+      # which are discarded after the job, so it is never unloaded. A
+      # self-hosted runner or real hardware must not load it. The job fails
+      # if the module does not load or gives no configfs directory.
+      - name: Load gpio-sim (hosted runners only)
+        if: matrix.share == 'unit'
+        run: |
+          sudo modprobe gpio-sim
+          test -d /sys/kernel/config/gpio-sim
       # Tests that become other users (label `root`): who may observe the
       # tag database (decision D-42). The runner user has sudo without a
       # password. For GitHub-hosted runners only, which are discarded after
@@ -160,6 +203,11 @@ jobs:
       - name: Test as root (dev)
         if: matrix.share == 'unit'
         run: sudo "$(command -v ctest)" --preset root
+      # What the gpio-sim test left in configfs, for the record: nothing,
+      # when its teardown removed its chips (D-348). Never fails.
+      - name: gpio-sim devices left (record)
+        if: always() && matrix.share == 'unit'
+        run: ls -la /sys/kernel/config/gpio-sim || true
 
   build-test-arm64:
     name: ${{ needs.events.outputs.prefix }}build and test (ARM64)

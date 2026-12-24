@@ -1,6 +1,7 @@
 #include "scada/test/temp_directory.h"
 
 #include "exec.h"
+#include "remove_tree.h"
 #include "scada/test/child_process.h"
 
 #include <fcntl.h>
@@ -70,7 +71,8 @@ std::optional<Pipe> make_socket_pair() {
     return Pipe{UniqueFd(fds[0]), UniqueFd(fds[1])};
 }
 
-std::vector<std::string> cleaner_command(const std::filesystem::path& path) {
+std::vector<std::string> cleaner_command(const std::filesystem::path& path,
+                                         TempDirectory::Removal removal) {
     std::vector<std::string> command;
     std::string_view rest = CLEANER_COMMAND;
     while (!rest.empty()) {
@@ -78,6 +80,9 @@ std::vector<std::string> cleaner_command(const std::filesystem::path& path) {
         command.emplace_back(rest.substr(0, end));
         rest = end == std::string_view::npos ? std::string_view{}
                                              : rest.substr(end + 1);
+    }
+    if (removal == TempDirectory::Removal::CONFIGFS) {
+        command.emplace_back("--configfs");
     }
     command.push_back(path.string());
     return command;
@@ -176,7 +181,8 @@ std::optional<TempDirectory> TempDirectory::create(std::string_view prefix) {
 }
 
 std::optional<TempDirectory> TempDirectory::create_in(
-    const std::filesystem::path& parent, std::string_view prefix) {
+    const std::filesystem::path& parent, std::string_view prefix,
+    Removal removal) {
     std::error_code error;
     std::string pattern = (parent / prefix).string() + "XXXXXX";
     if (::mkdtemp(pattern.data()) == nullptr) {
@@ -185,13 +191,15 @@ std::optional<TempDirectory> TempDirectory::create_in(
     // From here on the object owns the directory, and destroying it on a
     // failure removes the directory.
     TempDirectory directory;
+    directory.removal_ = removal;
     directory.path_ = std::filesystem::absolute(pattern, error);
     if (error) {
         directory.path_ = pattern;
         return std::nullopt;
     }
 
-    const std::vector<std::string> command = cleaner_command(directory.path_);
+    const std::vector<std::string> command =
+        cleaner_command(directory.path_, removal);
     const std::optional<std::string> program =
         detail::find_program(command.front());
     std::optional<Pipe> input = make_socket_pair();
@@ -237,14 +245,14 @@ std::optional<TempDirectory> TempDirectory::create_in(
 
 TempDirectory::TempDirectory(TempDirectory&& other) noexcept
     : path_(std::exchange(other.path_, {})),
+      removal_(other.removal_),
       cleaner_pid_(std::exchange(other.cleaner_pid_, -1)),
       release_(std::move(other.release_)),
       cleaner_out_(std::move(other.cleaner_out_)) {}
 
 TempDirectory::~TempDirectory() {
     if (!path_.empty()) {
-        std::error_code ignored;
-        std::filesystem::remove_all(path_, ignored);
+        static_cast<void>(detail::remove_tree(path_, removal_));
     }
     if (release_.valid()) {
         // Only after the removal: a test process killed in between still

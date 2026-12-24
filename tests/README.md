@@ -161,6 +161,22 @@ database on a tmpfs mounted `huge=never` and on one mounted `huge=always`,
 and checks that the second really maps the region with huge pages; it
 reports the figures and decides nothing (decision D-64).
 
+`scada-io-gpio-sim-root-test` has the labels `root` and `board`: it runs
+`scada-io` against a chip of the kernel's GPIO simulator, which it makes
+through configfs and removes afterwards, also when it is killed (decision
+D-345). It needs the `gpio-sim` module and configfs mounted at
+`/sys/kernel/config`, and loads and mounts nothing itself; without them it
+ends with status 77 and is reported as not run. It holds the CTest
+resource lock `gpio-sim`, and prints the kernel it ran on. On a machine of
+your own
+where you may change the kernel: `sudo modprobe gpio-sim` (configfs is
+usually mounted already; otherwise `sudo mount -t configfs none
+/sys/kernel/config`), then `sudo ctest --preset root -R gpio-sim`. The
+pipeline loads the module on its GitHub-hosted runners only and configures
+with `SCADA_REQUIRE_GPIO_SIM=1`, which makes a missing module or chip fail
+the test instead of skipping it (decision D-348). A self-hosted runner
+must not load it.
+
 ### Performance gate
 
 `ctest --preset perf` is the gate of the pipeline (decision D-57). A

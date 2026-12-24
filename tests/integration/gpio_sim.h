@@ -1,0 +1,65 @@
+#ifndef SCADA_TESTS_INTEGRATION_GPIO_SIM_H
+#define SCADA_TESTS_INTEGRATION_GPIO_SIM_H
+
+// A GPIO chip of the kernel's simulator, gpio-sim, made through configfs for
+// one test and removed after it, also when the test is killed (#107 slice
+// 107-g, D-345). Needs root, the gpio-sim module and configfs mounted at
+// /sys/kernel/config; the test loads and mounts nothing.
+
+#include "scada/test/temp_directory.h"
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace scada::test {
+
+// One bank: one chip of the device, with its line count and the names of
+// some of its lines (offset, name).
+struct GpioSimBank {
+    unsigned lines = 0;
+    std::vector<std::pair<unsigned, std::string>> names;
+};
+
+class GpioSim {
+public:
+    // Why no chip can be made here; empty if one can: root, and gpio-sim's
+    // directory in configfs.
+    [[nodiscard]] static std::string unavailable();
+
+    // A live device with `banks`, each a chip labelled uniquely for this
+    // test. Nothing, with `why`, if the kernel refused; what was made is
+    // removed then.
+    [[nodiscard]] static std::optional<GpioSim> create(
+        const std::vector<GpioSimBank>& banks, std::string& why);
+
+    // The label of bank `bank`'s chip, by which a channel names it.
+    [[nodiscard]] const std::string& label(std::size_t bank) const {
+        return banks_.at(bank).label;
+    }
+
+    // The character device of bank `bank`'s chip, /dev/gpiochipN.
+    [[nodiscard]] std::string device(std::size_t bank) const;
+
+    // Pulls line `offset` of bank `bank` up (`high`) or down: what an
+    // input line that nobody drives reads. False if the kernel refused.
+    [[nodiscard]] bool pull(std::size_t bank, unsigned offset, bool high) const;
+
+private:
+    struct Bank {
+        std::string label;
+        std::string chip;  // gpiochipN, once the device is live
+    };
+
+    explicit GpioSim(TempDirectory item) : item_(std::move(item)) {}
+
+    TempDirectory item_;
+    std::string device_name_;  // gpio-sim.N, once live
+    std::vector<Bank> banks_;
+};
+
+}  // namespace scada::test
+
+#endif  // SCADA_TESTS_INTEGRATION_GPIO_SIM_H

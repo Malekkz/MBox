@@ -6,6 +6,7 @@
 
 #include "scada/test/child_process.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string_view>
@@ -21,6 +22,18 @@ namespace scada::test {
 // process group does not reach it.
 class TempDirectory {
 public:
+    // How the directory is removed, by the object and by its cleaner.
+    enum class Removal : std::uint8_t {
+        // Everything in it, as `rm -r` does.
+        EVERYTHING,
+        // A configfs item, such as a gpio-sim chip: its `live` attribute,
+        // if it has one, is set to 0, then every directory in it is
+        // removed, deepest first, and the directory itself. configfs
+        // removes the attributes with their directory and refuses to
+        // unlink them; no file is ever unlinked.
+        CONFIGFS,
+    };
+
     // Creates the directory `<prefix>XXXXXX`, X replaced by mkdtemp(), and
     // starts its cleaner, waiting until it runs. Nothing if either fails;
     // nothing is left behind then.
@@ -28,9 +41,11 @@ public:
         std::string_view prefix);
 
     // As create(), in the existing directory `parent` in place of the
-    // temporary directory of the system. The cleaner removes it as well.
+    // temporary directory of the system, removed as `removal` says. The
+    // cleaner removes it as well.
     [[nodiscard]] static std::optional<TempDirectory> create_in(
-        const std::filesystem::path& parent, std::string_view prefix);
+        const std::filesystem::path& parent, std::string_view prefix,
+        Removal removal = Removal::EVERYTHING);
 
     // Removes the directory, then lets the cleaner go and waits until it
     // has ended.
@@ -52,6 +67,7 @@ private:
     TempDirectory() = default;
 
     std::filesystem::path path_;
+    Removal removal_ = Removal::EVERYTHING;
     int cleaner_pid_ = -1;
     // Our end of the cleaner's standard input, a socket. A byte in it lets the
     // cleaner go; end of file without a byte means the test process is
