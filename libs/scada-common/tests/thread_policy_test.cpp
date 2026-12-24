@@ -190,7 +190,7 @@ TEST(KeptSchedulerPolicy, AnotherPolicyIsNamed) {
     ASSERT_TRUE(
         run_under(SCHED_BATCH, [&] { kept = scada::kept_scheduler_policy(); }));
     ASSERT_EQ(kept, std::optional<int>{SCHED_BATCH});
-    EXPECT_EQ(scada::scheduler_name(*kept), "SCHED_BATCH");
+    EXPECT_EQ(scada::scheduler_name(kept.value_or(-1)), "SCHED_BATCH");
 }
 
 // The refusal the record is for: SCHED_IDLE that may not be left.
@@ -208,7 +208,7 @@ TEST(KeptSchedulerPolicy, ARefusedLeaveOfSchedIdleIsKept) {
     }));
     EXPECT_EQ(refused, EPERM);
     ASSERT_EQ(kept, std::optional<int>{SCHED_IDLE});
-    EXPECT_EQ(scada::scheduler_name(*kept), "SCHED_IDLE");
+    EXPECT_EQ(scada::scheduler_name(kept.value_or(-1)), "SCHED_IDLE");
 }
 
 TEST(KeptSchedulerPolicy, EachPolicyHasItsName) {

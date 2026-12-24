@@ -13,7 +13,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <optional>
-#include <string>
 #include <string_view>
 
 namespace scada {
@@ -84,25 +83,44 @@ std::optional<int> kept_scheduler_policy() noexcept {
     return policy;
 }
 
+namespace {
+
+// The REASON of the kept-policy record for `policy`, whole, so that writing
+// it allocates nothing.
+std::string_view kept_reason(int policy) noexcept {
+    switch (policy) {
+        case SCHED_IDLE:
+            return "the normal scheduler was refused: the process runs under "
+                   "SCHED_IDLE and may not leave it";
+        case SCHED_BATCH:
+            return "the normal scheduler was refused: the process runs under "
+                   "SCHED_BATCH and may not leave it";
+        case SCHED_FIFO:
+            return "the normal scheduler was refused: the process runs under "
+                   "SCHED_FIFO and may not leave it";
+        case SCHED_RR:
+            return "the normal scheduler was refused: the process runs under "
+                   "SCHED_RR and may not leave it";
+        default:
+            return "the normal scheduler was refused: the process runs under "
+                   "a policy it may not leave";
+    }
+}
+
+}  // namespace
+
 void record_kept_scheduler_policy(Logger& logger,
                                   std::string_view message_id) noexcept {
     const std::optional<int> kept = kept_scheduler_policy();
     if (!kept) {
         return;
     }
-    try {
-        const std::string reason =
-            "the normal scheduler was refused: the process runs under " +
-            std::string(scheduler_name(*kept)) + " and may not leave it";
-        logger.log(LogLevel::WARNING,
-                   "the main thread runs under the process's own scheduling "
-                   "policy",
-                   {{"MESSAGE_ID", message_id},
-                    {"THREAD", "main"},
-                    {"REASON", reason}});
-    } catch (...) {
-        // No memory for the reason: the record is lost, the process runs.
-    }
+    logger.log(LogLevel::WARNING,
+               "the main thread runs under the process's own scheduling "
+               "policy",
+               {{"MESSAGE_ID", message_id},
+                {"THREAD", "main"},
+                {"REASON", kept_reason(*kept)}});
 }
 
 std::string_view scheduler_name(int policy) noexcept {

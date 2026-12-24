@@ -25,7 +25,6 @@
 #include "scada/test/scheduling.h"
 
 #include <gtest/gtest.h>
-#include <pthread.h>
 
 #if SCADA_IT_GPIO_SIM
 #include <fcntl.h>

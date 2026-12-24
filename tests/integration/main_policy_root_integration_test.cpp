@@ -50,10 +50,14 @@ std::vector<std::string> command_from(const char* variable,
     return command;
 }
 
-// The ends of scada-conf --observe as the user 65533 (with `as_user_options`
-// before it), its standard error; nothing if it did not start or end.
-std::optional<std::string> observe_as_user(
-    const std::vector<std::string>& as_user_options) {
+// What scada-conf --observe as the user 65533 (with `as_user_options`
+// before it) wrote to its standard error, and whether it started and ended.
+struct Observed {
+    bool ended = false;
+    std::string err;
+};
+
+Observed observe_as_user(const std::vector<std::string>& as_user_options) {
     std::vector<std::string> command =
         command_from("SCADA_TEST_AS_USER_COMMAND", {});
     command.insert(command.end(), as_user_options.begin(),
@@ -64,9 +68,9 @@ std::optional<std::string> observe_as_user(
     command.insert(command.end(), conf.begin(), conf.end());
     std::optional<ChildProcess> child = ChildProcess::start(command);
     if (!child.has_value() || !child->wait_for_exit(EXIT_WAIT).has_value()) {
-        return std::nullopt;
+        return {};
     }
-    return child->err();
+    return {.ended = true, .err = child->err()};
 }
 
 std::size_t count_of(std::string_view text, std::string_view part) {
@@ -83,28 +87,30 @@ std::size_t count_of(std::string_view text, std::string_view part) {
 // record would name SCHED_BATCH. The log is its standard error: it has the
 // observer's own record (here that it must run as root).
 TEST(ConfMainThread, LeavesThePolicyItWasStartedWith) {
-    std::optional<std::string> err;
+    Observed observed;
     {
         const scada::test::UnderPolicy batch(SCHED_BATCH);
         ASSERT_TRUE(batch.set());
-        err = observe_as_user({});
+        observed = observe_as_user({});
     }
-    ASSERT_TRUE(err.has_value()) << "scada-conf --observe did not end";
-    EXPECT_NE(err->find("scada-conf: "), std::string::npos) << *err;
-    EXPECT_EQ(count_of(*err, RECORD), 0U) << *err;
+    ASSERT_TRUE(observed.ended) << "scada-conf --observe did not end";
+    EXPECT_NE(observed.err.find("scada-conf: "), std::string::npos)
+        << observed.err;
+    EXPECT_EQ(count_of(observed.err, RECORD), 0U) << observed.err;
 }
 
 // Started under SCHED_IDLE by a user who may not leave it (RLIMIT_NICE 0,
 // no CAP_SYS_NICE: scada-test-as-user --idle), the process runs on under
 // SCHED_IDLE and says so once, for its main thread.
 TEST(ConfMainThread, SaysOnceThatItKeepsSchedIdle) {
-    const std::optional<std::string> err = observe_as_user({"--idle"});
-    ASSERT_TRUE(err.has_value()) << "scada-conf --observe did not end";
-    EXPECT_EQ(count_of(*err, RECORD), 1U) << *err;
-    EXPECT_NE(err->find(R"(THREAD="main")"), std::string::npos) << *err;
-    EXPECT_NE(err->find("runs under SCHED_IDLE and may not leave it"),
+    const Observed observed = observe_as_user({"--idle"});
+    ASSERT_TRUE(observed.ended) << "scada-conf --observe did not end";
+    EXPECT_EQ(count_of(observed.err, RECORD), 1U) << observed.err;
+    EXPECT_NE(observed.err.find(R"(THREAD="main")"), std::string::npos)
+        << observed.err;
+    EXPECT_NE(observed.err.find("runs under SCHED_IDLE and may not leave it"),
               std::string::npos)
-        << *err;
+        << observed.err;
 }
 
 }  // namespace

@@ -73,6 +73,28 @@ TEST_F(ModbusProcess, ATcpChannelRunsAndASerialChannelWithoutItsPortWaits) {
     EXPECT_TRUE(stops_cleanly(*driver));
 }
 
+// Every thread of `driver` under SCHED_OTHER, then a clean stop with no
+// record of a kept policy (#545, D-360).
+::testing::AssertionResult ends_normal(ChildProcess& driver) {
+    const std::vector<std::string> off =
+        threads_off_the_normal_scheduler(driver.pid());
+    if (!off.empty()) {
+        ::testing::AssertionResult failed = ::testing::AssertionFailure();
+        for (const std::string& thread : off) {
+            failed << thread << "; ";
+        }
+        return failed;
+    }
+    if (const ::testing::AssertionResult stopped = stops_cleanly(driver);
+        !stopped) {
+        return stopped;
+    }
+    if (has(driver.err(), "thread-policy-inherited")) {
+        return ::testing::AssertionFailure() << driver.err();
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // Started under SCHED_BATCH (no privilege needed; it stands for a real-time
 // policy), the driver puts its main thread under the normal scheduler
 // first, so no thread of it stays under the policy it was started with
@@ -97,11 +119,7 @@ TEST_F(ModbusProcess, EveryThreadLeavesThePolicyTheDriverWasStartedWith) {
     ASSERT_TRUE(receives(listener(), "READY=1")) << driver->err();
     observe();
     EXPECT_TRUE(reads_the_simulator());
-    EXPECT_EQ(threads_off_the_normal_scheduler(driver->pid()),
-              std::vector<std::string>{});
-    EXPECT_TRUE(stops_cleanly(*driver));
-    EXPECT_FALSE(has(driver->err(), "thread-policy-inherited"))
-        << driver->err();
+    EXPECT_TRUE(ends_normal(*driver));
 }
 
 // The driver runs, and its start log holds no output.

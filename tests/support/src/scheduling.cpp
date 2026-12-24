@@ -17,6 +17,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace scada::test {
@@ -97,11 +98,11 @@ std::vector<std::string> threads_off_the_normal_scheduler(
     bool any = false;
     for (const auto& entry :
          std::filesystem::directory_iterator(tasks, error)) {
-        const std::string id = entry.path().filename().string();
+        const std::string number = entry.path().filename().string();
         pid_t tid = 0;
-        const char* const last = std::to_address(id.cend());
+        const char* const last = std::to_address(number.cend());
         const auto [end, parsed] =
-            std::from_chars(std::to_address(id.cbegin()), last, tid);
+            std::from_chars(std::to_address(number.cbegin()), last, tid);
         if (parsed != std::errc{} || end != last) {
             continue;
         }
@@ -118,10 +119,15 @@ std::vector<std::string> threads_off_the_normal_scheduler(
             name == realtime_name) {
             continue;
         }
-        off.push_back(id + " " + name + " policy " + std::to_string(policy));
+        std::string line = number;
+        line.append(" ").append(name).append(" policy ");
+        line.append(std::to_string(policy));
+        off.push_back(std::move(line));
     }
     if (error || !any) {
-        return {"cannot read " + tasks.string()};
+        std::string line = "cannot read ";
+        line.append(tasks.string());
+        return {std::move(line)};
     }
     return off;
 }
