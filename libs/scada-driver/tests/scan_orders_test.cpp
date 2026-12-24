@@ -77,6 +77,13 @@ std::string tree() {
            "target: d1.valve, no_feedback: true }\n";
 }
 
+void expect_answer(const detail::Outcome& outcome, std::uint8_t status,
+                   Reason reason) {
+    EXPECT_EQ(outcome.status, status);
+    EXPECT_EQ(outcome.reason, static_cast<std::uint16_t>(reason));
+    EXPECT_FALSE(outcome.sent);
+}
+
 // REJECTED COMM_FAIL, nothing sent: NOT_WRITTEN's answer (13.5).
 void expect_not_written(const detail::Outcome& outcome) {
     EXPECT_EQ(outcome.status, SCADA_RESULT_REJECTED);
@@ -547,6 +554,29 @@ TEST_F(ScanOrdersTest, AnOrderWrittenBeforeAFailedReadKeepsItsResult) {
     EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
 }
 
+// A failed write_outputs demotes the device as a failed read does (3.5,
+// 13.5; D-344, D-353): before its order is answered, with a later order
+// refused DEVICE_UNAVAILABLE, until ten OK reads in a row, the read of the
+// same cycle the first of them.
+TEST_F(ScanOrdersTest, AFailedWriteDemotesTheDeviceUntilTenOkReads) {
+    lines().failing_writes = 1;
+    expect_not_written(outcome_of_one(order(LAMP, OrderList::ON)));
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
+    EXPECT_EQ(link().device(1).state(), DeviceStatus::DEMOTED);
+    const std::uint32_t calls = lines().write_calls;
+    expect_answer(outcome_of_one(order(LAMP, OrderList::ON)),
+                  SCADA_RESULT_REJECTED, Reason::DEVICE_UNAVAILABLE);
+    EXPECT_EQ(lines().write_calls, calls);
+    for (std::uint32_t read = 2; read < detail::RECOVERY_CYCLES - 1; ++read) {
+        engine().scan();
+    }
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);  // nine reads
+    engine().scan();
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
+    EXPECT_EQ(outcome_of_one(order(LAMP, OrderList::ON)).status,
+              SCADA_RESULT_OK);
+}
+
 // R-21: check 6 again right before the write.
 TEST_F(ScanOrdersTest, AnAutoOrderUnderLocalControlIsNotAuthorised) {
     host().allow(false);
@@ -564,13 +594,6 @@ TEST_F(ScanOrdersTest, AnAutoOrderUnderLocalControlIsNotAuthorised) {
     admit(allowed);
     EXPECT_EQ(one_outcome().status, SCADA_RESULT_OK);
     EXPECT_EQ(host().asked(), 2);
-}
-
-void expect_answer(const detail::Outcome& outcome, std::uint8_t status,
-                   Reason reason) {
-    EXPECT_EQ(outcome.status, status);
-    EXPECT_EQ(outcome.reason, static_cast<std::uint16_t>(reason));
-    EXPECT_FALSE(outcome.sent);
 }
 
 // 8.14: OK once the scan's next read delivered the point, and the tag holds
