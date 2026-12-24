@@ -114,7 +114,7 @@ int check(std::span<const std::string_view> arguments,
         return not_run(descriptors,
                        "the compile gave code " +
                            std::to_string(*lines.code_out_of_range) +
-                           ", outside CF-641 to CF-699");
+                           ", which a check may not give");
     }
     if (refused && lines.errors_written == 0) {
         // 13.1: exit 1 has at least one error line (the review of 8a-4).

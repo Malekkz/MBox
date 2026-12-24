@@ -30,6 +30,7 @@ scada_add_library(scada-driver
     src/identity_run.cpp
     src/identity_setup.cpp
     src/identity_text.cpp
+    src/pacing_warnings.cpp
     src/plan.cpp
     src/point_rules.cpp
     src/raw_value.cpp
