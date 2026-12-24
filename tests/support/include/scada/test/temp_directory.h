@@ -50,6 +50,13 @@ public:
     // Removes the directory, then lets the cleaner go and waits until it
     // has ended.
     ~TempDirectory();
+
+    // Removes the directory now, then lets the cleaner go and waits until
+    // it has ended. True if the directory is gone. A removal that fails
+    // does not let the cleaner go: it tries again for about 5 s (D-48),
+    // and the result says whether it got there. Called again, or by the
+    // destructor afterwards, it does nothing and gives the same result.
+    [[nodiscard]] bool remove();
     TempDirectory(TempDirectory&& other) noexcept;
     TempDirectory(const TempDirectory&) = delete;
     TempDirectory& operator=(const TempDirectory&) = delete;
@@ -68,6 +75,8 @@ private:
 
     std::filesystem::path path_;
     Removal removal_ = Removal::EVERYTHING;
+    // remove()'s result, once it has run.
+    std::optional<bool> removed_;
     int cleaner_pid_ = -1;
     // Our end of the cleaner's standard input, a socket. A byte in it lets the
     // cleaner go; end of file without a byte means the test process is

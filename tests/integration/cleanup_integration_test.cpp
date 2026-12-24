@@ -11,13 +11,16 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
+#include <sys/inotify.h>
 #include <sys/poll.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -28,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace scada::test::tagd {
@@ -453,6 +457,95 @@ TEST(TempDirectoryConfigfs, TheCleanerRemovesTheItemOfAVanishedTest) {
         EXPECT_TRUE(ends(watched));
     }
     EXPECT_TRUE(only_attributes_left(path));
+}
+
+// A removal that fails is reported, not passed over (D-348): an item with a
+// file in it keeps its directory, since a configfs removal never unlinks a
+// file. remove() returns false only once the cleaner, left end of file,
+// has tried again for its 5 s and ended; the file is still there.
+TEST(TempDirectoryConfigfs, AFailedRemovalIsReportedAfterTheCleanersTries) {
+    const std::optional<TempDirectory> outer =
+        TempDirectory::create("scada-cleanup-it-");
+    if (!outer.has_value()) {
+        FAIL() << "no temporary directory";
+    }
+    std::optional<TempDirectory> item =
+        TempDirectory::create_in(outer->path(), "item-", Removal::CONFIGFS);
+    if (!item.has_value()) {
+        FAIL() << "no item";
+    }
+    make_item(item->path(), true);
+    const UniqueFd cleaner = watch_process(item->cleaner_pid());
+    ASSERT_TRUE(cleaner.valid());
+    EXPECT_FALSE(item->remove());
+    EXPECT_TRUE(ends(cleaner));
+    EXPECT_EQ(first_line(item->path() / "bank0" / "label"), "board");
+    EXPECT_FALSE(item->remove()) << "a second call gives the same result";
+}
+
+// Waits until the directory watched by `watch` has been opened `times`
+// times itself (an event without a name), at most WAIT_LIMIT. False if it
+// was not.
+bool opened(const UniqueFd& watch, int times) {
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline = Clock::now() + WAIT_LIMIT;
+    int seen = 0;
+    constexpr std::size_t EVENT_BYTES = 4096;
+    std::array<char, EVENT_BYTES> buffer{};
+    while (seen < times) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - Clock::now());
+        pollfd wait{.fd = watch.get(), .events = POLLIN, .revents = 0};
+        if (left.count() < 0 ||
+            ::poll(&wait, 1, static_cast<int>(left.count()) + 1) <= 0) {
+            return false;
+        }
+        const ssize_t count = ::read(watch.get(), buffer.data(), buffer.size());
+        for (ssize_t at = 0; at < count;) {
+            std::array<char, sizeof(inotify_event)> bytes{};
+            std::copy_n(buffer.begin() + at, bytes.size(), bytes.begin());
+            const auto event = std::bit_cast<inotify_event>(bytes);
+            seen += event.len == 0 && (event.mask & IN_OPEN) != 0 ? 1 : 0;
+            at += static_cast<ssize_t>(sizeof event + event.len);
+        }
+    }
+    return true;
+}
+
+// A removal whose first attempt is refused is tried again by the cleaner,
+// and remove() reports the outcome of the tries. The item holds a file, so
+// the first rmdir of its directory is refused; a thread unlinks the file
+// once the directory has been opened a second time, which is the cleaner's
+// first try after that refusal. remove() then reports the directory gone.
+TEST(TempDirectoryConfigfs, TheCleanerTriesAgainAfterARefusedRemoval) {
+    const std::optional<TempDirectory> outer =
+        TempDirectory::create("scada-cleanup-it-");
+    if (!outer.has_value()) {
+        FAIL() << "no temporary directory";
+    }
+    std::optional<TempDirectory> item =
+        TempDirectory::create_in(outer->path(), "item-", Removal::CONFIGFS);
+    if (!item.has_value()) {
+        FAIL() << "no item";
+    }
+    const std::filesystem::path path = item->path();
+    std::filesystem::create_directories(path / "bank0" / "line0");
+    std::ofstream(path / "obstacle") << "x\n";
+    const UniqueFd watch(::inotify_init1(IN_CLOEXEC | IN_NONBLOCK));
+    ASSERT_TRUE(watch.valid());
+    ASSERT_GE(::inotify_add_watch(watch.get(), path.c_str(), IN_OPEN), 0);
+    bool unlinked = false;
+    std::thread clearer([&] {
+        if (opened(watch, 2)) {
+            unlinked = ::unlink((path / "obstacle").c_str()) == 0;
+        }
+    });
+    const bool removed = item->remove();
+    clearer.join();
+    EXPECT_TRUE(unlinked) << "the directory was not opened twice";
+    EXPECT_TRUE(removed);
+    std::error_code error;
+    EXPECT_FALSE(std::filesystem::exists(path, error)) << path;
 }
 
 }  // namespace

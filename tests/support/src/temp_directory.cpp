@@ -246,19 +246,25 @@ std::optional<TempDirectory> TempDirectory::create_in(
 TempDirectory::TempDirectory(TempDirectory&& other) noexcept
     : path_(std::exchange(other.path_, {})),
       removal_(other.removal_),
+      removed_(std::exchange(other.removed_, true)),
       cleaner_pid_(std::exchange(other.cleaner_pid_, -1)),
       release_(std::move(other.release_)),
       cleaner_out_(std::move(other.cleaner_out_)) {}
 
-TempDirectory::~TempDirectory() {
-    if (!path_.empty()) {
-        static_cast<void>(detail::remove_tree(path_, removal_));
+bool TempDirectory::remove() {
+    if (removed_.has_value()) {
+        return *removed_;
     }
+    const bool gone = path_.empty() || detail::remove_tree(path_, removal_);
     if (release_.valid()) {
-        // Only after the removal: a test process killed in between still
-        // has its directory removed by the cleaner.
-        static_cast<void>(
-            ::send(release_.get(), &CLEANER_RELEASE, 1, MSG_NOSIGNAL));
+        // The byte only after a removal that worked: a test process killed
+        // in between still has its directory removed by the cleaner, and a
+        // removal that failed leaves the cleaner end of file, so that it
+        // tries again for its 5 s (D-48).
+        if (gone) {
+            static_cast<void>(
+                ::send(release_.get(), &CLEANER_RELEASE, 1, MSG_NOSIGNAL));
+        }
         release_.reset();
     }
     if (cleaner_out_.valid()) {
@@ -266,7 +272,17 @@ TempDirectory::~TempDirectory() {
         // this leaves no process behind.
         while (read_byte_within_limit(cleaner_out_).has_value()) {
         }
+        cleaner_out_.reset();
     }
+    std::error_code error;
+    const bool result =
+        gone || (!std::filesystem::exists(path_, error) && !error);
+    removed_ = result;
+    return result;
+}
+
+TempDirectory::~TempDirectory() {
+    static_cast<void>(remove());
 }
 
 std::optional<std::filesystem::path> tmpfs_shared_memory() {

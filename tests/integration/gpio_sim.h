@@ -40,6 +40,11 @@ public:
         return banks_.at(bank).label;
     }
 
+    // Removes the device: `live` set to 0, then its lines and banks, then
+    // its directory, as TempDirectory::Removal::CONFIGFS does. True if it
+    // is gone; a failure is retried by the cleaner before it is reported.
+    [[nodiscard]] bool remove() { return item_.remove(); }
+
     // The character device of bank `bank`'s chip, /dev/gpiochipN.
     [[nodiscard]] std::string device(std::size_t bank) const;
 

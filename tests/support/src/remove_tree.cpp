@@ -23,8 +23,10 @@ namespace {
 // of a live item. Nothing if `directory` has no `live` attribute.
 void end_live(const std::filesystem::path& directory) noexcept {
     const std::filesystem::path live = directory / "live";
+    // Not through a link: the attribute itself, or nothing.
+    constexpr int FLAGS = O_WRONLY | O_CLOEXEC | O_NOFOLLOW;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,hicpp-vararg): open is variadic
-    const int descriptor = ::open(live.c_str(), O_WRONLY | O_CLOEXEC);
+    const int descriptor = ::open(live.c_str(), FLAGS);
     if (descriptor < 0) {
         return;
     }

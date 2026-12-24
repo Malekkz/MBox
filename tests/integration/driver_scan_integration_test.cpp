@@ -1955,6 +1955,11 @@ protected:
 
     void TearDown() override {
         ScanProcess::TearDown();
+        // scada-io has released its lines. A device left behind fails the
+        // test (D-348): its directory stays in configfs.
+        if (sim_.has_value()) {
+            EXPECT_TRUE(sim_->remove()) << "the gpio-sim device was left";
+        }
         sim_.reset();
     }
 
