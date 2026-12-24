@@ -9891,8 +9891,11 @@ Consequences:
   | 2, `940d3e4d` | dev, x86-64 | 96.4 s | 1.001 P | 1.4e-5 | 1.012 P | 99.78 ms |
   | 2, `940d3e4d` | dev, ARM64 | 96.4 s | 1.001 P | 1.7e-5 | 1.011 P | 99.84 ms |
   | 2, `940d3e4d` | asan-ubsan, x86-64 | 101.7 s | 1.002 P | 1.9e-4 | 1.040 P | 98.56 ms |
+  | 3, `46bb79bb` | dev, x86-64 | 98.0 s | 1.001 P | 2.2e-5 | 1.012 P | 99.86 ms |
+  | 3, `46bb79bb` | dev, ARM64 | 94.9 s | 1.001 P | 1.4e-5 | 1.026 P | 99.93 ms |
+  | 3, `46bb79bb` | asan-ubsan, x86-64 | 96.6 s | 1.002 P | 7.1e-5 | 1.024 P | 99.27 ms |
 
-  Every single sample of every run lies within 0.6 % of P (the lowest 0.994 P), so the per-sample bound of 1.1 P has a margin of more than 9 %. The run before the step (`d05b9bfb`) gave the dev times only: 94.2 s on x86-64, 96.4 s on ARM64. Run 3 is added when the pull request has it. Under tsan as root (locally, the whole `root-tsan` preset after #520's merge): 14 of 14 passed with no tsan report, in 202 s; the 300-device test 100.7 s, highest single sample 1.003 P, test 12's closest 98.32 ms. That adds about 2 min to the tsan `unit` share, which took 23.1 of its 40 min on the runner (D-342).
+  Every single sample of every run lies within 0.6 % of P (the lowest 0.994 P), so the per-sample bound of 1.1 P has a margin of more than 9 %. Run 3 ran with the per-sample gate on and passed on both architectures. The run before the step (`d05b9bfb`) gave the dev times only: 94.2 s on x86-64, 96.4 s on ARM64. Under tsan as root (locally, the whole `root-tsan` preset after #520's merge): 14 of 14 passed with no tsan report, in 202 s; the 300-device test 100.7 s, highest single sample 1.003 P, test 12's closest 98.32 ms. That adds about 2 min to the tsan `unit` share, which took 23.1 of its 40 min on the runner (D-342).
 - One run takes 94.5 s in dev, 97.0 s in asan-ubsan and 100.7 s in tsan; the rest is waiting, not work. TIMEOUT 270 s by D-270's rule (2.4 × 100.7 s, rounded up to 30 s). The runners' longest so far is 101.7 s (asan-ubsan, run 2), which the rule turns into 2.4 × 101.7 s = 244 s, rounded up to 270 s: the same TIMEOUT, below the integration limit of 300 s.
 
 ## D-341: CW-606 and CW-608 are the framework's compile's, after the plans, as lower bounds at the scheduler's pacing (#521, CS 0.29)
