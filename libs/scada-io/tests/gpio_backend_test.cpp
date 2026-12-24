@@ -958,8 +958,9 @@ TEST(GpioBackend, TheClockIsReadOncePerReadAndOnlyForTheDecode) {
 }
 
 // A chip unplugged after the open: its reads are GONE; once the channel is
-// closed, an open finds no chip with the label (ABSENT), and finds it again
-// when it is back, under another number, by its label (DI 13.5; D-346).
+// closed, an open finds no chip with the label (ABSENT), two of them
+// (FAILED), and finds it again when it is back alone, under another number,
+// by its label (DI 13.5; D-346).
 TEST(GpioBackend, AChipUnpluggedIsGoneThenFoundAgainByItsLabel) {
     Fixture fixture(input("a", "1"));
     ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
@@ -975,7 +976,13 @@ TEST(GpioBackend, AChipUnpluggedIsGoneThenFoundAgainByItsLabel) {
     fixture.kernel.chip_model.clear();
     fixture.kernel.get_error = 0;
     EXPECT_EQ(fixture.open(), HalStatus::ABSENT);
-    // Back, as another number.
+    // Two chips of the label: FAILED, as at a first open.
+    fixture.kernel.add_chip("gpiochip3", "board", 8);
+    fixture.kernel.add_chip("gpiochip5", "board", 8);
+    EXPECT_EQ(fixture.open(), HalStatus::FAILED);
+    EXPECT_TRUE(nothing_held(fixture));
+    fixture.kernel.chip_model.clear();
+    // Back alone, as another number.
     fixture.kernel.add_chip("gpiochip3", "board", 8).lines[1].high = true;
     ASSERT_EQ(fixture.open(), HalStatus::OK);
     const auto samples = fixture.read(status);
