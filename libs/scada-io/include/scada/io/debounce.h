@@ -27,8 +27,10 @@ public:
         : period_ns_(period_ns > 0 ? period_ns : 0) {}
 
     // The debounced level after the sample `raw` taken at `now_ns`.
-    // `now_ns` must not go back between two calls; a sample with an earlier
-    // time than the pending change's first one is taken as no time passed.
+    // Precondition: `now_ns` is a CLOCK_MONOTONIC time, so not negative,
+    // and does not go back between two calls; then `now_ns` less the
+    // pending change's start cannot overflow. A sample with an earlier time
+    // than the pending change's first one is taken as no time passed.
     SCADA_RT [[nodiscard]] bool apply(bool raw, std::int64_t now_ns) noexcept;
 
     // Back to "just opened": the pending change is dropped and the next

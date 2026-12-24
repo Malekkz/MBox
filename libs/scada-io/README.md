@@ -89,7 +89,8 @@ What it does (slices 107-b1, 107-b2 and 107-g):
     (the errno), PERIOD and SCAN_PERIOD (the scan period of the
     configuration the channel was opened with, so not a later live
     re-time's), and NOTE when a duration is shorter than it; once per
-    change, not at every reopen. If it is
+    change, not at every reopen. After a live re-time both can be stale
+    until the channel's next open. If it is
     refused, the open fails with that refusal's own reason. All the
     debounced lines of a refused request go to the decode.
   - **The decode's debounce** (`scada/io/debounce.h`): a duration on
