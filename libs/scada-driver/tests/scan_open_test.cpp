@@ -222,6 +222,19 @@ protected:
         return made;
     }
 
+    // A READ_NOW of d1's `button`, as the command core queues it.
+    [[nodiscard]] Order button_read() {
+        Order made{};
+        made.ticket = ++tickets_;
+        made.device = 0;
+        made.point = BUTTON;
+        made.output = detail::NO_OUTPUT;
+        made.epoch = link_.device(0).epoch();
+        made.request.operation = SCADA_OP_READ_NOW;
+        made.request.expiry_mono_ns = clock_.monotonic_ns() + 10 * SECOND_NS;
+        return made;
+    }
+
     [[nodiscard]] std::vector<detail::Outcome> outcomes() {
         std::vector<detail::Outcome> taken;
         detail::Outcome outcome{};
@@ -791,6 +804,89 @@ TEST_F(ScanOpenTest, AChannelWithAnOutputTreatsGoneAsAFailedRead) {
     EXPECT_EQ(lines_hal_.closes, 0U);
     engine_->scan();
     EXPECT_EQ(engine_->counts(0).reads, 3U);  // still read
+}
+
+// The three orders at a GONE (#525 a; 8.14, 13.5): each answered once.
+
+// A READ_NOW taken in the cycle whose read is GONE: no read reached the
+// device, so TIMEOUT NO_RESPONSE, and nothing more after the end.
+TEST_F(ScanGoneTest, AReadNowHeldWhenTheChannelGoesTimesOutOnce) {
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    build();
+    engine_->scan();
+    Order read = button_read();
+    ASSERT_TRUE(link_.admit(read));
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    const std::vector<detail::Outcome> taken = outcomes();
+    ASSERT_EQ(taken.size(), 1U);
+    EXPECT_EQ(taken.front().ticket, read.ticket);
+    EXPECT_EQ(taken.front().status, SCADA_RESULT_TIMEOUT);
+    EXPECT_EQ(taken.front().reason,
+              static_cast<std::uint16_t>(Reason::NO_RESPONSE));
+    EXPECT_FALSE(taken.front().sent);
+    EXPECT_EQ(link_.in_flight(), 0U);
+    engine_->scan();
+    EXPECT_TRUE(outcomes().empty());
+}
+
+// Check 11 at the scan: a READ_NOW to a channel that is gone is REJECTED
+// COMM_FAIL with no HAL call, as to a channel never opened.
+TEST_F(ScanGoneTest, AReadNowToAGoneChannelIsRefusedCommFail) {
+    open_then_gone();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    const std::uint64_t reads = engine_->counts(0).reads;
+    Order read = button_read();
+    ASSERT_TRUE(link_.admit(read));
+    engine_->scan();
+    const std::vector<detail::Outcome> taken = outcomes();
+    ASSERT_EQ(taken.size(), 1U);
+    EXPECT_EQ(taken.front().ticket, read.ticket);
+    EXPECT_EQ(taken.front().status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(taken.front().reason,
+              static_cast<std::uint16_t>(Reason::COMM_FAIL));
+    EXPECT_FALSE(taken.front().sent);
+    EXPECT_EQ(engine_->counts(0).reads, reads);
+    EXPECT_EQ(lines_hal_.reads_on_closed.load(), 0U);
+}
+
+// On a channel with an output GONE is a failed read (D-346): an order
+// written in that cycle keeps its own result, and one checked before it
+// is refused at its execution by the new epoch (D-344): REJECTED
+// COMM_FAIL, the device not RUNNING. Each answered once.
+TEST_F(ScanOpenTest, AHeldWriteOrderAtAGoneOfAnOutputChannelIsAnsweredOnce) {
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    build();
+    engine_->scan();
+    Order written = lamp_order();
+    const Order held = lamp_order();  // checked while the device ran
+    ASSERT_TRUE(link_.admit(written));
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    std::vector<detail::Outcome> taken = outcomes();
+    ASSERT_EQ(taken.size(), 1U);
+    EXPECT_EQ(taken.front().ticket, written.ticket);
+    EXPECT_EQ(taken.front().status, SCADA_RESULT_OK);
+    EXPECT_TRUE(taken.front().sent);
+    ASSERT_EQ(link_.device(0).state(), DeviceStatus::DEMOTED);
+    ASSERT_NE(link_.device(0).epoch(), held.epoch);
+    const std::uint32_t write_calls = lines_hal_.write_calls;
+    Order late = held;
+    ASSERT_TRUE(link_.admit(late));
+    engine_->scan();
+    taken = outcomes();
+    ASSERT_EQ(taken.size(), 1U);
+    EXPECT_EQ(taken.front().ticket, held.ticket);
+    // The epoch moved and the device is not RUNNING: COMM_FAIL.
+    EXPECT_EQ(taken.front().status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(taken.front().reason,
+              static_cast<std::uint16_t>(Reason::COMM_FAIL));
+    EXPECT_FALSE(taken.front().sent);
+    EXPECT_EQ(lines_hal_.write_calls, write_calls);
+    engine_->scan();
+    EXPECT_TRUE(outcomes().empty());
+    EXPECT_EQ(engine_->counts(0).gone, 0U);
 }
 
 // The end and the reopen under ThreadSanitizer, many times: the scan
