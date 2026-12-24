@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Static checks of the `check` build target.
 
-Runs four checks over the C++ sources and fails on any finding
-(docs/coding-standard.md, section 13):
+Runs five checks and fails on any finding (docs/coding-standard.md,
+section 13). The first four are over the C++ sources:
 
-  format  clang-format, configuration in .clang-format
-  tidy    clang-tidy, configuration in .clang-tidy; every finding is an error
-  banned  the banned list of the coding standard, section 12 (scada-banned)
-  rt      calls that a SCADA_RT function must not make (scada-rt)
+  format     clang-format, configuration in .clang-format
+  tidy       clang-tidy, configuration in .clang-tidy; every finding is an
+             error
+  banned     the banned list of the coding standard, section 12
+             (scada-banned)
+  rt         calls that a SCADA_RT function must not make (scada-rt)
+  decisions  the decisions log, one file per decision (decisions_check.py,
+             D-352); with --decisions-base, also that no decision file of
+             that revision was deleted or renamed
 
 `banned` and `rt` are sets of clang-query matchers, defined below.
 
@@ -37,13 +42,14 @@ import time
 import traceback
 
 import lint_selection
+import decisions_check
 import lint_shares
 
 MINIMUM_LLVM_MAJOR = 18
 SOURCE_ROOTS = ("libs", "services", "tools", "tests")
 HEADER_SUFFIXES = (".h", ".hpp")
 UNIT_SUFFIXES = (".cpp", ".cc", ".cxx")
-ALL_CHECKS = ("format", "tidy", "banned", "rt")
+ALL_CHECKS = ("format", "tidy", "banned", "rt", "decisions")
 
 EXIT_CLEAN = 0
 EXIT_FINDINGS = 1
@@ -717,6 +723,10 @@ def parse_arguments(arguments):
                         "REVISION and HEAD could have affected; everything "
                         "if that cannot be worked out (default: lint every "
                         "unit)")
+    parser.add_argument("--decisions-base", metavar="REVISION",
+                        help="decisions: also fail if a file of "
+                        "docs/decisions/ that REVISION has was deleted or "
+                        "renamed (D-352)")
     parser.add_argument("--tidy-share", type=parse_share_option,
                         metavar="K/N", help="lint with clang-tidy only "
                         "share K of N of the selected translation units, "
@@ -797,6 +807,12 @@ def main(arguments):
             rules += RT_RULES
         if rules:
             reports += run_matchers(options, checker, units, rules)
+        if "decisions" in options.only:
+            try:
+                reports += decisions_check.check(checker.source_dir,
+                                                 options.decisions_base)
+            except (OSError, RuntimeError, ValueError) as error:
+                raise CheckError(f"decisions: {error}") from error
     except CheckError as error:
         print(f"check: {error}", file=sys.stderr)
         return EXIT_CANNOT_RUN

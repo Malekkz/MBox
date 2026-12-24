@@ -44,7 +44,8 @@ Release builds add:
   `std::span` and `std::string_view` into an immediate abort instead of silent
   corruption. It stays on in release builds.
 - If the toolchain does not support a flag, record the substitute in
-  `docs/decisions.md`. Never drop a flag silently.
+  `docs/decisions/` (one file per decision; format in `docs/decisions.md`).
+  Never drop a flag silently.
 - A warning is never disabled for a whole target. See section 14 for single
   suppressions.
 
@@ -286,7 +287,8 @@ clang-tidy check groups, all enabled: `bugprone-*`, `cert-*`,
 `modernize-*`, `performance-*`, `readability-*`. Findings in `bugprone-*`,
 `cert-*`, `clang-analyzer-*`, `concurrency-*` and `cppcoreguidelines-*` are
 errors. Individual checks that prove unworkable are disabled in
-`.clang-tidy` with a one-line reason and an entry in `docs/decisions.md`.
+`.clang-tidy` with a one-line reason and an entry in `docs/decisions/` (one
+file per decision; format in `docs/decisions.md`).
 
 The sequence-lock read in `libscada-tag` is reported by ThreadSanitizer by
 design. It is the only permitted suppression of a race report, it is annotated
