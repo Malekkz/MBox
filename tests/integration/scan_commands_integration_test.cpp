@@ -16,7 +16,11 @@
 #include "command_core.h"
 #include "command_link.h"
 #include "command_thread.h"
+#include "fail_safe.h"
+#include "pending_texts.h"
+#include "scan_engine.h"
 #include "scan_runner.h"
+#include "system_tags.h"
 #include "tag_host.h"
 #include "tag_writer.h"
 
@@ -58,14 +62,23 @@ using scada::driver::ControlModel;
 using scada::driver::FailSafeAction;
 using scada::driver::Reason;
 using scada::driver::SystemClock;
+using scada::driver::detail::ChannelWatch;
 using scada::driver::detail::CommandThread;
+using scada::driver::detail::ControlRead;
+using scada::driver::detail::FailSafeRead;
 using scada::driver::detail::OrderLink;
 using scada::driver::detail::OrderWake;
 using scada::driver::detail::OutputHandles;
 using scada::driver::detail::OutputWatch;
+using scada::driver::detail::PendingRoom;
+using scada::driver::detail::PointHandles;
+using scada::driver::detail::RefusalHandover;
 using scada::driver::detail::ScanBegin;
 using scada::driver::detail::ScanRunner;
 using scada::driver::detail::ScanThread;
+using scada::driver::detail::SystemTagHandles;
+using scada::driver::detail::TagHost;
+using scada::driver::detail::TagWriter;
 using scada::driver::detail::TargetRef;
 using scada::driver::test::HalCompiled;
 using scada::driver::test::TestHal;
@@ -247,6 +260,30 @@ protected:
         release_scan();
         stop();
         return lines_.lines[LAMP_LINE].safe_writes;
+    }
+
+    // The scan's host for one device whose two outputs share the control
+    // process, for the test's thread: both threads are stopped, since the
+    // context is one thread's at a time.
+    [[nodiscard]] std::unique_ptr<TagHost> host_of_two_outputs() {
+        stop();
+        std::uint16_t process = 0;
+        EXPECT_EQ(scada_proc_resolve(ctx_io_, "control", &process), SCADA_OK);
+        const OutputWatch watch{.mode = io_handle("lamp_cmd.mode"),
+                                .controller = process};
+        no_tags_ = std::make_unique<TagWriter>(
+            ctx_io_, PointHandles{}, PendingRoom{}, SystemTagHandles{});
+        return std::make_unique<TagHost>(
+            ctx_io_, config_.channels.at(0), *no_tags_,
+            ChannelWatch{.first = {0}, .outputs = {watch, watch}},
+            no_refusals_);
+    }
+    [[nodiscard]] static ControlRead control_read(TagHost& host,
+                                                  std::uint32_t output,
+                                                  std::int64_t now) {
+        FailSafeRead read{};
+        host.fail_safe_read(0, output, now, read);
+        return read.control;
     }
 
     // The driver's threads over the test HAL, running.
@@ -552,6 +589,8 @@ private:
     std::unique_ptr<Requester> requester_;
     scada_ctx* ctx_io_ = nullptr;
     scada_ctx* control_ = nullptr;  // scada-control's stand-in
+    std::unique_ptr<TagWriter> no_tags_;
+    RefusalHandover no_refusals_;
     std::unique_ptr<ScanRunner> runner_;
     std::unique_ptr<OrderLink> link_;
     std::unique_ptr<ScanThread> thread_;
@@ -794,6 +833,20 @@ TEST_F(ScanCommands, ControlLostIsSeenWithTheModesOwnerDownToo) {
     EXPECT_EQ(fail_safe(), NONE);
     control_ends();
     EXPECT_TRUE(until([this] { return fail_safe() == APPLIED; }));
+}
+
+// Two outputs that share a controller see one read of it per cycle: a
+// controller that ends between their reads is up for both in that cycle,
+// and down for both in the next.
+TEST_F(ScanCommands, OutputsOfOneControllerSeeOneReadOfItPerCycle) {
+    ASSERT_TRUE(runs());
+    const std::unique_ptr<TagHost> host = host_of_two_outputs();
+    constexpr std::int64_t CYCLE = 1'000'000'000;
+    EXPECT_EQ(control_read(*host, 0, CYCLE), ControlRead::UP);
+    control_ends();
+    EXPECT_EQ(control_read(*host, 1, CYCLE), ControlRead::UP);
+    EXPECT_EQ(control_read(*host, 0, CYCLE + 1), ControlRead::DOWN);
+    EXPECT_EQ(control_read(*host, 1, CYCLE + 1), ControlRead::DOWN);
 }
 
 // In MANUAL the control process is not in charge: nothing is written.

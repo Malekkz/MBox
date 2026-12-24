@@ -365,6 +365,35 @@ TEST_F(LocalStopTest, ARowNotNamedIsNotWritten) {
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
 }
 
+// A row not named whose own condition is PENDING, held back because its
+// device is not usable (D-253), does not hold up the end: the end waits for
+// its own rows only.
+TEST_F(LocalStopTest, AnEndDoesNotWaitForAPendingRowNotNamed) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    ASSERT_EQ(lamp.name, "lamp_cmd");
+    lamp.fail_safe.on_control_loss = FailSafeAction::SAFE;
+    lamp.fail_safe.control_loss_after_ns = 0;
+    build();
+    open_and_run();
+    lines_hal_.failing_reads = 1000;
+    engine_->scan();
+    host_.set(true, detail::ControlRead::DOWN);
+    clock_.advance(SECOND_NS);
+    engine_->scan();
+    constexpr auto PENDING = static_cast<std::int64_t>(FailSafeState::PENDING);
+    ASSERT_EQ(tags_.fail_safe(0, 0), PENDING);
+    detail::EndFailureLimit failures;
+    const std::array<bool, 1> none{false};
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, none, failures);
+    engine_->scan();
+    EXPECT_TRUE(stop_->step(clock_.monotonic_ns()));
+    EXPECT_EQ(tags_.fail_safe(0, 0), PENDING);
+    const LocalStopReport report = stop_->finish({});
+    EXPECT_FALSE(report.timed_out);
+    EXPECT_EQ(report.failed + report.not_applied, 0U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+}
+
 constexpr std::int64_t START = 1000;
 constexpr std::int64_t END = START + detail::LOG_LIMIT_PERIOD_NS;
 

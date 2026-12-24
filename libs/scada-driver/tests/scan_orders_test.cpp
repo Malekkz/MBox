@@ -11,11 +11,13 @@
 #include "hal_fixture.h"
 #include "scada/common/fd.h"
 #include "scada/common/realtime.h"
+#include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
@@ -112,6 +114,33 @@ private:
     int asked_ = 0;
 };
 
+// Tags that take, as soon as a delivery's answers are posted, what the
+// command thread could take then, and the state it would read with it.
+class AnswerWatch final : public TagSink {
+public:
+    explicit AnswerWatch(OrderLink& link) : link_(&link) {}
+    SCADA_RT void write_point(
+        std::uint32_t /*device*/, std::uint32_t /*point*/,
+        const ProcessedSample& /*sample*/) noexcept override {}
+    SCADA_RT void device_state(std::uint32_t /*device*/,
+                               DeviceStatus /*state*/) noexcept override {}
+    SCADA_RT void delivery_ends() noexcept override {
+        detail::Outcome outcome{};
+        while (link_->take_outcome(outcome)) {
+            ++answers_;
+            state_ = link_->device(0).state();
+        }
+    }
+    [[nodiscard]] int answers() const noexcept { return answers_; }
+    // The first device's state at the last answer.
+    [[nodiscard]] DeviceStatus state() const noexcept { return state_; }
+
+private:
+    OrderLink* link_;
+    int answers_ = 0;
+    DeviceStatus state_ = DeviceStatus::CONNECTING;
+};
+
 class ScanOrdersTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -127,11 +156,12 @@ protected:
     }
 
     // The engine over the channel, open (`state`) or not (null).
-    void build(HalChannelState* state) {
+    void build(HalChannelState* state) { build(state, tags_); }
+    void build(HalChannelState* state, TagSink& tags) {
         const std::array<ScanChannel, 1> channels{
             ScanChannel{.compiled = &config_.channels.at(0),
                         .state = state,
-                        .tags = &tags_,
+                        .tags = &tags,
                         .link = &link_,
                         .host = &host_}};
         auto made = ScanEngine::create(hal_, channels, clock_);
@@ -575,6 +605,21 @@ TEST_F(ScanOrdersTest, AFailedWriteDemotesTheDeviceUntilTenOkReads) {
     EXPECT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
     EXPECT_EQ(outcome_of_one(order(LAMP, OrderList::ON)).status,
               SCADA_RESULT_OK);
+}
+
+// The refusal is posted after the device's state: whoever sees the answer
+// reads DEMOTED with it (3.5; D-344).
+TEST_F(ScanOrdersTest, TheAnswerOfAFailedWriteFindsTheDeviceDemoted) {
+    AnswerWatch watch(link());
+    build(state(), watch);
+    engine().scan();
+    ASSERT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
+    lines().failing_writes = 1;
+    Order lamp_on = order(LAMP, OrderList::ON);
+    admit(lamp_on);
+    engine().scan();
+    EXPECT_EQ(watch.answers(), 1);
+    EXPECT_EQ(watch.state(), DeviceStatus::DEMOTED);
 }
 
 // R-21: check 6 again right before the write.
