@@ -573,8 +573,8 @@ driver::HalPlacement IoHal::placement(
         // Only a chip on the platform bus opens in this build (D-345): its
         // calls are the scan thread's (DI 13.1), and one is a memory-mapped
         // controller's ioctl (D-359).
-        return driver::HalPlacement{.helper = false,
-                                    .call_bound_ns = GPIO_PLATFORM_CALL_BOUND_NS};
+        return driver::HalPlacement{
+            .helper = false, .call_bound_ns = GPIO_PLATFORM_CALL_BOUND_NS};
     }
     // A simulator channel by its `scan` (B.1): only an explicit `helper`
     // runs on a helper. A call waits at most the delay the tool may set.

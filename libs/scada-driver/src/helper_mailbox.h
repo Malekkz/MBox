@@ -8,18 +8,22 @@
 // write's completion is never dropped, and neither side ever waits for the
 // other: each polls one atomic, with no lock and no system call. Review by
 // a person: fail-safe output behaviour.
-#include "scada/common/realtime.h"
-#include "scada/driver/exchange.h"
-#include "scada/driver/hal.h"
-#include "scada/driver/sample_processing.h"
-#include "scada/driver/transport.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
+#include "scada/common/realtime.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/sample_processing.h"
+#include "scada/driver/transport.h"
 
 namespace scada::driver::detail {
+
+// The two sequences sit on cache lines of their own, so that the scan's
+// and the helper's stores do not share one.
+inline constexpr std::size_t MAILBOX_LINE_BYTES = 64;
 
 // What the scan asks of the helper for one exchange. Written by the scan
 // thread while no exchange is in flight, read by the helper while one is.
@@ -107,19 +111,19 @@ public:
     [[nodiscard]] std::size_t points() const noexcept { return points_; }
 
 private:
+    // Each written by one side and read by the other, on lines of their own.
+    alignas(MAILBOX_LINE_BYTES) std::atomic<std::uint64_t> request_seq_{0};
+    alignas(MAILBOX_LINE_BYTES) std::atomic<std::uint64_t> result_seq_{0};
+    // The scan thread's own.
+    alignas(MAILBOX_LINE_BYTES) std::uint64_t posted_ = 0;
+    std::uint64_t taken_ = 0;
+    std::int64_t posted_at_ = 0;
+    // The helper's own: the request it serves or last served.
+    alignas(MAILBOX_LINE_BYTES) std::uint64_t serving_ = 0;
     std::size_t outputs_;
     std::size_t points_;
     HelperRequest request_;
     HelperResult result_;
-    // The scan thread's own.
-    std::uint64_t posted_ = 0;
-    std::uint64_t taken_ = 0;
-    std::int64_t posted_at_ = 0;
-    // The helper's own: the request it serves or last served.
-    std::uint64_t serving_ = 0;
-    // Each written by one side and read by the other, on lines of their own.
-    alignas(64) std::atomic<std::uint64_t> request_seq_{0};
-    alignas(64) std::atomic<std::uint64_t> result_seq_{0};
 };
 
 // The helper's work on one channel in one of its cycles (13.5's order):

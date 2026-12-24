@@ -28,6 +28,9 @@ namespace scada::driver::test {
 
 inline constexpr std::uint32_t TEST_HAL_LINES = 64;
 
+// The call bound the test HALs answer by default (13.5, `placement`).
+inline constexpr std::int64_t TEST_CALL_BOUND_NS = 10'000'000;
+
 // The simulated hardware: the test sets inputs and failures, and reads
 // what the HAL wrote. One object per test, shared with the TestHal.
 struct TestLines {
@@ -74,7 +77,8 @@ struct TestLines {
     std::function<void()> before_read;
     // What placement answers after an OK open (13.1, 13.5; D-359): the
     // test's choice of the scan thread or a helper, and the call bound.
-    HalPlacement placement{.helper = false, .call_bound_ns = 10'000'000};
+    HalPlacement placement{.helper = false,
+                           .call_bound_ns = TEST_CALL_BOUND_NS};
     std::uint32_t opens = 0;
     std::uint32_t closes = 0;
     std::uint32_t write_calls = 0;  // write_outputs calls

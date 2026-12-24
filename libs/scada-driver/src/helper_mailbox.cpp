@@ -1,6 +1,16 @@
 #include "helper_mailbox.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include "scada/common/realtime.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/sample_processing.h"
+#include "scada/driver/transport.h"
 
 namespace scada::driver::detail {
 
@@ -54,7 +64,7 @@ namespace {
 template <typename Call>
 SCADA_RT void call_writes(const Clock& clock, std::span<const HalWrite> writes,
                           std::span<HalWriteResult> results, HelperCall& out,
-                          Call&& call) noexcept {
+                          const Call& call) noexcept {
     out = HelperCall{};
     if (writes.empty()) {
         return;

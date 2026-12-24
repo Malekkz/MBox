@@ -9,10 +9,16 @@
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
+#include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/transport.h"
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <thread>
+#include <utility>
 
 namespace scada::driver::detail {
 namespace {
@@ -62,8 +68,8 @@ TEST(HelperMailbox, OneExchangeIsInFlightUntilItsResultIsTaken) {
     HelperMailbox mailbox(2, 4);
     EXPECT_FALSE(mailbox.in_flight());
     EXPECT_EQ(mailbox.posted_at(), 0);
-    EXPECT_EQ(mailbox.take(), nullptr);   // nothing posted
-    EXPECT_EQ(mailbox.next(), nullptr);   // nothing to serve
+    EXPECT_EQ(mailbox.take(), nullptr);  // nothing posted
+    EXPECT_EQ(mailbox.next(), nullptr);  // nothing to serve
 
     HelperRequest& request = mailbox.request();
     request.read = true;
@@ -176,7 +182,7 @@ TEST(HelperMailbox, TheHelperCallsInTheContractsOrder) {
     EXPECT_EQ(result->safe_results[0], HalWriteResult::OK);
     EXPECT_EQ(result->write_results[0], HalWriteResult::OK);
     EXPECT_EQ(result->sample_count, 1U);  // the one input
-    EXPECT_TRUE(lines.lines[5].level);      // the order's write came last
+    EXPECT_TRUE(lines.lines[5].level);    // the order's write came last
     // 13.5: set_safe_state before write_outputs.
     EXPECT_LT(lines.last_safe_call, lines.last_write_call);
 }

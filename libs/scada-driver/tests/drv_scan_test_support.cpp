@@ -351,11 +351,14 @@ void ScriptedHal::close_channel(const CompiledChannel& channel,
     inner_.close_channel(channel, *scripted->inner);
 }
 
-HalPlacement ScriptedHal::placement(const CompiledChannel& channel,
-                                    const HalChannelState& state) const noexcept {
+HalPlacement ScriptedHal::placement(
+    const CompiledChannel& channel,
+    const HalChannelState& state) const noexcept {
     const auto* const scripted = dynamic_cast<const ScriptedState*>(&state);
-    return scripted == nullptr ? HalPlacement{.helper = false, .call_bound_ns = 10'000'000}
-                               : inner_.placement(channel, *scripted->inner);
+    return scripted == nullptr
+               ? HalPlacement{.helper = false,
+                              .call_bound_ns = TEST_CALL_BOUND_NS}
+               : inner_.placement(channel, *scripted->inner);
 }
 
 SCADA_RT HalChannelState& ScriptedHal::inner_of(

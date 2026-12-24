@@ -325,8 +325,9 @@ void TestHal::close_channel(const CompiledChannel& channel,
     }
 }
 
-HalPlacement TestHal::placement(const CompiledChannel& /*channel*/,
-                                const HalChannelState& /*state*/) const noexcept {
+HalPlacement TestHal::placement(
+    const CompiledChannel& /*channel*/,
+    const HalChannelState& /*state*/) const noexcept {
     return lines_->placement;
 }
 
