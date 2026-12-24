@@ -212,6 +212,61 @@ def shared_memory_includes(source_dir, files):
     return reports
 
 
+# The kernel's interface headers (D-345, the owner's ruling of 2026-12-19 on
+# #107): `#include <linux/...>` is a system interface under
+# `GPL-2.0 WITH Linux-syscall-note`, allowed only for a header listed in
+# third-party/system-interfaces.json, which the licence report shows. A text
+# rule, so that a header is checked too; it runs with the banned checks. No
+# NOLINT lifts it.
+SYSTEM_INTERFACE_CHECK = "scada-system-interface"
+# The kernel's interface headers: <linux/...>, <asm/...> and
+# <asm-generic/...>, also when written with quotes, which find the same
+# header once the project's own directories do not have it.
+SYSTEM_INTERFACE_INCLUDE = re.compile(
+    r'^\s*#\s*include\s*(?:<((?:linux|asm|asm-generic)/[^>]+)>'
+    r'|"((?:linux|asm|asm-generic)/[^"]+)")')
+SYSTEM_INTERFACE_LIST = "third-party/system-interfaces.json"
+
+
+def listed_system_interfaces(source_dir):
+    """The headers third-party/system-interfaces.json lists; none if the
+    file is not there."""
+    path = source_dir / SYSTEM_INTERFACE_LIST
+    if not path.exists():
+        return set()
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+        return {entry["header"] for entry in document["system_interfaces"]}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise CheckError(f"cannot read '{path}': {error}") from error
+
+
+def system_interface_includes(source_dir, files):
+    """Reports each include of a kernel interface header that
+    third-party/system-interfaces.json does not list."""
+    listed = None
+    reports = []
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            raise CheckError(f"cannot read '{path}': {error}") from error
+        for number, line in enumerate(text.splitlines(), start=1):
+            match = SYSTEM_INTERFACE_INCLUDE.match(line)
+            if not match:
+                continue
+            if listed is None:
+                listed = listed_system_interfaces(source_dir)
+            header = match.group(1) or match.group(2)
+            if header not in listed:
+                reports.append(
+                    f"{path}:{number}:1: error: <{header}> is a "
+                    f"kernel interface header not listed in "
+                    f"{SYSTEM_INTERFACE_LIST} (D-345) "
+                    f"[{SYSTEM_INTERFACE_CHECK}]")
+    return reports
+
+
 # First version of the real-time check: direct calls to a small deny-list.
 # It does not follow calls into other functions.
 RT_RULES = [
@@ -736,6 +791,8 @@ def main(arguments):
             rules += BANNED_RULES
             reports += shared_memory_includes(checker.source_dir.resolve(),
                                               files)
+            reports += system_interface_includes(
+                checker.source_dir.resolve(), files)
         if "rt" in options.only:
             rules += RT_RULES
         if rules:

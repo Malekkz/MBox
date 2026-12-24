@@ -23,6 +23,8 @@ set(SCADA_REPORT_DIR "${CMAKE_BINARY_DIR}/reports")
 scada_dependencies(
   LIST "${CMAKE_CURRENT_SOURCE_DIR}/third-party/dependencies.json"
   ALLOWLIST "${CMAKE_CURRENT_SOURCE_DIR}/third-party/licence-allowlist.json"
+  SYSTEM_INTERFACES
+    "${CMAKE_CURRENT_SOURCE_DIR}/third-party/system-interfaces.json"
   OUTPUT_DIR "${SCADA_REPORT_DIR}")
 install(FILES
   "${SCADA_REPORT_DIR}/licence-report.md"

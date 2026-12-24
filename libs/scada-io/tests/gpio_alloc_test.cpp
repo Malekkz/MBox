@@ -1,0 +1,224 @@
+// The `gpio` backend's read of the cycle makes no allocation (driver
+// interface contract 2.5, 13.5 and conformance test 3, for a `gpio`
+// channel; #107 slice 107-g, D-345): 10,000 reads of a channel of 70 input
+// lines in two line requests, with changing levels and failed reads,
+// through the I/O HAL on a kernel the test makes up. Every allocation of
+// this program is counted while armed: `operator new`, the C library's
+// `malloc`, `calloc` and `realloc` (wrapped by the linker, D-236), and
+// every `mmap` of the program's own code (D-240). Not registered in the
+// sanitizer builds, whose runtime allocates on its own.
+
+#include "gpio_fake_kernel.h"
+#include "io_fixture.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/hal.h"
+#include "scada/io/io_hal.h"
+#include "scada/io/sim_state.h"
+
+#include <gtest/gtest.h>
+#include <sys/types.h>
+
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <new>
+#include <string>
+#include <thread>
+
+// The C library's allocator under the linker's --wrap: every call of this
+// program and of the static libraries linked into it reaches the
+// `__wrap_` functions below, which count and call the `__real_` ones.
+// NOLINTBEGIN(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp): the linker's names
+extern "C" {
+void* __real_malloc(std::size_t size);
+void* __real_calloc(std::size_t count, std::size_t size);
+void* __real_realloc(void* memory, std::size_t size);
+void* __wrap_malloc(std::size_t size);
+void* __wrap_calloc(std::size_t count, std::size_t size);
+void* __wrap_realloc(void* memory, std::size_t size);
+void* __real_mmap(void* address, std::size_t length, int protection, int flags,
+                  int descriptor, off_t offset);
+void* __wrap_mmap(void* address, std::size_t length, int protection, int flags,
+                  int descriptor, off_t offset);
+}
+// NOLINTEND(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+
+namespace {
+
+// Allocations made while `armed`, by any thread: the counter of this test
+// program, which the replaced allocator below must reach.
+// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<bool> armed{false};
+std::atomic<std::uint64_t> allocations{0};
+// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
+
+void count_if_armed() noexcept {
+    if (armed.load(std::memory_order_relaxed)) {
+        allocations.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// `operator new`: counted once, from the C library's allocator itself.
+void* counted(std::size_t size) {
+    count_if_armed();
+    void* memory = __real_malloc(size == 0 ? 1 : size);
+    if (memory == nullptr) {
+        throw std::bad_alloc();
+    }
+    return memory;
+}
+
+}  // namespace
+
+// NOLINTBEGIN(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp): the linker's names
+void* __wrap_malloc(std::size_t size) {
+    count_if_armed();
+    return __real_malloc(size);
+}
+void* __wrap_calloc(std::size_t count, std::size_t size) {
+    count_if_armed();
+    return __real_calloc(count, size);
+}
+void* __wrap_realloc(void* memory, std::size_t size) {
+    count_if_armed();
+    return __real_realloc(memory, size);
+}
+// A mapping counts as an allocation: LargeAllocator's blocks of 64 KiB or
+// more (D-240). Only the calls of this program's code are wrapped; the C
+// library's own mappings (thread stacks, its allocator) are not.
+void* __wrap_mmap(void* address, std::size_t length, int protection, int flags,
+                  int descriptor, off_t offset) {
+    count_if_armed();
+    return __real_mmap(address, length, protection, flags, descriptor, offset);
+}
+// NOLINTEND(readability-identifier-naming,bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+
+// NOLINTBEGIN(cppcoreguidelines-no-malloc,hicpp-no-malloc,misc-new-delete-overloads,readability-inconsistent-declaration-parameter-name,cppcoreguidelines-owning-memory): the replaced global allocator of this test program
+void* operator new(std::size_t size) {
+    return counted(size);
+}
+void* operator new[](std::size_t size) {
+    return counted(size);
+}
+void operator delete(void* memory) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete[](void* memory) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete(void* memory, std::size_t /*size*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+void operator delete[](void* memory, std::size_t /*size*/) noexcept {
+    std::free(memory);  // NOLINT(scada-banned): the replaced allocator
+}
+// NOLINTEND(cppcoreguidelines-no-malloc,hicpp-no-malloc,misc-new-delete-overloads,readability-inconsistent-declaration-parameter-name,cppcoreguidelines-owning-memory)
+
+namespace scada::io {
+namespace {
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+constexpr std::uint32_t READS = 10'000;
+constexpr std::uint32_t LINES = 70;
+
+// Keeps an allocation the optimiser could otherwise drop.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+void* volatile escaped = nullptr;
+
+// Allocations counted while `work` runs on a thread of its own, armed
+// only inside its body: the thread's start and end are not counted.
+template <typename Work>
+std::uint64_t allocations_on_a_thread(Work work) {
+    const std::uint64_t before = allocations.load();
+    std::thread thread([&work] {
+        armed.store(true);
+        work();
+        armed.store(false);
+    });
+    thread.join();
+    return allocations.load() - before;
+}
+
+TEST(GpioAllocation, TheCounterSeesAnAllocation) {
+    const std::uint64_t counted = allocations_on_a_thread([] {
+        auto held = std::make_unique<std::array<std::byte, 64>>();
+        escaped = held.get();
+    });
+    escaped = nullptr;
+    EXPECT_EQ(counted, 1U);
+}
+
+// What READS reads of `channel` gave, with each line's level changing and
+// one read in 97 failing (ENODEV: the chip went away).
+struct ReadCounts {
+    std::uint64_t good = 0;
+    std::uint64_t failed = 0;
+    std::uint64_t highs = 0;
+};
+
+ReadCounts read_many(const IoHal& hal, const driver::CompiledChannel& channel,
+                     driver::HalChannelState& state, test::FakeKernel& kernel) {
+    std::array<driver::DeliveredSample, LINES> storage{};
+    ReadCounts counts;
+    for (std::uint32_t read = 0; read < READS; ++read) {
+        kernel.chip_model[0].lines[read % LINES].high = (read & 1U) != 0;
+        kernel.get_error = read % 97 == 0 ? ENODEV : 0;
+        driver::SampleSink sink(storage);
+        if (hal.read_inputs(channel, state, sink) != driver::HalStatus::OK) {
+            ++counts.failed;
+            continue;
+        }
+        ++counts.good;
+        for (const driver::DeliveredSample& each : sink.samples()) {
+            counts.highs += each.sample.raw.number_u;
+        }
+    }
+    return counts;
+}
+
+// LINES inputs `p<n>` on lines 0 to LINES - 1.
+std::string inputs() {
+    std::string points;
+    for (std::uint32_t each = 0; each < LINES; ++each) {
+        points += "          - { name: p" + std::to_string(each) +
+                  ", address: { line: " + std::to_string(each) +
+                  ", direction: input } }\n";
+    }
+    return points;
+}
+
+TEST(GpioAllocation, TenThousandReadsAllocateNothing) {
+    const test::IoCompiled compiled =
+        test::compile_io(test::io_tree("backend: gpio, chip: board", inputs()));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    const driver::CompiledChannel& channel = compiled.config.channels.at(0);
+    test::FakeKernel kernel;
+    kernel.add_chip("gpiochip0", "board", 80);
+    const test::TestClock clock;
+    const IoHal hal(clock, nullptr, sim::SimWriter::IO, &kernel);
+    std::unique_ptr<driver::HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(channel, state), driver::HalStatus::OK);
+    ASSERT_EQ(kernel.requests_made.size(), 2U);
+
+    ReadCounts counts;
+    const std::uint64_t counted = allocations_on_a_thread(
+        [&] { counts = read_many(hal, channel, *state, kernel); });
+    EXPECT_EQ(counted, 0U);
+    // Every read ran, failed ones included, and the levels were seen.
+    EXPECT_TRUE(counts.failed == READS / 97 + 1 &&
+                counts.good == READS - counts.failed && counts.highs > 0)
+        << counts.good << " good, " << counts.failed << " failed, "
+        << counts.highs << " high";
+    hal.close_channel(channel, *state);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::io

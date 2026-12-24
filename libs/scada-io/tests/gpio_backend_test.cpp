@@ -1,0 +1,696 @@
+// The `gpio` backend, inputs only (driver interface contract 13;
+// configuration schemas contract annex B; #107 slice 107-g, D-345), on a
+// kernel the test makes up (`gpio_fake_kernel.h`): the chip found by its
+// label, what the backend does when the kernel lacks what it needs, the
+// line requests and their settings, the read of the cycle, and the release
+// of every line.
+
+#include "gpio_fake_kernel.h"
+#include "gpio_uapi.h"
+#include "io_fixture.h"
+#include "scada/common/log.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
+#include "scada/io/gpio_kernel.h"
+#include "scada/io/io_hal.h"
+#include "scada/io/sim_state.h"
+
+#include <gtest/gtest.h>
+#include <linux/gpio.h>
+
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <ostream>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace scada::io {
+namespace {
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+using driver::DeliveredSample;
+using driver::HalChannelState;
+using driver::HalStatus;
+using driver::HalWrite;
+using driver::HalWriteResult;
+using test::compile_io;
+using test::FakeChip;
+using test::FakeKernel;
+using test::IoCompiled;
+using test::TestClock;
+
+constexpr std::string_view CHANNEL = "backend: gpio, chip: board";
+
+// The records a logger delivered, each as "LEVEL|message|KEY=value|...".
+class Records {
+public:
+    void add(std::string line) {
+        const std::lock_guard<std::mutex> hold(mutex_);
+        lines_.push_back(std::move(line));
+    }
+    [[nodiscard]] std::vector<std::string> lines() const {
+        const std::lock_guard<std::mutex> hold(mutex_);
+        return lines_;
+    }
+    [[nodiscard]] std::size_t count(std::string_view part) const {
+        std::size_t found = 0;
+        for (const std::string& line : lines()) {
+            if (line.find(part) != std::string::npos) {
+                ++found;
+            }
+        }
+        return found;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<std::string> lines_;
+};
+
+class RecordsSink final : public LogSink {
+public:
+    explicit RecordsSink(Records& records) : records_(&records) {}
+    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
+        try {
+            std::string line = std::to_string(static_cast<int>(record.level)) +
+                               "|" + std::string(record.message);
+            for (const LogField& field : record.fields) {
+                line.append("|").append(field.key).append("=").append(
+                    field.value);
+            }
+            records_->add(std::move(line));
+        } catch (...) {
+            return {StatusCode::RESOURCE_EXHAUSTED, "no memory"};
+        }
+        return {};
+    }
+
+private:
+    Records* records_;
+};
+
+// A whole tree, for a fixture.
+struct Tree {
+    std::string yaml;
+};
+
+// A channel of `points` on the chip `board`, compiled, and an I/O HAL on
+// the fake kernel whose records go to `records` once `logger` is reset.
+struct Fixture {
+    explicit Fixture(std::string_view points,
+                     std::string_view channel = CHANNEL)
+        : Fixture(Tree{test::io_tree(channel, points)}) {}
+
+    explicit Fixture(const Tree& tree) {
+        compiled = compile_io(tree.yaml);
+        Result<Logger> made =
+            Logger::create(std::make_unique<RecordsSink>(records),
+                           LoggerOptions{.component = "scada-io-test",
+                                         .min_level = LogLevel::DEBUG});
+        if (made.ok()) {
+            logger.emplace(std::move(made).value());
+        }
+        hal = std::make_unique<IoHal>(clock, logger ? &*logger : nullptr,
+                                      sim::SimWriter::IO, &kernel);
+    }
+
+    [[nodiscard]] const driver::CompiledChannel& channel() const {
+        return compiled.config.channels.at(0);
+    }
+
+    HalStatus open() { return hal->open_channel(channel(), state); }
+
+    // The samples of one read, by point index; empty on FAILED.
+    std::map<std::uint32_t, bool> read(HalStatus& status) const {
+        std::array<DeliveredSample, 256> storage{};
+        driver::SampleSink sink(storage);
+        status = hal->read_inputs(channel(), *state, sink);
+        std::map<std::uint32_t, bool> out;
+        for (const DeliveredSample& each : sink.samples()) {
+            out[each.point] = each.sample.raw.number_u != 0;
+        }
+        return out;
+    }
+
+    // Every record so far; the logger is gone afterwards.
+    std::vector<std::string> records_now() {
+        logger.reset();
+        return records.lines();
+    }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a test's fixture, read and set by the test
+    TestClock clock;
+    FakeKernel kernel;
+    Records records;
+    std::optional<Logger> logger;
+    IoCompiled compiled;
+    std::unique_ptr<IoHal> hal;
+    std::unique_ptr<HalChannelState> state;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes)
+};
+
+// The flags and debounce period of each of `count` lines from offset 0 of
+// the first chip, as the requests that hold them give them.
+std::vector<std::pair<std::uint64_t, std::uint32_t>> settings_of(
+    const FakeKernel& kernel, std::uint32_t count) {
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> out;
+    for (std::uint32_t offset = 0; offset < count; ++offset) {
+        std::uint64_t flags = 0;
+        std::uint32_t debounce = 0;
+        if (!kernel.settings_of(0, offset, flags, debounce)) {
+            flags = UINT64_MAX;  // not held: no request gives it settings
+        }
+        out.emplace_back(flags, debounce);
+    }
+    return out;
+}
+
+// The number of lines of each request made, in order.
+std::vector<std::uint32_t> request_sizes(const FakeKernel& kernel) {
+    std::vector<std::uint32_t> out;
+    out.reserve(kernel.requests_made.size());
+    for (const gpio_v2_line_request& each : kernel.requests_made) {
+        out.push_back(each.num_lines);
+    }
+    return out;
+}
+
+std::string input(std::string_view name, std::string_view line,
+                  std::string_view more = {}) {
+    std::string text = "          - { name: ";
+    text += name;
+    text += ", address: { line: ";
+    text += line;
+    text += ", direction: input";
+    text += more;
+    text += " } }\n";
+    return text;
+}
+
+std::size_t count_in(const std::vector<std::string>& lines,
+                     std::string_view part) {
+    std::size_t found = 0;
+    for (const std::string& line : lines) {
+        if (line.find(part) != std::string::npos) {
+            ++found;
+        }
+    }
+    return found;
+}
+
+// Inputs on the chips `other` and `board`: `a` by offset 2, `b` by the
+// name of line 5, `c` by offset 7 of `board`.
+constexpr std::string_view THREE_INPUTS =
+    "          - { name: a, address: { line: 2, direction: input } }\n"
+    "          - { name: b, address: { line: line5, direction: input } }\n"
+    "          - { name: c, address: { line: 7, direction: input } }\n";
+
+void two_chips(FakeKernel& kernel) {
+    kernel.add_chip("gpiochip0", "other", 4);
+    kernel.add_chip("gpiochip1", "board", 8);
+}
+
+// A channel of inputs runs: its lines are requested on the chip of its
+// label, a line named or given by offset, in one request, and the chip is
+// closed after.
+TEST(GpioBackend, TheInputsOfAChipFoundByItsLabelAreRequested) {
+    Fixture fixture(THREE_INPUTS);
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    EXPECT_TRUE(fixture.channel().not_run.empty());
+    two_chips(fixture.kernel);
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    ASSERT_NE(fixture.state, nullptr);
+    EXPECT_EQ(fixture.kernel.held_offsets(1),
+              (std::set<std::uint32_t>{2, 5, 7}));
+    EXPECT_EQ(fixture.kernel.held_offsets(0), std::set<std::uint32_t>{});
+    EXPECT_EQ(fixture.kernel.open_chips, 0) << "the chip is closed after";
+    ASSERT_EQ(fixture.kernel.requests_made.size(), 1U);
+    EXPECT_EQ(gpio::name_of(fixture.kernel.requests_made[0].consumer),
+              "scada-io");
+}
+
+// Its reads follow the lines, by the point's index within the channel;
+// the close releases every line.
+TEST(GpioBackend, TheInputsFollowTheLines) {
+    Fixture fixture(THREE_INPUTS);
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    two_chips(fixture.kernel);
+    fixture.kernel.chip_model[1].lines[5].high = true;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    HalStatus status = HalStatus::FAILED;
+    std::map<std::uint32_t, bool> samples = fixture.read(status);
+    EXPECT_EQ(status, HalStatus::OK);
+    EXPECT_EQ(samples, (std::map<std::uint32_t, bool>{
+                           {0, false}, {1, true}, {2, false}}));
+    fixture.kernel.chip_model[1].lines[5].high = false;
+    fixture.kernel.chip_model[1].lines[7].high = true;
+    samples = fixture.read(status);
+    EXPECT_EQ(samples, (std::map<std::uint32_t, bool>{
+                           {0, false}, {1, false}, {2, true}}));
+
+    fixture.hal->close_channel(fixture.channel(), *fixture.state);
+    EXPECT_TRUE(fixture.kernel.live.empty()) << "every line is released";
+}
+
+// `active_low`, `bias` and `debounce` are the kernel's: they go in the
+// request, line by line (B.2).
+TEST(GpioBackend, EachLineIsRequestedWithItsSettings) {
+    Fixture fixture(input("plain", "0") +
+                    input("low", "1", ", active_low: true") +
+                    input("up", "2", ", bias: pull_up") +
+                    input("down", "3", ", bias: pull_down, debounce: 20ms") +
+                    input("bounce", "4", ", debounce: 5ms"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    fixture.kernel.add_chip("gpiochip0", "board", 8);
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    const std::uint64_t input_flag = GPIO_V2_LINE_FLAG_INPUT;
+    const std::vector<std::pair<std::uint64_t, std::uint32_t>> expected{
+        {input_flag, 0},
+        {input_flag | GPIO_V2_LINE_FLAG_ACTIVE_LOW, 0},
+        {input_flag | GPIO_V2_LINE_FLAG_BIAS_PULL_UP, 0},
+        {input_flag | GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN, 20000},
+        {input_flag, 5000}};
+    EXPECT_EQ(settings_of(fixture.kernel, 5), expected);
+    EXPECT_EQ(request_sizes(fixture.kernel), std::vector<std::uint32_t>{5});
+}
+
+// `count` inputs `p<n>` on lines 0 to count - 1.
+std::string inputs(int count) {
+    std::string points;
+    for (int each = 0; each < count; ++each) {
+        points += input("p" + std::to_string(each), std::to_string(each));
+    }
+    return points;
+}
+
+// 64 lines a request: more lines take another request, and a read gives
+// every line, in both.
+TEST(GpioBackend, LinesBeyondOneRequestTakeAnother) {
+    Fixture many(inputs(70));
+    ASSERT_TRUE(many.compiled.status.ok()) << many.compiled.errors;
+    many.kernel.add_chip("gpiochip0", "board", 80);
+    many.kernel.chip_model[0].lines[69].high = true;
+    ASSERT_EQ(many.open(), HalStatus::OK);
+    EXPECT_EQ(request_sizes(many.kernel), (std::vector<std::uint32_t>{64, 6}));
+    HalStatus status = HalStatus::FAILED;
+    const std::map<std::uint32_t, bool> samples = many.read(status);
+    EXPECT_EQ(status, HalStatus::OK);
+    ASSERT_EQ(samples.size(), 70U);
+    EXPECT_TRUE(samples.at(69));
+    EXPECT_FALSE(samples.at(0));
+}
+
+// 10 attributes a request: eleven different debounce periods take a
+// second request, and every line keeps its own.
+TEST(GpioBackend, AttributesBeyondOneRequestTakeAnother) {
+    std::string bouncing;
+    for (int each = 0; each < 11; ++each) {
+        bouncing += input("b" + std::to_string(each), std::to_string(each),
+                          ", debounce: " + std::to_string(each + 1) + "ms");
+    }
+    Fixture settings(bouncing);
+    ASSERT_TRUE(settings.compiled.status.ok()) << settings.compiled.errors;
+    settings.kernel.add_chip("gpiochip0", "board", 16);
+    ASSERT_EQ(settings.open(), HalStatus::OK);
+    EXPECT_EQ(request_sizes(settings.kernel),
+              (std::vector<std::uint32_t>{10, 1}));
+    EXPECT_EQ(settings.kernel.requests_made.at(0).config.num_attrs, 10U);
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> expected;
+    for (std::uint32_t offset = 0; offset < 11; ++offset) {
+        expected.emplace_back(GPIO_V2_LINE_FLAG_INPUT, (offset + 1) * 1000);
+    }
+    EXPECT_EQ(settings_of(settings.kernel, 11), expected);
+}
+
+// The lines of a disabled device are not requested and not read (DI 3.5;
+// the #517 erratum to 13.5).
+TEST(GpioBackend, ADisabledDevicesLinesAreLeftAlone) {
+    Fixture fixture(
+        Tree{"channels:\n"
+             "  - protocol: io\n"
+             "    file: drivers/io/c1.yaml\n"
+             "    channel: { name: c1, backend: gpio, chip: board }\n"
+             "    devices:\n"
+             "      - name: d1\n"
+             "        enabled: false\n"
+             "        points:\n" +
+             input("off", "1") +
+             "      - name: d2\n"
+             "        points:\n" +
+             input("on", "2")});
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    fixture.kernel.add_chip("gpiochip0", "board", 4);
+    fixture.kernel.chip_model[0].lines[1].high = true;
+    fixture.kernel.chip_model[0].lines[2].high = true;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    EXPECT_EQ(fixture.kernel.held_offsets(0), std::set<std::uint32_t>{2});
+    HalStatus status = HalStatus::FAILED;
+    EXPECT_EQ(fixture.read(status), (std::map<std::uint32_t, bool>{{1, true}}));
+}
+
+struct OpenCase {
+    OpenCase(std::string name_is, std::string points_are,
+             std::string channel_is, void (*kernel_is)(FakeKernel&),
+             HalStatus expected_is, std::string reason_is,
+             std::string record_points_are = {})
+        : name(std::move(name_is)),
+          points(std::move(points_are)),
+          channel(std::move(channel_is)),
+          kernel(kernel_is),
+          expected(expected_is),
+          reason(std::move(reason_is)),
+          record_points(std::move(record_points_are)) {}
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a test's case, read by the test
+    std::string name;
+    std::string points;
+    std::string channel;
+    // The kernel as the case has it.
+    void (*kernel)(FakeKernel&);
+    HalStatus expected;
+    std::string reason;
+    std::string record_points;  // the record's POINTS, if it has the field
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes)
+};
+
+// NOLINTNEXTLINE(readability-identifier-naming): the name GoogleTest looks for
+void PrintTo(const OpenCase& each, std::ostream* out) {
+    *out << each.name;
+}
+
+void board_of_8(FakeKernel& kernel) {
+    kernel.add_chip("gpiochip0", "board", 8);
+}
+
+class GpioOpenFails : public ::testing::TestWithParam<OpenCase> {};
+
+// What the backend does when the kernel, the chip or a line is not as the
+// channel needs: FAILED or ABSENT, never a channel half opened, no line
+// left held, and the reason in one record (D-345).
+// No state, no line held and no chip open after a failed open.
+::testing::AssertionResult nothing_held(const Fixture& fixture) {
+    if (fixture.state != nullptr) {
+        return ::testing::AssertionFailure() << "a state was set";
+    }
+    if (!fixture.kernel.live.empty()) {
+        return ::testing::AssertionFailure() << "a line was left held";
+    }
+    if (fixture.kernel.open_chips != 0) {
+        return ::testing::AssertionFailure() << "a chip was left open";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// One record of the failed open, with the case's whole reason (so nothing
+// was cut at a field's 96 bytes), its channel, and its points if any.
+::testing::AssertionResult one_record(const std::vector<std::string>& records,
+                                      const OpenCase& each) {
+    const std::string points =
+        each.record_points.empty() ? "" : "POINTS=" + each.record_points;
+    const bool right =
+        count_in(records, "gpio channel not opened") == 1 &&
+        count_in(records, "MESSAGE_ID=io-gpio-channel-not-opened") == 1 &&
+        count_in(records, each.reason) == 1 &&
+        count_in(records, "CHANNEL=c1") == 1 &&
+        count_in(records, "POINTS=") == (points.empty() ? 0U : 1U) &&
+        (points.empty() || count_in(records, points) == 1);
+    if (!right) {
+        return ::testing::AssertionFailure()
+               << ::testing::PrintToString(records);
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST_P(GpioOpenFails, NothingIsLeftHeldAndTheReasonIsRecorded) {
+    const OpenCase& each = GetParam();
+    Fixture fixture(each.points, each.channel.empty() ? CHANNEL : each.channel);
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    each.kernel(fixture.kernel);
+    EXPECT_EQ(fixture.open(), each.expected);
+    EXPECT_TRUE(nothing_held(fixture));
+    // A retry with the same reason writes no second record (13.5).
+    EXPECT_EQ(fixture.open(), each.expected);
+    EXPECT_TRUE(one_record(fixture.records_now(), each));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Cases, GpioOpenFails,
+    ::testing::Values(
+        OpenCase{"NoGpio", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     kernel.support_is = gpio::Support::NO_GPIO;
+                 },
+                 HalStatus::FAILED, "the kernel has no GPIO"},
+        OpenCase{"NoCharacterDevice", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     kernel.support_is = gpio::Support::NO_CDEV;
+                     board_of_8(kernel);
+                 },
+                 HalStatus::FAILED, "has no character device"},
+        OpenCase{"NoVersion2", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.line_info_error = ENOTTY;
+                 },
+                 HalStatus::FAILED, "no version 2"},
+        OpenCase{"NoVersion2ByName", input("a", "line1"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.line_info_error = EINVAL;
+                 },
+                 HalStatus::FAILED, "no version 2"},
+        OpenCase{"NoChipOfTheLabel", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     kernel.add_chip("gpiochip0", "other", 8);
+                 },
+                 HalStatus::ABSENT, "no GPIO chip is labelled board"},
+        OpenCase{"NoChipAtAll", input("a", "1"), "", [](FakeKernel&) {},
+                 HalStatus::ABSENT, "no GPIO chip is labelled board"},
+        OpenCase{"TwoChipsOfTheLabel", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     kernel.add_chip("gpiochip3", "board", 8);
+                     kernel.add_chip("gpiochip0", "board", 8);
+                 },
+                 HalStatus::FAILED,
+                 "two chips are labelled board: gpiochip0 and gpiochip3"},
+        OpenCase{"AChipNotReadable", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     kernel.add_chip("gpiochip0", "other", 8).open_error =
+                         EACCES;
+                 },
+                 HalStatus::FAILED, "gpiochip0: EACCES"},
+        OpenCase{"AnOffsetNotOnTheChip", input("a", "8"), "", board_of_8,
+                 HalStatus::ABSENT,
+                 "line 8 is not on the chip, which has 8 lines", "a"},
+        OpenCase{"ANameNotOnTheChip", input("a", "lamp"), "", board_of_8,
+                 HalStatus::ABSENT, "no line lamp on the chip", "a"},
+        OpenCase{"ANameOnTwoLines", input("a", "twice"), "",
+                 [](FakeKernel& kernel) {
+                     FakeChip& chip = kernel.add_chip("gpiochip0", "board", 8);
+                     chip.lines[1].name = "twice";
+                     chip.lines[6].name = "twice";
+                 },
+                 HalStatus::FAILED, "two lines of the chip are named twice",
+                 "a"},
+        OpenCase{"ANameTooLong", input("a", "a-line-name-of-thirty-two-bytes!"),
+                 "", board_of_8, HalStatus::FAILED,
+                 "a line name has more than 31 bytes, the kernel's limit", "a"},
+        OpenCase{"ALabelTooLong", input("a", "1"),
+                 "backend: gpio, chip: a-chip-label-of-thirty-two-bytes",
+                 board_of_8, HalStatus::FAILED,
+                 "the chip label has more than 31 bytes, the kernel's limit"},
+        OpenCase{"OneLineByNameAndByOffset",
+                 input("a", "line3") + input("b", "3"), "", board_of_8,
+                 HalStatus::FAILED, "two points are line 3 of the chip",
+                 "a, b"},
+        OpenCase{"ALineInUse", input("a", "1") + input("b", "2"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.chip_model[0].lines[2].used = true;
+                 },
+                 HalStatus::FAILED, "a line is in use by another consumer",
+                 "a, b"},
+        OpenCase{"NotPermitted", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.request_error = EACCES;
+                     kernel.requests_refused = 2;
+                 },
+                 HalStatus::FAILED,
+                 "may not be requested: EACCES (the device's group or "
+                 "permissions)",
+                 "a"},
+        OpenCase{"ASettingRefused", input("a", "1", ", debounce: 10ms"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.request_error = EINVAL;
+                     kernel.requests_refused = 2;
+                 },
+                 HalStatus::FAILED,
+                 "debounce refused: EINVAL (an unsupported bias is "
+                 "ignored); no decode debounce yet (#524)",
+                 "a"},
+        // A controller whose lines give the kernel no interrupt cannot have
+        // the kernel's own debounce.
+        OpenCase{"ADebounceWithoutAnInterrupt",
+                 input("a", "1", ", debounce: 10ms"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.request_error = ENXIO;
+                     kernel.requests_refused = 2;
+                 },
+                 HalStatus::FAILED,
+                 "debounce refused: ENXIO (no interrupt for it); no decode "
+                 "debounce yet (#524)",
+                 "a"},
+        // ENXIO without a debounce is not about debounce.
+        OpenCase{"AnotherErrorWithoutADebounce", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.request_error = ENXIO;
+                     kernel.requests_refused = 2;
+                 },
+                 HalStatus::FAILED, "the lines could not be requested: ENXIO",
+                 "a"},
+        OpenCase{"AChipNotMemoryMapped", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.chip_model[0].placement = gpio::Placement::OTHER;
+                 },
+                 HalStatus::FAILED,
+                 "gpiochip0 is not memory-mapped, or its bus is unknown: it "
+                 "needs a helper thread (DI 13.1)"},
+        OpenCase{"AChipOfAnUnknownBus", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.chip_model[0].placement = gpio::Placement::UNKNOWN;
+                 },
+                 HalStatus::FAILED, "it needs a helper thread"},
+        OpenCase{"ScanByAHelper", input("a", "1"),
+                 "backend: gpio, chip: board, scan: helper", board_of_8,
+                 HalStatus::FAILED, "scan: helper needs a helper thread"}),
+    [](const ::testing::TestParamInfo<OpenCase>& param) {
+        return param.param.name;
+    });
+
+// The second of two requests refused: the first one's lines are released
+// before the open returns (DI 13.5's strong guarantee).
+TEST(GpioBackend, ARefusedSecondRequestReleasesTheFirst) {
+    Fixture fixture(inputs(66));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    fixture.kernel.add_chip("gpiochip0", "board", 70);
+    fixture.kernel.request_error = EBUSY;
+    fixture.kernel.first_refused = 1;
+    fixture.kernel.requests_refused = 1;
+    EXPECT_EQ(fixture.open(), HalStatus::FAILED);
+    EXPECT_EQ(request_sizes(fixture.kernel), std::vector<std::uint32_t>{64});
+    EXPECT_TRUE(nothing_held(fixture));
+    // The next try opens.
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    EXPECT_EQ(fixture.kernel.held_offsets(0).size(), 66U);
+}
+
+// An OK open ends the reason: a later failure with the same reason is
+// recorded again.
+TEST(GpioBackend, AnOpenEndsTheReason) {
+    Fixture fixture(input("a", "1"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    fixture.kernel.request_error = EBUSY;
+    fixture.kernel.requests_refused = 1;
+    EXPECT_EQ(fixture.open(), HalStatus::FAILED);
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    fixture.hal->close_channel(fixture.channel(), *fixture.state);
+    fixture.state.reset();
+    fixture.kernel.requests_refused = 1;
+    EXPECT_EQ(fixture.open(), HalStatus::FAILED);
+    EXPECT_EQ(count_in(fixture.records_now(), "gpio channel not opened"), 2U);
+}
+
+// A chip whose lines were declared `every_cycle` is read on the scan
+// thread whatever its bus says (B.1, CW-660).
+TEST(GpioBackend, EveryCycleIsTakenAsGiven) {
+    Fixture fixture(input("a", "1"),
+                    "backend: gpio, chip: board, scan: every_cycle");
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    fixture.kernel.chip_model[0].placement = gpio::Placement::OTHER;
+    EXPECT_EQ(fixture.open(), HalStatus::OK);
+}
+
+// A read that fails gives no sample at all, also when an earlier request
+// of the channel was read (ENODEV: the chip went away).
+TEST(GpioBackend, AFailedReadGivesNoSample) {
+    Fixture fixture(inputs(66));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    fixture.kernel.add_chip("gpiochip0", "board", 70);
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    fixture.kernel.get_error = ENODEV;
+    HalStatus status = HalStatus::OK;
+    EXPECT_TRUE(fixture.read(status).empty());
+    EXPECT_EQ(status, HalStatus::FAILED);
+    fixture.kernel.get_error = 0;
+    EXPECT_EQ(fixture.read(status).size(), 66U);
+    EXPECT_EQ(status, HalStatus::OK);
+}
+
+// A `gpio` channel has no output in this build: a write reaches nothing.
+TEST(GpioBackend, AWriteIsRefused) {
+    Fixture fixture(input("a", "1"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    const std::array<HalWrite, 1> writes{HalWrite{.point = 0}};
+    std::array<HalWriteResult, 1> results{};
+    EXPECT_EQ(fixture.hal->write_outputs(fixture.channel(), *fixture.state,
+                                         writes, results),
+              HalStatus::FAILED);
+    EXPECT_EQ(fixture.hal->set_safe_state(fixture.channel(), *fixture.state,
+                                          writes, results),
+              HalStatus::FAILED);
+}
+
+// A `gpio` channel with an output is not run until the outputs come with
+// their fail-safe rules (107-c2b; D-345): compiled, no line requested.
+TEST(GpioBackend, AChannelWithAnOutputIsNotRun) {
+    const IoCompiled compiled = compile_io(test::io_tree(
+        CHANNEL,
+        input("a", "1") +
+            "          - { name: lamp, access: rw, storage: volatile, "
+            "address: { line: 2, direction: output, at_start: safe } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    EXPECT_NE(compiled.config.channels.at(0).not_run.find(
+                  "the gpio backend has no outputs in this build yet"),
+              std::string::npos)
+        << compiled.config.channels.at(0).not_run;
+    // A disabled channel is not run whatever it holds: no reason is kept.
+    const IoCompiled disabled = compile_io(test::io_tree(
+        "backend: gpio, chip: board, enabled: false",
+        "          - { name: lamp, access: rw, storage: volatile, "
+        "address: { line: 2, direction: output, at_start: safe } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"));
+    ASSERT_TRUE(disabled.status.ok()) << disabled.errors;
+    EXPECT_TRUE(disabled.config.channels.at(0).not_run.empty());
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::io

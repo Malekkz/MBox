@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "system_interfaces": [
+    {
+      "header": "sys/ioctl.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "Not the kernel's"
+    }
+  ]
+}

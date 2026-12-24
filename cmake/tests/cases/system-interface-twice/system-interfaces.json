@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "system_interfaces": [
+    {
+      "header": "linux/gpio.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "One"
+    },
+    {
+      "header": "linux/gpio.h",
+      "licence": "GPL-2.0 WITH Linux-syscall-note",
+      "purpose": "Two"
+    }
+  ]
+}

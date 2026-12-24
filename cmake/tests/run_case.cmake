@@ -2,6 +2,7 @@
 #
 #   cmake -DSOURCE_DIR=... -DBINARY_DIR=... -DGENERATOR=... -DMODULE_DIR=...
 #         -DLIST=... -DALLOWLIST=... [-DLINKS=a|b] [-DUSES_VERSION_OF=<name>]
+#         [-DSYSTEM_INTERFACES=<file>]
 #         [-DEXPECT_ERROR=<regex>]
 #         [-DCHECK_SCRIPT=<file>] -P run_case.cmake
 #
@@ -23,6 +24,7 @@ execute_process(
     "-DFIXTURE_ALLOWLIST=${ALLOWLIST}"
     "-DFIXTURE_LINKS=${links}"
     "-DFIXTURE_USES_VERSION_OF=${USES_VERSION_OF}"
+    "-DFIXTURE_SYSTEM_INTERFACES=${SYSTEM_INTERFACES}"
   RESULT_VARIABLE result
   OUTPUT_VARIABLE output
   ERROR_VARIABLE output)
