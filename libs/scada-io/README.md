@@ -145,6 +145,10 @@ ctest --preset integration -R scada-io-sim
 - `gpio_alloc_test.cpp` (`scada-io-gpio-alloc-test`, not in the sanitizer
   builds): 10,000 reads of a `gpio` channel allocate nothing, also with
   lines debounced in the decode.
+- `scada-io-gpio-sim-root-test` (`tests/integration/`, labels `root` and
+  `board`): `scada-io` against a chip of the kernel's GPIO simulator,
+  `gpio-sim`, made through configfs; it needs the module loaded and is
+  reported as not run without it (`tests/README.md`).
 - `sim_layout_test.cpp`, `sim_state_test.cpp`: the state's layout, each
   refused open, positions checked at each use, the ring, refused attempts
   and writers, a slot changed by something other than a writer, the lock.

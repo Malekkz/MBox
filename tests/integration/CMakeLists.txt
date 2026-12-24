@@ -482,6 +482,45 @@ scada_add_test(scada-driver-scan-integration-test KIND integration
     "SCADA_IO_SIM_COMMAND=${io_sim_command}")
 add_dependencies(scada-driver-scan-integration-test
   scada-tagd scada-drv-scan-test scada-io scada-io-sim)
+# scada-io against the kernel's GPIO simulator (#107 slice 107-g, D-345):
+# the suite IoGpioSim, a test of its own. It makes its chips through
+# configfs, so it needs root and the gpio-sim module with configfs
+# mounted; it loads and mounts nothing itself. Labels `root` and `board`:
+# where any of these is missing its program ends with status 77 before any
+# test runs (D-294), and CTest reports it as not run. Only where the gpio
+# backend is built.
+if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
+  target_sources(scada-driver-scan-integration-test PRIVATE gpio_sim.cpp)
+  target_compile_definitions(scada-driver-scan-integration-test PRIVATE
+    SCADA_IT_GPIO_SIM=1)
+  get_test_property(scada-driver-scan-integration-test ENVIRONMENT scan_env)
+  # Where the environment of the configure step has
+  # SCADA_REQUIRE_GPIO_SIM=1 (the pipeline's hosted runners, which load the
+  # module, D-348), a missing gpio-sim fails the test instead of skipping
+  # it. It goes into the test's own environment because `sudo ctest` drops
+  # the caller's.
+  if("$ENV{SCADA_REQUIRE_GPIO_SIM}" STREQUAL "1")
+    list(APPEND scan_env "SCADA_REQUIRE_GPIO_SIM=1")
+  endif()
+  add_test(NAME scada-io-gpio-sim-root-test
+    COMMAND scada-driver-scan-integration-test "--gtest_filter=IoGpioSim.*")
+  # D-270's rule as amended (2.4 times the longest CI time, rounded up to
+  # 30 s, at least 120 s): 8.07 s on ARM64 and 8.05 s on x86-64 in the
+  # first run (D-348) give 120 s.
+  # RESOURCE_LOCK: one gpio-sim test at a time on a machine, without
+  # holding every other test back as RUN_SERIAL would.
+  set_tests_properties(scada-io-gpio-sim-root-test PROPERTIES
+    LABELS "root;board"
+    TIMEOUT 120
+    RESOURCE_LOCK gpio-sim
+    ENVIRONMENT "${scan_env}"
+    SKIP_RETURN_CODE 77)
+  set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
+    ENVIRONMENT "GTEST_FILTER=-IoGpioSim.*")
+else()
+  target_compile_definitions(scada-driver-scan-integration-test PRIVATE
+    SCADA_IT_GPIO_SIM=0)
+endif()
 # The expanded files are written from YAML as the driver's unit tests
 # write them (compile_fixture.h).
 target_include_directories(scada-driver-scan-integration-test PRIVATE

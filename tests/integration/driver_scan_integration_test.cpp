@@ -8,6 +8,11 @@
 
 #include "compile_fixture.h"
 #include "driver_fixture.h"
+#if SCADA_IT_GPIO_SIM
+#include "gpio_sim.h"
+#include "scada/common/fd.h"
+#include "scada/test/skip.h"
+#endif
 #include "requester.h"
 #include "scada/common/clock.h"
 #include "scada/common/result.h"
@@ -20,6 +25,12 @@
 
 #include <gtest/gtest.h>
 
+#if SCADA_IT_GPIO_SIM
+#include <fcntl.h>
+#include <linux/gpio.h>
+#include <sys/ioctl.h>
+#include <sys/utsname.h>
+#endif
 #include <sched.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGTERM is POSIX's, declared here
 #include <sys/syscall.h>
@@ -2640,6 +2651,389 @@ TEST_F(IoTracedCommands, OrdersAddOneWakeForEachCycleThatAnswered) {
     expect_only_the_calls_of_13_3(threads.back(), REQUESTS);
 }
 #endif
+
+#if SCADA_IT_GPIO_SIM
+// scada-io against the kernel's GPIO simulator (#107 slice 107-g, D-345): a
+// chip of gpio-sim, made through configfs for each test, its lines pulled
+// through sysfs. Its own CTest test, labelled `root` and `board`: where
+// gpio-sim or configfs is missing, or not root, the program ends with
+// status 77 before any test runs (D-294), and is reported as not run;
+// with SCADA_REQUIRE_GPIO_SIM=1 (the pipeline, which loads the module,
+// D-348) that fails instead. It never loads a module or mounts anything.
+class IoGpioSim : public ScanProcess {
+protected:
+    IoGpioSim() {
+        driver_command = "SCADA_IO_COMMAND";
+        driver_heartbeat_ms = false;
+    }
+
+    static void SetUpTestSuite() {
+        // The runner's kernel, for the record of the run.
+        utsname about{};
+        if (::uname(&about) == 0) {
+            std::cout << "gpio-sim test kernel: " << std::data(about.release)
+                      << " " << std::data(about.machine) << "\n";
+        }
+        const std::string why = GpioSim::unavailable();
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): no thread runs yet
+        const char* const required = std::getenv("SCADA_REQUIRE_GPIO_SIM");
+        if (required != nullptr && std::string_view(required) == "1") {
+            if (!why.empty()) {
+                ADD_FAILURE() << why << " (SCADA_REQUIRE_GPIO_SIM=1)";
+            }
+            return;
+        }
+        skip_program_if(!why.empty(), why);
+    }
+
+    void SetUp() override {
+        ScanProcess::SetUp();
+        std::string why;
+        // Bank 0, the channel's chip, 8 lines, line 5 named `door`; bank 1,
+        // a second chip, so that the label decides.
+        std::optional<GpioSim> made =
+            GpioSim::create({GpioSimBank{.lines = 8, .names = {{5, "door"}}},
+                             GpioSimBank{.lines = 4, .names = {}}},
+                            why);
+        if (!made.has_value()) {
+            FAIL() << why;
+        }
+        sim_.emplace(std::move(*made));
+    }
+
+    void TearDown() override {
+        ScanProcess::TearDown();
+        // scada-io has released its lines. A device left behind fails the
+        // test (D-348): its directory stays in configfs.
+        if (sim_.has_value()) {
+            EXPECT_TRUE(sim_->remove()) << "the gpio-sim device was left";
+        }
+        sim_.reset();
+    }
+
+    // The chips; only after a SetUp that made them.
+    [[nodiscard]] const GpioSim& sim() const {
+        if (!sim_.has_value()) {
+            std::abort();
+        }
+        return *sim_;
+    }
+
+    // scada-io on channel c1 of bank 0's chip, with `points` of device d1,
+    // named `tags`, against scada-tagd.
+    bool start_io(const std::vector<std::string>& tags,
+                  std::string_view points) {
+        std::vector<std::string> named;
+        named.reserve(tags.size());
+        for (const std::string& tag : tags) {
+            named.push_back("d1." + tag);
+        }
+        start_tagd({ChannelTags{
+            .name = "c1", .tags = std::move(named), .owner = "io.scan"}});
+        const std::string yaml =
+            "channels:\n"
+            "  - protocol: io\n"
+            "    file: drivers/io/c1.yaml\n"
+            "    channel: { name: c1, backend: gpio, chip: " +
+            sim().label(0) +
+            ", reconnect: { min: 1s, max: 2s } }\n"
+            "    devices:\n"
+            "      - name: d1\n"
+            "        points:\n" +
+            std::string(points);
+        add_active(1, ID_A, yaml);
+        if (HasFatalFailure() || !launch()) {
+            return false;
+        }
+        observe();
+        return true;
+    }
+
+    // SIGTERM ends scada-io with exit 0.
+    ::testing::AssertionResult stops() {
+        const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
+        if (!ending.has_value() || ending->by_signal ||
+            ending->number != EXIT_OK) {
+            return ::testing::AssertionFailure()
+                   << "no clean stop: " << driver().err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // For the bounce test (below).
+    ::testing::AssertionResult start_bounce_lines();
+    ::testing::AssertionResult bounce_within(std::chrono::milliseconds period);
+
+private:
+    std::optional<GpioSim> sim_;
+};
+
+// The changes of one tag's value, seen by an observer of the database
+// under `base` subscribed to `io.scan`, counted from when it is made.
+class ValueChanges {
+public:
+    ValueChanges(const std::filesystem::path& base, const std::string& tag) {
+        const std::string directory = base.string();
+        const scada_attach_opts options{.base_dir = directory.c_str(),
+                                        .retain_dir = nullptr,
+                                        .tagd_uid = std::int64_t{::geteuid()}};
+        scada_value now{};
+        if (scada_tag_observe_opts(&options, &ctx_) != SCADA_OK ||
+            scada_sub_open(ctx_, "io.scan", &sub_) != SCADA_OK ||
+            scada_tag_resolve(ctx_, tag.c_str(), &tag_) != SCADA_OK ||
+            scada_tag_read(ctx_, tag_, &now) != SCADA_OK) {
+            return;
+        }
+        last_ = now.value;
+        thread_ = std::thread([this] { run(); });
+    }
+    ~ValueChanges() {
+        stop_.store(true);
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        scada_sub_close(sub_);
+        scada_tag_detach(ctx_);
+    }
+    ValueChanges(const ValueChanges&) = delete;
+    ValueChanges& operator=(const ValueChanges&) = delete;
+    ValueChanges(ValueChanges&&) = delete;
+    ValueChanges& operator=(ValueChanges&&) = delete;
+
+    // Whether it watches: the tag was found and read.
+    [[nodiscard]] bool watching() const { return thread_.joinable(); }
+
+    [[nodiscard]] std::size_t count() {
+        const std::scoped_lock lock(mutex_);
+        return count_;
+    }
+
+    // Whether `count` changes have been seen within WAIT_LIMIT.
+    [[nodiscard]] bool reaches(std::size_t count) {
+        std::unique_lock lock(mutex_);
+        return seen_.wait_for(lock, WAIT_LIMIT,
+                              [&] { return count_ >= count; });
+    }
+
+private:
+    void run() {
+        while (!stop_.load()) {
+            scada_change change{};
+            if (scada_sub_next(sub_, &change, 100) != SCADA_OK ||
+                change.handle != tag_ || change.value == last_) {
+                continue;
+            }
+            last_ = change.value;
+            {
+                const std::scoped_lock lock(mutex_);
+                ++count_;
+            }
+            seen_.notify_all();
+        }
+    }
+
+    scada_ctx* ctx_ = nullptr;
+    scada_sub* sub_ = nullptr;
+    std::uint32_t tag_ = SCADA_INVALID_HANDLE;
+    std::uint64_t last_ = 0;
+    std::mutex mutex_;
+    std::condition_variable seen_;
+    std::size_t count_ = 0;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;  // last: started once the rest is built
+};
+
+// An int64 input point `name` on `line`, with `more` in its address.
+std::string gpio_input(std::string_view name, std::string_view line,
+                       std::string_view more = {}) {
+    return "          - { name: " + std::string(name) +
+           ", value_type: int64, address: { line: " + std::string(line) +
+           ", direction: input" + std::string(more) + " } }\n";
+}
+
+// Holds line `offset` of the chip at `device` as an input for the test,
+// as another program would; released when the result is destroyed.
+// Invalid if the kernel refused.
+Fd hold_line(const std::string& device, unsigned offset) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,hicpp-vararg): open is variadic
+    const Fd chip(::open(device.c_str(), O_RDONLY | O_CLOEXEC));
+    if (!chip.valid()) {
+        return {};
+    }
+    gpio_v2_line_request request{};
+    request.offsets[0] = offset;
+    request.num_lines = 1;
+    request.config.flags = GPIO_V2_LINE_FLAG_INPUT;
+    constexpr std::string_view CONSUMER = "scada-it-holder";
+    std::copy(CONSUMER.begin(), CONSUMER.end(), std::begin(request.consumer));
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,hicpp-vararg): ioctl is variadic
+    if (::ioctl(chip.get(), GPIO_V2_GET_LINE_IOCTL, &request) != 0) {
+        return {};
+    }
+    return Fd(request.fd);
+}
+
+// The inputs of a gpio-sim chip, by offset and by name, reach their tags
+// GOOD and follow the lines, on the scan thread: gpio-sim is a platform
+// device, so no helper thread is needed (DI 13.1).
+TEST_F(IoGpioSim, TheInputsOfAGpioSimChipReachTheirTags) {
+    ASSERT_TRUE(sim().pull(0, 3, true));
+    ASSERT_TRUE(sim().pull(0, 5, false));
+    ASSERT_TRUE(start_io({"button", "door"}, gpio_input("button", "3") +
+                                                 gpio_input("door", "door")));
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("d1.door", 0));
+    EXPECT_TRUE(has_thread_named(driver().pid(), "io.scan"));
+    ASSERT_TRUE(sim().pull(0, 3, false));
+    ASSERT_TRUE(sim().pull(0, 5, true));
+    EXPECT_TRUE(reads("d1.button", 0));
+    EXPECT_TRUE(reads("d1.door", 1));
+    EXPECT_TRUE(stops());
+}
+
+// `active_low` and `bias` are the kernel's: a line pulled down reads 1
+// active low, and a line requested with a pull-up reads 1 with nothing
+// else pulling it (gpio-sim applies a requested bias as its pull).
+TEST_F(IoGpioSim, ActiveLowAndBiasAreAppliedByTheKernel) {
+    ASSERT_TRUE(sim().pull(0, 1, false));
+    ASSERT_TRUE(sim().pull(0, 2, false));
+    ASSERT_TRUE(
+        start_io({"low", "up"}, gpio_input("low", "1", ", active_low: true") +
+                                    gpio_input("up", "2", ", bias: pull_up")));
+    EXPECT_TRUE(reads("d1.low", 1));
+    EXPECT_TRUE(reads("d1.up", 1));
+    ASSERT_TRUE(sim().pull(0, 1, true));
+    EXPECT_TRUE(reads("d1.low", 0));
+    EXPECT_TRUE(stops());
+}
+
+// Whether the kernel did the debounce: the open was not refused, and the
+// backend did not fall back to a debounce in the decode (#524's record).
+// On gpio-sim the kernel's software debounce is granted, so either record
+// is a failure here (D-348).
+bool kernel_debounced(std::string_view err) {
+    return !has_record(err, {"io-gpio-channel-not-opened"}) &&
+           !has_record(err, {"io-gpio-debounce-in-decode"});
+}
+
+// A debounced line: gpio-sim has no debounce of its own, so the kernel
+// debounces in software, on the line's interrupt (D-345). The request is
+// granted, and the level the read gives follows a held level, once the
+// period has passed; with `active_low` beside it in one request.
+TEST_F(IoGpioSim, ADebouncedLineIsReadThroughTheKernelsSoftwareDebounce) {
+    ASSERT_TRUE(sim().pull(0, 6, false));
+    ASSERT_TRUE(sim().pull(0, 7, false));
+    ASSERT_TRUE(start_io(
+        {"bounce", "inverted"},
+        gpio_input("bounce", "6", ", debounce: 20ms") +
+            gpio_input("inverted", "7", ", active_low: true, debounce: 20ms")));
+    EXPECT_TRUE(reads("d1.bounce", 0));
+    EXPECT_TRUE(reads("d1.inverted", 1));
+    ASSERT_TRUE(sim().pull(0, 6, true));
+    ASSERT_TRUE(sim().pull(0, 7, true));
+    EXPECT_TRUE(reads("d1.bounce", 1));
+    EXPECT_TRUE(reads("d1.inverted", 0));
+    ASSERT_TRUE(sim().pull(0, 6, false));
+    EXPECT_TRUE(reads("d1.bounce", 0));
+    EXPECT_TRUE(stops());
+    EXPECT_TRUE(kernel_debounced(driver().err())) << driver().err();
+}
+
+// The kernel's software debounce filters a bounce: line 6 is high for
+// less than its 1 s period and its tag never changes; held longer, it
+// changes once. No sleep: the witness, line 4 in the same request without
+// a debounce, reads 1 only once a scan has read line 6 high in the same
+// call; and the timer, line 7 with the same period pulled up after the
+// bounce, reads 1 only a whole period after line 6 went down again, by
+// when a debounce would have let the bounce through. In the pipeline a
+// refused debounce fails the open, and so the test.
+// The three lines of the bounce test, all pulled down, under scada-io,
+// read 0: the witness (line 4), the bounced line (6) and the timer (7),
+// the last two debounced by 1 s.
+::testing::AssertionResult IoGpioSim::start_bounce_lines() {
+    for (const unsigned line : {4U, 6U, 7U}) {
+        if (!sim().pull(0, line, false)) {
+            return ::testing::AssertionFailure() << "line " << line;
+        }
+    }
+    if (!start_io({"witness", "bounce", "timer"},
+                  gpio_input("witness", "4") +
+                      gpio_input("bounce", "6", ", debounce: 1s") +
+                      gpio_input("timer", "7", ", debounce: 1s"))) {
+        return ::testing::AssertionFailure() << "scada-io did not start";
+    }
+    for (const char* const tag : {"d1.witness", "d1.bounce", "d1.timer"}) {
+        if (const ::testing::AssertionResult zero = reads(tag, 0); !zero) {
+            return zero;
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// Line 6 high until a scan has read it high (the witness reads 1), then
+// low again, all within `period`; then the timer's edge, and its tag read
+// 1 a period later.
+::testing::AssertionResult IoGpioSim::bounce_within(
+    std::chrono::milliseconds period) {
+    const auto start = SteadyClock::now();
+    if (!sim().pull(0, 6, true) || !sim().pull(0, 4, true)) {
+        return ::testing::AssertionFailure() << "a pull up was refused";
+    }
+    if (const ::testing::AssertionResult seen = reads("d1.witness", 1); !seen) {
+        return seen;
+    }
+    if (!sim().pull(0, 6, false)) {
+        return ::testing::AssertionFailure() << "the pull down was refused";
+    }
+    if (SteadyClock::now() - start >= period) {
+        return ::testing::AssertionFailure()
+               << "the bounce outlasted the period: this run cannot tell";
+    }
+    if (!sim().pull(0, 7, true)) {
+        return ::testing::AssertionFailure() << "the timer was refused";
+    }
+    return reads("d1.timer", 1);
+}
+
+TEST_F(IoGpioSim, ABounceShorterThanTheDebouncePeriodIsNotSeen) {
+    ASSERT_TRUE(start_bounce_lines());
+    ValueChanges bounce(base(), "d1.bounce");
+    ASSERT_TRUE(bounce.watching());
+    ASSERT_TRUE(bounce_within(std::chrono::milliseconds{1'000}));
+    EXPECT_EQ(bounce.count(), 0U) << "the bounce reached the tag";
+    EXPECT_TRUE(reads("d1.bounce", 0));
+
+    ASSERT_TRUE(sim().pull(0, 6, true));
+    EXPECT_TRUE(reads("d1.bounce", 1));
+    EXPECT_TRUE(bounce.reaches(1));
+    EXPECT_EQ(bounce.count(), 1U);
+    EXPECT_TRUE(stops());
+    EXPECT_TRUE(kernel_debounced(driver().err())) << driver().err();
+}
+
+// A line another program holds: the channel does not open, its record
+// says why, and its inputs stay BAD; once the line is free, a retry opens
+// it and the input reads GOOD.
+TEST_F(IoGpioSim, ALineInUseIsRetriedUntilItIsFree) {
+    ASSERT_TRUE(sim().pull(0, 3, true));
+    Fd held = hold_line(sim().device(0), 3);
+    ASSERT_TRUE(held.valid()) << "the test could not hold line 3";
+    ASSERT_TRUE(start_io({"button"}, gpio_input("button", "3")));
+    EXPECT_TRUE(driver().wait_for_error(
+        [](std::string_view err) {
+            return has_record(err, {"io-gpio-channel-not-opened",
+                                    "in use by another consumer"});
+        },
+        WAIT_LIMIT))
+        << driver().err();
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD;
+    }));
+    held.reset();
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(stops());
+}
+#endif  // SCADA_IT_GPIO_SIM
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
 
