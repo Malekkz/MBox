@@ -41,7 +41,19 @@
 // line ends with `cycle_us=P50/P99/MAX` of every cycle's work,
 // `counter_cycles=K`, and `counter_us=P50/P99/MAX` of those K cycles' work, in
 // microseconds, measured only, for the jitter of D-344.
+//
+// The source of a minor fault (#557): the reporter thread snapshots
+// the process's mappings and present pages when the first armed cycle has
+// slept and again when the cycles are reached, and every 20 ms keeps the
+// scan thread's faults and the kernel's migration and compaction counters
+// (fault_capture.h). After the run, main writes `minflt-env:` with the
+// kernel settings that decide whether a locked page can change under the
+// process, and, when F is not 0, `minflt-source:` lines with what changed.
+// With SCADA_IO_COUNTED_TOUCH set, the scan thread writes one page that
+// nothing touched before, at its 5,000th armed sleep, and main writes
+// `fault-test: touched=ADDRESS`: the test of the capture itself.
 
+#include "fault_capture.h"
 #include "scada/io/process.h"
 #include "scada/tag/scada_tag.h"
 
@@ -55,6 +67,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -111,6 +124,8 @@ constexpr std::int64_t RETIMED_NS = 2'000'000;  // 2 ms
 constexpr std::uint64_t RETIME_AT = 3'000;
 constexpr std::uint64_t RETIME_BACK_AT = 3'500;
 constexpr std::int64_t NS_PER_S = 1'000'000'000;
+constexpr std::size_t PAGE_BYTES = 4096;
+constexpr std::uint64_t TOUCH_AT = 5'000;
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables): the counters of this test program, reached from the wrapped allocator
 std::atomic<bool> armed{false};
@@ -140,6 +155,11 @@ std::array<std::int64_t, CYCLES> work_ns{};
 std::array<std::uint32_t, CYCLES> cycle_writes{};
 std::atomic<std::uint32_t> writes_now{0};
 std::atomic<std::int64_t> woke_ns{0};
+// The self-test of the capture: whether the scan thread touches `untouched`
+// at its TOUCH_AT-th armed sleep, and the page it touches, which nothing
+// else does.
+std::atomic<bool> touch{false};
+alignas(PAGE_BYTES) std::array<std::atomic<char>, PAGE_BYTES> untouched{};
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
 // Whether the calling thread is the scan thread, read once per thread when
@@ -206,23 +226,77 @@ void arm(int /*signal*/) noexcept {
     armed.store(true, std::memory_order_relaxed);
 }
 
+// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables): started by the hook, joined by main
+std::thread reporter;
+// The capture of #557, written by the reporter thread and read by main
+// after joining it: the two snapshots and the ticks between them, a ring
+// of TICKS (20 ms each, longer than the counted cycles), `next_tick` the
+// place of the next.
+constexpr std::size_t TICKS = 4096;
+scada::io::counted::Snapshot armed_snapshot;
+scada::io::counted::Snapshot reached_snapshot;
+std::vector<scada::io::counted::Tick> ticks;
+std::size_t next_tick = 0;
+// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
+
+void keep_tick(scada::io::counted::Tick tick) {
+    if (ticks.size() < TICKS) {
+        ticks.push_back(std::move(tick));
+    } else {
+        ticks[next_tick % TICKS] = std::move(tick);
+    }
+    ++next_tick;
+}
+
+// The ticks oldest first.
+std::vector<scada::io::counted::Tick> ticks_in_order() {
+    if (ticks.size() < TICKS) {
+        return ticks;
+    }
+    std::vector<scada::io::counted::Tick> ordered;
+    for (std::size_t index = 0; index < TICKS; ++index) {
+        ordered.push_back(ticks[(next_tick + index) % TICKS]);
+    }
+    return ordered;
+}
+
 // Writes `alloc: cycles-reached` once the cycles are counted, or nothing if
-// the run ends first. Polls: this thread is the test program's own, not
-// the scan's, and its wait is no part of what is measured.
+// the run ends first, and takes the capture of #557 on the way: the armed
+// snapshot after the first armed sleep, a tick each poll, the reached
+// snapshot before the line (the test stops the process on it). Polls: this
+// thread is the test program's own, not the scan's, and its wait is no
+// part of what is measured.
 void report_cycles() {
     constexpr std::chrono::milliseconds POLL{20};
+    ticks.reserve(TICKS);
+    int scan_tid = 0;
     while (!finished.load(std::memory_order_acquire)) {
-        if (cycles.load(std::memory_order_relaxed) >= CYCLES) {
+        const std::uint64_t counted_cycles =
+            cycles.load(std::memory_order_relaxed);
+        if (scan_tid == 0 && armed.load(std::memory_order_relaxed)) {
+            scan_tid = scada::io::counted::find_thread(
+                std::string(SCAN_THREAD_NAME));
+        }
+        if (scan_tid != 0 && counted_cycles > 0 && !armed_snapshot.taken) {
+            // A tick first, discarded: its first run maps and allocates
+            // what later ticks reuse, so that the snapshots do not count it.
+            static_cast<void>(
+                scada::io::counted::take_tick(scan_tid, counted_cycles));
+            armed_snapshot =
+                scada::io::counted::take_snapshot(scan_tid, counted_cycles);
+        }
+        if (armed_snapshot.taken) {
+            keep_tick(scada::io::counted::take_tick(scan_tid, counted_cycles));
+        }
+        if (counted_cycles >= CYCLES) {
+            reached_snapshot =
+                scada::io::counted::take_snapshot(scan_tid, counted_cycles);
             std::cerr << "alloc: cycles-reached\n" << std::flush;
             return;
         }
         std::this_thread::sleep_for(POLL);
     }
 }
-
-// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables): started by the hook, joined by main
-std::thread reporter;
-// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
 void before_run() {
     reporter = std::thread(&report_cycles);
@@ -342,6 +416,9 @@ int __wrap_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
         // cycles between them.
         const std::uint64_t before =
             cycles.fetch_add(1, std::memory_order_relaxed);
+        if (before == TOUCH_AT && touch.load(std::memory_order_relaxed)) {
+            untouched.at(PAGE_BYTES / 2).store(1, std::memory_order_relaxed);
+        }
         if (before == 0) {
             faults_at_first.store(own_minor_faults(),
                                   std::memory_order_relaxed);
@@ -498,6 +575,8 @@ int main(int argc, char** argv) {
     }
     // The lateness array's pages faulted in here, so that the scan thread's
     // first writes to it are no faults of its own.
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread starts
+    touch.store(std::getenv("SCADA_IO_COUNTED_TOUCH") != nullptr);
     lateness_ns.fill(-1);
     work_ns.fill(-1);
     cycle_writes.fill(0);
@@ -524,7 +603,19 @@ int main(int argc, char** argv) {
         std::cerr << scan_faults;
     }
     std::cerr << " retimed=" << retimed.load() << " wakes=" << wakes.load()
-              << " late_us=" << lateness_text() << " " << work_text() << "\n"
-              << std::flush;
+              << " late_us=" << lateness_text() << " " << work_text() << "\n";
+    std::cerr << "minflt-env: " << scada::io::counted::kernel_settings()
+              << "\n";
+    if (touch.load()) {
+        std::cerr << "fault-test: touched=0x" << std::hex
+                  << std::bit_cast<std::uintptr_t>(untouched.data())
+                  << std::dec << "\n";
+    }
+    if (scan_faults != NOT_MEASURED && scan_faults != 0) {
+        scada::io::counted::report(std::cerr, armed_snapshot,
+                                   reached_snapshot, ticks_in_order(),
+                                   faults_at_first.load(), scan_faults);
+    }
+    std::cerr << std::flush;
     return status;
 }

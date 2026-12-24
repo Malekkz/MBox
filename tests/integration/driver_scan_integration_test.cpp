@@ -2385,6 +2385,20 @@ void print_cycle_work(const std::string& err) {
               << "\n";
 }
 
+// The kernel settings the counted run read (#557): whether a locked
+// page can be migrated or collapsed under the process. Printed for the
+// record of each run, never judged.
+void print_kernel_settings(const std::string& err) {
+    constexpr std::string_view LABEL = "minflt-env: ";
+    const std::size_t found = err.find(LABEL);
+    EXPECT_NE(found, std::string::npos) << err;
+    if (found != std::string::npos) {
+        const std::size_t begin = found + LABEL.size();
+        std::cout << "kernel settings: "
+                  << err.substr(begin, err.find('\n', begin) - begin) << "\n";
+    }
+}
+
 void IoCountedProcess::expect_nothing_counted() {
     ASSERT_TRUE(stops());
     const std::string& err = driver().err();
@@ -2402,6 +2416,56 @@ void IoCountedProcess::expect_nothing_counted() {
     EXPECT_GE(counted(err, "wakes"), 10'000U) << err;
     print_lateness(err);
     print_cycle_work(err);
+    print_kernel_settings(err);
+}
+
+// k1. The capture of a fault's source (#557) names a fault it is
+// shown: with SCADA_IO_COUNTED_TOUCH set, the scan thread writes, at its
+// 5,000th counted sleep, one page that nothing touched before. The count
+// must see the fault, and the capture must list that page as new.
+TEST_F(IoCountedProcess, TheCaptureNamesAFaultOfTheScanThread) {
+    // The child inherits it; set before the driver starts, unset however
+    // the test ends.
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): no driver runs yet
+    ASSERT_EQ(::setenv("SCADA_IO_COUNTED_TOUCH", "1", 1), 0);
+    struct Unset {
+        Unset() = default;
+        Unset(const Unset&) = delete;
+        Unset(Unset&&) = delete;
+        Unset& operator=(const Unset&) = delete;
+        Unset& operator=(Unset&&) = delete;
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): the driver has its copy
+        ~Unset() { ::unsetenv("SCADA_IO_COUNTED_TOUCH"); }
+    } const unset;
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(driver().send_signal(SIGUSR1));
+    ASSERT_TRUE(driver().wait_for_error(
+        [](std::string_view err) {
+            return err.find("alloc: cycles-reached") != std::string_view::npos;
+        },
+        std::chrono::seconds(60)))
+        << driver().err();
+    ASSERT_TRUE(stops());
+    const std::string& err = driver().err();
+    EXPECT_GE(counted(err, "minflt"), 1U) << err;
+    constexpr std::string_view TOUCHED = "fault-test: touched=";
+    const std::size_t found = err.find(TOUCHED);
+    ASSERT_NE(found, std::string::npos) << err;
+    const std::size_t begin = found + TOUCHED.size();
+    const std::string page = err.substr(begin, err.find('\n', begin) - begin);
+    EXPECT_NE(err.find("minflt-source: page new: " + page + " "),
+              std::string::npos)
+        << err;
+    // The capture as a fault shows it, for the record.
+    std::istringstream lines(err);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (line.starts_with("minflt-source: ")) {
+            std::cout << line << "\n";
+        }
+    }
 }
 
 // k2. The same with a command source and requests flowing over the whole
