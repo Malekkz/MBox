@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -50,11 +51,12 @@ std::vector<pid_t> thread_ids() {
     for (const auto& entry :
          std::filesystem::directory_iterator("/proc/self/task", error)) {
         const std::string name = entry.path().filename().string();
-        pid_t id = 0;
+        pid_t tid = 0;
+        const char* const last = std::to_address(name.cend());
         const auto [end, parsed] =
-            std::from_chars(name.data(), name.data() + name.size(), id);
-        if (parsed == std::errc{} && end == name.data() + name.size()) {
-            ids.push_back(id);
+            std::from_chars(std::to_address(name.cbegin()), last, tid);
+        if (parsed == std::errc{} && end == last) {
+            ids.push_back(tid);
         }
     }
     if (error) {

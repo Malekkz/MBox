@@ -393,7 +393,9 @@ TEST(LoggerPolicy, TheWorkerIsTheNormalOneWhateverTheCreators) {
             logger.emplace(std::move(created).value());
         }
     }));
-    ASSERT_TRUE(logger.has_value());
+    if (!logger.has_value()) {
+        FAIL() << "no logger";
+    }
     logger->log(LogLevel::INFO, "one record");
     logger.reset();  // delivers what is queued, then joins
     EXPECT_EQ(seen.load(), SCHED_OTHER);

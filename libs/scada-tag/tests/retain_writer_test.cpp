@@ -264,7 +264,9 @@ TEST(RetainWriterPolicy, IsTheNormalOneWhateverTheCreators) {
     std::optional<RetainWriter> writer;
     ASSERT_TRUE(scada::test::run_under(
         SCHED_BATCH, [&] { writer.emplace(NO_DIRECTORY, ops); }));
-    ASSERT_TRUE(writer.has_value());
+    if (!writer.has_value()) {
+        FAIL() << "no writer";
+    }
     writer->submit("io", one_value(1), 1);
     ASSERT_TRUE(writer->wait_idle(LIMIT));
     EXPECT_EQ(seen.load(), SCHED_OTHER);

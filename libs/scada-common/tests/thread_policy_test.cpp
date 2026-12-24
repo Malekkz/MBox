@@ -28,7 +28,7 @@ using scada::use_normal_scheduler;
 using scada::test::run_under;
 
 // The stack of the threads these tests start.
-constexpr std::size_t STACK_BYTES = 256 * 1024;
+constexpr std::size_t STACK_BYTES = std::size_t{256} * 1024;
 // RLIMIT_NICE's value that lets a thread at nice 0 leave SCHED_IDLE
 // (sched(7): the limit is 20 less the lowest nice value allowed).
 constexpr rlim_t NICE_LIMIT_FOR_NICE_ZERO = 20;
@@ -75,14 +75,12 @@ bool drop_sys_nice() {
 // Sets RLIMIT_NICE's soft limit for the test's life, and restores it.
 class NiceLimit {
 public:
-    explicit NiceLimit(rlim_t soft) {
-        ok_ = ::getrlimit(RLIMIT_NICE, &saved_) == 0;
-        rlimit changed = saved_;
-        changed.rlim_cur = soft;
-        ok_ = ok_ && soft <= saved_.rlim_max &&
-              ::setrlimit(RLIMIT_NICE, &changed) == 0;
+    explicit NiceLimit(rlim_t soft) : ok_(lower(saved_, soft)) {}
+    ~NiceLimit() {
+        if (ok_) {
+            (void)::setrlimit(RLIMIT_NICE, &saved_);
+        }
     }
-    ~NiceLimit() { (void)::setrlimit(RLIMIT_NICE, &saved_); }
     NiceLimit(const NiceLimit&) = delete;
     NiceLimit& operator=(const NiceLimit&) = delete;
     NiceLimit(NiceLimit&&) = delete;
@@ -91,6 +89,16 @@ public:
     [[nodiscard]] bool ok() const { return ok_; }
 
 private:
+    // Saves the limits in `saved` and sets the soft one to `soft`.
+    static bool lower(rlimit& saved, rlim_t soft) {
+        if (::getrlimit(RLIMIT_NICE, &saved) != 0 || soft > saved.rlim_max) {
+            return false;
+        }
+        rlimit changed = saved;
+        changed.rlim_cur = soft;
+        return ::setrlimit(RLIMIT_NICE, &changed) == 0;
+    }
+
     rlimit saved_{};
     bool ok_ = false;
 };
@@ -167,9 +175,9 @@ class ThreadPolicyLeavingIdle : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
         rlimit limit{};
+        // No limit (RLIM_INFINITY) is the largest value, so it is room too.
         const bool room = ::getrlimit(RLIMIT_NICE, &limit) == 0 &&
-                          (limit.rlim_max == RLIM_INFINITY ||
-                           limit.rlim_max >= NICE_LIMIT_FOR_NICE_ZERO);
+                          limit.rlim_max >= NICE_LIMIT_FOR_NICE_ZERO;
         scada::test::skip_program_if(
             !holds_sys_nice() && !room,
             "leaving SCHED_IDLE needs CAP_SYS_NICE or RLIMIT_NICE of 20");

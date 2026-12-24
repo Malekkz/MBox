@@ -11,7 +11,6 @@
 
 #include <gtest/gtest.h>
 #include <sched.h>
-#include <sys/types.h>
 
 #include <chrono>
 #include <optional>
@@ -22,6 +21,16 @@ namespace scada::driver::test {
 namespace {
 
 constexpr std::chrono::seconds LIMIT{10};
+
+// Stops `worker` and joins it once it has returned, within LIMIT.
+bool stopped(detail::Worker& worker) {
+    worker.request_stop();
+    const auto until = std::chrono::steady_clock::now() + LIMIT;
+    while (!worker.returned() && std::chrono::steady_clock::now() < until) {
+        std::this_thread::yield();
+    }
+    return worker.join_if_returned();
+}
 
 TEST(WorkerPolicy, IsTheNormalOneWhateverTheCreators) {
     SimClock clock;
@@ -40,12 +49,7 @@ TEST(WorkerPolicy, IsTheNormalOneWhateverTheCreators) {
     // Set at its creation: the thread's policy is what it is from the start.
     EXPECT_EQ(::sched_getscheduler(thread), SCHED_OTHER);
     EXPECT_EQ(worker.policy(), ThreadPolicy::NORMAL);
-    worker.request_stop();
-    const auto until = std::chrono::steady_clock::now() + LIMIT;
-    while (!worker.returned() && std::chrono::steady_clock::now() < until) {
-        std::this_thread::yield();
-    }
-    EXPECT_TRUE(worker.join_if_returned());
+    EXPECT_TRUE(stopped(worker));
 }
 
 }  // namespace
