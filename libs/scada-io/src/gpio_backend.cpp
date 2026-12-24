@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <memory>
@@ -88,7 +89,9 @@ public:
     // One debounce in the decode per point of the channel, each passing its
     // samples as they are until `debounce_in_decode` (D-350): sized here, at
     // the open, so that the read never allocates. May throw std::bad_alloc.
-    void size_points(std::size_t points) { debounce_.assign(points, LineDebounce{}); }
+    void size_points(std::size_t points) {
+        debounce_.assign(points, LineDebounce{});
+    }
 
     // The point's line is debounced in the decode for `period_ns`.
     void debounce_in_decode(std::uint32_t point,
@@ -608,15 +611,15 @@ void drop_debounces(gpio_v2_line_request& request) noexcept {
 
 // A duration for a record, in the largest of ms, us and ns that holds it
 // whole.
-std::string duration_text(std::int64_t ns) {
+std::string duration_text(std::int64_t duration_ns) {
     constexpr std::int64_t NS_PER_MS = 1'000'000;
-    if (ns % NS_PER_MS == 0) {
-        return std::to_string(ns / NS_PER_MS) + "ms";
+    if (duration_ns % NS_PER_MS == 0) {
+        return std::to_string(duration_ns / NS_PER_MS) + "ms";
     }
-    if (ns % NS_PER_US == 0) {
-        return std::to_string(ns / NS_PER_US) + "us";
+    if (duration_ns % NS_PER_US == 0) {
+        return std::to_string(duration_ns / NS_PER_US) + "us";
     }
-    return std::to_string(ns) + "ns";
+    return std::to_string(duration_ns) + "ns";
 }
 
 // The lines a channel debounces in the decode, gathered over its requests
@@ -668,9 +671,9 @@ void note_decoded(const Building& building, const std::vector<Wanted>& wanted,
                   std::string_view why, Decoded& decoded) {
     for (std::uint32_t bit = 0; bit < building.request.num_lines; ++bit) {
         const std::uint32_t point = building.lines.point.at(bit);
-        const auto line =
-            std::find_if(wanted.begin(), wanted.end(),
-                         [point](const Wanted& each) { return each.point == point; });
+        const auto line = std::find_if(
+            wanted.begin(), wanted.end(),
+            [point](const Wanted& each) { return each.point == point; });
         if (line == wanted.end() || line->debounce_us == 0) {
             continue;
         }
@@ -682,8 +685,8 @@ void note_decoded(const Building& building, const std::vector<Wanted>& wanted,
             decoded.first_ns = line->debounce_ns;
         }
         decoded.points += line->name;
-        decoded.each_period += std::string(line->name) + " " +
-                               duration_text(line->debounce_ns);
+        decoded.each_period +=
+            std::string(line->name) + " " + duration_text(line->debounce_ns);
         decoded.same = decoded.same && line->debounce_ns == decoded.first_ns;
         decoded.below_scan =
             decoded.below_scan || line->debounce_ns < scan_period_ns;
@@ -764,8 +767,8 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
         const gpio_v2_line_request asked = building.request;
         int error = kernel.request_lines(chip.get(), building.request);
         std::string why;
-        const bool retried = (error == EINVAL || error == ENXIO) &&
-                             debounces(asked);
+        const bool retried =
+            (error == EINVAL || error == ENXIO) && debounces(asked);
         if (retried) {
             error = retry_without_debounce(kernel, chip.get(), building, asked,
                                            error, why);
@@ -817,8 +820,7 @@ void gpio_close(HalChannelState& state) noexcept {
     }
 }
 
-SCADA_RT HalStatus gpio_read(HalChannelState& state,
-                             const driver::Clock& clock,
+SCADA_RT HalStatus gpio_read(HalChannelState& state, const driver::Clock& clock,
                              driver::SampleSink& out) noexcept {
     auto* lines = dynamic_cast<GpioChannel*>(&state);
     if (lines == nullptr) {

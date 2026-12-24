@@ -476,7 +476,8 @@ TEST_F(IoSimHal, AFailedCallStartsTheDecodeDebounceAgain) {
     std::string debounced = tree();
     const std::string button = "line: 1, direction: input, ";
     ASSERT_NE(debounced.find(button), std::string::npos);
-    debounced.insert(debounced.find(button) + button.size(), "debounce: 30ms, ");
+    debounced.insert(debounced.find(button) + button.size(),
+                     "debounce: 30ms, ");
     use_tree(debounced);
     ASSERT_EQ(open(), HalStatus::OK);
     clock().set_step(5'000'000);

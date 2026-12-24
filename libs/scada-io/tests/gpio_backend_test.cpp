@@ -15,6 +15,7 @@
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
+#include "scada/driver/transport.h"
 #include "scada/io/gpio_kernel.h"
 #include "scada/io/io_hal.h"
 #include "scada/io/sim_state.h"
@@ -22,6 +23,7 @@
 #include <gtest/gtest.h>
 #include <linux/gpio.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -115,8 +117,9 @@ struct Fixture {
                      std::string_view channel = CHANNEL)
         : Fixture(Tree{test::io_tree(channel, points)}) {}
 
-    explicit Fixture(const Tree& tree,
-                     std::optional<std::int64_t> scan_period_ns = std::nullopt) {
+    explicit Fixture(
+        const Tree& tree,
+        std::optional<std::int64_t> scan_period_ns = std::nullopt) {
         compiled = compile_io(tree.yaml, scan_period_ns);
         Result<Logger> made =
             Logger::create(std::make_unique<RecordsSink>(records),
@@ -678,8 +681,9 @@ std::map<std::uint32_t, std::uint32_t> debounce_asked(
 // The levels of lines 1 and 2 of the first chip set, the clock at `ms`
 // after `start`, and one read; its samples by point.
 std::map<std::uint32_t, bool> read_at(Fixture& fixture, std::int64_t start,
-                                      std::int64_t ms, bool one, bool two) {
-    fixture.clock.now_ns = start + ms * NS_MS;
+                                      std::int64_t after_ms, bool one,
+                                      bool two) {
+    fixture.clock.now_ns = start + after_ms * NS_MS;
     fixture.kernel.chip_model[0].lines[1].high = one;
     fixture.kernel.chip_model[0].lines[2].high = two;
     HalStatus status = HalStatus::FAILED;
@@ -709,6 +713,39 @@ std::map<std::uint32_t, bool> read_at(Fixture& fixture, std::int64_t start,
 
 class GpioDecodeDebounce : public ::testing::TestWithParam<int> {};
 
+// Two attempts: the first asked 20 ms of line 1, the retry 0 of it.
+::testing::AssertionResult retried_with_zero(const FakeKernel& kernel) {
+    using Asked = std::map<std::uint32_t, std::uint32_t>;
+    if (kernel.attempts_made.size() != 2 ||
+        debounce_asked(kernel.attempts_made[0]) != Asked{{1, 20'000}} ||
+        debounce_asked(kernel.attempts_made[1]) != Asked{{1, 0}}) {
+        return ::testing::AssertionFailure()
+               << kernel.attempts_made.size() << " attempts";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The one NOTICE of point `a` debounced in the decode for `errno_name`,
+// whole, and no other record of the debounce or of a failed open.
+::testing::AssertionResult only_the_decode_record(
+    const std::vector<std::string>& records, const std::string& errno_name) {
+    const ::testing::AssertionResult whole = one_record_with(
+        records, {"5|gpio debounce in the decode|",
+                  "|MESSAGE_ID=io-gpio-debounce-in-decode|", "|CHANNEL=c1|",
+                  "|POINTS=a|", "|REASON=" + errno_name + "|", "|PERIOD=20ms|",
+                  "|SCAN_PERIOD=10ms"});
+    if (!whole) {
+        return whole;
+    }
+    if (count_in(records, "io-gpio-debounce-in-decode") != 1 ||
+        count_in(records, "NOTE=") != 0 ||
+        count_in(records, "gpio channel not opened") != 0) {
+        return ::testing::AssertionFailure()
+               << ::testing::PrintToString(records);
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // ENXIO (no interrupt for the kernel's own debounce) or EINVAL: the
 // request is made again with a debounce of 0 on the line, the open is OK,
 // and one NOTICE says so, not one per reopen.
@@ -719,32 +756,21 @@ TEST_P(GpioDecodeDebounce, ARefusedDebounceIsDoneInTheDecode) {
     fixture.kernel.chip_model[0].lines[1].can_debounce = false;
     fixture.kernel.no_debounce_error = GetParam();
     ASSERT_EQ(fixture.open(), HalStatus::OK);
-    ASSERT_EQ(fixture.kernel.attempts_made.size(), 2U);
-    EXPECT_EQ(debounce_asked(fixture.kernel.attempts_made[0]),
-              (std::map<std::uint32_t, std::uint32_t>{{1, 20'000}}));
-    EXPECT_EQ(debounce_asked(fixture.kernel.attempts_made[1]),
-              (std::map<std::uint32_t, std::uint32_t>{{1, 0}}));
+    EXPECT_TRUE(retried_with_zero(fixture.kernel));
     EXPECT_EQ(fixture.kernel.held_offsets(0), (std::set<std::uint32_t>{1, 2}));
     fixture.hal->close_channel(fixture.channel(), *fixture.state);
     fixture.state.reset();
     ASSERT_EQ(fixture.open(), HalStatus::OK);
-    const std::vector<std::string> records = fixture.records_now();
-    const std::string name = GetParam() == ENXIO ? "ENXIO" : "EINVAL";
-    EXPECT_TRUE(one_record_with(
-        records, {"5|gpio debounce in the decode|",
-                  "|MESSAGE_ID=io-gpio-debounce-in-decode|", "|CHANNEL=c1|",
-                  "|POINTS=a|", "|REASON=" + name + "|", "|PERIOD=20ms|",
-                  "|SCAN_PERIOD=10ms"}));
-    EXPECT_EQ(count_in(records, "io-gpio-debounce-in-decode"), 1U);
-    EXPECT_EQ(count_in(records, "NOTE="), 0U);
-    EXPECT_EQ(count_in(records, "gpio channel not opened"), 0U);
+    EXPECT_TRUE(only_the_decode_record(
+        fixture.records_now(), GetParam() == ENXIO ? "ENXIO" : "EINVAL"));
 }
 
 INSTANTIATE_TEST_SUITE_P(Errors, GpioDecodeDebounce,
                          ::testing::Values(ENXIO, EINVAL),
                          [](const ::testing::TestParamInfo<int>& param) {
-                             return param.param == ENXIO ? std::string("ENXIO")
-                                                         : std::string("EINVAL");
+                             return param.param == ENXIO
+                                        ? std::string("ENXIO")
+                                        : std::string("EINVAL");
                          });
 
 // The kernel sets the debounce of a request's lines in turn and may refuse
@@ -763,9 +789,9 @@ TEST(GpioBackend, ARetryClearsADebounceLeftOnTheController) {
     EXPECT_EQ(debounce_asked(fixture.kernel.attempts_made[1]),
               (std::map<std::uint32_t, std::uint32_t>{{1, 0}, {2, 0}}));
     EXPECT_TRUE(fixture.kernel.controller_debounce.empty());
-    EXPECT_TRUE(one_record_with(fixture.records_now(),
-                                {"|POINTS=a, b|", "|REASON=ENXIO|",
-                                 "|PERIOD=10ms|"}));
+    EXPECT_TRUE(
+        one_record_with(fixture.records_now(),
+                        {"|POINTS=a, b|", "|REASON=ENXIO|", "|PERIOD=10ms|"}));
 }
 
 // EINVAL to the debounce of 0 too: the request once more with no debounce
@@ -797,10 +823,10 @@ TEST(GpioBackend, ADebounceOfZeroRefusedIsAskedWithNone) {
 // of the file, and a note when a duration is shorter than it (the
 // committee's Q6).
 TEST(GpioBackend, TheRecordGivesEachDurationAndANoteBelowTheScanPeriod) {
-    Fixture fixture(Tree{test::io_tree(CHANNEL,
-                                       input("a", "1", ", debounce: 5ms") +
-                                           input("b", "2", ", debounce: 60ms"))},
-                    50 * NS_MS);
+    Fixture fixture(
+        Tree{test::io_tree(CHANNEL, input("a", "1", ", debounce: 5ms") +
+                                        input("b", "2", ", debounce: 60ms"))},
+        50 * NS_MS);
     ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
     board_of_8(fixture.kernel);
     fixture.kernel.chip_model[0].lines[1].can_debounce = false;
@@ -899,23 +925,32 @@ public:
 
 // The clock is read once per read, and only on a channel with a line
 // debounced in the decode (the committee's condition).
-TEST(GpioBackend, TheClockIsReadOncePerReadAndOnlyForTheDecode) {
-    for (const bool decode : {false, true}) {
-        CountingClock clock;  // outlives the HAL that borrows it
-        Fixture fixture(input("a", "1", ", debounce: 20ms") + input("b", "2"));
-        ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
-        fixture.hal = std::make_unique<IoHal>(clock, nullptr, sim::SimWriter::IO,
-                                              &fixture.kernel);
-        board_of_8(fixture.kernel);
-        fixture.kernel.chip_model[0].lines[1].can_debounce = !decode;
-        ASSERT_EQ(fixture.open(), HalStatus::OK);
-        clock.reads = 0;
-        for (int each = 0; each < 3; ++each) {
-            HalStatus status = HalStatus::FAILED;
-            EXPECT_EQ(fixture.read(status).size(), 2U);
-        }
-        EXPECT_EQ(clock.reads, decode ? 3U : 0U) << "decode " << decode;
+// The clock's reads over three reads of a channel whose line 1 asks a
+// debounce, with the kernel refusing it (`decode`) or granting it; nullopt
+// if the channel did not open or a read failed.
+std::optional<std::size_t> clock_reads(bool decode) {
+    CountingClock clock;  // outlives the HAL that borrows it
+    Fixture fixture(input("a", "1", ", debounce: 20ms") + input("b", "2"));
+    fixture.hal = std::make_unique<IoHal>(clock, nullptr, sim::SimWriter::IO,
+                                          &fixture.kernel);
+    board_of_8(fixture.kernel);
+    fixture.kernel.chip_model[0].lines[1].can_debounce = !decode;
+    if (!fixture.compiled.status.ok() || fixture.open() != HalStatus::OK) {
+        return std::nullopt;
     }
+    clock.reads = 0;
+    for (int each = 0; each < 3; ++each) {
+        HalStatus status = HalStatus::FAILED;
+        if (fixture.read(status).size() != 2 || status != HalStatus::OK) {
+            return std::nullopt;
+        }
+    }
+    return clock.reads;
+}
+
+TEST(GpioBackend, TheClockIsReadOncePerReadAndOnlyForTheDecode) {
+    EXPECT_EQ(clock_reads(false), std::optional<std::size_t>{0});
+    EXPECT_EQ(clock_reads(true), std::optional<std::size_t>{3});
 }
 
 // A `gpio` channel has no output in this build: a write reaches nothing.

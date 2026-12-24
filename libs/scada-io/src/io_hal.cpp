@@ -9,6 +9,7 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/driver.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/protocol.h"

@@ -369,8 +369,8 @@ private:
             gpio::attributes(request.config).first(request.config.num_attrs);
         for (std::uint32_t bit = 0; bit < request.num_lines; ++bit) {
             const std::uint64_t mask = std::uint64_t{1} << bit;
-            const auto slot =
-                std::find_if(used.begin(), used.end(), [mask](const auto& each) {
+            const auto slot = std::find_if(
+                used.begin(), used.end(), [mask](const auto& each) {
                     return each.attr.id == GPIO_V2_LINE_ATTR_ID_DEBOUNCE &&
                            (each.mask & mask) != 0;
                 });
