@@ -11,8 +11,9 @@
 //   more\t<n>                                         n diagnostics not written
 //
 // - `code` is `CF-NNN` or `CW-NNN`, in the protocol's range (650 to 699) or
-//   the shared driver framework's (641 to 649, 10.6). Every CF line comes
-//   before every CW line.
+//   the shared driver framework's (641 to 649, 10.6), or one of the two
+//   warnings of 10.6 a check also gives, CW-606 and CW-608 (CS 0.29,
+//   D-341). Every CF line comes before every CW line.
 // - `file` is a name of the expanded file's `files` table, or empty for no
 //   place, with `line` and `column` then both `0`; otherwise both are
 //   decimal numbers from 1, without leading zeros.
@@ -53,6 +54,17 @@ inline constexpr std::uint16_t CHECK_FIRST_FRAMEWORK_CODE = 641;
 inline constexpr std::uint16_t CHECK_LAST_FRAMEWORK_CODE = 649;
 inline constexpr std::uint16_t CHECK_FIRST_PROTOCOL_CODE = 650;
 inline constexpr std::uint16_t CHECK_LAST_PROTOCOL_CODE = 699;
+// The two warnings of 10.6 a check also gives, by name and as warnings
+// only (CS 0.29, 13.1; D-341): a poll group its pacing or its line cannot
+// serve in its period.
+inline constexpr std::uint16_t CHECK_PACING_WARNING_CODE = 606;
+inline constexpr std::uint16_t CHECK_LINE_TIME_WARNING_CODE = 608;
+
+// True when a check may give `code` with `severity` (13.1): CF or CW from
+// 641 to 699, or CW-606 or CW-608. Anything else means the check could
+// not run.
+[[nodiscard]] bool check_code_allowed(std::uint16_t code,
+                                      Severity severity) noexcept;
 
 // What a check reported.
 struct CheckOutput {
@@ -128,9 +140,9 @@ struct ReportParse {
 // (13.1): if it does not fit with its notes, it is written with as many of
 // its notes as fit, and the rest of its notes are left out (the review of
 // PR 260). Places are written as `report` has them, at names of the files
-// table. Every code `report` lists is checked against the check's range,
-// CF-641 to CF-699 (13.1); with one outside it nothing is written, and the
-// check exits 2.
+// table. Every code `report` lists is checked against the codes a check
+// may give (`check_code_allowed`, 13.1); with one outside them nothing is
+// written, and the check exits 2.
 struct CheckLines {
     std::string text;
     // The errors written: exit 1 needs at least one (13.1).
@@ -139,8 +151,9 @@ struct CheckLines {
     std::uint64_t not_written = 0;
     // The notes of the first error left out so that it fits.
     std::uint64_t notes_left_out = 0;
-    // The first code of `report` outside 641 to 699, 0 included (the review
-    // of PR 260), or none; with one, `text` is empty.
+    // The first code of `report` a check may not give
+    // (`check_code_allowed`), 0 included (the review of PR 260), or none;
+    // with one, `text` is empty.
     std::optional<std::uint16_t> code_out_of_range;
 };
 [[nodiscard]] CheckLines check_mode_lines(const Report& report);

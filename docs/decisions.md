@@ -8026,6 +8026,43 @@ CI times of the first run (PR 372), per job: x86-64 share 1 13.5 min, share 2 17
 
 Consequences: a leak of the deployed drivers on a generation change is gated on the converting and the worst tree, not only on the strings tree of the one-arena gate. A leak smaller than these gates see (below the trim jitter on scada-drv-test's heap where VmPeak is not held, or a slow growth of mapped blocks under VmHWM's 1 MiB on the worst tree) is left to the 7-day soak of phase 10 ("no leaks", reference 18.2), as for D-268. Perf time per x86-64 job, from main's last runs and these figures: share 1 about 7.5 min plus about 2.5 min of build (the memory test and both drivers) and 6.5 min of the worst-tree runs, about 16.5 min; share 2 about 13 to 16 min plus 2 min, about 15 to 18 min. If a share passes 22 min on ARM64, it is split further, not shortened (the lead).
 
+Amended by #485 (2026-12-23, the committee's unanimous ruling on #485, delegated by the owner): the deployed settle gates hold the retained memory, not VmPeak.
+
+- **Why:** a change's VmPeak is its compile's peak plus the brk heap's height at that instant, and the height moves with the free top, the trim slack and the holes, which depend on where blocks happen to land. Three failures on record moved VmPeak late with no byte more in use: #480 (+64 KiB at change 22, ARM64), PR 484 (+48 KiB at change 26, ARM64) and the `getdents64` change measured alone (+68 KiB at change 24, x86-64). In #484's ARM64 case, VmPeak rose 48 KiB at change 26 while the retained memory below moved within 3.9 KiB (183,350.4 to 183,354.3 KiB over changes 24 to 27).
+- **The rule** (`settled_after`, `SettleRule`):
+  - **R** = VmSize − `arena` + `uordblks`, from the heap probe at one moment after each change: every mapping at its size and every heap block in use, without the free top, trim slack and holes. Max R over the later changes ≤ max R over the earlier ones + 16 KiB, the owner's figure of #365, unchanged.
+  - **Heap-height ceiling:** max `arena` over the later changes ≤ max over the earlier ones + 192 KiB, the drop-in's own slack (`MALLOC_TOP_PAD_` 64 KiB plus `MALLOC_TRIM_THRESHOLD_` 128 KiB). It catches a fragmentation ratchet, which keeps R flat. It tolerates one placement shift, and catches creep above about 19 KiB a change on the converting tree.
+  - The heap floor and VmHWM's +1 MiB stay. VmPeak is printed, not held.
+  - Every probe answer must report exactly one malloc arena (`malloc_info`'s heaps), as the drop-in sets; otherwise the gate fails rather than measures.
+  - Both gates: the converting tree (30 changes, settle 20) and, new, the worst tree (20 changes, settle 13), on both drivers.
+- **The probe** (`heap_probe.h`, test code):
+  - Now in `scada-drv-modbus-counted` too, as `scada-drv-test-counted` has it (D-261). The one-arena gate keeps not probing scada-drv-modbus, so its rule is unchanged.
+  - Its line is "heap probe: heap in use <u> B, held <h> B, arena <a> B, free top <t> B, free <f> B, VmSize <v> kB, arenas <n>". VmSize is read from `/proc/self/status` at the same moment as `mallinfo2`.
+  - It reads the allocator on its own thread, which takes SIGUSR2 with `sigwait`, never in a signal handler. That thread has a stack of its own of 64 KiB, or the system's minimum if larger (128 KiB on ARM64), not the default 8 MiB, so that the probe moves no memory gate's VmPeak (the lead's ruling). Answering took 13,544 B of it, measured by a painted stack through the stress gate and both settle gates on x86-64. Answering allocates nothing: the line is built on the stack, and `malloc_info` writes through a stream opened at the start on the probe's own buffers.
+  - `TheHeapProbeAnswersEverySignalDuringAChange` (both drivers) sends SIGUSR2 about every millisecond through a change. Locally, x86-64, two runs a driver: 12,113 to 25,787 signals and 9,463 to 19,554 answers in 19.5 to 34.7 s, every answer whole with one arena; the change made and a clean stop.
+- **Builds:** only without a sanitizer. The memory perf test and the counted drivers are built only then (`mallinfo2` reads 0 under a sanitizer's allocator, D-315).
+- **Measured** (x86-64, perf preset, this container):
+  - Converting tree, 5 runs a driver: R's later highest minus its earlier highest +0.00 KiB (scada-drv-test) and +1.66 KiB (scada-drv-modbus); R's spread over changes 21 to 30 0.34 and 1.62 KiB; the arena +24 and +0 KiB. All five runs gave the same figures.
+  - Worst tree, under load (four busy loops on four processors), 3 runs a driver: R −0.19 to +1.81 KiB (scada-drv-test) and −0.64 to +2.27 KiB (scada-drv-modbus). R moves by up to 11.9 KiB from change to change on scada-drv-modbus (0.75 KiB on scada-drv-test); the arena within 4 KiB. Its allowance, from that spread, is the same 16 KiB.
+- **Mutants** (local patches to the probe's answer path, one per change; the drv-test converting gate):
+
+  | Mutant | R | Arena | Result |
+  |---|---|---|---|
+  | Heap leak, 2 KiB a change | +20.1 KiB | | fails |
+  | Mapping leak, 4 KiB a change | +39.9 KiB | | fails |
+  | Leak into holes, 32 × 64 B a change | +27.1 KiB | | fails |
+  | Fragmentation ratchet | +0.67 KiB | +604 KiB | fails the ceiling only |
+  | 90 KiB block on the heap's top at change 25, mapped at every other change | +0.81 KiB | +80 KiB | passes |
+
+  The ratchet: each change, every heap hole of 80 B or more is filled for a moment, so that a 60 KiB block and then a 64 B pin come from the heap's top; the fillers and the block are freed, the pin is kept above the block's hole. The ruling's simpler form, a pin between freed 64 to 128 KiB blocks, did not ratchet: glibc's best fit put the pin into one of the heap's existing holes (about 2.6 MB of them), and blocks of 64 KiB and more are mapped under the drop-in.
+- **Detection floor:**
+  - A retained leak of more than about 1.6 KiB a change is caught for certain on the converting tree (2.3 KiB on the worst tree), whatever the heap's layout: R rises by exactly the leak, heap blocks and mappings alike, holes included.
+  - A smaller leak, at one generation change a day, stays under 0.6 MiB in a year.
+  - The 7-day soak of phase 10 (reference 18.2) is the backstop.
+  - Not covered: a leak below the floor that the old VmPeak rule could catch only when a heap extension happened to fall after the settle point. That chance was also the source of its false failures.
+- **The allowance:** 16 KiB stays. It is tightened to 8 KiB only in a follow-up, with at least 5 (ideally 10) runs per architecture, and only if ARM64's spread stays within about 4 KiB.
+- **The ARM64 wake-lateness note** of #485's fix (b) (the workers' maximum 359 → 410 µs, SCHED_OTHER, n = 90 a side) is closed as noise. The figure that counts is SCHED_FIFO on the ARM64 target hardware, which 107-e2 already requires.
+
 ## D-277: A log record for retain watches not made (#331)
 Date: 2026-12-09
 Phase / issue: 2, #331; follows D-262
@@ -9780,6 +9817,95 @@ Consequences:
 - Mutants: 12 changes, one for each guard; each fails a test.
 - CONFIG_MISMATCH is tested at the engine only (`ScanOrdersTest`), since `scada-io` has no order link yet. 107-c2a, which adds it, brings the process test, for a disabled device and a disabled channel.
 - An `at_start: safe` output of a disabled device is tested at the HAL on the simulator (`IoSimHal`, `IoHal`): never looked for, never driven. `scada-io` itself refuses every configured output today, a disabled device's too (`io-outputs-not-served`), so the same test on the process comes with 107-c2b.
+
+## D-341: CW-606 and CW-608 are the framework's compile's, after the plans, as lower bounds at the scheduler's pacing (#521, CS 0.29)
+
+Date: 2026-12-23
+Phase / issue: 2, #521; completes D-122 (7d-2), which moved both warnings out of stage 5 to the check mode at stage 7.
+Status: accepted. The committee ruled at the product owner's request, unanimously, for option A (https://github.com/Malekkz/MBox/issues/521#issuecomment-7989478668): configuration schemas 0.28 → 0.29.
+
+Context: no code gave CW-606 or CW-608. #108's harness found a gateway with 20 units at 100 ms of pacing, about 2 s per cycle against a 1 s period, accepted with no warning. CS 13.1's line form allowed a check only codes 641 to 699, so a check could not have written either code: `run_check` and `scada-conf`'s parser treat any other code as "could not run". CS 10.6 gives both messages; driver interface contract 6.4 and 7.1 say what pacing and line time are. Neither says how "needs about {needed} per cycle" is counted.
+
+Decision:
+- **CS 0.29.** A check may also write exactly `CW-606` and `CW-608`, by name and as warnings only (13.1, 1.4). `check_code_allowed` (libscada-conf) is the one rule. The parser and `check_mode_lines`, and so `run_check`, both use it. `CF-606`, `CF-608` and every other code outside 641 to 699 still mean "the check could not run" (CF-1012). Both stay warnings and never block a commit (X-13).
+- **Where.** In the framework's compile (`libscada-driver`), after the devices are planned, with no I/O, for every frame protocol. So every protocol's check mode gives them at stage 7, `scada-drv-modbus` among them. The compile at a driver's start adds them to its report too, and nothing logs them there. A HAL's channels have no planned requests and give neither.
+- **CW-606, per poll group of an enabled channel:** the larger of two figures:
+  - the group's planned requests of one period on the channel's enabled devices, times the channel's `min_request_interval`;
+  - the largest, over the channel's units (3.4), of the unit's requests times its interval, the largest of its devices' intervals.
+
+  This is how the scheduler paces (`allowed_from`): the unit's and the channel's intervals each bind, and they are not added. The warning is given when that figure exceeds the group's period.
+- **CW-608, per poll group of an enabled serial channel (`rtu`).** Each request of the group is encoded with the protocol, to learn its length and its longest answer (`expected_max`). The figure is the sum, over those requests, of one exchange each. The pacing is not counted: a channel that only its pacing limits gives CW-606 alone, so each warning names one cause (the lead's review of PR 532). An exchange is, at the channel's bit rate and character format (CS 4.11):
+  - the request's frame;
+  - 3.5 characters of silence before the answer;
+  - the answer's frame;
+  - the gap the worker keeps before the next request (`inter_frame_gap_ns`: 3.5 characters, at least 1.75 ms above 19,200 bit/s, plus `turnaround`).
+
+  The warning is given when that sum exceeds the period. On `tcp` and `rtu_over_tcp` the line is not seen (CS 4.11), so neither gives CW-608; CW-606 covers their pacing. A request the protocol does not encode counts nothing.
+- **Lower bounds, as the message's "about" says.** Only the group's own requests of one period are counted: not retries, writes, other groups' requests or the answer's processing.
+- **Exactly at the period is no warning;** above it is.
+- **In the message,** a duration is rounded up to the millisecond and written as the configuration writes it: `2s`, `1025ms`.
+- **Place:** the group's entry in its channel's `poll_groups`, or the channel for the default groups. Both warnings of one group, if both apply, are at that place.
+
+Reason: the scheduler's own rule gives an estimate a user can check by hand. Exact frame sizes avoid warning on a line that fits. A lower bound never warns about a group that fits. Naming the two codes, rather than widening the range, keeps every other code of section 10 out of a check's output.
+
+Consequences:
+- Tests:
+  - `PacingNeed.*`: the channel's and a unit's thresholds, one unit of two devices, disabled devices and channels, the group's own requests, saturation, the issue's gateway.
+  - `LineNeed.*`: 40 and 41 exchanges of 25 ms at 10,000 bit/s 8N1, the silences and `turnaround`, pacing alone giving CW-606 and not CW-608, frames alone giving CW-608 and not CW-606, streams, an unencodable request.
+  - `PacingWarnings.*`.
+  - `CheckOutput.CW606AndCW608AreReadAsWarnings`, `.TheTwinsAndNeighboursOfCW606AndCW608AreRefused`, `.CheckCodeAllowedNamesTwoWarnings` and `CheckModeLines.CW606AndCW608AreWrittenAsWarnings`, `.CW606AndCW608AsErrorsOrTheirNeighboursAreOutOfRange`: both codes accepted as warnings; `CF-606`, `CF-608`, `CW-605`, `CW-607` and `CW-609` refused.
+  - `CheckMode.AGroupItsPacingCannotServeIsCw606AndExitZero`: `run_check`, exit 0, the line read back.
+  - `PacedGateway.*`: `scadactl config validate` with the real `scada-drv-modbus` at stage 7. CW-606 for the paced gateway only, and none at exactly the period. `PacedGatewayCommit.ATreeWithCw606CommitsAndIsApplied`: that tree commits and is applied (X-13).
+  - Four fuzz seeds of the check output: both codes accepted; `CW-607` and `CF-606` refused.
+- Mutants, each caught:
+  - the two codes not allowed: the parser, line and check-mode tests fail;
+  - `>=` for `>`: six threshold tests fail.
+- #108's harness asserts CW-606 on its paced gateway (gw10) and on no other (the committee's condition; #108's session).
+
+## D-343: The children of the sanitizer builds: an audit of the exit-status coincidence, a guard that they have no sanitizer runtime, and the real validation child tested without 13.1's limits (#523)
+
+Date: 2026-12-23
+Phase / issue: 2, #523; follows D-202, D-203 and D-205
+Status: accepted (the lead's ruling on #523, 2026-12-23: the test fixes, the guard and option B; option A not taken).
+
+Context: 13.1 sets `RLIMIT_NPROC` 1 and `RLIMIT_FSIZE` 0 on every child, in every build.
+- Under those limits LeakSanitizer cannot start its tracer at exit, and ThreadSanitizer's runtime cannot write at start-up.
+- LeakSanitizer's fatal error, and any AddressSanitizer report including a leak at exit, end the process with status 1. A child's status 1 means "refused". A test that judges a refusal by the status alone could therefore pass by coincidence.
+- D-205 runs the validation child's code in-process under the sanitizers, so the real `scada-conf --validate-child` had no sanitizer coverage.
+
+The audit, on main 0897aa5 (x86-64; the table is on #523):
+- The whole asan-ubsan and tsan test sets, and the `root` label of each, ran under `strace`.
+- The only programs started under 13.1's limits were `scada-confchild-probe` and `scada-conf-test-checker`. Both are built with `-fno-sanitize=all` (D-202, D-203), and neither has a sanitizer symbol.
+- The real validation child and the drivers' check modes are not started in those builds.
+- Every refusal the tests expect is checked by its record, except one, `CheckRunProcess.TheCheckedFileIsRemoved`. No test passed by the coincidence.
+
+Decision:
+- **Each check that does not pass is told by its record.** `CheckRunProcess.TheCheckedFileIsRemoved` asserts the CF-650 line of the refusal and the CF-1012 reason of the crash and the flood, not only that they did not pass.
+- **A guard: the children of the sanitizer builds have no sanitizer runtime.**
+  - In the sanitizer builds, `scada-confchild-probe-no-sanitizer-test` and `scada-conf-test-checker-no-sanitizer-test` (label `unit`) run `cmake/ForbidSymbols.cmake` with `CMAKE_NM` on the probe and the checker.
+  - They fail on any symbol that contains `__asan_`, `__tsan_`, `__lsan_`, `__ubsan_` or `__sanitizer_` (`SCADA_SANITIZER_RUNTIME_SYMBOLS`).
+  - Undefined symbols count too (`SCADA_UNDEFINED_TOO`): with GCC the runtime is a shared library that the program only references.
+  - Stripping cannot hide a runtime. The check also reads the dynamic symbols (`nm -D`) and, with `CMAKE_READELF`, the libraries the program needs (`readelf -d`): `libasan.`, `libtsan.`, `liblsan.` and `libubsan.` are forbidden there. Each read must work, and a program none of them can read fails the check (the C++ review of PR 537).
+  - `scada-conf-no-sanitizer-check-bites-test` runs the same check on `scada-conf`, which has the sanitizer, and passes only if the check finds `__asan_` or `__tsan_`. This shows the check can fail.
+- **Option B: the real validation child under the sanitizers, without 13.1's limits.**
+  - `scada-conf-validation-child-sanitizer-test` (label `integration`) is registered in the sanitizer builds only. The other builds compile it, so the check lints it (D-333).
+  - It starts `scada-conf --validate-child` itself, through the test support's `ChildProcess`, and not through libscada-confchild. The tree is on its descriptor 3 (the new `ChildOptions::descriptor_3`) and the stream on a pipe.
+  - It asserts:
+    - for an accepted tree: every part in order, the end mark and exit 0;
+    - for a refused tree: only the report, with its CF-101 line, and exit 1;
+    - for an argument out of its form: exit 2 and `main()`'s message;
+    - in each case: no "Sanitizer" and no "runtime error:" on standard error.
+- **Option A is not taken.** The sanitizer builds keep `RLIMIT_NPROC` 1 and `RLIMIT_FSIZE` 0, as 13.1 says for every build.
+
+Reason:
+- The stage-7 and confchild tests are safe from the coincidence only because their children have no sanitizer. The guard makes that a test instead of a comment.
+- Option B covers what only the executable has: `main()`, the stream written to a real pipe, and the sanitizer's checks at exit. It changes no limit, no confchild code and no contract.
+- Option A would change 13.1's text, and it would not close the coincidence: a leak at exit after a whole refusal stream still exits 1. It would also leave "one child per user" and "it writes no file" untested in those builds.
+
+Consequences:
+- With a leak put in the child's `main()` path by hand, the new test fails under asan in every case. In the refused case the status was still 1, and the standard-error check was what failed it. Without the leak it passes under asan-ubsan and tsan.
+- 13.1's limits on a real child stay tested where they can hold: dev, release and the `root` label.
+- A real driver's check mode with a sanitizer is still not run as a child (D-203). Its code is tested in-process.
 
 ## D-347: The integration shares print the scan figures from CTest's LastTest.log (#531)
 

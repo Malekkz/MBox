@@ -262,7 +262,12 @@ loader of the start, runs the same compile (`compile_file`: `configure`,
 CF-641), and writes the diagnostics in the line form of 13.1. Exit 0:
 accepted; 1: refused, at least one error line (the first error is always
 written, its notes cut to what fits); 2: it could not run, the reason on
-standard error, also when a diagnostic's code is outside CF-641 to CF-699.
+standard error, also when a diagnostic's code is one a check may not give:
+outside CF-641 to CF-699 and not the warning CW-606 or CW-608 (CS 0.29).
+The compile gives those two warnings after the plans, per poll group, when
+the channel's pacing or, on a serial line, the line time of one period's
+requests exceeds the group's period (`pacing_warnings.h`, D-341). They never
+refuse a tree.
 It attaches to nothing, starts no thread, opens no port, socket or device,
 reads no standard input and writes no file; conformance test 22 traces its
 system calls and checks each descriptor it opens
@@ -793,7 +798,7 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
   mappings of their own, so a generation change's resident peak does not
   depend on where small heap blocks fall (D-240). One run pins a small
   block at each attach (`--pin-small-block-at-attach`, test-only).
-  `scada-drv-modbus-memory-perf-test.<gate>` runs eleven of the gates
+  `scada-drv-modbus-memory-perf-test.<gate>` runs twelve of the gates
   against scada-drv-modbus (`SCADA_MEMORY_DRIVER_PROCESS=drv-modbus`,
   each channel given a `host` and a port the test holds), at the same
   limits; its one-arena gate makes 15 changes and allows 128 KiB of growth
@@ -805,9 +810,14 @@ line, 3 when a protocol call ran on the wrong thread. SIGHUP is ignored
   environment the converting tree (30 changes) and the worst tree
   (20 changes, `scada-drv-test-memory-settle-perf-test` and
   `scada-drv-modbus-memory-settle-perf-test`, perf share 1) must settle:
-  the last changes add nothing over the earlier ones (D-282). A leak too
-  small for these gates is left to the 7-day soak of phase 10 ("no
-  leaks", reference 18.2).
+  the last changes add nothing over the earlier ones (D-282, #485). The
+  gates hold the retained memory, VmSize − `arena` + `uordblks` from the
+  heap probe of either counted driver, within 16 KiB, and the heap's
+  `arena` within 192 KiB; VmPeak is printed, not held, as it moves with
+  where blocks land on the heap. `TheHeapProbeAnswersEverySignalDuringAChange`
+  signals the probe about every millisecond through a change. A leak
+  too small for these gates (about 1.6 KiB a change or less) is left to
+  the 7-day soak of phase 10 ("no leaks", reference 18.2).
 - The golden vectors are in `tests/golden/driver-vectors.txt`, a data file
   that the protocols and their simulators share (its header gives the
   format); `tests/golden_vectors_test.cpp` runs them. They compare value

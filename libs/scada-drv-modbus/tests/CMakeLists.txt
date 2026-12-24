@@ -59,11 +59,12 @@ endif()
 
 # scada-drv-modbus with a counting operator new (D-240): the memory gate's
 # guard that the large containers stay off the heap, for the real Modbus
-# driver (D-257). A test program; not in the sanitizer builds.
+# driver (D-257), and the heap probe of the deployed settle gate (#485,
+# D-282). A test program; not in the sanitizer builds.
 if(NOT SCADA_SANITIZER)
   add_executable(scada-drv-modbus-counted drv_modbus_counted_main.cpp)
   target_link_libraries(scada-drv-modbus-counted PRIVATE scada::drv-modbus
-    scada-counting-allocator)
+    scada-counting-allocator scada-heap-probe)
   scada_target_defaults(scada-drv-modbus-counted)
   # A link test only: the program links the counting allocator and prints
   # its line. `--help` returns before the Driver runs, so nothing is
