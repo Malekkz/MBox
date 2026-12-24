@@ -141,6 +141,53 @@ TEST(IoHal, TheInputsFollowTheirProfilesFromTheOpen) {
     EXPECT_EQ(values[1], 0);
 }
 
+// A simulator has no kernel: every `debounce` of a digital input is done in
+// the decode (DI 13.1; the committee's Q5 on #524, D-350). `chatter`, a
+// square of 20 ms (high 10 ms, low 10 ms) behind a 30 ms debounce, never
+// leaves its first level; `slow`, high for 500 ms then low, behind 100 ms,
+// goes low 100 ms after its first low sample, not 1 ns before. Read every
+// 5 ms by the test's clock.
+TEST(IoHal, ASimulatorInputIsDebouncedInTheDecode) {
+    constexpr std::int64_t NS_MS = 1'000'000;
+    Opened opened;
+    opened.compiled = compile_io(test::io_tree(
+        "backend: simulator",
+        "          - { name: chatter, address: { line: 1, direction: input, "
+        "debounce: 30ms, profile: { type: square, period: 20ms } } }\n"
+        "          - { name: slow, address: { line: 2, direction: input, "
+        "debounce: 100ms, profile: { type: square, period: 1s } } }\n"));
+    ASSERT_TRUE(opened.compiled.status.ok()) << opened.compiled.errors;
+    opened.hal = std::make_unique<IoHal>(opened.clock);
+    ASSERT_EQ(opened.hal->open_channel(opened.compiled.config.channels.at(0),
+                                       opened.state),
+              HalStatus::OK);
+    const std::int64_t start = opened.clock.now_ns;
+    for (std::int64_t ms = 0; ms <= 700; ms += 5) {
+        opened.clock.now_ns = start + ms * NS_MS;
+        const std::array<double, 4> values = read(opened);
+        EXPECT_EQ(values[0], 1) << "chatter at " << ms << " ms";
+        EXPECT_EQ(values[1], ms < 600 ? 1 : 0) << "slow at " << ms << " ms";
+    }
+    Opened again;
+    again.compiled = compile_io(test::io_tree(
+        "backend: simulator",
+        "          - { name: slow, address: { line: 2, direction: input, "
+        "debounce: 100ms, profile: { type: square, period: 1s } } }\n"));
+    ASSERT_TRUE(again.compiled.status.ok()) << again.compiled.errors;
+    again.hal = std::make_unique<IoHal>(again.clock);
+    ASSERT_EQ(again.hal->open_channel(again.compiled.config.channels.at(0),
+                                      again.state),
+              HalStatus::OK);
+    const std::int64_t from = again.clock.now_ns;
+    for (const std::int64_t at : {std::int64_t{0}, 500 * NS_MS,
+                                  600 * NS_MS - 1}) {
+        again.clock.now_ns = from + at;
+        EXPECT_EQ(read(again)[0], 1) << at << " ns";
+    }
+    again.clock.now_ns = from + 600 * NS_MS;
+    EXPECT_EQ(read(again)[0], 0);
+}
+
 TEST(IoHal, TheWritesOfBothCallsAreStoredOnOutputLinesOnly) {
     Opened opened;
     open(opened);
