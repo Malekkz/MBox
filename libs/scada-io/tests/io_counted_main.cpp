@@ -289,6 +289,9 @@ void report_cycles() {
             keep_tick(scada::io::counted::take_tick(scan_tid, counted_cycles));
         }
         if (counted_cycles >= CYCLES) {
+            // A last tick at the end of the window, so that a fault after
+            // the poll before it is placed too.
+            keep_tick(scada::io::counted::take_tick(scan_tid, counted_cycles));
             reached_snapshot =
                 scada::io::counted::take_snapshot(scan_tid, counted_cycles);
             std::cerr << "alloc: cycles-reached\n" << std::flush;
