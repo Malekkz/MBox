@@ -208,7 +208,7 @@ reports:
    `accepted`, `proposed`, `approved`, `decided`, `deferred`, `ruled` or
    `superseded`, `Context:`, `Decision:`, `Consequences:`;
 3. an entry left in `docs/decisions.md`, or a line there that looks like a
-   decision heading but is malformed (`## D-997 - title`);
+   decision heading but is malformed (`## D-<number> - title`);
 4. a `D-<number>` cited anywhere (but `third-party/` and this check's
    fixtures) that has no file and is not in the table "Reserved numbers" of
    `docs/decisions.md`, and a reserved number that has a file;
