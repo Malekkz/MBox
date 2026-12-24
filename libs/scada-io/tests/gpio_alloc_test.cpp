@@ -162,11 +162,17 @@ struct ReadCounts {
     std::uint64_t highs = 0;
 };
 
+// `clock`, if given, moves on 10 ms at each read, so that a debounce in the
+// decode sees its changes pending, taken and cancelled.
 ReadCounts read_many(const IoHal& hal, const driver::CompiledChannel& channel,
-                     driver::HalChannelState& state, test::FakeKernel& kernel) {
+                     driver::HalChannelState& state, test::FakeKernel& kernel,
+                     test::TestClock* clock = nullptr) {
     std::array<driver::DeliveredSample, LINES> storage{};
     ReadCounts counts;
     for (std::uint32_t read = 0; read < READS; ++read) {
+        if (clock != nullptr) {
+            clock->now_ns += 10'000'000;
+        }
         kernel.chip_model[0].lines[read % LINES].high = (read & 1U) != 0;
         kernel.get_error = read % 97 == 0 ? ENODEV : 0;
         driver::SampleSink sink(storage);
@@ -182,13 +188,16 @@ ReadCounts read_many(const IoHal& hal, const driver::CompiledChannel& channel,
     return counts;
 }
 
-// LINES inputs `p<n>` on lines 0 to LINES - 1.
-std::string inputs() {
+// LINES inputs `p<n>` on lines 0 to LINES - 1; with `debounced`, every
+// other one with a debounce of 20 ms.
+std::string inputs(bool debounced = false) {
     std::string points;
     for (std::uint32_t each = 0; each < LINES; ++each) {
         points += "          - { name: p" + std::to_string(each) +
                   ", address: { line: " + std::to_string(each) +
-                  ", direction: input } }\n";
+                  ", direction: input" +
+                  (debounced && each % 2 == 0 ? ", debounce: 20ms" : "") +
+                  " } }\n";
     }
     return points;
 }
@@ -211,6 +220,39 @@ TEST(GpioAllocation, TenThousandReadsAllocateNothing) {
         [&] { counts = read_many(hal, channel, *state, kernel); });
     EXPECT_EQ(counted, 0U);
     // Every read ran, failed ones included, and the levels were seen.
+    EXPECT_TRUE(counts.failed == READS / 97 + 1 &&
+                counts.good == READS - counts.failed && counts.highs > 0)
+        << counts.good << " good, " << counts.failed << " failed, "
+        << counts.highs << " high";
+    hal.close_channel(channel, *state);
+}
+
+// The same with half the lines debounced in the decode, the kernel having
+// refused their debounce (D-350): the debounce's state was sized at the
+// open, so its changes pending, taken, cancelled and started again after a
+// failed read allocate nothing either (the committee's counted test on
+// #524).
+TEST(GpioAllocation, TenThousandReadsWithTheDecodeDebounceAllocateNothing) {
+    const test::IoCompiled compiled = test::compile_io(
+        test::io_tree("backend: gpio, chip: board", inputs(true)));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    const driver::CompiledChannel& channel = compiled.config.channels.at(0);
+    test::FakeKernel kernel;
+    test::FakeChip& chip = kernel.add_chip("gpiochip0", "board", 80);
+    for (test::FakeLine& line : chip.lines) {
+        line.can_debounce = false;
+    }
+    test::TestClock clock;
+    const IoHal hal(clock, nullptr, sim::SimWriter::IO, &kernel);
+    std::unique_ptr<driver::HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(channel, state), driver::HalStatus::OK);
+    ASSERT_EQ(kernel.requests_made.size(), 2U);
+    ASSERT_GT(kernel.attempts_made.size(), kernel.requests_made.size());
+
+    ReadCounts counts;
+    const std::uint64_t counted = allocations_on_a_thread(
+        [&] { counts = read_many(hal, channel, *state, kernel, &clock); });
+    EXPECT_EQ(counted, 0U);
     EXPECT_TRUE(counts.failed == READS / 97 + 1 &&
                 counts.good == READS - counts.failed && counts.highs > 0)
         << counts.good << " good, " << counts.failed << " failed, "

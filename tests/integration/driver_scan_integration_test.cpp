@@ -1468,6 +1468,35 @@ TEST_F(IoProcess, AFileWithoutAPeriodAtAReloadLeavesTheScanRunning) {
     EXPECT_EQ(records_with(err, R"(CHANNEL="c1" STATE="open")"), 1U) << err;
 }
 
+// j5. A digital input with `debounce` in scada-io, debounced in the decode
+// (the simulator has no kernel; D-350): a change set at t is never seen
+// before t + 1 s, also when a live re-time (50 ms to 20 ms) comes while it
+// is pending. A re-time ends no channel, so the debounce goes on; one that
+// started it again would take the next sample at once (the committee's Q2)
+// and the change would be seen too soon. Only this lower bound is checked,
+// on the test's clock: it holds however slow the machine.
+TEST_F(IoProcess, ADebouncedInputKeepsItsDurationAcrossALiveRetime) {
+    constexpr std::int64_t DEBOUNCE_NS = 1'000'000'000;
+    std::string yaml(SIM_INPUTS);
+    constexpr std::string_view BUTTON = "line: 3, direction: input";
+    yaml.insert(yaml.find(BUTTON) + BUTTON.size(), ", debounce: 1s");
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    start_tagd({inputs_tags()});
+    add_active(1, ID_A, yaml, "50ms");
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(reads("d1.button", 1));
+    const std::int64_t set_ns = scada::monotonic_ns();
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    add_active(2, ID_B, yaml, "20ms");
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(has_record(driver().err(), {RETIMED}));
+    EXPECT_TRUE(reads("d1.button", 0));
+    EXPECT_GE(scada::monotonic_ns() - set_ns, DEBOUNCE_NS);
+    EXPECT_TRUE(stops());
+}
+
 #ifdef SCADA_IO_TIMED
 // A thread that waits on the changes of one owner and, for each change of
 // one tag's value, records the time from its `update_mono_ns` to its own

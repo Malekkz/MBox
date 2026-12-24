@@ -2,7 +2,7 @@
 
 The I/O HAL of `scada-io` (driver interface contract 13 and 14,
 configuration schemas contract annex B; #107, D-305, D-307, D-308,
-D-345). It is the
+D-345, D-350). It is the
 one place of the code that knows a backend; `libscada-driver` sees only
 `driver::Hal`.
 
@@ -24,7 +24,8 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   An output without `at_start` is refused by the framework (CF-642, DI 13.5).
 - The simulator backend (`backend: simulator`) runs from the process's own
   memory. Each input follows its profile (B.3; `scada/io/profile.h`) from the
-  channel's latest open. Each output line keeps the last level written, from
+  channel's latest open. A simulator has no kernel, so a digital input's
+  `debounce` is always done in the decode, as below (D-350). Each output line keeps the last level written, from
   `at_start` at the open: `safe` drives the output's safe state, `hold` keeps
   the level found (0 in fresh memory).
 - With `SCADA_IO_SIM_STATE` naming a state file (DI 14, D-307), the
@@ -70,18 +71,36 @@ What it does (slices 107-b1, 107-b2 and 107-g):
     version 2; two chips with the label; a chip that could not be read when
     none matched; a label or line name longer than the kernel's 31 bytes;
     two lines of one name; two points on one line; a line in use (EBUSY);
-    no permission; a debounce the kernel refuses (EINVAL, or ENXIO where
-    the line gives the kernel no interrupt); a chip that needs
+    no permission; a chip that needs
     a helper thread (`scan: helper`, or `scan: auto` on a chip not on the
     platform bus), which this build has not. ABSENT: no chip of the label,
     no line of the name or offset. One WARNING record, "gpio channel not
     opened" (MESSAGE_ID `io-gpio-channel-not-opened`), with CHANNEL, REASON
     and POINTS, each time the reason changes. The simulator backend's
     refusal is `io-sim-channel-not-opened`.
-  - **Debounce only in the kernel.** A `debounce` the kernel refuses fails
-    the open: debounce in the decode, which DI 13.1 asks for where the
-    controller cannot, is not built yet (#524). This build is not fully
-    conformant on debounce.
+  - **Debounce in the kernel, else in the decode** (DI 13.1; #524, D-350).
+    A request whose debounce the kernel refuses (EINVAL, or ENXIO where the
+    line gives the kernel no interrupt) is made again with a debounce of 0
+    on its debounced lines, which clears a debounce the kernel may have set
+    on the controller before refusing; on EINVAL to that, with no debounce
+    attribute. If it is granted, those lines are debounced in the decode
+    and the open is OK, with one NOTICE, "gpio debounce in the decode"
+    (MESSAGE_ID `io-gpio-debounce-in-decode`), with CHANNEL, POINTS, REASON
+    (the errno), PERIOD and SCAN_PERIOD, and NOTE when a duration is shorter
+    than the scan period; once per change, not at every reopen. If it is
+    refused, the open fails with that refusal's own reason. All the
+    debounced lines of a refused request go to the decode.
+  - **The decode's debounce** (`scada/io/debounce.h`): a duration on
+    CLOCK_MONOTONIC, never a count of cycles. A change is taken when every
+    sample since the first one at the new level has held it for the
+    duration; one sample back cancels it. So a change is seen after at most
+    the duration plus one scan period, and a bounce shorter than the scan
+    period is not seen at all: the decode samples once a cycle. The first
+    sample after an open, and after a failed read, is taken at once. While
+    a change is pending the old level stays GOOD, and a change is stamped
+    at the cycle that takes it. A live re-time ends no channel, so a
+    pending change keeps its time. The clock is read once a cycle, only on
+    a channel with such a line; nothing is allocated.
   - The read of the cycle is one `get values` call per request, and
     allocates nothing. A failed call gives no sample; a chip removed after
     the open stays FAILED until `scada-io` restarts (#525).
@@ -107,15 +126,22 @@ ctest --preset integration -R scada-io-sim
   that does not.
 - `profile_test.cpp`: each profile type at chosen times; `random` against
   SplitMix64's published outputs.
-- `hal_test.cpp`: the simulator's open, reads and writes; FAILED for a
-  backend not built.
+- `debounce_test.cpp`: the decode's debounce at given times: the first
+  sample, the duration less 1 ns and the duration, a bounce back, 0, the
+  reset, durations below, equal to and above the scan period, a re-time
+  while a change is pending.
+- `hal_test.cpp`: the simulator's open, reads, debounced inputs and
+  writes; FAILED for a backend not built.
 - `gpio_backend_test.cpp`: the `gpio` backend on a made-up kernel
   (`gpio_fake_kernel.h`; no test machine has a GPIO chip): the chip found by
   its label, each line's settings in its request, the split into requests,
   disabled devices, every refusal with its record, the release of every
-  line, the reads.
+  line, the reads; a refused debounce retried with 0 (a debounce left on
+  the controller cleared), then with none, the decode's record, a bouncing
+  line filtered, the reset of a failed read, one clock read per read.
 - `gpio_alloc_test.cpp` (`scada-io-gpio-alloc-test`, not in the sanitizer
-  builds): 10,000 reads of a `gpio` channel allocate nothing.
+  builds): 10,000 reads of a `gpio` channel allocate nothing, also with
+  lines debounced in the decode.
 - `sim_layout_test.cpp`, `sim_state_test.cpp`: the state's layout, each
   refused open, positions checked at each use, the ring, refused attempts
   and writers, a slot changed by something other than a writer, the lock.
