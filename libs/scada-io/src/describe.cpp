@@ -7,6 +7,7 @@
 #include "scada/conf/node.h"
 #include "scada/conf/read.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/driver.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/io/binding.h"
@@ -848,6 +849,11 @@ Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
         }
         CompiledChannel& channel = out.channels[channel_index];
         describe_channel(describer, item, channel);
+        if (auto* compiled =
+                dynamic_cast<ChannelBinding*>(channel.protocol.get())) {
+            compiled->scan_period_ns =
+                out.scan_period_ns.value_or(driver::DEFAULT_SCAN_PERIOD_NS);
+        }
         const ChannelBinding* binding = channel_binding(channel);
         std::size_t device_index = 0;
         for (const NodeId device_node : describer.items(item, "devices")) {

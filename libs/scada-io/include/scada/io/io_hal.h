@@ -38,6 +38,9 @@ namespace scada::io {
 namespace gpio {
 class Kernel;
 }  // namespace gpio
+namespace detail {
+struct GpioOpened;
+}  // namespace detail
 
 // The codes of configuration schemas contract B.5 (0.26.1) and the
 // framework's second-line codes of DI 17.1 that the `io` compile gives.
@@ -154,6 +157,10 @@ private:
     [[nodiscard]] driver::HalStatus open_gpio(
         const driver::CompiledChannel& channel,
         std::unique_ptr<driver::HalChannelState>& state) const noexcept;
+    // After a `gpio` open that succeeded: the NOTICE of its lines debounced
+    // in the decode, once per change (D-350). May throw std::bad_alloc.
+    void note_decode(const driver::CompiledChannel& channel,
+                     const detail::GpioOpened& opened) const;
 
     const driver::Clock* clock_;
     Logger* logger_;
@@ -163,6 +170,10 @@ private:
     // The reason of each `gpio` channel's last failed open, by channel:
     // its record is written once per change. Main thread only.
     mutable std::map<std::string, std::string> gpio_reasons_;
+    // The reason and points of each `gpio` channel's debounce in the decode
+    // at its last open, by channel: its NOTICE is written once per change,
+    // not at every reopen (D-350). Main thread only.
+    mutable std::map<std::string, std::string> gpio_decodes_;
 };
 
 }  // namespace scada::io

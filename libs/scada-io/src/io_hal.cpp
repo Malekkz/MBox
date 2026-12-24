@@ -52,6 +52,12 @@ using driver::HalWriteResult;
 constexpr std::uint32_t NO_LINE = UINT32_MAX;
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 
+// The record's note when a duration debounced in the decode is shorter than
+// the scan period (D-350, the committee's Q6).
+constexpr std::string_view DEBOUNCE_BELOW_SCAN =
+    "a debounce shorter than the scan period: bounces shorter than the scan "
+    "period are not seen";
+
 // A simulator channel: the time of the open, which `t` of B.3 counts from,
 // and its lines. Without `SCADA_IO_SIM_STATE`, the level of each output
 // line in the process's own memory, by the point's index within the
@@ -396,6 +402,49 @@ HalStatus IoHal::open_shared(const CompiledChannel& channel,
     return HalStatus::OK;
 }
 
+#if SCADA_IO_GPIO_V2
+void IoHal::note_decode(const CompiledChannel& channel,
+                        const detail::GpioOpened& opened) const {
+    if (opened.decode_points.empty()) {
+        gpio_decodes_.erase(channel.name);
+        return;
+    }
+    // Once per change of the reason and points, not at every reopen.
+    std::string& last = gpio_decodes_[channel.name];
+    std::string now = opened.decode_reason + "|" + opened.decode_points;
+    if (last == now) {
+        return;
+    }
+    last = std::move(now);
+    if (logger_ == nullptr) {
+        return;
+    }
+    const ChannelBinding* binding = channel_binding(channel);
+    const std::int64_t scan_ns = binding != nullptr
+                                     ? binding->scan_period_ns
+                                     : driver::DEFAULT_SCAN_PERIOD_NS;
+    const std::string scan = std::to_string(scan_ns / NS_PER_MS) + "ms";
+    if (opened.decode_below_scan) {
+        logger_->log(LogLevel::NOTICE, "gpio debounce in the decode",
+                     {{"MESSAGE_ID", "io-gpio-debounce-in-decode"},
+                      {"CHANNEL", channel.name},
+                      {"POINTS", opened.decode_points},
+                      {"REASON", opened.decode_reason},
+                      {"PERIOD", opened.decode_periods},
+                      {"SCAN_PERIOD", scan},
+                      {"NOTE", DEBOUNCE_BELOW_SCAN}});
+    } else {
+        logger_->log(LogLevel::NOTICE, "gpio debounce in the decode",
+                     {{"MESSAGE_ID", "io-gpio-debounce-in-decode"},
+                      {"CHANNEL", channel.name},
+                      {"POINTS", opened.decode_points},
+                      {"REASON", opened.decode_reason},
+                      {"PERIOD", opened.decode_periods},
+                      {"SCAN_PERIOD", scan}});
+    }
+}
+#endif
+
 HalStatus IoHal::open_gpio(
     const CompiledChannel& channel,
     std::unique_ptr<HalChannelState>& state) const noexcept {
@@ -404,6 +453,7 @@ HalStatus IoHal::open_gpio(
     try {
         if (opened.status == HalStatus::OK) {
             gpio_reasons_.erase(channel.name);
+            note_decode(channel, opened);
             return opened.status;
         }
         // Once per change of the reason, not at every retry (13.5).
@@ -492,7 +542,7 @@ SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
                                       driver::SampleSink& out) const noexcept {
 #if SCADA_IO_GPIO_V2
     if (on_gpio(channel)) {
-        return detail::gpio_read(state, out);
+        return detail::gpio_read(state, *clock_, out);
     }
 #endif
     const auto* lines = dynamic_cast<const SimulatorChannel*>(&state);

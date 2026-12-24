@@ -67,13 +67,19 @@ struct IoCompiled {
     std::string warnings;
 };
 
-inline IoCompiled compile_io(const std::string& yaml) {
+// `scan_period_ns`, if given: the file's `process_settings.scan_period`,
+// as the loader resolved it (CS 13.3; D-317).
+inline IoCompiled compile_io(
+    const std::string& yaml,
+    std::optional<std::int64_t> scan_period_ns = std::nullopt) {
     IoCompiled out;
-    const std::optional<conf::ExpandedConfig> file =
-        driver::test::expanded_of(yaml);
+    std::optional<conf::ExpandedConfig> file = driver::test::expanded_of(yaml);
     if (!file) {
         out.status = {StatusCode::INVALID_ARGUMENT, "no fixture"};
         return out;
+    }
+    if (scan_period_ns) {
+        file->process_settings.scan_period_ns = scan_period_ns;
     }
     const TestClock clock;
     const IoHal hal(clock);
