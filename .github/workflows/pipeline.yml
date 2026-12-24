@@ -740,6 +740,17 @@ jobs:
       - name: Give back the files the tests as root wrote
         if: always() && matrix.preset == 'asan-ubsan' && matrix.share == 'unit'
         run: sudo chown -R "$(id -u):$(id -g)" build/asan-ubsan
+      # The same tests under tsan, in the tsan `unit` share, for the same
+      # reason of place (#520, D-342): the processes these tests start as
+      # root or as other users (scada-tagd, scada-sim and the like) are tsan
+      # builds too, so a race on those paths is reported here and nowhere
+      # else.
+      - name: Test as root (tsan)
+        if: matrix.preset == 'tsan' && matrix.share == 'unit'
+        run: sudo "$(command -v ctest)" --preset root-tsan
+      - name: Give back the files the tests as root wrote (tsan)
+        if: always() && matrix.preset == 'tsan' && matrix.share == 'unit'
+        run: sudo chown -R "$(id -u):$(id -g)" build/tsan
 
   sanitizers:
     name: ${{ needs.events.outputs.prefix }}sanitizers
