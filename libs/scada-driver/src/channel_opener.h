@@ -81,11 +81,12 @@ public:
     [[nodiscard]] bool adopted() const noexcept {
         return adopted_.load(std::memory_order_acquire);
     }
-    // Scan thread, after its last use of the state it took over: the
-    // device is gone (13.5). The state word is cleared first, so that the
-    // scan thread's next look takes nothing over, then GONE is stored with
-    // release: a main thread that reads GONE with acquire may close the
-    // state, which this thread never touches again.
+    // The thread that holds the state (the scan thread, or the channel's
+    // helper), after its last use of it: the device is gone (13.5). Only
+    // the holder writes these two stores. The state word is cleared first,
+    // so that the holder's next look takes nothing over, then GONE is
+    // stored with release: a main thread that reads GONE with acquire may
+    // close the state, which the holder never touches again.
     SCADA_RT void give_back() noexcept {
         state_.store(nullptr, std::memory_order_release);
         status_.store(OpenStatus::GONE, std::memory_order_release);

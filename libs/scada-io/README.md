@@ -109,7 +109,12 @@ What it does (slices 107-b1, 107-b2 and 107-g):
     the open makes the read answer GONE (ENODEV, DI 13.5): a channel with
     inputs only is closed and opened again by its chip's label when the
     chip is back, without a restart; a channel with an output stays FAILED
-    until #525's second part (D-346, D-351).
+    until #525's second part (D-346, D-351). This relies on the kernel
+    answering ENODEV to a request's `get values` once its chip is removed.
+    Recent kernels' GPIO character device does, and the gpio-sim test
+    checks it on the pipeline's kernels; an older kernel may not notice
+    the removal, and the read then fails otherwise (FAILED) or keeps
+    answering, so the chip is not found again without a restart.
 - An `iio` channel is compiled and checked, and marked as not run until its
   backend is built (slice 107-h). Opening one is FAILED.
 
