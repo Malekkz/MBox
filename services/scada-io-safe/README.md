@@ -1,0 +1,19 @@
+# scada-io-safe
+
+The stop step of `scada-io` (driver interface contract 13.4; D-274,
+D-354): the service manager runs it after every stop of `scada-io`, as the
+same user. It writes the `on_shutdown` value of each local output of the
+configuration `scada-io` last served, then releases the lines, within 5 s.
+It is a thin executable over `libscada-io` and `libscada-driver`, and is not
+installed until slice 107-e2 (D-305).
+
+```
+scada-io-safe --store /var/lib/scada/conf --runtime-dir /run/scada-io
+scada-io-safe --help
+```
+
+Exit status: 0 done, or `scada-io` has no channel; 1 no configuration could
+be loaded, or an output could not be written; 2 a malformed command line.
+
+Tests: `ctest --preset unit -R scada-driver-unit` and
+`ctest --preset integration -R scada-driver-scan`.

@@ -10,6 +10,7 @@
 #include "loader_thread.h"
 #include "log_limit.h"
 #include "pending_texts.h"
+#include "running_config.h"
 #include "scada/common/clock.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
@@ -1102,6 +1103,11 @@ private:
     // nothing, logged, when the tag or its process is not found.
     [[nodiscard]] std::optional<std::uint16_t> controller_of(
         const std::string& name) noexcept;
+    // Records the running configuration for the stop step (13.4, D-354), if
+    // it is not recorded yet and the settings name a directory. True when no
+    // line needs to wait for it: a failure is logged and tried again at the
+    // next call.
+    [[nodiscard]] bool running_recorded(std::int64_t now) noexcept;
     // Local I/O, after the scan thread is joined (D-305 step 5): the
     // channels are closed, and the opener freed with them.
     void close_local() noexcept;
@@ -1359,6 +1365,10 @@ private:
     std::uint64_t config_epoch_ = 1;
     // The generation the orders are of, set by `make_links` (DI 9.2 step 7).
     std::uint32_t order_generation_ = 0;
+    // The running configuration is in the runtime directory; when the next
+    // `io-running-not-recorded` may be logged (D-354).
+    bool recorded_ = false;
+    std::int64_t record_log_ns_ = 0;
     // A reload going through the detach and reattach (D-222): the
     // configuration loaded for it, kept until the attach; when the reload
     // began, until it is applied (0: none); and the run loop's cue to end.
@@ -2208,7 +2218,42 @@ Status Driver::Impl::scan_log_queue(std::shared_ptr<LogQueue>& queue) noexcept {
     return {};
 }
 
+bool Driver::Impl::running_recorded(std::int64_t now) noexcept {
+    if (recorded_ || settings_.running_dir.empty()) {
+        return true;
+    }
+    std::string why;
+    try {
+        scada_status status{};
+        if (scada_tag_status(ctx_, &status) == SCADA_OK) {
+            recorded_ = detail::write_running(settings_.running_dir,
+                                              {.config_id = running_id_,
+                                               .config_hash = running_hash_,
+                                               .generation = status.generation},
+                                              why)
+                            .ok();
+        } else {
+            why = "the generation's number cannot be read";
+        }
+    } catch (const std::bad_alloc&) {
+        recorded_ = false;  // `why` is empty, or what failed before it
+    }
+    if (!recorded_ && now >= record_log_ns_) {
+        record_log_ns_ = add(now, detail::LOG_LIMIT_PERIOD_NS);
+        log(LogLevel::ERROR,
+            "the running configuration cannot be recorded for the stop step: "
+            "no local channel is opened until it is",
+            {{"MESSAGE_ID", "io-running-not-recorded"},
+             {"REASON", why.empty() ? std::string_view("out of memory")
+                                    : std::string_view(why)}});
+    }
+    return recorded_;
+}
+
 Status Driver::Impl::begin_local() noexcept {
+    // Before any channel of this configuration is opened (13.4); nothing of
+    // the last one is open any more.
+    recorded_ = false;
     if (workers_.empty()) {
         return {};
     }
@@ -4351,6 +4396,9 @@ void Driver::Impl::adopt_identical(std::int64_t now) noexcept {
     if (owned_) {
         owned_->config_id = reload.config_id;
     }
+    // Recorded at the next heartbeat. Until then the record names the
+    // version before, whose lines and safe values are the same.
+    recorded_ = false;
     adopt_applied(now);
 }
 
@@ -5730,7 +5778,8 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
         if (scan_) {
             // The local channels' opens and retries, outside the cycle
             // (13.5); their back-off is at least the heartbeat period.
-            (void)scan_->poll(now);
+            // No line opens before the stop step can know whose it is.
+            (void)scan_->poll(now, running_recorded(now));
             apply_scan_retimes();
         }
         if (from_store_ && now >= next_poll &&
