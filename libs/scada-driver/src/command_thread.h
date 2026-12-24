@@ -36,6 +36,8 @@
 #include "scada/tag/scada_tag.h"
 #include "selection_log.h"
 
+#include <pthread.h>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -44,7 +46,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -171,7 +172,10 @@ public:
     void set_test_ports(TestPorts ports) { test_ports_ = std::move(ports); }
 
     // Starts the thread. The calling thread must have blocked the stop
-    // signals (2.4). UNAVAILABLE if it cannot be started.
+    // signals (2.4). The thread runs under the normal scheduler
+    // (SCHED_OTHER) whatever the calling thread's policy; its stack is the
+    // build setting of the workers' (D-335).
+    // UNAVAILABLE if it cannot be started.
     [[nodiscard]] Status start() noexcept;
 
     // The stop's first part (DI 10 steps 2 to 4; D-181): the thread takes
@@ -359,7 +363,8 @@ private:
     TestPorts test_ports_;
     std::atomic<bool> stopping_{false};
     std::atomic<std::size_t> held_{0};
-    std::jthread thread_;
+    pthread_t thread_{};
+    bool started_ = false;  // main thread: started and not joined yet
     std::int64_t last_notify_ns_ = 0;
     std::unique_ptr<SelectionLogger> selection_log_;
     // The next selection's timeout, as of the last wake: the thread wakes

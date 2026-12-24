@@ -53,7 +53,6 @@ this table; a number leaves it when its file is added.
 
 | Number | Reserved for |
 | --- | --- |
-| D-335 | #107 107-c2a, PR 543 |
 | D-339 | #108 108-b |
 | D-340 | #108 108-c and 108-e |
 | D-346 | #525 part A |

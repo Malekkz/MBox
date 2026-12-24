@@ -75,10 +75,13 @@ OrderLink::OrderLink(std::size_t capacity, std::size_t devices)
     }
 }
 
-Status OrderLink::open(int outcome_wake) noexcept {
-    order_fd_ = Fd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
-    if (!order_fd_.valid()) {
-        return {StatusCode::UNAVAILABLE, "no eventfd for a worker's orders"};
+Status OrderLink::open(int outcome_wake, OrderWake wake) noexcept {
+    if (wake == OrderWake::EVENTFD) {
+        order_fd_ = Fd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+        if (!order_fd_.valid()) {
+            return {StatusCode::UNAVAILABLE,
+                    "no eventfd for a worker's orders"};
+        }
     }
     if (outcome_wake >= 0) {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
@@ -187,10 +190,6 @@ Claim OrderLink::holder(std::uint32_t cell) const noexcept {
 bool OrderLink::take_order(Order& out) noexcept {
     clear(order_fd_.get());
     return orders_.pop(out);
-}
-
-SCADA_RT void OrderLink::clear_order_wake() noexcept {
-    clear(order_fd_.get());
 }
 
 SCADA_RT bool OrderLink::next_order(Order& out) noexcept {

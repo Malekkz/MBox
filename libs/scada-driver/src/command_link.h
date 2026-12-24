@@ -136,6 +136,13 @@ private:
         static_cast<std::uint64_t>(DeviceStatus::CONNECTING)};
 };
 
+// How the worker side learns of an order (2.4). EVENTFD: a protocol worker
+// waits on the link's order eventfd, which each admit raises. POLLED: the
+// scan thread looks at the ring every cycle anyway, so no eventfd is made,
+// raised or read, and a cycle without an outcome makes no call for the
+// orders (13.3; D-335).
+enum class OrderWake : std::uint8_t { EVENTFD, POLLED };
+
 // Who holds an order's claim cell (D-181; the committee's Q3).
 enum class Claim : std::uint8_t {
     FREE = 0,  // no order: the command thread may admit one in it
@@ -150,13 +157,14 @@ public:
     // per device. Allocates once. May throw std::bad_alloc.
     OrderLink(std::size_t capacity, std::size_t devices);
 
-    // Makes the worker's order eventfd, and the link's own copy of
-    // `outcome_wake`, the command thread's eventfd, raised after each
-    // outcome (-1: none, a unit test). The copy is the link's so that a
-    // worker that outlives the command thread (a stall, whose link is
+    // Makes the worker's order eventfd, unless `wake` is POLLED, and the
+    // link's own copy of `outcome_wake`, the command thread's eventfd, raised
+    // after each outcome (-1: none, a unit test). The copy is the link's so
+    // that a worker that outlives the command thread (a stall, whose link is
     // leaked with it) never writes to a closed or reused descriptor
     // (review M4). UNAVAILABLE if either cannot be had.
-    [[nodiscard]] Status open(int outcome_wake) noexcept;
+    [[nodiscard]] Status open(int outcome_wake,
+                              OrderWake wake = OrderWake::EVENTFD) noexcept;
 
     // --- The command thread ------------------------------------------------
 
@@ -186,11 +194,8 @@ public:
     void set_deferred_wake(bool deferred) noexcept {
         deferred_wake_ = deferred;
     }
-    // Clears the order eventfd: one non-blocking `read`. The scan thread
-    // calls it once per channel and cycle, then takes the orders with
-    // `next_order`, so that an order queued after the read wakes it again.
-    SCADA_RT void clear_order_wake() noexcept;
-    // The next order, without touching the eventfd; false when none waits.
+    // The next order, without touching the eventfd (a POLLED link has
+    // none); false when none waits.
     SCADA_RT [[nodiscard]] bool next_order(Order& out) noexcept;
     // Raises the command thread's eventfd: one non-blocking `write` of 8
     // bytes. 0 when it is readable after the call: written, or EAGAIN (the
@@ -199,7 +204,7 @@ public:
     SCADA_RT [[nodiscard]] int wake_command() noexcept;
 
     // The eventfd readable while an order may wait; the worker waits on it
-    // (worker.h) and reads it with `take_order`.
+    // (worker.h) and reads it with `take_order`. -1 for a POLLED link.
     [[nodiscard]] int order_wake() const noexcept { return order_fd_.get(); }
     // Wakes the worker as an order does, with none: a reload's hand-over
     // (D-218). Any thread.
@@ -228,6 +233,12 @@ public:
     // ended before it started (the lead's B2; D-218).
     bool refuse(const Order& order, std::uint8_t status,
                 Reason reason) noexcept;
+
+    // The OK of a READ_NOW whose point the scan just read (8.14; D-335):
+    // claims its cell and posts the outcome, as `refuse` does.
+    bool answer_read(const Order& order) noexcept {
+        return refuse(order, SCADA_RESULT_OK, Reason::NONE);
+    }
 
     // --- Either ------------------------------------------------------------
 

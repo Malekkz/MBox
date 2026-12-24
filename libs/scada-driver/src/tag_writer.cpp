@@ -176,6 +176,17 @@ TagReading TagWriter::panel(std::uint32_t device,
     return reading;
 }
 
+bool auto_allowed_now(const CompiledChannel& channel, TagWriter& tags,
+                      std::uint32_t device, std::uint32_t output) noexcept {
+    if (device >= channel.devices.size() ||
+        output >= channel.devices[device].outputs.size()) {
+        return false;  // fail closed
+    }
+    const CompiledOutput& out = channel.devices[device].outputs[output];
+    return !out.local_blocks_auto ||
+           auto_allowed_by(out, tags.panel(device, output));
+}
+
 void TagWriter::channel_link(ChannelLink link) noexcept {
     if (!system_.link(link)) {
         return;
