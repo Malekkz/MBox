@@ -42,7 +42,7 @@
 // `counter_cycles=K`, and `counter_us=P50/P99/MAX` of those K cycles' work, in
 // microseconds, measured only, for the jitter of D-344.
 //
-// The source of a minor fault (#557): the reporter thread snapshots
+// The source of a minor fault (#557, D-357): the reporter thread snapshots
 // the process's mappings and present pages when the first armed cycle has
 // slept and again when the cycles are reached, and every 20 ms keeps the
 // scan thread's faults and the kernel's migration and compaction counters

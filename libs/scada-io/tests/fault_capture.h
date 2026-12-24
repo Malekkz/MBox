@@ -1,6 +1,6 @@
 // What scada-io-counted can find, from inside its own process, about a minor
-// fault of its scan thread in the counted cycles (#557). Test code only: no
-// perf, no userfaultfd, no privilege and nothing written outside the
+// fault of its scan thread in the counted cycles (#557, D-357). Test code only:
+// no perf, no userfaultfd, no privilege and nothing written outside the
 // process. The scan thread itself does none of it: these functions run on
 // the program's own reporter thread and on main.
 //

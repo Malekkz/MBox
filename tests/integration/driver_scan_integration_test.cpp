@@ -2385,7 +2385,7 @@ void print_cycle_work(const std::string& err) {
               << "\n";
 }
 
-// The kernel settings the counted run read (#557): whether a locked
+// The kernel settings the counted run read (#557, D-357): whether a locked
 // page can be migrated or collapsed under the process. Printed for the
 // record of each run, never judged.
 void print_kernel_settings(const std::string& err) {
@@ -2463,7 +2463,7 @@ private:
     bool set_;
 };
 
-// k1. The capture of a fault's source (#557) names a fault it is shown:
+// k1. The capture of a fault's source (#557, D-357) names a fault it is shown:
 // with SCADA_IO_COUNTED_TOUCH set, the scan thread of scada-io-counted (a
 // test program; nothing of the product's scan path) writes, at its 5,000th
 // counted sleep, one page that nothing touched before. The count must see
