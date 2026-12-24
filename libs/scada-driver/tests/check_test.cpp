@@ -287,6 +287,54 @@ TEST_F(CheckMode, AChannelPastTheStopBudgetIsCf645) {
         << ran.out;
 }
 
+// #521's gateway: `units` devices of one point each in poll group `fast`
+// (1 s), behind a channel paced at 100 ms (CS 10.6, D-341).
+std::string paced_gateway(int units) {
+    std::string text =
+        "channels:\n"
+        "  - protocol: modbus\n"
+        "    file: drivers/modbus/c1.yaml\n"
+        "    channel: { name: c1, type: tcp, min_request_interval: 100ms, "
+        "poll_groups: { fast: { period: 1s, priority: 1 } } }\n"
+        "    devices:\n";
+    for (int unit = 1; unit <= units; ++unit) {
+        const std::string number = std::to_string(unit);
+        text += "      - name: d";
+        text += number;
+        text += "\n        unit_id: ";
+        text += number;
+        text +=
+            "\n        points:\n"
+            "          - { name: p, poll_group: fast, address: { table: "
+            "holding, register: 1, type: uint16 } }\n";
+    }
+    return text;
+}
+
+// CW-606 is a warning of the check (CS 0.29, 13.1): exit 0, its line read
+// back by scada-conf's parser at the group's place. 10 units fill the
+// period exactly and give nothing; 20 need about 2 s.
+TEST_F(CheckMode, AGroupItsPacingCannotServeIsCw606AndExitZero) {
+    const Ran fits = run_text(expanded_text(paced_gateway(10)));
+    EXPECT_EQ(fits.status, CHECK_ACCEPTED) << fits.err;
+    EXPECT_EQ(fits.out, "");
+
+    const std::string text = expanded_text(paced_gateway(20));
+    const Ran ran = run_text(text);
+    ASSERT_EQ(ran.status, CHECK_ACCEPTED) << ran.err;
+    const conf::CheckParse parsed =
+        conf::parse_check_output(ran.out, ran.status, files_of(text));
+    ASSERT_TRUE(parsed.ok) << parsed.reason << "\n" << ran.out;
+    ASSERT_EQ(parsed.output.diagnostics.size(), 1U) << ran.out;
+    const conf::Diagnostic& warning = parsed.output.diagnostics.front();
+    EXPECT_EQ(conf::code_text(warning), "CW-606");
+    EXPECT_EQ(warning.severity, conf::Severity::WARNING);
+    EXPECT_EQ(warning.message,
+              "channel c1: poll group fast needs about 2s per cycle at the "
+              "configured pacing, its period is 1s");
+    EXPECT_EQ(warning.location.file, "drivers/modbus/c1.yaml");
+}
+
 // An output only the framework's check of shapes refuses: CF-641 at its
 // target, exit 1 (the review of 8a-4, Q3).
 TEST_F(CheckMode, AnUnwritableTargetIsCf641AtTheTarget) {

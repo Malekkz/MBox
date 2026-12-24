@@ -389,15 +389,15 @@ private:
             result.ptr != digits.data() + digits.size()) {
             return "a code that is not CF-NNN or CW-NNN";
         }
+        const bool error = text[1] == 'F';
         if (report_mode_
                 ? (number < FIRST_REPORT_CODE || number > LAST_REPORT_CODE)
-                : (number < CHECK_FIRST_FRAMEWORK_CODE ||
-                   number > CHECK_LAST_PROTOCOL_CODE)) {
+                : !check_code_allowed(
+                      number, error ? Severity::ERROR : Severity::WARNING)) {
             return report_mode_
                        ? "a code outside section 10"
                        : "a code outside the protocol's and the framework's";
         }
-        const bool error = text[1] == 'F';
         if (error && wrote_warning_) {
             return "an error line after a warning line";
         }
@@ -571,14 +571,13 @@ constexpr std::string_view CHECK_CUT_MARK = " [cut]";
     return out;
 }
 
-// The first code of `report` outside the check's range (13.1), 0
-// included, or none.
+// The first code of `report` a check may not give (13.1), 0 included, or
+// none.
 [[nodiscard]] std::optional<std::uint16_t> code_out_of_range(
     const Report& report) {
     for (const auto* list : {&report.errors, &report.warnings}) {
         for (const Diagnostic& diagnostic : *list) {
-            if (diagnostic.code < CHECK_FIRST_FRAMEWORK_CODE ||
-                diagnostic.code > CHECK_LAST_PROTOCOL_CODE) {
+            if (!check_code_allowed(diagnostic.code, diagnostic.severity)) {
                 return diagnostic.code;
             }
         }
@@ -587,6 +586,16 @@ constexpr std::string_view CHECK_CUT_MARK = " [cut]";
 }
 
 }  // namespace
+
+bool check_code_allowed(std::uint16_t code, Severity severity) noexcept {
+    if (code >= CHECK_FIRST_FRAMEWORK_CODE &&
+        code <= CHECK_LAST_PROTOCOL_CODE) {
+        return true;
+    }
+    return severity == Severity::WARNING &&
+           (code == CHECK_PACING_WARNING_CODE ||
+            code == CHECK_LINE_TIME_WARNING_CODE);
+}
 
 std::string validation_report_lines(const Report& report) {
     // Room for the line `more`, kept back from both bounds.

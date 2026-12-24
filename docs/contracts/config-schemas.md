@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.28 |
+| Contract version | 0.29 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -251,7 +251,7 @@ no error, except stage 3, which checks every file that parsed in stage 2.
 | 4 | Expansion of templates and instances | CF-4xx; CF-113 for the `repeat` limit; CF-1001 when the expanded tags pass `limits.max_tags` (expansion stops); CF-212 on a name made by expansion |
 | 5 | Names, references and cross-file rules of the expanded tree | CF-3xx, CF-5xx to CF-9xx (CF-517 when merging brought its keys together) |
 | 6 | The tag set, which gives the `config_hash` the expanded files carry | CF-10xx, but CF-1001, CF-1012 and CW-1013 |
-| 7 | Each protocol's check mode on the expanded files, run by `scada-conf` (section 13.1) | CF-641 to CF-649 and CW-641 to CW-649 (the shared driver framework), CF-650 to CF-699, CF-1012, CW-1013 |
+| 7 | Each protocol's check mode on the expanded files, run by `scada-conf` (section 13.1) | CF-641 to CF-649 and CW-641 to CW-649 (the shared driver framework), CW-606 and CW-608 (the framework, from the block plans), CF-650 to CF-699, CF-1012, CW-1013 |
 
 A code belongs to the stage in which it arises; the table lists where each
 can arise, and the corpus (test 5) pins it. Within a stage, errors are
@@ -1951,7 +1951,8 @@ every configuration refusal, also of those that need a protocol's
 knowledge: `scada-conf` runs each protocol's `configure` (section 13.1),
 whose refusals carry codes CF-650 to CF-699, listed in the protocol's annex,
 and the shared driver framework's own refusals and warnings on the same run
-carry CF-641 to CF-649 and CW-641 to CW-649 (10.6).
+carry CF-641 to CF-649 and CW-641 to CW-649 (10.6). The framework also gives
+CW-606 and CW-608 on that run, because both need the block plans.
 The driver interface contract cites these codes; its own codes are for
 runtime diagnostics only.
 
@@ -2050,9 +2051,9 @@ runtime diagnostics only.
 | CF-603 | An address not valid for the protocol | `{name}: {reason}` |
 | CF-604 | An unknown poll group | `poll group {name} does not exist on channel {channel}` |
 | CF-605 | More devices on a channel than `limits.max_devices_per_channel` | `channel {name} has {n} devices, the limit is {limit}` |
-| CW-606 | Pacing cannot serve a poll group. Ruled by the product owner (X-13): a warning | `channel {name}: poll group {group} needs about {needed} per cycle at the configured pacing, its period is {period}` |
+| CW-606 | Pacing cannot serve a poll group. Ruled by the product owner (X-13): a warning. Given by a protocol's check mode at stage 7 (13.1), from the block plans: the larger of the group's requests of one period times the channel's `min_request_interval`, and each unit's times its interval; a lower bound | `channel {name}: poll group {group} needs about {needed} per cycle at the configured pacing, its period is {period}` |
 | CW-607 | The slowest poll period or `backoff_max` is longer than the device's `idle_timeout` and `keepalive` is off | `device {name}: the connection may be closed between polls; set keepalive` |
-| CW-608 | The requests of a poll group, with their line time at the channel's baud rate (section 4.11) and the pacing, do not fit its period | `channel {name}: poll group {group} needs {needed} on the line, its period is {period}` |
+| CW-608 | The requests of a poll group, with their line time at the channel's baud rate (section 4.11), do not fit its period. Serial lines only; given by a protocol's check mode at stage 7 (13.1): each request's frame, its longest answer's and the 3.5-character silences, at the channel's character format. The pacing is not counted here; it is CW-606's | `channel {name}: poll group {group} needs {needed} on the line, its period is {period}` |
 | CF-610 | Points decoded from one side-effect range in different poll groups; a side-effect range used by an identity check or a write; a side-effect or `exclusive` range that overlaps another range kind | `range {range} of device {device}: {reason}` |
 | CF-611 | `max_age` below `update_period` | `point {name}: max_age is shorter than the device's update period` |
 | CF-612 | A companion (exponent, quality, time, health) in another poll group than the point that uses it, or not read by the same device | `point {name}: {companion} must be in poll group {group}` |
@@ -2772,7 +2773,9 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   - `<code>\t<file>\t<line>\t<column>\t<message>`: a diagnostic. `code` is
     `CF-NNN` or `CW-NNN`, with NNN from 650 to 699 (the protocol's codes,
     listed in its annex) or from 641 to 649 (the shared driver
-    framework's, 10.6); `message` is not empty.
+    framework's, 10.6), or exactly `CW-606` or `CW-608` (the framework's
+    warnings from the block plans, 10.6; never as `CF`); `message` is not
+    empty.
   - `note\t<kind>\t<file>\t<line>\t<column>\t<detail>`: a note of the
     diagnostic before it (section 1.4, "from <kind> <file>:<line>:<column>
     (<detail>)"); `kind` is not empty, `detail` may be. A note comes after a
@@ -2796,7 +2799,8 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   10,000 lines of at most 4 KiB with the line feed, read by a strict line
   parser that is a fuzz target (section 14). An output over a limit, a
   line outside the form above, a code outside the protocol's range and the
-  framework's (CF-641 to CF-649, CW-641 to CW-649, 10.6), or an exit status
+  framework's (CF-641 to CF-649, CW-641 to CW-649, CW-606, CW-608, 10.6),
+  `CF-606` or `CF-608`, or an exit status
   that disagrees with the lines (exit 0 with an error line, exit 1 with
   none) is CF-1012, and so is exit 2 whatever was written. A framework code
   is accepted and reported as it is, not as CF-1012. Diagnostics the check
@@ -4107,6 +4111,7 @@ the reference finds it.
 | 0.26.1 (erratum) | 2026-12-19 | B.1 and test 20 already required a chip named by number (`gpiochipN`) to be refused, but B.5 gave no code for it. B.5 now has **CF-666**, `channel {name}: chip {chip}: name the chip by its label, not by number or path`, given by the `io` `configure` at stage 7, as CF-663 and CF-665 are (D-123; #107, D-308). Only the code is added; the rule is unchanged. Two more errata in B.3 (the review of PR 473): the mapping onto `[min, max]` is now written as `r(x)`, with a second form for ends of opposite signs, since `min + (max - min) * x` is not finite for ends such as -1.7e308 and 1.7e308; and `sine` is no longer said to give the same bits on every platform, since `sin` is the C library's. B.1's "not by its label" covers a `/dev/` path as well as a number, and CF-666 refuses both. **Migration:** as for CF-663 in 0.26: a stored tree whose `gpio` channel names its chip by number or path is accepted by the check after an upgrade (stages 1 to 6), and is refused by `scada-io`'s load, by the stop step's compile and by the next commit. No released build has run `scada-io`. **Action:** name each such chip by its label, as the kernel reports it, and commit the tree before installing a `scada-io`. No other key, default or `config_hash` changes. |
 | 0.27 | 2026-12-21 | Ruled by the product owner on 2026-12-21 (#107: option A, https://github.com/Malekkz/MBox/issues/107#issuecomment-7904933459; the cap at 100 ms, https://github.com/Malekkz/MBox/issues/107#issuecomment-7916054456; D-317). `scada-io`'s scan period is computed at validation, not fixed. 9.1 and 13.3: `io`'s `process_settings` gain `scan_period`, written in the canonical text `<n>ms`, 10 ms to 100 ms, and in no other process's file. Its value is min(the shortest period of the tree's tasks, 100 ms). The three default tasks count when there is no `tasks.yaml`. A task with no program counts, and several tasks with the shortest period give that period. With no task at all, it is 10 ms. The loader accepts only the form `[1-9][0-9]*ms` and refuses a value that overflows, never wrapping it. It refuses an `io` file without the key or with a value outside 10 ms to 100 ms, and any other process's file with the key. At a start, no channel runs: `config_state` 2, the apply `failed`, no exit. At a reload, the running configuration stays in force, with its scan and lines. A change of the shortest period alone keeps `config_hash` and reaches `scada-io` as a reload, which re-times the scan live at a cycle boundary: no channel ends, no line moves and nothing is written (driver interface 0.31, 12 and 13.1). Test 24. **Migration:** the expanded format stays 1. A stored version's `io` file has no `scan_period`, so `scada-io`'s load refuses it, and the check after an upgrade (stages 1 to 6, D-271) does not find this. No released build has run `scada-io`. The files of protocol drivers do not change, and neither does any key, default, tag or `config_hash`. Any later commit writes the key, the automatic commit that `--observe` makes for a change of the generated tags included (D-271). A protocol driver's file that carries the key is refused, so a downgrade that mixes builds is caught at the load and never runs a file the build does not know. **Action:** commit the tree again with `scadactl config commit` before installing a `scada-io`. The new version's `io` file then carries `scan_period`. |
 | 0.28 | 2026-12-22 | Ruled by the committee at the product owner's request (#452, option A2, D-321). 13.5: `scada-tagd` reports readiness while it waits for a usable version (no `active`, a store whose `active` or version cannot be read, or a `tag-set.json` that cannot be read), with the reason as its status, and waits in-process, so that the one restart limit of every service unit (reference 14.4) is never reached by a wait; before, with no `active` it reported none and its start timeout restarted it about every 91 s, and an unreadable store or tag set did the same. Its two records of a wait that keeps failing, a WARNING every 10 min and a NOTICE at its end, are listed with their `MESSAGE_ID`s. `--observe` records `incomplete`, not `failed`, after a boot whose `scada-tagd` cannot read the store or tag set. The ruling named the tag database contract; the text it changes is this section's (D-321). **Migration:** none. No key, default, file format, record format or `config_hash` changes. A reader of `scada-tagd`'s readiness, `--observe` the only one, already starts its 30 s at it. |
+| 0.29 | 2026-12-23 | Ruled by the committee at the product owner's request (#521, option A, https://github.com/Malekkz/MBox/issues/521#issuecomment-7989478668; D-341). D-122 put CW-606 and CW-608 in the check mode at stage 7, and 13.1's line form did not allow them there, so no check gave them. 13.1: a check may also write exactly `CW-606` and `CW-608`, as warnings only; `CF-606`, `CF-608` and any other code outside 641 to 699 still make the run CF-1012. 1.4: the stage-7 row lists both. 10.6: both rows say how each is counted, and CW-608 counts the line alone, no longer "and the pacing", which is CW-606's. **Migration:** no tree changes, and no key, default, file format, `config_hash` or error changes. A check may now also write these two warnings, which never block a commit (X-13), so a tree whose poll groups its pacing or its serial line cannot serve is now accepted with CW-606 or CW-608 where it was accepted with none. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
