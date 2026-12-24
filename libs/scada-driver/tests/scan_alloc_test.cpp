@@ -451,6 +451,127 @@ TEST(ScanAllocation, TenThousandCyclesWithALateOpenAllocateNothing) {
     EXPECT_EQ(engine->counts(0).reads, CYCLES - 5'000);
 }
 
+// Two devices of inputs only, so that a GONE ends the channel (D-346).
+std::string inputs_tree() {
+    return one_device(
+               "          - { name: button, max_age: 10ms, address: { line: 3, "
+               "direction: input } }\n") +
+           "      - name: d2\n"
+           "        unit_id: 2\n"
+           "        points:\n"
+           "          - { name: sensor, max_age: 10ms, address: { line: 7, "
+           "direction: input } }\n";
+}
+
+// Cycles `from` to `to` of the GONE test: the inputs change level; at
+// `gone_at` the device goes (the read answers GONE), and at `hand_at` the
+// reopened state is handed over, as the main thread would.
+struct GoneCycles {
+    std::uint64_t from = 0;
+    std::uint64_t to = 0;
+    std::uint64_t gone_at = CYCLES;
+    std::uint64_t hand_at = CYCLES;
+    HalChannelState* reopened = nullptr;
+};
+
+void run_gone(ReadClock& clock, TestLines& lines, detail::ChannelSlot& slot,
+              ScanEngine& engine, const GoneCycles& run) noexcept {
+    for (std::uint64_t cycle = run.from; cycle < run.to; ++cycle) {
+        clock.tick();
+        lines.lines[3].level = (cycle % 2) == 0;
+        lines.lines[7].level = (cycle % 3) == 0;
+        if (cycle == run.gone_at) {
+            lines.gone.store(true);
+        }
+        if (cycle == run.hand_at && run.reopened != nullptr) {
+            slot.hand_over(run.reopened);
+        }
+        engine.scan();
+    }
+}
+
+// A channel whose device goes and comes back (#525 a, D-346): the end in
+// the cycle of the GONE read (its devices, its points ABSENT, the state
+// given back), and the take-over of the reopened state with each point's
+// input state started again, each on the counted thread. The take-back
+// between, its close and the new open, is the main thread's, and is not
+// counted.
+class GoneAllocation : public ::testing::Test {
+protected:
+    void SetUp() override {
+        HalCompiled compiled = compile_with(hal_, inputs_tree());
+        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+        config_ = std::move(compiled.config);
+        ASSERT_EQ(hal_.open_channel(channel(), first_), HalStatus::OK);
+        slot_.hand_over(first_.get());
+        const std::array<ScanChannel, 1> channels{
+            ScanChannel{.compiled = &channel(),
+                        .slot = &slot_,
+                        .tags = &tags_,
+                        .host = &test::no_control()}};
+        auto made = ScanEngine::create(hal_, channels, clock_);
+        ASSERT_TRUE(made.ok());
+        engine_ = std::move(made).value();
+    }
+
+    [[nodiscard]] const CompiledChannel& channel() const {
+        return config_.channels.at(0);
+    }
+
+    // The allocations of `run` on the counted thread.
+    [[nodiscard]] std::uint64_t counted(const GoneCycles& run) {
+        return allocations_on_a_thread(
+            [&] { run_gone(clock_, lines_, slot_, *engine_, run); });
+    }
+
+    // The main thread's take-back of the state given back, and its reopen,
+    // not counted: the new state, or null.
+    [[nodiscard]] HalChannelState* take_back_and_reopen() {
+        if (slot_.status() != detail::OpenStatus::GONE ||
+            slot_.state() != nullptr) {
+            return nullptr;
+        }
+        hal_.close_channel(channel(), *first_);
+        first_.reset();
+        slot_.reclaim();
+        slot_.failed(detail::OpenStatus::ABSENT);
+        return hal_.open_channel(channel(), second_) == HalStatus::OK
+                   ? second_.get()
+                   : nullptr;
+    }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): what the test reads after the runs
+    TestLines lines_;
+    detail::ChannelSlot slot_;
+    std::unique_ptr<ScanEngine> engine_;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+
+private:
+    TestHal hal_{lines_};
+    CompiledConfig config_;
+    std::unique_ptr<HalChannelState> first_;
+    std::unique_ptr<HalChannelState> second_;
+    ReadClock clock_;
+    NullTags tags_;
+};
+
+TEST_F(GoneAllocation, AGoneChannelAndItsReopenAllocateNothing) {
+    EXPECT_EQ(counted(GoneCycles{.from = 0, .to = 5'000, .gone_at = 2'000}),
+              0U);
+    EXPECT_EQ(engine_->counts(0).gone, 1U);
+    HalChannelState* const reopened = take_back_and_reopen();
+    ASSERT_NE(reopened, nullptr);
+    EXPECT_EQ(counted(GoneCycles{.from = 5'000,
+                                 .to = CYCLES,
+                                 .hand_at = 7'000,
+                                 .reopened = reopened}),
+              0U);
+    EXPECT_TRUE(slot_.adopted());
+    // 2,001 reads up to the GONE one, then those after the take-over.
+    EXPECT_EQ(engine_->counts(0).reads, 2'001 + (CYCLES - 7'000));
+    EXPECT_EQ(lines_.reads_on_closed.load(), 0U);
+}
+
 // The command thread's part, inside the counted thread: before each read
 // it reads the outcomes posted and fills the link again to its capacity
 // with orders of the lamp, so that every cycle runs with a full queue

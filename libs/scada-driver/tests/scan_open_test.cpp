@@ -721,6 +721,10 @@ TEST_F(ScanGoneTest, TheReopensFirstReadDecidesThePoints) {
     engine_->scan();
     EXPECT_EQ(tags_.point(0, BUTTON).quality, tag::Quality::BAD);
     EXPECT_TRUE(tags_.has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
+    // The input state started again at the reopen (9.1): no value read
+    // since, so NOT_INIT, not the 1 read before the end.
+    EXPECT_TRUE(tags_.has_flag(0, BUTTON, tag::QualityFlag::NOT_INIT));
+    EXPECT_EQ(tags_.point(0, BUTTON).value, 0);
     lines_hal_.lines[3].level = true;
     engine_->scan();
     EXPECT_EQ(tags_.point(0, BUTTON).quality, tag::Quality::GOOD);
@@ -730,8 +734,21 @@ TEST_F(ScanGoneTest, TheReopensFirstReadDecidesThePoints) {
 // Two chips with the label: the reopen answers FAILED and is retried at the
 // channel's back-off, from its minimum; it is logged as a change.
 TEST_F(ScanGoneTest, AReopenThatFailsIsRetriedAtTheBackOff) {
-    open_then_gone();
+    // The back-off at its maximum before the end: failed opens first, so
+    // that only the take-back's reset brings it to the minimum again.
+    config_.channels.at(0).connection.reconnect_max_ns = 8 * min_ns();
+    lines_hal_.failing_open = true;
     std::int64_t now = clock_.monotonic_ns();
+    ASSERT_EQ(opener_->poll(now), now + min_ns());
+    expect_doubling(now, min_ns(), max_ns());
+    lines_hal_.failing_open = false;
+    now += max_ns();
+    ASSERT_EQ(opener_->poll(now), NEVER_NS);
+    build();
+    engine_->scan();
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
     (void)opener_->poll(now);
     lines_hal_.failing_open = true;
     now += max_ns();
