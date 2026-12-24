@@ -45,6 +45,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     loopback.cpp
     pacing_warnings_test.cpp
     plan_test.cpp
+    plan_merging_test.cpp
     reload_test.cpp
     siphash_test.cpp
     point_rules_test.cpp
