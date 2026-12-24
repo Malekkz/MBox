@@ -9884,6 +9884,8 @@ Consequences:
   - `>=` for `>`: six threshold tests fail.
 - #108's harness asserts CW-606 on its paced gateway (gw10) and on no other (the committee's condition; #108's session).
 
+Erratum by #546 (2026-12-24): `poll_group_places` looked for `poll_groups` on the channel's item, where the expanded file has none; the compile reads them under the item's `channel` map. Every channel therefore took the default-groups branch, and CW-606 and CW-608 were placed at the channel, line 1 column 1 of its file, also when the channel lists its own groups. They are now placed at the group's entry, as decided above; the default groups stay at the channel. Tests: `CheckMode.AGroupItsPacingCannotServeIsCw606AndExitZero` asserts the line and column, `CheckMode.TheDefaultGroupsAreWarnedAtTheChannel` the channel's place, and `PacedGateway.TheRealCheckWarnsCw606ForThePacedGatewayOnly` and `PacedGateway.ALineTooSlowForItsGroupIsCw608AtTheGroup` the real Modbus check's `7:5` for CW-606 and CW-608; each failed with the old lookup (CW-606 at 2:5 in the expanded text; 1:1 in the files).
+
 ## D-343: The children of the sanitizer builds: an audit of the exit-status coincidence, a guard that they have no sanitizer runtime, and the real validation child tested without 13.1's limits (#523)
 
 Date: 2026-12-23
