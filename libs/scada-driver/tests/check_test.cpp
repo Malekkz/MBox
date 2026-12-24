@@ -746,7 +746,9 @@ TEST_F(CheckMode, ARefusalWithNoErrorLineIsExitTwo) {
 // protocol's does (D-358).
 class FaultyHal final : public Hal {
 public:
-    explicit FaultyHal(std::uint16_t code) : code_(code) {}
+    explicit FaultyHal(std::uint16_t code,
+                       conf::Severity severity = conf::Severity::ERROR)
+        : code_(code), severity_(severity) {}
 
     [[nodiscard]] Status describe_channels(
         const DriverConfig& config, CompiledConfig& out,
@@ -756,9 +758,15 @@ public:
             return status;
         }
         try {
-            errors.error(
-                code_, {.file = "drivers/test/c1.yaml", .line = 1, .column = 1},
-                "a code the HAL may or may not give");
+            const conf::Location place{
+                .file = "drivers/test/c1.yaml", .line = 1, .column = 1};
+            if (severity_ == conf::Severity::WARNING) {
+                errors.warning(code_, place,
+                               "a code the HAL may or may not give");
+            } else {
+                errors.error(code_, place,
+                             "a code the HAL may or may not give");
+            }
         } catch (const std::bad_alloc&) {
             return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
         }
@@ -795,6 +803,7 @@ private:
     mutable test::TestLines lines_;
     test::TestHal inner_{lines_};
     std::uint16_t code_;
+    conf::Severity severity_;
 };
 
 // A HAL's tree that compiles is accepted with no line, and nothing of the
@@ -824,6 +833,21 @@ TEST_F(CheckMode, TheHalsCodesAreJudgedAsAProtocolsAre) {
     const Ran last = run_hal_text(text, FaultyHal(699));
     EXPECT_EQ(last.status, CHECK_REFUSED) << last.err;
     EXPECT_TRUE(last.out.starts_with("CF-699\t")) << last.out;
+}
+
+// The two warnings outside the range, CW-606 and CW-608, are allowed
+// through the HAL's overload as through the protocol's, and only as
+// warnings: the same codes as errors are a fault (exit 2).
+TEST_F(CheckMode, TheHalsCw606AndCw608AreAllowedAsWarningsOnly) {
+    const std::string text = expanded_text(one_device(HAL_POINT));
+    for (const std::uint16_t code : {std::uint16_t{606}, std::uint16_t{608}}) {
+        const std::string name = "CW-" + std::to_string(code) + "\t";
+        const Ran warned =
+            run_hal_text(text, FaultyHal(code, conf::Severity::WARNING));
+        EXPECT_EQ(warned.status, CHECK_ACCEPTED) << code << warned.err;
+        EXPECT_TRUE(warned.out.starts_with(name)) << warned.out;
+        EXPECT_TRUE(not_run_for(run_hal_text(text, FaultyHal(code)), code));
+    }
 }
 
 // The HAL's overload takes `--check` alone, as the protocol's does.

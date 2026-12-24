@@ -65,13 +65,16 @@ void lock_memory(Logger& logger) {
 // D-358). The HAL is only compiled with: `run_check` calls its
 // `describe_channels`, which opens no device (DI 13.5).
 std::optional<int> check_mode(std::span<const char* const> argv) {
+    // Read in place: a start that is not a check allocates nothing before
+    // its memory lock (the systems review of PR 561).
+    if (argv.size() < 2 || argv[1] == nullptr ||
+        std::string_view(argv[1]) != "--check") {
+        return std::nullopt;
+    }
     std::vector<std::string_view> arguments;
     arguments.reserve(argv.size());
     for (const char* const argument : argv.subspan(argv.empty() ? 0 : 1)) {
         arguments.emplace_back(argument == nullptr ? "" : argument);
-    }
-    if (!driver::asks_for_check(arguments)) {
-        return std::nullopt;
     }
     const driver::SystemClock clock;
     const IoHal hal(clock, nullptr);

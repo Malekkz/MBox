@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): sigismember and NSIG are POSIX, declared here
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -121,6 +122,44 @@ std::string read_whole(const fs::path& path) {
     }
     const std::array<const char*, 2> argv{"scada-io", "--check"};
     ::_exit(run_process(argv));
+}
+
+// The exit status the signal-mask child gives when `run_process` changed
+// its thread's mask: no exit status of the check.
+constexpr int MASK_CHANGED = 99;
+
+// The calling thread's signal mask, or nothing.
+std::optional<sigset_t> thread_mask() {
+    sigset_t mask{};
+    if (::pthread_sigmask(SIG_SETMASK, nullptr, &mask) != 0) {
+        return std::nullopt;
+    }
+    return mask;
+}
+
+// True if `first` and `second` hold the same signals.
+bool same_signals(const sigset_t& first, const sigset_t& second) {
+    for (int signal = 1; signal < NSIG; ++signal) {
+        if (::sigismember(&first, signal) != ::sigismember(&second, signal)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// `scada-io --check` in this forked child, as `check_in_child`, ending
+// MASK_CHANGED if it changed the thread's signal mask, else with its status.
+[[noreturn]] void check_mask_in_child(int source, int out) {
+    constexpr int INPUT = 3;
+    const std::optional<sigset_t> before = thread_mask();
+    if (!before || ::dup2(source, INPUT) != INPUT ||
+        ::dup2(out, STDOUT_FILENO) != STDOUT_FILENO) {
+        ::_exit(EXIT_FAILURE);
+    }
+    const std::array<const char*, 2> argv{"scada-io", "--check"};
+    const int status = run_process(argv);
+    const std::optional<sigset_t> after = thread_mask();
+    ::_exit(after && same_signals(*before, *after) ? status : MASK_CHANGED);
 }
 
 // The wait status of `child`, once it has ended.
@@ -299,6 +338,32 @@ TEST_F(IoCheckMode, ScadaIoCheckReadsDescriptorThree) {
     ASSERT_TRUE(WIFEXITED(status));
     EXPECT_EQ(WEXITSTATUS(status), driver::CHECK_REFUSED);
     EXPECT_TRUE(read_whole(out_path).starts_with("CF-666\t"))
+        << read_whole(out_path);
+}
+
+// The check runs before the stop signals are blocked (the C++ review of
+// PR 561): `scada-io --check` leaves the calling thread's signal mask as it
+// found it, where `block_stop_signals` first would block SIGTERM and the
+// rest.
+TEST_F(IoCheckMode, TheCheckLeavesTheSignalMaskUnchanged) {
+    const Fd source =
+        input(expanded_text(lamp_tree("backend: gpio, chip: board", false)));
+    ASSERT_TRUE(source.valid());
+    const fs::path out_path = dir() / "mask-out";
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd out(::open(out_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC,
+                        OWNER_READ_WRITE));
+    ASSERT_TRUE(out.valid());
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        check_mask_in_child(source.get(), out.get());
+    }
+    const int status = wait_status(child);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_NE(WEXITSTATUS(status), MASK_CHANGED)
+        << "run_process changed the signal mask";
+    EXPECT_EQ(WEXITSTATUS(status), driver::CHECK_ACCEPTED)
         << read_whole(out_path);
 }
 
