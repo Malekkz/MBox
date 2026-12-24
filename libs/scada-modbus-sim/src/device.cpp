@@ -237,6 +237,7 @@ Reply Device::answer(const Request& request, const Fault* fault,
             case Fault::Kind::EXCEPTION:
                 append_exception(reply.frame, request,
                                  static_cast<std::uint8_t>(fault->value));
+                reply.delay_ms = fault->late_ms;
                 return reply;
             case Fault::Kind::MAX_QUANTITY:
                 append_exception(reply.frame, request, ILLEGAL_VALUE);
@@ -306,6 +307,7 @@ Reply Device::answer_write(const Request& request, const Fault* fault,
             case Fault::Kind::EXCEPTION:
                 append_exception(reply.frame, request,
                                  static_cast<std::uint8_t>(fault->value));
+                reply.delay_ms = fault->late_ms;
                 return reply;
             case Fault::Kind::MAX_QUANTITY:
                 append_exception(reply.frame, request, ILLEGAL_VALUE);
