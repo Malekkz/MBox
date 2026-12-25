@@ -613,28 +613,59 @@ TEST(CommandCheck, TheWorkersCheck6RefusesEveryPanelThatIsNotGoodAndRemote) {
     EXPECT_FALSE(auto_allowed_by(output, neither));
 }
 
-TEST(CommandCheck, Check5IgnoresLocalTimeOnly) {
-    // A mode tag its owner wrote without a device time carries LOCAL_TIME
-    // (TD 6): it passes; STALE and TIME_UNCERTAIN still fail.
-    Rig rig;
-    const auto operator_with = [&](std::uint16_t flags) {
-        rig.reads.mode_reading = flagged(
-            Reads::good_int(static_cast<std::int64_t>(OutputMode::MANUAL)),
-            flags);
-        return check_request(direct_float(1.0), rig.target(rig.setpoint),
-                             rig.reads, NOW);
-    };
-    const Answer refused{.status = SCADA_RESULT_NOT_AUTHORISED};
-    EXPECT_TRUE(operator_with(SCADA_FLAG_LOCAL_TIME).order);
-    EXPECT_EQ(operator_with(SCADA_FLAG_STALE).answer, refused);
-    EXPECT_EQ(operator_with(SCADA_FLAG_TIME_UNCERTAIN).answer, refused);
-    EXPECT_EQ(operator_with(SCADA_FLAG_LOCAL_TIME | SCADA_FLAG_STALE).answer,
-              refused);
+// A request from `source` with the mode tag reading `mode` GOOD with
+// `flags`, through the checks.
+CheckOutcome with_mode(Rig& rig, std::uint8_t source, OutputMode mode,
+                       std::uint16_t flags) {
+    rig.reads.mode_reading =
+        flagged(Reads::good_int(static_cast<std::int64_t>(mode)), flags);
+    return check_request(direct_float(1.0, source), rig.target(rig.setpoint),
+                         rig.reads, NOW);
 }
 
-TEST(CommandCheck, Check5OwnerDownKeepsAutoWithLocalTime) {
+TEST(CommandCheck, Check5IgnoresTheTimestampFlags) {
+    // A mode tag its owner wrote without a device time carries LOCAL_TIME
+    // (TD 6), and one whose clock may be wrong TIME_UNCERTAIN: both describe
+    // the timestamp, not the value, and pass (ruling c59, D-362).
+    Rig rig;
+    EXPECT_TRUE(with_mode(rig, SCADA_SOURCE_OPERATOR, OutputMode::MANUAL,
+                          SCADA_FLAG_LOCAL_TIME)
+                    .order);
+    EXPECT_TRUE(with_mode(rig, SCADA_SOURCE_OPERATOR, OutputMode::MANUAL,
+                          SCADA_FLAG_TIME_UNCERTAIN)
+                    .order);
+    EXPECT_TRUE(with_mode(rig, SCADA_SOURCE_OPERATOR, OutputMode::MANUAL,
+                          SCADA_FLAG_LOCAL_TIME | SCADA_FLAG_TIME_UNCERTAIN)
+                    .order);
+    EXPECT_TRUE(with_mode(rig, SCADA_SOURCE_REMOTE, OutputMode::REMOTE,
+                          SCADA_FLAG_TIME_UNCERTAIN)
+                    .order);
+    EXPECT_TRUE(with_mode(rig, SCADA_SOURCE_AUTO, OutputMode::AUTO,
+                          SCADA_FLAG_TIME_UNCERTAIN)
+                    .order);
+}
+
+TEST(CommandCheck, Check5StillRefusesTheFlagsOfTheValue) {
+    // Every flag of the value fails, alone or beside the timestamp flags.
+    Rig rig;
+    const Answer refused{.status = SCADA_RESULT_NOT_AUTHORISED};
+    for (const std::uint16_t flags :
+         {std::uint16_t{SCADA_FLAG_STALE}, std::uint16_t{SCADA_FLAG_NOT_INIT},
+          std::uint16_t{SCADA_FLAG_RESTORED},
+          std::uint16_t{SCADA_FLAG_TIME_UNCERTAIN | SCADA_FLAG_STALE},
+          std::uint16_t{SCADA_FLAG_LOCAL_TIME | SCADA_FLAG_STALE}}) {
+        EXPECT_EQ(
+            with_mode(rig, SCADA_SOURCE_OPERATOR, OutputMode::MANUAL, flags)
+                .answer,
+            refused)
+            << flags;
+    }
+}
+
+TEST(CommandCheck, Check5OwnerDownKeepsAutoWithTheTimestampFlags) {
     // O-2: the stored record of scada-cmd's mode carries LOCAL_TIME, and a
-    // read while it is down adds OWNER_DOWN.
+    // read while it is down adds OWNER_DOWN; TIME_UNCERTAIN is no flag of
+    // the value either (ruling c59, D-362).
     Rig rig;
     TagReading down = Reads::good_int(1);
     down.value.quality = SCADA_QUALITY_BAD;
@@ -644,35 +675,86 @@ TEST(CommandCheck, Check5OwnerDownKeepsAutoWithLocalTime) {
                              rig.target(rig.setpoint), rig.reads, NOW);
     };
     EXPECT_TRUE(auto_with(SCADA_FLAG_OWNER_DOWN | SCADA_FLAG_LOCAL_TIME).order);
-    EXPECT_FALSE(auto_with(SCADA_FLAG_OWNER_DOWN | SCADA_FLAG_STALE).order);
-    EXPECT_FALSE(
+    EXPECT_TRUE(
         auto_with(SCADA_FLAG_OWNER_DOWN | SCADA_FLAG_TIME_UNCERTAIN).order);
+    EXPECT_TRUE(auto_with(SCADA_FLAG_OWNER_DOWN | SCADA_FLAG_LOCAL_TIME |
+                          SCADA_FLAG_TIME_UNCERTAIN)
+                    .order);
+    EXPECT_FALSE(auto_with(SCADA_FLAG_OWNER_DOWN | SCADA_FLAG_STALE).order);
+    EXPECT_FALSE(auto_with(SCADA_FLAG_TIME_UNCERTAIN).order);  // BAD alone
 }
 
-TEST(CommandCheck, Check6IgnoresLocalTimeOnly) {
-    Rig rig;
+TEST(CommandCheck, TheFailSafesAutoReadIsCheck5s) {
+    // The fail-safe asks whether the mode reads AUTO while scada-cmd is
+    // down (mode_reads_auto, check 5's AUTO predicate).
+    TagReading down = Reads::good_int(1);
+    down.value.quality = SCADA_QUALITY_BAD;
+    EXPECT_TRUE(mode_reads_auto(
+        flagged(down, SCADA_FLAG_OWNER_DOWN | SCADA_FLAG_TIME_UNCERTAIN)));
+    EXPECT_TRUE(mode_reads_auto(
+        flagged(Reads::good_int(1), SCADA_FLAG_TIME_UNCERTAIN)));
+    EXPECT_FALSE(
+        mode_reads_auto(flagged(Reads::good_int(1), SCADA_FLAG_STALE)));
+}
+
+// An AUTO request to a `local_blocks_auto` output whose panel input reads
+// `panel` GOOD with `flags`, through the checks.
+CheckOutcome auto_with_panel(Rig& rig, bool panel, std::uint16_t flags) {
     rig.setpoint.local_blocks_auto = true;
     rig.reads.mode_reading = Reads::good_int(1);
-    const auto auto_with = [&](std::uint16_t flags) {
-        rig.reads.panel_reading = flagged(Reads::good_bool(false), flags);
-        return check_request(direct_float(1.0, SCADA_SOURCE_AUTO),
-                             rig.target(rig.setpoint), rig.reads, NOW);
-    };
-    const Answer local{.status = SCADA_RESULT_NOT_AUTHORISED,
-                       .reason = Reason::LOCAL_AUTHORITY};
-    EXPECT_TRUE(auto_with(SCADA_FLAG_LOCAL_TIME).order);
-    EXPECT_EQ(auto_with(SCADA_FLAG_STALE).answer, local);
-    EXPECT_EQ(auto_with(SCADA_FLAG_TIME_UNCERTAIN).answer, local);
-    EXPECT_EQ(auto_with(SCADA_FLAG_COMM_FAIL).answer, local);
+    rig.reads.panel_reading = flagged(Reads::good_bool(panel), flags);
+    return check_request(direct_float(1.0, SCADA_SOURCE_AUTO),
+                         rig.target(rig.setpoint), rig.reads, NOW);
 }
 
-TEST(CommandCheck, ValueFlagsDropLocalTimeAlone) {
-    EXPECT_EQ(value_flags(SCADA_FLAG_LOCAL_TIME), 0U);
-    EXPECT_EQ(value_flags(SCADA_FLAG_LOCAL_TIME | SCADA_FLAG_STALE),
+TEST(CommandCheck, Check6IgnoresTheTimestampFlags) {
+    Rig rig;
+    EXPECT_TRUE(auto_with_panel(rig, false, SCADA_FLAG_LOCAL_TIME).order);
+    EXPECT_TRUE(auto_with_panel(rig, false, SCADA_FLAG_TIME_UNCERTAIN).order);
+    EXPECT_TRUE(
+        auto_with_panel(rig, false,
+                        SCADA_FLAG_LOCAL_TIME | SCADA_FLAG_TIME_UNCERTAIN)
+            .order);
+}
+
+TEST(CommandCheck, Check6StillRefusesLocalAndTheFlagsOfTheValue) {
+    Rig rig;
+    const Answer local{.status = SCADA_RESULT_NOT_AUTHORISED,
+                       .reason = Reason::LOCAL_AUTHORITY};
+    // In local, with the timestamp flags: still local.
+    EXPECT_EQ(auto_with_panel(rig, true, SCADA_FLAG_TIME_UNCERTAIN).answer,
+              local);
+    for (const std::uint16_t flags :
+         {std::uint16_t{SCADA_FLAG_STALE}, std::uint16_t{SCADA_FLAG_COMM_FAIL},
+          std::uint16_t{SCADA_FLAG_TIME_UNCERTAIN | SCADA_FLAG_COMM_FAIL}}) {
+        EXPECT_EQ(auto_with_panel(rig, false, flags).answer, local) << flags;
+    }
+}
+
+TEST(CommandCheck, R21sPanelCheckIsCheck6s) {
+    // auto_allowed is check 6's predicate where R-20 and R-21 run it.
+    CompiledOutput output;
+    output.local_blocks_auto = true;
+    EXPECT_TRUE(auto_allowed_by(
+        output, flagged(Reads::good_bool(false), SCADA_FLAG_TIME_UNCERTAIN)));
+    EXPECT_FALSE(auto_allowed_by(
+        output, flagged(Reads::good_bool(true), SCADA_FLAG_TIME_UNCERTAIN)));
+}
+
+TEST(CommandCheck, TheMasksDropTheTimestampFlags) {
+    // Checks 5 and 6: LOCAL_TIME and TIME_UNCERTAIN.
+    EXPECT_EQ(authority_flags(SCADA_FLAG_LOCAL_TIME), 0U);
+    EXPECT_EQ(authority_flags(SCADA_FLAG_TIME_UNCERTAIN), 0U);
+    EXPECT_EQ(authority_flags(SCADA_FLAG_TIME_UNCERTAIN | SCADA_FLAG_STALE),
               SCADA_FLAG_STALE);
-    EXPECT_EQ(value_flags(SCADA_FLAG_TIME_UNCERTAIN),
+    EXPECT_EQ(authority_flags(0xFFFFU),
+              0xFFFFU & ~static_cast<unsigned>(SCADA_FLAG_LOCAL_TIME |
+                                               SCADA_FLAG_TIME_UNCERTAIN));
+    // The rate's reference: LOCAL_TIME alone.
+    EXPECT_EQ(reference_flags(SCADA_FLAG_LOCAL_TIME), 0U);
+    EXPECT_EQ(reference_flags(SCADA_FLAG_TIME_UNCERTAIN),
               SCADA_FLAG_TIME_UNCERTAIN);
-    EXPECT_EQ(value_flags(0xFFFFU),
+    EXPECT_EQ(reference_flags(0xFFFFU),
               0xFFFFU & ~static_cast<unsigned>(SCADA_FLAG_LOCAL_TIME));
 }
 
@@ -1571,7 +1653,11 @@ TEST(CommandCheck, Check4TheFirstWriteIgnoresLocalTimeOnly) {
     };
     EXPECT_EQ(from(SCADA_FLAG_LOCAL_TIME), PASSED);
     EXPECT_EQ(from(SCADA_FLAG_STALE), rejected(Reason::INVALID_VALUE));
+    // Ruling c59 (D-362): checks 5 and 6 ignore TIME_UNCERTAIN, the rate's
+    // reference does not.
     EXPECT_EQ(from(SCADA_FLAG_TIME_UNCERTAIN), rejected(Reason::INVALID_VALUE));
+    EXPECT_EQ(from(SCADA_FLAG_LOCAL_TIME | SCADA_FLAG_TIME_UNCERTAIN),
+              rejected(Reason::INVALID_VALUE));
 }
 
 TEST(CommandCheck, Check4TheFirstWriteStepsFromAGoodCurrentValue) {

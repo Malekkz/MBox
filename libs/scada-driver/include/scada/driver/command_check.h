@@ -79,13 +79,24 @@ struct Answer {
     friend bool operator==(const Answer&, const Answer&) = default;
 };
 
-// The flags of a read that say something of its value: every flag but
-// LOCAL_TIME, which says only that the owner, not a device, gave the time.
-// TD 6 has every owner's write without a device time set it, so a mode tag
-// written by `scada-cmd` always carries it. Checks 5 and 6 and the rate's
-// first-write reference look at these flags only (the lead's interim
-// ruling on #197; TIME_UNCERTAIN still fails, pending #136).
-[[nodiscard]] constexpr std::uint16_t value_flags(
+// The flags of a read that checks 5 and 6 count: every flag but LOCAL_TIME
+// and TIME_UNCERTAIN, which describe the timestamp, not the value (the
+// committee's ruling c59 on #136, D-362). TD 6 has every owner's write
+// without a device time set LOCAL_TIME, so a mode tag written by
+// `scada-cmd` always carries it. Check 5's mode read (O-2 and the
+// fail-safe's AUTO read included), check 6's panel read (R-20 and R-21
+// included) and a selection's lapse on a mode change use these.
+[[nodiscard]] constexpr std::uint16_t authority_flags(
+    std::uint16_t flags) noexcept {
+    return static_cast<std::uint16_t>(
+        flags & ~static_cast<unsigned>(SCADA_FLAG_LOCAL_TIME |
+                                       SCADA_FLAG_TIME_UNCERTAIN));
+}
+
+// The flags of a read that the rate's reference counts: every flag but
+// LOCAL_TIME (#197). TIME_UNCERTAIN still fails it: a value taken at a time
+// that may be wrong is no reference for a rate (ruling c59, D-362).
+[[nodiscard]] constexpr std::uint16_t reference_flags(
     std::uint16_t flags) noexcept {
     return static_cast<std::uint16_t>(
         flags & ~static_cast<unsigned>(SCADA_FLAG_LOCAL_TIME));

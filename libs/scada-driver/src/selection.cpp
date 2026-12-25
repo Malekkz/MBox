@@ -30,7 +30,9 @@ SelectionEnd lapse(const Selection& selection, std::int64_t now_ns,
     if (!live(selection, now_ns)) {
         return SelectionEnd::TIMEOUT;
     }
-    const std::uint16_t flags = value_flags(mode.value.quality_flags);
+    // Check 5's mask: LOCAL_TIME and TIME_UNCERTAIN are no change of the mode
+    // (ruling c59, D-362).
+    const std::uint16_t flags = authority_flags(mode.value.quality_flags);
     if (mode.code == SCADA_OK && (flags & SCADA_FLAG_OWNER_DOWN) != 0) {
         return SelectionEnd::OWNER_DOWN;
     }
