@@ -1303,8 +1303,10 @@ were ruled by the product owner on 2026-11-23 (R-15, R-17).
   `REFUSING` it is polled again only after a reconnect (a connection made
   after the old one was lost; a close the driver made itself and resumed
   within `connect_timeout`, 7.3, is not one) or a restart (a reload that
-  changes the device, or of the process). A `READ_NOW` cannot end it (8.14):
-  such a device has no point a `READ_NOW` may read.
+  changes the device, or of the process). On a serial line, or on a
+  connection that other devices keep alive, only a restart polls it again.
+  A `READ_NOW` cannot end it (8.14): such a device has no point a
+  `READ_NOW` may read.
 - **Probe budget.** Probes are sent only in time no due request needs, at
   most one probe in flight per channel, with the device's timeout but at
   most 1 s, so that 200 dead devices behind one gateway at night do not
