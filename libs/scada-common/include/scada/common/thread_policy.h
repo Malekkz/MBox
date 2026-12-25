@@ -53,8 +53,17 @@ int use_normal_scheduler() noexcept;
 // outside RLIMIT_NICE, and nothing else in the process sets the main
 // thread's policy, so a value here means that call was refused (EPERM) and
 // the main thread kept the policy the process was started with. Read once,
-// when the service has a logger to record it.
+// when the service has a logger to record it. The policy is the kernel's
+// (sched_getscheduler), not glibc's cached copy, which a change outside
+// the pthread API leaves stale; SCHED_RESET_ON_FORK, which the kernel ORs
+// into it for a process an rtkit-style launcher started, is masked out, so
+// a normal thread with the flag is not taken for a kept policy (the review
+// of PR 569).
 [[nodiscard]] std::optional<int> kept_scheduler_policy() noexcept;
+
+// Whether the calling thread's policy carries SCHED_RESET_ON_FORK, so that
+// the record of a kept policy can say so. False when it cannot be read.
+[[nodiscard]] bool resets_on_fork() noexcept;
 
 // One WARNING on `logger`, "the main thread runs under the process's own
 // scheduling policy", with MESSAGE_ID `message_id`, THREAD `main` and
