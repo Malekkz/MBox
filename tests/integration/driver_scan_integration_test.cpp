@@ -23,7 +23,6 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
-#include "scada/test/scheduling.h"
 
 #include <gtest/gtest.h>
 
