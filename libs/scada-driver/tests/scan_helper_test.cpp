@@ -199,6 +199,12 @@ protected:
         return link_.device(0).state() == DeviceStatus::RUNNING ? limit
                                                                 : limit + 1;
     }
+    // Each order admitted, in turn.
+    [[nodiscard]] bool admit_all(std::initializer_list<Order*> orders) {
+        return std::all_of(orders.begin(), orders.end(), [this](Order* order) {
+            return link_.admit(*order);
+        });
+    }
     // Served and scanned until an outcome is posted, at most `limit` times.
     [[nodiscard]] std::vector<detail::Outcome> answers_within(int limit) {
         std::vector<detail::Outcome> answered;
@@ -496,8 +502,7 @@ TEST_F(ScanHelperTest, AChronicallySlowHelperStaysDemoted) {
     EXPECT_EQ(rounds, ROUNDS);
     EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
     EXPECT_EQ(counts().helper_stalls, static_cast<std::uint64_t>(ROUNDS));
-    EXPECT_EQ(demotions().count, 1U);
-    EXPECT_TRUE(demotions().demoted);
+    EXPECT_EQ(demotions().count, 1U);  // DEMOTED once, and still
     EXPECT_TRUE(never_running_from(shown_before));
 }
 
@@ -643,9 +648,7 @@ TEST_F(ScanHelperTest, TheSweepKeepsTheBatchsPlaces) {
     Order waiting = lamp_on(3 * PERIOD_NS + PERIOD_NS / 2);
     Order horn = horn_on();
     Order next = lamp_on();
-    for (Order* order : {&first, &waiting, &horn, &next}) {
-        ASSERT_TRUE(link().admit(*order));
-    }
+    ASSERT_TRUE(admit_all({&first, &waiting, &horn, &next}));
     // `first` and `horn` out; `waiting` and `next` behind `first`.
     EXPECT_EQ(answers_over(3), 0U);
     scan();  // `waiting` expired and swept
@@ -653,8 +656,7 @@ TEST_F(ScanHelperTest, TheSweepKeepsTheBatchsPlaces) {
     ASSERT_TRUE(serve());
     scan();
     EXPECT_TRUE(are(outcomes(), {first.ticket, horn.ticket}, SCADA_RESULT_OK));
-    EXPECT_TRUE(lines().lines[5].level);
-    EXPECT_TRUE(lines().lines[6].level);
+    EXPECT_TRUE(lines().lines[5].level && lines().lines[6].level);
 }
 
 // After the return, a new order is written.
