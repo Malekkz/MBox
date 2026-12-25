@@ -99,13 +99,13 @@ protected:
             .fail_safe;
     }
 
-    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): the parts the tests drive
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): the parts the tests drive
     TestLines lines_;
     TestHal hal_{lines_};
     StepClock clock_;
     CompiledConfig next_;
     std::unique_ptr<KeptLines> kept_;
-    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes)
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
 };
 
 // Held and closed again, no line is written, whatever `at_start` says.

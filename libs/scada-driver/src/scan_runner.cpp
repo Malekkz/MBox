@@ -2,10 +2,13 @@
 
 #include "scan_runner.h"
 
+#include "channel_end.h"
 #include "channel_opener.h"
 #include "channel_thread.h"
 #include "fail_safe.h"
 #include "fail_safe_log.h"
+#include "kept_lines.h"
+#include "local_stop.h"
 #include "log_limit.h"
 #include "pending_texts.h"
 #include "scada/common/fd.h"
@@ -17,6 +20,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/reload.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
@@ -641,31 +645,33 @@ void ScanRunner::stop_opening() noexcept {
     }
 }
 
-bool ScanRunner::make_ending() noexcept {
+LocalStop* ScanRunner::make_ending() noexcept {
     ScanEngine* const engine = scan_ == nullptr ? nullptr : scan_->engine();
     if (engine == nullptr || opener_ == nullptr || ending_.has_value()) {
-        return false;
+        return nullptr;
     }
-    ending_.emplace(*engine, *opener_, *clock_);
-    ending_->set_log(log_);
-    return true;
+    LocalStop& made = ending_.emplace(*engine, *opener_, *clock_);
+    made.set_log(log_);
+    return &made;
 }
 
 bool ScanRunner::begin_stop(std::int64_t now, std::int64_t budget_ns) noexcept {
-    if (!make_ending()) {
+    LocalStop* const ending = make_ending();
+    if (ending == nullptr) {
         return false;
     }
-    ending_->begin(now, budget_ns);
+    ending->begin(now, budget_ns);
     return true;
 }
 
 bool ScanRunner::begin_end(std::int64_t now, std::int64_t budget_ns,
                            const ChannelEnd& end,
                            EndFailureLimit& failures) noexcept {
-    if (!make_ending()) {
+    LocalStop* const ending = make_ending();
+    if (ending == nullptr) {
         return false;
     }
-    ending_->begin_end(now, budget_ns, end, failures);
+    ending->begin_end(now, budget_ns, end, failures);
     return true;
 }
 

@@ -24,11 +24,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -39,7 +39,7 @@ namespace {
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the trees' sizes
 
-constexpr std::string_view ID =
+constexpr std::string_view CONFIG_ID =
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 constexpr std::string_view HASH =
     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -50,38 +50,45 @@ struct Shape {
     std::size_t lines = 0;    // per device; every fourth is an output's
 };
 
+void append(std::string& text, std::initializer_list<std::string_view> parts) {
+    for (const std::string_view part : parts) {
+        text += part;
+    }
+}
+
 // A simulator tree of `shape`, each output with its fail-safe keys.
 std::string tree_of(const Shape& shape) {
     std::string text = "channels:\n";
     std::string outputs = "outputs:\n";
     for (std::size_t channel = 0; channel < shape.channels; ++channel) {
         const std::string name = "c" + std::to_string(channel);
-        text += "  - protocol: io\n    file: drivers/io/" + name +
-                ".yaml\n    channel: { name: " + name +
-                ", backend: simulator }\n    devices:\n";
+        append(text, {"  - protocol: io\n    file: drivers/io/", name,
+                      ".yaml\n    channel: { name: ", name,
+                      ", backend: simulator }\n    devices:\n"});
         for (std::size_t device = 0; device < shape.devices; ++device) {
             const std::string owner = name + "d" + std::to_string(device);
-            text += "      - name: " + owner + "\n        points:\n";
+            append(text, {"      - name: ", owner, "\n        points:\n"});
             for (std::size_t line = 0; line < shape.lines; ++line) {
                 const std::string point = "p" + std::to_string(line);
                 const std::string offset =
                     std::to_string((device * shape.lines) + line);
                 if (line % 4 != 3) {
-                    text += "          - { name: " + point +
-                            ", address: { line: " + offset +
-                            ", direction: input, debounce: 20ms } }\n";
+                    append(text, {"          - { name: ", point,
+                                  ", address: { line: ", offset,
+                                  ", direction: input, debounce: 20ms } }\n"});
                     continue;
                 }
-                text += "          - { name: " + point +
-                        ", access: rw, storage: volatile, address: { line: " +
-                        offset + ", direction: output, at_start: hold } }\n";
-                outputs += "  - { name: " + owner + "_" + point +
-                           ", area: a, safe_state: off, kind: single, "
-                           "target: " +
-                           owner + "." + point +
-                           ", no_feedback: true, on_shutdown: safe, "
-                           "on_control_loss: { action: safe, after: 0s }, "
-                           "on_generation_change: hold }\n";
+                append(text,
+                       {"          - { name: ", point,
+                        ", access: rw, storage: volatile, address: { line: ",
+                        offset, ", direction: output, at_start: hold } }\n"});
+                append(outputs,
+                       {"  - { name: ", owner, "_", point,
+                        ", area: a, safe_state: off, kind: single, target: ",
+                        owner, ".", point,
+                        ", no_feedback: true, on_shutdown: safe, "
+                        "on_control_loss: { action: safe, after: 0s }, "
+                        "on_generation_change: hold }\n"});
             }
         }
     }
@@ -97,7 +104,7 @@ std::optional<driver::HeldFile> file_of(const Shape& shape,
         return std::nullopt;
     }
     file->process = "io";
-    file->config_id = ID;
+    file->config_id = CONFIG_ID;
     file->config_hash = std::string(HASH);
     // As the writer gives them (13.3).
     for (conf::OutputAuthority& authority : file->authority) {
@@ -124,7 +131,7 @@ std::optional<driver::HeldFile> file_of(const Shape& shape,
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,hicpp-vararg): open is a vararg function
     held.file = Fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
     held.version = 1;
-    held.config_id = ID;
+    held.config_id = CONFIG_ID;
     held.config_hash = HASH;
     held.bytes = text.value().size();
     return held;

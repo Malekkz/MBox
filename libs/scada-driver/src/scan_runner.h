@@ -367,8 +367,8 @@ private:
     // Logs what `demotions_` gives for every device (D-344): the
     // demotions and returns since the last look, and the summaries due.
     void log_demotions(std::int64_t now) noexcept;
-    // Makes `ending_`; false when there is nothing to end.
-    bool make_ending() noexcept;
+    // Makes `ending_` and gives it; null when there is nothing to end.
+    LocalStop* make_ending() noexcept;
     // The journal's records, if any output has a fail-safe action.
     void drain_journal() noexcept;
     // One record of `record`; false if it could not be made or queued.

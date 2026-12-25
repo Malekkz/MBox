@@ -9,6 +9,7 @@
 #include "element.h"
 #include "event_log.h"
 #include "kept_lines.h"
+#include "last_served.h"
 #include "loader_thread.h"
 #include "local_stop.h"
 #include "log_limit.h"
@@ -1161,6 +1162,10 @@ private:
     // Moves those lines from the scan, whose thread is joined, to
     // `kept_lines_`.
     void keep_lines() noexcept;
+    // Once per heartbeat period while running: the local channels' opens and
+    // retries, outside the cycle (13.5); their back-off is at least that
+    // period.
+    void poll_local(std::int64_t now) noexcept;
     // The summaries due of the outputs whose ends failed (11.3).
     void log_end_failures() noexcept;
     // With sources: one link per channel and the command thread, made
@@ -1387,6 +1392,11 @@ private:
     // The configuration last served was compared with the first one started.
     bool last_served_compared_ = false;
     bool comparing_ = false;  // the loader has `compare_with_none`'s request
+    // The process stop of local outputs joined it first (D-305): no outcome
+    // is waited for any more.
+    bool commands_joined_ = false;
+    // The running configuration is in the runtime directory (D-354).
+    bool recorded_ = false;
     Fd signals_;
     // The watch of the store's `active` (D-222), and a look it asked for
     // that the loop has not made yet.
@@ -1408,9 +1418,6 @@ private:
     std::vector<ChannelThread*> workers_;
     // After the workers: freed first, before them and the links.
     std::unique_ptr<detail::CommandThread> command_;
-    // The process stop of local outputs joined it first (D-305): no outcome
-    // is waited for any more.
-    bool commands_joined_ = false;
     // The outputs that end with the configuration left, borrowed by the scan
     // runner until its `release`; and the limit of their failures' records,
     // kept across the ends (11.3).
@@ -1432,9 +1439,7 @@ private:
     std::uint64_t config_epoch_ = 1;
     // The generation the orders are of, set by `make_links` (DI 9.2 step 7).
     std::uint32_t order_generation_ = 0;
-    // The running configuration is in the runtime directory; when the next
-    // `io-running-not-recorded` may be logged (D-354).
-    bool recorded_ = false;
+    // When the next `io-running-not-recorded` may be logged (D-354).
     std::int64_t record_log_ns_ = 0;
     // A reload going through the detach and reattach (D-222): the
     // configuration loaded for it, kept until the attach; when the reload
@@ -3112,10 +3117,11 @@ Driver::Impl::NewRead Driver::Impl::begin_new_read() noexcept {
         if (!held.ok()) {
             return {.why = "the active version's file cannot be opened"};
         }
-        if (!held.value().has_value()) {
+        std::optional<HeldFile> file = std::move(held).value();
+        if (!file.has_value()) {
             return {.none = true, .why = {}};
         }
-        if (held.value()->config_id == running_id_) {
+        if (file->config_id == running_id_) {
             return {.same = true, .why = {}};
         }
         if (loader_.busy()) {
@@ -3128,7 +3134,7 @@ Driver::Impl::NewRead Driver::Impl::begin_new_read() noexcept {
         detail::LoadRequest request{
             .store_dir = settings_.store_dir,
             .process = settings_.process,
-            .config_hash = held.value()->config_hash,
+            .config_hash = file->config_hash,
             .zone_dir = settings_.zone_dir.empty()
                             ? std::string(zone_directory())
                             : settings_.zone_dir,
@@ -3137,8 +3143,7 @@ Driver::Impl::NewRead Driver::Impl::begin_new_read() noexcept {
             .hold = settings_.load_hold,
             .open_hold = settings_.load_open_hold,
             .fault = settings_.load_fault,
-            .held = std::make_shared<const HeldFile>(
-                std::move(held).value().value())};
+            .held = std::make_shared<const HeldFile>(std::move(*file))};
         if (!loader_.begin(std::move(request)).ok()) {
             return {.why = "the loader cannot start"};
         }
@@ -3247,6 +3252,22 @@ void Driver::Impl::keep_lines() noexcept {
     if (!planned->empty()) {
         kept_lines_ = std::move(planned);
     }
+}
+
+void Driver::Impl::poll_local(std::int64_t now) noexcept {
+    if (!scan_) {
+        return;
+    }
+    // No line opens before the stop step can know whose it is.
+    const bool recorded = running_recorded(now);
+    if (recorded && kept_lines_) {
+        // Back to back with the open below (13.5).
+        kept_lines_->close();
+        kept_lines_.reset();
+    }
+    (void)scan_->poll(now, recorded);
+    log_end_failures();
+    apply_scan_retimes();
 }
 
 void Driver::Impl::log_end_failures() noexcept {
@@ -4956,6 +4977,15 @@ std::optional<std::string_view> Driver::Impl::fallback_reason(
         if (channel.enable != EnableChange::NONE) {
             return "a channel enabled or disabled";
         }
+        // Its outputs end as at a stop of the writer (8.13.1, 12; D-355).
+        const CompiledChannel& old = config_->channels[channel.old_index];
+        if (std::ranges::any_of(
+                channel.devices, [&old](const DevicePlan& device) {
+                    return device.enable == EnableChange::DISABLED &&
+                           !old.devices[device.old_index].outputs.empty();
+                })) {
+            return "a device with outputs disabled";
+        }
     }
     return std::nullopt;
 }
@@ -6205,20 +6235,7 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
         if (ChannelThread* worker = stalled(now); worker != nullptr) {
             return after_stall(worker);
         }
-        if (scan_) {
-            // The local channels' opens and retries, outside the cycle
-            // (13.5); their back-off is at least the heartbeat period.
-            // No line opens before the stop step can know whose it is.
-            const bool recorded = running_recorded(now);
-            if (recorded && kept_lines_) {
-                // Back to back with the open below (13.5).
-                kept_lines_->close();
-                kept_lines_.reset();
-            }
-            (void)scan_->poll(now, recorded);
-            log_end_failures();
-            apply_scan_retimes();
-        }
+        poll_local(now);
         if (from_store_ && now >= next_poll &&
             (!settings_.running_poll_gate || settings_.running_poll_gate())) {
             next_poll = add(now, detail::POLL_PERIOD_NS);

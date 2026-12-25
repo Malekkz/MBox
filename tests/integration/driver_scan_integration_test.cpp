@@ -2584,6 +2584,20 @@ protected:
         return answers(request, SCADA_RESULT_OK, 0);
     }
 
+    static constexpr std::string_view UNCONTROLLED =
+        R"(MESSAGE_ID="io-output-uncontrolled")";
+    static constexpr std::string_view OPENED =
+        R"(MESSAGE_ID="io-channel-open")";
+
+    // scada-io started again, stopped once it logged `line`: how many
+    // outputs it reported uncontrolled.
+    [[nodiscard]] std::size_t uncontrolled_in_a_life(std::string_view line) {
+        EXPECT_TRUE(launch());
+        EXPECT_TRUE(logs(driver(), line));
+        EXPECT_TRUE(stops());
+        return records_with(driver().err(), UNCONTROLLED);
+    }
+
     // The writes to c1 the simulator took, one `CALL VALUE WRITER` each.
     [[nodiscard]] std::vector<std::string> taken() {
         std::istringstream report(writes());
@@ -2599,7 +2613,8 @@ protected:
             std::string writer;
             words >> number >> call >> key >> value >> state >> writer;
             if (state == "applied") {
-                out.push_back(call + " " + value + " " + writer);
+                call.append(" ").append(value).append(" ").append(writer);
+                out.push_back(std::move(call));
             }
         }
         return out;
@@ -2720,42 +2735,30 @@ std::string without_output() {
 // process starts again was left at its level. It is reported once, its
 // level unknown; one still served, or a second restart, reports nothing.
 TEST_F(IoOutputs, AnOutputGoneAtARestartIsReportedUncontrolled) {
-    constexpr std::string_view RECORD =
-        R"(MESSAGE_ID="io-output-uncontrolled")";
     start_outputs(holding_output());
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(writes_line(0));
     ASSERT_TRUE(stops());
     // The same configuration: nothing is gone.
-    ASSERT_TRUE(launch());
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
-    ASSERT_TRUE(stops());
-    EXPECT_FALSE(has(driver().err(), RECORD)) << driver().err();
+    EXPECT_EQ(uncontrolled_in_a_life(OPENED), 0U) << driver().err();
     add_active(2, ID_B, without_output());
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(launch());
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-channel-open")"));
-    ASSERT_TRUE(stops());
-    EXPECT_EQ(records_with(driver().err(), RECORD), 1U) << driver().err();
-    EXPECT_TRUE(has_record(driver().err(), {RECORD, R"(OUTPUT="other_cmd")",
-                                            R"(LEVEL="unknown")"}))
+    EXPECT_EQ(uncontrolled_in_a_life(OPENED), 1U) << driver().err();
+    EXPECT_TRUE(has_record(
+        driver().err(),
+        {UNCONTROLLED, R"(OUTPUT="other_cmd")", R"(LEVEL="unknown")"}))
         << driver().err();
     EXPECT_TRUE(
         has_record(driver().err(),
                    {R"(MESSAGE_ID="io-failsafe")", R"(EVENT="uncontrolled")",
                     R"(OUTPUT="other_cmd")", R"(LEVEL="unknown")"}))
         << driver().err();
-    ASSERT_TRUE(launch());
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
-    ASSERT_TRUE(stops());
-    EXPECT_FALSE(has(driver().err(), RECORD)) << driver().err();
+    EXPECT_EQ(uncontrolled_in_a_life(OPENED), 0U) << driver().err();
 }
 
 // The active version has no file of `io` at all: the process idles and
 // serves nothing, so the output is reported at each start.
 TEST_F(IoOutputs, AnOutputIsReportedAtEachStartOfAnIdleProcess) {
-    constexpr std::string_view RECORD =
-        R"(MESSAGE_ID="io-output-uncontrolled")";
     start_outputs(holding_output());
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(stops());
@@ -2764,15 +2767,33 @@ TEST_F(IoOutputs, AnOutputIsReportedAtEachStartOfAnIdleProcess) {
     fs::remove(store() / "versions" / scada::confstore::version_name(2) /
                "expanded" / "io.json");
     for (int start = 0; start < 2; ++start) {
-        ASSERT_TRUE(launch());
-        ASSERT_TRUE(logs(driver(), RECORD)) << driver().err();
+        EXPECT_EQ(uncontrolled_in_a_life(UNCONTROLLED), 1U) << driver().err();
         EXPECT_TRUE(has(driver().err(), "driver-idle-no-file"));
-        ASSERT_TRUE(stops());
-        EXPECT_EQ(records_with(driver().err(), RECORD), 1U) << driver().err();
-        EXPECT_TRUE(has_record(driver().err(), {RECORD, R"(OUTPUT="other_cmd")",
-                                                R"(LEVEL="unknown")"}))
+        EXPECT_TRUE(has_record(
+            driver().err(),
+            {UNCONTROLLED, R"(OUTPUT="other_cmd")", R"(LEVEL="unknown")"}))
             << driver().err();
     }
+}
+
+// An output on a backend whose outputs are not run yet is still refused at
+// the start, before any line is opened (D-305, D-355).
+TEST_F(IoOutputs, AnOutputOnAGpioChannelIsStillRefused) {
+    std::string yaml(SIM_OUTPUT);
+    constexpr std::string_view KEY = "backend: simulator";
+    yaml.replace(yaml.find(KEY), KEY.size(), "backend: gpio, chip: board");
+    sources = {"cmd"};
+    with_requester({.sources = {"cmd"}, .tags = {{"other_cmd.mode", "int64"}}});
+    start_tagd({output_tags()});
+    add_active(1, ID_A, yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    const std::optional<int> status =
+        driver().wait_for_exit(std::chrono::seconds(30));
+    EXPECT_EQ(status, EXIT_ERROR) << driver().err();
+    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="io-outputs-not-served")"))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), OPENED)) << driver().err();
 }
 
 // The version last served is not in the store any more: said once, and the
@@ -2956,6 +2977,30 @@ protected:
         IoOutputChange::TearDown();
     }
 
+    // SIM_OUTPUT with a disabled device, never opened, whose points make the
+    // file larger than any block the heap still has free; their tags are
+    // added to `tags`.
+    static std::string padded_output(ChannelTags& tags) {
+        constexpr int POINTS = 500;
+        constexpr int FIRST_LINE = 100;
+        std::string device =
+            "      - name: spare\n"
+            "        enabled: false\n"
+            "        points:\n";
+        for (int point = 0; point < POINTS; ++point) {
+            const std::string name = "p" + std::to_string(point);
+            device.append("          - { name: ")
+                .append(name)
+                .append(", value_type: int64, address: { line: ")
+                .append(std::to_string(FIRST_LINE + point))
+                .append(", direction: input } }\n");
+            tags.tags.push_back("spare." + name);
+        }
+        std::string yaml(SIM_OUTPUT);
+        yaml.insert(yaml.find("outputs:\n"), device);
+        return yaml;
+    }
+
     [[nodiscard]] fs::path hold() { return temp_dir() / "hold-loads"; }
     [[nodiscard]] fs::path starve() { return temp_dir() / "starve-loads"; }
 };
@@ -3002,23 +3047,8 @@ TEST_F(IoOutputHeldChange, AVersionNotReadInTimeEndsEveryOutput) {
 // when memory is back. Not under a sanitizer, whose runtime ends the
 // process when a mapping is refused.
 TEST_F(IoOutputHeldChange, ALoadShortOfLockedMemoryLeavesTheKeptOutputSafe) {
-    // A disabled device, never opened, whose points make the file larger
-    // than any block the heap still has free.
-    constexpr int POINTS = 500;
-    std::string padded(SIM_OUTPUT);
-    std::string device =
-        "      - name: spare\n"
-        "        enabled: false\n"
-        "        points:\n";
     ChannelTags tags = more_tags();
-    for (int point = 0; point < POINTS; ++point) {
-        const std::string name = "p" + std::to_string(point);
-        device += "          - { name: " + name +
-                  ", value_type: int64, address: { line: " +
-                  std::to_string(100 + point) + ", direction: input } }\n";
-        tags.tags.push_back("spare." + name);
-    }
-    padded.insert(padded.find("outputs:\n"), device);
+    const std::string padded = padded_output(tags);
     // NOLINTNEXTLINE(concurrency-mt-unsafe): no driver runs yet
     ASSERT_EQ(::setenv("SCADA_IO_STARVE_LOADS", starve().c_str(), 1), 0);
     change_limit = "2s";

@@ -90,6 +90,7 @@ private:
             std::cerr << "scada-io-held: cannot lock memory\n";
             return;
         }
+        taken_.reserve(MOST_BLOCKS);
         rlimit none = saved_;
         none.rlim_cur = 0;
         if (::setrlimit(RLIMIT_MEMLOCK, &none) != 0) {
@@ -98,17 +99,23 @@ private:
         }
         starved_ = true;
         for (std::size_t size = LARGEST; size >= SMALLEST; size /= 2) {
-            for (;;) {
-                std::unique_ptr<std::byte[]>
-                    block(  // NOLINT(cppcoreguidelines-avoid-c-arrays,hicpp-avoid-c-arrays,modernize-avoid-c-arrays): a block that may fail
-                        new (std::nothrow) std::byte[size]);
-                if (block == nullptr) {
-                    break;
-                }
-                taken_.push_back(std::move(block));
+            while (take(size)) {
             }
         }
         std::cerr << "scada-io-held: starved\n";
+    }
+
+    // One more block of `size` bytes kept; false when there is none.
+    bool take(std::size_t size) {
+        if (taken_.size() == MOST_BLOCKS) {
+            return false;
+        }
+        try {
+            taken_.emplace_back(size);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        return true;
     }
 
     void end() {
@@ -124,14 +131,14 @@ private:
     }
 
     static constexpr std::size_t LARGEST = std::size_t{16} << 20U;
+    static constexpr std::size_t MOST_BLOCKS = 4096;
     static constexpr std::size_t SMALLEST = std::size_t{16} << 10U;
 
     std::string path_;
     int loads_ = 0;
     bool starved_ = false;
     rlimit saved_{};
-    std::vector<std::unique_ptr<std::byte[]>>
-        taken_;  // NOLINT(cppcoreguidelines-avoid-c-arrays,hicpp-avoid-c-arrays,modernize-avoid-c-arrays): as above
+    std::vector<std::vector<std::byte>> taken_;
 };
 
 }  // namespace
