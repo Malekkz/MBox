@@ -9,9 +9,17 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/reload.h"
 
+#include <cstdint>
 #include <vector>
 
 namespace scada::driver::detail {
+
+// At a generation change the wait for the new version's file, from the
+// RETIRING seen: past it every output takes its `on_shutdown` (Q5 on #528).
+// At least five times the 99th percentile of the loader's read and compile
+// of a large site's `io` file (GenerationReadPerf), and half of the 1 s that
+// the drain has (TD 11.3), so that the `on_shutdown` writes fit after it.
+inline constexpr std::int64_t GENERATION_READ_BOUND_NS = 500'000'000;
 
 struct ChannelEnd {
     // Every output writes its `on_shutdown` (a reload through the detach),
