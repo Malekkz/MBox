@@ -689,9 +689,10 @@ TEST_F(ScanProcess, EachInputLineReachesItsTagThroughAHelper) {
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--helper"}));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
-    EXPECT_TRUE(has_record(driver().err(),
-                           {R"(MESSAGE_ID="io-channel-placement")",
-                            R"(CHANNEL="c1")", R"(PLACEMENT="helper")"}))
+    EXPECT_TRUE(
+        has_record(driver().err(),
+                   {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
+                    R"(PLACEMENT="helper")", R"(WHY="helper_explicit")"}))
         << driver().err();
     EXPECT_TRUE(
         has_record(driver().err(), {R"(MESSAGE_ID="io-helper-started")",

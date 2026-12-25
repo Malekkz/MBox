@@ -109,12 +109,16 @@ protected:
         (void)outcomes();
     }
 
-    // One scan at the next period.
+    // One scan at the next period. The scan must make no HAL call of a
+    // helper channel (D-359): every call while it runs is counted.
     void scan() {
         now_ += PERIOD_NS;
         clock_.advance_to(now_);
+        lines_.forbid_calls = true;
         engine_->scan();
+        lines_.forbid_calls = false;
     }
+    void TearDown() override { EXPECT_EQ(lines_.forbidden_calls, 0U); }
     // The helper's turn: serves the request posted, if any.
     bool serve() {
         return detail::serve_request(hal_, config_.channels.at(0), *state_,

@@ -58,7 +58,18 @@ enum class HalWriteResult : std::uint8_t {
     UNKNOWN       // the call failed part way; the line's level is not known
 };
 
-// Where a channel's calls run, and how long one may take (13.1; 0.37).
+// Why a channel's calls run where they do (13.1; 0.38), for the record of
+// its placement (11.3, `io-channel-placement`).
+enum class PlacementReason : std::uint8_t {
+    SCAN_EXPLICIT = 1,  // `scan: every_cycle`: the scan thread
+    HELPER_EXPLICIT,    // `scan: helper`: a helper
+    IIO,                // every `iio` channel: a helper (phase 2)
+    AUTO_PLATFORM,      // `scan: auto`, the chip and every ancestor on the
+                        // platform bus (memory-mapped): the scan thread
+    AUTO_OFF_PLATFORM   // `scan: auto`, an ancestor on another bus: a helper
+};
+
+// Where a channel's calls run, and how long one may take (13.1; 0.38).
 struct HalPlacement {
     // True: read_inputs, write_outputs and set_safe_state of the channel
     // run on a helper thread (`scan: helper`, every `iio` channel, an
@@ -74,9 +85,12 @@ struct HalPlacement {
     // gives up. Greater than 0 and at most MAX_CALL_BOUND_NS. The stall
     // bound and the join bound of 13.1 are this plus 1 s.
     std::int64_t call_bound_ns = 0;
+    // Why: it agrees with `helper` (SCAN_EXPLICIT and AUTO_PLATFORM with
+    // false, the others with true).
+    PlacementReason reason = PlacementReason::SCAN_EXPLICIT;
 };
 
-// The cap on a call bound (0.37): 5 s. A channel whose derived bound is
+// The cap on a call bound (0.38): 5 s. A channel whose derived bound is
 // above it fails its open: the framework closes the state and treats the
 // open as FAILED, with a reason naming the bound and the cap. So the stop
 // budget is fixed (13.4).
@@ -146,7 +160,7 @@ public:
                                HalChannelState& state) const noexcept = 0;
 
     // Main thread, after open_channel answered OK on `state`, before the
-    // state is handed over (13.1; 0.37). Makes no system call and
+    // state is handed over (13.1; 0.38). Makes no system call and
     // allocates nothing: what the answer needs (the chip's bus, the bus's
     // timeout) is found by open_channel and kept in `state`. The answer is
     // the same for the same state, until the channel is closed and opened

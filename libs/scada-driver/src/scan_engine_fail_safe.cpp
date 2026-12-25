@@ -208,7 +208,7 @@ SCADA_RT void ScanEngine::send_safe_writes(Channel& channel,
     channel.safe_results.resize(channel.safe_writes.size());
     const std::int64_t first_sent = clock_->monotonic_ns();
     const HalStatus status =
-        hal_->set_safe_state(*channel.served.compiled, *channel.state,
+        hal_->set_safe_state(*channel.served.compiled, scan_state(channel),
                              channel.safe_writes, channel.safe_results);
     const std::int64_t last_sent = clock_->monotonic_ns();
     apply_safe(channel, status, first_sent, last_sent, last_sent - first_sent);

@@ -93,6 +93,11 @@ struct TestLines {
     // test's choice of the scan thread or a helper, and the call bound.
     HalPlacement placement{.helper = false,
                            .call_bound_ns = TEST_CALL_BOUND_NS};
+    // While set, every read_inputs, write_outputs and set_safe_state call is
+    // counted in `forbidden_calls`: a test sets it around the scan of a
+    // helper channel, whose calls the scan must never make (D-359).
+    bool forbid_calls = false;
+    std::uint32_t forbidden_calls = 0;
     std::uint32_t opens = 0;
     std::uint32_t closes = 0;
     std::uint32_t write_calls = 0;  // write_outputs calls

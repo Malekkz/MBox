@@ -480,6 +480,9 @@ int scan_test_run(int argc, char** argv) {
     lines.gone_after_reads = options->gone_after_reads;
     lines.absent_reopens = options->absent_reopens;
     lines.placement.helper = options->helper;
+    if (options->helper) {
+        lines.placement.reason = PlacementReason::HELPER_EXPLICIT;
+    }
     for (const std::uint32_t line : options->high_lines) {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index): the parser takes 0 to TEST_HAL_LINES - 1 only
         lines.lines[line].level = true;

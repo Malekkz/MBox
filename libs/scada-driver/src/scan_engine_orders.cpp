@@ -423,7 +423,7 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
     channel.results.resize(channel.writes.size());
     const std::int64_t first_sent = clock_->monotonic_ns();
     const HalStatus status =
-        hal_->write_outputs(*channel.served.compiled, *channel.state,
+        hal_->write_outputs(*channel.served.compiled, scan_state(channel),
                             channel.writes, channel.results);
     const std::int64_t last_sent = clock_->monotonic_ns();
     return apply_writes(channel, status, first_sent, last_sent,

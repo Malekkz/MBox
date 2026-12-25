@@ -440,6 +440,11 @@ private:
 
     // The channel's read; true when it posted an outcome (a READ_NOW's).
     SCADA_RT bool scan_channel(Channel& channel) noexcept;
+    // The open state a HAL call of the scan thread takes: the only way the
+    // engine reaches it. A helper channel's state is its helper's alone
+    // (D-359), so reaching one from here is a broken invariant: the process
+    // panics (coding standard, in every build), never calls the HAL with it.
+    SCADA_RT static HalChannelState& scan_state(Channel& channel) noexcept;
     // What follows a read_inputs call, on the scan thread or from a helper's
     // result (D-359): `samples` and `dropped` from its sink, `times` when it
     // was answered, `duration_ns` how long it took, and `reads` the READ_NOWs

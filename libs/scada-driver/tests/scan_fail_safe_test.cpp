@@ -554,6 +554,8 @@ protected:
     void SetUp() override {
         set_up("");
         slot_.hand_over(state_.get(), true);
+        // From here, a HAL call outside serve() is the scan's (D-359).
+        lines_.forbid_calls = true;
         const std::array<ScanChannel, 1> channels{
             ScanChannel{.compiled = &config_.channels.at(0),
                         .slot = &slot_,
@@ -569,10 +571,14 @@ protected:
         ASSERT_TRUE(made.ok());
         engine_ = std::move(made).value();
     }
-    // The helper's turn.
+    void TearDown() override { EXPECT_EQ(lines_.forbidden_calls, 0U); }
+    // The helper's turn: the only HAL calls of the channel (D-359).
     bool serve() {
-        return detail::serve_request(hal_, config_.channels.at(0), *state_,
-                                     mailbox_, clock_);
+        lines_.forbid_calls = false;
+        const bool served = detail::serve_request(hal_, config_.channels.at(0),
+                                                  *state_, mailbox_, clock_);
+        lines_.forbid_calls = true;
+        return served;
     }
     // Every journal record's event since the last call.
     std::vector<detail::FailSafeEvent> journal() {

@@ -6,6 +6,7 @@
 #include "fail_safe_budget.h"
 #include "system_tags.h"
 
+#include "scada/common/panic.h"
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -451,6 +452,13 @@ SCADA_RT void ScanEngine::fail_unopened(Channel& channel,
     tags.delivery_ends();
 }
 
+SCADA_RT HalChannelState& ScanEngine::scan_state(Channel& channel) noexcept {
+    if (channel.on_helper || channel.state == nullptr) {
+        panic("the scan thread reached a state it does not own (D-359)");
+    }
+    return *channel.state;
+}
+
 SCADA_RT bool ScanEngine::scan_channel(Channel& channel) noexcept {
     if (channel.state == nullptr) {
         return false;  // not open: no HAL call (13.5); adopt() wrote its tags
@@ -459,7 +467,7 @@ SCADA_RT bool ScanEngine::scan_channel(Channel& channel) noexcept {
         std::span<DeliveredSample>(samples_).first(channel.points.size()));
     const std::int64_t before = clock_->monotonic_ns();
     const HalStatus status =
-        hal_->read_inputs(*channel.served.compiled, *channel.state, sink);
+        hal_->read_inputs(*channel.served.compiled, scan_state(channel), sink);
     const SampleTimes times{.receive_time_ns = clock_->realtime_ns(),
                             .receive_mono_ns = clock_->monotonic_ns()};
     return apply_read(channel, status, sink.samples(), sink.dropped(), times,

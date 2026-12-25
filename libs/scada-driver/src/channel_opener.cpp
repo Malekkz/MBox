@@ -251,6 +251,27 @@ std::size_t ChannelOpener::close_all() noexcept {
     return unadopted;
 }
 
+namespace {
+
+// WHY of `io-channel-placement` (11.3; 0.38).
+std::string_view reason_name(PlacementReason reason) noexcept {
+    switch (reason) {
+        case PlacementReason::SCAN_EXPLICIT:
+            return "scan_explicit";
+        case PlacementReason::HELPER_EXPLICIT:
+            return "helper_explicit";
+        case PlacementReason::IIO:
+            return "iio";
+        case PlacementReason::AUTO_PLATFORM:
+            return "auto_platform";
+        case PlacementReason::AUTO_OFF_PLATFORM:
+            return "auto_off_platform";
+    }
+    return "unknown";
+}
+
+}  // namespace
+
 bool ChannelOpener::place(std::size_t index, HalChannelState& state) noexcept {
     const HalPlacement placed = hal_->placement(channels_[index], state);
     if (placed.call_bound_ns <= 0 || placed.call_bound_ns > MAX_CALL_BOUND_NS) {
@@ -290,6 +311,7 @@ void ChannelOpener::log_placement(std::size_t index, const HalPlacement& placed,
                          {{"MESSAGE_ID", "io-channel-placement"},
                           {"CHANNEL", channels_[index].name},
                           {"PLACEMENT", where},
+                          {"WHY", reason_name(placed.reason)},
                           {"CALL_BOUND_NS", bound_ns},
                           {"REASON", failure}});
         return;
@@ -300,6 +322,7 @@ void ChannelOpener::log_placement(std::size_t index, const HalPlacement& placed,
                      {{"MESSAGE_ID", "io-channel-placement"},
                       {"CHANNEL", channels_[index].name},
                       {"PLACEMENT", where},
+                      {"WHY", reason_name(placed.reason)},
                       {"CALL_BOUND_NS", bound_ns}});
 }
 
