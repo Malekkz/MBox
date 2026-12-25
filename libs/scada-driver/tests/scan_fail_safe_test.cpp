@@ -3,6 +3,8 @@
 // moves: the rows of conformance test 37 the engine can show without a
 // running `scada-io` (#107).
 
+#include "channel_opener.h"
+#include "helper_mailbox.h"
 #include "scan_engine.h"
 
 #include "command_link.h"
@@ -36,6 +38,7 @@
 #include <mutex>
 #include <string_view>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -541,6 +544,104 @@ TEST_F(ScanFailSafeTest, TheGenerationLimitSendsAHoldOutputSafe) {
 
 // The lamp's target with `write_limits`: its fail-safe write needs a grant
 // of its budget, which the test gives as the command thread would.
+// --- Through a helper (13.1, 13.5; D-359)
+// -------------------------------------
+
+// The same channel placed on a helper: the test serves its mailbox, as
+// the helper would, so that each step is deterministic.
+class ScanHelperFailSafeTest : public ScanFailSafeTest {
+protected:
+    void SetUp() override {
+        set_up("");
+        slot_.hand_over(state_.get(), true);
+        // From here, a HAL call outside serve() is the scan's (D-359).
+        lines_.forbid_calls = true;
+        const std::array<ScanChannel, 1> channels{
+            ScanChannel{.compiled = &config_.channels.at(0),
+                        .slot = &slot_,
+                        .mailbox = &mailbox_,
+                        .tags = &tags_,
+                        .link = &link_,
+                        .host = &host_}};
+        auto made =
+            ScanEngine::create(hal_, channels, clock_,
+                               detail::FailSafeSettings{.grace_ns = GRACE_NS,
+                                                        .journal_capacity = 64,
+                                                        .budgets = budgets_});
+        ASSERT_TRUE(made.ok());
+        engine_ = std::move(made).value();
+    }
+    void TearDown() override { EXPECT_EQ(lines_.forbidden_calls, 0U); }
+    // The helper's turn: the only HAL calls of the channel (D-359).
+    bool serve() {
+        lines_.forbid_calls = false;
+        const bool served = detail::serve_request(hal_, config_.channels.at(0),
+                                                  *state_, mailbox_, clock_);
+        lines_.forbid_calls = true;
+        return served;
+    }
+    // Every journal record's event since the last call.
+    std::vector<detail::FailSafeEvent> journal() {
+        std::vector<detail::FailSafeEvent> events;
+        detail::FailSafeRecord record{};
+        while (engine().take_fail_safe_record(record)) {
+            events.push_back(record.event);
+        }
+        return events;
+    }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): as above
+    detail::ChannelSlot slot_;
+    detail::HelperMailbox mailbox_{3, 3};
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+};
+
+TEST_F(ScanHelperFailSafeTest, ControlLostWritesTheSafeStateThroughTheHelper) {
+    lines_.lines[LAMP_LINE].level = true;
+    seen_up();  // taken over; a read is out
+    ASSERT_TRUE(serve());
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    engine().scan();  // the read applied; the row PENDING, its write posted
+    EXPECT_EQ(safe_writes(), 0U);
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING);
+    ASSERT_TRUE(serve());  // the helper writes the safe state
+    EXPECT_EQ(safe_writes(), 1U);
+    EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
+    clock_.advance(1);
+    engine().scan();  // its answer
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::APPLIED);
+    EXPECT_EQ(failsafe(), 1);
+    EXPECT_EQ(engine().counts(0).safe_writes, 1U);
+}
+
+// A safe write out when its condition ends: its late answer settles no row
+// and is journalled LATE_WRITE (D-359, the committee's ruling on the plan).
+TEST_F(ScanHelperFailSafeTest, ASafeAnswerAfterItsConditionEndedIsALateWrite) {
+    lines_.lines[LAMP_LINE].level = true;
+    seen_up();
+    ASSERT_TRUE(serve());
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    engine().scan();  // PENDING, the write posted
+    (void)journal();
+    host_.set(true, ControlRead::UP);
+    clock_.advance(1);
+    engine().scan();  // control back while the write is out: the row ends
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::NONE);
+    ASSERT_TRUE(serve());  // the write lands all the same
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::NONE);
+    const std::vector<detail::FailSafeEvent> events = journal();
+    EXPECT_NE(std::find(events.begin(), events.end(),
+                        detail::FailSafeEvent::LATE_WRITE),
+              events.end());
+    EXPECT_EQ(std::count(events.begin(), events.end(),
+                         detail::FailSafeEvent::LATE_WRITE),
+              1);
+}
+
 class ScanBudgetTest : public ScanFailSafeTest {
 protected:
     void SetUp() override {

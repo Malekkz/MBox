@@ -200,12 +200,36 @@ SCADA_RT bool ScanEngine::fail_safe_cycle(Channel& channel,
 
 SCADA_RT bool ScanEngine::send_safe_writes(Channel& channel,
                                            std::int64_t now) noexcept {
+    build_safe_writes(channel, now);
+    if (channel.safe_writes.empty()) {
+        return false;
+    }
+    // Within the reserved capacity: no allocation. NOT_WRITTEN until the
+    // backend says otherwise, as for the orders (D-351).
+    channel.safe_results.assign(channel.safe_writes.size(),
+                                HalWriteResult::NOT_WRITTEN);
+    const std::int64_t first_sent = clock_->monotonic_ns();
+    const HalStatus status =
+        hal_->set_safe_state(*channel.served.compiled, scan_state(channel),
+                             channel.safe_writes, channel.safe_results);
+    const std::int64_t last_sent = clock_->monotonic_ns();
+    apply_safe(channel, status, first_sent, last_sent, last_sent - first_sent);
+    // After the rows took their results: the end then finds each as the
+    // call left it (13.5; D-351). The orders of the cycle are not written,
+    // and are answered after it (write_orders).
+    return ends_gone(channel, status) &&
+           end_gone(channel, channel.reads.size());
+}
+
+SCADA_RT void ScanEngine::build_safe_writes(Channel& channel,
+                                            std::int64_t now) noexcept {
     channel.safe_writes.clear();
     channel.safe_rows.clear();
+    channel.safe_attempts.clear();
     channel.safe_shown.clear();
     channel.safe_expiry.clear();
     if (channel.state == nullptr) {
-        return false;  // never usable: `due` gives nothing (13.5)
+        return;  // never usable: `due` gives nothing (13.5)
     }
     const CompiledChannel& compiled = *channel.served.compiled;
     for (const std::uint32_t row : channel.rows) {
@@ -247,45 +271,32 @@ SCADA_RT bool ScanEngine::send_safe_writes(Channel& channel,
             HalWrite{.point = channel.first_point[place.device] + output.point,
                      .value = fail_safe_raw(point, output, write.choice)});
         channel.safe_rows.push_back(row);
+        channel.safe_attempts.push_back(table_->attempt(row));
         channel.safe_shown.push_back(&shown_of(output.fail_safe, write.choice));
         channel.safe_expiry.push_back(expiry);
     }
-    if (channel.safe_writes.empty()) {
-        return false;
-    }
-    // Within the reserved capacity: no allocation. NOT_WRITTEN until the
-    // backend says otherwise, as for the orders (D-351).
-    channel.safe_results.assign(channel.safe_writes.size(),
-                                HalWriteResult::NOT_WRITTEN);
-    const std::int64_t first_sent = clock_->monotonic_ns();
-    const HalStatus status = hal_->set_safe_state(
-        compiled, *channel.state, channel.safe_writes, channel.safe_results);
-    const std::int64_t last_sent = clock_->monotonic_ns();
+}
+
+SCADA_RT void ScanEngine::apply_safe(Channel& channel, HalStatus status,
+                                     std::int64_t first_sent,
+                                     std::int64_t last_sent,
+                                     std::int64_t duration_ns) noexcept {
     channel.counters->safe_writes.fetch_add(channel.safe_writes.size(),
                                             std::memory_order_relaxed);
-    if (last_sent - first_sent > SLOW_HAL_CALL_NS) {
+    if (duration_ns > SLOW_HAL_CALL_NS) {
         channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
     }
     if (status != HalStatus::OK) {
         channel.counters->safe_failures.fetch_add(1, std::memory_order_relaxed);
         channel.hal_ok = false;
         // As for the orders: a GONE call keeps the results of the writes
-        // before its failing line request (D-351).
-        if (status != HalStatus::GONE) {
+        // before its failing line request (D-351); a helper channel's GONE
+        // is still a failed call (107-f2).
+        if (status != HalStatus::GONE || channel.on_helper) {
             std::fill(channel.safe_results.begin(), channel.safe_results.end(),
                       HalWriteResult::NOT_WRITTEN);
         }
     }
-    settle_safe_writes(channel, status, first_sent, last_sent);
-    // After the rows took their NOT_WRITTEN: the end then finds each as
-    // the call left it (13.5; D-351). The orders of the cycle are not
-    // written, and are answered after it (write_orders).
-    return ends_gone(channel, status) && end_gone(channel);
-}
-
-SCADA_RT void ScanEngine::settle_safe_writes(Channel& channel, HalStatus status,
-                                             std::int64_t first_sent,
-                                             std::int64_t last_sent) noexcept {
     TagSink& tags = *channel.served.tags;
     tags.delivery_begins();
     for (std::size_t index = 0; index < channel.safe_rows.size(); ++index) {
@@ -294,7 +305,15 @@ SCADA_RT void ScanEngine::settle_safe_writes(Channel& channel, HalStatus status,
         const FailSafePlace& place = places_[row];
         const CompiledOutput& output = table_->output(row);
         note_result(channel, status, result);
-        table_->result(row, last_sent, result);
+        if (table_->attempt(row) == channel.safe_attempts[index]) {
+            table_->result(row, last_sent, result);
+        } else {
+            // The row changed while its write was out (a helper's late
+            // result, D-359): no row is settled by it, and the audit shows
+            // a write that no current condition asked for. On the scan
+            // thread the answer is never late.
+            table_->late(row, last_sent, result);
+        }
         if (const std::uint32_t slot = slot_of_row_[row]; slot != NO_BUDGET) {
             // A write counts when its first byte is sent: everything but
             // NOT_WRITTEN (8.9).

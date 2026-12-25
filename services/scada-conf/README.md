@@ -4,6 +4,12 @@ The configuration program of configuration schemas section 13: a thin
 executable over `libscada-conf` and `libscada-confctl`. It is installed in
 libexec (`usr/lib/scada/scada-conf`).
 
+Its `main()` first puts its own thread under the normal scheduler
+(SCHED_OTHER), whatever policy it was started with, in every mode. Where it
+may not leave SCHED_IDLE, `--recover` and `--observe` run on under it and
+log one WARNING, `conf-thread-policy-inherited` with THREAD `main`; the
+validation child has no log (D-360).
+
 ## What it does
 
 ```

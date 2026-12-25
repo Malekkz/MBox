@@ -23,6 +23,7 @@
 #include "command_link.h"
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
+#include "helper_mailbox.h"
 #include "system_tags.h"
 
 #include <atomic>
@@ -98,6 +99,11 @@ struct ScanChannel {
     // of the channel is written BAD at every change of the slot's status:
     // COMM_FAIL for FAILED or not tried, 5.2's ABSENT for ABSENT.
     ChannelSlot* slot = nullptr;
+    // The channel's exchange with its helper (13.1; D-359), made with the
+    // slots outside the cycle, so that a channel the opener places on a
+    // helper has one before the engine is built. Null: the channel is never
+    // served by a helper.
+    HelperMailbox* mailbox = nullptr;
     TagSink* tags = nullptr;
     OrderLink* link = nullptr;
     ScanOrderHost* host = nullptr;
@@ -381,6 +387,12 @@ private:
         std::vector<Order> reads;
         // The indexes into `pending` that leave it after write_orders.
         std::vector<std::size_t> dropped;
+        // A helper channel (D-359): the orders of the exchange in flight
+        // already answered (TIMEOUT at their expiry), by their place in
+        // `batch`; the READ_NOWs its read answers; and when it was posted.
+        std::vector<std::uint8_t> batch_answered;
+        std::size_t posted_reads = 0;
+        std::int64_t posted_ns = 0;
         // The fail-safe rows (D-272): the first output of each device by
         // its index within the channel, each output's row or
         // NO_FAIL_SAFE_ROW, the channel's rows, and one set_safe_state
@@ -391,6 +403,9 @@ private:
         std::vector<HalWrite> safe_writes;
         std::vector<HalWriteResult> safe_results;
         std::vector<std::uint32_t> safe_rows;
+        // The attempt of each row's write (FailSafeTable::attempt), so that
+        // an answer after the row changed settles no row (D-359).
+        std::vector<std::uint32_t> safe_attempts;
         std::vector<const TagValue*> safe_shown;
         std::vector<std::int64_t> safe_expiry;  // the grant's, or 0
         // The last HAL call on the channel was not FAILED: with an open
@@ -398,7 +413,12 @@ private:
         bool hal_ok = true;
         // The open state the scan thread uses: `served.state`, or the one
         // taken over from `served.slot`; null while the channel is not open.
+        // On a helper channel it only marks the channel open: the scan never
+        // passes it to the HAL (D-359).
         HalChannelState* state = nullptr;
+        // The channel's calls run on its helper, through `served.mailbox`
+        // (13.1; D-359): set at the take-over from the slot's placement.
+        bool on_helper = false;
         // The slot status last written to the channel's points.
         OpenStatus shown_open = OpenStatus::OPEN;
         // The diagnostics behind the system tags, each device's state and
@@ -418,16 +438,52 @@ private:
 
     // The channel's read; true when it posted an outcome (a READ_NOW's).
     SCADA_RT bool scan_channel(Channel& channel) noexcept;
+    // The open state a HAL call of the scan thread takes: the only way the
+    // engine reaches it. A helper channel's state is its helper's alone
+    // (D-359), so reaching one from here is a broken invariant: the process
+    // panics (coding standard, in every build), never calls the HAL with it.
+    SCADA_RT static HalChannelState& scan_state(Channel& channel) noexcept;
+    // What follows a read_inputs call, on the scan thread or from a helper's
+    // result (D-359): `samples` and `dropped` from its sink, `times` when it
+    // was answered, `duration_ns` how long it took, and `reads` the READ_NOWs
+    // it answers (those kept before it was made).
+    SCADA_RT bool apply_read(Channel& channel, HalStatus status,
+                             std::span<const DeliveredSample> samples,
+                             std::uint64_t dropped, const SampleTimes& times,
+                             std::int64_t duration_ns,
+                             std::size_t reads) noexcept;
+    // A helper channel's cycle (13.1, 13.5; D-359), in place of the fail-safe
+    // part, the orders' write and the read: the result of the exchange in
+    // flight applied as the calls' own, or, with none in flight, the orders
+    // picked; the rows evaluated every cycle; then, with none in flight, the
+    // next request posted (the fail-safe writes due, the orders' writes and
+    // the read); the staleness check. True when it posted an outcome.
+    SCADA_RT bool helper_cycle(Channel& channel) noexcept;
+    // A helper's result applied: the fail-safe writes, the orders' writes,
+    // then the read, as if each call had just been made.
+    SCADA_RT bool apply_result(Channel& channel, const HelperResult& result,
+                               std::int64_t now) noexcept;
+    // While an exchange is in flight: an order of it whose expiry passed is
+    // answered TIMEOUT NO_RESPONSE once; its late result then answers
+    // nothing more (the committee on the 107-f plan, point 4; D-359).
+    SCADA_RT bool expire_in_flight(Channel& channel, std::int64_t now) noexcept;
+    // With no exchange in flight: the next request, the fail-safe writes due
+    // (their lines left out of the orders' writes, 13.5), the orders' writes
+    // and the read, posted at `now`.
+    SCADA_RT void post_request(Channel& channel, std::int64_t now) noexcept;
     // Whether `status`, the answer of a HAL call on the open `channel`,
-    // ends it: GONE, on a channel whose state came through its slot.
+    // ends it: GONE, on a scan-thread channel whose state came through its
+    // slot. A helper channel's GONE is 107-f2's (D-359): until then it reads
+    // as a failed call, and the helper keeps the state.
     SCADA_RT [[nodiscard]] static bool ends_gone(const Channel& channel,
                                                  HalStatus status) noexcept;
     // A HAL call that answered GONE (ends_gone; 13.5; D-346, D-351): its
     // devices CONNECTING, a new epoch each, its points 5.2's ABSENT, each
     // APPLIED fail-safe row PENDING again (`level_unknown`), no HAL call
     // from now on, and the state handed back to the main thread; then a
-    // READ_NOW held is answered. True when it posted an outcome.
-    SCADA_RT bool end_gone(Channel& channel) noexcept;
+    // READ_NOW held is answered (`reads`, those kept before the call). True
+    // when it posted an outcome.
+    SCADA_RT bool end_gone(Channel& channel, std::size_t reads) noexcept;
     // scan_engine_fail_safe.cpp. The requests of the stop and the
     // generation limit; the cycle's fail-safe part; the target's tag and
     // `<output>.failsafe` after it.
@@ -469,11 +525,15 @@ private:
     SCADA_RT bool fail_safe_cycle(Channel& channel, std::int64_t now) noexcept;
     // True when a GONE ended the channel and that posted an outcome.
     SCADA_RT bool send_safe_writes(Channel& channel, std::int64_t now) noexcept;
-    // The answers of a set_safe_state call: each row's result, its budget
-    // use and its target's tag.
-    SCADA_RT void settle_safe_writes(Channel& channel, HalStatus status,
-                                     std::int64_t first_sent,
-                                     std::int64_t last_sent) noexcept;
+    // send_safe_writes' parts (D-359): the rows' writes due into
+    // `safe_writes` with their rows, attempts, shown values and grants; and
+    // the answer of a set_safe_state call with `safe_results` filled (a
+    // GONE keeps the results it set, D-351).
+    SCADA_RT void build_safe_writes(Channel& channel,
+                                    std::int64_t now) noexcept;
+    SCADA_RT void apply_safe(Channel& channel, HalStatus status,
+                             std::int64_t first_sent, std::int64_t last_sent,
+                             std::int64_t duration_ns) noexcept;
     SCADA_RT void publish_fail_safe_states(Channel& channel) noexcept;
     SCADA_RT [[nodiscard]] static std::uint32_t row_of(
         const Channel& channel, std::uint32_t device,
@@ -484,18 +544,26 @@ private:
     // pick_orders checks the orders and keeps those to be written this
     // cycle in `batch`, unclaimed; write_orders claims and writes them.
     // take_read keeps a READ_NOW for the cycle's read, or refuses it;
-    // answer_reads answers those kept from the samples of an OK read (none
-    // for a failed one).
+    // answer_reads answers the first `count` of those kept from the samples
+    // of an OK read (none for a failed one), and drops them: a helper's read
+    // answers only those taken before its request was posted (D-359).
     SCADA_RT bool take_orders(Channel& channel, std::int64_t now) noexcept;
     SCADA_RT bool take_read(Channel& channel, const Order& order,
                             std::int64_t now) const noexcept;
-    SCADA_RT static bool answer_reads(
-        Channel& channel, std::span<const DeliveredSample> samples) noexcept;
+    SCADA_RT static bool answer_reads(Channel& channel,
+                                      std::span<const DeliveredSample> samples,
+                                      std::size_t count) noexcept;
     SCADA_RT bool pick_orders(Channel& channel, std::int64_t now) noexcept;
     SCADA_RT bool write_orders(Channel& channel) noexcept;
     // write_orders' parts: claim the batch into `writes`, and settle and
     // answer each written order.
     SCADA_RT void batch_writes(Channel& channel) noexcept;
+    // The answer of a write_outputs call with `results` filled (the scan's
+    // own, or a helper's, D-359), then the batch and the orders the stop
+    // took leave the queue.
+    SCADA_RT bool apply_writes(Channel& channel, HalStatus status,
+                               std::int64_t first_sent, std::int64_t last_sent,
+                               std::int64_t duration_ns) noexcept;
     SCADA_RT bool answer_writes(Channel& channel, HalStatus status,
                                 std::int64_t first_sent,
                                 std::int64_t last_sent) noexcept;

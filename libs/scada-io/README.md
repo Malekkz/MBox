@@ -121,8 +121,8 @@ What it does (slices 107-b1, 107-b2 and 107-g):
 - An `iio` channel is compiled and checked, and marked as not run until its
   backend is built (slice 107-h). Opening one is FAILED.
 
-Not in this library: the `scada-io` and `scada-io-safe` programs and their
-unit. Neither is installed before slice 107-e2 (D-305, the install gate);
+Not in this library: the `scada-io` and `scada-io-safe` programs
+(`services/`), which are thin mains over it, and their unit. Neither is installed before slice 107-e2 (D-305, the install gate);
 the install layout check asserts that.
 
 After a shutdown, a line whose output was released holds no promised level

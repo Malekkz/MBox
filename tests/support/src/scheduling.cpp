@@ -9,12 +9,15 @@
 #include <algorithm>
 #include <charconv>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace scada::test {
@@ -71,6 +74,62 @@ pid_t new_thread_id(const std::vector<pid_t>& before,
     std::vector<pid_t> added;
     std::ranges::set_difference(after, before, std::back_inserter(added));
     return added.size() == 1 ? added.front() : -1;
+}
+
+UnderPolicy::UnderPolicy(int policy) noexcept {
+    const sched_param none{};
+    set_ = ::pthread_setschedparam(::pthread_self(), policy, &none) == 0 &&
+           ::sched_getscheduler(0) == policy;
+}
+
+UnderPolicy::~UnderPolicy() {
+    const sched_param none{};
+    // Back to SCHED_OTHER: allowed from any policy but SCHED_IDLE, which
+    // this is not used for.
+    (void)::pthread_setschedparam(::pthread_self(), SCHED_OTHER, &none);
+}
+
+std::vector<std::string> threads_off_the_normal_scheduler(
+    pid_t pid, std::string_view realtime_name) {
+    const std::filesystem::path tasks =
+        std::filesystem::path("/proc") / std::to_string(pid) / "task";
+    std::vector<std::string> off;
+    std::error_code error;
+    bool any = false;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(tasks, error)) {
+        const std::string number = entry.path().filename().string();
+        pid_t tid = 0;
+        const char* const last = std::to_address(number.cend());
+        const auto [end, parsed] =
+            std::from_chars(std::to_address(number.cbegin()), last, tid);
+        if (parsed != std::errc{} || end != last) {
+            continue;
+        }
+        any = true;
+        // A thread that ended since the listing has no policy: not counted.
+        const int policy = ::sched_getscheduler(tid);
+        if (policy < 0 || policy == SCHED_OTHER) {
+            continue;
+        }
+        std::string name;
+        std::ifstream comm(entry.path() / "comm");
+        std::getline(comm, name);
+        if (policy == SCHED_FIFO && !realtime_name.empty() &&
+            name == realtime_name) {
+            continue;
+        }
+        std::string line = number;
+        line.append(" ").append(name).append(" policy ");
+        line.append(std::to_string(policy));
+        off.push_back(std::move(line));
+    }
+    if (error || !any) {
+        std::string line = "cannot read ";
+        line.append(tasks.string());
+        return {std::move(line)};
+    }
+    return off;
 }
 
 }  // namespace scada::test

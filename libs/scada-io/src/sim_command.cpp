@@ -186,7 +186,8 @@ Command parse_delay(const Words& words) {
     }
     const std::optional<std::uint32_t> millis = delay_ms(words.word.at(3));
     if (!millis) {
-        return error("the delay is not 0 to 60000 ms");
+        return error("the delay is not 0 to " + std::to_string(MAX_DELAY_MS) +
+                     " ms");
     }
     return SetDelay{.channel = named(words, 1), .call = which, .ms = *millis};
 }

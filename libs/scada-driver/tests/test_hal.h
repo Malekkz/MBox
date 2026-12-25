@@ -29,6 +29,9 @@ namespace scada::driver::test {
 
 inline constexpr std::uint32_t TEST_HAL_LINES = 64;
 
+// The call bound the test HALs answer by default (13.5, `placement`).
+inline constexpr std::int64_t TEST_CALL_BOUND_NS = 10'000'000;
+
 // The simulated hardware: the test sets inputs and failures, and reads
 // what the HAL wrote. One object per test, shared with the TestHal.
 struct TestLines {
@@ -95,6 +98,15 @@ struct TestLines {
     // Called at the start of each read_inputs when set: a test moves its
     // clock here to make the call slow.
     std::function<void()> before_read;
+    // What placement answers after an OK open (13.1, 13.5; D-359): the
+    // test's choice of the scan thread or a helper, and the call bound.
+    HalPlacement placement{.helper = false,
+                           .call_bound_ns = TEST_CALL_BOUND_NS};
+    // While set, every read_inputs, write_outputs and set_safe_state call is
+    // counted in `forbidden_calls`: a test sets it around the scan of a
+    // helper channel, whose calls the scan must never make (D-359).
+    bool forbid_calls = false;
+    std::uint32_t forbidden_calls = 0;
     std::uint32_t opens = 0;
     std::uint32_t closes = 0;
     std::uint32_t write_calls = 0;  // write_outputs calls
@@ -127,6 +139,9 @@ public:
         std::unique_ptr<HalChannelState>& state) const noexcept override;
     void close_channel(const CompiledChannel& channel,
                        HalChannelState& state) const noexcept override;
+    [[nodiscard]] HalPlacement placement(
+        const CompiledChannel& channel,
+        const HalChannelState& state) const noexcept override;
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,
         SampleSink& out) const noexcept override;

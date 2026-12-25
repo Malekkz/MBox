@@ -20,6 +20,15 @@
       "url": "https://github.com/herd/herdtools7",
       "purl": "pkg:github/herd/herdtools7@7.58",
       "commit": "1ca343e16a2038e406d1ac674e7e3a1b722b36c7"
+    },
+    {
+      "name": "sccache",
+      "version": "0.23.0",
+      "licence": "Apache-2.0",
+      "scope": "build",
+      "purpose": "The compiler cache of the pipeline (D-368): run in front of the compilers on the CI runners, a release binary pinned by its SHA-256 in .github/actions/setup-build-machine. Not linked, not shipped, not used by a developer's build",
+      "url": "https://github.com/mozilla/sccache",
+      "purl": "pkg:github/mozilla/sccache@v0.23.0"
     }
   ]
 }

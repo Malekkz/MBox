@@ -3,6 +3,9 @@
 // privilege. SCHED_IDLE is the one a thread may not always leave.
 
 #include "scada/common/thread_policy.h"
+#include "log_capture.h"
+#include "scada/common/log.h"
+#include "scada/common/result.h"
 #include "scada/test/scheduling.h"
 #include "scada/test/skip.h"
 
@@ -17,8 +20,13 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -167,6 +175,115 @@ TEST(ThreadPolicy, WhereSchedIdleCannotBeLeftTheThreadInheritsIt) {
     EXPECT_EQ(started.policy, ThreadPolicy::INHERITED);
     EXPECT_EQ(started.seen, SCHED_IDLE);
     EXPECT_EQ(refused, EPERM);
+}
+
+// A service's main thread after `use_normal_scheduler()` (#545, D-360):
+// under SCHED_OTHER nothing is kept, so no record.
+TEST(KeptSchedulerPolicy, NoneUnderTheNormalScheduler) {
+    std::optional<int> kept = SCHED_FIFO;
+    std::thread normal([&] {
+        ASSERT_EQ(use_normal_scheduler(), 0);
+        kept = scada::kept_scheduler_policy();
+    });
+    normal.join();
+    EXPECT_EQ(kept, std::nullopt);
+}
+
+// A thread left under another policy says which (the false side of the
+// inference: here the call was never made, so nothing was refused, and
+// the helper still only reports the policy it finds).
+TEST(KeptSchedulerPolicy, AnotherPolicyIsNamed) {
+    std::optional<int> kept;
+    ASSERT_TRUE(
+        run_under(SCHED_BATCH, [&] { kept = scada::kept_scheduler_policy(); }));
+    ASSERT_EQ(kept, std::optional<int>{SCHED_BATCH});
+    EXPECT_EQ(scada::scheduler_name(kept.value_or(-1)), "SCHED_BATCH");
+}
+
+// The refusal the record is for: SCHED_IDLE that may not be left.
+TEST(KeptSchedulerPolicy, ARefusedLeaveOfSchedIdleIsKept) {
+    const NiceLimit limit(0);
+    ASSERT_TRUE(limit.ok());
+    std::optional<int> kept;
+    int refused = 0;
+    ASSERT_TRUE(run_under(SCHED_IDLE, [&] {
+        if (!drop_sys_nice()) {
+            return;
+        }
+        refused = use_normal_scheduler();
+        kept = scada::kept_scheduler_policy();
+    }));
+    EXPECT_EQ(refused, EPERM);
+    ASSERT_EQ(kept, std::optional<int>{SCHED_IDLE});
+    EXPECT_EQ(scada::scheduler_name(kept.value_or(-1)), "SCHED_IDLE");
+}
+
+// SCHED_RESET_ON_FORK, which the kernel ORs into a thread's policy (an
+// rtkit-style launcher sets it), is not a policy: a normal thread that
+// carries it keeps nothing (the review of PR 569, D-360's amendment).
+TEST(KeptSchedulerPolicy, TheResetOnForkFlagIsNotAPolicy) {
+    int set = -1;
+    std::optional<int> kept = SCHED_FIFO;
+    bool resets = false;
+    std::thread normal([&] {
+        const sched_param none{};
+        set = ::sched_setscheduler(0, SCHED_OTHER | SCHED_RESET_ON_FORK, &none);
+        kept = scada::kept_scheduler_policy();
+        resets = scada::resets_on_fork();
+    });
+    normal.join();
+    ASSERT_EQ(set, 0);
+    EXPECT_EQ(kept, std::nullopt);
+    EXPECT_TRUE(resets);
+}
+
+// One record, `test-kept`, whose REASON names SCHED_BATCH and the flag.
+::testing::AssertionResult one_record_naming_the_flag(
+    const std::vector<std::string>& records) {
+    constexpr std::string_view REASON =
+        "REASON=the normal scheduler was refused: SCHED_BATCH (reset on fork) "
+        "may not be left";
+    if (records.size() != 1 ||
+        records.front().find("MESSAGE_ID=test-kept") == std::string::npos ||
+        records.front().find(REASON) == std::string::npos) {
+        ::testing::AssertionResult failed = ::testing::AssertionFailure();
+        for (const std::string& record : records) {
+            failed << record << "\n";
+        }
+        return failed;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The policy is the kernel's: one set with sched_setscheduler after
+// pthread_setschedparam, which leaves glibc's cached copy stale, is read as
+// it is. With the flag, the record names it.
+TEST(KeptSchedulerPolicy, ThePolicyIsTheKernelsAndTheRecordNamesTheFlag) {
+    scada::log_test::Capture capture;
+    scada::Result<scada::Logger> logger = scada::log_test::make_logger(capture);
+    ASSERT_TRUE(logger.ok());
+    int set = -1;
+    std::optional<int> kept;
+    std::thread batch([&] {
+        const sched_param none{};
+        // glibc's copy: SCHED_OTHER.
+        (void)::pthread_setschedparam(::pthread_self(), SCHED_OTHER, &none);
+        set = ::sched_setscheduler(0, SCHED_BATCH | SCHED_RESET_ON_FORK, &none);
+        kept = scada::kept_scheduler_policy();
+        scada::record_kept_scheduler_policy(logger.value(), "test-kept");
+    });
+    batch.join();
+    ASSERT_EQ(set, 0);
+    EXPECT_EQ(kept, std::optional<int>{SCHED_BATCH});
+    ASSERT_TRUE(logger.value().flush(std::chrono::seconds(5)).ok());
+    EXPECT_TRUE(one_record_naming_the_flag(capture.snapshot()));
+}
+
+TEST(KeptSchedulerPolicy, EachPolicyHasItsName) {
+    EXPECT_EQ(scada::scheduler_name(SCHED_OTHER), "SCHED_OTHER");
+    EXPECT_EQ(scada::scheduler_name(SCHED_FIFO), "SCHED_FIFO");
+    EXPECT_EQ(scada::scheduler_name(SCHED_RR), "SCHED_RR");
+    EXPECT_EQ(scada::scheduler_name(-1), "unknown");
 }
 
 // Its own suite and program: skipped (77) where neither CAP_SYS_NICE nor

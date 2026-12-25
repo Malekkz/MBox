@@ -24,6 +24,7 @@
 #include "fail_safe.h"
 #include "fail_safe_log.h"
 #include "fd_io.h"
+#include "helper_thread.h"
 #include "log_limit.h"
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
@@ -41,6 +42,7 @@
 #include <pthread.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -134,6 +136,14 @@ public:
     // asked for at any moment, the worker's build included, is the one
     // taken. False, and nothing changes, for a period of 0 or less.
     bool set_period(std::int64_t period_ns) noexcept;
+    // The scan period's one source, which a helper reads (D-359), and the
+    // SCHED_FIFO priority asked for.
+    [[nodiscard]] const ScanPeriod& period() const noexcept { return period_; }
+    [[nodiscard]] int priority() const noexcept { return priority_; }
+    // Any thread: true once the scan's SCHED_FIFO request is decided (its
+    // worker runs), with `applied` set. `self` is a ScanThread; the shape is
+    // a helper's (HelperThread::Setup::scan_decided).
+    static bool realtime_decided(const void* self, bool& applied) noexcept;
     // For tests only: called on the scan thread once its worker is built,
     // before the worker is published and runs; none by default. Main
     // thread, before `begin`.
@@ -285,7 +295,11 @@ private:
 // The runner of local I/O. Held by its `Driver::Impl`, declared before the
 // threads it makes so that it outlives every one of them; the opener it
 // holds is the main thread's.
-class ScanRunner final : public ChannelRunner {
+// It is the opener's helper host too (D-359): it owns the helper threads,
+// one per channel placed on a helper, started at that channel's first open
+// on the main thread, and stopped and joined after the scan thread (D-305
+// step 4), before any channel is closed.
+class ScanRunner final : public ChannelRunner, private HelperHost {
 public:
     // `hal` is borrowed and outlives the runner. `period_ns` above 0.
     // `wake`: the scan threads' wake after each cycle (D-331).
@@ -316,8 +330,9 @@ public:
     // Main thread, outside the cycle: the opener's opens and retries
     // (13.5), then the devices' demotions logged (D-344), then the
     // fail-safe journal (8.13.5, D-274). Returns the earliest retry still to
-    // come, NEVER_NS without an opener.
-    std::int64_t poll(std::int64_t now) noexcept;
+    // come, NEVER_NS without an opener. With `open` false no channel is
+    // opened, the rest is done, and NEVER_NS is returned (D-354).
+    std::int64_t poll(std::int64_t now, bool open = true) noexcept;
     // Main thread: what scada_tag_map_status returned at `now`, for rule 2
     // of control lost (#308; D-272). Nothing without a scan thread.
     void feed_refusal(int code, const scada_map_status& status,
@@ -345,6 +360,14 @@ private:
     void log_demotions(std::int64_t now) noexcept;
     // The journal's records, if any output has a fail-safe action.
     void drain_journal() noexcept;
+    // HelperHost: channel `index` runs on its helper with `state` (D-359),
+    // the helper started at its first use.
+    [[nodiscard]] bool give_to_helper(std::size_t index,
+                                      HalChannelState& state) noexcept override;
+    // Stops and joins every helper (D-305 step 4); each returns at its next
+    // cycle boundary, after the call it is in.
+    void join_helpers() noexcept;
+    void log_helper_started(std::size_t index) noexcept;
     // One record of `record`; false if it could not be made or queued.
     bool log_record(const DemotionLog::Record& record) noexcept;
 
@@ -361,6 +384,9 @@ private:
     // Each device's key in `demotions_`: channel, then device.
     std::vector<std::pair<std::size_t, std::size_t>> keys_;
     std::vector<DemotionLog::Record> records_;  // one look's, reused
+    // The channels of the assign, and their helpers by index (null: none).
+    std::span<const CompiledChannel> channels_;
+    std::vector<std::unique_ptr<HelperThread>> helpers_;
 };
 
 }  // namespace scada::driver::detail

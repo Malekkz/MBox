@@ -138,6 +138,13 @@ private:
     mutable std::int64_t now_ns_ = 1'000'000'000;
 };
 
+// The step's exit status fails after a configuration was loaded.
+bool fails(const StopStepReport& report) {
+    detail::StepLoad loaded;
+    loaded.source = detail::StepLoad::Source::RUNNING;
+    return detail::step_failed(loaded, report);
+}
+
 class StopStepTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -163,13 +170,19 @@ protected:
         lines_hal_.lines[HORN_LINE].level = true;
     }
 
-    // The step's pauses move the test's clock, so that no test sleeps.
     StopStepReport run(const Clock& clock) {
         return run_stop_step(hal_, config_, clock, queue_.get(),
-                             [this](std::int64_t pause_ns) {
-                                 clock_.advance(pause_ns);
-                                 ++pauses_;
-                             });
+                             [this](std::int64_t wait_ns) { waits(wait_ns); });
+    }
+
+    // The step's wait between two tries: the clock moves by it, and at the
+    // wait `clears_at_` whatever made the tries fail is over.
+    void waits(std::int64_t wait_ns) {
+        clock_.advance(wait_ns);
+        if (++waits_ == clears_at_) {
+            lines_hal_.failing_open = false;
+            lines_hal_.unusable = false;
+        }
     }
 
     std::vector<std::string> logged() {
@@ -186,10 +199,11 @@ protected:
     TestHal hal_{lines_hal_};
     CompiledConfig config_;
     StepClock clock_;
+    int waits_ = 0;
+    int clears_at_ = 0;  // 0: never
     Lines lines_;
     std::unique_ptr<Logger> logger_;
     std::shared_ptr<LogQueue> queue_;
-    std::uint32_t pauses_ = 0;
     // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
 };
 
@@ -261,6 +275,7 @@ TEST_F(StopStepTest, AHeldOutputIsNotWrittenAndIsLogged) {
     const StopStepReport report = run(clock_);
     EXPECT_EQ(report.held, 1U);
     EXPECT_EQ(report.written, 0U);
+    EXPECT_FALSE(fails(report));  // by design, so not a failed step
     EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
     const std::vector<std::string> lines = logged();
@@ -275,6 +290,7 @@ TEST_F(StopStepTest, ALimitedOutputIsNotWrittenAndIsLogged) {
     const StopStepReport report = run(clock_);
     EXPECT_EQ(report.limited, 1U);
     EXPECT_EQ(report.written, 0U);
+    EXPECT_FALSE(fails(report));
     EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
     const std::vector<std::string> lines = logged();
     EXPECT_EQ(count_with(lines,
@@ -298,76 +314,41 @@ TEST_F(StopStepTest, ARefusedWriteIsCountedAndLogged) {
 }
 
 // A channel that does not open is logged with its state and never closed
-// (13.5's strong guarantee); nothing is written. A FAILED open is tried
-// again every 100 ms while the bound allows: 49 more times in 5 s, the
-// clock never past the bound (the committee on #525; D-351).
-TEST_F(StopStepTest, AChannelThatDoesNotOpenIsTriedAgainUntilTheBound) {
+// (13.5's strong guarantee); nothing is written.
+TEST_F(StopStepTest, AChannelThatDoesNotOpenIsLoggedAndNotClosed) {
     lines_hal_.failing_open = true;
-    const std::int64_t start = clock_.monotonic_ns();
     const StopStepReport report = run(clock_);
     EXPECT_EQ(report.not_opened, 1U);
-    EXPECT_EQ(report.absent, 0U);
     EXPECT_EQ(report.written, 0U);
-    EXPECT_EQ(report.open_retries, 49U);
-    EXPECT_EQ(lines_hal_.opens, 50U);
-    EXPECT_EQ(pauses_, 49U);
-    EXPECT_LE(clock_.monotonic_ns() - start, STOP_STEP_BOUND_NS);
+    EXPECT_EQ(report.not_written, 1U);  // the lamp's; the horn's is hold
+    EXPECT_TRUE(fails(report));
+    EXPECT_EQ(count_with(logged(), "io-safe-write-failed|OUTPUT=lamp_cmd"), 1U);
     EXPECT_EQ(lines_hal_.closes, 0U);
-    const std::vector<std::string> lines = logged();
-    EXPECT_EQ(count_with(lines,
-                         "L3|channel not served by the stop step|MESSAGE_ID="
-                         "io-safe-channel|CHANNEL=c1|STATE=failed"),
+    EXPECT_EQ(count_with(logged(), "io-safe-channel|CHANNEL=c1|STATE=failed"),
               1U);
-    EXPECT_EQ(count_with(lines, "CHANNELS_NOT_SERVED=1|CHANNELS_ABSENT=0"), 1U);
 }
 
-// A FAILED open that opens at a later try is served as at the first: its
-// on_shutdown is written, and no failure is logged.
-TEST_F(StopStepTest, AnOpenThatFailsTwiceIsServedAtTheThirdTry) {
-    lines_high();
-    lines_hal_.failing_opens = 2;
-    const StopStepReport report = run(clock_);
-    EXPECT_EQ(report.opened, 1U);
-    EXPECT_EQ(report.not_opened, 0U);
-    EXPECT_EQ(report.open_retries, 2U);
-    EXPECT_EQ(lines_hal_.opens, 3U);
-    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
-    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
-    EXPECT_EQ(count_with(logged(), "STATE=failed"), 0U);
-}
-
-// An absent chip is final (the committee on #525; D-351): no line of it
-// is on the unit, so it is not tried again and is no failure. One
-// WARNING, and the end's record counts it apart from the channels not
-// served.
+// An absent chip is final (the committee on #525; D-351): it is not tried
+// again, and it is no failure: no line of it is on the unit, so its outputs
+// are not logged as writes that failed. One WARNING for the channel, and
+// the end's record counts it apart from the channels not served.
 TEST_F(StopStepTest, AnAbsentChannelIsFinalAndNoFailure) {
     lines_hal_.absent = true;
     const StopStepReport report = run(clock_);
+    EXPECT_EQ(waits_, 0);  // final: a missing chip does not come back
+    EXPECT_EQ(lines_hal_.opens, 1U);
     EXPECT_EQ(report.absent, 1U);
     EXPECT_EQ(report.not_opened, 0U);
-    EXPECT_EQ(report.open_retries, 0U);
-    EXPECT_EQ(lines_hal_.opens, 1U);
-    EXPECT_EQ(pauses_, 0U);
+    EXPECT_EQ(report.not_written, 0U);
+    EXPECT_FALSE(fails(report));
     const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, "io-safe-write-failed"), 0U);
     EXPECT_EQ(count_with(lines,
-                         "L4|channel not served by the stop step|MESSAGE_ID="
-                         "io-safe-channel|CHANNEL=c1|STATE=absent"),
+                         "L4|channel not served by the stop step|"
+                         "MESSAGE_ID=io-safe-channel|CHANNEL=c1|"
+                         "STATE=absent"),
               1U);
     EXPECT_EQ(count_with(lines, "CHANNELS_NOT_SERVED=0|CHANNELS_ABSENT=1"), 1U);
-}
-
-// A FAILED open whose chip is then found gone is ABSENT at the retry, and
-// final from there.
-TEST_F(StopStepTest, AFailedOpenThatTurnsAbsentIsFinal) {
-    lines_hal_.failing_opens = 1;
-    lines_hal_.before_open = [this] {
-        lines_hal_.absent = lines_hal_.opens > 1;  // gone at the second
-    };
-    const StopStepReport report = run(clock_);
-    EXPECT_EQ(report.absent, 1U);
-    EXPECT_EQ(report.not_opened, 0U);
-    EXPECT_EQ(report.open_retries, 1U);
-    EXPECT_EQ(lines_hal_.opens, 2U);
 }
 
 // A state set with a FAILED open is closed all the same, and nothing is
@@ -378,11 +359,85 @@ TEST_F(StopStepTest, AStateSetWithAFailedOpenIsClosedAndNotWritten) {
     const StopStepReport report = run(clock_);
     EXPECT_EQ(report.not_opened, 1U);
     EXPECT_EQ(report.written, 0U);
-    // Each try's state is closed, the retries' included (D-351).
-    EXPECT_EQ(lines_hal_.opens, 50U);
-    EXPECT_EQ(lines_hal_.closes, lines_hal_.opens);
+    EXPECT_GT(lines_hal_.closes, 0U);
+    EXPECT_EQ(lines_hal_.closes, lines_hal_.opens);  // each try's
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
     EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].requested);
+}
+
+// A line another process still holds (a FAILED open): tried again, and
+// written once it is free; no record but the last (D-354).
+TEST_F(StopStepTest, ALineHeldAtFirstIsWrittenOnceItIsFree) {
+    lines_high();
+    lines_hal_.failing_open = true;
+    clears_at_ = 3;
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(waits_, 3);
+    EXPECT_EQ(report.written, 1U);
+    EXPECT_EQ(report.not_written + report.not_opened, 0U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_EQ(count_with(logged(), "io-safe-channel"), 0U);
+}
+
+// A blocked bus (NOT_WRITTEN): the write is tried again on the lines still
+// held, which are released once, after it.
+TEST_F(StopStepTest, ABlockedWriteIsTriedAgainOnTheOpenChannel) {
+    lines_high();
+    lines_hal_.unusable = true;
+    clears_at_ = 2;
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(waits_, 2);
+    EXPECT_EQ(report.written, 1U);
+    EXPECT_EQ(report.not_written, 0U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.opens, 1U);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_LT(lines_hal_.last_safe_call, lines_hal_.last_close_call);
+    EXPECT_EQ(count_with(logged(), "io-safe-write-failed"), 0U);
+}
+
+// The tries end at the 5 s bound: one record per output, and the lines are
+// released.
+TEST_F(StopStepTest, TheTriesEndAtTheBound) {
+    lines_high();
+    lines_hal_.unusable = true;
+    const std::int64_t begun = clock_.monotonic_ns();
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(clock_.monotonic_ns() - begun, STOP_STEP_BOUND_NS);
+    EXPECT_EQ(report.written, 0U);
+    EXPECT_EQ(report.not_written, 1U);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_EQ(count_with(logged(),
+                         "io-safe-write-failed|OUTPUT=lamp_cmd|"
+                         "RESULT=not_written"),
+              1U);
+}
+
+// A refusal is final.
+TEST_F(StopStepTest, ARefusedWriteIsNotTriedAgain) {
+    lines_hal_.refusing_writes = 2;
+    (void)run(clock_);
+    EXPECT_EQ(waits_, 0);
+    EXPECT_EQ(lines_hal_.refusing_writes, 1U);
+}
+
+// 13.4: the exit status fails when nothing was loaded or an output was not
+// written, and not for an output that cannot be carried out at all.
+TEST(StopStepStatus, FailsForNothingLoadedOrAnOutputNotWritten) {
+    using detail::step_failed;
+    using detail::StepLoad;
+    StepLoad loaded;
+    EXPECT_TRUE(step_failed(loaded, {}));  // NOTHING
+    for (const StepLoad::Source source :
+         {StepLoad::Source::RUNNING, StepLoad::Source::GENERATION,
+          StepLoad::Source::ACTIVE, StepLoad::Source::NO_FILE}) {
+        loaded.source = source;
+        EXPECT_FALSE(step_failed(loaded, {}));
+    }
+    EXPECT_FALSE(step_failed(loaded, {.written = 3, .held = 1, .limited = 1}));
+    EXPECT_TRUE(step_failed(loaded, {.written = 3, .not_written = 1}));
+    EXPECT_TRUE(step_failed(loaded, {.out_of_memory = true}));
 }
 
 // No channel: nothing is opened and nothing written (13.4 "exits 0 when
@@ -412,6 +467,7 @@ TEST_F(StopStepTest, NoChannelIsBegunAfterTheBound) {
     EXPECT_EQ(report.channels, 2U);
     EXPECT_EQ(report.opened, 1U);
     EXPECT_EQ(report.not_begun, 1U);
+    EXPECT_EQ(report.not_written, 1U);
     EXPECT_EQ(lines_hal_.opens, 1U);
     EXPECT_EQ(count_with(logged(),
                          "io-safe-channel|CHANNEL=c2|"
@@ -428,6 +484,7 @@ TEST_F(StopStepTest, TheLoadIsLoggedWithItsCase) {
     detail::log_step_load(nothing, queue_.get(), clock_);
     detail::StepLoad active;
     active.source = detail::StepLoad::Source::ACTIVE;
+    active.running_unusable = "version";
     detail::log_step_load(active, queue_.get(), clock_);
     const std::vector<std::string> lines = logged();
     EXPECT_EQ(count_with(lines,
@@ -441,6 +498,8 @@ TEST_F(StopStepTest, TheLoadIsLoggedWithItsCase) {
                          "L5|stop step: configuration chosen|"
                          "MESSAGE_ID=io-safe-loaded|SOURCE=active"),
               1U);
+    EXPECT_EQ(count_with(lines, "io-safe-running-unusable"), 1U);
+    EXPECT_EQ(count_with(lines, "REASON=version"), 1U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

@@ -340,9 +340,18 @@ void TestHal::close_channel(const CompiledChannel& channel,
     }
 }
 
+HalPlacement TestHal::placement(
+    const CompiledChannel& /*channel*/,
+    const HalChannelState& /*state*/) const noexcept {
+    return lines_->placement;
+}
+
 SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
                                         HalChannelState& state,
                                         SampleSink& out) const noexcept {
+    if (lines_->forbid_calls) {
+        ++lines_->forbidden_calls;
+    }
     if (lines_->before_read) {
         lines_->before_read();
     }
@@ -429,6 +438,9 @@ SCADA_RT HalStatus TestHal::write(const CompiledChannel& channel,
                                   std::span<const HalWrite> writes,
                                   std::span<HalWriteResult> results,
                                   bool safe) const noexcept {
+    if (lines_->forbid_calls) {
+        ++lines_->forbidden_calls;
+    }
     const std::optional<std::uint32_t> gone_at =
         std::exchange(lines_->gone_at_write, std::nullopt);
     for (std::size_t index = 0; index < writes.size() && index < results.size();
