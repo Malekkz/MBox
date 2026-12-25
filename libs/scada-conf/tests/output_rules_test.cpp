@@ -257,6 +257,8 @@ TEST(OutputRules, TargetsAreWritablePoints) {
 
 // --- CF-709, CF-710, CF-711: keys an output needs ---------------------
 
+// ps1.c has no `interlocks` key (CF-711); ps1.d's `[]` and ps1.e's map with
+// one empty list are accepted (D-365).
 TEST(OutputRules, FeedbackSafeStateAndInterlocks) {
     EXPECT_EQ(
         errors_with_interlock(
@@ -371,13 +373,27 @@ TEST(OutputRules, APulseTimedByTheUnit) {
               "device must time the pulse"});
 }
 
-// --- CW-712 and CW-721: warnings ---------------------------------------
+// --- Empty interlock lists: no diagnostic (D-365) ----------------------
 
-TEST(OutputRules, EmptyInterlocksAndHoldingOnControlLoss) {
+// CW-712 is retired: an empty list, or a map with both lists empty, is the
+// decision O-21 asks for, and only the key's absence is refused (CF-711,
+// `FeedbackSafeStateAndInterlocks`).
+TEST(OutputRules, EmptyInterlocksGetNoDiagnostic) {
     EXPECT_EQ(
         warnings_of(
             "  - { name: ps1.a, area: ps1, kind: single, target: ps1.m1.c1, "
             "no_feedback: true, interlocks: [], safe_state: off }\n"
+            "  - { name: ps1.b, area: ps1, kind: double, target: ps1.m1.brk, "
+            "no_feedback: true, interlocks: { on: [], off: [] }, safe_state: "
+            "off }\n"),
+        Lines{});
+}
+
+// --- CW-721: holding on control loss -----------------------------------
+
+TEST(OutputRules, HoldingOnControlLoss) {
+    EXPECT_EQ(
+        warnings_of(
             "  - { name: ps1.b, area: ps1, kind: double, target: ps1.m1.brk, "
             "no_feedback: true, interlocks: { on: [], off: [] }, safe_state: "
             "on, on_control_loss: { action: hold } }\n"
@@ -389,17 +405,11 @@ TEST(OutputRules, EmptyInterlocksAndHoldingOnControlLoss) {
             "  - { name: ps1.d, area: ps1, kind: setpoint, target: ps1.m1.sp, "
             "no_feedback: true, safe_state: { value: 0 }, on_control_loss: { "
             "action: hold } }\n"),
-        (Lines{"outputs/ps1.yaml:2:95: warning CW-712: output \"ps1.a\" has no "
-               "interlock",
-               "outputs/ps1.yaml:3:96: warning CW-712: output \"ps1.b\" has no "
-               "interlock",
-               "outputs/ps1.yaml:3:150: warning CW-721: output \"ps1.b\" holds "
+        (Lines{"outputs/ps1.yaml:2:150: warning CW-721: output \"ps1.b\" holds "
                "on control loss although its safe_state is on",
-               "outputs/ps1.yaml:4:97: warning CW-712: output \"ps1.c\" has no "
-               "interlock",
-               "outputs/ps1.yaml:4:135: warning CW-721: output \"ps1.c\" holds "
+               "outputs/ps1.yaml:3:135: warning CW-721: output \"ps1.c\" holds "
                "on control loss although its safe_state is off",
-               "outputs/ps1.yaml:4:166: warning CW-721: output \"ps1.c\" holds "
+               "outputs/ps1.yaml:3:166: warning CW-721: output \"ps1.c\" holds "
                "on shutdown although its safe_state is off"}));
 }
 
