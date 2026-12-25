@@ -51,6 +51,9 @@ struct ScanTestOptions {
     // bound is the test HAL's (10 ms), past the stall bound of 1.01 s, so
     // the scan applies a stall and then takes the late result (D-359).
     std::uint32_t slow_read_after = 0;
+    // `--slow-read-ms N`: how long that read is held (default 1500 ms), so
+    // that a stop or a reload can find its helper still in it (D-359).
+    std::uint32_t slow_read_ms = 1500;
     // `--destroy-unjoined`: a run whose threads are not joined destroys the
     // Driver anyway, then prints the HAL's counts without destroying the
     // HAL (a thread may still call it) and ends the process at once. The
@@ -143,6 +146,7 @@ private:
     std::uint32_t hold_reads_after_;
     mutable std::atomic<std::uint64_t> held_reads_{0};
     std::uint32_t slow_read_after_;
+    std::int64_t slow_read_ns_;
     mutable std::atomic<std::uint64_t> slow_reads_{0};
     // Main thread only, but read by the destructor: atomics keep that
     // obviously safe whatever thread destroys the HAL.

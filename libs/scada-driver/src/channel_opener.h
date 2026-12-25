@@ -111,6 +111,15 @@ public:
         state_.store(nullptr, std::memory_order_release);
         status_.store(OpenStatus::GONE, std::memory_order_release);
     }
+    // Main thread: the helper holding the state was given up on at a stop or
+    // a channel end (D-359): the state is never closed or freed, since that
+    // thread may still be in a call with it.
+    void abandon() noexcept {
+        abandoned_.store(true, std::memory_order_release);
+    }
+    [[nodiscard]] bool abandoned() const noexcept {
+        return abandoned_.load(std::memory_order_acquire);
+    }
     // Main thread, after it closed the state given back: the slot is ready
     // for the next hand_over. The scan thread touches no word of the slot
     // meanwhile: it holds no state, and only reads the status.
@@ -123,6 +132,7 @@ private:
     std::atomic<OpenStatus> status_{OpenStatus::NOT_TRIED};
     std::atomic<bool> adopted_{false};
     std::atomic<bool> helper_{false};
+    std::atomic<bool> abandoned_{false};
     std::atomic<std::int64_t> call_bound_ns_{MAX_CALL_BOUND_NS};
 };
 

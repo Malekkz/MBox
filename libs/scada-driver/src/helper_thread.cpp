@@ -6,9 +6,12 @@
 #include <atomic>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <mutex>
 #include <string_view>
 #include "helper_mailbox.h"
 #include "scada/common/log.h"
@@ -165,6 +168,22 @@ void HelperThread::run() noexcept {
     name_error_.store(named, std::memory_order_relaxed);
     running_.store(true, std::memory_order_release);
     cycle_loop();
+    // Outside the cycle: the main thread's bounded wait is told (D-359).
+    {
+        const std::lock_guard<std::mutex> held(ended_mutex_);
+        ended_ = true;
+    }
+    ended_cv_.notify_all();
+}
+
+bool HelperThread::wait_ended(std::int64_t until_ns) noexcept {
+    if (!started_) {
+        return true;
+    }
+    const std::chrono::steady_clock::time_point until{
+        std::chrono::nanoseconds(until_ns)};
+    std::unique_lock<std::mutex> held(ended_mutex_);
+    return ended_cv_.wait_until(held, until, [this] { return ended_; });
 }
 
 SCADA_RT void HelperThread::cycle_loop() noexcept {
@@ -173,7 +192,10 @@ SCADA_RT void HelperThread::cycle_loop() noexcept {
         HalChannelState* const state = state_.load(std::memory_order_acquire);
         if (state != nullptr &&
             serve_request(*setup_.hal, *setup_.channel, *state, *setup_.mailbox,
-                          *setup_.clock)) {
+                          *setup_.clock, &stop_, &abandoned_)) {
+            if (abandoned_.load(std::memory_order_acquire)) {
+                return;  // given up on: nothing more (D-359)
+            }
             served_.fetch_add(1, std::memory_order_relaxed);
         }
         progress_.fetch_add(1, std::memory_order_relaxed);
