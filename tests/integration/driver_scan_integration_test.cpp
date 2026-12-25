@@ -694,6 +694,65 @@ TEST_F(ScanProcess, AChannelIsClosedOnlyAfterTheScanThreadIsJoined) {
     EXPECT_EQ(counts.calls_after_close, 0U);
 }
 
+// h. A channel placed on a helper (13.1, 13.5 `placement`; D-359): its
+// placement and its helper's start are logged, and its inputs reach their
+// tags through the helper, one exchange later.
+TEST_F(ScanProcess, EachInputLineReachesItsTagThroughAHelper) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--helper"}));
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("d1.other", 0));
+    EXPECT_TRUE(
+        has_record(driver().err(),
+                   {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
+                    R"(PLACEMENT="helper")", R"(WHY="helper_explicit")"}))
+        << driver().err();
+    EXPECT_TRUE(
+        has_record(driver().err(), {R"(MESSAGE_ID="io-helper-started")",
+                                    R"(CHANNEL="c1")", R"(THREAD="io.h0")"}))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// h2. The stop while the helper is inside a read: each read after the
+// first five is held for up to 300 ms, or until a channel is closed. The
+// helpers are joined after the scan and before any channel is closed
+// (D-305 step 4 before step 5), so no held read ever sees its channel
+// closed.
+TEST_F(ScanProcess, AHelperChannelIsClosedOnlyAfterItsHelperIsJoined) {
+    ASSERT_TRUE(start_inputs(
+        {"--input-high", "3", "--hold-reads-after", "5", "--helper"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// h3. A generation change with a helper channel: the helper of the first
+// generation is joined before its channel closes, the next generation's
+// opens again on a helper, and every open is closed with no call after.
+TEST_F(ScanProcess, AGenerationChangeWithAHelperRunsTheNextGeneration) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--helper"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    prepare_tag_set({inputs_tags({"d1.extra"})});
+    add_active(2, ID_B, INPUTS);
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.io.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
 // g. A start that fails after the opener exists (a point's tag missing,
 // found when the scan thread's handles are resolved) ends the run, exit
 // 1, without hanging, with every opened channel closed.

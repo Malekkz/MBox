@@ -29,8 +29,9 @@ namespace scada::io::sim {
 
 // The longest name of a channel or a line key, in bytes (D-307).
 inline constexpr std::size_t MAX_NAME_BYTES = 31;
-// The longest delay a call can be given.
-inline constexpr std::uint32_t MAX_DELAY_MS = 60'000;
+// The longest delay a call can be given: 4 s, so that a simulator call's
+// bound stays under the cap of driver interface 13.5 (D-359).
+inline constexpr std::uint32_t MAX_DELAY_MS = 4'000;
 
 // How a channel's opens answer (`open`).
 enum class OpenFault : std::uint8_t { NONE = 0, FAILED, ABSENT };
