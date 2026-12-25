@@ -839,7 +839,8 @@ void refuse_gpio_outputs([[maybe_unused]] CompiledChannel& channel) {
 // The size of a file with an output (B.5; D-355). At a generation change the
 // new version's file must be read within a bound; when it is not, every
 // output takes its `on_shutdown`, although nothing is wrong with it.
-void check_size(Describer& describer, NodeId root, const CompiledConfig& out) {
+void check_size(Describer& describer, NodeId root,
+                const driver::CompiledConfig& out) {
     std::size_t points = 0;
     bool outputs = false;
     for (const CompiledChannel& channel : out.channels) {
