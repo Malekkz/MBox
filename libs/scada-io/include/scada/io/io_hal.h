@@ -7,12 +7,12 @@
 //
 // `describe_channels` compiles the `io` keys of every backend
 // (configuration schemas contract annex B, 0.26.1) and gives the codes of
-// B.5: CW-660, CF-662, CF-663, CW-664, CF-665, CF-666, and the framework's
-// CF-641 and CF-642 for a key's value and a missing key (DI 17.1). The calls of
-// the cycle serve `backend: simulator` channels: from the shared state that
-// `SCADA_IO_SIM_STATE` names (DI 14, D-307; `scada/io/sim_state.h`), or,
-// without the variable, from the lines' private memory. A
-// `gpio` or `iio` channel is compiled and checked, and marked as not run
+// B.5: CW-660, CF-662, CF-663, CW-664, CF-665, CF-666, CF-667, CW-668, and the
+// framework's CF-641 and CF-642 for a key's value and a missing key (DI 17.1).
+// The calls of the cycle serve `backend: simulator` channels: from the shared
+// state that `SCADA_IO_SIM_STATE` names (DI 14, D-307; `scada/io/sim_state.h`),
+// or, without the variable, from the lines' private memory. A `gpio` or `iio`
+// channel is compiled and checked, and marked as not run
 // (`CompiledChannel::not_run`, DI 11.3) until its backend is built (107-g,
 // 107-h).
 
@@ -52,6 +52,15 @@ inline constexpr std::uint16_t CF_UNTARGETED_OUTPUT = 663;
 inline constexpr std::uint16_t CW_SIMULATED = 664;
 inline constexpr std::uint16_t CF_PROFILE = 665;
 inline constexpr std::uint16_t CF_CHIP_NUMBER = 666;
+inline constexpr std::uint16_t CF_NOT_READ_IN_TIME = 667;
+inline constexpr std::uint16_t CW_MAY_NOT_BE_READ_IN_TIME = 668;
+
+// The points of an `io` file with an output from which a generation change
+// may not, and above which it surely does not, read the file within its
+// 500 ms (driver interface contract 13.5; B.5, D-355): where the measured
+// p99 of the read is a fifth of the bound, and the bound.
+inline constexpr std::size_t POINTS_WARNED = 3'500;
+inline constexpr std::size_t MAX_POINTS_WITH_OUTPUTS = 18'000;
 
 class IoHal final : public driver::Hal {
 public:

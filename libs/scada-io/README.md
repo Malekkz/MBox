@@ -17,6 +17,8 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   - CF-662: two points of one channel, chip or IIO device on one line;
   - CF-663: an output line that no output targets;
   - CW-664: every simulator channel;
+  - CF-667 and CW-668: more points than a coordinated restart can read in
+    time, or may not, in a file with an output (D-355);
   - CF-665: a profile against B.3's rules;
   - CF-666: a `gpio` chip named by number (`gpiochipN`) or by a `/dev/`
     path, not by its label (0.26.1).

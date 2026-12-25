@@ -836,6 +836,36 @@ void refuse_gpio_outputs([[maybe_unused]] CompiledChannel& channel) {
 #endif
 }
 
+// The size of a file with an output (B.5; D-355). At a generation change the
+// new version's file must be read within a bound; when it is not, every
+// output takes its `on_shutdown`, although nothing is wrong with it.
+void check_size(Describer& describer, NodeId root, const CompiledConfig& out) {
+    std::size_t points = 0;
+    bool outputs = false;
+    for (const CompiledChannel& channel : out.channels) {
+        for (const CompiledDevice& device : channel.devices) {
+            points += device.points.size();
+            outputs = outputs || !device.outputs.empty();
+        }
+    }
+    if (!outputs) {
+        return;
+    }
+    if (points > MAX_POINTS_WITH_OUTPUTS) {
+        describer.refuse(CF_NOT_READ_IN_TIME, root,
+                         std::to_string(points) +
+                             " points in a configuration with outputs, the "
+                             "limit is " +
+                             std::to_string(MAX_POINTS_WITH_OUTPUTS));
+    } else if (points >= POINTS_WARNED) {
+        describer.warn(CW_MAY_NOT_BE_READ_IN_TIME, root,
+                       std::to_string(points) +
+                           " points: on a loaded unit a coordinated restart "
+                           "may not read them in time, and every output then "
+                           "takes its on_shutdown");
+    }
+}
+
 }  // namespace
 
 Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
@@ -876,6 +906,7 @@ Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
         refuse_gpio_outputs(channel);
         ++channel_index;
     }
+    check_size(describer, config.root, out);
     if (!describer.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "an io key is refused"};
     }
