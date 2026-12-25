@@ -680,7 +680,8 @@ void StallLog::look(std::size_t channel, std::uint64_t stalls,
     }
     LogSummary summary{};
     while (limit_.next_due(now_ns, summary)) {
-        out.push_back(Record{.channel = summary.key, .episodes = summary.count});
+        out.push_back(
+            Record{.channel = summary.key, .episodes = summary.count});
     }
 }
 

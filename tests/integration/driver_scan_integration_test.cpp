@@ -749,10 +749,9 @@ TEST_F(ScanProcess, AHelperStuckInACallIsAFailedCallAndTheProcessRunsOn) {
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-helper-stalled")"));
-    EXPECT_TRUE(has_record(driver().err(),
-                           {R"(MESSAGE_ID="io-helper-stalled")",
-                            R"(CHANNEL="c1")", R"(CALL_BOUND_NS="10000000")",
-                            R"(EPISODES="1")"}))
+    EXPECT_TRUE(has_record(
+        driver().err(), {R"(MESSAGE_ID="io-helper-stalled")", R"(CHANNEL="c1")",
+                         R"(CALL_BOUND_NS="10000000")", R"(EPISODES="1")"}))
         << driver().err();
     // The return has no record of its own (the SCADA ruling on Q1).
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-device-recovered")"));

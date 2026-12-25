@@ -142,8 +142,9 @@ private:
 // The helper's work on one channel in one of its cycles (13.5's order):
 // if a request is posted, set_safe_state with its fail-safe writes,
 // write_outputs with its orders' writes, read_inputs if asked, each timed
-// on `clock` and its start published (call_starts), then the answer. False when no request was posted. Allocates
-// nothing; the only system calls are the HAL's and the clock's.
+// on `clock` and its start published (call_starts), then the answer. False when
+// no request was posted. Allocates nothing; the only system calls are the HAL's
+// and the clock's.
 SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
                             HalChannelState& state, HelperMailbox& mailbox,
                             const Clock& clock) noexcept;

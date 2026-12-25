@@ -242,8 +242,8 @@ SCADA_RT bool ScanEngine::sweep_pending(Channel& channel,
             refused = judge_step(0, 1, StepEnd::EXPIRED, DecodeResult{}).answer;
         } else {
             const LocalDevice& device = channel.local.devices[order.device];
-            refused = refuse_at_execution(device.state,
-                                          order.epoch != device.epoch);
+            refused =
+                refuse_at_execution(device.state, order.epoch != device.epoch);
         }
         if (!refused) {
             ++index;

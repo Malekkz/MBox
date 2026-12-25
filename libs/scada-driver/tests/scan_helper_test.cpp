@@ -52,7 +52,8 @@ constexpr std::uint32_t BUTTON = 0;
 constexpr std::uint32_t LAMP = 1;
 constexpr std::uint32_t HORN = 2;
 // How long an exchange may be out before it is a stall (D-359).
-constexpr std::int64_t STALL_NS = TEST_CALL_BOUND_NS + detail::HELPER_STALL_MARGIN_NS;
+constexpr std::int64_t STALL_NS =
+    TEST_CALL_BOUND_NS + detail::HELPER_STALL_MARGIN_NS;
 
 std::string tree() {
     return one_device(
@@ -630,7 +631,6 @@ TEST_F(ScanHelperTest, AnOrderAfterTheReturnIsWritten) {
     EXPECT_EQ(answered[0].status, SCADA_RESULT_OK);
     EXPECT_TRUE(lines().lines[5].level);
 }
-
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
