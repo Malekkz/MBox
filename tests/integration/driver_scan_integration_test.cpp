@@ -775,8 +775,9 @@ TEST_F(ScanProcess, AHelperStuckAtTheStopEndsTheProcessAsAStall) {
     const auto asked = std::chrono::steady_clock::now();
     const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
     ASSERT_TRUE(ending.has_value()) << driver().err();
-    EXPECT_FALSE(ending->by_signal) << driver().err();
-    EXPECT_EQ(ending->number, EXIT_STALL) << driver().err();
+    const ChildEnding ended = ending.value_or(ChildEnding{});
+    EXPECT_FALSE(ended.by_signal) << driver().err();
+    EXPECT_EQ(ended.number, EXIT_STALL) << driver().err();
     // Within the 11 s cap and long before the 8 s read ends.
     EXPECT_LT(std::chrono::steady_clock::now() - asked,
               std::chrono::seconds(5));
@@ -801,7 +802,8 @@ TEST_F(ScanProcess, TheUnjoinedPathLeavesAStuckHelpersChannelOpen) {
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-helper-stalled")"));
     const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
     ASSERT_TRUE(ending.has_value()) << driver().err();
-    EXPECT_EQ(ending->number, EXIT_STALL) << driver().err();
+    EXPECT_EQ(ending.value_or(ChildEnding{}).number, EXIT_STALL)
+        << driver().err();
     const HalCounts printed = counts();
     EXPECT_EQ(printed.opens, 1U);
     EXPECT_EQ(printed.closes, 0U);

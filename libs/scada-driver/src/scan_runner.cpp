@@ -6,6 +6,7 @@
 #include "channel_thread.h"
 #include "fail_safe.h"
 #include "fail_safe_log.h"
+#include "helper_mailbox.h"
 #include "helper_thread.h"
 #include "log_limit.h"
 #include "pending_texts.h"

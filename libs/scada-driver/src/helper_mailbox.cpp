@@ -68,8 +68,7 @@ SCADA_RT bool given_up(const std::atomic<bool>* flag) noexcept {
 
 template <typename Call>
 SCADA_RT void call_writes(const Clock& clock, HelperMailbox& mailbox,
-                          HelperCallKind kind,
-                          std::span<const HalWrite> writes,
+                          HelperCallKind kind, std::span<const HalWrite> writes,
                           std::span<HalWriteResult> results, HelperCall& out,
                           const Call& call) noexcept {
     out = HelperCall{};

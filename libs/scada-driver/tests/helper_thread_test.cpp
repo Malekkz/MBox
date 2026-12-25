@@ -82,6 +82,29 @@ std::string thread_name(pid_t thread) {
     return name;
 }
 
+// A read that holds its caller until released, as a call stuck in the
+// kernel would, through the test HAL's `before_read`.
+class HeldRead {
+public:
+    explicit HeldRead(TestLines& lines) {
+        lines.before_read = [this] {
+            in_call_.store(true);
+            while (!released_.load()) {
+                std::this_thread::yield();
+            }
+        };
+    }
+    // The read was entered, within LIMIT.
+    [[nodiscard]] bool entered() const {
+        return within_limit([this] { return in_call_.load(); });
+    }
+    void release() { released_.store(true); }
+
+private:
+    std::atomic<bool> in_call_{false};
+    std::atomic<bool> released_{false};
+};
+
 // One device with input `button` (line 3), opened on the test HAL, and a
 // helper's setup around it.
 class HelperThreadTest : public ::testing::Test {
@@ -203,24 +226,18 @@ TEST_F(HelperThreadTest, AStoppedHelperSaysItHasEnded) {
 // nothing once its call returns, then ends; the test lets the call return
 // so that the thread is joined (no leak under the sanitizers).
 TEST_F(HelperThreadTest, AnAbandonedHelperAnswersNothingAfterItsCall) {
-    std::atomic<bool> in_call{false};
-    std::atomic<bool> released{false};
-    lines().before_read = [&] {
-        in_call.store(true);
-        while (!released.load()) {
-            std::this_thread::yield();
-        }
-    };
+    HeldRead held(lines());
     HelperThread helper(setup());
     ASSERT_TRUE(helper.start().ok());
     helper.hand_over(state());
     post_read();
-    ASSERT_TRUE(within_limit([&] { return in_call.load(); }));
+    ASSERT_TRUE(held.entered());
     helper.request_stop();
     EXPECT_FALSE(helper.wait_ended(scada::monotonic_ns() + SHORT_WAIT_NS));
-    EXPECT_EQ(mailbox().call_in_progress(), detail::HelperCallKind::READ_INPUTS);
+    EXPECT_EQ(mailbox().call_in_progress(),
+              detail::HelperCallKind::READ_INPUTS);
     helper.abandon();
-    released.store(true);
+    held.release();
     EXPECT_TRUE(helper.wait_ended(scada::monotonic_ns() + ONE_SECOND_NS));
     helper.join();
     EXPECT_EQ(mailbox().take(), nullptr);  // no answer published

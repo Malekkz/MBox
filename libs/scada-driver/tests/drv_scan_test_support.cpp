@@ -181,7 +181,29 @@ private:
         return !out.empty();
     }
 
+    // The options that script the reads (D-305, D-359): nullopt for any
+    // other, else whether it was taken.
+    std::optional<bool> read_option(std::string_view arg) {
+        if (arg == "--stall-after-reads") {
+            return count(options_.stall_after_reads, MAX_COUNT);
+        }
+        if (arg == "--hold-reads-after") {
+            return count(options_.hold_reads_after, MAX_COUNT);
+        }
+        if (arg == "--slow-read-after") {
+            return count(options_.slow_read_after, MAX_COUNT);
+        }
+        if (arg == "--slow-read-ms") {
+            return count(options_.slow_read_ms, MAX_SLOW_READ_MS) &&
+                   options_.slow_read_ms > 0;
+        }
+        return std::nullopt;
+    }
+
     bool option(std::string_view arg) {
+        if (const std::optional<bool> taken = read_option(arg)) {
+            return *taken;
+        }
         DriverSettings& settings = options_.settings;
         if (arg == "--store") {
             return text(settings.store_dir);
@@ -224,19 +246,6 @@ private:
         }
         if (arg == "--absent-opens") {
             return count(options_.absent_opens, MAX_COUNT);
-        }
-        if (arg == "--stall-after-reads") {
-            return count(options_.stall_after_reads, MAX_COUNT);
-        }
-        if (arg == "--hold-reads-after") {
-            return count(options_.hold_reads_after, MAX_COUNT);
-        }
-        if (arg == "--slow-read-after") {
-            return count(options_.slow_read_after, MAX_COUNT);
-        }
-        if (arg == "--slow-read-ms") {
-            return count(options_.slow_read_ms, MAX_SLOW_READ_MS) &&
-                   options_.slow_read_ms > 0;
         }
         if (arg == "--destroy-unjoined") {
             options_.destroy_unjoined = true;
@@ -315,7 +324,7 @@ ScriptedHal::ScriptedHal(TestLines& lines,
       stall_after_reads_(options.stall_after_reads),
       hold_reads_after_(options.hold_reads_after),
       slow_read_after_(options.slow_read_after),
-      slow_read_ns_(std::int64_t{options.slow_read_ms} * 1'000'000),
+      slow_read_ns_(std::int64_t{options.slow_read_ms} * NS_PER_MS),
       fail_left_(options.fail_opens),
       absent_left_(options.absent_opens) {}
 

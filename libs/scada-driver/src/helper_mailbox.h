@@ -127,8 +127,7 @@ public:
     SCADA_RT void answer() noexcept;
     // Before each HAL call of a request: the call begins at `now` (one
     // release store).
-    SCADA_RT void call_starts(std::int64_t now,
-                              HelperCallKind kind) noexcept {
+    SCADA_RT void call_starts(std::int64_t now, HelperCallKind kind) noexcept {
         call_started_.store(now, std::memory_order_release);
         call_kind_.store(kind, std::memory_order_release);
     }
@@ -171,11 +170,11 @@ private:
 // write_outputs, which the stop's rows need. Once `abandoned` is set (the
 // main thread gave up waiting for this helper), nothing more is done after
 // the call in progress: no further call, and no answer.
-SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
-                            HalChannelState& state, HelperMailbox& mailbox,
-                            const Clock& clock,
-                            const std::atomic<bool>* stop = nullptr,
-                            const std::atomic<bool>* abandoned = nullptr) noexcept;
+SCADA_RT bool serve_request(
+    const Hal& hal, const CompiledChannel& channel, HalChannelState& state,
+    HelperMailbox& mailbox, const Clock& clock,
+    const std::atomic<bool>* stop = nullptr,
+    const std::atomic<bool>* abandoned = nullptr) noexcept;
 
 }  // namespace scada::driver::detail
 
