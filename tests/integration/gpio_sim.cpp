@@ -2,8 +2,11 @@
 
 #include "scada/test/temp_directory.h"
 
+#include <fcntl.h>
+#include <sys/types.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -32,6 +35,24 @@ bool write_attribute(const fs::path& file, const std::string& value) {
     out << value;
     out.close();
     return !out.fail();
+}
+
+// Writes `value` to the configfs attribute `file` itself, never through a
+// link (D-348). False if the kernel refused it.
+bool write_own_attribute(const fs::path& file, std::string_view value) {
+    constexpr int FLAGS = O_WRONLY | O_CLOEXEC | O_NOFOLLOW;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,hicpp-vararg): open is variadic
+    const int descriptor = ::open(file.c_str(), FLAGS);
+    if (descriptor < 0) {
+        return false;
+    }
+    ssize_t written = ::write(descriptor, value.data(), value.size());
+    while (written < 0 && errno == EINTR) {
+        written = ::write(descriptor, value.data(), value.size());
+    }
+    // configfs reports a refused value on the write or on the close.
+    const bool closed = ::close(descriptor) == 0;
+    return closed && written == static_cast<ssize_t>(value.size());
 }
 
 std::optional<std::string> read_attribute(const fs::path& file) {
@@ -100,23 +121,37 @@ std::optional<GpioSim> GpioSim::create(const std::vector<GpioSimBank>& banks,
         why = "gpio-sim refused to make the device live";
         return std::nullopt;
     }
-    const std::optional<std::string> device = read_attribute(top / "dev_name");
-    if (!device.has_value()) {
-        why = "gpio-sim gave no device name";
+    why = sim.read_names();
+    if (!why.empty()) {
         return std::nullopt;
     }
-    sim.device_name_ = *device;
-    for (std::size_t index = 0; index < sim.banks_.size(); ++index) {
+    return sim;
+}
+
+std::string GpioSim::read_names() {
+    const fs::path top = item_.path();
+    const std::optional<std::string> device = read_attribute(top / "dev_name");
+    if (!device.has_value()) {
+        return "gpio-sim gave no device name";
+    }
+    device_name_ = *device;
+    for (std::size_t index = 0; index < banks_.size(); ++index) {
         const std::optional<std::string> chip = read_attribute(
             top / ("bank" + std::to_string(index)) / "chip_name");
         if (!chip.has_value()) {
-            why =
-                "gpio-sim gave no chip name for bank " + std::to_string(index);
-            return std::nullopt;
+            return "gpio-sim gave no chip name for bank " +
+                   std::to_string(index);
         }
-        sim.banks_[index].chip = *chip;
+        banks_[index].chip = *chip;
     }
-    return sim;
+    return {};
+}
+
+bool GpioSim::live(bool plugged) {
+    if (!write_own_attribute(item_.path() / "live", plugged ? "1" : "0")) {
+        return false;
+    }
+    return !plugged || read_names().empty();
 }
 
 std::string GpioSim::device(std::size_t bank) const {
