@@ -102,7 +102,10 @@ The step `Rate figures (300 devices)` prints these lines since #562.
 | Test time | | 30.89 | 33.62 | 35.09 | 33.56 |
 
 The STALE upper bounds are printed per run (for example 3.21003 and
-1.41003 s in job 159626537326); "≈" stands for those. Each probe came after
+1.41003 s in job 159626537326); "≈" stands for those. The lower bound
+−0.01 s of the probes and of the recovery is not an error: it is the 10 ms
+the simulator's request stamps may lag the driver's sends (D-281), allowed
+because these times are measured from the stamps (D-339). Each probe came after
 its due time by 0.0005 to 0.0017 s on both architectures in run
 51682458820 (bounds [−0.01, 6.51] s). Under the sanitizers (run
 51682458820, x86-64): verdicts 1.58473 and 1.13262 s, demotions 2.58586 and
