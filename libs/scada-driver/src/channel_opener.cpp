@@ -267,8 +267,9 @@ void ChannelOpener::log_placement(std::size_t index, const HalPlacement& placed,
     if (log_ == nullptr) {
         return;
     }
-    // A 64-bit count of ns fits 20 digits.
-    std::array<char, 24> bound{};
+    // A 64-bit count of ns fits 20 digits, with its sign.
+    constexpr std::size_t BOUND_DIGITS = 21;
+    std::array<char, BOUND_DIGITS> bound{};
     const auto made = std::to_chars(bound.data(), bound.data() + bound.size(),
                                     placed.call_bound_ns);
     const std::string_view bound_ns(

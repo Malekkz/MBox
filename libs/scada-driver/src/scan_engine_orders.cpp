@@ -201,17 +201,24 @@ SCADA_RT bool ScanEngine::take_read(Channel& channel, const Order& order,
     return false;
 }
 
-SCADA_RT bool ScanEngine::answer_reads(
-    Channel& channel, std::span<const DeliveredSample> samples) noexcept {
+SCADA_RT bool ScanEngine::answer_reads(Channel& channel,
+                                       std::span<const DeliveredSample> samples,
+                                       std::size_t count) noexcept {
     bool posted = false;
-    for (const Order& order : channel.reads) {
+    const std::size_t answered = std::min(count, channel.reads.size());
+    for (std::size_t index = 0; index < answered; ++index) {
+        const Order& order = channel.reads[index];
         const bool read =
             was_read(samples, channel.first_point[order.device] + order.point);
         posted |= read ? channel.served.link->answer_read(order)
                        : channel.served.link->refuse(
                              order, SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE);
     }
-    channel.reads.clear();
+    // Within the capacity: no allocation; those taken after a helper's
+    // request was posted wait for its next read.
+    channel.reads.erase(
+        channel.reads.begin(),
+        channel.reads.begin() + static_cast<std::ptrdiff_t>(answered));
     return posted;
 }
 
@@ -380,6 +387,12 @@ SCADA_RT bool ScanEngine::answer_writes(Channel& channel, HalStatus status,
         const Order& order = channel.pending[channel.batch[write]];
         const HalWriteResult result = channel.results[write];
         settle_target(channel, order, result);
+        if (write < channel.batch_answered.size() &&
+            channel.batch_answered[write] != 0) {
+            // Answered TIMEOUT at its expiry while it was out (D-359): the
+            // line's level is settled above, and nothing is answered again.
+            continue;
+        }
         note_result(channel, status, result);
         const std::uint32_t row = row_of(channel, order.device, order.output);
         if (row != NO_FAIL_SAFE_ROW) {
@@ -403,18 +416,29 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
         return false;
     }
     batch_writes(channel);
+    if (channel.writes.empty()) {
+        return apply_writes(channel, HalStatus::OK, 0, 0, 0);
+    }
+    // Within the reserved capacity: no allocation.
+    channel.results.resize(channel.writes.size());
+    const std::int64_t first_sent = clock_->monotonic_ns();
+    const HalStatus status =
+        hal_->write_outputs(*channel.served.compiled, *channel.state,
+                            channel.writes, channel.results);
+    const std::int64_t last_sent = clock_->monotonic_ns();
+    return apply_writes(channel, status, first_sent, last_sent,
+                        last_sent - first_sent);
+}
+
+SCADA_RT bool ScanEngine::apply_writes(Channel& channel, HalStatus status,
+                                       std::int64_t first_sent,
+                                       std::int64_t last_sent,
+                                       std::int64_t duration_ns) noexcept {
     bool posted = false;
     if (!channel.writes.empty()) {
-        // Within the reserved capacity: no allocation.
-        channel.results.resize(channel.writes.size());
-        const std::int64_t first_sent = clock_->monotonic_ns();
-        const HalStatus status =
-            hal_->write_outputs(*channel.served.compiled, *channel.state,
-                                channel.writes, channel.results);
-        const std::int64_t last_sent = clock_->monotonic_ns();
         channel.counters->orders_written.fetch_add(channel.writes.size(),
                                                    std::memory_order_relaxed);
-        if (last_sent - first_sent > SLOW_HAL_CALL_NS) {
+        if (duration_ns > SLOW_HAL_CALL_NS) {
             channel.counters->slow_calls.fetch_add(1,
                                                    std::memory_order_relaxed);
         }
@@ -441,6 +465,7 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
                               static_cast<std::ptrdiff_t>(index));
     }
     channel.batch.clear();
+    channel.batch_answered.clear();
     return posted;
 }
 

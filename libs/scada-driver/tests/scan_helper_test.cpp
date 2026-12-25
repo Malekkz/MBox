@@ -1,0 +1,265 @@
+// A helper channel on the scan (driver interface contract 13.1, 13.5;
+// D-359): its calls posted in the mailbox and their answers applied one
+// exchange later, by the code that applies the scan thread's own calls.
+// The test serves the mailbox itself, as the helper would, so that each
+// step is deterministic. Review by a person: command handling, fail-safe
+// output behaviour.
+#include <gtest/gtest.h>
+#include <sys/eventfd.h>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+#include "../src/channel_opener.h"
+#include "../src/command_link.h"
+#include "../src/helper_mailbox.h"
+#include "../src/scan_engine.h"
+#include "compile_fixture.h"
+#include "hal_fixture.h"
+#include "scada/common/fd.h"
+#include "scada/common/realtime.h"
+#include "scada/driver/command_check.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/tag_value.h"
+#include "scada/tag/scada_tag.h"
+#include "scada/tag/types.h"
+#include "sim_transport.h"
+#include "test_hal.h"
+
+namespace scada::driver::test {
+namespace {
+
+using detail::ChannelSlot;
+using detail::HelperMailbox;
+using detail::Order;
+using detail::OrderLink;
+using detail::OrderWake;
+using detail::ScanChannel;
+using detail::ScanEngine;
+using detail::ScanOrderHost;
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+constexpr std::size_t CAPACITY = 4;
+constexpr std::int64_t PERIOD_NS = 10'000'000;
+// The points of d1 by index: `button` 0 (line 3), `lamp` 1 (line 5).
+constexpr std::uint32_t BUTTON = 0;
+constexpr std::uint32_t LAMP = 1;
+
+std::string tree() {
+    return one_device(
+               "          - { name: button, address: { line: 3, direction: "
+               "input } }\n"
+               "          - { name: lamp, access: rw, storage: volatile, "
+               "address: { line: 5, direction: output, at_start: hold } }\n") +
+           "outputs:\n"
+           "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.lamp, no_feedback: true }\n";
+}
+
+// No AUTO and no controller: no fail-safe condition holds.
+class Host final : public ScanOrderHost {
+public:
+    SCADA_RT [[nodiscard]] bool auto_allowed(
+        std::uint32_t /*device*/, std::uint32_t /*output*/) noexcept override {
+        return true;
+    }
+    SCADA_RT void fail_safe_read(std::uint32_t /*device*/,
+                                 std::uint32_t /*output*/, std::int64_t /*now*/,
+                                 detail::FailSafeRead& out) noexcept override {
+        out = detail::FailSafeRead{};
+    }
+};
+
+class ScanHelperTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        HalCompiled compiled = compile_with(hal_, tree());
+        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+        config_ = std::move(compiled.config);
+        ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
+                  HalStatus::OK);
+        ASSERT_TRUE(wake_.valid());
+        ASSERT_TRUE(link_.open(wake_.get(), OrderWake::POLLED).ok());
+        // As the opener hands a helper channel over (D-359).
+        slot_.hand_over(state_.get(), true);
+        const std::array<ScanChannel, 1> channels{
+            ScanChannel{.compiled = &config_.channels.at(0),
+                        .slot = &slot_,
+                        .mailbox = &mailbox_,
+                        .tags = &tags_,
+                        .link = &link_,
+                        .host = &host_}};
+        auto made = ScanEngine::create(hal_, channels, clock_);
+        ASSERT_TRUE(made.ok());
+        engine_ = std::move(made).value();
+    }
+
+    // The take-over (its devices published RUNNING with a new epoch, D-344)
+    // and its first exchange, so that an order made next carries the epoch
+    // the scan will check.
+    void taken_over() {
+        scan();
+        ASSERT_TRUE(serve());
+        scan();
+        (void)outcomes();
+    }
+
+    // One scan at the next period.
+    void scan() {
+        now_ += PERIOD_NS;
+        clock_.advance_to(now_);
+        engine_->scan();
+    }
+    // The helper's turn: serves the request posted, if any.
+    bool serve() {
+        return detail::serve_request(hal_, config_.channels.at(0), *state_,
+                                     mailbox_, clock_);
+    }
+
+    [[nodiscard]] Order lamp_on(std::int64_t expiry_in_ns = 10'000'000'000) {
+        Order made{};
+        made.ticket = ++tickets_;
+        made.device = 0;
+        made.point = LAMP;
+        made.output = 0;
+        made.list = OrderList::ON;
+        made.epoch = link_.device(0).epoch();
+        made.request.source = SCADA_SOURCE_OPERATOR;
+        made.request.expiry_mono_ns = clock_.monotonic_ns() + expiry_in_ns;
+        made.value.written = bool_value(true);
+        return made;
+    }
+    [[nodiscard]] std::vector<detail::Outcome> outcomes() {
+        std::vector<detail::Outcome> taken;
+        detail::Outcome outcome{};
+        while (link_.take_outcome(outcome)) {
+            taken.push_back(outcome);
+        }
+        return taken;
+    }
+
+    [[nodiscard]] TestLines& lines() { return lines_; }
+    [[nodiscard]] RecordingTags& tags() { return tags_; }
+    [[nodiscard]] OrderLink& link() { return link_; }
+    [[nodiscard]] HelperMailbox& mailbox() { return mailbox_; }
+    [[nodiscard]] std::int64_t now() const { return now_; }
+
+private:
+    TestLines lines_;
+    TestHal hal_{lines_};
+    CompiledConfig config_;
+    std::unique_ptr<HalChannelState> state_;
+    SimClock clock_;
+    std::int64_t now_ = 1'000'000'000;
+    RecordingTags tags_;
+    Host host_;
+    Fd wake_{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
+    OrderLink link_{CAPACITY, 1};
+    ChannelSlot slot_;
+    HelperMailbox mailbox_{2, 2};
+    std::unique_ptr<ScanEngine> engine_;
+    std::uint64_t tickets_ = 0;
+};
+
+TEST_F(ScanHelperTest, TheScanMakesNoHalCallOfAHelperChannel) {
+    scan();
+    scan();
+    // Nothing served: the scan posted one request and waits for it.
+    EXPECT_TRUE(mailbox().in_flight());
+    EXPECT_EQ(lines().write_calls, 0U);
+    EXPECT_EQ(tags().point(0, BUTTON).writes, 0);
+}
+
+TEST_F(ScanHelperTest, AnInputArrivesOneExchangeLater) {
+    lines().lines[3].level = true;
+    scan();  // the read is posted
+    EXPECT_EQ(tags().point(0, BUTTON).writes, 0);
+    ASSERT_TRUE(serve());
+    scan();  // its result applied
+    EXPECT_EQ(tags().point(0, BUTTON).writes, 1);
+    EXPECT_EQ(tags().point(0, BUTTON).value, 1);
+    EXPECT_EQ(tags().point(0, BUTTON).quality, tag::Quality::GOOD);
+}
+
+TEST_F(ScanHelperTest, AnOrderIsWrittenByTheHelperAndAnsweredOnce) {
+    taken_over();
+    Order order = lamp_on();
+    ASSERT_TRUE(link().admit(order));
+    // A read is out: the order is picked only once its result is in, one
+    // exchange at a time (D-359).
+    scan();
+    EXPECT_FALSE(lines().lines[5].level);
+    ASSERT_TRUE(serve());
+    scan();  // the read applied; the order picked and posted
+    EXPECT_TRUE(outcomes().empty());
+    EXPECT_FALSE(lines().lines[5].level);
+    ASSERT_TRUE(serve());
+    EXPECT_TRUE(lines().lines[5].level);  // the helper wrote it
+    scan();                               // the answer
+    const std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 1U);
+    EXPECT_EQ(answered[0].ticket, order.ticket);
+    EXPECT_EQ(answered[0].status, SCADA_RESULT_OK);
+    EXPECT_TRUE(answered[0].sent);
+    EXPECT_EQ(tags().point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    ASSERT_TRUE(serve());  // the next request: the read only
+    scan();
+    EXPECT_TRUE(outcomes().empty());
+}
+
+// The committee on the 107-f plan, point 4: an order out when its expiry
+// passes is answered TIMEOUT NO_RESPONSE once; its late result answers
+// nothing more, and only settles the line's tag.
+TEST_F(ScanHelperTest, AnOrderOutAtItsExpiryIsAnsweredOnce) {
+    taken_over();
+    ASSERT_TRUE(serve());  // the read out since the take-over
+    Order order = lamp_on(PERIOD_NS + PERIOD_NS / 2);
+    ASSERT_TRUE(link().admit(order));
+    scan();  // the read applied; the order posted, not yet expired
+    EXPECT_TRUE(outcomes().empty());
+    scan();  // expired while out: answered now
+    std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 1U);
+    EXPECT_EQ(answered[0].status, SCADA_RESULT_TIMEOUT);
+    EXPECT_EQ(answered[0].reason,
+              static_cast<std::uint16_t>(Reason::NO_RESPONSE));
+    EXPECT_TRUE(answered[0].sent);
+    ASSERT_TRUE(serve());  // the write lands late
+    scan();
+    EXPECT_TRUE(outcomes().empty());  // never answered twice
+    EXPECT_TRUE(lines().lines[5].level);
+    EXPECT_EQ(tags().point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+}
+
+// A READ_NOW taken while a read is out waits for the next read (D-359).
+TEST_F(ScanHelperTest, AReadNowTakenWhileAReadIsOutWaitsForTheNext) {
+    scan();  // a read is out
+    Order read{};
+    read.ticket = 99;
+    read.device = 0;
+    read.point = BUTTON;
+    read.output = detail::NO_OUTPUT;
+    read.epoch = link().device(0).epoch();
+    read.request.operation = SCADA_OP_READ_NOW;
+    read.request.expiry_mono_ns = now() + 10'000'000'000;
+    ASSERT_TRUE(link().admit(read));
+    ASSERT_TRUE(serve());
+    scan();  // the first read applied; the READ_NOW was not in it
+    EXPECT_TRUE(outcomes().empty());
+    ASSERT_TRUE(serve());
+    scan();  // the read it waited for
+    const std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 1U);
+    EXPECT_EQ(answered[0].ticket, 99U);
+    EXPECT_EQ(answered[0].status, SCADA_RESULT_OK);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::driver::test
