@@ -1497,20 +1497,35 @@ CompiledChannel unprobeable(TransportKind transport, ReadRange::Kind kind,
 // that reads only a `kind` range, demoted, is sent nothing more for 2,000 s,
 // though it answers again, and stays DEMOTED with its point BAD and
 // COMM_FAIL.
+// The plan of a unit that reads only a side-effect or exclusive range: no
+// probe request, and nothing else probes it (`probeable`).
+void expect_unprobeable(const ReadPlan& plan) {
+    ASSERT_FALSE(plan.probe.has_value());
+    ASSERT_FALSE(probeable(plan));
+}
+
+// Nothing was sent to unit 1 since `before`, and its device is still DEMOTED
+// with its point BAD and COMM_FAIL.
+void expect_still_demoted(Rig& rig, std::size_t before) {
+    EXPECT_EQ(requests_of(rig.bus, 1), before);
+    EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+    EXPECT_TRUE(rig.tags.has_flag(0, 0, Flag::COMM_FAIL));
+}
+
 void expect_never_probed(ReadRange::Kind kind) {
     Rig rig(unprobeable(TransportKind::SERIAL, kind, false), 1);
-    ASSERT_FALSE(rig.channel.devices[0].plan.probe.has_value());
-    ASSERT_FALSE(probeable(rig.channel.devices[0].plan));
+    expect_unprobeable(rig.channel.devices[0].plan);
+    if (::testing::Test::HasFatalFailure()) {
+        return;
+    }
     rig.bus.fault(1, Fault::SILENT);
     rig.run_until(500 * MILLISECOND);
     ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
     const std::size_t before = requests_of(rig.bus, 1);
     rig.bus.fault(1, Fault::NONE);
     rig.run_until(2000 * SECOND);
-    EXPECT_EQ(requests_of(rig.bus, 1), before);
-    EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
-    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
-    EXPECT_TRUE(rig.tags.has_flag(0, 0, Flag::COMM_FAIL));
+    expect_still_demoted(rig, before);
 }
 
 TEST(ChannelEngine, ADeviceThatReadsOnlyASideEffectIsNeverProbed) {
