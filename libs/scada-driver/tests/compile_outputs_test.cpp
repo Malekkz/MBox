@@ -27,6 +27,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace scada::driver {
@@ -465,7 +466,9 @@ TEST(CompileOutputs, ASingleEncodedForOnAloneIsOnOnly) {
 
 // `invert` and an explicit write encoding exclude each other (CS A.5;
 // #136 c69, D-363): CF-646 at the target, for `on` and `off` and for
-// `values`. Before D-363 the encoding was written as it stands.
+// `values`, and a fixed `value` (the test protocol has no `mask`; the
+// Modbus tests cover it). Before D-363 the encoding was written as it
+// stands.
 TEST(CompileOutputs, InvertWithAnExplicitWriteEncodingIsCf646) {
     const std::string points =
         std::string(POINTS) +
@@ -475,11 +478,19 @@ TEST(CompileOutputs, InvertWithAnExplicitWriteEncodingIsCf646) {
         "20, value: 0 } } } }\n"
         "          - { name: horn, access: wo, storage: volatile, invert: "
         "true, address: { table: coil, register: 21, write: { values: { "
-        "true: 0, false: 1 } } } }\n";
-    for (const char* target : {"d1.lamp", "d1.horn"}) {
+        "true: 0, false: 1 } } } }\n"
+        "          - { name: bell, access: wo, storage: volatile, invert: "
+        "true, address: { table: coil, register: 22, write: { value: 1 } } "
+        "}\n";
+    // `value` fills the `on` list alone (a pulse): a rule that looked at
+    // `off` only would let it through.
+    for (const auto& [target, kind] :
+         {std::pair{"d1.lamp", "single"}, std::pair{"d1.horn", "single"},
+          std::pair{"d1.bell", "pulse"}}) {
         const Compiled compiled = compile_yaml(with_outputs(
-            "  - { name: a, area: a, safe_state: hold, kind: single, target: " +
-                std::string(target) + ", no_feedback: true }\n",
+            "  - { name: a, area: a, safe_state: hold, kind: " +
+                std::string(kind) + ", target: " + std::string(target) +
+                ", no_feedback: true }\n",
             points));
         EXPECT_TRUE(refused_with(compiled, "CF-646",
                                  "has invert: true and an explicit write "
