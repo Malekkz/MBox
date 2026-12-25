@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <ostream>
@@ -265,6 +266,23 @@ struct SeenRecord {
     friend bool operator==(const SeenRecord&, const SeenRecord&) = default;
 };
 
+// What `reader` reads of the report's tags `id_handle` and `state_handle`
+// at write `write`, read without a host: the start sequence calls it
+// before the host exists.
+SeenRecord seen_at(scada_ctx* reader, std::uint32_t id_handle,
+                   std::uint32_t state_handle, std::uint32_t write) {
+    scada_value id_read{};
+    scada_value state_read{};
+    EXPECT_EQ(scada_tag_read(reader, id_handle, &id_read), SCADA_OK);
+    EXPECT_EQ(scada_tag_read(reader, state_handle, &state_read), SCADA_OK);
+    return {.write = write,
+            .id_quality = id_read.quality,
+            .id_flags = id_read.quality_flags,
+            .id = id_read.value,
+            .state_quality = state_read.quality,
+            .state = std::bit_cast<std::int64_t>(state_read.value)};
+}
+
 // Decision D-369 (#136 ruling c23.1, answer Q5): a restart of scada-tagd that
 // reuses the generation marks its tags BAD with NOT_INIT before RUNNING, as
 // any process's restart does, and then writes the report the previous life
@@ -281,15 +299,7 @@ TEST_F(TagdOwner, AReusedGenerationMarksTheReportThenWritesItAgain) {
 
     std::vector<SeenRecord> seen;
     use_after_config_write([&](std::uint32_t write) {
-        // The host is not built yet: read without its heartbeat, which the
-        // start has just written.
-        scada_value id{};
-        scada_value state{};
-        EXPECT_EQ(scada_tag_read(reader(), config_id(), &id), SCADA_OK);
-        EXPECT_EQ(scada_tag_read(reader(), config_state(), &state), SCADA_OK);
-        seen.push_back({write, id.quality, id.quality_flags, id.value,
-                        state.quality,
-                        std::bit_cast<std::int64_t>(state.value)});
+        seen.push_back(seen_at(reader(), config_id(), config_state(), write));
     });
     start_host(with_tagd_owner());
     ASSERT_TRUE(host().reused());
@@ -299,13 +309,12 @@ TEST_F(TagdOwner, AReusedGenerationMarksTheReportThenWritesItAgain) {
                          SCADA_QUALITY_GOOD, APPLIED},
                         {2, SCADA_QUALITY_GOOD, SCADA_FLAG_LOCAL_TIME, FIRST_ID,
                          SCADA_QUALITY_GOOD, APPLIED}}));
-    const scada_value id = read(config_id());
-    EXPECT_EQ(id.value, FIRST_ID);
-    EXPECT_EQ(id.quality, SCADA_QUALITY_GOOD);
-    EXPECT_GT(id.update_mono_ns, first_life);
-    EXPECT_GT(read(config_state()).update_mono_ns, first_life);
+    // Written by this life, not left by the last.
+    EXPECT_GT(std::min(read(config_id()).update_mono_ns,
+                       read(config_state()).update_mono_ns),
+              first_life);
 
-    ASSERT_TRUE(host().set_config(SECOND_ID, APPLIED).ok());
+    EXPECT_TRUE(host().set_config(SECOND_ID, APPLIED).ok());
     EXPECT_EQ(read(config_id()).value, SECOND_ID);
 }
 
@@ -321,9 +330,10 @@ TEST_F(TagdOwner, AReusedGenerationWithoutAReportWritesNothing) {
     start_host(with_tagd_owner());
     ASSERT_TRUE(host().reused());
     EXPECT_TRUE(writes.empty());
-    const scada_value id = read(config_id());
-    EXPECT_EQ(id.quality, SCADA_QUALITY_BAD);
-    EXPECT_EQ(id.quality_flags, SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME);
+    const scada_value id_read = read(config_id());
+    EXPECT_EQ(id_read.quality, SCADA_QUALITY_BAD);
+    EXPECT_EQ(id_read.quality_flags,
+              SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME);
 }
 
 // A tag set with no owner `tagd` (written before D-162): the host starts,

@@ -21,6 +21,7 @@
 #include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/tag/handle.h"
 #include "scada/tag/liveness.h"
 #include "scada/tag/scada_tag.h"

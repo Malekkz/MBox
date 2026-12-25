@@ -714,21 +714,22 @@ std::optional<LastReport> last_report_in(std::span<std::byte> tags,
             tags,
             sizeof(RegionHeader) + (std::size_t{slot} * sizeof(TagRecord)));
     };
-    RecordCopy id;
-    RecordCopy state;
-    if (!read_record(record(id_slot), id) ||
-        !read_record(record(state_slot), state)) {
+    RecordCopy id_copy;
+    RecordCopy state_copy;
+    if (!read_record(record(id_slot), id_copy) ||
+        !read_record(record(state_slot), state_copy)) {
         return std::nullopt;
     }
     const auto good = [](const RecordCopy& copy) {
         return copy.quality == to_raw(Quality::GOOD) &&
                (copy.quality_flags & to_raw(QualityFlag::NOT_INIT)) == 0;
     };
-    if (!good(id) || !good(state) || id.value == 0) {
+    if (!good(id_copy) || !good(state_copy) || id_copy.value == 0) {
         return std::nullopt;
     }
-    return LastReport{.config_id = id.value,
-                      .config_state = std::bit_cast<std::int64_t>(state.value)};
+    return LastReport{
+        .config_id = id_copy.value,
+        .config_state = std::bit_cast<std::int64_t>(state_copy.value)};
 }
 
 // The names of those tags.

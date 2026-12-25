@@ -218,6 +218,17 @@ TEST_F(TagReportsTest, ADeadOwnersValueIsNoReport) {
     EXPECT_FALSE(reports.read("drv-modbus").config_state.has_value());
 }
 
+// The `config_id` of each reading of `readings`.
+std::vector<std::optional<std::uint64_t>> ids_of(
+    const std::vector<ProcessReading>& readings) {
+    std::vector<std::optional<std::uint64_t>> ids;
+    ids.reserve(readings.size());
+    for (const ProcessReading& reading : readings) {
+        ids.push_back(reading.config_id);
+    }
+    return ids;
+}
+
 // Decision D-369 (#136 ruling c23.1, answer Q5): scada-tagd restarts in the
 // same generation while the observer of an apply waits for its report. Its
 // tags are marked before it is RUNNING, so the observer never takes the
@@ -237,13 +248,12 @@ TEST_F(TagReportsTest,
         during.push_back(reports.read("tagd"));
     });
     // The state was written first: the id still reads as no report.
-    ASSERT_EQ(during.size(), 2U);
-    EXPECT_FALSE(during.front().config_id.has_value());
-    EXPECT_EQ(during.back().config_id, CONFIG_TAG);
+    EXPECT_EQ(ids_of(during), (std::vector<std::optional<std::uint64_t>>{
+                                  std::nullopt, CONFIG_TAG}));
     EXPECT_EQ(during.back().config_state, APPLIED);
-    const ProcessReading after = reports.read("tagd");
-    EXPECT_EQ(after.config_id, CONFIG_TAG);
-    EXPECT_EQ(after.config_state, APPLIED);
+    EXPECT_EQ(ids_of({reports.read("tagd")}),
+              (std::vector<std::optional<std::uint64_t>>{CONFIG_TAG}));
+    EXPECT_EQ(reports.read("tagd").config_state, APPLIED);
 }
 
 // The processes of a version's tag set, from its `tag-set.json`; a tag set
