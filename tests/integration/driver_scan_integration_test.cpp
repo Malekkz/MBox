@@ -731,6 +731,29 @@ TEST_F(ScanProcess, AHelperChannelIsClosedOnlyAfterItsHelperIsJoined) {
     EXPECT_EQ(counts.calls_after_close, 0U);
 }
 
+// h4. A helper stuck in a call while the process runs (107-f1b; DI 13.1,
+// 0.38; D-359): one read is held for 1.5 s, past the stall bound of the test
+// HAL's channel (its 10 ms call bound plus 1 s). The scan applies it as a
+// failed call: the inputs BAD COMM_FAIL and the device DEMOTED, the process
+// running on. The late result is applied, and the device is RUNNING again
+// after 10 OK reads.
+TEST_F(ScanProcess, AHelperStuckInACallIsAFailedCallAndTheProcessRunsOn) {
+    ASSERT_TRUE(start_inputs(
+        {"--input-high", "3", "--slow-read-after", "20", "--helper"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) != 0;
+    })) << driver().err();
+    EXPECT_TRUE(reads("sys.dev.d1.state", 4));  // DEMOTED
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
 // h3. A generation change with a helper channel: the helper of the first
 // generation is joined before its channel closes, the next generation's
 // opens again on a helper, and every open is closed with no call after.

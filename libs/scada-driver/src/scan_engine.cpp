@@ -338,7 +338,10 @@ ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
             counters.write_failures.load(std::memory_order_relaxed),
         .safe_writes = counters.safe_writes.load(std::memory_order_relaxed),
         .safe_failures = counters.safe_failures.load(std::memory_order_relaxed),
-        .gone = counters.gone.load(std::memory_order_relaxed)};
+        .gone = counters.gone.load(std::memory_order_relaxed),
+        .helper_stalls = counters.helper_stalls.load(std::memory_order_relaxed),
+        .helper_stalled =
+            counters.helper_stalled.load(std::memory_order_relaxed)};
 }
 
 Demotions ScanEngine::demotions(std::size_t index,
@@ -407,6 +410,8 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     // A helper channel needs its mailbox; without one it is not served,
     // and the opener's placement guarantees one (D-359).
     channel.on_helper = slot->on_helper() && channel.served.mailbox != nullptr;
+    channel.stall_after_ns = slot->call_bound_ns() + HELPER_STALL_MARGIN_NS;
+    channel.stalled = false;
     channel.hal_ok = true;
     channel.shown_open = OpenStatus::OPEN;
     slot->adopt();

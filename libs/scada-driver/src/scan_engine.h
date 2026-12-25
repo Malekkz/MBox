@@ -39,6 +39,9 @@ namespace scada::driver::detail {
 
 // A HAL call longer than this is counted as slow (13.1).
 inline constexpr std::int64_t SLOW_HAL_CALL_NS = 1'000'000;
+// What a helper channel's exchange may take past its call bound before it
+// is a stall (13.1, 0.38; D-359): the bound plus 1 s, at most 6 s.
+inline constexpr std::int64_t HELPER_STALL_MARGIN_NS = 1'000'000'000;
 
 // What the fail-safe table reads of one output in one cycle (8.13.2 rules
 // 1 and 2; D-272): its mode tag, and the read of the process that owns its
@@ -163,6 +166,11 @@ struct ScanCounts {
     // read_inputs calls that answered GONE on a channel without outputs:
     // the channel ended and was handed back to be opened again (D-346).
     std::uint64_t gone = 0;
+    // A helper channel's stalls (13.1; D-359): exchanges out past the call
+    // bound plus HELPER_STALL_MARGIN_NS, each applied once as a failed call,
+    // and whether the exchange out now is one.
+    std::uint64_t helper_stalls = 0;
+    bool helper_stalled = false;
 };
 
 // One device's demotions (D-344), for the main thread's records: DEMOTED
@@ -351,6 +359,8 @@ private:
         std::atomic<std::uint64_t> safe_writes{0};
         std::atomic<std::uint64_t> safe_failures{0};
         std::atomic<std::uint64_t> gone{0};
+        std::atomic<std::uint64_t> helper_stalls{0};
+        std::atomic<bool> helper_stalled{false};
         std::atomic<bool> disagrees{false};
     };
 
@@ -391,6 +401,12 @@ private:
         std::vector<std::uint8_t> batch_answered;
         std::size_t posted_reads = 0;
         std::int64_t posted_ns = 0;
+        // How long an exchange may be out before it is a stall: the
+        // placement's call bound plus HELPER_STALL_MARGIN_NS, set at the
+        // take-over; and whether the exchange out has been applied as one
+        // (13.1; D-359), cleared when its result is taken.
+        std::int64_t stall_after_ns = 0;
+        bool stalled = false;
         // The fail-safe rows (D-272): the first output of each device by
         // its index within the channel, each output's row or
         // NO_FAIL_SAFE_ROW, the channel's rows, and one set_safe_state
@@ -468,7 +484,22 @@ private:
     // While an exchange is in flight: an order of it whose expiry passed is
     // answered TIMEOUT NO_RESPONSE once; its late result then answers
     // nothing more (the committee on the 107-f plan, point 4; D-359).
-    SCADA_RT bool expire_in_flight(Channel& channel, std::int64_t now) noexcept;
+    // With `all`, every order of it not yet answered is (a stall).
+    SCADA_RT bool expire_in_flight(Channel& channel, std::int64_t now,
+                                   bool all) noexcept;
+    // While an exchange is in flight, once it has been out for the stall
+    // bound (13.1, 0.38; D-359): applied once as a failed read_inputs
+    // (D-344), its orders not yet answered TIMEOUT NO_RESPONSE, the
+    // READ_NOWs it carried answered as after a failed read. The rows stay
+    // PENDING and no refusal is counted (8.13). Its late result is applied
+    // for what it says.
+    SCADA_RT bool stall(Channel& channel, std::int64_t now) noexcept;
+    // While an exchange is in flight: each order taken and not in it is
+    // checked for what cannot change before it is picked, its expiry and
+    // its device's state and epoch (8.2 check 11, 3.5), and ended at once if
+    // refused, so that an order is not held for a stalled helper (D-359).
+    // The batch's places in `pending` are kept.
+    SCADA_RT bool sweep_pending(Channel& channel, std::int64_t now) noexcept;
     // With no exchange in flight: the next request, the fail-safe writes due
     // (their lines left out of the orders' writes, 13.5), the orders' writes
     // and the read, posted at `now`.

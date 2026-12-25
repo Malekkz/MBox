@@ -46,19 +46,27 @@ using detail::ScanOrderHost;
 
 constexpr std::size_t CAPACITY = 4;
 constexpr std::int64_t PERIOD_NS = 10'000'000;
-// The points of d1 by index: `button` 0 (line 3), `lamp` 1 (line 5).
+// The points of d1 by index: `button` 0 (line 3), `lamp` 1 (line 5),
+// `horn` 2 (line 6); the outputs `lamp_cmd` 0 and `horn_cmd` 1.
 constexpr std::uint32_t BUTTON = 0;
 constexpr std::uint32_t LAMP = 1;
+constexpr std::uint32_t HORN = 2;
+// How long an exchange may be out before it is a stall (D-359).
+constexpr std::int64_t STALL_NS = TEST_CALL_BOUND_NS + detail::HELPER_STALL_MARGIN_NS;
 
 std::string tree() {
     return one_device(
                "          - { name: button, address: { line: 3, direction: "
                "input } }\n"
                "          - { name: lamp, access: rw, storage: volatile, "
-               "address: { line: 5, direction: output, at_start: hold } }\n") +
+               "address: { line: 5, direction: output, at_start: hold } }\n"
+               "          - { name: horn, access: rw, storage: volatile, "
+               "address: { line: 6, direction: output, at_start: hold } }\n") +
            "outputs:\n"
            "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
-           "target: d1.lamp, no_feedback: true }\n";
+           "target: d1.lamp, no_feedback: true }\n"
+           "  - { name: horn_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.horn, no_feedback: true }\n";
 }
 
 // No AUTO and no controller: no fail-safe condition holds.
@@ -86,7 +94,7 @@ protected:
         ASSERT_TRUE(wake_.valid());
         ASSERT_TRUE(link_.open(wake_.get(), OrderWake::POLLED).ok());
         // As the opener hands a helper channel over (D-359).
-        slot_.hand_over(state_.get(), true);
+        slot_.hand_over(state_.get(), true, TEST_CALL_BOUND_NS);
         const std::array<ScanChannel, 1> channels{
             ScanChannel{.compiled = &config_.channels.at(0),
                         .slot = &slot_,
@@ -126,11 +134,18 @@ protected:
     }
 
     [[nodiscard]] Order lamp_on(std::int64_t expiry_in_ns = 10'000'000'000) {
+        return turn_on(LAMP, 0, expiry_in_ns);
+    }
+    [[nodiscard]] Order horn_on(std::int64_t expiry_in_ns = 10'000'000'000) {
+        return turn_on(HORN, 1, expiry_in_ns);
+    }
+    [[nodiscard]] Order turn_on(std::uint32_t point, std::uint32_t output,
+                                std::int64_t expiry_in_ns) {
         Order made{};
         made.ticket = ++tickets_;
         made.device = 0;
-        made.point = LAMP;
-        made.output = 0;
+        made.point = point;
+        made.output = output;
         made.list = OrderList::ON;
         made.epoch = link_.device(0).epoch();
         made.request.source = SCADA_SOURCE_OPERATOR;
@@ -156,6 +171,14 @@ protected:
         return taken;
     }
 
+    // The next scan at `at`, not a period later.
+    void scan_at(std::int64_t at) {
+        now_ = at - PERIOD_NS;
+        scan();
+    }
+    [[nodiscard]] detail::ScanCounts counts() const {
+        return engine_->counts(0);
+    }
     [[nodiscard]] TestLines& lines() { return lines_; }
     [[nodiscard]] RecordingTags& tags() { return tags_; }
     [[nodiscard]] OrderLink& link() { return link_; }
@@ -174,7 +197,7 @@ private:
     Fd wake_{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
     OrderLink link_{CAPACITY, 1};
     ChannelSlot slot_;
-    HelperMailbox mailbox_{2, 2};
+    HelperMailbox mailbox_{3, 3};
     std::unique_ptr<ScanEngine> engine_;
     std::uint64_t tickets_ = 0;
 };
@@ -327,6 +350,205 @@ TEST_F(ScanHelperTest, AReadNowTakenWhileAReadIsOutWaitsForTheNext) {
     EXPECT_EQ(answered[0].ticket, 99U);
     EXPECT_EQ(answered[0].status, SCADA_RESULT_OK);
 }
+
+// 107-f1b (DI 13.1, 0.38; D-359): an exchange out for the call bound plus
+// 1 s is a stall, applied once as a failed read_inputs (D-344). One
+// nanosecond less is not.
+TEST_F(ScanHelperTest, AnExchangeOutForTheStallBoundIsAStallAndNotBefore) {
+    taken_over();  // a read was just posted
+    const std::int64_t posted = now();
+    const std::uint64_t epoch = link().device(0).epoch();
+    scan_at(posted + STALL_NS - 1);
+    EXPECT_EQ(counts().helper_stalls, 0U);
+    EXPECT_FALSE(counts().helper_stalled);
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
+    scan_at(posted + STALL_NS);
+    EXPECT_EQ(counts().helper_stalls, 1U);
+    EXPECT_TRUE(counts().helper_stalled);
+    EXPECT_EQ(counts().read_failures, 1U);
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
+    EXPECT_NE(link().device(0).epoch(), epoch);
+    EXPECT_EQ(tags().point(0, BUTTON).quality, tag::Quality::BAD);
+}
+
+// A stall is applied once, however long the helper stays out: the epoch
+// moves once and one failed call is counted.
+TEST_F(ScanHelperTest, AStallIsAppliedOnce) {
+    taken_over();
+    scan_at(now() + STALL_NS);
+    const std::uint64_t epoch = link().device(0).epoch();
+    for (int each = 0; each < 50; ++each) {
+        scan();
+    }
+    EXPECT_EQ(counts().helper_stalls, 1U);
+    EXPECT_EQ(counts().read_failures, 1U);
+    EXPECT_EQ(link().device(0).epoch(), epoch);
+    EXPECT_TRUE(counts().helper_stalled);
+}
+
+// The orders out at a stall are answered TIMEOUT NO_RESPONSE, sent, once;
+// the late result answers nothing more and only lands the write.
+TEST_F(ScanHelperTest, AnOrderOutAtAStallIsAnsweredOnce) {
+    taken_over();
+    ASSERT_TRUE(serve());  // the read out since the take-over
+    Order order = lamp_on(100 * STALL_NS);
+    ASSERT_TRUE(link().admit(order));
+    scan();  // the read applied; the order posted
+    EXPECT_TRUE(outcomes().empty());
+    scan_at(now() + STALL_NS);
+    std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 1U);
+    EXPECT_EQ(answered[0].ticket, order.ticket);
+    EXPECT_EQ(answered[0].status, SCADA_RESULT_TIMEOUT);
+    EXPECT_EQ(answered[0].reason,
+              static_cast<std::uint16_t>(Reason::NO_RESPONSE));
+    EXPECT_TRUE(answered[0].sent);
+    ASSERT_TRUE(serve());  // the write lands late
+    EXPECT_TRUE(lines().lines[5].level);
+    EXPECT_EQ(answers_over(1), 0U);  // never answered twice
+}
+
+// A READ_NOW out at a stall is answered as after a failed read, once.
+TEST_F(ScanHelperTest, AReadNowOutAtAStallIsAnsweredOnce) {
+    taken_over();
+    ASSERT_TRUE(serve());
+    Order read{};
+    read.ticket = 77;
+    read.device = 0;
+    read.point = BUTTON;
+    read.output = detail::NO_OUTPUT;
+    read.epoch = link().device(0).epoch();
+    read.request.operation = SCADA_OP_READ_NOW;
+    read.request.expiry_mono_ns = now() + 100 * STALL_NS;
+    ASSERT_TRUE(link().admit(read));
+    scan();  // the read applied; the next posted, the READ_NOW with it
+    EXPECT_TRUE(outcomes().empty());
+    scan_at(now() + STALL_NS);
+    const std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 1U);
+    EXPECT_EQ(answered[0].ticket, 77U);
+    EXPECT_EQ(answered[0].status, SCADA_RESULT_TIMEOUT);
+    ASSERT_TRUE(serve());
+    EXPECT_EQ(answers_over(1), 0U);
+}
+
+// A late result is applied for what it says: an OK read delivers its
+// inputs and counts toward the return, RUNNING after RECOVERY_CYCLES OK
+// reads in a row (D-344), the late one the first.
+TEST_F(ScanHelperTest, ALateOkResultIsAppliedAndTheDevicesReturn) {
+    taken_over();
+    lines().lines[3].level = true;
+    scan_at(now() + STALL_NS);
+    ASSERT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
+    ASSERT_TRUE(serve());
+    scan();
+    EXPECT_FALSE(counts().helper_stalled);
+    EXPECT_EQ(tags().point(0, BUTTON).quality, tag::Quality::GOOD);
+    EXPECT_EQ(tags().point(0, BUTTON).value, 1);
+    for (std::uint32_t read = 1; read < detail::RECOVERY_CYCLES; ++read) {
+        EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED) << read;
+        ASSERT_TRUE(serve());
+        scan();
+    }
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
+    EXPECT_EQ(counts().helper_stalls, 1U);
+}
+
+// An order taken while the helper is stalled is not held for it: its
+// device is DEMOTED with a new epoch, so it is refused at once with
+// nothing sent (3.5; D-359), the exchange still out.
+TEST_F(ScanHelperTest, AnOrderTakenDuringAStallIsRefusedAtOnce) {
+    taken_over();
+    Order order = lamp_on(100 * STALL_NS);  // checked while RUNNING
+    scan_at(now() + STALL_NS);
+    (void)outcomes();
+    ASSERT_TRUE(link().admit(order));
+    scan();
+    const std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 1U);
+    EXPECT_EQ(answered[0].ticket, order.ticket);
+    EXPECT_NE(answered[0].status, SCADA_RESULT_OK);
+    EXPECT_FALSE(answered[0].sent);
+    EXPECT_TRUE(mailbox().in_flight());
+    ASSERT_TRUE(serve());
+    EXPECT_FALSE(lines().lines[5].level);  // never written
+    EXPECT_EQ(answers_over(1), 0U);
+}
+
+// An order taken while an exchange is out, and not in it, is answered
+// EXPIRED at its expiry with nothing sent, not when the exchange returns.
+TEST_F(ScanHelperTest, AnOrderWaitingForTheExchangeIsAnsweredAtItsExpiry) {
+    taken_over();  // a read is out, not served
+    Order order = lamp_on(3 * PERIOD_NS + PERIOD_NS / 2);
+    ASSERT_TRUE(link().admit(order));
+    EXPECT_EQ(answers_over(3), 0U);
+    scan();  // its expiry has passed
+    const std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 1U);
+    EXPECT_EQ(answered[0].ticket, order.ticket);
+    EXPECT_EQ(answered[0].status, SCADA_RESULT_EXPIRED);
+    EXPECT_FALSE(answered[0].sent);
+    ASSERT_TRUE(serve());
+    EXPECT_EQ(answers_over(2), 0U);
+    EXPECT_FALSE(lines().lines[5].level);
+}
+
+// The sweep keeps the places of the batch out: an order of the lamp
+// behind the lamp's order out expires and leaves `pending`, and the horn's
+// order after it, also out, is still answered by its own write.
+TEST_F(ScanHelperTest, TheSweepKeepsTheBatchsPlaces) {
+    taken_over();
+    ASSERT_TRUE(serve());  // the read out since the take-over
+    Order first = lamp_on();
+    Order waiting = lamp_on(3 * PERIOD_NS + PERIOD_NS / 2);
+    Order horn = horn_on();
+    ASSERT_TRUE(link().admit(first));
+    ASSERT_TRUE(link().admit(waiting));
+    ASSERT_TRUE(link().admit(horn));
+    scan();  // `first` and `horn` out; `waiting` behind `first`
+    EXPECT_TRUE(outcomes().empty());
+    EXPECT_EQ(answers_over(2), 0U);
+    scan();  // `waiting` expired and swept
+    std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 1U);
+    EXPECT_EQ(answered[0].ticket, waiting.ticket);
+    EXPECT_EQ(answered[0].status, SCADA_RESULT_EXPIRED);
+    ASSERT_TRUE(serve());
+    scan();
+    answered = outcomes();
+    ASSERT_EQ(answered.size(), 2U);
+    for (const detail::Outcome& each : answered) {
+        EXPECT_TRUE(each.ticket == first.ticket || each.ticket == horn.ticket)
+            << each.ticket;
+        EXPECT_EQ(each.status, SCADA_RESULT_OK) << each.ticket;
+    }
+    EXPECT_TRUE(lines().lines[5].level);
+    EXPECT_TRUE(lines().lines[6].level);
+}
+
+// After the return, a new order is written.
+TEST_F(ScanHelperTest, AnOrderAfterTheReturnIsWritten) {
+    taken_over();
+    scan_at(now() + STALL_NS);
+    for (std::uint32_t read = 0; read < detail::RECOVERY_CYCLES; ++read) {
+        ASSERT_TRUE(serve());
+        scan();
+    }
+    ASSERT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
+    (void)outcomes();
+    Order order = lamp_on();
+    ASSERT_TRUE(link().admit(order));
+    std::vector<detail::Outcome> answered;
+    for (int each = 0; each < 4 && answered.empty(); ++each) {
+        (void)serve();
+        scan();
+        answered = outcomes();
+    }
+    ASSERT_EQ(answered.size(), 1U);
+    EXPECT_EQ(answered[0].status, SCADA_RESULT_OK);
+    EXPECT_TRUE(lines().lines[5].level);
+}
+
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
