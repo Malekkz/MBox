@@ -335,6 +335,32 @@ outside 1 to 3 or is on a test that is not `perf`, or if a share selects no
 test. `perf_shares.py list --build-dir build/perf` prints every perf test
 with its share. Its self-test is `scada-check-perf-shares-test`.
 
+## Pipeline scope and documentation links
+
+The pipeline's job `events` decides each run's scope (decision D-368):
+
+```
+python3 tools/check/ci_scope.py --event pull_request --base <base sha> --head <head sha> --labels '["..."]'
+```
+
+It prints `scope=docs` when every path of `git diff --name-only --no-renames
+<base>...<head>` is under `docs/`, and `scope=full` otherwise, for any
+event but a pull request (a dispatch with `--requested auto` excepted), for
+the label `ci: full`, and when the diff cannot be read or names no path. Its
+self-test is `scada-check-ci-scope-test`.
+
+`check (format)` runs, in both scopes:
+
+```
+python3 tools/check/doc_links.py --source-dir .
+```
+
+It fails on a relative Markdown link under `docs/` or in any `README.md`
+(not `third-party/`) to a file that does not exist, out of the repository,
+or to a `#anchor` that no heading of the file gives, by GitHub's rule for
+anchors. Links with a scheme, fenced blocks and inline code are not checked.
+Its self-test is `scada-check-doc-links-test`.
+
 ## Clang presets
 
 The pipeline builds the whole tree with Clang through the presets

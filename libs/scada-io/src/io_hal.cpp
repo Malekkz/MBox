@@ -205,7 +205,9 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
             results[each] = HalWriteResult::REFUSED;
             continue;
         }
-        const bool level = (write.value.number_u & 1U) != 0;
+        // The pattern: a list's fixed value and every fail-safe value carry
+        // nothing else (8.4, `fail_safe_raw`).
+        const bool level = (write.value.pattern & 1U) != 0;
         if (lines->shared != nullptr) {
             bool refused = false;
             const std::uint32_t shared = shared_line(*lines, write.point);
