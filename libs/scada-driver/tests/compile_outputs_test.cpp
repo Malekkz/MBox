@@ -463,6 +463,48 @@ TEST(CompileOutputs, ASingleEncodedForOnAloneIsOnOnly) {
     EXPECT_FALSE(outputs[2].on_only);  // both states encoded
 }
 
+// `invert` and an explicit write encoding exclude each other (CS A.5;
+// #136 c69, D-363): CF-646 at the target, for `on` and `off` and for
+// `values`. Before D-363 the encoding was written as it stands.
+TEST(CompileOutputs, InvertWithAnExplicitWriteEncodingIsCf646) {
+    const std::string points =
+        std::string(POINTS) +
+        "          - { name: lamp, access: wo, storage: volatile, invert: "
+        "true, address: { table: coil, register: 20, write: { on: { table: "
+        "holding, register: 20, value: 1 }, off: { table: holding, register: "
+        "20, value: 0 } } } }\n"
+        "          - { name: horn, access: wo, storage: volatile, invert: "
+        "true, address: { table: coil, register: 21, write: { values: { "
+        "true: 0, false: 1 } } } }\n";
+    for (const char* target : {"d1.lamp", "d1.horn"}) {
+        const Compiled compiled = compile_yaml(with_outputs(
+            "  - { name: a, area: a, safe_state: hold, kind: single, target: " +
+                std::string(target) + ", no_feedback: true }\n",
+            points));
+        EXPECT_TRUE(refused_with(compiled, "CF-646",
+                                 "has invert: true and an explicit write "
+                                 "encoding"))
+            << target << ": " << joined(compiled.errors);
+    }
+}
+
+// Either alone is accepted: `invert` on a target written as the converted
+// value, and an encoding on a target without `invert` (D-363).
+TEST(CompileOutputs, InvertOrAnEncodingAloneIsAccepted) {
+    const Compiled compiled = compile_yaml(with_outputs(
+        "  - { name: a, area: a, safe_state: off, kind: single, target: "
+        "d1.inverted, no_feedback: true }\n"
+        "  - { name: b, area: a, safe_state: hold, kind: single, target: "
+        "d1.lamp, no_feedback: true }\n",
+        std::string(POINTS) +
+            "          - { name: inverted, access: rw, storage: volatile, "
+            "invert: true, address: { table: coil, register: 9 } }\n"
+            "          - { name: lamp, access: wo, storage: volatile, address: "
+            "{ table: coil, register: 20, write: { values: { true: 0, false: "
+            "1 } } } }\n"));
+    EXPECT_TRUE(compiled.status.ok()) << joined(compiled.errors);
+}
+
 // A list of writes the output's kind needs, which the protocol left empty,
 // is refused at compile, not at the first command.
 TEST(CompileOutputs, AKindWithoutTheWritesItNeedsIsRefused) {
