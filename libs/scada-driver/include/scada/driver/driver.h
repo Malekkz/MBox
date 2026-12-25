@@ -204,6 +204,11 @@ struct DriverSettings {
     // unused by a Driver given its configuration (tests, the flags of
     // `scada-drv-test`).
     std::string store_dir;
+    // Local I/O only (a Driver made with a Hal): the runtime directory in
+    // which the configuration served is recorded for the stop step before
+    // any of its lines is opened (13.4, D-354); no line is opened while it
+    // cannot be. Empty: nothing is recorded (tests of the framework).
+    std::string running_dir;
     // Called on the loader thread after each load, before its result is
     // taken; empty: none. A test holds a load here (the review of 8a-3,
     // B2).
