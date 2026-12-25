@@ -3,9 +3,9 @@
 // past the bound every output takes its `on_shutdown`. `scada-io` reads its
 // own file only (`expanded/io.json`, CS 13), so the trees are of `io`.
 //
-// Two trees: a large site's, whose 99th percentile must stay under a fifth
-// of the bound, on every architecture; and one near the tag limit, printed
-// only, to show what the bound does there.
+// A large site's tree is gated: its 99th percentile stays under a fifth of
+// the bound, on every architecture. Larger ones are printed only. The file is
+// in the page cache: the storage's read time comes on top.
 
 #include "channel_end.h"
 #include "compile_fixture.h"
@@ -181,13 +181,21 @@ TEST(GenerationReadPerf, ALargeSitesFileIsReadWithinAFifthOfTheBound) {
     EXPECT_LE(p99_us * 1000, driver::detail::GENERATION_READ_BOUND_NS / 5);
 }
 
-// Not gated: past the bound every output takes its `on_shutdown`, the safe
-// side (Q5 on #528).
-TEST(GenerationReadPerf, ATreeNearTheTagLimitIsPrinted) {
-    const std::vector<std::int64_t> times =
-        times_of({.channels = 48, .devices = 16, .lines = 64}, 7);
-    ASSERT_FALSE(times.empty());
-    RecordProperty("median_us", std::to_string(times[times.size() / 2]));
+// Not gated: these figures give the largest `io` tree that validation accepts
+// (D-355), up to one near the tag limit. Past the bound every output takes
+// its `on_shutdown`, the safe side (Q5 on #528).
+TEST(GenerationReadPerf, LargerTreesArePrinted) {
+    struct Case {
+        Shape shape;
+        std::size_t loads = 0;
+    };
+    for (const Case& each :
+         {Case{{.channels = 16, .devices = 8, .lines = 16}, 100},
+          Case{{.channels = 16, .devices = 16, .lines = 32}, 100},
+          Case{{.channels = 16, .devices = 16, .lines = 64}, 50},
+          Case{{.channels = 48, .devices = 16, .lines = 64}, 7}}) {
+        ASSERT_FALSE(times_of(each.shape, each.loads).empty());
+    }
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
