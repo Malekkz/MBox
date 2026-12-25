@@ -148,10 +148,11 @@ TEST(PointRules, OneCauseAtManyInstancesIsOneError) {
                "  from template templates/meter_a.yaml:4:24 (point a)"}));
 }
 
-// --- CF-204: the cap of write_limits (D-127) ------------------------------
+// --- CF-204: the range of write_limits.max_per_day (D-363) ---------------
 
-// `write_limits.max_per_day` at most 100,000, the lead's interim cap
-// pending the contract revision on #136; 100,000 itself is valid.
+// `write_limits.max_per_day` is 0 to 100,000 (CS 4.7; #136 c55.2): the
+// schema refuses a larger value when the file is loaded (stage 3), at the
+// template's line; 0 and 100,000 are valid.
 TEST(PointRules, AtMostAHundredThousandWritesADay) {
     EXPECT_EQ(
         errors_of(meter(
@@ -160,10 +161,13 @@ TEST(PointRules, AtMostAHundredThousandWritesADay) {
             "type: uint16 } }\n"
             "  - { name: b, access: rw, storage: nvm, write_limits: { "
             "max_per_day: 100000, min_interval: 1s }, address: { table: "
-            "holding, register: 2, type: uint16 } }\n")),
-        (Lines{"drivers/modbus/line1.yaml:7:11: error CF-204: "
-               "write_limits.max_per_day must be between 0 and 100000\n"
-               "  from template templates/meter_a.yaml:4:71 (point a)"}));
+            "holding, register: 2, type: uint16 } }\n"
+            "  - { name: c, access: rw, storage: volatile, write_limits: { "
+            "max_per_day: 0 }, address: { table: holding, register: 3, "
+            "type: uint16 } }\n")),
+        (Lines{"templates/meter_a.yaml:4:71: error CF-204: "
+               "points[0].write_limits.max_per_day must be between 0 and "
+               "100000"}));
 }
 
 // --- CF-614: a write-only point is not read --------------------------------

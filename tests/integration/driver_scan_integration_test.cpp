@@ -22,6 +22,7 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
+#include "scada/test/scheduling.h"
 
 #include <gtest/gtest.h>
 
@@ -1540,6 +1541,30 @@ TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
     expect_one_episode(driver().err());
 }
 
+// j1. Started under SCHED_BATCH (it needs no privilege, and stands for a
+// real-time policy), scada-tagd and scada-io each put their main thread
+// under the normal scheduler first, so no thread of theirs stays under the
+// policy they were started with (#545, D-360). Every thread is checked:
+// only scada-io's scan thread may run under SCHED_FIFO, where it is granted.
+TEST_F(IoProcess, EveryThreadLeavesThePolicyTheProcessWasStartedWith) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    {
+        const scada::test::UnderPolicy batch(SCHED_BATCH);
+        ASSERT_TRUE(batch.set());
+        ASSERT_TRUE(start_io());
+    }
+    ASSERT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(has_thread_named(driver().pid(), "io.scan"));
+    EXPECT_EQ(scada::test::threads_off_the_normal_scheduler(tagd_pid()),
+              std::vector<std::string>{});
+    EXPECT_EQ(scada::test::threads_off_the_normal_scheduler(driver().pid(),
+                                                            "io.scan"),
+              std::vector<std::string>{});
+    EXPECT_TRUE(stops());
+    EXPECT_FALSE(has(driver().err(), "thread-policy-inherited"))
+        << driver().err();
+}
+
 // j2. scada-io takes its period from its file (D-317): it runs at 50 ms, and
 // a version that differs only in the period re-times it live.
 TEST_F(IoProcess, ThePeriodComesFromTheFileAndIsRetimedLive) {
@@ -2494,6 +2519,20 @@ void print_cycle_work(const std::string& err) {
               << "\n";
 }
 
+// The kernel settings the counted run read (#557, D-357): whether a locked
+// page can be migrated or collapsed under the process. Printed for the
+// record of each run, never judged.
+void print_kernel_settings(const std::string& err) {
+    constexpr std::string_view LABEL = "minflt-env: ";
+    const std::size_t found = err.find(LABEL);
+    EXPECT_NE(found, std::string::npos) << err;
+    if (found != std::string::npos) {
+        const std::size_t begin = found + LABEL.size();
+        std::cout << "kernel settings: "
+                  << err.substr(begin, err.find('\n', begin) - begin) << "\n";
+    }
+}
+
 void IoCountedProcess::expect_nothing_counted() {
     ASSERT_TRUE(stops());
     const std::string& err = driver().err();
@@ -2511,6 +2550,78 @@ void IoCountedProcess::expect_nothing_counted() {
     EXPECT_GE(counted(err, "wakes"), 10'000U) << err;
     print_lateness(err);
     print_cycle_work(err);
+    print_kernel_settings(err);
+}
+
+// The page `fault-test: touched=` names in `err`, as the capture writes
+// addresses; empty without it.
+std::string touched_page(const std::string& err) {
+    constexpr std::string_view TOUCHED = "fault-test: touched=";
+    const std::size_t found = err.find(TOUCHED);
+    if (found == std::string::npos) {
+        return {};
+    }
+    const std::size_t begin = found + TOUCHED.size();
+    return err.substr(begin, err.find('\n', begin) - begin);
+}
+
+// The capture's lines of `err`, for the record of a run.
+void print_capture(const std::string& err) {
+    std::istringstream lines(err);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (line.starts_with("minflt-source: ")) {
+            std::cout << line << "\n";
+        }
+    }
+}
+
+// SCADA_IO_COUNTED_TOUCH in the environment while it lives: the child
+// inherits it, so it is set before the driver starts and unset however the
+// test ends.
+class TouchSet {
+public:
+    TouchSet()
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): no driver runs yet
+        : set_(::setenv("SCADA_IO_COUNTED_TOUCH", "1", 1) == 0) {}
+    TouchSet(const TouchSet&) = delete;
+    TouchSet(TouchSet&&) = delete;
+    TouchSet& operator=(const TouchSet&) = delete;
+    TouchSet& operator=(TouchSet&&) = delete;
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): the driver has its copy
+    ~TouchSet() { ::unsetenv("SCADA_IO_COUNTED_TOUCH"); }
+
+    [[nodiscard]] bool set() const { return set_; }
+
+private:
+    bool set_;
+};
+
+// k1. The capture of a fault's source (#557, D-357) names a fault it is shown:
+// with SCADA_IO_COUNTED_TOUCH set, the scan thread of scada-io-counted (a
+// test program; nothing of the product's scan path) writes, at its 5,000th
+// counted sleep, one page that nothing touched before. The count must see
+// the fault, and the capture must list that page as new.
+TEST_F(IoCountedProcess, TheCaptureNamesAFaultOfTheScanThread) {
+    const TouchSet touch;
+    ASSERT_TRUE(touch.set());
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(driver().send_signal(SIGUSR1));
+    ASSERT_TRUE(driver().wait_for_error(
+        [](std::string_view err) {
+            return err.find("alloc: cycles-reached") != std::string_view::npos;
+        },
+        std::chrono::seconds(60)))
+        << driver().err();
+    ASSERT_TRUE(stops());
+    const std::string& err = driver().err();
+    EXPECT_GE(counted(err, "minflt"), 1U) << err;
+    const std::string page = touched_page(err);
+    ASSERT_FALSE(page.empty()) << err;
+    EXPECT_TRUE(has(err, "minflt-source: page new: " + page + " ")) << err;
+    print_capture(err);
 }
 
 // k2. The same with a command source and requests flowing over the whole

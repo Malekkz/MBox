@@ -1276,7 +1276,9 @@ TEST(WriteLimiter, AWriteSentBeforeAnEarlierOneCountsAtTheLater) {
 }
 
 TEST(WriteLimiter, LimitsAboveTheCapRefuseEveryWrite) {
-    // S2: a max_per_day above MAX_WRITES_PER_DAY is never allocated.
+    // S2: a max_per_day above MAX_WRITES_PER_DAY is never allocated. No
+    // validated tree reaches this (CS 4.7; D-363): the path is defence in
+    // depth, tested here directly at 100,001.
     const WriteLimiter at_cap(WriteLimits{.max_per_day = MAX_WRITES_PER_DAY});
     EXPECT_TRUE(at_cap.allows(NOW));
     const WriteLimiter above(

@@ -102,9 +102,15 @@ scada_add_test(scada-driver-unit-test KIND unit
   DEPENDS scada::driver scada::test-support
   # One CTest test for ChannelEngine, the longest suite (23 s of 37 s under
   # TSan), one each for ZoneTable and TextPattern, the next longest (#375),
-  # and one for the others, so that each stays well within the 60 s limit
-  # under load (the review of PR 248).
-  SUITES ChannelEngine ZoneTable TextPattern)
+  # one each for Scheduling, the heaviest of the rest (14.4 s of 36.7 s
+  # under TSan), and ActiveWatchTest, which works on the file system
+  # (#571, D-364), and one for the others, so that each stays well within
+  # the 60 s limit under load (the review of PR 248).
+  SUITES ChannelEngine ZoneTable TextPattern Scheduling ActiveWatchTest)
+# D-356's rule (D-364): 2.4 times the slowest TSan runner's time, rounded up
+# to 30 s, never above the 60 s of a unit test.
+set_tests_properties(scada-driver-unit-test.ActiveWatchTest PROPERTIES
+  TIMEOUT 30)
 # The compile step's tests read the expanded files that scada-conf's corpus
 # pins (D-185).
 target_compile_definitions(scada-driver-unit-test PRIVATE
