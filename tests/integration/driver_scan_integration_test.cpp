@@ -3513,6 +3513,17 @@ TEST_F(IoStopStep, AChangedOnShutdownThenACrashAppliesTheNewValue) {
     EXPECT_TRUE(has(writes(), "safe 4 1 applied scada-io-safe")) << writes();
 }
 
+// The number that follows the first `word` in `text`; 0 without one.
+std::int64_t number_after(const std::string& text, std::string_view word) {
+    const std::size_t found = text.find(word);
+    if (found == std::string::npos) {
+        return 0;
+    }
+    std::istringstream rest(text.substr(found + word.size()));
+    std::int64_t number = 0;
+    return rest >> number ? number : 0;
+}
+
 // The same with scada-io-held, whose loads the test holds back or starves.
 class IoOutputHeldChange : public IoOutputChange {
 protected:
@@ -3523,12 +3534,14 @@ protected:
         // The child inherits them; set before any driver starts.
         // NOLINTBEGIN(concurrency-mt-unsafe): no driver runs yet
         ASSERT_EQ(::setenv("SCADA_IO_HOLD_LOADS", hold().c_str(), 1), 0);
+        ASSERT_EQ(::setenv("SCADA_IO_HOLD_TAKES", hold_takes().c_str(), 1), 0);
         // NOLINTEND(concurrency-mt-unsafe)
     }
 
     void TearDown() override {
         // NOLINTBEGIN(concurrency-mt-unsafe): every child has ended
         ::unsetenv("SCADA_IO_HOLD_LOADS");
+        ::unsetenv("SCADA_IO_HOLD_TAKES");
         ::unsetenv("SCADA_IO_STARVE_LOADS");
         // NOLINTEND(concurrency-mt-unsafe)
         IoOutputChange::TearDown();
@@ -3559,8 +3572,33 @@ protected:
     }
 
     [[nodiscard]] fs::path hold() { return temp_dir() / "hold-loads"; }
+    [[nodiscard]] fs::path hold_takes() { return temp_dir() / "hold-takes"; }
     [[nodiscard]] fs::path starve() { return temp_dir() / "starve-loads"; }
 };
+
+// D-305's order at a stop: the command thread is joined before any
+// `on_shutdown` is written. It stands here right before it takes a request,
+// past the stop's wait for its drain, and takes the request when it goes on:
+// the safe write comes after that, and the late command is not written.
+TEST_F(IoOutputHeldChange, ACommandThreadLateToTheStopIsJoinedBeforeTheEnds) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    std::ofstream(hold_takes()) << "held\n";
+    ASSERT_TRUE(logs(driver(), "scada-io-held: take held"));
+    scada_write_request late = direct(requester().handle("d1.other"), 0);
+    late.value_type = SCADA_TYPE_BOOL;
+    ASSERT_EQ(requester().post(0, late), SCADA_OK);
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
+    const std::string& err = driver().err();
+    const std::int64_t went_on = number_after(err, "take goes on at=");
+    const std::size_t written = err.find(R"(EVENT="first_write")");
+    ASSERT_NE(written, std::string::npos) << err;
+    EXPECT_GT(went_on, 0) << err;
+    EXPECT_GT(number_after(err.substr(written), "MONO_NS=\""), went_on) << err;
+}
 
 // p5. The new version is not read in time (DI 13.5's bound): every output
 // takes its `on_shutdown` once, nothing that would have stayed is moved

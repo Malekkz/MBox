@@ -83,6 +83,9 @@ struct TestHooks {
     // by the test executable `scada-io-held` (D-355).
     std::function<void()> load_hold;
     std::function<void()> load_open_hold;
+    // Asked on the command thread before it takes requests
+    // (DriverSettings::take_gate); empty: none. Set only by the same.
+    std::function<bool()> take_gate;
 };
 
 // The process `io`. `--check` first, before anything else (no signals, no

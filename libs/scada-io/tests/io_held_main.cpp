@@ -10,7 +10,11 @@
 //   mapping of the process is refused, as in a unit whose LimitMEMLOCK is
 //   too small (D-312). The first one is the read at the generation change
 //   itself; the second is the load for the new generation.
+// - SCADA_IO_HOLD_TAKES=PATH: once the file PATH exists, the command thread
+//   stands for HOLD_TAKE before it takes requests, once, and prints when it
+//   begins and, with the monotonic time, when it goes on.
 
+#include "scada/common/clock.h"
 #include "scada/io/process.h"
 
 #include <linux/capability.h>
@@ -141,6 +145,33 @@ private:
     std::vector<std::vector<std::byte>> taken_;
 };
 
+// The command thread held between its look at the stop and its take.
+class TakeHold {
+public:
+    explicit TakeHold(std::string path) : path_(std::move(path)) {}
+
+    // On the command thread alone.
+    bool before_take() {
+        if (held_ || !there(path_)) {
+            return true;
+        }
+        held_ = true;
+        std::cerr << "scada-io-held: take held\n";
+        std::this_thread::sleep_for(HOLD_TAKE);
+        std::cerr << "scada-io-held: take goes on at=" << scada::monotonic_ns()
+                  << "\n";
+        return true;
+    }
+
+private:
+    // Past the 1 s for which a stop waits for the thread's drain, and within
+    // the stop budget.
+    static constexpr std::chrono::milliseconds HOLD_TAKE{1500};
+
+    std::string path_;
+    bool held_ = false;
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -158,6 +189,9 @@ int main(int argc, char** argv) {
     };
     const auto starver = std::make_shared<Starve>(starve);
     hooks.load_open_hold = [starver] { starver->before_load(); };
+    const auto takes =
+        std::make_shared<TakeHold>(from_environment("SCADA_IO_HOLD_TAKES"));
+    hooks.take_gate = [takes] { return takes->before_take(); };
     return scada::io::run_process(
         std::span<const char* const>(argv, static_cast<std::size_t>(argc)),
         hooks);
