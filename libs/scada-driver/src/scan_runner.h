@@ -25,6 +25,7 @@
 #include "fail_safe.h"
 #include "fail_safe_log.h"
 #include "fd_io.h"
+#include "kept_lines.h"
 #include "local_stop.h"
 #include "log_limit.h"
 #include "scada/common/log.h"
@@ -345,6 +346,16 @@ public:
     // the bound has passed, and when nothing was begun; then the scan thread
     // is stopped and joined, and `close_all` ends it.
     [[nodiscard]] bool step_end(std::int64_t now) noexcept;
+    // Main thread, while the scan runs: the limit of the generation change
+    // passed before it was joined (CS 13.5, G6): every row that does not end
+    // goes safe.
+    void generation_limit() noexcept;
+    // Main thread, after the scan thread is joined and before `close_all`:
+    // the open channels with an output that `end` does not end, moved to
+    // `kept`, which then holds their lines (13.5, D-355). Without memory a
+    // channel stays here, and `close_all` closes it.
+    void keep(const CompiledConfig& config, const ChannelEnd& end,
+              KeptLines& kept) noexcept;
     // Main thread, after the scan thread is joined (D-305 step 5): logs
     // what is left of the fail-safe journal, then closes every channel
     // opened. Returns how many states the scan thread never

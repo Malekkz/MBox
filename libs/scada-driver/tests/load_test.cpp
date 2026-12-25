@@ -1130,9 +1130,9 @@ TEST(StartLog, ALocalOutputIsHeldOnlyForRefreshOrAnActionNotCompiled) {
                         {"remote", "on_shutdown,on_generation_change"}}));
 }
 
-// A local output removed at a reload is written by the reload step of
-// scada-io (#107), not by phase 5: the record says so.
-TEST(ChangeRecords, ARemovedLocalOutputNamesTheReloadStep) {
+// A local output that is removed was written by scada-io before the change
+// (DI 13.5, D-355), not by phase 5: the record says so.
+TEST(ChangeRecords, ARemovedLocalOutputWasWrittenBeforeTheChange) {
     OutputFailSafe safe = HOLDS;
     safe.on_shutdown = FailSafeAction::SAFE;
     CompiledOutput gone = output_with("gone", safe);
@@ -1143,8 +1143,23 @@ TEST(ChangeRecords, ARemovedLocalOutputNamesTheReloadStep) {
         removed_output_records(old, config_of({output_with("kept", HOLDS)}));
     ASSERT_EQ(records.size(), 1U);
     EXPECT_EQ(records[0].message.find("phase 5"), std::string::npos);
-    EXPECT_NE(records[0].message.find("scada-io ends the channel"),
+    EXPECT_NE(records[0].message.find("applied before the change"),
               std::string::npos);
+}
+
+// Past the limit a local output is sent safe by its writer, which logs it:
+// it is not among those left held (G6; D-355).
+TEST(ChangeRecords, ALateChangeNamesNoLocalOutput) {
+    OutputFailSafe safe = HOLDS;
+    safe.safe = OrderChoice{};
+    CompiledOutput local = output_with("local", safe);
+    local.local = true;
+    const std::vector<StartRecord> records = late_change_records(
+        output_shutdowns(config_of({local, output_with("remote", safe)})),
+        5'000'000'000);
+    ASSERT_EQ(records.size(), 2U);
+    EXPECT_EQ(field(records[0], "OUTPUTS"), "1");
+    EXPECT_EQ(field(records[1], "OUTPUT"), "remote");
 }
 
 // DI 8.13.1: an output the new configuration no longer has gets its old

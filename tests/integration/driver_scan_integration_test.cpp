@@ -247,6 +247,9 @@ protected:
     // command thread runs.
     // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a fixture's setting for the fixtures built on it
     std::vector<std::string> sources;
+    // The next `add_active`'s `generation_change_limit` (CS 13.5, G6).
+    // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): as `sources`
+    std::string change_limit = "5s";
 
     ScanProcess() {
         process_name = "io";
@@ -313,7 +316,7 @@ protected:
             authority.at.line = 1;
             authority.at.column = 1;
         }
-        file->process_settings.generation_change_limit = "5s";
+        file->process_settings.generation_change_limit = change_limit;
         file->process_settings.control_attach_grace = "60s";
         // Required for `io` alone (CS 13.3); the lowest priority, so that
         // a run as root, where SCHED_FIFO is granted, takes the least from
@@ -2696,6 +2699,143 @@ TEST_F(IoOutputs, ADisabledOutputThatHoldsIsReportedUncontrolled) {
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
     EXPECT_TRUE(stops());
     EXPECT_EQ(taken(), std::vector<std::string>{"write 1 scada-io"});
+}
+
+// The outputs tree with its output `safe` at the open, and what a generation
+// change does to it (13.5; D-355's merge conditions).
+class IoOutputChange : public IoOutputs {
+protected:
+    static constexpr std::string_view CHANGED =
+        R"(MESSAGE_ID="driver-generation-changed")";
+
+    // SIM_OUTPUT with `at_start: safe`, whose safe state is on.
+    static std::string at_start_safe() {
+        std::string yaml(SIM_OUTPUT);
+        constexpr std::string_view KEY = "at_start: hold";
+        yaml.replace(yaml.find(KEY), KEY.size(), "at_start: safe");
+        return yaml;
+    }
+
+    // The tag set of a new generation: one input tag more.
+    static ChannelTags more_tags(bool with_output = true) {
+        ChannelTags tags = output_tags();
+        tags.tags.emplace_back("d1.extra");
+        if (!with_output) {
+            tags.bool_tags.clear();
+            tags.typed_tags.clear();
+        }
+        return tags;
+    }
+
+    void write_low() {
+        ASSERT_TRUE(writes_line(0));
+        ASSERT_FALSE(taken().empty());
+        ASSERT_EQ(taken().back(), "write 0 scada-io");
+    }
+    // The writes after the last command.
+    [[nodiscard]] std::vector<std::string> taken_since() {
+        std::vector<std::string> all = taken();
+        const auto last =
+            std::find(all.rbegin(), all.rend(), "write 0 scada-io");
+        return {last.base(), all.end()};
+    }
+};
+
+// p1. A kept output is not moved, although its `at_start` is `safe`: its
+// line is held through the change and opened again at the level written.
+TEST_F(IoOutputChange, AKeptOutputIsNotMovedWhateverItsAtStart) {
+    start_outputs(at_start_safe());
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    prepare_tag_set({more_tags()});
+    add_active(2, ID_B, at_start_safe());
+    ASSERT_FALSE(HasFatalFailure());
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
+    attach_again();
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    // The open at the level is the simulator's one report of it.
+    EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 0 scada-io"});
+    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="io-generation-read")"))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), R"(CONDITION="shutdown")"))
+        << driver().err();
+    EXPECT_TRUE(stops());
+}
+
+// p2. An output the new version removes ends once, before the change: one
+// write and one journal record of it, and its line is not driven again.
+TEST_F(IoOutputChange, ARemovedOutputEndsOnce) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    prepare_tag_set({more_tags(false)});
+    std::string removed(SIM_OUTPUT);
+    removed.erase(removed.find("          - { name: other"));
+    add_active(2, ID_B, removed);
+    ASSERT_FALSE(HasFatalFailure());
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
+    EXPECT_EQ(records_with(driver().err(), R"(TO="applied")"), 1U)
+        << driver().err();
+}
+
+// p3. The new version's file cannot be used: every output takes its
+// `on_shutdown` once, before anything else moves it (Q5 on #528).
+TEST_F(IoOutputChange, AnUnreadableVersionEndsEveryOutput) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    prepare_tag_set({more_tags()});
+    add_active(2, ID_B, SIM_OUTPUT);
+    ASSERT_FALSE(HasFatalFailure());
+    std::ofstream(store() / "versions" / scada::confstore::version_name(2) /
+                  "expanded" / "io.json")
+        << "{";
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-generation-unread")"))
+        << driver().err();
+    EXPECT_TRUE(has_record(
+        driver().err(),
+        {R"(MESSAGE_ID="io-generation-unread")", R"(REASON="unreadable")"}))
+        << driver().err();
+    EXPECT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"))
+        << driver().err();
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
+}
+
+// p4. G6 (CS 13.5): no version of the new generation can be run, so the
+// limit passes: the kept output goes safe once, journalled, and stays there
+// when a version runs again.
+TEST_F(IoOutputChange, PastTheLimitAKeptOutputGoesSafeAndStaysSafe) {
+    change_limit = "1s";
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    // Of the old tag set, so of no generation once the new one is built.
+    add_active(2, ID_B, SIM_OUTPUT);
+    prepare_tag_set({more_tags()});
+    ASSERT_FALSE(HasFatalFailure());
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(CONDITION="generation")")) << driver().err();
+    EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
+    add_active(3, ID_C, SIM_OUTPUT);
+    ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
+    attach_again();
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    // The second is the reopen, at the level the first wrote.
+    EXPECT_EQ(taken_since(),
+              (std::vector<std::string>{"safe 1 scada-io", "safe 1 scada-io"}));
+    EXPECT_EQ(records_with(driver().err(), R"(CONDITION="generation")"), 1U)
+        << driver().err();
+    EXPECT_TRUE(stops());
 }
 
 #ifdef SCADA_IO_COUNTED

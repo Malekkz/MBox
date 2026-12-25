@@ -1,0 +1,114 @@
+#ifndef SCADA_DRIVER_SRC_KEPT_LINES_H
+#define SCADA_DRIVER_SRC_KEPT_LINES_H
+
+// The lines of the local outputs that stay across a generation change
+// (driver interface contract 13.5; #107, D-355). Review by a person:
+// fail-safe output behaviour, restart behaviour.
+//
+// Between the join of the old generation's scan thread and the open under
+// the new one, the main thread alone holds these lines open: no other thread
+// has their states any more, so there is one writer. It writes them in one
+// case only, when the generation change passes its limit (CS 13.5, G6). Once
+// the new configuration is ready the lines are closed, and the opener opens
+// them right after, each output at the level written last.
+
+#include "channel_end.h"
+#include "fail_safe.h"
+#include "scada/common/log.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
+#include "scada/driver/reload.h"
+#include "scada/driver/transport.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace scada::driver::detail {
+
+class KeptLines {
+public:
+    // `hal` and `clock` outlive it; `log` may be null.
+    KeptLines(const Hal& hal, const Clock& clock,
+              std::shared_ptr<LogQueue> log) noexcept
+        : hal_(&hal), clock_(&clock), log_(std::move(log)) {}
+    KeptLines(const KeptLines&) = delete;
+    KeptLines& operator=(const KeptLines&) = delete;
+    KeptLines(KeptLines&&) = delete;
+    KeptLines& operator=(KeptLines&&) = delete;
+    // As `end`: no line is left held, and none released without its end.
+    ~KeptLines();
+
+    // Room for so many channels and outputs, so that neither call below
+    // allocates: a state is never lost on the way. May throw std::bad_alloc.
+    void reserve(std::size_t channels, std::size_t outputs);
+    // The state of channel `index` of the configuration left, whose scan
+    // thread is joined.
+    void hold(std::size_t index,
+              std::unique_ptr<HalChannelState> state) noexcept;
+    // An output of a channel held that stays, and the value last written to
+    // its line.
+    void stays(const OutputAt& place,
+               const std::optional<RawValue>& written) noexcept;
+    // The configuration left, which every call reads until the lines are
+    // closed.
+    void own(std::unique_ptr<CompiledConfig> config) noexcept {
+        config_ = std::move(config);
+    }
+    [[nodiscard]] bool empty() const noexcept { return channels_.empty(); }
+
+    // The limit of the change has passed (G6): every output that stays and
+    // has a safe value is written to it, once, whatever its
+    // `on_generation_change`, journalled and logged. The next call does
+    // nothing.
+    void limit_passed() noexcept;
+
+    // The new configuration, before its channels are opened: each output
+    // that stays is given its level (AtStart::LEVEL), or `hold` when none is
+    // known; never its `at_start`. One the new configuration does not serve
+    // after all ends when the lines are closed.
+    void hand_over(CompiledConfig& next) noexcept;
+
+    // Closes every line, right before the opener opens them again: first
+    // each output that `hand_over` found gone writes its `on_shutdown`.
+    void close() noexcept;
+
+    // The process ends, or no configuration follows: every output writes
+    // its `on_shutdown` once, then the lines are closed.
+    void end() noexcept;
+
+private:
+    struct Held {
+        std::size_t index = 0;
+        std::unique_ptr<HalChannelState> state;
+    };
+    struct Output {
+        OutputAt place;
+        std::optional<RawValue> written;
+        bool gone = false;
+    };
+
+    // Writes `choice` to the line of `output`, once; journalled and logged
+    // under `condition`.
+    void write(Output& output, const OrderChoice& choice,
+               FailSafeCondition condition) noexcept;
+    // The `on_shutdown` of `output`; with `hold` its level is reported.
+    void end_output(Output& output) noexcept;
+    void release() noexcept;
+
+    const Hal* hal_;
+    const Clock* clock_;
+    std::shared_ptr<LogQueue> log_;
+    std::unique_ptr<CompiledConfig> config_;
+    std::vector<Held> channels_;
+    std::vector<Output> outputs_;
+    bool limited_ = false;
+};
+
+}  // namespace scada::driver::detail
+
+#endif  // SCADA_DRIVER_SRC_KEPT_LINES_H

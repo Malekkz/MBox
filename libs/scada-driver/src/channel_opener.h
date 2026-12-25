@@ -33,6 +33,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace scada::driver::detail {
@@ -151,6 +152,13 @@ public:
     // stop, whose stop cycles take over every state handed over before
     // stop().
     std::size_t close_all() noexcept;
+
+    // Main thread, as close_all: the state of channel `index` instead of its
+    // close, null when it is not open. The caller closes it (D-355).
+    [[nodiscard]] std::unique_ptr<HalChannelState> take_state(
+        std::size_t index) noexcept {
+        return std::move(entries_[index].state);
+    }
 
 private:
     struct Entry {

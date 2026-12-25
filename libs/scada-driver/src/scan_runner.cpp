@@ -673,6 +673,47 @@ bool ScanRunner::step_end(std::int64_t now) noexcept {
     return !ending_.has_value() || ending_->step(now);
 }
 
+void ScanRunner::generation_limit() noexcept {
+    if (scan_ != nullptr && scan_->engine() != nullptr) {
+        scan_->engine()->request_generation_limit();
+    }
+}
+
+void ScanRunner::keep(const CompiledConfig& config, const ChannelEnd& end,
+                      KeptLines& kept) noexcept {
+    ScanEngine* const engine = scan_ == nullptr ? nullptr : scan_->engine();
+    if (engine == nullptr || opener_ == nullptr || end.every) {
+        return;
+    }
+    try {
+        std::vector<OutputAt> staying = served_outputs(config);
+        std::erase_if(staying, [&end](const OutputAt& place) {
+            return std::ranges::find(end.gone, place) != end.gone.end();
+        });
+        kept.reserve(opener_->size(), staying.size());
+        for (std::uint32_t index = 0; index < opener_->size(); ++index) {
+            const auto of_channel = [index](const OutputAt& place) {
+                return place.channel == index;
+            };
+            if (std::ranges::none_of(staying, of_channel)) {
+                continue;
+            }
+            std::unique_ptr<HalChannelState> state = opener_->take_state(index);
+            if (state == nullptr) {
+                continue;  // not open: no line to hold
+            }
+            kept.hold(index, std::move(state));
+            for (const OutputAt& place : staying) {
+                if (of_channel(place)) {
+                    kept.stays(place, engine->last_written(place));
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return;
+    }
+}
+
 std::size_t ScanRunner::close_all() noexcept {
     if (opener_ == nullptr) {
         return 0;
