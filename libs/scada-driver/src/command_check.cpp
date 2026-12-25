@@ -397,6 +397,8 @@ std::int32_t protocol_error(Reason reason, std::uint32_t raw) noexcept {
 
 WriteLimiter::WriteLimiter(WriteLimits limits)
     : limits_(limits),
+      // Unreachable from a validated tree (CS 4.7: 0 to 100,000; D-363):
+      // kept as defence in depth, and tested directly.
       refuse_all_(limits.max_per_day > MAX_WRITES_PER_DAY),
       times_(refuse_all_ ? 0 : static_cast<std::size_t>(limits.max_per_day)) {
     // At most `max_per_day` reservations, or one under `min_interval`

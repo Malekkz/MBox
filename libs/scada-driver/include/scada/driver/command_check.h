@@ -161,7 +161,9 @@ class WriteLimiter {
 public:
     // Allocates the window and the reservations once, `max_per_day` times
     // at most MAX_WRITES_PER_DAY. Limits above that cap refuse every write
-    // (fail closed). May throw std::bad_alloc.
+    // (fail closed): defence in depth, unreachable from a validated tree,
+    // since validation (CF-204) and the compile (CF-641) refuse such a
+    // value (CS 4.7; D-363). May throw std::bad_alloc.
     explicit WriteLimiter(WriteLimits limits);
 
     // True when the limits have no write, counted or reserved and not
