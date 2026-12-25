@@ -418,6 +418,19 @@ set_tests_properties(scada-driver-refused-root-test PROPERTIES LABELS root
   RESOURCE_LOCK scada-check-user)
 add_dependencies(scada-driver-refused-root-test
   scada-tagd scada-drv-test scada-driver-test-sim scada-test-as-user)
+
+# scada-conf's main thread leaves the policy it was started with, and says
+# so once when it may not (#545, D-360): its modes run as the user 65533,
+# so the label `root`.
+scada_add_test(scada-conf-main-policy-root-test KIND integration
+  SOURCES main_policy_root_integration_test.cpp
+  DEPENDS scada::test-support
+  ENVIRONMENT
+    "SCADA_CONF_COMMAND=$<TARGET_FILE:scada-conf>"
+    "SCADA_TEST_AS_USER_COMMAND=${as_user_command}")
+set_tests_properties(scada-conf-main-policy-root-test PROPERTIES LABELS root
+  RESOURCE_LOCK scada-check-user)
+add_dependencies(scada-conf-main-policy-root-test scada-conf scada-test-as-user)
 # The reload on the reference load (D-223) is a performance test: run by
 # `ctest --preset perf`, with the release flags, and not by the
 # integration runs.

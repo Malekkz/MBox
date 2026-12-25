@@ -1,0 +1,4 @@
+# write_limits.max_per_day is 0 to 100,000 (CS 4.7; #136 c55.2, D-363),
+# refused at stage 3 with the range code: 0 and 100,000 pass, 100,001 is
+# CF-204. Invented.
+templates/limits_a.yaml:6:74: CF-204

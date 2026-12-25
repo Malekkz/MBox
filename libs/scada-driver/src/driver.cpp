@@ -603,7 +603,7 @@ private:
     // One WARNING per process the first time a thread had to keep the
     // process's own scheduling policy, because the kernel refused the
     // normal one (SCHED_IDLE that may not be left; D-349). `thread` names
-    // it.
+    // it: `main` for the main thread, checked first (D-360).
     void note_policy(ThreadPolicy policy, std::string_view thread) noexcept {
         if (policy != ThreadPolicy::INHERITED || policy_noted_) {
             return;
@@ -5731,6 +5731,13 @@ RunEnd Driver::Impl::run(Status& failure) noexcept {
         return RunEnd::FAILED;
     }
     ran_ = true;
+    // The main thread first, which `run` is called on (#545, D-360): its
+    // `main()` put it under the normal scheduler before any thread existed,
+    // so a policy kept here was refused. It takes the process's one record
+    // (D-349), and no later thread writes another.
+    if (kept_scheduler_policy().has_value()) {
+        note_policy(ThreadPolicy::INHERITED, "main");
+    }
     if (from_store_ && settings_status_.ok()) {
         return run_store(failure);
     }

@@ -16,6 +16,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <functional>
@@ -177,6 +178,14 @@ int run_check(std::span<const std::string_view> arguments, const Hal& hal,
 
 bool asks_for_check(std::span<const std::string_view> arguments) noexcept {
     return !arguments.empty() && arguments.front() == "--check";
+}
+
+bool argv_asks_for_check(std::span<const char* const> argv) noexcept {
+    if (argv.size() < 2 || argv[1] == nullptr) {
+        return false;
+    }
+    const std::array<std::string_view, 1> first{argv[1]};
+    return asks_for_check(first);
 }
 
 }  // namespace scada::driver
