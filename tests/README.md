@@ -54,7 +54,10 @@ container's default of 64 MiB can fail them with ENOSPC. Where
 locked page under heavy load, and the scan thread's next touch of it
 faults (decision D-357). When the count is not 0, `scada-io-counted`
 writes `minflt-source:` lines that say what changed and when, and its
-`minflt-env:` line gives that setting.
+`minflt-env:` line gives that setting. The pipeline's integration shares
+set it to 0 and configure with `SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION=1`,
+so these tests fail at once there unless it reads 0. Elsewhere they run
+with their bound of 0 whatever it reads, and a failure names it.
 
 To show that code makes no system call, the program under test calls
 `scada::test::mark_trace_begin()` and `mark_trace_end()` around it, and the

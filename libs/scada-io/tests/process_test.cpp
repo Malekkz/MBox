@@ -2,19 +2,28 @@
 // process name and its command line.
 
 #include "scada/io/process.h"
+#include "scada/common/log.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/driver/driver.h"
+#include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
+#include <ios>
+#include <memory>
 #include <new>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace scada::io::test {
@@ -130,6 +139,82 @@ TEST(Process, HelpNeedsNoStore) {
 void throw_bad_alloc() {
     static_cast<void>(std::fputs("the hook ran\n", stderr));
     throw std::bad_alloc();
+}
+
+// Each record a logger delivered, as "level|message|MESSAGE_ID".
+class RecordsSink final : public LogSink {
+public:
+    explicit RecordsSink(std::vector<std::string>& lines) : lines_(&lines) {}
+    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
+        try {
+            std::string line = std::to_string(static_cast<int>(record.level));
+            line.append("|").append(record.message);
+            for (const LogField& field : record.fields) {
+                if (field.key == "MESSAGE_ID") {
+                    line.append("|").append(field.value);
+                }
+            }
+            lines_->push_back(std::move(line));
+        } catch (...) {
+            return {StatusCode::RESOURCE_EXHAUSTED, "no memory"};
+        }
+        return {};
+    }
+
+private:
+    std::vector<std::string>* lines_;
+};
+
+// The records of warn_if_locked_pages_movable on a file holding `content`,
+// or on no file at all when `content` is empty and `missing` is set.
+std::vector<std::string> records_for(const std::string& content,
+                                     bool missing = false) {
+    std::vector<std::string> lines;
+    const std::optional<scada::test::TempDirectory> temp =
+        scada::test::TempDirectory::create("scada-io-compaction");
+    EXPECT_TRUE(temp.has_value());
+    if (!temp) {
+        return lines;
+    }
+    const std::filesystem::path path = temp->path() / "setting";
+    if (!missing) {
+        std::ofstream file(path, std::ios::binary);
+        file << content;
+    }
+    {
+        Result<Logger> made =
+            Logger::create(std::make_unique<RecordsSink>(lines),
+                           LoggerOptions{.component = "scada-io-test",
+                                         .min_level = LogLevel::DEBUG});
+        EXPECT_TRUE(made.ok());
+        if (!made.ok()) {
+            return lines;
+        }
+        Logger logger = std::move(made).value();
+        warn_if_locked_pages_movable(logger, path.string());
+    }  // the logger's end delivers every record
+    return lines;
+}
+
+// D-357: one WARNING when compaction can move locked pages, with its fixed
+// MESSAGE_ID; nothing for any other content or no file.
+TEST(Process, ASettingOfOneLogsOneWarning) {
+    const std::string warning =
+        std::to_string(static_cast<int>(LogLevel::WARNING)) +
+        "|vm.compact_unevictable_allowed is 1: the kernel's compaction can "
+        "move locked pages, and the scan thread can take a minor page "
+        "fault|io-locked-pages-movable";
+    EXPECT_EQ(records_for("1\n"), std::vector<std::string>{warning});
+    EXPECT_EQ(records_for("1"), std::vector<std::string>{warning});
+}
+
+TEST(Process, AnyOtherSettingOrNoFileLogsNothing) {
+    for (const char* content : {"0\n", "0", "", "\n", "2\n", "10\n", "1 \n",
+                                " 1\n", "1\n1\n", "yes\n"}) {
+        EXPECT_EQ(records_for(content), std::vector<std::string>{})
+            << "content \"" << content << "\"";
+    }
+    EXPECT_EQ(records_for("", true), std::vector<std::string>{});
 }
 
 [[noreturn]] void run_with_a_throwing_hook() {

@@ -11,6 +11,7 @@
 #if SCADA_IT_GPIO_SIM
 #include "gpio_sim.h"
 #include "scada/common/fd.h"
+#include "scada/test/compaction.h"
 #include "scada/test/skip.h"
 #endif
 #include "requester.h"
@@ -1324,6 +1325,13 @@ void expect_one_memory_lock_record(const std::string& err) {
     const std::size_t locked = records_with(err, "io-memory-locked");
     const std::size_t refused = records_with(err, "io-memory-lock-refused");
     EXPECT_EQ(locked + refused, 1U) << err;
+    // With the lock held, the WARNING of D-357 where the setting reads 1;
+    // never without it.
+    const bool movable =
+        locked == 1 && scada::test::unevictable_compaction_setting() == "1";
+    EXPECT_EQ(records_with(err, "io-locked-pages-movable"), movable ? 1U : 0U)
+        << scada::test::unevictable_compaction_note() << "\n"
+        << err;
     if (refused == 1) {
         EXPECT_TRUE(has_record(
             err, {R"(MESSAGE_ID="io-memory-lock-refused")", "ERRNO="}))
@@ -2383,6 +2391,18 @@ protected:
         on_tmpfs = true;
     }
 
+    // Where the pipeline requires it, the kernel setting under which the
+    // bound of 0 minor faults holds, checked before anything starts
+    // (D-357). Elsewhere the bound stays and the test runs.
+    void SetUp() override {
+        IoProcess::SetUp();
+        const std::string refusal =
+            scada::test::unevictable_compaction_refusal();
+        if (!refusal.empty()) {
+            FAIL() << refusal;
+        }
+    }
+
     // scada-io-counted stops, having run its 10,000 counted cycles without
     // an allocation or a minor fault of the scan thread, and re-timed twice
     // within them.
@@ -2481,7 +2501,9 @@ void IoCountedProcess::expect_nothing_counted() {
     EXPECT_EQ(counted_word(err, "allocations"), "0") << err;
     // The scan thread's own minor faults over the armed cycles: its stack
     // prefaulted and its memory locked, nothing it touches is new.
-    EXPECT_EQ(counted_word(err, "minflt"), "0") << err;
+    EXPECT_EQ(counted_word(err, "minflt"), "0")
+        << scada::test::unevictable_compaction_note() << "\n"
+        << err;
     // Two re-times inside the counted cycles, 1 ms to 2 ms and back
     // (D-323): about 500 sleeps 2 ms apart, so at least 100 of them.
     EXPECT_GE(counted(err, "retimed"), 100U) << err;
@@ -2517,35 +2539,14 @@ void print_capture(const std::string& err) {
     }
 }
 
-// SCADA_IO_COUNTED_TOUCH in the environment while it lives: the child
-// inherits it, so it is set before the driver starts and unset however the
-// test ends.
-class TouchSet {
-public:
-    TouchSet()
-        // NOLINTNEXTLINE(concurrency-mt-unsafe): no driver runs yet
-        : set_(::setenv("SCADA_IO_COUNTED_TOUCH", "1", 1) == 0) {}
-    TouchSet(const TouchSet&) = delete;
-    TouchSet(TouchSet&&) = delete;
-    TouchSet& operator=(const TouchSet&) = delete;
-    TouchSet& operator=(TouchSet&&) = delete;
-    // NOLINTNEXTLINE(concurrency-mt-unsafe): the driver has its copy
-    ~TouchSet() { ::unsetenv("SCADA_IO_COUNTED_TOUCH"); }
-
-    [[nodiscard]] bool set() const { return set_; }
-
-private:
-    bool set_;
-};
-
 // k1. The capture of a fault's source (#557, D-357) names a fault it is shown:
 // with SCADA_IO_COUNTED_TOUCH set, the scan thread of scada-io-counted (a
 // test program; nothing of the product's scan path) writes, at its 5,000th
 // counted sleep, one page that nothing touched before. The count must see
 // the fault, and the capture must list that page as new.
 TEST_F(IoCountedProcess, TheCaptureNamesAFaultOfTheScanThread) {
-    const TouchSet touch;
-    ASSERT_TRUE(touch.set());
+    // In scada-io-counted's environment only, never in the test's.
+    driver_env = {"SCADA_IO_COUNTED_TOUCH=1"};
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io());
     ASSERT_TRUE(reads("d1.button", 1));

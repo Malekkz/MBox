@@ -311,6 +311,21 @@ These follow from the tag database contract (sections 1, 3.4 and 12):
   the pages of a process that does not lock its memory can be swapped out;
   that delays a read, it does not break one. A real-time service keeps its
   mappings resident with `mlockall` and a `LimitMEMLOCK` sized as below.
+- On a unit that runs `scada-io`, `vm.compact_unevictable_allowed` is 0
+  (`sysctl vm.compact_unevictable_allowed`; decision D-357). The reason:
+  at 1, the kernel's memory compaction moves pages locked with `mlockall`
+  as it moves any other page, and the scan thread's next touch of a moved
+  page is a minor page fault, which waits for the move to finish. The
+  scan thread's bound of 0 minor faults, which the tests hold it to
+  (decisions D-312 and D-357), holds only at 0. The cost: compaction then leaves locked memory where it is, so on a
+  fragmented system an allocation of many contiguous pages (a huge page, a
+  large buffer of a device driver) fails or waits for reclaim more often.
+  The kernel's default is 1, or 0 on a kernel built with `PREEMPT_RT`.
+  `scada-io` reads the setting once at its start and, if it is 1 and its
+  memory is locked, logs the WARNING `io-locked-pages-movable` (driver
+  interface contract 11.3); it runs either way. Until the installed
+  configuration carries a drop-in for it, set it in a file of
+  `/etc/sysctl.d/` by hand.
 - Every service unit sets `MemorySwapMax=0` (decision D-297). With cgroup
   v2 and swap accounting, a service's memory is then never swapped out:
   under memory pressure the kernel ends the service and systemd restarts

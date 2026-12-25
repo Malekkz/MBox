@@ -281,6 +281,16 @@ if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
       "SCADA_TAG_QUEUE_COMMAND=${queue_command}")
   add_dependencies(scada-tag-rt-integration-test
     scada-tagd scada-tag-test-peer scada-tag-rt-probe scada-tag-test-queue)
+  # The kernel setting under which its bound of 0 page faults holds
+  # (D-357): where the environment of the configure step has
+  # SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION=1 (the pipeline's hosted
+  # runners, which set vm.compact_unevictable_allowed to 0), the test fails
+  # at once unless the setting reads 0. Read here, into the test's own
+  # environment, as SCADA_REQUIRE_GPIO_SIM is.
+  if("$ENV{SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION}" STREQUAL "1")
+    set_property(TEST scada-tag-rt-integration-test APPEND PROPERTY
+      ENVIRONMENT "SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION=1")
+  endif()
 endif()
 
 # Retained values and the generation change with real processes: the
@@ -546,6 +556,12 @@ if(NOT SCADA_SANITIZER)
   scada_test_command(io_counted_command scada-io-counted)
   set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
     ENVIRONMENT "SCADA_IO_COUNTED_COMMAND=${io_counted_command}")
+  # The kernel setting under which the counted bound of 0 minor faults
+  # holds, required as for scada-tag-rt-integration-test above (D-357).
+  if("$ENV{SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION}" STREQUAL "1")
+    set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
+      ENVIRONMENT "SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION=1")
+  endif()
   # SCADA_IO_TIMED: the wake's timing test (D-331), whose timing means
   # nothing under a sanitizer's runtime.
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE

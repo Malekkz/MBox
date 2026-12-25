@@ -6,6 +6,7 @@
 // framework's Driver. The executable's `main` only hands it the command
 // line; the logic is here, so that it is unit-tested.
 
+#include "scada/common/log.h"
 #include "scada/driver/driver.h"
 
 #include <cstdint>
@@ -47,6 +48,17 @@ struct ProcessOptions {
 
 // The usage text, for `--help` and for a malformed command line.
 [[nodiscard]] std::string_view usage() noexcept;
+
+// The kernel setting that lets compaction move locked pages (D-357).
+inline constexpr std::string_view COMPACT_UNEVICTABLE_ALLOWED =
+    "/proc/sys/vm/compact_unevictable_allowed";
+
+// Once at the start, after the memory lock is held (D-312), never in the
+// scan: reads the file at `path` once, read only, and logs one WARNING
+// `io-locked-pages-movable` if it holds exactly "1", with or without a
+// newline (DI 11.3; D-357). Anything else, a missing or unreadable file
+// included, logs nothing. Never stops the start. May throw std::bad_alloc.
+void warn_if_locked_pages_movable(Logger& logger, const std::string& path);
 
 // What a test build changes of a run. The product's `main` passes none.
 struct TestHooks {
