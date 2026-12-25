@@ -3,14 +3,22 @@
 name: pipeline
 
 on:
-  # The three default types, and two that change what a run tests: a draft
-  # that becomes ready, and an edit that changes the base (D-112). An edit of
-  # only the title or the description runs no job (the job `events` below).
+  # The three default types, and three that change what a run tests: a
+  # draft that becomes ready, an edit that changes the base (D-112), and the
+  # label `ci: full`, which makes a docs-only pull request run in full
+  # (D-368). An edit of only the title or the description, and any other
+  # label, runs no job (the job `events` below).
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    types: [opened, synchronize, reopened, ready_for_review, edited, labeled]
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      scope:
+        description: "full: build and test everything; auto: docs only when every path changed since main is under docs/ (D-368)"
+        type: choice
+        options: ["full", "auto"]
+        default: "full"
 
 permissions:
   contents: read
@@ -21,12 +29,18 @@ permissions:
 # workflow's concurrency cannot read a job's output, so it writes the same
 # expression as the step `decide`, character for character.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}${{ (github.event.action == 'edited' && github.event.changes.base == null) && '-edit' || '' }}
+  group: "${{ github.workflow }}-${{ github.ref }}${{ ((github.event.action == 'edited' && github.event.changes.base == null) || (github.event.action == 'labeled' && github.event.label.name != 'ci: full')) && '-edit' || '' }}"
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Whether this run tests anything (D-112): every run but that of an edit
-  # of only a pull request's title or description. Every other job needs it,
+  # of only a pull request's title or description, or of a label other than
+  # `ci: full`. And its scope (D-368): `docs` when every path a pull request
+  # changes is under docs/ (tools/check/ci_scope.py), `full` otherwise and
+  # for every push and dispatch but one that asks for `auto`. Under `docs`
+  # the build, test and lint shares are skipped; `check (format)` runs the
+  # source-only checks, and the jobs with the required names pass with
+  # "docs only: not built". Every other job needs it,
   # runs only if `run` is true, and has its name from an expression, so that
   # a skipped check never takes the place of a real check of the same commit
   # (GitHub reads the latest check of a name, and a skipped required check
@@ -42,20 +56,41 @@ jobs:
     outputs:
       run: ${{ steps.decide.outputs.run }}
       prefix: ${{ steps.decide.outputs.prefix }}
+      scope: ${{ steps.scope.outputs.scope }}
     steps:
       - name: Decide whether this run tests anything
         id: decide
         env:
-          TEXT_ONLY: ${{ github.event.action == 'edited' && github.event.changes.base == null }}
+          TEXT_ONLY: "${{ ((github.event.action == 'edited' && github.event.changes.base == null) || (github.event.action == 'labeled' && github.event.label.name != 'ci: full')) }}"
         run: |
           if [ "${TEXT_ONLY}" = true ]; then
             echo "run=false" >> "${GITHUB_OUTPUT}"
             echo "prefix=(not run) " >> "${GITHUB_OUTPUT}"
-            echo "An edit of the title or the description: no job runs."
+            echo "An edit of the title or the description, or a label other than 'ci: full': no job runs."
           else
             echo "run=true" >> "${GITHUB_OUTPUT}"
             echo "prefix=" >> "${GITHUB_OUTPUT}"
           fi
+      - uses: actions/checkout@v5
+        if: steps.decide.outputs.run == 'true'
+        with:
+          persist-credentials: false
+          # The diff runs from the merge base of the pull request's base.
+          fetch-depth: 0
+      # The scope, with the reason and the paths counted in the log.
+      - name: Decide the scope
+        id: scope
+        if: steps.decide.outputs.run == 'true'
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'workflow_dispatch' && 'origin/main' || '') }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && github.sha || '') }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          REQUESTED: ${{ inputs.scope || 'full' }}
+        run: >-
+          python3 tools/check/ci_scope.py --event "${EVENT}"
+          --base "${BASE}" --head "${HEAD}" --labels "${LABELS:-[]}"
+          --requested "${REQUESTED}" >> "${GITHUB_OUTPUT}"
 
   # The dev build and its tests, on each architecture, in three shares of
   # their own time limit (decision D-302): `unit` (every test not labelled
@@ -70,7 +105,7 @@ jobs:
   build-test-x86-64-share:
     name: ${{ needs.events.outputs.prefix }}build and test (x86-64, ${{ matrix.share }})
     needs: events
-    if: needs.events.outputs.run == 'true'
+    if: needs.events.outputs.run == 'true' && needs.events.outputs.scope == 'full'
     runs-on: ubuntu-24.04
     # 40 minutes (D-198), for each share (D-302).
     timeout-minutes: 40
@@ -152,9 +187,16 @@ jobs:
       - name: Every build and test (x86-64) share passed
         env:
           EVENTS_RESULT: ${{ needs.events.result }}
+          SCOPE: ${{ needs.events.outputs.scope }}
           SHARES_RESULT: ${{ needs.build-test-x86-64-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
+          # A docs-only pull request builds nothing (D-368).
+          if [ "${SCOPE}" = docs ]; then
+            test "${EVENTS_RESULT}" = success
+            echo "docs only: not built"
+            exit 0
+          fi
           echo "build and test (x86-64) shares: ${SHARES_RESULT}"
           test "${EVENTS_RESULT}" = success
           test "${SHARES_RESULT}" = success
@@ -162,7 +204,7 @@ jobs:
   build-test-arm64-share:
     name: ${{ needs.events.outputs.prefix }}build and test (ARM64, ${{ matrix.share }})
     needs: events
-    if: needs.events.outputs.run == 'true'
+    if: needs.events.outputs.run == 'true' && needs.events.outputs.scope == 'full'
     runs-on: ubuntu-24.04-arm
     # 40 minutes (D-198), for each share (D-302).
     timeout-minutes: 40
@@ -244,9 +286,16 @@ jobs:
       - name: Every build and test (ARM64) share passed
         env:
           EVENTS_RESULT: ${{ needs.events.result }}
+          SCOPE: ${{ needs.events.outputs.scope }}
           SHARES_RESULT: ${{ needs.build-test-arm64-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
+          # A docs-only pull request builds nothing (D-368).
+          if [ "${SCOPE}" = docs ]; then
+            test "${EVENTS_RESULT}" = success
+            echo "docs only: not built"
+            exit 0
+          fi
           echo "build and test (ARM64) shares: ${SHARES_RESULT}"
           test "${EVENTS_RESULT}" = success
           test "${SHARES_RESULT}" = success
@@ -258,7 +307,7 @@ jobs:
   release-build-test-x86-64-share:
     name: ${{ needs.events.outputs.prefix }}release build and test (x86-64, ${{ matrix.share }})
     needs: events
-    if: needs.events.outputs.run == 'true'
+    if: needs.events.outputs.run == 'true' && needs.events.outputs.scope == 'full'
     runs-on: ubuntu-24.04
     # 40 minutes, as the dev build (D-198, D-221), for each share (D-302).
     timeout-minutes: 40
@@ -336,9 +385,16 @@ jobs:
       - name: Every release build and test (x86-64) share passed
         env:
           EVENTS_RESULT: ${{ needs.events.result }}
+          SCOPE: ${{ needs.events.outputs.scope }}
           SHARES_RESULT: ${{ needs.release-build-test-x86-64-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
+          # A docs-only pull request builds nothing (D-368).
+          if [ "${SCOPE}" = docs ]; then
+            test "${EVENTS_RESULT}" = success
+            echo "docs only: not built"
+            exit 0
+          fi
           echo "release build and test (x86-64) shares: ${SHARES_RESULT}"
           test "${EVENTS_RESULT}" = success
           test "${SHARES_RESULT}" = success
@@ -346,7 +402,7 @@ jobs:
   release-build-test-arm64-share:
     name: ${{ needs.events.outputs.prefix }}release build and test (ARM64, ${{ matrix.share }})
     needs: events
-    if: needs.events.outputs.run == 'true'
+    if: needs.events.outputs.run == 'true' && needs.events.outputs.scope == 'full'
     runs-on: ubuntu-24.04-arm
     # 40 minutes, as the dev build (D-198, D-221), for each share (D-302).
     timeout-minutes: 40
@@ -424,9 +480,16 @@ jobs:
       - name: Every release build and test (ARM64) share passed
         env:
           EVENTS_RESULT: ${{ needs.events.result }}
+          SCOPE: ${{ needs.events.outputs.scope }}
           SHARES_RESULT: ${{ needs.release-build-test-arm64-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
+          # A docs-only pull request builds nothing (D-368).
+          if [ "${SCOPE}" = docs ]; then
+            test "${EVENTS_RESULT}" = success
+            echo "docs only: not built"
+            exit 0
+          fi
           echo "release build and test (ARM64) shares: ${SHARES_RESULT}"
           test "${EVENTS_RESULT}" = success
           test "${SHARES_RESULT}" = success
@@ -449,7 +512,7 @@ jobs:
   perf-share:
     name: ${{ needs.events.outputs.prefix }}perf (${{ matrix.arch }}, share ${{ matrix.share }} of 3)
     needs: events
-    if: needs.events.outputs.run == 'true'
+    if: needs.events.outputs.run == 'true' && needs.events.outputs.scope == 'full'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     # As in the dev build: the latency tests put the writer and the readers
@@ -540,9 +603,16 @@ jobs:
       - name: Every perf share passed on both architectures
         env:
           EVENTS_RESULT: ${{ needs.events.result }}
+          SCOPE: ${{ needs.events.outputs.scope }}
           SHARES_RESULT: ${{ needs.perf-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
+          # A docs-only pull request builds nothing (D-368).
+          if [ "${SCOPE}" = docs ]; then
+            test "${EVENTS_RESULT}" = success
+            echo "docs only: not built"
+            exit 0
+          fi
           echo "perf shares: ${SHARES_RESULT}"
           test "${EVENTS_RESULT}" = success
           test "${SHARES_RESULT}" = success
@@ -557,7 +627,7 @@ jobs:
   clang-build-share:
     name: ${{ needs.events.outputs.prefix }}clang build (${{ matrix.preset }})
     needs: events
-    if: needs.events.outputs.run == 'true'
+    if: needs.events.outputs.run == 'true' && needs.events.outputs.scope == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -588,9 +658,16 @@ jobs:
       - name: Every Clang build share passed
         env:
           EVENTS_RESULT: ${{ needs.events.result }}
+          SCOPE: ${{ needs.events.outputs.scope }}
           SHARES_RESULT: ${{ needs.clang-build-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
+          # A docs-only pull request builds nothing (D-368).
+          if [ "${SCOPE}" = docs ]; then
+            test "${EVENTS_RESULT}" = success
+            echo "docs only: not built"
+            exit 0
+          fi
           echo "clang build shares: ${SHARES_RESULT}"
           test "${EVENTS_RESULT}" = success
           test "${SHARES_RESULT}" = success
@@ -607,13 +684,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      # A docs-only pull request builds nothing (D-368); the check still
+      # reports, under its required name.
+      - name: Docs only
+        if: needs.events.outputs.scope == 'docs'
+        run: 'echo "docs only: not built"'
       - uses: actions/checkout@v5
+        if: needs.events.outputs.scope == 'full'
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
+        if: needs.events.outputs.scope == 'full'
         with:
           herd7: "true"
       - name: Model check (conformance test 4)
+        if: needs.events.outputs.scope == 'full'
         run: |
           cmake --preset dev -DSCADA_REQUIRE_HERD7=ON
           ctest --preset model --verbose
@@ -652,12 +737,19 @@ jobs:
         run: >-
           cmake --preset dev "-DSCADA_CHECK_ONLY=format;decisions"
           -DSCADA_CHECK_DECISIONS_BASE="${DECISIONS_BASE}"
-      # The self-tests of the selection, of the splits and of the decisions
-      # check.
+      # The self-tests of the selection, of the splits, of the decisions
+      # check, of the pipeline's scope and of the link check (D-368).
       - name: Self-test of the lint selection, the split and the decisions check
         run: >-
-          ctest --preset dev -R '^scada-check-(selection|shares|decisions)-test$'
+          ctest --preset dev -R '^scada-check-(selection|shares|decisions|ci-scope|doc-links)-test$'
           --output-on-failure --no-tests=error
+      # The checks that read only sources, in both scopes (D-368): the
+      # conformance indexes against the contracts (CMake scripts; nothing is
+      # built) and the relative links of docs/ and every README.md.
+      - name: Conformance indexes and documentation links
+        run: |
+          ctest --preset dev -R 'conformance-index' --output-on-failure --no-tests=error
+          python3 tools/check/doc_links.py --source-dir .
       - name: Formatter and decisions check
         run: cmake --build --preset dev --target check
 
@@ -669,7 +761,7 @@ jobs:
   check-query:
     name: ${{ needs.events.outputs.prefix }}check (banned, rt, share ${{ matrix.share }} of ${{ strategy.job-total }})
     needs: events
-    if: needs.events.outputs.run == 'true'
+    if: needs.events.outputs.run == 'true' && needs.events.outputs.scope == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -707,7 +799,7 @@ jobs:
   check-tidy:
     name: ${{ needs.events.outputs.prefix }}check (tidy ${{ matrix.share }} of ${{ strategy.job-total }})
     needs: events
-    if: needs.events.outputs.run == 'true'
+    if: needs.events.outputs.run == 'true' && needs.events.outputs.scope == 'full'
     runs-on: ubuntu-24.04
     # A share of a full lint took about 10 minutes (D-68); it now takes 13
     # to 23 minutes, and 25 cut four shares that were still linting (D-197).
@@ -764,27 +856,39 @@ jobs:
       - name: Every part of the check passed
         env:
           EVENTS_RESULT: ${{ needs.events.result }}
+          SCOPE: ${{ needs.events.outputs.scope }}
           FORMAT_RESULT: ${{ needs.check-format.result }}
           QUERY_RESULT: ${{ needs.check-query.result }}
           TIDY_RESULT: ${{ needs.check-tidy.result }}
         run: |
-          echo "events: ${EVENTS_RESULT}"
+          echo "events: ${EVENTS_RESULT}, scope ${SCOPE}"
           test "${EVENTS_RESULT}" = success
           echo "check (format): ${FORMAT_RESULT}"
           echo "check (banned, rt): ${QUERY_RESULT}"
           echo "check (tidy): ${TIDY_RESULT}"
           test "${FORMAT_RESULT}" = success
+          # A docs-only pull request lints no unit (D-368): the shares are
+          # skipped, and `check (format)` ran the source-only checks.
+          if [ "${SCOPE}" = docs ]; then
+            test "${QUERY_RESULT}" = skipped
+            test "${TIDY_RESULT}" = skipped
+            echo "docs only: no unit linted"
+            exit 0
+          fi
           test "${QUERY_RESULT}" = success
           test "${TIDY_RESULT}" = success
       - uses: actions/checkout@v5
+        if: needs.events.outputs.scope == 'full'
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v6
+        if: needs.events.outputs.scope == 'full'
         with:
           pattern: tidy-share-*
           path: ${{ runner.temp }}/tidy-records
           merge-multiple: true
       - uses: actions/download-artifact@v6
+        if: needs.events.outputs.scope == 'full'
         with:
           pattern: query-share-*
           path: ${{ runner.temp }}/query-records
@@ -792,10 +896,12 @@ jobs:
       # Every share 1 to N, with the same selection, together each selected
       # unit exactly once, none with findings. Prints the totals.
       - name: Every unit linted exactly once
+        if: needs.events.outputs.scope == 'full'
         run: python3 tools/check/lint_shares.py verify "${RUNNER_TEMP}"/tidy-records/tidy-share-*.json
       # Every share 1 to N of the banned and rt checks, both checks, together
       # every unit exactly once, none with findings.
       - name: Every unit checked for banned functions and SCADA_RT exactly once
+        if: needs.events.outputs.scope == 'full'
         run: python3 tools/check/lint_shares.py verify --check banned-rt "${RUNNER_TEMP}"/query-records/query-share-*.json
 
   # The sanitizer builds in three shares each (decision D-284, D-302), the
@@ -807,7 +913,7 @@ jobs:
   sanitizers-share:
     name: ${{ needs.events.outputs.prefix }}sanitizers (${{ matrix.preset }}, ${{ matrix.share }})
     needs: events
-    if: needs.events.outputs.run == 'true'
+    if: needs.events.outputs.run == 'true' && needs.events.outputs.scope == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 40  # D-220
     env:
@@ -876,9 +982,16 @@ jobs:
       - name: Every sanitizer share passed
         env:
           EVENTS_RESULT: ${{ needs.events.result }}
+          SCOPE: ${{ needs.events.outputs.scope }}
           SHARES_RESULT: ${{ needs.sanitizers-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
+          # A docs-only pull request builds nothing (D-368).
+          if [ "${SCOPE}" = docs ]; then
+            test "${EVENTS_RESULT}" = success
+            echo "docs only: not built"
+            exit 0
+          fi
           echo "sanitizer shares: ${SHARES_RESULT}"
           test "${EVENTS_RESULT}" = success
           test "${SHARES_RESULT}" = success
@@ -890,24 +1003,34 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      # A docs-only pull request builds nothing (D-368); the check still
+      # reports, under its required name.
+      - name: Docs only
+        if: needs.events.outputs.scope == 'docs'
+        run: 'echo "docs only: not built"'
       - uses: actions/checkout@v5
+        if: needs.events.outputs.scope == 'full'
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
+        if: needs.events.outputs.scope == 'full'
       # The preset builds only the fuzz targets (D-280); the check fails the
       # job if a fuzz test's executable was not built.
       - name: Build
+        if: needs.events.outputs.scope == 'full'
         run: |
           cmake --preset fuzz
           cmake --build --preset fuzz
       - name: Every fuzz test's executable built
+        if: needs.events.outputs.scope == 'full'
         run: python3 tools/check/fuzz_targets.py verify --build-dir build/fuzz
       # Each target runs for SCADA_FUZZ_SECONDS (60 s) on one processor, so
       # targets run side by side, one per processor.
       - name: Fuzz every target
+        if: needs.events.outputs.scope == 'full'
         run: ctest --preset fuzz --parallel "$(nproc)"
       - name: Keep the inputs that failed
-        if: failure()
+        if: failure() && needs.events.outputs.scope == 'full'
         uses: actions/upload-artifact@v6
         with:
           name: fuzz-findings

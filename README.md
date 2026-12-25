@@ -154,10 +154,10 @@ across jobs" (decisions D-68, D-303).
 
 `.github/workflows/pipeline.yml` runs on every pull request and on every push
 to `main`. On a pull request it runs when one is opened, reopened or pushed
-to, when a draft is marked ready, and when its base branch changes; an edit
-of only the title or the description runs no job (D-112). Each job is one
-check on the pull request, and each runs the commands above and nothing
-else:
+to, when a draft is marked ready, when its base branch changes, and when it
+is given the label `ci: full`; an edit of only the title or the description,
+or another label, runs no job (D-112). Each job is one check on the pull
+request, and each runs the commands above and nothing else:
 
 | Check | Runs | Machine |
 | --- | --- | --- |
@@ -176,8 +176,21 @@ else:
 | `clang build (P)` | For P `clang-dev` and `clang-release`: checks that the Clang presets set only the compiler (`tools/check/clang_presets.py`), then builds the whole tree with Clang and the flags of `dev` or `release`; no tests (decision D-295) | x86-64 |
 | `clang build` | Passes only if both Clang build shares passed | x86-64 |
 
-A first job, `events`, decides whether the run tests anything; every other
-job needs it. `events` must not be a required check, because it succeeds in
+A first job, `events`, decides whether the run tests anything, and its
+scope (D-368); every other job needs it. The scope is `docs` when every path
+a pull request changes is under `docs/` (`tools/check/ci_scope.py`), and
+`full` otherwise: for every push to `main`, for a dispatch (unless its input
+`scope` is `auto`), and for a pull request with the label `ci: full`, which
+a reviewer adds to force a full run. `events` prints the scope, why, and the
+paths it counted. Under `docs`, no share job and no lint share runs:
+`check (format)` runs the source-only checks (the formatter, the decisions
+check, the self-tests of the checks, the conformance indexes against the
+contracts, and the relative links of `docs/` and every `README.md`), and
+the required checks `build and test (A)`, `release build and test (A)`,
+`perf`, `sanitizers`, `clang build`, `fuzz` and `model check` pass with
+"docs only: not built". `check` then requires `check (format)` and the
+lint shares skipped. The skipped share jobs are not required under `docs`.
+The full pipeline still runs on `main` after every merge. `events` must not be a required check, because it succeeds in
 a run that tests nothing. The checks meant to be required are these nine
 of the table: `build and test (x86-64)`, `build and test (ARM64)`,
 `release build and test (x86-64)`, `release build and test (ARM64)`,
