@@ -2107,7 +2107,7 @@ runtime diagnostics only.
 | CF-723 | `release` in a fail-safe key of an output that is not a `setpoint` (a release value has a meaning only for a setpoint, driver interface contract 8.3) | `output {name}: release is only for setpoints` |
 | CF-722 | `safe` in `on_shutdown`, `on_control_loss` or `on_generation_change` while `safe_state` is `hold` | `output {name}: action safe needs a safe_state other than hold` |
 | CF-724 | `limits.rate` on an output whose target is `wo` (section 7.2). #136 | `output {name}: limits.rate needs a reference value, and none exists for a write-only target` |
-| CW-725 | A `step`, `pulse` or `trigger` output on `scada-io`, not `dangerous`, without `on_shutdown` or without `on_control_loss`'s `action` (section 7.2; #136 c44.T4, D-367) | `output {name}: a {kind} on scada-io holds on shutdown and on control loss` |
+| CW-725 | A `step`, `pulse` or `trigger` output on `scada-io`, not `dangerous`, without `on_shutdown` or without `on_control_loss`'s `action` (section 7.2; #136 c44.T4, D-367) | `output {name}: a {kind} on scada-io holds on shutdown and on control loss; write {keys} to say so`, where `{keys}` names what is missing: `on_shutdown`, `on_control_loss.action`, or both |
 | CW-721 | A `single` or `double` output on a protocol driver, not `dangerous`, with `safe_state` `off` or `on`, whose `on_control_loss` is set explicitly so that it holds on control loss (section 7.2, ruling O-12) | `output {name} holds on control loss although its safe_state is {state}` |
 
 ### 10.8 Alarms and logging (CF-8xx)

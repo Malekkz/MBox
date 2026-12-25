@@ -152,7 +152,9 @@ constexpr std::string_view IO_TEMPLATE =
     "  - { name: chime, access: rw, storage: volatile, address: { line: 10, "
     "direction: output, at_start: hold } }\n"
     "  - { name: siren, access: rw, storage: volatile, dangerous: true, "
-    "address: { line: 11, direction: output, at_start: hold } }\n";
+    "address: { line: 11, direction: output, at_start: hold } }\n"
+    "  - { name: gong, access: rw, storage: volatile, address: { line: 12, "
+    "direction: output, at_start: hold } }\n";
 
 // The tree of meter_a at ps1.m1, an `io` device ps1.io, the area ps1 and
 // `files`.
@@ -1027,13 +1029,27 @@ TEST(OutputRules, AnIoKindWithNoSafeActionLeavingOutAKey) {
     EXPECT_EQ(found,
               (Lines{"outputs/ps1.yaml:2:13: warning CW-725: output \"ps1.a\": "
                      "a pulse on scada-io holds on shutdown and on control "
-                     "loss",
+                     "loss; write on_shutdown and on_control_loss.action to "
+                     "say so",
                      "outputs/ps1.yaml:3:13: warning CW-725: output \"ps1.b\": "
                      "a trigger on scada-io holds on shutdown and on control "
-                     "loss",
+                     "loss; write on_control_loss.action to say so",
                      "outputs/ps1.yaml:4:13: warning CW-725: output \"ps1.c\": "
                      "a pulse on scada-io holds on shutdown and on control "
-                     "loss"}));
+                     "loss; write on_shutdown to say so"}));
+}
+
+// An `on_control_loss` with an `after` and no `action` writes no action
+// (review of PR 592). The schema refuses it when the file is loaded
+// (CF-202, stage 3), so it never reaches CW-725, and CW-725 needs no case
+// for it.
+TEST(OutputRules, AControlLossWithoutAnActionIsRefusedAtLoad) {
+    EXPECT_EQ(errors_of("  - { name: ps1.h, area: ps1, kind: trigger, "
+                        "target: ps1.io.gong, no_feedback: true, interlocks: "
+                        "[], safe_state: hold, on_shutdown: hold, "
+                        "on_control_loss: { after: 1s } }\n"),
+              Lines{"outputs/ps1.yaml:2:156: error CF-202: "
+                    "outputs[0].on_control_loss needs action"});
 }
 
 // NOLINTEND(bugprone-suspicious-missing-comma)

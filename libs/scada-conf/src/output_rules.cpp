@@ -1047,13 +1047,26 @@ private:
         }
         const std::optional<NodeId> loss =
             reader.child(output, "on_control_loss");
-        if (reader.scalar(output, "on_shutdown") &&
-            (loss && reader.scalar(*loss, "action"))) {
+        // An `after` alone writes no action, but the schema refuses it at
+        // stage 3 (CF-202), so it does not reach this check.
+        const bool shutdown_written =
+            reader.scalar(output, "on_shutdown").has_value();
+        const bool loss_written = loss && reader.scalar(*loss, "action");
+        if (shutdown_written && loss_written) {
             return;
+        }
+        // The keys to write, so that the author knows what silences it.
+        std::string_view keys = "on_shutdown and on_control_loss.action";
+        if (shutdown_written) {
+            keys = "on_control_loss.action";
+        } else if (loss_written) {
+            keys = "on_shutdown";
         }
         warning(reader, name, CW_KIND_HOLDS,
                 head + ": a " + std::string(kind) +
-                    " on scada-io holds on shutdown and on control loss");
+                    " on scada-io holds on shutdown and on control loss; "
+                    "write " +
+                    std::string(keys) + " to say so");
     }
 
     // --- Enumerations (5.5; M6 of the review of #185) -----------------------
