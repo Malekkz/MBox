@@ -54,6 +54,7 @@ constexpr std::string_view USAGE =
     "           [--hold-reads-after K] [--destroy-unjoined]\n"
     "           [--fault-loads PATH] [--hold-loads PATH]\n"
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
+    "           [--gone-after-reads K] [--absent-reopens K]\n"
     "A driver of local I/O on the test HAL (D-305), for the integration\n"
     "tests of the scan runner. It loads the configuration of the process\n"
     "(--process, by default io) from the version store DIR.\n"
@@ -75,6 +76,9 @@ constexpr std::string_view USAGE =
     "exists.\n"
     "--failing-warning-ms repeats the WARNING of a load that keeps failing\n"
     "every N ms instead of every 10 min.\n"
+    "--gone-after-reads makes the reads answer GONE once K have answered OK,\n"
+    "as a chip unplugged, until the channel is closed; --absent-reopens\n"
+    "then makes the next K opens answer ABSENT, the chip still away.\n"
     "At the end of a run whose threads are joined, the line `scan-test:\n"
     "opens=A closes=B calls_after_close=C attempts=D` is printed on\n"
     "standard error once the HAL is destroyed, before the tag database is\n"
@@ -233,6 +237,12 @@ private:
         }
         if (arg == "--gate-takes") {
             return text(options_.gate_takes);
+        }
+        if (arg == "--gone-after-reads") {
+            return count(options_.gone_after_reads, MAX_COUNT);
+        }
+        if (arg == "--absent-reopens") {
+            return count(options_.absent_reopens, MAX_COUNT);
         }
         if (arg == "--failing-warning-ms") {
             return millis(settings.failing_warning_period_ns,
@@ -462,6 +472,8 @@ int scan_test_run(int argc, char** argv) {
     // Before any thread reads them, so that no line is written while the
     // scan reads it.
     TestLines lines;
+    lines.gone_after_reads = options->gone_after_reads;
+    lines.absent_reopens = options->absent_reopens;
     for (const std::uint32_t line : options->high_lines) {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index): the parser takes 0 to TEST_HAL_LINES - 1 only
         lines.lines[line].level = true;

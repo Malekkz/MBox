@@ -497,7 +497,29 @@ jobs:
       # x86-64) less 1.5 min of margin, so 23 min.
       - name: Perf gate (perf, share ${{ matrix.share }})
         timeout-minutes: 23
-        run: ctest --preset perf -L '^perf-share-${{ matrix.share }}$' --verbose --no-tests=error
+        run: ctest --preset perf -L '^perf-share-${{ matrix.share }}$' -LE '^perf-root$' --verbose --no-tests=error
+      # The share's perf tests that must run as root (label `perf-root`: the
+      # 300-device test's performance form, #108, D-340), as the dev root
+      # step runs its tests (D-338). `perf_shares.py root` fails unless the
+      # share's `perf-root` tests are exactly the ROOT_TESTS its
+      # `scada_perf_share` names, and prints their number: a share expected
+      # to have none has nothing to do here, and a lost label fails. The
+      # step runs only after the gate above passed, about 13 min into the
+      # job at most (share 3: 5.5 min to its gate, 7.6 min in it); its limit
+      # is the test's CTest TIMEOUT, 4 min, and a minute of start.
+      - name: Perf gate as root (perf, share ${{ matrix.share }})
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          share='^perf-share-${{ matrix.share }}$'
+          count=$(python3 tools/check/perf_shares.py root \
+            --build-dir build/perf --share ${{ matrix.share }})
+          if [[ "${count}" == 0 ]]; then
+            echo "no perf test of this share runs as root"
+            exit 0
+          fi
+          sudo "$(command -v ctest)" --preset perf -L "${share}" \
+            -L '^perf-root$' --verbose --no-tests=error
 
   perf:
     name: ${{ needs.events.outputs.prefix }}perf

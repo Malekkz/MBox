@@ -55,6 +55,35 @@ class Faults(unittest.TestCase):
                          ["share 1 selects no test", "share 2 selects no test"])
 
 
+def root(name, share):
+    return (name, ["perf", f"perf-share-{share}", "perf-root"])
+
+
+class RootFaults(unittest.TestCase):
+    def test_the_expected_root_tests_labelled_are_sound(self):
+        tests = [perf("a", 1), root("r", 2)]
+        self.assertEqual(perf_shares.root_faults(tests, {1: [], 2: ["r"]}), [])
+
+    def test_a_lost_label_fails(self):
+        found = perf_shares.root_faults([perf("a", 1), perf("r", 2)],
+                                        {1: [], 2: ["r"]})
+        self.assertEqual(found, ["r: a ROOT_TESTS of share 2 without the "
+                                 "label perf-root in that share"])
+
+    def test_an_unexpected_root_test_fails(self):
+        found = perf_shares.root_faults([root("r", 1)], {1: []})
+        self.assertEqual(found, ["r: labelled perf-root in share 1, not one "
+                                 "of its ROOT_TESTS"])
+
+    def test_a_root_test_in_another_share_fails_both_ways(self):
+        found = perf_shares.root_faults([root("r", 1)], {1: [], 2: ["r"]})
+        self.assertEqual(len(found), 2)
+
+    def test_perf_root_on_a_test_without_a_share_fails(self):
+        found = perf_shares.root_faults([("r", ["perf-root"])], {})
+        self.assertEqual(found, ["r: perf-root on a test in no one perf share"])
+
+
 class Listing(unittest.TestCase):
     def test_lists_perf_tests_sorted_with_their_share(self):
         tests = [perf("b", 2), ("u", ["unit"]), perf("a", 1)]

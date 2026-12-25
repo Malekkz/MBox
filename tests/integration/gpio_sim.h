@@ -45,6 +45,12 @@ public:
     // is gone; a failure is retried by the cleaner before it is reported.
     [[nodiscard]] bool remove() { return item_.remove(); }
 
+    // Sets the device's `live` to 1 (`plugged`) or 0, as a chip plugged in or
+    // unplugged: at 0 its chips are gone and their line requests dead; at
+    // 1 they come back with the same labels, maybe under other numbers,
+    // which `device` and `pull` then follow. False if the kernel refused.
+    [[nodiscard]] bool live(bool plugged);
+
     // The character device of bank `bank`'s chip, /dev/gpiochipN.
     [[nodiscard]] std::string device(std::size_t bank) const;
 
@@ -59,6 +65,10 @@ private:
     };
 
     explicit GpioSim(TempDirectory item) : item_(std::move(item)) {}
+
+    // Reads the live device's name and its chips' names; why not, or
+    // empty.
+    [[nodiscard]] std::string read_names();
 
     TempDirectory item_;
     std::string device_name_;  // gpio-sim.N, once live
