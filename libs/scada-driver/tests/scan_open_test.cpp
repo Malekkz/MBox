@@ -358,6 +358,18 @@ TEST_F(ScanOpenTest, ADisabledDeviceStaysDisabledAtTheTakeOver) {
     EXPECT_EQ(tags_.point(0, BUTTON).writes, 0);
 }
 
+// Until the running configuration is recorded nothing is opened, and the
+// open is not put off by it (13.4, D-354).
+TEST_F(ScanOpenTest, AskedNotToOpenItOpensNothingUntilTheNextPoll) {
+    const std::int64_t now = clock_.monotonic_ns();
+    EXPECT_EQ(opener_->poll(now, false), NEVER_NS);
+    EXPECT_EQ(lines_hal_.opens, 0U);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::NOT_TRIED);
+    EXPECT_EQ(opener_->poll(now), NEVER_NS);  // open: no retry to come
+    EXPECT_EQ(lines_hal_.opens, 1U);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::OPEN);
+}
+
 TEST_F(ScanOpenTest, AStoppedOpenerOpensNothing) {
     lines_hal_.failing_open = true;
     (void)opener_->poll(clock_.monotonic_ns());
@@ -680,6 +692,20 @@ TEST_F(ScanGoneTest, TheMainThreadClosesItOnceAndRetriesAsAbsentAtTheMaximum) {
     const std::vector<std::string> logged = lines();
     EXPECT_EQ(count_with(logged, "STATE=gone|WAS=open|EPISODES=1"), 1U);
     EXPECT_EQ(count_with(logged, "STATE=absent"), 0U);
+}
+
+// While nothing may be opened (the configuration is not recorded, 13.4) a
+// state given back is taken back all the same; only the reopen waits.
+TEST_F(ScanGoneTest, IsTakenBackThoughNothingMayBeOpened) {
+    open_then_gone();
+    const std::int64_t now = clock_.monotonic_ns();
+    EXPECT_EQ(opener_->poll(now, false), NEVER_NS);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::ABSENT);
+    EXPECT_EQ(opener_->poll(now + max_ns(), false), NEVER_NS);
+    EXPECT_EQ(lines_hal_.opens, 1U);
+    EXPECT_EQ(opener_->poll(now + max_ns()), NEVER_NS);  // open again
+    EXPECT_EQ(lines_hal_.opens, 2U);
 }
 
 TEST_F(ScanGoneTest, TheDeviceBackIsOpenedTakenOverAndReadAgain) {

@@ -1076,5 +1076,17 @@ TEST(CheckArguments, OnlyAFirstCheckAsksForTheCheckMode) {
     EXPECT_FALSE(asks_for_check(none));
 }
 
+// A main()'s argv, its program first, asked the same way (#545, D-360).
+TEST(CheckArguments, AnArgvAsksTheSameWay) {
+    const std::array<const char*, 2> check{"scada-drv", "--check"};
+    const std::array<const char*, 3> later{"scada-drv", "--base-dir",
+                                           "--check"};
+    const std::array<const char*, 1> none{"scada-drv"};
+    EXPECT_TRUE(argv_asks_for_check(check));
+    EXPECT_FALSE(argv_asks_for_check(later));
+    EXPECT_FALSE(argv_asks_for_check(none));
+    EXPECT_FALSE(argv_asks_for_check({}));
+}
+
 }  // namespace
 }  // namespace scada::driver

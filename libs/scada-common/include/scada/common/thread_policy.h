@@ -8,11 +8,14 @@
 // the normal scheduler (SCHED_OTHER, priority 0) whatever their creator's.
 // The nice value is not a policy: a thread keeps its creator's either way.
 
+#include "scada/common/log.h"
 #include "scada/common/result.h"
 
 #include <pthread.h>
 
 #include <cstddef>
+#include <optional>
+#include <string_view>
 
 namespace scada {
 
@@ -42,6 +45,37 @@ enum class ThreadPolicy : unsigned char {
 // errno of the refusal (EPERM when leaving SCHED_IDLE outside RLIMIT_NICE),
 // in which case the thread keeps the policy it has.
 int use_normal_scheduler() noexcept;
+
+// The calling thread's policy when it is not SCHED_OTHER; empty when it is,
+// or when it cannot be read. For a service's main thread, whose first
+// statement is `use_normal_scheduler()` (#545, D-360): leaving any policy
+// for SCHED_OTHER is allowed without privilege except leaving SCHED_IDLE
+// outside RLIMIT_NICE, and nothing else in the process sets the main
+// thread's policy, so a value here means that call was refused (EPERM) and
+// the main thread kept the policy the process was started with. Read once,
+// when the service has a logger to record it. The policy is the kernel's
+// (sched_getscheduler), not glibc's cached copy, which a change outside
+// the pthread API leaves stale; SCHED_RESET_ON_FORK, which the kernel ORs
+// into it for a process an rtkit-style launcher started, is masked out, so
+// a normal thread with the flag is not taken for a kept policy (the review
+// of PR 569).
+[[nodiscard]] std::optional<int> kept_scheduler_policy() noexcept;
+
+// Whether the calling thread's policy carries SCHED_RESET_ON_FORK, so that
+// the record of a kept policy can say so. False when it cannot be read.
+[[nodiscard]] bool resets_on_fork() noexcept;
+
+// One WARNING on `logger`, "the main thread runs under the process's own
+// scheduling policy", with MESSAGE_ID `message_id`, THREAD `main` and
+// REASON naming the policy kept, when `kept_scheduler_policy()` has one;
+// nothing otherwise. For a service's run function, once its logger exists
+// (#545, D-360). Main thread only.
+void record_kept_scheduler_policy(Logger& logger,
+                                  std::string_view message_id) noexcept;
+
+// The name of a scheduling policy for a record (SCHED_IDLE, SCHED_BATCH,
+// SCHED_FIFO, SCHED_RR, SCHED_OTHER); "unknown" for another number.
+[[nodiscard]] std::string_view scheduler_name(int policy) noexcept;
 
 }  // namespace scada
 

@@ -345,10 +345,11 @@ TEST_F(StoreUnusableAsUser, AStoreItMayNotOpenIsRefusedUntilItCan) {
 }
 
 // #544 (D-349): a driver started under SCHED_IDLE by a user who may not
-// leave it (RLIMIT_NICE 0, no CAP_SYS_NICE) still runs: its threads that
-// would be put under the normal scheduler are refused it, start with the
-// process's own policy, and the driver says so once. scada-test-as-user
-// sets this up as the driver's user (`--idle`), with no privilege.
+// leave it (RLIMIT_NICE 0, no CAP_SYS_NICE) still runs: its main thread and
+// the threads that would be put under the normal scheduler are refused it,
+// keep or start with the process's own policy, and the driver says so once,
+// for its main thread (#545, D-360). scada-test-as-user sets this up as the
+// driver's user (`--idle`), with no privilege.
 class IdleDriverAsUser : public RegionsRefusedAsUser {
 protected:
     [[nodiscard]] std::vector<std::string> as_user_options() const override {
@@ -458,7 +459,10 @@ TEST_F(IdleDriverAsUser, RunsAndSaysOnceThatItsThreadsInheritThePolicy) {
     }
     ChildProcess& process = started->driver;
     ASSERT_TRUE(logs(process, RECORD));
-    EXPECT_TRUE(has(process.err(), R"(THREAD="channel")")) << process.err();
+    // The main thread, whose main() first asked for the normal scheduler
+    // and was refused, takes the process's one record (#545, D-360).
+    EXPECT_TRUE(has(process.err(), R"(THREAD="main")")) << process.err();
+    EXPECT_FALSE(has(process.err(), R"(THREAD="channel")")) << process.err();
     EXPECT_TRUE(runs_idle(process));
     EXPECT_TRUE(stops_cleanly(process));
     EXPECT_EQ(count_of(process.err(), RECORD), 1U) << process.err();

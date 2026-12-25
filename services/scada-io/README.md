@@ -10,6 +10,12 @@ With command sources in its configuration it takes requests (D-335): a
 with a later slice of #107 (107-c2b); until then a configuration with an
 output is refused at start.
 
+Its `main()` first puts its own thread under the normal scheduler
+(SCHED_OTHER), whatever policy the process was started with, before any
+thread exists; not in the check mode (`--check`), which inherits it from
+scada-conf's validation. Where it may not leave SCHED_IDLE it runs on under
+it and logs one WARNING, `driver-thread-policy-inherited` with THREAD `main` (D-360).
+
 `main` only hands the command line to `scada::io::run_process`
 (`libs/scada-io/include/scada/io/process.h`). With `--check` that function
 runs the check mode and returns before anything else (D-358). Otherwise it:
@@ -22,6 +28,7 @@ runs the check mode and returns before anything else (D-358). Otherwise it:
 
 ```
 scada-io --store DIR [--base-dir DIR] [--retain-dir DIR] [--tagd-uid N]
+         [--runtime-dir DIR]
 scada-io --check
 scada-io --help
 ```
@@ -37,6 +44,11 @@ passes the check while the start still refuses it, until 107-c2b (D-358).
 
 The scan runs every 10 ms. No option changes the period (D-312). Each
 option is given at most once; a repeated one is refused.
+
+Before it opens a line, `scada-io` records the configuration it serves in
+the runtime directory (`--runtime-dir`, `/run/scada-io` by default) for its
+stop step `scada-io-safe` (D-354). The directory must exist and be writable;
+no line is opened while the record cannot be made.
 
 For the simulator backend, set `SCADA_IO_SIM_STATE` to a state made by
 `scada-io-sim` (D-307).

@@ -441,6 +441,9 @@ it cannot take SCHED_FIFO. No service of this tree has an entry yet;
 The units must not set `CPUSchedulingPolicy` or `CPUSchedulingPriority`,
 in a drop-in either: each real-time thread raises itself to SCHED_FIFO,
 and the other threads run under the normal scheduler (decision D-349).
+Each service's main thread puts itself under the normal scheduler first, so
+a service started by hand under `chrt` runs the same way (D-360); only
+SCHED_IDLE that the user may not leave is kept, with one WARNING.
 
 The size of a queue file is 128 bytes plus its capacity times its record
 size (256 bytes for events, 64 for requests, 32 for results). These are

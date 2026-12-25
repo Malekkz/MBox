@@ -49,7 +49,12 @@ its directory on tmpfs, as production does: set `on_tmpfs` in the fixture
 `/dev/shm` is not a tmpfs. On a disk file system, writeback write-protects a
 written page again, and the next write faults (decision D-332). These tests,
 `IoCountedProcess` and `RealTimeSafety`, need a `/dev/shm` of normal size: a
-container's default of 64 MiB can fail them with ENOSPC.
+container's default of 64 MiB can fail them with ENOSPC. Where
+`vm.compact_unevictable_allowed` is 1, the kernel's compaction may move a
+locked page under heavy load, and the scan thread's next touch of it
+faults (decision D-357). When the count is not 0, `scada-io-counted`
+writes `minflt-source:` lines that say what changed and when, and its
+`minflt-env:` line gives that setting.
 
 To show that code makes no system call, the program under test calls
 `scada::test::mark_trace_begin()` and `mark_trace_end()` around it, and the
