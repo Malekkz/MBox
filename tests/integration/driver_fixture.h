@@ -1204,22 +1204,32 @@ private:
                                  : std::string();
     }
 
+    [[nodiscard]] std::string owner_of(const ChannelTags& channel) const {
+        return channel.owner.empty() ? process_name + "." + channel.name
+                                     : channel.owner;
+    }
+    // The tags the channel's owner has of it.
+    [[nodiscard]] std::size_t tags_owned(const ChannelTags& channel) const {
+        return channel.tags.size() + channel.bool_tags.size() +
+               channel.typed_tags.size() +
+               (channel.system_tags && channel.system_owner.empty()
+                    ? system_tags_of(channel).size()
+                    : 0);
+    }
+
     void write_tag_set(const std::vector<ChannelTags>& channels,
                        const std::vector<std::string>& extra_tags) {
         std::string owners;
         std::string tags;
         owners_.clear();
         for (const ChannelTags& channel : channels) {
-            const std::string owner = channel.owner.empty()
-                                          ? process_name + "." + channel.name
-                                          : channel.owner;
+            const std::string owner = owner_of(channel);
             // The owner's change ring at least twice its tags (CF-1003).
-            const std::size_t owned =
-                channel.tags.size() + channel.bool_tags.size() +
-                channel.typed_tags.size() +
-                (channel.system_tags && channel.system_owner.empty()
-                     ? system_tags_of(channel).size()
-                     : 0);
+            // Of every channel of this owner, `io.scan` most of all.
+            std::size_t owned = 0;
+            for (const ChannelTags& each : channels) {
+                owned += owner_of(each) == owner ? tags_owned(each) : 0;
+            }
             add_owner(owners, owner, true, ring_for(owned));
             add_point_tags(tags, channel, owner);
             // With the channel's owner (CS 12.5), or the one the test gives.
