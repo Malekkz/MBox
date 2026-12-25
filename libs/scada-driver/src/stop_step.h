@@ -32,6 +32,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -41,12 +42,24 @@ namespace scada::driver::detail {
 // The stop step's bound (13.4): no channel is begun after it.
 inline constexpr std::int64_t STOP_STEP_BOUND_NS = 5'000'000'000;
 
+// The pause before the next try of the channels whose open was FAILED,
+// within the bound (the committee on #525; D-351).
+inline constexpr std::int64_t STOP_STEP_RETRY_NS = 100'000'000;
+
+// Waits `pause_ns`: the step's own pause, replaced by a test.
+using StopStepPause = std::function<void(std::int64_t pause_ns)>;
+
 // What the step did, for its log and its exit status (#107).
 struct StopStepReport {
-    std::size_t channels = 0;  // channels that run, each tried once
+    std::size_t channels = 0;  // channels that run
     std::size_t opened = 0;    // of them opened
-    // Not opened: FAILED or ABSENT (their lines are as the stop left them).
+    // ABSENT: no device of the channel is on the unit (an unplugged chip),
+    // so it has no line to write. Final, not a failure (D-351).
+    std::size_t absent = 0;
+    // Not opened: still FAILED when the bound passed (their lines are as
+    // the stop left them).
     std::size_t not_opened = 0;
+    std::size_t open_retries = 0;  // opens tried again after a FAILED one
     std::size_t written = 0;       // writes answered OK
     std::size_t not_written = 0;   // REFUSED, NOT_WRITTEN or UNKNOWN
     std::size_t held = 0;          // outputs the backend holds (W1)
@@ -58,13 +71,16 @@ struct StopStepReport {
 
 // Runs the stop step on `config`: every output of a channel that runs
 // (enabled, `not_run` empty) has its `at_start` set to HOLD for the open,
-// then the step above. `log`, when not null, gets one record per output
-// not written, per channel not opened or not begun, and one at the end.
-// No channel: an empty report, nothing done (13.4 "exits 0").
-[[nodiscard]] StopStepReport run_stop_step(const Hal& hal,
-                                           CompiledConfig& config,
-                                           const Clock& clock,
-                                           LogQueue* log) noexcept;
+// then the step above. A channel whose open is ABSENT is final: its device
+// is not on the unit (D-351). One whose open is FAILED (EACCES, EBUSY,
+// EINVAL, ...) is tried again every STOP_STEP_RETRY_NS, after `pause`,
+// while the bound allows. `log`, when not null, gets one record per output
+// not written, per channel absent, not opened or not begun, and one at the
+// end. No channel: an empty report, nothing done (13.4 "exits 0"). A null
+// `pause` sleeps on the monotonic clock.
+[[nodiscard]] StopStepReport run_stop_step(
+    const Hal& hal, CompiledConfig& config, const Clock& clock, LogQueue* log,
+    const StopStepPause& pause = nullptr) noexcept;
 
 // What a look at the current generation found (13.4: the step reads the
 // expanded file "whose config_hash is the current generation's ... or the

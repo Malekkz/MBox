@@ -163,8 +163,13 @@ protected:
         lines_hal_.lines[HORN_LINE].level = true;
     }
 
+    // The step's pauses move the test's clock, so that no test sleeps.
     StopStepReport run(const Clock& clock) {
-        return run_stop_step(hal_, config_, clock, queue_.get());
+        return run_stop_step(hal_, config_, clock, queue_.get(),
+                             [this](std::int64_t pause_ns) {
+                                 clock_.advance(pause_ns);
+                                 ++pauses_;
+                             });
     }
 
     std::vector<std::string> logged() {
@@ -184,6 +189,7 @@ protected:
     Lines lines_;
     std::unique_ptr<Logger> logger_;
     std::shared_ptr<LogQueue> queue_;
+    std::uint32_t pauses_ = 0;
     // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
 };
 
@@ -292,20 +298,76 @@ TEST_F(StopStepTest, ARefusedWriteIsCountedAndLogged) {
 }
 
 // A channel that does not open is logged with its state and never closed
-// (13.5's strong guarantee); nothing is written.
-TEST_F(StopStepTest, AChannelThatDoesNotOpenIsLoggedAndNotClosed) {
+// (13.5's strong guarantee); nothing is written. A FAILED open is tried
+// again every 100 ms while the bound allows: 49 more times in 5 s, the
+// clock never past the bound (the committee on #525; D-351).
+TEST_F(StopStepTest, AChannelThatDoesNotOpenIsTriedAgainUntilTheBound) {
     lines_hal_.failing_open = true;
-    StopStepReport report = run(clock_);
+    const std::int64_t start = clock_.monotonic_ns();
+    const StopStepReport report = run(clock_);
     EXPECT_EQ(report.not_opened, 1U);
+    EXPECT_EQ(report.absent, 0U);
     EXPECT_EQ(report.written, 0U);
+    EXPECT_EQ(report.open_retries, 49U);
+    EXPECT_EQ(lines_hal_.opens, 50U);
+    EXPECT_EQ(pauses_, 49U);
+    EXPECT_LE(clock_.monotonic_ns() - start, STOP_STEP_BOUND_NS);
     EXPECT_EQ(lines_hal_.closes, 0U);
-    lines_hal_.failing_open = false;
-    lines_hal_.absent = true;
-    report = run(clock_);
-    EXPECT_EQ(report.not_opened, 1U);
     const std::vector<std::string> lines = logged();
-    EXPECT_EQ(count_with(lines, "io-safe-channel|CHANNEL=c1|STATE=failed"), 1U);
-    EXPECT_EQ(count_with(lines, "io-safe-channel|CHANNEL=c1|STATE=absent"), 1U);
+    EXPECT_EQ(count_with(lines,
+                         "L3|channel not served by the stop step|MESSAGE_ID="
+                         "io-safe-channel|CHANNEL=c1|STATE=failed"),
+              1U);
+    EXPECT_EQ(count_with(lines, "CHANNELS_NOT_SERVED=1|CHANNELS_ABSENT=0"), 1U);
+}
+
+// A FAILED open that opens at a later try is served as at the first: its
+// on_shutdown is written, and no failure is logged.
+TEST_F(StopStepTest, AnOpenThatFailsTwiceIsServedAtTheThirdTry) {
+    lines_high();
+    lines_hal_.failing_opens = 2;
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.opened, 1U);
+    EXPECT_EQ(report.not_opened, 0U);
+    EXPECT_EQ(report.open_retries, 2U);
+    EXPECT_EQ(lines_hal_.opens, 3U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(count_with(logged(), "STATE=failed"), 0U);
+}
+
+// An absent chip is final (the committee on #525; D-351): no line of it
+// is on the unit, so it is not tried again and is no failure. One
+// WARNING, and the end's record counts it apart from the channels not
+// served.
+TEST_F(StopStepTest, AnAbsentChannelIsFinalAndNoFailure) {
+    lines_hal_.absent = true;
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.absent, 1U);
+    EXPECT_EQ(report.not_opened, 0U);
+    EXPECT_EQ(report.open_retries, 0U);
+    EXPECT_EQ(lines_hal_.opens, 1U);
+    EXPECT_EQ(pauses_, 0U);
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines,
+                         "L4|channel not served by the stop step|MESSAGE_ID="
+                         "io-safe-channel|CHANNEL=c1|STATE=absent"),
+              1U);
+    EXPECT_EQ(count_with(lines, "CHANNELS_NOT_SERVED=0|CHANNELS_ABSENT=1"), 1U);
+}
+
+// A FAILED open whose chip is then found gone is ABSENT at the retry, and
+// final from there.
+TEST_F(StopStepTest, AFailedOpenThatTurnsAbsentIsFinal) {
+    lines_hal_.failing_opens = 1;
+    lines_hal_.before_open = [this] {
+        lines_hal_.absent = lines_hal_.opens > 1;  // gone at the second
+    };
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.absent, 1U);
+    EXPECT_EQ(report.not_opened, 0U);
+    EXPECT_EQ(report.open_retries, 1U);
+    EXPECT_EQ(lines_hal_.opens, 2U);
 }
 
 // A state set with a FAILED open is closed all the same, and nothing is
@@ -316,7 +378,9 @@ TEST_F(StopStepTest, AStateSetWithAFailedOpenIsClosedAndNotWritten) {
     const StopStepReport report = run(clock_);
     EXPECT_EQ(report.not_opened, 1U);
     EXPECT_EQ(report.written, 0U);
-    EXPECT_EQ(lines_hal_.closes, 1U);
+    // Each try's state is closed, the retries' included (D-351).
+    EXPECT_EQ(lines_hal_.opens, 50U);
+    EXPECT_EQ(lines_hal_.closes, lines_hal_.opens);
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
     EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].requested);
 }

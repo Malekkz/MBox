@@ -13,6 +13,7 @@
 #include "scada/tag/scada_tag.h"
 
 #include <sys/stat.h>
+#include <ctime>
 
 #include <array>
 #include <cerrno>
@@ -132,12 +133,15 @@ public:
                                report.limited + report.not_compiled);
             const std::string not_opened =
                 std::to_string(report.not_opened + report.not_begun);
+            // Not a failure: no line of theirs is on the unit (D-351).
+            const std::string absent = std::to_string(report.absent);
             (void)log_->push(LogLevel::NOTICE, clock_->realtime_ns(),
                              "stop step done",
                              {{"MESSAGE_ID", "io-safe-done"},
                               {"WRITTEN", written},
                               {"NOT_CARRIED_OUT", failed},
-                              {"CHANNELS_NOT_SERVED", not_opened}});
+                              {"CHANNELS_NOT_SERVED", not_opened},
+                              {"CHANNELS_ABSENT", absent}});
         } catch (const std::bad_alloc&) {
             return;
         }
@@ -212,10 +216,18 @@ private:
     HalChannelState* state_;
 };
 
-void serve_channel(const Hal& hal, CompiledChannel& channel,
-                   std::vector<Planned>& planned, StopStepReport& report,
-                   StepLog& log) {
-    plan_channel(channel, planned, report, log);
+// A channel planned in the first pass whose open was FAILED: tried again.
+struct Retry {
+    CompiledChannel* channel = nullptr;
+    std::vector<Planned> planned;
+};
+
+// One open of `channel` and, when it is OK, its writes; the lines released
+// after them. Counts and logs what it writes; the open's outcome is the
+// caller's to count and log.
+HalStatus try_channel(const Hal& hal, const CompiledChannel& channel,
+                      const std::vector<Planned>& planned,
+                      StopStepReport& report, StepLog& log) {
     // Everything the writes need is allocated before the open, so nothing
     // after it can fail for memory.
     std::vector<HalWrite> writes;
@@ -235,15 +247,13 @@ void serve_channel(const Hal& hal, CompiledChannel& channel,
             // 13.5's guarantee): its lines are released all the same.
             hal.close_channel(channel, *state);
         }
-        ++report.not_opened;
-        log.channel(channel, opened == HalStatus::ABSENT ? "absent" : "failed",
-                    LogLevel::ERROR);
-        return;
+        return opened == HalStatus::ABSENT ? HalStatus::ABSENT
+                                           : HalStatus::FAILED;
     }
     ++report.opened;
     const CloseOnExit close(hal, channel, *state);
     if (writes.empty()) {
-        return;
+        return HalStatus::OK;
     }
     (void)hal.set_safe_state(channel, *state, writes, results);
     for (std::size_t i = 0; i < planned.size(); ++i) {
@@ -254,17 +264,65 @@ void serve_channel(const Hal& hal, CompiledChannel& channel,
             log.not_written(*planned[i].output, results[i]);
         }
     }
+    return HalStatus::OK;
+}
+
+// ABSENT is final: no device of the channel is on the unit, so it has no
+// line for anyone to drive (the committee on #525; D-351).
+void note_absent(const CompiledChannel& channel, StopStepReport& report,
+                 StepLog& log) {
+    ++report.absent;
+    log.channel(channel, "absent", LogLevel::WARNING);
+}
+
+// The step's own pause: a sleep on the monotonic clock, resumed after a
+// signal.
+void sleep_for(std::int64_t pause_ns) noexcept {
+    constexpr std::int64_t NS_PER_S = 1'000'000'000;
+    timespec left{.tv_sec = static_cast<time_t>(pause_ns / NS_PER_S),
+                  .tv_nsec = static_cast<long>(pause_ns % NS_PER_S)};
+    while (::clock_nanosleep(CLOCK_MONOTONIC, 0, &left, &left) == EINTR) {
+    }
+}
+
+// The channels whose open was FAILED, tried again after each pause while
+// the bound allows; those still FAILED at the end are not opened.
+void retry_failed(const Hal& hal, std::vector<Retry>& retries,
+                  StopStepReport& report, StepLog& log, const Clock& clock,
+                  std::int64_t deadline, const StopStepPause& pause) {
+    while (!retries.empty() &&
+           clock.monotonic_ns() + STOP_STEP_RETRY_NS < deadline) {
+        if (pause) {
+            pause(STOP_STEP_RETRY_NS);
+        } else {
+            sleep_for(STOP_STEP_RETRY_NS);
+        }
+        std::erase_if(retries, [&](const Retry& retry) {
+            ++report.open_retries;
+            const HalStatus opened =
+                try_channel(hal, *retry.channel, retry.planned, report, log);
+            if (opened == HalStatus::ABSENT) {
+                note_absent(*retry.channel, report, log);
+            }
+            return opened != HalStatus::FAILED;
+        });
+    }
+    for (const Retry& retry : retries) {
+        ++report.not_opened;
+        log.channel(*retry.channel, "failed", LogLevel::ERROR);
+    }
 }
 
 }  // namespace
 
 StopStepReport run_stop_step(const Hal& hal, CompiledConfig& config,
-                             const Clock& clock, LogQueue* log) noexcept {
+                             const Clock& clock, LogQueue* log,
+                             const StopStepPause& pause) noexcept {
     StopStepReport report;
     StepLog step_log(log, clock);
     const std::int64_t deadline = clock.monotonic_ns() + STOP_STEP_BOUND_NS;
     try {
-        std::vector<Planned> planned;
+        std::vector<Retry> retries;
         for (CompiledChannel& channel : config.channels) {
             if (!channel.enabled || !channel.not_run.empty()) {
                 continue;
@@ -275,8 +333,18 @@ StopStepReport run_stop_step(const Hal& hal, CompiledConfig& config,
                 step_log.channel(channel, "bound_passed", LogLevel::ERROR);
                 continue;
             }
-            serve_channel(hal, channel, planned, report, step_log);
+            std::vector<Planned> planned;
+            plan_channel(channel, planned, report, step_log);
+            const HalStatus opened =
+                try_channel(hal, channel, planned, report, step_log);
+            if (opened == HalStatus::ABSENT) {
+                note_absent(channel, report, step_log);
+            } else if (opened == HalStatus::FAILED) {
+                retries.push_back(
+                    Retry{.channel = &channel, .planned = std::move(planned)});
+            }
         }
+        retry_failed(hal, retries, report, step_log, clock, deadline, pause);
     } catch (const std::bad_alloc&) {
         // A channel whose plan could not be made is left as the stop left
         // it; the count says so.

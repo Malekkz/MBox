@@ -16,11 +16,13 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/common/thread_policy.h"
+#include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
@@ -178,11 +180,14 @@ protected:
         opener_->set_log(queue.value());
     }
 
-    void build() {
+    void build() { build(tags_); }
+
+    // The engine with `tags` as the channel's tag sink.
+    void build(TagSink& tags) {
         const std::array<ScanChannel, 1> channels{
             ScanChannel{.compiled = &config_.channels.at(0),
                         .slot = &opener_->slot(0),
-                        .tags = &tags_,
+                        .tags = &tags,
                         .link = &link_,
                         .host = &host_}};
         auto made = ScanEngine::create(hal_, channels, clock_,
@@ -806,26 +811,6 @@ TEST_F(ScanGoneTest, EndsAndReturnsAreLimitedPerChannel) {
         each_once(lines(), {"STATE=gone|EPISODES=4", "STATE=open|EPISODES=4"}));
 }
 
-// A channel with an output is not ended (D-346): GONE is a FAILED call,
-// DEMOTED by #518's rule, and nothing is handed back or closed. The
-// outputs' rules on a gone channel are #525's second part (D-351).
-TEST_F(ScanOpenTest, AChannelWithAnOutputTreatsGoneAsAFailedRead) {
-    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
-    build();
-    engine_->scan();
-    lines_hal_.gone.store(true);
-    engine_->scan();
-    EXPECT_EQ(engine_->counts(0).gone, 0U);
-    EXPECT_EQ(engine_->counts(0).read_failures, 1U);
-    EXPECT_EQ(link_.device(0).state(), DeviceStatus::DEMOTED);
-    EXPECT_TRUE(tags_.has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
-    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::OPEN);
-    EXPECT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
-    EXPECT_EQ(lines_hal_.closes, 0U);
-    engine_->scan();
-    EXPECT_EQ(engine_->counts(0).reads, 3U);  // still read
-}
-
 // The three orders at a GONE (#525 a; 8.14, 13.5): each answered once.
 
 // A READ_NOW taken in the cycle whose read is GONE: no read reached the
@@ -871,42 +856,426 @@ TEST_F(ScanGoneTest, AReadNowToAGoneChannelIsRefusedCommFail) {
     EXPECT_EQ(lines_hal_.reads_on_closed.load(), 0U);
 }
 
-// On a channel with an output GONE is a failed read (D-346): an order
-// written in that cycle keeps its own result, and one checked before it
-// is refused at its execution by the new epoch (D-344): REJECTED
-// COMM_FAIL, the device not RUNNING. Each answered once.
-TEST_F(ScanOpenTest, AHeldWriteOrderAtAGoneOfAnOutputChannelIsAnsweredOnce) {
-    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
-    build();
+// --- A channel with outputs that goes away (#525's second part, D-351) ----
+
+// Takes the outcomes as the scan posts them, with the device's state at
+// that moment, so that a test sees the state a requester would find.
+class OutcomeWatch final : public TagSink {
+public:
+    struct Seen {
+        detail::Outcome outcome;
+        DeviceStatus state = DeviceStatus::CONNECTING;
+    };
+
+    explicit OutcomeWatch(OrderLink& link) : link_(&link) {}
+    SCADA_RT void write_point(
+        std::uint32_t /*device*/, std::uint32_t /*point*/,
+        const ProcessedSample& /*sample*/) noexcept override {}
+    SCADA_RT void device_state(std::uint32_t /*device*/,
+                               DeviceStatus state) noexcept override {
+        demoted_ = demoted_ || state == DeviceStatus::DEMOTED;
+    }
+    SCADA_RT void delivery_ends() noexcept override { take(); }
+
+    // The outcome of `ticket`; an empty one if none was seen.
+    [[nodiscard]] Seen of(std::uint64_t ticket) {
+        take();
+        const auto found = std::find_if(
+            seen_.begin(), seen_.end(),
+            [ticket](const Seen& one) { return one.outcome.ticket == ticket; });
+        return found != seen_.end() ? *found : Seen{};
+    }
+
+    // A DEMOTED was published at some point.
+    [[nodiscard]] bool demoted() const noexcept { return demoted_; }
+
+    // Every outcome so far, those posted outside a delivery included.
+    [[nodiscard]] const std::vector<Seen>& seen() {
+        take();
+        return seen_;
+    }
+
+private:
+    void take() noexcept {
+        detail::Outcome outcome{};
+        while (link_->take_outcome(outcome)) {
+            seen_.push_back(
+                Seen{.outcome = outcome, .state = link_->device(0).state()});
+        }
+    }
+
+    OrderLink* link_;
+    std::vector<Seen> seen_;
+    bool demoted_ = false;
+};
+
+// The fail-safe journal taken so far.
+std::vector<detail::FailSafeRecord> journal(ScanEngine& engine) {
+    std::vector<detail::FailSafeRecord> taken;
+    detail::FailSafeRecord record{};
+    while (engine.take_fail_safe_record(record)) {
+        taken.push_back(record);
+    }
+    return taken;
+}
+
+std::size_t count_of(const std::vector<detail::FailSafeRecord>& records,
+                     detail::FailSafeEvent event) {
+    return static_cast<std::size_t>(
+        std::count_if(records.begin(), records.end(),
+                      [event](const detail::FailSafeRecord& record) {
+                          return record.event == event;
+                      }));
+}
+
+// d1 with the button, the lamp, and a horn on line 6, both outputs safe at
+// a control loss; the largest back-off at 1 s.
+class ScanGoneOutputTest : public ScanOpenTest {
+protected:
+    static constexpr std::uint32_t HORN = 2;
+    static constexpr std::uint32_t HORN_LINE = 6;
+    static constexpr std::uint32_t LAMP_ROW = 0;  // the outputs' order
+    static constexpr std::uint32_t HORN_ROW = 1;
+
+    void SetUp() override {
+        ScanOpenTest::SetUp();
+        config_.channels.at(0).connection.reconnect_max_ns = SECOND_NS;
+    }
+
+    [[nodiscard]] std::string source() const override {
+        return test::one_device(
+                   "          - { name: button, address: { line: 3, "
+                   "direction: input } }\n"
+                   "          - { name: lamp, access: rw, storage: volatile, "
+                   "address: { line: 5, direction: output, at_start: hold } "
+                   "}\n"
+                   "          - { name: horn, access: rw, storage: volatile, "
+                   "address: { line: 6, direction: output, at_start: hold } "
+                   "}\n") +
+               "outputs:\n"
+               "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+               "target: d1.lamp, no_feedback: true, on_shutdown: safe, "
+               "on_control_loss: { action: safe, after: 0s }, "
+               "on_generation_change: hold }\n"
+               "  - { name: horn_cmd, area: a, safe_state: off, kind: single, "
+               "target: d1.horn, no_feedback: true, on_shutdown: safe, "
+               "on_control_loss: { action: safe, after: 0s }, "
+               "on_generation_change: hold }\n";
+    }
+
+    // Opened and taken over; with `tags` as the sink.
+    void open(TagSink& tags) {
+        ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+        build(tags);
+        engine_->scan();
+        ASSERT_EQ(link_.device(0).state(), DeviceStatus::RUNNING);
+    }
+
+    // Control lost on both outputs, written safe and APPLIED.
+    void applied() {
+        host_.set(true, ControlRead::UP);
+        engine_->scan();
+        host_.set(true, ControlRead::DOWN);
+        clock_.advance(1);
+        engine_->scan();
+        ASSERT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::APPLIED);
+        ASSERT_EQ(engine_->fail_safe_state(HORN_ROW), FailSafeState::APPLIED);
+        ASSERT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    }
+
+    // 5.2's ABSENT: BAD, without COMM_FAIL.
+    [[nodiscard]] bool absent(std::uint32_t point) const {
+        return tags_.point(0, point).quality == tag::Quality::BAD &&
+               !tags_.has_flag(0, point, tag::QualityFlag::COMM_FAIL);
+    }
+
+    [[nodiscard]] Order horn_order() {
+        Order made = lamp_order();
+        made.point = HORN;
+        made.output = 1;
+        return made;
+    }
+
+    [[nodiscard]] std::int64_t max_ns() const {
+        return config_.channels[0].connection.reconnect_max_ns;
+    }
+
+    // The main thread takes the gone state back and, at the maximum
+    // back-off, opens it again; the lines came back high, as a device's
+    // default may be.
+    void reopen() {
+        std::int64_t now = clock_.monotonic_ns();
+        ASSERT_EQ(opener_->poll(now), now + max_ns());
+        now += max_ns();
+        ASSERT_EQ(opener_->poll(now), NEVER_NS);
+        lines_hal_.lines[LAMP_LINE].level = true;
+        lines_hal_.lines[HORN_LINE].level = true;
+    }
+};
+
+// A GONE read ends a channel with outputs too: its devices CONNECTING, the
+// state handed back, and the main thread closes it with no set_safe_state
+// (the device cannot be written) and retries it as ABSENT.
+TEST_F(ScanGoneOutputTest, AGoneReadEndsAChannelWithOutputs) {
+    open(tags_);
+    const std::uint32_t safe_call = lines_hal_.last_safe_call;
+    lines_hal_.gone.store(true);
     engine_->scan();
+    EXPECT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_EQ(engine_->counts(0).read_failures, 0U);
+    EXPECT_EQ(link_.device(0).state(), DeviceStatus::CONNECTING);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::GONE);
+    const std::int64_t now = clock_.monotonic_ns();
+    EXPECT_EQ(opener_->poll(now), now + max_ns());
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_EQ(lines_hal_.last_safe_call, safe_call);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::ABSENT);
+    const std::uint64_t reads = engine_->counts(0).reads;
+    engine_->scan();
+    EXPECT_EQ(engine_->counts(0).reads, reads);
+    EXPECT_EQ(lines_hal_.calls_after_close, 0U);
+}
+
+// A write_outputs that answers GONE ends the channel in that call: no read
+// follows, and its order is answered once, REJECTED COMM_FAIL with nothing
+// sent, by a device already CONNECTING. An order checked before is refused
+// at its execution, with no HAL call.
+TEST_F(ScanGoneOutputTest, AGoneWriteEndsTheChannelBeforeItsOrderIsAnswered) {
+    OutcomeWatch watch(link_);
+    open(watch);
+    // One write answered OK first: its result must not be read again.
+    Order before = horn_order();
+    ASSERT_TRUE(link_.admit(before));
+    engine_->scan();
+    ASSERT_EQ(watch.seen().size(), 1U);
+    ASSERT_EQ(watch.seen().front().outcome.status, SCADA_RESULT_OK);
     Order written = lamp_order();
     const Order held = lamp_order();  // checked while the device ran
     ASSERT_TRUE(link_.admit(written));
+    const std::uint32_t write_calls = lines_hal_.write_calls;
+    const std::uint64_t reads = engine_->counts(0).reads;
     lines_hal_.gone.store(true);
     engine_->scan();
-    std::vector<detail::Outcome> taken = outcomes();
-    ASSERT_EQ(taken.size(), 1U);
-    EXPECT_EQ(taken.front().ticket, written.ticket);
-    EXPECT_EQ(taken.front().status, SCADA_RESULT_OK);
-    EXPECT_TRUE(taken.front().sent);
-    ASSERT_EQ(link_.device(0).state(), DeviceStatus::DEMOTED);
-    ASSERT_NE(link_.device(0).epoch(), held.epoch);
-    const std::uint32_t write_calls = lines_hal_.write_calls;
+    EXPECT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_EQ(lines_hal_.write_calls, write_calls + 1);
+    EXPECT_EQ(engine_->counts(0).reads, reads);
+    ASSERT_EQ(watch.seen().size(), 2U);
+    const OutcomeWatch::Seen first = watch.seen().back();
+    EXPECT_EQ(first.outcome.ticket, written.ticket);
+    EXPECT_EQ(first.outcome.status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(first.outcome.reason,
+              static_cast<std::uint16_t>(Reason::COMM_FAIL));
+    EXPECT_FALSE(first.outcome.sent);
+    EXPECT_EQ(first.state, DeviceStatus::CONNECTING);
+    // Ended, not demoted first (D-344's rule is for a FAILED call).
+    EXPECT_FALSE(watch.demoted());
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
     Order late = held;
     ASSERT_TRUE(link_.admit(late));
     engine_->scan();
-    taken = outcomes();
-    ASSERT_EQ(taken.size(), 1U);
-    EXPECT_EQ(taken.front().ticket, held.ticket);
-    // The epoch moved and the device is not RUNNING: COMM_FAIL.
-    EXPECT_EQ(taken.front().status, SCADA_RESULT_REJECTED);
-    EXPECT_EQ(taken.front().reason,
-              static_cast<std::uint16_t>(Reason::COMM_FAIL));
-    EXPECT_FALSE(taken.front().sent);
-    EXPECT_EQ(lines_hal_.write_calls, write_calls);
+    ASSERT_EQ(watch.seen().size(), 3U);
+    const detail::Outcome second = watch.seen().back().outcome;
+    EXPECT_EQ(second.ticket, held.ticket);
+    EXPECT_EQ(second.status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(second.reason, static_cast<std::uint16_t>(Reason::COMM_FAIL));
+    EXPECT_FALSE(second.sent);
+    EXPECT_EQ(lines_hal_.write_calls, write_calls + 1);
     engine_->scan();
-    EXPECT_TRUE(outcomes().empty());
-    EXPECT_EQ(engine_->counts(0).gone, 0U);
+    EXPECT_EQ(watch.seen().size(), 3U);
+}
+
+// A set_safe_state that answers GONE ends the channel in that call: the
+// row stays PENDING, and an order of the same cycle on the other output
+// is not written but answered, by a device already CONNECTING.
+TEST_F(ScanGoneOutputTest,
+       AGoneSafeWriteEndsTheChannelAndItsCyclesOrderIsNotWritten) {
+    OutcomeWatch watch(link_);
+    open(watch);
+    host_.set(true, ControlRead::UP);
+    engine_->scan();
+    Order horn = horn_order();
+    ASSERT_TRUE(link_.admit(horn));
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    const std::uint32_t safe_call = lines_hal_.last_safe_call;
+    const std::uint32_t write_calls = lines_hal_.write_calls;
+    const std::uint64_t reads = engine_->counts(0).reads;
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    EXPECT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_NE(lines_hal_.last_safe_call, safe_call);  // the call that went
+    EXPECT_EQ(lines_hal_.write_calls, write_calls);
+    EXPECT_EQ(engine_->counts(0).reads, reads);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::PENDING);
+    ASSERT_EQ(watch.seen().size(), 1U);
+    const OutcomeWatch::Seen answered = watch.seen().front();
+    EXPECT_EQ(answered.outcome.ticket, horn.ticket);
+    EXPECT_EQ(answered.outcome.status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(answered.outcome.reason,
+              static_cast<std::uint16_t>(Reason::COMM_FAIL));
+    EXPECT_FALSE(answered.outcome.sent);
+    EXPECT_EQ(answered.state, DeviceStatus::CONNECTING);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].writes, 0U);
+    engine_->scan();
+    EXPECT_EQ(watch.seen().size(), 1U);
+}
+
+// A chip that goes in the middle of a write_outputs (the committee on
+// #525, D-351): the write of the line request that went keeps its OK, and
+// its order is answered OK; the one that failed and those after it are
+// NOT_WRITTEN, their orders REJECTED COMM_FAIL with nothing sent.
+TEST_F(ScanGoneOutputTest, AGoneMidWriteKeepsTheResultsOfTheWritesBefore) {
+    OutcomeWatch watch(link_);
+    open(watch);
+    Order lamp = lamp_order();
+    Order horn = horn_order();
+    ASSERT_TRUE(link_.admit(lamp));
+    ASSERT_TRUE(link_.admit(horn));
+    lines_hal_.gone_at_write = 1;
+    engine_->scan();
+    EXPECT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 1U);
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].writes, 0U);
+    ASSERT_EQ(watch.seen().size(), 2U);
+    const OutcomeWatch::Seen went = watch.of(lamp.ticket);
+    EXPECT_EQ(went.outcome.status, SCADA_RESULT_OK);
+    EXPECT_TRUE(went.outcome.sent);
+    EXPECT_EQ(went.state, DeviceStatus::CONNECTING);
+    const OutcomeWatch::Seen failed = watch.of(horn.ticket);
+    EXPECT_EQ(failed.outcome.status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(failed.outcome.reason,
+              static_cast<std::uint16_t>(Reason::COMM_FAIL));
+    EXPECT_FALSE(failed.outcome.sent);
+    EXPECT_EQ(failed.state, DeviceStatus::CONNECTING);
+}
+
+// The same in a set_safe_state: the row whose write went is APPLIED and
+// then, the channel gone, PENDING with its level not known; the other row
+// was never written and stays PENDING with no record.
+TEST_F(ScanGoneOutputTest, AGoneMidSafeWriteKeepsTheRowThatWent) {
+    open(tags_);
+    host_.set(true, ControlRead::UP);
+    engine_->scan();
+    (void)journal(*engine_);
+    lines_hal_.lines[LAMP_LINE].level = true;
+    lines_hal_.lines[HORN_LINE].level = true;
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    lines_hal_.gone_at_write = 1;
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 0U);
+    EXPECT_TRUE(lines_hal_.lines[HORN_LINE].level);
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::PENDING);
+    EXPECT_EQ(engine_->fail_safe_state(HORN_ROW), FailSafeState::PENDING);
+    EXPECT_EQ(count_of(journal(*engine_), detail::FailSafeEvent::LEVEL_UNKNOWN),
+              1U);
+}
+
+// While gone, every point of the channel reads 5.2's ABSENT, its outputs'
+// targets included: an OK write of the call that went is not shown over
+// it (the committee on #525, D-351).
+TEST_F(ScanGoneOutputTest, TheOutputsTagsAreAbsentWhileGone) {
+    open(tags_);
+    Order lamp = lamp_order();
+    Order horn = horn_order();
+    ASSERT_TRUE(link_.admit(lamp));
+    ASSERT_TRUE(link_.admit(horn));
+    lines_hal_.gone_at_write = 1;
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_TRUE(absent(BUTTON));
+    EXPECT_TRUE(absent(LAMP));
+    EXPECT_TRUE(absent(HORN));
+    engine_->scan();
+    EXPECT_TRUE(absent(LAMP));
+}
+
+// The committee's rule 1: each APPLIED row goes back to PENDING with one
+// LEVEL_UNKNOWN record; nothing is sent while gone; at the reopen the
+// write goes at once, in the cycle that takes the state over, and is
+// APPLIED again.
+TEST_F(ScanGoneOutputTest, AnAppliedRowIsPendingAgainAndSentAtTheReopen) {
+    open(tags_);
+    applied();
+    (void)journal(*engine_);
+    lines_hal_.gone.store(true);
+    clock_.advance(1);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::PENDING);
+    EXPECT_EQ(engine_->fail_safe_state(HORN_ROW), FailSafeState::PENDING);
+    const std::vector<detail::FailSafeRecord> ended = journal(*engine_);
+    EXPECT_EQ(ended.size(), 2U);
+    EXPECT_EQ(count_of(ended, detail::FailSafeEvent::LEVEL_UNKNOWN), 2U);
+    EXPECT_TRUE(std::all_of(ended.begin(), ended.end(),
+                            [](const detail::FailSafeRecord& record) {
+                                return record.from == FailSafeState::APPLIED &&
+                                       record.to == FailSafeState::PENDING;
+                            }));
+    engine_->scan();
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    reopen();
+    engine_->scan();
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 2U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_FALSE(lines_hal_.lines[HORN_LINE].level);
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::APPLIED);
+    EXPECT_EQ(engine_->fail_safe_state(HORN_ROW), FailSafeState::APPLIED);
+    EXPECT_EQ(count_of(journal(*engine_), detail::FailSafeEvent::FIRST_WRITE),
+              2U);
+}
+
+// A row that never wrote is left alone: NONE claims nothing.
+TEST_F(ScanGoneOutputTest, ARowWithNoConditionIsLeftAlone) {
+    open(tags_);
+    (void)journal(*engine_);
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::NONE);
+    EXPECT_TRUE(journal(*engine_).empty());
+}
+
+// The orderly stop does not wait for a gone channel: its rows PENDING are
+// journalled NOT_APPLIED and left to the stop step (13.4; D-254).
+TEST_F(ScanGoneOutputTest, AStopWhileGoneLeavesTheRowsToTheStopStep) {
+    open(tags_);
+    applied();
+    lines_hal_.gone.store(true);
+    clock_.advance(1);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    engine_->request_fail_safe_shutdown();
+    engine_->scan();
+    ASSERT_GT(engine_->stop_cycles(), 0U);
+    EXPECT_TRUE(engine_->stop_settled());
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_EQ(engine_->journal_not_applied(clock_.monotonic_ns()), 2U);
+}
+
+// A channel ended by a reload while it is gone: its one end write cannot
+// go, so the rows stay PENDING (not FAILED: nothing was attempted) and are
+// journalled NOT_APPLIED (D-353).
+TEST_F(ScanGoneOutputTest, AReloadEndWhileGoneIsNotAppliedAndNotFailed) {
+    open(tags_);
+    applied();
+    lines_hal_.gone.store(true);
+    clock_.advance(1);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    const std::array<bool, 2> rows{true, true};
+    engine_->request_channel_end(rows);
+    engine_->scan();
+    ASSERT_GT(engine_->stop_cycles(), 0U);
+    EXPECT_TRUE(engine_->stop_settled());
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::PENDING);
+    EXPECT_EQ(engine_->fail_safe_failures(), 0U);
+    EXPECT_EQ(engine_->journal_not_applied(clock_.monotonic_ns()), 2U);
 }
 
 // The end and the reopen under ThreadSanitizer, many times: the scan

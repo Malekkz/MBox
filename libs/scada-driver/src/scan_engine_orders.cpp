@@ -405,31 +405,51 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
     batch_writes(channel);
     bool posted = false;
     if (!channel.writes.empty()) {
-        // Within the reserved capacity: no allocation.
-        channel.results.resize(channel.writes.size());
+        // Within the reserved capacity: no allocation. NOT_WRITTEN until
+        // the backend says otherwise: a GONE call keeps the results it set
+        // (13.5; D-351).
+        channel.results.assign(channel.writes.size(),
+                               HalWriteResult::NOT_WRITTEN);
         const std::int64_t first_sent = clock_->monotonic_ns();
-        const HalStatus status =
-            hal_->write_outputs(*channel.served.compiled, *channel.state,
-                                channel.writes, channel.results);
+        // A set_safe_state of this cycle that answered GONE ended the
+        // channel: no call, and its orders are answered as not written.
+        HalStatus status = HalStatus::GONE;
+        if (channel.state != nullptr) {
+            status =
+                hal_->write_outputs(*channel.served.compiled, *channel.state,
+                                    channel.writes, channel.results);
+            channel.counters->orders_written.fetch_add(
+                channel.writes.size(), std::memory_order_relaxed);
+        }
         const std::int64_t last_sent = clock_->monotonic_ns();
-        channel.counters->orders_written.fetch_add(channel.writes.size(),
-                                                   std::memory_order_relaxed);
         if (last_sent - first_sent > SLOW_HAL_CALL_NS) {
             channel.counters->slow_calls.fetch_add(1,
                                                    std::memory_order_relaxed);
         }
         if (status != HalStatus::OK) {
             // The channel was not usable: nothing of the call was written.
-            channel.counters->write_failures.fetch_add(
-                1, std::memory_order_relaxed);
+            if (channel.state != nullptr) {
+                channel.counters->write_failures.fetch_add(
+                    1, std::memory_order_relaxed);
+            }
             channel.hal_ok = false;
-            std::fill(channel.results.begin(), channel.results.end(),
-                      HalWriteResult::NOT_WRITTEN);
+            // FAILED: nothing of the call was written. GONE: the writes
+            // before the failing line request keep their results, the rest
+            // are NOT_WRITTEN (the committee on #525; D-351).
+            if (status != HalStatus::GONE) {
+                std::fill(channel.results.begin(), channel.results.end(),
+                          HalWriteResult::NOT_WRITTEN);
+            }
             // Before the orders are answered, so that a requester that sees
-            // the refusal finds the device DEMOTED (3.5, D-344).
-            demote(channel);
+            // the refusal finds the device DEMOTED (3.5, D-344), or
+            // CONNECTING when the call ended the channel (13.5; D-351).
+            if (ends_gone(channel, status)) {
+                posted = end_gone(channel);
+            } else if (channel.state != nullptr) {
+                demote(channel);
+            }
         }
-        posted = answer_writes(channel, status, first_sent, last_sent);
+        posted |= answer_writes(channel, status, first_sent, last_sent);
     }
     // The written orders and the ones the stop took leave the queue, the
     // highest index first so the others stay where they are.
@@ -457,7 +477,9 @@ SCADA_RT void ScanEngine::settle_point(Channel& channel, std::uint32_t device,
                                        const TagValue& written) noexcept {
     const CompiledPoint& point =
         channel.served.compiled->devices[device].points[point_index];
-    if (!point.rules.has_tag) {
+    // A channel ended by a GONE call of this cycle: its tags stay 5.2's
+    // ABSENT while it is gone (the committee on #525; D-351).
+    if (!point.rules.has_tag || channel.gone) {
         return;
     }
     const std::uint32_t index = channel.first_point[device] + point_index;
