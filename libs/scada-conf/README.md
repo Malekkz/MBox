@@ -235,8 +235,10 @@ output needs; CF-705 for a dangerous target, CF-706 and CF-714 for
 fit the target or survive its scaling (`src/output_values.cpp`), CF-715 for
 feedback, CF-719, CF-720, CF-722 and CF-723 for safe states and fail-safe
 keys, written or by default; CF-718 and warning CW-701 for areas; warning
-CW-721 for a switching output that holds on control loss. D-124 lists the
-rules (a) to (k), fail-safe and owner-decided.
+CW-721 for a switching output that holds on control loss; warning CW-725
+for a pulse or trigger on scada-io that leaves out `on_shutdown` or
+`on_control_loss`, so holds by default (D-367). D-124 lists the rules (a)
+to (k), fail-safe and owner-decided.
 
 Then stage 5 checks the control tasks (`src/task_rules.cpp`, D-125):
 CF-901 and CF-902 for a program's task; CF-906 for a priority not below
@@ -460,6 +462,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CW-701 | `src/output_rules.cpp` |
 | CW-712 | `src/output_rules.cpp` |
 | CW-721 | `src/output_rules.cpp` |
+| CW-725 | `src/output_rules.cpp` |
 | CF-801 | `src/tag_rules.cpp` |
 | CF-802 | `src/tag_rules.cpp` |
 | CF-803 | `src/tag_rules.cpp` |

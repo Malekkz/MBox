@@ -1502,9 +1502,9 @@ An output is the configured controllable point of reference 8.1. Keys:
 | `safe_state` | per kind: `off`, `on` or `hold` for `single` and `double` (for `double`, `off` is code 1 open, `on` code 2 closed); `{ value }`, `{ raw }` or `hold` for `setpoint`; `hold` only for `step`, `pulse` and `trigger` | required (reference 12.5). A fail-safe key with `safe` and a `safe_state` of `hold` is CF-722 | The state the output is driven to when a rule says "safe". `value` is in engineering units, `raw` is the raw pattern written as it stands (section 2.3). A `step`, `pulse` or `trigger` has no safe action: its `safe_state`, `on_shutdown`, `on_control_loss` and `on_generation_change` must be `hold` (CF-719) |
 | `failsafe_retry` | duration, `1s` to `60s` | `5s` | The first interval at which a fail-safe write that was not confirmed is repeated while its condition holds; it doubles after each time-out, up to 60 s (driver interface contract 8.13.4, section 7.4) |
 | `failsafe_max_refusals` | 1 to 10 | 3 | After this many refusals of the fail-safe write (as the driver interface contract 8.13.4 counts them), the repeats stop, `<output>.failsafe` becomes 3 and an alarm is raised; they also stop when a write limit is spent; a new condition starts them again (8.13.3, 8.13.4) |
-| `on_shutdown` | `hold`, `safe`, `release` | `safe` for a target of `scada-io` (reference 6.5); `hold` otherwise, remote switching outputs included (below) | Section 7.4 |
-| `on_control_loss` | `{ action: hold \| safe \| release, after }` | `{ action: safe, after: 0s }` for a target of `scada-io`; `{ action: safe, after: 30s }` for a remote switching output (below); `{ action: hold }` otherwise | Section 7.4: `scada-control` down while the output is in AUTO; `after` from `0s` to `10m` |
-| `on_generation_change` | `hold`, `safe` | `hold` | During a coordinated restart of the data plane (reference 5.5, 19.2: "each output's behaviour during the restart" is a setting). An output goes safe anyway when the restart exceeds its limit |
+| `on_shutdown` | `hold`, `safe`, `release` | `safe` for a `single`, `double` or `setpoint` output on `scada-io` (reference 6.5); `hold` otherwise: remote switching outputs (below), a `step`, `pulse` or `trigger` on every protocol, and a dangerous target | Section 7.4 |
+| `on_control_loss` | `{ action: hold \| safe \| release, after }` | `{ action: safe, after: 0s }` for a `single`, `double` or `setpoint` output on `scada-io`; `{ action: safe, after: 30s }` for a remote switching output (below); `{ action: hold }` otherwise, a `step`, `pulse` or `trigger` and a dangerous target included | Section 7.4: `scada-control` down while the output is in AUTO; `after` from `0s` to `10m` |
+| `on_generation_change` | `hold`, `safe` | `hold` | During a coordinated restart of the data plane (reference 5.5, 19.2: "each output's behaviour during the restart" is a setting). Both values hold the output while the restart runs, and both send it safe once the restart exceeds its limit, measured by its writer (driver interface contract 8.13.1 and 8.13.2; section 13.5, G6). `safe` does not act at the start of the restart. Until a protocol driver carries out 8.13, it refuses orders to an output with `safe` (driver interface contract 8.13, R-22) |
 | `task` | task reference | the task of the program that drives it, else `normal` | Owner of the AUTO request tag |
 | `termination_timeout` | duration | reserved | For two-phase results of phase 9 (driver interface contract) |
 
@@ -1575,9 +1575,17 @@ Rules (each has its code in section 10):
   select and operate together at OPERATE, which needs a device window of at
   least twice the device's `timeout` (CF-716).
 - A target point that is `dangerous` makes the output dangerous: no program
-  may drive it (CF-705), it cannot have `refresh` or a `safe_state`,
-  `on_shutdown`, `on_control_loss` or `on_generation_change` other than `hold`, which are its defaults whatever the target (CF-705), and
-  `reason_required` and `reauth` are forced true.
+  may drive it (CF-705), it cannot have `refresh`, or a `safe_state`,
+  `on_shutdown`, `on_control_loss` or `on_generation_change` other than
+  `hold` (CF-705), and `reason_required` and `reauth` are forced true. Its
+  `on_shutdown`, `on_control_loss` and `on_generation_change` default to
+  `hold` on every protocol. Its `safe_state` has no default and must be
+  written, as on every output (CF-710).
+- A `step`, `pulse` or `trigger` output defaults to `hold` in every
+  fail-safe key, on `scada-io` too, since it has no safe action (CF-719).
+  On `scada-io`, where the other kinds default to `safe`, one that leaves
+  out `on_shutdown` or `on_control_loss` is CW-725; writing the key (`hold`)
+  makes the hold a decision (#136 c44.T4, D-367).
 - `refresh` only with `kind: setpoint`, a `volatile` target, no `sbo` and no
   `dangerous` (CF-714). A target with `storage: nvm` cannot be driven by a
   program (CF-706).
@@ -1599,8 +1607,8 @@ Rules (each has its code in section 10):
   started again leaves such outputs as they were. With `safe_state: hold` (a
   breaker that keeps its position), a `dangerous` output (CF-705), and the
   kinds `setpoint`, `step`, `pulse` and `trigger`, both defaults stay
-  `hold`. A `scada-io` output keeps `on_shutdown: safe` and `{ action:
-  safe, after: 0s }`. The control-loss default departs from reference 14.4,
+  `hold`. A `single`, `double` or `setpoint` output on `scada-io` keeps
+  `on_shutdown: safe` and `{ action: safe, after: 0s }`. The control-loss default departs from reference 14.4,
   section 16.
 - A remote switching output whose `on_control_loss` is set explicitly so
   that it holds on control loss (`hold`, or an `action` of `hold`) while its
@@ -1681,11 +1689,11 @@ driver interface contract's (protocol drivers) and #107's (`scada-io`);
 
 | Situation | Key | Values | Delay | Default, `scada-io` output | Default, remote output |
 | --- | --- | --- | --- | --- | --- |
-| Orderly stop of the writer of the target (the driver or `scada-io`), an update | `on_shutdown` | `hold`, `safe`, `release` | none | `safe` (reference 6.5) | `hold`, remote switching outputs included, so that a driver stop or update does not stop pumps (ruling O-12) |
-| `scada-control` reads as down while the output is in AUTO | `on_control_loss` | `hold`, `safe`, `release` | `after` | `safe` at once (reference 6.5) | `safe` after 30 s for a remote switching output; `hold` for the others (ruling O-12) |
+| Orderly stop of the writer of the target (the driver or `scada-io`), an update | `on_shutdown` | `hold`, `safe`, `release` | none | `safe` (reference 6.5) for a `single`, `double` or `setpoint`; `hold` for a `step`, `pulse` or `trigger` (CW-725 where left out) and a dangerous target | `hold`, remote switching outputs included, so that a driver stop or update does not stop pumps (ruling O-12) |
+| `scada-control` reads as down while the output is in AUTO | `on_control_loss` | `hold`, `safe`, `release` | `after` | `safe` at once (reference 6.5) for a `single`, `double` or `setpoint`; `hold` for a `step`, `pulse` or `trigger` (CW-725 where left out) and a dangerous target | `safe` after 30 s for a remote switching output; `hold` for the others (ruling O-12) |
 | The requester of a refreshed setpoint reads as down (`scada-control` in AUTO, `scada-cmd` in MANUAL) | none | refreshing stops; in AUTO `on_control_loss` then applies; in MANUAL the device's own fallback acts | | | |
 | `scada-cmd` reads as down while the output is in MANUAL | none | hold: an operator-held output does not drop at a restart of `scada-cmd` | | hold | hold |
-| Coordinated restart of the data plane (a generation change) | `on_generation_change` | `hold`, `safe`; safe anyway when the limit is exceeded, measured by the writer itself (reference 5.5, 19.2; section 13.5, G6) | `data_plane.generation_change_limit` | `hold` | `hold` |
+| Coordinated restart of the data plane (a generation change) | `on_generation_change` | `hold`, `safe`: both hold while the restart runs and go safe once it exceeds its limit, measured by the writer itself (reference 5.5, 19.2; section 13.5, G6; driver interface contract 8.13.2) | `data_plane.generation_change_limit` | `hold` | `hold` |
 | The unit or its link to the device fails | none on the unit | the device's own communication-loss behaviour, set on the device (reference 14.4) | | | |
 | After a restart | `areas.<area>.auto_resume` | outputs are not driven until a full control cycle with valid inputs and the restore of retained modes and setpoints; AUTO resumes per area | | A GPIO output must be given a level when it is requested: its `at_start` key (Annex B) | |
 
@@ -2099,6 +2107,7 @@ runtime diagnostics only.
 | CF-723 | `release` in a fail-safe key of an output that is not a `setpoint` (a release value has a meaning only for a setpoint, driver interface contract 8.3) | `output {name}: release is only for setpoints` |
 | CF-722 | `safe` in `on_shutdown`, `on_control_loss` or `on_generation_change` while `safe_state` is `hold` | `output {name}: action safe needs a safe_state other than hold` |
 | CF-724 | `limits.rate` on an output whose target is `wo` (section 7.2). #136 | `output {name}: limits.rate needs a reference value, and none exists for a write-only target` |
+| CW-725 | A `step`, `pulse` or `trigger` output on `scada-io`, not `dangerous`, without `on_shutdown` or without `on_control_loss`'s `action` (section 7.2; #136 c44.T4, D-367) | `output {name}: a {kind} on scada-io holds on shutdown and on control loss` |
 | CW-721 | A `single` or `double` output on a protocol driver, not `dangerous`, with `safe_state` `off` or `on`, whose `on_control_loss` is set explicitly so that it holds on control loss (section 7.2, ruling O-12) | `output {name} holds on control loss although its safe_state is {state}` |
 
 ### 10.8 Alarms and logging (CF-8xx)
@@ -4114,6 +4123,7 @@ the reference finds it.
 | 0.29 | 2026-12-23 | Ruled by the committee at the product owner's request (#521, option A, https://github.com/Malekkz/MBox/issues/521#issuecomment-7989478668; D-341). D-122 put CW-606 and CW-608 in the check mode at stage 7, and 13.1's line form did not allow them there, so no check gave them. 13.1: a check may also write exactly `CW-606` and `CW-608`, as warnings only; `CF-606`, `CF-608` and any other code outside 641 to 699 still make the run CF-1012. 1.4: the stage-7 row lists both. 10.6: both rows say how each is counted, and CW-608 counts the line alone, no longer "and the pacing", which is CW-606's. **Migration:** no tree changes, and no key, default, file format, `config_hash` or error changes. A check may now also write these two warnings, which never block a commit (X-13), so a tree whose poll groups its pacing or its serial line cannot serve is now accepted with CW-606 or CW-608 where it was accepted with none. |
 | 0.29 (erratum) | 2026-12-24 | Editorial, no version bump and no change of behaviour (#136, the lead's errata of 2026-12-24): the header's "Agrees with" cites tag database contract 2.10 and driver interface contract 0.36, the versions in force, where it cited 1.2 and 0.7; the sections cited are unchanged, and the points still open between this contract and the driver interface contract are those listed on #136. Section 3's row of `limits.max_devices_per_channel` names CF-605, the code section 10.6 gives and validation uses (D-123), where it named CF-1002, which counts the devices and channels of the unit. 13.5 cites D-27 for `/etc/scada/tag-set.json`, where it cited D-26, which does not name that file. **Migration:** none. |
 | 0.30 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c55.2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 4.7: `write_limits.max_per_day` is 0 to 100,000, refused above with CF-204 at stage 3, where the row gave no range; `scada-conf` had refused a value above 100,000 at stage 5 since D-127 (the interim cap), and the driver framework's compile with CF-641. **Migration:** no tree that validated before changes: a value above 100,000 was already refused. The refusal moves from stage 5 to stage 3, so a tree with such a value no longer reaches stages 4 to 7 and reports only that error and others of stages 1 to 3. |
+| (number at release) | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c44.T4, c47.5 and c71, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-367), with driver interface contract (number at release). 7.2 and 7.4: the `scada-io` defaults `on_shutdown: safe` and `on_control_loss: { action: safe, after: 0s }` are for a `single`, `double` or `setpoint` output; a `step`, `pulse` or `trigger` defaults to `hold` in every fail-safe key on every protocol, and a dangerous target holds by default. 7.2: the dangerous-output rule is reworded so that it gives no default `safe_state`, which stays required (CF-710). New **CW-725** for a `step`, `pulse` or `trigger` on `scada-io` that leaves out `on_shutdown` or `on_control_loss`. 7.2 and 7.4 (c71): `on_generation_change: safe` holds while the restart runs and goes safe once it exceeds its limit, as `hold` does (driver interface contract 8.13.2). **Migration:** the behaviour of `scada-conf` and the drivers does not change; the contract now says what they do. Silent change against the former text: it gave a `step`, `pulse` or `trigger` on `scada-io` the default `safe`, under which CF-719 refused one without these keys; `scada-conf` has defaulted them to `hold` since D-124, so such an output holds on shutdown and on control loss. CW-725 names each one where a key is left out; writing `on_shutdown: hold` and `on_control_loss: { action: hold }` silences it. No tree that this software accepted is refused. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

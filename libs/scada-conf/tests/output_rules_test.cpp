@@ -10,6 +10,7 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace scada::conf {
 namespace {
@@ -144,7 +145,14 @@ constexpr std::string_view IO_TEMPLATE =
     "  - { name: horn2, access: rw, storage: volatile, dangerous: true, "
     "address: { line: 7, direction: output, at_start: safe } }\n"
     "  - { name: level, access: rw, storage: volatile, address: { line: 8, "
-    "direction: output, at_start: hold } }\n";
+    "direction: output, at_start: hold } }\n"
+    // More lines that start held, for CW-725.
+    "  - { name: bell, access: rw, storage: volatile, address: { line: 9, "
+    "direction: output, at_start: hold } }\n"
+    "  - { name: chime, access: rw, storage: volatile, address: { line: 10, "
+    "direction: output, at_start: hold } }\n"
+    "  - { name: siren, access: rw, storage: volatile, dangerous: true, "
+    "address: { line: 11, direction: output, at_start: hold } }\n";
 
 // The tree of meter_a at ps1.m1, an `io` device ps1.io, the area ps1 and
 // `files`.
@@ -974,6 +982,48 @@ TEST(OutputRules, TheDefaultsOfTheFailSafeKeys) {
             "outputs/ps1.yaml:5:119: error CF-722: output \"ps1.b\": action "
             "safe needs a safe_state other than hold (the target's at_start "
             "is safe)"}));
+}
+
+// CW-725 (#136 c44.T4, D-367): a pulse or trigger on scada-io that leaves
+// out on_shutdown or on_control_loss holds where another io kind goes
+// safe. Not when both keys are written, on a dangerous target (which holds
+// whatever its kind), on a protocol driver, or for an io single. A step
+// writes INT64, which no io line takes, so it has no case here.
+TEST(OutputRules, AnIoKindWithNoSafeActionLeavingOutAKey) {
+    Lines found;
+    for (
+        std::string& line : warnings_of(
+            "  - { name: ps1.a, area: ps1, kind: pulse, target: ps1.io.led, "
+            "no_feedback: true, interlocks: [], safe_state: hold }\n"
+            "  - { name: ps1.b, area: ps1, kind: trigger, target: ps1.io.held, "
+            "no_feedback: true, interlocks: [], safe_state: hold, "
+            "on_shutdown: hold }\n"
+            "  - { name: ps1.c, area: ps1, kind: pulse, target: ps1.io.level, "
+            "no_feedback: true, interlocks: [], safe_state: hold, "
+            "on_control_loss: { action: hold } }\n"
+            "  - { name: ps1.d, area: ps1, kind: trigger, target: ps1.io.bell, "
+            "no_feedback: true, interlocks: [], safe_state: hold, "
+            "on_shutdown: hold, on_control_loss: { action: hold } }\n"
+            "  - { name: ps1.e, area: ps1, kind: pulse, target: ps1.io.siren, "
+            "no_feedback: true, interlocks: [], safe_state: hold }\n"
+            "  - { name: ps1.f, area: ps1, kind: pulse, target: ps1.m1.c1, "
+            "no_feedback: true, interlocks: [], safe_state: hold }\n"
+            "  - { name: ps1.g, area: ps1, kind: single, target: ps1.io.chime, "
+            "no_feedback: true, interlocks: [], safe_state: off }\n")) {
+        if (line.find(" CW-725: ") != std::string::npos) {
+            found.push_back(std::move(line));
+        }
+    }
+    EXPECT_EQ(found,
+              (Lines{"outputs/ps1.yaml:2:13: warning CW-725: output \"ps1.a\": "
+                     "a pulse on scada-io holds on shutdown and on control "
+                     "loss",
+                     "outputs/ps1.yaml:3:13: warning CW-725: output \"ps1.b\": "
+                     "a trigger on scada-io holds on shutdown and on control "
+                     "loss",
+                     "outputs/ps1.yaml:4:13: warning CW-725: output \"ps1.c\": "
+                     "a pulse on scada-io holds on shutdown and on control "
+                     "loss"}));
 }
 
 // NOLINTEND(bugprone-suspicious-missing-comma)
