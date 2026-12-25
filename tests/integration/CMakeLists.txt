@@ -489,6 +489,7 @@ scada_test_command(io_sim_command scada-io-sim)
 # Its stop step, never found through PATH (D-354): the test's environment
 # names the built executable.
 scada_test_command(io_safe_command scada-io-safe)
+scada_test_command(io_held_command scada-io-held)
 scada_add_test(scada-driver-scan-integration-test KIND integration
   SOURCES driver_scan_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
@@ -498,10 +499,11 @@ scada_add_test(scada-driver-scan-integration-test KIND integration
     "SCADA_DRV_SCAN_TEST_COMMAND=${drv_scan_test_command}"
     "SCADA_IO_COMMAND=${io_command}"
     "SCADA_IO_SIM_COMMAND=${io_sim_command}"
-    "SCADA_IO_SAFE_COMMAND=${io_safe_command}")
+    "SCADA_IO_SAFE_COMMAND=${io_safe_command}"
+    "SCADA_IO_HELD_COMMAND=${io_held_command}")
 add_dependencies(scada-driver-scan-integration-test
   scada-tagd scada-drv-scan-test scada-io scada-io-sim
-  scada-io-safe)
+  scada-io-safe scada-io-held)
 # scada-io against the kernel's GPIO simulator (#107 slice 107-g, D-345):
 # the suite IoGpioSim, a test of its own. It makes its chips through
 # configfs, so it needs root and the gpio-sim module with configfs

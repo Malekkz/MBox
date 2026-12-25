@@ -69,6 +69,13 @@ if(NOT SCADA_SANITIZER)
     "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=aligned_alloc,--wrap=posix_memalign,--wrap=memalign,--wrap=mmap,--wrap=clock_nanosleep,--wrap=scada_tag_notify_wake,--wrap=scada_tag_write")
 endif()
 
+# scada-io whose loads a test holds back or starves of locked memory (D-355),
+# run by scada-driver-scan-integration-test. A test executable: no install
+# rule, in no install component.
+add_executable(scada-io-held io_held_main.cpp)
+target_link_libraries(scada-io-held PRIVATE scada::io)
+scada_target_defaults(scada-io-held)
+
 # The time the loader takes at a generation change (DI 13.5, D-355), on every
 # architecture. Not under a sanitizer, which would measure itself.
 if(NOT SCADA_SANITIZER)

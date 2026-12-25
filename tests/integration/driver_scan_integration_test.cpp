@@ -2844,6 +2844,120 @@ TEST_F(IoOutputChange, PastTheLimitAKeptOutputGoesSafeAndStaysSafe) {
     EXPECT_TRUE(stops());
 }
 
+// The same with scada-io-held, whose loads the test holds back or starves.
+class IoOutputHeldChange : public IoOutputChange {
+protected:
+    IoOutputHeldChange() { driver_command = "SCADA_IO_HELD_COMMAND"; }
+
+    void SetUp() override {
+        IoOutputChange::SetUp();
+        // The child inherits them; set before any driver starts.
+        // NOLINTBEGIN(concurrency-mt-unsafe): no driver runs yet
+        ASSERT_EQ(::setenv("SCADA_IO_HOLD_LOADS", hold().c_str(), 1), 0);
+        // NOLINTEND(concurrency-mt-unsafe)
+    }
+
+    void TearDown() override {
+        // NOLINTBEGIN(concurrency-mt-unsafe): every child has ended
+        ::unsetenv("SCADA_IO_HOLD_LOADS");
+        ::unsetenv("SCADA_IO_STARVE_LOADS");
+        // NOLINTEND(concurrency-mt-unsafe)
+        IoOutputChange::TearDown();
+    }
+
+    [[nodiscard]] fs::path hold() { return temp_dir() / "hold-loads"; }
+    [[nodiscard]] fs::path starve() { return temp_dir() / "starve-loads"; }
+};
+
+// p5. The new version is not read in time (DI 13.5's bound): every output
+// takes its `on_shutdown` once, nothing that would have stayed is moved
+// before it, and the change ends once the load does.
+TEST_F(IoOutputHeldChange, AVersionNotReadInTimeEndsEveryOutput) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    prepare_tag_set({more_tags()});
+    add_active(2, ID_B, SIM_OUTPUT);
+    ASSERT_FALSE(HasFatalFailure());
+    std::ofstream(hold()) << "held\n";
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-generation-unread")"))
+        << driver().err();
+    EXPECT_TRUE(has_record(
+        driver().err(),
+        {R"(MESSAGE_ID="io-generation-unread")", R"(REASON="timeout")"}))
+        << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(CONDITION="shutdown")")) << driver().err();
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="io-generation-read")"))
+        << driver().err();
+    fs::remove(hold());
+    ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
+    attach_again();
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    EXPECT_TRUE(stops());
+    // Once at the change; the second is the stop's, of the output served
+    // again since.
+    EXPECT_EQ(taken_since(),
+              (std::vector<std::string>{"safe 1 scada-io", "safe 1 scada-io"}));
+    EXPECT_FALSE(has(driver().err(), "while its line was held"))
+        << driver().err();
+}
+
+#ifdef SCADA_IO_COUNTED
+// p6. No locked memory left for the load of the new generation (D-312's
+// LimitMEMLOCK): the load fails and is tried again, the kept output goes
+// safe at the limit of the change, once, and is served again at that level
+// when memory is back. Not under a sanitizer, whose runtime ends the
+// process when a mapping is refused.
+TEST_F(IoOutputHeldChange, ALoadShortOfLockedMemoryLeavesTheKeptOutputSafe) {
+    // A disabled device, never opened, whose points make the file larger
+    // than any block the heap still has free.
+    constexpr int POINTS = 500;
+    std::string padded(SIM_OUTPUT);
+    std::string device =
+        "      - name: spare\n"
+        "        enabled: false\n"
+        "        points:\n";
+    ChannelTags tags = more_tags();
+    for (int point = 0; point < POINTS; ++point) {
+        const std::string name = "p" + std::to_string(point);
+        device += "          - { name: " + name +
+                  ", value_type: int64, address: { line: " +
+                  std::to_string(100 + point) + ", direction: input } }\n";
+        tags.tags.push_back("spare." + name);
+    }
+    padded.insert(padded.find("outputs:\n"), device);
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): no driver runs yet
+    ASSERT_EQ(::setenv("SCADA_IO_STARVE_LOADS", starve().c_str(), 1), 0);
+    change_limit = "2s";
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    prepare_tag_set({tags});
+    add_active(2, ID_B, padded);
+    ASSERT_FALSE(HasFatalFailure());
+    std::ofstream(starve()) << "starved\n";
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(CONDITION="generation")")) << driver().err();
+    EXPECT_TRUE(has(driver().err(), "scada-io-held: starved"))
+        << driver().err();
+    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-load-retrying")"))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="io-generation-unread")"))
+        << driver().err();
+    EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
+    fs::remove(starve());
+    ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
+    attach_again();
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    EXPECT_EQ(taken_since(),
+              (std::vector<std::string>{"safe 1 scada-io", "safe 1 scada-io"}));
+    EXPECT_TRUE(stops());
+}
+#endif
+
 #ifdef SCADA_IO_COUNTED
 // k. Conformance test 3's process row (DI 2.5, 15; D-312): the scan thread
 // of scada-io allocates nothing over 10,000 cycles, through a HAL read
