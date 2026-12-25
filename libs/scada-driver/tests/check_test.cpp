@@ -436,6 +436,22 @@ TEST_F(CheckMode, AnUnwritableTargetIsCf641AtTheTarget) {
         << ran.out;
 }
 
+// CF-646 (DI 17.1; #136 c69, D-363) reaches stage 7 in the line form: an
+// output whose target has `invert: true` and an explicit write encoding.
+TEST_F(CheckMode, InvertWithAWriteEncodingIsCf646) {
+    const std::string text = expanded_text(
+        one_device(std::string(ONE_POINT) +
+                   "          - { name: lamp, access: wo, storage: volatile, "
+                   "invert: true, address: { table: coil, register: 20, "
+                   "write: { values: { true: 0, false: 1 } } } }\n") +
+        "outputs:\n"
+        "  - { name: out1, area: a, safe_state: hold, kind: single, target: "
+        "d1.lamp, no_feedback: true }\n");
+    const Ran ran = run_text(text);
+    ASSERT_EQ(ran.status, CHECK_REFUSED) << ran.err;
+    EXPECT_TRUE(ran.out.starts_with("CF-646\t")) << ran.out;
+}
+
 // What the check cannot run on is exit 2, with the reason on the error
 // descriptor and nothing on standard output.
 TEST_F(CheckMode, WhatItCannotRunOnIsExitTwo) {
