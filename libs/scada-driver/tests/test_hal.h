@@ -16,6 +16,7 @@
 #include "scada/driver/protocol.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -45,6 +46,19 @@ struct TestLines {
     // FAILED: a backend that breaks 13.5's strong guarantee.
     bool failing_open_with_state = false;
     std::uint32_t failing_reads = 0;  // the next N read_inputs fail
+    // read_inputs answers GONE while set, as a backend whose chip was
+    // unplugged (#525): set by a test while the scan thread reads it. A
+    // close of the channel clears it: the next state is a new open.
+    std::atomic<bool> gone{false};
+    // Sets `gone` once this many more reads have answered OK; 0: never.
+    // The scan thread's only (drv-scan-test's --gone-after-reads).
+    std::uint32_t gone_after_reads = 0;
+    // A close of a gone channel makes this many next opens answer ABSENT,
+    // as the chip is still away (drv-scan-test's --absent-reopens).
+    std::uint32_t absent_reopens = 0;
+    std::uint32_t absent_left = 0;
+    // read_inputs calls on a state already closed (13.5 forbids them).
+    std::atomic<std::uint32_t> reads_on_closed{0};
     // read_inputs leaves out the sample of the point with this index
     // within the channel, as a backend with a bug would.
     std::optional<std::uint32_t> omitted_point;

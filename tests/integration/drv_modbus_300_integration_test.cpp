@@ -7,6 +7,14 @@
 // What gates where (the committee's ruling Q3 on #108): every functional
 // assert and every lower bound in every build; the upper bound of the rate
 // gate only where the build is not a sanitizer's, which reports it instead.
+//
+// `Modbus300Perf` is the performance form (108-e; D-340's amendment): the
+// same run on the `perf` build, with the release flags, labelled `perf`
+// and `perf-root`. It gates the rates as above, the memory of the services
+// it runs against reference 15.2, and the silence of the serial lines from
+// below, and reports the driver's CPU, the tag database's size and the
+// request rate. Its window is SCADA_300_WINDOW_SECONDS long, 60 s unless
+// the measurements job asks for more.
 
 #include "drv_modbus_300_fixture.h"
 
@@ -16,18 +24,27 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -61,8 +78,11 @@ constexpr seconds STEADY_LIMIT{120};
 // group's mean covers whole cycles of the steady state.
 constexpr seconds SETTLE{20};
 // The window of the pipeline's form (D-338); the measurements job runs
-// the longer form (108-e).
+// the perf form with a longer one (108-e, SCADA_300_WINDOW_SECONDS).
 constexpr seconds WINDOW{60};
+// The longest window the measurements job may ask for: its 600 s (CS 14's
+// ten minutes) and room below the step's limit.
+constexpr seconds LONGEST_WINDOW{700};
 // How often the window samples `period.<group>` and the states.
 constexpr milliseconds SAMPLE_STEP{1000};
 constexpr milliseconds POLL_STEP{200};
@@ -197,8 +217,8 @@ protected:
     }
 
     // Samples the gated channels' `period.<group>` once every SAMPLE_STEP
-    // for WINDOW, still watching the silent-unit gateway.
-    Window sample_window() {
+    // for `length`, still watching the silent-unit gateway.
+    Window sample_window(seconds length = WINDOW) {
         std::map<std::pair<std::string, std::string>, std::uint32_t> tags;
         for (const std::string& channel : channel_names()) {
             if (!rate_gated(channel)) {
@@ -216,7 +236,7 @@ protected:
         Window window;
         const std::size_t from = sim_process().out().size();
         Clock::time_point next = Clock::now();
-        const Clock::time_point end = next + WINDOW;
+        const Clock::time_point end = next + length;
         while (next < end) {
             drain();
             looked_again();
@@ -564,6 +584,328 @@ TEST_F(Modbus300Rates, TheLiveDevicesKeepTheirPeriods) {
     EXPECT_TRUE(connections_kept(all));
     EXPECT_TRUE(live_devices_good());
     EXPECT_TRUE(paced_gateway_limited());
+}
+
+// The performance form (108-e; D-340's amendment).
+
+// Reference 15.2: "Memory use of all services: under 1.5 GB" (decimal).
+// This harness runs two of them, so the sum gated is partial. What is
+// summed (Systems' review of PR 568): each service's Pss_Anon and Pss_File,
+// which leave out its share of shared memory, and the tag database's files
+// once, by the blocks they hold. PSS alone would give part of the
+// database's pages to the test process, which maps them too, and count no
+// page of it that no one has mapped.
+constexpr std::uint64_t ALL_SERVICES_BYTES = 1'500'000'000;
+constexpr std::uint64_t BYTES_PER_KB = 1024;    // /proc's kB
+constexpr std::uint64_t BYTES_PER_BLOCK = 512;  // stat's st_blocks
+// The serial lines' keys in the tree: 19,200 bit/s, 8 data bits, no
+// parity, 1 stop bit, so 10 bits a character.
+constexpr std::uint64_t LINE_BIT_RATE = 19'200;
+constexpr std::uint64_t LINE_BITS_PER_CHAR = 10;
+// Driver interface 7.2: 3.5 characters of silence before the next request,
+// from the last byte received; at 19,200 bit/s the rate is not above the
+// fixed-gap rate, so 3.5 characters it is (35 bits, 1,822,917 ns rounded
+// up). Computed here from the keys, not with the driver's own function.
+constexpr std::int64_t NS_PER_S = 1'000'000'000;
+constexpr std::int64_t LINE_SILENCE_NS = static_cast<std::int64_t>(
+    ((7 * LINE_BITS_PER_CHAR * static_cast<std::uint64_t>(NS_PER_S)) +
+     (2 * LINE_BIT_RATE) - 1) /
+    (2 * LINE_BIT_RATE));
+// The figure above, for a reader: 35 bits at 19,200 bit/s, rounded up.
+constexpr std::int64_t LINE_SILENCE_FIGURE_NS = 1'822'917;
+static_assert(LINE_SILENCE_NS == LINE_SILENCE_FIGURE_NS);
+
+// SCADA_300_WINDOW_SECONDS, or WINDOW when it is not set; nothing if it
+// is set to anything but a whole number of seconds from WINDOW to
+// LONGEST_WINDOW.
+std::optional<seconds> window_length() {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* text = std::getenv("SCADA_300_WINDOW_SECONDS");
+    if (text == nullptr) {
+        return WINDOW;
+    }
+    std::istringstream words(text);
+    std::int64_t value = 0;
+    if (!(words >> value) || !words.eof() || value < WINDOW.count() ||
+        value > LONGEST_WINDOW.count()) {
+        return std::nullopt;
+    }
+    return seconds{value};
+}
+
+// One `kB` field of /proc/<pid>/<file>, such as `Pss:` of smaps_rollup.
+std::optional<std::uint64_t> proc_kb(int pid, std::string_view file,
+                                     std::string_view field) {
+    std::ifstream proc("/proc/" + std::to_string(pid) + "/" +
+                       std::string(file));
+    std::string line;
+    while (std::getline(proc, line)) {
+        if (line.starts_with(field)) {
+            std::istringstream words(line.substr(field.size()));
+            std::uint64_t value = 0;
+            if (words >> value) {
+                return value;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// The processor time `pid` has used, user and system, in clock ticks
+// (fields 14 and 15 of /proc/<pid>/stat, after the command's parenthesis).
+std::optional<std::uint64_t> cpu_ticks(int pid) {
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    std::string text;  // one line
+    if (!std::getline(stat, text)) {
+        return std::nullopt;
+    }
+    const std::size_t close = text.rfind(')');
+    if (close == std::string::npos) {
+        return std::nullopt;
+    }
+    std::istringstream words(text.substr(close + 1));
+    std::string field;
+    constexpr int BEFORE_UTIME = 11;  // state .. cmajflt, fields 3 to 13
+    for (int skip = 0; skip < BEFORE_UTIME; ++skip) {
+        words >> field;
+    }
+    std::uint64_t utime = 0;
+    std::uint64_t stime = 0;
+    if (!(words >> utime >> stime)) {
+        return std::nullopt;
+    }
+    return utime + stime;
+}
+
+// The bytes of the regular files under `dir`: the tag database's regions,
+// in its generation's directory.
+std::uint64_t bytes_in(const fs::path& dir) {
+    std::uint64_t total = 0;
+    std::error_code error;
+    for (const fs::directory_entry& entry :
+         fs::recursive_directory_iterator(dir, error)) {
+        if (entry.is_regular_file(error)) {
+            total += entry.file_size(error);
+        }
+    }
+    return total;
+}
+
+// The bytes the regular files under `dir` hold, by their blocks: the tag
+// database's memory, which a file on tmpfs keeps whether mapped or not.
+std::uint64_t allocated_in(const fs::path& dir) {
+    std::uint64_t total = 0;
+    std::error_code error;
+    for (const fs::directory_entry& entry :
+         fs::recursive_directory_iterator(dir, error)) {
+        struct stat status {};
+        if (entry.is_regular_file(error) &&
+            ::stat(entry.path().c_str(), &status) == 0) {
+            total +=
+                static_cast<std::uint64_t>(status.st_blocks) * BYTES_PER_BLOCK;
+        }
+    }
+    return total;
+}
+
+// Driver interface 7.2 from below: on each serial line, every request the
+// simulator stamped after an answer of that line came at least
+// LINE_SILENCE_NS after it. The answer's stamp is its first byte's write
+// and the request's its first byte's arrival, so the gap measured is never
+// shorter than the driver's own silence from the last byte received: a
+// lower bound, which needs no allowance. A pty is not a serial line: this
+// shows the driver keeps the silence it computes, not line timing (#41).
+::testing::AssertionResult silences_kept(std::string_view out,
+                                         std::int64_t& least_ns) {
+    std::map<std::string, std::int64_t> answered;
+    std::size_t gaps = 0;
+    least_ns = std::numeric_limits<std::int64_t>::max();
+    std::istringstream lines{std::string(out)};
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string kind;
+        std::int64_t stamp = 0;
+        std::string listener;
+        if (!(words >> kind >> stamp >> listener) ||
+            !listener.starts_with("line")) {
+            continue;
+        }
+        if (kind == "answer") {
+            answered[listener] = stamp;
+            continue;
+        }
+        if (kind != "request") {
+            continue;
+        }
+        const auto last = answered.find(listener);
+        if (last == answered.end()) {
+            continue;
+        }
+        const std::int64_t gap = stamp - last->second;
+        answered.erase(last);
+        ++gaps;
+        least_ns = std::min(least_ns, gap);
+        if (gap < LINE_SILENCE_NS) {
+            return ::testing::AssertionFailure()
+                   << listener << ": a request " << gap
+                   << " ns after an answer, the least silence is "
+                   << LINE_SILENCE_NS << " ns";
+        }
+    }
+    if (gaps == 0) {
+        return ::testing::AssertionFailure() << "no request after an answer";
+    }
+    return ::testing::AssertionSuccess() << gaps << " gaps";
+}
+
+class Modbus300Perf : public Modbus300Rates {
+protected:
+    // The tag database on tmpfs, as scada-tagd's default /dev/shm/scada
+    // puts it in a deployment: its pages are then shared memory, which the
+    // memory gate counts once, by the blocks of its files, and not on disk,
+    // where each mapping process's Pss_File would count a share of them.
+    Modbus300Perf() { on_tmpfs = true; }
+
+    // What the window measured of the services, besides Window.
+    struct Use {
+        std::uint64_t driver_pss_kb = 0;
+        std::uint64_t driver_rss_kb = 0;
+        std::uint64_t driver_hwm_kb = 0;
+        std::uint64_t tagd_pss_kb = 0;
+        // Pss_Anon + Pss_File: without the share of shared memory.
+        std::uint64_t driver_own_kb = 0;
+        std::uint64_t tagd_own_kb = 0;
+        std::uint64_t driver_ticks = 0;
+    };
+
+    // Pss_Anon + Pss_File of `pid`.
+    static std::optional<std::uint64_t> own_kb(int pid) {
+        const std::optional<std::uint64_t> anon =
+            proc_kb(pid, "smaps_rollup", "Pss_Anon:");
+        const std::optional<std::uint64_t> file =
+            proc_kb(pid, "smaps_rollup", "Pss_File:");
+        if (!anon || !file) {
+            return std::nullopt;
+        }
+        return *anon + *file;
+    }
+
+    // The services' memory at the window's end, and the driver's processor
+    // time over it; false if /proc could not be read.
+    bool measure(Use& use, std::uint64_t ticks_before) {
+        const int driver = driver_process().pid();
+        const std::optional<std::uint64_t> pss =
+            proc_kb(driver, "smaps_rollup", "Pss:");
+        const std::optional<std::uint64_t> rss =
+            proc_kb(driver, "smaps_rollup", "Rss:");
+        const std::optional<std::uint64_t> hwm =
+            proc_kb(driver, "status", "VmHWM:");
+        const std::optional<std::uint64_t> tagd =
+            proc_kb(tagd_pid(), "smaps_rollup", "Pss:");
+        const std::optional<std::uint64_t> driver_own = own_kb(driver);
+        const std::optional<std::uint64_t> tagd_own = own_kb(tagd_pid());
+        const std::optional<std::uint64_t> ticks = cpu_ticks(driver);
+        if (!pss || !rss || !hwm || !tagd || !driver_own || !tagd_own ||
+            !ticks) {
+            return false;
+        }
+        use = Use{.driver_pss_kb = *pss,
+                  .driver_rss_kb = *rss,
+                  .driver_hwm_kb = *hwm,
+                  .tagd_pss_kb = *tagd,
+                  .driver_own_kb = *driver_own,
+                  .tagd_own_kb = *tagd_own,
+                  .driver_ticks = *ticks - ticks_before};
+        return true;
+    }
+
+    // The requests each device plans for one period of each of its
+    // groups, summed over the tree.
+    std::int64_t planned_per_scan() {
+        std::int64_t total = 0;
+        for (const auto& [device, state] : live()) {
+            total += static_cast<std::int64_t>(
+                read(handle("sys.dev." + device + ".requests_per_scan")).value);
+        }
+        for (const auto& [device, state] : dead()) {
+            total += static_cast<std::int64_t>(
+                read(handle("sys.dev." + device + ".requests_per_scan")).value);
+        }
+        return total;
+    }
+};
+
+TEST_F(Modbus300Perf, TheTreeKeepsItsRatesMemoryAndSilences) {
+    const std::optional<seconds> length = window_length();
+    ASSERT_TRUE(length.has_value())
+        << "SCADA_300_WINDOW_SECONDS: whole seconds from " << WINDOW.count()
+        << " to " << LONGEST_WINDOW.count();
+    const seconds window_length_s = length.value_or(WINDOW);
+    ASSERT_TRUE(start_system());
+    resolve_states();
+    ASSERT_TRUE(wait_for_steady_state())
+        << "every live device RUNNING and every dead one DEMOTED";
+    settle();
+    const std::optional<std::uint64_t> ticks_before =
+        cpu_ticks(driver_process().pid());
+    ASSERT_TRUE(ticks_before.has_value());
+    const Window window = sample_window(window_length_s);
+    Use use;
+    ASSERT_TRUE(measure(use, ticks_before.value_or(0))) << "/proc not readable";
+    const std::int64_t per_scan = planned_per_scan();
+    const std::uint64_t database = bytes_in(base());
+    const std::uint64_t database_held = allocated_in(base());
+
+    // Criterion 1 and test 12, as the integration form gates them.
+    EXPECT_TRUE(rates_within(window));
+    EXPECT_TRUE(paced(window.sim_out));
+    EXPECT_TRUE(silent_gateway_kept_running());
+    EXPECT_TRUE(live_devices_good());
+
+    // Reference 15.2, partial: the services this harness runs.
+    const std::uint64_t services_bytes =
+        ((use.driver_own_kb + use.tagd_own_kb) * BYTES_PER_KB) + database_held;
+    EXPECT_LE(services_bytes, ALL_SERVICES_BYTES)
+        << "scada-drv-modbus and scada-tagd (Pss_Anon + Pss_File) and the "
+           "tag database's blocks";
+
+    std::int64_t least_silence_ns = 0;
+    EXPECT_TRUE(silences_kept(window.sim_out, least_silence_ns));
+
+    const auto window_s = static_cast<double>(window_length_s.count());
+    const auto ticks_per_s = static_cast<double>(::sysconf(_SC_CLK_TCK));
+    const auto processors =
+        static_cast<double>(::sysconf(_SC_NPROCESSORS_ONLN));
+    constexpr double PERCENT = 100.0;
+    const double cpu_one = PERCENT * static_cast<double>(use.driver_ticks) /
+                           ticks_per_s / window_s;
+    const double requests_per_s =
+        static_cast<double>(requests_in(window.sim_out).size()) / window_s;
+    constexpr double KB_PER_MB = 1024.0;
+    std::cout << "perf 300: window " << window_length_s.count() << " s\n"
+              << "perf 300: memory (partial: the services this harness runs): "
+              << services_bytes << " bytes, bound " << ALL_SERVICES_BYTES
+              << " bytes (reference 15.2, all services): Pss_Anon + Pss_File "
+              << use.driver_own_kb << " kB (scada-drv-modbus) and "
+              << use.tagd_own_kb << " kB (scada-tagd), tag database blocks "
+              << database_held << " bytes\n"
+              << "perf 300: scada-drv-modbus PSS " << use.driver_pss_kb
+              << " kB, RSS " << use.driver_rss_kb << " kB, high-water RSS "
+              << use.driver_hwm_kb << " kB; scada-tagd PSS " << use.tagd_pss_kb
+              << " kB\n"
+              << "perf 300: tag database " << database << " bytes ("
+              << static_cast<double>(database) / KB_PER_MB / KB_PER_MB
+              << " MiB)\n"
+              << "perf 300: scada-drv-modbus CPU " << cpu_one
+              << " % of one processor, " << cpu_one / processors << " % of "
+              << processors << "\n"
+              << "perf 300: requests " << requests_per_s
+              << " per s; planned per scan of every group " << per_scan
+              << " for " << MODBUS_300_DEVICES << " devices\n"
+              << "perf 300: serial lines: least gap after an answer "
+              << least_silence_ns << " ns, bound " << LINE_SILENCE_NS
+              << " ns (driver interface 7.2; a pty, not line timing, #41)\n";
 }
 
 }  // namespace

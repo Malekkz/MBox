@@ -6,22 +6,29 @@
 #   (scripts/measure-seqlock.sh), conformance test 2, conformance test 26 and
 #   the ring gap at the reference load for `seconds` each (600, the 10
 #   minutes of the contract), the huge-page reads (decision D-64), and every
-#   test with the label `perf`, on the `perf` build. By hand: x86-64, and ARM64
+#   test with the label `perf` but `perf-root` (`modbus-300` runs that one
+#   as root), on the `perf` build. By hand: x86-64, and ARM64
 #   with each pause instruction. Weekly: x86-64 and ARM64 with `isb`.
 # - `latency-spread`: by hand only, when asked: the latency test (conformance
 #   test 27) on `runs` fresh runners per architecture, the spread from which
 #   the tolerance of the gate is judged. The `measurements` jobs run in the
 #   same dispatch too: one dispatch with `latency_spread` gives both.
 #
+# - `modbus-300`: the 300-device test's performance form (#108, slice
+#   108-e, decision D-340) for `seconds` (600 unless asked otherwise, at
+#   least 60), as root, on x86-64 and ARM64, by hand and weekly on a
+#   schedule of its own. It gates what the pipeline's perf share gates and
+#   reports the memory, CPU, database size and request rate.
 # - `arena-diagnostic`: by hand only, when asked (issue #329, decision
 #   D-263): the malloc arenas of a 5-channel driver at a generation change,
 #   with the default arenas and with MALLOC_ARENA_MAX=1, on x86-64 and ARM64
 #   (scripts/measure-arenas.sh). A dispatch with `arena_diagnostic` runs
 #   only this job. It measures; it cannot fail the run.
 #
-# The weekly run costs the owner Actions minutes (about 2 jobs of 40
-# minutes). To switch it off, delete the `schedule` lines below, or disable
-# the workflow "measurements" on the Actions page of the repository.
+# The weekly runs cost the owner Actions minutes (about 2 jobs of 40
+# minutes and 2 of 20). To switch them off, delete the `schedule` lines
+# below, or disable the workflow "measurements" on the Actions page of the
+# repository.
 name: measurements
 
 on:
@@ -45,8 +52,10 @@ on:
         type: boolean
         default: false
   schedule:
-    # Mondays 03:17 UTC.
+    # Mondays 03:17 UTC: `measurements`.
     - cron: "17 3 * * 1"
+    # Mondays 03:47 UTC: `modbus-300`, apart from the other (#108).
+    - cron: "47 3 * * 1"
 
 permissions:
   contents: read
@@ -54,8 +63,8 @@ permissions:
 jobs:
   measurements:
     name: measurements (${{ matrix.arch }}, ${{ matrix.pause }})
-    # A scheduled run has no inputs, so it always runs.
-    if: ${{ !inputs.arena_diagnostic }}
+    # A scheduled run has no inputs, so it always runs on its own schedule.
+    if: ${{ !inputs.arena_diagnostic && github.event.schedule != '47 3 * * 1' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 100
     strategy:
@@ -141,8 +150,8 @@ jobs:
       - name: Performance tests
         shell: bash
         run: |
-          ctest --test-dir build/measure -L '^perf$' --verbose \
-            --no-tests=error | tee perf.txt
+          ctest --test-dir build/measure -L '^perf$' -LE '^perf-root$' \
+            --verbose --no-tests=error | tee perf.txt
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -157,6 +166,82 @@ jobs:
             perf.txt
           if-no-files-found: warn
           retention-days: 90
+
+  modbus-300:
+    name: modbus-300 (${{ matrix.arch }})
+    # By hand unless only the arena diagnostic was asked for; weekly on its
+    # own schedule.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && !inputs.arena_diagnostic) ||
+      github.event.schedule == '47 3 * * 1'
+    runs-on: ${{ matrix.runner }}
+    # The committee's ruling on PR e of #108: about 25 min, and the measured
+    # step a few minutes below. Measured before the step (set-up and the
+    # build of these targets): see D-340.
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-24.04
+            machine: x86_64
+          - arch: ARM64
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+    env:
+      SECONDS_OF_LOAD: ${{ inputs.seconds || '600' }}
+    steps:
+      # The window: `seconds`, but at least the pipeline's 60 s; at most
+      # 700 s, as the other job's loads.
+      - name: Check the inputs
+        id: window
+        shell: bash
+        run: |
+          if ! [[ "${SECONDS_OF_LOAD}" =~ ^[0-9]+$ ]] ||
+             (( SECONDS_OF_LOAD < 1 || SECONDS_OF_LOAD > 700 )); then
+            echo "seconds must be an integer from 1 to 700" >&2
+            exit 1
+          fi
+          echo "seconds=$(( SECONDS_OF_LOAD < 60 ? 60 : SECONDS_OF_LOAD ))" \
+            >> "${GITHUB_OUTPUT}"
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-machine
+      - name: Check the architecture
+        run: test "$(uname -m)" = "${{ matrix.machine }}"
+      - name: Build (perf)
+        env:
+          WINDOW: ${{ steps.window.outputs.seconds }}
+        run: |
+          cmake --preset perf -DSCADA_300_PERF_WINDOW_SECONDS="${WINDOW}"
+          cmake --build --preset perf --target \
+            scada-drv-modbus-300-integration-test scada-tagd \
+            scada-drv-modbus scada-modbus-sim scada-conf scada-test-as-user
+      # The test's window and about 40 s around it: 11 min at 600 s, 12.5
+      # at 700 s, so 18 min ends the step before the job's limit with the
+      # longest build measured before it (D-340), and keeps its log.
+      - name: The 300-device test, performance form (as root)
+        timeout-minutes: 18
+        shell: bash
+        run: |
+          {
+            uname -m
+            nproc
+            lscpu | grep -E 'Model name|^CPU\(s\)'
+            free -m
+            sudo "$(command -v ctest)" --preset perf \
+              -R '^scada-drv-modbus-300-integration-test\.Modbus300Perf$' \
+              --verbose --no-tests=error
+          } 2>&1 | tee modbus-300.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: modbus-300-${{ matrix.arch }}
+          path: modbus-300.txt
+          if-no-files-found: warn
+          retention-days: 30
 
   latency-spread:
     name: latency spread (${{ matrix.arch }}, run ${{ matrix.run }})

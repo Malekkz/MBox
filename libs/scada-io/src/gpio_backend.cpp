@@ -830,10 +830,18 @@ SCADA_RT HalStatus gpio_read(HalChannelState& state, const driver::Clock& clock,
     for (Request& request : lines->requests()) {
         gpio_v2_line_values values{};
         values.mask = request.mask;
-        if (lines->kernel().get_values(request.descriptor, values) != 0) {
+        const int error =
+            lines->kernel().get_values(request.descriptor, values);
+        if (error != 0) {
             // As at the open: the next good sample is taken at once (D-350).
             for (LineDebounce& line : lines->debounce()) {
                 line.reset();
+            }
+            // ENODEV: the chip was unplugged; its requests are dead for
+            // good, and the framework opens the channel again by its label
+            // (DI 13.5, GONE; D-346).
+            if (error == ENODEV) {
+                return HalStatus::GONE;
             }
             return HalStatus::FAILED;
         }
