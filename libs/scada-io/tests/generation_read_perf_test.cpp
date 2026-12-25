@@ -44,6 +44,11 @@ constexpr std::string_view CONFIG_ID =
 constexpr std::string_view HASH =
     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+constexpr std::string_view FAIL_SAFE_KEYS =
+    ", no_feedback: true, on_shutdown: safe, "
+    "on_control_loss: { action: safe, after: 0s }, "
+    "on_generation_change: hold }\n";
+
 struct Shape {
     std::size_t channels = 0;
     std::size_t devices = 0;  // per channel
@@ -85,10 +90,7 @@ std::string tree_of(const Shape& shape) {
                 append(outputs,
                        {"  - { name: ", owner, "_", point,
                         ", area: a, safe_state: off, kind: single, target: ",
-                        owner, ".", point,
-                        ", no_feedback: true, on_shutdown: safe, "
-                        "on_control_loss: { action: safe, after: 0s }, "
-                        "on_generation_change: hold }\n"});
+                        owner, ".", point, FAIL_SAFE_KEYS});
             }
         }
     }

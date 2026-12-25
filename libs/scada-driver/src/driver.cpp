@@ -138,6 +138,11 @@ constexpr std::int64_t PAUSE_LOG_PERIOD_NS = 10 * NS_PER_S;
 // How often the main thread looks whether the scan has written the ends of
 // its outputs (13.4): half the shortest scan period.
 constexpr std::int64_t LOCAL_END_STEP_NS = 5 * NS_PER_MS;
+// What the ends of local outputs leave of the stop budget for the scan
+// thread to return in: five of its longest periods (100 ms, CS 13.3). A
+// line that refuses its write until the end of the budget would otherwise
+// make every stop an overrun, whose channels are not closed (D-355).
+constexpr std::int64_t LOCAL_JOIN_RESERVE_NS = 500 * NS_PER_MS;
 constexpr std::chrono::milliseconds LOG_FLUSH_LIMIT{1000};
 
 std::int64_t add(std::int64_t left, std::int64_t right) noexcept {
@@ -1248,10 +1253,6 @@ private:
     detail::ConfigState running_state_ = detail::ConfigState::LOADING;
     // The store mode's loop.
     StorePhase store_phase_ = StorePhase::CONNECTING;
-    std::int64_t backoff_ = 0;
-    std::int64_t next_try_ = 0;
-    std::int64_t next_beat_ = 0;
-    std::int64_t next_poll_ = 0;
     // A load still running, or its result not taken, of a generation the
     // driver detached from: its result is dropped when it comes (item 3 of
     // the review of PR 254).
@@ -1262,6 +1263,10 @@ private:
     // for the 9.1 writes or for the workers said RETIRING. The store mode
     // detaches and attaches again; it never ends the run (Q1).
     bool start_retired_ = false;
+    std::int64_t backoff_ = 0;
+    std::int64_t next_try_ = 0;
+    std::int64_t next_beat_ = 0;
+    std::int64_t next_poll_ = 0;
     // The reason `active` is damaged, found before the attach (B1): once
     // attached, `config_state` 2 with that record (item 4 of the review of
     // PR 254).
@@ -1428,6 +1433,8 @@ private:
     std::unique_ptr<detail::KeptLines> planned_lines_;  // before the join
     std::unique_ptr<detail::KeptLines> kept_lines_;
     std::optional<std::uint16_t> process_owner_;  // the main thread's
+    // The generation the orders are of, set by `make_links` (DI 9.2 step 7).
+    std::uint32_t order_generation_ = 0;
     std::optional<detail::ProcessTags> process_tags_;
     // After the workers and the command thread, so that it is freed first
     // (its hand-overs borrow them); `release` frees it after them when a
@@ -1437,8 +1444,6 @@ private:
     // until the enclosing class is complete, which std::optional asks.
     std::unique_ptr<LiveReload> reload_;
     std::uint64_t config_epoch_ = 1;
-    // The generation the orders are of, set by `make_links` (DI 9.2 step 7).
-    std::uint32_t order_generation_ = 0;
     // When the next `io-running-not-recorded` may be logged (D-354).
     std::int64_t record_log_ns_ = 0;
     // A reload going through the detach and reattach (D-222): the
@@ -2917,8 +2922,9 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
                  {"UNANSWERED", std::to_string(command_->unanswered())}});
         }
         const std::int64_t now = scada::monotonic_ns();
-        if (scan_->begin_stop(now, until - now)) {
-            if (ChannelThread* const stuck = await_local_end(until);
+        const std::int64_t written_by = until - LOCAL_JOIN_RESERVE_NS;
+        if (scan_->begin_stop(now, written_by - now)) {
+            if (ChannelThread* const stuck = await_local_end(written_by);
                 stuck != nullptr) {
                 return overrun(*stuck, end);
             }
@@ -3080,7 +3086,8 @@ std::optional<RunEnd> Driver::Impl::change_generation(
             local_end_ = unread_end("unreadable", "out of memory");
         }
         const std::int64_t began_ns = scada::monotonic_ns();
-        const std::int64_t until = add(now, stop_budget_ns_);
+        const std::int64_t until =
+            add(now, stop_budget_ns_) - LOCAL_JOIN_RESERVE_NS;
         if (scan_->begin_end(began_ns, until - began_ns, local_end_,
                              end_failures_)) {
             if (ChannelThread* const stalled_scan = await_local_end(until);

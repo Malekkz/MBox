@@ -250,6 +250,8 @@ protected:
     // The next `add_active`'s `generation_change_limit` (CS 13.5, G6).
     // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): as `sources`
     std::string change_limit = "5s";
+    // The area's panel, a BOOL tag that is true for local; empty: none.
+    std::string panel_input;
 
     ScanProcess() {
         process_name = "io";
@@ -315,6 +317,11 @@ protected:
             authority.at.file = "drivers/modbus/c1.yaml";
             authority.at.line = 1;
             authority.at.column = 1;
+            if (!panel_input.empty()) {
+                authority.local_blocks_auto = "true";
+                authority.panel_input = panel_input;
+                authority.panel_active = "true";
+            }
         }
         file->process_settings.generation_change_limit = change_limit;
         file->process_settings.control_attach_grace = "60s";
@@ -1991,6 +1998,12 @@ constexpr std::int32_t BUSY = 19 << REASON_SHIFT;
 constexpr std::int32_t COMM_FAIL = 25 << REASON_SHIFT;
 constexpr std::int32_t NOT_STARTED = 60 << REASON_SHIFT;
 constexpr std::int32_t NO_RESPONSE = 40 << REASON_SHIFT;
+constexpr std::int32_t WRONG_CONTROL_MODEL = 11 << REASON_SHIFT;
+constexpr std::int32_t NOT_SELECTED = 13 << REASON_SHIFT;
+constexpr std::int32_t SELECTION_MISMATCH = 15 << REASON_SHIFT;
+constexpr std::int32_t DEVICE_UNAVAILABLE = 27 << REASON_SHIFT;
+constexpr std::int32_t DEVICE_FAULT = 31 << REASON_SHIFT;
+constexpr std::int32_t LOCAL_AUTHORITY = 70 << REASON_SHIFT;
 constexpr std::string_view COMMANDS_RUNNING =
     R"(MESSAGE_ID="driver-commands-running")";
 
@@ -2563,12 +2576,14 @@ protected:
     void start_outputs(std::string_view yaml = SIM_OUTPUT) {
         sources = {"cmd"};
         with_requester(
-            {.sources = {"cmd"}, .tags = {{"other_cmd.mode", "int64"}}});
+            {.sources = {"cmd"},
+             .tags = {{"other_cmd.mode", "int64"}, {"area.panel", "bool"}}});
         start_tagd({output_tags()});
         add_active(1, ID_A, yaml);
         ASSERT_FALSE(HasFatalFailure());
         attach_again();
         ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(requester().write_bool("area.panel", false));
         ASSERT_TRUE(requester().write_int("other_cmd.mode", MANUAL));
         ASSERT_TRUE(launch());
         observe();
@@ -2588,6 +2603,18 @@ protected:
         R"(MESSAGE_ID="io-output-uncontrolled")";
     static constexpr std::string_view OPENED =
         R"(MESSAGE_ID="io-channel-open")";
+
+    // The two records of an output left without a writer by another life of
+    // the process (Q3, G).
+    void expect_left_at_an_unknown_level() {
+        const std::string& err = driver().err();
+        constexpr std::string_view OUTPUT = R"(OUTPUT="other_cmd")";
+        constexpr std::string_view LEVEL = R"(LEVEL="unknown")";
+        EXPECT_TRUE(has_record(err, {UNCONTROLLED, OUTPUT, LEVEL})) << err;
+        EXPECT_TRUE(has_record(err, {R"(MESSAGE_ID="io-failsafe")",
+                                     R"(EVENT="uncontrolled")", OUTPUT, LEVEL}))
+            << err;
+    }
 
     // scada-io started again, stopped once it logged `line`: how many
     // outputs it reported uncontrolled.
@@ -2744,15 +2771,7 @@ TEST_F(IoOutputs, AnOutputGoneAtARestartIsReportedUncontrolled) {
     add_active(2, ID_B, without_output());
     ASSERT_FALSE(HasFatalFailure());
     EXPECT_EQ(uncontrolled_in_a_life(OPENED), 1U) << driver().err();
-    EXPECT_TRUE(has_record(
-        driver().err(),
-        {UNCONTROLLED, R"(OUTPUT="other_cmd")", R"(LEVEL="unknown")"}))
-        << driver().err();
-    EXPECT_TRUE(
-        has_record(driver().err(),
-                   {R"(MESSAGE_ID="io-failsafe")", R"(EVENT="uncontrolled")",
-                    R"(OUTPUT="other_cmd")", R"(LEVEL="unknown")"}))
-        << driver().err();
+    expect_left_at_an_unknown_level();
     EXPECT_EQ(uncontrolled_in_a_life(OPENED), 0U) << driver().err();
 }
 
@@ -2954,6 +2973,310 @@ TEST_F(IoOutputChange, PastTheLimitAKeptOutputGoesSafeAndStaysSafe) {
     EXPECT_EQ(records_with(driver().err(), R"(CONDITION="generation")"), 1U)
         << driver().err();
     EXPECT_TRUE(stops());
+}
+
+// SIM_OUTPUT with `key` replaced by `with`.
+std::string output_with(std::string_view key, std::string_view with) {
+    std::string yaml(SIM_OUTPUT);
+    yaml.replace(yaml.find(key), key.size(), with);
+    return yaml;
+}
+
+// D-335's merge conditions: the commands of 8.2 and 8.6 on scada-io with a
+// real output. The line 4 is found at 0, and the output's safe state is on.
+class IoOutputCommands : public IoOutputs {
+protected:
+    static constexpr std::int64_t AUTO = 1;
+
+    // The outputs of `yaml` served, its authority under `area.panel`.
+    void start_under_panel() {
+        panel_input = "area.panel";
+        start_outputs();
+    }
+
+    [[nodiscard]] scada_write_request command(
+        std::uint8_t operation, std::uint64_t value,
+        std::uint8_t source = SCADA_SOURCE_OPERATOR) {
+        scada_write_request made =
+            direct(requester().handle("d1.other"), value);
+        made.operation = operation;
+        made.value_type = SCADA_TYPE_BOOL;
+        made.source = source;
+        made.user_id = source == SCADA_SOURCE_OPERATOR ? 1 : 0;
+        return made;
+    }
+    // The same, naming the selection `selection`.
+    [[nodiscard]] scada_write_request naming(std::uint8_t operation,
+                                             std::uint64_t value,
+                                             std::uint64_t selection) {
+        scada_write_request made = command(operation, value);
+        made.select_request_id = selection;
+        return made;
+    }
+    // The id of a SELECT of `value` answered OK; 0 for none.
+    [[nodiscard]] std::uint64_t select(std::uint64_t value) {
+        if (requester().post(0, command(SCADA_OP_SELECT, value)) != SCADA_OK) {
+            return 0;
+        }
+        const scada_write_result got =
+            requester().result(0).value_or(scada_write_result{});
+        return got.status == SCADA_RESULT_OK ? got.request_id : 0;
+    }
+};
+
+// A SELECT writes nothing, its CANCEL ends it, and its OPERATE writes once;
+// an OPERATE of another value or of no selection, and a DIRECT, are refused.
+TEST_F(IoOutputCommands, ASelectionGuardsItsOperate) {
+    start_outputs(output_with("kind: single,", "kind: single, sbo: true,"));
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(answers(command(SCADA_OP_DIRECT, 1), SCADA_RESULT_REJECTED,
+                        WRONG_CONTROL_MODEL));
+    const std::uint64_t first = select(1);
+    ASSERT_NE(first, 0U);
+    EXPECT_TRUE(answers(naming(SCADA_OP_OPERATE, 0, first),
+                        SCADA_RESULT_REJECTED, SELECTION_MISMATCH));
+    EXPECT_TRUE(answers(naming(SCADA_OP_CANCEL, 0, first), SCADA_RESULT_OK, 0));
+    EXPECT_TRUE(answers(naming(SCADA_OP_OPERATE, 1, first),
+                        SCADA_RESULT_REJECTED, NOT_SELECTED));
+    EXPECT_TRUE(taken().empty());
+    const std::uint64_t second = select(1);
+    ASSERT_NE(second, 0U);
+    EXPECT_TRUE(
+        answers(naming(SCADA_OP_OPERATE, 1, second), SCADA_RESULT_OK, 0));
+    EXPECT_EQ(taken(), std::vector<std::string>{"write 1 scada-io"});
+    EXPECT_TRUE(stops());
+}
+
+// D-324: an identical file is taken live, and a selection made before it is
+// operated after it (DI 12).
+TEST_F(IoOutputCommands, ASelectionLivesThroughAnIdenticalReload) {
+    const std::string yaml =
+        output_with("kind: single,", "kind: single, sbo: true,");
+    start_outputs(yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    const std::uint64_t selection = select(1);
+    ASSERT_NE(selection, 0U);
+    add_active(2, ID_B, yaml);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(
+        answers(naming(SCADA_OP_OPERATE, 1, selection), SCADA_RESULT_OK, 0));
+    EXPECT_EQ(taken(), std::vector<std::string>{"write 1 scada-io"});
+    EXPECT_TRUE(stops());
+}
+
+// Check 5: AUTO writes in AUTO only, the operator only outside it.
+TEST_F(IoOutputCommands, TheModeDecidesWhoMayWrite) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(answers(command(SCADA_OP_DIRECT, 1, SCADA_SOURCE_AUTO),
+                        SCADA_RESULT_NOT_AUTHORISED, 0));
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
+    EXPECT_TRUE(
+        answers(command(SCADA_OP_DIRECT, 1), SCADA_RESULT_NOT_AUTHORISED, 0));
+    EXPECT_TRUE(taken().empty());
+    EXPECT_TRUE(answers(command(SCADA_OP_DIRECT, 1, SCADA_SOURCE_AUTO),
+                        SCADA_RESULT_OK, 0));
+    EXPECT_EQ(taken(), std::vector<std::string>{"write 1 scada-io"});
+    EXPECT_TRUE(stops());
+}
+
+// Check 6: an AUTO order is refused while the panel is local, not GOOD, or
+// not known; the operator is not asked for it.
+TEST_F(IoOutputCommands, AnAutoOrderUnderLocalControlIsRefused) {
+    start_under_panel();
+    ASSERT_FALSE(HasFatalFailure());
+    const scada_write_request order =
+        command(SCADA_OP_DIRECT, 1, SCADA_SOURCE_AUTO);
+    ASSERT_TRUE(requester().write_bool("area.panel", true));
+    EXPECT_TRUE(writes_line(1));
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
+    for (const auto& [local, quality] :
+         {std::pair{true, SCADA_QUALITY_GOOD},
+          std::pair{false, SCADA_QUALITY_BAD},
+          std::pair{false, SCADA_QUALITY_UNCERTAIN}}) {
+        ASSERT_TRUE(requester().write_bool("area.panel", local,
+                                           static_cast<std::uint8_t>(quality)));
+        EXPECT_TRUE(
+            answers(order, SCADA_RESULT_NOT_AUTHORISED, LOCAL_AUTHORITY))
+            << "quality " << quality;
+    }
+    ASSERT_TRUE(requester().write_bool("area.panel", false));
+    EXPECT_TRUE(answers(order, SCADA_RESULT_OK, 0));
+    EXPECT_EQ(taken(), (std::vector<std::string>{"write 1 scada-io",
+                                                 "write 1 scada-io"}));
+    EXPECT_TRUE(stops());
+}
+
+// R-21: the panel goes local after the order passed the command thread and
+// while it waits for the scan, which a slow read holds: refused at the scan.
+TEST_F(IoOutputCommands, APanelGoneLocalAfterQueueingRefusesTheOrder) {
+    start_under_panel();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
+    // Each read takes far longer than the command thread needs, so the order
+    // is with the scan, or still before its check, when the panel moves.
+    ASSERT_TRUE(sim({"delay", "c1", "read", "1000"}));
+    ASSERT_TRUE(reads_now("d1.button"));  // the slow reads are under way
+    ASSERT_EQ(
+        requester().post(0, command(SCADA_OP_DIRECT, 1, SCADA_SOURCE_AUTO)),
+        SCADA_OK);
+    ASSERT_TRUE(requester().write_bool("area.panel", true));
+    const std::optional<scada_write_result> got = requester().result(0);
+    ASSERT_TRUE(got.has_value());
+    const scada_write_result result = got.value_or(scada_write_result{});
+    EXPECT_EQ(int{result.status}, SCADA_RESULT_NOT_AUTHORISED);
+    EXPECT_EQ(result.protocol_error, LOCAL_AUTHORITY);
+    EXPECT_TRUE(taken().empty());
+    ASSERT_TRUE(sim({"delay", "c1", "read", "0"}));
+    EXPECT_TRUE(stops());
+}
+
+// 3.5, D-344: a write the backend cannot make demotes the channel's devices
+// as a failed read does; check 8 then refuses the next write, and the call
+// counts as a request and an error (11.1).
+TEST_F(IoOutputCommands, AWriteToADemotedDeviceIsRefused) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(1));
+    ASSERT_TRUE(sim({"calls", "c1", "failed"}));
+    ASSERT_TRUE(reads("sys.dev.d1.state", 4));  // DEMOTED
+    EXPECT_TRUE(answers(command(SCADA_OP_DIRECT, 0), SCADA_RESULT_REJECTED,
+                        DEVICE_UNAVAILABLE));
+    ASSERT_TRUE(sim({"calls", "c1", "ok"}));
+    ASSERT_TRUE(reads("sys.dev.d1.state", 3));
+    EXPECT_TRUE(writes_line(0));
+    EXPECT_EQ(taken(), (std::vector<std::string>{"write 1 scada-io",
+                                                 "write 0 scada-io"}));
+    EXPECT_TRUE(stops());
+}
+
+// A line that refuses the write: the command is answered DEVICE_FAULT.
+TEST_F(IoOutputCommands, ARefusedWriteIsADeviceFault) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(sim({"writes", "c1", "4", "refuse"}));
+    EXPECT_TRUE(answers(command(SCADA_OP_DIRECT, 1), SCADA_RESULT_DEVICE_ERROR,
+                        DEVICE_FAULT));
+    EXPECT_TRUE(taken().empty());
+    ASSERT_TRUE(sim({"writes", "c1", "4", "apply"}));
+    EXPECT_TRUE(stops());
+}
+
+// D-335, item 2: a safe write that fails at the end of an output is tried
+// once, recorded at ERROR, and the lines are released all the same: the
+// new version opens them.
+TEST_F(IoOutputCommands, AFailedSafeWriteAtAnEndReleasesTheLines) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    ASSERT_TRUE(sim({"writes", "c1", "4", "refuse"}));
+    add_active(2, ID_B, output_with("safe_state: on", "safe_state: off"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    EXPECT_EQ(
+        records_with(driver().err(), R"(MESSAGE_ID="io-failsafe-end-failed")"),
+        1U)
+        << driver().err();
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    EXPECT_EQ(taken(), std::vector<std::string>{"write 0 scada-io"});
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(records_with(driver().err(), OPENED), 2U) << driver().err();
+}
+
+// A line that refuses its safe write until the stop's writes have run out of
+// time: the scan still has time to return, so the stop is a clean one that
+// closes the lines, and the stop step tries them again (13.4).
+TEST_F(IoOutputCommands, ARefusedSafeWriteLeavesTimeForACleanStop) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    ASSERT_TRUE(sim({"writes", "c1", "4", "refuse"}));
+    EXPECT_TRUE(stops());
+    const std::string& err = driver().err();
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-stop-overrun")")) << err;
+    EXPECT_TRUE(has(err, R"(MESSAGE_ID="io-failsafe-not-applied")") ||
+                has(err, R"(MESSAGE_ID="io-failsafe-stop-failed")"))
+        << err;
+    ASSERT_TRUE(sim({"writes", "c1", "4", "apply"}));
+    const Step step = stop_step();
+    EXPECT_EQ(step.status, EXIT_OK) << step.err;
+    EXPECT_EQ(taken(), (std::vector<std::string>{"write 0 scada-io",
+                                                 "safe 1 scada-io-safe"}));
+}
+
+// D-335, item 2: a channel disabled live ends its output as a device does,
+// and its line is not driven after the attach.
+TEST_F(IoOutputCommands, AChannelDisabledLiveEndsItsOutput) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    add_active(2, ID_B,
+               output_with("backend: simulator",
+                           "backend: simulator, enabled: false"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(taken(), (std::vector<std::string>{"write 0 scada-io",
+                                                 "safe 1 scada-io"}));
+}
+
+// D-334: `at_start: safe` of a disabled device's output is not driven, at
+// the start or by the stop step.
+TEST_F(IoOutputCommands, ADisabledDevicesOutputIsNeverDriven) {
+    std::string yaml = output_with("at_start: hold", "at_start: safe");
+    constexpr std::string_view POINTS = "        points:\n";
+    yaml.insert(yaml.find(POINTS), "        enabled: false\n");
+    with_requester({.sources = {"cmd"}, .tags = {{"other_cmd.mode", "int64"}}});
+    sources = {"cmd"};
+    start_tagd({output_tags()});
+    add_active(1, ID_A, yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    EXPECT_TRUE(stops());
+    const Step step = stop_step();
+    EXPECT_EQ(step.status, EXIT_OK) << step.err;
+    EXPECT_TRUE(taken().empty());
+}
+
+// D-335, item 2: a crash after a version was made active and before it is
+// applied: the stop step uses the version that ran, whose safe state is on.
+TEST_F(IoOutputCommands, ACrashBeforeTheApplyUsesTheVersionThatRan) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    ASSERT_EQ(::kill(driver().pid(), SIGSTOP), 0);  // it never sees version 2
+    add_active(2, ID_B, output_with("safe_state: on", "safe_state: off"));
+    kill_driver();
+    const Step step = stop_step();
+    EXPECT_EQ(step.status, EXIT_OK) << step.err;
+    EXPECT_EQ(taken(), (std::vector<std::string>{"write 0 scada-io",
+                                                 "safe 1 scada-io-safe"}));
+}
+
+// D-354's condition: an `on_shutdown` changed by a reload, then a crash
+// right after it applied: the step applies the new value.
+TEST_F(IoStopStep, AChangedOnShutdownThenACrashAppliesTheNewValue) {
+    sources = {"cmd"};
+    with_requester({.sources = {"cmd"}, .tags = {{"other_cmd.mode", "int64"}}});
+    start_tagd({ChannelTags{.name = "c1",
+                            .tags = {"d1.button"},
+                            .owner = "io.scan",
+                            .bool_tags = {"d1.other"},
+                            .typed_tags = {{"other_cmd.failsafe", "int64"}}}});
+    add_active(1, ID_A, holding_output());
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-channel-open")"));
+    add_active(2, ID_B, SIM_OUTPUT);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    ASSERT_TRUE(until([this] { return has(record(), ID_B); })) << record();
+    kill_driver();
+    const Step step = stop_step();
+    EXPECT_EQ(step.status, EXIT_OK) << step.err;
+    EXPECT_TRUE(step_wrote()) << writes();
+    EXPECT_TRUE(has(writes(), "safe 4 1 applied scada-io-safe")) << writes();
 }
 
 // The same with scada-io-held, whose loads the test holds back or starves.
