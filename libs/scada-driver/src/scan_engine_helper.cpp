@@ -231,10 +231,15 @@ SCADA_RT bool ScanEngine::sweep_pending(Channel& channel,
     std::size_t index = 0;
     while (index < channel.pending.size()) {
         const Order& order = channel.pending[index];
-        const bool out = std::find(channel.batch.begin(), channel.batch.end(),
-                                   index) != channel.batch.end();
+        // The batch's, and those the stop claimed at the post (`dropped`):
+        // both leave `pending` when the result is applied (apply_writes).
+        const bool out =
+            std::find(channel.batch.begin(), channel.batch.end(), index) !=
+                channel.batch.end() ||
+            std::find(channel.dropped.begin(), channel.dropped.end(), index) !=
+                channel.dropped.end();
         if (out || order.device >= channel.local.devices.size()) {
-            ++index;  // the batch's, or one the pick refuses
+            ++index;  // the exchange's, or one the pick refuses
             continue;
         }
         // Only what cannot change before the pick: an expiry passed, or a
@@ -253,12 +258,18 @@ SCADA_RT bool ScanEngine::sweep_pending(Channel& channel,
             continue;
         }
         posted |= refuse(channel, order, *refused);
-        // Within the capacity: no allocation. The batch's places follow.
+        // Within the capacity: no allocation. The places of the batch and
+        // of `dropped` follow (the C++ review of PR 590).
         channel.pending.erase(channel.pending.begin() +
                               static_cast<std::ptrdiff_t>(index));
         for (std::size_t& picked : channel.batch) {
             if (picked > index) {
                 --picked;
+            }
+        }
+        for (std::size_t& taken : channel.dropped) {
+            if (taken > index) {
+                --taken;
             }
         }
     }
