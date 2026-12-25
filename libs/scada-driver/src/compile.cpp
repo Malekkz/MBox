@@ -21,6 +21,7 @@
 #include "scada/driver/driver.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"

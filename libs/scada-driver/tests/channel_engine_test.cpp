@@ -1499,6 +1499,7 @@ CompiledChannel unprobeable(TransportKind transport, ReadRange::Kind kind,
 // COMM_FAIL.
 void expect_never_probed(ReadRange::Kind kind) {
     Rig rig(unprobeable(TransportKind::SERIAL, kind, false), 1);
+    ASSERT_FALSE(rig.channel.devices[0].plan.probe.has_value());
     ASSERT_FALSE(probeable(rig.channel.devices[0].plan));
     rig.bus.fault(1, Fault::SILENT);
     rig.run_until(500 * MILLISECOND);
