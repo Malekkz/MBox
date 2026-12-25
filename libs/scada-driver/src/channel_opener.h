@@ -26,6 +26,7 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/transport.h"
 
+#include "helper_mailbox.h"
 #include "log_limit.h"
 
 #include <atomic>
@@ -155,6 +156,11 @@ public:
     [[nodiscard]] ChannelSlot& slot(std::size_t index) noexcept {
         return *slots_[index];
     }
+    // The mailbox of channel `index` (D-359): made with its slot, so that a
+    // channel placed on a helper has one before the engine is built.
+    [[nodiscard]] HelperMailbox& mailbox(std::size_t index) noexcept {
+        return *mailboxes_[index];
+    }
     [[nodiscard]] std::size_t size() const noexcept { return slots_.size(); }
 
     // Main thread, outside the cycle: first takes back every state the scan
@@ -230,6 +236,7 @@ private:
     std::span<const CompiledChannel> channels_;
     const Clock* clock_;
     std::vector<std::unique_ptr<ChannelSlot>> slots_;
+    std::vector<std::unique_ptr<HelperMailbox>> mailboxes_;
     std::vector<Entry> entries_;
     std::shared_ptr<LogQueue> log_;
     LogLimit limit_;

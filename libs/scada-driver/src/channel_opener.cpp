@@ -51,9 +51,17 @@ ChannelOpener::ChannelOpener(const Hal& hal,
       clock_(&clock),
       limit_(2, channels.size()) {
     slots_.reserve(channels.size());
+    mailboxes_.reserve(channels.size());
     entries_.resize(channels.size());
     for (std::size_t index = 0; index < channels.size(); ++index) {
         slots_.push_back(std::make_unique<ChannelSlot>());
+        // A write per point at most (one per line in a call, 13.5), and a
+        // sample per point (D-359).
+        std::size_t points = 0;
+        for (const CompiledDevice& device : channels[index].devices) {
+            points += device.points.size();
+        }
+        mailboxes_.push_back(std::make_unique<HelperMailbox>(points, points));
         entries_[index].backoff_ns = std::max<std::int64_t>(
             channels[index].connection.reconnect_min_ns, 1);
     }

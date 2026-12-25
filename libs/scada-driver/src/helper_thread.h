@@ -64,7 +64,18 @@ public:
         // The scan's SCHED_FIFO priority and whether it got it.
         int scan_priority = 0;
         bool scan_realtime = false;
+        // If set, read at the helper's start, outside its cycle, in place of
+        // `scan_realtime`: true once the scan's request is decided, with
+        // `applied` set. The helper waits for it at most
+        // SCAN_DECIDED_WAIT_NS (a helper can start before the scan's first
+        // cycle), then runs under the normal scheduler if still undecided.
+        bool (*scan_decided)(const void* context,
+                             bool& applied) noexcept = nullptr;
+        const void* scan_context = nullptr;
     };
+
+    // How long a helper's start waits for the scan's real-time decision.
+    static constexpr std::int64_t SCAN_DECIDED_WAIT_NS = 1'000'000'000;
 
     explicit HelperThread(const Setup& setup) noexcept : setup_(setup) {}
     HelperThread(const HelperThread&) = delete;

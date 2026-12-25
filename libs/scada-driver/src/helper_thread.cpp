@@ -133,8 +133,23 @@ void HelperThread::run() noexcept {
     // Outside the cycle: the stack is faulted in, and under the process's
     // MCL_ONFAULT lock locked, before the first cycle (D-312).
     prefault_stack(PREFAULT_BYTES);
+    bool scan_realtime = setup_.scan_realtime;
+    if (setup_.scan_decided != nullptr) {
+        // Outside the cycle: a bounded wait for the scan's decision, in steps
+        // of 1 ms, so that a helper started before the scan's first cycle
+        // still takes its priority from it.
+        constexpr std::int64_t STEP_NS = 1'000'000;
+        const std::int64_t until = now_ns() + SCAN_DECIDED_WAIT_NS;
+        bool applied = false;
+        while (!setup_.scan_decided(setup_.scan_context, applied) &&
+               now_ns() < until && !stop_.load(std::memory_order_acquire)) {
+            const timespec step = to_timespec(STEP_NS);
+            (void)::clock_nanosleep(CLOCK_MONOTONIC, 0, &step, nullptr);
+        }
+        scan_realtime = applied;
+    }
     const HelperPriority wanted =
-        helper_priority(setup_.scan_priority, setup_.scan_realtime);
+        helper_priority(setup_.scan_priority, scan_realtime);
     RealtimeOutcome outcome{};
     if (wanted.priority > 0) {
         outcome = try_realtime(wanted.priority);
