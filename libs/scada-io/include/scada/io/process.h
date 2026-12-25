@@ -21,6 +21,10 @@ namespace scada::io {
 // The process of this executable in the configuration (CS 12.2, 13.3).
 inline constexpr std::string_view PROCESS = "io";
 
+// True for the process this executable serves: the predicate of the check
+// mode (CS 13.1; D-358).
+[[nodiscard]] bool io_process(std::string_view process) noexcept;
+
 // The command line of the store mode, the way the unit will run it. No
 // option sets the scan period: it is DI 13.1's default until the
 // configuration carries one (D-312).
@@ -65,7 +69,10 @@ struct TestHooks {
     std::int64_t clock_check_interval_ns = 0;
 };
 
-// The process `io`: the options, the logger, the memory lock (D-312), then
+// The process `io`. `--check` first, before anything else (no signals, no
+// logger, no memory lock): the check mode of CS 13.1 over the I/O HAL's
+// compile, with its own exit status (D-358). Otherwise the options, the
+// logger, the memory lock (D-312), then
 // the I/O HAL and the framework's Driver over it in store mode, run until
 // it ends; the exit status. Blocks the stop signals before any thread
 // starts. The HAL is destroyed before the Driver detaches (D-305, steps 6

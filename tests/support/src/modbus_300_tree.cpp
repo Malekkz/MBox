@@ -1,5 +1,7 @@
 #include "scada/test/modbus_300_tree.h"
 
+#include "scada/test/demotion_bounds.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -107,6 +109,28 @@ std::string poll_groups_text(std::string_view name) {
     return text;
 }
 
+// The keys a dying unit adds to its device line (D-339); none for the
+// others.
+std::string dying_keys_text(std::string_view gateway, std::size_t unit) {
+    if (unit != MODBUS_300_DYING_UNIT ||
+        (gateway != MODBUS_300_SILENT_DYING_GATEWAY &&
+         gateway != MODBUS_300_LATE_DYING_GATEWAY)) {
+        return {};
+    }
+    std::string text =
+        ", retries: " + std::to_string(MODBUS_300_DYING_RETRIES) +
+        ", demote_after: " + std::to_string(MODBUS_300_DYING_DEMOTE_AFTER) +
+        ", backoff: " + duration_text(MODBUS_300_DYING_BACKOFF) +
+        ", backoff_max: " + duration_text(MODBUS_300_DYING_BACKOFF_MAX);
+    if (gateway == MODBUS_300_SILENT_DYING_GATEWAY) {
+        const milliseconds max_age = std::chrono::duration_cast<milliseconds>(
+            stale_max_age(modbus_300_dying_keys(FailureMode::SILENT)));
+        text += ", overrides: { " + std::string(MODBUS_300_STALE_POINT) +
+                ": { max_age: " + duration_text(max_age) + " } }";
+    }
+    return text;
+}
+
 std::string gateway_file(std::size_t gateway,
                          const Modbus300Endpoints& endpoints) {
     const std::string name = "gw" + two_digits(gateway);
@@ -124,7 +148,8 @@ std::string gateway_file(std::size_t gateway,
             "  - { name: " + name + ".inv" + two_digits(unit) +
             ", template: inverter, unit_id: " + std::to_string(unit) +
             ", min_request_interval: " + duration_text(MODBUS_300_UNIT_PACING) +
-            ", timeout: " + duration_text(MODBUS_300_UNIT_TIMEOUT) + " }\n";
+            ", timeout: " + duration_text(MODBUS_300_UNIT_TIMEOUT) +
+            dying_keys_text(name, unit) + " }\n";
     }
     return text;
 }
@@ -209,6 +234,24 @@ double modbus_300_unit_load(std::string_view gateway) {
                             seconds(PACED_CHANNEL));
     }
     return load;
+}
+
+FailureKeys modbus_300_dying_keys(FailureMode mode) {
+    return FailureKeys{
+        .mode = mode,
+        .timeout = MODBUS_300_UNIT_TIMEOUT,
+        .quiet = Duration::zero(),
+        .answer = MODBUS_300_DEAD_ANSWER,
+        .period = GATEWAY_NORMAL,
+        .pacing = MODBUS_300_UNIT_PACING,
+        .backoff = MODBUS_300_DYING_BACKOFF,
+        .backoff_max = MODBUS_300_DYING_BACKOFF_MAX,
+        .retries = MODBUS_300_DYING_RETRIES,
+        .demote_after = MODBUS_300_DYING_DEMOTE_AFTER,
+        .requests_per_period = 2,
+        .units = static_cast<std::int64_t>(MODBUS_300_UNITS_PER_GATEWAY),
+        .dead_on_channel = 1,
+        .identity = false};
 }
 
 TreeFiles modbus_300_tree(const Modbus300Endpoints& endpoints) {

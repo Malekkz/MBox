@@ -29,6 +29,7 @@
 #include "command_link.h"
 #include "scada/common/fd.h"
 #include "scada/common/status.h"
+#include "scada/common/thread_policy.h"
 #include "scada/driver/carry_types.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
@@ -173,10 +174,15 @@ public:
 
     // Starts the thread. The calling thread must have blocked the stop
     // signals (2.4). The thread runs under the normal scheduler
-    // (SCHED_OTHER) whatever the calling thread's policy; its stack is the
-    // build setting of the workers' (D-335).
+    // (SCHED_OTHER) whatever the calling thread's policy, or under the
+    // caller's where the kernel refuses that (`policy`); its stack is the
+    // build setting of the workers' (D-335, D-349).
     // UNAVAILABLE if it cannot be started.
     [[nodiscard]] Status start() noexcept;
+
+    // How the started thread is scheduled (D-349): INHERITED only where the
+    // caller may not leave SCHED_IDLE. Main thread, after `start`.
+    [[nodiscard]] ThreadPolicy policy() const noexcept { return policy_; }
 
     // The stop's first part (DI 10 steps 2 to 4; D-181): the thread takes
     // no request from now on, answers every queued order ABORTED
@@ -365,6 +371,7 @@ private:
     std::atomic<std::size_t> held_{0};
     pthread_t thread_{};
     bool started_ = false;  // main thread: started and not joined yet
+    ThreadPolicy policy_ = ThreadPolicy::NORMAL;  // main thread
     std::int64_t last_notify_ns_ = 0;
     std::unique_ptr<SelectionLogger> selection_log_;
     // The next selection's timeout, as of the last wake: the thread wakes

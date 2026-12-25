@@ -88,6 +88,31 @@ void write_tree(const fs::path& root, std::string_view mode) {
            "unit_id: 1 }\n";
 }
 
+// A valid tree of one io channel named `mode` (its name ends `_io`), on the
+// simulator, for process io: checked by `scada-io --check` (D-358). The
+// channel's name stands at drivers/io/<mode>.yaml:1:18.
+void write_io_tree(const fs::path& root, std::string_view mode) {
+    fs::create_directories(root / "drivers/io");
+    std::ofstream(root / "system.yaml", std::ios::binary) << SYSTEM;
+    std::ofstream(root / "areas.yaml", std::ios::binary)
+        << "areas:\n  ps1: { description: Station }\n";
+    std::ofstream(root / "drivers/io" / (std::string(mode) + ".yaml"),
+                  std::ios::binary)
+        << "channel: { name: " << mode
+        << ", backend: simulator }\ndevices:\n  - name: ps1.io\n"
+           "    points:\n      - { name: level, address: { profile: { type: "
+           "ramp } } }\n";
+}
+
+// The tree of `mode`: an io tree for a name that ends `_io`.
+void write_tree_of(const fs::path& root, std::string_view mode) {
+    if (mode.ends_with("_io")) {
+        write_io_tree(root, mode);
+    } else {
+        write_tree(root, mode);
+    }
+}
+
 // The host lock of the tests: a test build's own (libscada-confchild),
 // given as the root lock too, so that a run as root (sudo ctest) takes the
 // same file and never HOST_LOCK_FILE.
@@ -168,6 +193,8 @@ protected:
         fs::create_directories(base_ / "bin");
         // A copy, not a link: the check user may not enter the build tree.
         fs::copy_file(checker(), base_ / "bin" / "scada-drv-modbus");
+        // The same checker as io's (it takes its process from its name).
+        fs::copy_file(checker(), base_ / "bin" / "scada-io");
     }
 
     // The report of the tree whose channel is `mode`, checked.
@@ -179,7 +206,7 @@ protected:
         const fs::path root = base_ / std::string(mode);
         std::error_code error;
         if (!fs::exists(root, error)) {
-            write_tree(root, mode);
+            write_tree_of(root, mode);
         }
         Result<Validation> validation =
             validate_and_expand(root, Users::offline());
@@ -353,6 +380,23 @@ TEST_F(CheckRunProcess, TheBuildIsThatOfTheDriverThatRan) {
     EXPECT_EQ(second.front().protocol, "modbus");
     EXPECT_EQ(second.front().build.size(), 64U);
     EXPECT_NE(second.front().build, first.front().build);
+}
+
+// Process io is checked by `scada-io --check` (D-358): its codes reach the
+// report at their place, its build is recorded under protocol `io`, and a
+// missing scada-io is as a missing driver.
+TEST_F(CheckRunProcess, AnIoTreeIsCheckedByScadaIo) {
+    std::vector<CheckedBuild> builds;
+    EXPECT_TRUE(
+        passed(checked("accept_io", true, false, confchild::DEFAULT_LOCK_WAIT,
+                       nullptr, &builds)));
+    ASSERT_EQ(builds.size(), 1U);
+    EXPECT_EQ(builds.front().protocol, "io");
+    const Diagnostic error = only_error(checked("refuse_io"));
+    EXPECT_EQ(code_text(error), "CF-650");
+    EXPECT_EQ(error.location.file, "drivers/io/refuse_io.yaml");
+    fs::remove(base() / "bin" / "scada-io");
+    expect_cf1012(checked("accept_io"), "the driver is not installed");
 }
 
 // A check that did not run gives no build.

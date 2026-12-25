@@ -26,7 +26,6 @@
 #include <limits>
 #include <map>
 #include <set>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -120,58 +119,6 @@ std::string first_point(std::string_view device) {
         return "p";
     }
     return device.starts_with("line") ? "t_air" : "p_ac";
-}
-
-// One `request` line of the simulator.
-struct Request {
-    std::int64_t time_ns = 0;
-    std::string listener;
-    int unit = 0;
-    int function = 0;
-    int address = 0;
-};
-
-std::vector<Request> requests_in(std::string_view out) {
-    std::vector<Request> found;
-    std::istringstream lines{std::string(out)};
-    std::string line;
-    while (std::getline(lines, line)) {
-        std::istringstream words(line);
-        std::string kind;
-        Request request;
-        int client = 0;
-        if (words >> kind >> request.time_ns >> request.listener >> client >>
-                request.unit >> request.function >> request.address &&
-            kind == "request") {
-            found.push_back(std::move(request));
-        }
-    }
-    return found;
-}
-
-// The number of lines of kind `kind` the simulator wrote for listener
-// `listener`: `accepted NAME CLIENT` or `closed TIME NAME CLIENT WHY`.
-std::size_t connection_lines(std::string_view out, std::string_view kind,
-                             std::string_view listener) {
-    std::size_t count = 0;
-    std::istringstream lines{std::string(out)};
-    std::string line;
-    while (std::getline(lines, line)) {
-        std::istringstream words(line);
-        std::string word;
-        std::string name;
-        if (!(words >> word) || word != kind) {
-            continue;
-        }
-        if (kind == "closed") {
-            std::int64_t time_ns = 0;
-            words >> time_ns;
-        }
-        if (words >> name && name == listener) {
-            ++count;
-        }
-    }
-    return count;
 }
 
 using DeviceGroup = std::tuple<std::string, int, std::string>;

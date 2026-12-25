@@ -11,14 +11,18 @@
 // opens the channels and retries those that failed (ChannelOpener), and
 // closes them after the scan thread is joined (step 5 of D-305's stop).
 //
-// No output until 107-c2b: `Driver::Impl` refuses a configuration with one
-// before the assign (D-305), so the fail-safe table is empty. With command
+// No output until 107-c2b-3: `Driver::Impl` refuses a configuration with one
+// before the assign (D-305), so in a process the fail-safe table is empty.
+// What it needs of the tags is here (TagHost, `<output>.failsafe`, the
+// journal; D-353), shown over the test HAL. With command
 // sources each channel has its order link (107-c2a, D-335): the orders of a
 // real configuration are READ_NOWs, until outputs are accepted.
 
 #include "channel_opener.h"
 #include "channel_thread.h"
 #include "command_link.h"
+#include "fail_safe.h"
+#include "fail_safe_log.h"
 #include "fd_io.h"
 #include "log_limit.h"
 #include "scada/common/log.h"
@@ -31,6 +35,7 @@
 #include "scan_engine.h"
 #include "scan_worker.h"
 #include "system_tags.h"
+#include "tag_host.h"
 #include "tag_writer.h"
 
 #include <pthread.h>
@@ -65,6 +70,8 @@ using TagWakeFn = int (*)(scada_ctx*);
 struct ScanBegin {
     PointHandles points;
     SystemTagHandles system;
+    // What control lost of its outputs is read from (8.13.2; D-353).
+    ChannelWatch watch;
     OrderLink* link = nullptr;
     std::uint32_t generation = 0;
     std::uint64_t config_epoch = 0;
@@ -88,6 +95,9 @@ public:
     ScanThread& operator=(ScanThread&&) = delete;
 
     [[nodiscard]] Status start() noexcept override;
+    [[nodiscard]] ThreadPolicy policy() const noexcept override {
+        return policy_;
+    }
     [[nodiscard]] bool assigned() const noexcept override;
     [[nodiscard]] std::optional<std::uint16_t> owner() const noexcept override {
         return owner_;
@@ -144,8 +154,17 @@ public:
                 std::shared_ptr<LogQueue> log) noexcept;
     // Main thread, once it is WRITTEN and assigned: the handles of each
     // channel, in channel order. The thread then builds its sinks and the
-    // engine and runs.
-    void begin(std::vector<ScanBegin> channels) noexcept;
+    // engine and runs. `control_attach_grace_ns` is 8.13.2 rule 3's grace,
+    // counted from the engine's build.
+    void begin(std::vector<ScanBegin> channels,
+               std::int64_t control_attach_grace_ns = 0) noexcept;
+    // Main thread: where its looks at the refused regions go (#308).
+    [[nodiscard]] RefusalHandover& refusals() noexcept { return refusals_; }
+    // The engine once it is built, else null: for its journal, whose one
+    // consumer is the main thread. It lives as long as the thread object.
+    [[nodiscard]] ScanEngine* engine() noexcept {
+        return engine_ready_.load(std::memory_order_acquire);
+    }
     // The scan's counts of channel `index`, for its diagnostics. Any thread.
     [[nodiscard]] ScanCounts counts(std::size_t index) const noexcept;
     // The name of channel `index`; empty out of range. Any thread, once
@@ -198,6 +217,8 @@ private:
     ChannelOpener* opener_ = nullptr;
     std::shared_ptr<LogQueue> log_;
     std::vector<ScanBegin> begins_;
+    std::int64_t grace_ns_ = 0;
+    RefusalHandover refusals_;
 
     // Built on the thread at the begin, read by the main thread once
     // `worker_` is published.
@@ -213,6 +234,7 @@ private:
     Fd begin_fd_;
     pthread_t thread_{};
     bool started_ = false;
+    ThreadPolicy policy_ = ThreadPolicy::NORMAL;  // main thread
     std::atomic<bool> assigned_{false};
     std::atomic<bool> begun_{false};
     std::atomic<bool> stop_{false};
@@ -292,9 +314,14 @@ public:
                                 std::shared_ptr<LogQueue> main_log,
                                 std::shared_ptr<LogQueue> scan_log) noexcept;
     // Main thread, outside the cycle: the opener's opens and retries
-    // (13.5), then the devices' demotions logged (D-344). Returns the
-    // earliest retry still to come, NEVER_NS without an opener.
+    // (13.5), then the devices' demotions logged (D-344), then the
+    // fail-safe journal (8.13.5, D-274). Returns the earliest retry still to
+    // come, NEVER_NS without an opener.
     std::int64_t poll(std::int64_t now) noexcept;
+    // Main thread: what scada_tag_map_status returned at `now`, for rule 2
+    // of control lost (#308; D-272). Nothing without a scan thread.
+    void feed_refusal(int code, const scada_map_status& status,
+                      std::int64_t now) noexcept;
     // Main thread: no open from now on (the start of the stop).
     void stop_opening() noexcept;
     // Any thread: `thread` (one this runner made) scans at `period_ns` from
@@ -303,8 +330,9 @@ public:
     // of 0 or less.
     [[nodiscard]] static Status retime(ChannelThread& thread,
                                        std::int64_t period_ns) noexcept;
-    // Main thread, after the scan thread is joined (D-305 step 5): closes
-    // every channel opened. Returns how many states the scan thread never
+    // Main thread, after the scan thread is joined (D-305 step 5): logs
+    // what is left of the fail-safe journal, then closes every channel
+    // opened. Returns how many states the scan thread never
     // took over.
     std::size_t close_all() noexcept;
     // Main thread, after `close_all` and once its threads are gone: the
@@ -315,6 +343,8 @@ private:
     // Logs what `demotions_` gives for every device (D-344): the
     // demotions and returns since the last look, and the summaries due.
     void log_demotions(std::int64_t now) noexcept;
+    // The journal's records, if any output has a fail-safe action.
+    void drain_journal() noexcept;
     // One record of `record`; false if it could not be made or queued.
     bool log_record(const DemotionLog::Record& record) noexcept;
 
@@ -327,6 +357,7 @@ private:
     const Clock* clock_ = nullptr;
     std::shared_ptr<LogQueue> log_;
     std::optional<DemotionLog> demotions_;
+    std::unique_ptr<FailSafeLog> journal_;  // made at the first look
     // Each device's key in `demotions_`: channel, then device.
     std::vector<std::pair<std::size_t, std::size_t>> keys_;
     std::vector<DemotionLog::Record> records_;  // one look's, reused

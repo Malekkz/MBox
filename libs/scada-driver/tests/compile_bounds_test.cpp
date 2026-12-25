@@ -2,9 +2,9 @@
 // review of PR 248): 65,536 health rules on a device, and its second lines
 // past what validation writes, parsed as the expanded file's loader parses
 // (no bound on the entries of one sequence). Trees of 65,536 entries, so a
-// test of its own, one CTest test for the two trees of 65,536 companions
-// (CompanionBounds) and one for the rest: under the thread sanitizer and
-// load, about 45 s and 25 s.
+// test program of its own, with each CompanionBounds case a CTest test of
+// its own and one for the rest (#552, D-356): under the thread sanitizer on
+// CI, the two companion cases took 42-62 s together and the rest 16-24 s.
 
 #include "compile_fixture.h"
 #include "scada/conf/expand.h"

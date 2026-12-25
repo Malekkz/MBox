@@ -815,6 +815,49 @@ TEST_F(ScanDemotedTest, ItsRefusalsCountAndAnOkWriteAppliesIt) {
     EXPECT_EQ(engine().fail_safe_failures(), 0U);
 }
 
+// The asymmetry holds for a failed write_outputs too (D-344, D-353): the
+// device is DEMOTED, but the read of the same cycle was OK, which is its
+// return (D-253), so a safe write due goes out at the next cycle while an
+// order is refused.
+TEST_F(ScanDemotedTest, AfterAFailedWriteTheSafeWriteGoesAndAnOrderIsRefused) {
+    seen_up();
+    lines_.failing_writes = 1;
+    Order horn_on = order_of(HORN, 1, OrderList::ON, SCADA_SOURCE_OPERATOR);
+    ASSERT_TRUE(link_.admit(horn_on));
+    step();  // the write fails, the read answers
+    ASSERT_EQ(outcomes().size(), 1U);
+    EXPECT_TRUE(demoted_with(0, 0, 0));
+    host_.set(true, ControlRead::DOWN);
+    Order again = order_of(HORN, 1, OrderList::ON, SCADA_SOURCE_OPERATOR);
+    ASSERT_TRUE(link_.admit(again));
+    step();
+    EXPECT_TRUE(demoted_with(1, 0, 1));  // sent and APPLIED, still DEMOTED
+    EXPECT_TRUE(refused_unavailable(again));
+}
+
+// D-334: what the configuration disables has no row, so nothing is written,
+// shown or waited for, whatever condition holds; the rows of the devices
+// beside it are their own.
+TEST_F(ScanFailSafeTest, ADisabledDeviceHasNoRow) {
+    config().channels.at(0).devices.at(0).enabled = false;
+    build(state_.get());
+    EXPECT_EQ(engine().fail_safe_rows(), 0U);
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(GRACE_NS + SECOND_NS);
+    engine().scan();
+    engine().request_fail_safe_shutdown();
+    engine().scan();
+    EXPECT_TRUE(engine().stop_settled());
+    EXPECT_EQ(safe_writes(), 0U);
+    EXPECT_TRUE(tags_.fail_safe_writes().empty());
+}
+
+TEST_F(ScanFailSafeTest, ADisabledChannelHasNoRow) {
+    config().channels.at(0).enabled = false;
+    build(nullptr);
+    EXPECT_EQ(engine().fail_safe_rows(), 0U);
+}
+
 // The same write's journal: PENDING, the first write, and APPLIED only
 // after the OK write, all while the device is DEMOTED.
 TEST_F(ScanDemotedTest, TheSafeWriteOfADemotedDeviceIsJournalled) {

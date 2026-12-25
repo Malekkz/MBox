@@ -14,9 +14,15 @@ scada_add_test(scada-common-unit-test KIND unit
     sha256_test.cpp
     stack_prefault_test.cpp
     status_test.cpp
+    thread_policy_test.cpp
     utc_time_test.cpp
   # scada::test-support for its check of a Unix socket path (#435).
-  DEPENDS scada::common scada::test-support)
+  DEPENDS scada::common scada::test-support
+  # Leaving SCHED_IDLE needs CAP_SYS_NICE or room in RLIMIT_NICE's hard
+  # limit: without either, its suite skips the program (77; #544, D-349).
+  SUITES ThreadPolicyLeavingIdle)
+set_tests_properties(scada-common-unit-test.ThreadPolicyLeavingIdle
+  PROPERTIES SKIP_RETURN_CODE 77)
 # log_internal.h: helpers that are not part of the public interface.
 target_include_directories(scada-common-unit-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
