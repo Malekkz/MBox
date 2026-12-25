@@ -220,6 +220,9 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             for (std::uint32_t device = 0; device < compiled.devices.size();
                  ++device) {
                 const CompiledDevice& each = compiled.devices[device];
+                channel.has_outputs =
+                    channel.has_outputs ||
+                    (serves(compiled, each) && !each.outputs.empty());
                 channel.first_point.push_back(
                     static_cast<std::uint32_t>(channel.points.size()));
                 channel.first_output.push_back(
@@ -327,8 +330,8 @@ ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
         .write_failures =
             counters.write_failures.load(std::memory_order_relaxed),
         .safe_writes = counters.safe_writes.load(std::memory_order_relaxed),
-        .safe_failures =
-            counters.safe_failures.load(std::memory_order_relaxed)};
+        .safe_failures = counters.safe_failures.load(std::memory_order_relaxed),
+        .gone = counters.gone.load(std::memory_order_relaxed)};
 }
 
 Demotions ScanEngine::demotions(std::size_t index,
@@ -365,9 +368,13 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     HalChannelState* const state = slot != nullptr ? slot->state() : nullptr;
     if (state == nullptr) {
         // Not open: never tried or FAILED is COMM_FAIL, ABSENT is 5.2's
-        // ABSENT; written once per change of the slot's status (13.5).
-        const OpenStatus status =
+        // ABSENT; written once per change of the slot's status (13.5). A
+        // state given back (GONE) and an ABSENT retry show alike: end_gone
+        // wrote them ABSENT already.
+        const OpenStatus raw =
             slot != nullptr ? slot->status() : OpenStatus::FAILED;
+        const OpenStatus status =
+            raw == OpenStatus::GONE ? OpenStatus::ABSENT : raw;
         if (status != channel.shown_open) {
             fail_unopened(channel, status);
             channel.shown_open = status;
@@ -376,6 +383,19 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     }
     // Taken over (13.5): from this cycle on the channel is read and
     // written. `at_start` was applied in the open itself.
+    if (channel.gone) {
+        // A reopen after the device came back (13.5; D-346): each point's
+        // input state starts again, as at an attach; its tag stays ABSENT
+        // until the first read that delivers it.
+        const std::int64_t now = clock_->monotonic_ns();
+        for (std::uint32_t index = 0; index < channel.points.size(); ++index) {
+            const PointRef ref = channel.points[index];
+            const CompiledPoint& point =
+                channel.served.compiled->devices[ref.device].points[ref.point];
+            reset_point_state(channel.states[index], point.rules.tag_type, now);
+        }
+        channel.gone = false;
+    }
     channel.state = state;
     channel.hal_ok = true;
     channel.shown_open = OpenStatus::OPEN;
@@ -434,6 +454,14 @@ SCADA_RT bool ScanEngine::scan_channel(Channel& channel) noexcept {
     const SampleTimes times{.receive_time_ns = clock_->realtime_ns(),
                             .receive_mono_ns = clock_->monotonic_ns()};
     channel.counters->reads.fetch_add(1, std::memory_order_relaxed);
+    if (status == HalStatus::GONE && !channel.has_outputs &&
+        channel.served.slot != nullptr) {
+        end_gone(channel);
+        // A READ_NOW taken in this cycle: no read reached the device, so it
+        // is answered TIMEOUT NO_RESPONSE, as after a failed read (8.14).
+        return !channel.reads.empty() &&
+               answer_reads(channel, std::span<const DeliveredSample>());
+    }
     // An OK read after a failed call is the device's return (D-253, "for
     // c2"): a PENDING row is sent at once. A failed one makes it unusable
     // for the fail-safe writes.
@@ -462,8 +490,10 @@ SCADA_RT bool ScanEngine::scan_channel(Channel& channel) noexcept {
                 missing, std::memory_order_relaxed);
         }
     } else {
-        // FAILED, or ABSENT, which 13.5 allows from open_channel only: the
-        // safe reading of both is that no input was read (D-252).
+        // FAILED; ABSENT, which 13.5 allows from open_channel only; or GONE
+        // on a channel with outputs, which is not ended until the outputs'
+        // rules (D-346, D-351): the safe reading of each is that no input
+        // was read (D-252).
         channel.counters->read_failures.fetch_add(1, std::memory_order_relaxed);
         (void)fail_inputs(channel, times, false);
     }
@@ -474,6 +504,27 @@ SCADA_RT bool ScanEngine::scan_channel(Channel& channel) noexcept {
            answer_reads(channel, status == HalStatus::OK
                                      ? sink.samples()
                                      : std::span<const DeliveredSample>());
+}
+
+SCADA_RT void ScanEngine::end_gone(Channel& channel) noexcept {
+    channel.counters->gone.fetch_add(1, std::memory_order_relaxed);
+    // No HAL call from now on: the state is the main thread's once given
+    // back (13.5).
+    channel.state = nullptr;
+    channel.hal_ok = false;
+    channel.demoted = false;
+    channel.ok_streak = 0;
+    channel.gone = true;
+    channel.local.link = ChannelLink::DISCONNECTED;
+    // Worse: the atomic before the tag (set_device_state), and a new epoch,
+    // so that an order checked before is refused at its execution (D-344).
+    publish_devices(channel, DeviceStatus::CONNECTING);
+    // 5.2's ABSENT, without COMM_FAIL, counted in `points_absent`, as for
+    // an ABSENT open; the retries' ABSENT shows the same (adopt).
+    fail_unopened(channel, OpenStatus::ABSENT);
+    channel.shown_open = OpenStatus::ABSENT;
+    // Last: after it the main thread may close the state.
+    channel.served.slot->give_back();
 }
 
 SCADA_RT void ScanEngine::note_read(Channel& channel, HalStatus status,

@@ -723,14 +723,11 @@ TEST(MergedPoints, TheKeysOfAnIoBackend) {
                     "\"ps1.s1.level\" needs channel\n  from template "
                     "templates/sensor_a.yaml:4:29 (point level)"});
     EXPECT_EQ(expanded("simulator", "{ profile: { type: ramp } }"), Lines{});
-    EXPECT_EQ(expanded("simulator", "{ filter: 1s }"),
-              Lines{"drivers/io/local.yaml:3:13: error CF-202: the address of "
-                    "\"ps1.s1.level\" needs profile\n  from template "
-                    "templates/sensor_a.yaml:4:29 (point level)"});
-    EXPECT_EQ(expanded("simulator", "{ profile: { period: 10 } }"),
-              Lines{"drivers/io/local.yaml:3:13: error CF-202: the profile of "
-                    "\"ps1.s1.level\" needs type\n  from template "
-                    "templates/sensor_a.yaml:4:40 (point level)"});
+    // B.3: a simulator point needs no `profile` (it is `constant` 0), and a
+    // profile's own rules, `type` included, are CF-665 of io's `configure`
+    // at stage 7 (B.5), not a stage 5 code (D-361).
+    EXPECT_EQ(expanded("simulator", "{ filter: 1s }"), Lines{});
+    EXPECT_EQ(expanded("simulator", "{ profile: { period: 10 } }"), Lines{});
 }
 
 // Item 2 of the delta review: the result of a value kept for its key is

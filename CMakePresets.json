@@ -197,7 +197,7 @@
       "configurePreset": "dev",
       "filter": {
         "include": {
-          "label": "root"
+          "label": "^root$"
         }
       }
     },
@@ -208,7 +208,7 @@
       "configurePreset": "asan-ubsan",
       "filter": {
         "include": {
-          "label": "root"
+          "label": "^root$"
         }
       }
     },
@@ -219,7 +219,7 @@
       "configurePreset": "tsan",
       "filter": {
         "include": {
-          "label": "root"
+          "label": "^root$"
         }
       }
     },

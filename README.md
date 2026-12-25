@@ -165,7 +165,7 @@ else:
 | `build and test (A)` | Passes only if the three `build and test (A, S)` shares passed | x86-64 |
 | `release build and test (A, S)` | The same for `release`; the `unit` share then runs conformance test 26 with sudo and makes the staged install tree and the licence report | A, natively |
 | `release build and test (A)` | Passes only if the three `release build and test (A, S)` shares passed | x86-64 |
-| `perf (x86-64, share K of 3)` | `perf`: builds what share K's tests run (`scada-perf-share-K`), checks that every perf test is in exactly one share, and runs the tests labelled `perf-share-K` | x86-64 |
+| `perf (x86-64, share K of 3)` | `perf`: builds what share K's tests run (`scada-perf-share-K`), checks that every perf test is in exactly one share, and runs the tests labelled `perf-share-K`: those also labelled `perf-root` (the 300-device test's performance form, D-340) as root, after the others | x86-64 |
 | `perf (ARM64, share K of 3)` | The same, built and run natively | ARM64 |
 | `perf` | Passes only if all six perf shares (three on each architecture) passed | x86-64 |
 | `check` | Passes only if `check (format)`, both `check (banned, rt, share K of 2)` and every `check (tidy K of 8)` passed, the two banned and rt shares together checked every translation unit exactly once, and the eight tidy shares together linted every selected unit exactly once; prints the totals and each share's seconds | x86-64 |
@@ -251,8 +251,11 @@ tolerance catches a regression of a multiple, not of 10 %.
   `yield`, and every Monday at 03:17 UTC on x86-64 and ARM64 with `isb`, it
   runs in the `perf` build `scripts/measure-seqlock.sh`, conformance tests 2
   and 26 and the ring-gap test for 600 s each, the huge-page reads as root,
-  and every `perf` test, and keeps the output for 90 days as the artifacts
-  `measurements-<arch>-<pause>` (decisions D-31, D-57, D-64). Started by hand with `latency_spread`, it runs conformance test 27
+  and every `perf` test but those labelled `perf-root`, and keeps the output for 90 days as the artifacts
+  `measurements-<arch>-<pause>` (decisions D-31, D-57, D-64). Its job `modbus-300`, by
+  hand and every Monday at 03:47 UTC on x86-64 and ARM64, runs the 300-device test's
+  performance form as root with a window of `seconds` (600 s, at least 60 s), and keeps
+  its output for 30 days as `modbus-300-<arch>` (D-340). Started by hand with `latency_spread`, it runs conformance test 27
   on 10 fresh runners per architecture as well as the measurement jobs. Started by hand
   with `arena_diagnostic`, it runs only `scripts/measure-arenas.sh` with 10 runs per
   arena setting on x86-64 and ARM64, as the artifacts `arenas-<arch>`; that job cannot
