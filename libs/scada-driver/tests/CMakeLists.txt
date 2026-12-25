@@ -39,6 +39,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     scan_open_test.cpp
     scan_health_test.cpp
     local_stop_test.cpp
+    running_config_test.cpp
     stop_step_test.cpp
   scan_orders_test.cpp
     golden_samples_test.cpp

@@ -170,8 +170,9 @@ public:
     // that opens to the scan thread, and logs the limited records' summaries
     // due. Returns the earliest retry still to come, NEVER_NS when every
     // channel is open or the opener is stopped. Allocates (open_channel
-    // does); nothing after stop().
-    std::int64_t poll(std::int64_t now) noexcept;
+    // does); nothing after stop(). With `open` false no channel is opened:
+    // only that is left out, and no retry is given for it (13.4, D-354).
+    std::int64_t poll(std::int64_t now, bool open = true) noexcept;
 
     // Before poll(): where a channel placed on a helper goes (D-359).
     // Without a host, such a channel's open fails, FAILED.

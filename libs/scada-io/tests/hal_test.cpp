@@ -130,6 +130,25 @@ TEST(IoHal, ADisabledDevicesLinesAreNeitherPlacedNorWrittenNorRead) {
     EXPECT_EQ(read(opened), (std::array<double, 4>{-1, -1, -1, -1}));
 }
 
+// The `on` and `off` patterns of an order and every fail-safe value carry the
+// raw pattern alone (DI 8.4, `fail_safe_raw`): the line takes its level from
+// there.
+TEST(IoHal, AWriteTakesItsLevelFromThePattern) {
+    Opened opened;
+    open(opened, "hold");
+    ASSERT_EQ(level(opened, 2), false);
+    const std::array<HalWrite, 1> writes{HalWrite{
+        .point = 2,
+        .value = driver::RawValue{
+            .kind = driver::RawKind::UNSIGNED, .width = 1, .pattern = 1}}};
+    std::array<HalWriteResult, 1> results{};
+    ASSERT_EQ(opened.hal->set_safe_state(opened.compiled.config.channels.at(0),
+                                         *opened.state, writes, results),
+              HalStatus::OK);
+    EXPECT_EQ(results[0], HalWriteResult::OK);
+    EXPECT_EQ(level(opened, 2), true);
+}
+
 TEST(IoHal, TheInputsFollowTheirProfilesFromTheOpen) {
     Opened opened;
     open(opened);

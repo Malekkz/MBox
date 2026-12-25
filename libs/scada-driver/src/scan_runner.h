@@ -330,8 +330,9 @@ public:
     // Main thread, outside the cycle: the opener's opens and retries
     // (13.5), then the devices' demotions logged (D-344), then the
     // fail-safe journal (8.13.5, D-274). Returns the earliest retry still to
-    // come, NEVER_NS without an opener.
-    std::int64_t poll(std::int64_t now) noexcept;
+    // come, NEVER_NS without an opener. With `open` false no channel is
+    // opened, the rest is done, and NEVER_NS is returned (D-354).
+    std::int64_t poll(std::int64_t now, bool open = true) noexcept;
     // Main thread: what scada_tag_map_status returned at `now`, for rule 2
     // of control lost (#308; D-272). Nothing without a scan thread.
     void feed_refusal(int code, const scada_map_status& status,

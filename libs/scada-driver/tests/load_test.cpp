@@ -5,6 +5,7 @@
 
 #include "scada/driver/load.h"
 #include "compile_fixture.h"
+#include "running_config.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/sha256.h"
@@ -1392,14 +1393,20 @@ std::string io_tree() {
 }
 
 using detail::GenerationLook;
+using detail::RunningConfig;
+using detail::RunningFailure;
+using detail::RunningRead;
 using detail::StepLoad;
 using detail::stop_step_load;
 
 class StopStepLoad : public LoadStore {
 protected:
-    [[nodiscard]] StepLoad load_for(const GenerationLook& look) const {
+    // Without a record of what ran, unless `running` is one.
+    [[nodiscard]] StepLoad load_for(
+        const GenerationLook& look,
+        const RunningRead& running = RunningFailure::MISSING) const {
         const DirectoryZones zones(root().string());
-        return stop_step_load(store(), PROCESS, look, hal_, zones);
+        return stop_step_load(store(), PROCESS, running, look, hal_, zones);
     }
 
     // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): the test HAL the loads compile with
@@ -1451,6 +1458,81 @@ TEST_F(StopStepLoad, AnActiveVersionWithoutTheFileIsNoFile) {
     const StepLoad loaded = load_for(NO_GENERATION);
     EXPECT_EQ(loaded.source, StepLoad::Source::NO_FILE);
     EXPECT_EQ(loaded.config, nullptr);
+}
+
+RunningConfig ran(std::string_view config_id, std::string_view config_hash) {
+    return RunningConfig{.config_id = std::string(config_id),
+                         .config_hash = std::string(config_hash),
+                         .generation = 1};
+}
+
+// What `scada-io` recorded wins over the generation and over `active`, also
+// when they carry the same config_hash: disabling a device keeps the tag
+// set, so the hash alone would name the newer version (D-354).
+TEST_F(StopStepLoad, TheRecordedConfigurationWinsOverANewerOfTheSameHash) {
+    add_version(1, ID_A, HASH_1, expanded_text(io_tree(), ID_A, HASH_1));
+    add_version(2, ID_B, HASH_1, expanded_text(io_tree(), ID_B, HASH_1));
+    set_active(2);
+    const StepLoad loaded = load_for(found(HASH_1), ran(ID_A, HASH_1));
+    ASSERT_EQ(loaded.source, StepLoad::Source::RUNNING) << loaded.reason;
+    EXPECT_EQ(loaded.config->config_id, ID_A);
+    EXPECT_TRUE(loaded.running_unusable.empty());
+}
+
+// A record that is missing, not usable, or of no version leaves the rule
+// without one, and says why.
+TEST_F(StopStepLoad, WithoutAUsableRecordTheOldRuleHoldsAndSaysWhy) {
+    add_version(1, ID_A, HASH_1, expanded_text(io_tree(), ID_A, HASH_1));
+    add_version(2, ID_B, HASH_2, expanded_text(io_tree(), ID_B, HASH_2));
+    set_active(2);
+    struct Case {
+        RunningRead running;
+        std::string_view reason;
+    };
+    for (const Case& each :
+         {Case{RunningFailure::MISSING, "missing"},
+          Case{RunningFailure::REFUSED, "refused"},
+          Case{RunningFailure::VERSION, "version"},
+          Case{ran(ID_A, HASH_2), "no_match"},     // each hash known, not
+          Case{ran(ID_B, HASH_1), "no_match"}}) {  // of one version
+        const StepLoad loaded = load_for(found(HASH_1), each.running);
+        ASSERT_EQ(loaded.source, StepLoad::Source::GENERATION) << each.reason;
+        EXPECT_EQ(loaded.config->config_id, ID_A);
+        EXPECT_EQ(loaded.running_unusable, each.reason);
+    }
+}
+
+// The recorded configuration that cannot be loaded is not replaced by
+// another one: nothing is written.
+TEST_F(StopStepLoad, ARecordedConfigurationThatCannotBeLoadedLoadsNothing) {
+    add_version(1, ID_A, HASH_1, std::string("{ not an expanded file"));
+    add_version(2, ID_B, HASH_2, expanded_text(io_tree(), ID_B, HASH_2));
+    add_version(3, ID_A, HASH_2, std::nullopt);
+    set_active(2);
+    StepLoad loaded = load_for(found(HASH_2), ran(ID_A, HASH_1));
+    EXPECT_EQ(loaded.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(loaded.config, nullptr);
+    EXPECT_EQ(loaded.case_name, "damaged");
+    // Its file is gone.
+    loaded = load_for(found(HASH_2), ran(ID_A, HASH_2));
+    EXPECT_EQ(loaded.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(loaded.case_name, "running_unreadable");
+}
+
+// A version that cannot be read may be the recorded one, so nothing stands
+// in for it; one that is not needed does no harm.
+TEST_F(StopStepLoad, ADamagedVersionStopsTheSearchOnlyWhenNoneMatches) {
+    add_version(1, ID_A, HASH_1, expanded_text(io_tree(), ID_A, HASH_1));
+    add_version(2, ID_B, HASH_2, expanded_text(io_tree(), ID_B, HASH_2));
+    set_active(1);
+    std::ofstream(root() / "versions" / confstore::version_name(2) /
+                  "meta.json")
+        << "{";
+    EXPECT_EQ(load_for(found(HASH_1), ran(ID_A, HASH_1)).source,
+              StepLoad::Source::RUNNING);
+    const StepLoad loaded = load_for(found(HASH_1), ran(ID_B, HASH_2));
+    EXPECT_EQ(loaded.source, StepLoad::Source::NOTHING);
+    EXPECT_EQ(loaded.case_name, "running_unreadable");
 }
 
 // A generation whose version cannot be loaded is never replaced by the
