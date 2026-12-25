@@ -495,8 +495,20 @@ TEST_F(ScanHelperTest, AReadNowOutAtAStallIsAnsweredOnce) {
     ASSERT_EQ(answered.size(), 1U);
     EXPECT_EQ(answered[0].ticket, 77U);
     EXPECT_EQ(answered[0].status, SCADA_RESULT_TIMEOUT);
+    // One taken during the stall waits for a read posted after it, not the
+    // late one.
+    read.ticket = 78;
+    read.request.expiry_mono_ns = now() + 100 * STALL_NS;
+    ASSERT_TRUE(link().admit(read));
+    scan();
     ASSERT_TRUE(serve());
     EXPECT_EQ(answers_over(1), 0U);
+    ASSERT_TRUE(serve());
+    scan();
+    const std::vector<detail::Outcome> later = outcomes();
+    ASSERT_EQ(later.size(), 1U);
+    EXPECT_EQ(later[0].ticket, 78U);
+    EXPECT_EQ(later[0].status, SCADA_RESULT_OK);
 }
 
 // A late result is applied for what it says: an OK read delivers its
@@ -562,17 +574,20 @@ TEST_F(ScanHelperTest, AnOrderWaitingForTheExchangeIsAnsweredAtItsExpiry) {
 
 // The sweep keeps the places of the batch out: an order of the lamp
 // behind the lamp's order out expires and leaves `pending`, and the horn's
-// order after it, also out, is still answered by its own write.
+// order after it, also out, is still answered by its own write, not the
+// lamp's next order, which moves into the horn's old place.
 TEST_F(ScanHelperTest, TheSweepKeepsTheBatchsPlaces) {
     taken_over();
     ASSERT_TRUE(serve());  // the read out since the take-over
     Order first = lamp_on();
     Order waiting = lamp_on(3 * PERIOD_NS + PERIOD_NS / 2);
     Order horn = horn_on();
+    Order next = lamp_on();
     ASSERT_TRUE(link().admit(first));
     ASSERT_TRUE(link().admit(waiting));
     ASSERT_TRUE(link().admit(horn));
-    scan();  // `first` and `horn` out; `waiting` behind `first`
+    ASSERT_TRUE(link().admit(next));
+    scan();  // `first` and `horn` out; `waiting` and `next` behind `first`
     EXPECT_TRUE(outcomes().empty());
     EXPECT_EQ(answers_over(2), 0U);
     scan();  // `waiting` expired and swept

@@ -681,6 +681,33 @@ TEST_F(ScanHelperFailSafeTest, ASafeWriteOutAtAStallStaysPending) {
     EXPECT_FALSE(engine().counts(0).helper_stalled);
 }
 
+// Stalls are not refusals (8.13; D-359): four stalls in a row, each with the
+// safe write out and its late answer a failed call, leave the row PENDING,
+// where four refusals would pass `failsafe_max_refusals` (3) and end it
+// FAILED.
+TEST_F(ScanHelperFailSafeTest, StallsCountNoRefusalTowardTheLimit) {
+    lines_.lines[LAMP_LINE].level = true;
+    seen_up();
+    ASSERT_TRUE(serve());
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    engine().scan();  // PENDING, the write posted
+    for (int round = 0; round < 4; ++round) {
+        clock_.advance(HELPER_STALL_NS);
+        engine().scan();  // the stall, the write out
+        ASSERT_EQ(engine().counts(0).helper_stalls,
+                  static_cast<std::uint64_t>(round + 1));
+        lines_.failing_safe = 1;
+        ASSERT_TRUE(serve());  // late: the safe write failed, the read OK
+        clock_.advance(1);
+        engine().scan();  // applied; the write posted again
+        EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING)
+            << round;
+    }
+    EXPECT_EQ(engine().fail_safe_failures(), 0U);
+    EXPECT_EQ(engine().counts(0).safe_failures, 4U);
+}
+
 TEST_F(ScanHelperFailSafeTest, ALateRefusedSafeAnswerCountsAsARefusal) {
     lines_.lines[LAMP_LINE].level = true;
     seen_up();
