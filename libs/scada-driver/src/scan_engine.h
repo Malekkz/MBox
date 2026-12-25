@@ -160,8 +160,9 @@ struct ScanCounts {
     std::uint64_t write_failures = 0;  // write_outputs calls FAILED
     std::uint64_t safe_writes = 0;     // writes in a set_safe_state call
     std::uint64_t safe_failures = 0;   // set_safe_state calls FAILED
-    // read_inputs calls that answered GONE on a channel without outputs:
-    // the channel ended and was handed back to be opened again (D-346).
+    // HAL calls (read_inputs, write_outputs or set_safe_state) that
+    // answered GONE: the channel ended and was handed back to be opened
+    // again (D-346, D-351).
     std::uint64_t gone = 0;
 };
 
@@ -209,10 +210,11 @@ public:
     // (set_safe_state); the orders written (write_outputs, D-265), a line
     // with a fail-safe write in this cycle left out; then read_inputs, each
     // sample processed and written, a read other than OK (FAILED, an ABSENT
-    // that 13.5 allows from open_channel only, or GONE on a channel with
-    // outputs) written COMM_FAIL to every input point of the channel, an
+    // that 13.5 allows from open_channel only, or GONE of a channel with no
+    // slot) written COMM_FAIL to every input point of the channel, an
     // input an OK read left out written COMM_FAIL, then the staleness
-    // check. A GONE read of a channel without outputs ends it (end_gone).
+    // check. A GONE from any of the three calls ends the channel at once
+    // (end_gone), and no other HAL call is made for it in that cycle.
     // After every channel, if any outcome was posted, one wake of the
     // command thread (13.3, 0.16). A READ_NOW taken in the cycle is answered
     // after the channel's read (8.14; D-335). Allocates nothing; the only
@@ -428,10 +430,6 @@ private:
         // (D-344).
         bool demoted = false;
         std::uint32_t ok_streak = 0;
-        // A served device of the channel has an output: GONE is then a
-        // FAILED call, and the channel is not ended (D-346; the outputs'
-        // rules are D-351's).
-        bool has_outputs = false;
         // The channel was ended as GONE and its state handed back: the
         // state taken over next is a reopen, whose points start again
         // (13.5).
@@ -473,11 +471,19 @@ private:
     // (their lines left out of the orders' writes, 13.5), the orders' writes
     // and the read, posted at `now`.
     SCADA_RT void post_request(Channel& channel, std::int64_t now) noexcept;
-    // A read_inputs that answered GONE on a channel without outputs whose
-    // state came through its slot (13.5; D-346): its devices CONNECTING,
-    // a new epoch each, its points 5.2's ABSENT, no HAL call from now on,
-    // and the state handed back to the main thread, last.
-    SCADA_RT void end_gone(Channel& channel) noexcept;
+    // Whether `status`, the answer of a HAL call on the open `channel`,
+    // ends it: GONE, on a scan-thread channel whose state came through its
+    // slot. A helper channel's GONE is 107-f2's (D-359): until then it reads
+    // as a failed call, and the helper keeps the state.
+    SCADA_RT [[nodiscard]] static bool ends_gone(const Channel& channel,
+                                                 HalStatus status) noexcept;
+    // A HAL call that answered GONE (ends_gone; 13.5; D-346, D-351): its
+    // devices CONNECTING, a new epoch each, its points 5.2's ABSENT, each
+    // APPLIED fail-safe row PENDING again (`level_unknown`), no HAL call
+    // from now on, and the state handed back to the main thread; then a
+    // READ_NOW held is answered (`reads`, those kept before the call). True
+    // when it posted an outcome.
+    SCADA_RT bool end_gone(Channel& channel, std::size_t reads) noexcept;
     // scan_engine_fail_safe.cpp. The requests of the stop and the
     // generation limit; the cycle's fail-safe part; the target's tag and
     // `<output>.failsafe` after it.
@@ -517,10 +523,12 @@ private:
     SCADA_RT void take_fail_safe_requests(std::int64_t now) noexcept;
     SCADA_RT void publish_stop() noexcept;
     SCADA_RT bool fail_safe_cycle(Channel& channel, std::int64_t now) noexcept;
-    SCADA_RT void send_safe_writes(Channel& channel, std::int64_t now) noexcept;
+    // True when a GONE ended the channel and that posted an outcome.
+    SCADA_RT bool send_safe_writes(Channel& channel, std::int64_t now) noexcept;
     // send_safe_writes' parts (D-359): the rows' writes due into
     // `safe_writes` with their rows, attempts, shown values and grants; and
-    // the answer of a set_safe_state call with `safe_results` filled.
+    // the answer of a set_safe_state call with `safe_results` filled (a
+    // GONE keeps the results it set, D-351).
     SCADA_RT void build_safe_writes(Channel& channel,
                                     std::int64_t now) noexcept;
     SCADA_RT void apply_safe(Channel& channel, HalStatus status,
