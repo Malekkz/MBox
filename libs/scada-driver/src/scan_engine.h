@@ -240,6 +240,13 @@ public:
     // The diagnostics of channel `index` (#518, D-344), for its system
     // tags; null for an index out of range. The scan thread only, between
     // its scans, or once the scan has ended.
+    // The orders channel `index` holds, taken and not yet ended; 0 out of
+    // range. The scan thread only, between its scans (a test's check that
+    // every order left the queue).
+    [[nodiscard]] std::size_t pending_orders(std::size_t index) const noexcept {
+        return index < channels_.size() ? channels_[index].pending.size() : 0;
+    }
+
     SCADA_RT [[nodiscard]] LocalChannel* local(std::size_t index) noexcept {
         return index < channels_.size() ? &channels_[index].local : nullptr;
     }
@@ -498,7 +505,8 @@ private:
     // checked for what cannot change before it is picked, its expiry and
     // its device's state and epoch (8.2 check 11, 3.5), and ended at once if
     // refused, so that an order is not held for a stalled helper (D-359).
-    // The batch's places in `pending` are kept.
+    // The places of the batch and of `dropped` (the orders the stop claimed
+    // at the post) in `pending` are kept, and neither is swept.
     SCADA_RT static bool sweep_pending(Channel& channel,
                                        std::int64_t now) noexcept;
     // With no exchange in flight: the next request, the fail-safe writes due

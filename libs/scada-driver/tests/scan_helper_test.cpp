@@ -183,6 +183,9 @@ protected:
     [[nodiscard]] detail::ScanCounts counts() const {
         return engine_->counts(0);
     }
+    [[nodiscard]] std::size_t engine_pending() const {
+        return engine_->pending_orders(0);
+    }
     [[nodiscard]] detail::Demotions demotions() const {
         return engine_->demotions(0, 0);
     }
@@ -657,6 +660,37 @@ TEST_F(ScanHelperTest, TheSweepKeepsTheBatchsPlaces) {
     scan();
     EXPECT_TRUE(are(outcomes(), {first.ticket, horn.ticket}, SCADA_RESULT_OK));
     EXPECT_TRUE(lines().lines[5].level && lines().lines[6].level);
+}
+
+// The sweep and the orders the stop claimed at the post (the C++ review of
+// PR 590): `first` (the lamp) is written; `horn`, picked with it, was
+// claimed by the stop, so it is not written and leaves the queue with the
+// result (`dropped`); `waiting`, behind `first`, expires while the exchange
+// is out and is swept from below `horn`'s place, and so is `horn`'s own
+// expiry passing. Each order is answered once, by the engine or the stop,
+// and the queue ends empty.
+TEST_F(ScanHelperTest, TheSweepKeepsTheStopsClaimsInPlace) {
+    taken_over();  // a read is out, not served
+    Order first = lamp_on();
+    Order waiting = lamp_on(4 * PERIOD_NS + PERIOD_NS / 2);
+    Order horn = horn_on(4 * PERIOD_NS + PERIOD_NS / 2);
+    ASSERT_TRUE(admit_all({&first, &waiting, &horn}));
+    scan();  // taken while the read is out: none picked
+    ASSERT_TRUE(link().stop_claim(horn.cell, horn.sequence));
+    ASSERT_TRUE(serve());
+    scan();  // `first` posted; `horn` claimed by the stop; `waiting` waits
+    EXPECT_EQ(engine_pending(), 3U);
+    EXPECT_EQ(answers_over(2), 0U);
+    scan();  // `waiting` (and `horn`) past their expiry while out
+    EXPECT_TRUE(are(outcomes(), {waiting.ticket}, SCADA_RESULT_EXPIRED));
+    // `waiting` swept; `first` out and `horn` the stop's stay for the result.
+    ASSERT_EQ(engine_pending(), 2U);
+    ASSERT_TRUE(serve());
+    scan();
+    EXPECT_TRUE(are(outcomes(), {first.ticket}, SCADA_RESULT_OK));
+    EXPECT_EQ(engine_pending(), 0U);
+    EXPECT_FALSE(lines().lines[6].level);  // the horn never written
+    EXPECT_EQ(answers_over(3), 0U);
 }
 
 // After the return, a new order is written.

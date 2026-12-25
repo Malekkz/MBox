@@ -15,6 +15,7 @@
 // command thread posts the answer to the `result` queue (D-335, which
 // corrects D-265).
 
+#include "scada/common/panic.h"
 #include "scada/common/realtime.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
@@ -461,6 +462,11 @@ SCADA_RT bool ScanEngine::apply_writes(Channel& channel, HalStatus status,
                            channel.batch.end());
     std::sort(channel.dropped.begin(), channel.dropped.end(), std::greater<>());
     for (const std::size_t index : channel.dropped) {
+        if (index >= channel.pending.size()) {
+            // A place the queue no longer has: a broken invariant (the C++
+            // review of PR 590), never undefined behaviour.
+            panic("an order's place in the scan's queue is out of range");
+        }
         channel.pending.erase(channel.pending.begin() +
                               static_cast<std::ptrdiff_t>(index));
     }
