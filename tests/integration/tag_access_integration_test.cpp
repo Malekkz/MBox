@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <optional>
@@ -36,6 +37,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -49,6 +51,10 @@ using Clock = std::chrono::steady_clock;
 // its heartbeat timeout, and time for the reading thread to be scheduled
 // on a busy machine.
 constexpr std::chrono::milliseconds DOWN_LIMIT{IO_TIMEOUT_MS + 1000};
+// Decision D-369: the tags of the restarted owner, enough for its mark to
+// take a while, and the reads of the second life the reader must make.
+constexpr std::uint64_t RESTART_TAGS = 30'000;
+constexpr std::uint64_t LIVE_READS_WANTED = 1'000;
 
 // The reference load of the contract (section 15, test 2): updates per
 // second of all owners together.
@@ -372,6 +378,9 @@ void expect_flags(const Attached& reader, std::uint32_t level, int flags) {
 
 class TagAccessProcesses : public TagProcesses {
 protected:
+    // Decision D-369: see the definition.
+    void expect_no_good_value_of_a_previous_life(bool crash);
+
     // The handles of every tag of the process `load`, as `reader` resolves
     // them.
     [[nodiscard]] static std::vector<std::uint32_t> load_handles(
@@ -510,6 +519,142 @@ TEST_F(TagAccessProcesses, Conformance05AKilledOwnerReadsAsDownWithoutTagd) {
     scada_value value{};
     EXPECT_EQ(scada_tag_read(reader.ctx(), level, &value), SCADA_E_BUSY);
     expect_down_after_kill(reader, level, *owner);
+}
+
+// Decision D-369 (#136 ruling c23.1): the simulated owner of the restart
+// tests, with RESTART_TAGS tags, so that the mark of its records takes long
+// enough to be seen. RAMP writes FLOAT64 values GOOD.
+scada::sim::Layout restart_layout() {
+    return {.prefix = "sim",
+            .processes = 1,
+            .owners = 1,
+            .tags = RESTART_TAGS,
+            .patterns = {scada::sim::Pattern::RAMP}};
+}
+
+// What a reader saw of the second life of an owner (decision D-369).
+struct SecondLifeReads {
+    std::uint64_t live = 0;      // reads without OWNER_DOWN
+    std::uint64_t unmarked = 0;  // of them, any that is not the mark
+};
+
+// Ends the first life of the owner, which has written `last` once: kills it
+// with `crash`, else stops it cleanly, and waits until the reader sees it
+// down. The value it left, nothing (with a failed expectation) if `last`
+// did not read GOOD before.
+std::optional<std::uint64_t> end_first_life(const Attached& reader,
+                                            std::uint32_t last,
+                                            ChildProcess& first, bool crash) {
+    scada_value value{};
+    if (scada_tag_read(reader.ctx(), last, &value) != SCADA_OK ||
+        value.quality != SCADA_QUALITY_GOOD) {
+        ADD_FAILURE() << "the first life left no GOOD value";
+        return std::nullopt;
+    }
+    if (crash) {
+        kill(first);
+    } else {
+        EXPECT_TRUE(stops_cleanly(first));
+    }
+    EXPECT_TRUE(read_until_down(reader.ctx(), last, WAIT_LIMIT).has_value());
+    return value.value;
+}
+
+// Polls `last` while `start` brings up the second life, until the reader has
+// read it live LIVE_READS_WANTED times or WAIT_LIMIT has passed. The second
+// life writes nothing, so every live read must be the mark.
+SecondLifeReads poll_through_restart(const Attached& reader, std::uint32_t last,
+                                     const std::function<bool()>& start) {
+    std::atomic<bool> finished{false};
+    std::atomic<std::uint64_t> live{0};
+    std::atomic<std::uint64_t> unmarked{0};
+    std::thread poller([&] {
+        while (!finished.load(std::memory_order_relaxed)) {
+            scada_value seen{};
+            if (scada_tag_read(reader.ctx(), last, &seen) != SCADA_OK ||
+                (seen.quality_flags & SCADA_FLAG_OWNER_DOWN) != 0) {
+                continue;
+            }
+            live.fetch_add(1, std::memory_order_relaxed);
+            if (seen.quality != SCADA_QUALITY_BAD ||
+                seen.quality_flags != SCADA_FLAG_NOT_INIT) {
+                unmarked.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    const bool started = start();
+    const Clock::time_point deadline = Clock::now() + WAIT_LIMIT;
+    while (started &&
+           live.load(std::memory_order_relaxed) < LIVE_READS_WANTED &&
+           Clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    finished.store(true, std::memory_order_relaxed);
+    poller.join();
+    EXPECT_TRUE(started);
+    return {.live = live.load(), .unmarked = unmarked.load()};
+}
+
+// Decision D-369: what the reader saw of the second life, and the tag after
+// it: the value `kept` of the first life, marked BAD with NOT_INIT.
+void expect_marked(const Attached& reader, std::uint32_t last,
+                   std::uint64_t kept, const SecondLifeReads& reads) {
+    EXPECT_GE(reads.live, LIVE_READS_WANTED);
+    EXPECT_EQ(reads.unmarked, 0U);
+    scada_value value{};
+    EXPECT_EQ(scada_tag_read(reader.ctx(), last, &value), SCADA_OK);
+    EXPECT_EQ(value.quality, SCADA_QUALITY_BAD);
+    EXPECT_EQ(value.quality_flags, SCADA_FLAG_NOT_INIT);
+    EXPECT_EQ(value.value, kept);
+}
+
+// Decision D-369: a reader polls the last tag of the owner while its second
+// life attaches and then holds. Every read that does not say OWNER_DOWN
+// must be the mark, BAD with NOT_INIT, never the GOOD record of the first
+// life: the records are marked before the owner is RUNNING. With `crash`
+// the first life is killed after its write, else it stops cleanly.
+void TagAccessProcesses::expect_no_good_value_of_a_previous_life(bool crash) {
+    const scada::sim::Layout layout = restart_layout();
+    write_sim_tag_set(layout);
+    std::optional<RunningTagd> tagd = ready_tagd();
+    std::optional<ChildProcess> first =
+        start_sim(layout, {"--rounds", "1", "--rate", "0"});
+    if (!tagd.has_value() || !first.has_value()) {
+        return;
+    }
+    EXPECT_TRUE(prints(*first, "done"));
+    const Attached reader(base(), "reader");
+    const std::uint32_t last =
+        reader.resolve(scada::sim::tag_name(layout, 0, RESTART_TAGS - 1));
+    const std::optional<std::uint64_t> kept =
+        end_first_life(reader, last, *first, crash);
+    if (!kept.has_value()) {
+        return;
+    }
+
+    std::optional<ChildProcess> second;
+    const SecondLifeReads reads = poll_through_restart(reader, last, [&] {
+        std::optional<ChildProcess> started = start_sim(layout, {"--hold"});
+        if (started.has_value()) {
+            second.emplace(std::move(*started));
+        }
+        return second.has_value() && prints(*second, "ready\n");
+    });
+    expect_marked(reader, last, *kept, reads);
+    if (second.has_value()) {
+        kill(*second);
+    }
+    stop(*tagd);
+}
+
+TEST_F(TagAccessProcesses,
+       Conformance07ACleanRestartNeverShowsAGoodValueOfThePreviousLife) {
+    expect_no_good_value_of_a_previous_life(false);
+}
+
+TEST_F(TagAccessProcesses,
+       Conformance07ARestartAfterACrashNeverShowsAGoodValueOfThePreviousLife) {
+    expect_no_good_value_of_a_previous_life(true);
 }
 
 // Conformance test 6, the part of the reader.

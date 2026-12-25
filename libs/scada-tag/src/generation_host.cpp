@@ -1244,7 +1244,10 @@ Status GenerationHost::Impl::attach_own_owner(std::string& detail) {
     spec.ring_capacity = owner->change_ring_capacity;
     spec.types = types;
     // `sys.proc.*` tags are never retained (configuration schemas 12.5):
-    // nothing to restore.
+    // nothing to restore, and every tag of a reused region is marked
+    // (decision D-369).
+    spec.mark_real_ns = realtime_ns();
+    spec.mark_mono_ns = monotonic_ns();
     std::uint32_t repaired = 0;
     Result<OwnedOwner> owned =
         attach_owner_regions(open_.directory.get(), spec, repaired, detail);

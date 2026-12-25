@@ -174,6 +174,9 @@ struct OwnedOwner {
     OwnRegion tags;
     OwnRegion strings;  // holds no mapping if the owner has no string slots
     OwnRegion changes;
+    // Records of a reused `tags` region written BAD with NOT_INIT before
+    // the process is RUNNING (section 6.3, decision D-369).
+    std::uint32_t marked = 0;
 };
 
 // A reliable queue the attached process produces, mapped read-write.
@@ -763,6 +766,10 @@ private:
     // time of the restore as update time. Nothing is restored when the
     // retain directory or the file cannot be read.
     void restore_retained(std::span<std::byte> tags, std::size_t owner_index);
+    // Decision D-369: the one notify of an attach that marked records of a
+    // reused region: wakes the consumers of the ring of each owner that was
+    // marked, and advances the cycle counter once. Called after RUNNING.
+    void wake_after_marks() noexcept;
     // Contract 1.2, section 12: reads the entry of this process in the alive
     // file, before the `proc` region of this life can be seen alive, for
     // the restores of this attach. Only if an owner of the process has a
@@ -859,6 +866,10 @@ private:
     std::uint32_t regions_created_ = 0;
     std::uint32_t regions_reused_ = 0;
     std::uint32_t records_repaired_ = 0;
+    std::uint32_t records_marked_ = 0;  // decision D-369
+    // Decision D-369: the time of the marks of this attach.
+    std::int64_t mark_real_ns_ = 0;
+    std::int64_t mark_mono_ns_ = 0;
     std::uint32_t tagd_uid_ = 0;
     std::string retain_dir_;  // for a process: where retained values are
     // The age bounds of section 12, copied from the options for the
@@ -969,14 +980,24 @@ struct OwnerRegionsSpec {
     // Called with a new `tags` region after its records were initialised:
     // the retained values restored (section 12). Empty: nothing restored.
     std::function<void(std::span<std::byte>)> restore;
+    // Decision D-369 (#136 ruling c23.1): the slots of the retained tags,
+    // ascending, which a reused region does not mark; borrowed for the
+    // call. And the time of the mark, one for the whole attach.
+    std::span<const std::uint32_t> retained_slots;
+    std::int64_t mark_real_ns = 0;
+    std::int64_t mark_mono_ns = 0;
 };
 
 // Attaches the regions of one owner the caller writes (section 11.2, step
 // 3), in the generation directory open as `dir_fd`: `tags.<owner>`,
 // `strings.<owner>` if it has string slots, and `changes.<owner>`, each
 // reused if usable, else created (section 3.2). A reused `tags` region is
-// repaired (section 6.3; `repaired` counts the records) and the `epoch` of
-// a reused ring incremented; every region is brought into memory. The one
+// repaired (section 6.3; `repaired` counts the records), the `epoch` of
+// a reused ring incremented, and then every tag of a reused `tags` region
+// not in `spec.retained_slots` written BAD with NOT_INIT, its value kept,
+// by the write of section 6.1 with its change entry (decision D-369;
+// `marked` of the result counts them); every region is brought into
+// memory. The caller wakes the ring's consumers once it is RUNNING. The one
 // attach path of an owner: scada-tagd's for its own owner (`GenerationHost`,
 // decision D-232) and a process's (`Attachment::attach_owner`, which adds
 // its restore of retained values and its counts; D-240). The errors of

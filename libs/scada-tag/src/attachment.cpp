@@ -1,6 +1,8 @@
 #include "attachment.h"
 
 #include "alive_file.h"
+#include "change_ring.h"
+#include "futex.h"
 #include "header_view.h"
 #include "layout.h"
 #include "own_region.h"
@@ -10,6 +12,7 @@
 #include "region_file.h"
 #include "retain_file.h"
 #include "shared_memory.h"
+#include "tag_record.h"
 
 #include "scada/common/clock.h"
 #include "scada/common/fd.h"
@@ -265,6 +268,55 @@ bool has_tag_types(std::span<std::byte> tags,
     return true;
 }
 
+// Decision D-369 (#136 ruling c23.1): writes every tag of the reused
+// `tags` region of `owned` that is not in `spec.retained_slots` BAD with
+// NOT_INIT, its value kept (a STRING keeps its slot and so its text), its
+// times those of the mark, by the write of section 6.1, and appends the
+// change entry of each record the write changed. The caller is the only
+// writer of the region and the process is not RUNNING yet. Returns the
+// number of records written.
+std::uint32_t mark_reused_records(const OwnedOwner& owned,
+                                  const OwnerRegionsSpec& spec) noexcept {
+    const std::span<std::byte> tags = owned.tags.memory.bytes();
+    const std::span<std::byte> ring = owned.changes.memory.bytes();
+    std::uint32_t marked = 0;
+    std::size_t next_retained = 0;
+    for (std::uint32_t slot = 0; slot < spec.types.size(); ++slot) {
+        if (next_retained < spec.retained_slots.size() &&
+            spec.retained_slots[next_retained] == slot) {
+            ++next_retained;
+            continue;
+        }
+        auto& record = shared_at<TagRecord>(tags, record_offset(slot));
+        RecordUpdate update;
+        update.quality = to_raw(Quality::BAD);
+        update.quality_flags = to_raw(QualityFlag::NOT_INIT);
+        // Relaxed: the caller is the only writer of its region.
+        update.value = load_shared(record.value, std::memory_order_relaxed);
+        update.source_time_ns = spec.mark_real_ns;
+        update.update_time_ns = spec.mark_real_ns;
+        update.update_mono_ns = spec.mark_mono_ns;
+        // Section 6.1: the change entry follows the write.
+        if (write_record(record, update)) {
+            ChangeEntry entry;
+            entry.update_mono_ns = update.update_mono_ns;
+            // In range: the owner index is below MAX_OWNERS and the slot
+            // below the owner's tag count.
+            entry.handle =
+                pack_handle(static_cast<std::uint16_t>(spec.owner_index), slot)
+                    .value_or(INVALID_HANDLE);
+            entry.type = to_raw(spec.types[slot]);
+            entry.quality = update.quality;
+            entry.quality_flags = update.quality_flags;
+            entry.value = update.value;
+            entry.source_time_ns = update.source_time_ns;
+            append_change(ring, spec.ring_capacity, entry);
+        }
+        ++marked;
+    }
+    return marked;
+}
+
 }  // namespace
 
 void initialise_tag_records(std::span<std::byte> tags,
@@ -489,6 +541,11 @@ Result<OwnedOwner> attach_owner_regions(int dir_fd,
         // Release: consumers load with acquire.
         store_shared(ring.epoch, epoch + 1, std::memory_order_release);
     }
+    // Decision D-369: after the repair and the epoch, so that the change
+    // entries of the marks are in the new epoch.
+    if (owned.tags.reused) {
+        owned.marked = mark_reused_records(owned, spec);
+    }
 
     for (const OwnRegion* own : {&owned.tags, &owned.strings, &owned.changes}) {
         if (own->memory.valid() && !own->memory.prefault().ok()) {
@@ -516,6 +573,21 @@ Status Attachment::attach_owner(std::size_t owner_index, std::string& detail) {
     spec.restore = [this, owner_index](std::span<std::byte> bytes) {
         restore_retained(bytes, owner_index);
     };
+    // Decision D-369: a reused region marks its tags that are not retained.
+    std::vector<std::uint32_t> retained;
+    for (std::uint32_t slot = 0; slot < owner.tag_count; ++slot) {
+        const std::optional<TagEntry> entry =
+            header_.slot_entry(owner_index, slot);
+        // As restore_retained: a STRING tag is never retained (D-45).
+        if (entry.has_value() &&
+            (entry->flags & to_raw(TagFlag::RETAIN)) != 0 &&
+            entry->type != TagType::STRING) {
+            retained.push_back(slot);
+        }
+    }
+    spec.retained_slots = retained;
+    spec.mark_real_ns = mark_real_ns_;
+    spec.mark_mono_ns = mark_mono_ns_;
     std::uint32_t repaired = 0;
     Result<OwnedOwner> owned =
         attach_owner_regions(directory_.get(), spec, repaired, detail);
@@ -529,6 +601,7 @@ Status Attachment::attach_owner(std::size_t owner_index, std::string& detail) {
         }
     }
     records_repaired_ += repaired;
+    records_marked_ += owned.value().marked;
     owners_.push_back(std::move(owned).value());
     return {};
 }
@@ -942,6 +1015,9 @@ Status Attachment::attach_regions(std::string& detail) {
         return {StatusCode::IO_ERROR, "cannot bring a region into memory"};
     }
 
+    // Decision D-369: one time for every record this attach marks.
+    mark_real_ns_ = realtime_ns();
+    mark_mono_ns_ = monotonic_ns();
     for (std::size_t i = 0; i < contents.owners.size(); ++i) {
         if (contents.owners[i].process_index != process_index_) {
             continue;
@@ -985,10 +1061,37 @@ Status Attachment::attach_regions(std::string& detail) {
     proc_.count_start();
     proc_.first_heartbeat(now);
     proc_.set_state(ProcessState::RUNNING);
+    // Decision D-369: the one notify of the marks, after RUNNING, so that a
+    // consumer it wakes reads the marked records, not OWNER_DOWN.
+    wake_after_marks();
     if (tagd_index_.has_value() && *tagd_index_ != process_index_) {
         want_proc(*tagd_index_);
     }
     return {};
+}
+
+void Attachment::wake_after_marks() noexcept {
+    bool marked = false;
+    for (const OwnedOwner& owned : owners_) {
+        if (owned.marked == 0) {
+            continue;
+        }
+        marked = true;
+        ChangeRingHeader& ring =
+            ring_header(access_[owned.owner_index].own_changes);
+        // Relaxed: this thread wrote the ring last, and no other writes it
+        // before the attach returns.
+        const std::uint64_t written =
+            load_shared(ring.write_seq, std::memory_order_relaxed);
+        // Relaxed: see the declaration of `woken_seq_`.
+        woken_seq_[owned.owner_index].store(written, std::memory_order_relaxed);
+        // A wake that fails leaves a waiter to the end of its own wait:
+        // nothing to undo, and the attach has succeeded.
+        static_cast<void>(futex_wake_all(&ring.write_seq));
+    }
+    if (marked) {
+        static_cast<void>(futex_wake_all(proc_.advance_cycle()));
+    }
 }
 
 Result<std::unique_ptr<Attachment>> Attachment::attach(

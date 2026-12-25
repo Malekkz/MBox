@@ -144,6 +144,14 @@ scada_add_test(scada-tag-retain-pass-perf-test KIND perf PERF_SHARE 2
 target_include_directories(scada-tag-retain-pass-perf-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 
+# The marks of a restart that reuses its regions at the reference load
+# (decision D-369, #136 ruling c23.1).
+scada_add_test(scada-tag-reattach-mark-perf-test KIND perf
+  SOURCES perf/reattach_mark_perf_test.cpp
+  DEPENDS scada::tag)
+target_include_directories(scada-tag-reattach-mark-perf-test
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src" "${CMAKE_CURRENT_SOURCE_DIR}")
+
 # One end of a reliable queue in the integration tests: posts, consumes,
 # holds a record, or drives a cmd queue. Not installed.
 add_executable(scada-tag-test-queue queue_peer/queue_peer_main.cpp)
