@@ -322,15 +322,22 @@ here, not a signal later.
 
 5. A reused `tags` region is repaired (contract 6.3): every record with an
    odd `seq` gets quality BAD and flag NOT_INIT, its string slot gets length
-   0, then `seq + 1` is stored. Other records keep their value. The `epoch`
-   of a reused change ring is incremented.
+   0, then `seq + 1` is stored. The `epoch` of a reused change ring is
+   incremented. Then every tag is written BAD with NOT_INIT and
+   LOCAL_TIME, its value kept, with the time of the attach, by the normal
+   write with its change entry, and every retained tag with a value in the
+   retain file is then restored from it over the mark, as at a new region
+   (contract 12, D-369). No record of the previous
+   life reads GOOD once the process is RUNNING.
 6. The queues (contract 9.2): if `proc.<process>` was created, the cursor
    of every queue the process consumes is set to the end of the queue, and
    the records passed over are counted. Every request still in a `cmd`
    queue of the process is answered ABORTED and passed over, unexecuted.
 7. The regions are brought into memory, the state becomes RUNNING and the
-   first heartbeat is written. If the generation is RETIRING, attach starts
-   again from step 1, at most 5 times, then returns `SCADA_E_RETIRING`.
+   first heartbeat is written. If step 5 wrote records, the attach then
+   notifies once, as `scada_tag_notify` does (D-369). If the generation is
+   RETIRING, attach starts again from step 1, at most 5 times, then returns
+   `SCADA_E_RETIRING`.
 
 A new `tags` region holds, for every record, `seq` 0, quality BAD, flag
 NOT_INIT and all times 0. The value of a STRING record is its string slot:

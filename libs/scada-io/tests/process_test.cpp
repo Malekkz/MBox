@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -60,6 +61,28 @@ TEST(Process, TheStoreIsEnough) {
     EXPECT_TRUE(store.options->base_dir.empty());
     EXPECT_TRUE(store.options->retain_dir.empty());
     EXPECT_EQ(store.options->tagd_uid, -1);
+}
+
+// The stop step finds the record where scada-io makes it: both have the
+// same default and the same option.
+TEST(Process, TheRuntimeDirectoryHasADefaultAndAnOption) {
+    const Parsed none = parsed({"--store", "s"});
+    ASSERT_TRUE(none.options.has_value());
+    EXPECT_EQ(none.options.value_or(ProcessOptions{}).runtime_dir,
+              DEFAULT_RUNTIME_DIR);
+    const Parsed given = parsed({"--store", "s", "--runtime-dir", "r"});
+    ASSERT_TRUE(given.options.has_value());
+    EXPECT_EQ(given.options.value_or(ProcessOptions{}).runtime_dir, "r");
+}
+
+TEST(Process, TheStopStepNamesItselfInItsMessages) {
+    std::ostringstream err;
+    EXPECT_FALSE(parse_options(std::vector<const char*>{"scada-io-safe"}, err,
+                               Program::SAFE)
+                     .has_value());
+    EXPECT_TRUE(err.str().starts_with("scada-io-safe: --store is required"));
+    EXPECT_NE(err.str().find("usage: scada-io-safe"), std::string::npos);
+    EXPECT_NE(usage(Program::SAFE), usage());
 }
 
 TEST(Process, WithoutTheStoreTheCommandLineIsRefused) {
@@ -132,6 +155,27 @@ TEST(Process, HelpNeedsNoStore) {
     EXPECT_TRUE(help.options->help);
     EXPECT_NE(usage().find("--store DIR"), std::string_view::npos);
     EXPECT_NE(usage().find("10 ms"), std::string_view::npos);
+}
+
+// What scada-io-safe's main was told by `use_normal_scheduler` is logged,
+// and does not end the step (D-349). The store does not exist, so the step
+// ends there.
+TEST(Process, TheStopStepSaysThatTheNormalSchedulerWasRefused) {
+    const std::array<const char*, 3> argv{"scada-io-safe", "--store",
+                                          "/nonexistent-scada-store"};
+    const auto log_of = [&argv](int refusal) {
+        ::testing::internal::CaptureStderr();
+        EXPECT_EQ(run_safe_process(argv, refusal), driver::EXIT_ERROR);
+        return ::testing::internal::GetCapturedStderr();
+    };
+    const std::string refused = log_of(EPERM);
+    EXPECT_NE(refused.find("driver-thread-policy-inherited"), std::string::npos)
+        << refused;
+    EXPECT_NE(refused.find(R"(ERRNO="EPERM")"), std::string::npos) << refused;
+    EXPECT_NE(refused.find("io-safe-not-loaded"), std::string::npos) << refused;
+    const std::string normal = log_of(0);
+    EXPECT_EQ(normal.find("driver-thread-policy-inherited"), std::string::npos)
+        << normal;
 }
 
 // The hook stands for an allocation that fails once the HAL and the Driver

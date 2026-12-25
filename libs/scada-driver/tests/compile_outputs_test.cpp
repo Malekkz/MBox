@@ -27,6 +27,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace scada::driver {
@@ -461,6 +462,58 @@ TEST(CompileOutputs, ASingleEncodedForOnAloneIsOnOnly) {
     EXPECT_TRUE(outputs[0].on_only);
     EXPECT_TRUE(outputs[1].on_only);
     EXPECT_FALSE(outputs[2].on_only);  // both states encoded
+}
+
+// `invert` and an explicit write encoding exclude each other (CS A.5;
+// #136 c69, D-363): CF-646 at the target, for `on` and `off` and for
+// `values`, and a fixed `value` (the test protocol has no `mask`; the
+// Modbus tests cover it). Before D-363 the encoding was written as it
+// stands.
+TEST(CompileOutputs, InvertWithAnExplicitWriteEncodingIsCf646) {
+    const std::string points =
+        std::string(POINTS) +
+        "          - { name: lamp, access: wo, storage: volatile, invert: "
+        "true, address: { table: coil, register: 20, write: { on: { table: "
+        "holding, register: 20, value: 1 }, off: { table: holding, register: "
+        "20, value: 0 } } } }\n"
+        "          - { name: horn, access: wo, storage: volatile, invert: "
+        "true, address: { table: coil, register: 21, write: { values: { "
+        "true: 0, false: 1 } } } }\n"
+        "          - { name: bell, access: wo, storage: volatile, invert: "
+        "true, address: { table: coil, register: 22, write: { value: 1 } } "
+        "}\n";
+    // `value` fills the `on` list alone (a pulse): a rule that looked at
+    // `off` only would let it through.
+    for (const auto& [target, kind] :
+         {std::pair{"d1.lamp", "single"}, std::pair{"d1.horn", "single"},
+          std::pair{"d1.bell", "pulse"}}) {
+        const Compiled compiled = compile_yaml(with_outputs(
+            "  - { name: a, area: a, safe_state: hold, kind: " +
+                std::string(kind) + ", target: " + std::string(target) +
+                ", no_feedback: true }\n",
+            points));
+        EXPECT_TRUE(refused_with(compiled, "CF-646",
+                                 "has invert: true and an explicit write "
+                                 "encoding"))
+            << target << ": " << joined(compiled.errors);
+    }
+}
+
+// Either alone is accepted: `invert` on a target written as the converted
+// value, and an encoding on a target without `invert` (D-363).
+TEST(CompileOutputs, InvertOrAnEncodingAloneIsAccepted) {
+    const Compiled compiled = compile_yaml(with_outputs(
+        "  - { name: a, area: a, safe_state: off, kind: single, target: "
+        "d1.inverted, no_feedback: true }\n"
+        "  - { name: b, area: a, safe_state: hold, kind: single, target: "
+        "d1.lamp, no_feedback: true }\n",
+        std::string(POINTS) +
+            "          - { name: inverted, access: rw, storage: volatile, "
+            "invert: true, address: { table: coil, register: 9 } }\n"
+            "          - { name: lamp, access: wo, storage: volatile, address: "
+            "{ table: coil, register: 20, write: { values: { true: 0, false: "
+            "1 } } } }\n"));
+    EXPECT_TRUE(compiled.status.ok()) << joined(compiled.errors);
 }
 
 // A list of writes the output's kind needs, which the protocol left empty,

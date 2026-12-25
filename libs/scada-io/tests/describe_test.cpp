@@ -407,6 +407,21 @@ TEST(IoDescribe, AProfileOnAnOutputGivesCf665) {
         << compiled.errors;
 }
 
+// CF-646 (#136 c69, D-363) is for an explicit write encoding of a frame
+// protocol: io has none, and its HAL's lists (one write of the line) are
+// its own, so an io output whose target has `invert: true` compiles.
+TEST(IoDescribe, AnInvertedOutputLineIsNoEncoding) {
+    const IoCompiled compiled = compile_io(io_tree(
+        SIM,
+        "          - { name: lamp, access: rw, storage: volatile, invert: "
+        "true, address: { line: 5, direction: output, at_start: safe } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"));
+    EXPECT_TRUE(compiled.status.ok()) << compiled.errors;
+    EXPECT_EQ(compiled.errors.find("CF-646"), std::string::npos)
+        << compiled.errors;
+}
+
 // Every profile B.3 allows is accepted, its keys compiled.
 TEST(IoDescribe, EveryProfileB3AllowsIsCompiled) {
     const IoCompiled compiled = compile_io(io_tree(

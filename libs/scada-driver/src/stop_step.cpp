@@ -1,8 +1,12 @@
 #include "stop_step.h"
 
 #include "fail_safe.h"
+#include "running_config.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/confstore/layout.h"
+#include "scada/confstore/records.h"
 #include "scada/confstore/store.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
@@ -14,16 +18,21 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <new>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace scada::driver::detail {
@@ -121,6 +130,17 @@ public:
                           {"STATE", what}});
     }
 
+    void unusable(std::string_view reason) noexcept {
+        if (log_ == nullptr) {
+            return;
+        }
+        (void)log_->push(
+            LogLevel::ERROR, clock_->realtime_ns(),
+            "stop step: the configuration scada-io last served is not known; "
+            "the current generation's or the active version's is used",
+            {{"MESSAGE_ID", "io-safe-running-unusable"}, {"REASON", reason}});
+    }
+
     void done(const StopStepReport& report) noexcept {
         if (log_ == nullptr) {
             return;
@@ -132,12 +152,15 @@ public:
                                report.limited + report.not_compiled);
             const std::string not_opened =
                 std::to_string(report.not_opened + report.not_begun);
+            // Not a failure: no line of theirs is on the unit (D-351).
+            const std::string absent = std::to_string(report.absent);
             (void)log_->push(LogLevel::NOTICE, clock_->realtime_ns(),
                              "stop step done",
                              {{"MESSAGE_ID", "io-safe-done"},
                               {"WRITTEN", written},
                               {"NOT_CARRIED_OUT", failed},
-                              {"CHANNELS_NOT_SERVED", not_opened}});
+                              {"CHANNELS_NOT_SERVED", not_opened},
+                              {"CHANNELS_ABSENT", absent}});
         } catch (const std::bad_alloc&) {
             return;
         }
@@ -148,10 +171,11 @@ private:
     const Clock* clock_;
 };
 
-// One output to write: its device, output and HalWrite.
+// One output to write, and the result of its last try.
 struct Planned {
     const CompiledOutput* output = nullptr;
     HalWrite write{};
+    HalWriteResult last = HalWriteResult::NOT_WRITTEN;
 };
 
 // The writes of `channel`, its skipped outputs logged and counted; every
@@ -193,94 +217,217 @@ void plan_channel(CompiledChannel& channel, std::vector<Planned>& planned,
     }
 }
 
-// Closes an opened channel on every exit, an exception included, as 13.5
-// asks after a successful open (the systems review of PR 361).
-class CloseOnExit {
+// One channel of the step from its first try to its last. Its lines are
+// released when it is destroyed, on every exit, as 13.5 asks after a
+// successful open (the systems review of PR 361).
+class ChannelStep {
 public:
-    CloseOnExit(const Hal& hal, const CompiledChannel& channel,
-                HalChannelState& state) noexcept
-        : hal_(&hal), channel_(&channel), state_(&state) {}
-    ~CloseOnExit() { hal_->close_channel(*channel_, *state_); }
-    CloseOnExit(const CloseOnExit&) = delete;
-    CloseOnExit& operator=(const CloseOnExit&) = delete;
-    CloseOnExit(CloseOnExit&&) = delete;
-    CloseOnExit& operator=(CloseOnExit&&) = delete;
+    // The channel's plan, and all the memory its writes need, so that
+    // nothing after the open can fail for memory.
+    ChannelStep(const Hal& hal, CompiledChannel& channel,
+                StopStepReport& report, StepLog& log)
+        : hal_(&hal), channel_(&channel), report_(&report), log_(&log) {
+        plan_channel(channel, planned_, report, log);
+        writes_.reserve(planned_.size());
+        results_.reserve(planned_.size());
+    }
+    ~ChannelStep() { close(); }
+    ChannelStep(ChannelStep&& other) noexcept
+        : hal_(other.hal_),
+          channel_(other.channel_),
+          report_(other.report_),
+          log_(other.log_),
+          planned_(std::move(other.planned_)),
+          writes_(std::move(other.writes_)),
+          results_(std::move(other.results_)),
+          state_(std::move(other.state_)),
+          opened_(other.opened_) {}
+    ChannelStep(const ChannelStep&) = delete;
+    ChannelStep& operator=(const ChannelStep&) = delete;
+    ChannelStep& operator=(ChannelStep&&) = delete;
+
+    // One try: the open if it is not open yet, then the writes left. True
+    // when another try can still help.
+    [[nodiscard]] bool attempt() noexcept {
+        if (state_ == nullptr) {
+            opened_ = open();
+            if (opened_ != HalStatus::OK) {
+                return opened_ == HalStatus::FAILED;
+            }
+        }
+        write();
+        if (planned_.empty()) {
+            close();
+        }
+        return !planned_.empty();
+    }
+
+    // No try is left: what was not written is counted and logged.
+    void give_up() noexcept {
+        if (state_ == nullptr && opened_ == HalStatus::ABSENT) {
+            // Final and no failure (the committee on #525; D-351): no
+            // device of the channel is on the unit, so no line of it is
+            // left to drive, and no write of it failed.
+            ++report_->absent;
+            log_->channel(*channel_, "absent", LogLevel::WARNING);
+            planned_.clear();
+            return;
+        }
+        if (state_ == nullptr && opened_ != HalStatus::OK) {
+            ++report_->not_opened;
+            log_->channel(*channel_,
+                          opened_ == HalStatus::ABSENT ? "absent" : "failed",
+                          LogLevel::ERROR);
+        }
+        fail_rest();
+        close();
+    }
+
+    // The bound had passed before the first try.
+    void not_begun() noexcept {
+        ++report_->not_begun;
+        log_->channel(*channel_, "bound_passed", LogLevel::ERROR);
+        fail_rest();
+    }
 
 private:
-    const Hal* hal_;
-    const CompiledChannel* channel_;
-    HalChannelState* state_;
-};
-
-void serve_channel(const Hal& hal, CompiledChannel& channel,
-                   std::vector<Planned>& planned, StopStepReport& report,
-                   StepLog& log) {
-    plan_channel(channel, planned, report, log);
-    // Everything the writes need is allocated before the open, so nothing
-    // after it can fail for memory.
-    std::vector<HalWrite> writes;
-    writes.reserve(planned.size());
-    for (const Planned& one : planned) {
-        writes.push_back(one.write);
-    }
-    // A result the backend leaves unset reads NOT_WRITTEN; a FAILED call
-    // sets each result as far as it got (13.5).
-    std::vector<HalWriteResult> results(writes.size(),
-                                        HalWriteResult::NOT_WRITTEN);
-    std::unique_ptr<HalChannelState> state;
-    const HalStatus opened = hal.open_channel(channel, state);
-    if (opened != HalStatus::OK || state == nullptr) {
+    HalStatus open() noexcept {
+        std::unique_ptr<HalChannelState> state;
+        const HalStatus opened = hal_->open_channel(*channel_, state);
+        if (opened == HalStatus::OK && state != nullptr) {
+            state_ = std::move(state);
+            ++report_->opened;
+            return opened;
+        }
         if (state != nullptr) {
             // A state set with FAILED or ABSENT (a backend that broke
             // 13.5's guarantee): its lines are released all the same.
-            hal.close_channel(channel, *state);
+            hal_->close_channel(*channel_, *state);
         }
-        ++report.not_opened;
-        log.channel(channel, opened == HalStatus::ABSENT ? "absent" : "failed",
-                    LogLevel::ERROR);
-        return;
+        return opened == HalStatus::OK ? HalStatus::FAILED : opened;
     }
-    ++report.opened;
-    const CloseOnExit close(hal, channel, *state);
-    if (writes.empty()) {
-        return;
+
+    // Sends the writes left, and keeps those that can still pass.
+    void write() noexcept {
+        if (planned_.empty()) {
+            return;
+        }
+        // Within the reserved capacity. A result the backend leaves unset
+        // reads NOT_WRITTEN; a FAILED call sets each result as far as it
+        // got (13.5).
+        writes_.clear();
+        for (const Planned& one : planned_) {
+            writes_.push_back(one.write);
+        }
+        results_.assign(planned_.size(), HalWriteResult::NOT_WRITTEN);
+        (void)hal_->set_safe_state(*channel_, *state_, writes_, results_);
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < planned_.size(); ++i) {
+            planned_[i].last = results_[i];
+            if (results_[i] == HalWriteResult::OK) {
+                ++report_->written;
+            } else if (results_[i] == HalWriteResult::REFUSED) {
+                fail(planned_[i]);
+            } else {
+                planned_[kept++] = planned_[i];
+            }
+        }
+        planned_.resize(kept);
     }
-    (void)hal.set_safe_state(channel, *state, writes, results);
-    for (std::size_t i = 0; i < planned.size(); ++i) {
-        if (results[i] == HalWriteResult::OK) {
-            ++report.written;
+
+    void fail(const Planned& one) noexcept {
+        ++report_->not_written;
+        log_->not_written(*one.output, one.last);
+    }
+    void fail_rest() noexcept {
+        for (const Planned& one : planned_) {
+            fail(one);
+        }
+        planned_.clear();
+    }
+
+    void close() noexcept {
+        if (state_ != nullptr) {
+            hal_->close_channel(*channel_, *state_);
+            state_.reset();
+        }
+    }
+
+    const Hal* hal_;
+    const CompiledChannel* channel_;
+    StopStepReport* report_;
+    StepLog* log_;
+    std::vector<Planned> planned_;  // the outputs still to write
+    std::vector<HalWrite> writes_;
+    std::vector<HalWriteResult> results_;
+    std::unique_ptr<HalChannelState> state_;
+    HalStatus opened_ = HalStatus::FAILED;
+};
+
+// Each channel's first try, in order; the ones another try can help go
+// into `again`, which has the room.
+void first_tries(const Hal& hal, CompiledConfig& config, const Clock& clock,
+                 std::int64_t deadline, StopStepReport& report, StepLog& log,
+                 std::vector<ChannelStep>& again) {
+    for (CompiledChannel& channel : config.channels) {
+        if (!channel.enabled || !channel.not_run.empty()) {
+            continue;
+        }
+        ++report.channels;
+        const bool late = clock.monotonic_ns() >= deadline;
+        ChannelStep step(hal, channel, report, log);
+        if (late) {
+            step.not_begun();
+        } else if (step.attempt()) {
+            again.push_back(std::move(step));
         } else {
-            ++report.not_written;
-            log.not_written(*planned[i].output, results[i]);
+            step.give_up();
         }
     }
 }
 
 }  // namespace
 
+void sleep_for(std::int64_t wait_ns) noexcept {
+    std::this_thread::sleep_for(std::chrono::nanoseconds(wait_ns));
+}
+
 StopStepReport run_stop_step(const Hal& hal, CompiledConfig& config,
-                             const Clock& clock, LogQueue* log) noexcept {
+                             const Clock& clock, LogQueue* log,
+                             const StepWait& wait) noexcept {
     StopStepReport report;
     StepLog step_log(log, clock);
     const std::int64_t deadline = clock.monotonic_ns() + STOP_STEP_BOUND_NS;
     try {
-        std::vector<Planned> planned;
-        for (CompiledChannel& channel : config.channels) {
-            if (!channel.enabled || !channel.not_run.empty()) {
-                continue;
+        std::vector<ChannelStep> again;
+        again.reserve(config.channels.size());
+        first_tries(hal, config, clock, deadline, report, step_log, again);
+        while (!again.empty()) {
+            const std::int64_t left = deadline - clock.monotonic_ns();
+            if (left <= 0) {
+                break;
             }
-            ++report.channels;
-            if (clock.monotonic_ns() >= deadline) {
-                ++report.not_begun;
-                step_log.channel(channel, "bound_passed", LogLevel::ERROR);
-                continue;
+            wait(std::min(left, STOP_STEP_RETRY_NS));
+            std::vector<ChannelStep> still;
+            still.reserve(again.size());
+            for (ChannelStep& step : again) {
+                if (step.attempt()) {
+                    still.push_back(std::move(step));
+                } else {
+                    step.give_up();
+                }
             }
-            serve_channel(hal, channel, planned, report, step_log);
+            again = std::vector<ChannelStep>();
+            again.swap(still);
+        }
+        for (ChannelStep& step : again) {
+            step.give_up();
         }
     } catch (const std::bad_alloc&) {
         // A channel whose plan could not be made is left as the stop left
         // it; the count says so.
         ++report.not_begun;
+        report.out_of_memory = true;
     }
     step_log.done(report);
     return report;
@@ -406,47 +553,148 @@ StepLoad load_active(const confstore::Store& store, std::string_view process,
                        StepLoad::Source::ACTIVE);
 }
 
+// The newest version that carries both hashes of `running`; NOT_FOUND when
+// none does. A version that cannot be read may be the one: its error, so
+// that the step does not take another configuration for it.
+Result<confstore::VersionNumber> version_of(const confstore::Store& store,
+                                            const RunningConfig& running) {
+    const Result<confstore::VersionListing> listing = store.list_versions();
+    if (!listing.ok()) {
+        return listing.status();
+    }
+    std::vector<confstore::VersionNumber> numbers;
+    for (const confstore::VersionEntry& entry : listing.value().entries) {
+        if (entry.kind == confstore::EntryKind::VERSION) {
+            numbers.push_back(entry.number);
+        }
+    }
+    std::ranges::sort(numbers, std::greater<>());
+    Status unread;
+    for (const confstore::VersionNumber number : numbers) {
+        const Result<confstore::Version> version = store.open_version(number);
+        if (!version.ok()) {
+            // Gone: removed by retention since the listing.
+            if (version.status().code() != StatusCode::NOT_FOUND &&
+                unread.ok()) {
+                unread = version.status();
+            }
+            continue;
+        }
+        const confstore::Meta& meta = version.value().meta;
+        if (meta.config_id == running.config_id &&
+            meta.config_hash == running.config_hash) {
+            return number;
+        }
+    }
+    return unread.ok() ? Status(StatusCode::NOT_FOUND,
+                                "no version is the recorded configuration")
+                       : unread;
+}
+
+StepLoad running_unreadable(std::string_view reason) {
+    StepLoad out;
+    out.case_name = "running_unreadable";
+    out.reason = "the configuration scada-io last served cannot be read: " +
+                 std::string(reason);
+    return out;
+}
+
+// The recorded configuration's load, or nothing with why it is not usable
+// in `unusable`.
+std::optional<StepLoad> load_running(const confstore::Store& store,
+                                     std::string_view process,
+                                     const RunningRead& running, const Hal& hal,
+                                     const ZoneSource& zones,
+                                     std::string_view& unusable) {
+    const auto* const recorded = std::get_if<RunningConfig>(&running);
+    if (recorded == nullptr) {
+        const auto* const failure = std::get_if<RunningFailure>(&running);
+        unusable =
+            name_of(failure == nullptr ? RunningFailure::REFUSED : *failure);
+        return std::nullopt;
+    }
+    const Result<confstore::VersionNumber> version =
+        version_of(store, *recorded);
+    if (!version.ok()) {
+        if (version.status().code() == StatusCode::NOT_FOUND) {
+            unusable = "no_match";
+            return std::nullopt;
+        }
+        return running_unreadable(version.status().message());
+    }
+    const Result<HeldFile> held =
+        hold_version_file(store, version.value(), process);
+    if (!held.ok()) {
+        return running_unreadable(held.status().message());
+    }
+    return from_loaded(load_held(held.value(), process, hal, zones),
+                       StepLoad::Source::RUNNING);
+}
+
+// The choice without a record (D-274).
+StepLoad load_unrecorded(const confstore::Store& store,
+                         std::string_view process, const GenerationLook& look,
+                         const Hal& hal, const ZoneSource& zones) {
+    switch (look.kind) {
+        case GenerationLook::Kind::FOUND:
+            return from_loaded(
+                load_generation(store, process, look.config_hash, hal, zones),
+                StepLoad::Source::GENERATION);
+        case GenerationLook::Kind::NONE:
+            return load_active(store, process, hal, zones);
+        case GenerationLook::Kind::DAMAGED: {
+            StepLoad out;
+            out.case_name = "damaged";
+            out.reason = look.reason;
+            return out;
+        }
+        case GenerationLook::Kind::REFUSED:
+            break;
+    }
+    if (STEP_FALLS_BACK_ON_A_REFUSED_LOOK) {
+        return load_active(store, process, hal, zones);
+    }
+    StepLoad out;
+    out.case_name = "observe_refused";
+    out.reason = look.reason;
+    return out;
+}
+
 }  // namespace
 
 StepLoad stop_step_load(const confstore::Store& store, std::string_view process,
-                        const GenerationLook& look, const Hal& hal,
-                        const ZoneSource& zones) noexcept {
+                        const RunningRead& running, const GenerationLook& look,
+                        const Hal& hal, const ZoneSource& zones) noexcept {
+    std::string_view unusable;
     try {
-        switch (look.kind) {
-            case GenerationLook::Kind::FOUND:
-                return from_loaded(
-                    load_generation(store, process, look.config_hash, hal,
-                                    zones),
-                    StepLoad::Source::GENERATION);
-            case GenerationLook::Kind::NONE:
-                return load_active(store, process, hal, zones);
-            case GenerationLook::Kind::DAMAGED: {
-                StepLoad out;
-                out.case_name = "damaged";
-                out.reason = look.reason;
-                return out;
-            }
-            case GenerationLook::Kind::REFUSED:
-                break;
+        std::optional<StepLoad> recorded =
+            load_running(store, process, running, hal, zones, unusable);
+        if (recorded.has_value()) {
+            return std::move(*recorded);
         }
-        if (STEP_FALLS_BACK_ON_A_REFUSED_LOOK) {
-            return load_active(store, process, hal, zones);
-        }
-        StepLoad out;
-        out.case_name = "observe_refused";
-        out.reason = look.reason;
+        StepLoad out = load_unrecorded(store, process, look, hal, zones);
+        out.running_unusable = unusable;
         return out;
     } catch (const std::bad_alloc&) {
         StepLoad out;
         out.case_name = "unreadable";
+        out.running_unusable = unusable;
         return out;
     }
+}
+
+bool step_failed(const StepLoad& load, const StopStepReport& report) noexcept {
+    return load.source == StepLoad::Source::NOTHING || report.not_written > 0 ||
+           report.out_of_memory;
 }
 
 void log_step_load(const StepLoad& load, LogQueue* log,
                    const Clock& clock) noexcept {
     if (log == nullptr) {
         return;
+    }
+    if (!load.running_unusable.empty()) {
+        StepLog(log, clock).unusable(load.running_unusable);
     }
     if (load.source == StepLoad::Source::NOTHING) {
         (void)log->push(LogLevel::ERROR, clock.realtime_ns(),
@@ -458,7 +706,9 @@ void log_step_load(const StepLoad& load, LogQueue* log,
         return;
     }
     std::string_view source = "generation";
-    if (load.source == StepLoad::Source::ACTIVE) {
+    if (load.source == StepLoad::Source::RUNNING) {
+        source = "running";
+    } else if (load.source == StepLoad::Source::ACTIVE) {
         source = "active";
     } else if (load.source == StepLoad::Source::NO_FILE) {
         source = "no_file";

@@ -12,6 +12,7 @@
 #include "gpio_sim.h"
 #include "scada/common/fd.h"
 #include "scada/test/compaction.h"
+#include "scada/test/scheduling.h"
 #include "scada/test/skip.h"
 #endif
 #include "requester.h"
@@ -23,7 +24,6 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
-#include "scada/test/scheduling.h"
 
 #include <gtest/gtest.h>
 
@@ -52,6 +52,7 @@
 #include <initializer_list>
 #include <ios>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -363,6 +364,9 @@ protected:
     // start.
     bool launch(const std::vector<std::string>& extra = {}) {
         std::vector<std::string> args{"--store", store_.string()};
+        if (!runtime_dir_.empty()) {
+            args.insert(args.end(), {"--runtime-dir", runtime_dir_.string()});
+        }
         args.insert(args.end(), extra.begin(), extra.end());
         std::optional<ChildProcess> driver = start_driver(args);
         if (!driver.has_value()) {
@@ -384,6 +388,10 @@ protected:
         observe();
         return true;
     }
+
+    void set_runtime_dir(fs::path dir) { runtime_dir_ = std::move(dir); }
+    [[nodiscard]] const fs::path& runtime_dir() const { return runtime_dir_; }
+    [[nodiscard]] const fs::path& store() const { return store_; }
 
     ChildProcess& driver() {
         if (!driver_.has_value()) {
@@ -496,6 +504,9 @@ protected:
 
 private:
     fs::path store_;
+    // scada-io's runtime directory (D-354); empty for the framework's test
+    // driver, which has none.
+    fs::path runtime_dir_;
     std::optional<ChildProcess> driver_;
 };
 
@@ -681,6 +692,65 @@ TEST_F(ScanProcess, AChannelIsClosedOnlyAfterTheScanThreadIsJoined) {
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 1U);
     EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// h. A channel placed on a helper (13.1, 13.5 `placement`; D-359): its
+// placement and its helper's start are logged, and its inputs reach their
+// tags through the helper, one exchange later.
+TEST_F(ScanProcess, EachInputLineReachesItsTagThroughAHelper) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--helper"}));
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("d1.other", 0));
+    EXPECT_TRUE(
+        has_record(driver().err(),
+                   {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
+                    R"(PLACEMENT="helper")", R"(WHY="helper_explicit")"}))
+        << driver().err();
+    EXPECT_TRUE(
+        has_record(driver().err(), {R"(MESSAGE_ID="io-helper-started")",
+                                    R"(CHANNEL="c1")", R"(THREAD="io.h0")"}))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// h2. The stop while the helper is inside a read: each read after the
+// first five is held for up to 300 ms, or until a channel is closed. The
+// helpers are joined after the scan and before any channel is closed
+// (D-305 step 4 before step 5), so no held read ever sees its channel
+// closed.
+TEST_F(ScanProcess, AHelperChannelIsClosedOnlyAfterItsHelperIsJoined) {
+    ASSERT_TRUE(start_inputs(
+        {"--input-high", "3", "--hold-reads-after", "5", "--helper"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// h3. A generation change with a helper channel: the helper of the first
+// generation is joined before its channel closes, the next generation's
+// opens again on a helper, and every open is closed with no call after.
+TEST_F(ScanProcess, AGenerationChangeWithAHelperRunsTheNextGeneration) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--helper"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    prepare_tag_set({inputs_tags({"d1.extra"})});
+    add_active(2, ID_B, INPUTS);
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    observe();
+    EXPECT_TRUE(eventually(
+        handle("sys.proc.io.config_id"),
+        [](const scada_value& value) { return value.value == ID_B_TAG; }))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, counts.opens);
     EXPECT_EQ(counts.calls_after_close, 0U);
 }
 
@@ -1110,6 +1180,8 @@ protected:
 
     void SetUp() override {
         ScanProcess::SetUp();
+        set_runtime_dir(temp_dir() / "run");
+        ASSERT_TRUE(fs::create_directory(runtime_dir()));
         state_ = (temp_dir() / "io-sim-state").string();
         ASSERT_TRUE(sim({"create", "c1=3,4", "c2=7"}));
         // The child inherits it; set before any driver starts.
@@ -1165,6 +1237,8 @@ protected:
         }
         return ::testing::AssertionSuccess();
     }
+
+    [[nodiscard]] const std::string& sim_state() const { return state_; }
 
 private:
     std::string state_;
@@ -1307,6 +1381,260 @@ TEST_F(IoProcess, ScadaIoReadsTheSimulatorsInputLines) {
     ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
     EXPECT_TRUE(reads("d1.button", 0));
     EXPECT_TRUE(stops());
+}
+
+// c1 with an output on line 4, where SIM_INPUTS reads one, and c2 without
+// one. Its safe state is on.
+constexpr std::string_view SIM_OUTPUT =
+    "channels:\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c1.yaml\n"
+    "    channel: { name: c1, backend: simulator }\n"
+    "    devices:\n"
+    "      - name: d1\n"
+    "        points:\n"
+    "          - { name: button, value_type: int64, address: { line: 3, "
+    "direction: input } }\n"
+    "          - { name: other, access: rw, storage: volatile, address: { "
+    "line: 4, direction: output, at_start: hold } }\n"
+    "outputs:\n"
+    "  - { name: other_cmd, area: a, safe_state: on, kind: single, target: "
+    "d1.other, no_feedback: true, on_shutdown: safe }\n";
+
+// The stop step beside scada-io (13.4; D-354): scada-io-safe itself, on the
+// record scada-io made or one the test puts in its place. scada-io serves
+// no output yet, so what the step writes is of a configuration it did not
+// run.
+class IoStopStep : public IoProcess {
+protected:
+    struct Step {
+        std::optional<int> status;
+        std::string err;
+    };
+
+    // scada-io-safe, with the paths scada-io has.
+    [[nodiscard]] std::optional<ChildProcess> start_step() {
+        const std::vector<std::string> command = command_words(
+            "SCADA_IO_SAFE_COMMAND",
+            {"--store", store().string(), "--runtime-dir",
+             runtime_dir().string(), "--base-dir", base().string(),
+             "--tagd-uid", std::to_string(::geteuid())});
+        return ChildProcess::start(command);
+    }
+
+    // The same, to its end.
+    [[nodiscard]] Step stop_step() {
+        std::optional<ChildProcess> step = start_step();
+        if (!step.has_value()) {
+            return {};
+        }
+        const std::optional<int> status =
+            step->wait_for_exit(std::chrono::seconds(30));
+        return {.status = status, .err = step->err()};
+    }
+
+    // The step to its end, started and awaited on the calling thread, whose
+    // end would kill it; `normal`: its main thread was seen under
+    // SCHED_OTHER.
+    [[nodiscard]] Step step_seen_normal(bool& normal) {
+        std::optional<ChildProcess> step = start_step();
+        if (!step.has_value()) {
+            return {};
+        }
+        normal = until([&step] {
+            return ::sched_getscheduler(step->pid()) == SCHED_OTHER;
+        });
+        const std::optional<int> status =
+            step->wait_for_exit(std::chrono::seconds(30));
+        return {.status = status, .err = step->err()};
+    }
+
+    [[nodiscard]] std::string record() const {
+        const std::ifstream file(runtime_dir() / "running");
+        std::ostringstream text;
+        text << file.rdbuf();
+        return text.str();
+    }
+    // The record names `config_id` instead.
+    void put_record(std::string_view config_id) {
+        std::string text = record();
+        const std::size_t place = text.find(ID_A);
+        ASSERT_NE(place, std::string::npos) << text;
+        text.replace(place, config_id.size(), config_id);
+        std::ofstream(runtime_dir() / "running") << text;
+    }
+
+    // scada-io runs and holds its lines, and the record names a version
+    // with an output on one of them.
+    void hold_an_output_line() {
+        start_tagd({inputs_tags()});
+        add_active(2, ID_B, SIM_OUTPUT);
+        add_active(1, ID_A, SIM_INPUTS);  // active again: scada-io runs it
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(launch());
+        observe();
+        ASSERT_TRUE(reads("sys.dev.d1.state", 3));
+        put_record(ID_B);
+    }
+
+    void kill_driver() {
+        const std::optional<ChildEnding> ending = end_with(driver(), SIGKILL);
+        ASSERT_TRUE(ending.has_value() && ending->by_signal);
+    }
+
+    // `holds` within the wait's limit.
+    static bool until(const std::function<bool()>& holds) {
+        const auto end =
+            std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!holds() && std::chrono::steady_clock::now() < end) {
+            std::this_thread::yield();
+        }
+        return holds();
+    }
+
+    // The simulator's report of the writes to c1.
+    [[nodiscard]] std::string writes() {
+        std::vector<std::string> command = command_words(
+            "SCADA_IO_SIM_COMMAND", {"--state", sim_state(), "report", "c1"});
+        std::optional<ChildProcess> tool = ChildProcess::start(command);
+        if (!tool.has_value() ||
+            tool->wait_for_exit(std::chrono::seconds(10)) != 0) {
+            ADD_FAILURE() << "scada-io-sim report failed";
+            return {};
+        }
+        return tool->out();
+    }
+    [[nodiscard]] bool step_wrote() { return has(writes(), "scada-io-safe"); }
+};
+
+// The configuration is recorded, with the generation, and follows a change;
+// what a stop leaves is what ran last.
+TEST_F(IoStopStep, TheConfigurationServedIsRecorded) {
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("sys.dev.d1.state", 3));
+    EXPECT_TRUE(has(record(), "config_id " + std::string(ID_A) + "\n"));
+    EXPECT_TRUE(has(record(), "\ngeneration 1\n")) << record();
+    add_active(2, ID_B, SIM_INPUTS, "20ms");  // identical but the period
+    EXPECT_TRUE(until([this] {
+        return has(record(), "config_id " + std::string(ID_B) + "\n");
+    })) << record();
+    EXPECT_TRUE(stops());
+    const Step step = stop_step();
+    EXPECT_EQ(step.status, EXIT_OK) << step.err;
+    EXPECT_TRUE(has_record(
+        step.err, {R"(MESSAGE_ID="io-safe-loaded")", R"(SOURCE="running")"}))
+        << step.err;
+}
+
+// 13.4: no line is opened while the record cannot be written; it is tried
+// again, and the lines open once it can.
+TEST_F(IoStopStep, NoLineOpensUntilTheConfigurationIsRecorded) {
+    fs::remove(runtime_dir());
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-running-not-recorded")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="io-channel-open")"));
+    EXPECT_TRUE(record().empty());
+    ASSERT_TRUE(fs::create_directory(runtime_dir()));
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_FALSE(record().empty());
+    EXPECT_TRUE(stops());
+}
+
+// 13.4: a live reload applies nothing before its version is recorded. While
+// the record cannot be written the running version and its period stay; once
+// it can, the reload applies, and the record names it from then on.
+TEST_F(IoStopStep, ALiveReloadAppliesOnlyOnceItIsRecorded) {
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("sys.dev.d1.state", 3));
+    fs::remove_all(runtime_dir());
+    add_active(2, ID_B, SIM_INPUTS, "20ms");  // identical but the period
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-load-retrying")"));
+    const std::string before = driver().err();
+    EXPECT_TRUE(has(before, R"(MESSAGE_ID="io-running-not-recorded")"));
+    EXPECT_FALSE(has(before, R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_FALSE(has(before, R"(MESSAGE_ID="io-scan-retimed")"));
+    ASSERT_TRUE(fs::create_directory(runtime_dir()));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-scan-retimed")"));
+    kill_driver();
+    EXPECT_TRUE(has(record(), "config_id " + std::string(ID_B) + "\n"))
+        << record();
+}
+
+// A newer active version that scada-io refused, then a crash: the step uses
+// the version that ran, and leaves the newer one's output alone. Both have
+// the same config_hash, by which the newer would be chosen.
+TEST_F(IoStopStep, AfterARefusedChangeAndACrashTheStepUsesWhatRan) {
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("sys.dev.d1.state", 3));
+    add_active(2, ID_B, SIM_OUTPUT);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-refused")"));
+    kill_driver();
+    EXPECT_TRUE(has(record(), ID_A)) << record();
+    const Step step = stop_step();
+    EXPECT_EQ(step.status, EXIT_OK) << step.err;
+    EXPECT_TRUE(has(step.err, R"(SOURCE="running")")) << step.err;
+    EXPECT_FALSE(step_wrote());
+}
+
+// The simulator's lines are locked by the process that opened them (D-307):
+// while it lives the step writes nothing, says so and fails; the kernel
+// frees them at its death, and the step then writes the safe state.
+TEST_F(IoStopStep, LinesAreHeldUntilTheirHolderDiesAndThenWritten) {
+    hold_an_output_line();
+    ASSERT_FALSE(HasFatalFailure());
+    Step step = stop_step();
+    EXPECT_EQ(step.status, EXIT_ERROR) << step.err;
+    EXPECT_TRUE(has_record(step.err, {R"(MESSAGE_ID="io-safe-write-failed")",
+                                      R"(OUTPUT="other_cmd")"}))
+        << step.err;
+    EXPECT_FALSE(step_wrote());
+    kill_driver();
+    step = stop_step();
+    EXPECT_EQ(step.status, EXIT_OK) << step.err;
+    EXPECT_TRUE(has_record(step.err,
+                           {R"(MESSAGE_ID="io-safe-done")", R"(WRITTEN="1")"}))
+        << step.err;
+    // The level too: the output's safe state is on.
+    const std::string report = writes();
+    EXPECT_TRUE(has(report, "safe 4 1 applied scada-io-safe")) << report;
+}
+
+// Whatever policy the service manager starts it under, the step's main
+// thread goes back to the normal scheduler (D-349, #545). SCHED_BATCH stands
+// for a real-time one. The held line keeps the step running meanwhile.
+TEST_F(IoStopStep, RunsUnderTheNormalSchedulerWhateverItsStarters) {
+    hold_an_output_line();
+    ASSERT_FALSE(HasFatalFailure());
+    bool normal = false;
+    Step step;
+    ASSERT_TRUE(scada::test::run_under(SCHED_BATCH, [this, &normal, &step] {
+        step = step_seen_normal(normal);
+    }));
+    EXPECT_TRUE(normal);
+    EXPECT_EQ(step.status, EXIT_ERROR) << step.err;
+    EXPECT_FALSE(has(step.err, "driver-thread-policy-inherited")) << step.err;
+}
+
+// Nothing to load is a failure the service manager shows (13.4); a record
+// that cannot be used is said at ERROR and the old rule holds.
+TEST_F(IoStopStep, NothingToLoadFailsAndAnUnusableRecordFallsBack) {
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("sys.dev.d1.state", 3));
+    kill_driver();
+    std::ofstream(runtime_dir() / "running") << "not a record\n";
+    Step step = stop_step();
+    EXPECT_EQ(step.status, EXIT_OK) << step.err;
+    EXPECT_TRUE(has_record(
+        step.err,
+        {R"(MESSAGE_ID="io-safe-running-unusable")", R"(REASON="refused")"}))
+        << step.err;
+    EXPECT_TRUE(has(step.err, R"(SOURCE="generation")")) << step.err;
+    fs::remove(store() / "active");
+    step = stop_step();
+    EXPECT_EQ(step.status, EXIT_ERROR) << step.err;
+    EXPECT_TRUE(has(step.err, R"(MESSAGE_ID="io-safe-not-loaded")"))
+        << step.err;
 }
 
 // One demotion and one return of d1 of c1 in `err`, each logged once
@@ -2850,6 +3178,9 @@ protected:
 
     void SetUp() override {
         ScanProcess::SetUp();
+        // Without it scada-io opens no line (D-354).
+        set_runtime_dir(temp_dir() / "run");
+        ASSERT_TRUE(fs::create_directory(runtime_dir()));
         std::string why;
         // Bank 0, the channel's chip, 8 lines, line 5 named `door`; bank 1,
         // a second chip, so that the label decides.

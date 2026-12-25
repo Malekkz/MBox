@@ -30,6 +30,7 @@ runs the check mode and returns before anything else (D-358). Otherwise it:
 
 ```
 scada-io --store DIR [--base-dir DIR] [--retain-dir DIR] [--tagd-uid N]
+         [--runtime-dir DIR]
 scada-io --check
 scada-io --help
 ```
@@ -45,6 +46,11 @@ passes the check while the start still refuses it, until 107-c2b (D-358).
 
 The scan runs every 10 ms. No option changes the period (D-312). Each
 option is given at most once; a repeated one is refused.
+
+Before it opens a line, `scada-io` records the configuration it serves in
+the runtime directory (`--runtime-dir`, `/run/scada-io` by default) for its
+stop step `scada-io-safe` (D-354). The directory must exist and be writable;
+no line is opened while the record cannot be made.
 
 For the simulator backend, set `SCADA_IO_SIM_STATE` to a state made by
 `scada-io-sim` (D-307).

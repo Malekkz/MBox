@@ -26,6 +26,12 @@ inline constexpr std::string_view PROCESS = "io";
 // mode (CS 13.1; D-358).
 [[nodiscard]] bool io_process(std::string_view process) noexcept;
 
+// The unit's runtime directory.
+inline constexpr std::string_view DEFAULT_RUNTIME_DIR = "/run/scada-io";
+
+// Whose command line it is: they take the same options.
+enum class Program : std::uint8_t { IO = 1, SAFE };
+
 // The command line of the store mode, the way the unit will run it. No
 // option sets the scan period: it is DI 13.1's default until the
 // configuration carries one (D-312).
@@ -38,16 +44,20 @@ struct ProcessOptions {
     std::string base_dir;
     std::string retain_dir;
     std::int64_t tagd_uid = -1;
+    // `--runtime-dir DIR`: where the configuration served is recorded for
+    // the stop step (DI 13.4, D-354); DEFAULT_RUNTIME_DIR without it.
+    std::string runtime_dir;
     bool help = false;  // `--help`: print the usage, exit 0
 };
 
 // The options of `argv` (the program's name first), or nothing with the
 // reason and the usage written to `err`. Never throws for any input.
 [[nodiscard]] std::optional<ProcessOptions> parse_options(
-    std::span<const char* const> argv, std::ostream& err);
+    std::span<const char* const> argv, std::ostream& err,
+    Program program = Program::IO);
 
 // The usage text, for `--help` and for a malformed command line.
-[[nodiscard]] std::string_view usage() noexcept;
+[[nodiscard]] std::string_view usage(Program program = Program::IO) noexcept;
 
 // The kernel setting that lets compaction move locked pages (D-357).
 inline constexpr std::string_view COMPACT_UNEVICTABLE_ALLOWED =
@@ -93,6 +103,15 @@ struct TestHooks {
 // EXIT_ERROR; no exception leaves. `hooks` are a test build's.
 [[nodiscard]] int run_process(std::span<const char* const> argv,
                               const TestHooks& hooks = {}) noexcept;
+
+// `scada-io-safe`, the stop step of `scada-io` (DI 13.4; D-354): the
+// options, the logger, the I/O HAL and libscada-driver's stop step; the exit
+// status. `scheduler_refusal` is what `use_normal_scheduler` returned to
+// main, which calls it first (D-349): not 0 is logged as a WARNING, and the
+// step runs under the policy it has. Neither locks memory nor attaches as a
+// process. No exception leaves.
+[[nodiscard]] int run_safe_process(std::span<const char* const> argv,
+                                   int scheduler_refusal) noexcept;
 
 }  // namespace scada::io
 

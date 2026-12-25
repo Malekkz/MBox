@@ -6,9 +6,12 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/transport.h"
 
+#include "helper_mailbox.h"
 #include "log_limit.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -49,9 +52,17 @@ ChannelOpener::ChannelOpener(const Hal& hal,
       clock_(&clock),
       limit_(2, channels.size()) {
     slots_.reserve(channels.size());
+    mailboxes_.reserve(channels.size());
     entries_.resize(channels.size());
     for (std::size_t index = 0; index < channels.size(); ++index) {
         slots_.push_back(std::make_unique<ChannelSlot>());
+        // A write per point at most (one per line in a call, 13.5), and a
+        // sample per point (D-359).
+        std::size_t points = 0;
+        for (const CompiledDevice& device : channels[index].devices) {
+            points += device.points.size();
+        }
+        mailboxes_.push_back(std::make_unique<HelperMailbox>(points, points));
         entries_[index].backoff_ns = std::max<std::int64_t>(
             channels[index].connection.reconnect_min_ns, 1);
     }
@@ -61,7 +72,7 @@ ChannelOpener::~ChannelOpener() {
     (void)close_all();
 }
 
-std::int64_t ChannelOpener::poll(std::int64_t now) noexcept {
+std::int64_t ChannelOpener::poll(std::int64_t now, bool open) noexcept {
     std::int64_t next = NEVER_NS;
     if (stopped_) {
         return next;
@@ -76,7 +87,7 @@ std::int64_t ChannelOpener::poll(std::int64_t now) noexcept {
         const Entry& entry = entries_[index];
         // A disabled channel, one this build cannot run included (11.3), is
         // never connected (3.5, 12; #517).
-        if (entry.state != nullptr || !channels_[index].enabled) {
+        if (!open || entry.state != nullptr || !channels_[index].enabled) {
             continue;
         }
         if (now >= entry.next_try_ns && try_open(index, now)) {
@@ -93,9 +104,18 @@ bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
     const CompiledChannel& channel = channels_[index];
     std::unique_ptr<HalChannelState> state;
     const HalStatus status = hal_->open_channel(channel, state);
+    bool placed = false;
     if (status == HalStatus::OK && state != nullptr) {
+        placed = place(index, *state);
+        if (!placed) {
+            // Refused by its placement (D-359): the lines are released, and
+            // the open counts as FAILED below, retried at the back-off.
+            hal_->close_channel(channel, *state);
+            state.reset();
+        }
+    }
+    if (placed) {
         entry.state = std::move(state);
-        slots_[index]->hand_over(entry.state.get());
         if (entry.gone) {
             // The device is back (13.5): one limited record.
             entry.gone = false;
@@ -149,8 +169,9 @@ void ChannelOpener::take_back(std::size_t index, std::int64_t now) noexcept {
     const CompiledChannel& channel = channels_[index];
     // The scan thread stored GONE after its last use of the state, which
     // the status load above read with acquire: the state is this thread's.
-    // No set_safe_state: a gone device cannot be written, and a channel
-    // with outputs is never given back (D-346; their rules are D-351's).
+    // No set_safe_state: a gone device cannot be written. The scan
+    // journalled each applied fail-safe row's level as not known, and
+    // sends it again once the channel is open again (D-351).
     hal_->close_channel(channel, *entry.state);
     entry.state.reset();
     slots_[index]->reclaim();
@@ -229,6 +250,81 @@ std::size_t ChannelOpener::close_all() noexcept {
         entry.state.reset();
     }
     return unadopted;
+}
+
+namespace {
+
+// WHY of `io-channel-placement` (11.3; 0.38).
+std::string_view reason_name(PlacementReason reason) noexcept {
+    switch (reason) {
+        case PlacementReason::SCAN_EXPLICIT:
+            return "scan_explicit";
+        case PlacementReason::HELPER_EXPLICIT:
+            return "helper_explicit";
+        case PlacementReason::IIO:
+            return "iio";
+        case PlacementReason::AUTO_PLATFORM:
+            return "auto_platform";
+        case PlacementReason::AUTO_OFF_PLATFORM:
+            return "auto_off_platform";
+    }
+    return "unknown";
+}
+
+}  // namespace
+
+bool ChannelOpener::place(std::size_t index, HalChannelState& state) noexcept {
+    const HalPlacement placed = hal_->placement(channels_[index], state);
+    if (placed.call_bound_ns <= 0 || placed.call_bound_ns > MAX_CALL_BOUND_NS) {
+        // 13.1: a call bound above the cap fails the open, so that the stop
+        // budget stays fixed (D-359).
+        log_placement(index, placed,
+                      "the call bound is not within 1 ns to the cap of 5 s");
+        return false;
+    }
+    if (placed.helper) {
+        if (helpers_ == nullptr || !helpers_->give_to_helper(index, state)) {
+            log_placement(index, placed, "no helper thread could be had");
+            return false;
+        }
+    }
+    slots_[index]->hand_over(&state, placed.helper);
+    log_placement(index, placed, {});
+    return true;
+}
+
+void ChannelOpener::log_placement(std::size_t index, const HalPlacement& placed,
+                                  std::string_view failure) noexcept {
+    if (log_ == nullptr) {
+        return;
+    }
+    // A 64-bit count of ns fits 20 digits, with its sign.
+    constexpr std::size_t BOUND_DIGITS = 21;
+    std::array<char, BOUND_DIGITS> bound{};
+    const auto made = std::to_chars(bound.data(), bound.data() + bound.size(),
+                                    placed.call_bound_ns);
+    const std::string_view bound_ns(
+        bound.data(), static_cast<std::size_t>(made.ptr - bound.data()));
+    const std::string_view where = placed.helper ? "helper" : "scan";
+    if (!failure.empty()) {
+        (void)log_->push(LogLevel::WARNING, clock_->realtime_ns(),
+                         "local channel not opened: its placement was refused",
+                         {{"MESSAGE_ID", "io-channel-placement"},
+                          {"CHANNEL", channels_[index].name},
+                          {"PLACEMENT", where},
+                          {"WHY", reason_name(placed.reason)},
+                          {"CALL_BOUND_NS", bound_ns},
+                          {"REASON", failure}});
+        return;
+    }
+    (void)log_->push(LogLevel::INFO, clock_->realtime_ns(),
+                     placed.helper ? "local channel runs on a helper thread"
+                                   : "local channel runs on the scan thread",
+                     {{"MESSAGE_ID", "io-channel-placement"},
+                      {"CHANNEL", channels_[index].name},
+                      {"PLACEMENT", where},
+                      {"WHY", reason_name(placed.reason)},
+                      {"CALL_BOUND_NS", bound_ns}});
 }
 
 void ChannelOpener::note(std::size_t index, OpenStatus status) noexcept {

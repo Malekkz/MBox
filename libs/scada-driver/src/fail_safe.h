@@ -154,6 +154,13 @@ enum class FailSafeEvent : std::uint8_t {
     FIRST_WRITE,  // the first write of the condition was handed out
     NOT_APPLIED,  // the stop ended with the row PENDING: left to the stop
                   // step (13.4; D-254)
+    // A write's answer came after its row had changed (a helper's late
+    // result, D-359): the line holds what was written, or may, but no
+    // current condition asked for it. `from` and `to` are the row's state.
+    LATE_WRITE,
+    LEVEL_UNKNOWN,  // the row's channel went away (GONE, 13.5): the level
+                    // its write set is no longer known, so APPLIED went back
+                    // to PENDING (the committee's rule 1 on #525; D-351)
 };
 
 // One journal record. `control` is the read of rule 2 when the condition
@@ -244,9 +251,34 @@ public:
     SCADA_RT void result(std::uint32_t row, std::int64_t now,
                          HalWriteResult result) noexcept;
 
+    // Which attempt of `row` a write `due` gives belongs to: bumped at every
+    // change of the row's state or condition (D-359). A write's answer
+    // reported with `result` must carry the attempt it was sent under; an
+    // answer of an older attempt is `late`.
+    [[nodiscard]] std::uint32_t attempt(std::uint32_t row) const noexcept {
+        return rows_[row].attempt;
+    }
+
+    // The answer to a write of an older attempt of `row` (D-359): the row is
+    // not changed, since the write belongs to no current condition. An
+    // answer that may have reached the line (OK, REFUSED, UNKNOWN) is
+    // journalled LATE_WRITE, so that the audit shows a write landed that no
+    // current row asked for; NOT_WRITTEN reached nothing and is not.
+    SCADA_RT void late(std::uint32_t row, std::int64_t now,
+                       HalWriteResult result) noexcept;
+
     // The device of `row` returned (a probe or a read recovered it, or its
     // channel opened again): a PENDING row is sent at once (8.13.4).
     SCADA_RT void device_returned(std::uint32_t row) noexcept;
+
+    // The channel of `row` went away (13.5, GONE; the committee's rule 1
+    // on #525, D-351): the level its write set is no longer known, so an
+    // APPLIED row goes back to PENDING, journalled LEVEL_UNKNOWN, and is
+    // sent at once when its channel is open again (`evaluate` sees the
+    // device usable). Every other row is left as it is: PENDING still
+    // waits, FAILED has stopped trying, NONE claims nothing, and a row that
+    // ends had its one write answered and its line is released next.
+    SCADA_RT void level_unknown(std::uint32_t row, std::int64_t now) noexcept;
 
     // The write limit of `row`'s target is spent (8.9): PENDING becomes
     // FAILED (8.13.4 "Refusals and budgets").
@@ -309,6 +341,8 @@ private:
         std::int64_t lost_since_ns = 0;  // when lost_armed became true
         std::int64_t next_send_ns = 0;
         std::int64_t interval_ns = 0;
+        // Bumped at every change of `state` or `condition` (D-359).
+        std::uint32_t attempt = 0;
     };
 
     SCADA_RT bool control_lost(Row& row, std::int64_t now,

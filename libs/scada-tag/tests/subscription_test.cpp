@@ -1063,4 +1063,141 @@ TEST_F(Changes, ASubscriptionAndAWaitSetCanBeDestroyedInEitherOrder) {
     EXPECT_EQ(again.add_sub(*sub), SCADA_OK);
 }
 
+// Decision D-369 (#136 ruling c23.1, the SCADA reviewer's condition 1): an
+// owner with more tags than its ring holds restarts in the same generation.
+// Its marks overrun the ring; a consumer that subscribed before gets a gap
+// and, reading every tag again as a gap asks, finds each BAD with NOT_INIT,
+// none GOOD from the previous life.
+class RestartOverrun : public scada::tag::testing::AttachFixture {
+protected:
+    // The most tags a ring of RING entries may serve (contract 14: at
+    // least twice the tag count).
+    static constexpr std::size_t BIG_TAGS = RING / 2;
+
+    [[nodiscard]] static std::string big_tag(std::size_t index) {
+        return "big.t" + std::to_string(index);
+    }
+
+    void SetUp() override {
+        AttachFixture::SetUp();
+        TagSet set = tag_set();
+        set.queues.clear();
+        set.processes.push_back({.name = "big", .uid = uid()});
+        set.owners.push_back(
+            {.name = "big", .process = "big", .change_ring_capacity = RING});
+        for (std::size_t i = 0; i < BIG_TAGS; ++i) {
+            set.tags.push_back(
+                {.name = big_tag(i), .owner = "big", .type = TagType::UINT64});
+        }
+        start_host(set);
+    }
+
+    [[nodiscard]] Attached attached(std::string_view process) {
+        std::string detail;
+        Result<Attached> result = Attachment::attach(
+            process,
+            {.base_dir = base().string(), .retain_dir = {}, .tagd_uid = uid()},
+            detail);
+        EXPECT_TRUE(result.ok()) << result.status().message() << ": " << detail;
+        return result.ok() ? std::move(result).value() : nullptr;
+    }
+
+    // Writes every tag of `big` once through `owner`, tag i the value
+    // `base + i + 1`.
+    [[nodiscard]] static ::testing::AssertionResult write_all(
+        Attachment& owner, std::uint64_t base) {
+        for (std::size_t i = 0; i < BIG_TAGS; ++i) {
+            std::uint32_t handle = INVALID_HANDLE;
+            if (owner.resolve(big_tag(i), handle) != SCADA_OK ||
+                owner.write(handle, uint_value(base + i + 1)) != SCADA_OK) {
+                return ::testing::AssertionFailure() << big_tag(i);
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // What `sub` still gives, without waiting: its entries, and those of
+    // them that are GOOD.
+    struct Drained {
+        std::size_t entries = 0;
+        std::size_t good = 0;
+    };
+    [[nodiscard]] static Drained drain(Subscription& sub) {
+        Drained drained;
+        scada_change change{};
+        for (int code = sub.next(change, 0);
+             code == SCADA_OK || code == SCADA_E_GAP;
+             code = sub.next(change, 0)) {
+            if (code == SCADA_OK) {
+                ++drained.entries;
+                drained.good += change.quality == SCADA_QUALITY_GOOD ? 1 : 0;
+            }
+        }
+        return drained;
+    }
+
+    // The tags of `big` that `reader` reads GOOD, and those that are not the
+    // mark (BAD with NOT_INIT and LOCAL_TIME).
+    struct Census {
+        std::size_t good = 0;
+        std::size_t unmarked = 0;
+    };
+    [[nodiscard]] static Census census(Attachment& reader) {
+        Census found;
+        for (std::size_t i = 0; i < BIG_TAGS; ++i) {
+            std::uint32_t handle = INVALID_HANDLE;
+            scada_value value{};
+            if (reader.resolve(big_tag(i), handle) != SCADA_OK ||
+                reader.read(handle, value) != SCADA_OK) {
+                ++found.unmarked;
+                continue;
+            }
+            found.good += value.quality == SCADA_QUALITY_GOOD ? 1 : 0;
+            found.unmarked += (value.quality != SCADA_QUALITY_BAD ||
+                               value.quality_flags != (SCADA_FLAG_NOT_INIT |
+                                                       SCADA_FLAG_LOCAL_TIME))
+                                  ? 1
+                                  : 0;
+        }
+        return found;
+    }
+};
+
+// Decision D-369, condition 1 of the ruling: a consumer whose ring cannot
+// hold the marks of a restart on top of what it has not read yet. The
+// contract keeps a ring at least twice the owner's tag count (section 14),
+// so the consumer is made to fall behind instead: two writes of every tag
+// it has not read fill the ring, and the marks of the restart overrun it.
+// It sees the gap, and what it reads again, records and entries, is the
+// mark, never a GOOD of the previous life.
+TEST_F(RestartOverrun, AConsumerBehindItsRingSeesTheGapAndOnlyMarkedTags) {
+    Attached big = attached("big");
+    const Attached web = attached("web");
+    ASSERT_NE(big, nullptr);
+    ASSERT_NE(web, nullptr);
+    Sub sub;
+    ASSERT_EQ(Subscription::open(*web, "big", sub), SCADA_OK);
+    constexpr std::uint64_t SECOND_WRITE = 1'000'000;
+    ASSERT_TRUE(write_all(*big, 0));
+    ASSERT_TRUE(write_all(*big, SECOND_WRITE));
+    ASSERT_EQ(census(*web).good, BIG_TAGS);
+
+    big.reset();
+    big = attached("big");
+    ASSERT_NE(big, nullptr);
+    EXPECT_EQ(big->status().records_marked, BIG_TAGS);
+
+    // The restart is a gap: its epoch, and more entries than the ring holds
+    // since the consumer's last read.
+    EXPECT_EQ(next_code(*sub), SCADA_E_GAP);
+    // What the consumer reads again after the gap: every tag marked.
+    const Census after = census(*web);
+    EXPECT_EQ(after.good, 0U);
+    EXPECT_EQ(after.unmarked, 0U);
+    // What the ring still gives is marks too, never a GOOD of the last life.
+    const Drained left = drain(*sub);
+    EXPECT_EQ(left.good, 0U);
+    EXPECT_LE(left.entries, BIG_TAGS);
+}
+
 }  // namespace

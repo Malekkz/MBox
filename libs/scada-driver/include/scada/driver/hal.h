@@ -33,11 +33,13 @@ enum class HalStatus : std::uint8_t {
              // once per change between ABSENT and present, not per retry
     GONE     // the channel's open state no longer exists: its device went
              // away after the open (ENODEV on a line request whose chip was
-             // unplugged); from read_inputs only (13.5; from write_outputs
-             // and set_safe_state with #525's second part, D-351). The
-             // framework ends a channel without outputs and opens it again
-             // as ABSENT; on a channel with outputs it is a FAILED call
-             // (D-346)
+             // unplugged); from read_inputs, write_outputs or
+             // set_safe_state, never from open_channel (13.5). The
+             // framework ends the channel at once, with no further call on
+             // the state, and opens it again as ABSENT (D-346, D-351). A
+             // write call that answers GONE still sets each result: OK for
+             // the writes of the line requests that went before the
+             // failing one, NOT_WRITTEN for the rest.
 };
 
 // One write of an output line: the raw value, after the conversion of 8.4.
@@ -57,6 +59,44 @@ enum class HalWriteResult : std::uint8_t {
     NOT_WRITTEN,  // nothing was written (the channel was not usable)
     UNKNOWN       // the call failed part way; the line's level is not known
 };
+
+// Why a channel's calls run where they do (13.1; 0.38), for the record of
+// its placement (11.3, `io-channel-placement`).
+enum class PlacementReason : std::uint8_t {
+    SCAN_EXPLICIT = 1,  // `scan: every_cycle`: the scan thread
+    HELPER_EXPLICIT,    // `scan: helper`: a helper
+    IIO,                // every `iio` channel: a helper (phase 2)
+    AUTO_PLATFORM,      // `scan: auto`, the chip and every ancestor on the
+                        // platform bus (memory-mapped): the scan thread
+    AUTO_OFF_PLATFORM   // `scan: auto`, an ancestor on another bus: a helper
+};
+
+// Where a channel's calls run, and how long one may take (13.1; 0.38).
+struct HalPlacement {
+    // True: read_inputs, write_outputs and set_safe_state of the channel
+    // run on a helper thread (`scan: helper`, every `iio` channel, an
+    // `auto` GPIO chip with an ancestor off the platform bus); false: on
+    // the scan thread.
+    bool helper = false;
+    // The longest one of those calls may take on the channel, derived by
+    // the backend from what the open found: for a bus, the messages per
+    // call times the bus's own timeout per message times its tries; for
+    // SPI, the kernel's own wait for each transfer (about twice the
+    // transfer's time at its speed, plus 200 ms), summed over the call's
+    // transfers, so that the stall rule never fires before the kernel
+    // gives up. Greater than 0 and at most MAX_CALL_BOUND_NS. The stall
+    // bound and the join bound of 13.1 are this plus 1 s.
+    std::int64_t call_bound_ns = 0;
+    // Why: it agrees with `helper` (SCAN_EXPLICIT and AUTO_PLATFORM with
+    // false, the others with true).
+    PlacementReason reason = PlacementReason::SCAN_EXPLICIT;
+};
+
+// The cap on a call bound (0.38): 5 s. A channel whose derived bound is
+// above it fails its open: the framework closes the state and treats the
+// open as FAILED, with a reason naming the bound and the cap. So the stop
+// budget is fixed (13.4).
+inline constexpr std::int64_t MAX_CALL_BOUND_NS = 5'000'000'000;
 
 // A channel's open lines: the backend's state, a class derived from this.
 // Created by open_channel on the main thread and owned by the framework,
@@ -121,6 +161,16 @@ public:
     virtual void close_channel(const CompiledChannel& channel,
                                HalChannelState& state) const noexcept = 0;
 
+    // Main thread, after open_channel answered OK on `state`, before the
+    // state is handed over (13.1; 0.38). Makes no system call and
+    // allocates nothing: what the answer needs (the chip's bus, the bus's
+    // timeout) is found by open_channel and kept in `state`. The answer is
+    // the same for the same state, until the channel is closed and opened
+    // again.
+    [[nodiscard]] virtual HalPlacement placement(
+        const CompiledChannel& channel,
+        const HalChannelState& state) const noexcept = 0;
+
     // Scan thread, or the channel's helper (13.1). Reads every input point
     // of `channel` once, one sample each, into `out`; a sample's `point`
     // is the point's index within the channel, as HalWrite's. Allocates
@@ -135,7 +185,10 @@ public:
     // Scan thread or helper. Writes `writes` (at most one per line, as the
     // framework gives them) in one call where the backend can, and sets
     // `results[i]` for `writes[i]`; `results.size() == writes.size()`.
-    // Allocates nothing; bounded as read_inputs.
+    // Allocates nothing; bounded as read_inputs. GONE as read_inputs': the
+    // framework ends the channel (13.5); the results are still set, OK for
+    // each write of a line request that went before the failing one,
+    // NOT_WRITTEN for the rest (D-351).
     SCADA_RT [[nodiscard]] virtual HalStatus write_outputs(
         const CompiledChannel& channel, HalChannelState& state,
         std::span<const HalWrite> writes,

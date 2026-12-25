@@ -54,11 +54,16 @@ inline constexpr std::string_view OUTPUTS =
     "  - { name: ps1.e, area: ps1, kind: single, target: ps1.io.lamp, "
     "no_feedback: true, interlocks: [], safe_state: off }\n";
 
-// A tree of two processes with an output each, in one area.
+// A tree of two processes with an output each, in one area. Areas ps2 and
+// ps3 are used by nothing, so the tree is accepted with two warnings
+// (CW-701), which the command-line tests count.
 inline Files valid_tree() {
     return {
         {"system.yaml", std::string(SYSTEM)},
-        {"areas.yaml", "areas:\n  ps1: { description: Station }\n"},
+        {"areas.yaml",
+         "areas:\n  ps1: { description: Station }\n"
+         "  ps2: { description: Spare }\n"
+         "  ps3: { description: Spare }\n"},
         {"templates/meter_b.yaml", std::string(METER)},
         {"drivers/modbus/line1.yaml",
          channel("  - name: ps1.m1\n    template: meter_b\n    unit_id: 1\n")},
