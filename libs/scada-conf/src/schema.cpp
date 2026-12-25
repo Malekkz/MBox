@@ -1209,8 +1209,12 @@ private:
                     .severity = Severity::WARNING,
                     .code = CW_EXPRESSION_CUT,
                     .location = document_->location(scalar),
-                    .message = "a comment ends this plain expression; quote "
-                               "the expression to keep the text after \" #\"",
+                    // "\xE2\x80\xA6" is U+2026 in UTF-8, written as
+                    // bytes so the execution character set cannot change it.
+                    .message =
+                        "a comment ends this plain expression; quote "
+                        "the expression if \" #\xE2\x80\xA6\" belongs to "
+                        "it, or move the comment to its own line",
                     .notes = {}});
             }
         }

@@ -706,7 +706,9 @@ TEST(Yaml, APlainScalarCutAtACommentSaysSo) {
         "i: {j: x > 5 #y\n"
         "  }\n"
         "k: [x > 6 #y\n"
-        "  ]\n");
+        "  ]\n"
+        "l: {m: x > 5, n: y}\n"
+        "o: [x > 6]\n");
     EXPECT_TRUE(comment_follows_of(document, "a"));
     EXPECT_EQ(
         document.text(document.find(document.root(), "a").value_or(NodeId{0})),
@@ -729,6 +731,16 @@ TEST(Yaml, APlainScalarCutAtACommentSaysSo) {
     const NodeId flow_list =
         document.find(document.root(), "k").value_or(NodeId{0});
     EXPECT_TRUE(document.comment_follows(document.items(flow_list)[0]));
+    // A flow scalar that `,`, `}` or `]` ends, with no comment on the line.
+    const NodeId plain_map =
+        document.find(document.root(), "l").value_or(NodeId{0});
+    EXPECT_FALSE(document.comment_follows(
+        document.find(plain_map, "m").value_or(NodeId{0})));
+    EXPECT_FALSE(document.comment_follows(
+        document.find(plain_map, "n").value_or(NodeId{0})));
+    const NodeId plain_list =
+        document.find(document.root(), "o").value_or(NodeId{0});
+    EXPECT_FALSE(document.comment_follows(document.items(plain_list)[0]));
     // A key is never marked.
     EXPECT_FALSE(
         document.comment_follows(document.entries(document.root())[0].key));

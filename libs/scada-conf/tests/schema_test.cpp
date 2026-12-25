@@ -898,6 +898,29 @@ TEST(Schema, AnExpressionCutAtACommentIsCW530InEveryForm) {
               (std::pair<Lines, std::size_t>{Lines{"1:4 CW-530"}, 0}));
 }
 
+// The CW-530 message names both remedies (contract 10.5): quoting, and a
+// comment moved to its own line.
+TEST(Schema, CW530NamesBothRemedies) {
+    const SchemaSet set = one_schema(
+        R"({ "type": "object", "properties": {
+            "e": { "type": "string", "x-scada-type": "expression" } } })");
+    Diagnostics diagnostics;
+    std::optional<Document> document =
+        parse_yaml("e: a > 5  # pump guard\n", "f.yaml", diagnostics);
+    if (!document) {
+        FAIL() << "the YAML does not parse";
+    }
+    ScalarTypes types(*document);
+    set.validate(*document, types, "t.schema.json", "f.yaml", diagnostics);
+    Report report;
+    diagnostics.move_into(report);
+    ASSERT_EQ(report.warnings.size(), 1U);
+    EXPECT_EQ(report.warnings.front().message,
+              "a comment ends this plain expression; quote the expression if "
+              "\" #\xE2\x80\xA6\" belongs to it, or move the comment to its "
+              "own line");
+}
+
 TEST(Schema, DevicePathsAreAbsoluteUnderDev) {
     const std::string json(TEMPLATE_TYPES);
     const std::string at_limit = "/dev/" + std::string(250, 'a');

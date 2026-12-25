@@ -1245,7 +1245,9 @@ where YAML says: a space followed by `#` starts a comment, which drops the
 rest of the line, so `condition: a > 5 #x and b` is the condition `a > 5`.
 Stage 3 warns (CW-530) for every scalar typed as an expression (run-time,
 configuration, `for` value, or an expression where a number may stand) that
-a comment ended this way; the tree still validates. Write an expression as
+a comment ended this way; the tree still validates. Either remedy silences
+it: quote the expression if the text after ` #` belongs to it, or move a
+comment that is meant as one to its own line. Write an expression as
 a quoted scalar when it holds ` #` or `: `, starts with `*`, `&`, `!`, `%`,
 `@`, `|`, `>`, `'`, `"` or `- `, or stands in a flow collection and holds a
 `,`. Double quotes need no escape for the single-quoted strings of a
@@ -2060,7 +2062,7 @@ runtime diagnostics only.
 | CF-527 | A virtual tag whose result type does not match `value_type` | `{name}: the expression gives {type}` |
 | CF-528 | An integer literal above 2^63 − 1, or a real literal that underflows to zero or overflows (section 5.6) | `literal {text} is out of range` |
 | CF-529 | A call of a name that is not a function (section 5.6) | `{name} is not a function` |
-| CW-530 | A plain scalar typed as an expression that a comment (` #`) ended, at stage 3 (section 5.6, "Quoting in YAML") | `a comment ends this plain expression; quote the expression to keep the text after " #"` |
+| CW-530 | A plain scalar typed as an expression that a comment (` #`) ended, at stage 3 (section 5.6, "Quoting in YAML") | `a comment ends this plain expression; quote the expression if " #…" belongs to it, or move the comment to its own line` |
 | CW-531 | A subtraction written with no space, or a literal word, whose text is the name of an existing tag, at stage 5 (section 5.6, "Misreadings") | `{text} is read as {a subtraction \| the literal WORD}, but tag {text} exists; write tag("{text}")` |
 | CF-516 | An integer scaling that cannot fit the value type for the raw type's whole range | `{name}: raw x gain + offset can exceed {type}` |
 | CF-517 | A `value_type` of `int64` or `uint64` with a scaling that is not integer: `divide_by` above 1, a `gain` or `offset` written as a decimal, or `exponent_from` (section 4.7) | `{name}: value_type {type} needs an integer scaling; use float64` |
