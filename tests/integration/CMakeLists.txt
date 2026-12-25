@@ -486,6 +486,9 @@ scada_test_command(drv_scan_test_command scada-drv-scan-test)
 # scada-io itself on the simulator (107-c1b2), its state made by the tool.
 scada_test_command(io_command scada-io)
 scada_test_command(io_sim_command scada-io-sim)
+# Its stop step, never found through PATH (D-354): the test's environment
+# names the built executable.
+scada_test_command(io_safe_command scada-io-safe)
 scada_add_test(scada-driver-scan-integration-test KIND integration
   SOURCES driver_scan_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
@@ -494,9 +497,11 @@ scada_add_test(scada-driver-scan-integration-test KIND integration
     "SCADA_TAGD_COMMAND=${tagd_command}"
     "SCADA_DRV_SCAN_TEST_COMMAND=${drv_scan_test_command}"
     "SCADA_IO_COMMAND=${io_command}"
-    "SCADA_IO_SIM_COMMAND=${io_sim_command}")
+    "SCADA_IO_SIM_COMMAND=${io_sim_command}"
+    "SCADA_IO_SAFE_COMMAND=${io_safe_command}")
 add_dependencies(scada-driver-scan-integration-test
-  scada-tagd scada-drv-scan-test scada-io scada-io-sim)
+  scada-tagd scada-drv-scan-test scada-io scada-io-sim
+  scada-io-safe)
 # scada-io against the kernel's GPIO simulator (#107 slice 107-g, D-345):
 # the suite IoGpioSim, a test of its own. It makes its chips through
 # configfs, so it needs root and the gpio-sim module with configfs
@@ -540,6 +545,17 @@ endif()
 # write them (compile_fixture.h).
 target_include_directories(scada-driver-scan-integration-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+# scada-io starts no child that could hold its lines after its death
+# (D-354). A sanitizer's runtime refers to such functions itself.
+if(NOT SCADA_SANITIZER)
+  add_test(NAME scada-io-no-child
+    COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
+      "-DPROGRAM=$<TARGET_FILE:scada-io>"
+      "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/no_child_check.cmake")
+  set_tests_properties(scada-io-no-child PROPERTIES
+    LABELS integration TIMEOUT 60)
+endif()
 # Conformance test 3's process row on scada-io (D-312): its counted build,
 # which exists only outside the sanitizer builds.
 if(NOT SCADA_SANITIZER)

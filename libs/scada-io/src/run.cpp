@@ -7,8 +7,10 @@
 #include "scada/driver/connections.h"
 #include "scada/driver/driver.h"
 #include "scada/driver/realtime_thread.h"
+#include "scada/driver/stop_step_process.h"
 #include "scada/io/io_hal.h"
 #include "scada/io/process.h"
+#include "scada/io/sim_state.h"
 
 #include <cerrno>
 #include <chrono>
@@ -120,6 +122,7 @@ int run_process_throwing(std::span<const char* const> argv,
     settings.base_dir = options->base_dir;
     settings.retain_dir = options->retain_dir;
     settings.tagd_uid = options->tagd_uid;
+    settings.running_dir = options->runtime_dir;
     if (hooks.scan_period_ns > 0) {
         settings.scan_period_ns = hooks.scan_period_ns;
     }
@@ -153,7 +156,60 @@ int run_process_throwing(std::span<const char* const> argv,
     return driver::exit_status(end);
 }
 
+// run_safe_process without its catch, as run_process_throwing.
+int run_safe_throwing(std::span<const char* const> argv,
+                      int scheduler_refusal) {
+    const std::optional<ProcessOptions> options =
+        parse_options(argv, std::cerr, Program::SAFE);
+    if (!options) {
+        return driver::EXIT_USAGE;
+    }
+    if (options->help) {
+        std::cout << usage(Program::SAFE);
+        return driver::EXIT_OK;
+    }
+    Result<std::unique_ptr<LogSink>> sink = make_default_sink();
+    if (!sink.ok()) {
+        return driver::EXIT_ERROR;
+    }
+    Result<Logger> logger =
+        Logger::create(std::move(sink).value(), {.component = "scada-io-safe"});
+    if (!logger.ok()) {
+        return driver::EXIT_ERROR;
+    }
+    if (scheduler_refusal != 0) {
+        logger.value().log(
+            LogLevel::WARNING,
+            "a thread runs under the process's own scheduling policy",
+            {{"MESSAGE_ID", "driver-thread-policy-inherited"},
+             {"THREAD", "main"},
+             {"REASON", "the normal scheduler was refused"},
+             {"ERRNO", errno_name(scheduler_refusal)}});
+    }
+    const driver::SystemClock clock;
+    const IoHal hal(clock, &logger.value(), sim::SimWriter::SAFE);
+    return driver::run_stop_step_process(hal,
+                                         {.process = std::string(PROCESS),
+                                          .store_dir = options->store_dir,
+                                          .running_dir = options->runtime_dir,
+                                          .base_dir = options->base_dir,
+                                          .retain_dir = options->retain_dir,
+                                          .tagd_uid = options->tagd_uid},
+                                         clock, logger.value());
+}
+
 }  // namespace
+
+int run_safe_process(std::span<const char* const> argv,
+                     int scheduler_refusal) noexcept {
+    try {
+        return run_safe_throwing(argv, scheduler_refusal);
+    } catch (const std::bad_alloc&) {
+        return driver::EXIT_ERROR;
+    } catch (const std::length_error&) {
+        return driver::EXIT_ERROR;
+    }
+}
 
 int run_process(std::span<const char* const> argv,
                 const TestHooks& hooks) noexcept {

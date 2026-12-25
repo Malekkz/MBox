@@ -6,6 +6,7 @@
 #include "fail_safe_budget.h"
 #include "system_tags.h"
 
+#include "scada/common/panic.h"
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -172,6 +173,7 @@ void ScanEngine::prepare_link(Channel& channel) {
     channel.writes.reserve(capacity);
     channel.results.reserve(capacity);
     channel.batch.reserve(capacity);
+    channel.batch_answered.reserve(capacity);
     channel.dropped.reserve(2 * capacity);
     // The scan thread raises the command thread's eventfd itself, once per
     // cycle (13.3, 0.16).
@@ -253,6 +255,7 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             channel.safe_writes.reserve(channel.rows.size());
             channel.safe_results.reserve(channel.rows.size());
             channel.safe_rows.reserve(channel.rows.size());
+            channel.safe_attempts.reserve(channel.rows.size());
             channel.safe_shown.reserve(channel.rows.size());
             channel.safe_expiry.reserve(channel.rows.size());
             if (served.link != nullptr) {
@@ -284,8 +287,12 @@ SCADA_RT void ScanEngine::scan() noexcept {
     for (Channel& channel : channels_) {
         adopt(channel);
         const bool took = take_orders(channel, clock_->monotonic_ns());
-        const bool wrote = fail_safe_cycle(channel, clock_->monotonic_ns());
-        const bool read = scan_channel(channel);
+        // A helper channel's calls go through its mailbox (13.1; D-359).
+        const bool wrote =
+            channel.on_helper
+                ? helper_cycle(channel)
+                : fail_safe_cycle(channel, clock_->monotonic_ns());
+        const bool read = !channel.on_helper && scan_channel(channel);
         if (took || wrote || read) {
             posted = channel.served.link;
         }
@@ -397,6 +404,9 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
         channel.gone = false;
     }
     channel.state = state;
+    // A helper channel needs its mailbox; without one it is not served,
+    // and the opener's placement guarantees one (D-359).
+    channel.on_helper = slot->on_helper() && channel.served.mailbox != nullptr;
     channel.hal_ok = true;
     channel.shown_open = OpenStatus::OPEN;
     slot->adopt();
@@ -442,6 +452,13 @@ SCADA_RT void ScanEngine::fail_unopened(Channel& channel,
     tags.delivery_ends();
 }
 
+SCADA_RT HalChannelState& ScanEngine::scan_state(Channel& channel) noexcept {
+    if (channel.on_helper || channel.state == nullptr) {
+        panic("the scan thread reached a state it does not own (D-359)");
+    }
+    return *channel.state;
+}
+
 SCADA_RT bool ScanEngine::scan_channel(Channel& channel) noexcept {
     if (channel.state == nullptr) {
         return false;  // not open: no HAL call (13.5); adopt() wrote its tags
@@ -450,17 +467,29 @@ SCADA_RT bool ScanEngine::scan_channel(Channel& channel) noexcept {
         std::span<DeliveredSample>(samples_).first(channel.points.size()));
     const std::int64_t before = clock_->monotonic_ns();
     const HalStatus status =
-        hal_->read_inputs(*channel.served.compiled, *channel.state, sink);
+        hal_->read_inputs(*channel.served.compiled, scan_state(channel), sink);
     const SampleTimes times{.receive_time_ns = clock_->realtime_ns(),
                             .receive_mono_ns = clock_->monotonic_ns()};
+    return apply_read(channel, status, sink.samples(), sink.dropped(), times,
+                      times.receive_mono_ns - before, channel.reads.size());
+}
+
+SCADA_RT bool ScanEngine::apply_read(Channel& channel, HalStatus status,
+                                     std::span<const DeliveredSample> samples,
+                                     std::uint64_t dropped,
+                                     const SampleTimes& times,
+                                     std::int64_t duration_ns,
+                                     std::size_t reads) noexcept {
     channel.counters->reads.fetch_add(1, std::memory_order_relaxed);
+    // GONE on a helper channel is #525's on a helper (107-f2): until then
+    // it reads as a failed call below, and the helper keeps the state.
     if (status == HalStatus::GONE && !channel.has_outputs &&
-        channel.served.slot != nullptr) {
+        !channel.on_helper && channel.served.slot != nullptr) {
         end_gone(channel);
         // A READ_NOW taken in this cycle: no read reached the device, so it
         // is answered TIMEOUT NO_RESPONSE, as after a failed read (8.14).
-        return !channel.reads.empty() &&
-               answer_reads(channel, std::span<const DeliveredSample>());
+        return reads > 0 &&
+               answer_reads(channel, std::span<const DeliveredSample>(), reads);
     }
     // An OK read after a failed call is the device's return (D-253, "for
     // c2"): a PENDING row is sent at once. A failed one makes it unusable
@@ -471,18 +500,18 @@ SCADA_RT bool ScanEngine::scan_channel(Channel& channel) noexcept {
         }
     }
     channel.hal_ok = status == HalStatus::OK;
-    note_read(channel, status, times.receive_mono_ns - before, times);
-    if (times.receive_mono_ns - before > SLOW_HAL_CALL_NS) {
+    note_read(channel, status, duration_ns, times);
+    if (duration_ns > SLOW_HAL_CALL_NS) {
         channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
     }
     ++channel.scans;
     TagSink& tags = *channel.served.tags;
     tags.delivery_begins();
     if (status == HalStatus::OK) {
-        deliver(channel, sink.samples(), times);
-        if (sink.dropped() > 0) {
+        deliver(channel, samples, times);
+        if (dropped > 0) {
             channel.counters->stray_samples.fetch_add(
-                sink.dropped(), std::memory_order_relaxed);
+                dropped, std::memory_order_relaxed);
         }
         const std::uint64_t missing = fail_inputs(channel, times, true);
         if (missing > 0) {
@@ -500,10 +529,11 @@ SCADA_RT bool ScanEngine::scan_channel(Channel& channel) noexcept {
     tags.delivery_ends();
     check_staleness(channel, times.receive_mono_ns);
     // After the tags: a requester that sees the OK reads the new value.
-    return !channel.reads.empty() &&
-           answer_reads(channel, status == HalStatus::OK
-                                     ? sink.samples()
-                                     : std::span<const DeliveredSample>());
+    return reads > 0 && answer_reads(channel,
+                                     status == HalStatus::OK
+                                         ? samples
+                                         : std::span<const DeliveredSample>(),
+                                     reads);
 }
 
 SCADA_RT void ScanEngine::end_gone(Channel& channel) noexcept {

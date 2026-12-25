@@ -67,6 +67,8 @@ std::string_view event_word(FailSafeEvent event) noexcept {
             return "first_write";
         case FailSafeEvent::NOT_APPLIED:
             return "not_applied";
+        case FailSafeEvent::LATE_WRITE:
+            return "late_write";
     }
     return "unknown";
 }
@@ -77,7 +79,8 @@ namespace {
 constexpr std::size_t MAX_RECORD_FIELDS = 8;
 
 LogLevel level_of(const FailSafeRecord& record) noexcept {
-    if (record.event == FailSafeEvent::NOT_APPLIED) {
+    if (record.event == FailSafeEvent::NOT_APPLIED ||
+        record.event == FailSafeEvent::LATE_WRITE) {
         return LogLevel::WARNING;
     }
     if (record.event == FailSafeEvent::STATE) {
@@ -99,6 +102,9 @@ std::string_view message_of(const FailSafeRecord& record) noexcept {
             return "output's fail-safe write sent";
         case FailSafeEvent::NOT_APPLIED:
             return "output's fail-safe write not applied at the stop";
+        case FailSafeEvent::LATE_WRITE:
+            return "output's fail-safe write answered after its condition "
+                   "changed: no current condition asked for it";
     }
     return "output's fail-safe journal record";
 }

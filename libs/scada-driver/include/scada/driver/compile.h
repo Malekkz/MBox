@@ -87,6 +87,9 @@ inline constexpr std::uint16_t FRAMEWORK_REFUSAL_FAIL_SAFE = 643;
 inline constexpr std::uint16_t FRAMEWORK_REFUSAL_TARGET = 644;
 // A channel whose stop budget exceeds STOP_BUDGET_LIMIT_NS (D-286).
 inline constexpr std::uint16_t FRAMEWORK_REFUSAL_STOP_BUDGET = 645;
+// An output whose target has `invert: true` and an explicit write
+// encoding (CS 4.7, A.5; #136 c69, D-363).
+inline constexpr std::uint16_t FRAMEWORK_REFUSAL_INVERT_ENCODING = 646;
 
 // Compiles `source` with `protocol` into `out`, built aside (the running
 // configuration is never touched). OK: `out` is complete and every device

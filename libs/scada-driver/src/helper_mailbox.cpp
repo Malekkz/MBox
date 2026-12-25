@@ -1,0 +1,126 @@
+#include "helper_mailbox.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include "scada/common/realtime.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/sample_processing.h"
+#include "scada/driver/transport.h"
+
+namespace scada::driver::detail {
+
+HelperMailbox::HelperMailbox(std::size_t outputs, std::size_t points)
+    : outputs_(outputs), points_(points) {
+    request_.safe.resize(outputs);
+    request_.writes.resize(outputs);
+    result_.safe_results.resize(outputs, HalWriteResult::NOT_WRITTEN);
+    result_.write_results.resize(outputs, HalWriteResult::NOT_WRITTEN);
+    result_.samples.resize(points);
+}
+
+SCADA_RT HelperRequest& HelperMailbox::request() noexcept {
+    request_.safe_count = 0;
+    request_.write_count = 0;
+    request_.read = false;
+    return request_;
+}
+
+SCADA_RT void HelperMailbox::post(std::int64_t now) noexcept {
+    ++posted_;
+    posted_at_ = now;
+    request_seq_.store(posted_, std::memory_order_release);
+}
+
+SCADA_RT const HelperResult* HelperMailbox::take() noexcept {
+    if (!in_flight() ||
+        result_seq_.load(std::memory_order_acquire) != posted_) {
+        return nullptr;
+    }
+    taken_ = posted_;
+    return &result_;
+}
+
+SCADA_RT const HelperRequest* HelperMailbox::next() noexcept {
+    const std::uint64_t posted = request_seq_.load(std::memory_order_acquire);
+    if (posted == serving_) {
+        return nullptr;  // answered already, or nothing posted
+    }
+    serving_ = posted;
+    return &request_;
+}
+
+SCADA_RT void HelperMailbox::answer() noexcept {
+    result_seq_.store(serving_, std::memory_order_release);
+}
+
+namespace {
+
+// One write call of the request, timed; its results in `results`.
+template <typename Call>
+SCADA_RT void call_writes(const Clock& clock, std::span<const HalWrite> writes,
+                          std::span<HalWriteResult> results, HelperCall& out,
+                          const Call& call) noexcept {
+    out = HelperCall{};
+    if (writes.empty()) {
+        return;
+    }
+    // A backend that leaves a result unset must not read as written.
+    std::fill(results.begin(), results.end(), HalWriteResult::NOT_WRITTEN);
+    const std::int64_t before = clock.monotonic_ns();
+    out.status = call(writes, results);
+    out.duration_ns = clock.monotonic_ns() - before;
+    out.made = true;
+}
+
+}  // namespace
+
+SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
+                            HalChannelState& state, HelperMailbox& mailbox,
+                            const Clock& clock) noexcept {
+    const HelperRequest* const request = mailbox.next();
+    if (request == nullptr) {
+        return false;
+    }
+    HelperResult& result = mailbox.result();
+    const std::span<const HalWrite> safe(request->safe.data(),
+                                         request->safe_count);
+    call_writes(clock, safe,
+                std::span(result.safe_results).first(request->safe_count),
+                result.safe,
+                [&](std::span<const HalWrite> writes,
+                    std::span<HalWriteResult> results) noexcept {
+                    return hal.set_safe_state(channel, state, writes, results);
+                });
+    const std::span<const HalWrite> writes(request->writes.data(),
+                                           request->write_count);
+    call_writes(clock, writes,
+                std::span(result.write_results).first(request->write_count),
+                result.write,
+                [&](std::span<const HalWrite> each,
+                    std::span<HalWriteResult> results) noexcept {
+                    return hal.write_outputs(channel, state, each, results);
+                });
+    result.read = HelperCall{};
+    result.sample_count = 0;
+    result.dropped = 0;
+    if (request->read) {
+        SampleSink sink{std::span<DeliveredSample>(result.samples)};
+        const std::int64_t before = clock.monotonic_ns();
+        result.read.status = hal.read_inputs(channel, state, sink);
+        result.times = SampleTimes{.receive_time_ns = clock.realtime_ns(),
+                                   .receive_mono_ns = clock.monotonic_ns()};
+        result.read.duration_ns = result.times.receive_mono_ns - before;
+        result.read.made = true;
+        result.sample_count = sink.samples().size();
+        result.dropped = sink.dropped();
+    }
+    mailbox.answer();
+    return true;
+}
+
+}  // namespace scada::driver::detail
