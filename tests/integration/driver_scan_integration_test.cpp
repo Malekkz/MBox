@@ -1432,18 +1432,19 @@ protected:
         return holds();
     }
 
-    // What the simulator says scada-io-safe wrote to c1.
-    [[nodiscard]] bool step_wrote() {
+    // The simulator's report of the writes to c1.
+    [[nodiscard]] std::string writes() {
         std::vector<std::string> command = command_words(
             "SCADA_IO_SIM_COMMAND", {"--state", sim_state(), "report", "c1"});
         std::optional<ChildProcess> tool = ChildProcess::start(command);
         if (!tool.has_value() ||
             tool->wait_for_exit(std::chrono::seconds(10)) != 0) {
             ADD_FAILURE() << "scada-io-sim report failed";
-            return false;
+            return {};
         }
-        return has(tool->out(), "scada-io-safe");
+        return tool->out();
     }
+    [[nodiscard]] bool step_wrote() { return has(writes(), "scada-io-safe"); }
 };
 
 // The configuration is recorded, with the generation, and follows a change;
@@ -1534,7 +1535,9 @@ TEST_F(IoStopStep, LinesAreHeldUntilTheirHolderDiesAndThenWritten) {
     EXPECT_TRUE(has_record(step.err,
                            {R"(MESSAGE_ID="io-safe-done")", R"(WRITTEN="1")"}))
         << step.err;
-    EXPECT_TRUE(step_wrote());
+    // The level too: the output's safe state is on.
+    const std::string report = writes();
+    EXPECT_TRUE(has(report, "safe 4 1 applied scada-io-safe")) << report;
 }
 
 // Whatever policy the service manager starts it under, the step's main
