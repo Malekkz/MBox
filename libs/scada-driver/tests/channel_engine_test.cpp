@@ -1519,8 +1519,7 @@ TEST(ChannelEngine, AReconnectPollsADeviceThatIsNotProbeableAgain) {
     // D-366: after a peer close and a reconnect the demoted unit is polled
     // again, its side-effect range read by its poll, and RUNNING when it
     // answers.
-    Rig rig(unprobeable(TransportKind::TCP, ReadRange::Kind::SIDE_EFFECT,
-                        true),
+    Rig rig(unprobeable(TransportKind::TCP, ReadRange::Kind::SIDE_EFFECT, true),
             2);
     rig.bus.fault(1, Fault::SILENT);
     rig.run_until(2 * SECOND);
@@ -1542,8 +1541,7 @@ TEST(ChannelEngine, AnOwnCloseResumedKeepsADeviceThatIsNotProbeableDemoted) {
     // D-366, R-17: a close the driver made itself and resumed within
     // `connect_timeout` is no reconnect: the unit stays DEMOTED and is sent
     // nothing.
-    Rig rig(unprobeable(TransportKind::TCP, ReadRange::Kind::SIDE_EFFECT,
-                        true),
+    Rig rig(unprobeable(TransportKind::TCP, ReadRange::Kind::SIDE_EFFECT, true),
             2);
     rig.bus.fault(1, Fault::SILENT);
     rig.run_until(2 * SECOND);

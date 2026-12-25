@@ -338,14 +338,14 @@ public:
     // A demoted `device` is due for a probe at `due_ns` (7.4); a device
     // whose plan has no probe request is probed by one whole poll cycle
     // (Choice::cycle, R8), and one that is not `probeable` (plan.h) by
-    // nothing: no probe of it is ever chosen (D-366). The probe waits at most `timeout_ns` for its
-    // answer. A probe is chosen only when no order is queued or in progress
-    // and no polled device has a retry, a chain or a request of a started
-    // cycle left (6.2 step 5), and when no other probe of the channel is in
-    // flight; `probe_done` ends the flight. When the next poll falls due
-    // within `timeout_ns`, the probe goes only if that leaves at least
-    // PROBE_MIN_WINDOW_NS (or `timeout_ns`, if shorter), with its time-out
-    // ending when that poll falls due (`Choice::timeout_ns`). A probe
+    // nothing: no probe of it is ever chosen (D-366). The probe waits at most
+    // `timeout_ns` for its answer. A probe is chosen only when no order is
+    // queued or in progress and no polled device has a retry, a chain or a
+    // request of a started cycle left (6.2 step 5), and when no other probe of
+    // the channel is in flight; `probe_done` ends the flight. When the next
+    // poll falls due within `timeout_ns`, the probe goes only if that leaves at
+    // least PROBE_MIN_WINDOW_NS (or `timeout_ns`, if shorter), with its
+    // time-out ending when that poll falls due (`Choice::timeout_ns`). A probe
     // PROBE_FLOOR time-outs late goes ahead of due polls with its whole
     // time-out, the oldest first, at most one such probe per channel in
     // PROBE_FLOOR + 1 probe time-outs (D-138, G7, the lead's ruling N1). A
