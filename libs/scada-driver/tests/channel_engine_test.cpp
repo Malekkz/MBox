@@ -1493,26 +1493,28 @@ CompiledChannel unprobeable(TransportKind transport, ReadRange::Kind kind,
     return channel;
 }
 
+// #136 c8.1: a probe never reads a side-effect or exclusive range. A unit
+// that reads only a `kind` range, demoted, is sent nothing more for 2,000 s,
+// though it answers again, and stays DEMOTED with its point BAD and
+// COMM_FAIL.
+void expect_never_probed(ReadRange::Kind kind) {
+    Rig rig(unprobeable(TransportKind::SERIAL, kind, false), 1);
+    ASSERT_FALSE(probeable(rig.channel.devices[0].plan));
+    rig.bus.fault(1, Fault::SILENT);
+    rig.run_until(500 * MILLISECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    const std::size_t before = requests_of(rig.bus, 1);
+    rig.bus.fault(1, Fault::NONE);
+    rig.run_until(2000 * SECOND);
+    EXPECT_EQ(requests_of(rig.bus, 1), before);
+    EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+    EXPECT_TRUE(rig.tags.has_flag(0, 0, Flag::COMM_FAIL));
+}
+
 TEST(ChannelEngine, ADeviceThatReadsOnlyASideEffectIsNeverProbed) {
-    // #136 c8.1: a probe never reads a side-effect or exclusive range.
-    // Demoted, the unit is sent nothing more for 2,000 s, though it answers
-    // again, and stays DEMOTED with its point BAD and COMM_FAIL.
-    for (const ReadRange::Kind kind :
-         {ReadRange::Kind::SIDE_EFFECT, ReadRange::Kind::EXCLUSIVE}) {
-        Rig rig(unprobeable(TransportKind::SERIAL, kind, false), 1);
-        ASSERT_FALSE(rig.channel.devices[0].plan.probe.has_value());
-        ASSERT_FALSE(probeable(rig.channel.devices[0].plan));
-        rig.bus.fault(1, Fault::SILENT);
-        rig.run_until(500 * MILLISECOND);
-        ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
-        const std::size_t before = requests_of(rig.bus, 1);
-        rig.bus.fault(1, Fault::NONE);
-        rig.run_until(2000 * SECOND);
-        EXPECT_EQ(requests_of(rig.bus, 1), before);
-        EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
-        EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
-        EXPECT_TRUE(rig.tags.has_flag(0, 0, Flag::COMM_FAIL));
-    }
+    expect_never_probed(ReadRange::Kind::SIDE_EFFECT);
+    expect_never_probed(ReadRange::Kind::EXCLUSIVE);
 }
 
 TEST(ChannelEngine, AReconnectPollsADeviceThatIsNotProbeableAgain) {
