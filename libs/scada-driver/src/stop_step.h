@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -155,6 +156,14 @@ void log_step_load(const StepLoad& load, LogQueue* log,
 // an output could not be written.
 [[nodiscard]] bool step_failed(const StepLoad& load,
                                const StopStepReport& report) noexcept;
+
+// The recorded configuration's load, or nothing with why it is not usable
+// in `unusable`: no record to trust, or no version that is it (`no_match`).
+// Compiled with `hal`. May throw std::bad_alloc.
+[[nodiscard]] std::optional<StepLoad> load_running(
+    const confstore::Store& store, std::string_view process,
+    const RunningRead& running, const Hal& hal, const ZoneSource& zones,
+    std::string_view& unusable);
 
 // The stop step's choice of file (13.4, D-354): the configuration `running`
 // names, when a version of the store carries both its `config_id` and its

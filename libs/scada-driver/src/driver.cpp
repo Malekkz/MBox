@@ -791,6 +791,9 @@ private:
     // lacks, with their `on_shutdown` (8.13.1). A refused new generation
     // runs none, so every output counts (the committee on PR 265).
     void log_removed(const CompiledConfig& now) noexcept;
+    // Once per process, at its first start of a configuration: the outputs
+    // the one last served left without a writer (13.5, D-355).
+    void log_last_served(const detail::LastServed& last) noexcept;
     // The `active` version's number, or nothing.
     [[nodiscard]] std::optional<confstore::VersionNumber> active_number()
         const noexcept;
@@ -1377,6 +1380,8 @@ private:
     bool heartbeat_logged_ = false;
     // `driver-digest-key-weak` was logged (D-214).
     bool weak_key_logged_ = false;
+    // The configuration last served was compared with the first one started.
+    bool last_served_compared_ = false;
     Fd signals_;
     // The watch of the store's `active` (D-222), and a look it asked for
     // that the loop has not made yet.
@@ -3919,7 +3924,9 @@ Status Driver::Impl::begin_load() noexcept {
             .hal = hal_,
             .hold = settings_.load_hold,
             .open_hold = settings_.load_open_hold,
-            .fault = settings_.load_fault};
+            .fault = settings_.load_fault,
+            .running_dir =
+                last_served_compared_ ? std::string() : settings_.running_dir};
         const Status begun = loader_.begin(std::move(request));
         if (!begun.ok()) {
             return fail_start(begun, "cannot start the load");
@@ -4128,6 +4135,7 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
         log(LogLevel::NOTICE, "configuration loaded",
             {{"MESSAGE_ID", "driver-config-loaded"}});
     }
+    log_last_served(result.last_served);
     // The reload digests' key, drawn at the first compile: once, if the
     // kernel had no random bytes for it (D-214).
     if (!weak_key_logged_ && detail::reload_digest_key_weak()) {
@@ -4141,6 +4149,25 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     reload_settled();
     waiting_for(RUNNING_STATUS, LogLevel::INFO, "driver-ready");
     return {};
+}
+
+void Driver::Impl::log_last_served(const detail::LastServed& last) noexcept {
+    if (last_served_compared_) {
+        return;
+    }
+    last_served_compared_ = true;
+    // The level is not known: the process that wrote it is gone.
+    for (const std::string& output : last.uncontrolled) {
+        detail::log_uncontrolled(main_queue_.get(), *clock_, output,
+                                 std::nullopt);
+    }
+    if (!last.not_compared.empty()) {
+        log(LogLevel::INFO,
+            "the configuration last served cannot be loaded: outputs it had "
+            "and this one has not are not known",
+            {{"MESSAGE_ID", "io-served-not-compared"},
+             {"REASON", last.not_compared}});
+    }
 }
 
 void Driver::Impl::log_removed(const CompiledConfig& now) noexcept {

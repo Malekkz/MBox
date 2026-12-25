@@ -2701,6 +2701,75 @@ TEST_F(IoOutputs, ADisabledOutputThatHoldsIsReportedUncontrolled) {
     EXPECT_EQ(taken(), std::vector<std::string>{"write 1 scada-io"});
 }
 
+// SIM_OUTPUT whose output holds its level at the stop.
+std::string holding_output() {
+    std::string yaml(SIM_OUTPUT);
+    constexpr std::string_view KEY = "on_shutdown: safe";
+    yaml.replace(yaml.find(KEY), KEY.size(), "on_shutdown: hold");
+    return yaml;
+}
+
+// SIM_OUTPUT without its output and the output's point.
+std::string without_output() {
+    std::string yaml(SIM_OUTPUT);
+    yaml.erase(yaml.find("          - { name: other"));
+    return yaml;
+}
+
+// n5. D-355, G: an output with `on_shutdown: hold` that is gone when the
+// process starts again was left at its level. It is reported once, its
+// level unknown; one still served, or a second restart, reports nothing.
+TEST_F(IoOutputs, AnOutputGoneAtARestartIsReportedUncontrolled) {
+    constexpr std::string_view RECORD =
+        R"(MESSAGE_ID="io-output-uncontrolled")";
+    start_outputs(holding_output());
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    ASSERT_TRUE(stops());
+    // The same configuration: nothing is gone.
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(stops());
+    EXPECT_FALSE(has(driver().err(), RECORD)) << driver().err();
+    add_active(2, ID_B, without_output());
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-channel-open")"));
+    ASSERT_TRUE(stops());
+    EXPECT_EQ(records_with(driver().err(), RECORD), 1U) << driver().err();
+    EXPECT_TRUE(has_record(driver().err(), {RECORD, R"(OUTPUT="other_cmd")",
+                                            R"(LEVEL="unknown")"}))
+        << driver().err();
+    EXPECT_TRUE(
+        has_record(driver().err(),
+                   {R"(MESSAGE_ID="io-failsafe")", R"(EVENT="uncontrolled")",
+                    R"(OUTPUT="other_cmd")", R"(LEVEL="unknown")"}))
+        << driver().err();
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    ASSERT_TRUE(stops());
+    EXPECT_FALSE(has(driver().err(), RECORD)) << driver().err();
+}
+
+// The version last served is not in the store any more: said once, and the
+// process runs.
+TEST_F(IoOutputs, AVersionLastServedThatIsGoneIsNotCompared) {
+    start_outputs(holding_output());
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(stops());
+    add_active(2, ID_B, without_output());
+    ASSERT_FALSE(HasFatalFailure());
+    fs::remove_all(store() / "versions" / scada::confstore::version_name(1));
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-channel-open")"));
+    ASSERT_TRUE(stops());
+    EXPECT_EQ(
+        records_with(driver().err(), R"(MESSAGE_ID="io-served-not-compared")"),
+        1U)
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), "uncontrolled")) << driver().err();
+}
+
 // The outputs tree with its output `safe` at the open, and what a generation
 // change does to it (13.5; D-355's merge conditions).
 class IoOutputChange : public IoOutputs {
@@ -2772,9 +2841,7 @@ TEST_F(IoOutputChange, ARemovedOutputEndsOnce) {
     write_low();
     ASSERT_FALSE(HasFatalFailure());
     prepare_tag_set({more_tags(false)});
-    std::string removed(SIM_OUTPUT);
-    removed.erase(removed.find("          - { name: other"));
-    add_active(2, ID_B, removed);
+    add_active(2, ID_B, without_output());
     ASSERT_FALSE(HasFatalFailure());
     restart_tagd();
     ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();

@@ -45,6 +45,7 @@ scada_add_library(scada-driver
     src/fail_safe_log.cpp
     src/channel_end.cpp
     src/kept_lines.cpp
+    src/last_served.cpp
     src/running_config.cpp
     src/stop_step.cpp
     src/stop_step_process.cpp

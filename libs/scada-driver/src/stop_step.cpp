@@ -587,38 +587,6 @@ StepLoad running_unreadable(std::string_view reason) {
     return out;
 }
 
-// The recorded configuration's load, or nothing with why it is not usable
-// in `unusable`.
-std::optional<StepLoad> load_running(const confstore::Store& store,
-                                     std::string_view process,
-                                     const RunningRead& running, const Hal& hal,
-                                     const ZoneSource& zones,
-                                     std::string_view& unusable) {
-    const auto* const recorded = std::get_if<RunningConfig>(&running);
-    if (recorded == nullptr) {
-        const auto* const failure = std::get_if<RunningFailure>(&running);
-        unusable =
-            name_of(failure == nullptr ? RunningFailure::REFUSED : *failure);
-        return std::nullopt;
-    }
-    const Result<confstore::VersionNumber> version =
-        version_of(store, *recorded);
-    if (!version.ok()) {
-        if (version.status().code() == StatusCode::NOT_FOUND) {
-            unusable = "no_match";
-            return std::nullopt;
-        }
-        return running_unreadable(version.status().message());
-    }
-    const Result<HeldFile> held =
-        hold_version_file(store, version.value(), process);
-    if (!held.ok()) {
-        return running_unreadable(held.status().message());
-    }
-    return from_loaded(load_held(held.value(), process, hal, zones),
-                       StepLoad::Source::RUNNING);
-}
-
 // The choice without a record (D-274).
 StepLoad load_unrecorded(const confstore::Store& store,
                          std::string_view process, const GenerationLook& look,
@@ -649,6 +617,36 @@ StepLoad load_unrecorded(const confstore::Store& store,
 }
 
 }  // namespace
+
+std::optional<StepLoad> load_running(const confstore::Store& store,
+                                     std::string_view process,
+                                     const RunningRead& running, const Hal& hal,
+                                     const ZoneSource& zones,
+                                     std::string_view& unusable) {
+    const auto* const recorded = std::get_if<RunningConfig>(&running);
+    if (recorded == nullptr) {
+        const auto* const failure = std::get_if<RunningFailure>(&running);
+        unusable =
+            name_of(failure == nullptr ? RunningFailure::REFUSED : *failure);
+        return std::nullopt;
+    }
+    const Result<confstore::VersionNumber> version =
+        version_of(store, *recorded);
+    if (!version.ok()) {
+        if (version.status().code() == StatusCode::NOT_FOUND) {
+            unusable = "no_match";
+            return std::nullopt;
+        }
+        return running_unreadable(version.status().message());
+    }
+    const Result<HeldFile> held =
+        hold_version_file(store, version.value(), process);
+    if (!held.ok()) {
+        return running_unreadable(held.status().message());
+    }
+    return from_loaded(load_held(held.value(), process, hal, zones),
+                       StepLoad::Source::RUNNING);
+}
 
 StepLoad stop_step_load(const confstore::Store& store, std::string_view process,
                         const RunningRead& running, const GenerationLook& look,

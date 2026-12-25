@@ -2,6 +2,7 @@
 
 #include "loader_thread.h"
 
+#include "last_served.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/common/thread_policy.h"
@@ -121,6 +122,12 @@ void LoaderThread::run() noexcept {
             result_.context.version = result_.loaded.version;
             result_.context.zone_digest = zones.digest();
             result_.context.zone_names = zones.names();
+            if (request_.hal != nullptr && !request_.running_dir.empty() &&
+                result_.loaded.config != nullptr) {
+                result_.last_served = compare_last_served(
+                    store.value(), request_.process, request_.running_dir,
+                    *result_.loaded.config, *request_.hal, zones);
+            }
         }
         if (request_.hold) {
             request_.hold();
