@@ -232,7 +232,7 @@ std::int64_t start_shown(HelperMailbox& mailbox, const TestHal& hal,
     return mailbox.call_started();
 }
 
-// Each call publishes its start before it is made (DI 13.1, 0.41; D-359):
+// Each call publishes its start before it is made (DI 13.1, 0.45; D-359):
 // the scan measures a stall from the later of the post and that start.
 TEST(HelperMailbox, EachCallPublishesItsStart) {
     TestLines lines;
