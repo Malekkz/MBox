@@ -227,7 +227,7 @@ TEST_F(ValidateProcess, AnAcceptedTreeWritesNothing) {
     const conf::Files files = tree_checked_as("accept", "accept");
     ASSERT_EQ(stage_and_validate(files), EXIT_OK) << out() << err();
     // The warnings, then the verdict.
-    EXPECT_NE(out().find("warning CW-712"), std::string::npos) << out();
+    EXPECT_NE(out().find("warning CW-701"), std::string::npos) << out();
     EXPECT_NE(out().find("\naccepted: config_id "), std::string::npos) << out();
     EXPECT_NE(out().find(", 2 warnings\n"), std::string::npos) << out();
     EXPECT_TRUE(written().empty());

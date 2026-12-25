@@ -90,7 +90,7 @@ std::vector<HistoryEntry> every_kind() {
     StartedEntry two = started(2, 1, "ana: pump limits", 1);
     two.kind = ApplyKind::RESTART;
     two.not_installed = {"alarm", "api"};
-    two.warnings = {"warning CW-712: a", "warning CW-712: b"};
+    two.warnings = {"warning CW-721: a", "warning CW-721: b"};
     two.warnings_omitted = 1;
     entries.emplace_back(two);
     ResultEntry failed = result(2, ApplyState::FAILED, 1);
