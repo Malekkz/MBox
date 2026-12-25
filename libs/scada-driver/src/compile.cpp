@@ -500,6 +500,21 @@ Status plan_devices(const Binding& binding, std::vector<ToPlan>& plans,
             continue;
         }
         device.plan.requests.shrink_to_fit();
+        // D-366: once demoted, nothing but a connect or a restart would
+        // poll it again. A HAL plans no requests (13.5).
+        if (binding.frame_protocol() != nullptr && device.enabled &&
+            !probeable(device.plan)) {
+            conf::Diagnostic warning = std::move(each.place);
+            warning.severity = conf::Severity::WARNING;
+            warning.code = FRAMEWORK_WARNING_NO_PROBE;
+            warning.message =
+                "device " + device.name +
+                ": no request can probe it without reading a side_effect or "
+                "exclusive range; once demoted it is polled again only after "
+                "a reconnect or a restart (a reload that changes it, or of "
+                "the process)";
+            errors.add(std::move(warning));
+        }
     }
     if (!planned_all) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};

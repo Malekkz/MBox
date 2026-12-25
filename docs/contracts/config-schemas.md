@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.32 |
+| Contract version | 0.34 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -251,7 +251,7 @@ no error, except stage 3, which checks every file that parsed in stage 2.
 | 4 | Expansion of templates and instances | CF-4xx; CF-113 for the `repeat` limit; CF-1001 when the expanded tags pass `limits.max_tags` (expansion stops); CF-212 on a name made by expansion |
 | 5 | Names, references and cross-file rules of the expanded tree | CF-3xx, CF-5xx to CF-9xx (CF-517 when merging brought its keys together) |
 | 6 | The tag set, which gives the `config_hash` the expanded files carry | CF-10xx, but CF-1001, CF-1012 and CW-1013 |
-| 7 | Each protocol's check mode on the expanded files, run by `scada-conf` (section 13.1) | CF-641 to CF-649 and CW-641 to CW-649 (the shared driver framework), CW-606 and CW-608 (the framework, from the block plans), CF-650 to CF-699, CF-1012, CW-1013 |
+| 7 | Each protocol's check mode on the expanded files, run by `scada-conf` (section 13.1) | CF-641 to CF-649 and CW-641 to CW-649 (the shared driver framework), CW-606, CW-608 and CW-609 (the framework, from the block plans), CF-650 to CF-699, CF-1012, CW-1013 |
 
 A code belongs to the stage in which it arises; the table lists where each
 can arise, and the corpus (test 5) pins it. Within a stage, errors are
@@ -1952,7 +1952,8 @@ knowledge: `scada-conf` runs each protocol's `configure` (section 13.1),
 whose refusals carry codes CF-650 to CF-699, listed in the protocol's annex,
 and the shared driver framework's own refusals and warnings on the same run
 carry CF-641 to CF-649 and CW-641 to CW-649 (10.6). The framework also gives
-CW-606 and CW-608 on that run, because both need the block plans.
+CW-606, CW-608 and CW-609 on that run, because all three need the block
+plans.
 The driver interface contract cites these codes; its own codes are for
 runtime diagnostics only.
 
@@ -2054,6 +2055,7 @@ runtime diagnostics only.
 | CW-606 | Pacing cannot serve a poll group. Ruled by the product owner (X-13): a warning. Given by a protocol's check mode at stage 7 (13.1), from the block plans: the larger of the group's requests of one period times the channel's `min_request_interval`, and each unit's times its interval; a lower bound | `channel {name}: poll group {group} needs about {needed} per cycle at the configured pacing, its period is {period}` |
 | CW-607 | The slowest poll period or `backoff_max` is longer than the device's `idle_timeout` and `keepalive` is off | `device {name}: the connection may be closed between polls; set keepalive` |
 | CW-608 | The requests of a poll group, with their line time at the channel's baud rate (section 4.11), do not fit its period. Serial lines only; given by a protocol's check mode at stage 7 (13.1): each request's frame, its longest answer's and the 3.5-character silences, at the channel's character format. The pacing is not counted here; it is CW-606's | `channel {name}: poll group {group} needs {needed} on the line, its period is {period}` |
+| CW-609 | A device of a protocol driver that no request can probe without reading a `side_effect` or `exclusive` range (driver interface contract 7.4; #136 c8.1, D-366): it has no probe request, no identity cycle, and a poll request that reads such a range, or it reads nothing. Given by a protocol's check mode at stage 7 (13.1), from the block plans, at the device; not for a disabled device. Once demoted or refusing, such a device is not probed: a reconnect after a lost connection or a restart polls it again. Add a readable point outside every range, or an identity check, to have it probed | `device {name}: no request can probe it without reading a side_effect or exclusive range; once demoted it is polled again only after a reconnect or a restart (a reload that changes it, or of the process)` |
 | CF-610 | Points decoded from one side-effect range in different poll groups; a side-effect range used by an identity check or a write; a side-effect or `exclusive` range that overlaps another range kind | `range {range} of device {device}: {reason}` |
 | CF-611 | `max_age` below `update_period` | `point {name}: max_age is shorter than the device's update period` |
 | CF-612 | A companion (exponent, quality, time, health) in another poll group than the point that uses it, or not read by the same device | `point {name}: {companion} must be in poll group {group}` |
@@ -2773,7 +2775,7 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   - `<code>\t<file>\t<line>\t<column>\t<message>`: a diagnostic. `code` is
     `CF-NNN` or `CW-NNN`, with NNN from 650 to 699 (the protocol's codes,
     listed in its annex) or from 641 to 649 (the shared driver
-    framework's, 10.6), or exactly `CW-606` or `CW-608` (the framework's
+    framework's, 10.6), or exactly `CW-606`, `CW-608` or `CW-609` (the framework's
     warnings from the block plans, 10.6; never as `CF`); `message` is not
     empty.
   - `note\t<kind>\t<file>\t<line>\t<column>\t<detail>`: a note of the
@@ -2799,8 +2801,8 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   10,000 lines of at most 4 KiB with the line feed, read by a strict line
   parser that is a fuzz target (section 14). An output over a limit, a
   line outside the form above, a code outside the protocol's range and the
-  framework's (CF-641 to CF-649, CW-641 to CW-649, CW-606, CW-608, 10.6),
-  `CF-606` or `CF-608`, or an exit status
+  framework's (CF-641 to CF-649, CW-641 to CW-649, CW-606, CW-608, CW-609,
+  10.6), `CF-606`, `CF-608` or `CF-609`, or an exit status
   that disagrees with the lines (exit 0 with an error line, exit 1 with
   none) is CF-1012, and so is exit 2 whatever was written. A framework code
   is accepted and reported as it is, not as CF-1012. Diagnostics the check
@@ -4116,6 +4118,7 @@ the reference finds it.
 | 0.30 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c55.2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 4.7: `write_limits.max_per_day` is 0 to 100,000, refused above with CF-204 at stage 3, where the row gave no range; `scada-conf` had refused a value above 100,000 at stage 5 since D-127 (the interim cap), and the driver framework's compile with CF-641. **Migration:** no tree that validated before changes: a value above 100,000 was already refused. The refusal moves from stage 5 to stage 3, so a tree with such a value no longer reaches stages 4 to 7 and reports only that error and others of stages 1 to 3. |
 | 0.31 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c69, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 4.7 and A.5: `invert` and an explicit write encoding (`value`, `values`, `on` and `off`, `mask`) exclude each other; an output whose target has both is CF-646, the driver framework's code (driver interface contract 0.41, 17.1), given at stage 7. **Migration:** a tree with the combination was accepted and wrote the encoding as written; it is now refused at stage 7. Offline validation, which does not run stage 7, does not report it, as for every other stage-7 code. |
 | 0.32 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c47.6; the clarification https://github.com/Malekkz/MBox/issues/136#issuecomment-8058602198; #565, D-365). 10: CW-712 is retired and kept reserved. A switching output with `interlocks: []`, or with the map form and both lists empty, gets no diagnostic: the empty list is the decision ruling O-21 asks for. A switching output without `interlocks` is still refused with CF-711 (O-21 unchanged). **Migration:** CW-712 is no longer emitted; no tree that was accepted is refused, and none that was refused is accepted. A tree's warnings, and their count in `scadactl config validate` and the commit question, drop by one for each output with an empty interlock list. |
+| 0.34 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c8.1, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-366). 10.6: **CW-609**, a device that no request can probe without reading a `side_effect` or `exclusive` range, given by the framework at stage 7 with CW-606 and CW-608; 13.1 accepts it from a check (as a warning only; `CF-609` is CF-1012). **Migration:** a file with such a device, accepted without a word before, now gets CW-609 at stage 7; it stays valid. The device's behaviour once demoted changes with driver interface contract 7.4 (it is no longer probed by a poll cycle that reads its side-effect range). No key or default changes. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

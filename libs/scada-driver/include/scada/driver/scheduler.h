@@ -116,8 +116,9 @@ struct Choice {
     // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers may omit it (-Wmissing-field-initializers)
     std::optional<std::uint32_t> feedback_device{};
     // A PROBE that opens one whole normal poll cycle of its device, for a
-    // device whose plan has no probe request (the lead's ruling R8): its
-    // samples are published as a poll's; the cycle goes on only if the
+    // device whose plan has no probe request (the lead's ruling R8) and
+    // whose poll requests read no side-effect or exclusive range (D-366):
+    // its samples are published as a poll's; the cycle goes on only if the
     // device recovers.
     bool cycle = false;
     // A PROBE's time-out: its device's, at most 1 s, shortened to end when
@@ -336,7 +337,8 @@ public:
 
     // A demoted `device` is due for a probe at `due_ns` (7.4); a device
     // whose plan has no probe request is probed by one whole poll cycle
-    // (Choice::cycle, R8). The probe waits at most `timeout_ns` for its
+    // (Choice::cycle, R8), and one that is not `probeable` (plan.h) by
+    // nothing: no probe of it is ever chosen (D-366). The probe waits at most `timeout_ns` for its
     // answer. A probe is chosen only when no order is queued or in progress
     // and no polled device has a retry, a chain or a request of a started
     // cycle left (6.2 step 5), and when no other probe of the channel is in

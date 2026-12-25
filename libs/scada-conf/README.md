@@ -218,8 +218,8 @@ another kind; CF-615
 for a function a point needs that `functions` excludes, with no
 substitution; warning CW-607 for an `idle_timeout` shorter than the
 device's slowest poll or `backoff_max`, with no `keepalive`. The warnings
-that need the block plan (CW-606, CW-608) are the Modbus check mode's
-(#104).
+that need the block plan (CW-606, CW-608, CW-609) are the Modbus check
+mode's (#104, D-366).
 
 Then stage 5 checks the channels (`src/channel_rules.cpp`, D-123): CF-605
 for a channel with more devices than `limits.max_devices_per_channel`;

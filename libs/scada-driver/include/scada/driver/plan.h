@@ -134,8 +134,10 @@ struct ReadPlan {
     // that reads the shortest part of a chain whose clusters are whole and
     // that reads no side effect; else none, which the compile step reports
     // when a keep-alive is configured. A demoted device with no probe
-    // request is probed by one whole poll cycle at each back-off instant
-    // (D-138, R8); the compile step reports such a device too.
+    // request is probed by its identity cycle (D-147), else by one whole
+    // poll cycle at each back-off instant if that cycle reads no
+    // side-effect or exclusive range (D-138, R8; D-366), else never
+    // (`probeable`); the compile step reports such a device (CW-609).
     std::optional<std::uint32_t> keepalive;
     std::optional<std::uint32_t> probe;
     // The identity cycle (3.6, 7.6; D-147): the planned requests that read
@@ -158,6 +160,13 @@ struct ReadPlan {
 // list.
 [[nodiscard]] bool in_chain(const ReadPlan& plan,
                             std::uint32_t request) noexcept;
+
+// True when a demoted device with this plan can be probed without reading a
+// side-effect or exclusive range (DI 7.4; D-366): it has a probe request,
+// an identity cycle (whose requests never read one, D-147), or poll
+// requests none of which reads one (a whole poll cycle is its probe, R8).
+// False for a device that has no request in a poll group. Never allocates.
+[[nodiscard]] bool probeable(const ReadPlan& plan) noexcept;
 
 // The planned request (not a split form) a READ_NOW, a probe by one or a
 // read-back of `point` sends (8.10, 8.14; the committee on 6b-3, B1 and

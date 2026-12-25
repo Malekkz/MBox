@@ -819,6 +819,23 @@ bool in_chain(const ReadPlan& plan, std::uint32_t request) noexcept {
            plan.requests[*(found - 1)].chained;
 }
 
+bool probeable(const ReadPlan& plan) noexcept {
+    if (plan.probe.has_value() || !plan.identity.empty()) {
+        return true;
+    }
+    bool polled = false;
+    for (const LargeVector<std::uint32_t>& group : plan.by_group) {
+        for (const std::uint32_t index : group) {
+            const Request& request = plan.requests[index];
+            if (request.side_effect || request.exclusive) {
+                return false;
+            }
+            polled = true;
+        }
+    }
+    return polled;
+}
+
 std::optional<std::uint32_t> read_now_request(const ReadPlan& plan,
                                               std::uint32_t point) noexcept {
     const auto split_form = [&plan](std::uint32_t index) {
