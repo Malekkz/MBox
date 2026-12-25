@@ -336,7 +336,8 @@ public:
             const CompiledPoint& point = device.points[output->point];
             if (!target_writable(place.node, *output, point) ||
                 !lists_fit(place.node, *output) ||
-                !shape_writable(place.node, *output, point, binding)) {
+                !shape_writable(place.node, *output, point, binding) ||
+                !invert_without_encoding(place.node, *output, point, binding)) {
                 continue;
             }
             output->raw_width = point.rules.raw_width;
@@ -438,6 +439,29 @@ private:
     // D-181). A bit or a field of a register is written only through an
     // encoding. The same refusal at the start and in the check mode (the
     // review of 8a-4, Q3).
+    // `invert` and an explicit write encoding (CS A.5: `value`, `values`,
+    // `on` and `off`, `mask`) exclude each other (#136 c69, D-363): an
+    // encoding states the pattern of each commanded value, so `invert`
+    // would either be ignored or change a pattern written as it stands.
+    // A frame protocol's lists are the encoding's: a target written with
+    // no encoding carries only the value list. A HAL's lists are its own
+    // (one write of the line), never an encoding the file gave.
+    bool invert_without_encoding(conf::NodeId node,
+                                 const CompiledOutput& output,
+                                 const CompiledPoint& point,
+                                 const Binding& binding) {
+        if (!point.rules.invert || binding.frame_protocol() == nullptr ||
+            (output.on.size == 0 && output.off.size == 0)) {
+            return true;
+        }
+        reader_->refuse(FRAMEWORK_REFUSAL_INVERT_ENCODING,
+                        reader_->child(node, "target").value_or(node),
+                        "output " + output.name + ": target " + point.name +
+                            " has invert: true and an explicit write "
+                            "encoding; give one or the other");
+        return false;
+    }
+
     bool shape_writable(conf::NodeId node, const CompiledOutput& output,
                         const CompiledPoint& point, const Binding& binding) {
         if (!sends_value_list(output) || binding.writable_shape(point)) {

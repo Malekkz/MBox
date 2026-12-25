@@ -35,10 +35,10 @@ TEST(IoSimCommand, EachFormIsParsed) {
     EXPECT_TRUE(std::get<SetCalls>(parse_command("calls c1 failed")).failed);
     EXPECT_FALSE(std::get<SetCalls>(parse_command("calls c1 ok")).failed);
 
-    const Command delay = parse_command("delay c1 safe 60000");
+    const Command delay = parse_command("delay c1 safe 4000");
     ASSERT_TRUE(std::holds_alternative<SetDelay>(delay));
     EXPECT_EQ(std::get<SetDelay>(delay).call, Call::SAFE);
-    EXPECT_EQ(std::get<SetDelay>(delay).ms, 60000U);
+    EXPECT_EQ(std::get<SetDelay>(delay).ms, 4000U);
 
     const Command writes = parse_command("writes c1 lamp refuse");
     ASSERT_TRUE(std::holds_alternative<SetWrites>(writes));
@@ -69,7 +69,7 @@ INSTANTIATE_TEST_SUITE_P(
                       "set c1 in0 nan", "set c1 in0 inf", "set c1 in0 1e3",
                       "set c1 in0 +1", "set c1 in0 x", "clear c1", "open c1",
                       "open c1 maybe", "calls c1 slow", "delay c1 read",
-                      "delay c1 read 60001", "delay c1 read -1",
+                      "delay c1 read 4001", "delay c1 read -1",
                       "delay c1 other 5", "writes c1 lamp later", "report",
                       "report c1 extra", "set c\x01 in0 1", "set c1 in\x7f 1",
                       "set c1 lamp\tx 1",

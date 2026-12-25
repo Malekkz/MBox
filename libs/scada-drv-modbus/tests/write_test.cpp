@@ -286,6 +286,66 @@ TEST(EncodeWrite, AQuantityPadsWithZerosAfterTheValue) {
                      0x00, 0x03, 0x06, 0xFF, 0xFF, 0xFF, 0xFE, 0x00, 0x00}));
 }
 
+// A point with `invert: true` (CS 4.7).
+std::string inverted(std::string_view name, std::string_view address) {
+    return "        - { name: " + std::string(name) + ", " +
+           std::string(RW_KEYS) + ", invert: true, address: { " +
+           std::string(address) + " } }\n";
+}
+
+// `invert` and an explicit write encoding exclude each other (CS A.5;
+// #136 c69, D-363): CF-646 for each Modbus encoding on an inverted target,
+// through this protocol's own lists. Modbus fills an output's `on` or
+// `off` list only from an encoding, which the framework's rule relies on:
+// `values` and `on`/`off` fill both, `value` and `mask` the `on` list only.
+TEST(EncodeWrite, InvertWithEachEncodingIsCf646) {
+    struct Case {
+        const char* what;
+        std::string address;
+        const char* kind;
+    };
+    for (const Case& each : {
+             Case{"on and off",
+                  "table: holding, register: 500, type: bool, write: { on: { "
+                  "table: holding, register: 501, value: 1 }, off: { table: "
+                  "holding, register: 502, value: 1 } }",
+                  "single"},
+             Case{"values",
+                  "table: coil, register: 9, write: { values: { true: 0, "
+                  "false: 1 } }",
+                  "single"},
+             Case{"value, pulse",
+                  "table: coil, register: 10, write: { value: 1 }", "pulse"},
+             Case{"value, trigger",
+                  "table: coil, register: 11, write: { value: 1 }", "trigger"},
+             Case{"mask",
+                  "table: holding, register: 7, type: bool, write: { mask: "
+                  "0x0010 }",
+                  "single"},
+         }) {
+        const Compiled compiled =
+            compile_modbus(with_outputs(inverted("target", each.address),
+                                        output("o", each.kind, "target")));
+        EXPECT_FALSE(compiled.status.ok()) << each.what;
+        EXPECT_TRUE(
+            has_error(compiled, "CF-646",
+                      "has invert: true and an explicit write encoding"))
+            << each.what;
+    }
+}
+
+// A plain pulse or trigger has no `on` list and is refused for that
+// (CF-641, as without `invert`), never taken for an encoding (D-363).
+TEST(EncodeWrite, APlainInvertedPulseIsNoEncoding) {
+    for (const char* kind : {"pulse", "trigger"}) {
+        const Compiled compiled = compile_modbus(
+            with_outputs(inverted("run", "table: coil, register: 9"),
+                         output("o", kind, "run")));
+        EXPECT_TRUE(has_error(compiled, "CF-641", "no on writes")) << kind;
+        EXPECT_FALSE(has_error(compiled, "CF-646", "")) << kind;
+    }
+}
+
 TEST(EncodeWrite, AMaskIsWrittenWhole) {
     const Compiled compiled = compile_ok(with_outputs(
         point("reset",

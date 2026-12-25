@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.37 |
+| Contract version | 0.41 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -1372,7 +1372,7 @@ sent to the device. Every check runs for every source.
 | 3 | The operation is allowed for the output's kind (8.3) and control model: `SELECT`, `OPERATE`, `CANCEL` only on an `sbo` output; `DIRECT` from OPERATOR only on a direct output; `DIRECT` from AUTO or REMOTE on either. On an output of R-22 (8.13, "Interim"), or an output its protocol cannot write yet (`held`, with its reason: `CompiledOutput::held`, set by the protocol's `configure` from the output's digested keys alone; check 3 tests only whether the reason is empty), `DIRECT`, `SELECT` and `OPERATE` are refused, so no selection is made that no `OPERATE` could use; `CANCEL` follows its own rules (with no selection possible, OK `NOTHING_TO_CANCEL`); `READ_NOW` is allowed. A `held` output is never written: no fail-safe write of it is attempted, nor any `at_start` write, and each is logged as one that cannot be carried out (11.3) | Command | REJECTED, `WRONG_CONTROL_MODEL`; REJECTED, `NOT_SUPPORTED` (R-22 or `held`, nothing sent) |
 | 4 | The value: of the tag's type; finite (NaN and infinity are refused before any limit is compared); one of the kind's values (8.3); within the output's limits (CS 7.2); convertible to the raw type (8.4) | Command | REJECTED, `INVALID_VALUE` |
 | 5 | Source against mode (reference 8.1, below) | Command | NOT_AUTHORISED |
-| 6 | For AUTO, on an output whose area is `local_blocks_auto` (CS 7.1): the area's local-panel input (`authority.local_panel.input`, CS 7.1: the digital input of the physical local/remote switch, reference 8.3) reads GOOD and not active. While it is active, and while it is not GOOD (fail closed, ruling R-16), AUTO is refused | Command | NOT_AUTHORISED, `LOCAL_AUTHORITY` |
+| 6 | For AUTO, on an output whose area is `local_blocks_auto` (CS 7.1): the area's local-panel input (`authority.local_panel.input`, CS 7.1: the digital input of the physical local/remote switch, reference 8.3) reads GOOD and not active. While it is active, and while it is not GOOD (fail closed, ruling R-16), AUTO is refused. LOCAL_TIME and TIME_UNCERTAIN are not counted as flags of the input (ruling c59, D-362) | Command | NOT_AUTHORISED, `LOCAL_AUTHORITY` |
 | 7 | Selection rules (8.6) | Command | REJECTED, `NOT_SELECTED`, `ALREADY_SELECTED`, `SELECTION_MISMATCH`, `SELECTED` |
 | 8 | Device state (3.5): `DISABLED`, `MISMATCH`, `DEMOTED`, `REFUSING`, and `INITIALISING` before its identity check has passed (R-12; a `READ_NOW` on a demoted or refusing device is a probe instead, 8.14) | Command | REJECTED, `CONFIG_MISMATCH` (disabled, mismatch) or `DEVICE_UNAVAILABLE` (demoted, refusing, initialising) |
 | 9 | Write rate limits (8.9) | Command | REJECTED, `RATE_LIMITED` |
@@ -1386,7 +1386,8 @@ CS) is read at the check.
 - OPERATOR: only while the mode reads MANUAL with GOOD quality.
 - REMOTE: only while it reads REMOTE with GOOD quality.
 - AUTO: while it reads AUTO with GOOD quality; and, as the product owner ruled on 2026-11-23 (O-2), while it reads BAD with OWNER_DOWN as its
-  only flag and a stored value of AUTO. Only `scada-cmd` changes the mode,
+  only flag besides LOCAL_TIME and TIME_UNCERTAIN (c59, D-362) and a stored
+  value of AUTO. Only `scada-cmd` changes the mode,
   so while it is down the stored mode cannot change, and automatic control
   continues. Reference 14.4 keeps `scada-cmd` out of the watchdog chain, so
   the reference does not make control depend on it. This uses the stored
@@ -1395,7 +1396,9 @@ CS) is read at the check.
   the stored record unchanged, and when the owner's region is missing the
   value is 0, which fails the check. NOT_INIT, any other flag (RESTORED
   included), a value that is not 1, 2 or 3, and a read that is not
-  `SCADA_OK` fail the check for every source (fail closed). So AUTO writes
+  `SCADA_OK` fail the check for every source (fail closed). LOCAL_TIME and
+  TIME_UNCERTAIN are not counted as flags here: they describe the
+  timestamp, not the value (the committee's ruling c59 on #136, D-362). So AUTO writes
   are refused in the moment after a restart of `scada-cmd` until it has
   written its mode tags; `scada-cmd` writes them before anything else
   (phase 5).
@@ -1491,6 +1494,13 @@ protocol compiles it at `configure` and refuses what it cannot send.
   list fails after an earlier one succeeded, the result is DEVICE_ERROR
   with reason `PARTIAL`, the rest is not sent, and the framework reads back
   every member that has a read-back point (8.10).
+- A frame protocol fills an output's `on` and `off` lists only from an
+  explicit encoding of its target (CS A.5: `value`, `values`, `on` and
+  `off`, `mask`); a target written as its converted value carries the value
+  list alone. The framework relies on it: an output whose target has
+  `invert: true` and an `on` or `off` list is refused, CF-646 (17.1; 0.41,
+  D-363). A HAL's lists are its own (one write of the line, 13.5), never
+  an encoding.
 - The framework never reads a word, changes bits and writes it back, and
   never resends a stored image of a word.
 - Writes of several tags in one request (a curve, a table) are not in
@@ -1872,8 +1882,9 @@ keys; that refusal ends when the protocol writes the output.
 **control is lost** when all of these hold:
 
 1. **The output is in AUTO:** its mode tag reads AUTO with GOOD quality,
-   or reads BAD with OWNER_DOWN as its only flag and a stored value of AUTO
-   (`scada-cmd` down too; the exception of O-2, for this rule as for check
+   or reads BAD with OWNER_DOWN as its only flag besides LOCAL_TIME and
+   TIME_UNCERTAIN (c59, D-362) and a stored value of AUTO (`scada-cmd` down
+   too; the exception of O-2, for this rule as for check
    5). Any other mode, and any other read of the mode tag, is not AUTO.
 2. **`scada-control` is down:** the process that owns the output's auto
    request tag reads down by TD 10.1 (its heartbeat, its state, its
@@ -2494,6 +2505,34 @@ log at configure), counts per exception code (the log:
     them are no change. These two carry EPISODES, and per channel and kind
     the first goes at once and then at most one summary per 10 s, without
     WAS, with the events it stands for, as `io-device-demoted`.
+  - `io-channel-placement` (INFO, 0.38): once per OK open, CHANNEL,
+    PLACEMENT (`scan` or `helper`), WHY (the `HalPlacement` reason of
+    13.5: `scan_explicit`, `helper_explicit`, `iio`, `auto_platform` or
+    `auto_off_platform`) and CALL_BOUND_NS (13.5, `placement`). A channel
+    moved by 13.1's slow-call rule is `io-channel-moved`'s.
+  - `io-helper-started` (INFO, 0.38): a helper thread started, CHANNEL
+    and THREAD.
+  - `io-helper-stuck` (ERROR, 0.38): a helper did not return within its
+    channel's call bound plus 1 s at a stop or a channel end (13.1):
+    CHANNEL, BUS and CALL (`read_inputs`, `write_outputs` or
+    `set_safe_state`); the process then ends with the stall's exit status.
+  - `io-helper-realtime` (0.38): a helper's start, once, outside its
+    cycle: CHANNEL, RT_PRIORITY and APPLIED; INFO when SCHED_FIFO was
+    applied at the scan's priority minus 1; WARNING with REASON
+    (`refused` with ERRNO `EPERM`, `EINVAL` or `other`; `clamped` when
+    that priority would be below 1 or the scan's own; `scan-not-realtime`)
+    when it runs under the normal scheduler (13.1).
+  - `io-helper-unnamed` (WARNING, 0.38): a helper's thread name could not
+    be set: CHANNEL and ERRNO. It stops nothing.
+  - `io-channel-moved` (NOTICE, 0.38): a channel moved from the scan
+    thread to a helper by 13.1's slow-call rule, under SCHED_FIFO:
+    CHANNEL, SLOW_CALLS and CYCLES (the window), and THREAD. It lasts
+    until `scada-io` restarts.
+  - `io-slow-calls` (WARNING, 0.38): a channel's HAL calls on the scan
+    thread above 1 ms, counted and not moved (the normal scheduler, or an
+    explicit `every_cycle`): CHANNEL, SLOW_CALLS and CYCLES since the last
+    record; per channel the first at once, then at most one summary per
+    10 s.
   - `io-device-demoted` (WARNING) and `io-device-recovered` (NOTICE): a
     device of an open channel became DEMOTED after a failed HAL call, or
     RUNNING again (3.5, 13.5; 0.36): CHANNEL, DEVICE, and EPISODES, the
@@ -2522,12 +2561,18 @@ log at configure), counts per exception code (the log:
     write failed when its channel was ended without a process stop (a
     reload, a detach, or outputs removed at a generation change, 12, 9);
     `scada-io` keeps running and nothing retries it (0.29).
-  - The stop step `scada-io-safe` (13.4): `io-safe-loaded` (NOTICE,
-    SOURCE `generation` or `active`), or `io-safe-not-loaded` (ERROR,
-    CASE and REASON: no safe state was applied); per channel it could not
-    serve, `io-safe-channel` (CHANNEL, STATE); per output,
-    `io-safe-not-carried-out` (WARNING, OUTPUT, REASON) and
-    `io-safe-write-failed` (ERROR, OUTPUT, RESULT); at the end,
+  - `io-running-not-recorded` (ERROR, REASON), at most once per 10 s:
+    `scada-io` could not record its configuration for the stop step (13.4);
+    no line is opened and no live reload applied until it can (0.39).
+  - The stop step `scada-io-safe` (13.4): `io-safe-running-unusable`
+    (ERROR, REASON `missing`, `refused`, `version` or `no_match`: the
+    record of the configuration last served cannot be used; 0.39);
+    `io-safe-loaded` (NOTICE, SOURCE `running`, `generation`, `active` or
+    `no_file`), or `io-safe-not-loaded` (ERROR, CASE and REASON: no safe
+    state was applied); per channel it could not serve, `io-safe-channel`
+    (CHANNEL, STATE); per output, `io-safe-not-carried-out` (WARNING,
+    OUTPUT, REASON) and `io-safe-write-failed` (ERROR, OUTPUT, RESULT, also
+    for each output of a channel it could not serve); at the end,
     `io-safe-done` (NOTICE: WRITTEN, NOT_CARRIED_OUT,
     CHANNELS_NOT_SERVED).
 - Device demoted, recovered, refusing service and serving again are each
@@ -2786,6 +2831,17 @@ CS annex B.
     multi-function device, sleeps on the bus with the adapter's timeout): a
     helper thread;
   - every IIO channel: a helper thread in phase 2.
+
+  The backend answers which of these applies to a channel, and the
+  longest one of its HAL calls may take there (its call bound), through
+  `placement` (13.5; 0.38), on the main thread after each OK
+  `open_channel`. The framework logs each placement with its reason
+  (`io-channel-placement`, 11.3) and hands the state to the scan thread
+  or to the channel's helper accordingly. A call bound above 5 s
+  (`MAX_CALL_BOUND_NS`) fails the open: the framework closes the state and
+  the channel is FAILED, with a reason naming the bound and the cap, and
+  retried at its back-off as any FAILED open (13.5). So a helper's wait
+  at a stop is at most 6 s.
 - **Slow calls on the scan thread.** A HAL call that takes longer than 1 ms
   is counted. Under `SCHED_FIFO`, 3 such calls in 1,000 cycles move the
   channel to a helper until `scada-io` next starts, with a log record and
@@ -2797,7 +2853,8 @@ CS annex B.
 - A helper reads and writes its channels at their own period and hands
   samples to the scan thread through the bounded queue of 2.7; orders and
   safe states of those channels go through the helper too, one helper cycle
-  later.
+  later. A helper never writes a tag, and takes no lock the scan thread
+  takes.
 - Phase 2 reads single values. IIO analog outputs and buffered capture are
   reserved (CS annex B).
 - Digital inputs: debounce (CS), in the kernel where the controller
@@ -2806,10 +2863,33 @@ CS annex B.
 - The channel watchdog of 2.6 applies to the scan thread: a scan thread
   that does not complete a cycle for 3 periods plus 1 s ends the process,
   and the stop step (13.4) applies the safe states. A helper has a progress
-  counter too; a helper that does not complete a cycle within its bus
-  timeout plus 1 s leaves its points STALE and raises its channel's state,
-  without ending the process (its channel's outputs then cannot be written,
-  and their fail-safe writes are pending, 8.13).
+  counter too. A helper with no result within its channel's call bound
+  (13.5, `placement`) plus 1 s is treated as failed calls (3.5, 13.5;
+  0.38, the committee's ruling of 2026-12-24 under the product owner's
+  delegation), without ending the process:
+  - the channel's inputs go BAD with COMM_FAIL;
+  - its devices go DEMOTED with a new epoch, so check 8 refuses requests
+    to them with DEVICE_UNAVAILABLE (13.2);
+  - its fail-safe writes stay PENDING (8.13), and the stall does not
+    count toward `failsafe_max_refusals`;
+  - a late result is applied with its own times and counts by what it
+    says, and the devices are RUNNING again after 10 OK `read_inputs`
+    calls in a row.
+- **A helper stuck at a stop or a channel end** (0.38; the product
+  owner's ruling of 2026-12-24 on #107, C2). An orderly stop, and a
+  reload or generation change that ends a helper's channel, wait for the
+  helper to return for at most its channel's call bound plus 1 s. Past
+  that bound the process logs `io-helper-stuck` (ERROR, 11.3) and ends
+  with the stall's exit status (2.6), and the stop step (13.4) applies
+  the safe states:
+  - the stuck channel's fail-safe rows still PENDING are journalled
+    NOT_APPLIED (8.13.5), and its channel is not closed;
+  - a channel state a helper still holds is never freed or closed by
+    another thread;
+  - a thread blocked in the kernel ends only when its call returns, so
+    the process finishes exiting only then. The stop step retries a line
+    still held, or a bus still blocked, within its 5 s bound, and the
+    unit's stop timeout covers the whole budget (#107).
 - Thread stacks: 256 KiB for the scan thread and helpers, a build setting
   (larger under the sanitizer builds); with locked memory every stack is
   locked whole, so no thread of `scada-io` keeps the 8 MiB default. The
@@ -2866,20 +2946,46 @@ Opening lines, reload and detach run outside the cycle.
   unconditionally and journalled best-effort. The safe state is the
   output's `safe_state` (CS 7.2), applied without `scada-cmd` running.
 - **Orderly stop.** `on_shutdown` (default `safe`, 8.13), then the lines
-  are released.
+  are released. A channel served by a helper is waited for at most its
+  call bound plus 1 s; a helper stuck past it ends the process as 13.1
+  says, and the stop step applies its safe states.
 - **Crash.** The kernel releases a GPIO line when its descriptor closes and
   promises no level afterwards; most controllers keep the last level, some
   do not. The process that died cannot apply a safe state. The install tree
   provides a small stop step (`scada-io-safe`), run by the service manager
   after every stop of `scada-io`: a crash, an orderly stop (where it
-  repeats what the stop did) and a failed start. It reads the expanded file
-  whose `config_hash` is the current generation's (still in `/dev/shm`
-  after a crash), or the active version's when there is no generation;
-  requests the lines of outputs whose `on_shutdown` is `safe` or `release`;
-  writes that value; and releases them. It exits 0 when `scada-io` has no
-  channel, has a bound of 5 s, and does not run on a power cut, a kernel
-  fault or a watchdog reset, which are the hardware default's cases (CS
-  B.4).
+  repeats what the stop did) and a failed start. It reads the expanded
+  file of the configuration `scada-io` last served (below); requests the
+  lines of outputs whose `on_shutdown` is `safe` or `release`; writes that
+  value; and releases them. It does not run on a power cut, a kernel fault
+  or a watchdog reset, which are the hardware default's cases (CS B.4).
+- **The configuration last served** (0.39). `scada-io` records its
+  `config_id`, `config_hash` and generation in a file in its runtime
+  directory, replaced atomically before it opens any line under that
+  configuration; if it cannot be written, no line is opened. A reload
+  applied live, with the lines open (12), replaces the record before
+  anything of the new version takes effect, an output's fail-safe keys
+  (`on_shutdown`, the safe values) included: after a crash between the two
+  the step applies the new version's values. If the record cannot be
+  written, nothing of the reload takes effect and the running version's
+  keys stay in force: a failure that passes, so the reload is tried again
+  after the back-off, with `config_state` still 0 (10, 12). If the file is
+  missing or not usable, the step logs that at ERROR and reads the expanded file whose
+  `config_hash` is the current generation's (still in `/dev/shm` after a
+  crash), or the active version's when there is no generation. If the
+  configuration recorded cannot be loaded, the step writes nothing.
+- **The step's bound and exit status** (0.39). The step ends within 5 s.
+  Until then it tries again a channel whose lines another process still
+  holds (`EBUSY`) and a write that a blocked bus did not take; a refused
+  write and an absent device are final. It exits 0 when `scada-io` has no
+  channel or every write was made, and with a failure status when no
+  configuration could be loaded (`io-safe-not-loaded`) or an output could
+  not be written (`io-safe-write-failed`), so that the service manager
+  shows the step as failed. Each output of a channel that could not be
+  opened or begun counts as not written, with its own
+  `io-safe-write-failed`. An output the step is designed not to write does
+  not fail it: one whose `on_shutdown` is `hold`, and one its backend holds
+  or with `write_limits` (`io-safe-not-carried-out`).
 - **After the step.** Once the step releases a line, nothing is promised:
   the safe state holds only on controllers that keep the last level of a
   released line. That is a **deployment requirement** of local outputs
@@ -2910,7 +3016,8 @@ no mutable state. No exception crosses the interface in either direction
 - **Time.** "Microseconds" holds for GPIO lines on a memory-mapped
   controller only. An I2C or SPI device, behind GPIO or IIO, can block in
   the kernel for milliseconds, so such a backend runs on a helper (13.1)
-  with a deadline per call, and past it the stall rule of 13.1 applies.
+  with a bound per call, the call bound that `placement` reports, and
+  past it the stall rule of 13.1 applies.
   `set_safe_state` cannot overtake a transfer hung in the kernel: a
   fail-safe write to a channel whose helper is stuck stays PENDING until
   the transfer returns or the helper is ended.
@@ -2952,6 +3059,44 @@ enum class HalWriteResult : std::uint8_t {
     NOT_WRITTEN,  // nothing was written (the channel was not usable)
     UNKNOWN       // the call failed part way; the line's level is not known
 };
+
+// Why a channel's calls run where they do (13.1; 0.38), for the record of
+// its placement (11.3, `io-channel-placement`).
+enum class PlacementReason : std::uint8_t {
+    SCAN_EXPLICIT = 1,  // `scan: every_cycle`: the scan thread
+    HELPER_EXPLICIT,    // `scan: helper`: a helper
+    IIO,                // every `iio` channel: a helper (phase 2)
+    AUTO_PLATFORM,      // `scan: auto`, the chip and every ancestor on the
+                        // platform bus (memory-mapped): the scan thread
+    AUTO_OFF_PLATFORM   // `scan: auto`, an ancestor on another bus: a helper
+};
+
+// Where a channel's calls run, and how long one may take (13.1; 0.38).
+struct HalPlacement {
+    // True: read_inputs, write_outputs and set_safe_state of the channel
+    // run on a helper thread (`scan: helper`, every `iio` channel, an
+    // `auto` GPIO chip with an ancestor off the platform bus); false: on
+    // the scan thread.
+    bool helper = false;
+    // The longest one of those calls may take on the channel, derived by
+    // the backend from what the open found: for a bus, the messages per
+    // call times the bus's own timeout per message times its tries; for
+    // SPI, the kernel's own wait for each transfer (about twice the
+    // transfer's time at its speed, plus 200 ms), summed over the call's
+    // transfers, so that the stall rule never fires before the kernel
+    // gives up. Greater than 0 and at most MAX_CALL_BOUND_NS. The stall
+    // bound and the join bound of 13.1 are this plus 1 s.
+    std::int64_t call_bound_ns = 0;
+    // Why: it agrees with `helper` (SCAN_EXPLICIT and AUTO_PLATFORM with
+    // false, the others with true).
+    PlacementReason reason = PlacementReason::SCAN_EXPLICIT;
+};
+
+// The cap on a call bound (0.38): 5 s. A channel whose derived bound is
+// above it fails its open: the framework closes the state and treats the
+// open as FAILED, with a reason naming the bound and the cap. So the stop
+// budget is fixed (13.4).
+inline constexpr std::int64_t MAX_CALL_BOUND_NS = 5'000'000'000;
 
 // A channel's open lines: the backend's state, a class derived from this.
 // Created by open_channel on the main thread and owned by the framework,
@@ -3016,6 +3161,16 @@ public:
     virtual void close_channel(const CompiledChannel& channel,
                                HalChannelState& state) const noexcept = 0;
 
+    // Main thread, after open_channel answered OK on `state`, before the
+    // state is handed over (13.1; 0.38). Makes no system call and
+    // allocates nothing: what the answer needs (the chip's bus, the bus's
+    // timeout) is found by open_channel and kept in `state`. The answer is
+    // the same for the same state, until the channel is closed and opened
+    // again.
+    [[nodiscard]] virtual HalPlacement placement(
+        const CompiledChannel& channel,
+        const HalChannelState& state) const noexcept = 0;
+
     // Scan thread, or the channel's helper (13.1). Reads every input point
     // of `channel` once, one sample each, into `out`; a sample's `point`
     // is the point's index within the channel, as HalWrite's. Allocates
@@ -3078,8 +3233,11 @@ public:
   5. after every channel, `clock_nanosleep` to the next period.
 
   No call allocates, and none makes a system call outside 13.3. A helper
-  holds nothing that `set_safe_state` needs. A helper stuck past its bus
-  timeout leaves both its orders and its fail-safe writes PENDING.
+  holds nothing that `set_safe_state` needs. A helper stuck past its call
+  bound plus 1 s is treated as failed calls (13.1): its fail-safe writes
+  stay PENDING, an order whose write is in flight is answered TIMEOUT
+  `NO_RESPONSE` once and never again by the late result, and at a stop
+  or a channel end 13.1's bounded wait applies.
 - **Results.**
   - An order's write (8.8): OK answers OK; REFUSED answers DEVICE_ERROR
     `DEVICE_FAULT`; NOT_WRITTEN answers REJECTED `COMM_FAIL`; UNKNOWN
@@ -3592,8 +3750,9 @@ places it: at the device instance, with the template's line in a note.
 | CF-643 | A fail-safe entry its output cannot express (CS 7.4, 8.13), never the interim of R-22, which refuses no tree | `output {name}: {action} cannot be carried out` |
 | CF-644 | A reference to something that is not on this driver (a target, a poll group, an enumeration, an area) | `{key}: {name} is not on this driver` |
 | CF-645 | An enabled channel of a frame protocol whose stop budget (10) exceeds 62 s; placed at the channel | `channel {name}: stop budget {b} ms exceeds 62000 ms ({parts})`, where `{parts}` is `lists of several writes: {device} {ms} ms, ...` (each unit by its first device), `longest single write: {device} {ms} ms`, or both separated by `; `; milliseconds rounded up |
+| CF-646 | An output whose target point has `invert: true` and an explicit write encoding (CS A.5: `value`, `values`, `on` and `off`, `mask`), on a frame protocol; placed at the output's `target` (0.41; #136 c69, D-363) | `output {name}: target {point} has invert: true and an explicit write encoding; give one or the other` |
 
-CF-646 to CF-649 and CW-641 to CW-649 stay reserved. A code is added here,
+CF-647 to CF-649 and CW-641 to CW-649 stay reserved. A code is added here,
 with a minor version, before the framework emits it.
 
 ## 18. Rulings of the product owner, 2026-11-23
@@ -3758,6 +3917,10 @@ match, so these are no longer differences from the reference in force.
 | 0.36 | 2026-12-23 | Ruled by the product owner on 2026-12-23 (#518; https://github.com/Malekkz/MBox/issues/518#issuecomment-7991177591; D-344). 0.35 is #509's. 3.5: a local-channel row. A device of an open local channel whose HAL call fails (`read_inputs`; from 107-c2b `write_outputs`) is DEMOTED, its points BAD with COMM_FAIL, and RUNNING again after 10 OK `read_inputs` calls in a row; it skips INITIALISING. The scan publishes each change with a new epoch: the atomic first when the state gets worse, the tag first when it becomes RUNNING. 13.2 and 13.5: check 8 refuses requests to such a device with DEVICE_UNAVAILABLE; an order taken before the change is refused at its execution; an order already written keeps its own result; a `READ_NOW` to such a device is answered after the channel's next scan read: OK if it succeeds, TIMEOUT `NO_RESPONSE` if it fails (the read's outcome COMM_FAIL, 8.14); it sends no probe of its own, so 8.14's one probe per 10 s does not apply. 13.5, ruled by the committee on 2026-12-23 at the owner's delegation (https://github.com/Malekkz/MBox/issues/518#issuecomment-7999019499): a due fail-safe write is held only while the HAL calls fail and goes out in the cycle after the first OK call, while orders stay refused until RUNNING. 11.3: `io-device-demoted` (WARNING) and `io-device-recovered` (NOTICE), CHANNEL, DEVICE and EPISODES, per device and kind the first at once and then at most one summary per 10 s. 11.1, by the same ruling: what each signal means for a local channel, `period.<group>` the scan's achieved period over its last 10 completed `read_inputs` calls. **Migration:** none for a protocol driver. `scada-io` now publishes DEMOTED on a HAL failure where it kept RUNNING, so a request to such a device ends REJECTED DEVICE_UNAVAILABLE at check 8 where it was written by `write_outputs`; and it now writes the system tags of 11.1 for its channels and devices, `period.<group>` included, which read BAD NOT_INIT before (#518), with the local meanings 11.1 now gives. No key, default or `config_hash` changes. |
 | 0.36 (erratum) | 2026-12-24 | Editorial, no version bump and no change of behaviour (#136, the lead's errata of 2026-12-24). 13.5, "A channel `open_channel` could not open": commands to it are refused at check 11, REJECTED `COMM_FAIL`, nothing sent, as a remote order whose connection is down, where the text said check 8, whose list does not name the `CONNECTING` its devices are published in (D-254, deviation A-3). 13.5 also says what 3.5 already decides for a disabled device of an enabled channel: the backend leaves its lines out, so they are not requested, read or written, and a write that names one is REFUSED (D-334). **Migration:** none. |
 | 0.37 | 2026-12-24 | Ruled by the committee at the owner's delegation (#525, option B; https://github.com/Malekkz/MBox/issues/525#issuecomment-8025768498; D-346), with the lead's conditions on the plan. Of #525 and #528 (107-c2b), the first to merge takes 0.37 and the other the next, in merge order. 13.5: `HalStatus::GONE`, from `read_inputs` only, for a channel whose device went away after its open. A channel without outputs is ended: its points 5.2's ABSENT, its devices CONNECTING with a new epoch, its `state` 0, its requests refused COMM_FAIL at check 11, a held `READ_NOW` answered TIMEOUT `NO_RESPONSE`; it is handed back to the main thread with release and acquire, closed with no `set_safe_state`, and opened again as for ABSENT at its maximum back-off. The reopen starts each point's input state again, and the points stay ABSENT until its first read. A channel with outputs treats GONE as a FAILED call until #525's second part (D-351). 3.5: a local-channel row for CONNECTING while gone. 11.1: `points_absent` and `state` while gone. 11.3: `io-channel-open` STATE `gone` (WARNING) and its return STATE `open` WAS `gone` (NOTICE), with EPISODES, per channel and kind the first at once and then one summary per 10 s. **Migration:** a backend that never answers GONE is unaffected; one that does answers it from `read_inputs` only in this version. The `gpio` backend answers GONE for ENODEV on a read, where it answered FAILED. A local input channel whose chip is unplugged now reads 5.2's ABSENT with its devices CONNECTING, where it read COMM_FAIL with its devices DEMOTED, and is opened again when the chip is back, without a restart of `scada-io`; a consumer or an alarm keyed on COMM_FAIL sees ABSENT for such a chip. No key, default, tag or `config_hash` changes. |
+| 0.38 | 2026-12-24 | Approved by the product owner on 2026-12-24 (#107, items C1 and C2 of the 107-f plan; https://github.com/Malekkz/MBox/issues/107#issuecomment-8039923491; D-359). 0.37 is #525's (D-346). 13.5: a new `Hal` call, `placement`, on the main thread after each OK `open_channel` and before the hand-over, makes no system call and allocates nothing; it returns `HalPlacement`: whether the channel's calls run on a helper thread, why (`PlacementReason`: `scan: every_cycle`, `scan: helper`, `iio`, `auto` on the platform bus, `auto` off it), and its call bound, the longest one HAL call may take on the channel, derived by the backend and greater than 0; the answer is fixed until the channel is opened again. 13.1: the placement decides the scan thread or a helper; the helper's stall bound is the call bound plus 1 s, where it was "its bus timeout" plus 1 s; a helper never writes a tag and takes no lock the scan takes; a helper stuck at an orderly stop, or at a reload or generation change that ends its channel, is waited for at most the call bound plus 1 s, then the process logs `io-helper-stuck` and ends with the stall's exit status, its PENDING rows journalled NOT_APPLIED, its channel not closed and its state never freed by another thread; the process finishes exiting only when the stuck call returns, and the stop step retries within its 5 s; a call bound is at most 5 s (`MAX_CALL_BOUND_NS`), and a channel whose derived bound is above it fails its open (FAILED, with a reason naming the bound and the cap), so the stop budget is fixed. 11.3 also gains `io-helper-realtime`, `io-helper-unnamed`, `io-channel-moved` and `io-slow-calls`. 13.1, the committee's ruling of 2026-12-24 under the owner's delegation (https://github.com/Malekkz/MBox/issues/107#issuecomment-8039975280): a helper with no result within the call bound plus 1 s is treated as failed calls (3.5, 0.36): its inputs BAD with COMM_FAIL, its devices DEMOTED with a new epoch (check 8 answers DEVICE_UNAVAILABLE), its fail-safe writes PENDING and not counted toward `failsafe_max_refusals`, an order in flight answered TIMEOUT `NO_RESPONSE` once (13.5); a late result is applied with its own times, and the devices are RUNNING after 10 OK reads; where 0.36 said its points went STALE and its channel's state rose. 13.4 and 13.5 cite it. 11.3: `io-channel-placement`, `io-helper-started` and `io-helper-stuck`. **Migration:** none for a protocol driver, a key, a default, a tag or a `config_hash`; no helper ran before, so the stall's new meaning changes no running tree. A backend whose derived call bound would be above 5 s fails that channel's open; no backend in the tree derives one. Every `Hal` backend implements `placement`: the test HAL and the simulator from the channel's `scan`, the `gpio` backend from the binding and the chip's bus that its open found, the `iio` backend (107-h) with `helper` true. The code follows in 107-f1a, which adds the call to `scada/driver/hal.h` and the backends; until then a channel that needs a helper is refused at its open, as before, so no tree behaves differently. |
+| 0.39 | 2026-12-24 | Ruled by the product owner on 2026-12-24 (Q8 of 107-c2b; https://github.com/Malekkz/MBox/issues/107#issuecomment-8039923491; D-354). 13.4: the stop step reads the expanded file of the configuration `scada-io` last served, which `scada-io` records in its runtime directory before it opens any line under it and before a live reload applies anything of a new version; without a usable record, the file of the generation or of the active version, as before; a recorded configuration that cannot be loaded writes nothing. The step tries a held line and a blocked bus again within its 5 s, and exits with a failure status when no configuration could be loaded or an output could not be written. 11.3: `io-running-not-recorded` and `io-safe-running-unusable` (ERROR); SOURCE `running` of `io-safe-loaded`; `io-safe-write-failed` also for each output of a channel not served. **Migration:** none for a protocol driver, a key, a tag or a `config_hash`. The unit of `scada-io` needs a runtime directory, writable by `scada-io` and kept until its stop step has run, which runs as the same user (107-e2); without it `scada-io` opens no line. |
+| 0.40 | 2026-12-24 | Ruled by the committee at the owner's delegation on 2026-12-24 (#136 batch 1, point c59; https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; D-362, superseding D-150 in part). 0.37, 0.38 and 0.39 are #525 a's, #107 107-f0's and #107 107-c2b-2's. 8.2: checks 5 and 6 do not count LOCAL_TIME or TIME_UNCERTAIN as flags of the mode tag or the local-panel input: both describe the timestamp, not the value. The same holds where the same predicates run: O-2 (BAD with OWNER_DOWN and a stored AUTO), check 6 again before an AUTO order's first byte (R-21) and before each AUTO refresh (R-20), 8.12's mode test before a refresh ("as check 5"), the fail-safe's read of an AUTO mode while `scada-cmd` is down, and a live selection's end on a mode change (8.6). The rate's reference (D-150) still refuses a target that reads TIME_UNCERTAIN. **Migration:** a request whose mode tag or panel input reads GOOD with TIME_UNCERTAIN, and an AUTO request whose mode reads BAD with OWNER_DOWN and TIME_UNCERTAIN, are no longer refused at checks 5 and 6; an AUTO order or refresh is no longer stopped by such a panel input; a selection whose mode tag gains TIME_UNCERTAIN is no longer ended as a mode change. Every other flag still fails, alone or beside these two. No key, default, tag or `config_hash` changes. |
+| 0.41 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c69, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 17.1: **CF-646**, an output whose target has `invert: true` and an explicit write encoding, refused by the framework's compile, so at the start and in the check mode (stage 7). 8.5: a frame protocol fills an output's `on` and `off` lists only from an explicit encoding, a requirement the rule relies on. Until 0.41 such an output wrote the encoding as written and `invert` did not apply to its writes (D-185's interim). **Migration:** a tree with the combination, accepted before, is refused at stage 7 and at the start; give the encoding's patterns as the device needs them and drop `invert`, or drop the encoding. No other code, key or default changes. |
 | (number at release) | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c44.T4 and c47.5, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-367), with configuration schemas contract (number at release). 8.13.1: the local-output defaults `on_shutdown: safe` and `on_control_loss: { safe, after: 0s }` are for a `single`, `double` or `setpoint`; a `step`, `pulse` or `trigger` and a dangerous target default to `hold`, as CS 7.2 says. **Migration:** no behaviour changes; `scada-conf` writes these defaults into the expanded file, and has given these outputs `hold` since D-124. The former row read as `safe` for every local output. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |

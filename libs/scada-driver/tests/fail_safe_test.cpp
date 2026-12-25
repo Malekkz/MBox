@@ -434,6 +434,69 @@ TEST(FailSafeRepeats, OkAppliesAndIsNotRepeated) {
     EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
 }
 
+// --- Late answers (D-359) ----------------------------------------------------
+
+// A write's attempt: every change of the row's state or condition makes a
+// write of the attempt before late.
+TEST(FailSafeLate, TheAttemptMovesAtEveryStateOrConditionChange) {
+    Rig rig;
+    seen_up(rig);
+    const std::uint32_t before = rig.table.attempt(0);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    const std::uint32_t sent = rig.table.attempt(0);
+    EXPECT_NE(sent, before);  // CONTROL_LOST entered, PENDING
+    // Nothing changes while the write is out: the answer is of this attempt.
+    rig.table.evaluate(0, 2 * SECOND_NS, input(ControlRead::DOWN));
+    EXPECT_EQ(rig.table.attempt(0), sent);
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::OK);
+    EXPECT_NE(rig.table.attempt(0), sent);  // APPLIED
+}
+
+// The condition ends and starts again while a write of the first is out:
+// a late OK must not apply the new condition, and is journalled.
+TEST(FailSafeLate, ALateOkLeavesTheNewConditionPendingAndIsJournalled) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    const std::uint32_t sent = rig.table.attempt(0);
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::UP)));   // ended
+    ASSERT_TRUE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));  // again
+    ASSERT_NE(rig.table.attempt(0), sent);
+    (void)rig.records();
+    rig.table.late(0, 5 * SECOND_NS, HalWriteResult::OK);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    const std::vector<FailSafeRecord> records = rig.records();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records[0].event, FailSafeEvent::LATE_WRITE);
+    EXPECT_EQ(records[0].to, FailSafeState::PENDING);
+    EXPECT_EQ(records[0].condition, FailSafeCondition::CONTROL_LOST);
+}
+
+TEST(FailSafeLate, ALateRefusalCountsNoRefusalAndIsJournalled) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::UP)));
+    ASSERT_TRUE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+    (void)rig.records();
+    // Three late refusals: none counts toward max_refusals (3).
+    for (int each = 0; each < 3; ++each) {
+        rig.table.late(0, 5 * SECOND_NS, HalWriteResult::REFUSED);
+    }
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    EXPECT_EQ(rig.records().size(), 3U);
+}
+
+TEST(FailSafeLate, ALateNotWrittenIsNotJournalled) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    (void)rig.records();
+    rig.table.late(0, 3 * SECOND_NS, HalWriteResult::NOT_WRITTEN);
+    EXPECT_TRUE(rig.records().empty());
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+}
+
 TEST(FailSafeRepeats, ARefusalRepeatsAfterTheRetryAndFailsAtTheMost) {
     Rig rig;
     seen_up(rig);

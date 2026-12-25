@@ -74,36 +74,79 @@ int use_normal_scheduler() noexcept {
 }
 
 std::optional<int> kept_scheduler_policy() noexcept {
-    int policy = SCHED_OTHER;
-    sched_param parameters{};
-    if (::pthread_getschedparam(::pthread_self(), &policy, &parameters) != 0 ||
-        policy == SCHED_OTHER) {
+    // pid 0: the calling thread.
+    const int read = ::sched_getscheduler(0);
+    if (read < 0) {
+        return std::nullopt;
+    }
+    const int policy = read & ~SCHED_RESET_ON_FORK;
+    if (policy == SCHED_OTHER) {
         return std::nullopt;
     }
     return policy;
 }
 
+bool resets_on_fork() noexcept {
+    const int read = ::sched_getscheduler(0);
+    return read >= 0 && (read & SCHED_RESET_ON_FORK) != 0;
+}
+
 namespace {
 
-// The REASON of the kept-policy record for `policy`, whole, so that writing
-// it allocates nothing.
-std::string_view kept_reason(int policy) noexcept {
+// The REASONs of the kept-policy record, whole, so that writing one
+// allocates nothing, and each within a field's bytes (a longer one would be
+// cut).
+constexpr std::string_view REFUSED_IDLE =
+    "the normal scheduler was refused: the process runs under SCHED_IDLE and "
+    "may not leave it";
+constexpr std::string_view REFUSED_BATCH =
+    "the normal scheduler was refused: the process runs under SCHED_BATCH and "
+    "may not leave it";
+constexpr std::string_view REFUSED_FIFO =
+    "the normal scheduler was refused: the process runs under SCHED_FIFO and "
+    "may not leave it";
+constexpr std::string_view REFUSED_RR =
+    "the normal scheduler was refused: the process runs under SCHED_RR and may "
+    "not leave it";
+constexpr std::string_view REFUSED_IDLE_RESET =
+    "the normal scheduler was refused: SCHED_IDLE (reset on fork) may not be "
+    "left";
+constexpr std::string_view REFUSED_BATCH_RESET =
+    "the normal scheduler was refused: SCHED_BATCH (reset on fork) may not be "
+    "left";
+constexpr std::string_view REFUSED_FIFO_RESET =
+    "the normal scheduler was refused: SCHED_FIFO (reset on fork) may not be "
+    "left";
+constexpr std::string_view REFUSED_RR_RESET =
+    "the normal scheduler was refused: SCHED_RR (reset on fork) may not be "
+    "left";
+constexpr std::string_view REFUSED_OTHER =
+    "the normal scheduler was refused: the process runs under a policy it may "
+    "not leave";
+static_assert(REFUSED_IDLE.size() <= LOG_MAX_VALUE_BYTES &&
+              REFUSED_BATCH.size() <= LOG_MAX_VALUE_BYTES &&
+              REFUSED_FIFO.size() <= LOG_MAX_VALUE_BYTES &&
+              REFUSED_RR.size() <= LOG_MAX_VALUE_BYTES &&
+              REFUSED_IDLE_RESET.size() <= LOG_MAX_VALUE_BYTES &&
+              REFUSED_BATCH_RESET.size() <= LOG_MAX_VALUE_BYTES &&
+              REFUSED_FIFO_RESET.size() <= LOG_MAX_VALUE_BYTES &&
+              REFUSED_RR_RESET.size() <= LOG_MAX_VALUE_BYTES &&
+              REFUSED_OTHER.size() <= LOG_MAX_VALUE_BYTES);
+
+// The REASON for `policy`; `reset_on_fork` when it carries
+// SCHED_RESET_ON_FORK.
+std::string_view kept_reason(int policy, bool reset_on_fork) noexcept {
     switch (policy) {
         case SCHED_IDLE:
-            return "the normal scheduler was refused: the process runs under "
-                   "SCHED_IDLE and may not leave it";
+            return reset_on_fork ? REFUSED_IDLE_RESET : REFUSED_IDLE;
         case SCHED_BATCH:
-            return "the normal scheduler was refused: the process runs under "
-                   "SCHED_BATCH and may not leave it";
+            return reset_on_fork ? REFUSED_BATCH_RESET : REFUSED_BATCH;
         case SCHED_FIFO:
-            return "the normal scheduler was refused: the process runs under "
-                   "SCHED_FIFO and may not leave it";
+            return reset_on_fork ? REFUSED_FIFO_RESET : REFUSED_FIFO;
         case SCHED_RR:
-            return "the normal scheduler was refused: the process runs under "
-                   "SCHED_RR and may not leave it";
+            return reset_on_fork ? REFUSED_RR_RESET : REFUSED_RR;
         default:
-            return "the normal scheduler was refused: the process runs under "
-                   "a policy it may not leave";
+            return REFUSED_OTHER;
     }
 }
 
@@ -120,7 +163,7 @@ void record_kept_scheduler_policy(Logger& logger,
                "policy",
                {{"MESSAGE_ID", message_id},
                 {"THREAD", "main"},
-                {"REASON", kept_reason(*kept)}});
+                {"REASON", kept_reason(*kept, resets_on_fork())}});
 }
 
 std::string_view scheduler_name(int policy) noexcept {

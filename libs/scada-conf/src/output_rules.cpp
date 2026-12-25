@@ -47,7 +47,6 @@ constexpr std::uint16_t CF_NVM_CYCLIC = 706;
 constexpr std::uint16_t CF_NO_FEEDBACK = 709;
 constexpr std::uint16_t CF_NO_SAFE_STATE = 710;
 constexpr std::uint16_t CF_NO_INTERLOCKS = 711;
-constexpr std::uint16_t CW_NO_INTERLOCK = 712;
 constexpr std::uint16_t CF_REFRESH_OR_RELEASE = 714;
 constexpr std::uint16_t CF_LOCAL_PANEL = 718;
 constexpr std::uint16_t CF_NO_SAFE_ACTION = 719;
@@ -489,28 +488,19 @@ private:
         }
     }
 
-    // CF-711 and CW-712: every kind but `setpoint` lists its interlocks
-    // (7.2, ruling O-21), an empty list when none applies.
+    // CF-711: every kind but `setpoint` lists its interlocks (7.2, ruling
+    // O-21), an empty list when none applies. The key's absence is the
+    // omission O-21 refuses; an empty list, or a map with both lists empty,
+    // is the deliberate decision it asks for and gets no diagnostic (D-365,
+    // which retired CW-712).
     void check_interlocks(const Reader& reader, NodeId output, NodeId name,
                           const std::string& head, std::string_view kind) {
         if (kind == "setpoint") {
             return;
         }
-        const std::optional<NodeId> interlocks =
-            reader.child(output, "interlocks");
-        if (!interlocks) {
+        if (!reader.child(output, "interlocks")) {
             error(reader, name, CF_NO_INTERLOCKS,
                   head + " needs interlocks (an empty list if none applies)");
-            return;
-        }
-        const Document& document = reader.document();
-        const bool empty = document.kind(*interlocks) == NodeKind::SEQUENCE
-                               ? document.items(*interlocks).empty()
-                               : reader.items(*interlocks, "on").empty() &&
-                                     reader.items(*interlocks, "off").empty();
-        if (empty) {
-            warning(reader, *interlocks, CW_NO_INTERLOCK,
-                    head + " has no interlock");
         }
     }
 

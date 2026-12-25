@@ -154,10 +154,10 @@ across jobs" (decisions D-68, D-303).
 
 `.github/workflows/pipeline.yml` runs on every pull request and on every push
 to `main`. On a pull request it runs when one is opened, reopened or pushed
-to, when a draft is marked ready, and when its base branch changes; an edit
-of only the title or the description runs no job (D-112). Each job is one
-check on the pull request, and each runs the commands above and nothing
-else:
+to, when a draft is marked ready, when its base branch changes, and when it
+is given the label `ci: full`; an edit of only the title or the description,
+or another label, runs no job (D-112). Each job is one check on the pull
+request, and each runs the commands above and nothing else:
 
 | Check | Runs | Machine |
 | --- | --- | --- |
@@ -176,8 +176,41 @@ else:
 | `clang build (P)` | For P `clang-dev` and `clang-release`: checks that the Clang presets set only the compiler (`tools/check/clang_presets.py`), then builds the whole tree with Clang and the flags of `dev` or `release`; no tests (decision D-295) | x86-64 |
 | `clang build` | Passes only if both Clang build shares passed | x86-64 |
 
-A first job, `events`, decides whether the run tests anything; every other
-job needs it. `events` must not be a required check, because it succeeds in
+A first job, `events`, decides whether the run tests anything, and its
+scope (D-368); every other job needs it. The scope is `docs` when every path
+a pull request changes is under `docs/` (`tools/check/ci_scope.py`), and
+`full` otherwise: for every push to `main`, for a dispatch (unless its input
+`scope` is `auto`), and for a pull request with the label `ci: full`, which
+a reviewer adds to force a full run; adding it to a pull request whose run
+is already full starts that run again. `events` decides with the base's copy
+of `ci_scope.py`, so that a pull request does not judge itself, and a change
+to that script is always `full`. It prints the scope, why, and the paths it
+counted. Under `docs`, no share job and no lint share runs:
+`check (format)` runs the source-only checks (the formatter, the decisions
+check, the self-tests of the checks, the conformance indexes against the
+contracts, and the relative links of `docs/` and every `README.md`), and
+the required checks `build and test (A)`, `release build and test (A)`,
+`perf`, `sanitizers`, `clang build`, `fuzz` and `model check` pass with
+"docs only: not built". `check` then requires `check (format)` and the
+lint shares skipped. The skipped share jobs are not required under `docs`.
+The full pipeline still runs on `main` after every merge. A draft pull
+request has scope `check` (D-368): the lint runs as under `full`, nothing is
+built, and the required checks pass with "check only: not built"; marking
+it ready runs the pipeline in full. A draft that changes only `docs/` is
+`docs`.
+
+The jobs that compile put the compiler cache sccache in front of the
+compilers (`.github/actions/setup-build-machine`, D-368): a release binary
+pinned by its SHA-256, through `CMAKE_<LANG>_COMPILER_LAUNCHER` in the
+job's environment, so nothing in the CMake files changes. Its cache is kept
+under the preset, the architecture and the compilers' versions. Every run
+reads it; only a push to `main` saves it, one job per key, so that every
+pull request reads `main`'s cache. Each such job prints its hits in a step
+`Compiler cache (record)`. The pipeline's perf shares use it, one key per
+share; the `measurements` workflow does not. Each key holds at most
+512 MiB, so that the 15 keys stay within the repository's 10 GB of caches.
+
+`events` must not be a required check, because it succeeds in
 a run that tests nothing. The checks meant to be required are these nine
 of the table: `build and test (x86-64)`, `build and test (ARM64)`,
 `release build and test (x86-64)`, `release build and test (ARM64)`,

@@ -205,7 +205,9 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
             results[each] = HalWriteResult::REFUSED;
             continue;
         }
-        const bool level = (write.value.number_u & 1U) != 0;
+        // The pattern: a list's fixed value and every fail-safe value carry
+        // nothing else (8.4, `fail_safe_raw`).
+        const bool level = (write.value.pattern & 1U) != 0;
         if (lines->shared != nullptr) {
             bool refused = false;
             const std::uint32_t shared = shared_line(*lines, write.point);
@@ -564,6 +566,36 @@ void IoHal::close_channel(const CompiledChannel& channel,
 #endif
     // A simulator's private memory goes with the state, which the framework
     // frees.
+}
+
+driver::HalPlacement IoHal::placement(
+    const CompiledChannel& channel,
+    const HalChannelState& /*state*/) const noexcept {
+    const ChannelBinding* const binding = channel_binding(channel);
+    const bool every_cycle =
+        binding != nullptr && binding->scan == Scan::EVERY_CYCLE;
+    if (on_gpio(channel)) {
+        // Only a chip on the platform bus opens in this build (D-345): its
+        // calls are the scan thread's (DI 13.1), and one is a memory-mapped
+        // controller's ioctl (D-359).
+        return driver::HalPlacement{
+            .helper = false,
+            .call_bound_ns = GPIO_PLATFORM_CALL_BOUND_NS,
+            .reason = every_cycle ? driver::PlacementReason::SCAN_EXPLICIT
+                                  : driver::PlacementReason::AUTO_PLATFORM};
+    }
+    // A simulator channel by its `scan` (B.1): only an explicit `helper`
+    // runs on a helper; `auto` is the scan thread's, as a memory-mapped
+    // chip's would be. A call waits at most the delay the tool may set.
+    const bool helper = binding != nullptr && binding->scan == Scan::HELPER;
+    driver::PlacementReason reason = driver::PlacementReason::AUTO_PLATFORM;
+    if (helper) {
+        reason = driver::PlacementReason::HELPER_EXPLICIT;
+    } else if (every_cycle) {
+        reason = driver::PlacementReason::SCAN_EXPLICIT;
+    }
+    return driver::HalPlacement{
+        .helper = helper, .call_bound_ns = SIM_CALL_BOUND_NS, .reason = reason};
 }
 
 SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,

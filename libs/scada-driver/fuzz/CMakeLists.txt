@@ -38,3 +38,10 @@ scada_add_fuzz_target(check_fuzz
   DEPENDS scada::driver scada::conf)
 target_include_directories(check_fuzz PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+
+# What scada-io's stop step reads of scada-io's runtime directory (D-354).
+scada_add_fuzz_target(running_config_fuzz
+  SOURCES running_config_fuzz.cpp
+  DEPENDS scada::driver)
+target_include_directories(running_config_fuzz PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)

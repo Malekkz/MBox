@@ -67,6 +67,9 @@ struct ScanTestOptions {
     // `--absent-reopens K`: then the next K opens answer ABSENT (#525).
     std::uint32_t gone_after_reads = 0;
     std::uint32_t absent_reopens = 0;
+    // `--helper`: the test HAL places its channel on a helper thread
+    // (13.1, 13.5 `placement`; D-359).
+    bool helper = false;
     bool help = false;
 };
 
@@ -104,6 +107,9 @@ public:
         std::unique_ptr<HalChannelState>& state) const noexcept override;
     void close_channel(const CompiledChannel& channel,
                        HalChannelState& state) const noexcept override;
+    [[nodiscard]] HalPlacement placement(
+        const CompiledChannel& channel,
+        const HalChannelState& state) const noexcept override;
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,
         SampleSink& out) const noexcept override;
