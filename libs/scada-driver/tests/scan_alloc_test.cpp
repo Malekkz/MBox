@@ -326,6 +326,22 @@ TEST(ScanAllocation, TheCountSeesTheCLibrarysAllocatorAndAMapping) {
     EXPECT_EQ(counted, 2U);
 }
 
+// `count` scans of `engine`, each followed by the helper's turn on
+// `channel`: how many requests the helper served.
+std::uint64_t exchanges(ScanEngine& engine, const Hal& hal,
+                        const CompiledChannel& channel, HalChannelState& state,
+                        detail::HelperMailbox& mailbox, const Clock& clock,
+                        int count) {
+    std::uint64_t served = 0;
+    for (int each = 0; each < count; ++each) {
+        engine.scan();
+        if (detail::serve_request(hal, channel, state, mailbox, clock)) {
+            ++served;
+        }
+    }
+    return served;
+}
+
 // A helper channel (D-359): the scan's side of 1,000 exchanges, each a
 // post, the helper's call and the result's take, allocates nothing. The
 // helper's turn runs on the same counted thread, so its side is counted
@@ -355,13 +371,8 @@ TEST(ScanAllocation, AThousandHelperExchangesAllocateNothing) {
     constexpr int EXCHANGES = 1'000;
     std::uint64_t served = 0;
     const std::uint64_t counted = allocations_on_a_thread([&] {
-        for (int each = 0; each < EXCHANGES; ++each) {
-            engine->scan();
-            if (detail::serve_request(hal, compiled.config.channels.at(0),
-                                      *state, mailbox, clock)) {
-                ++served;
-            }
-        }
+        served = exchanges(*engine, hal, compiled.config.channels.at(0), *state,
+                           mailbox, clock, EXCHANGES);
     });
     EXPECT_EQ(counted, 0U);
     EXPECT_EQ(served, static_cast<std::uint64_t>(EXCHANGES));

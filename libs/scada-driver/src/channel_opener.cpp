@@ -6,6 +6,7 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/transport.h"
 
+#include "helper_mailbox.h"
 #include "log_limit.h"
 
 #include <algorithm>

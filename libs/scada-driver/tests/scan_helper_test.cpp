@@ -240,8 +240,9 @@ TEST_F(ScanHelperTest, AnOrderOutAtItsExpiryIsAnsweredOnce) {
 // (H = S = the period, C = the test HAL's call bound): an input within
 // H + S + C, an order answered within 2 x (H + S + C), even when each
 // arrives just after an exchange was posted.
-TEST_F(ScanHelperTest, TheLatencyBoundsHold) {
-    constexpr std::int64_t ONE_WAY = PERIOD_NS + PERIOD_NS + TEST_CALL_BOUND_NS;
+constexpr std::int64_t ONE_WAY = PERIOD_NS + PERIOD_NS + TEST_CALL_BOUND_NS;
+
+TEST_F(ScanHelperTest, AnInputArrivesWithinTheLatencyBound) {
     taken_over();  // a read was just posted
     lines().lines[3].level = true;
     const std::int64_t changed = now();
@@ -251,7 +252,10 @@ TEST_F(ScanHelperTest, TheLatencyBoundsHold) {
     }
     EXPECT_EQ(tags().point(0, BUTTON).value, 1);
     EXPECT_LE(now() - changed, ONE_WAY);
+}
 
+TEST_F(ScanHelperTest, AnOrderIsAnsweredWithinTheLatencyBound) {
+    taken_over();  // a read was just posted: the order waits for it
     Order order = lamp_on();
     ASSERT_TRUE(link().admit(order));
     const std::int64_t admitted = now();
