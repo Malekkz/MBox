@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The scope of a pipeline run (#581, decision D-368): `docs` when every path
-a pull request changes is under `docs/`, `full` otherwise.
+a pull request changes is under `docs/`, `check` for a draft pull request,
+`full` otherwise.
 
 A run is `full` whenever it is not a pull request's (a push to main, a
 dispatch that does not ask for `auto`), when the pull request carries the
@@ -9,13 +10,15 @@ when it changes this script. The pipeline runs the base's copy of this
 script, so that a pull request never judges itself with its own rule.
 Under `docs` the pipeline builds and tests nothing: the source-only checks
 run, and the checks with the required names pass with "docs only: not
-built" (README.md, "Pipeline").
+built" (README.md, "Pipeline"). Under `check`, a draft's, the lint runs
+as well and nothing is built; marking the draft ready runs it in full. A
+draft that changes only docs/ is `docs`.
 
 Usage:
   ci_scope.py --event NAME [--base SHA --head SHA] [--labels JSON]
-              [--requested full|auto]
+              [--requested full|auto] [--draft true|false]
 
-Prints `scope=<docs|full>` for $GITHUB_OUTPUT on standard output and the
+Prints `scope=<docs|check|full>` for $GITHUB_OUTPUT on standard output and the
 reason and the paths counted on standard error. Exits 0, or 2 if the
 arguments are wrong.
 """
@@ -50,9 +53,10 @@ def changed_paths(base, head):
     return [line for line in result.stdout.splitlines() if line]
 
 
-def decide(event, labels, requested, paths):
+def decide(event, labels, requested, paths, draft=False):
     """The scope and why, from the event, the pull request's labels, the
-    dispatch's request and the changed paths (None: unknown)."""
+    dispatch's request, the changed paths (None: unknown) and whether the
+    pull request is a draft."""
     if event == "workflow_dispatch" and requested != "auto":
         return "full", "a dispatch runs in full unless it asks for auto"
     if event not in ("pull_request", "workflow_dispatch"):
@@ -69,6 +73,9 @@ def decide(event, labels, requested, paths):
     if scope == "docs":
         return scope, f"all {len(paths)} paths are under {DOCS}"
     outside = [path for path in paths if not path.startswith(DOCS)]
+    if draft and event == "pull_request":
+        return "check", (f"a draft, {len(outside)} of {len(paths)} paths "
+                         f"outside {DOCS}: the check only, until it is ready")
     return scope, f"{len(outside)} of {len(paths)} paths are outside {DOCS}"
 
 
@@ -80,6 +87,7 @@ def main(argv=None):
     parser.add_argument("--labels", default="[]")
     parser.add_argument("--requested", default="full",
                         choices=("full", "auto"))
+    parser.add_argument("--draft", default="false", choices=("true", "false"))
     args = parser.parse_args(argv)
     try:
         labels = json.loads(args.labels)
@@ -92,7 +100,8 @@ def main(argv=None):
     paths = None
     if args.base and args.head:
         paths = changed_paths(args.base, args.head)
-    scope, why = decide(args.event, labels, args.requested, paths)
+    scope, why = decide(args.event, labels, args.requested, paths,
+                        draft=args.draft == "true")
     print(f"ci_scope: scope {scope}: {why}", file=sys.stderr)
     for path in paths or []:
         print(f"ci_scope:   {path}", file=sys.stderr)
