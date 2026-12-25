@@ -29,10 +29,12 @@
 #include "log_limit.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace scada::driver::detail {
@@ -56,12 +58,20 @@ public:
         status_.store(status, std::memory_order_release);
     }
     // Main thread: the open succeeded; the scan thread owns `state` from
-    // its next cycle. One release store of each word, the state first, so
-    // that a scan thread that reads OPEN reads the state too. Once, or
-    // again after `reclaim`.
-    void hand_over(HalChannelState* state) noexcept {
+    // its next cycle, or the channel's helper does when `helper` is true
+    // (13.1, 13.5; D-359). The placement and then the state are stored
+    // before OPEN, each with release, so that a scan thread that reads OPEN
+    // with acquire reads both. For a helper channel the scan keeps the state
+    // only as the mark that the channel is open: it never passes it to the
+    // HAL (only the helper does). Once, or again after `reclaim`.
+    void hand_over(HalChannelState* state, bool helper = false) noexcept {
+        helper_.store(helper, std::memory_order_release);
         state_.store(state, std::memory_order_release);
         status_.store(OpenStatus::OPEN, std::memory_order_release);
+    }
+    // Scan thread, after reading OPEN: the channel's calls run on its helper.
+    SCADA_RT [[nodiscard]] bool on_helper() const noexcept {
+        return helper_.load(std::memory_order_acquire);
     }
 
     // Scan thread: the state handed over; null until then.
@@ -102,6 +112,25 @@ private:
     std::atomic<HalChannelState*> state_{nullptr};
     std::atomic<OpenStatus> status_{OpenStatus::NOT_TRIED};
     std::atomic<bool> adopted_{false};
+    std::atomic<bool> helper_{false};
+};
+
+// Where the opener sends a channel that runs on a helper (13.1; D-359):
+// `scada-io`'s scan runner, which owns the helpers.
+class HelperHost {
+public:
+    HelperHost() = default;
+    virtual ~HelperHost() = default;
+    HelperHost(const HelperHost&) = delete;
+    HelperHost& operator=(const HelperHost&) = delete;
+    HelperHost(HelperHost&&) = delete;
+    HelperHost& operator=(HelperHost&&) = delete;
+    // Main thread, outside the cycle: channel `index`'s calls run on its
+    // helper from now on, with `state`, starting the helper at the
+    // channel's first use. False if no helper could be had (the open then
+    // fails, FAILED).
+    [[nodiscard]] virtual bool give_to_helper(
+        std::size_t index, HalChannelState& state) noexcept = 0;
 };
 
 class ChannelOpener {
@@ -138,6 +167,9 @@ public:
     // does); nothing after stop().
     std::int64_t poll(std::int64_t now) noexcept;
 
+    // Before poll(): where a channel placed on a helper goes (D-359).
+    // Without a host, such a channel's open fails, FAILED.
+    void set_helper_host(HelperHost* host) noexcept { helpers_ = host; }
     // Main thread: no open from now on (the stop, before the close loop;
     // the SCADA review of the 287-d plan, E).
     void stop() noexcept { stopped_ = true; }
@@ -162,6 +194,14 @@ private:
         // is its return.
         bool gone = false;
     };
+    // The placement of a state just opened (13.1, 13.5; D-359): true if it
+    // was handed over, to the scan thread or the channel's helper; false
+    // if the open is to fail (a call bound above the cap, or no helper),
+    // with its record logged.
+    bool place(std::size_t index, HalChannelState& state) noexcept;
+    // The record of a placement, or of an open failed by one.
+    void log_placement(std::size_t index, const HalPlacement& placed,
+                       std::string_view failure) noexcept;
     // The kinds of the limited records (D-346).
     static constexpr std::size_t WENT = 0;
     static constexpr std::size_t RETURNED = 1;
@@ -193,6 +233,7 @@ private:
     std::vector<Entry> entries_;
     std::shared_ptr<LogQueue> log_;
     LogLimit limit_;
+    HelperHost* helpers_ = nullptr;
     bool stopped_ = false;
 };
 

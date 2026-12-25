@@ -397,6 +397,9 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
         channel.gone = false;
     }
     channel.state = state;
+    // A helper channel needs its mailbox; without one it is not served,
+    // and the opener's placement guarantees one (D-359).
+    channel.on_helper = slot->on_helper() && channel.served.mailbox != nullptr;
     channel.hal_ok = true;
     channel.shown_open = OpenStatus::OPEN;
     slot->adopt();

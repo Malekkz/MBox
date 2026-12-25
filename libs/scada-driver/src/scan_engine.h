@@ -23,6 +23,7 @@
 #include "command_link.h"
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
+#include "helper_mailbox.h"
 #include "system_tags.h"
 
 #include <atomic>
@@ -98,6 +99,11 @@ struct ScanChannel {
     // of the channel is written BAD at every change of the slot's status:
     // COMM_FAIL for FAILED or not tried, 5.2's ABSENT for ABSENT.
     ChannelSlot* slot = nullptr;
+    // The channel's exchange with its helper (13.1; D-359), made with the
+    // slots outside the cycle, so that a channel the opener places on a
+    // helper has one before the engine is built. Null: the channel is never
+    // served by a helper.
+    HelperMailbox* mailbox = nullptr;
     TagSink* tags = nullptr;
     OrderLink* link = nullptr;
     ScanOrderHost* host = nullptr;
@@ -396,7 +402,12 @@ private:
         bool hal_ok = true;
         // The open state the scan thread uses: `served.state`, or the one
         // taken over from `served.slot`; null while the channel is not open.
+        // On a helper channel it only marks the channel open: the scan never
+        // passes it to the HAL (D-359).
         HalChannelState* state = nullptr;
+        // The channel's calls run on its helper, through `served.mailbox`
+        // (13.1; D-359): set at the take-over from the slot's placement.
+        bool on_helper = false;
         // The slot status last written to the channel's points.
         OpenStatus shown_open = OpenStatus::OPEN;
         // The diagnostics behind the system tags, each device's state and
