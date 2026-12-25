@@ -7,7 +7,8 @@
 // whose lines and safe values can differ.
 //
 // `scada-io` replaces the file before it opens a line under a new
-// configuration and never changes it afterwards. The step reads it as
+// configuration, or before a live reload applies a new version to the open
+// lines, and never otherwise. The step reads it as
 // untrusted input. Main thread only; not real-time.
 
 #include "scada/common/result.h"
@@ -70,8 +71,9 @@ using RunningRead = std::variant<RunningConfig, RunningFailure>;
                                    const RunningConfig& config,
                                    std::string& detail);
 
-// Reads the file in `directory`. It is refused unless it is a regular file
-// (never through a link), owned by `owner`, without a write bit for group
+// Reads the file in `directory`. Refused when `directory` itself is a link
+// or no directory, and unless the file is a regular one (never through a
+// link), owned by `owner`, without a write bit for group
 // or others, and at most MAX_RUNNING_BYTES long. May throw std::bad_alloc.
 [[nodiscard]] RunningRead read_running(const std::string& directory,
                                        uid_t owner);

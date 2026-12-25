@@ -75,6 +75,13 @@ Status failed(int error, std::string_view what, std::string& detail) {
             "the running configuration cannot be recorded"};
 }
 
+// Never through a link in its last component.
+Fd open_directory(const std::string& path) {
+    constexpr int FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    return Fd(::open(path.c_str(), FLAGS));
+}
+
 int write_all(int file, std::string_view text) {
     while (!text.empty()) {
         const ssize_t written = ::write(file, text.data(), text.size());
@@ -187,9 +194,7 @@ Status write_running(const std::string& directory, const RunningConfig& config,
         detail = std::string(text.status().message());
         return text.status();
     }
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd dir(::open(directory.c_str(),
-                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    const Fd dir = open_directory(directory);
     if (!dir.valid()) {
         return failed(errno, "cannot open the runtime directory", detail);
     }
@@ -210,11 +215,16 @@ Status write_running(const std::string& directory, const RunningConfig& config,
 }
 
 RunningRead read_running(const std::string& directory, uid_t owner) {
-    const std::string path = directory + "/" + std::string(RUNNING_NAME);
+    const Fd dir = open_directory(directory);
+    if (!dir.valid()) {
+        return errno == ENOENT ? RunningFailure::MISSING
+                               : RunningFailure::REFUSED;
+    }
+    const std::string name(RUNNING_NAME);
     // O_NONBLOCK: a FIFO in its place must not hold up the stop step.
     constexpr int FLAGS = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const Fd file(::open(path.c_str(), FLAGS));
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat has no other form
+    const Fd file(::openat(dir.get(), name.c_str(), FLAGS));
     if (!file.valid()) {
         return errno == ENOENT ? RunningFailure::MISSING
                                : RunningFailure::REFUSED;

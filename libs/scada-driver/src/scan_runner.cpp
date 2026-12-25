@@ -512,7 +512,7 @@ std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
     if (opener_ == nullptr) {
         return NEVER_NS;
     }
-    const std::int64_t next = open ? opener_->poll(now) : NEVER_NS;
+    const std::int64_t next = opener_->poll(now, open);
     log_demotions(now);
     drain_journal();
     return next;

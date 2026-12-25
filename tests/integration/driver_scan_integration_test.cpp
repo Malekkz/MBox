@@ -1430,6 +1430,26 @@ TEST_F(IoStopStep, NoLineOpensUntilTheConfigurationIsRecorded) {
     EXPECT_TRUE(stops());
 }
 
+// 13.4: a live reload applies nothing before its version is recorded. While
+// the record cannot be written the running version and its period stay; once
+// it can, the reload applies, and the record names it from then on.
+TEST_F(IoStopStep, ALiveReloadAppliesOnlyOnceItIsRecorded) {
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("sys.dev.d1.state", 3));
+    fs::remove_all(runtime_dir());
+    add_active(2, ID_B, SIM_INPUTS, "20ms");  // identical but the period
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-load-retrying")"));
+    const std::string before = driver().err();
+    EXPECT_TRUE(has(before, R"(MESSAGE_ID="io-running-not-recorded")"));
+    EXPECT_FALSE(has(before, R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_FALSE(has(before, R"(MESSAGE_ID="io-scan-retimed")"));
+    ASSERT_TRUE(fs::create_directory(runtime_dir()));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-scan-retimed")"));
+    kill_driver();
+    EXPECT_TRUE(has(record(), "config_id " + std::string(ID_B) + "\n"))
+        << record();
+}
+
 // A newer active version that scada-io refused, then a crash: the step uses
 // the version that ran, and leaves the newer one's output alone. Both have
 // the same config_hash, by which the newer would be chosen.

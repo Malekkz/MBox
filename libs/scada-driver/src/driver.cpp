@@ -1108,6 +1108,10 @@ private:
     // line needs to wait for it: a failure is logged and tried again at the
     // next call.
     [[nodiscard]] bool running_recorded(std::int64_t now) noexcept;
+    // Replaces the record with version `config_id` of the running
+    // `config_hash`, at once. False when it could not, logged.
+    [[nodiscard]] bool record_running(const std::string& config_id,
+                                      std::int64_t now) noexcept;
     // Local I/O, after the scan thread is joined (D-305 step 5): the
     // channels are closed, and the opener freed with them.
     void close_local() noexcept;
@@ -2222,12 +2226,18 @@ bool Driver::Impl::running_recorded(std::int64_t now) noexcept {
     if (recorded_ || settings_.running_dir.empty()) {
         return true;
     }
+    return record_running(running_id_, now);
+}
+
+bool Driver::Impl::record_running(const std::string& config_id,
+                                  std::int64_t now) noexcept {
+    recorded_ = false;
     std::string why;
     try {
         scada_status status{};
         if (scada_tag_status(ctx_, &status) == SCADA_OK) {
             recorded_ = detail::write_running(settings_.running_dir,
-                                              {.config_id = running_id_,
+                                              {.config_id = config_id,
                                                .config_hash = running_hash_,
                                                .generation = status.generation},
                                               why)
@@ -2242,7 +2252,7 @@ bool Driver::Impl::running_recorded(std::int64_t now) noexcept {
         record_log_ns_ = add(now, detail::LOG_LIMIT_PERIOD_NS);
         log(LogLevel::ERROR,
             "the running configuration cannot be recorded for the stop step: "
-            "no local channel is opened until it is",
+            "no local channel is opened and no reload applied until it is",
             {{"MESSAGE_ID", "io-running-not-recorded"},
              {"REASON", why.empty() ? std::string_view("out of memory")
                                     : std::string_view(why)}});
@@ -4013,7 +4023,18 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
     reload_->config_id = result.loaded.config_id;
     reload_->context = std::move(result.context);
     if (identical_local_reload()) {
-        adopt_identical(scada::monotonic_ns());
+        const std::int64_t now = scada::monotonic_ns();
+        // The record first, then the new version (13.4): after a crash
+        // between the two the stop step still finds what applies. A write
+        // that fails can pass, so the reload is tried again; the heartbeat
+        // meanwhile records the running version again.
+        if (!settings_.running_dir.empty() &&
+            !record_running(reload_->config_id, now)) {
+            pass_reload(reload_->active, reload_->config_id,
+                        "the new version cannot be recorded for the stop step");
+            return;
+        }
+        adopt_identical(now);
         return;
     }
     Result<ReloadPlan> plan = reload_plan(*config_, *reload_->config);
@@ -4396,9 +4417,6 @@ void Driver::Impl::adopt_identical(std::int64_t now) noexcept {
     if (owned_) {
         owned_->config_id = reload.config_id;
     }
-    // Recorded at the next heartbeat. Until then the record names the
-    // version before, whose lines and safe values are the same.
-    recorded_ = false;
     adopt_applied(now);
 }
 

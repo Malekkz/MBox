@@ -100,8 +100,10 @@ public:
     // and whose retry is due at `now` (CLOCK_MONOTONIC), handing each state
     // that opens to the scan thread. Returns the earliest retry still to
     // come, NEVER_NS when every channel is open or the opener is stopped.
-    // Allocates (open_channel does); nothing after stop().
-    std::int64_t poll(std::int64_t now) noexcept;
+    // Allocates (open_channel does); nothing after stop(). With `open` false
+    // no channel is opened: only that is left out, and no retry is given
+    // for it (13.4, D-354).
+    std::int64_t poll(std::int64_t now, bool open = true) noexcept;
 
     // Main thread: no open from now on (the stop, before the close loop;
     // the SCADA review of the 287-d plan, E).

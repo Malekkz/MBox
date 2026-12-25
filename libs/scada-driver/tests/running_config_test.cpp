@@ -252,6 +252,17 @@ TEST_F(RunningFile, ThatIsNoRegularFileIsRefused) {
     EXPECT_TRUE(fails(read(), RunningFailure::REFUSED));
 }
 
+// The directory is not followed through a link either, by both sides.
+TEST_F(RunningFile, InADirectoryThatIsALinkIsRefused) {
+    write(sample());
+    const std::string link = (dir() / "link").string();
+    std::filesystem::create_directory_symlink(dir(), link);
+    EXPECT_TRUE(
+        fails(read_running(link, ::geteuid()), RunningFailure::REFUSED));
+    std::string detail;
+    EXPECT_FALSE(write_running(link, sample(), detail).ok());
+}
+
 TEST_F(RunningFile, LongerThanTheBoundIsRefused) {
     put(sample_text() + std::string(MAX_RUNNING_BYTES, '\n'));
     EXPECT_TRUE(fails(read(), RunningFailure::REFUSED));

@@ -324,6 +324,18 @@ TEST_F(ScanOpenTest, ADisabledDeviceStaysDisabledAtTheTakeOver) {
     EXPECT_EQ(tags_.point(0, BUTTON).writes, 0);
 }
 
+// Until the running configuration is recorded nothing is opened, and the
+// open is not put off by it (13.4, D-354).
+TEST_F(ScanOpenTest, AskedNotToOpenItOpensNothingUntilTheNextPoll) {
+    const std::int64_t now = clock_.monotonic_ns();
+    EXPECT_EQ(opener_->poll(now, false), NEVER_NS);
+    EXPECT_EQ(lines_hal_.opens, 0U);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::NOT_TRIED);
+    EXPECT_EQ(opener_->poll(now), NEVER_NS);  // open: no retry to come
+    EXPECT_EQ(lines_hal_.opens, 1U);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::OPEN);
+}
+
 TEST_F(ScanOpenTest, AStoppedOpenerOpensNothing) {
     lines_hal_.failing_open = true;
     (void)opener_->poll(clock_.monotonic_ns());
