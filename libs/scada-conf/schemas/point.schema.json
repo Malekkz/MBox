@@ -265,7 +265,7 @@
           "type": "object",
           "properties": {
             "min_interval": { "type": "string", "x-scada-type": "duration", "x-scada-min": "1ms" },
-            "max_per_day": { "description": "Writes per day", "type": "integer", "x-scada-type": "uint64" },
+            "max_per_day": { "description": "Writes per day, 0 to 100,000 (CS 4.7; D-363)", "type": "integer", "x-scada-type": "uint64", "minimum": 0, "maximum": 100000 },
             "replace": { "$ref": "#/$defs/replace" }
           },
           "unevaluatedProperties": false

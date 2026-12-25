@@ -1,0 +1,6 @@
+template: limits_a
+protocol: modbus
+points:
+  - { name: none, access: rw, storage: volatile, write_limits: { max_per_day: 0 }, address: { table: holding, register: 1, type: uint16 } }
+  - { name: most, access: rw, storage: nvm, write_limits: { max_per_day: 100000 }, address: { table: holding, register: 2, type: uint16 } }
+  - { name: over, access: rw, storage: nvm, write_limits: { max_per_day: 100001 }, address: { table: holding, register: 3, type: uint16 } }
