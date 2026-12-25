@@ -88,8 +88,10 @@ output.
 
 A simulator that attaches again to regions it wrote before goes on with
 each `check` tag from the change count of its record, so that change count
-and write count stay equal across restarts; `pattern.h` states the one case
-after a kill in the middle of a write where they do not.
+and value stay equal across restarts. The attach marks every tag of a
+reused region first (D-369), one change, so the count steps by one more at
+each restart. `pattern.h` states the one case after a kill in the middle of
+a write where they do not stay equal.
 
 While `run` resolves and checks its tags, before the owner threads start,
 it writes its heartbeat every 256 tags, so that a large layout does not read

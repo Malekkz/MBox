@@ -148,7 +148,7 @@ target_include_directories(scada-tag-retain-pass-perf-test
 # (decision D-369, #136 ruling c23.1).
 scada_add_test(scada-tag-reattach-mark-perf-test KIND perf
   SOURCES perf/reattach_mark_perf_test.cpp
-  DEPENDS scada::tag)
+  DEPENDS scada::tag scada::conf scada::test-support)
 target_include_directories(scada-tag-reattach-mark-perf-test
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src" "${CMAKE_CURRENT_SOURCE_DIR}")
 

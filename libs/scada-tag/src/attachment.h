@@ -111,6 +111,12 @@ struct AttachmentStatus {
     // Tag records found with an odd sequence number and repaired
     // (section 6.3).
     std::uint32_t records_repaired = 0;
+    // Records of reused `tags` regions marked BAD with NOT_INIT before
+    // RUNNING, and values restored BAD because their age was beyond their
+    // bound or unknown (decision D-369). Not in scada_status or
+    // scada_retain_status_t, which keep their sizes (section 14.1).
+    std::uint32_t records_marked = 0;
+    std::uint32_t restored_beyond_bound = 0;
     // Retained values loaded into new `tags` regions (section 12), and the
     // waits for a FINAL retain file that ran out (decision D-45). Not in
     // scada_status, which keeps its size.
@@ -756,16 +762,25 @@ private:
     void count(const OwnRegion& region) noexcept;
 
     // Section 12 and decision D-45: loads the retained values of the RETAIN
-    // tags of `owner_index` into `tags`, a new `tags` region whose records
-    // are in their initial state and which nobody else sees yet. First
+    // tags of `owner_index`, for a new `tags` region whose records are in
+    // their initial state and which nobody else sees yet, or for a reused
+    // one whose records were marked (decision D-369). First
     // waits, at most RETAIN_FINAL_WAIT_NS, until every owner that held one
     // of these tags in a RETIRING generation still in the base directory
     // has its FINAL file of the newest such generation, or that
     // generation's directory is gone. A value restored has
     // quality UNCERTAIN, flag RESTORED, its stored source time, and the
     // time of the restore as update time. Nothing is restored when the
-    // retain directory or the file cannot be read.
-    void restore_retained(std::span<std::byte> tags, std::size_t owner_index);
+    // retain directory or the file cannot be read. Each value is stored
+    // through `store`: into the fields of a new region, or by the write of
+    // section 6.1 into a reused one (decision D-369).
+    using RecordStore =
+        std::function<void(std::uint32_t slot, const RecordUpdate& update)>;
+    void restore_retained(std::size_t owner_index, const RecordStore& store);
+    // Decision D-369: restores the retained values of `owned`, whose `tags`
+    // region was reused and marked, by the write of section 6.1 with its
+    // change entry: mark first, restore second.
+    void restore_reused(const OwnedOwner& owned);
     // Decision D-369: the one notify of an attach that marked records of a
     // reused region: wakes the consumers of the ring of each owner that was
     // marked, and advances the cycle counter once. Called after RUNNING.
@@ -785,13 +800,15 @@ private:
     // before a FINAL file it needed came.
     [[nodiscard]] std::vector<bool> wait_for_finals(
         int retain_fd, std::span<const WantedValue> wanted);
-    // Writes the values of `loaded` into the records `slots` of `tags`, as
-    // `restore_retained` says, and records what it did in `retain_infos_`.
-    void apply_retained(std::span<std::byte> tags, std::size_t owner_index,
+    // Stores the values of `loaded` for the records `slots` through
+    // `store`, as `restore_retained` says, and records what it did in
+    // `retain_infos_`.
+    void apply_retained(std::size_t owner_index,
                         std::span<const std::uint32_t> slots,
                         std::span<const WantedValue> wanted,
                         const LoadedValues& loaded,
-                        const std::vector<bool>& wait_expired);
+                        const std::vector<bool>& wait_expired,
+                        const RecordStore& store);
     // A FINAL retain file an attach waits for: that of `owner` for the
     // RETIRING generation `generation`, whose directory is `directory`.
     struct FinalWanted {
@@ -867,6 +884,9 @@ private:
     std::uint32_t regions_reused_ = 0;
     std::uint32_t records_repaired_ = 0;
     std::uint32_t records_marked_ = 0;  // decision D-369
+    // Decision D-369, for the attach's log line: values restored BAD because
+    // their age is beyond their bound or unknown.
+    std::uint32_t restored_beyond_bound_ = 0;
     // Decision D-369: the time of the marks of this attach.
     std::int64_t mark_real_ns_ = 0;
     std::int64_t mark_mono_ns_ = 0;
@@ -980,10 +1000,12 @@ struct OwnerRegionsSpec {
     // Called with a new `tags` region after its records were initialised:
     // the retained values restored (section 12). Empty: nothing restored.
     std::function<void(std::span<std::byte>)> restore;
-    // Decision D-369 (#136 ruling c23.1): the slots of the retained tags,
-    // ascending, which a reused region does not mark; borrowed for the
-    // call. And the time of the mark, one for the whole attach.
-    std::span<const std::uint32_t> retained_slots;
+    // Called with a reused `tags` region after its repair and before its
+    // mark (decision D-369), for a caller that needs what the previous life
+    // left (scada-tagd's last report). Empty: nothing is called.
+    std::function<void(std::span<std::byte>)> before_mark;
+    // Decision D-369 (#136 ruling c23.1): the time of the mark of a reused
+    // region, one for the whole attach.
     std::int64_t mark_real_ns = 0;
     std::int64_t mark_mono_ns = 0;
 };
@@ -994,10 +1016,11 @@ struct OwnerRegionsSpec {
 // reused if usable, else created (section 3.2). A reused `tags` region is
 // repaired (section 6.3; `repaired` counts the records), the `epoch` of
 // a reused ring incremented, and then every tag of a reused `tags` region
-// not in `spec.retained_slots` written BAD with NOT_INIT, its value kept,
-// by the write of section 6.1 with its change entry (decision D-369;
-// `marked` of the result counts them); every region is brought into
-// memory. The caller wakes the ring's consumers once it is RUNNING. The one
+// written BAD with NOT_INIT and LOCAL_TIME, its value kept, by the write of
+// section 6.1 with its change entry (decision D-369; `marked` of the result
+// counts them); the caller then restores the retained ones over the mark.
+// Every region is brought into memory. The caller wakes the ring's
+// consumers once it is RUNNING. The one
 // attach path of an owner: scada-tagd's for its own owner (`GenerationHost`,
 // decision D-232) and a process's (`Attachment::attach_owner`, which adds
 // its restore of retained values and its counts; D-240). The errors of

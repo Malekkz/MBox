@@ -495,7 +495,8 @@ TEST_F(TagAccessProcesses, Conformance07AReaderRecoversWhenTheOwnerRestarts) {
     }
     // The record left in the middle of a write was repaired.
     EXPECT_TRUE(prints(*again, "repaired=1"));
-    expect_flags(reader, level, SCADA_FLAG_NOT_INIT);
+    // Marked before RUNNING (section 6.3, D-369).
+    expect_flags(reader, level, SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME);
     EXPECT_TRUE(stops_cleanly(*again));
     stop(*tagd);
 }
@@ -577,7 +578,8 @@ SecondLifeReads poll_through_restart(const Attached& reader, std::uint32_t last,
             }
             live.fetch_add(1, std::memory_order_relaxed);
             if (seen.quality != SCADA_QUALITY_BAD ||
-                seen.quality_flags != SCADA_FLAG_NOT_INIT) {
+                seen.quality_flags !=
+                    (SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME)) {
                 unmarked.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -604,7 +606,7 @@ void expect_marked(const Attached& reader, std::uint32_t last,
     scada_value value{};
     EXPECT_EQ(scada_tag_read(reader.ctx(), last, &value), SCADA_OK);
     EXPECT_EQ(value.quality, SCADA_QUALITY_BAD);
-    EXPECT_EQ(value.quality_flags, SCADA_FLAG_NOT_INIT);
+    EXPECT_EQ(value.quality_flags, SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME);
     EXPECT_EQ(value.value, kept);
 }
 
@@ -677,7 +679,8 @@ TEST_F(TagAccessProcesses, Conformance06ACleanlyStoppedOwnerReadsAsDownAtOnce) {
     if (!again.has_value()) {
         return;
     }
-    expect_flags(reader, level, SCADA_FLAG_NOT_INIT);
+    // Marked before RUNNING (section 6.3, D-369).
+    expect_flags(reader, level, SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME);
     EXPECT_TRUE(stops_cleanly(*again));
     stop(*tagd);
 }

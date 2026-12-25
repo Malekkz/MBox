@@ -558,7 +558,7 @@ TEST_F(TagAccess, Conformance06AnOwnerThatStopsCleanlyReadsAsDownAtOnce) {
     ASSERT_NE(io(), nullptr);
     ASSERT_EQ(web()->read(level, value), SCADA_OK);
     EXPECT_EQ(value.quality, SCADA_QUALITY_BAD);
-    EXPECT_EQ(value.quality_flags, SCADA_FLAG_NOT_INIT);
+    EXPECT_EQ(value.quality_flags, SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME);
     EXPECT_EQ(std::bit_cast<double>(value.value), LEVEL);
     ASSERT_EQ(io()->write(handle_of(*io(), "plant.level"), level_value(LEVEL)),
               SCADA_OK);
@@ -927,7 +927,7 @@ TEST_F(TagAccess, ARestartedOwnerKeepsItsValuesAndReadersTheirHandles) {
     ASSERT_EQ(web()->read(level, value), SCADA_OK);
     EXPECT_EQ(std::bit_cast<double>(value.value), LEVEL);
     EXPECT_EQ(value.quality, SCADA_QUALITY_BAD);
-    EXPECT_EQ(value.quality_flags, SCADA_FLAG_NOT_INIT);
+    EXPECT_EQ(value.quality_flags, SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME);
     // The write, then the mark.
     EXPECT_EQ(value.change_count, 2U);
     ASSERT_EQ(
