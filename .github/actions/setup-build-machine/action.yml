@@ -107,7 +107,8 @@ runs:
     # environment: nothing in the CMake files changes, and a build without
     # it is the same build. Its cache is kept by actions/cache under the
     # preset, the architecture and the compilers' versions; sccache hashes
-    # every compile's input, so a stale entry is never used.
+    # every compile's input, so a stale entry is never used. 512 MiB a key:
+    # 15 keys stay within the repository's 10 GB of caches (D-368).
     - name: Install sccache
       id: sccache
       if: inputs.compiler-cache != ''
@@ -138,7 +139,7 @@ runs:
         echo "${dir}" >> "${GITHUB_PATH}"
         {
           echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache"
-          echo "SCCACHE_CACHE_SIZE=2G"
+          echo "SCCACHE_CACHE_SIZE=512M"
           echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
         } >> "${GITHUB_ENV}"

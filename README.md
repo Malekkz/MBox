@@ -206,7 +206,11 @@ job's environment, so nothing in the CMake files changes. Its cache is kept
 under the preset, the architecture and the compilers' versions. Every run
 reads it; only a push to `main` saves it, one job per key, so that every
 pull request reads `main`'s cache. Each such job prints its hits in a step
-`Compiler cache (record)`. The `measurements` workflow does not use it. `events` must not be a required check, because it succeeds in
+`Compiler cache (record)`. The pipeline's perf shares use it, one key per
+share; the `measurements` workflow does not. Each key holds at most
+512 MiB, so that the 15 keys stay within the repository's 10 GB of caches.
+
+`events` must not be a required check, because it succeeds in
 a run that tests nothing. The checks meant to be required are these nine
 of the table: `build and test (x86-64)`, `build and test (ARM64)`,
 `release build and test (x86-64)`, `release build and test (ARM64)`,
