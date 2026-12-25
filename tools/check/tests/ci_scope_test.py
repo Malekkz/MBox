@@ -46,6 +46,12 @@ class Scope(unittest.TestCase):
     def test_a_push_is_full(self):
         self.assertEqual(decide(["docs/a.md"], event="push"), "full")
 
+    def test_a_change_to_the_rule_itself_is_full(self):
+        self.assertEqual(decide(["tools/check/ci_scope.py"]), "full")
+        self.assertEqual(decide(["docs/a.md", "tools/check/ci_scope.py"],
+                                event="workflow_dispatch", requested="auto"),
+                         "full")
+
     def test_a_dispatch_is_full_unless_it_asks_for_auto(self):
         self.assertEqual(decide(["docs/a.md"], event="workflow_dispatch"),
                          "full")

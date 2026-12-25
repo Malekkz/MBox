@@ -181,8 +181,11 @@ scope (D-368); every other job needs it. The scope is `docs` when every path
 a pull request changes is under `docs/` (`tools/check/ci_scope.py`), and
 `full` otherwise: for every push to `main`, for a dispatch (unless its input
 `scope` is `auto`), and for a pull request with the label `ci: full`, which
-a reviewer adds to force a full run. `events` prints the scope, why, and the
-paths it counted. Under `docs`, no share job and no lint share runs:
+a reviewer adds to force a full run; adding it to a pull request whose run
+is already full starts that run again. `events` decides with the base's copy
+of `ci_scope.py`, so that a pull request does not judge itself, and a change
+to that script is always `full`. It prints the scope, why, and the paths it
+counted. Under `docs`, no share job and no lint share runs:
 `check (format)` runs the source-only checks (the formatter, the decisions
 check, the self-tests of the checks, the conformance indexes against the
 contracts, and the relative links of `docs/` and every `README.md`), and

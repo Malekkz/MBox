@@ -77,7 +77,11 @@ jobs:
           persist-credentials: false
           # The diff runs from the merge base of the pull request's base.
           fetch-depth: 0
-      # The scope, with the reason and the paths counted in the log.
+      # The scope, with the reason and the paths counted in the log. The
+      # base's copy of the rule decides (the systems review of PR 583), so
+      # that a pull request never judges itself with its own; the head's
+      # only where the base has none (the pull request that adds it), and a
+      # change to the rule is always `full`.
       - name: Decide the scope
         id: scope
         if: steps.decide.outputs.run == 'true'
@@ -87,10 +91,18 @@ jobs:
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && github.sha || '') }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           REQUESTED: ${{ inputs.scope || 'full' }}
-        run: >-
-          python3 tools/check/ci_scope.py --event "${EVENT}"
-          --base "${BASE}" --head "${HEAD}" --labels "${LABELS:-[]}"
-          --requested "${REQUESTED}" >> "${GITHUB_OUTPUT}"
+        run: |
+          rule="${RUNNER_TEMP}/ci_scope.py"
+          if [ -n "${BASE}" ] &&
+             git show "${BASE}:tools/check/ci_scope.py" > "${rule}" 2> /dev/null; then
+            echo "The rule of the scope: the base's (${BASE})."
+          else
+            cp tools/check/ci_scope.py "${rule}"
+            echo "The rule of the scope: the head's (the base has none)."
+          fi
+          python3 "${rule}" --event "${EVENT}" \
+            --base "${BASE}" --head "${HEAD}" --labels "${LABELS:-[]}" \
+            --requested "${REQUESTED}" >> "${GITHUB_OUTPUT}"
 
   # The dev build and its tests, on each architecture, in three shares of
   # their own time limit (decision D-302): `unit` (every test not labelled

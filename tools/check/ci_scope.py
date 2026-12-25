@@ -4,7 +4,9 @@ a pull request changes is under `docs/`, `full` otherwise.
 
 A run is `full` whenever it is not a pull request's (a push to main, a
 dispatch that does not ask for `auto`), when the pull request carries the
-label `ci: full`, when the diff cannot be read, and when it names no path.
+label `ci: full`, when the diff cannot be read, when it names no path, and
+when it changes this script. The pipeline runs the base's copy of this
+script, so that a pull request never judges itself with its own rule.
 Under `docs` the pipeline builds and tests nothing: the source-only checks
 run, and the checks with the required names pass with "docs only: not
 built" (README.md, "Pipeline").
@@ -25,6 +27,7 @@ import sys
 
 FULL_LABEL = "ci: full"
 DOCS = "docs/"
+SELF = "tools/check/ci_scope.py"
 
 
 def scope_of(paths):
@@ -60,6 +63,8 @@ def decide(event, labels, requested, paths):
         return "full", "the diff could not be read"
     if not paths:
         return "full", "the diff names no path"
+    if SELF in paths:
+        return "full", f"the diff changes {SELF}, the rule of the scope"
     scope = scope_of(paths)
     if scope == "docs":
         return scope, f"all {len(paths)} paths are under {DOCS}"
