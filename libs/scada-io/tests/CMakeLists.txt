@@ -12,6 +12,7 @@ scada_add_test(scada-io-unit-test KIND unit
     sim_layout_test.cpp
     sim_state_test.cpp
     sim_tool_test.cpp
+    tag_type_test.cpp
   DEPENDS scada::io scada::driver scada::conf scada::test-support)
 # The `gpio` backend's tests, where it is built (D-345).
 if(scada_io_gpio_built)

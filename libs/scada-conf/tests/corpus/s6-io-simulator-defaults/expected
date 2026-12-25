@@ -1,0 +1,6 @@
+# A simulator tree that gives no profile and no value_type (B.3; #564,
+# D-361): a line input, an analog input and an output line, valid. The
+# line points are BOOL tags and the analog input FLOAT64, the types the
+# driver compile derives. Invented.
+# CW-712: the output has interlocks: [], as the other corpus outputs do.
+outputs/ps1.yaml:2:100: CW-712

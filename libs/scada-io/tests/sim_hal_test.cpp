@@ -311,6 +311,31 @@ TEST_F(IoSimHal, AnInputTheToolSetReplacesItsProfileUntilCleared) {
     EXPECT_EQ(values[LEVEL], 0);  // the ramp again, at its start
 }
 
+// B.3: a point without `profile` is `constant` 0, at every reading, and an
+// output takes none; the channel opens (#564, D-361).
+TEST_F(IoSimHal, PointsWithoutAProfileReadConstantZero) {
+    use_tree(test::io_tree(
+        "backend: simulator",
+        "          - { name: level, address: { channel: level } }\n"
+        "          - { name: button, address: { line: 1, direction: input } "
+        "}\n"
+        "          - { name: lamp, access: rw, storage: volatile, address: { "
+        "line: 2, direction: output, at_start: hold } }\n"
+        "          - { name: horn, access: rw, storage: volatile, address: "
+        "{ line: 3, direction: output, at_start: safe } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: on, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"
+        "  - { name: horn_cmd, area: a, safe_state: on, kind: single, "
+        "target: d1.horn, no_feedback: true }\n"));
+    ASSERT_EQ(open(), HalStatus::OK);
+    for (int reading = 0; reading < 3; ++reading) {
+        const std::array<double, 4> values = read();
+        EXPECT_EQ(values[LEVEL], 0) << reading;
+        EXPECT_EQ(values[BUTTON], 0) << reading;
+        EXPECT_EQ(values[LAMP], -1);  // an output gives no sample
+    }
+}
+
 TEST_F(IoSimHal, EveryWriteIsReportedWithItsCallAndTime) {
     ASSERT_EQ(open(), HalStatus::OK);
     EXPECT_EQ(write(LAMP, true), HalWriteResult::OK);

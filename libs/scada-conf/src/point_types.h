@@ -31,8 +31,9 @@ namespace scada::conf {
 [[nodiscard]] std::string modbus_value_type(const ExpandedTree& tree,
                                             NodeId point, std::string_view raw);
 
-// The value type of an `io` point (B.2): its `value_type`, else `bool` on
-// a `gpio` channel and `float64` on another backend.
+// The value type of an `io` point (B.2, B.3): its `value_type`, else `bool`
+// for a digital line (any `gpio` point, a simulator point with `line`) and
+// `float64` for an analog input (D-361).
 [[nodiscard]] std::string io_value_type(const Document& document, NodeId point,
                                         std::string_view backend);
 
