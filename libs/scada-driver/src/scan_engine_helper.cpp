@@ -7,6 +7,7 @@
 #include "scan_engine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -15,11 +16,13 @@
 #include "command_link.h"
 #include "fail_safe.h"
 #include "helper_mailbox.h"
+#include "system_tags.h"
 #include "scada/common/realtime.h"
 #include "scada/driver/channel_engine.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/protocol.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/write_outcome.h"
 #include "scada/tag/scada_tag.h"

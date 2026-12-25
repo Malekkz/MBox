@@ -1850,9 +1850,9 @@ TEST_F(IoProcess, AFourSecondCallOnAHelperIsNotAStall) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     std::string yaml(SIM_INPUTS);
     const std::string backend = "backend: simulator";
-    const std::size_t at = yaml.find(backend);
-    ASSERT_NE(at, std::string::npos);
-    yaml.insert(at + backend.size(), ", scan: helper");
+    const std::size_t place = yaml.find(backend);
+    ASSERT_NE(place, std::string::npos);
+    yaml.insert(place + backend.size(), ", scan: helper");
     start_tagd({inputs_tags()});
     add_active(1, ID_A, yaml);
     ASSERT_FALSE(HasFatalFailure());

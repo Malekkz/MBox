@@ -649,30 +649,80 @@ TEST_F(ScanHelperFailSafeTest, ASafeAnswerAfterItsConditionEndedIsALateWrite) {
 constexpr std::int64_t HELPER_STALL_NS =
     MAX_CALL_BOUND_NS + detail::HELPER_STALL_MARGIN_NS;
 
-TEST_F(ScanHelperFailSafeTest, ASafeWriteOutAtAStallStaysPending) {
-    lines_.lines[LAMP_LINE].level = true;
-    seen_up();
-    ASSERT_TRUE(serve());
-    host_.set(true, ControlRead::DOWN);
-    clock_.advance(1);
-    engine().scan();  // PENDING, the write posted
+// The same, with the helper stalling while the lamp's safe write is out.
+class ScanHelperStallTest : public ScanHelperFailSafeTest {
+protected:
+    // Control lost: the row PENDING and its write posted to the helper.
+    void write_out() {
+        lines_.lines[LAMP_LINE].level = true;
+        seen_up();
+        ASSERT_TRUE(serve());
+        host_.set(true, ControlRead::DOWN);
+        clock_.advance(1);
+        engine().scan();
+    }
+    // The helper out past its call bound plus 1 s: the stall.
+    void stall() {
+        clock_.advance(HELPER_STALL_NS);
+        engine().scan();
+    }
+    // The row PENDING at each of `seconds` scans a second apart.
+    ::testing::AssertionResult pending_for(int seconds) {
+        for (int each = 0; each < seconds; ++each) {
+            clock_.advance(SECOND_NS);
+            engine().scan();
+            if (engine().fail_safe_state(0) != FailSafeState::PENDING) {
+                return ::testing::AssertionFailure()
+                       << "not PENDING at " << each;
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+    // A stall with the write out whose late answer is a failed
+    // set_safe_state and an OK read: the row PENDING, the write posted again.
+    ::testing::AssertionResult failed_round() {
+        stall();
+        lines_.failing_safe = 1;
+        if (!serve()) {
+            return ::testing::AssertionFailure() << "nothing to serve";
+        }
+        clock_.advance(1);
+        engine().scan();
+        if (engine().fail_safe_state(0) != FailSafeState::PENDING) {
+            return ::testing::AssertionFailure() << "not PENDING";
+        }
+        return ::testing::AssertionSuccess();
+    }
+    // Served and scanned 100 ms apart until the row is no longer PENDING,
+    // at most `limit` times.
+    FailSafeState settled_within(int limit) {
+        for (int each = 0; each < limit && engine().fail_safe_state(0) ==
+                                               FailSafeState::PENDING;
+             ++each) {
+            (void)serve();
+            clock_.advance(SECOND_NS / 10);
+            engine().scan();
+        }
+        return engine().fail_safe_state(0);
+    }
+    std::ptrdiff_t state_records() {
+        const std::vector<detail::FailSafeEvent> events = journal();
+        return std::count(events.begin(), events.end(),
+                          detail::FailSafeEvent::STATE);
+    }
+};
+
+TEST_F(ScanHelperStallTest, ASafeWriteOutAtAStallStaysPending) {
+    write_out();
     (void)journal();
-    clock_.advance(HELPER_STALL_NS);
-    engine().scan();  // the stall
+    stall();
     EXPECT_EQ(engine().counts(0).helper_stalls, 1U);
     EXPECT_EQ(link_.device(0).state(), DeviceStatus::DEMOTED);
-    for (int each = 0; each < 20; ++each) {
-        clock_.advance(SECOND_NS);
-        engine().scan();
-        EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING) << each;
-    }
+    EXPECT_TRUE(pending_for(20));
     EXPECT_EQ(engine().counts(0).safe_failures, 0U);
     EXPECT_EQ(engine().fail_safe_failures(), 0U);
     EXPECT_EQ(safe_writes(), 0U);
-    const std::vector<detail::FailSafeEvent> events = journal();
-    EXPECT_EQ(
-        std::count(events.begin(), events.end(), detail::FailSafeEvent::STATE),
-        0);
+    EXPECT_EQ(state_records(), 0);
     ASSERT_TRUE(serve());  // the write lands late, OK
     EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
     clock_.advance(1);
@@ -685,37 +735,21 @@ TEST_F(ScanHelperFailSafeTest, ASafeWriteOutAtAStallStaysPending) {
 // safe write out and its late answer a failed call, leave the row PENDING,
 // where four refusals would pass `failsafe_max_refusals` (3) and end it
 // FAILED.
-TEST_F(ScanHelperFailSafeTest, StallsCountNoRefusalTowardTheLimit) {
-    lines_.lines[LAMP_LINE].level = true;
-    seen_up();
-    ASSERT_TRUE(serve());
-    host_.set(true, ControlRead::DOWN);
-    clock_.advance(1);
-    engine().scan();  // PENDING, the write posted
-    for (int round = 0; round < 4; ++round) {
-        clock_.advance(HELPER_STALL_NS);
-        engine().scan();  // the stall, the write out
-        ASSERT_EQ(engine().counts(0).helper_stalls,
-                  static_cast<std::uint64_t>(round + 1));
-        lines_.failing_safe = 1;
-        ASSERT_TRUE(serve());  // late: the safe write failed, the read OK
-        clock_.advance(1);
-        engine().scan();  // applied; the write posted again
-        EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING) << round;
+TEST_F(ScanHelperStallTest, StallsCountNoRefusalTowardTheLimit) {
+    write_out();
+    int rounds = 0;
+    while (rounds < 4 && failed_round()) {
+        ++rounds;
     }
+    EXPECT_EQ(rounds, 4);
+    EXPECT_EQ(engine().counts(0).helper_stalls, 4U);
     EXPECT_EQ(engine().fail_safe_failures(), 0U);
     EXPECT_EQ(engine().counts(0).safe_failures, 4U);
 }
 
-TEST_F(ScanHelperFailSafeTest, ALateRefusedSafeAnswerCountsAsARefusal) {
-    lines_.lines[LAMP_LINE].level = true;
-    seen_up();
-    ASSERT_TRUE(serve());
-    host_.set(true, ControlRead::DOWN);
-    clock_.advance(1);
-    engine().scan();  // PENDING, the write posted
-    clock_.advance(HELPER_STALL_NS);
-    engine().scan();  // the stall
+TEST_F(ScanHelperStallTest, ALateRefusedSafeAnswerCountsAsARefusal) {
+    write_out();
+    stall();
     lines_.refusing_writes = 1;
     ASSERT_TRUE(serve());  // the late answer: REFUSED
     EXPECT_EQ(lines_.refusing_writes, 0U);
@@ -725,14 +759,7 @@ TEST_F(ScanHelperFailSafeTest, ALateRefusedSafeAnswerCountsAsARefusal) {
     EXPECT_EQ(engine().counts(0).safe_writes, 1U);
     // The read was OK: the device's return (D-253), so the write is sent
     // again after the back-off, and its OK applies the row.
-    for (int each = 0;
-         each < 40 && engine().fail_safe_state(0) == FailSafeState::PENDING;
-         ++each) {
-        (void)serve();
-        clock_.advance(SECOND_NS / 10);
-        engine().scan();
-    }
-    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::APPLIED);
+    EXPECT_EQ(settled_within(40), FailSafeState::APPLIED);
     EXPECT_EQ(engine().fail_safe_failures(), 0U);
 }
 

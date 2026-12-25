@@ -205,6 +205,33 @@ TEST(HelperMailbox, ARequestWithNothingMakesNoCall) {
     EXPECT_EQ(lines.write_calls, 0U);
 }
 
+// One request posted on `mailbox`, with a fail-safe write, an order's
+// write and the read as asked, served at `at_ns`: the start the mailbox
+// shows after it, or -1 if it was not served whole.
+std::int64_t start_shown(HelperMailbox& mailbox, const TestHal& hal,
+                         Opened& setup, std::int64_t at_ns, bool safe,
+                         bool write, bool read) {
+    HelperRequest& request = mailbox.request();
+    if (safe) {
+        request.safe[0] = HalWrite{.point = LAMP, .value = RawValue{}};
+        request.safe_count = 1;
+    }
+    if (write) {
+        request.writes[0] = HalWrite{
+            .point = LAMP, .value = RawValue{.pattern = 1, .number_u = 1}};
+        request.write_count = 1;
+    }
+    request.read = read;
+    mailbox.post(1);
+    setup.advance_to(at_ns);
+    if (!serve_request(hal, setup.channel(), setup.state(), mailbox,
+                       setup.clock()) ||
+        mailbox.take() == nullptr) {
+        return -1;
+    }
+    return mailbox.call_started();
+}
+
 // Each call publishes its start before it is made (DI 13.1, 0.41; D-359):
 // the scan measures a stall from the later of the post and that start.
 TEST(HelperMailbox, EachCallPublishesItsStart) {
@@ -213,34 +240,15 @@ TEST(HelperMailbox, EachCallPublishesItsStart) {
     Opened setup(hal);
     HelperMailbox mailbox(1, 2);
     EXPECT_EQ(mailbox.call_started(), 0);
-
-    const auto serve_at = [&](std::int64_t at, bool safe, bool write,
-                              bool read) {
-        HelperRequest& request = mailbox.request();
-        if (safe) {
-            request.safe[0] = HalWrite{.point = LAMP, .value = RawValue{}};
-            request.safe_count = 1;
-        }
-        if (write) {
-            request.writes[0] = HalWrite{
-                .point = LAMP, .value = RawValue{.pattern = 1, .number_u = 1}};
-            request.write_count = 1;
-        }
-        request.read = read;
-        mailbox.post(1);
-        setup.advance_to(at);
-        EXPECT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
-                                  setup.clock()));
-        EXPECT_NE(mailbox.take(), nullptr);
-    };
-    serve_at(5'000, false, false, true);
-    EXPECT_EQ(mailbox.call_started(), 5'000);
-    serve_at(9'000, false, true, false);
-    EXPECT_EQ(mailbox.call_started(), 9'000);
-    serve_at(12'000, true, false, false);
-    EXPECT_EQ(mailbox.call_started(), 12'000);
-    serve_at(15'000, false, false, false);  // no call: no start
-    EXPECT_EQ(mailbox.call_started(), 12'000);
+    EXPECT_EQ(start_shown(mailbox, hal, setup, 5'000, false, false, true),
+              5'000);
+    EXPECT_EQ(start_shown(mailbox, hal, setup, 9'000, false, true, false),
+              9'000);
+    EXPECT_EQ(start_shown(mailbox, hal, setup, 12'000, true, false, false),
+              12'000);
+    // No call: no new start.
+    EXPECT_EQ(start_shown(mailbox, hal, setup, 15'000, false, false, false),
+              12'000);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

@@ -417,8 +417,8 @@ SCADA_RT std::int64_t monotonic_now_ns() noexcept {
 // helper channel on the test HAL (its call bound plus 1 s, D-359).
 constexpr std::int64_t SLOW_READ_NS = 1'500'000'000;
 
-SCADA_RT void ScriptedHal::hold_open_for(std::int64_t ns) const noexcept {
-    const std::int64_t until = monotonic_now_ns() + ns;
+SCADA_RT void ScriptedHal::hold_open_for(std::int64_t hold_ns) const noexcept {
+    const std::int64_t until = monotonic_now_ns() + hold_ns;
     while (opened_.load(std::memory_order_acquire) >
                closed_.load(std::memory_order_acquire) &&
            monotonic_now_ns() < until) {

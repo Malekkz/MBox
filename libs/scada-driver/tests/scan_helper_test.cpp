@@ -6,9 +6,11 @@
 // output behaviour.
 #include <gtest/gtest.h>
 #include <sys/eventfd.h>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <utility>
@@ -23,6 +25,7 @@
 #include "scada/common/realtime.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
@@ -173,8 +176,8 @@ protected:
     }
 
     // The next scan at `at`, not a period later.
-    void scan_at(std::int64_t at) {
-        now_ = at - PERIOD_NS;
+    void scan_at(std::int64_t at_ns) {
+        now_ = at_ns - PERIOD_NS;
         scan();
     }
     [[nodiscard]] detail::ScanCounts counts() const {
@@ -183,6 +186,73 @@ protected:
     [[nodiscard]] detail::Demotions demotions() const {
         return engine_->demotions(0, 0);
     }
+    // Served and scanned until the device is RUNNING, at most `limit`
+    // times: how many it took, or `limit` + 1 if it never was.
+    [[nodiscard]] std::uint32_t reads_until_running(std::uint32_t limit) {
+        for (std::uint32_t read = 0; read < limit; ++read) {
+            if (link_.device(0).state() == DeviceStatus::RUNNING) {
+                return read;
+            }
+            (void)serve();
+            scan();
+        }
+        return link_.device(0).state() == DeviceStatus::RUNNING ? limit
+                                                                : limit + 1;
+    }
+    // Served and scanned until an outcome is posted, at most `limit` times.
+    [[nodiscard]] std::vector<detail::Outcome> answers_within(int limit) {
+        std::vector<detail::Outcome> answered;
+        for (int each = 0; each < limit && answered.empty(); ++each) {
+            (void)serve();
+            scan();
+            answered = outcomes();
+        }
+        return answered;
+    }
+    // A slow helper's two exchanges: one answered just past the stall
+    // bound (a stall, then its late result), one just within it.
+    [[nodiscard]] bool slow_round() {
+        scan_at(now_ + STALL_NS + 1);
+        if (!serve()) {
+            return false;
+        }
+        scan();
+        scan_at(now_ + STALL_NS - PERIOD_NS);
+        const bool served = serve();
+        scan();
+        return served;
+    }
+    // No device state RUNNING among those shown from `from` on.
+    [[nodiscard]] ::testing::AssertionResult never_running_from(
+        std::size_t from) const {
+        const auto& shown = tags_.states();
+        for (std::size_t each = from; each < shown.size(); ++each) {
+            if (shown[each].second == DeviceStatus::RUNNING) {
+                return ::testing::AssertionFailure() << "RUNNING at " << each;
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+    // `answered` is exactly `tickets`, each with `status`.
+    static ::testing::AssertionResult are(
+        const std::vector<detail::Outcome>& answered,
+        std::initializer_list<std::uint64_t> tickets, std::uint8_t status) {
+        if (answered.size() != tickets.size()) {
+            return ::testing::AssertionFailure()
+                   << answered.size() << " answers";
+        }
+        for (const detail::Outcome& each : answered) {
+            if (std::find(tickets.begin(), tickets.end(), each.ticket) ==
+                    tickets.end() ||
+                each.status != status) {
+                return ::testing::AssertionFailure()
+                       << "ticket " << each.ticket << " status "
+                       << int{each.status};
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     [[nodiscard]] TestLines& lines() { return lines_; }
     [[nodiscard]] RecordingTags& tags() { return tags_; }
     [[nodiscard]] OrderLink& link() { return link_; }
@@ -419,24 +489,16 @@ TEST_F(ScanHelperTest, AChronicallySlowHelperStaysDemoted) {
     taken_over();
     const std::size_t shown_before = tags().states().size();
     constexpr int ROUNDS = 12;
-    for (int round = 0; round < ROUNDS; ++round) {
-        // Just past: a stall, then the late result.
-        scan_at(now() + STALL_NS + 1);
-        ASSERT_TRUE(serve());
-        scan();  // the late result applied; the next request posted
-        // Just within: no stall, an OK read.
-        scan_at(now() + STALL_NS - PERIOD_NS);
-        ASSERT_TRUE(serve());
-        scan();
-        EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED) << round;
+    int rounds = 0;
+    while (rounds < ROUNDS && slow_round()) {
+        ++rounds;
     }
+    EXPECT_EQ(rounds, ROUNDS);
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
     EXPECT_EQ(counts().helper_stalls, static_cast<std::uint64_t>(ROUNDS));
     EXPECT_EQ(demotions().count, 1U);
     EXPECT_TRUE(demotions().demoted);
-    const auto& shown = tags().states();
-    for (std::size_t each = shown_before; each < shown.size(); ++each) {
-        EXPECT_NE(shown[each].second, DeviceStatus::RUNNING) << each;
-    }
+    EXPECT_TRUE(never_running_from(shown_before));
 }
 
 // A stall is applied once, however long the helper stays out: the epoch
@@ -525,12 +587,9 @@ TEST_F(ScanHelperTest, ALateOkResultIsAppliedAndTheDevicesReturn) {
     EXPECT_FALSE(counts().helper_stalled);
     EXPECT_EQ(tags().point(0, BUTTON).quality, tag::Quality::GOOD);
     EXPECT_EQ(tags().point(0, BUTTON).value, 1);
-    for (std::uint32_t read = 1; read < detail::RECOVERY_CYCLES; ++read) {
-        EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED) << read;
-        ASSERT_TRUE(serve());
-        scan();
-    }
-    EXPECT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
+    // The late read was the first of the RECOVERY_CYCLES.
+    EXPECT_EQ(reads_until_running(2 * detail::RECOVERY_CYCLES),
+              detail::RECOVERY_CYCLES - 1);
     EXPECT_EQ(counts().helper_stalls, 1U);
 }
 
@@ -584,27 +643,16 @@ TEST_F(ScanHelperTest, TheSweepKeepsTheBatchsPlaces) {
     Order waiting = lamp_on(3 * PERIOD_NS + PERIOD_NS / 2);
     Order horn = horn_on();
     Order next = lamp_on();
-    ASSERT_TRUE(link().admit(first));
-    ASSERT_TRUE(link().admit(waiting));
-    ASSERT_TRUE(link().admit(horn));
-    ASSERT_TRUE(link().admit(next));
-    scan();  // `first` and `horn` out; `waiting` and `next` behind `first`
-    EXPECT_TRUE(outcomes().empty());
-    EXPECT_EQ(answers_over(2), 0U);
+    for (Order* order : {&first, &waiting, &horn, &next}) {
+        ASSERT_TRUE(link().admit(*order));
+    }
+    // `first` and `horn` out; `waiting` and `next` behind `first`.
+    EXPECT_EQ(answers_over(3), 0U);
     scan();  // `waiting` expired and swept
-    std::vector<detail::Outcome> answered = outcomes();
-    ASSERT_EQ(answered.size(), 1U);
-    EXPECT_EQ(answered[0].ticket, waiting.ticket);
-    EXPECT_EQ(answered[0].status, SCADA_RESULT_EXPIRED);
+    EXPECT_TRUE(are(outcomes(), {waiting.ticket}, SCADA_RESULT_EXPIRED));
     ASSERT_TRUE(serve());
     scan();
-    answered = outcomes();
-    ASSERT_EQ(answered.size(), 2U);
-    for (const detail::Outcome& each : answered) {
-        EXPECT_TRUE(each.ticket == first.ticket || each.ticket == horn.ticket)
-            << each.ticket;
-        EXPECT_EQ(each.status, SCADA_RESULT_OK) << each.ticket;
-    }
+    EXPECT_TRUE(are(outcomes(), {first.ticket, horn.ticket}, SCADA_RESULT_OK));
     EXPECT_TRUE(lines().lines[5].level);
     EXPECT_TRUE(lines().lines[6].level);
 }
@@ -613,22 +661,12 @@ TEST_F(ScanHelperTest, TheSweepKeepsTheBatchsPlaces) {
 TEST_F(ScanHelperTest, AnOrderAfterTheReturnIsWritten) {
     taken_over();
     scan_at(now() + STALL_NS);
-    for (std::uint32_t read = 0; read < detail::RECOVERY_CYCLES; ++read) {
-        ASSERT_TRUE(serve());
-        scan();
-    }
-    ASSERT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
+    ASSERT_LE(reads_until_running(2 * detail::RECOVERY_CYCLES),
+              detail::RECOVERY_CYCLES);
     (void)outcomes();
     Order order = lamp_on();
     ASSERT_TRUE(link().admit(order));
-    std::vector<detail::Outcome> answered;
-    for (int each = 0; each < 4 && answered.empty(); ++each) {
-        (void)serve();
-        scan();
-        answered = outcomes();
-    }
-    ASSERT_EQ(answered.size(), 1U);
-    EXPECT_EQ(answered[0].status, SCADA_RESULT_OK);
+    EXPECT_TRUE(are(answers_within(4), {order.ticket}, SCADA_RESULT_OK));
     EXPECT_TRUE(lines().lines[5].level);
 }
 

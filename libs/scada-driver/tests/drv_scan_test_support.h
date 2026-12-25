@@ -134,8 +134,8 @@ private:
     // The state a call is given, unwrapped; counts a call on a state that
     // was closed.
     SCADA_RT HalChannelState& inner_of(HalChannelState& state) const noexcept;
-    // Spins for `ns`, or until a channel is closed, whichever comes first.
-    SCADA_RT void hold_open_for(std::int64_t ns) const noexcept;
+    // Spins for `hold_ns`, or until a channel is closed, whichever comes first.
+    SCADA_RT void hold_open_for(std::int64_t hold_ns) const noexcept;
 
     TestLines* lines_;
     TestHal inner_;

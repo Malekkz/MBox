@@ -379,6 +379,23 @@ TEST(ScanAllocation, AThousandHelperExchangesAllocateNothing) {
     EXPECT_GT(engine->counts(0).reads, 900U);
 }
 
+// `rounds` rounds on a helper channel: 50 exchanges, then the helper out
+// for `out_steps` scans 1 ms apart (a stall), then its late result.
+void stall_rounds(ScanEngine& engine, const Hal& hal,
+                  const CompiledChannel& channel, HalChannelState& state,
+                  detail::HelperMailbox& mailbox, ReadClock& clock, int rounds,
+                  std::int64_t out_steps) {
+    for (int round = 0; round < rounds; ++round) {
+        (void)exchanges(engine, hal, channel, state, mailbox, clock, 50);
+        for (std::int64_t step = 0; step < out_steps; ++step) {
+            clock.tick();
+            engine.scan();
+        }
+        (void)detail::serve_request(hal, channel, state, mailbox, clock);
+    }
+    (void)exchanges(engine, hal, channel, state, mailbox, clock, 50);
+}
+
 // 107-f1b (D-359): stalls and their returns on a helper channel allocate
 // nothing: three rounds of exchanges, each followed by the helper out past
 // its call bound plus 1 s (a stall, applied as a failed call) and its late
@@ -412,15 +429,8 @@ TEST(ScanAllocation, HelperStallsAndTheirReturnsAllocateNothing) {
         10;
     constexpr int ROUNDS = 3;
     const std::uint64_t counted = allocations_on_a_thread([&] {
-        for (int round = 0; round < ROUNDS; ++round) {
-            (void)exchanges(*engine, hal, channel, *state, mailbox, clock, 50);
-            for (std::int64_t step = 0; step < OUT_STEPS; ++step) {
-                clock.tick();
-                engine->scan();
-            }
-            (void)detail::serve_request(hal, channel, *state, mailbox, clock);
-        }
-        (void)exchanges(*engine, hal, channel, *state, mailbox, clock, 50);
+        stall_rounds(*engine, hal, channel, *state, mailbox, clock, ROUNDS,
+                     OUT_STEPS);
     });
     EXPECT_EQ(counted, 0U);
     EXPECT_EQ(engine->counts(0).helper_stalls,

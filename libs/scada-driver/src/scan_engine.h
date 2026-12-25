@@ -499,7 +499,8 @@ private:
     // its device's state and epoch (8.2 check 11, 3.5), and ended at once if
     // refused, so that an order is not held for a stalled helper (D-359).
     // The batch's places in `pending` are kept.
-    SCADA_RT bool sweep_pending(Channel& channel, std::int64_t now) noexcept;
+    SCADA_RT static bool sweep_pending(Channel& channel,
+                                       std::int64_t now) noexcept;
     // With no exchange in flight: the next request, the fail-safe writes due
     // (their lines left out of the orders' writes, 13.5), the orders' writes
     // and the read, posted at `now`.
