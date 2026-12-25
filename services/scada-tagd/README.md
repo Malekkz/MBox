@@ -3,6 +3,11 @@
 The tag database daemon (reference section 5): a thin executable over
 `libscada-tagd`. Every other service depends on it (reference 3.3).
 
+Its `main()` first puts its own thread under the normal scheduler
+(SCHED_OTHER), whatever policy the process was started with, before any
+thread exists. Where it may not leave SCHED_IDLE it runs on under it and
+logs one WARNING, `tagd-thread-policy-inherited` with THREAD `main` (D-360).
+
 ## What it does
 
 - Creates the shared-memory tag database from the tag set of the version
