@@ -26,8 +26,9 @@ Case names start with the stage that gives their codes (`s1-` for stage 1),
 so that a case stays valid when later stages are added: a tree whose errors
 are in stage 1 never reaches stage 2. The `s6-` cases are stage 6, the tag
 set (#101): one tree per code of 10.10 that a tree in git can give (test 2),
-the `s6-hash-` cases and `s6-ring-sizes` (test 13), and the `s6-names-`
-cases (test 14). The codes of stage 6 that need the unit's user database
+the `s6-hash-` cases and `s6-ring-sizes` (test 13), the `s6-names-`
+cases (test 14), and `s6-io-simulator-defaults`, the types of `io` points
+without `value_type` (D-361). The codes of stage 6 that need the unit's user database
 (CF-1005) or a test hook (CF-1004, CF-1006), and CF-1007, which a tree only
 reaches past CF-1009 (126 command queues a driver), are unit tests in
 `../tag_set_builder_test.cpp` (decision D-165).
