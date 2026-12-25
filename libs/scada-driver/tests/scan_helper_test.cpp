@@ -138,6 +138,15 @@ protected:
         made.value.written = bool_value(true);
         return made;
     }
+    // The outcomes posted over `scans` scans, the helper not served.
+    [[nodiscard]] std::size_t answers_over(int scans) {
+        std::size_t answers = 0;
+        for (int each = 0; each < scans; ++each) {
+            scan();
+            answers += outcomes().size();
+        }
+        return answers;
+    }
     [[nodiscard]] std::vector<detail::Outcome> outcomes() {
         std::vector<detail::Outcome> taken;
         detail::Outcome outcome{};
@@ -272,6 +281,28 @@ TEST_F(ScanHelperTest, AnOrderIsAnsweredWithinTheLatencyBound) {
     ASSERT_EQ(answered.size(), 1U);
     EXPECT_EQ(answered[0].status, SCADA_RESULT_OK);
     EXPECT_LE(now() - admitted, 2 * ONE_WAY);
+}
+
+// An order out with the helper is not answered before its expiry, however
+// many scans pass while it is out; once its expiry passes it is answered
+// TIMEOUT once, and its late result answers nothing more (the C++ review of
+// PR 584: `expire_in_flight` must read the order's expiry).
+TEST_F(ScanHelperTest, AnOrderOutBeforeItsExpiryWaitsThenIsAnsweredOnce) {
+    taken_over();
+    ASSERT_TRUE(serve());  // the read out since the take-over
+    Order order = lamp_on(5 * PERIOD_NS + PERIOD_NS / 2);
+    ASSERT_TRUE(link().admit(order));
+    scan();  // the order posted to the helper, which does not serve it yet
+    // Out, and before its expiry: four scans answer nothing.
+    EXPECT_EQ(answers_over(4), 0U);
+    scan();  // its expiry has passed while it is out
+    const std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 1U);
+    EXPECT_EQ(answered[0].ticket, order.ticket);
+    EXPECT_EQ(answered[0].status, SCADA_RESULT_TIMEOUT);
+    EXPECT_EQ(answers_over(1), 0U);
+    ASSERT_TRUE(serve());            // the write lands late
+    EXPECT_EQ(answers_over(1), 0U);  // never answered twice
 }
 
 // A READ_NOW taken while a read is out waits for the next read (D-359).
