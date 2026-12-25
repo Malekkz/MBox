@@ -162,6 +162,10 @@ std::optional<TagValue> ScanEngine::last_level(
         return std::nullopt;
     }
     const Channel& channel = channels_[place.channel];
+    // The tag's state, not `written`: LEVEL is what the operator's tag shows,
+    // in its type and after `invert`, while `written` is the raw value the
+    // HAL got, for the reopen. LocalStopTest pins both (AWriteOfUnknown...,
+    // TheRecordOfAGoneOutput...).
     const PointState& state =
         channel.states[channel.first_point[place.device] + output->point];
     if (state.quality == tag::Quality::BAD) {
