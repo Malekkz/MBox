@@ -17,6 +17,7 @@
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
 #include "hal_fixture.h"
+#include "helper_mailbox.h"
 #include "scada/common/fd.h"
 #include "scada/common/large_allocator.h"
 #include "scada/common/realtime.h"
@@ -323,6 +324,48 @@ TEST(ScanAllocation, TheCountSeesTheCLibrarysAllocatorAndAMapping) {
     });
     escaped = nullptr;
     EXPECT_EQ(counted, 2U);
+}
+
+// A helper channel (D-359): the scan's side of 1,000 exchanges, each a
+// post, the helper's call and the result's take, allocates nothing. The
+// helper's turn runs on the same counted thread, so its side is counted
+// too; the clock moves 1 ms a read, so failures and staleness come into it.
+TEST(ScanAllocation, AThousandHelperExchangesAllocateNothing) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled = compile_with(hal, scanned_tree());
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+              HalStatus::OK);
+    ReadClock clock;
+    NullTags tags;
+    detail::ChannelSlot slot;
+    slot.hand_over(state.get(), true);
+    detail::HelperMailbox mailbox(4, 4);
+    const std::array<ScanChannel, 1> channels{
+        ScanChannel{.compiled = &compiled.config.channels.at(0),
+                    .slot = &slot,
+                    .mailbox = &mailbox,
+                    .tags = &tags,
+                    .host = &test::no_control()}};
+    auto made = ScanEngine::create(hal, channels, clock);
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    constexpr int EXCHANGES = 1'000;
+    std::uint64_t served = 0;
+    const std::uint64_t counted = allocations_on_a_thread([&] {
+        for (int each = 0; each < EXCHANGES; ++each) {
+            engine->scan();
+            if (detail::serve_request(hal, compiled.config.channels.at(0),
+                                      *state, mailbox, clock)) {
+                ++served;
+            }
+        }
+    });
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(served, static_cast<std::uint64_t>(EXCHANGES));
+    EXPECT_GT(engine->counts(0).reads, 900U);
 }
 
 TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
