@@ -158,7 +158,11 @@ void HelperThread::run() noexcept {
                         ? HelperRealtime::REFUSED
                         : wanted.reason,
                     std::memory_order_relaxed);
-    log_start(wanted, outcome, named);
+    // Kept for the main thread's records (log_start): a log queue has one
+    // producer, so the helper pushes none (D-148).
+    priority_.store(wanted.priority, std::memory_order_relaxed);
+    realtime_error_.store(outcome.error, std::memory_order_relaxed);
+    name_error_.store(named, std::memory_order_relaxed);
     running_.store(true, std::memory_order_release);
     cycle_loop();
 }
@@ -190,55 +194,55 @@ SCADA_RT void HelperThread::cycle_loop() noexcept {
     }
 }
 
-void HelperThread::log_start(const HelperPriority& wanted,
-                             const RealtimeOutcome& outcome,
-                             int named) noexcept {
-    if (log_ == nullptr) {
+void HelperThread::log_start(LogQueue& log) noexcept {
+    if (logged_ || !running()) {
         return;
     }
+    logged_ = true;
     const std::int64_t now = wall_ns();
     const std::string_view channel = setup_.channel->name;
-    {
-        if (named != 0) {
-            (void)log_->push(LogLevel::WARNING, now,
-                             "helper thread not named: tools cannot find it "
-                             "by name",
-                             {{"MESSAGE_ID", "io-helper-unnamed"},
-                              {"CHANNEL", channel},
-                              {"ERRNO", named == ERANGE ? "ERANGE" : "other"}});
-        }
-        // The priority fits 0 to 98, two digits.
-        std::array<char, 4> digits{};
-        const auto made = std::to_chars(
-            digits.data(), digits.data() + digits.size(), wanted.priority);
-        const std::string_view priority(
-            digits.data(), static_cast<std::size_t>(made.ptr - digits.data()));
-        if (wanted.priority > 0 && outcome.applied) {
-            (void)log_->push(LogLevel::INFO, now,
-                             "helper thread runs under SCHED_FIFO",
-                             {{"MESSAGE_ID", "io-helper-realtime"},
-                              {"CHANNEL", channel},
-                              {"RT_PRIORITY", priority},
-                              {"APPLIED", "true"}});
-            return;
-        }
-        std::string_view reason = "scan-not-realtime";
-        if (wanted.priority > 0) {
-            reason = "refused";
-        } else if (wanted.reason == HelperRealtime::CLAMPED) {
-            reason = "clamped";
-        }
-        (void)log_->push(
-            LogLevel::WARNING, now,
-            "helper thread runs under the normal scheduler",
-            {{"MESSAGE_ID", "io-helper-realtime"},
-             {"CHANNEL", channel},
-             {"RT_PRIORITY", priority},
-             {"APPLIED", "false"},
-             {"REASON", reason},
-             {"ERRNO",
-              wanted.priority > 0 ? errno_name(outcome.error) : "none"}});
+    const int named = name_error_.load(std::memory_order_relaxed);
+    if (named != 0) {
+        (void)log.push(LogLevel::WARNING, now,
+                       "helper thread not named: tools cannot find it by name",
+                       {{"MESSAGE_ID", "io-helper-unnamed"},
+                        {"CHANNEL", channel},
+                        {"ERRNO", named == ERANGE ? "ERANGE" : "other"}});
     }
+    const int wanted = priority_.load(std::memory_order_relaxed);
+    // The priority fits 0 to 98, two digits.
+    std::array<char, 4> digits{};
+    const auto made =
+        std::to_chars(digits.data(), digits.data() + digits.size(), wanted);
+    const std::string_view priority(
+        digits.data(), static_cast<std::size_t>(made.ptr - digits.data()));
+    const HelperRealtime state = realtime();
+    if (state == HelperRealtime::APPLIED) {
+        (void)log.push(LogLevel::INFO, now,
+                       "helper thread runs under SCHED_FIFO",
+                       {{"MESSAGE_ID", "io-helper-realtime"},
+                        {"CHANNEL", channel},
+                        {"RT_PRIORITY", priority},
+                        {"APPLIED", "true"}});
+        return;
+    }
+    std::string_view reason = "scan-not-realtime";
+    if (state == HelperRealtime::REFUSED) {
+        reason = "refused";
+    } else if (state == HelperRealtime::CLAMPED) {
+        reason = "clamped";
+    }
+    (void)log.push(
+        LogLevel::WARNING, now, "helper thread runs under the normal scheduler",
+        {{"MESSAGE_ID", "io-helper-realtime"},
+         {"CHANNEL", channel},
+         {"RT_PRIORITY", priority},
+         {"APPLIED", "false"},
+         {"REASON", reason},
+         {"ERRNO",
+          state == HelperRealtime::REFUSED
+              ? errno_name(realtime_error_.load(std::memory_order_relaxed))
+              : "none"}});
 }
 
 }  // namespace scada::driver::detail

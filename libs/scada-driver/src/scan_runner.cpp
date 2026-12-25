@@ -532,6 +532,14 @@ std::int64_t ScanRunner::poll(std::int64_t now) noexcept {
         return NEVER_NS;
     }
     const std::int64_t next = opener_->poll(now);
+    if (log_ != nullptr) {
+        // Each helper's start records, once it runs (D-359).
+        for (const std::unique_ptr<HelperThread>& helper : helpers_) {
+            if (helper != nullptr) {
+                helper->log_start(*log_);
+            }
+        }
+    }
     log_demotions(now);
     drain_journal();
     return next;
@@ -696,7 +704,6 @@ bool ScanRunner::give_to_helper(std::size_t index,
         } catch (const std::bad_alloc&) {
             return false;
         }
-        helper->set_log(log_);
         if (!helper->start().ok()) {
             helper.reset();
             return false;

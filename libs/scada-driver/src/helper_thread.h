@@ -85,12 +85,6 @@ public:
     // Stops and joins a started thread.
     ~HelperThread();
 
-    // Before start(): the queue of the thread's records (DI 11.3), pushed
-    // at its start, outside the cycle: `io-helper-realtime`, and
-    // `io-helper-unnamed` if its name cannot be set. None without a queue.
-    void set_log(std::shared_ptr<LogQueue> queue) noexcept {
-        log_ = std::move(queue);
-    }
     // Main thread. Starts the thread with a 256 KiB stack under the normal
     // scheduler, whatever the caller's (`start_normal_thread`, D-349); the
     // thread prefaults its stack as the scan does (D-312) and asks for
@@ -130,6 +124,11 @@ public:
     [[nodiscard]] bool running() const noexcept {
         return running_.load(std::memory_order_acquire);
     }
+    // Main thread, once running(): the thread's start records (DI 11.3),
+    // once: `io-helper-realtime`, and `io-helper-unnamed` if its name could
+    // not be set. The helper pushes no record itself, since a log queue has
+    // one producer (D-148). Nothing before running().
+    void log_start(LogQueue& log) noexcept;
     // Once running(): why the thread has, or has not, SCHED_FIFO.
     [[nodiscard]] HelperRealtime realtime() const noexcept {
         return realtime_.load(std::memory_order_relaxed);
@@ -138,11 +137,8 @@ public:
 private:
     void run() noexcept;
     SCADA_RT void cycle_loop() noexcept;
-    void log_start(const HelperPriority& wanted, const RealtimeOutcome& outcome,
-                   int named) noexcept;
 
     Setup setup_;
-    std::shared_ptr<LogQueue> log_;
     pthread_t thread_{};
     bool started_ = false;
     ThreadPolicy policy_ = ThreadPolicy::NORMAL;
@@ -153,6 +149,12 @@ private:
     std::atomic<std::uint64_t> progress_{0};
     std::atomic<std::uint64_t> overruns_{0};
     std::atomic<std::uint64_t> served_{0};
+    // The start's outcome, for log_start: the priority asked for, the
+    // refusal's errno, and the naming's error (0: named).
+    std::atomic<int> priority_{0};
+    std::atomic<int> realtime_error_{0};
+    std::atomic<int> name_error_{0};
+    bool logged_ = false;  // the main thread's own
 };
 
 }  // namespace scada::driver::detail
