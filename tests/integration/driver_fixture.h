@@ -1209,7 +1209,7 @@ private:
                                      : channel.owner;
     }
     // The tags the channel's owner has of it.
-    [[nodiscard]] std::size_t tags_owned(const ChannelTags& channel) const {
+    [[nodiscard]] static std::size_t tags_owned(const ChannelTags& channel) {
         return channel.tags.size() + channel.bool_tags.size() +
                channel.typed_tags.size() +
                (channel.system_tags && channel.system_owner.empty()

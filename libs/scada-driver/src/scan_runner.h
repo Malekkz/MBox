@@ -322,10 +322,11 @@ public:
     // come, NEVER_NS without an opener. With `open` false no channel is
     // opened, the rest is done, and NEVER_NS is returned (D-354).
     std::int64_t poll(std::int64_t now, bool open = true) noexcept;
-    // Main thread: what scada_tag_map_status returned at `now`, for rule 2
-    // of control lost (#308; D-272). Nothing without a scan thread.
-    void feed_refusal(int code, const scada_map_status& status,
-                      std::int64_t now) noexcept;
+    // Main thread: what scada_tag_map_status returned just now, for rule 2
+    // of control lost (#308; D-272), stamped with the clock given at the
+    // assign, by which the scan judges its age. Nothing without a scan
+    // thread.
+    void feed_refusal(int code, const scada_map_status& status) noexcept;
     // Main thread: no open from now on (the start of the stop).
     void stop_opening() noexcept;
     // Any thread: `thread` (one this runner made) scans at `period_ns` from

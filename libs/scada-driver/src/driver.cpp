@@ -2500,8 +2500,7 @@ void Driver::Impl::publish_counts() noexcept {
     bool regions = false;
     const int looked = scada_tag_map_status(ctx_, &map_status_);
     if (scan_) {
-        // The scan judges the look's age by its own clock.
-        scan_->feed_refusal(looked, map_status_, clock_->monotonic_ns());
+        scan_->feed_refusal(looked, map_status_);
     }
     if (looked == SCADA_OK) {
         regions = process_tags_->regions_refused(map_status_.refused_now);

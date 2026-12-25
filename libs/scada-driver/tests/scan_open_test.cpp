@@ -1197,6 +1197,40 @@ TEST(ScanThreadRetime, TheStallLimitFollowsTheScanPeriod) {
     stop_and_join(rig.thread());
 }
 
+// The main thread's look at the refused regions is stamped with the clock the
+// scan judges its age by (the C++ review of PR 558): here one that the
+// test moves, whose times are not the system's.
+TEST(ScanRunnerRefusals, ALookIsStampedWithTheScansOwnClock) {
+    test::TestLines lines;
+    const test::TestHal hal(lines);
+    test::HalCompiled compiled = test::compile_with(hal, test::io_tree("hold"));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    test::StepClock clock;
+    detail::ScanRunner runner(hal, MILLI_NS);
+    const std::unique_ptr<detail::ChannelThread> made =
+        runner.make_writer(nullptr, std::nullopt, clock, nullptr);
+    auto* const scan = dynamic_cast<detail::ScanThread*>(made.get());
+    ASSERT_NE(scan, nullptr);
+    ASSERT_TRUE(
+        runner
+            .assign(*scan, compiled.config.channels, clock, 0, nullptr, nullptr)
+            .ok());
+    // Two looks, at two times of that clock: neither can match by chance.
+    for (int look = 0; look < 2; ++look) {
+        clock.advance(3'600'000 * MILLI_NS);
+        scada_map_status refused{};
+        refused.refused_now = 1;
+        runner.feed_refusal(SCADA_OK, refused);
+        const std::int64_t now = clock.monotonic_ns();
+        // Fresh for exactly REFUSAL_MAX_AGE_NS from then on, no longer.
+        EXPECT_TRUE(scan->refusals().refused_fresh(
+            now + detail::REFUSAL_MAX_AGE_NS, detail::REFUSAL_MAX_AGE_NS));
+        EXPECT_FALSE(scan->refusals().refused_fresh(
+            now + detail::REFUSAL_MAX_AGE_NS + 1, detail::REFUSAL_MAX_AGE_NS));
+    }
+    (void)runner.close_all();
+}
+
 // The scan thread held once its worker is built, before the worker is
 // published: what the hold sees and when it is released.
 class BuiltHold {

@@ -6,10 +6,12 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/raw_value.h"
 #include "scada/io/binding.h"
+#include "scada/io/io_hal.h"
 #include "scada/io/profile.h"
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <ostream>
 #include <string>
 

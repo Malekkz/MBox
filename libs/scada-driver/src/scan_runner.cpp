@@ -522,10 +522,11 @@ std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
     return next;
 }
 
-void ScanRunner::feed_refusal(int code, const scada_map_status& status,
-                              std::int64_t now) noexcept {
+void ScanRunner::feed_refusal(int code,
+                              const scada_map_status& status) noexcept {
     if (opener_ != nullptr && scan_ != nullptr) {
-        detail::feed_refusal(scan_->refusals(), code, status, now);
+        detail::feed_refusal(scan_->refusals(), code, status,
+                             clock_->monotonic_ns());
     }
 }
 

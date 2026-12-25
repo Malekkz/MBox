@@ -3749,7 +3749,9 @@ protected:
                 .append(", value_type: int64, address: { line: ")
                 .append(number)
                 .append(", direction: input } }\n");
-            tags.back().tags.push_back(name + "d.p" + number);
+            std::string tag = name;
+            tag.append("d.p").append(number);
+            tags.back().tags.push_back(std::move(tag));
         }
         std::string yaml(SIM_OUTPUT);
         yaml.insert(yaml.find("outputs:\n"), channels);

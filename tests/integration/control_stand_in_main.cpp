@@ -10,12 +10,15 @@
 
 #include "scada/tag/scada_tag.h"
 
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <span>
+#include <string_view>
+#include <system_error>
 #include <thread>
 
 int main(int argc, char** argv) {
@@ -24,11 +27,14 @@ int main(int argc, char** argv) {
         std::cerr << "usage: scada-tag-control-stand-in <base dir> <uid>\n";
         return 2;
     }
-    constexpr int DECIMAL = 10;
+    const std::string_view text(args[2]);
+    std::int64_t uid = -1;
+    if (std::from_chars(text.begin(), text.end(), uid).ec != std::errc()) {
+        std::cerr << "scada-tag-control-stand-in: not a user id\n";
+        return 2;
+    }
     const scada_attach_opts options{
-        .base_dir = args[1],
-        .retain_dir = nullptr,
-        .tagd_uid = std::int64_t{std::strtol(args[2], nullptr, DECIMAL)}};
+        .base_dir = args[1], .retain_dir = nullptr, .tagd_uid = uid};
     scada_ctx* context = nullptr;
     if (scada_tag_attach_opts("control", &options, &context) != SCADA_OK ||
         scada_tag_heartbeat(context) != SCADA_OK) {
