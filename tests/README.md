@@ -51,8 +51,9 @@ written page again, and the next write faults (decision D-332). These tests,
 `IoCountedProcess` and `RealTimeSafety`, need a `/dev/shm` of normal size: a
 container's default of 64 MiB can fail them with ENOSPC. Where
 `vm.compact_unevictable_allowed` is 1, the kernel's compaction may move a
-locked page under heavy load, and the scan thread's next touch of it
-faults (decision D-357). When the count is not 0, `scada-io-counted`
+locked page under heavy load, and a touch by the scan thread while the
+page is being moved waits for the move and counts as a minor fault
+(decision D-357). When the count is not 0, `scada-io-counted`
 writes `minflt-source:` lines that say what changed and when, and its
 `minflt-env:` line gives that setting. The pipeline's integration shares
 set it to 0 and configure with `SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION=1`,

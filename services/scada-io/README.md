@@ -77,8 +77,9 @@ runs the check mode in the unit test's process.
 build of `scada-io`, for conformance test 3's process row: no allocation
 and no minor fault on the scan thread in 10,000 cycles (D-312). That bound
 of 0 holds under `vm.compact_unevictable_allowed=0`. At 1, the kernel's
-compaction can move a locked page, and the scan thread's next touch of it
-faults (D-357). The bound stays 0 everywhere, and a failure names the
+compaction can move a locked page, and a touch by the scan thread while
+the page is being moved waits for the move and counts as a minor fault
+(D-357). The bound stays 0 everywhere, and a failure names the
 setting. With `SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION=1` when the build
 is configured, as in the pipeline's integration shares, the tests fail at
 once unless the setting reads 0.
