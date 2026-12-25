@@ -6,11 +6,16 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/transport.h"
 
+#include "log_limit.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -26,6 +31,8 @@ namespace {
             return "absent";
         case OpenStatus::OPEN:
             return "open";
+        case OpenStatus::GONE:
+            return "gone";
         case OpenStatus::NOT_TRIED:
             break;
     }
@@ -37,7 +44,10 @@ namespace {
 ChannelOpener::ChannelOpener(const Hal& hal,
                              std::span<const CompiledChannel> channels,
                              const Clock& clock)
-    : hal_(&hal), channels_(channels), clock_(&clock) {
+    : hal_(&hal),
+      channels_(channels),
+      clock_(&clock),
+      limit_(2, channels.size()) {
     slots_.reserve(channels.size());
     entries_.resize(channels.size());
     for (std::size_t index = 0; index < channels.size(); ++index) {
@@ -57,51 +67,152 @@ std::int64_t ChannelOpener::poll(std::int64_t now) noexcept {
         return next;
     }
     for (std::size_t index = 0; index < channels_.size(); ++index) {
-        Entry& entry = entries_[index];
+        if (entries_[index].state != nullptr &&
+            slots_[index]->status() == OpenStatus::GONE) {
+            take_back(index, now);
+        }
+    }
+    for (std::size_t index = 0; index < channels_.size(); ++index) {
+        const Entry& entry = entries_[index];
         // A disabled channel, one this build cannot run included (11.3), is
         // never connected (3.5, 12; #517).
         if (entry.state != nullptr || !channels_[index].enabled) {
             continue;
         }
-        if (now < entry.next_try_ns) {
-            next = std::min(next, entry.next_try_ns);
+        if (now >= entry.next_try_ns && try_open(index, now)) {
             continue;
-        }
-        const CompiledChannel& channel = channels_[index];
-        std::unique_ptr<HalChannelState> state;
-        const HalStatus status = hal_->open_channel(channel, state);
-        if (status == HalStatus::OK && state != nullptr) {
-            entry.state = std::move(state);
-            slots_[index]->hand_over(entry.state.get());
-            note(index, OpenStatus::OPEN);
-            continue;
-        }
-        if (state != nullptr) {
-            // A backend that set a state with FAILED or ABSENT broke 13.5's
-            // strong guarantee: its lines are released all the same, so
-            // that no line descriptor leaks (the systems review of PR 360).
-            hal_->close_channel(channel, *state);
-            state.reset();
-        }
-        const std::int64_t max_ns =
-            std::max<std::int64_t>(channel.connection.reconnect_max_ns, 1);
-        if (status == HalStatus::ABSENT) {
-            // At the maximum back-off, so that a device plugged back in is
-            // found again without a restart (13.5).
-            entry.next_try_ns = now + max_ns;
-            slots_[index]->failed(OpenStatus::ABSENT);
-            note(index, OpenStatus::ABSENT);
-        } else {
-            // FAILED, or an OK that set no state (a backend bug, taken as
-            // a failure): the channel's back-off, doubling to its maximum.
-            entry.next_try_ns = now + entry.backoff_ns;
-            entry.backoff_ns = std::min(max_ns, entry.backoff_ns * 2);
-            slots_[index]->failed(OpenStatus::FAILED);
-            note(index, OpenStatus::FAILED);
         }
         next = std::min(next, entry.next_try_ns);
     }
+    log_due(now);
     return next;
+}
+
+bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
+    Entry& entry = entries_[index];
+    const CompiledChannel& channel = channels_[index];
+    std::unique_ptr<HalChannelState> state;
+    const HalStatus status = hal_->open_channel(channel, state);
+    if (status == HalStatus::OK && state != nullptr) {
+        entry.state = std::move(state);
+        slots_[index]->hand_over(entry.state.get());
+        if (entry.gone) {
+            // The device is back (13.5): one limited record.
+            entry.gone = false;
+            const OpenStatus was = entry.logged;
+            entry.logged = OpenStatus::OPEN;
+            note_limited(RETURNED, index, now, was);
+        } else {
+            note(index, OpenStatus::OPEN);
+        }
+        return true;
+    }
+    if (state != nullptr) {
+        // A backend that set a state with FAILED or ABSENT broke 13.5's
+        // strong guarantee: its lines are released all the same, so that
+        // no line descriptor leaks (the systems review of PR 360).
+        hal_->close_channel(channel, *state);
+        state.reset();
+    }
+    const std::int64_t max_ns =
+        std::max<std::int64_t>(channel.connection.reconnect_max_ns, 1);
+    if (status == HalStatus::ABSENT) {
+        // At the maximum back-off, so that a device plugged back in is
+        // found again without a restart (13.5).
+        entry.next_try_ns = now + max_ns;
+        slots_[index]->failed(OpenStatus::ABSENT);
+        if (!entry.gone || entry.logged != OpenStatus::GONE) {
+            // A device gone and still away is no change (13.5).
+            note(index, OpenStatus::ABSENT);
+        }
+        return false;
+    }
+    // FAILED, or an OK that set no state (a backend bug, taken as a
+    // failure): the channel's back-off, doubling to its maximum.
+    entry.next_try_ns = now + entry.backoff_ns;
+    entry.backoff_ns = std::min(max_ns, entry.backoff_ns * 2);
+    slots_[index]->failed(OpenStatus::FAILED);
+    note(index, OpenStatus::FAILED);
+    return false;
+}
+
+void ChannelOpener::note_limited(std::size_t type, std::size_t channel,
+                                 std::int64_t now, OpenStatus was) noexcept {
+    if (limit_.admit(type, channel, now, 1) &&
+        !log_limited(type, channel, 1, was)) {
+        limit_.give_back(type, channel, 1);
+    }
+}
+
+void ChannelOpener::take_back(std::size_t index, std::int64_t now) noexcept {
+    Entry& entry = entries_[index];
+    const CompiledChannel& channel = channels_[index];
+    // The scan thread stored GONE after its last use of the state, which
+    // the status load above read with acquire: the state is this thread's.
+    // No set_safe_state: a gone device cannot be written, and a channel
+    // with outputs is never given back (D-346; their rules are D-351's).
+    hal_->close_channel(channel, *entry.state);
+    entry.state.reset();
+    slots_[index]->reclaim();
+    // Opened again as ABSENT, at the maximum back-off (13.5); a later
+    // FAILED starts its back-off from the minimum again.
+    const std::int64_t max_ns =
+        std::max<std::int64_t>(channel.connection.reconnect_max_ns, 1);
+    entry.next_try_ns = now + max_ns;
+    entry.backoff_ns =
+        std::max<std::int64_t>(channel.connection.reconnect_min_ns, 1);
+    slots_[index]->failed(OpenStatus::ABSENT);
+    entry.gone = true;
+    const OpenStatus was = entry.logged;
+    entry.logged = OpenStatus::GONE;
+    note_limited(WENT, index, now, was);
+}
+
+void ChannelOpener::log_due(std::int64_t now) noexcept {
+    LogSummary summary{};
+    while (limit_.next_due(now, summary)) {
+        if (!log_limited(summary.kind, summary.key, summary.count,
+                         std::nullopt)) {
+            limit_.give_back(summary.kind, summary.key, summary.count);
+            return;  // the queue is full: the rest at a later poll
+        }
+    }
+}
+
+bool ChannelOpener::log_limited(std::size_t kind, std::size_t index,
+                                std::uint64_t episodes,
+                                std::optional<OpenStatus> was) noexcept {
+    if (log_ == nullptr || index >= channels_.size()) {
+        return true;  // nowhere to log it: dropped, as any record is
+    }
+    const bool went = kind == WENT;
+    try {
+        const std::string count = std::to_string(episodes);
+        const std::string_view message =
+            went ? "local channel's device is gone: its points are BAD "
+                   "ABSENT and it is opened again when the device returns"
+                 : "local channel's device is back: the channel is open "
+                   "again";
+        const std::string_view state =
+            status_name(went ? OpenStatus::GONE : OpenStatus::OPEN);
+        const LogLevel level = went ? LogLevel::WARNING : LogLevel::NOTICE;
+        if (!was.has_value()) {
+            // A summary of the events the limit held: no single WAS.
+            return log_->push(level, clock_->realtime_ns(), message,
+                              {{"MESSAGE_ID", "io-channel-open"},
+                               {"CHANNEL", channels_[index].name},
+                               {"STATE", state},
+                               {"EPISODES", count}});
+        }
+        return log_->push(level, clock_->realtime_ns(), message,
+                          {{"MESSAGE_ID", "io-channel-open"},
+                           {"CHANNEL", channels_[index].name},
+                           {"STATE", state},
+                           {"WAS", status_name(*was)},
+                           {"EPISODES", count}});
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
 }
 
 std::size_t ChannelOpener::close_all() noexcept {

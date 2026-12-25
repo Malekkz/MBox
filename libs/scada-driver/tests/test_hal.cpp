@@ -269,6 +269,10 @@ HalStatus TestHal::open_channel(
     if (lines_->absent) {
         return HalStatus::ABSENT;
     }
+    if (lines_->absent_left > 0) {
+        --lines_->absent_left;
+        return HalStatus::ABSENT;  // the chip that went is still away
+    }
     if (lines_->failing_open) {
         return HalStatus::FAILED;
     }
@@ -313,6 +317,9 @@ void TestHal::close_channel(const CompiledChannel& channel,
                             HalChannelState& state) const noexcept {
     ++lines_->closes;
     lines_->last_close_call = ++lines_->calls;
+    if (lines_->gone.exchange(false)) {
+        lines_->absent_left = lines_->absent_reopens;
+    }
     if (auto* lines = dynamic_cast<TestHalChannel*>(&state)) {
         lines->closed = true;
     }
@@ -326,10 +333,17 @@ void TestHal::close_channel(const CompiledChannel& channel,
 }
 
 SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
-                                        HalChannelState& /*state*/,
+                                        HalChannelState& state,
                                         SampleSink& out) const noexcept {
     if (lines_->before_read) {
         lines_->before_read();
+    }
+    if (const auto* lines = dynamic_cast<const TestHalChannel*>(&state);
+        lines != nullptr && lines->closed) {
+        lines_->reads_on_closed.fetch_add(1);
+    }
+    if (lines_->gone.load()) {
+        return HalStatus::GONE;
     }
     if (lines_->failing_reads > 0) {
         --lines_->failing_reads;
@@ -357,6 +371,12 @@ SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
     for (const std::uint32_t extra : lines_->extra_samples) {
         (void)out.add(
             extra, RawSample{.outcome = Outcome::VALUE, .raw = raw_bool(true)});
+    }
+    if (lines_->gone_after_reads > 0) {
+        --lines_->gone_after_reads;
+        if (lines_->gone_after_reads == 0) {
+            lines_->gone.store(true);
+        }
     }
     return HalStatus::OK;
 }

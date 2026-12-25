@@ -638,16 +638,20 @@ TEST(GpioBackend, EveryCycleIsTakenAsGiven) {
 }
 
 // A read that fails gives no sample at all, also when an earlier request
-// of the channel was read (ENODEV: the chip went away).
+// of the channel was read: FAILED for EIO, GONE for ENODEV (the chip went
+// away; DI 13.5, D-346).
 TEST(GpioBackend, AFailedReadGivesNoSample) {
     Fixture fixture(inputs(66));
     ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
     fixture.kernel.add_chip("gpiochip0", "board", 70);
     ASSERT_EQ(fixture.open(), HalStatus::OK);
-    fixture.kernel.get_error = ENODEV;
     HalStatus status = HalStatus::OK;
+    fixture.kernel.get_error = EIO;
     EXPECT_TRUE(fixture.read(status).empty());
     EXPECT_EQ(status, HalStatus::FAILED);
+    fixture.kernel.get_error = ENODEV;
+    EXPECT_TRUE(fixture.read(status).empty());
+    EXPECT_EQ(status, HalStatus::GONE);
     fixture.kernel.get_error = 0;
     EXPECT_EQ(fixture.read(status).size(), 66U);
     EXPECT_EQ(status, HalStatus::OK);
@@ -951,6 +955,39 @@ std::optional<std::size_t> clock_reads(bool decode) {
 TEST(GpioBackend, TheClockIsReadOncePerReadAndOnlyForTheDecode) {
     EXPECT_EQ(clock_reads(false), std::optional<std::size_t>{0});
     EXPECT_EQ(clock_reads(true), std::optional<std::size_t>{3});
+}
+
+// A chip unplugged after the open: its reads are GONE; once the channel is
+// closed, an open finds no chip with the label (ABSENT), two of them
+// (FAILED), and finds it again when it is back alone, under another number,
+// by its label (DI 13.5; D-346).
+TEST(GpioBackend, AChipUnpluggedIsGoneThenFoundAgainByItsLabel) {
+    Fixture fixture(input("a", "1"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    fixture.kernel.add_chip("gpiochip0", "board", 8);
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    fixture.kernel.get_error = ENODEV;  // unplugged
+    HalStatus status = HalStatus::OK;
+    EXPECT_TRUE(fixture.read(status).empty());
+    EXPECT_EQ(status, HalStatus::GONE);
+    fixture.hal->close_channel(fixture.channel(), *fixture.state);
+    fixture.state.reset();
+    EXPECT_TRUE(nothing_held(fixture));
+    fixture.kernel.chip_model.clear();
+    fixture.kernel.get_error = 0;
+    EXPECT_EQ(fixture.open(), HalStatus::ABSENT);
+    // Two chips of the label: FAILED, as at a first open.
+    fixture.kernel.add_chip("gpiochip3", "board", 8);
+    fixture.kernel.add_chip("gpiochip5", "board", 8);
+    EXPECT_EQ(fixture.open(), HalStatus::FAILED);
+    EXPECT_TRUE(nothing_held(fixture));
+    fixture.kernel.chip_model.clear();
+    // Back alone, as another number.
+    fixture.kernel.add_chip("gpiochip3", "board", 8).lines[1].high = true;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    const auto samples = fixture.read(status);
+    EXPECT_EQ(status, HalStatus::OK);
+    ASSERT_EQ(samples.size(), 1U);
 }
 
 // A `gpio` channel has no output in this build: a write reaches nothing.

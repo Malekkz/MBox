@@ -9,6 +9,7 @@
 #include "compile_fixture.h"
 #include "fail_safe.h"
 #include "hal_fixture.h"
+#include "log_limit.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
@@ -17,6 +18,7 @@
 #include "scada/common/thread_policy.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/tag_value.h"
@@ -28,6 +30,7 @@
 #include "scan_runner.h"
 #include "scan_worker.h"
 #include "sim_transport.h"
+#include "system_tags.h"
 #include "tag_writer.h"
 #include "test_hal.h"
 
@@ -42,6 +45,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -138,10 +143,26 @@ std::size_t count_with(const std::vector<std::string>& lines,
     return count;
 }
 
+// Each of `parts` is in exactly one of `lines`.
+::testing::AssertionResult each_once(
+    const std::vector<std::string>& lines,
+    std::initializer_list<std::string_view> parts) {
+    for (const std::string_view part : parts) {
+        if (const std::size_t found = count_with(lines, part); found != 1) {
+            return ::testing::AssertionFailure()
+                   << part << " in " << found << " records";
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
 class ScanOpenTest : public ::testing::Test {
 protected:
+    // The tree the test compiles: d1 with an input and an output.
+    [[nodiscard]] virtual std::string source() const { return tree(); }
+
     void SetUp() override {
-        HalCompiled compiled = compile_with(hal_, tree());
+        HalCompiled compiled = compile_with(hal_, source());
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
         ASSERT_TRUE(wake_.valid());
@@ -201,6 +222,19 @@ protected:
         made.request.source = SCADA_SOURCE_OPERATOR;
         made.request.expiry_mono_ns = clock_.monotonic_ns() + 10 * SECOND_NS;
         made.value.written = bool_value(true);
+        return made;
+    }
+
+    // A READ_NOW of d1's `button`, as the command core queues it.
+    [[nodiscard]] Order button_read() {
+        Order made{};
+        made.ticket = ++tickets_;
+        made.device = 0;
+        made.point = BUTTON;
+        made.output = detail::NO_OUTPUT;
+        made.epoch = link_.device(0).epoch();
+        made.request.operation = SCADA_OP_READ_NOW;
+        made.request.expiry_mono_ns = clock_.monotonic_ns() + 10 * SECOND_NS;
         return made;
     }
 
@@ -464,6 +498,438 @@ TEST_F(ScanOpenTest, TheHandOverWhileTheScanThreadRuns) {
     worker.join();
     EXPECT_GT(engine_->counts(0).reads, 0U);
     EXPECT_EQ(opener_->close_all(), 0U);
+}
+
+// --- A channel whose device went away (#525 a, DI 13.5, D-346) ---------------
+
+// d1 with one input and no output: a channel GONE ends and opens again.
+class ScanGoneTest : public ScanOpenTest {
+protected:
+    // The largest back-off at 1 s, so that several ends and returns fit in
+    // one period of the records' limit (10 s).
+    void SetUp() override {
+        ScanOpenTest::SetUp();
+        config_.channels.at(0).connection.reconnect_max_ns = SECOND_NS;
+    }
+
+    [[nodiscard]] std::string source() const override {
+        return test::one_device(
+            "          - { name: button, address: { line: 3, direction: "
+            "input } }\n");
+    }
+
+    // Opened, taken over and read once; then `gone`, and one more scan,
+    // which ends the channel and hands it back.
+    void open_then_gone() {
+        ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+        build();
+        lines_hal_.lines[3].level = true;
+        engine_->scan();
+        ASSERT_EQ(tags_.point(0, BUTTON).quality, tag::Quality::GOOD);
+        lines_hal_.gone.store(true);
+        engine_->scan();
+    }
+
+    [[nodiscard]] std::int64_t max_ns() const {
+        return config_.channels[0].connection.reconnect_max_ns;
+    }
+    [[nodiscard]] std::int64_t min_ns() const {
+        return config_.channels[0].connection.reconnect_min_ns;
+    }
+
+    // `times` retries of the main thread from `now`, the chip still away:
+    // each one due only at the maximum back-off, and an open each.
+    ::testing::AssertionResult retries_at_the_maximum(std::int64_t& now,
+                                                      int times) {
+        for (int retry = 0; retry < times; ++retry) {
+            const std::int64_t due = now + max_ns();
+            if (opener_->poll(due - 1) != due) {
+                return ::testing::AssertionFailure() << "due early";
+            }
+            now = due;
+            if (opener_->poll(now) != now + max_ns()) {
+                return ::testing::AssertionFailure() << "not at the maximum";
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // One end and one return within the records' period: taken over and
+    // read, ended, taken back at `now`, and opened again a back-off later.
+    ::testing::AssertionResult end_and_return(std::int64_t& now) {
+        engine_->scan();
+        lines_hal_.gone.store(true);
+        engine_->scan();
+        (void)opener_->poll(now);
+        now += max_ns();
+        if (opener_->poll(now) != NEVER_NS) {
+            return ::testing::AssertionFailure() << "not opened again";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // `done` ends and reopens of `times`, each end closed once, by the main
+    // thread, after the scan's last read of it.
+    ::testing::AssertionResult each_end_closed_once(std::uint32_t done,
+                                                    std::uint32_t times) {
+        if (done != times) {
+            return ::testing::AssertionFailure() << done << " of " << times;
+        }
+        if (lines_hal_.closes != engine_->counts(0).gone) {
+            return ::testing::AssertionFailure()
+                   << lines_hal_.closes << " closes, "
+                   << engine_->counts(0).gone << " ends";
+        }
+        if (lines_hal_.reads_on_closed.load() != 0) {
+            return ::testing::AssertionFailure() << "a read on a closed state";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Waits, at most until `deadline`, for `done` to hold.
+    static bool waits_for(const std::function<bool()>& done,
+                          std::chrono::steady_clock::time_point deadline) {
+        while (!done()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::yield();
+        }
+        return true;
+    }
+
+    // With the scan thread running: the state taken over, then ended and
+    // given back, taken back at `now` and opened again a back-off later.
+    bool end_and_reopen_on_thread(
+        std::int64_t& now, std::chrono::steady_clock::time_point deadline) {
+        detail::ChannelSlot& slot = opener_->slot(0);
+        if (!waits_for([&slot] { return slot.adopted(); }, deadline)) {
+            return false;
+        }
+        lines_hal_.gone.store(true);
+        if (!waits_for([&slot] { return slot.status() == OpenStatus::GONE; },
+                       deadline)) {
+            return false;
+        }
+        (void)opener_->poll(now);  // taken back and closed
+        now += max_ns();
+        return opener_->poll(now) == NEVER_NS;
+    }
+};
+
+TEST_F(ScanGoneTest, AGoneReadEndsTheChannelAndHandsItsStateBack) {
+    open_then_gone();
+    const std::uint64_t epoch = link_.device(0).epoch();
+    EXPECT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_EQ(engine_->counts(0).read_failures, 0U);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::GONE);
+    EXPECT_EQ(opener_->slot(0).state(), nullptr);
+    // CONNECTING, not DEMOTED (the committee's ruling on #525).
+    EXPECT_EQ(link_.device(0).state(), DeviceStatus::CONNECTING);
+    ASSERT_FALSE(tags_.states().empty());
+    EXPECT_EQ(tags_.states().back().second, DeviceStatus::CONNECTING);
+    // 5.2's ABSENT: BAD without COMM_FAIL, counted in points_absent; the
+    // channel's state 0 (11.1).
+    EXPECT_EQ(tags_.point(0, BUTTON).quality, tag::Quality::BAD);
+    EXPECT_FALSE(tags_.has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
+    const detail::LocalChannel* const local = engine_->local(0);
+    ASSERT_NE(local, nullptr);
+    EXPECT_EQ(local->link, ChannelLink::DISCONNECTED);
+    EXPECT_EQ(local->devices.at(0).points_absent, 1U);
+    // No HAL call from now on, and nothing rewritten while it is away.
+    const int writes = tags_.point(0, BUTTON).writes;
+    engine_->scan();
+    engine_->scan();
+    EXPECT_EQ(engine_->counts(0).reads, 2U);
+    EXPECT_EQ(tags_.point(0, BUTTON).writes, writes);
+    EXPECT_EQ(link_.device(0).epoch(), epoch);
+    EXPECT_EQ(lines_hal_.reads_on_closed.load(), 0U);
+}
+
+// A new epoch at the end: an order checked before it is refused at its
+// execution, never written to a state the main thread may close (D-344).
+TEST_F(ScanGoneTest, TheEndMovesTheDevicesEpoch) {
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    build();
+    engine_->scan();
+    const std::uint64_t running = link_.device(0).epoch();
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    EXPECT_NE(link_.device(0).epoch(), running);
+}
+
+TEST_F(ScanGoneTest, TheMainThreadClosesItOnceAndRetriesAsAbsentAtTheMaximum) {
+    open_then_gone();
+    lines_hal_.absent = true;  // the chip is still away
+    std::int64_t now = clock_.monotonic_ns();
+    // Taken back: closed once, no set_safe_state, the retry at the maximum.
+    EXPECT_EQ(opener_->poll(now), now + max_ns());
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_EQ(lines_hal_.opens, 1U);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::ABSENT);
+    EXPECT_FALSE(opener_->slot(0).adopted());
+    // The retries: at the maximum each, never the doubling back-off.
+    EXPECT_TRUE(retries_at_the_maximum(now, 3));
+    EXPECT_EQ(lines_hal_.opens, 4U);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    // The scan shows the retries as it showed the end: nothing rewritten.
+    const int writes = tags_.point(0, BUTTON).writes;
+    engine_->scan();
+    EXPECT_EQ(tags_.point(0, BUTTON).writes, writes);
+    // One record of the end, at WARNING, and none of the ABSENT retries.
+    const std::vector<std::string> logged = lines();
+    EXPECT_EQ(count_with(logged, "STATE=gone|WAS=open|EPISODES=1"), 1U);
+    EXPECT_EQ(count_with(logged, "STATE=absent"), 0U);
+}
+
+TEST_F(ScanGoneTest, TheDeviceBackIsOpenedTakenOverAndReadAgain) {
+    open_then_gone();
+    lines_hal_.absent = true;
+    std::int64_t now = clock_.monotonic_ns();
+    (void)opener_->poll(now);
+    lines_hal_.absent = false;  // the chip is back
+    now += max_ns();
+    EXPECT_EQ(opener_->poll(now), NEVER_NS);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::OPEN);
+    lines_hal_.lines[3].level = false;
+    engine_->scan();
+    EXPECT_TRUE(opener_->slot(0).adopted());
+    EXPECT_EQ(link_.device(0).state(), DeviceStatus::RUNNING);
+    const detail::LocalChannel* const local = engine_->local(0);
+    ASSERT_NE(local, nullptr);
+    EXPECT_EQ(local->link, ChannelLink::CONNECTED);
+    EXPECT_EQ(local->connects, 2U);
+    EXPECT_EQ(local->devices.at(0).points_absent, 0U);
+    const RecordingTags::Written button = tags_.point(0, BUTTON);
+    EXPECT_EQ(button.quality, tag::Quality::GOOD);
+    EXPECT_EQ(button.value, 0);
+    EXPECT_EQ(engine_->counts(0).reads, 3U);
+    EXPECT_EQ(lines_hal_.reads_on_closed.load(), 0U);
+    EXPECT_EQ(count_with(lines(), "STATE=open|WAS=gone|EPISODES=1"), 1U);
+    // Stopped later: the state of the reopen is closed once.
+    opener_->stop();
+    EXPECT_EQ(opener_->close_all(), 0U);
+    EXPECT_EQ(lines_hal_.closes, 2U);
+}
+
+// The reopen's first read decides the points: until it they stay as the
+// end left them (ABSENT); a FAILED one writes them COMM_FAIL as any.
+TEST_F(ScanGoneTest, TheReopensFirstReadDecidesThePoints) {
+    open_then_gone();
+    std::int64_t now = clock_.monotonic_ns();
+    (void)opener_->poll(now);
+    now += max_ns();
+    ASSERT_EQ(opener_->poll(now), NEVER_NS);
+    lines_hal_.failing_reads = 1;
+    engine_->scan();
+    EXPECT_EQ(tags_.point(0, BUTTON).quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags_.has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
+    // The input state started again at the reopen (9.1): no value read
+    // since, so NOT_INIT, not the 1 read before the end.
+    EXPECT_TRUE(tags_.has_flag(0, BUTTON, tag::QualityFlag::NOT_INIT));
+    EXPECT_EQ(tags_.point(0, BUTTON).value, 0);
+    lines_hal_.lines[3].level = true;
+    engine_->scan();
+    EXPECT_EQ(tags_.point(0, BUTTON).quality, tag::Quality::GOOD);
+    EXPECT_EQ(tags_.point(0, BUTTON).value, 1);
+}
+
+// Two chips with the label: the reopen answers FAILED and is retried at the
+// channel's back-off, from its minimum; it is logged as a change.
+TEST_F(ScanGoneTest, AReopenThatFailsIsRetriedAtTheBackOff) {
+    // The back-off at its maximum before the end: failed opens first, so
+    // that only the take-back's reset brings it to the minimum again.
+    config_.channels.at(0).connection.reconnect_max_ns = 8 * min_ns();
+    lines_hal_.failing_open = true;
+    std::int64_t now = clock_.monotonic_ns();
+    ASSERT_EQ(opener_->poll(now), now + min_ns());
+    expect_doubling(now, min_ns(), max_ns());
+    lines_hal_.failing_open = false;
+    now += max_ns();
+    ASSERT_EQ(opener_->poll(now), NEVER_NS);
+    build();
+    engine_->scan();
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    (void)opener_->poll(now);
+    lines_hal_.failing_open = true;
+    now += max_ns();
+    EXPECT_EQ(opener_->poll(now), now + min_ns());
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::FAILED);
+    // The scan shows FAILED as for an open that failed: COMM_FAIL.
+    engine_->scan();
+    EXPECT_TRUE(tags_.has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
+    lines_hal_.failing_open = false;
+    now += min_ns();
+    EXPECT_EQ(opener_->poll(now), NEVER_NS);
+    const std::vector<std::string> logged = lines();
+    EXPECT_EQ(count_with(logged, "STATE=failed|WAS=gone"), 1U);
+    EXPECT_EQ(count_with(logged, "STATE=open|WAS=failed|EPISODES=1"), 1U);
+}
+
+// The stop with a state given back and not yet taken back: closed once.
+TEST_F(ScanGoneTest, AStopWhileGoneClosesTheStateOnce) {
+    open_then_gone();
+    opener_->stop();
+    EXPECT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    EXPECT_EQ(opener_->close_all(), 0U);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_EQ(opener_->close_all(), 0U);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+}
+
+TEST_F(ScanGoneTest, AStopAfterTheTakeBackClosesNothingMore) {
+    open_then_gone();
+    (void)opener_->poll(clock_.monotonic_ns());
+    opener_->stop();
+    EXPECT_EQ(opener_->close_all(), 0U);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+}
+
+// Ends and returns within the period: the first of each at once, the rest
+// in one summary of each per 10 s, with their count (D-344's limit).
+TEST_F(ScanGoneTest, EndsAndReturnsAreLimitedPerChannel) {
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    build();
+    std::int64_t now = clock_.monotonic_ns();
+    for (int time = 0; time < 5; ++time) {
+        ASSERT_TRUE(end_and_return(now));
+    }
+    ASSERT_LT(now - clock_.monotonic_ns(), detail::LOG_LIMIT_PERIOD_NS);
+    EXPECT_TRUE(
+        each_once(lines(), {"STATE=gone|WAS=open|EPISODES=1",
+                            "STATE=open|WAS=gone|EPISODES=1", "STATE=gone"}));
+    // Each kind's period runs from its first record: both are due here.
+    (void)opener_->poll(now + detail::LOG_LIMIT_PERIOD_NS);
+    EXPECT_TRUE(
+        each_once(lines(), {"STATE=gone|EPISODES=4", "STATE=open|EPISODES=4"}));
+}
+
+// A channel with an output is not ended (D-346): GONE is a FAILED call,
+// DEMOTED by #518's rule, and nothing is handed back or closed. The
+// outputs' rules on a gone channel are #525's second part (D-351).
+TEST_F(ScanOpenTest, AChannelWithAnOutputTreatsGoneAsAFailedRead) {
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    build();
+    engine_->scan();
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    EXPECT_EQ(engine_->counts(0).gone, 0U);
+    EXPECT_EQ(engine_->counts(0).read_failures, 1U);
+    EXPECT_EQ(link_.device(0).state(), DeviceStatus::DEMOTED);
+    EXPECT_TRUE(tags_.has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::OPEN);
+    EXPECT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    EXPECT_EQ(lines_hal_.closes, 0U);
+    engine_->scan();
+    EXPECT_EQ(engine_->counts(0).reads, 3U);  // still read
+}
+
+// The three orders at a GONE (#525 a; 8.14, 13.5): each answered once.
+
+// A READ_NOW taken in the cycle whose read is GONE: no read reached the
+// device, so TIMEOUT NO_RESPONSE, and nothing more after the end.
+TEST_F(ScanGoneTest, AReadNowHeldWhenTheChannelGoesTimesOutOnce) {
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    build();
+    engine_->scan();
+    Order read = button_read();
+    ASSERT_TRUE(link_.admit(read));
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    const std::vector<detail::Outcome> taken = outcomes();
+    ASSERT_EQ(taken.size(), 1U);
+    EXPECT_EQ(taken.front().ticket, read.ticket);
+    EXPECT_EQ(taken.front().status, SCADA_RESULT_TIMEOUT);
+    EXPECT_EQ(taken.front().reason,
+              static_cast<std::uint16_t>(Reason::NO_RESPONSE));
+    EXPECT_FALSE(taken.front().sent);
+    EXPECT_EQ(link_.in_flight(), 0U);
+    engine_->scan();
+    EXPECT_TRUE(outcomes().empty());
+}
+
+// Check 11 at the scan: a READ_NOW to a channel that is gone is REJECTED
+// COMM_FAIL with no HAL call, as to a channel never opened.
+TEST_F(ScanGoneTest, AReadNowToAGoneChannelIsRefusedCommFail) {
+    open_then_gone();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    const std::uint64_t reads = engine_->counts(0).reads;
+    Order read = button_read();
+    ASSERT_TRUE(link_.admit(read));
+    engine_->scan();
+    const std::vector<detail::Outcome> taken = outcomes();
+    ASSERT_EQ(taken.size(), 1U);
+    EXPECT_EQ(taken.front().ticket, read.ticket);
+    EXPECT_EQ(taken.front().status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(taken.front().reason,
+              static_cast<std::uint16_t>(Reason::COMM_FAIL));
+    EXPECT_FALSE(taken.front().sent);
+    EXPECT_EQ(engine_->counts(0).reads, reads);
+    EXPECT_EQ(lines_hal_.reads_on_closed.load(), 0U);
+}
+
+// On a channel with an output GONE is a failed read (D-346): an order
+// written in that cycle keeps its own result, and one checked before it
+// is refused at its execution by the new epoch (D-344): REJECTED
+// COMM_FAIL, the device not RUNNING. Each answered once.
+TEST_F(ScanOpenTest, AHeldWriteOrderAtAGoneOfAnOutputChannelIsAnsweredOnce) {
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    build();
+    engine_->scan();
+    Order written = lamp_order();
+    const Order held = lamp_order();  // checked while the device ran
+    ASSERT_TRUE(link_.admit(written));
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    std::vector<detail::Outcome> taken = outcomes();
+    ASSERT_EQ(taken.size(), 1U);
+    EXPECT_EQ(taken.front().ticket, written.ticket);
+    EXPECT_EQ(taken.front().status, SCADA_RESULT_OK);
+    EXPECT_TRUE(taken.front().sent);
+    ASSERT_EQ(link_.device(0).state(), DeviceStatus::DEMOTED);
+    ASSERT_NE(link_.device(0).epoch(), held.epoch);
+    const std::uint32_t write_calls = lines_hal_.write_calls;
+    Order late = held;
+    ASSERT_TRUE(link_.admit(late));
+    engine_->scan();
+    taken = outcomes();
+    ASSERT_EQ(taken.size(), 1U);
+    EXPECT_EQ(taken.front().ticket, held.ticket);
+    // The epoch moved and the device is not RUNNING: COMM_FAIL.
+    EXPECT_EQ(taken.front().status, SCADA_RESULT_REJECTED);
+    EXPECT_EQ(taken.front().reason,
+              static_cast<std::uint16_t>(Reason::COMM_FAIL));
+    EXPECT_FALSE(taken.front().sent);
+    EXPECT_EQ(lines_hal_.write_calls, write_calls);
+    engine_->scan();
+    EXPECT_TRUE(outcomes().empty());
+    EXPECT_EQ(engine_->counts(0).gone, 0U);
+}
+
+// The end and the reopen under ThreadSanitizer, many times: the scan
+// thread gives the state back while the main thread takes it back, closes
+// it and hands a new one over; no read reaches a closed state.
+TEST_F(ScanGoneTest, EndAndReopenWhileTheScanThreadRuns) {
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    build();
+    detail::ScanWorker worker(*engine_, 100'000, 0);
+    ASSERT_TRUE(worker.start().ok());
+    constexpr std::uint32_t TIMES = 1000;
+    std::int64_t now = clock_.monotonic_ns();
+    const auto deadline = std::chrono::steady_clock::now() + WAIT;
+    std::uint32_t done = 0;
+    while (done < TIMES && end_and_reopen_on_thread(now, deadline)) {
+        ++done;
+    }
+    worker.request_stop();
+    worker.join();
+    EXPECT_TRUE(each_end_closed_once(done, TIMES));
+    opener_->stop();
+    (void)opener_->close_all();
+    EXPECT_EQ(lines_hal_.closes, TIMES + 1);
 }
 
 // --- The scan thread's refused writes (107-c1b1, D-305) -------------------

@@ -26,11 +26,18 @@ enum class HalStatus : std::uint8_t {
     OK = 1,  // every line was read or written
     FAILED,  // the channel is not usable now: EBUSY, EIO and every other
              // error; retried at the channel's back-off
-    ABSENT   // a chip, line or IIO channel named is not on the unit (CS
+    ABSENT,  // a chip, line or IIO channel named is not on the unit (CS
              // B.1): ENOENT or ENODEV; from open_channel only; retried by
              // the main thread at the channel's maximum back-off, outside
              // the cycle, so a device plugged back in is found again; logged
              // once per change between ABSENT and present, not per retry
+    GONE     // the channel's open state no longer exists: its device went
+             // away after the open (ENODEV on a line request whose chip was
+             // unplugged); from read_inputs only (13.5; from write_outputs
+             // and set_safe_state with #525's second part, D-351). The
+             // framework ends a channel without outputs and opens it again
+             // as ABSENT; on a channel with outputs it is a FAILED call
+             // (D-346)
 };
 
 // One write of an output line: the raw value, after the conversion of 8.4.
@@ -119,7 +126,8 @@ public:
     // is the point's index within the channel, as HalWrite's. Allocates
     // nothing.
     // Bounded: on the scan thread a memory-mapped controller's call,
-    // microseconds (13.3). FAILED: no sample.
+    // microseconds (13.3). FAILED: no sample. GONE: no sample, and the
+    // state is not usable again: the framework ends the channel (13.5).
     SCADA_RT [[nodiscard]] virtual HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,
         SampleSink& out) const noexcept = 0;
