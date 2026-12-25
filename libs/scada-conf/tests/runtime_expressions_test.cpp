@@ -480,5 +480,72 @@ TEST(RunTimeExpressions, TheGraphWalkCountsAgainstTheBudget) {
                     std::to_string(short_of.run_time_pattern_work) + " units"});
 }
 
+// The CW-531 warnings (D-371) of a tree of `tags` (after the base tags) and
+// `more` files: "<file>:<line>:<column>: <message>", in report order.
+Lines misreadings(std::string_view tags, const Files& more = {}) {
+    Files files = more;
+    files.try_emplace("areas.yaml", std::string(AREAS));
+    files.try_emplace("tags/site.yaml",
+                      "tags:\n" + std::string(BASE_TAGS) + std::string(tags));
+    const Result<Validation> validation = validated(files);
+    if (!validation.ok()) {
+        return {"not validated"};
+    }
+    Lines found;
+    for (const Diagnostic& warning : validation.value().report.warnings) {
+        if (warning.code == 531) {
+            found.push_back(warning.location.file + ":" +
+                            std::to_string(warning.location.line) + ":" +
+                            std::to_string(warning.location.column) + ": " +
+                            warning.message);
+        }
+    }
+    return found;
+}
+
+// A subtraction written with no space whose text names a tag is CW-531 at
+// its first character (D-371, C-22), at every level of a chain; one whose
+// text names no tag, and a spaced one, are not.
+TEST(RunTimeExpressions, ASubtractionThatNamesATagIsCW531) {
+    const std::string tags =
+        "  - { name: a.r-1, type: internal, value_type: float64 }\n" +
+        virtual_tag("v.chain", "a.r-1-2") + virtual_tag("v.none", "a.r-2") +
+        virtual_tag("v.spaced", "a.r - 1") + virtual_tag("v.braced", "(a.r)-1");
+    EXPECT_EQ(misreadings(tags),
+              (Lines{"tags/site.yaml:6:44: a.r-1 is read as a subtraction, "
+                     "but tag a.r-1 exists; write tag(\"a.r-1\")"}));
+}
+
+// A literal word whose text, as written, names a tag is CW-531: TRUE, FALSE
+// and the qualities alike. Another spelling of the word is not (D-371).
+TEST(RunTimeExpressions, ALiteralThatNamesATagIsCW531) {
+    const std::string tags =
+        "  - { name: bad, type: internal, value_type: int64 }\n"
+        "  - { name: false, type: internal, value_type: bool }\n" +
+        virtual_tag("v.q", "quality(a.r) = bad") +
+        virtual_tag("v.upper", "quality(a.r) = BAD") +
+        virtual_tag("v.f", "false OR a.b");
+    const Lines found = misreadings(tags);
+    ASSERT_EQ(found.size(), 2U);
+    EXPECT_NE(found[0].find("bad is read as the literal BAD"),
+              std::string::npos);
+    EXPECT_NE(found[1].find("false is read as the literal FALSE"),
+              std::string::npos);
+}
+
+// Every site that reads the same text warns, the second through the kept
+// result of the first (an interlock and an alarm alike); nothing for a tree
+// without such a tag.
+TEST(RunTimeExpressions, EverySiteOfAMisreadingWarns) {
+    const std::string tags =
+        "  - { name: a.r-1, type: internal, value_type: float64 }\n";
+    const Files interlocks{
+        {"outputs/ps1.yaml", "interlocks:\n" +
+                                 interlock("ps1.p1", "a.r-1 > 0.0") +
+                                 interlock("ps1.p2", "a.r-1 > 0.0")}};
+    EXPECT_EQ(misreadings(tags, interlocks).size(), 2U);
+    EXPECT_EQ(misreadings({}, interlocks), Lines{});
+}
+
 }  // namespace
 }  // namespace scada::conf

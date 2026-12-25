@@ -68,6 +68,8 @@ constexpr std::uint16_t CF_BAD_NAME = 212;
 constexpr std::uint16_t CF_NOT_A_SECRET = 213;
 constexpr std::uint16_t CF_SECRET = 214;
 constexpr std::uint16_t CF_EXPRESSION_SYNTAX = 520;
+// A plain expression that YAML cut at a comment (D-371).
+constexpr std::uint16_t CW_EXPRESSION_CUT = 530;
 
 constexpr std::string_view INT64_MIN_TEXT = "-9223372036854775808";
 constexpr std::string_view INT64_MAX_TEXT = "9223372036854775807";
@@ -1188,9 +1190,32 @@ public:
         Outcome outcome(diagnostics, *types_);
         std::set<std::string> evaluated;
         check(root, document_->root(), {}, outcome, evaluated);
+        warn_cut_expressions(diagnostics);
     }
 
 private:
+    // CW-530 (D-371): every scalar typed as an expression, of any form (a
+    // run-time or configuration expression, a `for` value, or an expression
+    // where a number may stand), that YAML cut at a comment: a plain scalar
+    // followed by " #" on its line. The text after it is not part of the
+    // expression. After the walk, so that only the types that stood count.
+    void warn_cut_expressions(Diagnostics& diagnostics) const {
+        for (NodeId scalar = 0; scalar < types_->size(); ++scalar) {
+            const ScalarType type = types_->of(scalar);
+            if ((type == ScalarType::EXPRESSION ||
+                 type == ScalarType::INTEGER_EXPRESSION) &&
+                document_->comment_follows(scalar)) {
+                diagnostics.add(Diagnostic{
+                    .severity = Severity::WARNING,
+                    .code = CW_EXPRESSION_CUT,
+                    .location = document_->location(scalar),
+                    .message = "a comment ends this plain expression; quote "
+                               "the expression to keep the text after \" #\"",
+                    .notes = {}});
+            }
+        }
+    }
+
     [[nodiscard]] const SchemaNode& schema(SchemaId schema_id) const {
         return schemas_->nodes.at(schema_id);
     }
