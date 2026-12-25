@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.32 |
+| Contract version | 0.33 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -1225,11 +1225,32 @@ name         = name_segment { "." name_segment } ;      (no space inside; a "." 
   `time`, `T#10ms`) and `0x1G` are CF-520. A `name` ends at the first
   character that cannot continue it, so `a-b` is `a`, `-`, `b` (a
   subtraction) and a name holding `-` must be written with `tag("…")`.
+- **Misreadings (CW-531).** Two forms read as something else than a tag of
+  the same name, and stage 5 warns where that tag exists: a subtraction
+  written with no space or parenthesis whose text is a tag's name
+  (`ps1.pump-2` is `ps1.pump - 2` though a tag `ps1.pump-2` exists), at
+  every level of a chain; and a literal word (`TRUE`, `FALSE`, `GOOD`,
+  `UNCERTAIN`, `BAD`) whose text, exactly as written, is a tag's name (`true`
+  when a tag `true` exists; `TRUE` beside it is not). A subtraction with a
+  space (`a - 2`) is meant as one, since a tag name holds no space. The
+  tree still validates; write the tag as `tag("…")`.
 - **Case.** Reserved words, function names and the `T#` prefix are
   case-insensitive (`IF(`, `Sum(`, `t#5s`); the units of a `time` (`ms`,
   `s`, `m`, `h`, `d`) are lower case only (`T#5S` is CF-520); the `e` of an
   exponent may be `e` or `E`; tag, parameter and variable names are
   case-sensitive, as in section 2.1.
+
+**Quoting in YAML.** An expression is a YAML scalar, and a plain one ends
+where YAML says: a space followed by `#` starts a comment, which drops the
+rest of the line, so `condition: a > 5 #x and b` is the condition `a > 5`.
+Stage 3 warns (CW-530) for every scalar typed as an expression (run-time,
+configuration, `for` value, or an expression where a number may stand) that
+a comment ended this way; the tree still validates. Write an expression as
+a quoted scalar when it holds ` #` or `: `, starts with `*`, `&`, `!`, `%`,
+`@`, `|`, `>`, `'`, `"` or `- `, or stands in a flow collection and holds a
+`,`. Double quotes need no escape for the single-quoted strings of a
+configuration expression; a `"` inside them, as in `tag("…")`, is written
+`\"`, or the expression is single-quoted with its `'` doubled.
 
 **Syntax.**
 
@@ -2039,6 +2060,8 @@ runtime diagnostics only.
 | CF-527 | A virtual tag whose result type does not match `value_type` | `{name}: the expression gives {type}` |
 | CF-528 | An integer literal above 2^63 − 1, or a real literal that underflows to zero or overflows (section 5.6) | `literal {text} is out of range` |
 | CF-529 | A call of a name that is not a function (section 5.6) | `{name} is not a function` |
+| CW-530 | A plain scalar typed as an expression that a comment (` #`) ended, at stage 3 (section 5.6, "Quoting in YAML") | `a comment ends this plain expression; quote the expression to keep the text after " #"` |
+| CW-531 | A subtraction written with no space, or a literal word, whose text is the name of an existing tag, at stage 5 (section 5.6, "Misreadings") | `{text} is read as {a subtraction \| the literal WORD}, but tag {text} exists; write tag("{text}")` |
 | CF-516 | An integer scaling that cannot fit the value type for the raw type's whole range | `{name}: raw x gain + offset can exceed {type}` |
 | CF-517 | A `value_type` of `int64` or `uint64` with a scaling that is not integer: `divide_by` above 1, a `gain` or `offset` written as a decimal, or `exponent_from` (section 4.7) | `{name}: value_type {type} needs an integer scaling; use float64` |
 
@@ -4116,6 +4139,7 @@ the reference finds it.
 | 0.30 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c55.2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 4.7: `write_limits.max_per_day` is 0 to 100,000, refused above with CF-204 at stage 3, where the row gave no range; `scada-conf` had refused a value above 100,000 at stage 5 since D-127 (the interim cap), and the driver framework's compile with CF-641. **Migration:** no tree that validated before changes: a value above 100,000 was already refused. The refusal moves from stage 5 to stage 3, so a tree with such a value no longer reaches stages 4 to 7 and reports only that error and others of stages 1 to 3. |
 | 0.31 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c69, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 4.7 and A.5: `invert` and an explicit write encoding (`value`, `values`, `on` and `off`, `mask`) exclude each other; an output whose target has both is CF-646, the driver framework's code (driver interface contract 0.41, 17.1), given at stage 7. **Migration:** a tree with the combination was accepted and wrote the encoding as written; it is now refused at stage 7. Offline validation, which does not run stage 7, does not report it, as for every other stage-7 code. |
 | 0.32 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c47.6; the clarification https://github.com/Malekkz/MBox/issues/136#issuecomment-8058602198; #565, D-365). 10: CW-712 is retired and kept reserved. A switching output with `interlocks: []`, or with the map form and both lists empty, gets no diagnostic: the empty list is the decision ruling O-21 asks for. A switching output without `interlocks` is still refused with CF-711 (O-21 unchanged). **Migration:** CW-712 is no longer emitted; no tree that was accepted is refused, and none that was refused is accepted. A tree's warnings, and their count in `scadactl config validate` and the commit question, drop by one for each output with an empty interlock list. |
+| 0.33 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 2, C-23 option B and C-22 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-371); version number at merge. 5.6: the quoting advice ("Quoting in YAML") and CW-530, a stage 3 warning for every scalar typed as an expression that a YAML comment ended, interlock `condition` above all; the misreadings and CW-531, a stage 5 warning for a subtraction written with no space, or a literal word as written, whose text names an existing tag. 10.5: the two rows. **Migration:** none. Both are warnings: every tree that validated still validates, and the same tree is committed; a tree with such an expression now reports the warning. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

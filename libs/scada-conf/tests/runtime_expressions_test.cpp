@@ -4,7 +4,10 @@
 // expression against the tags of the tree. Invented examples only.
 
 #include "expand_cases.h"
+#include "scada/common/result.h"
+#include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/validate.h"
 
 #include <gtest/gtest.h>
 
@@ -480,6 +483,8 @@ TEST(RunTimeExpressions, TheGraphWalkCountsAgainstTheBudget) {
                     std::to_string(short_of.run_time_pattern_work) + " units"});
 }
 
+constexpr std::uint16_t CW_MISREAD_NAME = 531;
+
 // The CW-531 warnings (D-371) of a tree of `tags` (after the base tags) and
 // `more` files: "<file>:<line>:<column>: <message>", in report order.
 Lines misreadings(std::string_view tags, const Files& more = {}) {
@@ -493,7 +498,7 @@ Lines misreadings(std::string_view tags, const Files& more = {}) {
     }
     Lines found;
     for (const Diagnostic& warning : validation.value().report.warnings) {
-        if (warning.code == 531) {
+        if (warning.code == CW_MISREAD_NAME) {
             found.push_back(warning.location.file + ":" +
                             std::to_string(warning.location.line) + ":" +
                             std::to_string(warning.location.column) + ": " +

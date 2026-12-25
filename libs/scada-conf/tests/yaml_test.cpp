@@ -708,19 +708,26 @@ TEST(Yaml, APlainScalarCutAtACommentSaysSo) {
         "k: [x > 6 #y\n"
         "  ]\n");
     EXPECT_TRUE(comment_follows_of(document, "a"));
-    EXPECT_EQ(document.text(*document.find(document.root(), "a")), "x > 5");
+    EXPECT_EQ(
+        document.text(document.find(document.root(), "a").value_or(NodeId{0})),
+        "x > 5");
     EXPECT_TRUE(comment_follows_of(document, "b"));
-    EXPECT_EQ(document.text(*document.find(document.root(), "b")), "x > 5");
+    EXPECT_EQ(
+        document.text(document.find(document.root(), "b").value_or(NodeId{0})),
+        "x > 5");
     EXPECT_FALSE(comment_follows_of(document, "c"));
     EXPECT_FALSE(comment_follows_of(document, "d"));
     EXPECT_FALSE(comment_follows_of(document, "e"));
     EXPECT_FALSE(comment_follows_of(document, "f"));
     EXPECT_FALSE(comment_follows_of(document, "g"));
     EXPECT_FALSE(comment_follows_of(document, "h"));
-    const NodeId flow_map = *document.find(document.root(), "i");
+    const NodeId flow_map =
+        document.find(document.root(), "i").value_or(NodeId{0});
     EXPECT_FALSE(document.comment_follows(flow_map));
-    EXPECT_TRUE(document.comment_follows(*document.find(flow_map, "j")));
-    const NodeId flow_list = *document.find(document.root(), "k");
+    EXPECT_TRUE(document.comment_follows(
+        document.find(flow_map, "j").value_or(NodeId{0})));
+    const NodeId flow_list =
+        document.find(document.root(), "k").value_or(NodeId{0});
     EXPECT_TRUE(document.comment_follows(document.items(flow_list)[0]));
     // A key is never marked.
     EXPECT_FALSE(
