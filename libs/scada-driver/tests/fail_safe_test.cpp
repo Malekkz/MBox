@@ -658,6 +658,26 @@ TEST(FailSafeActions, TheGenerationLimitSendsAHoldOutputSafe) {
     EXPECT_EQ(rig.table.condition(0), FailSafeCondition::SHUTDOWN);
 }
 
+// c71 of #136 (D-367): `on_generation_change: safe` holds while the change
+// runs and goes safe only once it exceeds its limit, as a `hold` output
+// does (driver interface 8.13.2, G6).
+TEST(FailSafeActions, ASafeOutputHoldsUntilTheGenerationLimit) {
+    CompiledOutput output = make_output();
+    output.fail_safe.on_generation_change = FailSafeAction::SAFE;
+    Rig rig(output);
+    seen_up(rig);
+    for (std::int64_t now = 2 * SECOND_NS; now <= 30 * SECOND_NS;
+         now += SECOND_NS) {
+        EXPECT_FALSE(rig.step(now, input(ControlRead::UP))) << now;
+    }
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::NONE);
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    rig.table.generation_limit(31 * SECOND_NS);
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::GENERATION);
+    ASSERT_TRUE(rig.step(31 * SECOND_NS, input(ControlRead::UP)));
+    EXPECT_EQ(rig.write.choice.pattern, SAFE_PATTERN);
+}
+
 TEST(FailSafeActions, TheStopComesBeforeTheGenerationLimit) {
     CompiledOutput output = make_output();
     output.fail_safe.on_shutdown = FailSafeAction::RELEASE;
