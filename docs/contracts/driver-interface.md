@@ -1385,7 +1385,8 @@ CS) is read at the check.
 - OPERATOR: only while the mode reads MANUAL with GOOD quality.
 - REMOTE: only while it reads REMOTE with GOOD quality.
 - AUTO: while it reads AUTO with GOOD quality; and, as the product owner ruled on 2026-11-23 (O-2), while it reads BAD with OWNER_DOWN as its
-  only flag and a stored value of AUTO. Only `scada-cmd` changes the mode,
+  only flag besides LOCAL_TIME and TIME_UNCERTAIN (c59, D-362) and a stored
+  value of AUTO. Only `scada-cmd` changes the mode,
   so while it is down the stored mode cannot change, and automatic control
   continues. Reference 14.4 keeps `scada-cmd` out of the watchdog chain, so
   the reference does not make control depend on it. This uses the stored
@@ -1873,8 +1874,9 @@ keys; that refusal ends when the protocol writes the output.
 **control is lost** when all of these hold:
 
 1. **The output is in AUTO:** its mode tag reads AUTO with GOOD quality,
-   or reads BAD with OWNER_DOWN as its only flag and a stored value of AUTO
-   (`scada-cmd` down too; the exception of O-2, for this rule as for check
+   or reads BAD with OWNER_DOWN as its only flag besides LOCAL_TIME and
+   TIME_UNCERTAIN (c59, D-362) and a stored value of AUTO (`scada-cmd` down
+   too; the exception of O-2, for this rule as for check
    5). Any other mode, and any other read of the mode tag, is not AUTO.
 2. **`scada-control` is down:** the process that owns the output's auto
    request tag reads down by TD 10.1 (its heartbeat, its state, its
