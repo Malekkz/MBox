@@ -2940,7 +2940,9 @@ enum class HalStatus : std::uint8_t {
              // unplugged); from read_inputs (0.37), write_outputs or
              // set_safe_state (0.38), never from open_channel; the channel
              // is ended at once and opened again as ABSENT (below). A
-             // write call that answers GONE wrote none of its writes
+             // write call that answers GONE still sets each result: OK for
+             // the writes of the line requests that went before the
+             // failing one, NOT_WRITTEN for the rest (D-351)
 };
 
 // One write of an output line: the raw value, after the conversion of 8.4.
@@ -3038,8 +3040,10 @@ public:
     // Scan thread or helper. Writes `writes` (at most one per line, as the
     // framework gives them) in one call where the backend can, and sets
     // `results[i]` for `writes[i]`; `results.size() == writes.size()`.
-    // Allocates nothing; bounded as read_inputs. GONE as read_inputs':
-    // nothing written, and the framework ends the channel.
+    // Allocates nothing; bounded as read_inputs. GONE as read_inputs': the
+    // framework ends the channel; the results are still set, OK for the
+    // writes of the line requests that went before the failing one,
+    // NOT_WRITTEN for the rest (D-351).
     SCADA_RT [[nodiscard]] virtual HalStatus write_outputs(
         const CompiledChannel& channel, HalChannelState& state,
         std::span<const HalWrite> writes,

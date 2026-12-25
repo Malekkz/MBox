@@ -532,7 +532,9 @@ SCADA_RT bool ScanEngine::end_gone(Channel& channel) noexcept {
     }
     // In this cycle, whichever call ended it: `<output>.failsafe` shows 2.
     publish_fail_safe_states(channel);
-    // Last: after it the main thread may close the state.
+    // give_back is this thread's last use of the state: after it the main
+    // thread may close it, so nothing below (and no later edit) may touch
+    // `channel.served.slot`'s state or call the HAL for this channel.
     channel.served.slot->give_back();
     // A READ_NOW taken in this cycle: no read reached the device, so it is
     // answered TIMEOUT NO_RESPONSE, as after a failed read (8.14).

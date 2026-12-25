@@ -1176,6 +1176,33 @@ TEST_F(ScanGoneOutputTest, AGoneMidSafeWriteKeepsTheRowThatWent) {
               1U);
 }
 
+// A set_safe_state that answers GONE and sets no result (as the test HAL's
+// whole-call GONE leaves them): the OK of the call before must not be read
+// again (D-351, the C++ review of PR 578). The row, PENDING again for a new
+// control loss, stays PENDING: never APPLIED, so no LEVEL_UNKNOWN either.
+TEST_F(ScanGoneOutputTest, AGoneSafeWriteDoesNotReadTheLastCallsOk) {
+    open(tags_);
+    applied();
+    host_.set(true, ControlRead::UP);
+    clock_.advance(1);
+    engine_->scan();
+    ASSERT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::NONE);
+    (void)journal(*engine_);
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::PENDING);
+    const std::vector<detail::FailSafeRecord> records = journal(*engine_);
+    EXPECT_EQ(count_of(records, detail::FailSafeEvent::LEVEL_UNKNOWN), 0U);
+    EXPECT_TRUE(std::none_of(records.begin(), records.end(),
+                             [](const detail::FailSafeRecord& record) {
+                                 return record.to == FailSafeState::APPLIED;
+                             }));
+}
+
 // While gone, every point of the channel reads 5.2's ABSENT, its outputs'
 // targets included: an OK write of the call that went is not shown over
 // it (the committee on #525, D-351).
