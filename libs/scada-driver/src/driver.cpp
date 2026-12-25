@@ -1148,8 +1148,11 @@ private:
     // Every output ends since the new version's file is not known: logged.
     [[nodiscard]] detail::ChannelEnd unread_end(
         std::string_view reason, std::string_view detail) noexcept;
-    // Moves the lines of the outputs that stay from the scan, whose thread
-    // is joined, to `kept_lines_`, with the configuration left.
+    // Makes room for the lines of the outputs that stay, before any output
+    // ends. False without memory: then every output ends.
+    [[nodiscard]] bool plan_kept() noexcept;
+    // Moves those lines from the scan, whose thread is joined, to
+    // `kept_lines_`.
     void keep_lines() noexcept;
     // The summaries due of the outputs whose ends failed (11.3).
     void log_end_failures() noexcept;
@@ -1405,6 +1408,7 @@ private:
     detail::EndFailureLimit end_failures_;
     // The lines of the outputs that stay, between the scan thread's join at
     // a generation change and the open under the new configuration (13.5).
+    std::unique_ptr<detail::KeptLines> planned_lines_;  // before the join
     std::unique_ptr<detail::KeptLines> kept_lines_;
     std::optional<std::uint16_t> process_owner_;  // the main thread's
     std::optional<detail::ProcessTags> process_tags_;
@@ -3057,6 +3061,9 @@ std::optional<RunEnd> Driver::Impl::change_generation(
         // then journalled. The command thread still runs, so every order in
         // flight is answered (9.2 step 3).
         local_end_ = reading ? new_version_end(read, now) : local_end();
+        if (reading && !local_end_.every && !plan_kept()) {
+            local_end_ = unread_end("unreadable", "out of memory");
+        }
         const std::int64_t began_ns = scada::monotonic_ns();
         const std::int64_t until = add(now, stop_budget_ns_);
         if (scan_->begin_end(began_ns, until - began_ns, local_end_,
@@ -3200,20 +3207,35 @@ detail::ChannelEnd Driver::Impl::new_version_end(
     }
 }
 
-void Driver::Impl::keep_lines() noexcept {
-    if (!scan_ || !change_.has_value() || local_end_.every ||
-        owned_ == nullptr || config_ != owned_.get() || hal_ == nullptr) {
-        return;
+bool Driver::Impl::plan_kept() noexcept {
+    if (owned_ == nullptr || config_ != owned_.get() || hal_ == nullptr) {
+        return true;  // `--config`: the process ends with its generation
     }
     try {
-        auto kept =
+        std::vector<OutputAt> staying = detail::served_outputs(*config_);
+        std::erase_if(staying, [this](const OutputAt& place) {
+            return std::ranges::find(local_end_.gone, place) !=
+                   local_end_.gone.end();
+        });
+        auto planned =
             std::make_unique<detail::KeptLines>(*hal_, *clock_, main_queue_);
-        scan_->keep(*config_, local_end_, *kept);
-        if (!kept->empty()) {
-            kept_lines_ = std::move(kept);
-        }
+        planned->plan(staying, config_->channels.size());
+        planned_lines_ = std::move(planned);
+        return true;
     } catch (const std::bad_alloc&) {
-        return;  // the lines are closed with the others, at their last level
+        return false;
+    }
+}
+
+void Driver::Impl::keep_lines() noexcept {
+    std::unique_ptr<detail::KeptLines> planned =
+        std::exchange(planned_lines_, nullptr);
+    if (planned == nullptr || !scan_) {
+        return;
+    }
+    scan_->keep(*planned);
+    if (!planned->empty()) {
+        kept_lines_ = std::move(planned);
     }
 }
 
@@ -5405,6 +5427,9 @@ bool Driver::Impl::release() noexcept {
     if (kept_lines_ && owned_) {
         // The lines held are read through it until they are closed.
         kept_lines_->own(std::move(owned_));
+        if (change_.has_value() && change_->late) {
+            kept_lines_->limit_passed_before();
+        }
     } else if (change_.has_value() && owned_) {
         // Kept only until the new generation's `config_hash` is read,
         // before any load (`reuse_kept`; D-213).

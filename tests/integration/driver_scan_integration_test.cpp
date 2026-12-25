@@ -2782,6 +2782,10 @@ TEST_F(IoOutputChange, ARemovedOutputEndsOnce) {
     EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
     EXPECT_EQ(records_with(driver().err(), R"(TO="applied")"), 1U)
         << driver().err();
+    // By the scan, before the lines are released: not later, by the main
+    // thread's hold.
+    EXPECT_FALSE(has(driver().err(), "while its line was held"))
+        << driver().err();
 }
 
 // p3. The new version's file cannot be used: every output takes its
@@ -2808,6 +2812,8 @@ TEST_F(IoOutputChange, AnUnreadableVersionEndsEveryOutput) {
         << driver().err();
     EXPECT_TRUE(stops());
     EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
+    EXPECT_FALSE(has(driver().err(), "while its line was held"))
+        << driver().err();
 }
 
 // p4. G6 (CS 13.5): no version of the new generation can be run, so the

@@ -679,39 +679,24 @@ void ScanRunner::generation_limit() noexcept {
     }
 }
 
-void ScanRunner::keep(const CompiledConfig& config, const ChannelEnd& end,
-                      KeptLines& kept) noexcept {
-    ScanEngine* const engine = scan_ == nullptr ? nullptr : scan_->engine();
-    if (engine == nullptr || opener_ == nullptr || end.every) {
-        return;
-    }
-    try {
-        std::vector<OutputAt> staying = served_outputs(config);
-        std::erase_if(staying, [&end](const OutputAt& place) {
-            return std::ranges::find(end.gone, place) != end.gone.end();
-        });
-        kept.reserve(opener_->size(), staying.size());
-        for (std::uint32_t index = 0; index < opener_->size(); ++index) {
-            const auto of_channel = [index](const OutputAt& place) {
-                return place.channel == index;
-            };
-            if (std::ranges::none_of(staying, of_channel)) {
+void ScanRunner::keep(KeptLines& kept) noexcept {
+    const ScanEngine* const engine =
+        scan_ == nullptr ? nullptr : scan_->engine();
+    if (engine != nullptr && opener_ != nullptr) {
+        for (std::size_t index = 0; index < opener_->size(); ++index) {
+            if (!kept.plans(index)) {
                 continue;
             }
             std::unique_ptr<HalChannelState> state = opener_->take_state(index);
-            if (state == nullptr) {
-                continue;  // not open: no line to hold
-            }
-            kept.hold(index, std::move(state));
-            for (const OutputAt& place : staying) {
-                if (of_channel(place)) {
-                    kept.stays(place, engine->last_written(place));
-                }
+            if (state != nullptr) {  // open: there is a line to hold
+                kept.hold(index, std::move(state));
             }
         }
-    } catch (const std::bad_alloc&) {
-        return;
+        kept.written([engine](const OutputAt& place) {
+            return engine->last_written(place);
+        });
     }
+    kept.drop_not_held();
 }
 
 std::size_t ScanRunner::close_all() noexcept {

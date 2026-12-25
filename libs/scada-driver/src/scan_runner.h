@@ -351,11 +351,9 @@ public:
     // goes safe.
     void generation_limit() noexcept;
     // Main thread, after the scan thread is joined and before `close_all`:
-    // the open channels with an output that `end` does not end, moved to
-    // `kept`, which then holds their lines (13.5, D-355). Without memory a
-    // channel stays here, and `close_all` closes it.
-    void keep(const CompiledConfig& config, const ChannelEnd& end,
-              KeptLines& kept) noexcept;
+    // the open channels with an output `kept` plans, moved to it, which then
+    // holds their lines (13.5, D-355). Allocates nothing.
+    void keep(KeptLines& kept) noexcept;
     // Main thread, after the scan thread is joined (D-305 step 5): logs
     // what is left of the fail-safe journal, then closes every channel
     // opened. Returns how many states the scan thread never

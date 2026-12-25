@@ -18,6 +18,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -47,9 +48,19 @@ KeptLines::~KeptLines() {
     end();
 }
 
-void KeptLines::reserve(std::size_t channels, std::size_t outputs) {
+void KeptLines::plan(std::span<const OutputAt> staying, std::size_t channels) {
     channels_.reserve(channels);
-    outputs_.reserve(outputs);
+    outputs_.reserve(staying.size());
+    for (const OutputAt& place : staying) {
+        outputs_.push_back(
+            Output{.place = place, .written = std::nullopt, .gone = false});
+    }
+}
+
+bool KeptLines::plans(std::size_t index) const noexcept {
+    return std::ranges::any_of(outputs_, [index](const Output& output) {
+        return output.place.channel == index;
+    });
 }
 
 void KeptLines::hold(std::size_t index,
@@ -57,10 +68,12 @@ void KeptLines::hold(std::size_t index,
     channels_.push_back(Held{.index = index, .state = std::move(state)});
 }
 
-void KeptLines::stays(const OutputAt& place,
-                      const std::optional<RawValue>& written) noexcept {
-    outputs_.push_back(
-        Output{.place = place, .written = written, .gone = false});
+void KeptLines::drop_not_held() noexcept {
+    std::erase_if(outputs_, [this](const Output& output) {
+        return std::ranges::none_of(channels_, [&output](const Held& each) {
+            return each.index == output.place.channel;
+        });
+    });
 }
 
 void KeptLines::write(Output& output, const OrderChoice& choice,
@@ -112,14 +125,30 @@ void KeptLines::write(Output& output, const OrderChoice& choice,
 }
 
 void KeptLines::limit_passed() noexcept {
+    limit(true);
+}
+
+void KeptLines::limit_passed_before() noexcept {
+    limit(false);
+}
+
+void KeptLines::limit(bool all) noexcept {
     if (limited_ || config_ == nullptr) {
         return;
     }
     limited_ = true;
     for (Output& output : outputs_) {
-        const std::optional<OrderChoice>& safe =
-            output_of(*config_, output.place).fail_safe.safe;
-        if (safe.has_value()) {
+        const CompiledDevice& device = config_->channels[output.place.channel]
+                                           .devices[output.place.device];
+        const CompiledOutput& compiled = device.outputs[output.place.output];
+        const std::optional<OrderChoice>& safe = compiled.fail_safe.safe;
+        if (!safe.has_value()) {
+            continue;
+        }
+        const RawValue value =
+            fail_safe_raw(device.points[compiled.point], compiled, *safe);
+        if (all || !output.written.has_value() ||
+            output.written->pattern != value.pattern) {
             write(output, *safe, FailSafeCondition::GENERATION);
         }
     }

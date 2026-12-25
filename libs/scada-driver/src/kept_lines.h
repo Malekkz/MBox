@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -43,17 +44,26 @@ public:
     // As `end`: no line is left held, and none released without its end.
     ~KeptLines();
 
-    // Room for so many channels and outputs, so that neither call below
-    // allocates: a state is never lost on the way. May throw std::bad_alloc.
-    void reserve(std::size_t channels, std::size_t outputs);
-    // The state of channel `index` of the configuration left, whose scan
-    // thread is joined.
+    // Before any output ends: the outputs that stay, of a configuration of
+    // `channels` channels. Takes all the memory `hold` and `written` need,
+    // so that no line is lost for want of it once the scan is joined. May
+    // throw std::bad_alloc, and then holds nothing.
+    void plan(std::span<const OutputAt> staying, std::size_t channels);
+    // Whether channel `index` has an output that stays.
+    [[nodiscard]] bool plans(std::size_t index) const noexcept;
+    // The state of channel `index`, whose scan thread is joined.
     void hold(std::size_t index,
               std::unique_ptr<HalChannelState> state) noexcept;
-    // An output of a channel held that stays, and the value last written to
-    // its line.
-    void stays(const OutputAt& place,
-               const std::optional<RawValue>& written) noexcept;
+    // The value the scan wrote last to the line of each output planned, by
+    // `last_written(place)`.
+    template <typename LastWritten>
+    void written(const LastWritten& last_written) noexcept {
+        for (Output& output : outputs_) {
+            output.written = last_written(output.place);
+        }
+    }
+    // The outputs of channels never opened have no line to hold: forgotten.
+    void drop_not_held() noexcept;
     // The configuration left, which every call reads until the lines are
     // closed.
     void own(std::unique_ptr<CompiledConfig> config) noexcept {
@@ -66,6 +76,10 @@ public:
     // `on_generation_change`, journalled and logged. The next call does
     // nothing.
     void limit_passed() noexcept;
+    // The limit passed before the scan was joined, which was told to write
+    // and may have stopped first: only the outputs whose line is not at the
+    // safe value yet are written, so none twice.
+    void limit_passed_before() noexcept;
 
     // The new configuration, before its channels are opened: each output
     // that stays is given its level (AtStart::LEVEL), or `hold` when none is
@@ -98,6 +112,9 @@ private:
                FailSafeCondition condition) noexcept;
     // The `on_shutdown` of `output`; with `hold` its level is reported.
     void end_output(Output& output) noexcept;
+    // Writes the safe value of each output that has one; `all`, or only
+    // those not at it.
+    void limit(bool all) noexcept;
     void release() noexcept;
 
     const Hal* hal_;
