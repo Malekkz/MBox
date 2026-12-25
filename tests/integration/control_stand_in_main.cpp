@@ -16,7 +16,6 @@
 #include <cstdlib>
 #include <iostream>
 #include <span>
-#include <string>
 #include <thread>
 
 int main(int argc, char** argv) {

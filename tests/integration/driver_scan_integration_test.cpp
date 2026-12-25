@@ -2801,11 +2801,19 @@ TEST_F(IoOutputs, AnOutputIsReportedAtEachStartOfAnIdleProcess) {
     for (int start = 0; start < 2; ++start) {
         EXPECT_EQ(uncontrolled_in_a_life(UNCONTROLLED), 1U) << driver().err();
         EXPECT_TRUE(has(driver().err(), "driver-idle-no-file"));
-        EXPECT_TRUE(has_record(
-            driver().err(),
-            {UNCONTROLLED, R"(OUTPUT="other_cmd")", R"(LEVEL="unknown")"}))
-            << driver().err();
+        expect_left_at_an_unknown_level();
     }
+}
+
+// One whose `on_shutdown` is `safe` was written at the stop, or by the stop
+// step: it is not reported.
+TEST_F(IoOutputs, AnOutputGoneAtARestartThatWentSafeIsNotReported) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(stops());
+    add_active(2, ID_B, without_output());
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(uncontrolled_in_a_life(OPENED), 0U) << driver().err();
 }
 
 // An output on a backend whose outputs are not run yet is still refused at
@@ -3047,6 +3055,14 @@ protected:
         made.select_request_id = selection;
         return made;
     }
+    // An AUTO order is refused with the panel at `local` and `quality`.
+    ::testing::AssertionResult refused_under(bool local, std::uint8_t quality) {
+        if (!requester().write_bool("area.panel", local, quality)) {
+            return ::testing::AssertionFailure() << "panel not written";
+        }
+        return answers(command(SCADA_OP_DIRECT, 1, SCADA_SOURCE_AUTO),
+                       SCADA_RESULT_NOT_AUTHORISED, LOCAL_AUTHORITY);
+    }
     // The id of a SELECT of `value` answered OK; 0 for none.
     [[nodiscard]] std::uint64_t select(std::uint64_t value) {
         if (requester().post(0, command(SCADA_OP_SELECT, value)) != SCADA_OK) {
@@ -3124,16 +3140,9 @@ TEST_F(IoOutputCommands, AnAutoOrderUnderLocalControlIsRefused) {
     ASSERT_TRUE(requester().write_bool("area.panel", true));
     EXPECT_TRUE(writes_line(1));
     ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
-    for (const auto& [local, quality] :
-         {std::pair{true, SCADA_QUALITY_GOOD},
-          std::pair{false, SCADA_QUALITY_BAD},
-          std::pair{false, SCADA_QUALITY_UNCERTAIN}}) {
-        ASSERT_TRUE(requester().write_bool("area.panel", local,
-                                           static_cast<std::uint8_t>(quality)));
-        EXPECT_TRUE(
-            answers(order, SCADA_RESULT_NOT_AUTHORISED, LOCAL_AUTHORITY))
-            << "quality " << quality;
-    }
+    EXPECT_TRUE(refused_under(true, SCADA_QUALITY_GOOD));
+    EXPECT_TRUE(refused_under(false, SCADA_QUALITY_BAD));
+    EXPECT_TRUE(refused_under(false, SCADA_QUALITY_UNCERTAIN));
     ASSERT_TRUE(requester().write_bool("area.panel", false));
     EXPECT_TRUE(answers(order, SCADA_RESULT_OK, 0));
     EXPECT_EQ(taken(), (std::vector<std::string>{"write 1 scada-io",
@@ -3335,17 +3344,21 @@ protected:
         std::optional<ChildProcess> made = ChildProcess::start(
             command_words("SCADA_CONTROL_STAND_IN_COMMAND",
                           {base().string(), std::to_string(::geteuid())}));
-        ASSERT_TRUE(made.has_value());
-        control_.emplace(std::move(made).value());
-        ASSERT_TRUE(control_->wait_for_output(
+        if (!made.has_value()) {
+            FAIL() << "the control stand-in did not start";
+        }
+        ChildProcess& control = control_.emplace(std::move(*made));
+        ASSERT_TRUE(control.wait_for_output(
             [](std::string_view out) {
                 return out.find("up") != std::string_view::npos;
             },
             WAIT_LIMIT))
-            << control_->err();
+            << control.err();
     }
     void control_dies() {
-        ASSERT_TRUE(control_.has_value());
+        if (!control_.has_value()) {
+            FAIL() << "no control to kill";
+        }
         ASSERT_TRUE(control_->send_signal(SIGKILL));
         ASSERT_TRUE(control_->wait_for_ending(WAIT_LIMIT).has_value());
         control_.reset();
@@ -4118,6 +4131,21 @@ TEST_F(IoTracedCommands, OrdersAddOneWakeForEachCycleThatAnswered) {
 class IoTracedOutputs : public IoOutputs {
 protected:
     IoTracedOutputs() { driver_command = "SCADA_IO_TRACED_COMMAND"; }
+
+    // The input changes LEVEL_CHANGES times, each seen at its tag.
+    ::testing::AssertionResult follows_level_changes() {
+        for (std::size_t change = 0; change < LEVEL_CHANGES; ++change) {
+            const bool rises = change % 2 == 0;
+            if (const auto set = sim({"set", "c1", "3", rises ? "1" : "0"});
+                !set) {
+                return set;
+            }
+            if (const auto read = reads("d1.button", rises ? 1 : 0); !read) {
+                return read;
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
 };
 
 TEST_F(IoTracedOutputs, WritesAddOnlyTheWakeOfTheirAnswers) {
@@ -4129,11 +4157,7 @@ TEST_F(IoTracedOutputs, WritesAddOnlyTheWakeOfTheirAnswers) {
     }
     // The last answer is well before the thread's last sleep: levels are
     // followed after it.
-    for (std::size_t change = 0; change < LEVEL_CHANGES; ++change) {
-        const bool rises = change % 2 == 0;
-        ASSERT_TRUE(sim({"set", "c1", "3", rises ? "1" : "0"}));
-        ASSERT_TRUE(reads("d1.button", rises ? 1 : 0));
-    }
+    ASSERT_TRUE(follows_level_changes());
     ASSERT_TRUE(stops());
     const std::vector<std::vector<long>> threads =
         traced_threads(driver().out());
