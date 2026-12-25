@@ -80,6 +80,9 @@ protected:
 
     // `io` owns plant.level (retained), plant.mode (retained) and
     // plant.count (not retained).
+    // The tags of `retained_set`, all of the owner `io`.
+    static constexpr std::uint32_t RETAINED_SET_TAGS = 3;
+
     [[nodiscard]] static TagSet retained_set() {
         TagSet set = tag_set();
         set.tags = {
@@ -283,7 +286,11 @@ TEST_F(Restore, AReusedRegionRestoresFromTheFileOverTheMark) {
     const Attached again = attached("io");
     ASSERT_NE(again, nullptr);
     EXPECT_GT(again->status().regions_reused, 0U);
+    // The three counts of the reuse (decision D-369, answer Q4): every tag
+    // marked, two restored over the mark, none beyond a bound.
+    EXPECT_EQ(again->status().records_marked, RETAINED_SET_TAGS);
     EXPECT_EQ(again->status().values_restored, 2U);
+    EXPECT_EQ(again->status().restored_beyond_bound, 0U);
     const scada_value level = read(*again, "plant.level");
     EXPECT_EQ(level.value, LEVEL_BITS);
     EXPECT_EQ(level.quality, SCADA_QUALITY_UNCERTAIN);
@@ -300,7 +307,9 @@ TEST_F(Restore, AReusedRegionKeepsTheMarkOfARetainedTagWithoutAValue) {
     { const Attached first = attached("io"); }
     const Attached again = attached("io");
     ASSERT_NE(again, nullptr);
+    EXPECT_EQ(again->status().records_marked, RETAINED_SET_TAGS);
     EXPECT_EQ(again->status().values_restored, 0U);
+    EXPECT_EQ(again->status().restored_beyond_bound, 0U);
     const scada_value level = read(*again, "plant.level");
     EXPECT_EQ(level.quality, SCADA_QUALITY_BAD);
     EXPECT_EQ(level.quality_flags, SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME);
@@ -1052,6 +1061,10 @@ TEST_F(RestoreWithBound, AReusedRegionRestoresUnderTheBound) {
     EXPECT_EQ(level.quality, SCADA_QUALITY_BAD);
     EXPECT_EQ(level.quality_flags, SCADA_FLAG_RESTORED);
     EXPECT_EQ(level.value, LEVEL_BITS);
+    // The three counts: every tag marked, both values of the file restored,
+    // the one beyond its bound counted also as beyond the bound.
+    EXPECT_EQ(again->status().records_marked, RETAINED_SET_TAGS);
+    EXPECT_EQ(again->status().values_restored, 2U);
     EXPECT_EQ(again->status().restored_beyond_bound, 1U);
 }
 
