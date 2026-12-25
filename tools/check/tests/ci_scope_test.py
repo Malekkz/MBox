@@ -13,8 +13,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import ci_scope  # noqa: E402
 
 
-def decide(paths, event="pull_request", labels=(), requested="full"):
-    return ci_scope.decide(event, list(labels), requested, paths)[0]
+def decide(paths, event="pull_request", labels=(), requested="full",
+           draft=False):
+    return ci_scope.decide(event, list(labels), requested, paths, draft)[0]
 
 
 class Scope(unittest.TestCase):
@@ -57,6 +58,16 @@ class Scope(unittest.TestCase):
                          "full")
         self.assertEqual(decide(["docs/a.md"], event="workflow_dispatch",
                                 requested="auto"), "docs")
+
+    def test_a_draft_is_the_check_only(self):
+        self.assertEqual(decide(["libs/a.cpp"], draft=True), "check")
+
+    def test_a_draft_of_docs_only_is_docs(self):
+        self.assertEqual(decide(["docs/a.md"], draft=True), "docs")
+
+    def test_a_draft_with_the_full_label_is_full(self):
+        self.assertEqual(decide(["libs/a.cpp"], draft=True,
+                                labels=["ci: full"]), "full")
 
 
 if __name__ == "__main__":

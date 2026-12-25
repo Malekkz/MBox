@@ -193,7 +193,20 @@ the required checks `build and test (A)`, `release build and test (A)`,
 `perf`, `sanitizers`, `clang build`, `fuzz` and `model check` pass with
 "docs only: not built". `check` then requires `check (format)` and the
 lint shares skipped. The skipped share jobs are not required under `docs`.
-The full pipeline still runs on `main` after every merge. `events` must not be a required check, because it succeeds in
+The full pipeline still runs on `main` after every merge. A draft pull
+request has scope `check` (D-368): the lint runs as under `full`, nothing is
+built, and the required checks pass with "check only: not built"; marking
+it ready runs the pipeline in full. A draft that changes only `docs/` is
+`docs`.
+
+The jobs that compile put the compiler cache sccache in front of the
+compilers (`.github/actions/setup-build-machine`, D-368): a release binary
+pinned by its SHA-256, through `CMAKE_<LANG>_COMPILER_LAUNCHER` in the
+job's environment, so nothing in the CMake files changes. Its cache is kept
+under the preset, the architecture and the compilers' versions. Every run
+reads it; only a push to `main` saves it, one job per key, so that every
+pull request reads `main`'s cache. Each such job prints its hits in a step
+`Compiler cache (record)`. The `measurements` workflow does not use it. `events` must not be a required check, because it succeeds in
 a run that tests nothing. The checks meant to be required are these nine
 of the table: `build and test (x86-64)`, `build and test (ARM64)`,
 `release build and test (x86-64)`, `release build and test (ARM64)`,

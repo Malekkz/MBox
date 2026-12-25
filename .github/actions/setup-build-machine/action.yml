@@ -5,7 +5,8 @@ name: Set up the build machine
 description: >
   Installs LLVM at the one version the pipeline uses, puts its tools on PATH
   under their plain names, and prints the versions of every build tool.
-  Optionally builds herd7 for the model check.
+  Optionally builds herd7 for the model check, and puts the compiler cache
+  sccache in front of the compilers.
 
 inputs:
   llvm-version:
@@ -16,6 +17,19 @@ inputs:
       "true" also puts herd7 of herdtools7 on PATH, for the model check
       (tests/model/README.md, decisions D-37 and D-298): the action
       .github/actions/herd7.
+    default: "false"
+  compiler-cache:
+    description: >
+      The job's part of the compiler cache's key, such as "dev" (decision
+      D-368): the preset, and the share where shares build different
+      targets. The architecture and the compilers' versions are added here.
+      Empty: no compiler cache.
+    default: ""
+  compiler-cache-save:
+    description: >
+      "true" saves the cache at the end of a successful job; only pushes to
+      main should, one job per key, so that every pull request reads main's
+      cache and no copy is stored twice. Otherwise the cache is only read.
     default: "false"
 
 runs:
@@ -86,6 +100,73 @@ runs:
         echo "${bin}" >> "${GITHUB_PATH}"
         echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "${GITHUB_ENV}"
 
+    # The compiler cache (decision D-368): sccache 0.23.0, Apache-2.0
+    # (third-party/dependencies.json), a release binary pinned by its
+    # SHA-256, in front of the C and C++ compilers through CMake's
+    # CMAKE_<LANG>_COMPILER_LAUNCHER, which the configure reads from the
+    # environment: nothing in the CMake files changes, and a build without
+    # it is the same build. Its cache is kept by actions/cache under the
+    # preset, the architecture and the compilers' versions; sccache hashes
+    # every compile's input, so a stale entry is never used.
+    - name: Install sccache
+      id: sccache
+      if: inputs.compiler-cache != ''
+      shell: bash
+      run: |
+        version=v0.23.0
+        case "$(uname -m)" in
+          x86_64) sha256=14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb ;;
+          aarch64) sha256=1fbb6f1e11cd2ffff123b448c45d4b436f79f308a7134a9f1bfb3f1138109007 ;;
+          *) echo "no sccache for $(uname -m)" >&2; exit 1 ;;
+        esac
+        name="sccache-${version}-$(uname -m)-unknown-linux-musl"
+        dir="${RUNNER_TEMP}/sccache-bin"
+        mkdir -p "${dir}"
+        for attempt in 1 2 3 4; do
+          if curl -fsSL --retry 3 -o "${dir}/${name}.tar.gz" \
+               "https://github.com/mozilla/sccache/releases/download/${version}/${name}.tar.gz"; then
+            break
+          fi
+          if [ "${attempt}" = 4 ]; then
+            echo "cannot download sccache ${version}" >&2
+            exit 1
+          fi
+          sleep $((attempt * 10))
+        done
+        echo "${sha256}  ${dir}/${name}.tar.gz" | sha256sum --check --strict
+        tar -xzf "${dir}/${name}.tar.gz" -C "${dir}" --strip-components=1 "${name}/sccache"
+        echo "${dir}" >> "${GITHUB_PATH}"
+        {
+          echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache"
+          echo "SCCACHE_CACHE_SIZE=2G"
+          echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
+        } >> "${GITHUB_ENV}"
+        echo "dir=${RUNNER_TEMP}/sccache" >> "${GITHUB_OUTPUT}"
+        echo "compilers=gcc$(c++ -dumpfullversion)-clang$(clang++ -dumpversion)" >> "${GITHUB_OUTPUT}"
+
+    # Read, and saved after a successful job only where asked.
+    - name: Restore and save the compiler cache
+      if: inputs.compiler-cache != '' && inputs.compiler-cache-save == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.sccache.outputs.dir }}
+        key: sccache-${{ inputs.compiler-cache }}-${{ runner.arch }}-${{ steps.sccache.outputs.compilers }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: sccache-${{ inputs.compiler-cache }}-${{ runner.arch }}-${{ steps.sccache.outputs.compilers }}-
+    - name: Restore the compiler cache
+      if: inputs.compiler-cache != '' && inputs.compiler-cache-save != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.sccache.outputs.dir }}
+        key: sccache-${{ inputs.compiler-cache }}-${{ runner.arch }}-${{ steps.sccache.outputs.compilers }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: sccache-${{ inputs.compiler-cache }}-${{ runner.arch }}-${{ steps.sccache.outputs.compilers }}-
+    - name: Start sccache
+      if: inputs.compiler-cache != ''
+      shell: bash
+      run: |
+        sccache --start-server
+        sccache --zero-stats > /dev/null
+
     # herd7 has an action of its own, whose file alone is its recipe and
     # its cache key's hash: an edit of this file does not build it again
     # (decision D-298, issue #85).
@@ -125,3 +206,4 @@ runs:
         clang-tidy --version | grep -i version
         python3 --version
         if command -v herd7 > /dev/null; then herd7 -version; fi
+        if command -v sccache > /dev/null; then sccache --version; fi
