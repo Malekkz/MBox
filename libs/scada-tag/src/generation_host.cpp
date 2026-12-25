@@ -695,6 +695,43 @@ struct OwnConfigTags {
     OwnTag config_state;
 };
 
+// The report a previous life of scada-tagd left in its two tags (decision
+// D-369): read before the mark of a reused region, written again once the
+// new life is RUNNING.
+struct LastReport {
+    std::uint64_t config_id = 0;
+    std::int64_t config_state = 0;
+};
+
+// The report in the records `id_slot` and `state_slot` of the `tags`
+// region `tags`: both GOOD, the id set and not 0. Nothing otherwise: a
+// previous life that never reported, or whose report cannot be read.
+std::optional<LastReport> last_report_in(std::span<std::byte> tags,
+                                         std::uint32_t id_slot,
+                                         std::uint32_t state_slot) noexcept {
+    const auto record = [tags](std::uint32_t slot) -> TagRecord& {
+        return shared_at<TagRecord>(
+            tags,
+            sizeof(RegionHeader) + (std::size_t{slot} * sizeof(TagRecord)));
+    };
+    RecordCopy id_copy;
+    RecordCopy state_copy;
+    if (!read_record(record(id_slot), id_copy) ||
+        !read_record(record(state_slot), state_copy)) {
+        return std::nullopt;
+    }
+    const auto good = [](const RecordCopy& copy) {
+        return copy.quality == to_raw(Quality::GOOD) &&
+               (copy.quality_flags & to_raw(QualityFlag::NOT_INIT)) == 0;
+    };
+    if (!good(id_copy) || !good(state_copy) || id_copy.value == 0) {
+        return std::nullopt;
+    }
+    return LastReport{
+        .config_id = id_copy.value,
+        .config_state = std::bit_cast<std::int64_t>(state_copy.value)};
+}
+
 // The names of those tags.
 constexpr std::string_view CONFIG_ID_TAG = "sys.proc.tagd.config_id";
 constexpr std::string_view CONFIG_STATE_TAG = "sys.proc.tagd.config_state";
@@ -809,8 +846,14 @@ private:
     // directory holds a generation, so this is no first start.
     void wait_for_clock(const HostOptions& options, bool generation_found);
 
-    // Attaches `proc.tagd`, sets it RUNNING and writes the first heartbeat.
+    // Attaches `proc.tagd`. `go_running` then sets it RUNNING and writes
+    // the first heartbeat, once the own owner is attached (decision
+    // D-369: its records are marked before RUNNING).
     [[nodiscard]] Status attach_own_region(std::string& detail);
+    // Sets `proc.tagd` RUNNING and writes the first heartbeat; then, in a
+    // reused generation, writes the report the previous life left again,
+    // as the first writes of this life (decision D-369).
+    void go_running();
 
     // Attaches the regions of the owner `tagd` (configuration schemas 12.3,
     // decision D-162) as any process attaches its owners, and finds its
@@ -888,6 +931,8 @@ private:
     OwnedOwner own_owner_;
     std::uint32_t own_ring_capacity_ = 0;
     std::optional<OwnConfigTags> config_;
+    // Decision D-369: the report of the previous life, if it left one.
+    std::optional<LastReport> last_report_;
     // `sys.proc.tagd.regions_refused` and
     // `sys.proc.tagd.foreign_layout_processes`, if the tag set gives them,
     // and the value each last had (D-271, D-304). Written by `check`, which
@@ -1192,12 +1237,22 @@ Status GenerationHost::Impl::attach_own_region(std::string& detail) {
     }
     proc_ = std::move(proc).value();
     proc_.count_late_after(own->heartbeat_timeout_ms);
+    return {};
+}
+
+void GenerationHost::Impl::go_running() {
     // Counted like the lives of other processes (section 10.1), for the
     // readers of `proc.tagd`; scada-tagd does not watch its own count.
     proc_.count_start();
     proc_.set_state(ProcessState::RUNNING);
     proc_.first_heartbeat(monotonic_ns());
-    return {};
+    if (last_report_.has_value()) {
+        // The marked tags read NOT_INIT, so set_config writes the state,
+        // then the id, the protocol of D-232 for an id never set.
+        static_cast<void>(
+            set_config(last_report_->config_id, last_report_->config_state));
+        last_report_.reset();
+    }
 }
 
 Status GenerationHost::Impl::attach_own_owner(std::string& detail) {
@@ -1244,7 +1299,26 @@ Status GenerationHost::Impl::attach_own_owner(std::string& detail) {
     spec.ring_capacity = owner->change_ring_capacity;
     spec.types = types;
     // `sys.proc.*` tags are never retained (configuration schemas 12.5):
-    // nothing to restore.
+    // nothing to restore, and every tag of a reused region is marked
+    // (decision D-369). Before the mark, the report the previous life left
+    // is kept, to be written again once this life is RUNNING.
+    const std::optional<TagEntry> id_entry =
+        find_tag(header, contents.value(), CONFIG_ID_TAG);
+    const std::optional<TagEntry> state_entry =
+        find_tag(header, contents.value(), CONFIG_STATE_TAG);
+    if (id_entry.has_value() && state_entry.has_value() &&
+        id_entry->owner_index == owner_index &&
+        state_entry->owner_index == owner_index &&
+        id_entry->type == TagType::UINT64 &&
+        state_entry->type == TagType::INT64) {
+        spec.before_mark = [this, id_slot = id_entry->slot,
+                            state_slot =
+                                state_entry->slot](std::span<std::byte> tags) {
+            last_report_ = last_report_in(tags, id_slot, state_slot);
+        };
+    }
+    spec.mark_real_ns = realtime_ns();
+    spec.mark_mono_ns = monotonic_ns();
     std::uint32_t repaired = 0;
     Result<OwnedOwner> owned =
         attach_owner_regions(open_.directory.get(), spec, repaired, detail);
@@ -1429,6 +1503,7 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::start(
     if (const Status owned = impl->attach_own_owner(detail); !owned.ok()) {
         return owned;
     }
+    impl->go_running();
     if (const Status watched = impl->watch_generations(detail); !watched.ok()) {
         return watched;
     }
@@ -1525,6 +1600,9 @@ Result<std::unique_ptr<GenerationHost::Impl>> GenerationHost::Impl::change(
         prepared = next->attach_own_region(detail);
         if (prepared.ok()) {
             prepared = next->attach_own_owner(detail);
+        }
+        if (prepared.ok()) {
+            next->go_running();
         }
         if (prepared.ok()) {
             prepared = switch_current(base_.get(), name, detail);

@@ -74,7 +74,11 @@ inline constexpr std::uint64_t MAX_CHECK_COUNT = 1'000'000'000'000'000;
 //
 // The change count must equal the write count, mod 2^32. A simulator that
 // attaches again to a region it wrote before goes on counting from each
-// record's change count, so this holds across restarts. One case breaks it:
+// record's change count, so this holds across restarts. The attach's mark
+// of a reused region (tag database 6.3, D-369) counts as a write: until the
+// simulator writes the tag again the record reads BAD with NOT_INIT and
+// LOCAL_TIME, its value one behind its change count, which is not whole.
+// One case breaks it:
 // after a kill in the middle of a write, the repair of contract 6.3 leaves
 // quality BAD and flag NOT_INIT; if the next write count n then has quality
 // n % 3 == BAD, flags n & CHECK_FLAGS == NOT_INIT and the value the record

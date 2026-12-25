@@ -320,8 +320,10 @@ TEST_F(SimProcesses, ARunOfOneSecondWritesTheRateOnce) {
 }
 
 // A simulator that attaches again to the regions it wrote goes on from the
-// write count of each tag: after runs of 5, 2 and 1 rounds, every CHECK tag
-// is a whole value of write 8, change count included.
+// change count of each tag: after runs of 5, 2 and 1 rounds, every CHECK
+// tag is a whole value of write 10, change count included. Each of the two
+// attaches that reuse the regions marks every tag first (decision D-369),
+// one change each, which the next run counts on from.
 TEST_F(SimProcesses, ARestartedSimulatorGoesOnCounting) {
     const Layout layout{.prefix = "sim",
                         .processes = 1,
@@ -342,8 +344,10 @@ TEST_F(SimProcesses, ARestartedSimulatorGoesOnCounting) {
     }
     EXPECT_TRUE(last->wait_for_output(done, WAIT_LIMIT)) << last->err();
     const Attached reader(base(), "reader");
-    EXPECT_TRUE(
-        holds_rounds(reader, layout, FIRST_RUN_ROUNDS + SECOND_RUN_ROUNDS + 1));
+    constexpr std::uint64_t MARKS_OF_TWO_RESTARTS = 2;
+    EXPECT_TRUE(holds_rounds(
+        reader, layout,
+        FIRST_RUN_ROUNDS + SECOND_RUN_ROUNDS + 1 + MARKS_OF_TWO_RESTARTS));
     EXPECT_TRUE(stops_cleanly(*last));
     stop(*tagd);
 }
