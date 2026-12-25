@@ -8,16 +8,21 @@
 
 #include "scada/test/child_process.h"
 #include "scada/test/scheduling.h"
+#include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
 #include <sched.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -50,6 +55,35 @@ std::vector<std::string> command_from(const char* variable,
     return command;
 }
 
+// A directory the user 65533 may enter (the runner's home, which holds the
+// build, is not one), and the mode of the programs copied into it.
+constexpr mode_t TRAVERSABLE = 0711;
+constexpr mode_t RUNNABLE = 0755;
+
+// `command` with each element that is an absolute path to a regular file
+// replaced by a copy in `bin` that the user 65533 can run, as the other
+// root tests do; nothing if a copy fails.
+std::optional<std::vector<std::string>> copies_in(
+    const std::filesystem::path& bin, std::vector<std::string> command) {
+    for (std::string& element : command) {
+        const std::filesystem::path original(element);
+        std::error_code error;
+        if (!original.is_absolute() ||
+            !std::filesystem::is_regular_file(original, error)) {
+            continue;
+        }
+        const std::filesystem::path copy = bin / original.filename();
+        std::filesystem::copy_file(
+            original, copy, std::filesystem::copy_options::overwrite_existing,
+            error);
+        if (error || ::chmod(copy.c_str(), RUNNABLE) != 0) {
+            return std::nullopt;
+        }
+        element = copy.string();
+    }
+    return command;
+}
+
 // What scada-conf --observe as the user 65533 (with `as_user_options`
 // before it) wrote to its standard error, and whether it started and ended.
 struct Observed {
@@ -58,15 +92,29 @@ struct Observed {
 };
 
 Observed observe_as_user(const std::vector<std::string>& as_user_options) {
-    std::vector<std::string> command =
-        command_from("SCADA_TEST_AS_USER_COMMAND", {});
-    command.insert(command.end(), as_user_options.begin(),
-                   as_user_options.end());
-    command.insert(command.end(), {"65533", "65533"});
-    const std::vector<std::string> conf =
-        command_from("SCADA_CONF_COMMAND", {"--observe"});
-    command.insert(command.end(), conf.begin(), conf.end());
-    std::optional<ChildProcess> child = ChildProcess::start(command);
+    // The programs as copies the user can reach, as the other root tests run
+    // theirs.
+    std::optional<scada::test::TempDirectory> temp =
+        scada::test::TempDirectory::create("scada-conf-main-policy-");
+    if (!temp.has_value() || ::chmod(temp->path().c_str(), TRAVERSABLE) != 0) {
+        return {};
+    }
+    const std::filesystem::path bin = temp->path() / "bin";
+    if (::mkdir(bin.c_str(), RUNNABLE) != 0) {
+        return {};
+    }
+    std::optional<std::vector<std::string>> command =
+        copies_in(bin, command_from("SCADA_TEST_AS_USER_COMMAND", {}));
+    const std::optional<std::vector<std::string>> conf =
+        copies_in(bin, command_from("SCADA_CONF_COMMAND", {"--observe"}));
+    if (!command.has_value() || !conf.has_value()) {
+        return {};
+    }
+    command->insert(command->end(), as_user_options.begin(),
+                    as_user_options.end());
+    command->insert(command->end(), {"65533", "65533"});
+    command->insert(command->end(), conf->begin(), conf->end());
+    std::optional<ChildProcess> child = ChildProcess::start(*command);
     if (!child.has_value() || !child->wait_for_exit(EXIT_WAIT).has_value()) {
         return {};
     }
