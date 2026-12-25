@@ -226,17 +226,23 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
     return HalStatus::OK;
 }
 
-// The output's `at_start` safe level, or empty for `hold`, an output that
+// The output's `at_start` level (`safe`, or the level given for LEVEL), or
+// empty for `hold`, an output that
 // is not one line of the channel, or one of a disabled device, to which
 // nothing is sent (3.5); `index` is set to its point.
-std::optional<bool> safe_at_start(const CompiledDevice& device,
-                                  const CompiledOutput& output,
-                                  std::size_t first, std::size_t points,
-                                  std::size_t& index) noexcept {
+std::optional<bool> level_at_start(const CompiledDevice& device,
+                                   const CompiledOutput& output,
+                                   std::size_t first, std::size_t points,
+                                   std::size_t& index) noexcept {
     index = first + output.point;
-    if (device.enabled && output.point < device.points.size() &&
-        index < points && output.held.empty() &&
-        output.fail_safe.at_start == driver::AtStart::SAFE &&
+    if (!device.enabled || output.point >= device.points.size() ||
+        index >= points || !output.held.empty()) {
+        return std::nullopt;
+    }
+    if (output.fail_safe.at_start == driver::AtStart::LEVEL) {
+        return (output.fail_safe.start_level.pattern & 1U) != 0;
+    }
+    if (output.fail_safe.at_start == driver::AtStart::SAFE &&
         output.fail_safe.safe.has_value()) {
         return safe_level(*output.fail_safe.safe);
     }
@@ -255,7 +261,7 @@ bool refused_at_start(const CompiledChannel& channel,
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
-            const std::optional<bool> level = safe_at_start(
+            const std::optional<bool> level = level_at_start(
                 device, output, first, lines.levels.size(), index);
             const std::uint32_t line =
                 shared_line(lines, static_cast<std::uint32_t>(index));
@@ -288,7 +294,7 @@ bool refused_at_start(const CompiledChannel& channel,
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
-            const std::optional<bool> level = safe_at_start(
+            const std::optional<bool> level = level_at_start(
                 device, output, first, lines.levels.size(), index);
             if (!level) {
                 continue;

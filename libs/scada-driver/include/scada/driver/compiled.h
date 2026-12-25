@@ -217,8 +217,11 @@ enum class FailSafeAction : std::uint8_t {
 // the outputs they would act on.
 // `at_start` of a local output (CS B.2; driver interface contract 13.4):
 // HOLD requests the line as it is and keeps the level read, SAFE requests
-// it at the output's `safe_state`. NOT_COMPILED for a remote output.
-enum class AtStart : std::uint8_t { NOT_COMPILED = 0, HOLD, SAFE };
+// it at the output's `safe_state`. NOT_COMPILED for a remote output. LEVEL is
+// never compiled: the framework sets it for the open that follows a
+// generation change, so that an output both versions have is requested at
+// `start_level`, the level this process wrote last (13.5; D-355).
+enum class AtStart : std::uint8_t { NOT_COMPILED = 0, HOLD, SAFE, LEVEL };
 
 struct OutputFailSafe {
     FailSafeAction on_shutdown = FailSafeAction::NOT_COMPILED;
@@ -242,6 +245,7 @@ struct OutputFailSafe {
     // A local output's `at_start`, compiled by its HAL's
     // `describe_channels` (13.5; D-251).
     AtStart at_start = AtStart::NOT_COMPILED;
+    RawValue start_level{};  // for LEVEL only: the value as a HalWrite's
 };
 
 // The most writes per day a point may allow (PR 193 S2; on #136): the

@@ -242,6 +242,7 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
                         .input = served_point && !targeted(each, point),
                         .served = served_point});
                     channel.delivered_in.push_back(0);
+                    channel.written.emplace_back();
                     PointState& state = channel.states.emplace_back();
                     const tag::TagType type = each.points[point].rules.tag_type;
                     init_point_state(state, type);
@@ -572,6 +573,43 @@ SCADA_RT void ScanEngine::demote(Channel& channel) noexcept {
     }
     channel.demoted = true;
     publish_devices(channel, DeviceStatus::DEMOTED);
+}
+
+SCADA_RT void ScanEngine::keep_written(Channel& channel, const HalWrite& write,
+                                       HalWriteResult result) noexcept {
+    if (result == HalWriteResult::OK) {
+        channel.written[write.point] = write.value;
+    } else if (result == HalWriteResult::UNKNOWN) {
+        channel.written[write.point].reset();
+    }
+}
+
+SCADA_RT void ScanEngine::count_writes(Channel& channel, HalStatus status,
+                                       std::span<const HalWrite> writes,
+                                       std::span<const HalWriteResult> results,
+                                       std::int64_t sent_ns) noexcept {
+    LocalChannel& local = channel.local;
+    local.requests.add(sent_ns);
+    // A new number marks the devices this call has counted already: one
+    // request, and at most one error, per device and call.
+    ++local.write_calls;
+    for (std::size_t index = 0; index < writes.size(); ++index) {
+        keep_written(channel, writes[index], results[index]);
+        LocalDevice& device =
+            local.devices[channel.points[writes[index].point].device];
+        if (device.counted_call != local.write_calls) {
+            device.counted_call = local.write_calls;
+            device.call_failed = false;
+            ++device.counts.requests;
+        }
+        if (results[index] != HalWriteResult::OK && !device.call_failed) {
+            device.call_failed = true;
+            ++device.counts.errors;
+            if (status != HalStatus::OK) {
+                device.counts.last_status = static_cast<std::int64_t>(status);
+            }
+        }
+    }
 }
 
 SCADA_RT void ScanEngine::deliver(Channel& channel,

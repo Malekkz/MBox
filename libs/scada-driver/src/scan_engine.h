@@ -16,9 +16,12 @@
 #include "scada/driver/exchange.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/reload.h"
 #include "scada/driver/sample_processing.h"
+#include "scada/driver/tag_value.h"
 #include "scada/driver/transport.h"
 
+#include "channel_end.h"
 #include "channel_opener.h"
 #include "command_link.h"
 #include "fail_safe.h"
@@ -243,10 +246,22 @@ public:
     // The main thread, once, when the channels end while the process goes
     // on (a reload or a generation change; D-353): from the next cycle on
     // every order is ended ABORTED NOT_STARTED, as at the stop, and each row
-    // set in `rows` (one per fail-safe row; empty: every row) writes its
-    // `on_shutdown` in one attempt (FailSafeTable::end). `stop_settled` then
-    // waits for those rows only. Rows beyond the table are ignored.
-    void request_channel_end(std::span<const bool> rows) noexcept;
+    // of an output that ends writes its `on_shutdown` in one attempt
+    // (FailSafeTable::end). `stop_settled` then waits for those rows only.
+    void request_channel_end(const ChannelEnd& end) noexcept;
+    // The output at `place`, null when the scan does not serve it.
+    [[nodiscard]] const CompiledOutput* output_at(
+        const OutputAt& place) const noexcept;
+    // Main thread, after the scan thread has ended: the last level known of
+    // that output's line, which is never read back (13.2): the value last
+    // written OK. Nothing before a write, or after one whose result is not
+    // known.
+    [[nodiscard]] std::optional<TagValue> last_level(
+        const OutputAt& place) const noexcept;
+    // The same as the HAL got it: what the next generation requests the line
+    // at (AtStart::LEVEL).
+    [[nodiscard]] std::optional<RawValue> last_written(
+        const OutputAt& place) const noexcept;
 
     // The channels and the name of channel `index` (empty out of range);
     // any thread.
@@ -361,6 +376,9 @@ private:
         // The scan that last delivered each point's sample, so that an
         // input an OK read left out is found without clearing per scan.
         std::vector<std::uint64_t> delivered_in;
+        // The value last written OK to each point's line; none before, and
+        // none after a write whose result is not known (D-355).
+        std::vector<std::optional<RawValue>> written;
         std::uint64_t scans = 0;
         Counters* counters = nullptr;
         // The orders (D-265): the first point of each device by its index
@@ -451,6 +469,16 @@ private:
     // `write_outputs` (3.5; D-344): its devices DEMOTED, if they are not,
     // and the count of OK reads starts again.
     SCADA_RT static void demote(Channel& channel) noexcept;
+    // Keeps what one write of a call left on its line (`Channel::written`).
+    SCADA_RT static void keep_written(Channel& channel, const HalWrite& write,
+                                      HalWriteResult result) noexcept;
+    // After a write_outputs or set_safe_state call that sent `writes`: one
+    // request for each device with a line in it, and one error for each with
+    // a line not written OK (11.1; D-355).
+    SCADA_RT static void count_writes(Channel& channel, HalStatus status,
+                                      std::span<const HalWrite> writes,
+                                      std::span<const HalWriteResult> results,
+                                      std::int64_t sent_ns) noexcept;
     // After a read_inputs call of an open channel: the counters of each
     // device it reads, and its state by the hysteresis of D-344.
     SCADA_RT static void note_read(Channel& channel, HalStatus status,

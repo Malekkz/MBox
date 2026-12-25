@@ -429,6 +429,8 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
             // the refusal finds the device DEMOTED (3.5, D-344).
             demote(channel);
         }
+        count_writes(channel, status, channel.writes, channel.results,
+                     last_sent);
         posted = answer_writes(channel, status, first_sent, last_sent);
     }
     // The written orders and the ones the stop took leave the queue, the

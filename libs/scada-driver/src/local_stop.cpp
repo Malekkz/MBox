@@ -1,11 +1,15 @@
 #include "local_stop.h"
 
+#include "channel_end.h"
 #include "channel_opener.h"
 #include "fail_safe.h"
 #include "log_limit.h"
 #include "scada/common/log.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/reload.h"
+#include "scada/driver/tag_value.h"
 #include "scada/driver/transport.h"
+#include "scada/tag/types.h"
 #include "scan_engine.h"
 
 #include <algorithm>
@@ -19,6 +23,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 namespace scada::driver::detail {
 
@@ -83,6 +88,60 @@ void log_end_failed(LogQueue* log, const Clock& clock, std::string_view output,
         {{"MESSAGE_ID", "io-failsafe-end-failed"}, {"OUTPUT", output}});
 }
 
+namespace {
+
+// A level as text into `out`: 0 or 1 for a line, the number for an analogue
+// output; `unknown` for none.
+std::string_view level_text(const std::optional<TagValue>& level,
+                            std::span<char> out) noexcept {
+    if (!level.has_value()) {
+        return "unknown";
+    }
+    std::to_chars_result end{};
+    switch (level->type) {
+        case tag::TagType::BOOL:
+            return level->b ? "1" : "0";
+        case tag::TagType::INT64:
+            end = std::to_chars(out.data(), out.data() + out.size(), level->i);
+            break;
+        case tag::TagType::UINT64:
+            end = std::to_chars(out.data(), out.data() + out.size(), level->u);
+            break;
+        case tag::TagType::FLOAT64:
+            end = std::to_chars(out.data(), out.data() + out.size(), level->f);
+            break;
+        case tag::TagType::STRING:
+            return "unknown";  // no line holds a text
+    }
+    return end.ec == std::errc{} ? std::string_view(out.data(), end.ptr)
+                                 : std::string_view("unknown");
+}
+
+}  // namespace
+
+void log_uncontrolled(LogQueue* log, const Clock& clock,
+                      std::string_view output,
+                      const std::optional<TagValue>& level) noexcept {
+    if (log == nullptr) {
+        return;
+    }
+    constexpr std::size_t LEVEL_CHARS = 32;  // the longest shortest double: 24
+    std::array<char, LEVEL_CHARS> buffer{};
+    const std::string_view text = level_text(level, buffer);
+    (void)log->push(LogLevel::NOTICE, clock.realtime_ns(),
+                    "output's level is no longer controlled",
+                    {{"MESSAGE_ID", "io-failsafe"},
+                     {"OUTPUT", output},
+                     {"EVENT", "uncontrolled"},
+                     {"LEVEL", text}});
+    (void)log->push(LogLevel::WARNING, clock.realtime_ns(),
+                    "output is no longer served and holds its level: nothing "
+                    "controls it",
+                    {{"MESSAGE_ID", "io-output-uncontrolled"},
+                     {"OUTPUT", output},
+                     {"LEVEL", text}});
+}
+
 void LocalStop::begin(std::int64_t now,
                       std::int64_t remaining_budget_ns) noexcept {
     if (begun_) {
@@ -93,14 +152,15 @@ void LocalStop::begin(std::int64_t now,
 }
 
 void LocalStop::begin_end(std::int64_t now, std::int64_t remaining_budget_ns,
-                          std::span<const bool> rows,
+                          const ChannelEnd& end,
                           EndFailureLimit& failures) noexcept {
     if (begun_) {
         return;
     }
     start(now, remaining_budget_ns);
     failures_ = &failures;
-    engine_->request_channel_end(rows);
+    end_ = &end;
+    engine_->request_channel_end(end);
 }
 
 void LocalStop::start(std::int64_t now,
@@ -171,10 +231,29 @@ LocalStopReport LocalStop::finish(
             record(taken);
         }
     }
+    report.uncontrolled = record_uncontrolled();
     // close_channel only after set_safe_state (13.5): every state the stop
     // cycles took over had its on_shutdown written or left PENDING.
     report.unadopted = opener_->close_all();
     return report;
+}
+
+std::size_t LocalStop::record_uncontrolled() noexcept {
+    if (end_ == nullptr) {
+        return 0;
+    }
+    std::size_t count = 0;
+    for (const OutputAt& place : end_->gone) {
+        const CompiledOutput* const output = engine_->output_at(place);
+        if (output == nullptr ||
+            output->fail_safe.on_shutdown != FailSafeAction::HOLD) {
+            continue;
+        }
+        ++count;
+        log_uncontrolled(log_.get(), *clock_, output->name,
+                         engine_->last_level(place));
+    }
+    return count;
 }
 
 void LocalStop::end_failed(std::uint32_t row) noexcept {

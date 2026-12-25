@@ -306,6 +306,10 @@ HalStatus TestHal::open_channel(
                 output.fail_safe.safe.has_value()) {
                 line_of(*lines_, *binding).level =
                     safe_level(*output.fail_safe.safe);
+            } else if (binding != nullptr && output.held.empty() &&
+                       output.fail_safe.at_start == AtStart::LEVEL) {
+                line_of(*lines_, *binding).level =
+                    (output.fail_safe.start_level.pattern & 1U) != 0;
             }
         }
     }
