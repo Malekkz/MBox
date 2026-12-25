@@ -280,6 +280,10 @@ public:
     // then stays unanswered (9.3). Main thread, after the workers stopped
     // or the stop's budget was spent; any number of times.
     void stop() noexcept;
+    // The orders `stop` left unanswered (9.3); read only once it returned.
+    [[nodiscard]] std::size_t unanswered() const noexcept {
+        return core_->unanswered();
+    }
 
     // Selections ended for `why`, for tests: read only once `stop` returned
     // (the join orders the thread's counts before it).

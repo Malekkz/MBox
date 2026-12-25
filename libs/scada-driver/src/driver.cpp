@@ -1,6 +1,7 @@
 #include "scada/driver/driver.h"
 
 #include "active_watch.h"
+#include "channel_end.h"
 #include "channel_thread.h"
 #include "command_core.h"
 #include "command_link.h"
@@ -8,6 +9,7 @@
 #include "element.h"
 #include "event_log.h"
 #include "loader_thread.h"
+#include "local_stop.h"
 #include "log_limit.h"
 #include "pending_texts.h"
 #include "running_config.h"
@@ -131,6 +133,9 @@ constexpr std::size_t MAIN_LOG_QUEUE = 1024;
 constexpr std::size_t COMMAND_LOG_QUEUE = 256;
 // "process paused" is logged at most this often, with the pauses since.
 constexpr std::int64_t PAUSE_LOG_PERIOD_NS = 10 * NS_PER_S;
+// How often the main thread looks whether the scan has written the ends of
+// its outputs (13.4): half the shortest scan period.
+constexpr std::int64_t LOCAL_END_STEP_NS = 5 * NS_PER_MS;
 constexpr std::chrono::milliseconds LOG_FLUSH_LIMIT{1000};
 
 std::int64_t add(std::int64_t left, std::int64_t right) noexcept {
@@ -1115,6 +1120,18 @@ private:
     // Local I/O, after the scan thread is joined (D-305 step 5): the
     // channels are closed, and the opener freed with them.
     void close_local() noexcept;
+    // Whether the configuration run has a local output that is served.
+    [[nodiscard]] bool serves_local_outputs() const noexcept;
+    // Waits, with the heartbeat and the stall check going on, until the end
+    // begun on the scan (ScanRunner::begin_stop, begin_end) is done or
+    // `until` has passed; the scan thread if it stalled meanwhile.
+    [[nodiscard]] ChannelThread* await_local_end(std::int64_t until) noexcept;
+    // Which outputs end when the running configuration is left while the
+    // process goes on: every one, and those the reload's new configuration no
+    // longer serves are gone.
+    [[nodiscard]] detail::ChannelEnd local_end() const noexcept;
+    // The summaries due of the outputs whose ends failed (11.3).
+    void log_end_failures() noexcept;
     // With sources: one link per channel and the command thread, made
     // before the workers start, and each worker given its link (D-151).
     [[nodiscard]] Status make_links() noexcept;
@@ -1357,6 +1374,14 @@ private:
     std::vector<ChannelThread*> workers_;
     // After the workers: freed first, before them and the links.
     std::unique_ptr<detail::CommandThread> command_;
+    // The process stop of local outputs joined it first (D-305): no outcome
+    // is waited for any more.
+    bool commands_joined_ = false;
+    // The outputs that end with the configuration left, borrowed by the scan
+    // runner until its `release`; and the limit of their failures' records,
+    // kept across the ends (11.3).
+    detail::ChannelEnd local_end_;
+    detail::EndFailureLimit end_failures_;
     std::optional<std::uint16_t> process_owner_;  // the main thread's
     std::optional<detail::ProcessTags> process_tags_;
     // After the workers and the command thread, so that it is freed first
@@ -2138,24 +2163,28 @@ Status Driver::Impl::assign_local() noexcept {
 }
 
 Status Driver::Impl::refuse_local_outputs() noexcept {
-    // Outputs come with 107-c2b (D-305, temporary): until the scan has its
-    // tag-backed fail-safe host and the orderly stop, a configuration with
-    // a local output is refused, before any channel is given or opened.
+    // Outputs are served on the simulator only. A channel its backend does
+    // not run (`gpio`, `iio`) has no writer and no stop step for its lines,
+    // so a configuration with an output there is refused, before any channel
+    // is given or opened (D-305, D-355; #525).
     for (const CompiledChannel& channel : config_->channels) {
+        if (channel.not_run.empty()) {
+            continue;
+        }
         for (const CompiledDevice& device : channel.devices) {
             if (!device.outputs.empty()) {
                 const std::string& name = device.outputs.front().name;
                 log(LogLevel::ERROR,
-                    "local outputs are not served yet: they come with "
-                    "107-c2b",
+                    "an output of this channel's backend is not served yet",
                     {{"MESSAGE_ID", "io-outputs-not-served"},
                      {"OUTPUT", name},
                      {"CHANNEL", channel.name}});
                 return fail_start({StatusCode::FAILED_PRECONDITION,
-                                   "local outputs are not served yet"},
+                                   "outputs of this backend are not served "
+                                   "yet"},
                                   "output " + name +
-                                      ": local outputs come with 107-c2b; the "
-                                      "configuration is refused");
+                                      ": its backend serves no outputs yet; "
+                                      "the configuration is refused");
             }
         }
     }
@@ -2365,10 +2394,44 @@ void Driver::Impl::close_local() noexcept {
         return;
     }
     scan_->stop_opening();
-    // Inputs only (107-c1b1): no `on_shutdown` to wait for, so a state the
-    // scan thread did not take over is closed as it is.
+    // The write, the journal, the release (13.5): the writes were made by the
+    // scan's last cycles. A state the scan thread never took over is closed
+    // as it is.
     (void)scan_->close_all();
     scan_->release();
+}
+
+bool Driver::Impl::serves_local_outputs() const noexcept {
+    if (!scan_ || config_ == nullptr) {
+        return false;
+    }
+    return std::ranges::any_of(
+        config_->channels, [](const CompiledChannel& channel) {
+            return channel.enabled && channel.not_run.empty() &&
+                   std::ranges::any_of(
+                       channel.devices, [](const CompiledDevice& device) {
+                           return device.enabled && !device.outputs.empty();
+                       });
+        });
+}
+
+ChannelThread* Driver::Impl::await_local_end(std::int64_t until) noexcept {
+    for (;;) {
+        const std::int64_t now = scada::monotonic_ns();
+        // The journal and the demotions of the end's cycles; opens nothing.
+        (void)scan_->poll(now, false);
+        if (scan_->step_end(now) || now >= until) {
+            return nullptr;
+        }
+        if (ChannelThread* const stuck = stalled(now); stuck != nullptr) {
+            return stuck;
+        }
+        if (ctx_ != nullptr) {
+            (void)beat();
+        }
+        check_late(now);
+        pause_for(std::min(until - now, LOCAL_END_STEP_NS));
+    }
 }
 
 void Driver::Impl::publish_counts() noexcept {
@@ -2757,8 +2820,9 @@ RunEnd Driver::Impl::after_stall(ChannelThread* stalled) noexcept {
 bool Driver::Impl::stopped_and_answered(std::int64_t until) noexcept {
     // Every worker stopped, and each outcome it posted answered (or the
     // budget spent retrying a full result queue; D-181).
-    return all_joined() && (!command_ || command_->held_by_workers() == 0 ||
-                            scada::monotonic_ns() >= until);
+    return all_joined() &&
+           (!command_ || commands_joined_ || command_->held_by_workers() == 0 ||
+            scada::monotonic_ns() >= until);
 }
 
 RunEnd Driver::Impl::overrun(ChannelThread& stuck, RunEnd end) noexcept {
@@ -2796,6 +2860,27 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
     // (the committee on PR 271).
     const bool began = !command_ || command_->begin_stop();
     withdraw_command_reload();
+    const std::int64_t until = add(scada::monotonic_ns(), stop_budget_ns_);
+    if (serves_local_outputs()) {
+        // D-305: the command thread is joined first, so that no order is
+        // admitted any more; then the scan writes each output's
+        // `on_shutdown`, and ends every order it still gets. What is left in
+        // flight has no one to answer it: counted (9.3).
+        if (command_) {
+            command_->stop();
+            commands_joined_ = true;
+            log(LogLevel::INFO, "command thread stopped",
+                {{"MESSAGE_ID", "driver-commands-stopped"},
+                 {"UNANSWERED", std::to_string(command_->unanswered())}});
+        }
+        const std::int64_t now = scada::monotonic_ns();
+        if (scan_->begin_stop(now, until - now)) {
+            if (ChannelThread* const stuck = await_local_end(until);
+                stuck != nullptr) {
+                return overrun(*stuck, end);
+            }
+        }
+    }
     stop_all();
     if (!command_) {
         // No command thread: nothing to say.
@@ -2806,8 +2891,7 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
         log(LogLevel::WARNING, "command thread late to the stop",
             {{"MESSAGE_ID", "driver-commands-stop-late"}});
     }
-    ChannelThread* stuck =
-        await_stopped(add(scada::monotonic_ns(), stop_budget_ns_));
+    ChannelThread* stuck = await_stopped(until);
     if (stuck != nullptr) {
         return overrun(*stuck, end);
     }
@@ -2933,6 +3017,21 @@ std::optional<RunEnd> Driver::Impl::change_generation(
     if (settings_.stop_hold) {
         settings_.stop_hold(add(now, stop_budget_ns_));
     }
+    if (serves_local_outputs()) {
+        // Every output ends (13.5) before its line is released: written once,
+        // then journalled. The command thread still runs, so every order in
+        // flight is answered (9.2 step 3).
+        local_end_ = local_end();
+        const std::int64_t began_ns = scada::monotonic_ns();
+        const std::int64_t until = add(now, stop_budget_ns_);
+        if (scan_->begin_end(began_ns, until - began_ns, local_end_,
+                             end_failures_)) {
+            if (ChannelThread* const stalled_scan = await_local_end(until);
+                stalled_scan != nullptr) {
+                return overrun(*stalled_scan, RunEnd::STALLED);
+            }
+        }
+    }
     stop_all();
     if (command_ && !began) {
         log(LogLevel::WARNING, "command thread late to the generation change",
@@ -2947,6 +3046,31 @@ std::optional<RunEnd> Driver::Impl::change_generation(
     }
     publish_counts();
     return reconnect(scada::monotonic_ns(), failure);
+}
+
+void Driver::Impl::log_end_failures() noexcept {
+    try {
+        while (const std::optional<detail::EndFailureLimit::Held> held =
+                   end_failures_.due(clock_->monotonic_ns())) {
+            detail::log_end_failed(main_queue_.get(), *clock_, held->output,
+                                   held->count);
+        }
+    } catch (const std::bad_alloc&) {
+        return;  // the summary is lost; the first record was logged
+    }
+}
+
+detail::ChannelEnd Driver::Impl::local_end() const noexcept {
+    detail::ChannelEnd end{.every = true, .gone = {}};
+    if (!fallback_.has_value() || fallback_->loaded.config == nullptr) {
+        return end;
+    }
+    try {
+        end.gone = detail::gone_outputs(*config_, *fallback_->loaded.config);
+    } catch (const std::bad_alloc&) {
+        end.gone.clear();  // written all the same; only Q3's records are lost
+    }
+    return end;
 }
 
 bool Driver::Impl::signalled(std::int64_t until) noexcept {
@@ -5805,6 +5929,7 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
             // (13.5); their back-off is at least the heartbeat period.
             // No line opens before the stop step can know whose it is.
             (void)scan_->poll(now, running_recorded(now));
+            log_end_failures();
             apply_scan_retimes();
         }
         if (from_store_ && now >= next_poll &&

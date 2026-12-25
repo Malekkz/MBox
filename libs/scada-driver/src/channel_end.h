@@ -33,7 +33,7 @@ struct ChannelEnd {
 };
 
 // Every output `config` serves: none of a disabled device or channel
-// (D-334), whose lines are not in the open.
+// (D-334), whose lines are not in the open, or of a channel not run.
 [[nodiscard]] std::vector<OutputAt> served_outputs(
     const CompiledConfig& config);
 

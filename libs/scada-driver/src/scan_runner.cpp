@@ -641,9 +641,53 @@ void ScanRunner::stop_opening() noexcept {
     }
 }
 
+bool ScanRunner::make_ending() noexcept {
+    ScanEngine* const engine = scan_ == nullptr ? nullptr : scan_->engine();
+    if (engine == nullptr || opener_ == nullptr || ending_.has_value()) {
+        return false;
+    }
+    ending_.emplace(*engine, *opener_, *clock_);
+    ending_->set_log(log_);
+    return true;
+}
+
+bool ScanRunner::begin_stop(std::int64_t now, std::int64_t budget_ns) noexcept {
+    if (!make_ending()) {
+        return false;
+    }
+    ending_->begin(now, budget_ns);
+    return true;
+}
+
+bool ScanRunner::begin_end(std::int64_t now, std::int64_t budget_ns,
+                           const ChannelEnd& end,
+                           EndFailureLimit& failures) noexcept {
+    if (!make_ending()) {
+        return false;
+    }
+    ending_->begin_end(now, budget_ns, end, failures);
+    return true;
+}
+
+bool ScanRunner::step_end(std::int64_t now) noexcept {
+    return !ending_.has_value() || ending_->step(now);
+}
+
 std::size_t ScanRunner::close_all() noexcept {
     if (opener_ == nullptr) {
         return 0;
+    }
+    if (ending_.has_value()) {
+        // Every row's end, then the journal, then the lines (13.5).
+        drain_journal();
+        return ending_
+            ->finish([this](const FailSafeRecord& record) {
+                if (journal_ != nullptr && scan_ != nullptr &&
+                    scan_->engine() != nullptr) {
+                    journal_->record(*scan_->engine(), record);
+                }
+            })
+            .unadopted;
     }
     // The journal before the lines are released (the owner's ruling on
     // #528). It is best-effort and holds nothing back (8.13.5).
@@ -652,6 +696,7 @@ std::size_t ScanRunner::close_all() noexcept {
 }
 
 void ScanRunner::release() noexcept {
+    ending_.reset();
     opener_.reset();
     // The engine it reads goes with the scan thread.
     journal_.reset();
