@@ -62,7 +62,7 @@ endif()
 # install rule, in no install component. Not in the sanitizer builds, whose
 # runtime allocates on every thread.
 if(NOT SCADA_SANITIZER)
-  add_executable(scada-io-counted io_counted_main.cpp)
+  add_executable(scada-io-counted io_counted_main.cpp fault_capture.cpp)
   target_link_libraries(scada-io-counted PRIVATE scada::io)
   scada_target_defaults(scada-io-counted)
   target_link_options(scada-io-counted PRIVATE
