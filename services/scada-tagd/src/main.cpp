@@ -1,5 +1,6 @@
 // Thin executable: all logic is in libscada-tagd.
 
+#include "scada/common/thread_policy.h"
 #include "scada/tagd/tagd.h"
 
 #include <cstddef>
@@ -10,6 +11,10 @@
 #include <vector>
 
 int main(int argc, char* argv[]) {
+    // First, before any thread exists, so that none inherits the policy the
+    // process was started with (#545, D-360); a refusal is recorded once the
+    // logger exists.
+    (void)scada::use_normal_scheduler();
     // argv is the one C array the language hands us; wrap it with its length
     // at once so that nothing below indexes a raw pointer.
     const std::span<char*> raw_args(

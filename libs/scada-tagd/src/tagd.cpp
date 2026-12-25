@@ -1,4 +1,5 @@
 #include "scada/tagd/tagd.h"
+#include "scada/common/thread_policy.h"
 #include "scada/tagd/suspend.h"
 
 #include "active_follower.h"
@@ -808,6 +809,8 @@ std::optional<Startup> prepare(std::ostream& err) {
         fail(nullptr, err, "cannot start the log", logger.status(), "");
         return std::nullopt;
     }
+    record_kept_scheduler_policy(logger.value(),
+                                 "tagd-thread-policy-inherited");
     return Startup{.settings = settings.value(),
                    .signals = signals,
                    .logger = std::move(logger).value()};

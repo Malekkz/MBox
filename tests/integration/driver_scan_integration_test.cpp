@@ -22,6 +22,7 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
 #include "scada/tag/tag_set_json.h"
+#include "scada/test/scheduling.h"
 
 #include <gtest/gtest.h>
 
@@ -1479,6 +1480,30 @@ TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-device-recovered")"));
     ASSERT_TRUE(stops());
     expect_one_episode(driver().err());
+}
+
+// j1. Started under SCHED_BATCH (it needs no privilege, and stands for a
+// real-time policy), scada-tagd and scada-io each put their main thread
+// under the normal scheduler first, so no thread of theirs stays under the
+// policy they were started with (#545, D-360). Every thread is checked:
+// only scada-io's scan thread may run under SCHED_FIFO, where it is granted.
+TEST_F(IoProcess, EveryThreadLeavesThePolicyTheProcessWasStartedWith) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    {
+        const scada::test::UnderPolicy batch(SCHED_BATCH);
+        ASSERT_TRUE(batch.set());
+        ASSERT_TRUE(start_io());
+    }
+    ASSERT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(has_thread_named(driver().pid(), "io.scan"));
+    EXPECT_EQ(scada::test::threads_off_the_normal_scheduler(tagd_pid()),
+              std::vector<std::string>{});
+    EXPECT_EQ(scada::test::threads_off_the_normal_scheduler(driver().pid(),
+                                                            "io.scan"),
+              std::vector<std::string>{});
+    EXPECT_TRUE(stops());
+    EXPECT_FALSE(has(driver().err(), "thread-policy-inherited"))
+        << driver().err();
 }
 
 // j2. scada-io takes its period from its file (D-317): it runs at 50 ms, and

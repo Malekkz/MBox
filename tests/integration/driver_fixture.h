@@ -1177,6 +1177,7 @@ protected:
     }
 
     [[nodiscard]] const std::filesystem::path& base() const { return base_; }
+
     // scada-tagd's process id, 0 when it is not running: the 300-device
     // perf test reads its memory (#108, 108-e).
     [[nodiscard]] int tagd_pid() const {

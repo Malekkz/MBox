@@ -64,6 +64,13 @@ struct CheckDescriptors {
 [[nodiscard]] bool asks_for_check(
     std::span<const std::string_view> arguments) noexcept;
 
+// The same for a `main()`'s `argv`, the program's name first: no
+// allocation and no system call, so that `main()` can ask it before its
+// first statement's `use_normal_scheduler()`, which the check mode skips
+// (#545, D-360; conformance test 22's allowlist has no sched_setscheduler).
+[[nodiscard]] bool argv_asks_for_check(
+    std::span<const char* const> argv) noexcept;
+
 }  // namespace scada::driver
 
 #endif  // SCADA_DRIVER_CHECK_H
