@@ -794,6 +794,10 @@ private:
     // Once per process, at its first start of a configuration: the outputs
     // the one last served left without a writer (13.5, D-355).
     void log_last_served(const detail::LastServed& last) noexcept;
+    // The same for a start with no file of this process, on the loader
+    // thread; `connect_step` takes the result. The record stays, so each
+    // start reports them until a configuration is served.
+    void compare_with_none() noexcept;
     // The `active` version's number, or nothing.
     [[nodiscard]] std::optional<confstore::VersionNumber> active_number()
         const noexcept;
@@ -1382,6 +1386,7 @@ private:
     bool weak_key_logged_ = false;
     // The configuration last served was compared with the first one started.
     bool last_served_compared_ = false;
+    bool comparing_ = false;  // the loader has `compare_with_none`'s request
     Fd signals_;
     // The watch of the store's `active` (D-222), and a look it asked for
     // that the loop has not made yet.
@@ -3832,6 +3837,7 @@ detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
             waiting_for("idle: the active version has no file of this process",
                         LogLevel::NOTICE, "driver-idle-no-file");
             load_settled("cleared");
+            compare_with_none();
             return detail::AttachVerdict::IDLE;
         }
     } catch (const std::bad_alloc&) {
@@ -4151,11 +4157,49 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     return {};
 }
 
+void Driver::Impl::compare_with_none() noexcept {
+    if (last_served_compared_ || hal_ == nullptr ||
+        settings_.running_dir.empty() || loader_.busy()) {
+        return;
+    }
+    try {
+        detail::LoadRequest request;
+        request.store_dir = settings_.store_dir;
+        request.process = settings_.process;
+        request.zone_dir = settings_.zone_dir.empty()
+                               ? std::string(zone_directory())
+                               : settings_.zone_dir;
+        request.hal = hal_;
+        request.running_dir = settings_.running_dir;
+        request.compare_only = true;
+        comparing_ = loader_.begin(std::move(request)).ok();
+    } catch (const std::bad_alloc&) {
+        comparing_ = false;  // asked again at the next poll
+    }
+}
+
 void Driver::Impl::log_last_served(const detail::LastServed& last) noexcept {
     if (last_served_compared_) {
         return;
     }
     last_served_compared_ = true;
+    if (!main_queue_ && logger_ != nullptr && !last.uncontrolled.empty()) {
+        // An idle process has not made its queues yet; `make_log_queues`
+        // takes this one over.
+        Result<std::shared_ptr<LogQueue>> made =
+            logger_->make_queue(MAIN_LOG_QUEUE, "main");
+        if (made.ok()) {
+            main_queue_ = std::move(made).value();
+        } else {
+            log(LogLevel::WARNING,
+                "outputs are no longer served and hold their level: nothing "
+                "controls them",
+                {{"MESSAGE_ID", "io-output-uncontrolled"},
+                 {"OUTPUT", last.uncontrolled.front()},
+                 {"LEVEL", "unknown"},
+                 {"COUNT", std::to_string(last.uncontrolled.size())}});
+        }
+    }
     // The level is not known: the process that wrote it is gone.
     for (const std::string& output : last.uncontrolled) {
         detail::log_uncontrolled(main_queue_.get(), *clock_, output,
@@ -5611,6 +5655,14 @@ std::optional<RunEnd> Driver::Impl::store_beat(std::int64_t now,
 
 std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
                                                  Status& failure) noexcept {
+    if (comparing_) {
+        const std::optional<detail::LoadResult> compared = loader_.take();
+        if (!compared.has_value()) {
+            return std::nullopt;  // about a load's time
+        }
+        comparing_ = false;
+        log_last_served(compared->last_served);
+    }
     if (stale_load_ && loader_.take().has_value()) {
         drop_load("of a generation detached from");
     }

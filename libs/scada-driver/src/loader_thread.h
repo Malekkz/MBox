@@ -66,6 +66,9 @@ struct LoadRequest {
     // (`compare_last_served`, D-355).
     // NOLINTNEXTLINE(readability-redundant-member-init): as above
     std::string running_dir{};
+    // No load: the configuration last served is compared with none, for a
+    // process whose active version has no file of it.
+    bool compare_only = false;
 };
 
 // What a load gives: its outcome and what the start log says beside it.

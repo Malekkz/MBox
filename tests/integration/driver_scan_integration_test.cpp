@@ -2751,6 +2751,30 @@ TEST_F(IoOutputs, AnOutputGoneAtARestartIsReportedUncontrolled) {
     EXPECT_FALSE(has(driver().err(), RECORD)) << driver().err();
 }
 
+// The active version has no file of `io` at all: the process idles and
+// serves nothing, so the output is reported at each start.
+TEST_F(IoOutputs, AnOutputIsReportedAtEachStartOfAnIdleProcess) {
+    constexpr std::string_view RECORD =
+        R"(MESSAGE_ID="io-output-uncontrolled")";
+    start_outputs(holding_output());
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(stops());
+    add_active(2, ID_B, without_output());
+    ASSERT_FALSE(HasFatalFailure());
+    fs::remove(store() / "versions" / scada::confstore::version_name(2) /
+               "expanded" / "io.json");
+    for (int start = 0; start < 2; ++start) {
+        ASSERT_TRUE(launch());
+        ASSERT_TRUE(logs(driver(), RECORD)) << driver().err();
+        EXPECT_TRUE(has(driver().err(), "driver-idle-no-file"));
+        ASSERT_TRUE(stops());
+        EXPECT_EQ(records_with(driver().err(), RECORD), 1U) << driver().err();
+        EXPECT_TRUE(has_record(driver().err(), {RECORD, R"(OUTPUT="other_cmd")",
+                                                R"(LEVEL="unknown")"}))
+            << driver().err();
+    }
+}
+
 // The version last served is not in the store any more: said once, and the
 // process runs.
 TEST_F(IoOutputs, AVersionLastServedThatIsGoneIsNotCompared) {
