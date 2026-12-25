@@ -2580,19 +2580,27 @@ protected:
                            .typed_tags = {{"other_cmd.failsafe", "int64"}}};
     }
 
-    void start_outputs(std::string_view yaml = SIM_OUTPUT) {
+    // scada-tagd with the output's tags, version 1 active, and the requester
+    // in MANUAL: all but scada-io.
+    void prepare_outputs(std::string_view yaml = SIM_OUTPUT,
+                         const ChannelTags& tags = output_tags()) {
         sources = {"cmd"};
         with_requester(
             {.sources = {"cmd"},
              .tags = {{"other_cmd.mode", "int64"}, {"area.panel", "bool"}},
              .control_tags = {{"other_cmd.req_auto", "bool"}},
              .control_timeout_ms = CONTROL_TIMEOUT_MS});
-        start_tagd({output_tags()});
+        start_tagd({tags});
         add_active(1, ID_A, yaml);
         attach_again();
         ASSERT_FALSE(HasFatalFailure());
         ASSERT_TRUE(requester().write_bool("area.panel", false) &&
                     requester().write_int("other_cmd.mode", MANUAL));
+    }
+    void start_outputs(std::string_view yaml = SIM_OUTPUT,
+                       const ChannelTags& tags = output_tags()) {
+        prepare_outputs(yaml, tags);
+        ASSERT_FALSE(HasFatalFailure());
         launch_serving();
     }
 
@@ -3635,6 +3643,38 @@ TEST_F(IoOutputHeldChange, AVersionNotReadInTimeEndsEveryOutput) {
         << driver().err();
 }
 
+// 8.13.2, rule 3: the grace runs from the attach of scada-io, not from its
+// scan's first cycle. The load is held past the grace: a control that never
+// came up is then lost as soon as the output is served.
+TEST_F(IoOutputHeldChange, TheGraceRunsFromTheAttach) {
+    constexpr std::chrono::seconds GRACE{3};
+    attach_grace = "3s";
+    std::ofstream(hold()) << "held\n";
+    prepare_outputs(output_with(
+        "on_shutdown: safe",
+        "on_shutdown: safe, on_control_loss: { action: safe, after: 0s }"));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", 1));  // AUTO
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-loading")"));
+    const std::int64_t loading = scada::monotonic_ns();
+    ASSERT_TRUE(until([&loading, &GRACE] {
+        return scada::monotonic_ns() - loading >
+               std::chrono::nanoseconds(GRACE).count();
+    }));
+    const std::int64_t released = scada::monotonic_ns();
+    fs::remove(hold());
+    ASSERT_TRUE(reads("other_cmd.failsafe", 1));
+    const std::string& err = driver().err();
+    const std::size_t written = err.find(R"(EVENT="first_write")");
+    ASSERT_NE(written, std::string::npos) << err;
+    EXPECT_LT(number_after(err.substr(written), "MONO_NS=\"") - released,
+              std::chrono::nanoseconds(GRACE).count())
+        << err;
+    EXPECT_TRUE(stops());
+}
+
 #ifdef SCADA_IO_COUNTED
 // p6. No locked memory left for the load of the new generation (D-312's
 // LimitMEMLOCK): the load fails and is tried again, the kept output goes
@@ -3673,6 +3713,99 @@ TEST_F(IoOutputHeldChange, ALoadShortOfLockedMemoryLeavesTheKeptOutputSafe) {
     EXPECT_TRUE(stops());
 }
 #endif
+
+// The memory of scada-io across a generation change at the size limit of
+// B.5 (CF-667; D-355): the old configuration is held beside the new one while
+// an output's line is held, amending D-213. Measured only: printed for
+// `LimitMEMLOCK` (D-312, 107-e2). A CTest test of its own, labelled `perf`.
+class IoMemoryPerf : public IoOutputChange {
+protected:
+    // SIM_OUTPUT with disabled channels, never opened, up to `points` points
+    // in all; their tags are added to `tags`.
+    static std::string output_among(std::size_t points, ChannelTags& tags) {
+        constexpr std::size_t PER_CHANNEL = 1'000;
+        std::string channels;
+        for (std::size_t point = 2; point < points; ++point) {
+            const std::size_t line = (point - 2) % PER_CHANNEL;
+            const std::string name =
+                "s" + std::to_string((point - 2) / PER_CHANNEL);
+            if (line == 0) {
+                channels.append("  - protocol: io\n    file: drivers/io/")
+                    .append(name)
+                    .append(".yaml\n    channel: { name: ")
+                    .append(name)
+                    .append(", backend: simulator, enabled: false }\n")
+                    .append("    devices:\n      - name: ")
+                    .append(name)
+                    .append("d\n        points:\n");
+            }
+            const std::string number = std::to_string(line);
+            channels.append("          - { name: p")
+                .append(number)
+                .append(", value_type: int64, address: { line: ")
+                .append(number)
+                .append(", direction: input } }\n");
+            tags.tags.push_back(name + "d.p" + number);
+        }
+        std::string yaml(SIM_OUTPUT);
+        yaml.insert(yaml.find("outputs:\n"), channels);
+        return yaml;
+    }
+
+    // `field` of the driver's /proc status, in KiB; 0 if it is not there.
+    [[nodiscard]] std::uint64_t memory_kib(const std::string& field) {
+        std::ifstream status("/proc/" + std::to_string(driver().pid()) +
+                             "/status");
+        for (std::string line; std::getline(status, line);) {
+            if (line.starts_with(field)) {
+                std::istringstream words(line.substr(field.size()));
+                std::uint64_t kib = 0;
+                return words >> kib ? kib : 0;
+            }
+        }
+        return 0;
+    }
+    void print_memory(std::string_view when) {
+        std::cout << "scada-io " << when;
+        for (const char* const field : {"VmLck:", "VmHWM:", "VmPeak:"}) {
+            std::cout << " " << field << memory_kib(field) << "KiB";
+        }
+        std::cout << "\n";
+    }
+};
+
+TEST_F(IoMemoryPerf, AGenerationChangeAtTheSizeLimitIsMeasured) {
+    constexpr std::size_t POINTS = 18'000;  // MAX_POINTS_WITH_OUTPUTS
+    ChannelTags tags = output_tags();
+    const std::string yaml = output_among(POINTS, tags);
+    start_outputs(yaml, tags);
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    print_memory("at the size limit, started:");
+    tags.tags.emplace_back("d1.extra");
+    prepare_tag_set({tags});
+    add_active(2, ID_B, yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    restart_tagd();
+    // The most locked at once: the kernel keeps no peak of VmLck.
+    std::uint64_t locked = 0;
+    const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
+    while (!has(driver().err(), CHANGED) &&
+           std::chrono::steady_clock::now() < end) {
+        locked = std::max(locked, memory_kib("VmLck:"));
+    }
+    ASSERT_TRUE(has(driver().err(), CHANGED)) << driver().err();
+    print_memory("after the change:");
+    std::cout << "scada-io most locked during the change: " << locked
+              << "KiB\n";
+    // The output was held, so both configurations were there at once.
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="io-generation-unread")"))
+        << driver().err();
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(taken_since(),
+              (std::vector<std::string>{"safe 0 scada-io", "safe 1 scada-io"}));
+}
 
 #ifdef SCADA_IO_COUNTED
 // k. Conformance test 3's process row (DI 2.5, 15; D-312): the scan thread

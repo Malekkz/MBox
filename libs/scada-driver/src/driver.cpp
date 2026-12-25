@@ -1302,6 +1302,8 @@ private:
     // When `config_state` 1 was last written: the end of a change's
     // DURATION_MS.
     std::int64_t applied_ns_ = 0;
+    // When the process attached to the generation, by `clock_`.
+    std::int64_t attached_ns_ = 0;
     // The configuration left, until the new generation's `config_hash` is
     // known (`reuse_kept`), and the start log's context of the one running.
     // The connections the workers kept at the last stop of a generation
@@ -2378,7 +2380,12 @@ Status Driver::Impl::begin_local() noexcept {
         return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
                           "no memory for the scan thread's handles");
     }
-    scan->begin(std::move(begins), config_->control_attach_grace_ns);
+    // The grace runs from the attach (8.13.2, rule 3): the load since then
+    // is a part of it.
+    const std::int64_t attached_for = clock_->monotonic_ns() - attached_ns_;
+    scan->begin(std::move(begins),
+                std::max<std::int64_t>(
+                    config_->control_attach_grace_ns - attached_for, 0));
     return {};
 }
 
@@ -3889,6 +3896,7 @@ detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
     }
     switch (verdict) {
         case detail::AttachVerdict::ATTACHED:
+            attached_ns_ = clock_->monotonic_ns();
             pin_small_block();
             apply_clock_check_interval();
             log_retained();

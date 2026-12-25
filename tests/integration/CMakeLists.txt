@@ -545,10 +545,21 @@ if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
     ENVIRONMENT "${scan_env}"
     SKIP_RETURN_CODE 77)
   set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
-    ENVIRONMENT "GTEST_FILTER=-IoGpioSim.*")
+    ENVIRONMENT "GTEST_FILTER=-IoGpioSim.*:IoMemoryPerf.*")
 else()
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE
     SCADA_IT_GPIO_SIM=0)
+  set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
+    ENVIRONMENT "GTEST_FILTER=-IoMemoryPerf.*")
+endif()
+# The memory of scada-io at a generation change (D-355), measured only.
+if(NOT SCADA_SANITIZER)
+  get_test_property(scada-driver-scan-integration-test ENVIRONMENT memory_env)
+  list(FILTER memory_env EXCLUDE REGEX "^GTEST_FILTER=")
+  add_test(NAME scada-io-memory-perf-test
+    COMMAND scada-driver-scan-integration-test "--gtest_filter=IoMemoryPerf.*")
+  set_tests_properties(scada-io-memory-perf-test PROPERTIES
+    LABELS perf TIMEOUT 120 RUN_SERIAL ON ENVIRONMENT "${memory_env}")
 endif()
 # The expanded files are written from YAML as the driver's unit tests
 # write them (compile_fixture.h).
