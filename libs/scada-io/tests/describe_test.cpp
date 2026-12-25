@@ -360,6 +360,14 @@ INSTANTIATE_TEST_SUITE_P(
                 "          - { name: a, address: { channel: in0, profile: { "
                 "type: sine, max: 1, period: 1s, phase: 2s } } }\n",
                 "CF-665"},
+        Refused{"duty_of_0", SIM,
+                "          - { name: a, address: { channel: in0, profile: { "
+                "type: square, period: 1s, duty: 0 } } }\n",
+                "CF-665"},
+        Refused{"profile_not_a_map", SIM,
+                "          - { name: a, address: { channel: in0, profile: "
+                "ramp } }\n",
+                "CF-665"},
         Refused{"duty_of_1", SIM,
                 "          - { name: a, address: { channel: in0, profile: { "
                 "type: square, period: 1s, duty: 1 } } }\n",
