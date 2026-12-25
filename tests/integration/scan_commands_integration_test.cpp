@@ -114,6 +114,9 @@ struct Wiring {
     std::int64_t grace_ns = 0;
     // The channel's back-off, least and most alike; 0: the tree's.
     std::int64_t reconnect_ns = 0;
+    // The lamp has no safe value (`safe_state: hold`): a reopen requests it
+    // as it is (D-351).
+    bool no_safe_value = false;
 };
 
 // Every record as `|KEY=VALUE` fields, for the tests of what is logged.
@@ -131,6 +134,16 @@ public:
                 return line.find("|" + part + "|") != std::string::npos;
             });
         });
+    }
+    // The records that hold every one of `parts`.
+    [[nodiscard]] std::size_t count(const std::vector<std::string>& parts) {
+        const std::scoped_lock lock(mutex_);
+        return static_cast<std::size_t>(
+            std::ranges::count_if(lines_, [&](const std::string& line) {
+                return std::ranges::all_of(parts, [&](const std::string& part) {
+                    return line.find("|" + part + "|") != std::string::npos;
+                });
+            }));
     }
 
 private:
@@ -253,6 +266,11 @@ protected:
         EXPECT_TRUE(logger_->flush(std::chrono::seconds(30)).ok());
         return records_.has(parts);
     }
+    [[nodiscard]] std::size_t records_with(
+        const std::vector<std::string>& parts) {
+        EXPECT_TRUE(logger_->flush(std::chrono::seconds(30)).ok());
+        return records_.count(parts);
+    }
     // The scan has completed `count` more cycles, whole ones.
     [[nodiscard]] bool scans(std::uint64_t count) {
         const std::uint64_t end = thread_->progress() + count + 1;
@@ -318,6 +336,11 @@ private:
         // The local defaults of 8.13.1: safe at once, and at the stop.
         lamp.fail_safe.on_control_loss = FailSafeAction::SAFE;
         lamp.fail_safe.control_loss_after_ns = 0;
+        if (wiring.no_safe_value) {
+            lamp.fail_safe.safe.reset();
+            lamp.fail_safe.on_control_loss = FailSafeAction::HOLD;
+            lamp.fail_safe.on_shutdown = FailSafeAction::HOLD;
+        }
         const scada_attach_opts options{.base_dir = base().c_str(),
                                         .retain_dir = nullptr,
                                         .tagd_uid = std::int64_t{::geteuid()}};
@@ -339,6 +362,19 @@ protected:
     // The lamp's chip is unplugged: every HAL call answers GONE until the
     // main thread closes the channel (13.5).
     void unplug() { lines_.gone.store(true); }
+    // Unplugged, seen CONNECTING, then opened again by the main thread's
+    // looks and seen RUNNING.
+    [[nodiscard]] bool gone_and_back() {
+        using scada::driver::DeviceStatus;
+        unplug();
+        return until([this] {
+                   return device_state() == DeviceStatus::CONNECTING;
+               }) &&
+               until([this] {
+                   main_thread_looks(0);
+                   return device_state() == DeviceStatus::RUNNING;
+               });
+    }
 
     // From the read the scan is held in on, `count` reads fail. Only while
     // it is held: the scan thread counts them.
@@ -840,7 +876,9 @@ TEST_F(ScanCommands, ClosingTheChannelsLogsTheRestOfTheJournalFirst) {
 // A channel with an output whose device goes and comes back (#525's
 // second part, D-351): the applied safe write goes back to PENDING, the
 // journal says its level is not known, the main thread takes the state
-// back and opens it again, and the safe write goes again, with no restart.
+// back and opens it again with the output at its safe value, which is the
+// row's write: APPLIED again with a `reopen` record, with no second write
+// and no restart.
 TEST_F(ScanCommands, AGoneOutputIsSafeAgainAfterTheReopen) {
     Wiring wiring;
     wiring.reconnect_ns = RECONNECT_NS;
@@ -863,8 +901,29 @@ TEST_F(ScanCommands, AGoneOutputIsSafeAgainAfterTheReopen) {
     EXPECT_TRUE(logged({"MESSAGE_ID=io-channel-open", "STATE=gone"}));
     EXPECT_TRUE(
         logged({"MESSAGE_ID=io-channel-open", "STATE=open", "WAS=gone"}));
-    EXPECT_EQ(safe_writes(), 2U);
+    EXPECT_TRUE(logged({"MESSAGE_ID=io-failsafe", "OUTPUT=lamp_cmd",
+                        "EVENT=reopen", "FROM=pending", "TO=applied"}));
+    EXPECT_EQ(safe_writes(), 1U);
     EXPECT_FALSE(level());
+}
+
+// An output with no safe value is reopened as it was (the committee on
+// #525, Q2): one WARNING `io-output-level-uncertain` for it; a second
+// reopen within the limit's 10 s is held for its summary.
+TEST_F(ScanCommands, AnOutputReopenedAsItWasIsLoggedUncertain) {
+    Wiring wiring;
+    wiring.reconnect_ns = RECONNECT_NS;
+    wiring.no_safe_value = true;
+    ASSERT_TRUE(runs(wiring));
+    post(request(SCADA_OP_DIRECT, true));
+    ASSERT_TRUE(answers_ok());
+    ASSERT_TRUE(gone_and_back());
+    ASSERT_TRUE(gone_and_back());
+    main_thread_looks(0);
+    EXPECT_TRUE(logged({"MESSAGE_ID=io-output-level-uncertain",
+                        "OUTPUT=lamp_cmd", "EPISODES=1"}));
+    EXPECT_EQ(records_with({"MESSAGE_ID=io-output-level-uncertain"}), 1U);
+    EXPECT_EQ(writes(), 1U);  // the DIRECT's: nothing written again
 }
 
 // A selection held when its channel goes (the committee on #525, D-351):

@@ -103,7 +103,7 @@ public:
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept override;
     [[nodiscard]] HalStatus open_channel(
-        const CompiledChannel& channel,
+        const CompiledChannel& channel, OpenKind kind,
         std::unique_ptr<HalChannelState>& state) const noexcept override;
     void close_channel(const CompiledChannel& channel,
                        HalChannelState& state) const noexcept override;

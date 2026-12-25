@@ -147,8 +147,9 @@ protected:
         HalCompiled compiled = compile_with(hal_, tree());
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
-        ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
-                  HalStatus::OK);
+        ASSERT_EQ(
+            hal_.open_channel(config_.channels.at(0), OpenKind::START, state_),
+            HalStatus::OK);
         ASSERT_TRUE(wake_.valid());
         // As the driver opens a scanned channel's link (D-335).
         ASSERT_TRUE(link_.open(wake_.get(), OrderWake::POLLED).ok());

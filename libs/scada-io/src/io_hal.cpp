@@ -226,19 +226,22 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
     return HalStatus::OK;
 }
 
-// The output's `at_start` safe level, or empty for `hold`, an output that
-// is not one line of the channel, or one of a disabled device, to which
-// nothing is sent (3.5); `index` is set to its point.
+// The output's safe level for an open of `kind` (driver::opens_at_safe:
+// START by its `at_start`, REOPEN by its safe value; D-351), or empty for
+// hold, an output that is not one line of the channel, or one of a
+// disabled device, to which nothing is sent (3.5); `index` is set to its
+// point.
 std::optional<bool> safe_at_start(const CompiledDevice& device,
                                   const CompiledOutput& output,
-                                  std::size_t first, std::size_t points,
+                                  driver::OpenKind kind, std::size_t first,
+                                  std::size_t points,
                                   std::size_t& index) noexcept {
     index = first + output.point;
+    const std::optional<driver::OrderChoice>& safe = output.fail_safe.safe;
     if (device.enabled && output.point < device.points.size() &&
-        index < points && output.held.empty() &&
-        output.fail_safe.at_start == driver::AtStart::SAFE &&
-        output.fail_safe.safe.has_value()) {
-        return safe_level(*output.fail_safe.safe);
+        index < points && safe.has_value() &&
+        driver::opens_at_safe(output, kind)) {
+        return safe_level(*safe);
     }
     return std::nullopt;
 }
@@ -247,7 +250,7 @@ std::optional<bool> safe_at_start(const CompiledDevice& device,
 // refuse: the attempt is reported, refused, and nothing is stored. True if
 // there was one: the open then fails (DI 13.5: the safe level is part of
 // the line request, so a refused one is an open not made).
-bool refused_at_start(const CompiledChannel& channel,
+bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
                       const SimulatorChannel& lines,
                       const driver::Clock& clock) noexcept {
     bool any = false;
@@ -256,7 +259,7 @@ bool refused_at_start(const CompiledChannel& channel,
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
             const std::optional<bool> level = safe_at_start(
-                device, output, first, lines.levels.size(), index);
+                device, output, kind, first, lines.levels.size(), index);
             const std::uint32_t line =
                 shared_line(lines, static_cast<std::uint32_t>(index));
             if (!level || line == NO_LINE ||
@@ -282,6 +285,7 @@ bool refused_at_start(const CompiledChannel& channel,
 // `refused_at_start` and this write, and the write's own result is what
 // counts (the lead's note on PR 479; D-307). The open then fails.
 [[nodiscard]] bool place_at_start(const CompiledChannel& channel,
+                                  driver::OpenKind kind,
                                   SimulatorChannel& lines,
                                   const driver::Clock& clock) {
     std::size_t first = 0;
@@ -289,7 +293,7 @@ bool refused_at_start(const CompiledChannel& channel,
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
             const std::optional<bool> level = safe_at_start(
-                device, output, first, lines.levels.size(), index);
+                device, output, kind, first, lines.levels.size(), index);
             if (!level) {
                 continue;
             }
@@ -362,6 +366,7 @@ void IoHal::refuse(const CompiledChannel& channel,
 }
 
 HalStatus IoHal::open_shared(const CompiledChannel& channel,
+                             driver::OpenKind kind,
                              std::unique_ptr<HalChannelState>& state,
                              const std::string& path) const noexcept {
     try {
@@ -415,11 +420,11 @@ HalStatus IoHal::open_shared(const CompiledChannel& channel,
         lines->writer = writer_;
         lines->levels.assign(lines->line_of_point.size(), 0);
         debounce_inputs(channel, *lines);
-        if (refused_at_start(channel, *lines, *clock_)) {
+        if (refused_at_start(channel, kind, *lines, *clock_)) {
             // The tool's doing, as an open fault: the opener records it.
             return HalStatus::FAILED;
         }
-        if (!place_at_start(channel, *lines, *clock_)) {
+        if (!place_at_start(channel, kind, *lines, *clock_)) {
             // Refused after the check above: FAILED as well, never OK with a
             // safe level ignored.
             return HalStatus::FAILED;
@@ -517,9 +522,13 @@ HalStatus IoHal::open_gpio(
 }
 
 HalStatus IoHal::open_channel(
-    const CompiledChannel& channel,
+    const CompiledChannel& channel, driver::OpenKind kind,
     std::unique_ptr<HalChannelState>& state) const noexcept {
     if (on_gpio(channel)) {
+        // The gpio backend runs no channel with an output until its write
+        // path lands, a pull request of its own (describe.cpp), so the kind
+        // changes nothing of its open yet: its REOPEN line request comes
+        // with its outputs (D-351).
         return open_gpio(channel, state);
     }
     if (!simulated(channel)) {
@@ -530,7 +539,7 @@ HalStatus IoHal::open_channel(
     const char* const path = std::getenv(SIM_STATE_VARIABLE);
     if (path != nullptr && *path != '\0') {
         try {
-            return open_shared(channel, state, std::string(path));
+            return open_shared(channel, kind, state, std::string(path));
         } catch (const std::bad_alloc&) {
             return HalStatus::FAILED;
         }
@@ -544,7 +553,7 @@ HalStatus IoHal::open_channel(
         lines->levels.assign(points, 0);
         debounce_inputs(channel, *lines);
         // Private memory refuses nothing.
-        (void)place_at_start(channel, *lines, *clock_);
+        (void)place_at_start(channel, kind, *lines, *clock_);
         lines->opened_ns = clock_->monotonic_ns();
         state = std::move(lines);
     } catch (const std::bad_alloc&) {

@@ -101,8 +101,10 @@ public:
     // with a record, if the state cannot be opened or locked, or names no
     // such channel or line; FAILED or ABSENT as the tool set the channel's
     // next opens. FAILED, with each refused attempt reported and no level
-    // stored, if the tool set an output's line to refuse and the output's
-    // `at_start` is `safe`: the safe level is part of the open (DI 13.5),
+    // stored, if the tool set an output's line to refuse and the open of
+    // `kind` requests the output at its safe level (driver::opens_at_safe:
+    // `at_start: safe` at START, a safe value at REOPEN; D-351): the safe
+    // level is part of the open (DI 13.5),
     // so the open did not happen. FAILED as well if the tool sets the line
     // to refuse while the open places the levels: each placement's own
     // result counts, no line is placed after a refused one, and a line
@@ -116,7 +118,7 @@ public:
     // record of the reason ("gpio channel not opened", CHANNEL and REASON)
     // each time the reason changes, not at every retry.
     [[nodiscard]] driver::HalStatus open_channel(
-        const driver::CompiledChannel& channel,
+        const driver::CompiledChannel& channel, driver::OpenKind kind,
         std::unique_ptr<driver::HalChannelState>& state)
         const noexcept override;
 
@@ -171,7 +173,7 @@ private:
     // The shared state, opened and locked at the first open that needs it;
     // empty without the variable or until then. Main thread only.
     [[nodiscard]] driver::HalStatus open_shared(
-        const driver::CompiledChannel& channel,
+        const driver::CompiledChannel& channel, driver::OpenKind kind,
         std::unique_ptr<driver::HalChannelState>& state,
         const std::string& path) const noexcept;
     void refuse(const driver::CompiledChannel& channel,

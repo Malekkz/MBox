@@ -263,9 +263,11 @@ Status TestHal::describe_channels(const DriverConfig& config,
 }
 
 HalStatus TestHal::open_channel(
-    const CompiledChannel& channel,
+    const CompiledChannel& channel, OpenKind kind,
     std::unique_ptr<HalChannelState>& state) const noexcept {
     ++lines_->opens;
+    lines_->last_open_kind = kind;
+    lines_->reopens += kind == OpenKind::REOPEN ? 1U : 0U;
     if (lines_->before_open) {
         lines_->before_open();
     }
@@ -301,19 +303,19 @@ HalStatus TestHal::open_channel(
                 line.output = binding->output;
             }
         }
-        // `at_start: safe` requests the line at its safe state; `hold`
-        // keeps the level found (13.4).
+        // Requested at its safe state where opens_at_safe says so (START:
+        // `at_start: safe`; REOPEN: a safe value); else the level found is
+        // kept (13.4, 13.5; D-351).
         for (const CompiledOutput& output : device.outputs) {
             const TestHalPoint* binding =
                 output.point < device.points.size()
                     ? binding_of(device.points[output.point])
                     : nullptr;
             // A held output is never written, `at_start` included (W1).
-            if (binding != nullptr && output.held.empty() &&
-                output.fail_safe.at_start == AtStart::SAFE &&
-                output.fail_safe.safe.has_value()) {
-                line_of(*lines_, *binding).level =
-                    safe_level(*output.fail_safe.safe);
+            const std::optional<OrderChoice>& safe = output.fail_safe.safe;
+            if (binding != nullptr && safe.has_value() &&
+                opens_at_safe(output, kind)) {
+                line_of(*lines_, *binding).level = safe_level(*safe);
             }
         }
     }

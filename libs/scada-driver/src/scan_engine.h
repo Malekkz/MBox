@@ -231,6 +231,19 @@ public:
     [[nodiscard]] Demotions demotions(std::size_t index,
                                       std::size_t device) const noexcept;
 
+    // The outputs of channel `index`, each device's in order (none out of
+    // range), and the reopens of output `output` among them at hold: its
+    // level not known, so its target UNCERTAIN until its next OK write
+    // (the committee on #525, D-351). Any thread.
+    [[nodiscard]] std::size_t output_count(std::size_t index) const noexcept {
+        return index < channels_.size() ? channels_[index].row_of.size() : 0;
+    }
+    [[nodiscard]] std::uint64_t uncertain_reopens(
+        std::size_t index, std::size_t output) const noexcept;
+    // The name of that output; empty out of range. Any thread.
+    [[nodiscard]] std::string_view output_name(
+        std::size_t index, std::size_t output) const noexcept;
+
     // The diagnostics of channel `index` (#518, D-344), for its system
     // tags; null for an index out of range. The scan thread only, between
     // its scans, or once the scan has ended.
@@ -430,6 +443,8 @@ private:
         // (D-344).
         bool demoted = false;
         std::uint32_t ok_streak = 0;
+        // The index of the channel's first output in `uncertain_`.
+        std::size_t first_uncertain = 0;
         // The channel was ended as GONE and its state handed back: the
         // state taken over next is a reopen, whose points start again
         // (13.5).
@@ -519,6 +534,16 @@ private:
     // through its slot, or writes its points BAD at a change of the slot's
     // status (13.5; D-254).
     SCADA_RT void adopt(Channel& channel) noexcept;
+    // At the take-over of a reopened state (13.5; the committee on #525,
+    // D-351): each output's row told of the reopen (FailSafeTable::
+    // reopened), the target of an output the open requested at its safe
+    // value shown as that write's, and that of any other output UNCERTAIN,
+    // its level not known, with its reopen counted for the main thread.
+    SCADA_RT void reopen_outputs(Channel& channel) noexcept;
+    // Writes the target `point_index` of `device` UNCERTAIN, its value kept
+    // and no LOCAL_TIME: a level not known (reopen_outputs).
+    SCADA_RT void show_uncertain(Channel& channel, std::uint32_t device,
+                                 std::uint32_t point_index) noexcept;
     SCADA_RT void fail_unopened(Channel& channel, OpenStatus status) noexcept;
     SCADA_RT void take_fail_safe_requests(std::int64_t now) noexcept;
     SCADA_RT void publish_stop() noexcept;
@@ -622,6 +647,9 @@ private:
     std::vector<std::uint8_t> shown_;
     // Sized once in create() and never resized: atomics cannot move.
     std::vector<std::atomic<std::uint8_t>> published_;
+    // Each output's reopens at hold (uncertain_reopens), every channel's
+    // outputs in turn from its `first_uncertain`; sized once in create().
+    std::vector<std::atomic<std::uint64_t>> uncertain_;
     std::atomic<std::uint64_t> failures_{0};
     std::atomic<bool> shutdown_requested_{false};
     std::atomic<bool> generation_requested_{false};

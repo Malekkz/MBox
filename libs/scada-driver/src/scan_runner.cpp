@@ -268,6 +268,39 @@ Demotions ScanThread::demotions(std::size_t index,
     return engine == nullptr ? Demotions{} : engine->demotions(index, device);
 }
 
+std::size_t ScanThread::output_count(std::size_t index) const noexcept {
+    if (index >= channels_.size()) {
+        return 0;
+    }
+    std::size_t count = 0;
+    for (const CompiledDevice& device : channels_[index].devices) {
+        count += device.outputs.size();
+    }
+    return count;
+}
+
+std::string_view ScanThread::output_name(std::size_t index,
+                                         std::size_t output) const noexcept {
+    if (index >= channels_.size()) {
+        return {};
+    }
+    std::size_t first = 0;
+    for (const CompiledDevice& device : channels_[index].devices) {
+        if (output < first + device.outputs.size()) {
+            return device.outputs[output - first].name;
+        }
+        first += device.outputs.size();
+    }
+    return {};
+}
+
+std::uint64_t ScanThread::uncertain_reopens(std::size_t index,
+                                            std::size_t output) const noexcept {
+    const ScanEngine* const engine =
+        engine_ready_.load(std::memory_order_acquire);
+    return engine == nullptr ? 0 : engine->uncertain_reopens(index, output);
+}
+
 std::string_view ScanThread::channel_name(std::size_t index) const noexcept {
     return index < channels_.size() ? std::string_view(channels_[index].name)
                                     : std::string_view();
@@ -506,6 +539,20 @@ Status ScanRunner::assign(ChannelThread& thread,
         // A look gives at most a record and a summary of each kind per
         // device.
         records_.reserve(4 * keys_.size());
+        output_keys_.clear();
+        for (std::size_t index = 0; index < channels.size(); ++index) {
+            std::size_t outputs = 0;
+            for (const CompiledDevice& device : channels[index].devices) {
+                outputs += device.outputs.size();
+            }
+            for (std::size_t output = 0; output < outputs; ++output) {
+                output_keys_.emplace_back(index, output);
+            }
+        }
+        uncertain_seen_.assign(output_keys_.size(), 0);
+        uncertain_limit_.emplace(1, output_keys_.size());
+        // A record and a summary per output at most.
+        uncertain_records_.reserve(2 * output_keys_.size());
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the opener"};
     }
@@ -542,6 +589,7 @@ std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
         }
     }
     log_demotions(now);
+    log_uncertain(now);
     drain_journal();
     return next;
 }
@@ -658,6 +706,55 @@ bool ScanRunner::log_record(const DemotionLog::Record& record) noexcept {
                            {"CHANNEL", channel},
                            {"DEVICE", name},
                            {"EPISODES", count}});
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+void ScanRunner::log_uncertain(std::int64_t now) noexcept {
+    if (scan_ == nullptr || !uncertain_limit_.has_value()) {
+        return;
+    }
+    // Within the room reserved at the assign: no allocation.
+    uncertain_records_.clear();
+    for (std::size_t key = 0; key < output_keys_.size(); ++key) {
+        const auto [index, output] = output_keys_[key];
+        const std::uint64_t reopens = scan_->uncertain_reopens(index, output);
+        const std::uint64_t added = reopens - uncertain_seen_[key];
+        uncertain_seen_[key] = reopens;
+        if (added > 0 && uncertain_limit_->admit(0, key, now, added)) {
+            uncertain_records_.push_back(
+                Uncertain{.key = key, .episodes = added});
+        }
+    }
+    LogSummary summary{};
+    while (uncertain_limit_->next_due(now, summary)) {
+        uncertain_records_.push_back(
+            Uncertain{.key = summary.key, .episodes = summary.count});
+    }
+    for (const Uncertain& record : uncertain_records_) {
+        if (!log_uncertain_record(record)) {
+            uncertain_limit_->give_back(0, record.key, record.episodes);
+        }
+    }
+}
+
+bool ScanRunner::log_uncertain_record(const Uncertain& record) noexcept {
+    if (log_ == nullptr || clock_ == nullptr ||
+        record.key >= output_keys_.size()) {
+        return true;  // nowhere to log it: dropped, as any record is
+    }
+    const auto [index, output] = output_keys_[record.key];
+    try {
+        const std::string count = std::to_string(record.episodes);
+        return log_->push(
+            LogLevel::WARNING, clock_->realtime_ns(),
+            "a local output's channel was opened again with the output as "
+            "it was: its level is not known until its next write",
+            {{"MESSAGE_ID", "io-output-level-uncertain"},
+             {"CHANNEL", scan_->channel_name(index)},
+             {"OUTPUT", scan_->output_name(index, output)},
+             {"EPISODES", count}});
     } catch (const std::bad_alloc&) {
         return false;
     }

@@ -71,6 +71,8 @@ std::string_view event_word(FailSafeEvent event) noexcept {
             return "late_write";
         case FailSafeEvent::LEVEL_UNKNOWN:
             return "level_unknown";
+        case FailSafeEvent::REOPEN:
+            return "reopen";
     }
     return "unknown";
 }
@@ -111,6 +113,9 @@ std::string_view message_of(const FailSafeRecord& record) noexcept {
         case FailSafeEvent::LEVEL_UNKNOWN:
             return "output's channel went away: the level of its fail-safe "
                    "write is not known, and it is sent again at the reopen";
+        case FailSafeEvent::REOPEN:
+            return "output's fail-safe action taken: its channel's reopen "
+                   "requested it at its safe value";
     }
     return "output's fail-safe journal record";
 }
@@ -144,7 +149,8 @@ void FailSafeLog::record(const ScanEngine& engine,
         fields.push_back({"EVENT", event_word(record.event)});
         fields.push_back({"CONDITION", condition_word(record.condition)});
         if (record.event == FailSafeEvent::STATE ||
-            record.event == FailSafeEvent::LEVEL_UNKNOWN) {
+            record.event == FailSafeEvent::LEVEL_UNKNOWN ||
+            record.event == FailSafeEvent::REOPEN) {
             fields.push_back({"FROM", state_word(record.from)});
             fields.push_back({"TO", state_word(record.to)});
         }

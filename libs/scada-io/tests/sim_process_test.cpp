@@ -160,7 +160,8 @@ protected:
     [[nodiscard]] HalStatus open(Backend& backend,
                                  sim::SimWriter writer = sim::SimWriter::IO) {
         backend.hal = std::make_unique<IoHal>(clock_, nullptr, writer);
-        return backend.hal->open_channel(channel(), backend.state);
+        return backend.hal->open_channel(channel(), driver::OpenKind::START,
+                                         backend.state);
     }
 
     [[nodiscard]] double read_level(Backend& backend) {

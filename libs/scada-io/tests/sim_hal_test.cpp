@@ -161,8 +161,9 @@ protected:
         compiled_.config.channels.at(0).devices.at(0).enabled = false;
     }
 
-    [[nodiscard]] HalStatus open() {
-        return hal_->open_channel(channel(), state_);
+    [[nodiscard]] HalStatus open(
+        driver::OpenKind kind = driver::OpenKind::START) {
+        return hal_->open_channel(channel(), kind, state_);
     }
 
     // The samples of one read by point; -1 for a point not read.
@@ -284,6 +285,18 @@ TEST_F(IoSimHal, TheOpenPlacesTheSafeLevelsAsReportedSafeWrites) {
 // DI 3.5: nothing is sent to a disabled device. The open places no safe
 // level on its lines, not even one the tool refuses, and does not look for
 // them; a read has no sample of it; a write to it is refused.
+// A reopen after the device went away (DI 13.5; the committee on #525,
+// D-351): every output with a safe value is placed at it, the lamp whose
+// `at_start` is hold included, each a reported SAFE write.
+TEST_F(IoSimHal, AReopenPlacesEveryOutputWithASafeValueAtIt) {
+    ASSERT_EQ(open(driver::OpenKind::REOPEN), HalStatus::OK);
+    const std::vector<sim::SimLevel> levels = tool().levels(0);
+    ASSERT_EQ(levels.size(), 4U);
+    EXPECT_EQ(levels[LEVEL].level, std::nullopt);
+    EXPECT_EQ(levels[LAMP].level, true);  // hold at START; safe state on
+    EXPECT_EQ(levels[HORN].level, true);
+}
+
 TEST_F(IoSimHal, ADisabledDevicesLinesAreLeftAlone) {
     disable_the_device();
     tool().set_write_mode(0, HORN, sim::WriteMode::REFUSE);

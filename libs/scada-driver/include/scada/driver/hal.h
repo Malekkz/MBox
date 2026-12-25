@@ -98,6 +98,28 @@ struct HalPlacement {
 // budget is fixed (13.4).
 inline constexpr std::int64_t MAX_CALL_BOUND_NS = 5'000'000'000;
 
+// Why a channel is opened (13.5; #525, D-351). START: the first open, and
+// every open of the stop step; each output is requested by its `at_start`.
+// REOPEN: an open after the channel's device went away (GONE), until one
+// succeeds; each output with a safe value is requested at it, whatever
+// its `at_start`, and every other output as it is (hold), since the device
+// that came back may be a new or a reset one (the committee's rule 2).
+enum class OpenKind : std::uint8_t { START = 1, REOPEN };
+
+// Whether an open of `kind` requests `output` at its safe value: at START
+// its `at_start` is `safe`; at REOPEN it has a safe value. An output the
+// backend holds (`held`, W1) is never requested at a level. The one rule
+// for every backend and for the framework, which takes the open's safe
+// level as the output's fail-safe write (D-351).
+[[nodiscard]] inline bool opens_at_safe(const CompiledOutput& output,
+                                        OpenKind kind) noexcept {
+    if (!output.held.empty() || !output.fail_safe.safe.has_value()) {
+        return false;
+    }
+    return kind == OpenKind::REOPEN ||
+           output.fail_safe.at_start == AtStart::SAFE;
+}
+
 // A channel's open lines: the backend's state, a class derived from this.
 // Created by open_channel on the main thread and owned by the framework,
 // which destroys it after close_channel. The cycle calls no read_inputs,
@@ -142,16 +164,16 @@ public:
     // Main thread, outside the cycle. Finds each device by its stable
     // identity (a GPIO chip's label, an IIO device's name), never by its
     // number, so a device plugged back in under another number is found
-    // again (13.5). Requests the lines of `channel`,
-    // inputs as inputs and each output by its `at_start` (13.4), and on OK
-    // sets `state`. An output is requested with its `at_start` level in the
-    // line request itself (the level read for `hold`, the safe value for
-    // `safe`), so the line never takes another level on the way.
-    // Allocates. Strong guarantee: on FAILED or ABSENT every
-    // line it requested is released, `state` stays empty, and no
-    // close_channel follows.
+    // again (13.5). Requests the lines of `channel`, inputs as inputs and
+    // each output by `kind` (OpenKind, opens_at_safe): at its safe value
+    // where opens_at_safe says so, else as it is (hold); and on OK sets
+    // `state`. An output is requested at its level in the line request
+    // itself (the level read for hold, the safe value), so the line never
+    // takes another level on the way. Allocates. Strong guarantee: on
+    // FAILED or ABSENT every line it requested is released, `state` stays
+    // empty, and no close_channel follows.
     [[nodiscard]] virtual HalStatus open_channel(
-        const CompiledChannel& channel,
+        const CompiledChannel& channel, OpenKind kind,
         std::unique_ptr<HalChannelState>& state) const noexcept = 0;
 
     // Main thread, outside the cycle, on a state open_channel set: after

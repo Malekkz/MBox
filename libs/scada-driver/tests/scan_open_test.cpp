@@ -954,6 +954,16 @@ std::size_t count_of(const std::vector<detail::FailSafeRecord>& records,
                       }));
 }
 
+// The records of row `row` and `event`.
+std::size_t count_of(const std::vector<detail::FailSafeRecord>& records,
+                     std::uint32_t row, detail::FailSafeEvent event) {
+    return static_cast<std::size_t>(
+        std::count_if(records.begin(), records.end(),
+                      [row, event](const detail::FailSafeRecord& record) {
+                          return record.row == row && record.event == event;
+                      }));
+}
+
 // d1 with the button, the lamp, and a horn on line 6, both outputs safe at
 // a control loss; the largest back-off at 1 s.
 class ScanGoneOutputTest : public ScanOpenTest {
@@ -962,6 +972,8 @@ protected:
     static constexpr std::uint32_t HORN_LINE = 6;
     static constexpr std::uint32_t LAMP_ROW = 0;  // the outputs' order
     static constexpr std::uint32_t HORN_ROW = 1;
+    static constexpr std::uint32_t REFUSE_ALL = 1000;
+    static constexpr int MAX_CYCLES = 20;
 
     void SetUp() override {
         ScanOpenTest::SetUp();
@@ -1015,6 +1027,23 @@ protected:
                !tags_.has_flag(0, point, tag::QualityFlag::COMM_FAIL);
     }
 
+    // Control lost, every safe write refused until the lamp's row is
+    // FAILED.
+    void fail_rows() {
+        host_.set(true, ControlRead::UP);
+        engine_->scan();
+        host_.set(true, ControlRead::DOWN);
+        lines_hal_.refusing_writes = REFUSE_ALL;
+        for (int cycle = 0; cycle < MAX_CYCLES && !lamp_failed(); ++cycle) {
+            clock_.advance(detail::FAILSAFE_MAX_INTERVAL_NS);
+            engine_->scan();
+        }
+        lines_hal_.refusing_writes = 0;
+    }
+    [[nodiscard]] bool lamp_failed() const {
+        return engine_->fail_safe_state(LAMP_ROW) == FailSafeState::FAILED;
+    }
+
     [[nodiscard]] Order horn_order() {
         Order made = lamp_order();
         made.point = HORN;
@@ -1027,15 +1056,16 @@ protected:
     }
 
     // The main thread takes the gone state back and, at the maximum
-    // back-off, opens it again; the lines came back high, as a device's
-    // default may be.
+    // back-off, opens it again.
     void reopen() {
         std::int64_t now = clock_.monotonic_ns();
         ASSERT_EQ(opener_->poll(now), now + max_ns());
         now += max_ns();
-        ASSERT_EQ(opener_->poll(now), NEVER_NS);
+        // The lines came back high, as a device's default may be; the
+        // open then requests them as its kind says.
         lines_hal_.lines[LAMP_LINE].level = true;
         lines_hal_.lines[HORN_LINE].level = true;
+        ASSERT_EQ(opener_->poll(now), NEVER_NS);
     }
 };
 
@@ -1248,11 +1278,12 @@ TEST_F(ScanGoneOutputTest, TheOutputsTagsAreAbsentWhileGone) {
     EXPECT_TRUE(absent(LAMP));
 }
 
-// The committee's rule 1: each APPLIED row goes back to PENDING with one
-// LEVEL_UNKNOWN record; nothing is sent while gone; at the reopen the
-// write goes at once, in the cycle that takes the state over, and is
-// APPLIED again.
-TEST_F(ScanGoneOutputTest, AnAppliedRowIsPendingAgainAndSentAtTheReopen) {
+// The committee's rule 1, then its point 2: each APPLIED row goes back to
+// PENDING with one LEVEL_UNKNOWN record and nothing is sent while gone;
+// the reopen requests both outputs at their safe value, which is the rows'
+// write: APPLIED again with one REOPEN record each, and no second write.
+TEST_F(ScanGoneOutputTest,
+       AnAppliedRowIsPendingWhileGoneAndAppliedByTheReopen) {
     open(tags_);
     applied();
     (void)journal(*engine_);
@@ -1273,14 +1304,101 @@ TEST_F(ScanGoneOutputTest, AnAppliedRowIsPendingAgainAndSentAtTheReopen) {
     engine_->scan();
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
     reopen();
-    engine_->scan();
-    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 2U);
-    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);  // the open's safe level
     EXPECT_FALSE(lines_hal_.lines[HORN_LINE].level);
+    engine_->scan();
+    engine_->scan();
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 1U);
     EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::APPLIED);
     EXPECT_EQ(engine_->fail_safe_state(HORN_ROW), FailSafeState::APPLIED);
-    EXPECT_EQ(count_of(journal(*engine_), detail::FailSafeEvent::FIRST_WRITE),
-              2U);
+    const std::vector<detail::FailSafeRecord> back = journal(*engine_);
+    EXPECT_EQ(back.size(), 2U);
+    EXPECT_EQ(count_of(back, detail::FailSafeEvent::REOPEN), 2U);
+}
+
+// The retries of a first open are START: only an open after a GONE is a
+// REOPEN (13.5; D-351), and after one that succeeded the next GONE's
+// reopens are REOPEN again.
+TEST_F(ScanGoneOutputTest, OnlyTheOpensAfterAGoneAreReopens) {
+    lines_hal_.failing_opens = 1;
+    std::int64_t now = clock_.monotonic_ns();
+    (void)opener_->poll(now);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
+    now += config_.channels[0].connection.reconnect_min_ns;
+    ASSERT_EQ(opener_->poll(now), NEVER_NS);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
+    build();
+    engine_->scan();
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    reopen();
+    EXPECT_EQ(lines_hal_.reopens, 1U);
+    engine_->scan();
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    reopen();
+    EXPECT_EQ(lines_hal_.reopens, 2U);
+    EXPECT_EQ(lines_hal_.opens, 4U);
+}
+
+// The first open holds an output whose `at_start` is hold; the reopen
+// requests it at its safe value all the same (the committee on #525,
+// D-351), and its target shows that write.
+TEST_F(ScanGoneOutputTest, TheFirstOpenHoldsAndTheReopenIsSafe) {
+    lines_hal_.lines[LAMP_LINE].level = true;
+    open(tags_);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    reopen();
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_EQ(lines_hal_.reopens, 1U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    engine_->scan();
+    const RecordingTags::Written& lamp = tags_.point(0, LAMP);
+    EXPECT_EQ(lamp.quality, tag::Quality::UNCERTAIN);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
+    EXPECT_EQ(lamp.value, 0);
+    // No condition holds: the rows claim nothing.
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::NONE);
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 0U);
+}
+
+// A FAILED row starts afresh at a reopen that succeeds (the committee on
+// #525, Q3): PENDING, journalled, its refusals reset; the open at the safe
+// value is then its write, APPLIED. A reopen that fails leaves it FAILED.
+TEST_F(ScanGoneOutputTest, AFailedRowStartsAfreshAtASuccessfulReopen) {
+    open(tags_);
+    fail_rows();
+    ASSERT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::FAILED);
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::FAILED);
+    (void)journal(*engine_);
+    // A reopen that fails: still FAILED.
+    std::int64_t now = clock_.monotonic_ns();
+    ASSERT_EQ(opener_->poll(now), now + max_ns());
+    lines_hal_.failing_opens = 1;
+    now += max_ns();
+    (void)opener_->poll(now);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    engine_->scan();
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::FAILED);
+    // One that succeeds: a reopen too.
+    now += max_ns();
+    ASSERT_EQ(opener_->poll(now), NEVER_NS);
+    EXPECT_EQ(lines_hal_.reopens, 2U);
+    engine_->scan();
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::APPLIED);
+    const std::vector<detail::FailSafeRecord> records = journal(*engine_);
+    // failed->pending, then pending->applied
+    EXPECT_EQ(count_of(records, LAMP_ROW, detail::FailSafeEvent::STATE), 1U);
+    EXPECT_EQ(count_of(records, LAMP_ROW, detail::FailSafeEvent::REOPEN), 1U);
 }
 
 // A row that never wrote is left alone: NONE claims nothing.
@@ -1329,6 +1447,62 @@ TEST_F(ScanGoneOutputTest, AReloadEndWhileGoneIsNotAppliedAndNotFailed) {
     EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::PENDING);
     EXPECT_EQ(engine_->fail_safe_failures(), 0U);
     EXPECT_EQ(engine_->journal_not_applied(clock_.monotonic_ns()), 2U);
+}
+
+// d1 with the button and the lamp, whose `safe_state` is hold: it has no
+// safe value, so a reopen requests it as it is.
+class ScanReopenHoldTest : public ScanGoneOutputTest {
+protected:
+    [[nodiscard]] std::string source() const override {
+        return test::one_device(
+                   "          - { name: button, address: { line: 3, "
+                   "direction: input } }\n"
+                   "          - { name: lamp, access: rw, storage: volatile, "
+                   "address: { line: 5, direction: output, at_start: hold } "
+                   "}\n") +
+               "outputs:\n"
+               "  - { name: lamp_cmd, area: a, safe_state: hold, kind: single, "
+               "target: d1.lamp, no_feedback: true, on_shutdown: hold, "
+               "on_control_loss: { action: hold, after: 0s }, "
+               "on_generation_change: hold }\n";
+    }
+};
+
+// An output with no safe value is reopened as it is: its target UNCERTAIN,
+// the value last shown kept and no LOCAL_TIME, its reopen counted; no
+// earlier order is written again; the next OK write settles it (the
+// committee on #525, Q2 and rule 2).
+TEST_F(ScanReopenHoldTest, AHeldOutputIsUncertainUntilItsNextOkWrite) {
+    open(tags_);
+    Order lamp_on = lamp_order();
+    ASSERT_TRUE(link_.admit(lamp_on));
+    engine_->scan();
+    ASSERT_EQ(tags_.point(0, LAMP).value, 1);
+    const std::uint32_t writes = lines_hal_.lines[LAMP_LINE].writes;
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    lines_hal_.lines[LAMP_LINE].level = false;  // a reset chip
+    reopen();
+    lines_hal_.lines[LAMP_LINE].level = false;
+    engine_->scan();
+    engine_->scan();
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, writes);  // no replay
+    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    EXPECT_EQ(tags_.point(0, LAMP).flags, 0);
+    EXPECT_EQ(tags_.point(0, LAMP).value, 1);
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 1U);
+    EXPECT_EQ(engine_->output_name(0, 0), "lamp_cmd");
+    Order off = lamp_order();
+    off.list = OrderList::OFF;
+    off.value.written = bool_value(false);
+    ASSERT_TRUE(link_.admit(off));
+    engine_->scan();
+    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
+    EXPECT_EQ(tags_.point(0, LAMP).value, 0);
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 1U);
 }
 
 // The end and the reopen under ThreadSanitizer, many times: the scan
@@ -1681,7 +1855,8 @@ TestLines::Line open_with(std::string_view at_start, bool level,
     lines.lines[LAMP_LINE].output = false;
     lines.lines[LAMP_LINE].level = level;
     std::unique_ptr<HalChannelState> state;
-    EXPECT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+    EXPECT_EQ(hal.open_channel(compiled.config.channels.at(0), OpenKind::START,
+                               state),
               HalStatus::OK);
     return lines.lines[LAMP_LINE];
 }

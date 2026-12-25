@@ -136,7 +136,9 @@ struct Fixture {
         return compiled.config.channels.at(0);
     }
 
-    HalStatus open() { return hal->open_channel(channel(), state); }
+    HalStatus open() {
+        return hal->open_channel(channel(), driver::OpenKind::START, state);
+    }
 
     // The samples of one read, by point index; empty on FAILED.
     std::map<std::uint32_t, bool> read(HalStatus& status) const {

@@ -28,6 +28,7 @@
 #include <memory>
 #include <new>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace scada::driver::detail {
@@ -272,6 +273,12 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
         engine->published_ =
             std::vector<std::atomic<std::uint8_t>>(row_outputs.size());
         engine->end_rows_.assign(row_outputs.size(), 0);
+        std::size_t outputs = 0;
+        for (Channel& channel : engine->channels_) {
+            channel.first_uncertain = outputs;
+            outputs += channel.row_of.size();
+        }
+        engine->uncertain_ = std::vector<std::atomic<std::uint64_t>>(outputs);
         return engine;
     } catch (const std::bad_alloc&) {
         return Status{StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
@@ -387,13 +394,18 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     }
     // Taken over (13.5): from this cycle on the channel is read and
     // written. `at_start` was applied in the open itself.
+    const bool reopened = channel.gone;
     if (channel.gone) {
         // A reopen after the device came back (13.5; D-346): each point's
         // input state starts again, as at an attach; its tag stays ABSENT
         // until the first read that delivers it.
         const std::int64_t now = clock_->monotonic_ns();
+        // An output's target keeps its state: reopen_outputs shows it.
         for (std::uint32_t index = 0; index < channel.points.size(); ++index) {
             const PointRef ref = channel.points[index];
+            if (!ref.input) {
+                continue;
+            }
             const CompiledPoint& point =
                 channel.served.compiled->devices[ref.device].points[ref.point];
             reset_point_state(channel.states[index], point.rules.tag_type, now);
@@ -412,9 +424,104 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     for (LocalDevice& device : channel.local.devices) {
         device.points_absent = 0;
     }
+    // Before RUNNING is published: a requester that sees it finds the
+    // outputs' rows and targets settled, and the main thread their counts.
+    if (reopened) {
+        reopen_outputs(channel);
+    }
     publish_devices(channel, DeviceStatus::RUNNING);
     // The rows see the device usable at this cycle's evaluation: that edge
-    // is the device's return (D-253), so a write still due goes now.
+    // is the device's return (D-253), so a write still due goes now; one
+    // the reopen took (reopen_outputs) is APPLIED and is not sent again.
+}
+
+SCADA_RT void ScanEngine::reopen_outputs(Channel& channel) noexcept {
+    const CompiledChannel& compiled = *channel.served.compiled;
+    const std::int64_t now = clock_->monotonic_ns();
+    TagSink& tags = *channel.served.tags;
+    tags.delivery_begins();
+    for (std::uint32_t device = 0; device < compiled.devices.size(); ++device) {
+        const CompiledDevice& each = compiled.devices[device];
+        if (!serves(compiled, each)) {
+            continue;  // never requested: nothing of it changed (3.5)
+        }
+        for (std::uint32_t output = 0; output < each.outputs.size(); ++output) {
+            const CompiledOutput& out = each.outputs[output];
+            // The one rule the backend applied to the open (hal.h).
+            const bool at_safe = opens_at_safe(out, OpenKind::REOPEN);
+            if (const std::uint32_t row = row_of(channel, device, output);
+                row != NO_FAIL_SAFE_ROW) {
+                table_->reopened(row, now, at_safe);
+            }
+            if (at_safe) {
+                // As an OK write of the safe value (0.16's tag rules).
+                settle_point(channel, device, out.point, HalWriteResult::OK,
+                             out.fail_safe.safe_shown);
+                continue;
+            }
+            show_uncertain(channel, device, out.point);
+            // A held output was never driven by this process (W1): its
+            // level was never one it set, so no reopen of it is counted.
+            if (out.held.empty()) {
+                uncertain_[channel.first_uncertain +
+                           channel.first_output[device] + output]
+                    .fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    tags.delivery_ends();
+    publish_fail_safe_states(channel);
+}
+
+SCADA_RT void ScanEngine::show_uncertain(Channel& channel, std::uint32_t device,
+                                         std::uint32_t point_index) noexcept {
+    const CompiledPoint& point =
+        channel.served.compiled->devices[device].points[point_index];
+    if (!point.rules.has_tag) {
+        return;
+    }
+    const std::uint32_t index = channel.first_point[device] + point_index;
+    PointState& state = channel.states[index];
+    // The line was requested as it was: its level is not known, and nothing
+    // this process set stands. UNCERTAIN, the value last shown kept, with
+    // no LOCAL_TIME, so that it differs from a written value's UNCERTAIN
+    // (the committee on #525, D-351); the next OK write settles it.
+    state.quality = tag::Quality::UNCERTAIN;
+    state.flags = 0;
+    state.source_time_ns = clock_->realtime_ns();
+    processed_ = ProcessedSample{
+        .write_tag = true,
+        .tag = TagWrite{.value = state.value,
+                        .quality = state.quality,
+                        .flags = state.flags,
+                        .source_time_ns = state.source_time_ns}};
+    write(channel, index);
+}
+
+std::uint64_t ScanEngine::uncertain_reopens(std::size_t index,
+                                            std::size_t output) const noexcept {
+    if (index >= channels_.size() || output >= output_count(index)) {
+        return 0;
+    }
+    return uncertain_[channels_[index].first_uncertain + output].load(
+        std::memory_order_relaxed);
+}
+
+std::string_view ScanEngine::output_name(std::size_t index,
+                                         std::size_t output) const noexcept {
+    if (index >= channels_.size()) {
+        return {};
+    }
+    const Channel& channel = channels_[index];
+    const CompiledChannel& compiled = *channel.served.compiled;
+    for (std::uint32_t device = 0; device < compiled.devices.size(); ++device) {
+        const std::size_t first = channel.first_output[device];
+        const std::size_t count = compiled.devices[device].outputs.size();
+        if (output >= first && output < first + count) {
+            return compiled.devices[device].outputs[output - first].name;
+        }
+    }
+    return {};
 }
 
 SCADA_RT void ScanEngine::fail_unopened(Channel& channel,

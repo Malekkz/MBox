@@ -29,7 +29,9 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   gives `value_type`, as on `gpio`; a `channel` point is FLOAT64 (D-361). A simulator has no kernel, so a digital input's
   `debounce` is always done in the decode, as below (D-350). Each output line keeps the last level written, from
   `at_start` at the open: `safe` drives the output's safe state, `hold` keeps
-  the level found (0 in fresh memory).
+  the level found (0 in fresh memory). An open after the channel went away
+  (a REOPEN, DI 13.5; D-351) drives every output that has a safe state to
+  it, `at_start: hold` included.
 - With `SCADA_IO_SIM_STATE` naming a state file (DI 14, D-307), the
   simulator's lines live in that file instead (`scada/io/sim_state.h`).
   The control tool `scada-io-sim` creates it and drives it: it sets inputs

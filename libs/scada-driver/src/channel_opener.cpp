@@ -103,7 +103,10 @@ bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
     Entry& entry = entries_[index];
     const CompiledChannel& channel = channels_[index];
     std::unique_ptr<HalChannelState> state;
-    const HalStatus status = hal_->open_channel(channel, state);
+    // After a GONE, every try is a reopen until one succeeds: the device
+    // that came back may be a new or a reset one (13.5; D-351).
+    const HalStatus status = hal_->open_channel(
+        channel, entry.gone ? OpenKind::REOPEN : OpenKind::START, state);
     bool placed = false;
     if (status == HalStatus::OK && state != nullptr) {
         placed = place(index, *state);

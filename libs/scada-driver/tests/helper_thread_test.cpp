@@ -88,8 +88,9 @@ protected:
                              "direction: input } }\n"));
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
-        ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
-                  HalStatus::OK);
+        ASSERT_EQ(
+            hal_.open_channel(config_.channels.at(0), OpenKind::START, state_),
+            HalStatus::OK);
     }
 
     [[nodiscard]] HelperThread::Setup setup() {

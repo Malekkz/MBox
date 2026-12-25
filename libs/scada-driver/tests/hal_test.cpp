@@ -182,7 +182,8 @@ private:
 TEST_F(TestHalChannelTest, SafeAtStartRequestsTheLineAtItsSafeState) {
     compile("safe");
     lines().lines[5].level = true;
-    ASSERT_EQ(hal().open_channel(channel(), state()), HalStatus::OK);
+    ASSERT_EQ(hal().open_channel(channel(), OpenKind::START, state()),
+              HalStatus::OK);
     EXPECT_TRUE(lines().lines[5].requested);
     EXPECT_TRUE(lines().lines[5].output);
     EXPECT_FALSE(lines().lines[5].level);  // `safe_state: off`
@@ -193,13 +194,15 @@ TEST_F(TestHalChannelTest, SafeAtStartRequestsTheLineAtItsSafeState) {
 TEST_F(TestHalChannelTest, HoldAtStartKeepsTheLevelFound) {
     compile("hold");
     lines().lines[5].level = true;
-    ASSERT_EQ(hal().open_channel(channel(), state()), HalStatus::OK);
+    ASSERT_EQ(hal().open_channel(channel(), OpenKind::START, state()),
+              HalStatus::OK);
     EXPECT_TRUE(lines().lines[5].level);
 }
 
 TEST_F(TestHalChannelTest, ReadsInputsAndWritesOutputs) {
     compile("hold");
-    ASSERT_EQ(hal().open_channel(channel(), state()), HalStatus::OK);
+    ASSERT_EQ(hal().open_channel(channel(), OpenKind::START, state()),
+              HalStatus::OK);
     lines().lines[3].level = true;
     std::array<DeliveredSample, 4> storage{};
     SampleSink sink(storage);
@@ -256,7 +259,7 @@ TEST(TestHalTwoDevices, EachPointReachesItsOwnLine) {
     const CompiledChannel& channel = compiled.config.channels.at(0);
     ASSERT_EQ(channel.devices.size(), 2U);
     std::unique_ptr<HalChannelState> state;
-    ASSERT_EQ(hal.open_channel(channel, state), HalStatus::OK);
+    ASSERT_EQ(hal.open_channel(channel, OpenKind::START, state), HalStatus::OK);
 
     lines.lines[7].level = true;
     std::array<DeliveredSample, 4> storage{};
@@ -284,16 +287,19 @@ TEST_F(TestHalChannelTest, FailuresAreScripted) {
     compile("hold");
     // A failure requests no line and leaves no state (13.5).
     lines().absent = true;
-    EXPECT_EQ(hal().open_channel(channel(), state()), HalStatus::ABSENT);
+    EXPECT_EQ(hal().open_channel(channel(), OpenKind::START, state()),
+              HalStatus::ABSENT);
     EXPECT_EQ(state(), nullptr);
     EXPECT_FALSE(lines().lines[5].requested);
     lines().absent = false;
     lines().failing_open = true;
-    EXPECT_EQ(hal().open_channel(channel(), state()), HalStatus::FAILED);
+    EXPECT_EQ(hal().open_channel(channel(), OpenKind::START, state()),
+              HalStatus::FAILED);
     EXPECT_EQ(state(), nullptr);
     EXPECT_FALSE(lines().lines[5].requested);
     lines().failing_open = false;
-    ASSERT_EQ(hal().open_channel(channel(), state()), HalStatus::OK);
+    ASSERT_EQ(hal().open_channel(channel(), OpenKind::START, state()),
+              HalStatus::OK);
     std::array<DeliveredSample, 4> storage{};
     SampleSink sink(storage);
     lines().failing_reads = 1;

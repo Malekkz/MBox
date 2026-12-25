@@ -330,7 +330,7 @@ Status ScriptedHal::describe_channels(const DriverConfig& config,
 }
 
 HalStatus ScriptedHal::open_channel(
-    const CompiledChannel& channel,
+    const CompiledChannel& channel, OpenKind kind,
     std::unique_ptr<HalChannelState>& state) const noexcept {
     attempts_.fetch_add(1, std::memory_order_relaxed);
     // 13.5's strong guarantee: a scripted failure leaves `state` empty.
@@ -341,7 +341,7 @@ HalStatus ScriptedHal::open_channel(
         return HalStatus::ABSENT;
     }
     std::unique_ptr<HalChannelState> opened;
-    const HalStatus status = inner_.open_channel(channel, opened);
+    const HalStatus status = inner_.open_channel(channel, kind, opened);
     if (status != HalStatus::OK || !opened) {
         return status;
     }
