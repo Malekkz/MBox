@@ -54,8 +54,12 @@ SCADA_RT bool ScanEngine::helper_cycle(Channel& channel) noexcept {
             posted |= apply_result(channel, *result, now);
         } else {
             posted |= expire_in_flight(channel, now, false);
-            if (!channel.stalled &&
-                now - channel.posted_ns >= channel.stall_after_ns) {
+            // Per call (DI 13.1; D-359): from the later of the post and
+            // the start of the helper's call in progress, so that a
+            // request of three calls, each within its bound, is no stall.
+            const std::int64_t since =
+                std::max(channel.posted_ns, mailbox.call_started());
+            if (!channel.stalled && now - since >= channel.stall_after_ns) {
                 posted |= stall(channel, now);
             }
         }

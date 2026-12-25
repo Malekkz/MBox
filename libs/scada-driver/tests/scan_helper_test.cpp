@@ -179,6 +179,9 @@ protected:
     [[nodiscard]] detail::ScanCounts counts() const {
         return engine_->counts(0);
     }
+    [[nodiscard]] detail::Demotions demotions() const {
+        return engine_->demotions(0, 0);
+    }
     [[nodiscard]] TestLines& lines() { return lines_; }
     [[nodiscard]] RecordingTags& tags() { return tags_; }
     [[nodiscard]] OrderLink& link() { return link_; }
@@ -351,9 +354,9 @@ TEST_F(ScanHelperTest, AReadNowTakenWhileAReadIsOutWaitsForTheNext) {
     EXPECT_EQ(answered[0].status, SCADA_RESULT_OK);
 }
 
-// 107-f1b (DI 13.1, 0.38; D-359): an exchange out for the call bound plus
-// 1 s is a stall, applied once as a failed read_inputs (D-344). One
-// nanosecond less is not.
+// 107-f1b (DI 13.1; D-359): an exchange out for the call bound plus 1 s,
+// with no call started since its post, is a stall, applied once as a failed
+// read_inputs (D-344). One nanosecond less is not.
 TEST_F(ScanHelperTest, AnExchangeOutForTheStallBoundIsAStallAndNotBefore) {
     taken_over();  // a read was just posted
     const std::int64_t posted = now();
@@ -369,6 +372,70 @@ TEST_F(ScanHelperTest, AnExchangeOutForTheStallBoundIsAStallAndNotBefore) {
     EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
     EXPECT_NE(link().device(0).epoch(), epoch);
     EXPECT_EQ(tags().point(0, BUTTON).quality, tag::Quality::BAD);
+}
+
+// The stall is measured per call (the committee's ruling on 107-f1b, A): a
+// request's calls run one after another, so from the later of the post and
+// the start of the helper's call in progress. A call started half a second
+// after the post is not a stall at the post's bound, and is one at its own:
+// one nanosecond before it, not yet.
+TEST_F(ScanHelperTest, AStallIsMeasuredFromTheCallInProgress) {
+    taken_over();  // a read was just posted
+    const std::int64_t posted = now();
+    const std::int64_t started = posted + (STALL_NS / 2);
+    mailbox().call_starts(started);  // as the helper does before a call
+    scan_at(posted + STALL_NS);
+    EXPECT_EQ(counts().helper_stalls, 0U);
+    scan_at(started + STALL_NS - 1);
+    EXPECT_EQ(counts().helper_stalls, 0U);
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
+    scan_at(started + STALL_NS);
+    EXPECT_EQ(counts().helper_stalls, 1U);
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
+}
+
+// The late result's samples keep their own times (the SCADA ruling on Q1,
+// condition 1): the time the helper's read was answered, never the scan's
+// when it applies them.
+TEST_F(ScanHelperTest, ALateResultsSamplesKeepTheirOwnTimes) {
+    taken_over();
+    lines().lines[3].level = true;
+    scan_at(now() + STALL_NS);
+    const std::int64_t answered = now();
+    ASSERT_TRUE(serve());  // the late read, answered now
+    scan_at(answered + (5 * PERIOD_NS));
+    EXPECT_EQ(tags().point(0, BUTTON).value, 1);
+    EXPECT_EQ(tags().point(0, BUTTON).time_ns,
+              answered + SimClock::REALTIME_OFFSET_NS);
+}
+
+// A chronically slow helper (the SCADA ruling on Q1, condition 2): its
+// calls return alternately just past the stall bound and just within it.
+// Each stall restarts the count of OK reads, so the device stays DEMOTED,
+// demoted once, never flapping to RUNNING; each stall is counted for the
+// rate-limited record (StallLogTest).
+TEST_F(ScanHelperTest, AChronicallySlowHelperStaysDemoted) {
+    taken_over();
+    const std::size_t shown_before = tags().states().size();
+    constexpr int ROUNDS = 12;
+    for (int round = 0; round < ROUNDS; ++round) {
+        // Just past: a stall, then the late result.
+        scan_at(now() + STALL_NS + 1);
+        ASSERT_TRUE(serve());
+        scan();  // the late result applied; the next request posted
+        // Just within: no stall, an OK read.
+        scan_at(now() + STALL_NS - PERIOD_NS);
+        ASSERT_TRUE(serve());
+        scan();
+        EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED) << round;
+    }
+    EXPECT_EQ(counts().helper_stalls, static_cast<std::uint64_t>(ROUNDS));
+    EXPECT_EQ(demotions().count, 1U);
+    EXPECT_TRUE(demotions().demoted);
+    const auto& shown = tags().states();
+    for (std::size_t each = shown_before; each < shown.size(); ++each) {
+        EXPECT_NE(shown[each].second, DeviceStatus::RUNNING) << each;
+    }
 }
 
 // A stall is applied once, however long the helper stays out: the epoch

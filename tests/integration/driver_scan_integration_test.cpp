@@ -748,6 +748,14 @@ TEST_F(ScanProcess, AHelperStuckInACallIsAFailedCallAndTheProcessRunsOn) {
     EXPECT_TRUE(reads("sys.dev.d1.state", 4));  // DEMOTED
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-helper-stalled")"));
+    EXPECT_TRUE(has_record(driver().err(),
+                           {R"(MESSAGE_ID="io-helper-stalled")",
+                            R"(CHANNEL="c1")", R"(CALL_BOUND_NS="10000000")",
+                            R"(EPISODES="1")"}))
+        << driver().err();
+    // The return has no record of its own (the SCADA ruling on Q1).
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-device-recovered")"));
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 1U);
     EXPECT_EQ(counts.closes, 1U);
@@ -1831,6 +1839,46 @@ TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-device-recovered")"));
     ASSERT_TRUE(stops());
     expect_one_episode(driver().err());
+}
+
+// j0. A simulator channel on a helper whose every read takes 4 s, the
+// tool's longest delay, within the simulator's call bound of 4.01 s: no call
+// passes its bound plus 1 s, so it is not a stall (the committee's ruling
+// on 107-f1b, A and S2: the stall is measured per call). The inputs arrive
+// late but GOOD, the device stays RUNNING through two whole delayed calls,
+// and no `io-helper-stalled` is logged.
+TEST_F(IoProcess, AFourSecondCallOnAHelperIsNotAStall) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    std::string yaml(SIM_INPUTS);
+    const std::string backend = "backend: simulator";
+    const std::size_t at = yaml.find(backend);
+    ASSERT_NE(at, std::string::npos);
+    yaml.insert(at + backend.size(), ", scan: helper");
+    start_tagd({inputs_tags()});
+    add_active(1, ID_A, yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(reads("sys.dev.d1.state", 3));
+    ASSERT_TRUE(logs(driver(), R"(PLACEMENT="helper")"));
+    ASSERT_TRUE(sim({"delay", "c1", "read", "4000"}));
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    EXPECT_TRUE(reads("d1.button", 0));
+    // Two more delayed calls, so that one ran whole while the scan watched.
+    const std::uint64_t requests = read(handle("sys.dev.d1.requests")).value;
+    EXPECT_TRUE(reads_so("sys.dev.d1.requests",
+                         good_so([requests](std::uint64_t value) {
+                             return value >= requests + 2;
+                         })));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));
+    EXPECT_TRUE(reads("d1.button", 0));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="io-helper-stalled")"))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="io-device-demoted")"))
+        << driver().err();
+    ASSERT_TRUE(sim({"delay", "c1", "read", "0"}));
+    ASSERT_TRUE(stops());
 }
 
 // j1. Started under SCHED_BATCH (it needs no privilege, and stands for a

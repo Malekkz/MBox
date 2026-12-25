@@ -55,6 +55,7 @@ public:
     }
     [[nodiscard]] HalChannelState& state() { return *state_; }
     [[nodiscard]] const Clock& clock() const { return clock_; }
+    void advance_to(std::int64_t time_ns) { clock_.advance_to(time_ns); }
 
 private:
     CompiledConfig config_;
@@ -202,6 +203,44 @@ TEST(HelperMailbox, ARequestWithNothingMakesNoCall) {
     EXPECT_FALSE(result->write.made);
     EXPECT_FALSE(result->read.made);
     EXPECT_EQ(lines.write_calls, 0U);
+}
+
+// Each call publishes its start before it is made (DI 13.1, 0.41; D-359):
+// the scan measures a stall from the later of the post and that start.
+TEST(HelperMailbox, EachCallPublishesItsStart) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+    EXPECT_EQ(mailbox.call_started(), 0);
+
+    const auto serve_at = [&](std::int64_t at, bool safe, bool write,
+                              bool read) {
+        HelperRequest& request = mailbox.request();
+        if (safe) {
+            request.safe[0] = HalWrite{.point = LAMP, .value = RawValue{}};
+            request.safe_count = 1;
+        }
+        if (write) {
+            request.writes[0] = HalWrite{
+                .point = LAMP, .value = RawValue{.pattern = 1, .number_u = 1}};
+            request.write_count = 1;
+        }
+        request.read = read;
+        mailbox.post(1);
+        setup.advance_to(at);
+        EXPECT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                                  setup.clock()));
+        EXPECT_NE(mailbox.take(), nullptr);
+    };
+    serve_at(5'000, false, false, true);
+    EXPECT_EQ(mailbox.call_started(), 5'000);
+    serve_at(9'000, false, true, false);
+    EXPECT_EQ(mailbox.call_started(), 9'000);
+    serve_at(12'000, true, false, false);
+    EXPECT_EQ(mailbox.call_started(), 12'000);
+    serve_at(15'000, false, false, false);  // no call: no start
+    EXPECT_EQ(mailbox.call_started(), 12'000);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
