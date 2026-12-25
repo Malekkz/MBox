@@ -490,6 +490,12 @@ scada_test_command(io_sim_command scada-io-sim)
 # names the built executable.
 scada_test_command(io_safe_command scada-io-safe)
 scada_test_command(io_held_command scada-io-held)
+# The process `control` that the fail-safe tests kill (conformance test 37);
+# not a CTest test and not installed.
+add_executable(scada-tag-control-stand-in control_stand_in_main.cpp)
+target_link_libraries(scada-tag-control-stand-in PRIVATE scada::tag)
+scada_target_defaults(scada-tag-control-stand-in)
+scada_test_command(control_stand_in_command scada-tag-control-stand-in)
 scada_add_test(scada-driver-scan-integration-test KIND integration
   SOURCES driver_scan_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
@@ -500,10 +506,11 @@ scada_add_test(scada-driver-scan-integration-test KIND integration
     "SCADA_IO_COMMAND=${io_command}"
     "SCADA_IO_SIM_COMMAND=${io_sim_command}"
     "SCADA_IO_SAFE_COMMAND=${io_safe_command}"
-    "SCADA_IO_HELD_COMMAND=${io_held_command}")
+    "SCADA_IO_HELD_COMMAND=${io_held_command}"
+    "SCADA_CONTROL_STAND_IN_COMMAND=${control_stand_in_command}")
 add_dependencies(scada-driver-scan-integration-test
   scada-tagd scada-drv-scan-test scada-io scada-io-sim
-  scada-io-safe scada-io-held)
+  scada-io-safe scada-io-held scada-tag-control-stand-in)
 # scada-io against the kernel's GPIO simulator (#107 slice 107-g, D-345):
 # the suite IoGpioSim, a test of its own. It makes its chips through
 # configfs, so it needs root and the gpio-sim module with configfs

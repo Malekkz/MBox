@@ -6,9 +6,24 @@ thread and writes their tags. After every cycle the scan thread wakes the
 consumers of what it wrote with `scada_tag_notify_wake`, futex wakes only,
 so a consumer of an io tag is woken within a scan period (DI 2.5, D-331).
 With command sources in its configuration it takes requests (D-335): a
-`READ_NOW` of an input is answered after the scan's next read. Outputs come
-with a later slice of #107 (107-c2b); until then a configuration with an
-output is refused at start.
+`READ_NOW` of an input is answered after the scan's next read, and a command
+to an output is written by the scan. Outputs are served on the simulator
+backend only (D-355); a configuration with an output on a `gpio` or `iio`
+channel is refused at start (`io-outputs-not-served`).
+
+What becomes of an output's line (D-355):
+- **At a stop** its `on_shutdown` is written before the lines are released.
+- **At a reload** of a file that differs in anything but the scan period,
+  every output goes to its `on_shutdown` and is served again, until 107-d2:
+  the line moves and comes back.
+- **At a generation change** an output that stays is not moved: its line is
+  held, closed and opened again at once at its last level. Past
+  `generation_change_limit` it goes to its safe state. One that is gone goes
+  to its `on_shutdown` first. If the new version's file cannot be read
+  within 500 ms, every output does (`io-generation-unread`).
+- **An output no longer served** whose `on_shutdown` is `hold` keeps its
+  level with nothing in control of it: WARNING `io-output-uncontrolled`,
+  also after a restart.
 
 Its `main()` first puts its own thread under the normal scheduler
 (SCHED_OTHER), whatever policy the process was started with, before any
@@ -39,8 +54,8 @@ from descriptor 3, compiles it with the I/O HAL's compile and writes the
 diagnostics in the line form on standard output. It opens no device, starts
 no thread and writes no log. Exit 0: accepted; 1: refused, with at least one
 error line; 2: not run (for one, `--check` with another argument). It
-refuses only what the compile refuses: a configuration with a local output
-passes the check while the start still refuses it, until 107-c2b (D-358).
+refuses only what the compile refuses: a configuration with an output on a
+`gpio` or `iio` channel passes the check while the start refuses it (D-358).
 
 The scan runs every 10 ms. No option changes the period (D-312). Each
 option is given at most once; a repeated one is refused.

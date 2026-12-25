@@ -15,12 +15,13 @@ The library is built in slices. These are the first two:
 | Device local time to UTC, from the unit's zone files | `scada/driver/zone_table.h` | 5.8; CS 4.6 (decision D-130) |
 | Engineering value to raw value for a write; raw patterns | `scada/driver/write_conversion.h` | 8.4; CS 7.2 |
 | The frame protocol interface and the capabilities | `scada/driver/protocol.h` | 2.2, 2.3, 2.8 |
-| The HAL interface of local I/O, for `scada-io` (D-251; the fail-safe of local outputs follows in #287) | `scada/driver/hal.h` | 13.5 |
+| The HAL interface of local I/O, for `scada-io` (D-251) | `scada/driver/hal.h` | 13.5 |
 | The SCHED_FIFO request of the scan thread, which never fails hard (D-252); the scan engine and thread themselves are internal (`src/scan_engine.h`, `src/scan_worker.h`) | `scada/driver/realtime_thread.h` | 2.5, 13.1 |
 | The fail-safe state machine of local outputs: control lost, grace, repeats, precedence, journal (D-253); carried out by the scan cycle, its stop, generation limit and journal for the main thread (D-272), all internal | `src/fail_safe.h`, `src/scan_engine.h`, `src/scan_engine_fail_safe.cpp` | 8.13.2 to 8.13.4, 13.5 |
 | What the fail-safe table and check 6 read of the tags for a local output: its mode, its controller, its panel (D-353), internal | `src/tag_host.h` | 8.2, 8.13.2 |
 | The write budget of fail-safe writes, shared by the scan and command threads without a lock (D-272) | `src/fail_safe_budget.h` | 8.9, 8.13.4 |
-| The open of local channels and their hand-over to the scan thread, and the orderly stop of local outputs and the end of a channel at a reload (D-353), all internal until `scada-io` runs them (D-254, #107) | `src/channel_opener.h`, `src/local_stop.h` | 13.4, 13.5 |
+| The open of local channels and their hand-over to the scan thread, and the orderly stop of local outputs and the end of a channel at a reload (D-353, D-355), internal (D-254) | `src/channel_opener.h`, `src/local_stop.h` | 13.4, 13.5 |
+| The local outputs across a change: which ones end, the lines of those that stay, and the ones a restart left without a writer (D-355), internal | `src/channel_end.h`, `src/kept_lines.h`, `src/last_served.h` | 13.5 |
 | The stop step of local outputs as `scada-io-safe` runs it (D-274, D-354) | `scada/driver/stop_step_process.h`, `src/stop_step.h` | 13.4 |
 | The record of the configuration `scada-io` serves, which its stop step reads (D-354), internal | `src/running_config.h` | 13.4 |
 | The fail-safe journal to the log, internal (D-274) | `src/fail_safe_log.h` | 8.13.5, 13.4 |
@@ -135,7 +136,8 @@ the version store (D-207, amending D-142):
   DURATION_MS, from the RETIRING to `config_state` 1. Past
   `generation_change_limit` the late change is logged at WARNING with the
   hold outputs left held: the safe write past the limit (G6) comes with
-  phase 5.
+  phase 5. `scada-io` makes it for its local outputs, whose lines it holds
+  meanwhile, with the old configuration (D-355).
 - After every attach (at start and after each generation change) the
   driver logs once what the attach did with its retained values (TD 12,
   D-266): `driver-retained` with VALUES_RESTORED, FINAL_WAITS_EXPIRED,

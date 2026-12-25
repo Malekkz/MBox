@@ -251,7 +251,11 @@ protected:
     // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): as `sources`
     std::string change_limit = "5s";
     // The area's panel, a BOOL tag that is true for local; empty: none.
+    // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): as `sources`
     std::string panel_input;
+    // The next `add_active`'s `control_attach_grace` (DI 8.13.2, rule 3).
+    // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): as `sources`
+    std::string attach_grace = "60s";
 
     ScanProcess() {
         process_name = "io";
@@ -324,7 +328,7 @@ protected:
             }
         }
         file->process_settings.generation_change_limit = change_limit;
-        file->process_settings.control_attach_grace = "60s";
+        file->process_settings.control_attach_grace = attach_grace;
         // Required for `io` alone (CS 13.3); the lowest priority, so that
         // a run as root, where SCHED_FIFO is granted, takes the least from
         // the other tests while the stall test spins.
@@ -2139,6 +2143,8 @@ protected:
     }
 
     Requester& requester() { return *requester_; }
+    // The process `cmd` ends: its tags read OWNER_DOWN.
+    void requester_ends() { requester_.reset(); }
 
     void TearDown() override {
         requester_.reset();
@@ -2564,6 +2570,7 @@ TEST_F(ScanCommandsProcess, AGenerationChangeAnswersEveryRequestOnce) {
 class IoOutputs : public WithCommands<IoStopStep> {
 protected:
     static constexpr std::int64_t MANUAL = 2;
+    static constexpr std::uint32_t CONTROL_TIMEOUT_MS = 500;
 
     static ChannelTags output_tags() {
         return ChannelTags{.name = "c1",
@@ -2577,14 +2584,20 @@ protected:
         sources = {"cmd"};
         with_requester(
             {.sources = {"cmd"},
-             .tags = {{"other_cmd.mode", "int64"}, {"area.panel", "bool"}}});
+             .tags = {{"other_cmd.mode", "int64"}, {"area.panel", "bool"}},
+             .control_tags = {{"other_cmd.req_auto", "bool"}},
+             .control_timeout_ms = CONTROL_TIMEOUT_MS});
         start_tagd({output_tags()});
         add_active(1, ID_A, yaml);
-        ASSERT_FALSE(HasFatalFailure());
         attach_again();
         ASSERT_FALSE(HasFatalFailure());
-        ASSERT_TRUE(requester().write_bool("area.panel", false));
-        ASSERT_TRUE(requester().write_int("other_cmd.mode", MANUAL));
+        ASSERT_TRUE(requester().write_bool("area.panel", false) &&
+                    requester().write_int("other_cmd.mode", MANUAL));
+        launch_serving();
+    }
+
+    // scada-io running, observed, taking requests, its channel open.
+    void launch_serving() {
         ASSERT_TRUE(launch());
         observe();
         ASSERT_TRUE(logs(driver(), COMMANDS_RUNNING)) << driver().err();
@@ -2919,6 +2932,27 @@ TEST_F(IoOutputChange, ARemovedOutputEndsOnce) {
         << driver().err();
 }
 
+// The same for an output whose device the new version disables (the owner's
+// ruling on #528).
+TEST_F(IoOutputChange, AnOutputDisabledByAGenerationChangeEndsOnce) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    prepare_tag_set({more_tags()});
+    std::string disabled(SIM_OUTPUT);
+    constexpr std::string_view POINTS = "        points:\n";
+    disabled.insert(disabled.find(POINTS), "        enabled: false\n");
+    add_active(2, ID_B, disabled);
+    ASSERT_FALSE(HasFatalFailure());
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
+    EXPECT_FALSE(has(driver().err(), "while its line was held"))
+        << driver().err();
+}
+
 // p3. The new version's file cannot be used: every output takes its
 // `on_shutdown` once, before anything else moves it (Q5 on #528).
 TEST_F(IoOutputChange, AnUnreadableVersionEndsEveryOutput) {
@@ -3150,6 +3184,21 @@ TEST_F(IoOutputCommands, AWriteToADemotedDeviceIsRefused) {
     EXPECT_TRUE(stops());
 }
 
+// 11.1: a write counts as a request of its device, and a refused one as an
+// error (D-344, D-355).
+TEST_F(IoOutputCommands, WritesAreCountedInTheSystemTags) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("sys.dev.d1.errors", 0));
+    ASSERT_TRUE(sim({"writes", "c1", "4", "refuse"}));
+    ASSERT_TRUE(answers(command(SCADA_OP_DIRECT, 1), SCADA_RESULT_DEVICE_ERROR,
+                        DEVICE_FAULT));
+    EXPECT_TRUE(reads("sys.dev.d1.errors", 1));
+    ASSERT_TRUE(sim({"writes", "c1", "4", "apply"}));
+    EXPECT_TRUE(writes_line(1));
+    EXPECT_TRUE(stops());
+}
+
 // A line that refuses the write: the command is answered DEVICE_FAULT.
 TEST_F(IoOutputCommands, ARefusedWriteIsADeviceFault) {
     start_outputs();
@@ -3239,6 +3288,22 @@ TEST_F(IoOutputCommands, ADisabledDevicesOutputIsNeverDriven) {
     EXPECT_TRUE(taken().empty());
 }
 
+// Conformance test 38, `at_start` (13.4): `safe` requests the line at the
+// safe state, and `hold` at the level it was found at, here 0.
+TEST_F(IoOutputCommands, AtStartSafeDrivesTheLineAndHoldLeavesIt) {
+    start_outputs(output_with("at_start: hold", "at_start: safe"));
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(taken(), std::vector<std::string>{"safe 1 scada-io"});
+    ASSERT_TRUE(writes_line(0));
+    kill_driver();  // no `on_shutdown`: the line is left at 0
+    add_active(2, ID_B, SIM_OUTPUT);
+    launch_serving();
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(taken(), (std::vector<std::string>{"safe 1 scada-io",
+                                                 "write 0 scada-io"}));
+    EXPECT_TRUE(stops());
+}
+
 // D-335, item 2: a crash after a version was made active and before it is
 // applied: the stop step uses the version that ran, whose safe state is on.
 TEST_F(IoOutputCommands, ACrashBeforeTheApplyUsesTheVersionThatRan) {
@@ -3252,6 +3317,162 @@ TEST_F(IoOutputCommands, ACrashBeforeTheApplyUsesTheVersionThatRan) {
     EXPECT_EQ(step.status, EXIT_OK) << step.err;
     EXPECT_EQ(taken(), (std::vector<std::string>{"write 0 scada-io",
                                                  "safe 1 scada-io-safe"}));
+}
+
+// Conformance test 37's process rows (8.13.2 to 8.13.4) on scada-io, with a
+// process `control` that is killed. No audit consumer runs in any of them:
+// the journal goes to the log, best-effort (8.13.5).
+class IoControlLost : public IoOutputCommands {
+protected:
+    // `<output>.failsafe` (8.13.3).
+    static constexpr std::int64_t NONE = 0;
+    static constexpr std::int64_t APPLIED = 1;
+    static constexpr std::int64_t PENDING = 2;
+    static constexpr std::int64_t FAILED = 3;
+
+    // `control` up, before scada-io starts or while it runs.
+    void control_starts() {
+        std::optional<ChildProcess> made = ChildProcess::start(
+            command_words("SCADA_CONTROL_STAND_IN_COMMAND",
+                          {base().string(), std::to_string(::geteuid())}));
+        ASSERT_TRUE(made.has_value());
+        control_.emplace(std::move(made).value());
+        ASSERT_TRUE(control_->wait_for_output(
+            [](std::string_view out) {
+                return out.find("up") != std::string_view::npos;
+            },
+            WAIT_LIMIT))
+            << control_->err();
+    }
+    void control_dies() {
+        ASSERT_TRUE(control_.has_value());
+        ASSERT_TRUE(control_->send_signal(SIGKILL));
+        ASSERT_TRUE(control_->wait_for_ending(WAIT_LIMIT).has_value());
+        control_.reset();
+    }
+    // SIM_OUTPUT with the local default of `on_control_loss` (8.13.1), which
+    // scada-conf writes out and the test's expansion does not, and `more`.
+    static std::string lost_goes_safe(const std::string& more = "") {
+        return output_with("on_shutdown: safe",
+                           "on_shutdown: safe, on_control_loss: { action: "
+                           "safe, after: 0s }" +
+                               more);
+    }
+    // The output driven to 0 by AUTO, control up.
+    void start_in_auto(const std::string& yaml = lost_goes_safe()) {
+        start_outputs(yaml);
+        ASSERT_FALSE(HasFatalFailure());
+        control_starts();
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
+        ASSERT_TRUE(answers(command(SCADA_OP_DIRECT, 0, SCADA_SOURCE_AUTO),
+                            SCADA_RESULT_OK, 0));
+        ASSERT_TRUE(reads("other_cmd.failsafe", NONE));
+    }
+    // What the simulator took after the first write.
+    [[nodiscard]] std::vector<std::string> taken_after_first() {
+        std::vector<std::string> all = taken();
+        EXPECT_FALSE(all.empty());
+        if (!all.empty()) {
+            all.erase(all.begin());
+        }
+        return all;
+    }
+
+private:
+    std::optional<ChildProcess> control_;
+};
+
+// Control seen up once and killed: the output goes safe at once, once, well
+// within the grace of 60 s. The operator then takes it over: MANUAL ends the
+// condition, and the command is not undone.
+TEST_F(IoControlLost, AKilledControlSendsAnAutoOutputSafeAndManualTakesOver) {
+    start_in_auto();
+    ASSERT_FALSE(HasFatalFailure());
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_EQ(taken_after_first(), std::vector<std::string>{"safe 1 scada-io"});
+    EXPECT_TRUE(logs(driver(), R"(CONDITION="control_lost")"));
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", MANUAL));
+    ASSERT_TRUE(reads("other_cmd.failsafe", NONE));
+    ASSERT_TRUE(writes_line(0));
+    ASSERT_TRUE(reads_now("d1.button"));  // a whole scan later
+    EXPECT_EQ(taken_after_first(), (std::vector<std::string>{
+                                       "safe 1 scada-io", "write 0 scada-io"}));
+    EXPECT_TRUE(stops());
+}
+
+// The same with scada-cmd gone too: the mode reads OWNER_DOWN with a stored
+// AUTO (rule 1, O-2).
+TEST_F(IoControlLost, AStoredAutoWithItsOwnerDownGoesSafeToo) {
+    start_in_auto();
+    ASSERT_FALSE(HasFatalFailure());
+    requester_ends();
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_EQ(taken_after_first(), std::vector<std::string>{"safe 1 scada-io"});
+    EXPECT_TRUE(stops());
+}
+
+// In MANUAL nothing happens. That control did read down is shown by the mode
+// going AUTO afterwards: the output then goes safe.
+TEST_F(IoControlLost, AManualOutputIsLeftAlone) {
+    start_in_auto();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", MANUAL));
+    ASSERT_TRUE(reads_now("d1.button"));
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(
+        eventually(handle("other_cmd.req_auto"), [](const scada_value& value) {
+            return (value.quality_flags & SCADA_FLAG_OWNER_DOWN) != 0;
+        }));
+    ASSERT_TRUE(reads_now("d1.button"));
+    EXPECT_TRUE(taken_after_first().empty());
+    EXPECT_TRUE(reads("other_cmd.failsafe", NONE));
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_TRUE(stops());
+}
+
+// Rule 3: a control that never comes up is lost once the grace has passed
+// since the writer's attach, and not before. After a restart of scada-io
+// with control still lost it is judged afresh: after the grace, once.
+TEST_F(IoControlLost, AControlNeverUpIsLostOnceTheGraceHasPassed) {
+    constexpr std::chrono::milliseconds GRACE{2000};
+    attach_grace = "2s";
+    start_outputs(lost_goes_safe());
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    ASSERT_TRUE(stops());
+    // In AUTO from its start, so that nothing but the grace holds it back.
+    const auto started = std::chrono::steady_clock::now();
+    launch_serving();
+    ASSERT_FALSE(HasFatalFailure());
+    const std::size_t before = taken().size();
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_GE(std::chrono::steady_clock::now() - started, GRACE);
+    EXPECT_EQ(taken().size(), before + 1);
+    EXPECT_TRUE(stops());
+}
+
+// 8.13.4: a line that refuses is written again after `failsafe_retry`, the
+// action PENDING, and FAILED after `failsafe_max_refusals`.
+TEST_F(IoControlLost, ARefusedSafeWriteIsRepeatedAndThenFailed) {
+    start_in_auto(
+        lost_goes_safe(", failsafe_retry: 1s, failsafe_max_refusals: 2"));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(sim({"writes", "c1", "4", "refuse"}));
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", PENDING));
+    ASSERT_TRUE(reads("other_cmd.failsafe", FAILED));
+    EXPECT_TRUE(taken_after_first().empty());
+    ASSERT_TRUE(sim({"writes", "c1", "4", "apply"}));
+    EXPECT_TRUE(stops());
 }
 
 // D-354's condition: an `on_shutdown` changed by a reload, then a crash
@@ -3511,9 +3732,7 @@ void print_kernel_settings(const std::string& err) {
     }
 }
 
-void IoCountedProcess::expect_nothing_counted() {
-    ASSERT_TRUE(stops());
-    const std::string& err = driver().err();
+void expect_counted_nothing(const std::string& err) {
     EXPECT_GE(counted(err, "cycles"), 10'000U) << err;
     EXPECT_EQ(counted_word(err, "allocations"), "0") << err;
     // The scan thread's own minor faults over the armed cycles: its stack
@@ -3529,6 +3748,11 @@ void IoCountedProcess::expect_nothing_counted() {
     print_lateness(err);
     print_cycle_work(err);
     print_kernel_settings(err);
+}
+
+void IoCountedProcess::expect_nothing_counted() {
+    ASSERT_TRUE(stops());
+    expect_counted_nothing(driver().err());
 }
 
 // The page `fault-test: touched=` names in `err`, as the capture writes
@@ -3621,6 +3845,46 @@ TEST_F(IoCountedCommands, TheScanThreadAllocatesNothingWithRequestsFlowing) {
     std::cout << "io.scan: requests answered while counted: " << answered
               << "\n";
     expect_nothing_counted();
+}
+
+// k3. The same with an output (107-c2b-3, D-355): writes, and a write of its
+// safe value when control is lost, allocate nothing and touch no new page.
+class IoCountedOutputs : public IoControlLost {
+protected:
+    IoCountedOutputs() {
+        driver_command = "SCADA_IO_COUNTED_COMMAND";
+        on_tmpfs = true;
+    }
+    // Writes 1 and 0 in turn until the cycles are counted; how many.
+    [[nodiscard]] std::size_t writes_until_counted() {
+        std::size_t count = 0;
+        const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (!has(driver().err(), "alloc: cycles-reached") &&
+               std::chrono::steady_clock::now() < end) {
+            if (const auto wrote = writes_line(count % 2); !wrote) {
+                ADD_FAILURE() << wrote.message();
+                return count;
+            }
+            ++count;
+        }
+        return count;
+    }
+};
+
+TEST_F(IoCountedOutputs, TheScanThreadAllocatesNothingWhileItWrites) {
+    start_in_auto();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(driver().send_signal(SIGUSR1));
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", MANUAL));
+    ASSERT_TRUE(reads("other_cmd.failsafe", NONE));
+    const std::size_t written = writes_until_counted();
+    EXPECT_GT(written, 100U);
+    std::cout << "io.scan: writes answered while counted: " << written << "\n";
+    ASSERT_TRUE(stops());
+    expect_counted_nothing(driver().err());
 }
 #endif
 
@@ -3847,6 +4111,36 @@ TEST_F(IoTracedCommands, OrdersAddOneWakeForEachCycleThatAnswered) {
     ASSERT_EQ(threads.size(), 2U) << driver().err();
     expect_only_the_calls_of_13_3(threads.front(), REQUESTS);
     expect_only_the_calls_of_13_3(threads.back(), REQUESTS);
+}
+
+// l3. The same with an output (107-c2b-3): a write to the simulator's line
+// makes no call of its own, only the wake of each answer.
+class IoTracedOutputs : public IoOutputs {
+protected:
+    IoTracedOutputs() { driver_command = "SCADA_IO_TRACED_COMMAND"; }
+};
+
+TEST_F(IoTracedOutputs, WritesAddOnlyTheWakeOfTheirAnswers) {
+    constexpr std::size_t WRITES = 24;
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    for (std::size_t each = 0; each < WRITES; ++each) {
+        ASSERT_TRUE(writes_line(each % 2));
+    }
+    // The last answer is well before the thread's last sleep: levels are
+    // followed after it.
+    for (std::size_t change = 0; change < LEVEL_CHANGES; ++change) {
+        const bool rises = change % 2 == 0;
+        ASSERT_TRUE(sim({"set", "c1", "3", rises ? "1" : "0"}));
+        ASSERT_TRUE(reads("d1.button", rises ? 1 : 0));
+    }
+    ASSERT_TRUE(stops());
+    const std::vector<std::vector<long>> threads =
+        traced_threads(driver().out());
+    ASSERT_EQ(threads.size(), 1U) << driver().err();
+    std::cout << "io.scan: outputs written while traced: " << WRITES << "\n";
+    // One more: the READ_NOW that showed the channel open.
+    expect_only_the_calls_of_13_3(threads.front(), WRITES + 1);
 }
 #endif
 

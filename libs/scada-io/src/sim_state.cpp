@@ -430,6 +430,13 @@ Result<SimState> SimState::open(const std::string& path,
     if (!mapped.ok()) {
         return mapped.status();
     }
+    if (access == MapAccess::READ_WRITE) {
+        // The scan thread writes the report ring: its pages are there before
+        // the first cycle, so that no write faults one in (DI 2.5, D-355).
+        if (const Status ready = mapped.value().prefault(); !ready.ok()) {
+            return ready;
+        }
+    }
     try {
         if (const Status checked = check_slots(mapped.value().bytes(), counts);
             !checked.ok()) {

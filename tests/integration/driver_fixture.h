@@ -541,6 +541,9 @@ struct RequesterSetup {
     // `<output>.req_auto` tags. Empty: no such process.
     // NOLINTNEXTLINE(readability-redundant-member-init): as `tags`
     std::vector<std::pair<std::string, std::string>> control_tags{};
+    // Long, so that a `control` attached in the test never beats; short for
+    // one that is killed, which reads down once it has passed (TD 10.1).
+    std::uint32_t control_timeout_ms = 600'000;
 };
 
 class DriverProcess : public ::testing::Test {
@@ -1328,7 +1331,8 @@ private:
         }
         if (!requester_->control_tags.empty()) {
             process += R"(, {"name": "control", "uid": )" + uid +
-                       R"(, "heartbeat_timeout_ms": 600000})";
+                       R"(, "heartbeat_timeout_ms": )" +
+                       std::to_string(requester_->control_timeout_ms) + "}";
             add_owner(owners, "control", false, LEAST_RING, "control");
             for (const auto& [name, type] : requester_->control_tags) {
                 add_tag(tags, name, "control", type, false);
