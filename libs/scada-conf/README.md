@@ -184,8 +184,8 @@ Last, stage 5 checks the keys of the tags, logging and alarms
 (`src/tag_rules.cpp`, D-119): CF-505 for a percentage deadband a tag
 writes in its own alarm or `logging`, without `range`; CF-506 to CF-509
 for the retain keys, with warning CW-510 for each `retain_max_age` until
-#89; CF-801 for aggregate tiers out of
-order; CF-802 and CF-803 for logging settings; CF-811 for an alarm list
+#89, and warning CW-511 for each on a unit with `time.sync.mode: none`
+(D-378); CF-801 for aggregate tiers out of order; CF-802 and CF-803 for logging settings; CF-811 for an alarm list
 given in two files; CF-812 for an alarm id given twice on a tag; CF-813 for
 limits out of order; CF-814 and CF-815 for alarms on STRING and BOOL tags;
 warning CW-805 for a logging `interval` shorter than the tag's refresh, its
@@ -413,6 +413,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-508 | `src/tag_rules.cpp` |
 | CF-509 | `src/tag_rules.cpp` |
 | CW-510 | `src/tag_rules.cpp` |
+| CW-511 | `src/tag_rules.cpp` |
 | CF-520 | `src/expression.cpp`, `src/schema.cpp` |
 | CF-521 | `src/expression_types.cpp` |
 | CF-522 | `src/expression_types.cpp` |
