@@ -395,19 +395,20 @@ Files driven_from(std::string_view driver, std::string_view task) {
     return files;
 }
 
-// The review of #208 (M2): an output is driven only from the task that
-// owns its AUTO request (control schema 9.2). A written `task` other than
-// the driving program's is CF-1011 at that `task`, in either order; when
-// the two agree, or only one is given, that task owns `req_auto`.
+// Control schema 9.2: an output is driven only from the task that owns
+// its AUTO request. A written `task` other than the driving program's is
+// CF-917 of stage 5 at that `task`, in either order (c64, D-373; stage 6's
+// CF-1011 stays behind it as a guard, which no tree reaches); when the two
+// agree, or only one is given, that task owns `req_auto`.
 TEST(TagSetBuilder, AnOutputsTaskAndTheTaskThatDrivesIt) {
     EXPECT_EQ(built_lines(driven_from("normal", "slow")),
-              Lines{"outputs/ps1.yaml:2:130: error CF-1011: tag set: output "
-                    "ps1.pump has the task slow but is driven from the task "
-                    "normal"});
+              Lines{"outputs/ps1.yaml:2:130: error CF-917: output "
+                    "\"ps1.pump\" has the task \"slow\" but is driven from "
+                    "the task \"normal\""});
     EXPECT_EQ(built_lines(driven_from("slow", "normal")),
-              Lines{"outputs/ps1.yaml:2:130: error CF-1011: tag set: output "
-                    "ps1.pump has the task normal but is driven from the task "
-                    "slow"});
+              Lines{"outputs/ps1.yaml:2:130: error CF-917: output "
+                    "\"ps1.pump\" has the task \"normal\" but is driven from "
+                    "the task \"slow\""});
     const Lines agree = built_lines(driven_from("slow", "slow"));
     EXPECT_EQ(starting_with(agree, "tag ps1.pump.req_auto"),
               Lines{"tag ps1.pump.req_auto control.slow bool"});
@@ -415,6 +416,91 @@ TEST(TagSetBuilder, AnOutputsTaskAndTheTaskThatDrivesIt) {
     EXPECT_EQ(starting_with(driver_only, "tag ps1.pump.req_auto"),
               Lines{"tag ps1.pump.req_auto control.slow bool"});
     // Only the written task: TheOwnersOfAnOutputsTags, ps1.lamp.
+}
+
+// CF-917 only where its cause is: a written task that does not exist is
+// CF-310 alone; a program in no task (CF-901) drives from no task; an
+// output no program drives has no driving task; and one output driven by
+// two programs is reported once, for the first.
+TEST(TagSetBuilder, CF917OnlyWhereItsCauseIs) {
+    EXPECT_EQ(built_lines(driven_from("normal", "fast")),
+              Lines{"outputs/ps1.yaml:2:130: error CF-310: task \"fast\" "
+                    "does not exist"});
+    Files unlisted = driven_from("normal", "slow");
+    unlisted["control/tasks.yaml"] =
+        "tasks:\n  normal: { period: 100ms }\n  slow: { period: 1s }\n";
+    EXPECT_EQ(built_lines(unlisted),
+              Lines{"control/ps1_pump.yaml:1:10: error CF-901: program "
+                    "\"ps1_pump\" must be in exactly one task"});
+    Files undriven = driven_from("normal", "slow");
+    undriven.erase("control/ps1_pump.yaml");
+    undriven["control/tasks.yaml"] =
+        "tasks:\n  normal: { period: 100ms }\n  slow: { period: 1s }\n";
+    EXPECT_EQ(starting_with(built_lines(undriven), "tag ps1.pump.req_auto"),
+              Lines{"tag ps1.pump.req_auto control.slow bool"});
+    Files twice = driven_from("normal", "slow");
+    twice["control/tasks.yaml"] =
+        "tasks:\n  normal: { period: 100ms, programs: [ps1_pump] }\n"
+        "  slow: { period: 1s }\n"
+        "  fast: { period: 10ms, programs: [ps1_pump2] }\n";
+    std::string second(PROGRAM);
+    for (const std::string_view name : {"ps1_pump", "ps1.written"}) {
+        second.insert(second.find(name) + name.size(), "2");
+    }
+    twice["control/ps1_pump2.yaml"] = second;
+    twice["tags/site.yaml"] +=
+        "  - { name: ps1.written2, type: internal, value_type: bool }\n";
+    EXPECT_EQ(built_lines(twice),
+              Lines{"outputs/ps1.yaml:2:130: error CF-917: output "
+                    "\"ps1.pump\" has the task \"slow\" but is driven from "
+                    "the task \"normal\""});
+}
+
+// The review of PR 597: which driver and which definition CF-917 judges.
+// The first program that drives an output counts, even when it agrees (a
+// second driver is CF-916's, phase 6); an output given twice is judged by
+// its first definition's `task`; a program in two tasks drives from none.
+TEST(TagSetBuilder, CF917JudgesTheFirstDriverAndDefinition) {
+    // The agreeing driver first, then one of another task: no CF-917.
+    Files agree_first = driven_from("slow", "slow");
+    agree_first["control/tasks.yaml"] =
+        "tasks:\n  normal: { period: 100ms, programs: [ps1_pump2] }\n"
+        "  slow: { period: 1s, programs: [ps1_pump] }\n";
+    std::string second(PROGRAM);
+    for (const std::string_view name : {"ps1_pump", "ps1.written"}) {
+        second.insert(second.find(name) + name.size(), "2");
+    }
+    agree_first["control/ps1_pump2.yaml"] = second;
+    agree_first["tags/site.yaml"] +=
+        "  - { name: ps1.written2, type: internal, value_type: bool }\n";
+    EXPECT_EQ(starting_with(built_lines(agree_first), "tag ps1.pump.req_auto"),
+              Lines{"tag ps1.pump.req_auto control.slow bool"});
+    // One output in two files, `slow` first: judged against `slow`.
+    Files twice = driven_from("normal", "slow");
+    twice["outputs/ps2.yaml"] =
+        "outputs:\n  - { name: ps1.pump, area: ps1, kind: single, target: "
+        "ps1.m1.run_cmd, no_feedback: true, interlocks: [], safe_state: off, "
+        "task: normal }\n";
+    const Lines lines = built_lines(twice);
+    EXPECT_EQ(starting_with(lines, "outputs/ps1.yaml"),
+              Lines{"outputs/ps1.yaml:2:130: error CF-917: output "
+                    "\"ps1.pump\" has the task \"slow\" but is driven from "
+                    "the task \"normal\""});
+    // The second definition is CF-302 alone (an output given twice; its
+    // first generated tag names it, OutputRules).
+    EXPECT_EQ(starting_with(lines, "outputs/ps2.yaml"),
+              Lines{"outputs/ps2.yaml:2:13: error CF-302: tag "
+                    "\"ps1.pump.mode\" is defined twice; first at "
+                    "outputs/ps1.yaml:2"});
+    // A program in two tasks: CF-901 alone.
+    Files two_tasks = driven_from("normal", "slow");
+    two_tasks["control/tasks.yaml"] =
+        "tasks:\n  normal: { period: 100ms, programs: [ps1_pump] }\n"
+        "  slow: { period: 1s }\n"
+        "  fast: { period: 10ms, programs: [ps1_pump] }\n";
+    EXPECT_EQ(built_lines(two_tasks),
+              Lines{"control/ps1_pump.yaml:1:10: error CF-901: program "
+                    "\"ps1_pump\" must be in exactly one task"});
 }
 
 // The smallest tree: the processes always there, their owners, the two
