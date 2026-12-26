@@ -22,6 +22,7 @@ The library is built in slices. These are the first two:
 | The write budget of fail-safe writes, shared by the scan and command threads without a lock (D-272) | `src/fail_safe_budget.h` | 8.9, 8.13.4 |
 | The open of local channels and their hand-over to the scan thread, and the orderly stop of local outputs and the end of a channel at a reload (D-353, D-355), internal (D-254) | `src/channel_opener.h`, `src/local_stop.h` | 13.4, 13.5 |
 | The local outputs across a change: which ones end, the lines of those that stay, and the ones a restart left without a writer (D-355), internal | `src/channel_end.h`, `src/kept_lines.h`, `src/last_served.h` | 13.5 |
+| Helper threads of local I/O: each channel placed on a helper (`Hal::placement`) gets one, started by the scan runner at its first open; the scan and the helper exchange requests and results through the channel's mailbox, one in flight, with no lock and no system call on the scan's side (D-359) | `src/helper_mailbox.h`, `src/helper_thread.h`, `src/scan_engine_helper.cpp` | 13.1, 13.5 |
 | The stop step of local outputs as `scada-io-safe` runs it (D-274, D-354) | `scada/driver/stop_step_process.h`, `src/stop_step.h` | 13.4 |
 | The record of the configuration `scada-io` serves, which its stop step reads (D-354), internal | `src/running_config.h` | 13.4 |
 | The fail-safe journal to the log, internal (D-274) | `src/fail_safe_log.h` | 8.13.5, 13.4 |

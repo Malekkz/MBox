@@ -46,14 +46,19 @@ namespace {
     return "other";
 }
 
-// The memory lock of D-312, logged once: INFO when held, WARNING with the
-// errno when refused, after which the process runs in the fallback mode of
+// The memory lock of D-312, logged once: INFO when held, then the WARNING
+// of D-357 if compaction can move locked pages; WARNING with the errno when
+// refused, after which the process runs in the fallback mode of
 // DI 2.5 and 13.1. A refusal never stops the start (reference 4.3).
 void lock_memory(Logger& logger) {
     const int error = driver::lock_process_memory();
     if (error == 0) {
         logger.log(LogLevel::INFO, "memory locked",
                    {{"MESSAGE_ID", "io-memory-locked"}});
+        // Only with the lock held: with nothing locked, the setting moves
+        // nothing that the lock would keep (D-357).
+        warn_if_locked_pages_movable(logger,
+                                     std::string(COMPACT_UNEVICTABLE_ALLOWED));
         return;
     }
     logger.log(LogLevel::WARNING,

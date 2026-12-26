@@ -81,7 +81,7 @@ void KeptLines::write(Output& output, const OrderChoice& choice,
     const auto held =
         std::ranges::find(channels_, output.place.channel,
                           [](const Held& each) { return each.index; });
-    if (held == channels_.end() || config_ == nullptr) {
+    if (held == channels_.end() || held->gone || config_ == nullptr) {
         return;
     }
     const CompiledChannel& channel = config_->channels[output.place.channel];
@@ -100,7 +100,16 @@ void KeptLines::write(Output& output, const OrderChoice& choice,
         hal_->set_safe_state(channel, *held->state, writes, results);
     const bool applied =
         status == HalStatus::OK && results.front() == HalWriteResult::OK;
-    if (applied) {
+    if (status == HalStatus::GONE) {
+        // Its device went away: no call follows but the close (13.5), and
+        // no level of its lines is known any more (D-351).
+        held->gone = true;
+        for (Output& each : outputs_) {
+            if (each.place.channel == held->index) {
+                each.written.reset();
+            }
+        }
+    } else if (applied) {
         output.written = writes.front().value;
     } else if (status == HalStatus::OK &&
                results.front() == HalWriteResult::UNKNOWN) {

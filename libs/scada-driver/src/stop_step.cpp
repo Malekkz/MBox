@@ -152,12 +152,15 @@ public:
                                report.limited + report.not_compiled);
             const std::string not_opened =
                 std::to_string(report.not_opened + report.not_begun);
+            // Not a failure: no line of theirs is on the unit (D-351).
+            const std::string absent = std::to_string(report.absent);
             (void)log_->push(LogLevel::NOTICE, clock_->realtime_ns(),
                              "stop step done",
                              {{"MESSAGE_ID", "io-safe-done"},
                               {"WRITTEN", written},
                               {"NOT_CARRIED_OUT", failed},
-                              {"CHANNELS_NOT_SERVED", not_opened}});
+                              {"CHANNELS_NOT_SERVED", not_opened},
+                              {"CHANNELS_ABSENT", absent}});
         } catch (const std::bad_alloc&) {
             return;
         }
@@ -261,6 +264,15 @@ public:
 
     // No try is left: what was not written is counted and logged.
     void give_up() noexcept {
+        if (state_ == nullptr && opened_ == HalStatus::ABSENT) {
+            // Final and no failure (the committee on #525; D-351): no
+            // device of the channel is on the unit, so no line of it is
+            // left to drive, and no write of it failed.
+            ++report_->absent;
+            log_->channel(*channel_, "absent", LogLevel::WARNING);
+            planned_.clear();
+            return;
+        }
         if (state_ == nullptr && opened_ != HalStatus::OK) {
             ++report_->not_opened;
             log_->channel(*channel_,

@@ -186,6 +186,23 @@ TEST_F(KeptLinesTest, TheDestructorEndsEveryOutput) {
     EXPECT_LT(lines_.last_safe_call, lines_.last_close_call);
 }
 
+// The device goes away while its lines are held (D-351): the first write
+// finds it, nothing more is sent to it but the close, and each line is
+// opened again as it is then found.
+TEST_F(KeptLinesTest, AChannelGoneWhileHeldIsNotWrittenAgain) {
+    hold();
+    const std::uint32_t calls = lines_.calls;
+    lines_.gone.store(true);
+    kept_->limit_passed();
+    EXPECT_EQ(lines_.calls, calls + 1);
+    kept_->hand_over(next_);
+    EXPECT_EQ(next_keys(LAMP).at_start, AtStart::HOLD);
+    EXPECT_EQ(next_keys(HORN).at_start, AtStart::HOLD);
+    kept_->close();
+    EXPECT_EQ(lines_.closes, 1U);
+    EXPECT_EQ(lines_.calls_after_close, 0U);
+}
+
 // A channel that was not open has no line to hold.
 TEST_F(KeptLinesTest, AChannelNeverOpenIsNotHeld) {
     const std::array<OutputAt, 1> staying{LAMP};

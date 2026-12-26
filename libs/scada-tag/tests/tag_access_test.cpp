@@ -550,9 +550,18 @@ TEST_F(TagAccess, Conformance06AnOwnerThatStopsCleanlyReadsAsDownAtOnce) {
     EXPECT_EQ(std::bit_cast<double>(value.value), LEVEL);
     EXPECT_EQ(value.change_count, 1U);
 
-    // The owner comes back: readers recover without resolving again.
+    // The owner comes back: readers recover without resolving again. The
+    // record of the previous life is marked BAD with NOT_INIT before the
+    // owner is RUNNING, its value kept (section 6.3, decision D-369), until
+    // the owner writes it again.
     io() = attached("io");
     ASSERT_NE(io(), nullptr);
+    ASSERT_EQ(web()->read(level, value), SCADA_OK);
+    EXPECT_EQ(value.quality, SCADA_QUALITY_BAD);
+    EXPECT_EQ(value.quality_flags, SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME);
+    EXPECT_EQ(std::bit_cast<double>(value.value), LEVEL);
+    ASSERT_EQ(io()->write(handle_of(*io(), "plant.level"), level_value(LEVEL)),
+              SCADA_OK);
     ASSERT_EQ(web()->read(level, value), SCADA_OK);
     EXPECT_EQ(value.quality, SCADA_QUALITY_GOOD);
     EXPECT_EQ(value.quality_flags, SCADA_FLAG_LOCAL_TIME);
@@ -904,6 +913,9 @@ TEST_F(TagAccess, AStoredLengthBeyondTheSlotIsRefused) {
     EXPECT_EQ(length, 0U);
 }
 
+// A restarted owner keeps its values, marked BAD with NOT_INIT until it
+// writes them again (section 6.3, decision D-369), and readers keep their
+// handles.
 TEST_F(TagAccess, ARestartedOwnerKeepsItsValuesAndReadersTheirHandles) {
     const std::uint32_t level = handle_of(*web(), "plant.level");
     ASSERT_EQ(io()->write(handle_of(*io(), "plant.level"), level_value(LEVEL)),
@@ -914,13 +926,55 @@ TEST_F(TagAccess, ARestartedOwnerKeepsItsValuesAndReadersTheirHandles) {
     scada_value value{};
     ASSERT_EQ(web()->read(level, value), SCADA_OK);
     EXPECT_EQ(std::bit_cast<double>(value.value), LEVEL);
-    EXPECT_EQ(value.quality, SCADA_QUALITY_GOOD);
+    EXPECT_EQ(value.quality, SCADA_QUALITY_BAD);
+    EXPECT_EQ(value.quality_flags, SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME);
+    // The write, then the mark.
+    EXPECT_EQ(value.change_count, 2U);
     ASSERT_EQ(
         io()->write(handle_of(*io(), "plant.level"), level_value(OTHER_LEVEL)),
         SCADA_OK);
     ASSERT_EQ(web()->read(level, value), SCADA_OK);
     EXPECT_EQ(std::bit_cast<double>(value.value), OTHER_LEVEL);
-    EXPECT_EQ(value.change_count, 2U);
+    EXPECT_EQ(value.quality, SCADA_QUALITY_GOOD);
+    EXPECT_EQ(value.change_count, 3U);
+}
+
+// Decision D-369: the attach that marks the records of a reused region
+// writes them from its own thread, but the owner's writer thread is still
+// the first that writes after it (section 13.2): a debug build would stop
+// the process at the write below if the attach had taken that place.
+TEST_F(TagAccess, TheMarkOfARestartDoesNotTakeTheOwnersWriterThread) {
+    io().reset();
+    io() = attached("io");
+    ASSERT_NE(io(), nullptr);
+    const std::uint32_t level = handle_of(*io(), "plant.level");
+    int written = SCADA_E_INVALID;
+    std::thread writer(
+        [&] { written = io()->write(level, level_value(OTHER_LEVEL)); });
+    writer.join();
+    EXPECT_EQ(written, SCADA_OK);
+    scada_value value{};
+    ASSERT_EQ(web()->read(handle_of(*web(), "plant.level"), value), SCADA_OK);
+    EXPECT_EQ(value.quality, SCADA_QUALITY_GOOD);
+}
+
+// Decision D-369: an attach that marked records notifies once, after
+// RUNNING: the process's cycle counter moves by exactly one. An attach that
+// created its regions marks nothing and leaves it.
+TEST_F(TagAccess, ARestartThatMarksAdvancesTheCycleOnce) {
+    std::uint32_t before = 0;
+    {
+        const MappedRegion proc = map_file("proc.io");
+        before =
+            load_shared(proc_of(proc).cycle_seq, std::memory_order_acquire);
+    }
+    io().reset();
+    io() = attached("io");
+    ASSERT_NE(io(), nullptr);
+    const MappedRegion proc = map_file("proc.io");
+    EXPECT_EQ(load_shared(proc_of(proc).cycle_seq, std::memory_order_acquire),
+              before + 1);
+    EXPECT_EQ(before, 0U);  // the first attach created the regions
 }
 
 // What one reader of a race found. A read while the owner is judged down

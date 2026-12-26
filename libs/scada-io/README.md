@@ -110,15 +110,16 @@ What it does (slices 107-b1, 107-b2 and 107-g):
     a channel with such a line; nothing is allocated.
   - The read of the cycle is one `get values` call per request, and
     allocates nothing. A failed call gives no sample. A chip removed after
-    the open makes the read answer GONE (ENODEV, DI 13.5): a channel with
-    inputs only is closed and opened again by its chip's label when the
-    chip is back, without a restart; a channel with an output stays FAILED
-    until #525's second part (D-346, D-351). This relies on the kernel
-    answering ENODEV to a request's `get values` once its chip is removed.
-    Recent kernels' GPIO character device does, and the gpio-sim test
-    checks it on the pipeline's kernels; an older kernel may not notice
-    the removal, and the read then fails otherwise (FAILED) or keeps
-    answering, so the chip is not found again without a restart.
+    the open makes the read answer GONE (ENODEV, DI 13.5): the channel is
+    closed and opened again by its chip's label when the chip is back,
+    without a restart (D-346). The framework ends a channel with outputs
+    too (D-351), but `scada-io` serves no output before 107-c2b-3, and the
+    backend's writes, with their GONE, come with it. This relies on the
+    kernel answering ENODEV to a request's `get values` once its chip is
+    removed. Recent kernels' GPIO character device does, and the gpio-sim
+    test checks it on the pipeline's kernels; an older kernel may not
+    notice the removal, and the read then fails otherwise (FAILED) or
+    keeps answering, so the chip is not found again without a restart.
 - An `iio` channel is compiled and checked, and marked as not run until its
   backend is built (slice 107-h). Opening one is FAILED.
 

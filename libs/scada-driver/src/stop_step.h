@@ -55,7 +55,11 @@ void sleep_for(std::int64_t wait_ns) noexcept;
 struct StopStepReport {
     std::size_t channels = 0;  // channels that run, each tried once
     std::size_t opened = 0;    // of them opened
-    // Not opened: FAILED or ABSENT (their lines are as the stop left them).
+    // ABSENT: no device of the channel is on the unit (an unplugged chip),
+    // so it has no line to write. Final, and not a failure (D-351).
+    std::size_t absent = 0;
+    // Not opened: still FAILED at the bound (their lines are as the stop
+    // left them).
     std::size_t not_opened = 0;
     std::size_t written = 0;  // writes answered OK
     // REFUSED, NOT_WRITTEN or UNKNOWN at the last try, or its channel was
@@ -80,7 +84,9 @@ struct StopStepReport {
 // the bound: a channel whose open is FAILED (a line the ended process or
 // another still holds), and an output whose write is NOT_WRITTEN or UNKNOWN
 // (a blocked bus). Its channel stays open meanwhile, so that no line
-// already written is released early. ABSENT and REFUSED are final.
+// already written is released early. ABSENT and REFUSED are final; an
+// ABSENT channel is no failure: its outputs are not logged as writes that
+// failed, and it is counted apart (`absent`, CHANNELS_ABSENT; D-351).
 [[nodiscard]] StopStepReport run_stop_step(
     const Hal& hal, CompiledConfig& config, const Clock& clock, LogQueue* log,
     const StepWait& wait = sleep_for) noexcept;

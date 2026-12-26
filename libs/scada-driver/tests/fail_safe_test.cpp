@@ -434,6 +434,69 @@ TEST(FailSafeRepeats, OkAppliesAndIsNotRepeated) {
     EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
 }
 
+// --- Late answers (D-359) ----------------------------------------------------
+
+// A write's attempt: every change of the row's state or condition makes a
+// write of the attempt before late.
+TEST(FailSafeLate, TheAttemptMovesAtEveryStateOrConditionChange) {
+    Rig rig;
+    seen_up(rig);
+    const std::uint32_t before = rig.table.attempt(0);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    const std::uint32_t sent = rig.table.attempt(0);
+    EXPECT_NE(sent, before);  // CONTROL_LOST entered, PENDING
+    // Nothing changes while the write is out: the answer is of this attempt.
+    rig.table.evaluate(0, 2 * SECOND_NS, input(ControlRead::DOWN));
+    EXPECT_EQ(rig.table.attempt(0), sent);
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::OK);
+    EXPECT_NE(rig.table.attempt(0), sent);  // APPLIED
+}
+
+// The condition ends and starts again while a write of the first is out:
+// a late OK must not apply the new condition, and is journalled.
+TEST(FailSafeLate, ALateOkLeavesTheNewConditionPendingAndIsJournalled) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    const std::uint32_t sent = rig.table.attempt(0);
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::UP)));   // ended
+    ASSERT_TRUE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));  // again
+    ASSERT_NE(rig.table.attempt(0), sent);
+    (void)rig.records();
+    rig.table.late(0, 5 * SECOND_NS, HalWriteResult::OK);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    const std::vector<FailSafeRecord> records = rig.records();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records[0].event, FailSafeEvent::LATE_WRITE);
+    EXPECT_EQ(records[0].to, FailSafeState::PENDING);
+    EXPECT_EQ(records[0].condition, FailSafeCondition::CONTROL_LOST);
+}
+
+TEST(FailSafeLate, ALateRefusalCountsNoRefusalAndIsJournalled) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::UP)));
+    ASSERT_TRUE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+    (void)rig.records();
+    // Three late refusals: none counts toward max_refusals (3).
+    for (int each = 0; each < 3; ++each) {
+        rig.table.late(0, 5 * SECOND_NS, HalWriteResult::REFUSED);
+    }
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    EXPECT_EQ(rig.records().size(), 3U);
+}
+
+TEST(FailSafeLate, ALateNotWrittenIsNotJournalled) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    (void)rig.records();
+    rig.table.late(0, 3 * SECOND_NS, HalWriteResult::NOT_WRITTEN);
+    EXPECT_TRUE(rig.records().empty());
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+}
+
 TEST(FailSafeRepeats, ARefusalRepeatsAfterTheRetryAndFailsAtTheMost) {
     Rig rig;
     seen_up(rig);
@@ -566,6 +629,100 @@ TEST(FailSafeRepeats, AChannelNeverOpenedStaysPendingAndNeverFails) {
         ASSERT_FALSE(rig.step(second * SECOND_NS, unusable));
     }
     EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+}
+
+// --- A channel gone (13.5; the committee's rule 1 on #525, D-351) ----------
+
+// The level an applied write set is no longer known: APPLIED goes back to
+// PENDING with one LEVEL_UNKNOWN record, nothing goes while the device is
+// away, and the write goes at once at its return, journalled as a first.
+TEST(FailSafeLevelUnknown, AnAppliedRowIsPendingAgainAndSentAtTheReturn) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::OK);
+    ASSERT_EQ(rig.state(), FailSafeState::APPLIED);
+    (void)rig.records();
+    const auto unusable = input(ControlRead::DOWN, auto_mode(), false);
+    rig.step(3 * SECOND_NS, unusable);
+    rig.table.level_unknown(0, 3 * SECOND_NS);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    const std::vector<FailSafeRecord> ended = rig.records();
+    ASSERT_EQ(ended.size(), 1U);
+    EXPECT_EQ(ended.front().event, FailSafeEvent::LEVEL_UNKNOWN);
+    EXPECT_EQ(ended.front().from, FailSafeState::APPLIED);
+    EXPECT_EQ(ended.front().to, FailSafeState::PENDING);
+    EXPECT_EQ(ended.front().condition, FailSafeCondition::CONTROL_LOST);
+    EXPECT_EQ(ended.front().mono_ns, 3 * SECOND_NS);
+    EXPECT_FALSE(rig.step(100 * SECOND_NS, unusable));
+    // Back well within the retry: sent at once.
+    ASSERT_TRUE(rig.step(100 * SECOND_NS + 1, input(ControlRead::DOWN)));
+    const std::vector<FailSafeRecord> sent = rig.records();
+    ASSERT_EQ(sent.size(), 1U);
+    EXPECT_EQ(sent.front().event, FailSafeEvent::FIRST_WRITE);
+    rig.table.result(0, 100 * SECOND_NS + 1, HalWriteResult::OK);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+}
+
+// It starts afresh: the refusals counted before the APPLIED do not carry.
+TEST(FailSafeLevelUnknown, TheRefusalsStartAgain) {
+    Rig rig;
+    seen_up(rig);
+    std::int64_t now = 2 * SECOND_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    now += RETRY_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::OK);
+    rig.table.level_unknown(0, now);
+    now += RETRY_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);  // one of three, not three
+}
+
+// Only APPLIED changes: PENDING still waits, FAILED has stopped trying,
+// and NONE claims nothing. None of them is journalled.
+TEST(FailSafeLevelUnknown, EveryOtherStateIsLeftAsItIs) {
+    Rig none;
+    seen_up(none);
+    none.table.level_unknown(0, 2 * SECOND_NS);
+    EXPECT_EQ(none.state(), FailSafeState::NONE);
+    EXPECT_TRUE(none.records().empty());
+
+    Rig pending;
+    seen_up(pending);
+    ASSERT_TRUE(pending.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    (void)pending.records();
+    pending.table.level_unknown(0, 2 * SECOND_NS);
+    EXPECT_EQ(pending.state(), FailSafeState::PENDING);
+    EXPECT_TRUE(pending.records().empty());
+
+    Rig failed;
+    seen_up(failed);
+    ASSERT_TRUE(failed.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    failed.table.limit_spent(0, 2 * SECOND_NS);
+    ASSERT_EQ(failed.state(), FailSafeState::FAILED);
+    (void)failed.records();
+    failed.table.level_unknown(0, 3 * SECOND_NS);
+    EXPECT_EQ(failed.state(), FailSafeState::FAILED);
+    EXPECT_TRUE(failed.records().empty());
+}
+
+// A row that ends had its one write answered, and its line is released
+// next: nothing is sent again (D-353).
+TEST(FailSafeLevelUnknown, ARowThatEndsIsLeftApplied) {
+    Rig rig;
+    seen_up(rig);
+    rig.table.end(0, 2 * SECOND_NS);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::UP)));
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::OK);
+    ASSERT_EQ(rig.state(), FailSafeState::APPLIED);
+    (void)rig.records();
+    rig.table.level_unknown(0, 3 * SECOND_NS);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    EXPECT_TRUE(rig.records().empty());
 }
 
 TEST(FailSafeRepeats, ASpentWriteLimitFails) {

@@ -6,7 +6,7 @@
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
-| Agrees with | Tag database contract 2.10 (sections 2, 3, 5, 8, 12, 13.2, 14 and 14.1); driver interface contract 0.36 (`driver-interface.md`, #99), except at the open points of #136 |
+| Agrees with | Tag database contract 2.11 (sections 2, 3, 5, 8, 12, 13.2, 14 and 14.1); driver interface contract 0.36 (`driver-interface.md`, #99), except at the open points of #136 |
 | Owners of this contract | `scada-conf`, `libscada-conf` |
 
 This contract fixes the configuration tree that people write by hand. It has
@@ -780,7 +780,7 @@ The keys of the common part. Keys that apply only to some kinds are marked.
 | `storage` | `volatile`, `nvm` | required for `rw` and `wo` (CF-619) | `nvm`: a write goes to the device's non-volatile memory, whose write count is limited. There is no default, because devices rarely say which of their registers go to flash, and a wrong `volatile` lets a program wear it out |
 | `write_limits` | `{ min_interval, max_per_day }` | none; for `nvm`, `{ min_interval: 1h, max_per_day: 10 }` | Writes beyond them are refused by the driver framework, whatever their source; a write counts when its first byte is sent. `max_per_day` is 0 to 100,000; a larger value is CF-204 (0.30) |
 | `dangerous` | bool | `false` | Writing it has effects beyond the point (a reset that acts for every master, a factory reset, a test function). Section 7.2 |
-| `invert` | bool | `false` | For a BOOL point: the device's 1 is `false`. Applied on read and on write |
+| `invert` | bool | `false` | For a BOOL point: the device's 1 is `false`. Applied on read and on write. Not with an explicit write encoding (A.5): an output whose target has both is CF-646 at stage 7 (0.31) |
 | `poll_group` | poll group reference | `normal` | |
 | `max_age` | duration, `10ms` to `1d` | 3 times the poll group period | Beyond it the tag gets STALE (reference 6.2). For reported points the meaning is that of the driver interface contract. A point is COMM_FAIL only once its unit has been asked and has not answered; on a line or connection shared by many units that can take a long time after a common failure (driver interface 6.2 and 7.3: about `E` x `timeout` for `E` units, 102 s for 100 units with the defaults), so set it on every point that matters, with a `timeout` near the line's real latency and fewer units per line or connection (D-138, D-290) |
 | `update_period` | duration | none | How often the device itself refreshes the value; for validation only (CF-611) |
@@ -1225,11 +1225,34 @@ name         = name_segment { "." name_segment } ;      (no space inside; a "." 
   `time`, `T#10ms`) and `0x1G` are CF-520. A `name` ends at the first
   character that cannot continue it, so `a-b` is `a`, `-`, `b` (a
   subtraction) and a name holding `-` must be written with `tag("…")`.
+- **Misreadings (CW-531).** Two forms read as something else than a tag of
+  the same name, and stage 5 warns where that tag exists: a subtraction
+  written with no space or parenthesis whose text is a tag's name
+  (`ps1.pump-2` is `ps1.pump - 2` though a tag `ps1.pump-2` exists), at
+  every level of a chain; and a literal word (`TRUE`, `FALSE`, `GOOD`,
+  `UNCERTAIN`, `BAD`) whose text, exactly as written, is a tag's name (`true`
+  when a tag `true` exists; `TRUE` beside it is not). A subtraction with a
+  space (`a - 2`) is meant as one, since a tag name holds no space. The
+  tree still validates; write the tag as `tag("…")`.
 - **Case.** Reserved words, function names and the `T#` prefix are
   case-insensitive (`IF(`, `Sum(`, `t#5s`); the units of a `time` (`ms`,
   `s`, `m`, `h`, `d`) are lower case only (`T#5S` is CF-520); the `e` of an
   exponent may be `e` or `E`; tag, parameter and variable names are
   case-sensitive, as in section 2.1.
+
+**Quoting in YAML.** An expression is a YAML scalar, and a plain one ends
+where YAML says: a space followed by `#` starts a comment, which drops the
+rest of the line, so `condition: a > 5 #x and b` is the condition `a > 5`.
+Stage 3 warns (CW-530) for every scalar typed as an expression (run-time,
+configuration, `for` value, or an expression where a number may stand) that
+a comment ended this way; the tree still validates. Either remedy silences
+it: quote the expression if the text after ` #` belongs to it, or move a
+comment that is meant as one to its own line. Write an expression as
+a quoted scalar when it holds ` #` or `: `, starts with `*`, `&`, `!`, `%`,
+`@`, `|`, `>`, `'`, `"` or `- `, or stands in a flow collection and holds a
+`,`. Double quotes need no escape for the single-quoted strings of a
+configuration expression; a `"` inside them, as in `tag("…")`, is written
+`\"`, or the expression is single-quoted with its `'` doubled.
 
 **Syntax.**
 
@@ -2039,6 +2062,8 @@ runtime diagnostics only.
 | CF-527 | A virtual tag whose result type does not match `value_type` | `{name}: the expression gives {type}` |
 | CF-528 | An integer literal above 2^63 − 1, or a real literal that underflows to zero or overflows (section 5.6) | `literal {text} is out of range` |
 | CF-529 | A call of a name that is not a function (section 5.6) | `{name} is not a function` |
+| CW-530 | A plain scalar typed as an expression that a comment (` #`) ended, at stage 3 (section 5.6, "Quoting in YAML") | `a comment ends this plain expression; quote the expression if " #…" belongs to it, or move the comment to its own line` |
+| CW-531 | A subtraction written with no space, or a literal word, whose text is the name of an existing tag, at stage 5 (section 5.6, "Misreadings") | `{text} is read as {a subtraction \| the literal WORD}, but tag {text} exists; write tag("{text}")` |
 | CF-516 | An integer scaling that cannot fit the value type for the raw type's whole range | `{name}: raw x gain + offset can exceed {type}` |
 | CF-517 | A `value_type` of `int64` or `uint64` with a scaling that is not integer: `divide_by` above 1, a `gain` or `offset` written as a decimal, or `exponent_from` (section 4.7) | `{name}: value_type {type} needs an integer scaling; use float64` |
 
@@ -2087,7 +2112,7 @@ runtime diagnostics only.
 | CF-709 | No `feedback` and no `no_feedback` | `output {name} needs feedback or no_feedback: true` |
 | CF-710 | No `safe_state` | `output {name} needs a safe_state` |
 | CF-711 | A switching output without `interlocks`. Ruled by the product owner (O-21) | `output {name} needs interlocks (an empty list if none applies)` |
-| CW-712 | A switching output with `interlocks: []` | `output {name} has no interlock` |
+| CW-712 | Retired in 0.32 (D-365) and kept reserved: no longer given. An empty interlock list, or a map with both lists empty, is accepted without a diagnostic; only a missing `interlocks` is refused (CF-711) | — |
 | CF-713 | A value (limit, safe value, release) outside the target's type | `output {name}: {key} does not fit the target's type` |
 | CF-714 | `refresh` on a kind other than `setpoint`, on an `nvm` target, with `sbo`; `release` in `on_shutdown` or `on_control_loss` without `limits.release` | `output {name}: {reason}` |
 | CF-715 | A feedback tag of the wrong kind for the output's kind | `output {name}: feedback must be {kind}` |
@@ -3969,7 +3994,7 @@ depended on a ruling now cite it as "(ruling X-n)" or "(O-n)". Recorded in
 | O-18 | A writer late into a new generation | Sends its `hold` outputs safe after `data_plane.generation_change_limit`, measuring it itself; removed outputs get their old `on_shutdown` (13.5) | Reference 5.5; a writer slower than the limit trips its `hold` outputs on every tag-set change, which the owner accepted | Hold whatever the duration, alarm only |
 | O-19 | `scada-tagd` hangs during a tag-set change | Nothing is made safe; the old configuration stays in force; the apply is `incomplete` and completes when `scada-tagd` restarts (13.5) | Control is not lost; switching back would race a resuming `scada-tagd` | Switch `active` back after the limit |
 | O-20 | After the stop step of `scada-io` releases a line | Nothing is promised: a deployment requirement (Annex B.4) | The kernel promises no level for a released line | A process that keeps holding the lines |
-| O-21 | Switching outputs without `interlocks` | The key is required; an empty list is allowed with CW-712 (7.2) | A missing interlock must be a decision, not an omission | Optional key |
+| O-21 | Switching outputs without `interlocks` | The key is required; an empty list is allowed (7.2), without a warning since 0.32 (D-365) | A missing interlock must be a decision, not an omission | Optional key |
 
 The rulings of the driver interface contract that this contract uses:
 X-6 (replayed events, deferred to the historian contract), X-10, X-11, and
@@ -4116,7 +4141,10 @@ the reference finds it.
 | 0.29 | 2026-12-23 | Ruled by the committee at the product owner's request (#521, option A, https://github.com/Malekkz/MBox/issues/521#issuecomment-7989478668; D-341). D-122 put CW-606 and CW-608 in the check mode at stage 7, and 13.1's line form did not allow them there, so no check gave them. 13.1: a check may also write exactly `CW-606` and `CW-608`, as warnings only; `CF-606`, `CF-608` and any other code outside 641 to 699 still make the run CF-1012. 1.4: the stage-7 row lists both. 10.6: both rows say how each is counted, and CW-608 counts the line alone, no longer "and the pacing", which is CW-606's. **Migration:** no tree changes, and no key, default, file format, `config_hash` or error changes. A check may now also write these two warnings, which never block a commit (X-13), so a tree whose poll groups its pacing or its serial line cannot serve is now accepted with CW-606 or CW-608 where it was accepted with none. |
 | 0.29 (erratum) | 2026-12-24 | Editorial, no version bump and no change of behaviour (#136, the lead's errata of 2026-12-24): the header's "Agrees with" cites tag database contract 2.10 and driver interface contract 0.36, the versions in force, where it cited 1.2 and 0.7; the sections cited are unchanged, and the points still open between this contract and the driver interface contract are those listed on #136. Section 3's row of `limits.max_devices_per_channel` names CF-605, the code section 10.6 gives and validation uses (D-123), where it named CF-1002, which counts the devices and channels of the unit. 13.5 cites D-27 for `/etc/scada/tag-set.json`, where it cited D-26, which does not name that file. **Migration:** none. |
 | 0.30 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c55.2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 4.7: `write_limits.max_per_day` is 0 to 100,000, refused above with CF-204 at stage 3, where the row gave no range; `scada-conf` had refused a value above 100,000 at stage 5 since D-127 (the interim cap), and the driver framework's compile with CF-641. **Migration:** no tree that validated before changes: a value above 100,000 was already refused. The refusal moves from stage 5 to stage 3, so a tree with such a value no longer reaches stages 4 to 7 and reports only that error and others of stages 1 to 3. |
-| 0.37 | 2026-12-25 | 0.33 to 0.36 are held by other changes. Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. The numbers are where the measured p99 of the read reaches the bound and a fifth of it (D-355). A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
+| 0.31 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c69, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 4.7 and A.5: `invert` and an explicit write encoding (`value`, `values`, `on` and `off`, `mask`) exclude each other; an output whose target has both is CF-646, the driver framework's code (driver interface contract 0.41, 17.1), given at stage 7. **Migration:** a tree with the combination was accepted and wrote the encoding as written; it is now refused at stage 7. Offline validation, which does not run stage 7, does not report it, as for every other stage-7 code. |
+| 0.32 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c47.6; the clarification https://github.com/Malekkz/MBox/issues/136#issuecomment-8058602198; #565, D-365). 10: CW-712 is retired and kept reserved. A switching output with `interlocks: []`, or with the map form and both lists empty, gets no diagnostic: the empty list is the decision ruling O-21 asks for. A switching output without `interlocks` is still refused with CF-711 (O-21 unchanged). **Migration:** CW-712 is no longer emitted; no tree that was accepted is refused, and none that was refused is accepted. A tree's warnings, and their count in `scadactl config validate` and the commit question, drop by one for each output with an empty interlock list. |
+| 0.33 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 2, C-23 option B and C-22 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-371). 5.6: the quoting advice ("Quoting in YAML") and CW-530, a stage 3 warning for every scalar typed as an expression that a YAML comment ended, interlock `condition` above all; the misreadings and CW-531, a stage 5 warning for a subtraction written with no space, or a literal word as written, whose text names an existing tag. 10.5: the two rows. **Migration:** none. Both are warnings: every tree that validated still validates, and the same tree is committed; a tree with such an expression now reports the warning. Erratum, with no change of behaviour: the header's "Agrees with" cites tag database contract 2.11 (D-369), not 2.10. |
+| 0.37 | 2026-12-25 | 0.34 to 0.36 are held by other changes. Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. The numbers are where the measured p99 of the read reaches the bound and a fifth of it (D-355). A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4261,6 +4289,10 @@ value of section 7.2, unless a key below says otherwise.
 
 - `value`, `values`, `on` and `off`, and `mask` exclude each other (an
   exclusive group, section 4.5).
+- An encoding states the pattern written for each commanded value, so it
+  excludes the point's `invert` (4.7): an output whose target has both is
+  CF-646, given by the driver framework's compile at stage 7 (driver
+  interface contract 17.1; 0.31).
 - A coil target of a `single` output is BOOL. The target of a `double`
   output is INT64 with the codes 1 and 2 (section 7.2), also when its
   address is two coils with `on` and `off`; its `value_type` is derived as

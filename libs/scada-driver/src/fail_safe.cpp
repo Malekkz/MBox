@@ -230,6 +230,7 @@ void FailSafeTable::enter(std::uint32_t index, Row& row,
                           FailSafeCondition condition,
                           std::int64_t now) noexcept {
     row.condition = condition;
+    ++row.attempt;  // a write of the condition before is late (D-359)
     if (action_of(*row.output, condition) == nullptr) {
         // No condition, or its action is `hold`: any pending write is
         // dropped at once and nothing is written (8.13.3).
@@ -330,6 +331,30 @@ void FailSafeTable::device_returned(std::uint32_t row_index) noexcept {
     }
 }
 
+void FailSafeTable::level_unknown(std::uint32_t row_index,
+                                  std::int64_t now) noexcept {
+    Row& row = rows_[row_index];
+    if (row.state != FailSafeState::APPLIED || row.ending) {
+        return;
+    }
+    // As a condition that starts: no refusal counted, the configured
+    // interval, and its next write journalled as a first one. It goes at
+    // once when the device is usable again (`evaluate`, D-253).
+    row.refusals = 0;
+    row.interval_ns = std::max<std::int64_t>(row.output->fail_safe.retry_ns, 1);
+    row.next_send_ns = SEND_NOW_NS;
+    row.first_written = false;
+    // One record, which says why, in place of set_state's STATE record.
+    row.state = FailSafeState::PENDING;
+    journal(FailSafeRecord{.mono_ns = now,
+                           .row = row_index,
+                           .event = FailSafeEvent::LEVEL_UNKNOWN,
+                           .from = FailSafeState::APPLIED,
+                           .to = FailSafeState::PENDING,
+                           .condition = row.condition,
+                           .control = row.control});
+}
+
 void FailSafeTable::limit_spent(std::uint32_t row_index,
                                 std::int64_t now) noexcept {
     Row& row = rows_[row_index];
@@ -385,6 +410,7 @@ void FailSafeTable::set_state(std::uint32_t index, Row& row, FailSafeState next,
     }
     const FailSafeState from = row.state;
     row.state = next;
+    ++row.attempt;  // a write of the state before is late (D-359)
     journal(FailSafeRecord{.mono_ns = now,
                            .row = index,
                            .event = FailSafeEvent::STATE,
@@ -409,6 +435,21 @@ void FailSafeTable::journal_not_applied(std::uint32_t index, const Row& row,
     journal(FailSafeRecord{.mono_ns = now,
                            .row = index,
                            .event = FailSafeEvent::NOT_APPLIED,
+                           .from = row.state,
+                           .to = row.state,
+                           .condition = row.condition,
+                           .control = row.control});
+}
+
+void FailSafeTable::late(std::uint32_t row_index, std::int64_t now,
+                         HalWriteResult result) noexcept {
+    if (result == HalWriteResult::NOT_WRITTEN) {
+        return;  // nothing reached the line
+    }
+    const Row& row = rows_[row_index];
+    journal(FailSafeRecord{.mono_ns = now,
+                           .row = row_index,
+                           .event = FailSafeEvent::LATE_WRITE,
                            .from = row.state,
                            .to = row.state,
                            .condition = row.condition,

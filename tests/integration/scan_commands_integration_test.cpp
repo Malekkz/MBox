@@ -96,6 +96,8 @@ constexpr std::chrono::milliseconds SHORT_LIFETIME{200};
 constexpr unsigned REASON_SHIFT = 16;  // of protocol_error (8.7)
 constexpr std::int64_t NONE = 0;       // `<output>.failsafe` (8.13.3)
 constexpr std::int64_t APPLIED = 1;
+constexpr std::int64_t PENDING = 2;
+constexpr std::int64_t RECONNECT_NS = 10'000'000;  // 10 ms
 
 // What a test changes of the wiring before it runs.
 struct Wiring {
@@ -110,6 +112,8 @@ struct Wiring {
     // output's request tag has no owner the driver could resolve.
     std::string controller = "control";
     std::int64_t grace_ns = 0;
+    // The channel's back-off, least and most alike; 0: the tree's.
+    std::int64_t reconnect_ns = 0;
 };
 
 // Every record as `|KEY=VALUE` fields, for the tests of what is logged.
@@ -300,6 +304,12 @@ private:
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
         config_.channels.at(0).max_pending_writes = CAPACITY;
+        if (wiring.reconnect_ns > 0) {
+            config_.channels.at(0).connection.reconnect_min_ns =
+                wiring.reconnect_ns;
+            config_.channels.at(0).connection.reconnect_max_ns =
+                wiring.reconnect_ns;
+        }
         CompiledOutput& lamp = output();
         lamp.model = wiring.model;
         lamp.local_blocks_auto = true;
@@ -326,6 +336,9 @@ protected:
         return until([this] { return held_.load(); });
     }
     void release_scan() { hold_.store(false, std::memory_order_release); }
+    // The lamp's chip is unplugged: every HAL call answers GONE until the
+    // main thread closes the channel (13.5).
+    void unplug() { lines_.gone.store(true); }
 
     // From the read the scan is held in on, `count` reads fail. Only while
     // it is held: the scan thread counts them.
@@ -822,6 +835,61 @@ TEST_F(ScanCommands, ClosingTheChannelsLogsTheRestOfTheJournalFirst) {
     EXPECT_FALSE(logged({"MESSAGE_ID=io-failsafe", "EVENT=first_write"}));
     EXPECT_EQ(close_all(), 0U);
     EXPECT_TRUE(logged({"MESSAGE_ID=io-failsafe", "EVENT=first_write"}));
+}
+
+// A channel with an output whose device goes and comes back (#525's
+// second part, D-351): the applied safe write goes back to PENDING, the
+// journal says its level is not known, the main thread takes the state
+// back and opens it again, and the safe write goes again, with no restart.
+TEST_F(ScanCommands, AGoneOutputIsSafeAgainAfterTheReopen) {
+    Wiring wiring;
+    wiring.reconnect_ns = RECONNECT_NS;
+    ASSERT_TRUE(requester().write_int("lamp_cmd.mode", AUTO));
+    ASSERT_TRUE(runs(wiring));
+    control_ends();
+    ASSERT_TRUE(until([this] { return fail_safe() == APPLIED; }));
+    unplug();
+    EXPECT_TRUE(until([this] { return fail_safe() == PENDING; }));
+    // The main thread's looks, as at each heartbeat: one takes the state
+    // back once the scan has given it, a later one opens it again. Only
+    // the main thread opens it, so PENDING was seen before.
+    EXPECT_TRUE(until([this] {
+        main_thread_looks(0);
+        return fail_safe() == APPLIED;
+    }));
+    main_thread_looks(0);
+    EXPECT_TRUE(logged({"MESSAGE_ID=io-failsafe", "OUTPUT=lamp_cmd",
+                        "EVENT=level_unknown", "FROM=applied", "TO=pending"}));
+    EXPECT_TRUE(logged({"MESSAGE_ID=io-channel-open", "STATE=gone"}));
+    EXPECT_TRUE(
+        logged({"MESSAGE_ID=io-channel-open", "STATE=open", "WAS=gone"}));
+    EXPECT_EQ(safe_writes(), 2U);
+    EXPECT_FALSE(level());
+}
+
+// A selection held when its channel goes (the committee on #525, D-351):
+// the end publishes the device CONNECTING with a new epoch, which ends the
+// selection (8.6 rule 3), so its OPERATE after the reopen is refused
+// NOT_SELECTED and nothing reaches the line: nothing held before is
+// carried out after.
+TEST_F(ScanCommands, ASelectionHeldWhenTheChannelGoesDoesNotOperateAfter) {
+    using scada::driver::DeviceStatus;
+    Wiring wiring{.model = ControlModel::SBO};
+    wiring.reconnect_ns = RECONNECT_NS;
+    ASSERT_TRUE(runs(wiring));
+    const std::uint64_t held = select(true);
+    ASSERT_NE(held, 0U);
+    unplug();
+    ASSERT_TRUE(
+        until([this] { return device_state() == DeviceStatus::CONNECTING; }));
+    ASSERT_TRUE(until([this] {
+        main_thread_looks(0);
+        return device_state() == DeviceStatus::RUNNING;
+    }));
+    post(naming(SCADA_OP_OPERATE, true, held));
+    EXPECT_TRUE(answers(SCADA_RESULT_REJECTED, Reason::NOT_SELECTED));
+    EXPECT_EQ(writes(), 0U);
+    EXPECT_FALSE(level());
 }
 
 // The stored AUTO of a mode whose owner is down counts too (ruling O-2).

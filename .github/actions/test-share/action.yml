@@ -43,6 +43,13 @@ runs:
         cmake --preset "${PRESET}"
         cmake --build --preset "${PRESET}"
 
+    # The compiler cache's hits for this build (D-368), where the job uses
+    # one: a record, never a failure.
+    - name: Compiler cache (record)
+      if: always() && env.CMAKE_CXX_COMPILER_LAUNCHER == 'sccache'
+      shell: bash
+      run: sccache --show-stats || true
+
     # The three shares differ only in their filters: no test can be in two,
     # and the counts adding up to the whole preset means none is left out.
     # Each share job checks it, so a test missed by every share fails all

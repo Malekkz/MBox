@@ -99,6 +99,7 @@ private:
     struct Held {
         std::size_t index = 0;
         std::unique_ptr<HalChannelState> state;
+        bool gone = false;  // a call answered GONE
     };
     struct Output {
         OutputAt place;

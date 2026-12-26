@@ -561,6 +561,11 @@ protected:
     // writes to the database (D-332). The test fails where /dev/shm is not
     // a tmpfs.
     bool on_tmpfs = false;
+    // `NAME=value` words added to the driver's own environment, after the
+    // notify variables: a switch of a test program, such as
+    // SCADA_IO_COUNTED_TOUCH (D-357), that the test process itself never
+    // sets. Empty: none.
+    std::vector<std::string> driver_env;
     // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes)
 
     void SetUp() override {
@@ -794,6 +799,7 @@ protected:
             command.push_back("WATCHDOG_USEC=" +
                               std::to_string(env.watchdog->count()));
         }
+        command.insert(command.end(), driver_env.begin(), driver_env.end());
         std::vector<std::string> all{
             "--base-dir",   base_.string(),
             "--retain-dir", scada::test::tagd::retain_dir_for(base_.string()),

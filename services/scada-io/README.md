@@ -35,7 +35,9 @@ it and logs one WARNING, `driver-thread-policy-inherited` with THREAD `main` (D-
 (`libs/scada-io/include/scada/io/process.h`). With `--check` that function
 runs the check mode and returns before anything else (D-358). Otherwise it:
 
-1. locks the memory (D-312);
+1. locks the memory (D-312), and with the lock held, logs the WARNING
+   `io-locked-pages-movable` if `vm.compact_unevictable_allowed` reads 1
+   (DI 11.3; D-357; installation guide, section 7);
 2. runs the framework's `Driver` over an `IoHal` in store mode;
 3. destroys the HAL before the Driver detaches (D-305).
 
@@ -91,3 +93,14 @@ against `scada-tagd` on the simulator. The check integration test runs
 `scada-io --check` by `scada-conf`'s stage 7 runner, and traces it (not in
 the sanitizer builds, D-203); `libs/scada-io/tests/check_mode_test.cpp`
 runs the check mode in the unit test's process.
+
+`IoCountedProcess` and `IoCountedCommands` run `scada-io-counted`, a test
+build of `scada-io`, for conformance test 3's process row: no allocation
+and no minor fault on the scan thread in 10,000 cycles (D-312). That bound
+of 0 holds under `vm.compact_unevictable_allowed=0`. At 1, the kernel's
+compaction can move a locked page, and a touch by the scan thread while
+the page is being moved waits for the move and counts as a minor fault
+(D-357). The bound stays 0 everywhere, and a failure names the
+setting. With `SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION=1` when the build
+is configured, as in the pipeline's integration shares, the tests fail at
+once unless the setting reads 0.

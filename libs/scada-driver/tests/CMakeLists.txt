@@ -31,6 +31,8 @@ scada_add_test(scada-driver-unit-test KIND unit
     hal_test.cpp
     fail_safe_test.cpp
     fail_safe_budget_test.cpp
+    helper_mailbox_test.cpp
+    scan_helper_test.cpp
     scan_engine_test.cpp
     scan_worker_test.cpp
     scan_fail_safe_test.cpp
@@ -85,6 +87,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     loader_thread_test.cpp
     log_limit_test.cpp
     worker_policy_test.cpp
+    helper_thread_test.cpp
     scheduling_test.cpp
     sim_transport.cpp
     active_watch_test.cpp

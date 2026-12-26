@@ -7,6 +7,7 @@
 #include "channel_thread.h"
 #include "fail_safe.h"
 #include "fail_safe_log.h"
+#include "helper_thread.h"
 #include "kept_lines.h"
 #include "local_stop.h"
 #include "log_limit.h"
@@ -34,9 +35,11 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -218,6 +221,17 @@ std::int64_t ScanThread::stall_limit_ns() const noexcept {
     return scan_stall_limit_ns(period_.limit_period_ns());
 }
 
+bool ScanThread::realtime_decided(const void* self, bool& applied) noexcept {
+    const auto* const thread = static_cast<const ScanThread*>(self);
+    const ScanWorker* const worker =
+        thread->worker_.load(std::memory_order_acquire);
+    if (worker == nullptr || !worker->running()) {
+        return false;
+    }
+    applied = worker->realtime().applied;
+    return true;
+}
+
 bool ScanThread::set_period(std::int64_t period_ns) noexcept {
     return period_.request(period_ns);
 }
@@ -324,6 +338,7 @@ Status ScanThread::build() noexcept {
             served_.push_back(ScanChannel{.compiled = &channel,
                                           .state = nullptr,
                                           .slot = &opener_->slot(index),
+                                          .mailbox = &opener_->mailbox(index),
                                           .tags = sinks_.back().get(),
                                           .link = each.link,
                                           .host = hosts_.back().get(),
@@ -489,6 +504,9 @@ Status ScanRunner::assign(ChannelThread& thread,
             }
         }
         demotions_.emplace(keys_.size());
+        join_helpers();
+        helpers_.clear();
+        helpers_.resize(channels.size());
         // A look gives at most a record and a summary of each kind per
         // device.
         records_.reserve(4 * keys_.size());
@@ -498,6 +516,8 @@ Status ScanRunner::assign(ChannelThread& thread,
     scan_ = scan;
     clock_ = &clock;
     log_ = main_log;
+    channels_ = channels;
+    opener_->set_helper_host(this);
     opener_->set_log(std::move(main_log));
     scan->assign(channels, *opener_, priority, std::move(scan_log));
     return {};
@@ -517,6 +537,14 @@ std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
         return NEVER_NS;
     }
     const std::int64_t next = opener_->poll(now, open);
+    if (log_ != nullptr) {
+        // Each helper's start records, once it runs (D-359).
+        for (const std::unique_ptr<HelperThread>& helper : helpers_) {
+            if (helper != nullptr) {
+                helper->log_start(*log_);
+            }
+        }
+    }
     log_demotions(now);
     drain_journal();
     return next;
@@ -687,6 +715,8 @@ void ScanRunner::generation_limit() noexcept {
 }
 
 void ScanRunner::keep(KeptLines& kept) noexcept {
+    // No helper has a state any more that is held from here on (D-359).
+    join_helpers();
     const ScanEngine* const engine =
         scan_ == nullptr ? nullptr : scan_->engine();
     if (engine != nullptr && opener_ != nullptr) {
@@ -710,6 +740,9 @@ std::size_t ScanRunner::close_all() noexcept {
     if (opener_ == nullptr) {
         return 0;
     }
+    // The helpers after the scan, before any channel is closed (D-305 step
+    // 4): no helper holds a state its channel's close frees.
+    join_helpers();
     if (ending_.has_value()) {
         // Every row's end, then the journal, then the lines (13.5).
         drain_journal();
@@ -728,7 +761,75 @@ std::size_t ScanRunner::close_all() noexcept {
     return opener_->close_all();
 }
 
+bool ScanRunner::give_to_helper(std::size_t index,
+                                HalChannelState& state) noexcept {
+    if (index >= helpers_.size() || scan_ == nullptr || clock_ == nullptr ||
+        opener_ == nullptr) {
+        return false;
+    }
+    std::unique_ptr<HelperThread>& helper = helpers_[index];
+    if (helper == nullptr) {
+        try {
+            helper = std::make_unique<HelperThread>(HelperThread::Setup{
+                .hal = hal_,
+                .channel = &channels_[index],
+                .mailbox = &opener_->mailbox(index),
+                .clock = clock_,
+                .period = &scan_->period(),
+                .index = static_cast<std::uint32_t>(index),
+                .scan_priority = scan_->priority(),
+                .scan_realtime = false,
+                .scan_decided = &ScanThread::realtime_decided,
+                .scan_context = scan_});
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        if (!helper->start().ok()) {
+            helper.reset();
+            return false;
+        }
+        log_helper_started(index);
+    }
+    helper->hand_over(&state);
+    return true;
+}
+
+void ScanRunner::join_helpers() noexcept {
+    for (const std::unique_ptr<HelperThread>& helper : helpers_) {
+        if (helper != nullptr) {
+            helper->request_stop();
+        }
+    }
+    for (std::unique_ptr<HelperThread>& helper : helpers_) {
+        if (helper != nullptr) {
+            helper->join();
+            helper.reset();
+        }
+    }
+}
+
+void ScanRunner::log_helper_started(std::size_t index) noexcept {
+    if (log_ == nullptr || clock_ == nullptr) {
+        return;
+    }
+    // `io.h` and at most ten digits.
+    constexpr std::size_t NAME_BYTES = 16;
+    std::array<char, NAME_BYTES> name{};
+    std::copy(HELPER_NAME_PREFIX.begin(), HELPER_NAME_PREFIX.end(),
+              name.begin());
+    const auto made = std::to_chars(name.data() + HELPER_NAME_PREFIX.size(),
+                                    name.data() + name.size(), index);
+    const std::string_view thread(
+        name.data(), static_cast<std::size_t>(made.ptr - name.data()));
+    (void)log_->push(LogLevel::INFO, clock_->realtime_ns(),
+                     "helper thread started for a local channel",
+                     {{"MESSAGE_ID", "io-helper-started"},
+                      {"CHANNEL", channels_[index].name},
+                      {"THREAD", thread}});
+}
+
 void ScanRunner::release() noexcept {
+    join_helpers();
     ending_.reset();
     opener_.reset();
     // The engine it reads goes with the scan thread.
