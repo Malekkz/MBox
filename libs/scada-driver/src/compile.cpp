@@ -835,9 +835,18 @@ std::string stop_budget_refusal(const CompiledChannel& channel,
         named_parts += named_parts.empty() ? "" : "; ";
         named_parts += "longest single write: " + single;
     }
-    return "channel " + channel.name + ": stop budget " + ms_of(budget_ns) +
-           " ms exceeds " + ms_of(STOP_BUDGET_LIMIT_NS) + " ms (" +
-           named_parts + ")";
+    std::string message = "channel " + channel.name + ": stop budget " +
+                          ms_of(budget_ns) + " ms exceeds " +
+                          ms_of(STOP_BUDGET_LIMIT_NS) + " ms (" + named_parts +
+                          ")";
+    if (channel.transport == TransportKind::RTU_OVER_TCP) {
+        // Why a step counts its time-out twice here (7.1; D-372), so that
+        // the user knows which keys to lower.
+        message +=
+            "; on rtu_over_tcp the rest of a forwarded answer has the "
+            "time-out again";
+    }
+    return message;
 }
 
 }  // namespace detail

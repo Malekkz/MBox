@@ -1009,9 +1009,11 @@ channel's and the device's pacing, and each list or write at most the
 refused (CF-645, the check mode of section 13.1, step 7), naming the
 channel, the parts and the budget: lower `write_timeout` or split the
 channel, so that an orderly shutdown ends within the driver unit's stop
-time of 65 s. A channel whose writes are all single steps, as every Modbus
-write is, stays within 62 s. A disabled channel, and an `io` channel, have
-no stop budget.
+time of 65 s. On `rtu_over_tcp` the rest of a forwarded answer has the
+time-out again, so each step counts its `write_timeout` twice, and the
+message says so (D-372). A channel whose writes are all single steps, as
+every Modbus write is, stays within 62 s. A disabled channel, and an `io`
+channel, have no stop budget.
 
 Warning CW-608 is given when the requests of a poll group, with their line
 times and the pacing, cannot be served within the group's period

@@ -973,7 +973,8 @@ TEST(CompileOutputs, OnRtuOverTcpTheSameTreeCountsEachWriteTimeOutTwice) {
     EXPECT_TRUE(refused_with(compiled, "CF-645",
                              "channel c1: stop budget 121840 ms exceeds "
                              "62000 ms (lists of several writes: d1 59920 ms, "
-                             "d2 59920 ms)"))
+                             "d2 59920 ms); on rtu_over_tcp the rest of a "
+                             "forwarded answer has the time-out again"))
         << joined(compiled.errors);
 }
 
