@@ -29,6 +29,8 @@ target_include_directories(scada-drv-modbus-unit-test PRIVATE
 target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
   "SCADA_CONF_CORPUS_DIR=\"${PROJECT_SOURCE_DIR}/libs/scada-conf/tests/corpus\"")
 target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
+  "SCADA_CONF_SCHEMAS_DIR=\"${PROJECT_SOURCE_DIR}/libs/scada-conf/schemas\"")
+target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
   "SCADA_DRIVER_VECTORS=\"${PROJECT_SOURCE_DIR}/libs/scada-driver/tests/golden/driver-vectors.txt\"")
 
 # Stage 5 of scada-conf against the framework's planner on random devices:

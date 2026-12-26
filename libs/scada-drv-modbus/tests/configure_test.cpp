@@ -9,6 +9,7 @@
 #include "scada/conf/expanded_config.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/connections.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
 #include "scada/drv_modbus/binding.h"
@@ -19,9 +20,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <ios>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the addresses, widths and counts are the test data, each beside the rule it checks
@@ -90,6 +97,84 @@ TEST(Configure, EveryChannelTypeRuns) {
         EXPECT_TRUE(runs.config.channels.front().enabled) << keys;
         EXPECT_TRUE(runs.config.channels.front().not_run.empty()) << keys;
     }
+}
+
+// #136 c17.1, D-381: only the standard terminal rates, as the schema lists
+// them; the transport sets no other. A rate within 300 to 4,000,000 that
+// is not one is refused by the compile too, so check mode agrees with
+// validation.
+TEST(Configure, ARtuBaudIsAStandardTerminalRate) {
+    for (const std::string_view baud : {"1800", "4000000", "300"}) {
+        const Compiled runs = compile_ok(one_device(
+            point("p", "table: holding, register: 1"), {},
+            "type: rtu, device: /dev/ttyS0, baud: " + std::string(baud)));
+        ASSERT_FALSE(runs.config.channels.empty()) << baud;
+    }
+    const Compiled refused = compile_modbus(
+        one_device(point("p", "table: holding, register: 1"), {},
+                   "type: rtu, device: /dev/ttyS0, baud: 250000"));
+    EXPECT_FALSE(refused.status.ok());
+    EXPECT_TRUE(
+        has_error(refused, "CF-641",
+                  "baud 250000 is not a standard terminal rate (CS A.1)"))
+        << joined(refused.errors);
+}
+
+// The rates modbus.schema.json lists for `baud`; empty when the file or
+// the list cannot be read.
+std::set<std::uint32_t> schema_baud_rates() {
+    // Read by its size: an istreambuf_iterator gives GCC 13 a false
+    // -Wnull-dereference at -O2 (as in corpus_test.cpp).
+    const std::filesystem::path path =
+        std::filesystem::path(SCADA_CONF_SCHEMAS_DIR) / "modbus.schema.json";
+    std::error_code error;
+    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    std::string text(error ? 0 : static_cast<std::size_t>(size), '\0');
+    std::ifstream file(path, std::ios::binary);
+    file.read(text.data(), static_cast<std::streamsize>(text.size()));
+    if (file.gcount() != static_cast<std::streamsize>(text.size())) {
+        return {};
+    }
+    const std::size_t key = text.find("\"baud\":");
+    const std::size_t open = text.find("\"enum\": [", key);
+    const std::size_t close = text.find(']', open);
+    std::set<std::uint32_t> listed;
+    if (key == std::string::npos || open == std::string::npos ||
+        close == std::string::npos) {
+        return listed;
+    }
+    constexpr std::size_t PREFIX = std::string_view("\"enum\": [").size();
+    std::istringstream items(text.substr(open + PREFIX, close - open - PREFIX));
+    for (std::string item; std::getline(items, item, ',');) {
+        listed.insert(static_cast<std::uint32_t>(std::stoul(item)));
+    }
+    return listed;
+}
+
+// Whether `listed` holds exactly the rates in CS A.1's range of `baud`,
+// 300 to 4,000,000, that the transport sets.
+::testing::AssertionResult the_transports_rates(
+    const std::set<std::uint32_t>& listed) {
+    constexpr std::uint32_t LOWEST = 300;
+    constexpr std::uint32_t HIGHEST = 4'000'000;
+    for (std::uint32_t baud = LOWEST; baud <= HIGHEST; ++baud) {
+        if (driver::is_standard_baud(baud) != listed.contains(baud)) {
+            return ::testing::AssertionFailure()
+                   << baud
+                   << (listed.contains(baud) ? " is listed but not set"
+                                             : " is set but not listed");
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The rates of modbus.schema.json's `baud` are exactly those the transport
+// sets (`is_standard_baud`), on the architecture the test runs on: a C
+// library without one of them fails here, not at a site (D-381).
+TEST(Configure, TheSchemasBaudRatesAreTheTransports) {
+    const std::set<std::uint32_t> listed = schema_baud_rates();
+    ASSERT_EQ(listed.size(), 24U);
+    EXPECT_TRUE(the_transports_rates(listed));
 }
 
 TEST(Configure, ARtuChannelDefaultsTo19200EvenParity) {
