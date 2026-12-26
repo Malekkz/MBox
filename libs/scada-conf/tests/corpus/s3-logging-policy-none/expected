@@ -1,0 +1,4 @@
+# A logging policy named none is CF-212 at its name: logging: none means
+# "not logged", so no tag could name it (contract 6; #136 c10.O7, D-390).
+# The policy fast is valid. Invented.
+logging.yaml:2:3: CF-212
