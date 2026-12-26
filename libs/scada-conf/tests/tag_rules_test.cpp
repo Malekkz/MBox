@@ -85,8 +85,10 @@ Files tags(std::string_view text) {
 
 // --- Retained values (5.2) ---------------------------------------------
 
-// A STRING tag cannot be retained (CF-507): at `retain`, or at the
-// `value_type` of a manual tag, which is retained by default.
+// A STRING tag cannot be retained (CF-507), at its `retain: true`. A
+// manual STRING tag that gives no `retain` is not retained, so it is no
+// error, and `retain_now` on it needs `retain` (CF-506) as on any tag that
+// is not retained (c35.25 of #591, D-377).
 TEST(TagRules, AStringTagIsNotRetained) {
     EXPECT_EQ(errors_of(tags(
                   "  - { name: a, type: internal, value_type: string, retain: "
@@ -96,11 +98,17 @@ TEST(TagRules, AStringTagIsNotRetained) {
                   "  - { name: c, type: manual, value_type: string, area: "
                   "ps1, retain: false }\n"
                   "  - { name: d, type: manual, value_type: int64, area: ps1 "
-                  "}\n")),
+                  "}\n"
+                  "  - { name: e, type: manual, value_type: string, area: "
+                  "ps1, retain: true }\n"
+                  "  - { name: f, type: manual, value_type: string, area: "
+                  "ps1, retain_now: true }\n")),
               (Lines{"tags/site.yaml:2:60: error CF-507: string tags cannot "
                      "be retained",
-                     "tags/site.yaml:3:42: error CF-507: string tags cannot "
-                     "be retained"}));
+                     "tags/site.yaml:6:69: error CF-507: string tags cannot "
+                     "be retained",
+                     "tags/site.yaml:7:73: error CF-506: retain_now needs "
+                     "retain: true"}));
     // A point's string tag, at the instance.
     const std::string meter =
         std::string(METER) +
@@ -351,20 +359,45 @@ TEST(TagRules, LoggingSettings) {
 }
 
 // The default policy is the policy of a tag that gives no `logging`, a
-// point's too: a STRING tag under a periodic one is CF-803, at its name
-// (D-119).
+// point's too. It logs a STRING tag on change whatever its mode, so a
+// periodic or `both` one refuses no STRING tag; a STRING tag that names
+// such a policy itself is still CF-803 (c35.26 of #591, D-377).
 TEST(TagRules, TheDefaultPolicy) {
-    Files files = tags(
-        "  - { name: s, type: internal, value_type: string }\n"
-        "  - { name: n, type: internal, value_type: int64 }\n");
+    for (const std::string_view mode : {"periodic", "both"}) {
+        Files files = tags(
+            "  - { name: s, type: internal, value_type: string }\n"
+            "  - { name: n, type: internal, value_type: int64 }\n"
+            "  - { name: t, type: internal, value_type: string, logging: "
+            "site }\n");
+        files.emplace("logging.yaml",
+                      std::string(LOGGING) +
+                          "  site: { mode: " + std::string(mode) +
+                          ", interval: 1m, raw_retention: 1y }\n"
+                          "default_policy: site\n");
+        EXPECT_EQ(errors_of(files),
+                  Lines{"tags/site.yaml:4:61: error CF-803: string tag \"t\" "
+                        "can be logged on change only"})
+            << mode;
+    }
+}
+
+// The rest of the default policy's settings stand for a STRING tag it logs
+// on change: its `interval` is the least time between two samples, so one
+// finer than the tag's refresh is CW-805 as on any tag (the lead's answer
+// to Q1 of the plan of c35.26, D-377).
+TEST(TagRules, TheDefaultPolicysIntervalStandsForAStringTag) {
+    Files files;
     files.emplace("logging.yaml",
-                  std::string(LOGGING) + "default_policy: sampled\n");
-    EXPECT_EQ(errors_of(files),
-              (Lines{"drivers/modbus/line1.yaml:7:11: error CF-803: string "
-                     "tag \"ps1.m1.label\" can be logged on change only\n  "
-                     "from template templates/meter_a.yaml:6:13 (point label)",
-                     "tags/site.yaml:2:13: error CF-803: string tag \"s\" can "
-                     "be logged on change only"}));
+                  std::string(LOGGING) +
+                      "  fast: { mode: periodic, interval: 50ms, "
+                      "raw_retention: 1d }\ndefault_policy: fast\n");
+    const Lines found = warnings_of(files);
+    EXPECT_TRUE(std::ranges::any_of(found, [](const std::string& line) {
+        return line.starts_with(
+            "drivers/modbus/line1.yaml:7:11: warning "
+            "CW-805: \"ps1.m1.label\": interval 50ms is "
+            "finer than the tag's refresh 1s");
+    })) << testing::PrintToString(found);
 }
 
 // A percentage deadband written in the tag's own alarm or `logging` map
@@ -732,8 +765,9 @@ TEST(TagRules, LimitsInOrder) {
                "\"l\" must be above \"ll\""}));
 }
 
-// An alarm on a STRING tag is CF-814; a limit alarm on a BOOL tag is
-// CF-815, and a state or quality alarm on it is not.
+// An alarm on a STRING tag is CF-814; an alarm on a BOOL tag of one of the
+// six types that take a `limit` is CF-815, `deviation` and `rate_of_change`
+// too (c35.27 of #591, D-377), and a state or quality alarm on it is not.
 TEST(TagRules, AlarmsOnStringAndBoolTags) {
     EXPECT_EQ(
         errors_of({{"alarms/site.yaml",
@@ -745,11 +779,19 @@ TEST(TagRules, AlarmsOnStringAndBoolTags) {
                     "  - { tag: ps1.m1.run, type: state, alarm_on: true, "
                     "priority: high, area: ps1 }\n"
                     "  - { tag: ps1.m1.run, type: bad_quality, priority: "
-                    "high, area: ps1 }\n"}}),
+                    "high, area: ps1 }\n"
+                    "  - { tag: ps1.m1.run, type: deviation, limit: 1, "
+                    "setpoint: ps1.m1.flow, priority: high, area: ps1 }\n"
+                    "  - { tag: ps1.m1.run, type: rate_of_change, limit: 1, "
+                    "priority: high, area: ps1 }\n"}}),
         (Lines{"alarms/site.yaml:2:5: error CF-814: string tag "
                "\"ps1.m1.label\" cannot have alarms",
                "alarms/site.yaml:3:30: error CF-815: BOOL tag \"ps1.m1.run\" "
-               "cannot have a low_low alarm"}));
+               "cannot have a low_low alarm",
+               "alarms/site.yaml:6:30: error CF-815: BOOL tag \"ps1.m1.run\" "
+               "cannot have a deviation alarm",
+               "alarms/site.yaml:7:30: error CF-815: BOOL tag \"ps1.m1.run\" "
+               "cannot have a rate_of_change alarm"}));
 }
 
 // A virtual tag's alarm reads its derived type; a template's alarm is

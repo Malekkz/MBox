@@ -87,6 +87,12 @@ void FailureTracker::connected(std::int64_t now_ns) noexcept {
 void FailureTracker::connect_device(std::uint32_t device,
                                     std::int64_t now_ns) noexcept {
     Run& run = runs_[device];
+    if (!devices_[device].probeable) {
+        // No probe would ever end its demotion or refusal: a connect does,
+        // and its first poll is the verdict (D-366).
+        run.demoted = false;
+        run.refusing = false;
+    }
     DeviceStatus state = DeviceStatus::INITIALISING;
     if (run.demoted) {
         state = DeviceStatus::DEMOTED;
@@ -324,17 +330,21 @@ bool FailureTracker::refused_service(std::uint32_t device,
 }
 
 bool FailureTracker::probes_for_unit(std::uint32_t device) const noexcept {
-    if (device < devices_.size() &&
-        runs_[device].state == DeviceStatus::REFUSING) {
+    // A device no request can probe without a side effect is never probed
+    // (D-366).
+    if (device >= devices_.size() || !devices_[device].probeable) {
+        return false;
+    }
+    if (runs_[device].state == DeviceStatus::REFUSING) {
         return true;  // for itself (D-278)
     }
-    if (device >= devices_.size() ||
-        runs_[device].state != DeviceStatus::DEMOTED) {
+    if (runs_[device].state != DeviceStatus::DEMOTED) {
         return false;
     }
     for (std::uint32_t other = 0; other < device; ++other) {
         if (unit_index_[other] == unit_index_[device] &&
-            runs_[other].state == DeviceStatus::DEMOTED) {
+            runs_[other].state == DeviceStatus::DEMOTED &&
+            devices_[other].probeable) {
             return false;
         }
     }

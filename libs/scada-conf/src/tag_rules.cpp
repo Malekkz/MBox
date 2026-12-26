@@ -64,9 +64,10 @@ constexpr std::uint16_t CF_LIMIT_ORDER = 813;
 constexpr std::uint16_t CF_STRING_ALARM = 814;
 constexpr std::uint16_t CF_BOOL_LIMIT_ALARM = 815;
 
-// 8: the four limit types, which compare a number with a limit.
-constexpr std::array<std::string_view, 4> LIMIT_TYPES = {"high_high", "high",
-                                                         "low", "low_low"};
+// 8: the six types that take a `limit`, none of which means anything on a
+// BOOL tag (CF-815; c35.27 of #591, D-377).
+constexpr std::array<std::string_view, 6> LIMIT_TYPES = {
+    "high_high", "high", "low", "low_low", "deviation", "rate_of_change"};
 
 // 8: the keys of an alarms file that one file of the tree may give.
 constexpr std::array<std::string_view, 3> ALARM_LISTS = {
@@ -527,10 +528,13 @@ private:
         const Reader& reader = *site.source.reader;
         const std::optional<NodeId> retain_node =
             reader.scalar(site.keys, "retain");
+        // A manual tag is retained unless it says otherwise, or is a STRING
+        // tag, which cannot be (c35.25 of #591, D-377).
         const bool retain =
             retain_node ? reader.document().text(*retain_node) == "true"
                         : site.tag_file &&
-                              reader.text_of(site.keys, "type") == "manual";
+                              reader.text_of(site.keys, "type") == "manual" &&
+                              type != "string";
         if (const std::optional<NodeId> now =
                 reader.scalar(site.keys, "retain_now")) {
             if (reader.text_of(site.keys, "type") == "virtual") {
@@ -571,13 +575,9 @@ private:
                         "reboot or power cut: time.sync.mode is none");
             }
         }
-        if (retain && type == "string") {
-            // At `retain`, or at what makes a manual tag retained.
-            const NodeId retained_at =
-                retain_node ? *retain_node
-                            : reader.scalar(site.keys, "value_type")
-                                  .value_or(site.name_node);
-            error(site.source, retained_at, CF_STRING_RETAINED,
+        // Only `retain: true` retains a STRING tag, so the error is there.
+        if (retain && type == "string" && retain_node) {
+            error(site.source, *retain_node, CF_STRING_RETAINED,
                   "string tags cannot be retained");
         }
     }
@@ -698,6 +698,12 @@ private:
             return;
         }
         const NodeId place = logging ? *logging : site.name_node;
+        // `default_policy` logs a STRING tag on change, whatever its mode;
+        // the rest of its settings stand, `interval` as the least time
+        // between two samples (c35.26 of #591, D-377).
+        if (!logging && type == "string") {
+            logged.mode = "on_change";
+        }
         if (type == "string" && !logged.mode.empty() &&
             logged.mode != "on_change") {
             error(site.source, place, CF_STRING_LOGGING,
