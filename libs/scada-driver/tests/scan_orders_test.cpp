@@ -15,6 +15,7 @@
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
+#include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/sample_processing.h"
@@ -22,6 +23,7 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/types.h"
 #include "sim_transport.h"
+#include "system_tags.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
@@ -620,6 +622,36 @@ TEST_F(ScanOrdersTest, TheAnswerOfAFailedWriteFindsTheDeviceDemoted) {
     engine().scan();
     EXPECT_EQ(watch.answers(), 1);
     EXPECT_EQ(watch.state(), DeviceStatus::DEMOTED);
+}
+
+// A write call is one request of each device with a line in it, and one
+// error when a line of the device was not written OK (11.1; D-355).
+TEST_F(ScanOrdersTest, AWriteCallCountsOncePerDeviceAndAnErrorOncePerCall) {
+    const detail::LocalChannel* const local = engine().local(0);
+    ASSERT_NE(local, nullptr);
+    const DeviceCounts& written = local->devices.at(0).counts;
+    const DeviceCounts& other = local->devices.at(1).counts;
+    Order lamp = order(LAMP, OrderList::ON);
+    Order valve = order(VALVE, OrderList::ON);
+    admit(lamp);
+    admit(valve);
+    engine().scan();  // one write call with both lines, and one read
+    ASSERT_EQ(outcomes().size(), 2U);
+    EXPECT_EQ(written.requests, 2U);
+    EXPECT_EQ(written.errors, 0U);
+    EXPECT_EQ(other.requests, 1U);  // its read alone
+    lines().failing_writes = 1;
+    Order lamp_again = order(LAMP, OrderList::OFF);
+    Order valve_again = order(VALVE, OrderList::OFF);
+    admit(lamp_again);
+    admit(valve_again);
+    engine().scan();
+    ASSERT_EQ(outcomes().size(), 2U);
+    EXPECT_EQ(written.requests, 4U);
+    EXPECT_EQ(written.errors, 1U);  // two lines not written, one call
+    EXPECT_EQ(written.last_status,
+              static_cast<std::int64_t>(HalStatus::FAILED));
+    EXPECT_EQ(other.errors, 0U);
 }
 
 // R-21: check 6 again right before the write.

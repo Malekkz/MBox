@@ -146,7 +146,8 @@ public:
     // inputs as inputs and each output by its `at_start` (13.4), and on OK
     // sets `state`. An output is requested with its `at_start` level in the
     // line request itself (the level read for `hold`, the safe value for
-    // `safe`), so the line never takes another level on the way.
+    // `safe`, `start_level` for LEVEL), so the line never takes another
+    // level on the way.
     // Allocates. Strong guarantee: on FAILED or ABSENT every
     // line it requested is released, `state` stays empty, and no
     // close_channel follows.
