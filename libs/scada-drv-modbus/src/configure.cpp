@@ -177,7 +177,9 @@ void bind_serial(Binder& binder, NodeId keys, ModbusChannel& binding,
     // expanded file with another is refused here, not at connect.
     if (const std::optional<NodeId> node = binder.child(keys, "baud");
         node && baud && !driver::is_standard_baud(binding.baud)) {
-        binder.not_allowed(*node, "baud");
+        binder.refuse(CF_VALUE, *node,
+                      "baud " + std::to_string(binding.baud) +
+                          " is not a standard terminal rate (CS A.1)");
     }
     binding.data_bits =
         static_cast<std::uint8_t>(binder

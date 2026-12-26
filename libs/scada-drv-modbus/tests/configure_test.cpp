@@ -112,7 +112,9 @@ TEST(Configure, ARtuBaudIsAStandardTerminalRate) {
         one_device(point("p", "table: holding, register: 1"), {},
                    "type: rtu, device: /dev/ttyS0, baud: 250000"));
     EXPECT_FALSE(refused.status.ok());
-    EXPECT_TRUE(has_error(refused, "CF-641", "baud: 250000 is not allowed"))
+    EXPECT_TRUE(
+        has_error(refused, "CF-641",
+                  "baud 250000 is not a standard terminal rate (CS A.1)"))
         << joined(refused.errors);
 }
 
