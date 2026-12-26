@@ -444,6 +444,73 @@ TEST(BuiltinSchemas, TheLoggingExampleOfSection6) {
               Lines{"3:5 CF-202: policies.p needs raw_retention"});
 }
 
+// A deadband is at least 0, as a number or a percentage: a logging
+// deadband, an alarm's (its hysteresis) and an output's `auto_deadband`
+// (C-4 of #591, D-379). 0 and 0% pass.
+TEST(BuiltinSchemas, ALoggingDeadbandIsAtLeastZero) {
+    const auto policy = [](std::string_view deadband) {
+        return builtin("logging.schema.json",
+                       "policies:\n  p: { mode: on_change, raw_retention: "
+                       "1d, deadband: " +
+                           std::string(deadband) + " }\n");
+    };
+    EXPECT_EQ(policy("0"), Lines{});
+    EXPECT_EQ(policy("0%"), Lines{});
+    EXPECT_EQ(policy("-0.5"),
+              Lines{"2:54 CF-204: policies.p.deadband must be between 0 and "
+                    "any"});
+    EXPECT_EQ(policy("-5%"),
+              Lines{"2:54 CF-204: policies.p.deadband must be between 0 and "
+                    "any"});
+}
+
+TEST(BuiltinSchemas, AnAlarmDeadbandIsAtLeastZero) {
+    const auto alarm = [](std::string_view deadband) {
+        return builtin("alarms.schema.json",
+                       "alarms:\n  - { tag: t, type: high, limit: 1, "
+                       "priority: high, area: a, deadband: " +
+                           std::string(deadband) + " }\n");
+    };
+    EXPECT_EQ(alarm("0%"), Lines{});
+    EXPECT_EQ(alarm("-1"),
+              Lines{"2:72 CF-204: alarms[0].deadband must be between 0 and "
+                    "any"});
+    EXPECT_EQ(alarm("-0.1%"),
+              Lines{"2:72 CF-204: alarms[0].deadband must be between 0 and "
+                    "any"});
+}
+
+TEST(BuiltinSchemas, AnAutoDeadbandIsAtLeastZero) {
+    const auto output = [](std::string_view deadband) {
+        return builtin("outputs.schema.json",
+                       "outputs:\n  - { name: o, area: a, kind: setpoint, "
+                       "target: t, auto_deadband: " +
+                           std::string(deadband) + " }\n");
+    };
+    EXPECT_EQ(output("0"), Lines{});
+    EXPECT_EQ(output("-2.5"),
+              Lines{"2:67 CF-204: outputs[0].auto_deadband must be between 0 "
+                    "and any"});
+}
+
+// A template parameter takes an optional `description`, free text as any
+// other description (C-6 of #591, D-379).
+TEST(BuiltinSchemas, AParameterTakesADescription) {
+    const auto parameter = [](std::string_view description) {
+        return builtin("template.schema.json",
+                       "template: meter_base\n"
+                       "params:\n  n: { type: int, default: 1, "
+                       "description: " +
+                           std::string(description) +
+                           " }\n"
+                           "points: [ { name: power, unit: kW } ]\n");
+    };
+    EXPECT_EQ(parameter("\"number of inputs\""), Lines{});
+    EXPECT_EQ(parameter("\"a\\tb\""),
+              Lines{"3:44 CF-203: params.n.description must be text "
+                    "without control characters"});
+}
+
 TEST(BuiltinSchemas, TheTasksExampleOfSection91) {
     EXPECT_EQ(builtin("tasks.schema.json",
                       "tasks:\n"

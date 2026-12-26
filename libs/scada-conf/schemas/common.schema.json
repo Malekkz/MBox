@@ -28,7 +28,7 @@
       "type": "object",
       "properties": {
         "mode": { "type": "string", "enum": ["on_change", "periodic", "both"] },
-        "deadband": { "description": "on_change: least change that gives a sample, in engineering units or a percentage of range. Default 0", "type": ["number", "string"], "x-scada-type": "number_or_percentage" },
+        "deadband": { "description": "on_change: least change that gives a sample, in engineering units or a percentage of range, at least 0. Default 0", "type": ["number", "string"], "x-scada-type": "number_or_percentage", "minimum": 0 },
         "interval": { "description": "periodic, both: the sample period; on_change: the least time between two samples", "type": "string", "x-scada-type": "duration", "x-scada-min": "10ms" },
         "max_interval": { "description": "on_change, both: a sample is forced after this time", "type": "string", "x-scada-type": "duration", "x-scada-min": "1ms" },
         "raw_retention": { "type": "string", "x-scada-type": "duration", "x-scada-min": "1ms" }

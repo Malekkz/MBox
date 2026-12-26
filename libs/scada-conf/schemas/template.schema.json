@@ -148,6 +148,7 @@
         },
         "min": { "$ref": "point.schema.json#/$defs/number" },
         "max": { "$ref": "point.schema.json#/$defs/number" },
+        "description": { "$ref": "common.schema.json#/$defs/text" },
         "values": { "description": "For enum and set", "type": "array", "items": { "type": "string", "x-scada-type": "string" } }
       },
       "unevaluatedProperties": false
