@@ -18,6 +18,7 @@
 // sources each channel has its order link (107-c2a, D-335): the orders of a
 // real configuration are READ_NOWs, until outputs are accepted.
 
+#include "channel_end.h"
 #include "channel_opener.h"
 #include "channel_thread.h"
 #include "command_link.h"
@@ -25,6 +26,8 @@
 #include "fail_safe_log.h"
 #include "fd_io.h"
 #include "helper_thread.h"
+#include "kept_lines.h"
+#include "local_stop.h"
 #include "log_limit.h"
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
@@ -364,10 +367,11 @@ public:
     // come, NEVER_NS without an opener. With `open` false no channel is
     // opened, the rest is done, and NEVER_NS is returned (D-354).
     std::int64_t poll(std::int64_t now, bool open = true) noexcept;
-    // Main thread: what scada_tag_map_status returned at `now`, for rule 2
-    // of control lost (#308; D-272). Nothing without a scan thread.
-    void feed_refusal(int code, const scada_map_status& status,
-                      std::int64_t now) noexcept;
+    // Main thread: what scada_tag_map_status returned just now, for rule 2
+    // of control lost (#308; D-272), stamped with the clock given at the
+    // assign, by which the scan judges its age. Nothing without a scan
+    // thread.
+    void feed_refusal(int code, const scada_map_status& status) noexcept;
     // Main thread: no open from now on (the start of the stop).
     void stop_opening() noexcept;
     // Any thread: `thread` (one this runner made) scans at `period_ns` from
@@ -376,6 +380,26 @@ public:
     // of 0 or less.
     [[nodiscard]] static Status retime(ChannelThread& thread,
                                        std::int64_t period_ns) noexcept;
+    // Main thread, once per attach, while the scan runs: the outputs end
+    // (13.4, 13.5; D-355), at a process stop by `begin_stop`, once the command
+    // thread is joined, or while the process goes on by `begin_end`. `end` and
+    // `failures` outlive the runner's `release`. False, and nothing is begun,
+    // without a scan that serves channels, or once one was begun.
+    bool begin_stop(std::int64_t now, std::int64_t budget_ns) noexcept;
+    bool begin_end(std::int64_t now, std::int64_t budget_ns,
+                   const ChannelEnd& end, EndFailureLimit& failures) noexcept;
+    // Main thread, at each tick after it: true once the writes are done or
+    // the bound has passed, and when nothing was begun; then the scan thread
+    // is stopped and joined, and `close_all` ends it.
+    [[nodiscard]] bool step_end(std::int64_t now) noexcept;
+    // Main thread, while the scan runs: the limit of the generation change
+    // passed before it was joined (CS 13.5, G6): every row that does not end
+    // goes safe.
+    void generation_limit() noexcept;
+    // Main thread, after the scan thread is joined and before `close_all`:
+    // the open channels with an output `kept` plans, moved to it, which then
+    // holds their lines (13.5, D-355). Allocates nothing.
+    void keep(KeptLines& kept) noexcept;
     // Main thread, after the scan thread is joined (D-305 step 5): logs
     // what is left of the fail-safe journal, then closes every channel
     // opened. Returns how many states the scan thread never
@@ -396,6 +420,8 @@ private:
     // Logs what `stalls_` gives for every helper channel (D-359).
     void log_stalls(std::int64_t now) noexcept;
     bool log_stall(const StallLog::Record& record) noexcept;
+    // Makes `ending_` and gives it; null when there is nothing to end.
+    LocalStop* make_ending() noexcept;
     // The journal's records, if any output has a fail-safe action.
     void drain_journal() noexcept;
     // HelperHost: channel `index` runs on its helper with `state` (D-359),
@@ -431,6 +457,7 @@ private:
     std::shared_ptr<LogQueue> log_;
     std::optional<DemotionLog> demotions_;
     std::unique_ptr<FailSafeLog> journal_;  // made at the first look
+    std::optional<LocalStop> ending_;       // set by begin_stop, begin_end
     // Each device's key in `demotions_`: channel, then device.
     std::vector<std::pair<std::size_t, std::size_t>> keys_;
     std::vector<DemotionLog::Record> records_;  // one look's, reused

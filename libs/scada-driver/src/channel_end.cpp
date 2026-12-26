@@ -59,6 +59,9 @@ std::vector<OutputAt> served_outputs(const CompiledConfig& config) {
     for (std::uint32_t channel = 0; channel < config.channels.size();
          ++channel) {
         const CompiledChannel& each = config.channels[channel];
+        if (!each.not_run.empty()) {
+            continue;  // no backend carries it out (11.3)
+        }
         for (std::uint32_t device = 0; device < each.devices.size(); ++device) {
             if (!each.enabled || !each.devices[device].enabled) {
                 continue;

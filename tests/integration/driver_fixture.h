@@ -541,6 +541,9 @@ struct RequesterSetup {
     // `<output>.req_auto` tags. Empty: no such process.
     // NOLINTNEXTLINE(readability-redundant-member-init): as `tags`
     std::vector<std::pair<std::string, std::string>> control_tags{};
+    // Long, so that a `control` attached in the test never beats; short for
+    // one that is killed, which reads down once it has passed (TD 10.1).
+    std::uint32_t control_timeout_ms = 600'000;
 };
 
 class DriverProcess : public ::testing::Test {
@@ -1207,22 +1210,32 @@ private:
                                  : std::string();
     }
 
+    [[nodiscard]] std::string owner_of(const ChannelTags& channel) const {
+        return channel.owner.empty() ? process_name + "." + channel.name
+                                     : channel.owner;
+    }
+    // The tags the channel's owner has of it.
+    [[nodiscard]] static std::size_t tags_owned(const ChannelTags& channel) {
+        return channel.tags.size() + channel.bool_tags.size() +
+               channel.typed_tags.size() +
+               (channel.system_tags && channel.system_owner.empty()
+                    ? system_tags_of(channel).size()
+                    : 0);
+    }
+
     void write_tag_set(const std::vector<ChannelTags>& channels,
                        const std::vector<std::string>& extra_tags) {
         std::string owners;
         std::string tags;
         owners_.clear();
         for (const ChannelTags& channel : channels) {
-            const std::string owner = channel.owner.empty()
-                                          ? process_name + "." + channel.name
-                                          : channel.owner;
+            const std::string owner = owner_of(channel);
             // The owner's change ring at least twice its tags (CF-1003).
-            const std::size_t owned =
-                channel.tags.size() + channel.bool_tags.size() +
-                channel.typed_tags.size() +
-                (channel.system_tags && channel.system_owner.empty()
-                     ? system_tags_of(channel).size()
-                     : 0);
+            // Of every channel of this owner, `io.scan` most of all.
+            std::size_t owned = 0;
+            for (const ChannelTags& each : channels) {
+                owned += owner_of(each) == owner ? tags_owned(each) : 0;
+            }
             add_owner(owners, owner, true, ring_for(owned));
             add_point_tags(tags, channel, owner);
             // With the channel's owner (CS 12.5), or the one the test gives.
@@ -1334,7 +1347,8 @@ private:
         }
         if (!requester_->control_tags.empty()) {
             process += R"(, {"name": "control", "uid": )" + uid +
-                       R"(, "heartbeat_timeout_ms": 600000})";
+                       R"(, "heartbeat_timeout_ms": )" +
+                       std::to_string(requester_->control_timeout_ms) + "}";
             add_owner(owners, "control", false, LEAST_RING, "control");
             for (const auto& [name, type] : requester_->control_tags) {
                 add_tag(tags, name, "control", type, false);
