@@ -1125,11 +1125,13 @@ void ChannelEngine::answered(const Choice& choice,
         run.verdict_pending = false;
     }
     if (choice.kind == Choice::Kind::PROBE) {
-        // The device answered, busy or not: it is alive (7.4). A probe
-        // empties the run of time-outs only while no unit is eligible, when
-        // its time-out would add to it (D-375); otherwise it neither adds
-        // nor empties (R10). It never resets the reconnect back-off.
-        failures_.probe_answer_seen();
+        // The device answered, busy or not: it is alive (7.4). While no
+        // unit is eligible, when its time-out would add to the run, the
+        // answer empties the run and counts as the connection's valid
+        // answer (D-375); otherwise it does neither (R10).
+        if (failures_.probe_answer_seen()) {
+            probe_proves_connection();
+        }
         failures_.probe_ended(device, true, now, refuses_service(decoded));
         scheduler_.probe_done();
         // The device answered: none of its requests is failing (D-283).
@@ -1269,15 +1271,25 @@ void ChannelEngine::after_bad_frame(const Request& request, End end) noexcept {
     quiet_until_ns_ = later(now, quiet_time_ns(channel_->line));
 }
 
+void ChannelEngine::probe_proves_connection() noexcept {
+    // As a poll's answer does (7.3): the next close reconnects at once, and
+    // the back-off starts from `min` again.
+    answered_since_connect_ = true;
+    backoff_ns_ = channel_->connection.reconnect_min_ns;
+}
+
 void ChannelEngine::probe_failed(const Choice& choice, DeviceRun& run, End end,
                                  std::int64_t now) noexcept {
     const std::uint32_t device = choice.device;
     bool lost = false;
     if (end == End::UNREACHABLE) {
         // A gateway's exception is a valid frame: with no unit eligible it
-        // empties the run, as its time-out would have added to it (7.3;
-        // D-375); it resets no reconnect back-off (R10).
-        failures_.probe_answer_seen();
+        // empties the run, as its time-out would have added to it, and
+        // counts as the connection's valid answer (7.3; D-375). With a unit
+        // eligible it does neither (R10).
+        if (failures_.probe_answer_seen()) {
+            probe_proves_connection();
+        }
         failures_.probe_ended(device, false, now);
     } else if (end != End::TIMEOUT) {
         failures_.probe_ended(device, false, now);

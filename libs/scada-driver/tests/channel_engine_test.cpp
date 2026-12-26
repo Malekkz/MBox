@@ -1126,6 +1126,45 @@ TEST(ChannelEngine, WithNoUnitEligibleAProbesDataAnswerEmptiesTheRun) {
     EXPECT_EQ(rig.engine.failures().timeout_run(), 0U);
 }
 
+TEST(ChannelEngine, WithNoUnitEligibleAnAnsweredProbeKeepsTheBackOffAtMin) {
+    // D-375: every unit demoted behind a gateway that answers each probe
+    // with an exception, and closes the session after each answered probe.
+    // While no unit is eligible a probe's answer is the connection's valid
+    // answer, so the reconnect back-off stays at `min` (1 s here) after
+    // each session, instead of climbing to `max` (1, 2, 4, 8 s) although
+    // every session answered.
+    CompiledChannel channel =
+        channel_of(2, quick_failure(0, 1), TransportKind::TCP);
+    channel.connection.lost_after_timeouts = 10;
+    Rig rig(std::move(channel), 2);
+    all_demoted(rig, Fault::UNREACHABLE, Fault::UNREACHABLE);
+    rig.run_until(SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    ASSERT_EQ(rig.state(1), DeviceStatus::DEMOTED);
+    constexpr std::int64_t LIMIT = 120 * SECOND;
+    for (int session = 0; session < 4; ++session) {
+        // Until a probe of this session has been answered.
+        const std::size_t sent = rig.bus.log().size();
+        while (rig.bus.log().size() == sent &&
+               rig.clock.monotonic_ns() < LIMIT) {
+            rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);
+        }
+        ASSERT_GT(rig.bus.log().size(), sent);
+        const int connects = rig.transport.connects();
+        rig.transport.close_by_peer();
+        const std::int64_t closed_at = rig.clock.monotonic_ns();
+        while (rig.transport.connects() == connects &&
+               rig.clock.monotonic_ns() < LIMIT) {
+            rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);
+        }
+        ASSERT_GT(rig.transport.connects(), connects);
+        // A peer's close waits the back-off (7.3): `min` each time.
+        EXPECT_EQ(rig.transport.connect_times().back() - closed_at,
+                  rig.channel.connection.reconnect_min_ns)
+            << "session " << session;
+    }
+}
+
 TEST(ChannelEngine, AnAllDemotedRtuOverTcpChannelKeepsItsConnection) {
     // `rtu_over_tcp` has no run (7.3): probe time-outs close nothing.
     Rig rig(two_demoted_after_one(TransportKind::RTU_OVER_TCP), 2);

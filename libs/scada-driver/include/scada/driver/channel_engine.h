@@ -796,6 +796,9 @@ private:
     // D-375, R10).
     void probe_failed(const Choice& choice, DeviceRun& run, End end,
                       std::int64_t now) noexcept;
+    // A probe was answered while no unit was eligible (D-375): the answer
+    // counts as the connection's valid answer for the reconnect back-off.
+    void probe_proves_connection() noexcept;
     void after_bad_frame(const Request& request, End end) noexcept;
     // A poll request failed after its retries and was counted: it rests for
     // its own back-off when it failed `demote_after` times in a row while

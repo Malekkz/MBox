@@ -167,8 +167,10 @@ public:
     // by a gateway's exception (0x0A, 0x0B). It empties the run exactly when
     // its time-out would have added to it: while no unit is eligible
     // (D-375). Otherwise it neither empties nor adds (D-140, R10). Call it
-    // before `probe_ended`, which may make the device eligible again.
-    SCADA_RT void probe_answer_seen() noexcept;
+    // before `probe_ended`, which may make the device eligible again. True
+    // when no unit was eligible: the answer then also counts as the valid
+    // answer of the connection for the reconnect back-off (7.3).
+    SCADA_RT bool probe_answer_seen() noexcept;
 
     // Any valid answer from any unit, an exception answer included, empties
     // the run (7.3).
