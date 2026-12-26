@@ -4,6 +4,7 @@
 // and orders of a channel not open, the scan thread's take-over, and the
 // fail-safe write still due after it.
 
+#include "channel_end.h"
 #include "channel_opener.h"
 #include "command_link.h"
 #include "compile_fixture.h"
@@ -22,6 +23,7 @@
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/reload.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
@@ -1062,6 +1064,22 @@ TEST_F(ScanGoneOutputTest, AGoneReadEndsAChannelWithOutputs) {
     EXPECT_EQ(lines_hal_.calls_after_close, 0U);
 }
 
+// The level last written to a line is not known once its device went away
+// (D-351, D-355), nor when the write before the failing one was OK: a reopen
+// after a generation change then holds the line as it is found.
+TEST_F(ScanGoneOutputTest, AGoneChannelForgetsTheLevelsWritten) {
+    const OutputAt horn{.channel = 0, .device = 0, .output = 1};
+    open(tags_);
+    Order before = horn_order();
+    ASSERT_TRUE(link_.admit(before));
+    engine_->scan();
+    ASSERT_TRUE(engine_->last_written(horn).has_value());
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_FALSE(engine_->last_written(horn).has_value());
+}
+
 // A write_outputs that answers GONE ends the channel in that call: no read
 // follows, and its order is answered once, REJECTED COMM_FAIL with nothing
 // sent, by a device already CONNECTING. An order checked before is refused
@@ -1321,8 +1339,8 @@ TEST_F(ScanGoneOutputTest, AReloadEndWhileGoneIsNotAppliedAndNotFailed) {
     clock_.advance(1);
     engine_->scan();
     ASSERT_EQ(engine_->counts(0).gone, 1U);
-    const std::array<bool, 2> rows{true, true};
-    engine_->request_channel_end(rows);
+    const detail::ChannelEnd every{.every = true, .gone = {}};
+    engine_->request_channel_end(every);
     engine_->scan();
     ASSERT_GT(engine_->stop_cycles(), 0U);
     EXPECT_TRUE(engine_->stop_settled());

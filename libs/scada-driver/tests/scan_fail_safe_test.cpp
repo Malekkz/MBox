@@ -20,6 +20,7 @@
 #include "scada/common/status.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/tag_value.h"
@@ -27,6 +28,7 @@
 #include "scada/tag/types.h"
 #include "scan_hosts.h"
 #include "sim_transport.h"
+#include "system_tags.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
@@ -934,6 +936,20 @@ TEST_F(ScanDemotedTest, AfterAFailedWriteTheSafeWriteGoesAndAnOrderIsRefused) {
     step();
     EXPECT_TRUE(demoted_with(1, 0, 1));  // sent and APPLIED, still DEMOTED
     EXPECT_TRUE(refused_unavailable(again));
+}
+
+// A fail-safe write is counted as any write is (11.1; D-355).
+TEST_F(ScanDemotedTest, ASafeWriteIsCounted) {
+    seen_up();
+    const detail::LocalChannel* const local = engine().local(0);
+    ASSERT_NE(local, nullptr);
+    const DeviceCounts& counts = local->devices.at(0).counts;
+    ASSERT_EQ(counts.requests, 1U);
+    lines_.refusing_writes = 1;
+    host_.set(true, ControlRead::DOWN);
+    step();
+    EXPECT_EQ(counts.requests, 3U);  // the safe write and the read
+    EXPECT_EQ(counts.errors, 1U);    // refused
 }
 
 // D-334: what the configuration disables has no row, so nothing is written,

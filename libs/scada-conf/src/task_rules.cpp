@@ -43,6 +43,7 @@ constexpr std::uint16_t CW_SLOWER_INPUT = 903;
 constexpr std::uint16_t CF_RT_INPUT = 904;
 constexpr std::uint16_t CF_WRITTEN_TWICE = 905;
 constexpr std::uint16_t CF_PRIORITY = 906;
+constexpr std::uint16_t CF_DRIVEN_FROM_ANOTHER_TASK = 917;
 
 // 9.1: the default task priority. The I/O scan's is in defaults.h.
 constexpr std::int64_t DEFAULT_PRIORITY = 50;
@@ -83,6 +84,12 @@ struct Reads {
     const std::optional<Integer> value = parse_integer(text);
     return value ? as_int64(*value) : std::nullopt;
 }
+
+// An output's written `task` and where: the file's reader and the node.
+struct OutputTask {
+    const Reader* reader = nullptr;
+    NodeId node = 0;
+};
 
 // Where a program is listed: its task and the list item.
 struct Listing {
@@ -125,6 +132,7 @@ public:
             check_default_tasks();
         }
         collect_internal_tags();
+        collect_output_tasks();
         for (const ExpressionInputs& expression : inputs_->expressions) {
             if (expression.is_virtual) {
                 virtuals_.try_emplace(expression.name, &expression);
@@ -281,6 +289,52 @@ private:
         check_blocks(reader, found->second.front().task);
     }
 
+    // --- Which task drives an output (9.2, CF-917; D-373) ---------------
+
+    // The outputs that name a `task`, each with where. A name given twice
+    // is CF-303 of the references; the first counts.
+    void collect_output_tasks() {
+        for (std::size_t i = 0; i < files_.size(); ++i) {
+            if (files_[i].source->path_class.type != FileType::OUTPUTS) {
+                continue;
+            }
+            const Reader& reader = readers_[i];
+            const Document& document = reader.document();
+            for (const NodeId output :
+                 reader.items(document.root(), "outputs")) {
+                if (const std::optional<NodeId> task =
+                        reader.scalar(output, "task")) {
+                    output_tasks_.try_emplace(
+                        reader.text_of(output, "name"),
+                        OutputTask{.reader = &reader, .node = *task});
+                }
+            }
+        }
+    }
+
+    // CF-917: an output is driven only from the task that owns its AUTO
+    // request, the output's `task` when it names one. At that `task`, the
+    // key to change, once per output: the first program that drives it
+    // counts (a second is CF-916's). A task that does not exist is CF-310
+    // of the references.
+    void check_driven_output(std::string_view output, std::string_view task) {
+        const auto found = output_tasks_.find(output);
+        if (found == output_tasks_.end() ||
+            !driven_outputs_.insert(output).second) {
+            return;
+        }
+        const OutputTask& written = found->second;
+        const std::string_view owner =
+            written.reader->document().text(written.node);
+        if (owner == task || !tasks_.contains(owner)) {
+            return;
+        }
+        error(*written.reader, written.node, CF_DRIVEN_FROM_ANOTHER_TASK,
+              "output " + quote_text(output) + " has the task " +
+                  quote_text(owner) + " but is driven from the task " +
+                  quote_text(task));
+    }
+
     // --- What a task reads and writes (rulings T1 to T3 of D-125) --------
 
     // The internal tags of the tag files, and the task each names.
@@ -336,6 +390,10 @@ private:
         }
         Reads reads;
         for (const NodeId block : blocks) {
+            if (const std::string_view output = reader.text_of(block, "output");
+                !output.empty()) {
+                check_driven_output(output, task);
+            }
             for (const Entry& input : reader.entries(block, "in")) {
                 const std::optional<NodeId> source =
                     document.kind(input.value) == NodeKind::SCALAR
@@ -467,6 +525,9 @@ private:
     std::set<std::string_view, std::less<>> tasks_;
     // Each program named in tasks.yaml, and where.
     std::map<std::string, std::vector<Listing>, std::less<>> listings_;
+    // The outputs that name a `task`, and those a program drives.
+    std::map<std::string_view, OutputTask, std::less<>> output_tasks_;
+    std::set<std::string_view, std::less<>> driven_outputs_;
 };
 
 }  // namespace

@@ -94,6 +94,8 @@ struct Scalar {
     std::string text;
     ScalarStyle style = ScalarStyle::PLAIN;
     Mark start;
+    // A plain scalar that ended at " #" (Document::comment_follows).
+    bool comment_follows = false;
 };
 
 // A block scalar's value as its lines are read (YAML 1.2, 8.1): the lines
@@ -490,7 +492,7 @@ private:
             return false;
         }
         built(builder_.scalar(scalar.text, scalar.style, position(scalar.start),
-                              is_verbatim(scalar)));
+                              is_verbatim(scalar), scalar.comment_follows));
         return true;
     }
 
@@ -1010,6 +1012,7 @@ private:
     bool parse_plain(Context context, std::int64_t parent_indent, Scalar& out) {
         out.start = mark_;
         out.style = ScalarStyle::PLAIN;
+        out.comment_follows = false;
         if (!check_plain_start(context)) {
             return false;
         }
@@ -1020,6 +1023,8 @@ private:
                 return false;
             }
             if (!at_end() && !is_break()) {
+                // Ended on the line: at " #", ": " or a flow indicator.
+                out.comment_follows = peek() == ' ' && peek(1) == '#';
                 break;
             }
             const auto next = continuation(mark_, context, parent_indent);

@@ -250,6 +250,24 @@ const TestHalPoint* binding_at(const CompiledChannel& channel,
     return nullptr;
 }
 
+// The level an open places the line of `output` at, or none where the line
+// keeps the level found. `at_start: safe` requests it at its safe state,
+// LEVEL at the level given, and `hold` keeps it (13.4).
+std::optional<bool> level_at_open(const CompiledOutput& output) noexcept {
+    const OutputFailSafe& fail_safe = output.fail_safe;
+    // A held output is never written, `at_start` included (W1).
+    if (!output.held.empty()) {
+        return std::nullopt;
+    }
+    if (fail_safe.at_start == AtStart::SAFE && fail_safe.safe.has_value()) {
+        return safe_level(*fail_safe.safe);
+    }
+    if (fail_safe.at_start == AtStart::LEVEL) {
+        return (fail_safe.start_level.pattern & 1U) != 0;
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 Status TestHal::describe_channels(const DriverConfig& config,
@@ -301,19 +319,14 @@ HalStatus TestHal::open_channel(
                 line.output = binding->output;
             }
         }
-        // `at_start: safe` requests the line at its safe state; `hold`
-        // keeps the level found (13.4).
         for (const CompiledOutput& output : device.outputs) {
             const TestHalPoint* binding =
                 output.point < device.points.size()
                     ? binding_of(device.points[output.point])
                     : nullptr;
-            // A held output is never written, `at_start` included (W1).
-            if (binding != nullptr && output.held.empty() &&
-                output.fail_safe.at_start == AtStart::SAFE &&
-                output.fail_safe.safe.has_value()) {
-                line_of(*lines_, *binding).level =
-                    safe_level(*output.fail_safe.safe);
+            const std::optional<bool> level = level_at_open(output);
+            if (binding != nullptr && level.has_value()) {
+                line_of(*lines_, *binding).level = *level;
             }
         }
     }

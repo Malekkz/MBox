@@ -468,6 +468,13 @@ SCADA_RT bool ScanEngine::apply_writes(Channel& channel, HalStatus status,
                 std::fill(channel.results.begin(), channel.results.end(),
                           HalWriteResult::NOT_WRITTEN);
             }
+        }
+        if (called) {
+            // Before a GONE ends the channel, which forgets every level.
+            count_writes(channel, status, channel.writes, channel.results,
+                         last_sent);
+        }
+        if (status != HalStatus::OK) {
             // Before the orders are answered, so that a requester that sees
             // the refusal finds the device DEMOTED (3.5, D-344), or
             // CONNECTING when the call ended the channel (13.5; D-351).

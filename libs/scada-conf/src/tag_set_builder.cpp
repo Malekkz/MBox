@@ -429,9 +429,10 @@ private:
     }
 
     // Control schema 9.2: an output is driven only from the task that owns
-    // its AUTO request. Until a code of its own (#136), a written `task`
-    // other than the task of the program that drives it is CF-1011 at that
-    // `task` (the review of #208, M2; D-163).
+    // its AUTO request. Stage 5 refuses a written `task` other than the task
+    // of the program that drives it as CF-917 (D-373), so no tree that
+    // reaches stage 6 has one; this CF-1011 at that `task` is kept as a
+    // guard (the review of #208, M2; D-163).
     void check_output_tasks() {
         for (const auto& [name, output] : outputs_) {
             const auto driver = output_driver_.find(name);
