@@ -904,12 +904,15 @@ TEST(CompileOutputs, FailSafeKeysTheContractRefusesAreRefusedAgain) {
 // output of d<n> writes a list of `steps[n - 1]` steps (the test
 // protocol's `write: { steps: N }`).
 std::string two_units(int write_timeout_ms,
-                      const std::array<int, 2>& steps = {1, 1}) {
+                      const std::array<int, 2>& steps = {1, 1},
+                      const std::string& type = "tcp") {
     std::string text =
         "channels:\n"
         "  - protocol: modbus\n"
         "    file: drivers/modbus/c1.yaml\n"
-        "    channel: { name: c1, type: tcp }\n"
+        "    channel: { name: c1, type: " +
+        type +
+        " }\n"
         "    devices:\n";
     for (std::size_t unit = 1; unit <= steps.size(); ++unit) {
         const int count = steps.at(unit - 1);
@@ -958,6 +961,19 @@ TEST(CompileOutputs, AChannelPastTheStopBudgetLimitIsCF645) {
                              "channel c1: stop budget 62004 ms exceeds "
                              "62000 ms (lists of several writes: d1 30002 ms, "
                              "d2 30002 ms)"))
+        << joined(compiled.errors);
+}
+
+TEST(CompileOutputs, OnRtuOverTcpTheSameTreeCountsEachWriteTimeOutTwice) {
+    // D-372: the tree at exactly 62 s on tcp (above) waits its write
+    // time-out again for the rest of each answer on rtu_over_tcp, 29,960 ms
+    // a step, 59,920 ms a list: 121,840 ms, refused.
+    const Compiled compiled =
+        compile_yaml(two_units(14'980, {2, 2}, "rtu_over_tcp"));
+    EXPECT_TRUE(refused_with(compiled, "CF-645",
+                             "channel c1: stop budget 121840 ms exceeds "
+                             "62000 ms (lists of several writes: d1 59920 ms, "
+                             "d2 59920 ms)"))
         << joined(compiled.errors);
 }
 

@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.32 |
+| Contract version | 0.38 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -992,7 +992,8 @@ driver interface contract's (timeouts and the frame time), stated once
 there: a request with no first byte by its end on the wire plus `timeout`
 has timed out; after the first byte, the expected answer has its frame time
 at the channel's character format plus a margin of the larger of 3.5
-characters and 20 ms. On a TCP channel the line time is zero; on
+characters and 20 ms, and on `rtu_over_tcp` the `timeout` (or the write's)
+when that is longer (D-372). On a TCP channel the line time is zero; on
 `rtu_over_tcp` the serial line behind the gateway is not seen by the
 driver, so the `timeout` given must cover the gateway's time on its line.
 **`write_timeout`** is the same for a write, plus `write_timeout_per_value`
@@ -4116,6 +4117,7 @@ the reference finds it.
 | 0.30 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c55.2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 4.7: `write_limits.max_per_day` is 0 to 100,000, refused above with CF-204 at stage 3, where the row gave no range; `scada-conf` had refused a value above 100,000 at stage 5 since D-127 (the interim cap), and the driver framework's compile with CF-641. **Migration:** no tree that validated before changes: a value above 100,000 was already refused. The refusal moves from stage 5 to stage 3, so a tree with such a value no longer reaches stages 4 to 7 and reports only that error and others of stages 1 to 3. |
 | 0.31 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c69, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 4.7 and A.5: `invert` and an explicit write encoding (`value`, `values`, `on` and `off`, `mask`) exclude each other; an output whose target has both is CF-646, the driver framework's code (driver interface contract 0.41, 17.1), given at stage 7. **Migration:** a tree with the combination was accepted and wrote the encoding as written; it is now refused at stage 7. Offline validation, which does not run stage 7, does not report it, as for every other stage-7 code. |
 | 0.32 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c47.6; the clarification https://github.com/Malekkz/MBox/issues/136#issuecomment-8058602198; #565, D-365). 10: CW-712 is retired and kept reserved. A switching output with `interlocks: []`, or with the map form and both lists empty, gets no diagnostic: the empty list is the decision ruling O-21 asks for. A switching output without `interlocks` is still refused with CF-711 (O-21 unchanged). **Migration:** CW-712 is no longer emitted; no tree that was accepted is refused, and none that was refused is accepted. A tree's warnings, and their count in `scadactl config validate` and the commit question, drop by one for each output with an empty interlock list. |
+| 0.38 | 2026-12-26 | Text aligned to driver interface 0.51, 7.1 (#136 batch 2, D-17 option B; #591; D-372); no other change. 4.11: on `rtu_over_tcp` the rest of an answer after its first byte has the `timeout`, or the write's, when that is longer than the frame time plus the margin. **Migration:** none for a configuration: no key, default, check or `config_hash` changes. The behaviour and its effect on command results and on CF-645 are driver interface 0.51's. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

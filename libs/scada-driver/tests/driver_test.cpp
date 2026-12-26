@@ -169,6 +169,10 @@ TEST(Driver, OnRtuOverTcpAStopBudgetStepWaitsItsWriteTimeOutTwice) {
     const std::int64_t write = 5 * SECOND + 40 * MILLISECOND;
     const std::int64_t step = 200 * MILLISECOND + write + write;
     EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS + 3 * step);
+    // The same channel on tcp: the margin after the answer, as before.
+    channel.transport = TransportKind::TCP;
+    EXPECT_EQ(stop_budget_ns(channel, protocol),
+              STOP_BUDGET_NS + 3 * (200 * MILLISECOND + write + MIN_MARGIN_NS));
 }
 
 TEST(Driver, TheStallLimitCountsTheWriteTimeOutsPerValuePart) {
