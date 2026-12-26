@@ -797,8 +797,11 @@ private:
             return;
         }
         const std::string_view retain_text = reader.text_of(item, "retain");
-        const bool retain =
-            retain_text.empty() ? kind == "manual" : retain_text == "true";
+        // As check_retain: a manual tag is retained by default unless it is
+        // a STRING tag (c35.25 of #591, D-377).
+        const bool retain = retain_text.empty()
+                                ? kind == "manual" && *type != TagType::STRING
+                                : retain_text == "true";
         const bool retain_now = reader.text_of(item, "retain_now") == "true";
         if (kind == "manual") {
             add_tag(std::move(name), std::string(CMD), CMD, *type, retain,
