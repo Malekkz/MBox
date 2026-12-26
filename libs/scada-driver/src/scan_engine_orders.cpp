@@ -420,12 +420,19 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
     if (channel.writes.empty()) {
         return apply_writes(channel, HalStatus::OK, 0, 0, 0);
     }
-    // Within the reserved capacity: no allocation.
-    channel.results.resize(channel.writes.size());
+    // Within the reserved capacity: no allocation. NOT_WRITTEN until the
+    // backend says otherwise: a GONE call keeps the results it set (13.5;
+    // D-351).
+    channel.results.assign(channel.writes.size(), HalWriteResult::NOT_WRITTEN);
     const std::int64_t first_sent = clock_->monotonic_ns();
-    const HalStatus status =
-        hal_->write_outputs(*channel.served.compiled, scan_state(channel),
-                            channel.writes, channel.results);
+    // A set_safe_state of this cycle that answered GONE ended the channel:
+    // no call, and its orders are answered as not written.
+    HalStatus status = HalStatus::GONE;
+    if (channel.state != nullptr) {
+        status =
+            hal_->write_outputs(*channel.served.compiled, scan_state(channel),
+                                channel.writes, channel.results);
+    }
     const std::int64_t last_sent = clock_->monotonic_ns();
     return apply_writes(channel, status, first_sent, last_sent,
                         last_sent - first_sent);
@@ -437,24 +444,48 @@ SCADA_RT bool ScanEngine::apply_writes(Channel& channel, HalStatus status,
                                        std::int64_t duration_ns) noexcept {
     bool posted = false;
     if (!channel.writes.empty()) {
-        channel.counters->orders_written.fetch_add(channel.writes.size(),
-                                                   std::memory_order_relaxed);
+        // No call was made when a GONE of this cycle had ended the channel.
+        const bool called = channel.state != nullptr;
+        if (called) {
+            channel.counters->orders_written.fetch_add(
+                channel.writes.size(), std::memory_order_relaxed);
+        }
         if (duration_ns > SLOW_HAL_CALL_NS) {
             channel.counters->slow_calls.fetch_add(1,
                                                    std::memory_order_relaxed);
         }
         if (status != HalStatus::OK) {
-            // The channel was not usable: nothing of the call was written.
-            channel.counters->write_failures.fetch_add(
-                1, std::memory_order_relaxed);
+            // The channel was not usable. FAILED: nothing of the call was
+            // written. GONE: the writes before the failing line request
+            // keep their results, the rest are NOT_WRITTEN (the committee
+            // on #525; D-351). A helper channel's GONE is still a failed
+            // call (107-f2), and its results are taken as nothing written.
+            if (called) {
+                channel.counters->write_failures.fetch_add(
+                    1, std::memory_order_relaxed);
+            }
             channel.hal_ok = false;
-            std::fill(channel.results.begin(), channel.results.end(),
-                      HalWriteResult::NOT_WRITTEN);
-            // Before the orders are answered, so that a requester that sees
-            // the refusal finds the device DEMOTED (3.5, D-344).
-            demote(channel);
+            if (status != HalStatus::GONE || channel.on_helper) {
+                std::fill(channel.results.begin(), channel.results.end(),
+                          HalWriteResult::NOT_WRITTEN);
+            }
         }
-        posted = answer_writes(channel, status, first_sent, last_sent);
+        if (called) {
+            // Before a GONE ends the channel, which forgets every level.
+            count_writes(channel, status, channel.writes, channel.results,
+                         last_sent);
+        }
+        if (status != HalStatus::OK) {
+            // Before the orders are answered, so that a requester that sees
+            // the refusal finds the device DEMOTED (3.5, D-344), or
+            // CONNECTING when the call ended the channel (13.5; D-351).
+            if (ends_gone(channel, status)) {
+                posted = end_gone(channel, channel.reads.size());
+            } else if (called) {
+                demote(channel);
+            }
+        }
+        posted |= answer_writes(channel, status, first_sent, last_sent);
     }
     // The written orders and the ones the stop took leave the queue, the
     // highest index first so the others stay where they are.
@@ -488,7 +519,9 @@ SCADA_RT void ScanEngine::settle_point(Channel& channel, std::uint32_t device,
                                        const TagValue& written) noexcept {
     const CompiledPoint& point =
         channel.served.compiled->devices[device].points[point_index];
-    if (!point.rules.has_tag) {
+    // A channel ended by a GONE call of this cycle: its tags stay 5.2's
+    // ABSENT while it is gone (the committee on #525; D-351).
+    if (!point.rules.has_tag || channel.gone) {
         return;
     }
     const std::uint32_t index = channel.first_point[device] + point_index;

@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 2.10 |
+| Contract version | 2.11 |
 | Layout version | 2 |
 | Status | Accepted as 1.0 at the close of phase 1 (issue #21, P1-13, D-66). 1.1 approved by the product owner on 2026-11-26 (issue #151, D-143). 1.2 approved by the product owner on 2026-11-28 (issue #89, D-171): the alive file, the age a bound judges and the wait for the clock at start; with it the retain part of 1.1 is implemented. 2.0 approved by the product owner on 2026-11-30 (issue #228, D-200): layout version 2, a request id is never 0. Layout version 2 is frozen. 2.1 approved by the product owner on 2026-12-02 (issue #104, D-209): `scada_tag_config_hash`. 2.2 approved by the product owner on 2026-12-07 (issue #117, D-248): `scada_tag_map_status`. 2.3 approved by the product owner on 2026-12-09 (issue #344, D-269): the adoption of moved values after a change while running. 2.4 approved by the product owner on 2026-12-09 (issue #351, D-279): the precedence of retain files by provable recency, and an ambiguous restore made visible. 2.5 approved by the product owner on 2026-12-09 (issue #331, D-277): the log record of retain watches not made. 2.6 approved by the product owner on 2026-12-13 (issue #394, D-287): a retain or alive file replaced between its open and its checks is opened again. 2.7 approved by the product owner on 2026-12-14 (issue #357, D-291): `scada_region_info`, the file name and writer of a region. 2.8 approved by the product owner on 2026-12-14 (issue #336, D-289): conformance test 26 measures a swept and a held phase. 2.9 approved by the product owner on 2026-12-19 (issue #234, D-304): a retired generation of another layout version is kept while any of its `proc` regions is locked. 2.10 approved by the product owner on 2026-12-23 (issue #509, D-331): `scada_tag_notify_wake`, the wakes of `scada_tag_notify` alone, for a real-time thread. |
 | Implements | Reference architecture 1.1, section 5 |
@@ -599,7 +599,10 @@ real-time task that reads a tag of a non-real-time owner, repeated
 
 After a successful read the library overlays the owner state: if the owner's
 process is down, or the owner's region is missing or not ready, the returned
-quality is BAD with OWNER_DOWN set. The stored record is not changed. "Down"
+quality is BAD with OWNER_DOWN set. The stored record is not changed. So
+while an owner's process is not RUNNING, its tags read as not current
+(BAD with OWNER_DOWN), whatever their records hold (section 10.1; #136
+ruling c23.1). "Down"
 here is the reader's own judgement by the three rules of section 10.1; the
 `down` flag of `scada-tagd` is not used.
 
@@ -639,13 +642,43 @@ with an odd `seq`: write quality BAD and flag NOT_INIT, then store `seq + 1`.
 Values of other records are kept, so readers see the last value until the
 owner refreshes it. A string slot belonging to a repaired record gets `len` 0.
 
-A complete record keeps its last value, quality, flags and times until the
-owner writes it again. It can read GOOD with a value from before the
-restart: its age (`update_mono_ns`) is the only sign. An owner therefore
-writes every kept tag straight after attach, with the quality it can
-vouch for now (BAD or UNCERTAIN until it has read its source again). The
-driver interface contract (#99) must make `libscada-driver` do this for
-every driver.
+Then, still before it sets itself running, the attach marks a reused
+`tags` region and restores its retained values over the mark (#136 ruling
+c23.1, D-369):
+
+1. Mark. Every tag of the region is written quality BAD and flags NOT_INIT
+   and LOCAL_TIME, its value kept, with the time of the attach as
+   `source_time_ns` and `update_time_ns` and its monotonic time as
+   `update_mono_ns`, by the write of section 6.1, change entry included.
+   All records of one attach carry the same time. A STRING keeps its slot
+   and so its text. A record the repair above wrote is written again.
+2. Restore. Each retained tag (section 12) whose value can be restored is
+   written again with that value, as for a new region (UNCERTAIN, or BAD
+   beyond its age bound, flag RESTORED), by the write of section 6.1 with
+   its change entry. A retained tag with no value to restore keeps the
+   mark, as a new region keeps NOT_INIT. A counter or totaliser restored
+   from the file can read up to one retain period older than the value its
+   record held (section 12).
+3. Notify. Once the process is RUNNING, the attach notifies once, as
+   `scada_tag_notify` does: it wakes the consumers of the ring of every
+   owner it marked and increments `cycle_seq`.
+
+The marks finish before attach returns, so each record has a single
+writer, and the attaching thread does not become the writer thread of the
+owner (section 13.2). A reader therefore never reads a record of the
+previous life GOOD while the owner is RUNNING. A new region needs no mark:
+every record is in its initial state. A process killed in the middle of the
+marks never reached RUNNING; its next attach marks again from the start.
+
+A marked record keeps its value until the owner writes it again; it is
+BAD with NOT_INIT, so no consumer acts on it. The owner still writes every
+kept tag straight after attach, with the quality it can vouch for now
+(BAD or UNCERTAIN until it has read its source again); the driver
+interface contract (9.1) makes `libscada-driver` do this for every driver.
+`scada-tagd` attaches its own owner by the same steps; it reads the report
+its previous life left in `sys.proc.tagd.config_id` and `config_state`
+before the mark and writes it again as the first writes once it is
+RUNNING (section 11.1).
 
 The owner then increments `epoch` in its change ring header (section 8). A
 crash can lose the change entry of the last write, so every consumer must
@@ -1456,6 +1489,14 @@ for readers and never down for a check. `starts` counts it:
    counts as held. `n` is the highest generation number among the `gen-*`
    entries of the base directory and the target of `current`, also when
    that directory is then removed.
+4. Attach its own owner `tagd` (configuration schemas 12.3) by the steps
+   of a process (section 11.2, step 3; D-240): in a reused generation the
+   records are repaired and marked (section 6.3). Before the mark it reads
+   the report its previous life left (`config_id` set and not 0, both
+   tags GOOD). Then it sets `proc.tagd` RUNNING and writes its first
+   heartbeat, and only then writes that report again, the state then the
+   id, as the first writes of this life (D-369). A previous life that left
+   no report leaves the tags marked until the next report.
 
 ### 11.2 Attach (`scada_tag_attach`)
 
@@ -1476,8 +1517,9 @@ for readers and never down for a check. `starts` counts it:
    peer that can see a queue file can then see the `proc` region). For each
    own region:
    if it exists with the right owner, size and generation and is `ready`,
-   reuse and repair it (section 6.3); queue positions and cursors in a
-   reused region are kept. A reused region must also hold what the header
+   reuse and repair it, and for a `tags` region mark it and restore its
+   retained values over the mark (section 6.3); queue positions and
+   cursors in a reused region are kept. A reused region must also hold what the header
    gives: a `tags` region the type of the tag directory in every record, a
    ring the capacity of the owner table, a queue the capacity and record
    size of the queue table; otherwise it is removed and created again, like
@@ -1490,9 +1532,11 @@ for readers and never down for a check. `starts` counts it:
 4. Each own region is mapped and pre-faulted as it is attached. A process
    with the REALTIME flag is expected to run under
    `mlockall(MCL_CURRENT | MCL_FUTURE)`.
-5. Drain the process's `cmd` queues (section 9.2).
+5. Drain the process's `cmd` queues (section 9.2). The records of every
+   reused `tags` region were marked in step 3 (section 6.3, D-369).
 6. Set `state` RUNNING and write the first heartbeat. From here the caller
-   must call `scada_tag_heartbeat()`.
+   must call `scada_tag_heartbeat()`. If step 3 marked records, notify
+   once (section 6.3).
 7. Read `GlobalHeader.state` again. If it is RETIRING, detach and start again
    from step 1. The lock of step 3 failing in a RETIRING generation counts as
    RETIRING too, not as a second process of the name: `scada-tagd` takes such
@@ -2639,6 +2683,15 @@ because the real-time rule no longer holds on that unit.
   `scada_queue` and a `scada_waitset` are each used by one thread.
 - `scada_tag_notify` and `scada_tag_notify_wake` act for the calling
   thread: they wake the consumers of what that thread wrote.
+- The attach writes the marks and restores of a reused region (section 6.3)
+  from the attaching thread before it returns; that thread does not become
+  the writer thread of the owner. The owner's writer thread must start
+  after the attach returned, or receive the context by a release and
+  acquire hand-off (a mutex, a thread start, a queue), so that the
+  attach's stores, `write_seq` of each ring included, happen before its
+  first write. The attach has already woken the consumers of the entries
+  it appended (section 6.3), so no entry waits for the writer's first
+  notify, which wakes them for the writer's own entries (D-369).
 - The library does not lock to enforce these rules. A debug build checks them
   and stops the process on a violation.
 
@@ -2784,7 +2837,11 @@ ARM64:
 6. A process that stops cleanly reads as down at once.
 7. An owner restart repairs its region and readers recover without
    reattaching; every consumer of its ring gets `SCADA_E_GAP` once for the
-   restart, and once more if it looked while the owner was down.
+   restart, and once more if it looked while the owner was down. A reader
+   that polls a tag through a restart, clean or after a crash, never
+   reads it GOOD from the previous life while the owner is RUNNING: before
+   the owner writes it, the tag reads BAD with NOT_INIT, its value kept
+   (section 6.3, D-369).
 8. A non-owner process cannot write: the mapping is read-only and the library
    returns `SCADA_E_NOT_OWNER`.
 9. A region file created by the wrong user is rejected and removed by
@@ -3056,6 +3113,7 @@ Smaller points where this contract adds to or narrows the reference:
 | 2.8 | 2026-12-14 | Issue #336 (D-289), approved by the product owner on 2026-12-14. Section 15, test 26: two phases of the readers' wakes against the owners' writes. Swept: each reader's wake moves on at every cycle and one run covers every phase; the criterion of section 16 applies to that average, and CI gates on it. Held: the readers wake at the peak of the owners' writes; its rate is measured and reported, not gated, in the 10-minute measurement runs and on the target board (#41). Section 16: the retry-limit row says which figures were of which kind. **Migration:** none for implementations; a measurement before 2.8 is of one fixed phase per run and is comparable with neither figure. Nothing else changes. |
 | 2.9 | 2026-12-19 | Issue #234 (D-304), approved by the product owner on 2026-12-19. 11.3 step 3: a retired generation whose header has another layout version (read with D-300's 12-byte read, never mapped) is kept while any of its `proc` regions is locked, or a lock cannot be tried, or its directory cannot be listed (D-45), where 2.8 unlinked it 30 s after it was retired. It is reported once per start of `scada-tagd` at that timeout (WARNING `retired generation kept`), in place of the timeout's records; it is removed at the first check after its last lock is released, with a NOTICE, and the abandonment bound of 3.3 counts from that release. A missing or short header and a generation of this layout version keep the 30 s removal. **Migration:** no structure, file, name, mode or layout changes; the layout version stays 2 and the retain file format stays 2. A system upgraded by the installation guide's step (all units stopped first) never has such a generation. One that skipped it keeps the old generation's directory, and the memory of its regions in `/dev/shm`, until those processes stop or the system reboots, where 2.8 unlinked the directory after 30 s; size a dedicated `/dev/shm/scada` for it (installation guide, section 10). |
 | 2.10 | 2026-12-23 | Issue #509 (D-331), approved by the product owner on 2026-12-23. 8.4: `scada_tag_notify_wake`, the wakes and the increment of `cycle_seq` of `scada_tag_notify` without its look for missing regions and its clock check; a process that calls it calls `scada_tag_notify` or `scada_tag_status` from another thread at least once a second. 10: `cycle_seq` counts both calls. 13: the function in the interface; 13.1: the clock check is repeated in `scada_tag_notify` and `scada_tag_status`, never in the wake; 13.2: both act for the calling thread. Layout unchanged. Migration: none; an addition. A real-time caller that used `scada_tag_notify` may move to the wake, and must then have another thread of the context call `scada_tag_notify` or `scada_tag_status` at least once a second. |
+| 2.11 | 2026-12-25 | Ruled by the committee at the owner's delegation on 2026-12-24 (#136 batch 1, point c23.1; https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; D-369). 6.3: an attach that reuses a `tags` region writes, before the process is RUNNING, every tag BAD with NOT_INIT and LOCAL_TIME, its value kept, with the time of the attach, by the write of 6.1 with its change entry; then restores the retained tags from the retain file over the mark by the same write (a tag without a value keeps the mark); and notifies once after RUNNING. A complete record no longer reads GOOD from the previous life. 11.1, step 4: `scada-tagd` marks its own owner the same way, sets itself RUNNING after the mark, and writes the report its previous life left again. 13.2: the ordering of the attach's writes before the owner thread's first write. 6.2: while an owner's process is not RUNNING its tags read BAD with OWNER_DOWN, whatever the records hold. 11.2, steps 5 and 6. 15, test 7: a reader polling through a restart never reads a GOOD record of the previous life. Migration: none for data, the layout version stays 2, and writers are unaffected. Consumers no longer see a GOOD value of the previous life after a restart in the same generation: such a tag reads BAD with NOT_INIT and LOCAL_TIME, its value kept, until its owner writes it again (`libscada-driver` writes every tag after attach, DI 9.1), and a retained tag reads its restored value. `scada-tagd`'s report reads as no report during its start, then as before. `change_count` of a reused region's tags increases at a restart: by one for the mark, unless the record already holds the mark (the same quality, flags and value), and by one more where a retained value is restored over it; a consumer that counts changes sees them. `scada_status` and `scada_retain_status_t` keep their sizes. Version number at merge. |
 | 2.8.1 | 2026-12-15 | Editorial (#234, D-300): the migration note of 2.0 points at the upgrade step in `docs/install.md` and at `scada-tagd`'s record of a process attached to a generation of another layout version, where it said that nothing enforces the step. No rule changes. |
 
 Migration, 2.5 to 2.6: none for data or code. No structure, layout, file

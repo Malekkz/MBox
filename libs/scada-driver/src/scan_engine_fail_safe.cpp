@@ -16,8 +16,12 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
+#include "scada/driver/reload.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
+#include "scada/tag/types.h"
 
+#include "channel_end.h"
 #include "channel_opener.h"
 #include "command_link.h"
 #include "fail_safe.h"
@@ -28,6 +32,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace scada::driver::detail {
@@ -88,10 +93,15 @@ SCADA_RT void ScanEngine::take_fail_safe_requests(std::int64_t now) noexcept {
     }
 }
 
-void ScanEngine::request_channel_end(std::span<const bool> rows) noexcept {
+void ScanEngine::request_channel_end(const ChannelEnd& end) noexcept {
     for (std::size_t row = 0; row < end_rows_.size(); ++row) {
-        end_rows_[row] =
-            rows.empty() || (row < rows.size() && rows[row]) ? 1 : 0;
+        const FailSafePlace& place = places_[row];
+        const OutputAt ends_at{.channel = place.channel,
+                               .device = place.device,
+                               .output = place.output};
+        const bool ends =
+            end.every || std::ranges::find(end.gone, ends_at) != end.gone.end();
+        end_rows_[row] = ends ? 1 : 0;
     }
     end_requested_.store(true, std::memory_order_release);
 }
@@ -126,6 +136,52 @@ SCADA_RT void ScanEngine::publish_stop() noexcept {
     }
     stop_cycles_.fetch_add(1, std::memory_order_relaxed);
     stop_settled_.store(settled, std::memory_order_release);
+}
+
+const CompiledOutput* ScanEngine::output_at(
+    const OutputAt& place) const noexcept {
+    if (place.channel >= channels_.size()) {
+        return nullptr;
+    }
+    const CompiledChannel& channel = *channels_[place.channel].served.compiled;
+    if (!channel.enabled || place.device >= channel.devices.size()) {
+        return nullptr;
+    }
+    const CompiledDevice& device = channel.devices[place.device];
+    if (!device.enabled || place.output >= device.outputs.size() ||
+        device.outputs[place.output].point >= device.points.size()) {
+        return nullptr;
+    }
+    return &device.outputs[place.output];
+}
+
+std::optional<TagValue> ScanEngine::last_level(
+    const OutputAt& place) const noexcept {
+    const CompiledOutput* const output = output_at(place);
+    if (output == nullptr) {
+        return std::nullopt;
+    }
+    const Channel& channel = channels_[place.channel];
+    // The tag's state, not `written`: LEVEL is what the operator's tag shows,
+    // in its type and after `invert`, while `written` is the raw value the
+    // HAL got, for the reopen. LocalStopTest pins both (AWriteOfUnknown...,
+    // TheRecordOfAGoneOutput...).
+    const PointState& state =
+        channel.states[channel.first_point[place.device] + output->point];
+    if (state.quality == tag::Quality::BAD) {
+        return std::nullopt;
+    }
+    return state.value;
+}
+
+std::optional<RawValue> ScanEngine::last_written(
+    const OutputAt& place) const noexcept {
+    const CompiledOutput* const output = output_at(place);
+    if (output == nullptr) {
+        return std::nullopt;
+    }
+    const Channel& channel = channels_[place.channel];
+    return channel.written[channel.first_point[place.device] + output->point];
 }
 
 const CompiledOutput* ScanEngine::fail_safe_output(
@@ -192,26 +248,33 @@ SCADA_RT bool ScanEngine::fail_safe_cycle(Channel& channel,
                           .device_usable = usable,
                           .heartbeat_timeout_ns = read.heartbeat_timeout_ns});
     }
-    send_safe_writes(channel, now);
+    posted |= send_safe_writes(channel, now);
     posted |= write_orders(channel);
     publish_fail_safe_states(channel);
     return posted;
 }
 
-SCADA_RT void ScanEngine::send_safe_writes(Channel& channel,
+SCADA_RT bool ScanEngine::send_safe_writes(Channel& channel,
                                            std::int64_t now) noexcept {
     build_safe_writes(channel, now);
     if (channel.safe_writes.empty()) {
-        return;
+        return false;
     }
-    // Within the reserved capacity: no allocation.
-    channel.safe_results.resize(channel.safe_writes.size());
+    // Within the reserved capacity: no allocation. NOT_WRITTEN until the
+    // backend says otherwise, as for the orders (D-351).
+    channel.safe_results.assign(channel.safe_writes.size(),
+                                HalWriteResult::NOT_WRITTEN);
     const std::int64_t first_sent = clock_->monotonic_ns();
     const HalStatus status =
         hal_->set_safe_state(*channel.served.compiled, scan_state(channel),
                              channel.safe_writes, channel.safe_results);
     const std::int64_t last_sent = clock_->monotonic_ns();
     apply_safe(channel, status, first_sent, last_sent, last_sent - first_sent);
+    // After the rows took their results: the end then finds each as the
+    // call left it (13.5; D-351). The orders of the cycle are not written,
+    // and are answered after it (write_orders).
+    return ends_gone(channel, status) &&
+           end_gone(channel, channel.reads.size());
 }
 
 SCADA_RT void ScanEngine::build_safe_writes(Channel& channel,
@@ -282,9 +345,16 @@ SCADA_RT void ScanEngine::apply_safe(Channel& channel, HalStatus status,
     if (status != HalStatus::OK) {
         channel.counters->safe_failures.fetch_add(1, std::memory_order_relaxed);
         channel.hal_ok = false;
-        std::fill(channel.safe_results.begin(), channel.safe_results.end(),
-                  HalWriteResult::NOT_WRITTEN);
+        // As for the orders: a GONE call keeps the results of the writes
+        // before its failing line request (D-351); a helper channel's GONE
+        // is still a failed call (107-f2).
+        if (status != HalStatus::GONE || channel.on_helper) {
+            std::fill(channel.safe_results.begin(), channel.safe_results.end(),
+                      HalWriteResult::NOT_WRITTEN);
+        }
     }
+    count_writes(channel, status, channel.safe_writes, channel.safe_results,
+                 last_sent);
     TagSink& tags = *channel.served.tags;
     tags.delivery_begins();
     for (std::size_t index = 0; index < channel.safe_rows.size(); ++index) {

@@ -135,6 +135,9 @@ protected:
     // Stops the side of scada-tagd as a crash would.
     void drop_host() { host_.reset(); }
     [[nodiscard]] tag::GenerationHost& host() { return *host_; }
+    // False while `start_host` runs: its hook may run before the host is
+    // there (decision D-369: a restart writes its last report again).
+    [[nodiscard]] bool has_host() const { return host_ != nullptr; }
 
     [[nodiscard]] TagDatabasePlace place() const {
         return {.base_dir = base_.string(), .tagd_uid = ::geteuid()};
@@ -213,6 +216,44 @@ TEST_F(TagReportsTest, ADeadOwnersValueIsNoReport) {
     }
     TagReportSource reports(place());
     EXPECT_FALSE(reports.read("drv-modbus").config_state.has_value());
+}
+
+// The `config_id` of each reading of `readings`.
+std::vector<std::optional<std::uint64_t>> ids_of(
+    const std::vector<ProcessReading>& readings) {
+    std::vector<std::optional<std::uint64_t>> ids;
+    ids.reserve(readings.size());
+    for (const ProcessReading& reading : readings) {
+        ids.push_back(reading.config_id);
+    }
+    return ids;
+}
+
+// Decision D-369 (#136 ruling c23.1, answer Q5): scada-tagd restarts in the
+// same generation while the observer of an apply waits for its report. Its
+// tags are marked before it is RUNNING, so the observer never takes the
+// previous life's report for this one; within the start sequence scada-tagd
+// writes that report again, and the observation completes with the same
+// `config_id` and state.
+TEST_F(TagReportsTest,
+       ATagdRestartMarksItsReportAndWritesItAgainWithinItsStart) {
+    start_host();
+    ASSERT_TRUE(host().set_config(CONFIG_TAG, APPLIED).ok());
+    TagReportSource reports(place());
+    ASSERT_EQ(reports.read("tagd").config_id, CONFIG_TAG);
+    drop_host();
+
+    std::vector<ProcessReading> during;
+    start_host([&](std::uint32_t /*write*/) {
+        during.push_back(reports.read("tagd"));
+    });
+    // The state was written first: the id still reads as no report.
+    EXPECT_EQ(ids_of(during), (std::vector<std::optional<std::uint64_t>>{
+                                  std::nullopt, CONFIG_TAG}));
+    EXPECT_EQ(during.back().config_state, APPLIED);
+    EXPECT_EQ(ids_of({reports.read("tagd")}),
+              (std::vector<std::optional<std::uint64_t>>{CONFIG_TAG}));
+    EXPECT_EQ(reports.read("tagd").config_state, APPLIED);
 }
 
 // The processes of a version's tag set, from its `tag-set.json`; a tag set
@@ -330,9 +371,12 @@ private:
     }
 
     // The two tags as TagReportSource reads them (`report_value`), with
-    // scada-tagd's heartbeat fresh so that its owner is not down.
+    // scada-tagd's heartbeat fresh so that its owner is not down. During a
+    // start the host is not there yet, and the start wrote its heartbeat.
     Snapshot snapshot() {
-        host().heartbeat(monotonic_ns());
+        if (has_host()) {
+            host().heartbeat(monotonic_ns());
+        }
         scada_value id_value{};
         const int id_code =
             scada_tag_read(observer_.get(), id_handle_, &id_value);

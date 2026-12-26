@@ -80,6 +80,9 @@ protected:
 
     // `io` owns plant.level (retained), plant.mode (retained) and
     // plant.count (not retained).
+    // The tags of `retained_set`, all of the owner `io`.
+    static constexpr std::uint32_t RETAINED_SET_TAGS = 3;
+
     [[nodiscard]] static TagSet retained_set() {
         TagSet set = tag_set();
         set.tags = {
@@ -268,7 +271,11 @@ TEST_F(Restore, AWriteOfTheOwnerClearsRestored) {
     EXPECT_EQ(mode.quality_flags & SCADA_FLAG_RESTORED, 0);
 }
 
-TEST_F(Restore, AReusedRegionKeepsItsValues) {
+// Decision D-369 (#136 ruling c23.1, answer Q1): a restart that reuses the
+// region marks every tag, then restores the retained ones from the file, as
+// a new region does, by the write of section 6.1: mark first, restore
+// second. A tag that is not retained keeps the mark.
+TEST_F(Restore, AReusedRegionRestoresFromTheFileOverTheMark) {
     start_host(retained_set());
     {
         const Attached feeder = attached("io");
@@ -279,8 +286,33 @@ TEST_F(Restore, AReusedRegionKeepsItsValues) {
     const Attached again = attached("io");
     ASSERT_NE(again, nullptr);
     EXPECT_GT(again->status().regions_reused, 0U);
+    // The three counts of the reuse (decision D-369, answer Q4): every tag
+    // marked, two restored over the mark, none beyond a bound.
+    EXPECT_EQ(again->status().records_marked, RETAINED_SET_TAGS);
+    EXPECT_EQ(again->status().values_restored, 2U);
+    EXPECT_EQ(again->status().restored_beyond_bound, 0U);
+    const scada_value level = read(*again, "plant.level");
+    EXPECT_EQ(level.value, LEVEL_BITS);
+    EXPECT_EQ(level.quality, SCADA_QUALITY_UNCERTAIN);
+    EXPECT_EQ(level.quality_flags, SCADA_FLAG_RESTORED);
+    const scada_value count = read(*again, "plant.count");
+    EXPECT_EQ(count.quality, SCADA_QUALITY_BAD);
+    EXPECT_EQ(count.quality_flags, SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME);
+}
+
+// Decision D-369: a retained tag the file has no value for keeps the mark of
+// the reuse, as it keeps NOT_INIT in a new region.
+TEST_F(Restore, AReusedRegionKeepsTheMarkOfARetainedTagWithoutAValue) {
+    start_host(retained_set());
+    { const Attached first = attached("io"); }
+    const Attached again = attached("io");
+    ASSERT_NE(again, nullptr);
+    EXPECT_EQ(again->status().records_marked, RETAINED_SET_TAGS);
     EXPECT_EQ(again->status().values_restored, 0U);
-    EXPECT_EQ(read(*again, "plant.level").quality_flags, SCADA_FLAG_NOT_INIT);
+    EXPECT_EQ(again->status().restored_beyond_bound, 0U);
+    const scada_value level = read(*again, "plant.level");
+    EXPECT_EQ(level.quality, SCADA_QUALITY_BAD);
+    EXPECT_EQ(level.quality_flags, SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME);
 }
 
 TEST_F(Restore,
@@ -848,14 +880,15 @@ TEST_F(Restore, AMovedTagFromAFileThatIsNotFinalReportsAnExpiredWait) {
     EXPECT_EQ(info.final_wait_expired, 1);
 }
 
-TEST_F(Restore, AReusedRegionReportsNoRestore) {
+// Decision D-369: the restore of a reuse is reported as that of a new region.
+TEST_F(Restore, AReusedRegionReportsItsRestore) {
     write_file("io", values_file());
     start_host(retained_set());
     { const Attached first = attached("io"); }
     const Attached again = attached("io");
     ASSERT_NE(again, nullptr);
     EXPECT_GT(again->status().regions_reused, 0U);
-    EXPECT_EQ(info_of(*again, "plant.level").origin, SCADA_RETAIN_NONE);
+    EXPECT_EQ(info_of(*again, "plant.level").origin, SCADA_RETAIN_OWN_PERIODIC);
 }
 
 TEST_F(Restore, TheCInterfaceGivesTheInformationOfOwnTagsOnly) {
@@ -1012,7 +1045,9 @@ TEST_F(RestoreWithBound, ABoundOfATagThatIsNotRetainedOrUnknownIsNotUsed) {
     EXPECT_EQ(count.quality_flags, SCADA_FLAG_NOT_INIT);
 }
 
-TEST_F(RestoreWithBound, AReusedRegionRestoresNothingSoTheBoundWaits) {
+// Decision D-369 (answer Q1: one rule, with the age bound): the restore of
+// a reuse judges a value's age against its bound as a new region does.
+TEST_F(RestoreWithBound, AReusedRegionRestoresUnderTheBound) {
     start_host(retained_set());
     {
         const Attached feeder = attached("io");
@@ -1022,8 +1057,15 @@ TEST_F(RestoreWithBound, AReusedRegionRestoresNothingSoTheBoundWaits) {
     const Attached again = attached_with_bounds("io", {{"plant.level", 1}});
     ASSERT_NE(again, nullptr);
     EXPECT_GT(again->status().regions_reused, 0U);
-    EXPECT_EQ(again->status().values_restored, 0U);
-    EXPECT_EQ(read(*again, "plant.level").quality_flags, SCADA_FLAG_NOT_INIT);
+    const scada_value level = read(*again, "plant.level");
+    EXPECT_EQ(level.quality, SCADA_QUALITY_BAD);
+    EXPECT_EQ(level.quality_flags, SCADA_FLAG_RESTORED);
+    EXPECT_EQ(level.value, LEVEL_BITS);
+    // The three counts: every tag marked, both values of the file restored,
+    // the one beyond its bound counted also as beyond the bound.
+    EXPECT_EQ(again->status().records_marked, RETAINED_SET_TAGS);
+    EXPECT_EQ(again->status().values_restored, 2U);
+    EXPECT_EQ(again->status().restored_beyond_bound, 1U);
 }
 
 // The C interface of the bound (section 13), with the options of the test.
@@ -1126,12 +1168,13 @@ TEST_F(RestoreWithBoundThroughC, BoundsAreAppliedCountedAndNotKept) {
     EXPECT_EQ(restored.value, LEVEL_BITS);
     scada_tag_detach(ctx);
 
-    // No bounds: as scada_tag_attach_opts. The region is reused, so the
-    // value restored BAD by the attach before stays as it is (section 13).
+    // No bounds: as scada_tag_attach_opts. The region is reused, and its
+    // restore (decision D-369) judges no bound: the bound of the attach
+    // before was not kept (section 13).
     ASSERT_EQ(scada_tag_attach_retain("io", &options, nullptr, 0, &ctx),
               SCADA_OK);
     const scada_value kept = level_of(ctx);
-    EXPECT_EQ(kept.quality, SCADA_QUALITY_BAD);
+    EXPECT_EQ(kept.quality, SCADA_QUALITY_UNCERTAIN);
     EXPECT_EQ(kept.quality_flags, SCADA_FLAG_RESTORED);
     EXPECT_EQ(unused_of(ctx), 0U);
     scada_tag_detach(ctx);

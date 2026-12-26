@@ -43,14 +43,19 @@ struct TestLines {
         std::uint32_t safe_writes = 0;  // set_safe_state that set it
     };
     std::array<Line, TEST_HAL_LINES> lines{};
-    bool absent = false;        // open_channel answers ABSENT
-    bool failing_open = false;  // open_channel answers FAILED
+    bool absent = false;              // open_channel answers ABSENT
+    bool failing_open = false;        // open_channel answers FAILED
+    std::uint32_t failing_opens = 0;  // the next N open_channel are FAILED
+    // Called at the start of each open_channel when set, after `opens` is
+    // counted: a test changes the lines between two opens here.
+    std::function<void()> before_open;
     // open_channel requests the lines, sets the state and still answers
     // FAILED: a backend that breaks 13.5's strong guarantee.
     bool failing_open_with_state = false;
     std::uint32_t failing_reads = 0;  // the next N read_inputs fail
-    // read_inputs answers GONE while set, as a backend whose chip was
-    // unplugged (#525): set by a test while the scan thread reads it. A
+    // read_inputs, write_outputs and set_safe_state answer GONE while set,
+    // as a backend whose chip was unplugged (#525): set by a test while
+    // the scan thread reads it. A
     // close of the channel clears it: the next state is a new open.
     std::atomic<bool> gone{false};
     // Sets `gone` once this many more reads have answered OK; 0: never.
@@ -71,6 +76,10 @@ struct TestLines {
     // its own, as a backend with a bug would (an output's point, an index
     // out of range, more samples than the channel has points).
     std::vector<std::uint32_t> extra_samples;
+    // The next write call goes away at its write of this index: the writes
+    // before it are written and OK, it and the rest NOT_WRITTEN, the call
+    // answers GONE and `gone` is set (a chip unplugged mid-call, #525).
+    std::optional<std::uint32_t> gone_at_write;
     std::uint32_t failing_writes = 0;   // the next N write_outputs fail
     std::uint32_t failing_safe = 0;     // the next N set_safe_state fail
     std::uint32_t refusing_writes = 0;  // the next N writes are REFUSED

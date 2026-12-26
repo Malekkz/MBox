@@ -331,6 +331,30 @@ void FailSafeTable::device_returned(std::uint32_t row_index) noexcept {
     }
 }
 
+void FailSafeTable::level_unknown(std::uint32_t row_index,
+                                  std::int64_t now) noexcept {
+    Row& row = rows_[row_index];
+    if (row.state != FailSafeState::APPLIED || row.ending) {
+        return;
+    }
+    // As a condition that starts: no refusal counted, the configured
+    // interval, and its next write journalled as a first one. It goes at
+    // once when the device is usable again (`evaluate`, D-253).
+    row.refusals = 0;
+    row.interval_ns = std::max<std::int64_t>(row.output->fail_safe.retry_ns, 1);
+    row.next_send_ns = SEND_NOW_NS;
+    row.first_written = false;
+    // One record, which says why, in place of set_state's STATE record.
+    row.state = FailSafeState::PENDING;
+    journal(FailSafeRecord{.mono_ns = now,
+                           .row = row_index,
+                           .event = FailSafeEvent::LEVEL_UNKNOWN,
+                           .from = FailSafeState::APPLIED,
+                           .to = FailSafeState::PENDING,
+                           .condition = row.condition,
+                           .control = row.control});
+}
+
 void FailSafeTable::limit_spent(std::uint32_t row_index,
                                 std::int64_t now) noexcept {
     Row& row = rows_[row_index];
