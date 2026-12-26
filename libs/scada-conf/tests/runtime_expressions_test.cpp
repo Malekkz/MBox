@@ -266,15 +266,22 @@ TEST(RunTimeExpressions, ATagGivenTwiceKeepsItsFirstType) {
 }
 
 // S4: a tasks file without `normal` leaves a virtual tag without `task`
-// with no task (CF-310).
+// with no task (CF-310); so are the internal tags of BASE_TAGS, which no
+// program writes (c61.3, D-374).
 TEST(RunTimeExpressions, TheDefaultTask) {
     const Files tasks{
         {"control/tasks.yaml", "tasks:\n  fast: { period: 10ms }\n"}};
     EXPECT_EQ(with_tags(virtual_tag("v.t", "a.i + 1") +
                             virtual_tag("v.f", "a.i + 2", ", task: fast"),
                         tasks),
-              Lines{"tags/site.yaml:5:13: error CF-310: task \"normal\" does "
-                    "not exist"});
+              (Lines{"tags/site.yaml:2:13: error CF-310: task \"normal\" does "
+                     "not exist",
+                     "tags/site.yaml:3:13: error CF-310: task \"normal\" does "
+                     "not exist",
+                     "tags/site.yaml:4:13: error CF-310: task \"normal\" does "
+                     "not exist",
+                     "tags/site.yaml:5:13: error CF-310: task \"normal\" does "
+                     "not exist"}));
 }
 
 // S4 and the delta check: a shift count written as a number is 0 to 63
@@ -299,7 +306,8 @@ TEST(RunTimeExpressions, TheShiftCount) {
 }
 
 // N17 of the delta check: an interlock without `task` has no task either
-// in a tasks file without `normal`.
+// in a tasks file without `normal`; nor have the internal tags of
+// BASE_TAGS (c61.3, D-374).
 TEST(RunTimeExpressions, AnInterlocksDefaultTask) {
     Files interlock{
         {"control/tasks.yaml", "tasks:\n  fast: { period: 10ms }\n"}};
@@ -308,8 +316,14 @@ TEST(RunTimeExpressions, AnInterlocksDefaultTask) {
                       "\"a.i > 1\", message: m }\n  - { name: il.b, "
                       "condition: \"a.i > 2\", message: m }\n");
     EXPECT_EQ(with_tags({}, interlock),
-              Lines{"outputs/site.yaml:3:13: error CF-310: task \"normal\" "
-                    "does not exist"});
+              (Lines{"outputs/site.yaml:3:13: error CF-310: task \"normal\" "
+                     "does not exist",
+                     "tags/site.yaml:2:13: error CF-310: task \"normal\" does "
+                     "not exist",
+                     "tags/site.yaml:3:13: error CF-310: task \"normal\" does "
+                     "not exist",
+                     "tags/site.yaml:4:13: error CF-310: task \"normal\" does "
+                     "not exist"}));
 }
 
 // S2: one text in two tasks is checked in each (the task is part of the

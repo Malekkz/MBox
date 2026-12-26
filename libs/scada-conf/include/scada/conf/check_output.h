@@ -11,9 +11,9 @@
 //   more\t<n>                                         n diagnostics not written
 //
 // - `code` is `CF-NNN` or `CW-NNN`, in the protocol's range (650 to 699) or
-//   the shared driver framework's (641 to 649, 10.6), or one of the two
+//   the shared driver framework's (641 to 649, 10.6), or one of the three
 //   warnings of 10.6 a check also gives, CW-606 and CW-608 (CS 0.29,
-//   D-341). Every CF line comes before every CW line.
+//   D-341) and CW-609 (D-366). Every CF line comes before every CW line.
 // - `file` is a name of the expanded file's `files` table, or empty for no
 //   place, with `line` and `column` then both `0`; otherwise both are
 //   decimal numbers from 1, without leading zeros.
@@ -54,15 +54,17 @@ inline constexpr std::uint16_t CHECK_FIRST_FRAMEWORK_CODE = 641;
 inline constexpr std::uint16_t CHECK_LAST_FRAMEWORK_CODE = 649;
 inline constexpr std::uint16_t CHECK_FIRST_PROTOCOL_CODE = 650;
 inline constexpr std::uint16_t CHECK_LAST_PROTOCOL_CODE = 699;
-// The two warnings of 10.6 a check also gives, by name and as warnings
-// only (CS 0.29, 13.1; D-341): a poll group its pacing or its line cannot
-// serve in its period.
+// The three warnings of 10.6 a check also gives, by name and as warnings
+// only (CS 0.29, 13.1; D-341, D-366): a poll group its pacing or its line
+// cannot serve in its period; a device no request can probe without a
+// side effect.
 inline constexpr std::uint16_t CHECK_PACING_WARNING_CODE = 606;
 inline constexpr std::uint16_t CHECK_LINE_TIME_WARNING_CODE = 608;
+inline constexpr std::uint16_t CHECK_NO_PROBE_WARNING_CODE = 609;
 
 // True when a check may give `code` with `severity` (13.1): CF or CW from
-// 641 to 699, or CW-606 or CW-608. Anything else means the check could
-// not run.
+// 641 to 699, or CW-606, CW-608 or CW-609. Anything else means the check
+// could not run.
 [[nodiscard]] bool check_code_allowed(std::uint16_t code,
                                       Severity severity) noexcept;
 

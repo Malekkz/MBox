@@ -6,5 +6,9 @@
 # a retry written on a setpoint. On scada-io, a single output, and a
 # dangerous target, a pulse and a trigger, which hold. The expanded files
 # pin each entry with its output's name. The outputs list no interlock,
-# without a warning (D-365). Invented.
+# without a warning (D-365). The pulse and the trigger on scada-io leave
+# out on_shutdown and on_control_loss, so they hold (CW-725, D-367).
+# Invented.
 outputs/ps1.yaml:7:132: CW-721
+outputs/ps1.yaml:13:13: CW-725
+outputs/ps1.yaml:14:13: CW-725

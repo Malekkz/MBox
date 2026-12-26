@@ -52,6 +52,7 @@ constexpr std::uint16_t CF_LOCAL_PANEL = 718;
 constexpr std::uint16_t CF_NO_SAFE_ACTION = 719;
 constexpr std::uint16_t CF_PULSE_DURATION = 720;
 constexpr std::uint16_t CW_HOLDS_ON_LOSS = 721;
+constexpr std::uint16_t CW_KIND_HOLDS = 725;
 constexpr std::uint16_t CF_SAFE_WITH_HOLD = 722;
 constexpr std::uint16_t CF_RELEASE_NOT_SETPOINT = 723;
 
@@ -327,6 +328,7 @@ private:
             check_native_select(reader, output, head, *target);
             check_identity_policy(reader, output, head, *target);
             check_defaults(reader, output, head, kind, *target);
+            check_kind_holds(reader, output, *name_node, head, kind, *target);
         }
         check_feedback(reader, output, head, kind);
     }
@@ -1029,6 +1031,42 @@ private:
                     head + " holds on shutdown although its safe_state is " +
                         std::string(state));
         }
+    }
+
+    // CW-725: a `step`, `pulse` or `trigger` on `scada-io` that leaves out
+    // `on_shutdown` or `on_control_loss` holds where an io output of another
+    // kind defaults to `safe` (7.2, #136 c44.T4, D-367). Writing the key,
+    // `hold` being the only value CF-719 allows, makes the hold a decision.
+    // A dangerous target holds whatever its kind, which 7.2 already says.
+    void check_kind_holds(const Reader& reader, NodeId output, NodeId name,
+                          const std::string& head, std::string_view kind,
+                          const Target& target) {
+        if (target.protocol != "io" || target.dangerous ||
+            !has_no_safe_action(kind)) {
+            return;
+        }
+        const std::optional<NodeId> loss =
+            reader.child(output, "on_control_loss");
+        // An `after` alone writes no action, but the schema refuses it at
+        // stage 3 (CF-202), so it does not reach this check.
+        const bool shutdown_written =
+            reader.scalar(output, "on_shutdown").has_value();
+        const bool loss_written = loss && reader.scalar(*loss, "action");
+        if (shutdown_written && loss_written) {
+            return;
+        }
+        // The keys to write, so that the author knows what silences it.
+        std::string_view keys = "on_shutdown and on_control_loss.action";
+        if (shutdown_written) {
+            keys = "on_control_loss.action";
+        } else if (loss_written) {
+            keys = "on_shutdown";
+        }
+        warning(reader, name, CW_KIND_HOLDS,
+                head + ": a " + std::string(kind) +
+                    " on scada-io holds on shutdown and on control loss; "
+                    "write " +
+                    std::string(keys) + " to say so");
     }
 
     // --- Enumerations (5.5; M6 of the review of #185) -----------------------

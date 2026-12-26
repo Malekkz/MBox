@@ -68,3 +68,21 @@ if(NOT SCADA_SANITIZER)
   target_link_options(scada-io-counted PRIVATE
     "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=aligned_alloc,--wrap=posix_memalign,--wrap=memalign,--wrap=mmap,--wrap=clock_nanosleep,--wrap=scada_tag_notify_wake,--wrap=scada_tag_write")
 endif()
+
+# scada-io whose loads a test holds back or starves of locked memory (D-355),
+# run by scada-driver-scan-integration-test. A test executable: no install
+# rule, in no install component.
+add_executable(scada-io-held io_held_main.cpp)
+target_link_libraries(scada-io-held PRIVATE scada::io)
+scada_target_defaults(scada-io-held)
+
+# The time the loader takes at a generation change (DI 13.5, D-355), on every
+# architecture. Not under a sanitizer, which would measure itself.
+if(NOT SCADA_SANITIZER)
+  scada_add_test(scada-io-generation-read-perf-test KIND perf
+    SOURCES generation_read_perf_test.cpp
+    DEPENDS scada::io scada::driver scada::conf scada::test-support)
+  target_include_directories(scada-io-generation-read-perf-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
+endif()

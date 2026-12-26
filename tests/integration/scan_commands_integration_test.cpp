@@ -244,7 +244,7 @@ protected:
     void main_thread_looks(std::uint64_t refused_now) {
         scada_map_status seen{};
         seen.refused_now = static_cast<decltype(seen.refused_now)>(refused_now);
-        runner_->feed_refusal(SCADA_OK, seen, clock_.monotonic_ns());
+        runner_->feed_refusal(SCADA_OK, seen);
         (void)runner_->poll(clock_.monotonic_ns());
     }
     // The main thread closes the channels, after `stop`.

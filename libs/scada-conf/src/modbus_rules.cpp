@@ -1136,6 +1136,10 @@ private:
         const Reaches writes = reaches_of(writes_);
         const Reaches identities = reaches_of(identity);
         for (const Range& range : ranges) {
+            if (range.kind == "no_read") {
+                check_no_read(range, reads, identities, identity);
+                continue;
+            }
             if (range.kind != "side_effect" && range.kind != "exclusive") {
                 continue;
             }
@@ -1196,6 +1200,29 @@ private:
             return std::nullopt;
         }
         return seen;
+    }
+
+    // A `no_read` range is never read (A.4): a point that reads it, else an
+    // identity check that does, is CF-610 at stage 5, as the framework's
+    // planner refuses either at stage 7 (CF-641; c43.2, D-374). One reason
+    // per range: an identity check of a point reads what the point reads.
+    void check_no_read(const Range& range, const Reaches& reads,
+                       const Reaches& identities,
+                       const std::vector<Use>& identity) {
+        if (const std::optional<Reach::Summary> seen = reached(reads, range)) {
+            refuse_range(range, "point " +
+                                    quote_text(point_names_.at(
+                                        reads_.at(seen->best.use).owner)) +
+                                    " reads it");
+            return;
+        }
+        if (const std::optional<Reach::Summary> seen =
+                reached(identities, range)) {
+            refuse_range(range, "identity check " +
+                                    std::to_string(
+                                        identity.at(seen->best.use).owner + 1) +
+                                    " reads it");
+        }
     }
 
     // A range of A.4, checked for CF-603; nothing for one that cannot be

@@ -1,0 +1,4 @@
+policies:
+  a: { mode: on_change, raw_retention: 1d, deadband: -1 }
+  b: { mode: on_change, raw_retention: 1d, deadband: -0.5% }
+  c: { mode: on_change, raw_retention: 1d, deadband: 0% }

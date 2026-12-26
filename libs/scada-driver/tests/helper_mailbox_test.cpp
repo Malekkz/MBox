@@ -55,6 +55,7 @@ public:
     }
     [[nodiscard]] HalChannelState& state() { return *state_; }
     [[nodiscard]] const Clock& clock() const { return clock_; }
+    void advance_to(std::int64_t time_ns) { clock_.advance_to(time_ns); }
 
 private:
     CompiledConfig config_;
@@ -202,6 +203,97 @@ TEST(HelperMailbox, ARequestWithNothingMakesNoCall) {
     EXPECT_FALSE(result->write.made);
     EXPECT_FALSE(result->read.made);
     EXPECT_EQ(lines.write_calls, 0U);
+}
+
+// One request posted on `mailbox`, with a fail-safe write, an order's
+// write and the read as asked, served at `at_ns`: the start the mailbox
+// shows after it, or -1 if it was not served whole.
+std::int64_t start_shown(HelperMailbox& mailbox, const TestHal& hal,
+                         Opened& setup, std::int64_t at_ns, bool safe,
+                         bool write, bool read) {
+    HelperRequest& request = mailbox.request();
+    if (safe) {
+        request.safe[0] = HalWrite{.point = LAMP, .value = RawValue{}};
+        request.safe_count = 1;
+    }
+    if (write) {
+        request.writes[0] = HalWrite{
+            .point = LAMP, .value = RawValue{.pattern = 1, .number_u = 1}};
+        request.write_count = 1;
+    }
+    request.read = read;
+    mailbox.post(1);
+    setup.advance_to(at_ns);
+    if (!serve_request(hal, setup.channel(), setup.state(), mailbox,
+                       setup.clock()) ||
+        mailbox.take() == nullptr) {
+        return -1;
+    }
+    return mailbox.call_started();
+}
+
+// Each call publishes its start before it is made (DI 13.1, 0.45; D-359):
+// the scan measures a stall from the later of the post and that start.
+TEST(HelperMailbox, EachCallPublishesItsStart) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+    EXPECT_EQ(mailbox.call_started(), 0);
+    EXPECT_EQ(start_shown(mailbox, hal, setup, 5'000, false, false, true),
+              5'000);
+    EXPECT_EQ(start_shown(mailbox, hal, setup, 9'000, false, true, false),
+              9'000);
+    EXPECT_EQ(start_shown(mailbox, hal, setup, 12'000, true, false, false),
+              12'000);
+    // No call: no new start.
+    EXPECT_EQ(start_shown(mailbox, hal, setup, 15'000, false, false, false),
+              12'000);
+}
+
+// At a stop (D-359): once the stop flag is set, a request's writes are
+// still made, which the stop's rows need, but not its read.
+TEST(HelperMailbox, AtAStopTheWritesAreMadeAndNotTheRead) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+    HelperRequest& request = mailbox.request();
+    request.safe[0] = HalWrite{.point = LAMP, .value = RawValue{}};
+    request.safe_count = 1;
+    request.read = true;
+    mailbox.post(1);
+    const std::atomic<bool> stop{true};
+    ASSERT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                              setup.clock(), &stop));
+    const HelperResult* result = mailbox.take();
+    ASSERT_NE(result, nullptr);
+    EXPECT_TRUE(result->safe.made);
+    EXPECT_FALSE(result->read.made);
+}
+
+// Given up on (D-359): after the call in progress, no further call and no
+// answer.
+TEST(HelperMailbox, AnAbandonedHelperMakesNoFurtherCallAndNoAnswer) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+    HelperRequest& request = mailbox.request();
+    request.safe[0] = HalWrite{.point = LAMP, .value = RawValue{}};
+    request.safe_count = 1;
+    request.writes[0] =
+        HalWrite{.point = LAMP, .value = RawValue{.pattern = 1, .number_u = 1}};
+    request.write_count = 1;
+    request.read = true;
+    mailbox.post(1);
+    const std::atomic<bool> abandoned{true};
+    ASSERT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                              setup.clock(), nullptr, &abandoned));
+    EXPECT_EQ(lines.lines[5].safe_writes, 1U);  // the call it was in
+    EXPECT_EQ(lines.write_calls, 0U);           // none after it
+    EXPECT_EQ(mailbox.take(), nullptr);
+    EXPECT_EQ(mailbox.call_in_progress(), HelperCallKind::NONE);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
