@@ -56,9 +56,10 @@ inline constexpr std::uint16_t CF_NOT_READ_IN_TIME = 667;
 inline constexpr std::uint16_t CW_MAY_NOT_BE_READ_IN_TIME = 668;
 
 // The points of an `io` file with an output from which a generation change
-// may not, and above which it surely does not, read the file within its
-// 500 ms (driver interface contract 13.5; B.5, D-355): where the measured
-// p99 of the read is a fifth of the bound, and the bound.
+// may not read the file within its 500 ms on a loaded unit, and the most it
+// takes (driver interface contract 13.5; B.5, D-355): below a fifth of the
+// bound on every machine measured, and where the slowest of them reaches the
+// bound. Provisional until the target board is measured.
 inline constexpr std::size_t POINTS_WARNED = 3'500;
 inline constexpr std::size_t MAX_POINTS_WITH_OUTPUTS = 18'000;
 

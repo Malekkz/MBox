@@ -3946,7 +3946,9 @@ TEST_F(IoOutputHeldChange, ALoadShortOfLockedMemoryLeavesTheKeptOutputSafe) {
 // The memory of scada-io across a generation change at the size limit of
 // B.5 (CF-667; D-355): the old configuration is held beside the new one while
 // an output's line is held, amending D-213. Measured only: printed for
-// `LimitMEMLOCK` (D-312, 107-e2). A CTest test of its own, labelled `perf`.
+// `LimitMEMLOCK` (D-312, 107-e2). A CTest test of its own, labelled `perf`
+// and `perf-root`: without root the lock may be refused, and nothing is
+// locked.
 class IoMemoryPerf : public IoOutputChange {
 protected:
     // SIM_OUTPUT with disabled channels, never opened, up to `points` points
@@ -4031,8 +4033,18 @@ TEST_F(IoMemoryPerf, AGenerationChangeAtTheSizeLimitIsMeasured) {
     }
     ASSERT_TRUE(has(driver().err(), CHANGED)) << driver().err();
     print_memory("after the change:");
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): this process has no other thread
+    const char* const arenas = std::getenv("MALLOC_ARENA_MAX");
     std::cout << "scada-io most locked during the change: " << locked
-              << "KiB\n";
+              << "KiB, with MALLOC_ARENA_MAX="
+              << (arenas == nullptr ? "unset" : arenas) << " and pages of "
+              << ::sysconf(_SC_PAGESIZE) << " bytes\n";
+    if (::geteuid() == 0) {
+        // The perf jobs' root step: a figure of 0 would size nothing.
+        EXPECT_GT(locked, 0U);
+        EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="io-memory-locked")"))
+            << driver().err();
+    }
     // At the limit the file may not be read within the 500 ms, and then no
     // line is held and the old configuration is freed first: the figure of
     // both at once is the one of a run that held it.
