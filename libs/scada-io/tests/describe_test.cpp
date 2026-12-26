@@ -3,6 +3,7 @@
 // tree that gives it and one that does not.
 
 #include "io_fixture.h"
+#include "scada/conf/diagnostic.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/raw_value.h"
 #include "scada/io/binding.h"
@@ -254,11 +255,23 @@ TEST(IoDescribe, AChipLabelTooLongForTheKernelGivesCf669) {
         EXPECT_FALSE(compiled.status.ok());
         EXPECT_NE(compiled.errors.find("CF-669"), std::string::npos)
             << compiled.errors;
-        EXPECT_NE(compiled.errors.find("channel c1: chip " + chip +
-                                       " is longer than 31 bytes"),
+        EXPECT_NE(compiled.errors.find("channel c1: chip \"" + chip +
+                                       "\" is longer than 31 bytes"),
                   std::string::npos)
             << compiled.errors;
     }
+}
+
+// CF-669 echoes the name as other codes echo a value from the file: quoted,
+// and cut after conf::MAX_QUOTED_BYTES (the systems review of PR 618).
+TEST(IoDescribe, ACf669NameIsQuotedAndCut) {
+    const IoCompiled cut = compile_io(
+        lamp_tree("safe", "backend: gpio, chip: " + std::string(1000, 'g')));
+    EXPECT_NE(cut.errors.find("channel c1: chip \"" +
+                              std::string(conf::MAX_QUOTED_BYTES, 'g') +
+                              "\"... is longer than 31 bytes"),
+              std::string::npos)
+        << cut.errors;
 }
 
 // The same for a line given by name (B.2; D-387); a line given by its
@@ -277,8 +290,8 @@ TEST(IoDescribe, ALineNameTooLongForTheKernelGivesCf669) {
     EXPECT_FALSE(compiled.status.ok());
     EXPECT_NE(compiled.errors.find("CF-669"), std::string::npos)
         << compiled.errors;
-    EXPECT_NE(compiled.errors.find("channel c1: line " + long_name +
-                                   " is longer than 31 bytes"),
+    EXPECT_NE(compiled.errors.find("channel c1: line \"" + long_name +
+                                   "\" is longer than 31 bytes"),
               std::string::npos)
         << compiled.errors;
 }

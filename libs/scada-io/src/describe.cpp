@@ -498,11 +498,11 @@ void describe_channel(Describer& describer, NodeId item,
                 ": name the chip by its label, not by number or path");
     }
     if (*backend == Backend::GPIO && too_long_for_gpio(binding->chip)) {
-        describer.refuse(CF_NAME_TOO_LONG,
-                         describer.child(*map, "chip").value_or(*map),
-                         "channel " + channel.name + ": chip " + binding->chip +
-                             " is longer than " +
-                             std::to_string(GPIO_NAME_BYTES - 1) + " bytes");
+        describer.refuse(
+            CF_NAME_TOO_LONG, describer.child(*map, "chip").value_or(*map),
+            "channel " + channel.name + ": chip " +
+                conf::quote_text(binding->chip) + " is longer than " +
+                std::to_string(GPIO_NAME_BYTES - 1) + " bytes");
     }
     binding->device =
         backend_text(describer, *map, "device", *backend == Backend::IIO);
@@ -676,7 +676,8 @@ void describe_point(Describer& describer, NodeId node, Backend backend,
         describer.refuse(CF_NAME_TOO_LONG,
                          describer.child(*address, "line").value_or(*address),
                          "channel " + std::string(channel_name) + ": line " +
-                             binding->line_name + " is longer than " +
+                             conf::quote_text(binding->line_name) +
+                             " is longer than " +
                              std::to_string(GPIO_NAME_BYTES - 1) + " bytes");
     }
     if (const std::optional<NodeId> at_start =
