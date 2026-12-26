@@ -429,9 +429,10 @@ private:
     }
 
     // Control schema 9.2: an output is driven only from the task that owns
-    // its AUTO request. Until a code of its own (#136), a written `task`
-    // other than the task of the program that drives it is CF-1011 at that
-    // `task` (the review of #208, M2; D-163).
+    // its AUTO request. Stage 5 refuses a written `task` other than the task
+    // of the program that drives it as CF-917 (D-373), so no tree that
+    // reaches stage 6 has one; this CF-1011 at that `task` is kept as a
+    // guard (the review of #208, M2; D-163).
     void check_output_tasks() {
         for (const auto& [name, output] : outputs_) {
             const auto driver = output_driver_.find(name);
@@ -812,6 +813,9 @@ private:
         } else if (task.empty()) {
             task = DEFAULT_TASK;
         }
+        // A task that does not exist is CF-310 of stage 5: given, of the
+        // references; the default `normal`, of the task rules (D-374). This
+        // CF-1011 is kept as a guard that no tree reaches.
         const auto owner_name = task_owner_.find(task);
         if (owner_name == task_owner_.end()) {
             error_place(place, CF_TAG_SET,
@@ -942,8 +946,10 @@ private:
         return false;
     }
 
-    // A tag of a task's thread: `task`, or `normal` when it is empty; one of
-    // no task is CF-1011, as for an internal tag.
+    // A tag of a task's thread: `task`, or `normal` when it is empty. Stage
+    // 5 refuses a task that does not exist (CF-310: the references, the
+    // run-time expressions for interlocks, the task rules for an output's
+    // default, D-374); this CF-1011 is kept as a guard that no tree reaches.
     void make_task_tag(std::string_view name, const TagInfo& info,
                        std::string_view task, std::string_view what) {
         if (task.empty()) {

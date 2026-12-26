@@ -517,6 +517,48 @@ TEST(DemotionLog, ARecordGivenBackIsInTheNextSummary) {
     EXPECT_EQ(records[0].episodes, 1U);
 }
 
+// --- StallLog (107-f1b; D-359) ---------------------------------------------
+
+// A chronically slow helper, one stall every 2.02 s for 60 s: the first
+// record at once, then at most one summary per 10 s, so at most 1 + 6; and
+// once the period after the last stall has passed, the EPISODES add up to
+// the stalls. A quiet channel writes none.
+TEST(StallLog, AChronicallySlowHelperWritesBoundedRecords) {
+    detail::StallLog log(2);
+    std::vector<detail::StallLog::Record> records;
+    constexpr std::int64_t EVERY_NS = 2'020'000'000;
+    std::uint64_t stalls = 0;
+    std::int64_t now = SECOND_NS;
+    for (; now < 61 * SECOND_NS; now += EVERY_NS) {
+        ++stalls;
+        log.look(0, stalls, now, records);
+        log.look(1, 0, now, records);
+    }
+    EXPECT_GE(stalls, 29U);
+    EXPECT_LE(records.size(), 7U);
+    EXPECT_GE(records.size(), 6U);
+    log.look(0, stalls, now + (20 * SECOND_NS), records);
+    std::uint64_t episodes = 0;
+    for (const detail::StallLog::Record& record : records) {
+        EXPECT_EQ(record.channel, 0U);
+        episodes += record.episodes;
+    }
+    EXPECT_EQ(episodes, stalls);
+}
+
+// A record the log could not take is held again for the next summary.
+TEST(StallLog, ARecordGivenBackIsInTheNextSummary) {
+    detail::StallLog log(1);
+    std::vector<detail::StallLog::Record> records;
+    log.look(0, 1, SECOND_NS, records);
+    ASSERT_EQ(records.size(), 1U);
+    log.give_back(records[0]);
+    records.clear();
+    log.look(0, 1, 12 * SECOND_NS, records);
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records[0].episodes, 1U);
+}
+
 // --- SystemTags::publish_local -------------------------------------------
 
 struct Recorded {

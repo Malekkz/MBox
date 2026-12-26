@@ -37,12 +37,14 @@ using detail::Reader;
 using detail::Reporter;
 
 constexpr std::uint16_t CF_NAME_TWICE = 303;
+constexpr std::uint16_t CF_NO_SUCH_NAME = 310;
 constexpr std::uint16_t CF_PROGRAM_TASKS = 901;
 constexpr std::uint16_t CF_PROGRAM_TASK = 902;
 constexpr std::uint16_t CW_SLOWER_INPUT = 903;
 constexpr std::uint16_t CF_RT_INPUT = 904;
 constexpr std::uint16_t CF_WRITTEN_TWICE = 905;
 constexpr std::uint16_t CF_PRIORITY = 906;
+constexpr std::uint16_t CF_DRIVEN_FROM_ANOTHER_TASK = 917;
 
 // 9.1: the default task priority. The I/O scan's is in defaults.h.
 constexpr std::int64_t DEFAULT_PRIORITY = 50;
@@ -83,6 +85,23 @@ struct Reads {
     const std::optional<Integer> value = parse_integer(text);
     return value ? as_int64(*value) : std::nullopt;
 }
+
+// An output's written `task` and where: the file's reader and the node.
+struct OutputTask {
+    const Reader* reader = nullptr;
+    NodeId node = 0;
+};
+
+// A name that falls to the default task when nothing else gives it one:
+// the file's reader and the name's node.
+struct NameAt {
+    const Reader* reader = nullptr;
+    NodeId node = 0;
+};
+
+// The default task of an internal tag and of an output's AUTO request
+// (5.1, 7.2): what neither a `task` nor a program gives falls to it.
+constexpr std::string_view DEFAULT_TASK = "normal";
 
 // Where a program is listed: its task and the list item.
 struct Listing {
@@ -125,6 +144,7 @@ public:
             check_default_tasks();
         }
         collect_internal_tags();
+        collect_output_tasks();
         for (const ExpressionInputs& expression : inputs_->expressions) {
             if (expression.is_virtual) {
                 virtuals_.try_emplace(expression.name, &expression);
@@ -140,6 +160,7 @@ public:
                 check_expression(expression);
             }
         }
+        check_default_task();
         reporter_.flush();
     }
 
@@ -281,6 +302,81 @@ private:
         check_blocks(reader, found->second.front().task);
     }
 
+    // --- Which task drives an output (9.2, CF-917; D-373) ---------------
+
+    // The outputs that name a `task`, each with where. A name given twice
+    // is CF-303 of the references; the first counts.
+    void collect_output_tasks() {
+        for (std::size_t i = 0; i < files_.size(); ++i) {
+            if (files_[i].source->path_class.type != FileType::OUTPUTS) {
+                continue;
+            }
+            const Reader& reader = readers_[i];
+            const Document& document = reader.document();
+            for (const NodeId output :
+                 reader.items(document.root(), "outputs")) {
+                const std::string_view name = reader.text_of(output, "name");
+                if (const std::optional<NodeId> task =
+                        reader.scalar(output, "task")) {
+                    output_tasks_.try_emplace(
+                        name, OutputTask{.reader = &reader, .node = *task});
+                } else if (const std::optional<NodeId> name_node =
+                               reader.scalar(output, "name")) {
+                    untasked_outputs_.try_emplace(
+                        name, NameAt{.reader = &reader, .node = *name_node});
+                }
+            }
+        }
+    }
+
+    // CF-917: an output is driven only from the task that owns its AUTO
+    // request, the output's `task` when it names one. At that `task`, the
+    // key to change, once per output: the first program that drives it
+    // counts (a second is CF-916's). A task that does not exist is CF-310
+    // of the references.
+    void check_driven_output(std::string_view output, std::string_view task) {
+        driving_.insert(output);
+        const auto found = output_tasks_.find(output);
+        if (found == output_tasks_.end() ||
+            !driven_outputs_.insert(output).second) {
+            return;
+        }
+        const OutputTask& written = found->second;
+        const std::string_view owner =
+            written.reader->document().text(written.node);
+        if (owner == task || !tasks_.contains(owner)) {
+            return;
+        }
+        error(*written.reader, written.node, CF_DRIVEN_FROM_ANOTHER_TASK,
+              "output " + quote_text(output) + " has the task " +
+                  quote_text(owner) + " but is driven from the task " +
+                  quote_text(task));
+    }
+
+    // CF-310 (c61.3, D-374): an internal tag that names no task and that no
+    // program writes, and an output that names no task and that no program
+    // drives, fall to the task `normal` (5.1, 7.2), which a tasks file
+    // without it does not have; at the name, as for a virtual tag. A
+    // program's write or drive gives its task instead. Stage 6 keeps its
+    // CF-1011 as a guard behind this.
+    void check_default_task() {
+        if (tasks_.contains(DEFAULT_TASK)) {
+            return;
+        }
+        const std::string message =
+            "task " + quote_text(DEFAULT_TASK) + " does not exist";
+        for (const auto& [name, at] : untasked_internal_) {
+            if (!writers_.contains(name)) {
+                error(*at.reader, at.node, CF_NO_SUCH_NAME, message);
+            }
+        }
+        for (const auto& [name, at] : untasked_outputs_) {
+            if (!driving_.contains(name)) {
+                error(*at.reader, at.node, CF_NO_SUCH_NAME, message);
+            }
+        }
+    }
+
     // --- What a task reads and writes (rulings T1 to T3 of D-125) --------
 
     // The internal tags of the tag files, and the task each names.
@@ -292,9 +388,16 @@ private:
             const Reader& reader = readers_[i];
             for (const NodeId tag :
                  reader.items(reader.document().root(), "tags")) {
-                if (reader.text_of(tag, "type") == "internal") {
-                    internal_.try_emplace(reader.text_of(tag, "name"),
-                                          reader.text_of(tag, "task"));
+                if (reader.text_of(tag, "type") != "internal") {
+                    continue;
+                }
+                const std::string_view name = reader.text_of(tag, "name");
+                internal_.try_emplace(name, reader.text_of(tag, "task"));
+                if (const std::optional<NodeId> name_node =
+                        reader.scalar(tag, "name");
+                    name_node && !reader.scalar(tag, "task")) {
+                    untasked_internal_.try_emplace(
+                        name, NameAt{.reader = &reader, .node = *name_node});
                 }
             }
         }
@@ -336,6 +439,10 @@ private:
         }
         Reads reads;
         for (const NodeId block : blocks) {
+            if (const std::string_view output = reader.text_of(block, "output");
+                !output.empty()) {
+                check_driven_output(output, task);
+            }
             for (const Entry& input : reader.entries(block, "in")) {
                 const std::optional<NodeId> source =
                     document.kind(input.value) == NodeKind::SCALAR
@@ -467,6 +574,14 @@ private:
     std::set<std::string_view, std::less<>> tasks_;
     // Each program named in tasks.yaml, and where.
     std::map<std::string, std::vector<Listing>, std::less<>> listings_;
+    // The outputs that name a `task`, and those a program drives.
+    std::map<std::string_view, OutputTask, std::less<>> output_tasks_;
+    std::set<std::string_view, std::less<>> driven_outputs_;
+    // The internal tags and outputs that name no task, and the outputs a
+    // program drives (c61.3).
+    std::map<std::string_view, NameAt, std::less<>> untasked_internal_;
+    std::map<std::string_view, NameAt, std::less<>> untasked_outputs_;
+    std::set<std::string_view, std::less<>> driving_;
 };
 
 }  // namespace

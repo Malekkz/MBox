@@ -292,6 +292,37 @@ private:
     LogLimit limit_;
 };
 
+// The records of helper stalls (DI 11.3, 13.1; D-359), apart from the
+// thread and the log as DemotionLog is: per channel, `io-helper-stalled` for
+// the stalls since the last look, the first at once, then at most one
+// summary per 10 s (D-148's LogLimit), each with EPISODES, so that a
+// chronically slow helper writes at most two records per 10 s and the
+// EPISODES add up to its stalls. The return has no record of its own:
+// `io-device-recovered` carries it. Main thread.
+class StallLog {
+public:
+    struct Record {
+        std::size_t channel = 0;
+        std::uint64_t episodes = 0;
+    };
+
+    // For `channels` channels. May throw bad_alloc.
+    explicit StallLog(std::size_t channels);
+
+    // Channel `channel` has counted `stalls` stalls by `now_ns`: a record
+    // of the new ones goes to `out` if the limit admits it, else they are
+    // held for the summary; then every summary due goes to `out`, which is
+    // appended to.
+    void look(std::size_t channel, std::uint64_t stalls, std::int64_t now_ns,
+              std::vector<Record>& out);
+    // A record that could not be logged: its stalls are held again.
+    void give_back(const Record& record) noexcept;
+
+private:
+    std::vector<std::uint64_t> seen_;
+    LogLimit limit_;
+};
+
 // The runner of local I/O. Held by its `Driver::Impl`, declared before the
 // threads it makes so that it outlives every one of them; the opener it
 // holds is the main thread's.
@@ -353,11 +384,18 @@ public:
     // Main thread, after `close_all` and once its threads are gone: the
     // opener is freed, for the next attach.
     void release() noexcept;
+    // Main thread: every helper returned when asked to stop (D-359). False
+    // once one was given up on: its thread, its channel's state and what
+    // they borrow are left, and the process must end without destructors.
+    [[nodiscard]] bool helpers_joined() const noexcept { return !stuck_; }
 
 private:
     // Logs what `demotions_` gives for every device (D-344): the
     // demotions and returns since the last look, and the summaries due.
     void log_demotions(std::int64_t now) noexcept;
+    // Logs what `stalls_` gives for every helper channel (D-359).
+    void log_stalls(std::int64_t now) noexcept;
+    bool log_stall(const StallLog::Record& record) noexcept;
     // The journal's records, if any output has a fail-safe action.
     void drain_journal() noexcept;
     // HelperHost: channel `index` runs on its helper with `state` (D-359),
@@ -365,8 +403,20 @@ private:
     [[nodiscard]] bool give_to_helper(std::size_t index,
                                       HalChannelState& state) noexcept override;
     // Stops and joins every helper (D-305 step 4); each returns at its next
-    // cycle boundary, after the call it is in.
-    void join_helpers() noexcept;
+    // cycle boundary, after the call it is in. The wait is bounded (DI 13.1;
+    // D-359, the committee's ruling on the f1b plan): per call, a helper
+    // whose call in progress has run the channel's call bound plus 1 s is
+    // given up on, and none is waited for past twice its bound plus 1 s from
+    // the start of the wait, so at most 11 s. One given up on is abandoned,
+    // logged `io-helper-stuck`, its slot abandoned and its thread left.
+    // False if one was.
+    bool join_helpers() noexcept;
+    // join_helpers' wait for the helper of channel `index`, asked to stop at
+    // `start_ns`: true once it ended.
+    bool wait_for(std::size_t index, HelperThread& helper,
+                  std::int64_t start_ns) noexcept;
+    void give_up(std::size_t index, std::unique_ptr<HelperThread>& helper,
+                 std::int64_t start_ns) noexcept;
     void log_helper_started(std::size_t index) noexcept;
     // One record of `record`; false if it could not be made or queued.
     bool log_record(const DemotionLog::Record& record) noexcept;
@@ -384,9 +434,12 @@ private:
     // Each device's key in `demotions_`: channel, then device.
     std::vector<std::pair<std::size_t, std::size_t>> keys_;
     std::vector<DemotionLog::Record> records_;  // one look's, reused
+    std::optional<StallLog> stalls_;
+    std::vector<StallLog::Record> stall_records_;  // one look's, reused
     // The channels of the assign, and their helpers by index (null: none).
     std::span<const CompiledChannel> channels_;
     std::vector<std::unique_ptr<HelperThread>> helpers_;
+    bool stuck_ = false;  // a helper was given up on
 };
 
 }  // namespace scada::driver::detail

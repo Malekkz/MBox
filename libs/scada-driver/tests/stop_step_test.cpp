@@ -317,22 +317,38 @@ TEST_F(StopStepTest, ARefusedWriteIsCountedAndLogged) {
 // (13.5's strong guarantee); nothing is written.
 TEST_F(StopStepTest, AChannelThatDoesNotOpenIsLoggedAndNotClosed) {
     lines_hal_.failing_open = true;
-    StopStepReport report = run(clock_);
+    const StopStepReport report = run(clock_);
     EXPECT_EQ(report.not_opened, 1U);
     EXPECT_EQ(report.written, 0U);
     EXPECT_EQ(report.not_written, 1U);  // the lamp's; the horn's is hold
     EXPECT_TRUE(fails(report));
     EXPECT_EQ(count_with(logged(), "io-safe-write-failed|OUTPUT=lamp_cmd"), 1U);
     EXPECT_EQ(lines_hal_.closes, 0U);
-    lines_hal_.failing_open = false;
+    EXPECT_EQ(count_with(logged(), "io-safe-channel|CHANNEL=c1|STATE=failed"),
+              1U);
+}
+
+// An absent chip is final (the committee on #525; D-351): it is not tried
+// again, and it is no failure: no line of it is on the unit, so its outputs
+// are not logged as writes that failed. One WARNING for the channel, and
+// the end's record counts it apart from the channels not served.
+TEST_F(StopStepTest, AnAbsentChannelIsFinalAndNoFailure) {
     lines_hal_.absent = true;
-    waits_ = 0;
-    report = run(clock_);
+    const StopStepReport report = run(clock_);
     EXPECT_EQ(waits_, 0);  // final: a missing chip does not come back
-    EXPECT_EQ(report.not_opened, 1U);
+    EXPECT_EQ(lines_hal_.opens, 1U);
+    EXPECT_EQ(report.absent, 1U);
+    EXPECT_EQ(report.not_opened, 0U);
+    EXPECT_EQ(report.not_written, 0U);
+    EXPECT_FALSE(fails(report));
     const std::vector<std::string> lines = logged();
-    EXPECT_EQ(count_with(lines, "io-safe-channel|CHANNEL=c1|STATE=failed"), 1U);
-    EXPECT_EQ(count_with(lines, "io-safe-channel|CHANNEL=c1|STATE=absent"), 1U);
+    EXPECT_EQ(count_with(lines, "io-safe-write-failed"), 0U);
+    EXPECT_EQ(count_with(lines,
+                         "L4|channel not served by the stop step|"
+                         "MESSAGE_ID=io-safe-channel|CHANNEL=c1|"
+                         "STATE=absent"),
+              1U);
+    EXPECT_EQ(count_with(lines, "CHANNELS_NOT_SERVED=0|CHANNELS_ABSENT=1"), 1U);
 }
 
 // A state set with a FAILED open is closed all the same, and nothing is

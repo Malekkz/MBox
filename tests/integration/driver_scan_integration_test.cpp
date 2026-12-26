@@ -11,6 +11,7 @@
 #if SCADA_IT_GPIO_SIM
 #include "gpio_sim.h"
 #include "scada/common/fd.h"
+#include "scada/test/compaction.h"
 #include "scada/test/scheduling.h"
 #include "scada/test/skip.h"
 #endif
@@ -729,6 +730,106 @@ TEST_F(ScanProcess, AHelperChannelIsClosedOnlyAfterItsHelperIsJoined) {
     EXPECT_EQ(counts.opens, 1U);
     EXPECT_EQ(counts.closes, 1U);
     EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// h4. A helper stuck in a call while the process runs (107-f1b; DI 13.1,
+// 0.38; D-359): one read is held for 1.5 s, past the stall bound of the test
+// HAL's channel (its 10 ms call bound plus 1 s). The scan applies it as a
+// failed call: the inputs BAD COMM_FAIL and the device DEMOTED, the process
+// running on. The late result is applied, and the device is RUNNING again
+// after 10 OK reads.
+TEST_F(ScanProcess, AHelperStuckInACallIsAFailedCallAndTheProcessRunsOn) {
+    ASSERT_TRUE(start_inputs(
+        {"--input-high", "3", "--slow-read-after", "20", "--helper"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) != 0;
+    })) << driver().err();
+    EXPECT_TRUE(reads("sys.dev.d1.state", 4));  // DEMOTED
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-helper-stalled")"));
+    EXPECT_TRUE(has_record(
+        driver().err(), {R"(MESSAGE_ID="io-helper-stalled")", R"(CHANNEL="c1")",
+                         R"(CALL_BOUND_NS="10000000")", R"(EPISODES="1")"}))
+        << driver().err();
+    // The return has no record of its own (the SCADA ruling on Q1).
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-device-recovered")"));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// h5. A helper stuck at the stop (107-f1b-2; DI 13.1, C2; D-359): one read
+// held 8 s, far past the 10 ms bound plus 1 s, and the stop asked for once
+// the scan saw the stall. The bounded wait gives up on the helper at once
+// (its call has run past its own bound): `io-helper-stuck` names the call,
+// and the process ends with the stall's status through `std::_Exit`, its
+// channel never closed and nothing destroyed, well before the read returns.
+TEST_F(ScanProcess, AHelperStuckAtTheStopEndsTheProcessAsAStall) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--slow-read-after", "20",
+                              "--slow-read-ms", "8000", "--helper"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-helper-stalled")"));
+    const auto asked = std::chrono::steady_clock::now();
+    const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
+    ASSERT_TRUE(ending.has_value()) << driver().err();
+    const ChildEnding ended = ending.value_or(ChildEnding{});
+    EXPECT_FALSE(ended.by_signal) << driver().err();
+    EXPECT_EQ(ended.number, EXIT_STALL) << driver().err();
+    // Within the 11 s cap and long before the 8 s read ends.
+    EXPECT_LT(std::chrono::steady_clock::now() - asked,
+              std::chrono::seconds(5));
+    EXPECT_TRUE(
+        has_record(driver().err(),
+                   {R"(MESSAGE_ID="io-helper-stuck")", R"(CHANNEL="c1")",
+                    R"(CALL="read_inputs")", R"(CALL_BOUND_NS="10000000")"}))
+        << driver().err();
+    // Ended by std::_Exit: the HAL was never destroyed, so it printed no
+    // counts, and the stuck channel was never closed.
+    EXPECT_FALSE(hal_counts(driver().err()).has_value()) << driver().err();
+}
+
+// h5b. With `--destroy-unjoined`, the Driver's own unjoined path is run
+// over a stuck helper (driver.h): it destroys nothing the helper still uses,
+// so the stuck channel is never closed and no call reaches a closed state.
+TEST_F(ScanProcess, TheUnjoinedPathLeavesAStuckHelpersChannelOpen) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--slow-read-after", "20",
+                              "--slow-read-ms", "8000", "--helper",
+                              "--destroy-unjoined"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-helper-stalled")"));
+    const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
+    ASSERT_TRUE(ending.has_value()) << driver().err();
+    EXPECT_EQ(ending.value_or(ChildEnding{}).number, EXIT_STALL)
+        << driver().err();
+    const HalCounts printed = counts();
+    EXPECT_EQ(printed.opens, 1U);
+    EXPECT_EQ(printed.closes, 0U);
+    EXPECT_EQ(printed.calls_after_close, 0U);
+}
+
+// h6. The same at a generation change, which ends the helper's channel: the
+// wait gives up on it, and the process ends with the stall's status rather
+// than start the next generation beside a thread still in a call.
+TEST_F(ScanProcess, AHelperStuckAtAGenerationChangeEndsTheProcessAsAStall) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--slow-read-after", "20",
+                              "--slow-read-ms", "8000", "--helper"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-helper-stalled")"));
+    prepare_tag_set({inputs_tags({"d1.extra"})});
+    add_active(2, ID_B, INPUTS);
+    restart_tagd();
+    EXPECT_TRUE(ends_with(driver(), EXIT_STALL)) << driver().err();
+    EXPECT_TRUE(has_record(
+        driver().err(), {R"(MESSAGE_ID="io-helper-stuck")", R"(CHANNEL="c1")",
+                         R"(CALL="read_inputs")"}))
+        << driver().err();
+    EXPECT_FALSE(
+        has(driver().err(), R"(MESSAGE_ID="driver-generation-changed")"))
+        << driver().err();
 }
 
 // h3. A generation change with a helper channel: the helper of the first
@@ -1652,6 +1753,13 @@ void expect_one_memory_lock_record(const std::string& err) {
     const std::size_t locked = records_with(err, "io-memory-locked");
     const std::size_t refused = records_with(err, "io-memory-lock-refused");
     EXPECT_EQ(locked + refused, 1U) << err;
+    // With the lock held, the WARNING of D-357 where the setting reads 1;
+    // never without it.
+    const bool movable =
+        locked == 1 && scada::test::unevictable_compaction_setting() == "1";
+    EXPECT_EQ(records_with(err, "io-locked-pages-movable"), movable ? 1U : 0U)
+        << scada::test::unevictable_compaction_note() << "\n"
+        << err;
     if (refused == 1) {
         EXPECT_TRUE(has_record(
             err, {R"(MESSAGE_ID="io-memory-lock-refused")", "ERRNO="}))
@@ -1808,6 +1916,46 @@ TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-device-recovered")"));
     ASSERT_TRUE(stops());
     expect_one_episode(driver().err());
+}
+
+// j0. A simulator channel on a helper whose every read takes 4 s, the
+// tool's longest delay, within the simulator's call bound of 4.01 s: no call
+// passes its bound plus 1 s, so it is not a stall (the committee's ruling
+// on 107-f1b, A and S2: the stall is measured per call). The inputs arrive
+// late but GOOD, the device stays RUNNING through two whole delayed calls,
+// and no `io-helper-stalled` is logged.
+TEST_F(IoProcess, AFourSecondCallOnAHelperIsNotAStall) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    std::string yaml(SIM_INPUTS);
+    const std::string backend = "backend: simulator";
+    const std::size_t place = yaml.find(backend);
+    ASSERT_NE(place, std::string::npos);
+    yaml.insert(place + backend.size(), ", scan: helper");
+    start_tagd({inputs_tags()});
+    add_active(1, ID_A, yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(reads("sys.dev.d1.state", 3));
+    ASSERT_TRUE(logs(driver(), R"(PLACEMENT="helper")"));
+    ASSERT_TRUE(sim({"delay", "c1", "read", "4000"}));
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    EXPECT_TRUE(reads("d1.button", 0));
+    // Two more delayed calls, so that one ran whole while the scan watched.
+    const std::uint64_t requests = read(handle("sys.dev.d1.requests")).value;
+    EXPECT_TRUE(reads_so("sys.dev.d1.requests",
+                         good_so([requests](std::uint64_t value) {
+                             return value >= requests + 2;
+                         })));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));
+    EXPECT_TRUE(reads("d1.button", 0));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="io-helper-stalled")"))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="io-device-demoted")"))
+        << driver().err();
+    ASSERT_TRUE(sim({"delay", "c1", "read", "0"}));
+    ASSERT_TRUE(stops());
 }
 
 // j1. Started under SCHED_BATCH (it needs no privilege, and stands for a
@@ -2711,6 +2859,18 @@ protected:
         on_tmpfs = true;
     }
 
+    // Where the pipeline requires it, the kernel setting under which the
+    // bound of 0 minor faults holds, checked before anything starts
+    // (D-357). Elsewhere the bound stays and the test runs.
+    void SetUp() override {
+        IoProcess::SetUp();
+        const std::string refusal =
+            scada::test::unevictable_compaction_refusal();
+        if (!refusal.empty()) {
+            FAIL() << refusal;
+        }
+    }
+
     // scada-io-counted stops, having run its 10,000 counted cycles without
     // an allocation or a minor fault of the scan thread, and re-timed twice
     // within them.
@@ -2809,7 +2969,9 @@ void IoCountedProcess::expect_nothing_counted() {
     EXPECT_EQ(counted_word(err, "allocations"), "0") << err;
     // The scan thread's own minor faults over the armed cycles: its stack
     // prefaulted and its memory locked, nothing it touches is new.
-    EXPECT_EQ(counted_word(err, "minflt"), "0") << err;
+    EXPECT_EQ(counted_word(err, "minflt"), "0")
+        << scada::test::unevictable_compaction_note() << "\n"
+        << err;
     // Two re-times inside the counted cycles, 1 ms to 2 ms and back
     // (D-323): about 500 sleeps 2 ms apart, so at least 100 of them.
     EXPECT_GE(counted(err, "retimed"), 100U) << err;
@@ -2845,35 +3007,14 @@ void print_capture(const std::string& err) {
     }
 }
 
-// SCADA_IO_COUNTED_TOUCH in the environment while it lives: the child
-// inherits it, so it is set before the driver starts and unset however the
-// test ends.
-class TouchSet {
-public:
-    TouchSet()
-        // NOLINTNEXTLINE(concurrency-mt-unsafe): no driver runs yet
-        : set_(::setenv("SCADA_IO_COUNTED_TOUCH", "1", 1) == 0) {}
-    TouchSet(const TouchSet&) = delete;
-    TouchSet(TouchSet&&) = delete;
-    TouchSet& operator=(const TouchSet&) = delete;
-    TouchSet& operator=(TouchSet&&) = delete;
-    // NOLINTNEXTLINE(concurrency-mt-unsafe): the driver has its copy
-    ~TouchSet() { ::unsetenv("SCADA_IO_COUNTED_TOUCH"); }
-
-    [[nodiscard]] bool set() const { return set_; }
-
-private:
-    bool set_;
-};
-
 // k1. The capture of a fault's source (#557, D-357) names a fault it is shown:
 // with SCADA_IO_COUNTED_TOUCH set, the scan thread of scada-io-counted (a
 // test program; nothing of the product's scan path) writes, at its 5,000th
 // counted sleep, one page that nothing touched before. The count must see
 // the fault, and the capture must list that page as new.
 TEST_F(IoCountedProcess, TheCaptureNamesAFaultOfTheScanThread) {
-    const TouchSet touch;
-    ASSERT_TRUE(touch.set());
+    // In scada-io-counted's environment only, never in the test's.
+    driver_env = {"SCADA_IO_COUNTED_TOUCH=1"};
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io());
     ASSERT_TRUE(reads("d1.button", 1));

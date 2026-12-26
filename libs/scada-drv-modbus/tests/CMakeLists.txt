@@ -31,6 +31,20 @@ target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
 target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
   "SCADA_DRIVER_VECTORS=\"${PROJECT_SOURCE_DIR}/libs/scada-driver/tests/golden/driver-vectors.txt\"")
 
+# Stage 5 of scada-conf against the framework's planner on random devices:
+# a read of a `no_read` range is refused by both or by neither (c43.2,
+# D-374). A test of its own; under the sanitizers it runs fewer devices of
+# the same seed.
+scada_add_test(scada-drv-modbus-no-read-parity-test KIND unit
+  SOURCES no_read_parity_test.cpp
+  DEPENDS scada::drv-modbus scada::driver scada::conf scada::test-support)
+target_include_directories(scada-drv-modbus-no-read-parity-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+if(NOT SCADA_SANITIZER STREQUAL "")
+  target_compile_definitions(scada-drv-modbus-no-read-parity-test PRIVATE
+    SCADA_TEST_SANITIZER)
+endif()
+
 # `configure` and `plan` take no large block from the heap (D-240, D-242):
 # a program of its own, which replaces the global allocator to count. Not
 # in the sanitizer builds, whose runtime replaces operator new itself.

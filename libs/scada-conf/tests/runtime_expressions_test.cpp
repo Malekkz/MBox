@@ -4,7 +4,10 @@
 // expression against the tags of the tree. Invented examples only.
 
 #include "expand_cases.h"
+#include "scada/common/result.h"
+#include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
+#include "scada/conf/validate.h"
 
 #include <gtest/gtest.h>
 
@@ -263,15 +266,22 @@ TEST(RunTimeExpressions, ATagGivenTwiceKeepsItsFirstType) {
 }
 
 // S4: a tasks file without `normal` leaves a virtual tag without `task`
-// with no task (CF-310).
+// with no task (CF-310); so are the internal tags of BASE_TAGS, which no
+// program writes (c61.3, D-374).
 TEST(RunTimeExpressions, TheDefaultTask) {
     const Files tasks{
         {"control/tasks.yaml", "tasks:\n  fast: { period: 10ms }\n"}};
     EXPECT_EQ(with_tags(virtual_tag("v.t", "a.i + 1") +
                             virtual_tag("v.f", "a.i + 2", ", task: fast"),
                         tasks),
-              Lines{"tags/site.yaml:5:13: error CF-310: task \"normal\" does "
-                    "not exist"});
+              (Lines{"tags/site.yaml:2:13: error CF-310: task \"normal\" does "
+                     "not exist",
+                     "tags/site.yaml:3:13: error CF-310: task \"normal\" does "
+                     "not exist",
+                     "tags/site.yaml:4:13: error CF-310: task \"normal\" does "
+                     "not exist",
+                     "tags/site.yaml:5:13: error CF-310: task \"normal\" does "
+                     "not exist"}));
 }
 
 // S4 and the delta check: a shift count written as a number is 0 to 63
@@ -296,7 +306,8 @@ TEST(RunTimeExpressions, TheShiftCount) {
 }
 
 // N17 of the delta check: an interlock without `task` has no task either
-// in a tasks file without `normal`.
+// in a tasks file without `normal`; nor have the internal tags of
+// BASE_TAGS (c61.3, D-374).
 TEST(RunTimeExpressions, AnInterlocksDefaultTask) {
     Files interlock{
         {"control/tasks.yaml", "tasks:\n  fast: { period: 10ms }\n"}};
@@ -305,8 +316,14 @@ TEST(RunTimeExpressions, AnInterlocksDefaultTask) {
                       "\"a.i > 1\", message: m }\n  - { name: il.b, "
                       "condition: \"a.i > 2\", message: m }\n");
     EXPECT_EQ(with_tags({}, interlock),
-              Lines{"outputs/site.yaml:3:13: error CF-310: task \"normal\" "
-                    "does not exist"});
+              (Lines{"outputs/site.yaml:3:13: error CF-310: task \"normal\" "
+                     "does not exist",
+                     "tags/site.yaml:2:13: error CF-310: task \"normal\" does "
+                     "not exist",
+                     "tags/site.yaml:3:13: error CF-310: task \"normal\" does "
+                     "not exist",
+                     "tags/site.yaml:4:13: error CF-310: task \"normal\" does "
+                     "not exist"}));
 }
 
 // S2: one text in two tasks is checked in each (the task is part of the
@@ -478,6 +495,75 @@ TEST(RunTimeExpressions, TheGraphWalkCountsAgainstTheBudget) {
               Lines{"tags/site.yaml:105:13: error CF-113: the pattern matching "
                     "of run-time expressions exceeds its limit of " +
                     std::to_string(short_of.run_time_pattern_work) + " units"});
+}
+
+constexpr std::uint16_t CW_MISREAD_NAME = 531;
+
+// The CW-531 warnings (D-371) of a tree of `tags` (after the base tags) and
+// `more` files: "<file>:<line>:<column>: <message>", in report order.
+Lines misreadings(std::string_view tags, const Files& more = {}) {
+    Files files = more;
+    files.try_emplace("areas.yaml", std::string(AREAS));
+    files.try_emplace("tags/site.yaml",
+                      "tags:\n" + std::string(BASE_TAGS) + std::string(tags));
+    const Result<Validation> validation = validated(files);
+    if (!validation.ok()) {
+        return {"not validated"};
+    }
+    Lines found;
+    for (const Diagnostic& warning : validation.value().report.warnings) {
+        if (warning.code == CW_MISREAD_NAME) {
+            found.push_back(warning.location.file + ":" +
+                            std::to_string(warning.location.line) + ":" +
+                            std::to_string(warning.location.column) + ": " +
+                            warning.message);
+        }
+    }
+    return found;
+}
+
+// A subtraction written with no space whose text names a tag is CW-531 at
+// its first character (D-371, C-22), at every level of a chain; one whose
+// text names no tag, and a spaced one, are not.
+TEST(RunTimeExpressions, ASubtractionThatNamesATagIsCW531) {
+    const std::string tags =
+        "  - { name: a.r-1, type: internal, value_type: float64 }\n" +
+        virtual_tag("v.chain", "a.r-1-2") + virtual_tag("v.none", "a.r-2") +
+        virtual_tag("v.spaced", "a.r - 1") + virtual_tag("v.braced", "(a.r)-1");
+    EXPECT_EQ(misreadings(tags),
+              (Lines{"tags/site.yaml:6:44: a.r-1 is read as a subtraction, "
+                     "but tag a.r-1 exists; write tag(\"a.r-1\")"}));
+}
+
+// A literal word whose text, as written, names a tag is CW-531: TRUE, FALSE
+// and the qualities alike. Another spelling of the word is not (D-371).
+TEST(RunTimeExpressions, ALiteralThatNamesATagIsCW531) {
+    const std::string tags =
+        "  - { name: bad, type: internal, value_type: int64 }\n"
+        "  - { name: false, type: internal, value_type: bool }\n" +
+        virtual_tag("v.q", "quality(a.r) = bad") +
+        virtual_tag("v.upper", "quality(a.r) = BAD") +
+        virtual_tag("v.f", "false OR a.b");
+    const Lines found = misreadings(tags);
+    ASSERT_EQ(found.size(), 2U);
+    EXPECT_NE(found[0].find("bad is read as the literal BAD"),
+              std::string::npos);
+    EXPECT_NE(found[1].find("false is read as the literal FALSE"),
+              std::string::npos);
+}
+
+// Every site that reads the same text warns, the second through the kept
+// result of the first (an interlock and an alarm alike); nothing for a tree
+// without such a tag.
+TEST(RunTimeExpressions, EverySiteOfAMisreadingWarns) {
+    const std::string tags =
+        "  - { name: a.r-1, type: internal, value_type: float64 }\n";
+    const Files interlocks{
+        {"outputs/ps1.yaml", "interlocks:\n" +
+                                 interlock("ps1.p1", "a.r-1 > 0.0") +
+                                 interlock("ps1.p2", "a.r-1 > 0.0")}};
+    EXPECT_EQ(misreadings(tags, interlocks).size(), 2U);
+    EXPECT_EQ(misreadings({}, interlocks), Lines{});
 }
 
 }  // namespace

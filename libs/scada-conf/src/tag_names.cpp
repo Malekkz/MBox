@@ -340,7 +340,14 @@ private:
         info.node = cause.node;
         const auto [entry, added] = tags_.tags_.try_emplace(name, info);
         if (!added) {
-            report(cause, CF_TAG_TWICE, twice(name, place_of(entry->second)));
+            // One interlock given twice is CF-303 of the references alone:
+            // one cause, one error (c10.O4, D-373). An interlock and a tag
+            // of a tag file are two things of one name: CF-302.
+            if (info.origin != TagOrigin::INTERLOCK ||
+                entry->second.origin != TagOrigin::INTERLOCK) {
+                report(cause, CF_TAG_TWICE,
+                       twice(name, place_of(entry->second)));
+            }
             return;
         }
         if (count(1, cause)) {
