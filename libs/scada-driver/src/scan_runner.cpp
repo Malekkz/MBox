@@ -20,6 +20,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
 #include "scan_engine.h"

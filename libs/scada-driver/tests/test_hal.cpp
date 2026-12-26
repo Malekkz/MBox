@@ -277,6 +277,14 @@ SCADA_RT RawValue wrong_raw(RawKind kind, bool level) noexcept {
                                    : raw_unsigned(bit, 1);
 }
 
+// The raw value of point `point`'s sample: its line's level as a bool, or
+// as `wrong_kind` for the point `wrong_kind_point` names.
+SCADA_RT RawValue sample_raw(const TestLines& lines, std::uint32_t point,
+                             bool level) noexcept {
+    return lines.wrong_kind_point == point ? wrong_raw(lines.wrong_kind, level)
+                                           : raw_bool(level);
+}
+
 }  // namespace
 
 Status TestHal::describe_channels(const DriverConfig& config,
@@ -404,9 +412,7 @@ SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
                 RawSample{.outcome = lines_->failing_point == this_point
                                          ? Outcome::COMM_FAIL
                                          : Outcome::VALUE,
-                          .raw = lines_->wrong_kind_point == this_point
-                                     ? wrong_raw(lines_->wrong_kind, level)
-                                     : raw_bool(level)});
+                          .raw = sample_raw(*lines_, this_point, level)});
         }
     }
     for (const std::uint32_t extra : lines_->extra_samples) {
