@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.43 |
+| Contract version | 0.44 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -996,7 +996,8 @@ driver interface contract's (timeouts and the frame time), stated once
 there: a request with no first byte by its end on the wire plus `timeout`
 has timed out; after the first byte, the expected answer has its frame time
 at the channel's character format plus a margin of the larger of 3.5
-characters and 20 ms. On a TCP channel the line time is zero; on
+characters and 20 ms, and on `rtu_over_tcp` the `timeout` (or the write's)
+when that is longer (D-372). On a TCP channel the line time is zero; on
 `rtu_over_tcp` the serial line behind the gateway is not seen by the
 driver, so the `timeout` given must cover the gateway's time on its line.
 **`write_timeout`** is the same for a write, plus `write_timeout_per_value`
@@ -1012,9 +1013,11 @@ channel's and the device's pacing, and each list or write at most the
 refused (CF-645, the check mode of section 13.1, step 7), naming the
 channel, the parts and the budget: lower `write_timeout` or split the
 channel, so that an orderly shutdown ends within the driver unit's stop
-time of 65 s. A channel whose writes are all single steps, as every Modbus
-write is, stays within 62 s. A disabled channel, and an `io` channel, have
-no stop budget.
+time of 65 s. On `rtu_over_tcp` the rest of a forwarded answer has the
+time-out again, so each step counts its `write_timeout` twice, and the
+message says so (D-372). A channel whose writes are all single steps, as
+every Modbus write is, stays within 62 s. A disabled channel, and an `io`
+channel, have no stop budget.
 
 Warning CW-608 is given when the requests of a poll group, with their line
 times and the pacing, cannot be served within the group's period
@@ -4194,6 +4197,7 @@ the reference finds it.
 | 0.41 | 2026-12-26 | 0.39 and 0.40 are other changes'. Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. 18,000 is where the p99 of the read reaches the bound on the slowest machine measured, and 3,500 is below a fifth of the bound on every one (D-355). Both are provisional upper limits until the target board is measured (#41): they may then be raised with a minor version; a board slower than those measured would lower them, so it is measured before outputs go to hardware. A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
 | 0.42 | 2026-12-26 | With driver interface contract DI-R2 (#136 batch 2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-370), so that the two contracts never disagree. 4.6 `lost_after_timeouts`: the word-for-word quote of DI 7.3 follows its new text (a probe's answer never empties the run; the eligible units leave out a device whose identity check is pending; with none eligible the run's length alone decides; D-10, D-15, c34.3). 4.6 `retries`: what is retried (D-12). 4.6 `backoff`: a re-demotion after a probe's recovery doubles it (c12.5). 4.9: `decreases` fires on a counter's wrap (c36.1). 10.6 CW-606: a lower-priority group may be starved too (c80). **Migration:** text aligned to DI-R2; no behaviour change. No key, default or `config_hash` changes. |
 | 0.43 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c17.1 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-381). A.1: `baud` is one of Linux's standard terminal rates from 300 to 4,000,000 bit/s, listed; another rate within that range is CF-205 at stage 3 (the ruling's "as CF-204" read as the existing stage-3 schema refusal; CF-205 is the code for a value outside an enumerated set). The Modbus `configure` refuses it too (CF-641, `baud {rate} is not a standard terminal rate (CS A.1)`), so check mode agrees. **Migration:** a tree with a `baud` within 300 to 4,000,000 that is not a standard rate (250,000, say), accepted before, is now refused at stage 3. Such a channel could never connect: the transport refused the rate at connect (D-141). No other tree changes. |
+| 0.44 | 2026-12-26 | Text aligned to driver interface 0.50, 7.1 (#136 batch 2, D-17 option B; #591; D-372); no other change. 4.11: on `rtu_over_tcp` the rest of an answer after its first byte has the `timeout`, or the write's, when that is longer than the frame time plus the margin. **Migration:** CF-645's stop budget now counts, on `rtu_over_tcp`, each write step's time-out a second time (driver interface 0.50), so a channel near 62 s may now be refused; no key, default or `config_hash` changes. The behaviour and its effect on command results are driver interface 0.50's. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
