@@ -3592,6 +3592,24 @@ protected:
             WAIT_LIMIT))
             << control.err();
     }
+    // scada-io has read `control` UP, which ends the grace (8.13.2, rule 3).
+    // It looks for the region of a process that was missing once a second,
+    // so one that starts and dies in between was never up to it.
+    ::testing::AssertionResult control_seen_up() {
+        const std::string maps =
+            "/proc/" + std::to_string(driver().pid()) + "/maps";
+        if (!until([&maps] {
+                std::ifstream file(maps);
+                const std::string text{std::istreambuf_iterator<char>(file),
+                                       std::istreambuf_iterator<char>()};
+                return text.find("proc.control") != std::string::npos;
+            })) {
+            return ::testing::AssertionFailure()
+                   << "scada-io never mapped control's region: "
+                   << driver().err();
+        }
+        return reads_now("d1.button");  // a whole scan later
+    }
     void control_dies() {
         if (!control_.has_value()) {
             FAIL() << "no control to kill";
@@ -3614,6 +3632,7 @@ protected:
         ASSERT_FALSE(HasFatalFailure());
         control_starts();
         ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(control_seen_up());
         ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
         ASSERT_TRUE(answers(command(SCADA_OP_DIRECT, 0, SCADA_SOURCE_AUTO),
                             SCADA_RESULT_OK, 0));
