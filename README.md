@@ -188,7 +188,8 @@ to that script is always `full`. It prints the scope, why, and the paths it
 counted. Under `docs`, no share job and no lint share runs:
 `check (format)` runs the source-only checks (the formatter, the decisions
 check, the self-tests of the checks, the conformance indexes against the
-contracts, and the relative links of `docs/` and every `README.md`), and
+contracts, the contracts' versions against their change-log files, and
+the relative links of `docs/` and every `README.md`), and
 the required checks `build and test (A)`, `release build and test (A)`,
 `perf`, `sanitizers`, `clang build`, `fuzz` and `model check` pass with
 "docs only: not built". `check` then requires `check (format)` and the

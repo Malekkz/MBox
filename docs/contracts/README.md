@@ -19,6 +19,20 @@ boundary.
   from the reference document, and is reviewed by a person before code starts.
 - Each contract ends with conformance tests. A phase is accepted against them.
 
+## Reserved versions
+
+Versions the lead has assigned to contract changes not yet merged, per
+contract, as the decision numbers are (#581, D-368). A pull request that
+changes a contract uses its reserved version from the start, and contract
+pull requests merge in version order. Only the lead edits this table; a row
+leaves it when its version's file is added under `changes/<contract>/`. A
+reservation that stalls is withdrawn: its file says `Status: withdrawn
+(never published)`, and nothing may cite it. `tools/check/contract_versions.py`
+checks the table against the files.
+
+| Contract | Version | PR | Issue | Ruling |
+| --- | --- | --- | --- | --- |
+
 ## Status
 
 | Contract | File | Needed by | Status |

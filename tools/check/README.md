@@ -363,6 +363,24 @@ or to a `#anchor` that no heading of the file gives, by GitHub's rule for
 anchors. Links with a scheme, fenced blocks and inline code are not checked.
 Its self-test is `scada-check-doc-links-test`.
 
+`check (format)` also runs, in both scopes (#581 part C, D-368):
+
+```
+python3 tools/check/contract_versions.py --source-dir .
+```
+
+Each contract with a directory `docs/contracts/changes/<contract>/` keeps
+one file there per version, `<major>.<minor>[.<patch>].md`, with a
+`Date: YYYY-MM-DD` line. It fails when the header's `Contract version` is
+not the newest file that is not withdrawn (`Status: withdrawn (never
+published)`); when a file is not named as a version or has no date; when a
+version is missing (minors run on by one from 0.1 or N.0, a new major
+starts at .0 after the one before, a patch x.y.z needs x.y and x.y.(z-1));
+and when a row of "Reserved versions" in `docs/contracts/README.md` names a
+version that already has its file, is not above its contract's header, or
+names no such contract. Its self-test is
+`scada-check-contract-versions-test`.
+
 ## Clang presets
 
 The pipeline builds the whole tree with Clang through the presets

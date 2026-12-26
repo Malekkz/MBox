@@ -858,14 +858,16 @@ jobs:
       # check, of the pipeline's scope and of the link check (D-368).
       - name: Self-test of the lint selection, the split and the decisions check
         run: >-
-          ctest --preset dev -R '^scada-check-(selection|shares|decisions|ci-scope|doc-links)-test$'
+          ctest --preset dev -R '^scada-check-(selection|shares|decisions|ci-scope|doc-links|contract-versions)-test$'
           --output-on-failure --no-tests=error
       # The checks that read only sources, in both scopes (D-368): the
       # conformance indexes against the contracts (CMake scripts; nothing is
-      # built) and the relative links of docs/ and every README.md.
-      - name: Conformance indexes and documentation links
+      # built), the contracts' versions against their change-log files
+      # (part C) and the relative links of docs/ and every README.md.
+      - name: Conformance indexes, contract versions and documentation links
         run: |
           ctest --preset dev -R 'conformance-index' --output-on-failure --no-tests=error
+          python3 tools/check/contract_versions.py --source-dir .
           python3 tools/check/doc_links.py --source-dir .
       - name: Formatter and decisions check
         run: cmake --build --preset dev --target check
