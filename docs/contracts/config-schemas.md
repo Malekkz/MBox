@@ -3895,7 +3895,9 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     CF-665, and each profile it allows is accepted (0.26); a chip named
     by number (`gpiochipN`) or by a `/dev/` path gives CF-666 (0.26.1);
     a file with an output gives CW-668 from 3,500 points and CF-667 above
-    18,000, and one without outputs neither (0.41); a line, chip or
+    18,000, and one without outputs neither (0.41); a chip label or line
+    name of 32 bytes or more gives CF-669, one of 31 bytes none, counted in
+    bytes ((number at release)); a line, chip or
     IIO channel that is not present gives no
     validation code (the check mode opens nothing, test 22); the stop step's set (outputs with `on_shutdown` `safe` or
     `release`) read from an expanded file. The behaviour (control loss,
@@ -4193,6 +4195,7 @@ the reference finds it.
 | 0.40 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, C-4 option A and C-6 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-379). 2.2, 6 and 8: a `deadband` is at least 0, as a number or a percentage; a negative one is CF-204 at stage 3, for a logging deadband and for an alarm's hysteresis. 7: `auto_deadband` is at least 0 as well (D-379 extends the ruling to every deadband). 4.4: a template parameter takes an optional `description`. Migration: a valid tree with a negative `deadband` (number or percentage) or a negative `auto_deadband` is now refused with CF-204 at stage 3; give 0 or a positive value. A parameter with `description`, CF-201 before, is now accepted; no valid tree changes for it. |
 | 0.41 | 2026-12-26 | 0.39 and 0.40 are other changes'. Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. 18,000 is where the p99 of the read reaches the bound on the slowest machine measured, and 3,500 is below a fifth of the bound on every one (D-355). Both are provisional upper limits until the target board is measured (#41): they may then be raised with a minor version; a board slower than those measured would lower them, so it is measured before outputs go to hardware. A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
 | 0.42 | 2026-12-26 | With driver interface contract DI-R2 (#136 batch 2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-370), so that the two contracts never disagree. 4.6 `lost_after_timeouts`: the word-for-word quote of DI 7.3 follows its new text (a probe's answer never empties the run; the eligible units leave out a device whose identity check is pending; with none eligible the run's length alone decides; D-10, D-15, c34.3). 4.6 `retries`: what is retried (D-12). 4.6 `backoff`: a re-demotion after a probe's recovery doubles it (c12.5). 4.9: `decreases` fires on a counter's wrap (c36.1). 10.6 CW-606: a lower-priority group may be starved too (c80). **Migration:** text aligned to DI-R2; no behaviour change. No key, default or `config_hash` changes. |
+| (number at release) | 2026-12-26 | #591 c75 (#136 batch 2, D-387): B.1 `chip` and B.2 `line`, when a name, hold at most 31 bytes, the kernel's GPIO name field less its NUL, counted in bytes; a longer one could never match and fails the channel's open (D-345). B.5 gains **CF-669**, `channel {name}: {chip\|line} {value} is longer than 31 bytes`, given by the `io` `configure` at stage 7 as CF-662 to CF-668 are (D-123); test 20 names it. The ruling's placeholder number CF-667 was taken by 0.41. **Migration:** as for CF-666 in 0.26.1: a stored tree with such a name is accepted by the check after an upgrade (stages 1 to 6, D-271), and is refused by `scada-io`'s load, by the stop step's compile and by the next commit; `scada-io` already failed such a channel at open. **Action:** shorten each such chip label or line name to 31 bytes or fewer, as the kernel reports it, and commit the tree. No other key, default or `config_hash` changes. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4377,7 +4380,7 @@ the tree, so that no distribution-specific path appears in configuration
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `backend` | `simulator`, `gpio`, `iio` | required | Reference 6.5. Vendor backends are added as further values |
-| `chip` | text | required for `gpio` | The GPIO chip by its label, as the kernel reports it, never by `gpiochipN` (the number can change between boots), nor by a `/dev/` path (CF-666, 0.26.1) |
+| `chip` | text | required for `gpio` | The GPIO chip by its label, as the kernel reports it, never by `gpiochipN` (the number can change between boots), nor by a `/dev/` path (CF-666, 0.26.1); at most 31 bytes, the kernel's field less its NUL (CF-669, (number at release)) |
 | `device` | text | required for `iio` | The IIO device by its name, never by `iio:deviceN` |
 | `scan` | `auto`, `every_cycle`, `helper` | `auto` | `every_cycle`: read and written by the scan thread in every cycle; only for lines whose calls do not sleep (a memory-mapped controller). `helper`: read and written by a helper thread that hands samples to the scan and takes its writes, safe-state writes included, one helper cycle later (driver interface contract); for GPIO expanders on I2C or SPI, whose calls sleep or take milliseconds. `auto`: `scada-io` chooses at run time from the bus the chip sits on: `every_cycle` only when the chip and every ancestor device are on the platform bus (memory-mapped); `helper` when any ancestor is on another bus (I2C, SPI, USB, a multi-function device on such a bus). An IIO channel is always read through the helper in phase 2 |
 
@@ -4418,7 +4421,7 @@ interface contract 11.3).
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `line` | text or 0 to 1,023 | required for `gpio` | The line by its name, or its offset on the chip |
+| `line` | text or 0 to 1,023 | required for `gpio` | The line by its name, or its offset on the chip; a name of at most 31 bytes, the kernel's field less its NUL (CF-669, (number at release)) |
 | `direction` | `input`, `output` | required for `gpio` | |
 | `active_low` | bool | `false` | |
 | `bias` | `none`, `pull_up`, `pull_down` | `none` | |
@@ -4561,9 +4564,10 @@ keys, besides `type`, which is required (0.26, #107):
 | CF-666 | `chip` names a GPIO chip by number (`gpiochipN`) or by a path (`/dev/…`), either of which can change between boots; name it by its label (B.1; 0.26.1) | `channel {name}: chip {chip}: name the chip by its label, not by number or path` |
 | CF-667 | More than 18,000 points in an `io` file with an output: `scada-io` could not read the new version within the 500 ms it has at a coordinated restart (driver interface contract 13.5), and every output would take its `on_shutdown`. The limit is provisional until the target board is measured (0.41) | `{n} points in a configuration with outputs, the limit is {limit}` |
 | CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that. Provisional as CF-667's limit (0.41) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
+| CF-669 | A `gpio` chip label (B.1) or line name (B.2) of 32 bytes or more: the kernel's field holds 31 and the NUL, so the name can never match, and the channel's open fails (D-345). Counted in bytes ((number at release)) | `channel {name}: {chip\|line} {value} is longer than 31 bytes` |
 
 CF-660 and CF-661 were removed in 0.3 and CW-661 in 0.4; none is used
-again. 663 to 668 are new numbers. Every code of this table is given by the `io` `configure` at
+again. 663 to 669 are new numbers. Every code of this table is given by the `io` `configure` at
 stage 7, through the check mode (13.1), as CF-662 and CW-660 are
 (D-123).
 

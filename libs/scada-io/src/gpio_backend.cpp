@@ -18,6 +18,7 @@
 #include "scada/io/binding.h"
 #include "scada/io/debounce.h"
 #include "scada/io/gpio_kernel.h"
+#include "scada/io/io_hal.h"
 
 #include <linux/gpio.h>
 
@@ -47,6 +48,9 @@ using driver::HalStatus;
 using gpio::MAX_ATTRIBUTES;
 using gpio::MAX_LINES;
 using gpio::MAX_NAME;
+// The compile refuses a name of GPIO_NAME_BYTES or more at validation,
+// CF-669 (D-387): the same bound as the kernel's field this checks at open.
+static_assert(MAX_NAME == GPIO_NAME_BYTES);
 
 constexpr std::string_view CONSUMER = "scada-io";
 constexpr std::int64_t NS_PER_US = 1'000;
