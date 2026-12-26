@@ -1,0 +1,5 @@
+template: io_in
+protocol: io
+read: { max_gap: 0 }
+points:
+  - { name: b, address: { line: 3, direction: input } }
