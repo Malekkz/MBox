@@ -1165,6 +1165,73 @@ TEST(ChannelEngine, WithNoUnitEligibleAnAnsweredProbeKeepsTheBackOffAtMin) {
     }
 }
 
+// The peer closes the connection now; steps until the engine has
+// reconnected, up to `limit_ns`. The time from the close to the connect,
+// or -1 if it did not reconnect.
+std::int64_t peer_close_and_reconnect(Rig& rig, std::int64_t limit_ns) {
+    const int connects = rig.transport.connects();
+    rig.transport.close_by_peer();
+    const std::int64_t closed_at = rig.clock.monotonic_ns();
+    while (rig.transport.connects() == connects &&
+           rig.clock.monotonic_ns() < limit_ns) {
+        rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);
+    }
+    return rig.transport.connects() == connects
+               ? -1
+               : rig.transport.connect_times().back() - closed_at;
+}
+
+// Two units with the reconnect back-off grown to 4 s by two sessions that
+// nothing answered: unit 2 silent and demoted at once; unit 1 silent and
+// demoted at once too, or (`eligible`) still polled. Then unit 2 answers
+// (busy), and the engine steps one exchange at a time until its probe is
+// answered, and the peer closes at once: what the reconnect waited.
+std::int64_t wait_after_an_answered_probe(bool eligible) {
+    CompiledChannel channel =
+        channel_of(2, quick_failure(0, 1), TransportKind::TCP);
+    channel.connection.lost_after_timeouts = 10;
+    if (eligible) {
+        channel.devices[0].failure.demote_after = 100;
+    }
+    Rig rig(std::move(channel), 2);
+    all_demoted(rig, Fault::SILENT, Fault::SILENT);
+    constexpr std::int64_t LIMIT = 120 * SECOND;
+    rig.run_until(500 * MILLISECOND);
+    if (rig.state(1) != DeviceStatus::DEMOTED ||
+        (rig.state(0) == DeviceStatus::DEMOTED) == eligible) {
+        return -2;
+    }
+    // Two closes with no valid answer since the connect: 1 s, then 2 s.
+    if (peer_close_and_reconnect(rig, LIMIT) != SECOND ||
+        peer_close_and_reconnect(rig, LIMIT) != 2 * SECOND) {
+        return -3;
+    }
+    rig.bus.fault(2, Fault::BUSY);
+    for (int index = 0;
+         index < 100'000 && rig.state(1) == DeviceStatus::DEMOTED; ++index) {
+        rig.clock.advance_to(
+            std::max(rig.clock.monotonic_ns(), rig.engine.step()));
+    }
+    if (rig.state(1) == DeviceStatus::DEMOTED) {
+        return -4;
+    }
+    return peer_close_and_reconnect(rig, LIMIT);
+}
+
+TEST(ChannelEngine, WithNoUnitEligibleAProbesDataAnswerResetsTheBackOff) {
+    // D-375: no unit eligible, so unit 2's answered probe is the
+    // connection's valid answer: the back-off is `min` again (1 s), not the
+    // 4 s it had grown to.
+    EXPECT_EQ(wait_after_an_answered_probe(false), SECOND);
+}
+
+TEST(ChannelEngine, WithAUnitEligibleAProbesAnswerKeepsTheBackOff) {
+    // R10 where it stands (D-375): unit 1 is still polled, so unit 2's
+    // answered probe resets nothing: the reconnect waits the 4 s the
+    // back-off had grown to.
+    EXPECT_EQ(wait_after_an_answered_probe(true), 4 * SECOND);
+}
+
 TEST(ChannelEngine, AnAllDemotedRtuOverTcpChannelKeepsItsConnection) {
     // `rtu_over_tcp` has no run (7.3): probe time-outs close nothing.
     Rig rig(two_demoted_after_one(TransportKind::RTU_OVER_TCP), 2);
