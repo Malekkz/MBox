@@ -251,6 +251,51 @@ TEST(HelperMailbox, EachCallPublishesItsStart) {
               12'000);
 }
 
+// At a stop (D-359): once the stop flag is set, a request's writes are
+// still made, which the stop's rows need, but not its read.
+TEST(HelperMailbox, AtAStopTheWritesAreMadeAndNotTheRead) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+    HelperRequest& request = mailbox.request();
+    request.safe[0] = HalWrite{.point = LAMP, .value = RawValue{}};
+    request.safe_count = 1;
+    request.read = true;
+    mailbox.post(1);
+    const std::atomic<bool> stop{true};
+    ASSERT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                              setup.clock(), &stop));
+    const HelperResult* result = mailbox.take();
+    ASSERT_NE(result, nullptr);
+    EXPECT_TRUE(result->safe.made);
+    EXPECT_FALSE(result->read.made);
+}
+
+// Given up on (D-359): after the call in progress, no further call and no
+// answer.
+TEST(HelperMailbox, AnAbandonedHelperMakesNoFurtherCallAndNoAnswer) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+    HelperRequest& request = mailbox.request();
+    request.safe[0] = HalWrite{.point = LAMP, .value = RawValue{}};
+    request.safe_count = 1;
+    request.writes[0] =
+        HalWrite{.point = LAMP, .value = RawValue{.pattern = 1, .number_u = 1}};
+    request.write_count = 1;
+    request.read = true;
+    mailbox.post(1);
+    const std::atomic<bool> abandoned{true};
+    ASSERT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                              setup.clock(), nullptr, &abandoned));
+    EXPECT_EQ(lines.lines[5].safe_writes, 1U);  // the call it was in
+    EXPECT_EQ(lines.write_calls, 0U);           // none after it
+    EXPECT_EQ(mailbox.take(), nullptr);
+    EXPECT_EQ(mailbox.call_in_progress(), HelperCallKind::NONE);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace

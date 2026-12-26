@@ -44,6 +44,7 @@ constexpr std::uint32_t MAX_COUNT = 1'000'000;
 constexpr std::uint32_t MAX_HEARTBEAT_MS = 10'000;
 constexpr std::uint32_t MAX_SCAN_PERIOD_MS = 1'000;
 constexpr std::uint32_t MAX_FAILING_WARNING_MS = 3'600'000;
+constexpr std::uint32_t MAX_SLOW_READ_MS = 60'000;
 constexpr std::int64_t MAX_UID = 0xFFFF'FFFE;
 
 constexpr std::string_view USAGE =
@@ -52,6 +53,7 @@ constexpr std::string_view USAGE =
     "           [--scan-period-ms N] [--input-high LINE]...\n"
     "           [--fail-opens K] [--absent-opens K] [--stall-after-reads K]\n"
     "           [--hold-reads-after K] [--slow-read-after K]\n"
+    "           [--slow-read-ms N]\n"
     "           [--destroy-unjoined]\n"
     "           [--fault-loads PATH] [--hold-loads PATH]\n"
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
@@ -67,7 +69,7 @@ constexpr std::string_view USAGE =
     "--hold-reads-after holds every read after the first K for up to 300 ms,\n"
     "or until a channel is closed, before it touches its channel.\n"
     "--slow-read-after holds the one read after the first K for 1.5 s, or\n"
-    "until a channel is closed.\n"
+    "--slow-read-ms N ms (1 to 60000), or until a channel is closed.\n"
     "--destroy-unjoined destroys the driver of a run whose threads are not\n"
     "joined, prints the counts below without destroying the HAL, and ends\n"
     "the process at once.\n"
@@ -179,7 +181,29 @@ private:
         return !out.empty();
     }
 
+    // The options that script the reads (D-305, D-359): nullopt for any
+    // other, else whether it was taken.
+    std::optional<bool> read_option(std::string_view arg) {
+        if (arg == "--stall-after-reads") {
+            return count(options_.stall_after_reads, MAX_COUNT);
+        }
+        if (arg == "--hold-reads-after") {
+            return count(options_.hold_reads_after, MAX_COUNT);
+        }
+        if (arg == "--slow-read-after") {
+            return count(options_.slow_read_after, MAX_COUNT);
+        }
+        if (arg == "--slow-read-ms") {
+            return count(options_.slow_read_ms, MAX_SLOW_READ_MS) &&
+                   options_.slow_read_ms > 0;
+        }
+        return std::nullopt;
+    }
+
     bool option(std::string_view arg) {
+        if (const std::optional<bool> taken = read_option(arg)) {
+            return *taken;
+        }
         DriverSettings& settings = options_.settings;
         if (arg == "--store") {
             return text(settings.store_dir);
@@ -222,15 +246,6 @@ private:
         }
         if (arg == "--absent-opens") {
             return count(options_.absent_opens, MAX_COUNT);
-        }
-        if (arg == "--stall-after-reads") {
-            return count(options_.stall_after_reads, MAX_COUNT);
-        }
-        if (arg == "--hold-reads-after") {
-            return count(options_.hold_reads_after, MAX_COUNT);
-        }
-        if (arg == "--slow-read-after") {
-            return count(options_.slow_read_after, MAX_COUNT);
         }
         if (arg == "--destroy-unjoined") {
             options_.destroy_unjoined = true;
@@ -309,6 +324,7 @@ ScriptedHal::ScriptedHal(TestLines& lines,
       stall_after_reads_(options.stall_after_reads),
       hold_reads_after_(options.hold_reads_after),
       slow_read_after_(options.slow_read_after),
+      slow_read_ns_(std::int64_t{options.slow_read_ms} * NS_PER_MS),
       fail_left_(options.fail_opens),
       absent_left_(options.absent_opens) {}
 
@@ -413,10 +429,6 @@ SCADA_RT std::int64_t monotonic_now_ns() noexcept {
 
 }  // namespace
 
-// How long `--slow-read-after`'s read is held: past the stall bound of a
-// helper channel on the test HAL (its call bound plus 1 s, D-359).
-constexpr std::int64_t SLOW_READ_NS = 1'500'000'000;
-
 SCADA_RT void ScriptedHal::hold_open_for(std::int64_t hold_ns) const noexcept {
     const std::int64_t until = monotonic_now_ns() + hold_ns;
     while (opened_.load(std::memory_order_acquire) >
@@ -441,7 +453,7 @@ SCADA_RT HalStatus ScriptedHal::read_inputs(const CompiledChannel& channel,
     if (slow_read_after_ > 0 &&
         slow_reads_.fetch_add(1, std::memory_order_relaxed) ==
             slow_read_after_) {
-        hold_open_for(SLOW_READ_NS);
+        hold_open_for(slow_read_ns_);
     }
     HalChannelState& inner = inner_of(state);
     if (stall_after_reads_ > 0 &&

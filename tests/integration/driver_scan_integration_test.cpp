@@ -736,6 +736,76 @@ TEST_F(ScanProcess, AHelperStuckInACallIsAFailedCallAndTheProcessRunsOn) {
     EXPECT_EQ(counts.calls_after_close, 0U);
 }
 
+// h5. A helper stuck at the stop (107-f1b-2; DI 13.1, C2; D-359): one read
+// held 8 s, far past the 10 ms bound plus 1 s, and the stop asked for once
+// the scan saw the stall. The bounded wait gives up on the helper at once
+// (its call has run past its own bound): `io-helper-stuck` names the call,
+// and the process ends with the stall's status through `std::_Exit`, its
+// channel never closed and nothing destroyed, well before the read returns.
+TEST_F(ScanProcess, AHelperStuckAtTheStopEndsTheProcessAsAStall) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--slow-read-after", "20",
+                              "--slow-read-ms", "8000", "--helper"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-helper-stalled")"));
+    const auto asked = std::chrono::steady_clock::now();
+    const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
+    ASSERT_TRUE(ending.has_value()) << driver().err();
+    const ChildEnding ended = ending.value_or(ChildEnding{});
+    EXPECT_FALSE(ended.by_signal) << driver().err();
+    EXPECT_EQ(ended.number, EXIT_STALL) << driver().err();
+    // Within the 11 s cap and long before the 8 s read ends.
+    EXPECT_LT(std::chrono::steady_clock::now() - asked,
+              std::chrono::seconds(5));
+    EXPECT_TRUE(
+        has_record(driver().err(),
+                   {R"(MESSAGE_ID="io-helper-stuck")", R"(CHANNEL="c1")",
+                    R"(CALL="read_inputs")", R"(CALL_BOUND_NS="10000000")"}))
+        << driver().err();
+    // Ended by std::_Exit: the HAL was never destroyed, so it printed no
+    // counts, and the stuck channel was never closed.
+    EXPECT_FALSE(hal_counts(driver().err()).has_value()) << driver().err();
+}
+
+// h5b. With `--destroy-unjoined`, the Driver's own unjoined path is run
+// over a stuck helper (driver.h): it destroys nothing the helper still uses,
+// so the stuck channel is never closed and no call reaches a closed state.
+TEST_F(ScanProcess, TheUnjoinedPathLeavesAStuckHelpersChannelOpen) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--slow-read-after", "20",
+                              "--slow-read-ms", "8000", "--helper",
+                              "--destroy-unjoined"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-helper-stalled")"));
+    const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
+    ASSERT_TRUE(ending.has_value()) << driver().err();
+    EXPECT_EQ(ending.value_or(ChildEnding{}).number, EXIT_STALL)
+        << driver().err();
+    const HalCounts printed = counts();
+    EXPECT_EQ(printed.opens, 1U);
+    EXPECT_EQ(printed.closes, 0U);
+    EXPECT_EQ(printed.calls_after_close, 0U);
+}
+
+// h6. The same at a generation change, which ends the helper's channel: the
+// wait gives up on it, and the process ends with the stall's status rather
+// than start the next generation beside a thread still in a call.
+TEST_F(ScanProcess, AHelperStuckAtAGenerationChangeEndsTheProcessAsAStall) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--slow-read-after", "20",
+                              "--slow-read-ms", "8000", "--helper"}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-helper-stalled")"));
+    prepare_tag_set({inputs_tags({"d1.extra"})});
+    add_active(2, ID_B, INPUTS);
+    restart_tagd();
+    EXPECT_TRUE(ends_with(driver(), EXIT_STALL)) << driver().err();
+    EXPECT_TRUE(has_record(
+        driver().err(), {R"(MESSAGE_ID="io-helper-stuck")", R"(CHANNEL="c1")",
+                         R"(CALL="read_inputs")"}))
+        << driver().err();
+    EXPECT_FALSE(
+        has(driver().err(), R"(MESSAGE_ID="driver-generation-changed")"))
+        << driver().err();
+}
+
 // h3. A generation change with a helper channel: the helper of the first
 // generation is joined before its channel closes, the next generation's
 // opens again on a helper, and every open is closed with no call after.
@@ -2982,8 +3052,8 @@ TEST_F(IoOutputs, AnOutputOnAGpioChannelIsStillRefused) {
     EXPECT_FALSE(has(driver().err(), OPENED)) << driver().err();
 }
 
-// Nor is one on a simulator channel of a helper thread: a write in flight
-// and the helper's bounded join have no rule here yet (D-355, D-359).
+// Nor is one on a simulator channel of a helper thread: a helper's
+// write in flight, and at the stop, has no rule here yet (D-355, D-359).
 TEST_F(IoOutputs, AnOutputOnAHelperChannelIsRefused) {
     std::string yaml(SIM_OUTPUT);
     constexpr std::string_view KEY = "backend: simulator";

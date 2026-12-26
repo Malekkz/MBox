@@ -840,8 +840,8 @@ void refuse_gpio_outputs([[maybe_unused]] CompiledChannel& channel) {
 }
 
 // A simulator channel with an output on a helper thread is not run until the
-// helper's bounded join and the rule for a write in flight come (D-355,
-// D-359). A `gpio` one is refused above, whatever its `scan`.
+// rules for a helper's write in flight and at the stop come (D-355, D-359). A
+// `gpio` one is refused above, whatever its `scan`.
 void refuse_helper_outputs(CompiledChannel& channel) {
     const ChannelBinding* const binding = channel_binding(channel);
     if (binding == nullptr || binding->backend != Backend::SIMULATOR ||

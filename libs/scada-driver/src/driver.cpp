@@ -1133,7 +1133,8 @@ private:
                                       std::int64_t now) noexcept;
     // Local I/O, after the scan thread is joined (D-305 step 5): the
     // channels are closed, and the opener freed with them.
-    void close_local() noexcept;
+    // False when a helper of a local channel was given up on (D-359).
+    [[nodiscard]] bool close_local() noexcept;
     // Whether the configuration run has a local output that is served.
     [[nodiscard]] bool serves_local_outputs() const noexcept;
     // Waits, with the heartbeat and the stall check going on, until the end
@@ -2445,9 +2446,9 @@ std::optional<std::uint16_t> Driver::Impl::controller_of(
     return std::nullopt;
 }
 
-void Driver::Impl::close_local() noexcept {
+bool Driver::Impl::close_local() noexcept {
     if (!scan_) {
-        return;
+        return true;
     }
     scan_->stop_opening();
     // The write, the journal, the release (13.5): the writes were made by the
@@ -2455,6 +2456,15 @@ void Driver::Impl::close_local() noexcept {
     // as it is.
     (void)scan_->close_all();
     scan_->release();
+    if (scan_->helpers_joined()) {
+        return true;
+    }
+    // A helper still in a call (DI 13.1; D-359): its thread is never joined,
+    // so the process ends with the stall's status and without destructors
+    // (the systems review of the f1b plan: `main` flushes the log and calls
+    // std::_Exit when `joined()` is false).
+    joined_ = false;
+    return false;
 }
 
 bool Driver::Impl::serves_local_outputs() const noexcept {
@@ -2956,7 +2966,10 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
     }
     // Every thread is joined: the local channels are closed (D-305 step
     // 5), before `main` destroys the HAL (6) and the Driver detaches (7).
-    close_local();
+    // A helper given up on makes the stop a stall (D-359).
+    if (!close_local() && end == RunEnd::STOPPED) {
+        end = RunEnd::STALLED;
+    }
     // Lines held across a generation change the process did not finish.
     kept_lines_.reset();
     // The answers dropped during the stop: no heartbeat publishes them
@@ -5522,7 +5535,11 @@ bool Driver::Impl::release() noexcept {
     }
     collect_kept();
     keep_lines();
-    close_local();
+    if (!close_local()) {
+        // A helper given up on at a channel end (D-359): no next generation
+        // starts; the run ends as a stall.
+        return false;
+    }
     workers_.clear();
     writers_.clear();
     // A start the generation's retirement cut short (item 2 of the review
@@ -5666,7 +5683,11 @@ RunEnd Driver::Impl::start_failed(RunEnd end, Status& failure) noexcept {
 std::optional<RunEnd> Driver::Impl::reconnect(std::int64_t now,
                                               Status& failure) noexcept {
     if (!release()) {
-        failure = {StatusCode::TIMEOUT, "a writer did not stop"};
+        const bool helper = scan_ && !scan_->helpers_joined();
+        failure = helper ? Status{StatusCode::TIMEOUT,
+                                  "a local channel's helper did not return "
+                                  "(D-359)"}
+                         : Status{StatusCode::TIMEOUT, "a writer did not stop"};
         return start_failed(RunEnd::STALLED, failure);
     }
     // A load still running is of the generation left: dropped when it
