@@ -180,6 +180,12 @@ bool HelperThread::wait_ended(std::int64_t until_ns) noexcept {
     if (!started_) {
         return true;
     }
+    // `until_ns` is scada::monotonic_ns()'s clock, CLOCK_MONOTONIC. This
+    // relies on libstdc++'s steady_clock being CLOCK_MONOTONIC with the same
+    // epoch, and on its condition_variable::wait_until for steady_clock
+    // waiting with pthread_cond_clockwait(CLOCK_MONOTONIC), so the deadline
+    // is neither shifted nor moved by a change of the wall clock (the C++
+    // review of PR 598).
     const std::chrono::steady_clock::time_point until{
         std::chrono::nanoseconds(until_ns)};
     std::unique_lock<std::mutex> held(ended_mutex_);
