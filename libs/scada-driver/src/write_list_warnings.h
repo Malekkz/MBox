@@ -33,12 +33,13 @@ struct UnitHold {
     std::int64_t keepalive_ns = 0;  // the shortest `keepalive` of its devices
 };
 
-// For each unit of `channel`'s enabled devices that has an output with a
+// For each unit of `channel` whose enabled devices have an output with a
 // list of writes, in the order of its first device: the output with the
 // longest list (the first such in the file's order), what that list holds
-// the unit for and the unit's limits. The write interval is the one the
-// scheduler keeps between two writes of the unit (6.4): the largest of its
-// devices' `min_write_interval` and of the channel's. Allocates.
+// the unit for and the unit's limits, from its enabled devices. The write
+// interval is the one the scheduler keeps between two writes of the unit
+// (6.4): the largest of all its devices' `min_write_interval`, a disabled
+// one included, and of the channel's. Allocates.
 [[nodiscard]] std::vector<UnitHold> unit_holds(const CompiledChannel& channel);
 
 // Adds to `out` CW-642 for each unit of `channel` whose hold exceeds the

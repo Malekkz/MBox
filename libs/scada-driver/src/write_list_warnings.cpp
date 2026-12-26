@@ -59,9 +59,6 @@ std::vector<UnitHold> unit_holds(const CompiledChannel& channel) {
     std::vector<Gathered> units;
     for (std::size_t index = 0; index < channel.devices.size(); ++index) {
         const CompiledDevice& device = channel.devices[index];
-        if (!device.enabled) {
-            continue;
-        }
         // OWN_UNIT is never shared: each such device is a unit of its own,
         // as the scheduler keys them.
         auto found = units.end();
@@ -79,8 +76,15 @@ std::vector<UnitHold> unit_holds(const CompiledChannel& channel) {
             found = units.end() - 1;
         }
         Gathered& unit = *found;
+        // The scheduler paces a unit at the largest interval of all its
+        // devices, a disabled one included (Scheduler's constructor), and
+        // the warning describes what the scheduler does (D-385). Only the
+        // enabled devices poll, keep alive and write.
         unit.interval_ns =
             std::max(unit.interval_ns, device.pacing.min_write_interval_ns);
+        if (!device.enabled) {
+            continue;
+        }
         unit.hold.poll_ns =
             shorter(unit.hold.poll_ns, shortest_period(channel, device));
         unit.hold.idle_ns = shorter(unit.hold.idle_ns, device.idle_timeout_ns);
@@ -103,8 +107,9 @@ std::vector<UnitHold> unit_holds(const CompiledChannel& channel) {
         if (unit.hold.writes == 0) {
             continue;
         }
-        // At most WRITE_STEPS_MAX - 1 intervals of at most a minute: no
-        // overflow.
+        // At most WRITE_STEPS_MAX - 1 intervals of at most 60 s (CS 4.5,
+        // 4.6: `min_write_interval` is 0 s to 60 s, the compile's PACING
+        // range): no overflow.
         unit.hold.held_ns =
             static_cast<std::int64_t>(unit.hold.writes - 1) * unit.interval_ns;
         holds.push_back(unit.hold);

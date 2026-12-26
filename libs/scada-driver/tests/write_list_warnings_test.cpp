@@ -172,6 +172,36 @@ TEST(WriteListWarnings, TheUnitsLargestWriteIntervalCounts) {
     EXPECT_EQ(unit_holds(channel).at(0).held_ns, 1200 * MILLISECOND);
 }
 
+TEST(WriteListWarnings, ADisabledSiblingsIntervalCounts) {
+    // The scheduler paces a unit by every device of it, a disabled one
+    // included: d2's 1 s raises the hold of d1's three writes to 2 s, past
+    // `fast` (D-385; the C++ review of PR 620).
+    CompiledChannel channel = channel_with(0);
+    channel.devices.push_back(device_with("d1", 1, {FAST}, {3}));
+    channel.devices.push_back(device_with("d2", 1, {}, {}));
+    channel.devices[1].enabled = false;
+    EXPECT_TRUE(warnings_of(channel).empty());
+    channel.devices[1].pacing.min_write_interval_ns = SECOND;
+    EXPECT_EQ(unit_holds(channel).at(0).held_ns, 2 * SECOND);
+    EXPECT_EQ(warnings_of(channel).size(), 1U);
+}
+
+TEST(WriteListWarnings, DevicesOfTheirOwnUnitsStayApart) {
+    // d1's three writes 1 s apart and only `slow`; d2 reads `fast` and has
+    // no outputs. Each a unit of its own, d1 is not warned of; were they
+    // one unit, `fast` would be held past its period.
+    CompiledChannel channel = channel_with(SECOND);
+    channel.devices.push_back(
+        device_with("d1", CompiledDevice::OWN_UNIT, {SLOW}, {3}));
+    channel.devices.push_back(
+        device_with("d2", CompiledDevice::OWN_UNIT, {FAST}, {}));
+    EXPECT_TRUE(warnings_of(channel).empty());
+    // The same two on one unit id are warned of.
+    channel.devices[0].unit = 7;
+    channel.devices[1].unit = 7;
+    EXPECT_EQ(warnings_of(channel).size(), 1U);
+}
+
 TEST(WriteListWarnings, IdleTimeoutIsALimitAtItsThreshold) {
     // No poll group: only `idle_timeout` limits. Three writes 1 s apart
     // hold the unit for 2 s.
