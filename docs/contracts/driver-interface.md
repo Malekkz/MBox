@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.48 |
+| Contract version | 0.49 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -658,6 +658,9 @@ connections too, and its tags must keep COMM_FAIL.
 - An answer to an identity read that refuses service (2.2) is no verdict:
   the identity is not read yet, the device stays `INITIALISING` and is not
   `MISMATCH`. Such answers count toward `REFUSING` as any other (7.4).
+- An answered identity read empties the unit's failure count (7.4); it makes
+  no device `RUNNING` and resets no probe back-off (#136 c34.4; D-147). A
+  failed one counts toward demotion as a poll's does.
 - `MISMATCH` is left by a reload of the device or a later check that
   matches. A device in `MISMATCH` answers every write REJECTED with
   `CONFIG_MISMATCH` and is read only for its identity points, at
@@ -804,7 +807,8 @@ architectures. The vectors are shared by #104, #105 and the simulators.
   No other part of the configuration gives it: the flags of an invalid
   marker and of a `quality_from` map are OUT_OF_RANGE, OVERFLOW, BLOCKED and
   TEST (CS 4.7). A value the device reports as forced is room only, until a
-  protocol carries a value with a mark (#136): a `NO_VALUE` answer
+  protocol carries a value with a mark (#136 c27; D-370: no phase 2
+  protocol reports one): a `NO_VALUE` answer
   (row 2) and a `DEVICE_INVALID` answer (row 4) carry no value of the
   device's, so the flag would land on a kept value the device did not give.
   A consumer tells an operator's entry from the other two by the journal
@@ -857,9 +861,9 @@ As step 1 of 5.1, with the keys and actions of CS 4.7 (`invalid_values`,
 - A point may depend on companions (CS 4.7): an exponent, a status word or
   validity bit, a time source. The planner reads a point and its companions
   in one poll of one poll group, back to back with no other request to that
-  device between them (one request when they fit in one). A companion with
-  any outcome but `VALUE` makes the dependent sample BAD with that outcome's
-  flags. A companion's SUBSTITUTED never passes (5.2).
+  device between them (one request when they fit in one). A companion that
+  one of the point's rules reads, with any outcome but `VALUE`, makes the
+  dependent sample BAD with that outcome's flags (#136 c12.3; D-131). A companion's SUBSTITUTED never passes (5.2).
 - `quality_from` maps a companion's bit, field or value to a point's
   quality; a device `health` rule applies to all or a named group and states
   whether it sets COMM_FAIL (CS 4.9). The health point is in the same poll
@@ -989,8 +993,15 @@ At each transaction boundary the worker chooses the next request:
    s before); the probe and recovery bounds (7.4) are unchanged. A site
    bounds the first round with `max_age` on every point that matters, a
    `timeout` near the line's real latency, and fewer units per line.
+
+   On a channel that cannot serve all its groups (configuration schemas
+   CW-606, CW-608), groups are served by priority: a lower-priority group
+   can wait many times its period (2.9 to 8.8 periods in one measured case,
+   D-338), its achieved period shows it (`period.<group>`, 11.1), and its
+   points go STALE at their `max_age` (#136 c80; D-136).
 4. A keep-alive request (6.5).
-5. A probe of a demoted device, within the probe budget (7.4).
+5. A probe of a demoted device, within the probe budget (7.4). A probe past
+   its floor goes after steps 1 and 2 and ahead of step 3 (7.4; D-138, N1).
 
 When nothing is allowed yet the worker waits for the earliest of: the next
 spacing end, the next due time, an order (its eventfd), the connection
@@ -1100,9 +1111,19 @@ Decision D-96. CS 4.11 defines the key; this is the behaviour.
   4.11).
 - CS warns (CW-608) when the requests of a poll group cannot fit its period
   at the channel's bit rate.
-- A read that times out is retried up to `retries` times, within its poll
-  group's turn (6.2 step 3a), or in 3b when the request is failing, unless
-  it touches a `side_effect` range (6.6). A write is never retried (8.9).
+- A poll, keep-alive or identity read that times out, or on `rtu` and
+  `rtu_over_tcp` one whose answer is broken, is retried up to `retries`
+  times, within its poll group's turn (6.2 step 3a), or in 3b when the
+  request is failing, unless it touches a `side_effect` range (6.6). A probe
+  and a `READ_NOW` are never retried; nor is an exception answer, a
+  gateway's included, nor any request once the connection is closed. On
+  `tcp` a broken answer closes the connection (7.3). A write is never
+  retried (8.9). (#136 D-12; D-140.)
+- When the first attempt of a poll or a keep-alive times out, its points are
+  BAD with COMM_FAIL at the latest one period of its poll group, or
+  `retries` x `timeout` if longer, after that time-out, if its retries are
+  not done by then; the retries go on, and an answer makes the points GOOD
+  again (#136 c12.1; D-140, J2).
 - The bytes accepted for one answer are bounded by `max_frame_bytes`; more
   bytes close the connection (a TCP channel) or discard input and wait the
   quiet time (a serial channel), and count as `COMM_FAIL`.
@@ -1152,9 +1173,10 @@ Decision D-96. CS 4.11 defines the key; this is the behaviour.
   and logs them (11.3, `driver-serial-rs485`; 0.27); it never sets them.
   A board with a plain UART and transceiver needs the reserved `rs485` keys
   of a later version.
-- A pseudo-terminal has no bit rate, no parity errors and no RS-485 mode:
-  tests against the RTU simulator check framing and gaps between requests
-  only. Serial timing is checked on the target board (#41).
+- A pseudo-terminal has no bit rate, no parity errors and no RS-485 mode,
+  and keeps no parity setting: tests against the RTU simulator on a
+  pseudo-terminal use `parity: none` and check framing and gaps between
+  requests only (#136 c17.4; D-141). Serial timing is checked on the target board (#41).
 
 ### 7.3 TCP connections
 
@@ -1194,13 +1216,20 @@ were ruled by the product owner on 2026-11-23 (R-15, R-17).
   run per connection. A read request that times out after its retries (a
   planned read of a poll group or a keep-alive) adds one to the run and
   records its unit id; identity reads, `READ_NOW` and probes neither add to
-  the run nor reset it. Any valid answer from any unit, an exception answer
-  included, empties the run. The **eligible** unit ids are those of the
-  channel that have at least one device in state `INITIALISING` or
-  `RUNNING` with at least one poll group. After each addition, and before
+  the run nor reset it. Any other valid answer from any unit (a poll's, a
+  keep-alive's, a write's), an exception answer included, empties the run;
+  a probe's never does (#136 D-15; D-140, R10). The **eligible** unit ids
+  are those of the channel that have at least one device with at least one
+  poll group in state `RUNNING`, or `INITIALISING` with no identity check
+  pending (3.6): a device whose check is pending sends only identity reads,
+  which add nothing to the run (#136 c34.3; D-147, S8). So on a `tcp`
+  channel whose devices all have a check pending the run never loses the
+  connection: their failed identity reads demote them (7.4), and a dead
+  path ends by `TCP_USER_TIMEOUT`. After each addition, and before
   the timed-out device's own demotion count is applied, the connection is
   lost when the run holds at least `lost_after_timeouts` requests and its
-  unit ids include every eligible unit id. A reconnect empties the run; a
+  unit ids include every eligible unit id (with none eligible, the run's
+  length alone decides; #136 D-10, D-139). A reconnect empties the run; a
   second close before any valid answer reconnects with the `reconnect`
   back-off, not at once. A unit polled rarely (a group of an hour) delays
   the detection; `TCP_USER_TIMEOUT` still ends a dead path.
@@ -1252,9 +1281,14 @@ were ruled by the product owner on 2026-11-23 (R-15, R-17).
   (R-17).
 - The socket's user timeout (`TCP_USER_TIMEOUT`) is set from the
   connection-loss rule, not from one request: `lost_after_timeouts` times
-  the channel's largest request deadline, at least 10 s, so that a short
-  loss burst is not a lost connection for every unit. On `rtu_over_tcp`,
-  where read timeouts never close, it is what detects a dead gateway.
+  the largest `timeout` or `write_timeout` of the channel's devices, at
+  least 10 s, so that a short loss burst is not a lost connection for every
+  unit. On `rtu_over_tcp`, where read timeouts never close, it is what
+  detects a dead gateway. It bounds how long sent data stays
+  unacknowledged, and the peer's TCP stack acknowledges a request before
+  the device answers, so the time a device takes to answer is not part of
+  it: `write_timeout_per_value` is not counted, and a long list's write does
+  not trip it (#136 c17.3; D-141).
 - **What remains.** A serial server or gateway behind `rtu_over_tcp`, a
   radio modem or a media converter on a serial line buffers on its own and
   may deliver a write after our timeout: "never executed late" holds up to
@@ -1271,8 +1305,13 @@ were ruled by the product owner on 2026-11-23 (R-15, R-17).
 - **Lost connection.** A connection the peer closed, or that failed, fails
   every device of the channel at once (`CONNECTING`, COMM_FAIL), without
   spending retries. The worker reconnects with the back-off of `reconnect`
-  (CS), reset after the first valid answer, not after the connect: a device
-  that accepts and closes at once must not be retried every second.
+  (CS), reset after the first valid answer other than a probe's, an
+  identity read's or a `READ_NOW`'s, not after the connect: a device that
+  accepts and closes at once must not be retried every second (#136 D-15;
+  D-140, R10). A reconnect keeps failure counts and demotion: a demoted
+  device stays demoted across a lost connection and is `DEMOTED` again once
+  the connection is back, a refusing one `REFUSING`; a device that no
+  request can probe is the exception (7.4) (#136 D-16; D-139).
 - **Addresses.** Literal IPv4 and IPv6 addresses only (CS; ruling O-7):
   a host name would mean a resolver call on the worker, with no deadline
   the driver can enforce. Connect has its own deadline, `connect_timeout`.
@@ -1288,10 +1327,21 @@ were ruled by the product owner on 2026-11-23 (R-15, R-17).
   A request whose failure counts is failing (6.2 step 3b) until it
   answers.
 - Devices that share a unit id (3.4) share one failure count: a dead unit
-  costs `demote_after` requests once, not once per slice.
+  costs `demote_after` requests once, not once per slice. One probe serves
+  every demoted device of a unit, and its answer recovers them all.
 - A demoted device: tags BAD with COMM_FAIL; no polls; one probe request
   every `backoff`, doubling to `backoff_max` (CS); a probe that succeeds recovers it to
   `INITIALISING`, then `RUNNING`.
+- **The probe back-off** doubles at each failed probe. It starts from
+  `backoff` again only after the first poll that answers, not after the
+  probe (#136 D-15; D-140, Q3). A demotion that follows a probe's recovery
+  with no answered poll in between doubles it again, up to `backoff_max`
+  (#136 c12.5; D-147, G6): a unit that answers its probe and fails its
+  polls backs off to `backoff_max`. Each demoted unit of a channel has its
+  own back-off, and a probe that recovers one unit brings no other unit's
+  probe forward: a unit that answers again is found within its back-off,
+  at most `backoff_max` (300 s by default), plus the floor and the spacing
+  of floor probes below (#136 c8.5; D-138).
 - **What a probe reads** (#136 c8.1; D-366). A probe never reads a
   `side_effect` or `exclusive` range (6.6). It is the device's probe request
   (a planned request outside every `side_effect`, `exclusive` and `no_read`
@@ -1307,10 +1357,34 @@ were ruled by the product owner on 2026-11-23 (R-15, R-17).
   connection that other devices keep alive, only a restart polls it again.
   A `READ_NOW` cannot end it (8.14): such a device has no point a
   `READ_NOW` may read.
+- **A dead block of a live device** (#136 c8.6; D-140, G8, K1, K5). A
+  planned request that fails after its retries `demote_after` times in a
+  row while its device answers others rests for its own back-off,
+  `backoff` doubling to `backoff_max`, and is polled once at the end of
+  each rest; its points stay BAD with COMM_FAIL, and an answer or a
+  reconnect ends the rest. No request of a chain of companions rests, and a
+  resting request is never the keep-alive.
 - **Probe budget.** Probes are sent only in time no due request needs, at
   most one probe in flight per channel, with the device's timeout but at
   most 1 s, so that 200 dead devices behind one gateway at night do not
-  starve the live ones (CS may lower the bound).
+  starve the live ones (CS may lower the bound). In detail (#136 D-14, D-9,
+  c12.6; D-138, G7, J1, N1):
+  - A probe goes only when no order and no request of a started cycle, a
+    retry or a chain waits, pacing included, and no poll falls due within
+    its time-out, unless the window before that poll, less the quiet time
+    of a serial line (7.2), is at least 100 ms (or the time-out, if
+    shorter); the window then caps the probe's time-out.
+  - Only a probe request is sent in a window, once per due time; a probe by
+    a poll cycle or an identity cycle (above) waits its whole time-out. A
+    windowed probe that times out is no failed probe: the back-off does not
+    double and the due time stands.
+  - A probe 10 probe time-outs past its due time (its floor) goes with its
+    whole time-out ahead of due polls, the oldest first, at most one such
+    probe per channel in any 11 probe time-outs, and never while a chain of
+    companions is in progress on the channel. Floor probes cost the live
+    devices at most one probe time-out in every 11, and each dead device is
+    probed at the latest (overdue devices + 1) x 11 probe time-outs after
+    its floor.
 - **Refusal of service.** An answer that refuses service (2.2) is no
   failure and empties the unit's count, but it makes no device `RUNNING`.
   When every request of a device that ends in a full poll period (the
@@ -1351,7 +1425,12 @@ A device's restart is detected from a configured indication (CS
 `restart_indication`: a run-time counter going backwards, a power-up flag, an
 identity change). The device goes back to `INITIALISING`: identity check,
 points NOT_INIT until read, selections end, refreshes stop. Re-sending
-device-side settings is room. Phase 2.
+device-side settings is room. `decreases` fires on every decrease, a
+counter's wrap included: one false restart per wrap period (every 18.2 h
+for a 16-bit counter of one count per second), with the effects above:
+one more identity check, and `startup_grace` re-armed at most once per full
+poll period; a missed restart would leave a swapped device unchecked (#136 c36.1;
+D-147, M6). Phase 2.
 
 ## 8. Write requests
 
@@ -4081,6 +4160,7 @@ match, so these are no longer differences from the reference in force.
 | 0.46 | 2026-12-25 | Ruled by the committee (SCADA and systems) at the owner's delegation on 2026-12-25 (#107, 107-f1b-2; the systems review of the f1b plan; D-359). 0.45 is 107-f1b-1's. 13.1: the wait for a helper at a stop or a channel end is per call, a call in progress given up on at its call bound plus 1 s from its start, under a cap of twice the call bound plus 1 s from the start of the wait (at most 11 s), where 0.38 said "at most its channel's call bound plus 1 s"; a helper asked to stop makes no `read_inputs`, only the writes the stop's rows need; one given up on makes no further call and publishes nothing, and the process ends without running destructors. 11.3: `io-helper-stuck` carries CHANNEL, CALL, CALL_BOUND_NS and WAITED_NS. **Migration:** `io-helper-stuck` loses BUS, which nothing could fill (no backend reports a bus; a bus name comes with 107-f3), and gains CALL_BOUND_NS and WAITED_NS; the stop budget's helper part grows from 6 s to 11 s at most, so the whole stop is about 17 s (D-359). No key, default, tag or `config_hash` changes. |
 | 0.47 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 1, c44.T4 and c47.5, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-367), with configuration schemas contract 0.36. 8.13.1: the local-output defaults `on_shutdown: safe` and `on_control_loss: { safe, after: 0s }` are for a `single`, `double` or `setpoint`; a `step`, `pulse` or `trigger` and a dangerous target default to `hold`, as CS 7.2 says. **Migration:** no behaviour changes; `scada-conf` writes these defaults into the expanded file, and has given these outputs `hold` since D-124. The former row read as `safe` for every local output. |
 | 0.48 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 1, c8.1, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-366). 7.4: what a probe reads. A probe never reads a `side_effect` or `exclusive` range: a device whose only probe was one whole poll cycle that read such a range (D-138's R8) is no longer probed. It stays `DEMOTED` or `REFUSING` until a reconnect after a lost connection, which now polls it again, or a restart; configuration schemas CW-609 names such a device. 8.14 now says what the code has done since D-183: a point that only a chain reads is refused `NOT_SUPPORTED`, so a device left without a probe has no `READ_NOW` either. **Migration:** a device whose every read is a `side_effect` or `exclusive` range (or that reads nothing) was probed by a whole poll cycle each back-off, so its flags were read and cleared once per back-off while it was demoted; it is now not read at all until a reconnect or a restart, and its points stay BAD with COMM_FAIL meanwhile. A site that needs such a device back without a reconnect adds a readable point outside every range (a probe) or an identity check. A reconnect after a lost connection now makes such a device `INITIALISING`, where it kept `DEMOTED`. No key, default, tag or `config_hash` changes. |
+| 0.49 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, DI-R2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-370). 3.6: an answered identity read empties the unit's failure count, makes no device `RUNNING` and resets no back-off (c34.4, D-147). 5.2: a value the device reports as forced stays room (c27). 5.5: only a companion that one of the point's rules reads makes the sample BAD (c12.3, D-131). 6.2: under overload groups are served by priority and a lower one can starve (c80, D-136, D-338); a probe past its floor goes ahead of step 3 (D-14, D-138). 7.1: the retry rule: a broken answer is retried on `rtu` and `rtu_over_tcp`, a probe, a `READ_NOW` and an exception answer never (D-12, D-140); the early verdict of a timed-out read (c12.1, D-140 J2). 7.2: a pseudo-terminal keeps no parity setting (c17.4, D-141). 7.3: a probe's answer neither empties the run nor resets the reconnect back-off (D-15, D-140); a device with its identity check pending is not eligible (c34.3, D-147 S8); with none eligible the run's length decides (D-10, D-139); a reconnect keeps counts and demotion (D-16, D-139); `TCP_USER_TIMEOUT` counts `timeout` and `write_timeout`, not `write_timeout_per_value`, and bounds unacknowledged data (c17.3, D-141). 7.4: one probe per unit; the probe back-off, its reset by an answered poll and its doubling after a probe's recovery (D-15, c12.5, D-147 G6); units recover independently (c8.5); the probe budget: window, floor and floor spacing (D-14, D-9, c12.6, D-138); a dead block of a live device rests (c8.6, D-140 G8). 7.6: `decreases` fires on a counter's wrap too (c36.1, D-147 M6). **Migration:** text aligned to existing behaviour; no behaviour change. No key, default, tag or `config_hash` changes. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |
