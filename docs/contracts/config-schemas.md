@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.36 |
+| Contract version | 0.37 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -3830,7 +3830,7 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     CF-665, and each profile it allows is accepted (0.26); a chip named
     by number (`gpiochipN`) or by a `/dev/` path gives CF-666 (0.26.1);
     a file with an output gives CW-668 from 3,500 points and CF-667 above
-    18,000, and one without outputs neither (0.36); a line, chip or
+    18,000, and one without outputs neither (0.37); a line, chip or
     IIO channel that is not present gives no
     validation code (the check mode opens nothing, test 22); the stop step's set (outputs with `on_shutdown` `safe` or
     `release`) read from an expanded file. The behaviour (control loss,
@@ -4116,7 +4116,7 @@ the reference finds it.
 | 0.29 | 2026-12-23 | Ruled by the committee at the product owner's request (#521, option A, https://github.com/Malekkz/MBox/issues/521#issuecomment-7989478668; D-341). D-122 put CW-606 and CW-608 in the check mode at stage 7, and 13.1's line form did not allow them there, so no check gave them. 13.1: a check may also write exactly `CW-606` and `CW-608`, as warnings only; `CF-606`, `CF-608` and any other code outside 641 to 699 still make the run CF-1012. 1.4: the stage-7 row lists both. 10.6: both rows say how each is counted, and CW-608 counts the line alone, no longer "and the pacing", which is CW-606's. **Migration:** no tree changes, and no key, default, file format, `config_hash` or error changes. A check may now also write these two warnings, which never block a commit (X-13), so a tree whose poll groups its pacing or its serial line cannot serve is now accepted with CW-606 or CW-608 where it was accepted with none. |
 | 0.29 (erratum) | 2026-12-24 | Editorial, no version bump and no change of behaviour (#136, the lead's errata of 2026-12-24): the header's "Agrees with" cites tag database contract 2.10 and driver interface contract 0.36, the versions in force, where it cited 1.2 and 0.7; the sections cited are unchanged, and the points still open between this contract and the driver interface contract are those listed on #136. Section 3's row of `limits.max_devices_per_channel` names CF-605, the code section 10.6 gives and validation uses (D-123), where it named CF-1002, which counts the devices and channels of the unit. 13.5 cites D-27 for `/etc/scada/tag-set.json`, where it cited D-26, which does not name that file. **Migration:** none. |
 | 0.30 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c55.2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 4.7: `write_limits.max_per_day` is 0 to 100,000, refused above with CF-204 at stage 3, where the row gave no range; `scada-conf` had refused a value above 100,000 at stage 5 since D-127 (the interim cap), and the driver framework's compile with CF-641. **Migration:** no tree that validated before changes: a value above 100,000 was already refused. The refusal moves from stage 5 to stage 3, so a tree with such a value no longer reaches stages 4 to 7 and reports only that error and others of stages 1 to 3. |
-| 0.36 | 2026-12-25 | 0.35 is DI-R2's. Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. The numbers are where the measured p99 of the read reaches the bound and a fifth of it (D-355). A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
+| 0.37 | 2026-12-25 | 0.33 to 0.36 are held by other changes. Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. The numbers are where the measured p99 of the read reaches the bound and a fifth of it (D-355). A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4479,8 +4479,8 @@ keys, besides `type`, which is required (0.26, #107):
 | CW-664 | A channel with `backend: simulator` (B.1; 0.26) | `channel {name}: simulated: inputs are not read from and outputs are not written to hardware` |
 | CF-665 | A `profile` that B.3 does not allow (0.26) | `point {name}: profile {type}: {what}` |
 | CF-666 | `chip` names a GPIO chip by number (`gpiochipN`) or by a path (`/dev/…`), either of which can change between boots; name it by its label (B.1; 0.26.1) | `channel {name}: chip {chip}: name the chip by its label, not by number or path` |
-| CF-667 | More than 18,000 points in an `io` file with an output: `scada-io` could not read the new version within the 500 ms it has at a coordinated restart (driver interface contract 13.5), and every output would take its `on_shutdown` (0.36) | `{n} points in a configuration with outputs, the limit is {limit}` |
-| CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that (0.36) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
+| CF-667 | More than 18,000 points in an `io` file with an output: `scada-io` could not read the new version within the 500 ms it has at a coordinated restart (driver interface contract 13.5), and every output would take its `on_shutdown` (0.37) | `{n} points in a configuration with outputs, the limit is {limit}` |
+| CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that (0.37) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
 
 CF-660 and CF-661 were removed in 0.3 and CW-661 in 0.4; none is used
 again. 663 to 668 are new numbers. Every code of this table is given by the `io` `configure` at
