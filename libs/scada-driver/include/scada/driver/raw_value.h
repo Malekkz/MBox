@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 
 namespace scada::driver {
 
@@ -75,6 +76,11 @@ SCADA_RT [[nodiscard]] RawValue raw_string(
     std::span<const std::byte> text) noexcept;
 // `device_ns`: nanoseconds since 1970-01-01 as the device's clock reads.
 SCADA_RT [[nodiscard]] RawValue raw_time(std::int64_t device_ns) noexcept;
+
+// Returns the name of `kind` as a record gives it: bool, signed, unsigned,
+// float, string or time; "unknown" for a value outside RawKind (the KIND
+// and RAW_TYPE of a sample of another kind, D-376).
+SCADA_RT [[nodiscard]] std::string_view raw_kind_name(RawKind kind) noexcept;
 
 // Returns the mask of the low `width` bits (all bits for 64 or more).
 SCADA_RT [[nodiscard]] constexpr std::uint64_t width_mask(

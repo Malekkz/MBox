@@ -458,10 +458,9 @@ std::optional<NamedRules> rules_of(const std::vector<std::string>& fields) {
         const bool is_scale = key == "gain" || key == "offset" ||
                               key == "gain_i" || key == "offset_i" ||
                               key == "divide_by";
-        const bool parsed = is_scale
-                                ? scale_key(key, value, scale)
-                                : other_key(key, value, out.rules, has_tag,
-                                            has_raw_type);
+        const bool parsed =
+            is_scale ? scale_key(key, value, scale)
+                     : other_key(key, value, out.rules, has_tag, has_raw_type);
         if (!parsed) {
             return std::nullopt;
         }
@@ -609,7 +608,6 @@ void run_sample(const PointRules& rules, const std::vector<std::string>& fields,
         EXPECT_EQ(out.tag.source_time_ns, *want_source) << "line " << line;
     }
 }
-
 
 void run_write(const PointRules& rules, const std::vector<std::string>& fields,
                std::size_t arrow, int line) {

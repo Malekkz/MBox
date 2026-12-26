@@ -18,6 +18,9 @@
 #
 #   rules <name> <key>=<value>...
 #     tag=bool|int64|uint64|float64   the tag's type (required)
+#     raw_type=<kind>                 the point's raw type (required): a
+#                                     `sample` of another kind is refused,
+#                                     BAD with OUT_OF_RANGE (DI 5.1, D-376)
 #     gain=<decimal> offset=<decimal> binary64 scaling, `{ gain, offset }`
 #     gain_i=<int> offset_i=<int>     the same written as integers
 #     divide_by=<int>                 `{ divide_by, offset }`
@@ -47,7 +50,8 @@
 #           | float32:<0xbits> | float64:<0xbits> | bool:<0|1>
 #           | time:<nanoseconds since 1970, UTC>
 #   <value> int64:<decimal> | uint64:<decimal> | float64:<0xbits> | bool:<0|1>
-#   <kind>  signed | unsigned | float | bool
+#   <kind>  signed | unsigned | float | bool | time (a `write` line's
+#           raw_type= is the type written, with its width)
 #   <Q>     GOOD | UNCERTAIN | BAD; <F> the flag names of tag database 6, or -
 
 # --- Rules ----------------------------------------------------------------

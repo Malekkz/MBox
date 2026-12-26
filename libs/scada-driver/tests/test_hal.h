@@ -72,6 +72,9 @@ struct TestLines {
     std::optional<std::uint32_t> omitted_point;
     // read_inputs gives this point's sample as COMM_FAIL.
     std::optional<std::uint32_t> failing_point;
+    // read_inputs gives this point's VALUE as an unsigned raw, a kind its
+    // bool point does not take, as a backend with a bug would (D-376).
+    std::optional<std::uint32_t> wrong_kind_point;
     // read_inputs adds one VALUE sample naming each of these indexes after
     // its own, as a backend with a bug would (an output's point, an index
     // out of range, more samples than the channel has points).

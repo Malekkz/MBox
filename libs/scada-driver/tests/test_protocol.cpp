@@ -231,8 +231,9 @@ SCADA_RT RawValue decoded(const TestPoint& binding, const PointRules& rules,
     const RawKind kind = binding.sent_kind.value_or(rules.raw_kind);
     switch (kind) {
         case RawKind::BOOL:
-            return raw_bool(binding.bit ? ((value >> binding.bit_index) & 1U) != 0
-                                        : value != 0);
+            return raw_bool(binding.bit
+                                ? ((value >> binding.bit_index) & 1U) != 0
+                                : value != 0);
         case RawKind::TIME:
             return raw_time(static_cast<std::int64_t>(value) * NS_PER_SECOND);
         case RawKind::SIGNED:
@@ -522,11 +523,10 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
                 (2 * (binding.first - request.first + unit));
             value = (value << UNIT_BITS) | get(frame, offset, 2);
         }
-        (void)out.add(index,
-                      RawSample{.outcome = outcome,
-                                .raw = decoded(binding,
-                                               device.points[index].rules,
-                                               value)});
+        (void)out.add(
+            index, RawSample{.outcome = outcome,
+                             .raw = decoded(binding, device.points[index].rules,
+                                            value)});
     }
     return DecodeResult{.kind = Kind::SAMPLES};
 }

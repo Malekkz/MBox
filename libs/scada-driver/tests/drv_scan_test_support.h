@@ -79,6 +79,10 @@ struct ScanTestOptions {
     // `--absent-reopens K`: then the next K opens answer ABSENT (#525).
     std::uint32_t gone_after_reads = 0;
     std::uint32_t absent_reopens = 0;
+    // `--wrong-kind-point INDEX`: the reads give the VALUE of the point
+    // with this index within its channel as an unsigned raw, a kind its
+    // bool point does not take (D-376).
+    std::optional<std::uint32_t> wrong_kind_point;
     // `--helper`: the test HAL places its channel on a helper thread
     // (13.1, 13.5 `placement`; D-359).
     bool helper = false;

@@ -184,6 +184,14 @@ struct Demotions {
     std::uint64_t count = 0;
 };
 
+// A device's first VALUE sample whose kind was not its point's raw type, a
+// protocol fault refused BAD (5.1, D-376), for the main thread's one record:
+// the point's index within the device and the sample's kind.
+struct SampleKindFault {
+    std::uint32_t point = 0;
+    RawKind kind = RawKind::UNSIGNED;
+};
+
 class ScanEngine {
     // Only create() names it, so only create() constructs an engine.
     struct Key {
@@ -241,6 +249,12 @@ public:
     // range. Any thread.
     [[nodiscard]] Demotions demotions(std::size_t index,
                                       std::size_t device) const noexcept;
+
+    // The first sample of another kind than its point's raw type of device
+    // `device` of channel `index` (D-376); none before one, or out of
+    // range. Any thread.
+    [[nodiscard]] std::optional<SampleKindFault> sample_kind(
+        std::size_t index, std::size_t device) const noexcept;
 
     // The diagnostics of channel `index` (#518, D-344), for its system
     // tags; null for an index out of range. The scan thread only, between
@@ -392,7 +406,12 @@ private:
     struct DeviceHealth {
         std::atomic<bool> demoted{false};
         std::atomic<std::uint64_t> count{0};
+        // The first sample of another kind (D-376), set once: the point's
+        // index plus 1, shifted by KIND_BITS, with the sample's kind in the
+        // low bits, so that one load reads both; 0 before one.
+        std::atomic<std::uint64_t> first_kind{0};
     };
+    static constexpr unsigned KIND_BITS = 8;
 
     struct Channel {
         ScanChannel served{};

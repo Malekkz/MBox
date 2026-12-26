@@ -608,6 +608,37 @@ TEST_F(ScanProcess, AChannelGoneDuringARetimeComesBackAtTheNewPeriod) {
     EXPECT_EQ(counts.calls_after_close, 0U);
 }
 
+// b4. A sample of another kind than its point's raw type (DI 5.1, 11.3;
+// D-376): a backend's fault. The point is BAD with OUT_OF_RANGE, the sample
+// is counted in the device's `invalid`, and the main thread logs
+// `io-sample-kind` once for the device, however many scans follow; the
+// other input is read as usual.
+TEST_F(ScanProcess, ASampleOfAnotherKindIsBadCountedAndLoggedOnce) {
+    // Point 0 of c1: d1's `button`, read as a bool.
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--wrong-kind-point", "0"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-sample-kind")"));
+    EXPECT_TRUE(has_record(
+        driver().err(),
+        {R"(MESSAGE_ID="io-sample-kind")", R"(CHANNEL="c1")", R"(DEVICE="d1")",
+         R"(POINT="button")", R"(KIND="unsigned")", R"(RAW_TYPE="bool")"}))
+        << driver().err();
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_OUT_OF_RANGE) != 0;
+    }));
+    EXPECT_TRUE(reads_so("d1.other", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_GOOD;
+    }));
+    // Many scans later, each sample counted, the record still once.
+    constexpr std::uint64_t SCANS = 50;
+    EXPECT_TRUE(reads_so("sys.dev.d1.invalid", [](const scada_value& value) {
+        return value.value >= SCANS;
+    }));
+    (void)stop_cleanly();
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-sample-kind")"), 1U)
+        << driver().err();
+}
+
 // c. A scan that stops cycling (a read that never returns, without a
 // system call) is a stall of the scan thread: logged with THREAD `scan
 // thread`, and the process exits EXIT_STALL at once, destroying nothing

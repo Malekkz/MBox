@@ -216,26 +216,6 @@ constexpr std::array<DeviceEvent, DETAIL_KINDS> DETAIL_ORDER{
     DeviceEvent::ECHO_MISMATCH, DeviceEvent::STALE_FRAME,
     DeviceEvent::SAMPLE_KIND};
 
-// The name of a raw kind as the configuration's raw types say it (CS A.1):
-// the KIND and RAW_TYPE of `driver-sample-kind` (D-376).
-std::string_view raw_kind_text(std::uint8_t kind) noexcept {
-    switch (static_cast<RawKind>(kind)) {
-        case RawKind::BOOL:
-            return "bool";
-        case RawKind::SIGNED:
-            return "signed";
-        case RawKind::UNSIGNED:
-            return "unsigned";
-        case RawKind::FLOAT:
-            return "float";
-        case RawKind::STRING:
-            return "string";
-        case RawKind::TIME:
-            return "time";
-    }
-    return "unknown";
-}
-
 std::size_t detail_place(DeviceEvent kind) noexcept {
     const auto* found =
         std::find(DETAIL_ORDER.begin(), DETAIL_ORDER.end(), kind);
@@ -1221,9 +1201,8 @@ bool EventLog::push_device(std::size_t device, DeviceEvent kind,
         if (details && events.check < points.size()) {
             const CompiledPoint& point = points[events.check];
             record.add("POINT", point.name)
-                .add("KIND", raw_kind_text(events.reason))
-                .add("RAW_TYPE", raw_kind_text(static_cast<std::uint8_t>(
-                                     point.rules.raw_kind)));
+                .add("KIND", raw_kind_name(static_cast<RawKind>(events.reason)))
+                .add("RAW_TYPE", raw_kind_name(point.rules.raw_kind));
         }
         return send_record(*queue_, level, wall_ns, message, record, timing,
                            false);

@@ -263,11 +263,11 @@ constexpr std::uint8_t OWN_KIND = 0x80U;
 RawValue raw_from(std::span<const std::uint8_t> bytes,
                   std::span<const std::byte> text, RawKind raw_type) {
     RawValue raw;
-    raw.kind = (bytes[0] & OWN_KIND) != 0
-                   ? static_cast<RawKind>(
-                         1U + (static_cast<unsigned>(bytes[0] & ~OWN_KIND) %
-                               KINDS))
-                   : raw_type;
+    raw.kind =
+        (bytes[0] & OWN_KIND) != 0
+            ? static_cast<RawKind>(
+                  1U + (static_cast<unsigned>(bytes[0] & ~OWN_KIND) % KINDS))
+            : raw_type;
     raw.width = WIDTHS.at(bytes[1] % WIDTHS.size());
     raw.pattern =
         word_at(bytes, PATTERN_OFFSET) & scada::driver::width_mask(raw.width);
@@ -418,8 +418,8 @@ void check_refused(const PointRules& rules, const TagWrite& write) {
 // never SUBSTITUTED, and is counted; no other sample is counted (D-376).
 void check_kind(const PointRules& rules, const RawSample& sample,
                 const ProcessedSample& out) {
-    const bool mismatch = sample.outcome == Outcome::VALUE &&
-                          sample.raw.kind != rules.raw_kind;
+    const bool mismatch =
+        sample.outcome == Outcome::VALUE && sample.raw.kind != rules.raw_kind;
     if (out.counts.kind_mismatch != mismatch) {
         std::abort();
     }

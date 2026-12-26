@@ -188,6 +188,10 @@ public:
     // Any thread.
     [[nodiscard]] Demotions demotions(std::size_t index,
                                       std::size_t device) const noexcept;
+    // That device's first sample of another kind than its point's raw type
+    // (D-376); none before one, or before the engine is built. Any thread.
+    [[nodiscard]] std::optional<SampleKindFault> sample_kind(
+        std::size_t index, std::size_t device) const noexcept;
 
 private:
     void run() noexcept;
@@ -395,6 +399,10 @@ private:
     void log_demotions(std::int64_t now) noexcept;
     // Logs what `stalls_` gives for every helper channel (D-359).
     void log_stalls(std::int64_t now) noexcept;
+    // Logs `io-sample-kind` once for each device whose scan has seen a
+    // sample of another kind than its point's raw type (DI 5.1, 11.3;
+    // D-376); one the queue refuses goes at a later poll.
+    void log_sample_kinds() noexcept;
     bool log_stall(const StallLog::Record& record) noexcept;
     // The journal's records, if any output has a fail-safe action.
     void drain_journal() noexcept;
@@ -434,6 +442,8 @@ private:
     // Each device's key in `demotions_`: channel, then device.
     std::vector<std::pair<std::size_t, std::size_t>> keys_;
     std::vector<DemotionLog::Record> records_;  // one look's, reused
+    // By key: the device's `io-sample-kind` was logged (D-376).
+    std::vector<bool> kinds_logged_;
     std::optional<StallLog> stalls_;
     std::vector<StallLog::Record> stall_records_;  // one look's, reused
     // The channels of the assign, and their helpers by index (null: none).
