@@ -253,9 +253,9 @@ ChannelEngine::ReadEnd ChannelEngine::read_answered(
     using Kind = DecodeResult::Kind;
     if (probe) {
         // Alive, busy or not; a refusal of service keeps a refusing device
-        // refusing (D-278). With no unit eligible the answer empties the
-        // run (D-375; otherwise R10).
-        failures_.probe_answer_seen();
+        // refusing (D-278). An operator's READ_NOW as a probe neither adds
+        // to the run nor empties it, whatever is eligible (7.3; D-375: an
+        // answer empties the run only where a time-out would add to it).
         failures_.probe_ended(device, true, now_ns, refuses_service(decoded));
         scheduler_.clear_failing(device);  // it answered (D-283)
         if (failures_.identity_pending(device)) {

@@ -373,6 +373,30 @@ TEST(EngineReadNow, AReadNowProbesADemotedDeviceAndRecoversIt) {
     EXPECT_NE(rig.engine.failures().state(0), DeviceStatus::DEMOTED);
 }
 
+TEST(EngineReadNow, AReadNowProbesAnswerLeavesTheRunWithNoUnitEligible) {
+    // 7.3, D-375: an operator's READ_NOW as a probe never adds to the run,
+    // so its answer never empties it either, even while no unit is
+    // eligible (only the scheduled probes count then).
+    CompiledChannel channel = channel_of(1);
+    channel.connection.lost_after_timeouts = 10;  // the demotion loses nothing
+    Rig rig(std::move(channel));
+    rig.start();
+    demote(rig);
+    const std::uint32_t run = rig.engine.failures().timeout_run();
+    ASSERT_GE(run, 1U);
+    rig.bus.fault(1, SimBus::Fault::NONE);
+    rig.engine.add_order(rig.read_now(1));
+    // One exchange at a time, until the READ_NOW has ended: the recovered
+    // device's own poll, which would empty the run, comes after.
+    for (int index = 0; index < 10'000 && rig.host.ends.empty(); ++index) {
+        rig.clock.advance_to(
+            std::max(rig.clock.monotonic_ns(), rig.engine.step()));
+    }
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, Answer{});
+    EXPECT_EQ(rig.engine.failures().timeout_run(), run);
+}
+
 TEST(EngineReadNow, OneProbeOfAUnitIn10Seconds) {
     // 8.14, per physical unit, from the send: a further one is BUSY with
     // nothing sent; after 10 s one is sent again.
