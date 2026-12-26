@@ -169,8 +169,9 @@ void ChannelOpener::take_back(std::size_t index, std::int64_t now) noexcept {
     const CompiledChannel& channel = channels_[index];
     // The scan thread stored GONE after its last use of the state, which
     // the status load above read with acquire: the state is this thread's.
-    // No set_safe_state: a gone device cannot be written, and a channel
-    // with outputs is never given back (D-346; their rules are D-351's).
+    // No set_safe_state: a gone device cannot be written. The scan
+    // journalled each applied fail-safe row's level as not known, and
+    // sends it again once the channel is open again (D-351).
     hal_->close_channel(channel, *entry.state);
     entry.state.reset();
     slots_[index]->reclaim();

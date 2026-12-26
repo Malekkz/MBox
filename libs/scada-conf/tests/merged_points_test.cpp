@@ -526,6 +526,31 @@ TEST(MergedPoints, TheKeptLimitOfTheGrouping) {
     EXPECT_EQ(report.error_count, 3U);
 }
 
+// A warning past the kept limit is counted as a warning, not as an error
+// (CW-531 goes through the grouping, D-371).
+TEST(MergedPoints, AWarningPastTheKeptLimitIsCountedAsAWarning) {
+    constexpr std::uint16_t CW_MISREAD_NAME = 531;
+    const auto warning = [](std::string message) {
+        Diagnostic made;
+        made.severity = Severity::WARNING;
+        made.code = CW_MISREAD_NAME;
+        made.location = Location{.file = "f.yaml", .line = 1, .column = 1};
+        made.message = std::move(message);
+        return made;
+    };
+    Diagnostics diagnostics;
+    GroupedErrors grouped(1);
+    grouped.add(warning("a"), {}, "d1", diagnostics);
+    grouped.add(warning("b"), {}, "d1", diagnostics);
+    grouped.flush(diagnostics);
+    Report report;
+    diagnostics.move_into(report);
+    EXPECT_EQ(report.error_count, 0U);
+    EXPECT_EQ(report.warning_count, 2U);
+    ASSERT_EQ(report.warnings.size(), 1U);
+    EXPECT_EQ(report.warnings[0].message, "a");
+}
+
 // Item 4 of the delta review: what makes one cause. Its code, the
 // template's file, line and column and the key; met again at another
 // instance, which is another place: another column of one line, or the

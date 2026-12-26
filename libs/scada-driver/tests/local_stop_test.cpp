@@ -5,6 +5,7 @@
 // Conformance test 38's framework rows for the orderly stop.
 
 #include "local_stop.h"
+#include "channel_end.h"
 #include "channel_opener.h"
 #include "command_link.h"
 #include "compile_fixture.h"
@@ -19,6 +20,7 @@
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/reload.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
@@ -300,6 +302,9 @@ TEST_F(LocalStopTest, TheStopWritesSafeLeavesHoldThenClosesTheLines) {
     EXPECT_GT(report.journalled, 0U);
 }
 
+const detail::ChannelEnd EVERY{.every = true, .gone = {}};
+const detail::ChannelEnd NONE{};
+
 // --- A channel that ends while the process goes on (Q4 of 107-c2b; D-353) ---
 
 // One attempt although the last call failed, which D-253 would hold back:
@@ -312,7 +317,7 @@ TEST_F(LocalStopTest, AnEndWritesOnceEvenAfterAFailedCall) {
     engine_->scan();
     EXPECT_EQ(link_.device(0).state(), DeviceStatus::DEMOTED);
     detail::EndFailureLimit failures;
-    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, {}, failures);
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, EVERY, failures);
     const LocalStopReport report = run_stop();
     EXPECT_FALSE(report.timed_out);
     EXPECT_EQ(report.failed + report.not_applied, 0U);
@@ -328,7 +333,7 @@ TEST_F(LocalStopTest, AFailedEndWriteIsNotRepeatedAndIsLogged) {
     open_and_run();
     lines_hal_.refusing_writes = 5;
     detail::EndFailureLimit failures;
-    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, {}, failures);
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, EVERY, failures);
     for (int cycle = 0; cycle < 3; ++cycle) {
         engine_->scan();
         clock_.advance(100 * SECOND_NS);
@@ -352,8 +357,7 @@ TEST_F(LocalStopTest, ARowNotNamedIsNotWritten) {
     Order lamp_on = order_of(LAMP, 0);
     ASSERT_TRUE(link_.admit(lamp_on));
     detail::EndFailureLimit failures;
-    const std::array<bool, 1> none{false};
-    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, none, failures);
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, NONE, failures);
     engine_->scan();
     EXPECT_TRUE(stop_->step(clock_.monotonic_ns()));
     const std::optional<detail::Outcome> outcome = one_outcome();
@@ -383,8 +387,7 @@ TEST_F(LocalStopTest, AnEndDoesNotWaitForAPendingRowNotNamed) {
     constexpr auto PENDING = static_cast<std::int64_t>(FailSafeState::PENDING);
     ASSERT_EQ(tags_.fail_safe(0, 0), PENDING);
     detail::EndFailureLimit failures;
-    const std::array<bool, 1> none{false};
-    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, none, failures);
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, NONE, failures);
     engine_->scan();
     EXPECT_TRUE(stop_->step(clock_.monotonic_ns()));
     EXPECT_EQ(tags_.fail_safe(0, 0), PENDING);
@@ -392,6 +395,97 @@ TEST_F(LocalStopTest, AnEndDoesNotWaitForAPendingRowNotNamed) {
     EXPECT_FALSE(report.timed_out);
     EXPECT_EQ(report.failed + report.not_applied, 0U);
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+}
+
+// Of the outputs that are gone, the lamp is written and the horn, which
+// holds, is not: it is journalled and logged with its last level known, here
+// none, since nothing wrote it (Q3 on #528).
+TEST_F(LocalStopTest, AGoneOutputThatHoldsIsRecordedAndNotWritten) {
+    build();
+    open_and_run();
+    EXPECT_FALSE(engine_->last_written(OutputAt{}).has_value());
+    const detail::ChannelEnd gone{.every = false,
+                                  .gone = detail::served_outputs(config_)};
+    ASSERT_EQ(gone.gone.size(), 2U);
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
+    const LocalStopReport report = run_stop();
+    EXPECT_EQ(report.uncontrolled, 1U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 0U);
+    const std::vector<std::string> records = logged();
+    EXPECT_EQ(count_with(records,
+                         "OUTPUT=horn_cmd|EVENT=uncontrolled|"
+                         "LEVEL=unknown"),
+              1U);
+    EXPECT_EQ(count_with(records,
+                         "MESSAGE_ID=io-output-uncontrolled|"
+                         "OUTPUT=horn_cmd|LEVEL=unknown"),
+              1U);
+    EXPECT_EQ(count_with(records, "io-output-uncontrolled"), 1U);
+}
+
+// The level is the last one written OK.
+TEST_F(LocalStopTest, TheRecordOfAGoneOutputCarriesItsLastLevel) {
+    build();
+    open_and_run();
+    Order horn_on = order_of(HORN, 1);
+    ASSERT_TRUE(link_.admit(horn_on));
+    engine_->scan();
+    ASSERT_TRUE(lines_hal_.lines[HORN_LINE].level);
+    const detail::ChannelEnd gone{.every = false,
+                                  .gone = detail::served_outputs(config_)};
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
+    EXPECT_EQ(run_stop().uncontrolled, 1U);
+    EXPECT_TRUE(lines_hal_.lines[HORN_LINE].level);
+    // What the next generation would request each line at: the horn's order,
+    // and the lamp's end value.
+    constexpr OutputAt LAMP_CMD{.channel = 0, .device = 0, .output = 0};
+    constexpr OutputAt HORN_CMD{.channel = 0, .device = 0, .output = 1};
+    EXPECT_EQ(engine_->last_written(HORN_CMD).value_or(RawValue{}).pattern, 1U);
+    ASSERT_TRUE(engine_->last_written(LAMP_CMD).has_value());
+    EXPECT_EQ(engine_->last_written(LAMP_CMD).value_or(RawValue{}).pattern, 0U);
+    EXPECT_EQ(count_with(logged(),
+                         "io-output-uncontrolled|OUTPUT=horn_cmd|"
+                         "LEVEL=1"),
+              1U);
+}
+
+// After a write whose result is not known the level is not known either, and
+// the next generation asks for none.
+TEST_F(LocalStopTest, AWriteOfUnknownResultLeavesNoLevel) {
+    build();
+    open_and_run();
+    Order horn_on = order_of(HORN, 1);
+    ASSERT_TRUE(link_.admit(horn_on));
+    engine_->scan();
+    constexpr OutputAt HORN_CMD{.channel = 0, .device = 0, .output = 1};
+    ASSERT_TRUE(engine_->last_written(HORN_CMD).has_value());
+    lines_hal_.unknown_writes = 1;
+    Order again = order_of(HORN, 1);
+    ASSERT_TRUE(link_.admit(again));
+    engine_->scan();
+    EXPECT_FALSE(engine_->last_written(HORN_CMD).has_value());
+    const detail::ChannelEnd gone{.every = false, .gone = {HORN_CMD}};
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
+    EXPECT_EQ(run_stop().uncontrolled, 1U);
+    EXPECT_EQ(count_with(logged(),
+                         "io-output-uncontrolled|OUTPUT=horn_cmd|"
+                         "LEVEL=unknown"),
+              1U);
+}
+
+// An output that stays, ended by a reload through the detach, has a writer
+// again: no record.
+TEST_F(LocalStopTest, AnEndOfOutputsThatStayRecordsNoneUncontrolled) {
+    build();
+    open_and_run();
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, EVERY, failures);
+    EXPECT_EQ(run_stop().uncontrolled, 0U);
+    EXPECT_EQ(count_with(logged(), "uncontrolled"), 0U);
 }
 
 constexpr std::int64_t START = 1000;

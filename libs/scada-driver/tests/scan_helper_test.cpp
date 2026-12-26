@@ -89,8 +89,11 @@ public:
 
 class ScanHelperTest : public ::testing::Test {
 protected:
+    // The tree the test compiles.
+    [[nodiscard]] virtual std::string source() const { return tree(); }
+
     void SetUp() override {
-        HalCompiled compiled = compile_with(hal_, tree());
+        HalCompiled compiled = compile_with(hal_, source());
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
         ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
@@ -135,6 +138,12 @@ protected:
     bool serve() {
         return detail::serve_request(hal_, config_.channels.at(0), *state_,
                                      mailbox_, clock_);
+    }
+
+    // The channel's slot, as the main thread reads it.
+    [[nodiscard]] const ChannelSlot& slot() const { return slot_; }
+    [[nodiscard]] DeviceStatus device_state() const {
+        return link_.device(0).state();
     }
 
     [[nodiscard]] Order lamp_on(std::int64_t expiry_in_ns = 10'000'000'000) {
@@ -704,6 +713,89 @@ TEST_F(ScanHelperTest, AnOrderAfterTheReturnIsWritten) {
     ASSERT_TRUE(link().admit(order));
     EXPECT_TRUE(are(answers_within(4), {order.ticket}, SCADA_RESULT_OK));
     EXPECT_TRUE(lines().lines[5].level);
+}
+
+// An order answered as one whose write was not made: REJECTED COMM_FAIL,
+// nothing sent.
+bool not_written(const detail::Outcome& outcome) {
+    return outcome.status == SCADA_RESULT_REJECTED &&
+           outcome.reason == static_cast<std::uint16_t>(Reason::COMM_FAIL) &&
+           !outcome.sent;
+}
+
+// d1 with the button, the lamp, and a horn on line 6: two writes in one
+// helper call.
+class ScanHelperGoneTest : public ScanHelperTest {
+protected:
+    static constexpr std::uint32_t HORN = 2;
+
+    [[nodiscard]] std::string source() const override {
+        return one_device(
+                   "          - { name: button, address: { line: 3, "
+                   "direction: input } }\n"
+                   "          - { name: lamp, access: rw, storage: volatile, "
+                   "address: { line: 5, direction: output, at_start: hold } "
+                   "}\n"
+                   "          - { name: horn, access: rw, storage: volatile, "
+                   "address: { line: 6, direction: output, at_start: hold } "
+                   "}\n") +
+               "outputs:\n"
+               "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+               "target: d1.lamp, no_feedback: true }\n"
+               "  - { name: horn_cmd, area: a, safe_state: off, kind: single, "
+               "target: d1.horn, no_feedback: true }\n";
+    }
+
+    [[nodiscard]] Order horn_on() {
+        Order made = lamp_on();
+        made.point = HORN;
+        made.output = 1;
+        return made;
+    }
+
+    // Not ended: the slot does not read GONE, and its state is still
+    // handed over, the helper's.
+    [[nodiscard]] bool not_ended() const {
+        return slot().status() != detail::OpenStatus::GONE &&
+               slot().state() != nullptr;
+    }
+};
+
+// GONE on a channel served by a helper is a failed call until 107-f2
+// (D-359, D-351; the C++ re-check of PR 578): the channel is not ended and
+// the helper keeps its state, the device is DEMOTED, not CONNECTING, and
+// every order of the call is answered not written, the one whose line
+// request went before the failing one included.
+TEST_F(ScanHelperGoneTest, AGoneWriteOfAHelperIsAFailedCall) {
+    taken_over();
+    Order lamp = lamp_on();
+    Order horn = horn_on();
+    ASSERT_TRUE(link().admit(lamp));
+    ASSERT_TRUE(link().admit(horn));
+    scan();  // a read is out
+    ASSERT_TRUE(serve());
+    scan();  // the read applied; both orders picked and posted
+    lines().gone_at_write = 1;  // the lamp's write goes, then the chip
+    ASSERT_TRUE(serve());
+    EXPECT_TRUE(lines().lines[5].level);
+    scan();  // the answer applied
+    EXPECT_TRUE(not_ended());
+    EXPECT_EQ(device_state(), DeviceStatus::DEMOTED);
+    const std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 2U);
+    EXPECT_TRUE(std::all_of(answered.begin(), answered.end(), not_written));
+}
+
+// The same for a read: a failed read, DEMOTED, the channel not ended.
+TEST_F(ScanHelperGoneTest, AGoneReadOfAHelperIsAFailedRead) {
+    taken_over();
+    lines().gone.store(true);
+    scan();  // a read is out
+    ASSERT_TRUE(serve());
+    scan();  // its GONE applied
+    EXPECT_TRUE(not_ended());
+    EXPECT_EQ(device_state(), DeviceStatus::DEMOTED);
+    EXPECT_TRUE(tags().has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

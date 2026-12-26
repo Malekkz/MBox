@@ -140,6 +140,10 @@ jobs:
       # build is configured, into the test's CTest environment, since sudo
       # drops the job's.
       SCADA_REQUIRE_GPIO_SIM: "1"
+      # The zero-fault tests (D-357) require the setting the step below
+      # makes: read when the build is configured, into their CTest
+      # environment. Only the integration share runs them.
+      SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION: ${{ matrix.share == 'integration' && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -154,6 +158,17 @@ jobs:
           # each key on a push to main.
           compiler-cache: dev
           compiler-cache-save: ${{ github.event_name == 'push' && matrix.share == 'unit' }}
+      # Conformance test 3's process row (D-312) and test 22 expect no page
+      # fault in locked memory, but with vm.compact_unevictable_allowed 1
+      # compaction moves locked pages (D-357, the committee's ruling on
+      # #557). Set on GitHub-hosted runners only, which are discarded after
+      # the job, so it is never restored. A self-hosted runner or real
+      # hardware must not run this step.
+      - name: Keep compaction off locked pages (hosted runners only)
+        if: matrix.share == 'integration'
+        run: |
+          sudo sysctl -w vm.compact_unevictable_allowed=0
+          test "$(cat /proc/sys/vm/compact_unevictable_allowed)" = 0
       - uses: ./.github/actions/test-share
         with:
           preset: dev
@@ -244,6 +259,10 @@ jobs:
       # build is configured, into the test's CTest environment, since sudo
       # drops the job's.
       SCADA_REQUIRE_GPIO_SIM: "1"
+      # The zero-fault tests (D-357) require the setting the step below
+      # makes: read when the build is configured, into their CTest
+      # environment. Only the integration share runs them.
+      SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION: ${{ matrix.share == 'integration' && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -258,6 +277,17 @@ jobs:
           # each key on a push to main.
           compiler-cache: dev
           compiler-cache-save: ${{ github.event_name == 'push' && matrix.share == 'unit' }}
+      # Conformance test 3's process row (D-312) and test 22 expect no page
+      # fault in locked memory, but with vm.compact_unevictable_allowed 1
+      # compaction moves locked pages (D-357, the committee's ruling on
+      # #557). Set on GitHub-hosted runners only, which are discarded after
+      # the job, so it is never restored. A self-hosted runner or real
+      # hardware must not run this step.
+      - name: Keep compaction off locked pages (hosted runners only)
+        if: matrix.share == 'integration'
+        run: |
+          sudo sysctl -w vm.compact_unevictable_allowed=0
+          test "$(cat /proc/sys/vm/compact_unevictable_allowed)" = 0
       - uses: ./.github/actions/test-share
         with:
           preset: dev
@@ -348,6 +378,10 @@ jobs:
       # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
       # (D-294, amended for #439).
       SCADA_REQUIRE_IPV6: "1"
+      # The zero-fault tests (D-357) require the setting the step below
+      # makes: read when the build is configured, into their CTest
+      # environment. Only the integration share runs them.
+      SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION: ${{ matrix.share == 'integration' && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -362,6 +396,17 @@ jobs:
           # each key on a push to main.
           compiler-cache: release
           compiler-cache-save: ${{ github.event_name == 'push' && matrix.share == 'unit' }}
+      # Conformance test 3's process row (D-312) and test 22 expect no page
+      # fault in locked memory, but with vm.compact_unevictable_allowed 1
+      # compaction moves locked pages (D-357, the committee's ruling on
+      # #557). Set on GitHub-hosted runners only, which are discarded after
+      # the job, so it is never restored. A self-hosted runner or real
+      # hardware must not run this step.
+      - name: Keep compaction off locked pages (hosted runners only)
+        if: matrix.share == 'integration'
+        run: |
+          sudo sysctl -w vm.compact_unevictable_allowed=0
+          test "$(cat /proc/sys/vm/compact_unevictable_allowed)" = 0
       - uses: ./.github/actions/test-share
         with:
           preset: release
@@ -448,6 +493,10 @@ jobs:
       # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
       # (D-294, amended for #439).
       SCADA_REQUIRE_IPV6: "1"
+      # The zero-fault tests (D-357) require the setting the step below
+      # makes: read when the build is configured, into their CTest
+      # environment. Only the integration share runs them.
+      SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION: ${{ matrix.share == 'integration' && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -462,6 +511,17 @@ jobs:
           # each key on a push to main.
           compiler-cache: release
           compiler-cache-save: ${{ github.event_name == 'push' && matrix.share == 'unit' }}
+      # Conformance test 3's process row (D-312) and test 22 expect no page
+      # fault in locked memory, but with vm.compact_unevictable_allowed 1
+      # compaction moves locked pages (D-357, the committee's ruling on
+      # #557). Set on GitHub-hosted runners only, which are discarded after
+      # the job, so it is never restored. A self-hosted runner or real
+      # hardware must not run this step.
+      - name: Keep compaction off locked pages (hosted runners only)
+        if: matrix.share == 'integration'
+        run: |
+          sudo sysctl -w vm.compact_unevictable_allowed=0
+          test "$(cat /proc/sys/vm/compact_unevictable_allowed)" = 0
       - uses: ./.github/actions/test-share
         with:
           preset: release

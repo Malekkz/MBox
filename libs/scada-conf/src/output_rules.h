@@ -29,8 +29,7 @@ namespace scada::conf {
 // - CF-709 for an output with neither `feedback` nor `no_feedback`, and
 //   CF-710 for one without `safe_state` whose target is not dangerous;
 // - CF-711 for an output of a kind other than `setpoint` without
-//   `interlocks`, and warning CW-712 for one whose interlock lists are
-//   empty;
+//   `interlocks`; an empty list is accepted without a warning (D-365);
 // - CF-714 for `refresh` on a kind other than `setpoint` or with `sbo`, and
 //   for `release` in a fail-safe key without `limits.release`;
 // - CF-718 for `local_blocks_auto` without `local_panel`, or a

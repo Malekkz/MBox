@@ -20,6 +20,7 @@
 #include "scada/common/status.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/tag_value.h"
@@ -27,6 +28,7 @@
 #include "scada/tag/types.h"
 #include "scan_hosts.h"
 #include "sim_transport.h"
+#include "system_tags.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
@@ -1057,6 +1059,20 @@ TEST_F(ScanDemotedTest, AfterAFailedWriteTheSafeWriteGoesAndAnOrderIsRefused) {
     EXPECT_TRUE(refused_unavailable(again));
 }
 
+// A fail-safe write is counted as any write is (11.1; D-355).
+TEST_F(ScanDemotedTest, ASafeWriteIsCounted) {
+    seen_up();
+    const detail::LocalChannel* const local = engine().local(0);
+    ASSERT_NE(local, nullptr);
+    const DeviceCounts& counts = local->devices.at(0).counts;
+    ASSERT_EQ(counts.requests, 1U);
+    lines_.refusing_writes = 1;
+    host_.set(true, ControlRead::DOWN);
+    step();
+    EXPECT_EQ(counts.requests, 3U);  // the safe write and the read
+    EXPECT_EQ(counts.errors, 1U);    // refused
+}
+
 // D-334: what the configuration disables has no row, so nothing is written,
 // shown or waited for, whatever condition holds; the rows of the devices
 // beside it are their own.
@@ -1214,6 +1230,28 @@ TEST_F(FailSafeLogTest, ARowReachingFailedIsLogged) {
     const std::vector<std::string> lines = logged();
     EXPECT_EQ(lines_with(lines, "|TO=failed"), 1U);
     EXPECT_EQ(lines_with(lines, "L3|output's fail-safe state changed|"), 1U);
+}
+
+// A row whose channel went away (13.5; D-351): one WARNING record with
+// EVENT level_unknown, FROM applied and TO pending.
+TEST_F(FailSafeLogTest, ALevelNoLongerKnownIsAWarningWithItsChange) {
+    log_->record(
+        engine(),
+        FailSafeRecord{.mono_ns = 7,
+                       .row = 0,
+                       .event = detail::FailSafeEvent::LEVEL_UNKNOWN,
+                       .from = detail::FailSafeState::APPLIED,
+                       .to = detail::FailSafeState::PENDING,
+                       .condition = detail::FailSafeCondition::CONTROL_LOST,
+                       .control = ControlRead::DOWN});
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(lines_with(lines,
+                         "io-failsafe|OUTPUT=lamp_cmd|EVENT=level_unknown|"
+                         "CONDITION=control_lost|FROM=applied|TO=pending|"
+                         "CONTROL=down|MONO_NS=7"),
+              1U);
+    // At WARNING (4).
+    EXPECT_EQ(lines_with(lines, "L4|output's channel went away"), 1U);
 }
 
 // The journal's lost records are logged once per growth, with the total.

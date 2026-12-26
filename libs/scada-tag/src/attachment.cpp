@@ -1,6 +1,8 @@
 #include "attachment.h"
 
 #include "alive_file.h"
+#include "change_ring.h"
+#include "futex.h"
 #include "header_view.h"
 #include "layout.h"
 #include "own_region.h"
@@ -10,6 +12,7 @@
 #include "region_file.h"
 #include "retain_file.h"
 #include "shared_memory.h"
+#include "tag_record.h"
 
 #include "scada/common/clock.h"
 #include "scada/common/fd.h"
@@ -265,6 +268,54 @@ bool has_tag_types(std::span<std::byte> tags,
     return true;
 }
 
+// Decision D-369 (#136 ruling c23.1): writes every tag of the reused
+// `tags` region of `owned` BAD with NOT_INIT and LOCAL_TIME, its value kept (a
+// STRING keeps its slot and so its text), its times those of the mark, by the
+// write of section 6.1, and appends the change entry of each record the write
+// changed. The caller is the only writer of the region and the process is not
+// RUNNING yet. Returns the number of records written.
+std::uint32_t mark_reused_records(const OwnedOwner& owned,
+                                  const OwnerRegionsSpec& spec) noexcept {
+    const std::span<std::byte> tags = owned.tags.memory.bytes();
+    const std::span<std::byte> ring = owned.changes.memory.bytes();
+    std::uint32_t marked = 0;
+    // Every tag, the retained ones too: the caller restores those over the
+    // mark (mark first, restore second), and one it cannot restore keeps
+    // the mark, as a new region keeps NOT_INIT.
+    for (std::uint32_t slot = 0; slot < spec.types.size(); ++slot) {
+        auto& record = shared_at<TagRecord>(tags, record_offset(slot));
+        RecordUpdate update;
+        update.quality = to_raw(Quality::BAD);
+        // The ruling's answer Q3: the owner set the time, so LOCAL_TIME as
+        // section 6 asks.
+        update.quality_flags = static_cast<std::uint16_t>(
+            to_raw(QualityFlag::NOT_INIT) | to_raw(QualityFlag::LOCAL_TIME));
+        // Relaxed: the caller is the only writer of its region.
+        update.value = load_shared(record.value, std::memory_order_relaxed);
+        update.source_time_ns = spec.mark_real_ns;
+        update.update_time_ns = spec.mark_real_ns;
+        update.update_mono_ns = spec.mark_mono_ns;
+        // Section 6.1: the change entry follows the write.
+        if (write_record(record, update)) {
+            ChangeEntry entry;
+            entry.update_mono_ns = update.update_mono_ns;
+            // In range: the owner index is below MAX_OWNERS and the slot
+            // below the owner's tag count.
+            entry.handle =
+                pack_handle(static_cast<std::uint16_t>(spec.owner_index), slot)
+                    .value_or(INVALID_HANDLE);
+            entry.type = to_raw(spec.types[slot]);
+            entry.quality = update.quality;
+            entry.quality_flags = update.quality_flags;
+            entry.value = update.value;
+            entry.source_time_ns = update.source_time_ns;
+            append_change(ring, spec.ring_capacity, entry);
+        }
+        ++marked;
+    }
+    return marked;
+}
+
 }  // namespace
 
 void initialise_tag_records(std::span<std::byte> tags,
@@ -489,6 +540,14 @@ Result<OwnedOwner> attach_owner_regions(int dir_fd,
         // Release: consumers load with acquire.
         store_shared(ring.epoch, epoch + 1, std::memory_order_release);
     }
+    // Decision D-369: after the repair and the epoch, so that the change
+    // entries of the marks are in the new epoch.
+    if (owned.tags.reused) {
+        if (spec.before_mark) {
+            spec.before_mark(owned.tags.memory.bytes());
+        }
+        owned.marked = mark_reused_records(owned, spec);
+    }
 
     for (const OwnRegion* own : {&owned.tags, &owned.strings, &owned.changes}) {
         if (own->memory.valid() && !own->memory.prefault().ok()) {
@@ -514,8 +573,20 @@ Status Attachment::attach_owner(std::size_t owner_index, std::string& detail) {
     spec.ring_capacity = owner.change_ring_capacity;
     spec.types = types_of(owner_index);
     spec.restore = [this, owner_index](std::span<std::byte> bytes) {
-        restore_retained(bytes, owner_index);
+        // Not shared yet: the file has no name others look for.
+        restore_retained(owner_index, [bytes](std::uint32_t slot,
+                                              const RecordUpdate& update) {
+            auto& record = shared_at<TagRecord>(bytes, record_offset(slot));
+            record.value = update.value;
+            record.quality = update.quality;
+            record.quality_flags = update.quality_flags;
+            record.source_time_ns = update.source_time_ns;
+            record.update_time_ns = update.update_time_ns;
+            record.update_mono_ns = update.update_mono_ns;
+        });
     };
+    spec.mark_real_ns = mark_real_ns_;
+    spec.mark_mono_ns = mark_mono_ns_;
     std::uint32_t repaired = 0;
     Result<OwnedOwner> owned =
         attach_owner_regions(directory_.get(), spec, repaired, detail);
@@ -529,6 +600,10 @@ Status Attachment::attach_owner(std::size_t owner_index, std::string& detail) {
         }
     }
     records_repaired_ += repaired;
+    records_marked_ += owned.value().marked;
+    if (owned.value().tags.reused) {
+        restore_reused(owned.value());
+    }
     owners_.push_back(std::move(owned).value());
     return {};
 }
@@ -587,8 +662,38 @@ std::vector<Attachment::FinalWanted> Attachment::finals_wanted(
     return wanted;
 }
 
-void Attachment::restore_retained(std::span<std::byte> tags,
-                                  std::size_t owner_index) {
+void Attachment::restore_reused(const OwnedOwner& owned) {
+    const std::span<std::byte> tags = owned.tags.memory.bytes();
+    const std::span<std::byte> ring = owned.changes.memory.bytes();
+    const std::uint32_t capacity =
+        header_.contents().owners.at(owned.owner_index).change_ring_capacity;
+    const std::span<const TagType> types = types_of(owned.owner_index);
+    const std::size_t owner_index = owned.owner_index;
+    restore_retained(
+        owner_index, [&](std::uint32_t slot, const RecordUpdate& update) {
+            // Section 6.1: the region is published, so the write of the
+            // sequence lock, and the change entry follows it.
+            if (write_record(shared_at<TagRecord>(tags, record_offset(slot)),
+                             update)) {
+                ChangeEntry entry;
+                entry.update_mono_ns = update.update_mono_ns;
+                // In range: the owner index and the slot come from the
+                // header.
+                entry.handle =
+                    pack_handle(static_cast<std::uint16_t>(owner_index), slot)
+                        .value_or(INVALID_HANDLE);
+                entry.type = to_raw(types[slot]);
+                entry.quality = update.quality;
+                entry.quality_flags = update.quality_flags;
+                entry.value = update.value;
+                entry.source_time_ns = update.source_time_ns;
+                append_change(ring, capacity, entry);
+            }
+        });
+}
+
+void Attachment::restore_retained(std::size_t owner_index,
+                                  const RecordStore& store) {
     const OwnerInfo& owner = header_.contents().owners.at(owner_index);
     std::vector<std::uint32_t> slots;
     std::vector<WantedValue> wanted;
@@ -627,7 +732,7 @@ void Attachment::restore_retained(std::span<std::byte> tags,
         load_retained(directory.get(), tagd_uid_, owner.name, wanted);
     // At most MAX_OWNERS + 1 files are read.
     files_rejected_ += static_cast<std::uint32_t>(loaded.rejected.size());
-    apply_retained(tags, owner_index, slots, wanted, loaded, wait_expired);
+    apply_retained(owner_index, slots, wanted, loaded, wait_expired, store);
 }
 
 std::vector<bool> Attachment::wait_for_finals(
@@ -696,12 +801,12 @@ RetainOrigin origin_of(const RetainSource& source) noexcept {
 
 }  // namespace
 
-void Attachment::apply_retained(std::span<std::byte> tags,
-                                std::size_t owner_index,
+void Attachment::apply_retained(std::size_t owner_index,
                                 std::span<const std::uint32_t> slots,
                                 std::span<const WantedValue> wanted,
                                 const LoadedValues& loaded,
-                                const std::vector<bool>& wait_expired) {
+                                const std::vector<bool>& wait_expired,
+                                const RecordStore& store) {
     const std::int64_t now_real = realtime_ns();
     const std::int64_t now_mono = monotonic_ns();
     const RetainClockSample clock =
@@ -761,20 +866,23 @@ void Attachment::apply_retained(std::span<std::byte> tags,
         const bool beyond_bound = bound != retain_bounds_.end() &&
                                   (!info.judged_age_ns.has_value() ||
                                    *info.judged_age_ns > bound->second);
-        // Not shared yet: the file has no name others look for.
-        auto& record = shared_at<TagRecord>(tags, record_offset(slots[i]));
-        record.value = value->value;
+        RecordUpdate update;
+        update.value = value->value;
         // Decision D-59: never GOOD; the flags that describe the value
         // itself stay, STALE and COMM_FAIL (the live link) do not.
-        record.quality =
+        update.quality =
             to_raw(beyond_bound ? Quality::BAD : Quality::UNCERTAIN);
-        record.quality_flags = static_cast<std::uint16_t>(
+        update.quality_flags = static_cast<std::uint16_t>(
             to_raw(QualityFlag::RESTORED) |
             (value->quality_flags & RETAIN_CARRIED_FLAGS));
-        record.source_time_ns = value->source_time_ns;
-        record.update_time_ns = now_real;
-        record.update_mono_ns = now_mono;
+        update.source_time_ns = value->source_time_ns;
+        update.update_time_ns = now_real;
+        update.update_mono_ns = now_mono;
+        store(slots[i], update);
         ++values_restored_;
+        if (beyond_bound) {
+            ++restored_beyond_bound_;
+        }
     }
     std::ranges::sort(retain_infos_, {}, &RetainInfo::handle);
 }
@@ -942,6 +1050,9 @@ Status Attachment::attach_regions(std::string& detail) {
         return {StatusCode::IO_ERROR, "cannot bring a region into memory"};
     }
 
+    // Decision D-369: one time for every record this attach marks.
+    mark_real_ns_ = realtime_ns();
+    mark_mono_ns_ = monotonic_ns();
     for (std::size_t i = 0; i < contents.owners.size(); ++i) {
         if (contents.owners[i].process_index != process_index_) {
             continue;
@@ -985,10 +1096,37 @@ Status Attachment::attach_regions(std::string& detail) {
     proc_.count_start();
     proc_.first_heartbeat(now);
     proc_.set_state(ProcessState::RUNNING);
+    // Decision D-369: the one notify of the marks, after RUNNING, so that a
+    // consumer it wakes reads the marked records, not OWNER_DOWN.
+    wake_after_marks();
     if (tagd_index_.has_value() && *tagd_index_ != process_index_) {
         want_proc(*tagd_index_);
     }
     return {};
+}
+
+void Attachment::wake_after_marks() noexcept {
+    bool marked = false;
+    for (const OwnedOwner& owned : owners_) {
+        if (owned.marked == 0) {
+            continue;
+        }
+        marked = true;
+        ChangeRingHeader& ring =
+            ring_header(access_[owned.owner_index].own_changes);
+        // Relaxed: this thread wrote the ring last, and no other writes it
+        // before the attach returns.
+        const std::uint64_t written =
+            load_shared(ring.write_seq, std::memory_order_relaxed);
+        // Relaxed: see the declaration of `woken_seq_`.
+        woken_seq_[owned.owner_index].store(written, std::memory_order_relaxed);
+        // A wake that fails leaves a waiter to the end of its own wait:
+        // nothing to undo, and the attach has succeeded.
+        static_cast<void>(futex_wake_all(&ring.write_seq));
+    }
+    if (marked) {
+        static_cast<void>(futex_wake_all(proc_.advance_cycle()));
+    }
 }
 
 Result<std::unique_ptr<Attachment>> Attachment::attach(
@@ -1238,6 +1376,8 @@ AttachmentStatus Attachment::status() {
     status.regions_created = regions_created_;
     status.regions_reused = regions_reused_;
     status.records_repaired = records_repaired_;
+    status.records_marked = records_marked_;
+    status.restored_beyond_bound = restored_beyond_bound_;
     status.values_restored = values_restored_;
     status.ages_unknown = ages_unknown_;
     status.bounds_unused = bounds_unused_;

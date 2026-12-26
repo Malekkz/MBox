@@ -4,4 +4,3 @@
 # of s6-hash-tuned-again. The logging interval is finer than the slow
 # group's period (CW-805). Invented.
 drivers/modbus/line1.yaml:11:13: CW-805
-outputs/ps1.yaml:2:103: CW-712
