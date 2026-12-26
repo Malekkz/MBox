@@ -930,6 +930,26 @@ TEST(TagSetBuilder, AnUndrivenOutputWithoutATaskNormal) {
                     "does not exist"});
 }
 
+// The review of PR 599: in a tasks file without `normal`, an internal tag
+// without `task` that a program of another task writes takes that task,
+// and no CF-310: the tree is valid.
+TEST(TagSetBuilder, AProgramsWriteGivesAnInternalTagItsTask) {
+    Files files = base_tree();
+    files["control/tasks.yaml"] =
+        "tasks:\n  fast: { period: 100ms, programs: [ps1_pump] }\n";
+    files["tags/site.yaml"] =
+        replaced(replaced(std::string(TAGS), "task: normal", "task: fast"),
+                 "* 2\" }", "* 2\", task: fast }");
+    files["outputs/ps1.yaml"] =
+        replaced(std::string(OUTPUTS), " }\n", ", task: fast }\n");
+    const Lines lines = built_lines(files);
+    EXPECT_EQ(starting_with(lines, "tag ps1.written "),
+              Lines{"tag ps1.written control.fast bool"});
+    EXPECT_TRUE(starting_with(lines, "outputs/").empty() &&
+                starting_with(lines, "tags/").empty())
+        << lines.front();
+}
+
 // c61.3 (D-374): what names no task and that no program gives one falls to
 // `normal`, which this tasks file does not define: CF-310 at stage 5 for an
 // internal tag no program writes and an output no program drives. A

@@ -11,8 +11,13 @@
 #include "modbus_fixture.h"
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"
+#include "scada/conf/expanded_config.h"
 #include "scada/conf/tag_set.h"
 #include "scada/conf/validate.h"
+#include "scada/driver/compile.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/plan.h"
+#include "scada/drv_modbus/protocol.h"
 #include "scada/test/temp_directory.h"
 
 #include <gtest/gtest.h>
@@ -191,7 +196,10 @@ std::map<std::string, std::string> source_of(const Device& device) {
             {"drivers/modbus/c1.yaml", channel}};
 }
 
-// The device as the compile reads it, expanded.
+// The device as the compile reads it, expanded. The planner's side
+// compiles this file, written by the test, and not the one scada-conf
+// writes: a refused tree gives no expanded file. On an accepted tree both
+// are compiled, and must give the same device (`shape_of`).
 std::string expanded_of(const Device& device) {
     std::string points;
     for (std::size_t place = 0; place < device.points.size(); ++place) {
@@ -205,8 +213,67 @@ std::string expanded_of(const Device& device) {
 struct Answer {
     bool accepted = false;
     bool no_read = false;
+    // A stage-5 refusal that names an identity check.
+    bool by_identity = false;
     std::vector<std::string> other;
+    // Of an accepted device: what its compile planned (`shape_of`).
+    std::string shape;
 };
+
+// The compiled devices as text: each point's name, the device's read
+// ranges and its identity checks. The device's name differs (the fixture
+// names it `d1`), and the compile step does not plan; the planner's own
+// refusals are the answer compared above.
+std::string shape_of(const driver::CompiledConfig& config) {
+    std::string text;
+    for (const driver::CompiledChannel& channel : config.channels) {
+        for (const driver::CompiledDevice& device : channel.devices) {
+            text += "device:";
+            for (const driver::CompiledPoint& point : device.points) {
+                text += " " + point.name;
+            }
+            for (const driver::ReadRange& range : device.read_rules.ranges) {
+                text += " range " +
+                        std::to_string(static_cast<unsigned>(range.kind)) +
+                        "/" + std::to_string(range.space) + "/" +
+                        std::to_string(range.first) + "-" +
+                        std::to_string(range.last);
+            }
+            text += " identify " + std::to_string(device.identify.size());
+            text += "\n";
+        }
+    }
+    return text;
+}
+
+// The shape of scada-conf's own expanded file of the Modbus driver, or
+// nothing, with a failure added, when it cannot be had.
+std::string shape_of_written(const conf::Validation& validation) {
+    for (const conf::ExpandedFile& file : validation.expanded_files) {
+        if (file.process != "drv-modbus") {
+            continue;
+        }
+        Result<conf::ExpandedConfig> loaded =
+            conf::load_expanded_config(file.text, "drv-modbus");
+        if (!loaded.ok()) {
+            ADD_FAILURE() << loaded.status().message();
+            return {};
+        }
+        const ModbusProtocol protocol;
+        driver::CompiledConfig config;
+        conf::Diagnostics errors;
+        if (!driver::compile_config(
+                 driver::CompileSource{.file = &loaded.value()}, protocol,
+                 config, errors)
+                 .ok()) {
+            ADD_FAILURE() << "scada-conf's expanded file does not compile";
+            return {};
+        }
+        return shape_of(config);
+    }
+    ADD_FAILURE() << "no expanded file for drv-modbus";
+    return {};
+}
 
 bool contains(const std::string& line, std::string_view text) {
     return line.find(text) != std::string::npos;
@@ -237,11 +304,16 @@ Answer validated(const Device& device) {
         if (contains(line, "CF-610") && contains(line, "range no_read") &&
             contains(line, "reads it")) {
             answer.no_read = true;
+            answer.by_identity =
+                answer.by_identity || contains(line, ": identity check ");
         } else {
             answer.other.push_back(line);
         }
     }
     answer.accepted = validation.value().report.errors.empty();
+    if (answer.accepted) {
+        answer.shape = shape_of_written(validation.value());
+    }
     return answer;
 }
 
@@ -249,6 +321,9 @@ Answer compiled(const Device& device) {
     Answer answer;
     const test::Compiled compile = test::compile_modbus(expanded_of(device));
     answer.accepted = compile.status.ok();
+    if (answer.accepted) {
+        answer.shape = shape_of(compile.config);
+    }
     for (const std::string& line : compile.errors) {
         // The planner's two refusals of a read of a `no_read` range
         // (plan.cpp, validate_points and check_point_in).
@@ -286,6 +361,11 @@ bool agrees(int number, const Device& device, const Answer& stage5,
         stage5.no_read != planner.no_read) {
         return fail("validation and the compile disagree");
     }
+    if (stage5.accepted &&
+        (stage5.shape.empty() || stage5.shape != planner.shape)) {
+        return fail("scada-conf's expanded file is another device:\n" +
+                    stage5.shape + "against\n" + planner.shape);
+    }
     return true;
 }
 
@@ -301,7 +381,7 @@ TEST(NoReadParity, ValidationAndThePlannerAgreeOnEveryDevice) {
         }
         if (!stage5.accepted) {
             ++refused;
-            by_identity += device.identity ? 1 : 0;
+            by_identity += stage5.by_identity ? 1 : 0;
         }
     }
     // The seed reaches both outcomes, and refusals with an identity check.
