@@ -20,13 +20,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
-#include <iterator>
+#include <ios>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the addresses, widths and counts are the test data, each beside the rule it checks
@@ -121,10 +123,18 @@ TEST(Configure, ARtuBaudIsAStandardTerminalRate) {
 // The rates modbus.schema.json lists for `baud`; empty when the file or
 // the list cannot be read.
 std::set<std::uint32_t> schema_baud_rates() {
-    std::ifstream file(std::string(SCADA_CONF_SCHEMAS_DIR) +
-                       "/modbus.schema.json");
-    const std::string text((std::istreambuf_iterator<char>(file)),
-                           std::istreambuf_iterator<char>());
+    // Read by its size: an istreambuf_iterator gives GCC 13 a false
+    // -Wnull-dereference at -O2 (as in corpus_test.cpp).
+    const std::filesystem::path path =
+        std::filesystem::path(SCADA_CONF_SCHEMAS_DIR) / "modbus.schema.json";
+    std::error_code error;
+    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    std::string text(error ? 0 : static_cast<std::size_t>(size), '\0');
+    std::ifstream file(path, std::ios::binary);
+    file.read(text.data(), static_cast<std::streamsize>(text.size()));
+    if (file.gcount() != static_cast<std::streamsize>(text.size())) {
+        return {};
+    }
     const std::size_t key = text.find("\"baud\":");
     const std::size_t open = text.find("\"enum\": [", key);
     const std::size_t close = text.find(']', open);
