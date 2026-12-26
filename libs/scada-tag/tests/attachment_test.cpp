@@ -42,7 +42,6 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
-#include <iterator>
 #include <memory>
 #include <ostream>
 #include <span>
@@ -200,12 +199,15 @@ std::vector<RegionFile> region_files(const std::filesystem::path& dir,
     std::vector<RegionFile> files;
     for (const std::string_view name : names) {
         const std::filesystem::path path = dir / name;
-        std::ifstream stream(path, std::ios::binary);
+        // Through rdbuf, not std::istreambuf_iterator (D-382).
+        const std::ifstream stream(path, std::ios::binary);
+        std::ostringstream read;
+        read << stream.rdbuf();
+        const std::string bytes = std::move(read).str();
         files.push_back({.name = std::string(name),
                          .size = std::filesystem::file_size(path),
                          .mode = mode_of(path),
-                         .bytes = {std::istreambuf_iterator<char>(stream),
-                                   std::istreambuf_iterator<char>()}});
+                         .bytes = {bytes.begin(), bytes.end()}});
     }
     return files;
 }
