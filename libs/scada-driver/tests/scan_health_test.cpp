@@ -724,17 +724,17 @@ TEST_F(PublishLocalTest, EverySignalIsWrittenAtTheStart) {
               CHANNEL_SIGNALS + groups() + (3 * (DEVICE_SIGNALS - 2)));
 }
 
-// 11.1: counters, times and averages at most once a second; between, a
-// cycle writes nothing that did not change state.
-TEST_F(PublishLocalTest, TheCountersAreWrittenAtMostOnceASecond) {
+// 11.1: counters, times and averages at most once every 10 s (D-389);
+// between, a cycle writes nothing that did not change state.
+TEST_F(PublishLocalTest, TheCountersAreWrittenAtMostOnceEvery10s) {
     ASSERT_TRUE(publish(true));
     const std::uint32_t requests = device_slot(DeviceSignal::REQUESTS, 0);
     recorded().clear();
-    cycle(99);
+    cycle(999);
     EXPECT_TRUE(recorded().empty());
-    cycle();  // 100 cycles of 10 ms: the period has passed
+    cycle();  // 1000 cycles of 10 ms: the period has passed
     EXPECT_EQ(writes_of(requests), 1U);
-    EXPECT_EQ(last_of(requests), 100U);
+    EXPECT_EQ(last_of(requests), 1000U);
     EXPECT_EQ(writes_of(device_slot(DeviceSignal::LAST_OK_TIME, 0)), 1U);
     EXPECT_EQ(writes_of(device_slot(DeviceSignal::RESPONSE_MS, 0)), 0U)
         << "the step clock makes every call 0 ms long, as at the start";
@@ -754,6 +754,21 @@ TEST_F(PublishLocalTest, TheStopWritesTheCountersTheyHeldBack) {
     EXPECT_EQ(last_of(device_slot(DeviceSignal::ERRORS, 1)), 1U);
     EXPECT_EQ(last_of(device_slot(DeviceSignal::LAST_STATUS, 1)),
               static_cast<std::uint64_t>(HalStatus::FAILED));
+}
+
+// `last_status` goes with the states, in the cycle that changed it, not
+// with the counters (D-389).
+TEST_F(PublishLocalTest, LastStatusIsWrittenInTheCycleThatChangedIt) {
+    ASSERT_TRUE(publish(true));
+    recorded().clear();
+    cycle();
+    fail_one();
+    (void)publish();
+    EXPECT_EQ(writes_of(device_slot(DeviceSignal::LAST_STATUS, 1)), 1U);
+    EXPECT_EQ(last_of(device_slot(DeviceSignal::LAST_STATUS, 1)),
+              static_cast<std::uint64_t>(HalStatus::FAILED));
+    EXPECT_EQ(writes_of(device_slot(DeviceSignal::ERRORS, 1)), 0U);
+    EXPECT_EQ(writes_of(device_slot(DeviceSignal::REQUESTS, 1)), 0U);
 }
 
 // A device's state is written by the engine at its change

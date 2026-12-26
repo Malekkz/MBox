@@ -506,10 +506,16 @@ add_executable(scada-tag-control-stand-in control_stand_in_main.cpp)
 target_link_libraries(scada-tag-control-stand-in PRIVATE scada::tag)
 scada_target_defaults(scada-tag-control-stand-in)
 scada_test_command(control_stand_in_command scada-tag-control-stand-in)
+# One CTest test for each of its two largest suites and one for the rest:
+# together they came to 290 s of the 300 s an integration test has once
+# the counters were written every 10 s (D-389). IoGpioSim and IoMemoryPerf
+# are registered below with their own environments, and left out here.
 scada_add_test(scada-driver-scan-integration-test KIND integration
   SOURCES driver_scan_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
     scada::driver scada::conf scada::confstore
+  SUITES ScanProcess IoProcess
+  EXCLUDE "IoGpioSim.*" "IoMemoryPerf.*"
   ENVIRONMENT
     "SCADA_TAGD_COMMAND=${tagd_command}"
     "SCADA_DRV_SCAN_TEST_COMMAND=${drv_scan_test_command}"
@@ -518,6 +524,10 @@ scada_add_test(scada-driver-scan-integration-test KIND integration
     "SCADA_IO_SAFE_COMMAND=${io_safe_command}"
     "SCADA_IO_HELD_COMMAND=${io_held_command}"
     "SCADA_CONTROL_STAND_IN_COMMAND=${control_stand_in_command}")
+# The CTest tests the call registered, for the settings below.
+set(scan_tests scada-driver-scan-integration-test.ScanProcess
+  scada-driver-scan-integration-test.IoProcess
+  scada-driver-scan-integration-test.others)
 add_dependencies(scada-driver-scan-integration-test
   scada-tagd scada-drv-scan-test scada-io scada-io-sim
   scada-io-safe scada-io-held scada-tag-control-stand-in)
@@ -532,7 +542,8 @@ if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
   target_sources(scada-driver-scan-integration-test PRIVATE gpio_sim.cpp)
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE
     SCADA_IT_GPIO_SIM=1)
-  get_test_property(scada-driver-scan-integration-test ENVIRONMENT scan_env)
+  get_test_property(scada-driver-scan-integration-test.others ENVIRONMENT
+    scan_env)
   # Where the environment of the configure step has
   # SCADA_REQUIRE_GPIO_SIM=1 (the pipeline's hosted runners, which load the
   # module, D-348), a missing gpio-sim fails the test instead of skipping
@@ -554,17 +565,14 @@ if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
     RESOURCE_LOCK gpio-sim
     ENVIRONMENT "${scan_env}"
     SKIP_RETURN_CODE 77)
-  set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
-    ENVIRONMENT "GTEST_FILTER=-IoGpioSim.*:IoMemoryPerf.*")
 else()
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE
     SCADA_IT_GPIO_SIM=0)
-  set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
-    ENVIRONMENT "GTEST_FILTER=-IoMemoryPerf.*")
 endif()
 # The memory of scada-io at a generation change (D-355), measured only.
 if(NOT SCADA_SANITIZER)
-  get_test_property(scada-driver-scan-integration-test ENVIRONMENT memory_env)
+  get_test_property(scada-driver-scan-integration-test.others ENVIRONMENT
+    memory_env)
   list(FILTER memory_env EXCLUDE REGEX "^GTEST_FILTER=")
   # As root, so that the memory lock is not refused, and with the one arena
   # that the unit of scada-io sets (D-312): the figure is its LimitMEMLOCK's.
@@ -597,12 +605,12 @@ endif()
 # which exists only outside the sanitizer builds.
 if(NOT SCADA_SANITIZER)
   scada_test_command(io_counted_command scada-io-counted)
-  set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
+  set_property(TEST ${scan_tests} APPEND PROPERTY
     ENVIRONMENT "SCADA_IO_COUNTED_COMMAND=${io_counted_command}")
   # The kernel setting under which the counted bound of 0 minor faults
   # holds, required as for scada-tag-rt-integration-test above (D-357).
   if("$ENV{SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION}" STREQUAL "1")
-    set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
+    set_property(TEST ${scan_tests} APPEND PROPERTY
       ENVIRONMENT "SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION=1")
   endif()
   # SCADA_IO_TIMED: the wake's timing test (D-331), whose timing means
@@ -614,7 +622,7 @@ endif()
 # Conformance test 29's process row on scada-io (107-c1b3): the same
 # executable, run by the tracer that follows its thread `io.scan`.
 if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
-  set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
+  set_property(TEST ${scan_tests} APPEND PROPERTY
     ENVIRONMENT "SCADA_IO_TRACED_COMMAND=$<TARGET_FILE:scada-trace-threads>|io.scan|${io_command}")
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE
     SCADA_IO_TRACED=1)

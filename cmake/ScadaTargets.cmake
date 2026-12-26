@@ -159,7 +159,8 @@ endfunction()
 # named, for an executable whose test cases each take long enough that a
 # whole suite would come near the kind's limit (#426). EXCLUDE names test
 # cases `<name>.others` leaves out because they are registered elsewhere
-# (with another environment, say). SUITES and GATES do not go together.
+# (with another environment, say); with SUITES its entries are filters,
+# `<Suite>.*` for a whole suite (D-389). SUITES and GATES do not go together.
 # A gate that matches no test case, after a rename, would run nothing and
 # pass: each gate test fails when googletest reports "Running 0 tests"
 # (SCADA_NO_TEST_RUN; FAIL_REGULAR_EXPRESSION keeps the exit status's
@@ -178,7 +179,7 @@ function(scada_add_test name)
   cmake_parse_arguments(PARSE_ARGV 1 arg "" "KIND;PERF_SHARE;TIMEOUT"
     "SOURCES;DEPENDS;ENVIRONMENT;SUITES;GATES;EXCLUDE;OTHERS_FIRST")
   if(arg_UNPARSED_ARGUMENTS OR NOT arg_SOURCES OR (arg_SUITES AND arg_GATES)
-     OR (arg_EXCLUDE AND NOT arg_GATES)
+     OR (arg_EXCLUDE AND NOT (arg_GATES OR arg_SUITES))
      OR (arg_OTHERS_FIRST AND NOT arg_SUITES))
     message(FATAL_ERROR "scada_add_test(${name}): bad arguments")
   endif()
@@ -267,6 +268,7 @@ function(scada_add_test name)
       ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
     list(APPEND named ${first})
   endif()
+  list(APPEND named ${arg_EXCLUDE})
   list(JOIN named ":" excluded)
   add_test(NAME ${name}.others COMMAND ${name} --gtest_filter=-${excluded})
   set_tests_properties(${name}.others PROPERTIES

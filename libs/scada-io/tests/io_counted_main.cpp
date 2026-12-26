@@ -34,7 +34,7 @@
 // for D-331's comparison.
 //
 // The system tags of the channels and devices (#518, D-344): their
-// counters are written once a second, all channels in the same cycle.
+// counters are written every 10 s (D-389), all channels in the same cycle.
 // `scada_tag_write` is wrapped too, and each armed cycle's work (from the
 // return of one sleep to the next sleep) and its writes are kept. A cycle
 // with more writes than the median cycle is one that wrote counters. The

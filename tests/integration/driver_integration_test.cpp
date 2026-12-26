@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -719,6 +720,25 @@ bool saw_the_close(std::string_view out) {
            out.find("peer reset") != std::string_view::npos;
 }
 
+// The requests to `unit` in the simulator's output `out`: its lines
+// "request TIME UNIT FIRST".
+std::size_t requests_to_unit(std::string_view out, unsigned unit) {
+    std::size_t count = 0;
+    const std::string field = " " + std::to_string(unit) + " ";
+    for (std::size_t at = out.find("request "); at != std::string_view::npos;
+         at = out.find("request ", at + 1)) {
+        if (at != 0 && out[at - 1] != '\n') {
+            continue;
+        }
+        const std::size_t time_end = out.find(' ', at + 8);
+        if (time_end != std::string_view::npos &&
+            out.compare(time_end, field.size(), field) == 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 // A counter of at least three: GOOD.
 bool three_requests(const scada_value& value) {
     return good(value) && value.value >= 3;
@@ -728,11 +748,6 @@ bool three_requests(const scada_value& value) {
 bool connected_up(const scada_value& value) {
     return good(value) && !owner_down(value) &&
            std::bit_cast<std::int64_t>(value.value) == 2;
-}
-
-// A counter of exactly one: GOOD.
-bool exactly_one(const scada_value& value) {
-    return good(value) && value.value == 1;
 }
 
 class SystemTags : public DriverProcess {
@@ -783,11 +798,19 @@ protected:
     }
     // `channel` connected, its owner up, and its `connects` 1: a life that
     // counts from 0.
-    bool connected_once(const std::string& channel) {
-        return eventually(handle("sys.drv." + channel + ".state"),
-                          connected_up) &&
-               eventually(handle("sys.drv." + channel + ".connects"),
-                          exactly_one);
+    // `driver` shows `channel` connected, stops cleanly, and connected
+    // once in its life: `connects` as the stop wrote it (D-389).
+    ::testing::AssertionResult connected_once(const std::string& channel,
+                                              ChildProcess& driver) {
+        if (!eventually(handle("sys.drv." + channel + ".state"),
+                        connected_up)) {
+            return ::testing::AssertionFailure() << channel << " not connected";
+        }
+        if (const ::testing::AssertionResult stopped = stops_cleanly(driver);
+            !stopped) {
+            return stopped;
+        }
+        return ended("sys.drv." + channel + ".connects", 1, 1);
     }
     // A simulator and a driver running against it.
     struct Running {
@@ -795,9 +818,9 @@ protected:
         ChildProcess driver;
     };
     // d1 read in the fast group from the simulator's unit 1 and d2
-    // disabled, observed once d1 has three requests counted: counters are
-    // written at most once a second, so at least one write after the first
-    // reads.
+    // disabled, observed once the simulator has seen three requests of d1.
+    // The counters are written every 10 s (D-389): a test that reads them
+    // while the driver runs waits for that write itself.
     std::optional<Running> live_and_disabled() {
         start_tagd({{.name = "line1", .tags = {"d1.v", "d2.v"}}});
         std::optional<ChildProcess> sim =
@@ -814,15 +837,19 @@ protected:
             return std::nullopt;
         }
         observe();
-        if (!eventually(handle("sys.dev.d1.requests"), three_requests)) {
+        if (!prints_times(*sim, "request ", 3)) {
             ADD_FAILURE() << driver->err();
             return std::nullopt;
         }
         return Running{.sim = std::move(*sim), .driver = std::move(*driver)};
     }
-    // GOOD, a FLOAT64 from 0 to `most`, a whole number of tenths.
+    // GOOD, a FLOAT64 from 0 to `most`, a whole number of tenths, once d1's
+    // counters were written after its first answers (every 10 s, D-389).
     ::testing::AssertionResult response_in_tenths(const std::string& name,
                                                   double most) {
+        if (!eventually(handle("sys.dev.d1.requests"), three_requests)) {
+            return ::testing::AssertionFailure() << "no counters written";
+        }
         const scada_value value = read(handle(name));
         const double number = as_f64(value);
         if (good(value) && number >= 0.0 && number <= most &&
@@ -854,6 +881,19 @@ protected:
         }
         return ::testing::AssertionSuccess();
     }
+    // After the stop, which writes every counter at once (D-389): the
+    // counter `name` ended between `least` and `most`. The process is gone,
+    // so its tags are OWNER_DOWN and the value alone is read.
+    ::testing::AssertionResult ended(const std::string& name,
+                                     std::uint64_t least, std::uint64_t most) {
+        const std::uint64_t value = read(handle(name)).value;
+        if (value >= least && value <= most) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure()
+               << name << " ended at " << value << ", not " << least << " to "
+               << most;
+    }
     // Each of `names` GOOD and 0.
     ::testing::AssertionResult zero(std::initializer_list<const char*> names) {
         for (const char* name : names) {
@@ -874,8 +914,7 @@ TEST_F(SystemTags, ShowTheChannelAndItsDevices) {
         FAIL() << "no simulator or no driver";
     }
     // The rate counts complete seconds only, and the counters are written
-    // once a second (D-146): three requests can be seen in the same second
-    // as a rate of 0, so the rate is waited for, not read once.
+    // every 10 s (D-146, D-389): the rate is waited for, not read once.
     EXPECT_TRUE(eventually(handle("sys.drv.line1.requests_per_s"),
                            [](const scada_value& value) {
                                return good(value) && as_f64(value) > 0.0;
@@ -934,7 +973,7 @@ TEST_F(SystemTags, TheStopLeavesEveryStateNotConnected) {
 }
 
 TEST_F(SystemTags, TheStopWritesTheCountersLastValues) {
-    // The period holds back a counter's newest value up to a second; the
+    // The period holds back a counter's newest value up to 10 s; the
     // stop writes it, so that `requests` after the stop is every request
     // the simulator received from the driver (D-146).
     start_tagd({{.name = "line1", .tags = {"d1.v"}}});
@@ -948,10 +987,7 @@ TEST_F(SystemTags, TheStopWritesTheCountersLastValues) {
         FAIL() << "no driver";
     }
     observe();
-    ASSERT_TRUE(eventually(
-        handle("sys.dev.d1.requests"),
-        [](const auto& value) { return good(value) && value.value >= 3; }))
-        << driver->err();
+    ASSERT_TRUE(prints_times(*sim, "request ", 3)) << driver->err();
     // Stopped while the tag is behind the simulator: a value held back.
     const std::uint64_t shown = read(handle("sys.dev.d1.requests")).value;
     ASSERT_TRUE(prints_times(*sim, "request ", shown + 1));
@@ -998,18 +1034,19 @@ TEST_F(SystemTags, AStateIsWrittenInTheStepThatChangedIt) {
 }
 
 TEST_F(SystemTags, ACounterIsWrittenWithinItsPeriodOfAChange) {
-    // One device in the slow group (10 s): nothing else wakes the worker.
-    // Its `requests` is written within a second of its first answer: the
-    // worker wakes for it, and waits neither for the next poll, 10 s later,
-    // nor for the cap of every wait, a third of the stall limit: 5 s with a
-    // connect timeout of 5 s (2.6; D-146).
+    // One device in the idle group (60 s): nothing else wakes the worker.
+    // Its `requests` is written within the counters' period (10 s, D-389)
+    // of its first answer, with 1.5 s of slack: the worker wakes for it, and
+    // waits neither for the next poll, 60 s later, nor for a cap of every
+    // wait, a third of the stall limit: 5 s with a connect timeout of 5 s,
+    // after the due time (2.6; D-146).
     start_tagd({{.name = "line1", .tags = {"d1.v"}}});
     auto sim = start_sim({"--set", "1", "0", "0", "7"});
     if (!sim.has_value()) {
         FAIL() << "no simulator";
     }
     auto driver = start_driver(joined(
-        tcp_channel("line1", port_of(*sim), "5000"), device("d1", 1, "2")));
+        tcp_channel("line1", port_of(*sim), "5000"), device("d1", 1, "3")));
     if (!driver.has_value()) {
         FAIL() << "no driver";
     }
@@ -1018,14 +1055,14 @@ TEST_F(SystemTags, ACounterIsWrittenWithinItsPeriodOfAChange) {
     const std::int64_t answered = read(handle("d1.v")).update_time_ns;
     ASSERT_TRUE(eventually(handle("sys.dev.d1.requests"), counted_one));
     EXPECT_LT(read(handle("sys.dev.d1.requests")).update_time_ns - answered,
-              1'500'000'000);
+              11'500'000'000);
     EXPECT_TRUE(stops_cleanly(*driver));
 }
 
-TEST_F(SystemTags, ACounterIsWrittenAtMostOnceASecond) {
+TEST_F(SystemTags, ACounterIsWrittenAtMostOnceEvery10s) {
     // The fast group (200 ms) counts five requests a second: two writes of
-    // `requests` in a row are a second apart, less the scheduling slack
-    // (11.1).
+    // `requests` in a row are the period, 10 s, apart, less the scheduling
+    // slack (11.1, test 34; D-389).
     start_tagd({{.name = "line1", .tags = {"d1.v"}}});
     auto sim = start_sim({"--set", "1", "0", "0", "7"});
     if (!sim.has_value()) {
@@ -1041,16 +1078,15 @@ TEST_F(SystemTags, ACounterIsWrittenAtMostOnceASecond) {
     ASSERT_TRUE(eventually(tag, [](const auto& value) {
         return good(value) && value.value >= 1;
     }));
-    std::vector<std::int64_t> times;
-    for (int write = 0; write < 3; ++write) {
-        const std::uint64_t before = read(tag).value;
-        ASSERT_TRUE(eventually(tag, [before](const scada_value& value) {
-            return value.value != before;
-        }));
-        times.push_back(read(tag).update_time_ns);
-    }
+    // The first write after the start's, then the next.
+    std::vector<std::int64_t> times{read(tag).update_time_ns};
+    const std::uint64_t before = read(tag).value;
+    ASSERT_TRUE(eventually(tag, [before](const scada_value& value) {
+        return value.value != before;
+    }));
+    times.push_back(read(tag).update_time_ns);
     for (std::size_t index = 1; index < times.size(); ++index) {
-        EXPECT_GE(times[index] - times[index - 1], 900'000'000) << index;
+        EXPECT_GE(times[index] - times[index - 1], 9'900'000'000) << index;
     }
     EXPECT_TRUE(stops_cleanly(*driver));
 }
@@ -1126,12 +1162,18 @@ TEST_F(SystemTags, ADeadDeviceShowsItsTimeoutsAndItsDemotion) {
     EXPECT_TRUE(eventually(handle("sys.dev.d1.state"), [](const auto& value) {
         return good(value) && as_i64(value) == 4;
     })) << driver->err();
-    EXPECT_TRUE(eventually(
-        handle("sys.dev.d1.timeouts"),
-        [](const auto& value) { return good(value) && value.value >= 3; }));
-    EXPECT_TRUE(
-        all({is_i64("sys.dev.d2.state", 3), zero({"sys.dev.d2.timeouts"})}));
+    // Three time-outs of d1, as the simulator saw the requests: the fourth
+    // is sent once the third has timed out. The counters are read as the
+    // stop wrote them (D-389).
+    EXPECT_TRUE(sim->wait_for_output(
+        [](std::string_view out) { return requests_to_unit(out, 1) >= 4; },
+        WAIT_LIMIT))
+        << sim->out();
+    EXPECT_TRUE(is_i64("sys.dev.d2.state", 3));
     EXPECT_TRUE(stops_cleanly(*driver));
+    EXPECT_TRUE(all({ended("sys.dev.d1.timeouts", 3,
+                           std::numeric_limits<std::uint64_t>::max()),
+                     ended("sys.dev.d2.timeouts", 0, 0)}));
 }
 
 // #514: the observer asks for the driver's change ring, then, 250 ms
@@ -1188,8 +1230,7 @@ TEST_F(SystemTags, AKilledDriversTagsAreOwnerDownAndTheNextLifeCountsAgain) {
     if (!second.has_value()) {
         FAIL() << "no driver";
     }
-    EXPECT_TRUE(connected_once("line1"));
-    EXPECT_TRUE(stops_cleanly(*second));
+    EXPECT_TRUE(connected_once("line1", *second));
 }
 
 TEST_F(DriverProcess, ASystemTagOfAnotherOwnerFailsTheStart) {

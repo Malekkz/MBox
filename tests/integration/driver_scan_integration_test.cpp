@@ -574,9 +574,10 @@ TEST_F(ScanProcess, AGoneChannelIsAbsentThenComesBackWithoutARestart) {
     ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open" WAS="gone")"));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
-    EXPECT_TRUE(reads("sys.drv.c1.connects", 2));
     EXPECT_TRUE(reads("sys.dev.d1.points_absent", 0));
     const HalCounts counts = stop_cleanly();
+    // `connects` as the stop wrote it (written every 10 s, D-389).
+    EXPECT_EQ(read(handle("sys.drv.c1.connects")).value, 2U);
     EXPECT_EQ(counts.opens, 2U);
     EXPECT_EQ(counts.closes, 2U);
     EXPECT_EQ(counts.calls_after_close, 0U);
@@ -1856,15 +1857,14 @@ TEST_F(IoProcess, EachGroupsPeriodIsTheScanPeriodAcrossARetime) {
 TEST_F(IoProcess, TheStopLeavesTheChannelNotConnectedAndTheLastCounts) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io());
-    ASSERT_TRUE(
-        reads_so("sys.dev.d1.requests",
-                 good_so([](std::uint64_t value) { return value > 0; })));
-    const std::uint64_t running = read(handle("sys.dev.d1.requests")).value;
+    // Read while running: the button's value came from a read_inputs call.
+    ASSERT_TRUE(reads("d1.button", 1));
     ASSERT_TRUE(stops());
     EXPECT_TRUE(reads_so("sys.drv.c1.state", stored(0)));  // disconnected
     EXPECT_TRUE(reads_so("sys.dev.d1.state", stored(1)));  // CONNECTING
-    // Flushed at the stop: never less than what was read while running.
-    EXPECT_GE(read(handle("sys.dev.d1.requests")).value, running);
+    // Flushed at the stop, before the 10 s period (D-389): every call
+    // counted, at least the one the button was read by.
+    EXPECT_GE(read(handle("sys.dev.d1.requests")).value, 1U);
 }
 
 // j1c. A HAL error makes the device DEMOTED (DI 3.5, 0.36; D-344), logged
@@ -1877,9 +1877,6 @@ TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
     ASSERT_TRUE(sim({"calls", "c1", "failed"}));
     EXPECT_TRUE(reads("sys.dev.d1.state", 4));  // DEMOTED
     EXPECT_TRUE(reads("sys.drv.c1.state", 2));  // the channel stays open
-    EXPECT_TRUE(reads_so("sys.dev.d1.errors", good_so([](std::uint64_t value) {
-                             return value > 0;
-                         })));
     EXPECT_TRUE(
         reads_so("sys.dev.d1.last_status",
                  good_so([](std::uint64_t value) { return value != 0; })));
@@ -1889,6 +1886,8 @@ TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
     EXPECT_TRUE(reads("d1.button", 1));
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-device-recovered")"));
     ASSERT_TRUE(stops());
+    // The errors counted, as the stop wrote them (D-389).
+    EXPECT_GT(read(handle("sys.dev.d1.errors")).value, 0U);
     expect_one_episode(driver().err());
 }
 
@@ -3439,10 +3438,11 @@ TEST_F(IoOutputCommands, WritesAreCountedInTheSystemTags) {
     ASSERT_TRUE(sim({"writes", "c1", "4", "refuse"}));
     ASSERT_TRUE(answers(command(SCADA_OP_DIRECT, 1), SCADA_RESULT_DEVICE_ERROR,
                         DEVICE_FAULT));
-    EXPECT_TRUE(reads("sys.dev.d1.errors", 1));
     ASSERT_TRUE(sim({"writes", "c1", "4", "apply"}));
     EXPECT_TRUE(writes_line(1));
     EXPECT_TRUE(stops());
+    // The refused write's error, as the stop wrote it (D-389).
+    EXPECT_EQ(read(handle("sys.dev.d1.errors")).value, 1U);
 }
 
 // A line that refuses the write: the command is answered DEVICE_FAULT.
@@ -4175,14 +4175,15 @@ void print_lateness(const std::string& err) {
 }
 
 // The work of each cycle, and of the cycles that wrote the system tags'
-// counters (#518, D-344): once a second, all channels in one cycle, so about
-// one in a thousand here. The times are measured only: printed for the record.
+// counters (#518, D-344): every 10 s (D-389), all channels in one cycle, so
+// one or two in the 10,000 cycles of about 10 s here, at least one. The
+// times are measured only: printed for the record.
 void print_cycle_work(const std::string& err) {
     const std::string cycle = counted_word(err, "cycle_us");
     const std::string counter = counted_word(err, "counter_us");
     EXPECT_FALSE(cycle.empty()) << err;
     EXPECT_FALSE(counter.empty()) << err;
-    EXPECT_GE(counted(err, "counter_cycles"), 5U) << err;
+    EXPECT_GE(counted(err, "counter_cycles"), 1U) << err;
     std::cout << "scan cycle work, p50/p99/max in us: " << cycle << "; the "
               << counted_word(err, "counter_cycles")
               << " cycles that wrote counters, p50/p99/max in us: " << counter
