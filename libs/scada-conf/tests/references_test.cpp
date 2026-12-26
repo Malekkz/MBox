@@ -344,10 +344,30 @@ TEST(References, NamesGivenTwice) {
                "defined twice; first at drivers/io/line1.yaml:1",
                "drivers/modbus/line2.yaml:7:13 CF-303: device \"ps1.m1\" is "
                "defined twice; first at drivers/modbus/line1.yaml:7",
-               "outputs/b.yaml:2:13 CF-302: tag \"ps1.ok\" is defined twice; "
-               "first at outputs/a.yaml:2",
                "outputs/b.yaml:2:13 CF-303: interlock \"ps1.ok\" is defined "
                "twice; first at outputs/a.yaml:2"}));
+}
+
+// c10.O4 (D-373): one interlock given twice is CF-303 alone, in two files
+// or in one; an interlock of a tag file's tag name is two things of one
+// name, CF-302, at the tag file's tag whatever the file order (the
+// interlocks are read first).
+TEST(References, AnInterlockGivenTwiceIsCF303Alone) {
+    const std::string interlock =
+        "interlocks:\n  - { name: ps1.ok, condition: \"TRUE\", message: m }\n";
+    EXPECT_EQ(validate({{"outputs/a.yaml",
+                         interlock + "  - { name: ps1.ok, condition: \"TRUE\", "
+                                     "message: m }\n"}}),
+              Lines{"outputs/a.yaml:3:13 CF-303: interlock \"ps1.ok\" is "
+                    "defined twice; first at outputs/a.yaml:2"});
+    const std::string tag =
+        "tags:\n  - { name: ps1.ok, type: internal, value_type: bool }\n";
+    EXPECT_EQ(validate({{"outputs/a.yaml", interlock}, {"tags/b.yaml", tag}}),
+              Lines{"tags/b.yaml:2:13 CF-302: tag \"ps1.ok\" is defined "
+                    "twice; first at outputs/a.yaml:2"});
+    EXPECT_EQ(validate({{"outputs/b.yaml", interlock}, {"tags/a.yaml", tag}}),
+              Lines{"tags/a.yaml:2:13 CF-302: tag \"ps1.ok\" is defined "
+                    "twice; first at outputs/b.yaml:2"});
 }
 
 TEST(References, TagsInSysAndTagsGivenTwice) {
