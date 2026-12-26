@@ -288,7 +288,7 @@ bool ChannelOpener::place(std::size_t index, HalChannelState& state) noexcept {
             return false;
         }
     }
-    slots_[index]->hand_over(&state, placed.helper);
+    slots_[index]->hand_over(&state, placed.helper, placed.call_bound_ns);
     log_placement(index, placed, {});
     return true;
 }

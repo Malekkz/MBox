@@ -500,12 +500,14 @@ Status ScanRunner::assign(ChannelThread& thread,
             }
         }
         demotions_.emplace(keys_.size());
+        stalls_.emplace(channels.size());
         join_helpers();
         helpers_.clear();
         helpers_.resize(channels.size());
         // A look gives at most a record and a summary of each kind per
         // device.
         records_.reserve(4 * keys_.size());
+        stall_records_.reserve(2 * channels.size());
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the opener"};
     }
@@ -542,6 +544,7 @@ std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
         }
     }
     log_demotions(now);
+    log_stalls(now);
     drain_journal();
     return next;
 }
@@ -657,6 +660,73 @@ bool ScanRunner::log_record(const DemotionLog::Record& record) noexcept {
                           {{"MESSAGE_ID", "io-device-recovered"},
                            {"CHANNEL", channel},
                            {"DEVICE", name},
+                           {"EPISODES", count}});
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+StallLog::StallLog(std::size_t channels)
+    : seen_(channels), limit_(1, channels) {}
+
+void StallLog::look(std::size_t channel, std::uint64_t stalls,
+                    std::int64_t now_ns, std::vector<Record>& out) {
+    if (channel < seen_.size()) {
+        const std::uint64_t added = stalls - seen_[channel];
+        seen_[channel] = stalls;
+        if (added > 0 && limit_.admit(0, channel, now_ns, added)) {
+            out.push_back(Record{.channel = channel, .episodes = added});
+        }
+    }
+    LogSummary summary{};
+    while (limit_.next_due(now_ns, summary)) {
+        out.push_back(
+            Record{.channel = summary.key, .episodes = summary.count});
+    }
+}
+
+void StallLog::give_back(const Record& record) noexcept {
+    limit_.give_back(0, record.channel, record.episodes);
+}
+
+void ScanRunner::log_stalls(std::int64_t now) noexcept {
+    if (scan_ == nullptr || !stalls_.has_value()) {
+        return;
+    }
+    // Room for a record and a summary per channel was reserved at the
+    // assign, so the appends below do not allocate.
+    stall_records_.clear();
+    try {
+        for (std::size_t index = 0; index < channels_.size(); ++index) {
+            stalls_->look(index, scan_->counts(index).helper_stalls, now,
+                          stall_records_);
+        }
+    } catch (const std::bad_alloc&) {
+        return;  // not reached: the room was reserved (above)
+    }
+    for (const StallLog::Record& record : stall_records_) {
+        if (!log_stall(record)) {
+            stalls_->give_back(record);
+        }
+    }
+}
+
+bool ScanRunner::log_stall(const StallLog::Record& record) noexcept {
+    if (log_ == nullptr || clock_ == nullptr || opener_ == nullptr ||
+        record.channel >= channels_.size()) {
+        return true;  // nowhere to log it: dropped, as any record is
+    }
+    try {
+        const std::string count = std::to_string(record.episodes);
+        const std::string bound =
+            std::to_string(opener_->slot(record.channel).call_bound_ns());
+        return log_->push(LogLevel::WARNING, clock_->realtime_ns(),
+                          "a local channel's helper did not return from a "
+                          "call within its call bound plus 1 s: a failed "
+                          "call",
+                          {{"MESSAGE_ID", "io-helper-stalled"},
+                           {"CHANNEL", scan_->channel_name(record.channel)},
+                           {"CALL_BOUND_NS", bound},
                            {"EPISODES", count}});
     } catch (const std::bad_alloc&) {
         return false;

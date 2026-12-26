@@ -7,8 +7,10 @@
 #include "scan_engine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 #include "command_link.h"
@@ -19,7 +21,11 @@
 #include "scada/driver/command_check.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/protocol.h"
+#include "scada/driver/sample_processing.h"
+#include "scada/driver/write_outcome.h"
 #include "scada/tag/scada_tag.h"
+#include "system_tags.h"
 
 namespace scada::driver::detail {
 
@@ -43,10 +49,26 @@ SCADA_RT bool ScanEngine::helper_cycle(Channel& channel) noexcept {
     std::int64_t now = clock_->monotonic_ns();
     if (mailbox.in_flight()) {
         if (const HelperResult* result = mailbox.take()) {
+            // A late result after a stall is applied for what it says
+            // (D-359): an OK read counts toward the return to RUNNING.
+            channel.stalled = false;
+            channel.counters->helper_stalled.store(false,
+                                                   std::memory_order_relaxed);
             posted |= apply_result(channel, *result, now);
         } else {
-            posted |= expire_in_flight(channel, now);
+            posted |= expire_in_flight(channel, now, false);
+            // Per call (DI 13.1; D-359): from the later of the post and
+            // the start of the helper's call in progress, so that a
+            // request of three calls, each within its bound, is no stall.
+            const std::int64_t since =
+                std::max(channel.posted_ns, mailbox.call_started());
+            if (!channel.stalled && now - since >= channel.stall_after_ns) {
+                posted |= stall(channel, now);
+            }
         }
+    }
+    if (mailbox.in_flight()) {
+        posted |= sweep_pending(channel, now);
     }
     now = clock_->monotonic_ns();
     const bool idle = !mailbox.in_flight() && channel.state != nullptr;
@@ -147,8 +169,8 @@ SCADA_RT bool ScanEngine::apply_result(Channel& channel,
     return posted;
 }
 
-SCADA_RT bool ScanEngine::expire_in_flight(Channel& channel,
-                                           std::int64_t now) noexcept {
+SCADA_RT bool ScanEngine::expire_in_flight(Channel& channel, std::int64_t now,
+                                           bool all) noexcept {
     if (channel.served.link == nullptr) {
         return false;
     }
@@ -160,7 +182,7 @@ SCADA_RT bool ScanEngine::expire_in_flight(Channel& channel,
             continue;
         }
         const Order& order = channel.pending[channel.batch[write]];
-        if (now < order.request.expiry_mono_ns) {
+        if (!all && now < order.request.expiry_mono_ns) {
             continue;
         }
         // Handed to the helper, so sent; its answer is not known yet, and
@@ -177,6 +199,79 @@ SCADA_RT bool ScanEngine::expire_in_flight(Channel& channel,
                            .first_sent_ns = channel.posted_ns,
                            .last_sent_ns = channel.posted_ns,
                            .sent = true});
+    }
+    return posted;
+}
+
+SCADA_RT bool ScanEngine::stall(Channel& channel, std::int64_t now) noexcept {
+    channel.stalled = true;
+    channel.counters->helper_stalls.fetch_add(1, std::memory_order_relaxed);
+    channel.counters->helper_stalled.store(true, std::memory_order_relaxed);
+    // The orders out: sent, with no answer within the bound.
+    bool posted = expire_in_flight(channel, now, true);
+    // A failed read_inputs (13.1, 0.38; D-344): the inputs COMM_FAIL, the
+    // devices DEMOTED with a new epoch, the rows unusable and so PENDING,
+    // with no refusal counted. The READ_NOWs it carried are answered as
+    // after a failed read, and not again by its late result.
+    const SampleTimes times{.receive_time_ns = clock_->realtime_ns(),
+                            .receive_mono_ns = now};
+    posted |= apply_read(channel, HalStatus::FAILED,
+                         std::span<const DeliveredSample>(), 0, times,
+                         now - channel.posted_ns, channel.posted_reads);
+    channel.posted_reads = 0;
+    return posted;
+}
+
+SCADA_RT bool ScanEngine::sweep_pending(Channel& channel,
+                                        std::int64_t now) noexcept {
+    if (channel.served.link == nullptr) {
+        return false;
+    }
+    bool posted = false;
+    std::size_t index = 0;
+    while (index < channel.pending.size()) {
+        const Order& order = channel.pending[index];
+        // The batch's, and those the stop claimed at the post (`dropped`):
+        // both leave `pending` when the result is applied (apply_writes).
+        const bool out =
+            std::find(channel.batch.begin(), channel.batch.end(), index) !=
+                channel.batch.end() ||
+            std::find(channel.dropped.begin(), channel.dropped.end(), index) !=
+                channel.dropped.end();
+        if (out || order.device >= channel.local.devices.size()) {
+            ++index;  // the exchange's, or one the pick refuses
+            continue;
+        }
+        // Only what cannot change before the pick: an expiry passed, or a
+        // device whose state or epoch refuses it for good (3.5). Check 6
+        // and the fail-safe rules are the pick's, at the write.
+        std::optional<Answer> refused;
+        if (now >= order.request.expiry_mono_ns) {
+            refused = judge_step(0, 1, StepEnd::EXPIRED, DecodeResult{}).answer;
+        } else {
+            const LocalDevice& device = channel.local.devices[order.device];
+            refused =
+                refuse_at_execution(device.state, order.epoch != device.epoch);
+        }
+        if (!refused) {
+            ++index;
+            continue;
+        }
+        posted |= refuse(channel, order, *refused);
+        // Within the capacity: no allocation. The places of the batch and
+        // of `dropped` follow (the C++ review of PR 590).
+        channel.pending.erase(channel.pending.begin() +
+                              static_cast<std::ptrdiff_t>(index));
+        for (std::size_t& picked : channel.batch) {
+            if (picked > index) {
+                --picked;
+            }
+        }
+        for (std::size_t& taken : channel.dropped) {
+            if (taken > index) {
+                --taken;
+            }
+        }
     }
     return posted;
 }

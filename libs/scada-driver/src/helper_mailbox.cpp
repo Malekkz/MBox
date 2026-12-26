@@ -62,7 +62,8 @@ namespace {
 
 // One write call of the request, timed; its results in `results`.
 template <typename Call>
-SCADA_RT void call_writes(const Clock& clock, std::span<const HalWrite> writes,
+SCADA_RT void call_writes(const Clock& clock, HelperMailbox& mailbox,
+                          std::span<const HalWrite> writes,
                           std::span<HalWriteResult> results, HelperCall& out,
                           const Call& call) noexcept {
     out = HelperCall{};
@@ -72,6 +73,7 @@ SCADA_RT void call_writes(const Clock& clock, std::span<const HalWrite> writes,
     // A backend that leaves a result unset must not read as written.
     std::fill(results.begin(), results.end(), HalWriteResult::NOT_WRITTEN);
     const std::int64_t before = clock.monotonic_ns();
+    mailbox.call_starts(before);
     out.status = call(writes, results);
     out.duration_ns = clock.monotonic_ns() - before;
     out.made = true;
@@ -89,7 +91,7 @@ SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
     HelperResult& result = mailbox.result();
     const std::span<const HalWrite> safe(request->safe.data(),
                                          request->safe_count);
-    call_writes(clock, safe,
+    call_writes(clock, mailbox, safe,
                 std::span(result.safe_results).first(request->safe_count),
                 result.safe,
                 [&](std::span<const HalWrite> writes,
@@ -98,7 +100,7 @@ SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
                 });
     const std::span<const HalWrite> writes(request->writes.data(),
                                            request->write_count);
-    call_writes(clock, writes,
+    call_writes(clock, mailbox, writes,
                 std::span(result.write_results).first(request->write_count),
                 result.write,
                 [&](std::span<const HalWrite> each,
@@ -111,6 +113,7 @@ SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
     if (request->read) {
         SampleSink sink{std::span<DeliveredSample>(result.samples)};
         const std::int64_t before = clock.monotonic_ns();
+        mailbox.call_starts(before);
         result.read.status = hal.read_inputs(channel, state, sink);
         result.times = SampleTimes{.receive_time_ns = clock.realtime_ns(),
                                    .receive_mono_ns = clock.monotonic_ns()};
