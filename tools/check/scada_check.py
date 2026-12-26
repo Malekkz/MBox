@@ -175,6 +175,16 @@ BANNED_RULES = [
          _uses(_ANY, "setjmp", "_setjmp", "__sigsetjmp", "sigsetjmp",
                "longjmp", "siglongjmp"),
          "setjmp and longjmp are banned; use structured control flow"),
+    # D-382: GCC 13 at -O2 warns a false -Wnull-dereference on it, which
+    # -Werror makes a release-only build failure (PRs 601 and 614).
+    Rule("scada-banned",
+         f"cxxConstructExpr({_ANY}, hasType(hasUnqualifiedDesugaredType("
+         'recordType(hasDeclaration(classTemplateSpecializationDecl('
+         'hasName("::std::istreambuf_iterator")))))))',
+         "std::istreambuf_iterator is banned (GCC 13's false "
+         "-Wnull-dereference at -O2 fails the release build); read a file "
+         "by its size (std::filesystem::file_size, then read) or through "
+         "`out << in.rdbuf()`"),
 ]
 
 # Coding standard, section 9 (D-309): the reviewed shared-memory helpers

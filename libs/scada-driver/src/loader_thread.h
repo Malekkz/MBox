@@ -14,6 +14,7 @@
 // the pages an earlier compile freed in its arena stayed resident, raising
 // the driver's VmHWM by up to about 29 MiB at a generation change.
 
+#include "last_served.h"
 #include "scada/common/status.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/load.h"
@@ -60,12 +61,21 @@ struct LoadRequest {
     // detach, D-223). Shared with the main thread, which keeps it open.
     // NOLINTNEXTLINE(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs it where a designated initializer leaves the member out
     std::shared_ptr<const HeldFile> held{};
+    // Set, for local I/O: the directory of the configuration last served,
+    // which a load of the store's version that succeeds is compared with
+    // (`compare_last_served`, D-355).
+    // NOLINTNEXTLINE(readability-redundant-member-init): as above
+    std::string running_dir{};
+    // No load: the configuration last served is compared with none, for a
+    // process whose active version has no file of it.
+    bool compare_only = false;
 };
 
 // What a load gives: its outcome and what the start log says beside it.
 struct LoadResult {
     Loaded loaded;
     LoadContext context;
+    LastServed last_served;
 };
 
 class LoaderThread {
