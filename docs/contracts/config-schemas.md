@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.45 |
+| Contract version | 0.46 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -4201,6 +4201,7 @@ the reference finds it.
 | 0.43 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c17.1 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-381). A.1: `baud` is one of Linux's standard terminal rates from 300 to 4,000,000 bit/s, listed; another rate within that range is CF-205 at stage 3 (the ruling's "as CF-204" read as the existing stage-3 schema refusal; CF-205 is the code for a value outside an enumerated set). The Modbus `configure` refuses it too (CF-641, `baud {rate} is not a standard terminal rate (CS A.1)`), so check mode agrees. **Migration:** a tree with a `baud` within 300 to 4,000,000 that is not a standard rate (250,000, say), accepted before, is now refused at stage 3. Such a channel could never connect: the transport refused the rate at connect (D-141). No other tree changes. |
 | 0.44 | 2026-12-26 | Text aligned to driver interface 0.50, 7.1 (#136 batch 2, D-17 option B; #591; D-372); no other change. 4.11: on `rtu_over_tcp` the rest of an answer after its first byte has the `timeout`, or the write's, when that is longer than the frame time plus the margin. **Migration:** CF-645's stop budget now counts, on `rtu_over_tcp`, each write step's time-out a second time (driver interface 0.50), so a channel near 62 s may now be refused; no key, default or `config_hash` changes. The behaviour and its effect on command results are driver interface 0.50's. |
 | 0.45 | 2026-12-26 | #591 c75 (#136 batch 2, D-387): B.1 `chip` and B.2 `line`, when a name, hold at most 31 bytes, the kernel's GPIO name field less its NUL, counted in bytes; a longer one could never match and fails the channel's open (D-345). B.5 gains **CF-669**, `channel {name}: {chip\|line} {value} is longer than 31 bytes`, given by the `io` `configure` at stage 7 as CF-662 to CF-668 are (D-123); test 20 names it. The ruling's placeholder number CF-667 was taken by 0.41. **Migration:** as for CF-666 in 0.26.1: a stored tree with such a name is accepted by the check after an upgrade (stages 1 to 6, D-271), and is refused by `scada-io`'s load, by the stop step's compile and by the next commit; `scada-io` already failed such a channel at open. **Action:** shorten each such chip label or line name to 31 bytes or fewer, as the kernel reports it, and commit the tree. No other key, default or `config_hash` changes. |
+| 0.46 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c24.11 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-388). Annex B: a template of `protocol: io` takes no `read`; it is CF-201 at stage 3, where it was accepted and ignored. **Migration:** a tree with `read:` on an `io` template is now refused at stage 3. Its `read` had no effect, so removing it changes nothing else. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4379,6 +4380,10 @@ Decision D-101. The protocol keys of `drivers/io/*.yaml` for `scada-io` (referen
 The hardware abstraction layer resolves every name; no path is written in
 the tree, so that no distribution-specific path appears in configuration
 (`CLAUDE.md`).
+
+A template of `protocol: io` takes no `read`: `scada-io` reads its lines
+and channels each scan, with no read rules to give. Its `read` is CF-201
+at stage 3 (#136 c24.11, D-388).
 
 ### B.1 Channel keys
 

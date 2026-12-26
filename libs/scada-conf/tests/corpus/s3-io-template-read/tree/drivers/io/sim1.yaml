@@ -1,0 +1,3 @@
+channel: { name: sim1, backend: simulator }
+devices:
+  - { name: ps1.s1, template: io_in }
