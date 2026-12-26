@@ -28,6 +28,10 @@
 
 namespace scada::driver::test {
 
+// How long `--slow-read-after`'s read is held unless `--slow-read-ms` says:
+// past a helper's stall bound on the test HAL (10 ms + 1 s, D-359).
+inline constexpr std::uint32_t DEFAULT_SLOW_READ_MS = 1'500;
+
 struct ScanTestOptions {
     DriverSettings settings;
     // `--input-high N`: line N reads high; every other line reads low.
@@ -53,7 +57,7 @@ struct ScanTestOptions {
     std::uint32_t slow_read_after = 0;
     // `--slow-read-ms N`: how long that read is held (default 1500 ms), so
     // that a stop or a reload can find its helper still in it (D-359).
-    std::uint32_t slow_read_ms = 1500;
+    std::uint32_t slow_read_ms = DEFAULT_SLOW_READ_MS;
     // `--destroy-unjoined`: a run whose threads are not joined destroys the
     // Driver anyway, then prints the HAL's counts without destroying the
     // HAL (a thread may still call it) and ends the process at once. The
