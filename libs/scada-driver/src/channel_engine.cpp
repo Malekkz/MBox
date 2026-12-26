@@ -75,6 +75,7 @@ std::vector<FailureTracker::Device> tracked_devices(
                        .enabled = device.enabled,
                        .has_poll_group = polls,
                        .identify = !device.identify.empty(),
+                       .probeable = probeable(device.plan),
                        .identity_wait_ns =
                            identity_wait_ns(device.failure.startup_grace_ns,
                                             device.plan, channel.poll_groups),

@@ -1796,6 +1796,26 @@ TEST(Scheduling, ADeviceWithoutAProbeRequestIsProbedByItsIdentityCycle) {
     EXPECT_EQ(scheduler.mode(0), DeviceMode::OFF);
 }
 
+TEST(Scheduling, ADeviceThatIsNotProbeableIsNeverChosenForAProbe) {
+    // D-366: its only read is a side effect, so no probe request, no
+    // identity cycle and a poll cycle that reads the range. A probe set for
+    // it (the engine never sets one) chooses nothing for 30 s.
+    ReadRules rules{.max_units = 4};
+    rules.ranges = {ReadRange{.kind = ReadRange::Kind::SIDE_EFFECT,
+                              .unit_id = 1,
+                              .first = 0,
+                              .last = 0}};
+    const CompiledChannel channel = make_channel(
+        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 1)}}, rules);
+    ASSERT_FALSE(probeable(channel.devices[0].plan));
+    Scheduler scheduler(channel, 4, 0);
+    scheduler.set_mode(0, DeviceMode::OFF);
+    scheduler.set_probe(0, 0, 100 * MILLISECOND);
+    for (std::int64_t now = 0; now < 30 * SECOND; now += 100 * MILLISECOND) {
+        EXPECT_NE(scheduler.take(now).kind, Choice::Kind::PROBE) << now;
+    }
+}
+
 TEST(Scheduling, ThePlanOfAnIdentityCycleIsChecked) {
     CompiledChannel channel = identity_channel();
     ReadPlan& plan = channel.devices[0].plan;
