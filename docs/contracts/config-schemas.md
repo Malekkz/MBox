@@ -2,11 +2,11 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.33 |
+| Contract version | 0.36 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
-| Agrees with | Tag database contract 2.10 (sections 2, 3, 5, 8, 12, 13.2, 14 and 14.1); driver interface contract 0.36 (`driver-interface.md`, #99), except at the open points of #136 |
+| Agrees with | Tag database contract 2.11 (sections 2, 3, 5, 8, 12, 13.2, 14 and 14.1); driver interface contract 0.36 (`driver-interface.md`, #99), except at the open points of #136 |
 | Owners of this contract | `scada-conf`, `libscada-conf` |
 
 This contract fixes the configuration tree that people write by hand. It has
@@ -1225,11 +1225,34 @@ name         = name_segment { "." name_segment } ;      (no space inside; a "." 
   `time`, `T#10ms`) and `0x1G` are CF-520. A `name` ends at the first
   character that cannot continue it, so `a-b` is `a`, `-`, `b` (a
   subtraction) and a name holding `-` must be written with `tag("…")`.
+- **Misreadings (CW-531).** Two forms read as something else than a tag of
+  the same name, and stage 5 warns where that tag exists: a subtraction
+  written with no space or parenthesis whose text is a tag's name
+  (`ps1.pump-2` is `ps1.pump - 2` though a tag `ps1.pump-2` exists), at
+  every level of a chain; and a literal word (`TRUE`, `FALSE`, `GOOD`,
+  `UNCERTAIN`, `BAD`) whose text, exactly as written, is a tag's name (`true`
+  when a tag `true` exists; `TRUE` beside it is not). A subtraction with a
+  space (`a - 2`) is meant as one, since a tag name holds no space. The
+  tree still validates; write the tag as `tag("…")`.
 - **Case.** Reserved words, function names and the `T#` prefix are
   case-insensitive (`IF(`, `Sum(`, `t#5s`); the units of a `time` (`ms`,
   `s`, `m`, `h`, `d`) are lower case only (`T#5S` is CF-520); the `e` of an
   exponent may be `e` or `E`; tag, parameter and variable names are
   case-sensitive, as in section 2.1.
+
+**Quoting in YAML.** An expression is a YAML scalar, and a plain one ends
+where YAML says: a space followed by `#` starts a comment, which drops the
+rest of the line, so `condition: a > 5 #x and b` is the condition `a > 5`.
+Stage 3 warns (CW-530) for every scalar typed as an expression (run-time,
+configuration, `for` value, or an expression where a number may stand) that
+a comment ended this way; the tree still validates. Either remedy silences
+it: quote the expression if the text after ` #` belongs to it, or move a
+comment that is meant as one to its own line. Write an expression as
+a quoted scalar when it holds ` #` or `: `, starts with `*`, `&`, `!`, `%`,
+`@`, `|`, `>`, `'`, `"` or `- `, or stands in a flow collection and holds a
+`,`. Double quotes need no escape for the single-quoted strings of a
+configuration expression; a `"` inside them, as in `tag("…")`, is written
+`\"`, or the expression is single-quoted with its `'` doubled.
 
 **Syntax.**
 
@@ -1680,6 +1703,9 @@ An interlock (reference 8.2 step 5, 8.4) is declared once, in the
   An output block of a program uses it as its interlock input (reference 8.4).
 - Device-side preconditions (a local/remote selector on the device, a
   jumper) are interlocks on the tags that report them.
+- An interlock given twice is CF-303 alone, though its tag is given twice
+  too: one cause, one error. An interlock with the name of another tag is
+  CF-302.
 
 ### 7.4 Safe states and fail-safe behaviour
 
@@ -1878,7 +1904,8 @@ blocks:
   `prev: true`, which reads the value of the previous cycle (reference 12.5,
   "unintended loops").
 - An output is driven by at most one block of one program (CF-916), and only
-  from the task that owns its AUTO request.
+  from the task that owns its AUTO request: an output whose `task` names
+  another task than the program's is CF-917, at that `task`.
 - The block catalogue (types, pins, parameters, defaults) is the block
   library's declaration, built in phase 6; the validator reads it from the
   library. Phase 2 validates the structure above and the block types the
@@ -2000,7 +2027,7 @@ runtime diagnostics only.
 | Code | Rule | Message |
 | --- | --- | --- |
 | CF-301 | A user tag name in `sys` | `tag names starting with sys. are reserved` |
-| CF-302 | A tag name used twice | `tag {name} is defined twice; first at {file}:{line}` |
+| CF-302 | A tag name used twice; not an interlock given twice, which is CF-303 alone (section 7.3) | `tag {name} is defined twice; first at {file}:{line}` |
 | CF-303 | A device, channel, template, policy, area, program, task, enumeration or interlock name used twice | `{kind} {name} is defined twice; first at {file}:{line}` |
 | CF-310 | A reference that does not resolve | `{kind} {name} does not exist` |
 | CF-311 | A pattern that matches nothing | `pattern {pattern} matches no tag` |
@@ -2047,6 +2074,8 @@ runtime diagnostics only.
 | CF-527 | A virtual tag whose result type does not match `value_type` | `{name}: the expression gives {type}` |
 | CF-528 | An integer literal above 2^63 − 1, or a real literal that underflows to zero or overflows (section 5.6) | `literal {text} is out of range` |
 | CF-529 | A call of a name that is not a function (section 5.6) | `{name} is not a function` |
+| CW-530 | A plain scalar typed as an expression that a comment (` #`) ended, at stage 3 (section 5.6, "Quoting in YAML") | `a comment ends this plain expression; quote the expression if " #…" belongs to it, or move the comment to its own line` |
+| CW-531 | A subtraction written with no space, or a literal word, whose text is the name of an existing tag, at stage 5 (section 5.6, "Misreadings") | `{text} is read as {a subtraction \| the literal WORD}, but tag {text} exists; write tag("{text}")` |
 | CF-516 | An integer scaling that cannot fit the value type for the raw type's whole range | `{name}: raw x gain + offset can exceed {type}` |
 | CF-517 | A `value_type` of `int64` or `uint64` with a scaling that is not integer: `divide_by` above 1, a `gain` or `offset` written as a decimal, or `exponent_from` (section 4.7) | `{name}: value_type {type} needs an integer scaling; use float64` |
 
@@ -2142,6 +2171,7 @@ runtime diagnostics only.
 | CF-914 | Pin types do not match | `block {id}: input {pin} needs {type}, {source} is {other}` |
 | CF-915 | A loop in the block graph | `blocks form a loop: {ids}; mark one source prev: true if intended` |
 | CF-916 | An output driven twice | `output {name} is driven by {a} and {b}` |
+| CF-917 | An output whose `task` is not the task of the program that drives it (section 9.2) | `output {name} has the task {t} but is driven from the task {u}` |
 | CF-920 | A structured-text error; in this version, every `.st` file (section 9.3) | `{reason}`; in this version `structured text is not available in this version` |
 | CF-921 | A `FOR` loop with non-literal bounds or more than 10,000 iterations | `FOR loop: {reason}` |
 | CF-922 | An assignment to something the program may not write | `{target} cannot be written by program {name}` |
@@ -4125,7 +4155,9 @@ the reference finds it.
 | 0.30 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c55.2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 4.7: `write_limits.max_per_day` is 0 to 100,000, refused above with CF-204 at stage 3, where the row gave no range; `scada-conf` had refused a value above 100,000 at stage 5 since D-127 (the interim cap), and the driver framework's compile with CF-641. **Migration:** no tree that validated before changes: a value above 100,000 was already refused. The refusal moves from stage 5 to stage 3, so a tree with such a value no longer reaches stages 4 to 7 and reports only that error and others of stages 1 to 3. |
 | 0.31 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c69, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 4.7 and A.5: `invert` and an explicit write encoding (`value`, `values`, `on` and `off`, `mask`) exclude each other; an output whose target has both is CF-646, the driver framework's code (driver interface contract 0.41, 17.1), given at stage 7. **Migration:** a tree with the combination was accepted and wrote the encoding as written; it is now refused at stage 7. Offline validation, which does not run stage 7, does not report it, as for every other stage-7 code. |
 | 0.32 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c47.6; the clarification https://github.com/Malekkz/MBox/issues/136#issuecomment-8058602198; #565, D-365). 10: CW-712 is retired and kept reserved. A switching output with `interlocks: []`, or with the map form and both lists empty, gets no diagnostic: the empty list is the decision ruling O-21 asks for. A switching output without `interlocks` is still refused with CF-711 (O-21 unchanged). **Migration:** CW-712 is no longer emitted; no tree that was accepted is refused, and none that was refused is accepted. A tree's warnings, and their count in `scadactl config validate` and the commit question, drop by one for each output with an empty interlock list. |
-| 0.33 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c44.T4, c47.5 and c71, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-367), with driver interface contract 0.47. 7.2 and 7.4: the `scada-io` defaults `on_shutdown: safe` and `on_control_loss: { action: safe, after: 0s }` are for a `single`, `double` or `setpoint` output; a `step`, `pulse` or `trigger` defaults to `hold` in every fail-safe key on every protocol, and a dangerous target holds by default. 7.2: the dangerous-output rule is reworded so that it gives no default `safe_state`, which stays required (CF-710). New **CW-725** for a `step`, `pulse` or `trigger` on `scada-io` that leaves out `on_shutdown` or `on_control_loss`. 7.2 and 7.4 (c71): `on_generation_change: safe` holds while the restart runs and goes safe once it exceeds its limit, as `hold` does (driver interface contract 8.13.2). **Migration:** the behaviour of `scada-conf` and the drivers does not change; the contract now says what they do. Silent change against the former text: it gave a `step`, `pulse` or `trigger` on `scada-io` the default `safe`, under which CF-719 refused one without these keys; `scada-conf` has defaulted them to `hold` since D-124, so such an output holds on shutdown and on control loss. CW-725 names each one where a key is left out; writing `on_shutdown: hold` and `on_control_loss: { action: hold }` silences it. No tree that this software accepted is refused. |
+| 0.33 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 2, C-23 option B and C-22 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-371). 5.6: the quoting advice ("Quoting in YAML") and CW-530, a stage 3 warning for every scalar typed as an expression that a YAML comment ended, interlock `condition` above all; the misreadings and CW-531, a stage 5 warning for a subtraction written with no space, or a literal word as written, whose text names an existing tag. 10.5: the two rows. **Migration:** none. Both are warnings: every tree that validated still validates, and the same tree is committed; a tree with such an expression now reports the warning. Erratum, with no change of behaviour: the header's "Agrees with" cites tag database contract 2.11 (D-369), not 2.10. |
+| 0.34 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c64 option A and c10.O4 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-373). 9.2 and 10.9: CF-917, at stage 5, for an output whose `task` is not the task of the program that drives it, at that `task`; it replaces the interim CF-1011 of stage 6 (D-163), which stays as a guard. 7.3 and 10.3: one interlock given twice is CF-303 alone, no longer CF-302 for its tag as well; an interlock with the name of another tag is still CF-302. **Migration:** no tree changes from accepted to refused or back. A tree whose output is driven from another task than its `task` was refused with CF-1011 at stage 6 and is now refused with CF-917 at stage 5, which offline validation also reports. A tree with an interlock given twice reports one error fewer. |
+| 0.36 | 2026-12-26 | 0.35 is PR 599's. Ruled by the committee under the product owner's delegation (#136 batch 1, c44.T4, c47.5 and c71, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-367), with driver interface contract 0.47. 7.2 and 7.4: the `scada-io` defaults `on_shutdown: safe` and `on_control_loss: { action: safe, after: 0s }` are for a `single`, `double` or `setpoint` output; a `step`, `pulse` or `trigger` defaults to `hold` in every fail-safe key on every protocol, and a dangerous target holds by default. 7.2: the dangerous-output rule is reworded so that it gives no default `safe_state`, which stays required (CF-710). New **CW-725** for a `step`, `pulse` or `trigger` on `scada-io` that leaves out `on_shutdown` or `on_control_loss`. 7.2 and 7.4 (c71): `on_generation_change: safe` holds while the restart runs and goes safe once it exceeds its limit, as `hold` does (driver interface contract 8.13.2). **Migration:** the behaviour of `scada-conf` and the drivers does not change; the contract now says what they do. Silent change against the former text: it gave a `step`, `pulse` or `trigger` on `scada-io` the default `safe`, under which CF-719 refused one without these keys; `scada-conf` has defaulted them to `hold` since D-124, so such an output holds on shutdown and on control loss. CW-725 names each one where a key is left out; writing `on_shutdown: hold` and `on_control_loss: { action: hold }` silences it. No tree that this software accepted is refused. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

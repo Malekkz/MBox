@@ -379,6 +379,65 @@ TEST(ScanAllocation, AThousandHelperExchangesAllocateNothing) {
     EXPECT_GT(engine->counts(0).reads, 900U);
 }
 
+// `rounds` rounds on a helper channel: 50 exchanges, then the helper out
+// for `out_steps` scans 1 ms apart (a stall), then its late result.
+void stall_rounds(ScanEngine& engine, const Hal& hal,
+                  const CompiledChannel& channel, HalChannelState& state,
+                  detail::HelperMailbox& mailbox, ReadClock& clock, int rounds,
+                  std::int64_t out_steps) {
+    for (int round = 0; round < rounds; ++round) {
+        (void)exchanges(engine, hal, channel, state, mailbox, clock, 50);
+        for (std::int64_t step = 0; step < out_steps; ++step) {
+            clock.tick();
+            engine.scan();
+        }
+        (void)detail::serve_request(hal, channel, state, mailbox, clock);
+    }
+    (void)exchanges(engine, hal, channel, state, mailbox, clock, 50);
+}
+
+// 107-f1b (D-359): stalls and their returns on a helper channel allocate
+// nothing: three rounds of exchanges, each followed by the helper out past
+// its call bound plus 1 s (a stall, applied as a failed call) and its late
+// result.
+TEST(ScanAllocation, HelperStallsAndTheirReturnsAllocateNothing) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled = compile_with(hal, scanned_tree());
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+              HalStatus::OK);
+    ReadClock clock;
+    NullTags tags;
+    detail::ChannelSlot slot;
+    slot.hand_over(state.get(), true, TEST_CALL_BOUND_NS);
+    detail::HelperMailbox mailbox(4, 4);
+    const std::array<ScanChannel, 1> channels{
+        ScanChannel{.compiled = &compiled.config.channels.at(0),
+                    .slot = &slot,
+                    .mailbox = &mailbox,
+                    .tags = &tags,
+                    .host = &test::no_control()}};
+    auto made = ScanEngine::create(hal, channels, clock);
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    const CompiledChannel& channel = compiled.config.channels.at(0);
+    // Past the stall bound in 1 ms steps.
+    constexpr std::int64_t OUT_STEPS =
+        (TEST_CALL_BOUND_NS + detail::HELPER_STALL_MARGIN_NS) / MILLISECOND_NS +
+        10;
+    constexpr int ROUNDS = 3;
+    const std::uint64_t counted = allocations_on_a_thread([&] {
+        stall_rounds(*engine, hal, channel, *state, mailbox, clock, ROUNDS,
+                     OUT_STEPS);
+    });
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(engine->counts(0).helper_stalls,
+              static_cast<std::uint64_t>(ROUNDS));
+    EXPECT_FALSE(engine->counts(0).helper_stalled);
+}
+
 TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     TestLines lines;
     const TestHal hal(lines);
@@ -552,8 +611,14 @@ void run_gone(ReadClock& clock, TestLines& lines, detail::ChannelSlot& slot,
 // counted.
 class GoneAllocation : public ::testing::Test {
 protected:
+    // The tree compiled, and the host whose reads decide control lost.
+    [[nodiscard]] virtual std::string tree() const { return inputs_tree(); }
+    [[nodiscard]] virtual detail::ScanOrderHost& host() {
+        return test::no_control();
+    }
+
     void SetUp() override {
-        HalCompiled compiled = compile_with(hal_, inputs_tree());
+        HalCompiled compiled = compile_with(hal_, tree());
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
         ASSERT_EQ(hal_.open_channel(channel(), first_), HalStatus::OK);
@@ -562,8 +627,9 @@ protected:
             ScanChannel{.compiled = &channel(),
                         .slot = &slot_,
                         .tags = &tags_,
-                        .host = &test::no_control()}};
-        auto made = ScanEngine::create(hal_, channels, clock_);
+                        .host = &host()}};
+        auto made = ScanEngine::create(hal_, channels, clock_,
+                                       detail::FailSafeSettings{.grace_ns = 0});
         ASSERT_TRUE(made.ok());
         engine_ = std::move(made).value();
     }
@@ -624,6 +690,73 @@ TEST_F(GoneAllocation, AGoneChannelAndItsReopenAllocateNothing) {
     // 2,001 reads up to the GONE one, then those after the take-over.
     EXPECT_EQ(engine_->counts(0).reads, 2'001 + (CYCLES - 7'000));
     EXPECT_EQ(lines_.reads_on_closed.load(), 0U);
+}
+
+// Control read UP for the first reads, then DOWN for good: one control
+// loss, whose safe write goes once and stays APPLIED.
+class LostHost final : public detail::ScanOrderHost {
+public:
+    SCADA_RT [[nodiscard]] bool auto_allowed(
+        std::uint32_t /*device*/, std::uint32_t /*output*/) noexcept override {
+        return true;
+    }
+    SCADA_RT void fail_safe_read(std::uint32_t /*device*/,
+                                 std::uint32_t /*output*/, std::int64_t /*now*/,
+                                 detail::FailSafeRead& out) noexcept override {
+        ++reads_;
+        out.mode.code = SCADA_OK;
+        out.mode.value.type = SCADA_TYPE_INT64;
+        out.mode.value.quality = SCADA_QUALITY_GOOD;
+        out.mode.value.value = static_cast<std::uint64_t>(OutputMode::AUTO);
+        out.control = reads_ <= UP_READS ? detail::ControlRead::UP
+                                         : detail::ControlRead::DOWN;
+    }
+
+private:
+    static constexpr std::uint64_t UP_READS = 10;
+    std::uint64_t reads_ = 0;
+};
+
+// The same with an output whose control is lost (#525's second part,
+// D-351): at the end its APPLIED row goes back to PENDING and is
+// journalled, and at the take-over of the reopened state its safe write
+// goes again, each on the counted thread.
+class GoneOutputAllocation : public GoneAllocation {
+protected:
+    [[nodiscard]] std::string tree() const override {
+        return one_device(
+                   "          - { name: button, max_age: 10ms, address: { "
+                   "line: 3, direction: input } }\n"
+                   "          - { name: lamp, access: rw, storage: volatile, "
+                   "address: { line: 5, direction: output, at_start: hold } "
+                   "}\n") +
+               "outputs:\n"
+               "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+               "target: d1.lamp, no_feedback: true, on_shutdown: safe, "
+               "on_control_loss: { action: safe, after: 0s }, "
+               "on_generation_change: hold }\n";
+    }
+    [[nodiscard]] detail::ScanOrderHost& host() override { return host_; }
+
+private:
+    LostHost host_;
+};
+
+TEST_F(GoneOutputAllocation, AnOutputsEndAndItsReopenAllocateNothing) {
+    EXPECT_EQ(counted(GoneCycles{.from = 0, .to = 5'000, .gone_at = 2'000}),
+              0U);
+    EXPECT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_EQ(engine_->fail_safe_state(0), detail::FailSafeState::PENDING);
+    HalChannelState* const reopened = take_back_and_reopen();
+    ASSERT_NE(reopened, nullptr);
+    EXPECT_EQ(counted(GoneCycles{.from = 5'000,
+                                 .to = CYCLES,
+                                 .hand_at = 7'000,
+                                 .reopened = reopened}),
+              0U);
+    EXPECT_TRUE(slot_.adopted());
+    EXPECT_EQ(engine_->counts(0).safe_writes, 2U);
+    EXPECT_EQ(engine_->fail_safe_state(0), detail::FailSafeState::APPLIED);
 }
 
 // The command thread's part, inside the counted thread: before each read

@@ -169,8 +169,9 @@ void ChannelOpener::take_back(std::size_t index, std::int64_t now) noexcept {
     const CompiledChannel& channel = channels_[index];
     // The scan thread stored GONE after its last use of the state, which
     // the status load above read with acquire: the state is this thread's.
-    // No set_safe_state: a gone device cannot be written, and a channel
-    // with outputs is never given back (D-346; their rules are D-351's).
+    // No set_safe_state: a gone device cannot be written. The scan
+    // journalled each applied fail-safe row's level as not known, and
+    // sends it again once the channel is open again (D-351).
     hal_->close_channel(channel, *entry.state);
     entry.state.reset();
     slots_[index]->reclaim();
@@ -242,6 +243,14 @@ std::size_t ChannelOpener::close_all() noexcept {
         if (entry.state == nullptr) {
             continue;
         }
+        if (slots_[index]->abandoned()) {
+            // Its helper may still be in a call with it (D-359): never
+            // closed, never freed, before the process ends without
+            // destructors.
+            [[maybe_unused]] const HalChannelState* left =
+                entry.state.release();
+            continue;
+        }
         if (!slots_[index]->adopted()) {
             ++unadopted;
         }
@@ -287,7 +296,7 @@ bool ChannelOpener::place(std::size_t index, HalChannelState& state) noexcept {
             return false;
         }
     }
-    slots_[index]->hand_over(&state, placed.helper);
+    slots_[index]->hand_over(&state, placed.helper, placed.call_bound_ns);
     log_placement(index, placed, {});
     return true;
 }

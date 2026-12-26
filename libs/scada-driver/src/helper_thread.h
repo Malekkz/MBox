@@ -10,8 +10,10 @@
 // output behaviour.
 #include <pthread.h>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string_view>
 #include "helper_mailbox.h"
 #include "scada/common/log.h"
@@ -99,11 +101,26 @@ public:
     void hand_over(HalChannelState* state) noexcept {
         state_.store(state, std::memory_order_release);
     }
-    // Any thread. The loop ends at its next cycle boundary.
+    // Any thread. The loop ends at its next cycle boundary; the request in
+    // progress makes no read_inputs from now on, only the writes the
+    // stop's rows need (D-359).
     void request_stop() noexcept {
         stop_.store(true, std::memory_order_release);
     }
-    // Joins a started thread after request_stop(); at once if none.
+    // Main thread, after request_stop(): true once the loop has ended, or
+    // false at `until_ns` (CLOCK_MONOTONIC) if it has not. Waits on a
+    // condition variable the thread signals as it ends, outside its cycle.
+    [[nodiscard]] bool wait_ended(std::int64_t until_ns) noexcept;
+    // Main thread, past the bounded wait (D-359; the systems review of the
+    // f1b plan): the thread does nothing more after the call it is in: no
+    // further HAL call, no answer published, no shared state touched. Its
+    // object, and what it borrows, must then never be destroyed: the
+    // process ends without destructors.
+    void abandon() noexcept {
+        abandoned_.store(true, std::memory_order_release);
+    }
+    // Joins a started thread after request_stop(); at once if none. Only
+    // once it has ended (wait_ended), or it waits for the call in progress.
     void join() noexcept;
     // Moves once per cycle. Any thread.
     [[nodiscard]] std::uint64_t progress() const noexcept {
@@ -144,6 +161,13 @@ private:
     ThreadPolicy policy_ = ThreadPolicy::NORMAL;
     std::atomic<HalChannelState*> state_{nullptr};
     std::atomic<bool> stop_{false};
+    std::atomic<bool> abandoned_{false};
+    // Set by the thread as its loop ends, under `ended_mutex_`, which only
+    // the thread's end and the main thread's wait take (neither is
+    // real-time).
+    std::mutex ended_mutex_;
+    std::condition_variable ended_cv_;
+    bool ended_ = false;
     std::atomic<bool> running_{false};
     std::atomic<HelperRealtime> realtime_{HelperRealtime::SCAN_NOT_REALTIME};
     std::atomic<std::uint64_t> progress_{0};

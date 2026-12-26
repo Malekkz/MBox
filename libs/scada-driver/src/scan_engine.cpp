@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -222,9 +223,6 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             for (std::uint32_t device = 0; device < compiled.devices.size();
                  ++device) {
                 const CompiledDevice& each = compiled.devices[device];
-                channel.has_outputs =
-                    channel.has_outputs ||
-                    (serves(compiled, each) && !each.outputs.empty());
                 channel.first_point.push_back(
                     static_cast<std::uint32_t>(channel.points.size()));
                 channel.first_output.push_back(
@@ -244,6 +242,7 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
                         .input = served_point && !targeted(each, point),
                         .served = served_point});
                     channel.delivered_in.push_back(0);
+                    channel.written.emplace_back();
                     PointState& state = channel.states.emplace_back();
                     const tag::TagType type = each.points[point].rules.tag_type;
                     init_point_state(state, type);
@@ -338,7 +337,10 @@ ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
             counters.write_failures.load(std::memory_order_relaxed),
         .safe_writes = counters.safe_writes.load(std::memory_order_relaxed),
         .safe_failures = counters.safe_failures.load(std::memory_order_relaxed),
-        .gone = counters.gone.load(std::memory_order_relaxed)};
+        .gone = counters.gone.load(std::memory_order_relaxed),
+        .helper_stalls = counters.helper_stalls.load(std::memory_order_relaxed),
+        .helper_stalled =
+            counters.helper_stalled.load(std::memory_order_relaxed)};
 }
 
 Demotions ScanEngine::demotions(std::size_t index,
@@ -407,6 +409,8 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     // A helper channel needs its mailbox; without one it is not served,
     // and the opener's placement guarantees one (D-359).
     channel.on_helper = slot->on_helper() && channel.served.mailbox != nullptr;
+    channel.stall_after_ns = slot->call_bound_ns() + HELPER_STALL_MARGIN_NS;
+    channel.stalled = false;
     channel.hal_ok = true;
     channel.shown_open = OpenStatus::OPEN;
     slot->adopt();
@@ -481,15 +485,8 @@ SCADA_RT bool ScanEngine::apply_read(Channel& channel, HalStatus status,
                                      std::int64_t duration_ns,
                                      std::size_t reads) noexcept {
     channel.counters->reads.fetch_add(1, std::memory_order_relaxed);
-    // GONE on a helper channel is #525's on a helper (107-f2): until then
-    // it reads as a failed call below, and the helper keeps the state.
-    if (status == HalStatus::GONE && !channel.has_outputs &&
-        !channel.on_helper && channel.served.slot != nullptr) {
-        end_gone(channel);
-        // A READ_NOW taken in this cycle: no read reached the device, so it
-        // is answered TIMEOUT NO_RESPONSE, as after a failed read (8.14).
-        return reads > 0 &&
-               answer_reads(channel, std::span<const DeliveredSample>(), reads);
+    if (ends_gone(channel, status)) {
+        return end_gone(channel, reads);
     }
     // An OK read after a failed call is the device's return (D-253, "for
     // c2"): a PENDING row is sent at once. A failed one makes it unusable
@@ -520,8 +517,8 @@ SCADA_RT bool ScanEngine::apply_read(Channel& channel, HalStatus status,
         }
     } else {
         // FAILED; ABSENT, which 13.5 allows from open_channel only; or GONE
-        // on a channel with outputs, which is not ended until the outputs'
-        // rules (D-346, D-351): the safe reading of each is that no input
+        // of a channel with no slot, which has no main thread to give its
+        // state to (ends_gone): the safe reading of each is that no input
         // was read (D-252).
         channel.counters->read_failures.fetch_add(1, std::memory_order_relaxed);
         (void)fail_inputs(channel, times, false);
@@ -536,7 +533,18 @@ SCADA_RT bool ScanEngine::apply_read(Channel& channel, HalStatus status,
                                      reads);
 }
 
-SCADA_RT void ScanEngine::end_gone(Channel& channel) noexcept {
+SCADA_RT bool ScanEngine::ends_gone(const Channel& channel,
+                                    HalStatus status) noexcept {
+    // A test channel built with its state and no slot has no main thread
+    // to give it back to: its GONE stays a FAILED call. GONE on a helper
+    // channel is #525's on a helper (107-f2): until then it reads as a
+    // failed call, and the helper keeps the state.
+    return status == HalStatus::GONE && channel.state != nullptr &&
+           !channel.on_helper && channel.served.slot != nullptr;
+}
+
+SCADA_RT bool ScanEngine::end_gone(Channel& channel,
+                                   std::size_t reads) noexcept {
     channel.counters->gone.fetch_add(1, std::memory_order_relaxed);
     // No HAL call from now on: the state is the main thread's once given
     // back (13.5).
@@ -553,8 +561,28 @@ SCADA_RT void ScanEngine::end_gone(Channel& channel) noexcept {
     // an ABSENT open; the retries' ABSENT shows the same (adopt).
     fail_unopened(channel, OpenStatus::ABSENT);
     channel.shown_open = OpenStatus::ABSENT;
-    // Last: after it the main thread may close the state.
+    // The committee's rule 1 on #525 (D-351): the level an applied
+    // fail-safe write set is no longer known; the row is PENDING again and
+    // is sent at once when the channel is open again.
+    const std::int64_t now = clock_->monotonic_ns();
+    for (const std::uint32_t row : channel.rows) {
+        table_->level_unknown(row, now);
+    }
+    // Nor is any other level written (13.5): a reopen after a generation
+    // change holds the line instead (`last_written`, D-355).
+    for (std::optional<RawValue>& level : channel.written) {
+        level.reset();
+    }
+    // In this cycle, whichever call ended it: `<output>.failsafe` shows 2.
+    publish_fail_safe_states(channel);
+    // give_back is this thread's last use of the state: after it the main
+    // thread may close it, so nothing below (and no later edit) may touch
+    // `channel.served.slot`'s state or call the HAL for this channel.
     channel.served.slot->give_back();
+    // A READ_NOW taken in this cycle: no read reached the device, so it is
+    // answered TIMEOUT NO_RESPONSE, as after a failed read (8.14).
+    return reads > 0 &&
+           answer_reads(channel, std::span<const DeliveredSample>(), reads);
 }
 
 SCADA_RT void ScanEngine::note_read(Channel& channel, HalStatus status,
@@ -602,6 +630,43 @@ SCADA_RT void ScanEngine::demote(Channel& channel) noexcept {
     }
     channel.demoted = true;
     publish_devices(channel, DeviceStatus::DEMOTED);
+}
+
+SCADA_RT void ScanEngine::keep_written(Channel& channel, const HalWrite& write,
+                                       HalWriteResult result) noexcept {
+    if (result == HalWriteResult::OK) {
+        channel.written[write.point] = write.value;
+    } else if (result == HalWriteResult::UNKNOWN) {
+        channel.written[write.point].reset();
+    }
+}
+
+SCADA_RT void ScanEngine::count_writes(Channel& channel, HalStatus status,
+                                       std::span<const HalWrite> writes,
+                                       std::span<const HalWriteResult> results,
+                                       std::int64_t sent_ns) noexcept {
+    LocalChannel& local = channel.local;
+    local.requests.add(sent_ns);
+    // A new number marks the devices this call has counted already: one
+    // request, and at most one error, per device and call.
+    ++local.write_calls;
+    for (std::size_t index = 0; index < writes.size(); ++index) {
+        keep_written(channel, writes[index], results[index]);
+        LocalDevice& device =
+            local.devices[channel.points[writes[index].point].device];
+        if (device.counted_call != local.write_calls) {
+            device.counted_call = local.write_calls;
+            device.call_failed = false;
+            ++device.counts.requests;
+        }
+        if (results[index] != HalWriteResult::OK && !device.call_failed) {
+            device.call_failed = true;
+            ++device.counts.errors;
+            if (status != HalStatus::OK) {
+                device.counts.last_status = static_cast<std::int64_t>(status);
+            }
+        }
+    }
 }
 
 SCADA_RT void ScanEngine::deliver(Channel& channel,

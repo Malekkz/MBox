@@ -850,6 +850,77 @@ TEST(Schema, TheTypesOfTemplatesAndChannelsAtTheirLimits) {
               Lines{});
 }
 
+// "<line>:<column> CW-<n>" for every warning of validating `yaml` against
+// the schema `json`, in report order, and the count of errors.
+std::pair<Lines, std::size_t> warnings_of(const std::string& json,
+                                          std::string_view yaml) {
+    const SchemaSet set = one_schema(json);
+    Diagnostics diagnostics;
+    std::optional<Document> document = parse_yaml(yaml, "f.yaml", diagnostics);
+    if (!document) {
+        return {Lines{"parse error"}, 0};
+    }
+    ScalarTypes types(*document);
+    set.validate(*document, types, "t.schema.json", "f.yaml", diagnostics);
+    Report report;
+    diagnostics.move_into(report);
+    Lines lines;
+    for (const Diagnostic& warning : report.warnings) {
+        lines.push_back(std::to_string(warning.location.line) + ":" +
+                        std::to_string(warning.location.column) + " " +
+                        code_text(warning));
+    }
+    return {lines, report.error_count};
+}
+
+// CW-530 (D-371): every form of expression that YAML cut at a comment, a
+// configuration expression, a `for` value and an expression where a number
+// may stand as well as a run-time one; not a number with a comment after
+// it, nor a quoted expression. A warning only: no error.
+TEST(Schema, AnExpressionCutAtACommentIsCW530InEveryForm) {
+    const std::string json(TEMPLATE_TYPES);
+    EXPECT_EQ(warnings_of(json,
+                          "ce: n > 1 # and n < 5\n"
+                          "fv: 1..n # minus one\n"
+                          "noe: n + 1 #2\n"),
+              (std::pair<Lines, std::size_t>{
+                  Lines{"1:5 CW-530", "2:5 CW-530", "3:6 CW-530"}, 0}));
+    EXPECT_EQ(warnings_of(json,
+                          "ce: \"n > 1\" # and n < 5\n"
+                          "fv: 9 # nine\n"
+                          "noe: 15 # fifteen\n"),
+              (std::pair<Lines, std::size_t>{Lines{}, 0}));
+    const std::string run_time =
+        R"({ "type": "object", "properties": {
+            "e": { "type": "string", "x-scada-type": "expression" },
+            "s": { "type": "string", "x-scada-type": "string" } } })";
+    EXPECT_EQ(warnings_of(run_time, "e: a > 5 #x and b\ns: text # note\n"),
+              (std::pair<Lines, std::size_t>{Lines{"1:4 CW-530"}, 0}));
+}
+
+// The CW-530 message names both remedies (contract 10.5): quoting, and a
+// comment moved to its own line.
+TEST(Schema, CW530NamesBothRemedies) {
+    const SchemaSet set = one_schema(
+        R"({ "type": "object", "properties": {
+            "e": { "type": "string", "x-scada-type": "expression" } } })");
+    Diagnostics diagnostics;
+    std::optional<Document> document =
+        parse_yaml("e: a > 5  # pump guard\n", "f.yaml", diagnostics);
+    if (!document) {
+        FAIL() << "the YAML does not parse";
+    }
+    ScalarTypes types(*document);
+    set.validate(*document, types, "t.schema.json", "f.yaml", diagnostics);
+    Report report;
+    diagnostics.move_into(report);
+    ASSERT_EQ(report.warnings.size(), 1U);
+    EXPECT_EQ(report.warnings.front().message,
+              "a comment ends this plain expression; quote the expression if "
+              "\" #\xE2\x80\xA6\" belongs to it, or move the comment to its "
+              "own line");
+}
+
 TEST(Schema, DevicePathsAreAbsoluteUnderDev) {
     const std::string json(TEMPLATE_TYPES);
     const std::string at_limit = "/dev/" + std::string(250, 'a');

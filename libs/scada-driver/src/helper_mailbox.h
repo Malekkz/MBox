@@ -63,6 +63,14 @@ struct HelperResult {
     SampleTimes times{};
 };
 
+// The HAL call a helper is in (`io-helper-stuck`'s CALL, DI 11.3).
+enum class HelperCallKind : std::uint8_t {
+    NONE = 0,  // between calls
+    SET_SAFE_STATE,
+    WRITE_OUTPUTS,
+    READ_INPUTS,
+};
+
 class HelperMailbox {
 public:
     // Outside the cycle: room for `outputs` writes of each kind and
@@ -95,6 +103,18 @@ public:
     // (one acquire load; its sequence must equal the request's), else null.
     // The result is the scan thread's until its next post.
     SCADA_RT [[nodiscard]] const HelperResult* take() noexcept;
+    // When the helper's call in progress, or its last, began
+    // (CLOCK_MONOTONIC; one acquire load): a stall is measured from the
+    // later of this and the post, per call (DI 13.1; D-359).
+    SCADA_RT [[nodiscard]] std::int64_t call_started() const noexcept {
+        return call_started_.load(std::memory_order_acquire);
+    }
+    // Any thread: the call the helper is in now, NONE between calls (one
+    // acquire load). With call_started(), the main thread's bounded wait
+    // for a helper at a stop (DI 13.1; D-359).
+    [[nodiscard]] HelperCallKind call_in_progress() const noexcept {
+        return call_kind_.load(std::memory_order_acquire);
+    }
 
     // ---- The helper thread ----
 
@@ -105,6 +125,16 @@ public:
     SCADA_RT [[nodiscard]] HelperResult& result() noexcept { return result_; }
     // Publishes the result (one release store of the request's sequence).
     SCADA_RT void answer() noexcept;
+    // Before each HAL call of a request: the call begins at `now` (one
+    // release store).
+    SCADA_RT void call_starts(std::int64_t now, HelperCallKind kind) noexcept {
+        call_started_.store(now, std::memory_order_release);
+        call_kind_.store(kind, std::memory_order_release);
+    }
+    // After each HAL call of a request: none is in progress.
+    SCADA_RT void call_ends() noexcept {
+        call_kind_.store(HelperCallKind::NONE, std::memory_order_release);
+    }
 
     // The room the mailbox was built with.
     [[nodiscard]] std::size_t outputs() const noexcept { return outputs_; }
@@ -114,6 +144,9 @@ private:
     // Each written by one side and read by the other, on lines of their own.
     alignas(MAILBOX_LINE_BYTES) std::atomic<std::uint64_t> request_seq_{0};
     alignas(MAILBOX_LINE_BYTES) std::atomic<std::uint64_t> result_seq_{0};
+    // The helper's, read by the scan.
+    alignas(MAILBOX_LINE_BYTES) std::atomic<std::int64_t> call_started_{0};
+    std::atomic<HelperCallKind> call_kind_{HelperCallKind::NONE};
     // The scan thread's own.
     alignas(MAILBOX_LINE_BYTES) std::uint64_t posted_ = 0;
     std::uint64_t taken_ = 0;
@@ -129,11 +162,19 @@ private:
 // The helper's work on one channel in one of its cycles (13.5's order):
 // if a request is posted, set_safe_state with its fail-safe writes,
 // write_outputs with its orders' writes, read_inputs if asked, each timed
-// on `clock`, then the answer. False when no request was posted. Allocates
-// nothing; the only system calls are the HAL's and the clock's.
-SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
-                            HalChannelState& state, HelperMailbox& mailbox,
-                            const Clock& clock) noexcept;
+// on `clock` and its start and end published (call_starts, call_ends),
+// then the answer. False when no request was posted. Allocates nothing;
+// the only system calls are the HAL's and the clock's.
+// At a stop (D-359, the committee's ruling on the f1b plan): once `stop`
+// is set, no read_inputs is made, only the request's set_safe_state and
+// write_outputs, which the stop's rows need. Once `abandoned` is set (the
+// main thread gave up waiting for this helper), nothing more is done after
+// the call in progress: no further call, and no answer.
+SCADA_RT bool serve_request(
+    const Hal& hal, const CompiledChannel& channel, HalChannelState& state,
+    HelperMailbox& mailbox, const Clock& clock,
+    const std::atomic<bool>* stop = nullptr,
+    const std::atomic<bool>* abandoned = nullptr) noexcept;
 
 }  // namespace scada::driver::detail
 

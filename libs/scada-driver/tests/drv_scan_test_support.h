@@ -28,6 +28,10 @@
 
 namespace scada::driver::test {
 
+// How long `--slow-read-after`'s read is held unless `--slow-read-ms` says:
+// past a helper's stall bound on the test HAL (10 ms + 1 s, D-359).
+inline constexpr std::uint32_t DEFAULT_SLOW_READ_MS = 1'500;
+
 struct ScanTestOptions {
     DriverSettings settings;
     // `--input-high N`: line N reads high; every other line reads low.
@@ -46,6 +50,14 @@ struct ScanTestOptions {
     // stop comes, so a channel closed before its join is seen (D-305 step
     // 5 after step 3).
     std::uint32_t hold_reads_after = 0;
+    // `--slow-read-after K`: the one read after the first K is held for
+    // 1.5 s, or until a channel is closed: on a helper channel whose call
+    // bound is the test HAL's (10 ms), past the stall bound of 1.01 s, so
+    // the scan applies a stall and then takes the late result (D-359).
+    std::uint32_t slow_read_after = 0;
+    // `--slow-read-ms N`: how long that read is held (default 1500 ms), so
+    // that a stop or a reload can find its helper still in it (D-359).
+    std::uint32_t slow_read_ms = DEFAULT_SLOW_READ_MS;
     // `--destroy-unjoined`: a run whose threads are not joined destroys the
     // Driver anyway, then prints the HAL's counts without destroying the
     // HAL (a thread may still call it) and ends the process at once. The
@@ -129,12 +141,17 @@ private:
     // The state a call is given, unwrapped; counts a call on a state that
     // was closed.
     SCADA_RT HalChannelState& inner_of(HalChannelState& state) const noexcept;
+    // Spins for `hold_ns`, or until a channel is closed, whichever comes first.
+    SCADA_RT void hold_open_for(std::int64_t hold_ns) const noexcept;
 
     TestLines* lines_;
     TestHal inner_;
     std::uint32_t stall_after_reads_;
     std::uint32_t hold_reads_after_;
     mutable std::atomic<std::uint64_t> held_reads_{0};
+    std::uint32_t slow_read_after_;
+    std::int64_t slow_read_ns_;
+    mutable std::atomic<std::uint64_t> slow_reads_{0};
     // Main thread only, but read by the destructor: atomics keep that
     // obviously safe whatever thread destroys the HAL.
     mutable std::atomic<std::uint32_t> fail_left_;

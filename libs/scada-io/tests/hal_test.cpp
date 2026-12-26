@@ -111,6 +111,29 @@ TEST(IoHal, AtStartPlacesTheOutputLinesAtTheOpen) {
     EXPECT_EQ(level(safe, 4), std::nullopt);
 }
 
+// The open after a generation change requests an output at the level given,
+// whatever its safe state (DI 13.5; D-355).
+TEST(IoHal, TheOpenPlacesAnOutputAtTheLevelGiven) {
+    Opened opened;
+    open(opened, "safe");
+    ASSERT_EQ(level(opened, 2), true);  // the lamp's safe state
+    driver::CompiledChannel& channel = opened.compiled.config.channels.at(0);
+    opened.hal->close_channel(channel, *opened.state);
+    opened.state.reset();
+    driver::OutputFailSafe& lamp =
+        channel.devices.at(0).outputs.at(0).fail_safe;
+    lamp.at_start = driver::AtStart::LEVEL;
+    lamp.start_level = driver::raw_bool(false);
+    ASSERT_EQ(opened.hal->open_channel(channel, opened.state), HalStatus::OK);
+    EXPECT_EQ(level(opened, 2), false);  // not `safe`
+    EXPECT_EQ(level(opened, 3), true);
+    opened.hal->close_channel(channel, *opened.state);
+    opened.state.reset();
+    lamp.start_level = driver::raw_bool(true);
+    ASSERT_EQ(opened.hal->open_channel(channel, opened.state), HalStatus::OK);
+    EXPECT_EQ(level(opened, 2), true);  // not `hold`, 0 in fresh memory
+}
+
 // Nothing is sent to a disabled device (DI 3.5; #517): its `safe` outputs
 // are not placed at the open, a write to one is refused and stores nothing,
 // and it has no sample.

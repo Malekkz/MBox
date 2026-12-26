@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 #include <sched.h>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <fstream>
@@ -19,6 +20,7 @@
 #include "../src/scan_worker.h"
 #include "compile_fixture.h"
 #include "hal_fixture.h"
+#include "scada/common/clock.h"
 #include "scada/common/status.h"
 #include "scada/common/thread_policy.h"
 #include "scada/driver/compiled.h"
@@ -40,6 +42,8 @@ using detail::ScanPeriod;
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 constexpr std::chrono::seconds LIMIT{10};
+constexpr std::int64_t ONE_SECOND_NS = 1'000'000'000;
+constexpr std::int64_t SHORT_WAIT_NS = 50'000'000;
 constexpr std::int64_t PERIOD_NS = 10'000'000;
 
 TEST(HelperPriority, IsOneBelowTheScansWhenTheScanIsRealTime) {
@@ -77,6 +81,29 @@ std::string thread_name(pid_t thread) {
     std::getline(comm, name);
     return name;
 }
+
+// A read that holds its caller until released, as a call stuck in the
+// kernel would, through the test HAL's `before_read`.
+class HeldRead {
+public:
+    explicit HeldRead(TestLines& lines) {
+        lines.before_read = [this] {
+            in_call_.store(true);
+            while (!released_.load()) {
+                std::this_thread::yield();
+            }
+        };
+    }
+    // The read was entered, within LIMIT.
+    [[nodiscard]] bool entered() const {
+        return within_limit([this] { return in_call_.load(); });
+    }
+    void release() { released_.store(true); }
+
+private:
+    std::atomic<bool> in_call_{false};
+    std::atomic<bool> released_{false};
+};
 
 // One device with input `button` (line 3), opened on the test HAL, and a
 // helper's setup around it.
@@ -181,6 +208,40 @@ TEST_F(HelperThreadTest, ASetupWithANullPartDoesNotStart) {
     missing.mailbox = nullptr;
     HelperThread helper(missing);
     EXPECT_EQ(helper.start().code(), StatusCode::INVALID_ARGUMENT);
+}
+
+// 107-f1b-2 (D-359): a helper asked to stop ends at its cycle boundary,
+// and says so to the main thread's bounded wait.
+TEST_F(HelperThreadTest, AStoppedHelperSaysItHasEnded) {
+    HelperThread helper(setup());
+    ASSERT_TRUE(helper.start().ok());
+    helper.hand_over(state());
+    helper.request_stop();
+    EXPECT_TRUE(helper.wait_ended(scada::monotonic_ns() + ONE_SECOND_NS));
+    helper.join();
+}
+
+// A helper inside a call that does not return is not ended at the wait's
+// deadline. Given up on (abandoned), it makes no further call and answers
+// nothing once its call returns, then ends; the test lets the call return
+// so that the thread is joined (no leak under the sanitizers).
+TEST_F(HelperThreadTest, AnAbandonedHelperAnswersNothingAfterItsCall) {
+    HeldRead held(lines());
+    HelperThread helper(setup());
+    ASSERT_TRUE(helper.start().ok());
+    helper.hand_over(state());
+    post_read();
+    ASSERT_TRUE(held.entered());
+    helper.request_stop();
+    EXPECT_FALSE(helper.wait_ended(scada::monotonic_ns() + SHORT_WAIT_NS));
+    EXPECT_EQ(mailbox().call_in_progress(),
+              detail::HelperCallKind::READ_INPUTS);
+    helper.abandon();
+    held.release();
+    EXPECT_TRUE(helper.wait_ended(scada::monotonic_ns() + ONE_SECOND_NS));
+    helper.join();
+    EXPECT_EQ(mailbox().take(), nullptr);  // no answer published
+    EXPECT_EQ(helper.served(), 0U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
