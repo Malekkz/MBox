@@ -211,6 +211,14 @@ FailureTracker::TimeoutEnd FailureTracker::probe_timed_out(
     return {};
 }
 
+void FailureTracker::probe_answer_seen() noexcept {
+    // As its time-out would add to the run: only while no unit is eligible
+    // (D-375); otherwise a probe's answer leaves the run alone (R10).
+    if (!any_eligible()) {
+        answer_seen();
+    }
+}
+
 void FailureTracker::answer_seen() noexcept {
     run_length_ = 0;
     std::fill(run_units_.begin(), run_units_.end(), false);

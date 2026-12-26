@@ -159,9 +159,16 @@ public:
     // connection.
     // Otherwise, or with the rule off, it adds nothing (D-140) and ends as
     // `probe_ended` with no answer does. A probe cut short to its window,
-    // or ended by a gateway's exception, is never passed here.
+    // or answered (`probe_answer_seen`), is never passed here.
     SCADA_RT TimeoutEnd probe_timed_out(std::uint32_t device,
                                         std::int64_t now_ns) noexcept;
+
+    // A probe of a demoted or refusing device was answered, with data or
+    // by a gateway's exception (0x0A, 0x0B). It empties the run exactly when
+    // its time-out would have added to it: while no unit is eligible
+    // (D-375). Otherwise it neither empties nor adds (D-140, R10). Call it
+    // before `probe_ended`, which may make the device eligible again.
+    SCADA_RT void probe_answer_seen() noexcept;
 
     // Any valid answer from any unit, an exception answer included, empties
     // the run (7.3).

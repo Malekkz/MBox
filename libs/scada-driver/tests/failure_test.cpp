@@ -249,16 +249,41 @@ TEST(Failure, WithNoUnitEligibleAProbeTimeOutAddsToTheRun) {
     EXPECT_TRUE(tracked.probe_timed_out(FIRST, 31 * SECOND).lost);
 }
 
-TEST(Failure, AGatewayExceptionToAProbeEmptiesTheRun) {
-    // Two probe time-outs, then an exception answer (answer_seen, as the
-    // engine passes it), then two more: never three in a row.
+TEST(Failure, WithNoUnitEligibleAProbeAnswerEmptiesTheRun) {
+    // Two probe time-outs, then a probe answered (a gateway's exception or
+    // data, as the engine passes either), then two more: never three in a
+    // row (D-375: an answer empties the run when its time-out would add).
     FailureTracker tracked = all_demoted(3);
     EXPECT_FALSE(tracked.probe_timed_out(FIRST, 11 * SECOND).lost);
     EXPECT_FALSE(tracked.probe_timed_out(SECOND_DEVICE, 11 * SECOND).lost);
-    tracked.answer_seen();
+    tracked.probe_answer_seen();
     EXPECT_EQ(tracked.timeout_run(), 0U);
     EXPECT_FALSE(tracked.probe_timed_out(FIRST, 31 * SECOND).lost);
     EXPECT_FALSE(tracked.probe_timed_out(SECOND_DEVICE, 31 * SECOND).lost);
+}
+
+TEST(Failure, WithNoUnitEligibleTimeOutAnswerTimeOutNeverLoses) {
+    // lost_after_timeouts 2: a time-out, a probe answered, a time-out.
+    FailureTracker tracked = all_demoted(2);
+    EXPECT_FALSE(tracked.probe_timed_out(FIRST, 11 * SECOND).lost);
+    tracked.probe_answer_seen();
+    EXPECT_FALSE(tracked.probe_timed_out(FIRST, 31 * SECOND).lost);
+    EXPECT_EQ(tracked.timeout_run(), 1U);
+}
+
+TEST(Failure, WithAnEligibleUnitAProbeAnswerLeavesTheRun) {
+    // R10 stands while a unit is eligible: unit 2's read time-outs build
+    // the run, and an answer to unit 1's probe neither empties it nor adds.
+    FailureTracker tracked(
+        {{.unit_id = 1, .rules = rules(1)}, {.unit_id = 2, .rules = rules(9)}},
+        5);
+    tracked.connected(0);
+    fail(tracked, FIRST, 1, SECOND);
+    ASSERT_EQ(tracked.state(FIRST), DeviceStatus::DEMOTED);
+    EXPECT_FALSE(tracked.read_timed_out(SECOND_DEVICE, 2 * SECOND).lost);
+    EXPECT_FALSE(tracked.read_timed_out(SECOND_DEVICE, 2 * SECOND).lost);
+    tracked.probe_answer_seen();
+    EXPECT_EQ(tracked.timeout_run(), 2U);
 }
 
 TEST(Failure, WithAnEligibleUnitAProbeTimeOutAddsNothing) {

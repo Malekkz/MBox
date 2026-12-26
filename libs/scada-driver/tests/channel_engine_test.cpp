@@ -1101,6 +1101,31 @@ TEST(ChannelEngine, AGatewayExceptionBetweenProbeTimeOutsKeepsTheConnection) {
     EXPECT_EQ(rig.engine.counts().own_closes, 0U);
 }
 
+TEST(ChannelEngine, WithNoUnitEligibleAProbesDataAnswerEmptiesTheRun) {
+    // D-375: both units demoted, unit 1 dead. Once unit 1's probes have
+    // added to the run, unit 2 comes back: the exchange in which its probe
+    // is answered with data leaves the run empty, before any poll of it
+    // (lost_after_timeouts 10, so nothing is lost meanwhile).
+    CompiledChannel channel =
+        channel_of(2, quick_failure(0, 1), TransportKind::TCP);
+    channel.connection.lost_after_timeouts = 10;
+    Rig rig(std::move(channel), 2);
+    all_demoted(rig, Fault::SILENT, Fault::SILENT);
+    rig.run_until(5 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    ASSERT_EQ(rig.state(1), DeviceStatus::DEMOTED);
+    ASSERT_GE(rig.engine.failures().timeout_run(), 1U);
+    rig.bus.fault(2, Fault::NONE);
+    // One exchange at a time, until unit 2's probe is answered.
+    for (int index = 0; index < 10'000 && rig.state(1) == DeviceStatus::DEMOTED;
+         ++index) {
+        rig.clock.advance_to(
+            std::max(rig.clock.monotonic_ns(), rig.engine.step()));
+    }
+    ASSERT_NE(rig.state(1), DeviceStatus::DEMOTED);
+    EXPECT_EQ(rig.engine.failures().timeout_run(), 0U);
+}
+
 TEST(ChannelEngine, AnAllDemotedRtuOverTcpChannelKeepsItsConnection) {
     // `rtu_over_tcp` has no run (7.3): probe time-outs close nothing.
     Rig rig(two_demoted_after_one(TransportKind::RTU_OVER_TCP), 2);
@@ -1885,9 +1910,10 @@ TEST(ChannelEngine, KeysOutOfRangeAreRefusedWhenTheEngineIsBuilt) {
     EXPECT_EQ(rig.transport.connects(), 0);
 }
 
-TEST(ChannelEngine, AProbeAnswerLeavesTheReconnectBackOffAndTheRun) {
-    // R10: a probe's answer neither empties the run of time-outs nor
-    // resets the reconnect back-off (only a poll's answer does).
+TEST(ChannelEngine, WithNoUnitEligibleAProbeAnswerEmptiesTheRun) {
+    // D-375, which supersedes R10 in part: the only unit is demoted, so no
+    // unit is eligible and a probe's time-out would add to the run; its
+    // answer empties it.
     Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
     rig.bus.fault(1, Fault::SILENT);
     rig.run_until(500 * MILLISECOND);
@@ -1898,7 +1924,40 @@ TEST(ChannelEngine, AProbeAnswerLeavesTheReconnectBackOffAndTheRun) {
     // after its exchange, before the recovered device's own poll.
     rig.run_until(1100 * MILLISECOND);
     EXPECT_EQ(rig.state(0), DeviceStatus::INITIALISING);
-    EXPECT_EQ(rig.engine.failures().timeout_run(), 1U);
+    EXPECT_EQ(rig.engine.failures().timeout_run(), 0U);
+}
+
+TEST(ChannelEngine, WithAUnitEligibleAProbeAnswerLeavesTheRun) {
+    // R10, where it stands (D-375): unit 2 is polled and silent, so its
+    // read time-outs build the run (lost_after_timeouts 10: nothing is
+    // lost); unit 1 is demoted, then its probe is answered, with data
+    // (busy) or by a gateway's exception. That exchange leaves the run as
+    // it was.
+    for (const Fault answer : {Fault::BUSY, Fault::UNREACHABLE}) {
+        CompiledChannel channel =
+            channel_of(2, quick_failure(0, 100), TransportKind::TCP);
+        channel.devices[0].failure.demote_after = 1;
+        channel.connection.lost_after_timeouts = 10;
+        Rig rig(std::move(channel), 2);
+        rig.bus.fault(1, Fault::SILENT);
+        rig.bus.fault(2, Fault::SILENT);
+        rig.run_until(500 * MILLISECOND);
+        ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+        ASSERT_NE(rig.state(1), DeviceStatus::DEMOTED);
+        rig.bus.fault(1, answer);
+        // One exchange at a time, until unit 1's probe has gone out.
+        const std::size_t sent = requests_of(rig.bus, 1);
+        std::uint32_t before = 0;
+        for (int index = 0; index < 10'000 && requests_of(rig.bus, 1) == sent;
+             ++index) {
+            before = rig.engine.failures().timeout_run();
+            rig.clock.advance_to(
+                std::max(rig.clock.monotonic_ns(), rig.engine.step()));
+        }
+        ASSERT_GT(requests_of(rig.bus, 1), sent);
+        ASSERT_GE(before, 1U);
+        EXPECT_EQ(rig.engine.failures().timeout_run(), before);
+    }
 }
 
 // --- Tests the mutation pass of Q15 asked for -----------------------------

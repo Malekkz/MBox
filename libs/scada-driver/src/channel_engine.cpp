@@ -1126,8 +1126,10 @@ void ChannelEngine::answered(const Choice& choice,
     }
     if (choice.kind == Choice::Kind::PROBE) {
         // The device answered, busy or not: it is alive (7.4). A probe
-        // neither adds to the run of time-outs nor empties it, nor resets
-        // the reconnect back-off (7.3; the lead's ruling R10).
+        // empties the run of time-outs only while no unit is eligible, when
+        // its time-out would add to it (D-375); otherwise it neither adds
+        // nor empties (R10). It never resets the reconnect back-off.
+        failures_.probe_answer_seen();
         failures_.probe_ended(device, true, now, refuses_service(decoded));
         scheduler_.probe_done();
         // The device answered: none of its requests is failing (D-283).
@@ -1272,11 +1274,10 @@ void ChannelEngine::probe_failed(const Choice& choice, DeviceRun& run, End end,
     const std::uint32_t device = choice.device;
     bool lost = false;
     if (end == End::UNREACHABLE) {
-        // A gateway's exception is a valid frame, as for a read: it proves
-        // the connection and empties the run (7.3; D-375).
-        answered_since_connect_ = true;
-        backoff_ns_ = channel_->connection.reconnect_min_ns;
-        failures_.answer_seen();
+        // A gateway's exception is a valid frame: with no unit eligible it
+        // empties the run, as its time-out would have added to it (7.3;
+        // D-375); it resets no reconnect back-off (R10).
+        failures_.probe_answer_seen();
         failures_.probe_ended(device, false, now);
     } else if (end != End::TIMEOUT) {
         failures_.probe_ended(device, false, now);
