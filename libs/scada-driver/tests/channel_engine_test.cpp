@@ -4182,22 +4182,45 @@ void set_sample_kind_registers(Rig& rig) {
 // The sample of another kind is BAD with OUT_OF_RANGE, never converted, and
 // counted in `sample_kind` and in `invalid` (11.1); the point of the right
 // kind beside it is written as usual, and the answer is not broken.
+::testing::AssertionResult refused_and_counted(Rig& rig, std::uint32_t device) {
+    const RecordingTags::Written wrong = rig.tags.point(device, 0);
+    const RecordingTags::Written right = rig.tags.point(device, 1);
+    const DeviceCounts counted = rig.engine.device_counts(device);
+    const bool refused =
+        wrong.quality == tag::Quality::BAD &&
+        rig.tags.has_flag(device, 0, Flag::OUT_OF_RANGE) && wrong.value != 5 &&
+        right.quality == tag::Quality::GOOD && right.value == 6 &&
+        counted.sample_kind >= 1 && counted.invalid == counted.sample_kind;
+    if (refused) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << "device " << device << ": sample_kind " << counted.sample_kind
+           << ", invalid " << counted.invalid;
+}
+
+// The device's SAMPLE_KIND event: one, naming point 0 and a SIGNED sample.
+::testing::AssertionResult noted_once(ChannelEngine& engine,
+                                      std::uint32_t device) {
+    EventRecord record;
+    const std::uint64_t count =
+        taken(engine, device, DeviceEvent::SAMPLE_KIND, &record);
+    if (count == 1 && record.check == 0 &&
+        record.reason == static_cast<std::uint8_t>(RawKind::SIGNED)) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << "device " << device << ": count " << count << ", point "
+           << record.check << ", kind " << int{record.reason};
+}
+
 TEST(EngineSampleKind, ASampleOfAnotherKindIsBadAndCountedInInvalid) {
     Rig rig(sample_kind_channel(), 2);
     set_sample_kind_registers(rig);
     ASSERT_TRUE(rig.engine.status().ok());
     rig.run_until(300 * MILLISECOND);
-    for (std::uint32_t device = 0; device < 2; ++device) {
-        EXPECT_EQ(rig.tags.point(device, 0).quality, tag::Quality::BAD);
-        EXPECT_TRUE(rig.tags.has_flag(device, 0, Flag::OUT_OF_RANGE));
-        EXPECT_NE(rig.tags.point(device, 0).value, 5);
-        EXPECT_EQ(rig.tags.point(device, 1).quality, tag::Quality::GOOD);
-        EXPECT_EQ(rig.tags.point(device, 1).value, 6);
-        const std::uint64_t counted =
-            rig.engine.device_counts(device).sample_kind;
-        EXPECT_GE(counted, 1U) << device;
-        EXPECT_EQ(rig.engine.device_counts(device).invalid, counted);
-    }
+    EXPECT_TRUE(refused_and_counted(rig, 0));
+    EXPECT_TRUE(refused_and_counted(rig, 1));
     EXPECT_EQ(rig.engine.counts().broken, 0U);
 }
 
@@ -4207,21 +4230,13 @@ TEST(EngineSampleKind, TheRecordIsNotedOncePerDevice) {
     Rig rig(sample_kind_channel(), 2);
     set_sample_kind_registers(rig);
     rig.run_until(300 * MILLISECOND);
-    for (std::uint32_t device = 0; device < 2; ++device) {
-        EventRecord record;
-        EXPECT_EQ(taken(rig.engine, device, DeviceEvent::SAMPLE_KIND, &record),
-                  1U)
-            << device;
-        EXPECT_EQ(record.check, 0U);
-        EXPECT_EQ(record.reason, static_cast<std::uint8_t>(RawKind::SIGNED));
-    }
+    EXPECT_TRUE(noted_once(rig.engine, 0));
+    EXPECT_TRUE(noted_once(rig.engine, 1));
     const std::uint64_t counted = rig.engine.device_counts(0).sample_kind;
     rig.run_until(2 * SECOND);
     EXPECT_GT(rig.engine.device_counts(0).sample_kind, counted);
-    for (std::uint32_t device = 0; device < 2; ++device) {
-        EXPECT_EQ(taken(rig.engine, device, DeviceEvent::SAMPLE_KIND), 0U)
-            << device;
-    }
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::SAMPLE_KIND), 0U);
+    EXPECT_EQ(taken(rig.engine, 1, DeviceEvent::SAMPLE_KIND), 0U);
 }
 
 // Samples of the raw type note and count nothing.
