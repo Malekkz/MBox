@@ -660,6 +660,99 @@ TEST(Configure, ADisabledDeviceHasNoCW609) {
         "first: 0, last: 1 } ] }\n"))));
 }
 
+// --- CW-641: a device whose keep-alive cannot be served ----------------
+
+bool has_no_keepalive_warning(const std::vector<std::string>& warnings) {
+    return std::ranges::any_of(warnings, [](const std::string& warning) {
+        return warning.find("CW-641") != std::string::npos;
+    });
+}
+
+// One point p at register 1 that takes its quality from s at register 300,
+// so the two are one cluster in two requests: a chain with no part that can
+// be read alone (D-135 K1, E1).
+std::string chained_points() {
+    return point("s", "table: holding, register: 300") +
+           "        - { name: p, address: { table: holding, register: 1 }, "
+           "quality_from: [ { point: s, map: { 0: good, default: bad } } ] "
+           "}\n";
+}
+
+TEST(Configure, ADeviceThatReadsOnlySideEffectsWithKeepaliveIsCW641) {
+    // #136 D-8, D-383: given at stage 7 by the framework, at the device,
+    // naming it; a device no request can probe gets CW-609 as well.
+    const std::vector<std::string> warnings = warnings_of(one_device(
+        point("p", "table: holding, register: 1"),
+        "        keepalive: 10s\n"
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n"));
+    ASSERT_EQ(warnings.size(), 2U) << joined(warnings);
+    EXPECT_TRUE(std::ranges::find(
+                    warnings,
+                    "drivers/modbus/c1.yaml:6:9: warning CW-641: device d1: "
+                    "keepalive cannot be served: every request reads a "
+                    "side_effect or exclusive range or is part of a chain "
+                    "that cannot be read alone; no keep-alive is sent") !=
+                warnings.end())
+        << joined(warnings);
+    EXPECT_TRUE(has_no_probe_warning(warnings));
+}
+
+TEST(Configure, AChainWithNoPartReadAloneWithKeepaliveIsCW641) {
+    // No side effect, so a whole poll cycle probes it (no CW-609), but no
+    // request keeps it alive.
+    const Compiled compiled =
+        compile_ok(one_device(chained_points(), "        keepalive: 10s\n"));
+    ASSERT_NE(first_device(compiled), nullptr);
+    EXPECT_FALSE(first_device(compiled)->plan.keepalive.has_value());
+    const std::vector<std::string> warnings =
+        warnings_of(one_device(chained_points(), "        keepalive: 10s\n"));
+    EXPECT_TRUE(has_no_keepalive_warning(warnings)) << joined(warnings);
+    EXPECT_FALSE(has_no_probe_warning(warnings)) << joined(warnings);
+}
+
+TEST(Configure, AKeepaliveThatCanBeServedHasNoCW641) {
+    // A point outside the ranges and every chain is the keep-alive.
+    EXPECT_FALSE(has_no_keepalive_warning(warnings_of(one_device(
+        point("p", "table: holding, register: 1") +
+            point("q", "table: holding, register: 20"),
+        "        keepalive: 10s\n"
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n"))));
+    // A chain beside a point of its own: that point is the keep-alive.
+    EXPECT_FALSE(has_no_keepalive_warning(warnings_of(one_device(
+        chained_points() + point("q", "table: holding, register: 150"),
+        "        keepalive: 10s\n"))));
+}
+
+TEST(Configure, KeepaliveOffOrADisabledDeviceHasNoCW641) {
+    const std::string side_effect =
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n";
+    EXPECT_FALSE(has_no_keepalive_warning(warnings_of(
+        one_device(point("p", "table: holding, register: 1"), side_effect))));
+    EXPECT_FALSE(has_no_keepalive_warning(
+        warnings_of(one_device(point("p", "table: holding, register: 1"),
+                               "        keepalive: off\n" + side_effect))));
+    EXPECT_FALSE(has_no_keepalive_warning(warnings_of(one_device(
+        point("p", "table: holding, register: 1"),
+        "        enabled: false\n        keepalive: 10s\n" + side_effect))));
+}
+
+TEST(Configure, AnIdentityDeviceWithNoKeepAliveRequestIsCW641) {
+    // Its identity request keeps it alive only while it identifies; once
+    // RUNNING no request does (6.5).
+    const std::vector<std::string> warnings = warnings_of(one_device(
+        point("p", "table: holding, register: 1"),
+        "        keepalive: 10s\n"
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n"
+        "        identify: [ { address: { table: holding, register: 50 }, "
+        "equals: 7 } ]\n"));
+    EXPECT_TRUE(has_no_keepalive_warning(warnings)) << joined(warnings);
+    EXPECT_FALSE(has_no_probe_warning(warnings)) << joined(warnings);
+}
+
 }  // namespace
 }  // namespace scada::drv_modbus::test
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
