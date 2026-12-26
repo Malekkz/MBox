@@ -154,7 +154,9 @@ public:
     // eligible (as `read_timed_out` defines it) the probe adds one to the
     // run, and the connection is lost when the run holds at least
     // `lost_after_timeouts` requests; such a probe does not double the
-    // back-off (as D-139 counts no demotion for the read that loses).
+    // back-off and keeps its due time (as D-139 counts no demotion for the
+    // read that loses), so the device is probed again at once on the next
+    // connection.
     // Otherwise, or with the rule off, it adds nothing (D-140) and ends as
     // `probe_ended` with no answer does. A probe cut short to its window,
     // or ended by a gateway's exception, is never passed here.

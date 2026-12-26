@@ -969,7 +969,8 @@ bool all_comm_failed(const Rig& rig, std::uint32_t devices) {
 // CONNECTING, up to `limit_ns`: since D-375 a channel whose every unit is
 // demoted reconnects by its probes' time-outs, so a fixed instant may fall
 // between a close and the reconnect.
-void run_until_connected(Rig& rig, std::uint32_t device, std::int64_t limit_ns) {
+void run_until_connected(Rig& rig, std::uint32_t device,
+                         std::int64_t limit_ns) {
     while (rig.state(device) == DeviceStatus::CONNECTING &&
            rig.clock.monotonic_ns() < limit_ns) {
         rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);

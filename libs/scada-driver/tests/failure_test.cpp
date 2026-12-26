@@ -229,9 +229,9 @@ TEST(Failure, WithoutTheRuleATimeoutRunNeverLosesTheConnection) {
 // Two units demoted at once (demote_after 1, lost_after_timeouts `lost`),
 // at 1 s: no unit is eligible.
 FailureTracker all_demoted(std::uint32_t lost) {
-    FailureTracker tracked({{.unit_id = 1, .rules = rules(1)},
-                            {.unit_id = 2, .rules = rules(1)}},
-                           lost);
+    FailureTracker tracked(
+        {{.unit_id = 1, .rules = rules(1)}, {.unit_id = 2, .rules = rules(1)}},
+        lost);
     tracked.connected(0);
     fail(tracked, FIRST, 1, SECOND);
     fail(tracked, SECOND_DEVICE, 1, SECOND);
@@ -264,9 +264,9 @@ TEST(Failure, AGatewayExceptionToAProbeEmptiesTheRun) {
 TEST(Failure, WithAnEligibleUnitAProbeTimeOutAddsNothing) {
     // D-140 unchanged: unit 2 is still polled, so unit 1's probes add
     // nothing to the run however many time out.
-    FailureTracker tracked({{.unit_id = 1, .rules = rules(1)},
-                            {.unit_id = 2, .rules = rules()}},
-                           2);
+    FailureTracker tracked(
+        {{.unit_id = 1, .rules = rules(1)}, {.unit_id = 2, .rules = rules()}},
+        2);
     tracked.connected(0);
     fail(tracked, FIRST, 1, SECOND);
     ASSERT_EQ(tracked.state(FIRST), DeviceStatus::DEMOTED);
