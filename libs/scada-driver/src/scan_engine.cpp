@@ -222,9 +222,6 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             for (std::uint32_t device = 0; device < compiled.devices.size();
                  ++device) {
                 const CompiledDevice& each = compiled.devices[device];
-                channel.has_outputs =
-                    channel.has_outputs ||
-                    (serves(compiled, each) && !each.outputs.empty());
                 channel.first_point.push_back(
                     static_cast<std::uint32_t>(channel.points.size()));
                 channel.first_output.push_back(
@@ -481,15 +478,8 @@ SCADA_RT bool ScanEngine::apply_read(Channel& channel, HalStatus status,
                                      std::int64_t duration_ns,
                                      std::size_t reads) noexcept {
     channel.counters->reads.fetch_add(1, std::memory_order_relaxed);
-    // GONE on a helper channel is #525's on a helper (107-f2): until then
-    // it reads as a failed call below, and the helper keeps the state.
-    if (status == HalStatus::GONE && !channel.has_outputs &&
-        !channel.on_helper && channel.served.slot != nullptr) {
-        end_gone(channel);
-        // A READ_NOW taken in this cycle: no read reached the device, so it
-        // is answered TIMEOUT NO_RESPONSE, as after a failed read (8.14).
-        return reads > 0 &&
-               answer_reads(channel, std::span<const DeliveredSample>(), reads);
+    if (ends_gone(channel, status)) {
+        return end_gone(channel, reads);
     }
     // An OK read after a failed call is the device's return (D-253, "for
     // c2"): a PENDING row is sent at once. A failed one makes it unusable
@@ -520,8 +510,8 @@ SCADA_RT bool ScanEngine::apply_read(Channel& channel, HalStatus status,
         }
     } else {
         // FAILED; ABSENT, which 13.5 allows from open_channel only; or GONE
-        // on a channel with outputs, which is not ended until the outputs'
-        // rules (D-346, D-351): the safe reading of each is that no input
+        // of a channel with no slot, which has no main thread to give its
+        // state to (ends_gone): the safe reading of each is that no input
         // was read (D-252).
         channel.counters->read_failures.fetch_add(1, std::memory_order_relaxed);
         (void)fail_inputs(channel, times, false);
@@ -536,7 +526,18 @@ SCADA_RT bool ScanEngine::apply_read(Channel& channel, HalStatus status,
                                      reads);
 }
 
-SCADA_RT void ScanEngine::end_gone(Channel& channel) noexcept {
+SCADA_RT bool ScanEngine::ends_gone(const Channel& channel,
+                                    HalStatus status) noexcept {
+    // A test channel built with its state and no slot has no main thread
+    // to give it back to: its GONE stays a FAILED call. GONE on a helper
+    // channel is #525's on a helper (107-f2): until then it reads as a
+    // failed call, and the helper keeps the state.
+    return status == HalStatus::GONE && channel.state != nullptr &&
+           !channel.on_helper && channel.served.slot != nullptr;
+}
+
+SCADA_RT bool ScanEngine::end_gone(Channel& channel,
+                                   std::size_t reads) noexcept {
     channel.counters->gone.fetch_add(1, std::memory_order_relaxed);
     // No HAL call from now on: the state is the main thread's once given
     // back (13.5).
@@ -553,8 +554,23 @@ SCADA_RT void ScanEngine::end_gone(Channel& channel) noexcept {
     // an ABSENT open; the retries' ABSENT shows the same (adopt).
     fail_unopened(channel, OpenStatus::ABSENT);
     channel.shown_open = OpenStatus::ABSENT;
-    // Last: after it the main thread may close the state.
+    // The committee's rule 1 on #525 (D-351): the level an applied
+    // fail-safe write set is no longer known; the row is PENDING again and
+    // is sent at once when the channel is open again.
+    const std::int64_t now = clock_->monotonic_ns();
+    for (const std::uint32_t row : channel.rows) {
+        table_->level_unknown(row, now);
+    }
+    // In this cycle, whichever call ended it: `<output>.failsafe` shows 2.
+    publish_fail_safe_states(channel);
+    // give_back is this thread's last use of the state: after it the main
+    // thread may close it, so nothing below (and no later edit) may touch
+    // `channel.served.slot`'s state or call the HAL for this channel.
     channel.served.slot->give_back();
+    // A READ_NOW taken in this cycle: no read reached the device, so it is
+    // answered TIMEOUT NO_RESPONSE, as after a failed read (8.14).
+    return reads > 0 &&
+           answer_reads(channel, std::span<const DeliveredSample>(), reads);
 }
 
 SCADA_RT void ScanEngine::note_read(Channel& channel, HalStatus status,

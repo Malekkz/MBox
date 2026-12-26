@@ -1095,6 +1095,28 @@ TEST_F(FailSafeLogTest, ARowReachingFailedIsLogged) {
     EXPECT_EQ(lines_with(lines, "L3|output's fail-safe state changed|"), 1U);
 }
 
+// A row whose channel went away (13.5; D-351): one WARNING record with
+// EVENT level_unknown, FROM applied and TO pending.
+TEST_F(FailSafeLogTest, ALevelNoLongerKnownIsAWarningWithItsChange) {
+    log_->record(
+        engine(),
+        FailSafeRecord{.mono_ns = 7,
+                       .row = 0,
+                       .event = detail::FailSafeEvent::LEVEL_UNKNOWN,
+                       .from = detail::FailSafeState::APPLIED,
+                       .to = detail::FailSafeState::PENDING,
+                       .condition = detail::FailSafeCondition::CONTROL_LOST,
+                       .control = ControlRead::DOWN});
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(lines_with(lines,
+                         "io-failsafe|OUTPUT=lamp_cmd|EVENT=level_unknown|"
+                         "CONDITION=control_lost|FROM=applied|TO=pending|"
+                         "CONTROL=down|MONO_NS=7"),
+              1U);
+    // At WARNING (4).
+    EXPECT_EQ(lines_with(lines, "L4|output's channel went away"), 1U);
+}
+
 // The journal's lost records are logged once per growth, with the total.
 TEST_F(FailSafeLogTest, LostJournalRecordsAreLoggedOncePerGrowth) {
     const std::array<ScanChannel, 1> channels{

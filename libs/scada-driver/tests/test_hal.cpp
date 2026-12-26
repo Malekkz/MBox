@@ -12,6 +12,7 @@
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -265,6 +266,9 @@ HalStatus TestHal::open_channel(
     const CompiledChannel& channel,
     std::unique_ptr<HalChannelState>& state) const noexcept {
     ++lines_->opens;
+    if (lines_->before_open) {
+        lines_->before_open();
+    }
     // The strong guarantee (13.5): a failure has requested no line.
     if (lines_->absent) {
         return HalStatus::ABSENT;
@@ -274,6 +278,10 @@ HalStatus TestHal::open_channel(
         return HalStatus::ABSENT;  // the chip that went is still away
     }
     if (lines_->failing_open) {
+        return HalStatus::FAILED;
+    }
+    if (lines_->failing_opens > 0) {
+        --lines_->failing_opens;
         return HalStatus::FAILED;
     }
     std::unique_ptr<HalChannelState> made;
@@ -397,6 +405,11 @@ TestHal::write_outputs(const CompiledChannel& channel, HalChannelState& state,
     ++lines_->write_calls;
     lines_->last_write_call = ++lines_->calls;
     note_closed(*lines_, state);
+    if (lines_->gone.load()) {
+        // Nothing written, and the results left as they were, as a backend
+        // might: the framework must not read an old OK (D-351).
+        return HalStatus::GONE;
+    }
     if (lines_->failing_writes > 0) {
         --lines_->failing_writes;
         return HalStatus::FAILED;  // the results are left as they were
@@ -410,6 +423,9 @@ TestHal::set_safe_state(const CompiledChannel& channel, HalChannelState& state,
                         std::span<HalWriteResult> results) const noexcept {
     lines_->last_safe_call = ++lines_->calls;
     note_closed(*lines_, state);
+    if (lines_->gone.load()) {
+        return HalStatus::GONE;  // as write_outputs': the results left
+    }
     if (lines_->failing_safe > 0) {
         --lines_->failing_safe;
         return HalStatus::FAILED;  // the results are left as they were
@@ -425,8 +441,16 @@ SCADA_RT HalStatus TestHal::write(const CompiledChannel& channel,
     if (lines_->forbid_calls) {
         ++lines_->forbidden_calls;
     }
+    const std::optional<std::uint32_t> gone_at =
+        std::exchange(lines_->gone_at_write, std::nullopt);
     for (std::size_t index = 0; index < writes.size() && index < results.size();
          ++index) {
+        if (gone_at.has_value() && index >= *gone_at) {
+            std::fill(results.begin() + static_cast<std::ptrdiff_t>(index),
+                      results.end(), HalWriteResult::NOT_WRITTEN);
+            lines_->gone.store(true);
+            return HalStatus::GONE;
+        }
         const HalWrite& write = writes[index];
         const TestHalPoint* binding = binding_at(channel, write.point);
         if (binding == nullptr || !binding->output || lines_->unusable) {
