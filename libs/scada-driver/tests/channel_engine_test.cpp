@@ -1189,7 +1189,8 @@ std::int64_t peer_close_and_reconnect(Rig& rig, std::int64_t limit_ns) {
 std::int64_t wait_after_an_answered_probe(bool eligible) {
     CompiledChannel channel =
         channel_of(2, quick_failure(0, 1), TransportKind::TCP);
-    channel.connection.lost_after_timeouts = 10;
+    // No close by the run of time-outs within the test: only the peer's.
+    channel.connection.lost_after_timeouts = 1'000;
     if (eligible) {
         channel.devices[0].failure.demote_after = 100;
     }
@@ -1207,12 +1208,17 @@ std::int64_t wait_after_an_answered_probe(bool eligible) {
         return -3;
     }
     rig.bus.fault(2, Fault::BUSY);
-    for (int index = 0;
-         index < 100'000 && rig.state(1) == DeviceStatus::DEMOTED; ++index) {
+    // Until the probe's answer has recovered unit 2 (not merely moved it).
+    const auto recovered = [&rig] {
+        return rig.state(1) == DeviceStatus::INITIALISING ||
+               rig.state(1) == DeviceStatus::RUNNING;
+    };
+    const std::uint64_t losses = rig.engine.counts().losses;
+    for (int index = 0; index < 100'000 && !recovered(); ++index) {
         rig.clock.advance_to(
             std::max(rig.clock.monotonic_ns(), rig.engine.step()));
     }
-    if (rig.state(1) == DeviceStatus::DEMOTED) {
+    if (!recovered() || rig.engine.counts().losses != losses) {
         return -4;
     }
     return peer_close_and_reconnect(rig, LIMIT);
