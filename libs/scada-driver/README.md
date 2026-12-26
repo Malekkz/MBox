@@ -274,8 +274,10 @@ The compile gives the first two after the plans, per poll group, when
 the channel's pacing or, on a serial line, the line time of one period's
 requests exceeds the group's period (`pacing_warnings.h`, D-341), and
 CW-609 per enabled device that no request can probe without reading a
-`side_effect` or `exclusive` range (`probeable`, plan.h; D-366). They never
-refuse a tree.
+`side_effect` or `exclusive` range (`probeable`, plan.h; D-366), and
+CW-642 once a unit whose longest write list holds it, (n − 1) write
+intervals, longer than its shortest poll period, `idle_timeout` or
+`keepalive` (`write_list_warnings.h`, D-385). They never refuse a tree.
 It attaches to nothing, starts no thread, opens no port, socket or device,
 reads no standard input and writes no file; conformance test 22 traces its
 system calls and checks each descriptor it opens

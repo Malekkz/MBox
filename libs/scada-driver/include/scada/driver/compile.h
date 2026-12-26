@@ -94,6 +94,11 @@ inline constexpr std::uint16_t FRAMEWORK_REFUSAL_INVERT_ENCODING = 646;
 // probe without reading a side-effect or exclusive range (`probeable`,
 // plan.h), given after the devices are planned, so at stage 7.
 inline constexpr std::uint16_t FRAMEWORK_WARNING_NO_PROBE = 609;
+// CW-642 (driver interface contract 17.1; #136 C-10, D-385): a unit that an
+// output's write list holds longer than the unit's shortest poll period or
+// than its devices' `idle_timeout` or `keepalive`, given after the devices
+// are planned, so at stage 7.
+inline constexpr std::uint16_t FRAMEWORK_WARNING_WRITE_LIST = 642;
 
 // Compiles `source` with `protocol` into `out`, built aside (the running
 // configuration is never touched). OK: `out` is complete and every device
