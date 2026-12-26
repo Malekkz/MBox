@@ -4,3 +4,5 @@
 # CPUs (one in hex, kept as written), and io_priority in io's file only.
 # The tree is s5-valid-fail-safe-defaults' with this system.yaml. Invented.
 outputs/ps1.yaml:7:132: CW-721
+outputs/ps1.yaml:13:13: CW-725
+outputs/ps1.yaml:14:13: CW-725

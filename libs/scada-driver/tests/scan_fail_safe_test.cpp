@@ -542,6 +542,37 @@ TEST_F(ScanFailSafeTest, TheGenerationLimitSendsAHoldOutputSafe) {
     EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
 }
 
+// The lamp with `on_generation_change: safe` (c71 of #136, D-367).
+class ScanGenerationSafeTest : public ScanFailSafeTest {
+protected:
+    void SetUp() override {
+        set_up("");
+        config_.channels.at(0)
+            .devices.at(0)
+            .outputs.at(0)
+            .fail_safe.on_generation_change = FailSafeAction::SAFE;
+        build(state_.get());
+    }
+};
+
+// `safe` holds while the change runs and goes safe only past its limit, as
+// a `hold` output does (driver interface 8.13.2, G6).
+TEST_F(ScanGenerationSafeTest, ASafeOutputHoldsUntilTheGenerationLimit) {
+    lines_.lines[LAMP_LINE].level = true;
+    seen_up();
+    for (int cycle = 0; cycle < 30; ++cycle) {
+        clock_.advance(SECOND_NS);
+        engine().scan();
+    }
+    EXPECT_EQ(safe_writes(), 0U);
+    EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
+    engine().request_generation_limit();
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 1U);
+    EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
+}
+
 // --- The write budget (D-272) ------------------------------------------------
 
 // The lamp's target with `write_limits`: its fail-safe write needs a grant
