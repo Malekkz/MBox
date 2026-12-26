@@ -165,7 +165,7 @@ request, and each runs the commands above and nothing else:
 | `build and test (A)` | Passes only if the three `build and test (A, S)` shares passed | x86-64 |
 | `release build and test (A, S)` | The same for `release`; the `unit` share then runs conformance test 26 with sudo and makes the staged install tree and the licence report | A, natively |
 | `release build and test (A)` | Passes only if the three `release build and test (A, S)` shares passed | x86-64 |
-| `perf (x86-64, share K of 3)` | `perf`: builds what share K's tests run (`scada-perf-share-K`), checks that every perf test is in exactly one share, and runs the tests labelled `perf-share-K`: those also labelled `perf-root` (the 300-device test's performance form, D-340) as root, after the others | x86-64 |
+| `perf (x86-64, share K of 3)` | `perf`: builds what share K's tests run (`scada-perf-share-K`), checks that every perf test is in exactly one share, and runs the tests labelled `perf-share-K`: those also labelled `perf-root` (the 300-device test's performance form, D-340; the locked memory of `scada-io`, D-355) as root, after the others | x86-64 |
 | `perf (ARM64, share K of 3)` | The same, built and run natively | ARM64 |
 | `perf` | Passes only if all six perf shares (three on each architecture) passed | x86-64 |
 | `check` | Passes only if `check (format)`, both `check (banned, rt, share K of 2)` and every `check (tidy K of 8)` passed, the two banned and rt shares together checked every translation unit exactly once, and the eight tidy shares together linted every selected unit exactly once; prints the totals and each share's seconds | x86-64 |

@@ -66,6 +66,10 @@ TEST(ChannelEnd, AnOutputDisabledWithItsDeviceOrChannelIsGone) {
     now.channels[0].enabled = false;
     EXPECT_EQ(gone_outputs(config(), now),
               (std::vector<OutputAt>{FIRST, SECOND}));
+    now = config();
+    now.channels[0].not_run = "no backend";
+    EXPECT_EQ(gone_outputs(config(), now),
+              (std::vector<OutputAt>{FIRST, SECOND}));
 }
 
 // What the old configuration disabled was never driven, so it does not end,

@@ -6,10 +6,12 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/raw_value.h"
 #include "scada/io/binding.h"
+#include "scada/io/io_hal.h"
 #include "scada/io/profile.h"
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <ostream>
 #include <string>
 
@@ -131,6 +133,64 @@ TEST(IoDescribe, ASimulatorChannelGivesCw664) {
         << compiled.warnings;
 }
 
+// An `io` tree of simulator channels with `points` points, 1,000 a channel;
+// the first is an output when `output`.
+std::string tree_of(std::size_t points, bool output) {
+    constexpr std::size_t PER_CHANNEL = 1'000;
+    std::string text = "channels:\n";
+    for (std::size_t point = 0; point < points; ++point) {
+        const std::size_t line = point % PER_CHANNEL;
+        if (line == 0) {
+            const std::string name = "c" + std::to_string(point / PER_CHANNEL);
+            text.append("  - protocol: io\n    file: drivers/io/")
+                .append(name)
+                .append(".yaml\n    channel: { name: ")
+                .append(name)
+                .append(", backend: simulator }\n    devices:\n      - name: ")
+                .append(name)
+                .append("d\n        points:\n");
+        }
+        const bool drives = output && point == 0;
+        text.append("          - { name: p")
+            .append(std::to_string(line))
+            .append(drives ? ", access: rw, storage: volatile" : "")
+            .append(", address: { line: ")
+            .append(std::to_string(line))
+            .append(drives ? ", direction: output, at_start: hold } }\n"
+                           : ", direction: input } }\n");
+    }
+    if (output) {
+        text +=
+            "outputs:\n"
+            "  - { name: o, area: a, safe_state: off, kind: single, target: "
+            "c0d.p0, no_feedback: true }\n";
+    }
+    return text;
+}
+
+// CF-667 and CW-668 (B.5, D-355): the size from which a file with an output
+// may not be read in time at a generation change, and the one above which it
+// is not. A file without an output has no such limit.
+TEST(IoDescribe, ALargeFileWithAnOutputIsWarnedOfAndThenRefused) {
+    const IoCompiled fits = compile_io(tree_of(POINTS_WARNED - 1, true));
+    EXPECT_TRUE(fits.status.ok()) << fits.errors;
+    EXPECT_EQ(fits.warnings.find("CW-668"), std::string::npos);
+    const IoCompiled warned = compile_io(tree_of(POINTS_WARNED, true));
+    EXPECT_TRUE(warned.status.ok()) << warned.errors;
+    EXPECT_NE(warned.warnings.find("CW-668"), std::string::npos);
+    const IoCompiled most = compile_io(tree_of(MAX_POINTS_WITH_OUTPUTS, true));
+    EXPECT_TRUE(most.status.ok()) << most.errors;
+    const IoCompiled refused =
+        compile_io(tree_of(MAX_POINTS_WITH_OUTPUTS + 1, true));
+    EXPECT_FALSE(refused.status.ok());
+    EXPECT_NE(refused.errors.find("CF-667"), std::string::npos)
+        << refused.errors;
+    const IoCompiled inputs =
+        compile_io(tree_of(MAX_POINTS_WITH_OUTPUTS + 1, false));
+    EXPECT_TRUE(inputs.status.ok()) << inputs.errors;
+    EXPECT_EQ(inputs.warnings.find("CW-668"), std::string::npos);
+}
+
 // CW-660 (B.1): `scan: every_cycle` given explicitly; `auto` and `helper`
 // give nothing.
 TEST(IoDescribe, AnExplicitEveryCycleGivesCw660) {
@@ -214,6 +274,25 @@ TEST(IoDescribe, AnOutputLineNoOutputTargetsGivesCf663) {
                 "          - { name: spare, address: { line: 7, direction: "
                 "input } }\n"));
     EXPECT_TRUE(input.status.ok()) << input.errors;
+}
+
+// A simulator channel on a helper thread runs with inputs alone; with an
+// output it is not run until the helper's rules for one come (D-355, D-359).
+TEST(IoDescribe, AHelperChannelWithAnOutputIsCompiledAndNotRun) {
+    const std::string helper = std::string(SIM) + ", scan: helper";
+    const IoCompiled inputs = compile_io(
+        io_tree(helper,
+                "          - { name: spare, address: { line: 7, direction: "
+                "input } }\n"));
+    ASSERT_TRUE(inputs.status.ok()) << inputs.errors;
+    EXPECT_TRUE(inputs.config.channels.at(0).not_run.empty());
+    const IoCompiled output = compile_io(lamp_tree("safe", helper));
+    ASSERT_TRUE(output.status.ok()) << output.errors;
+    EXPECT_NE(output.config.channels.at(0).not_run.find("scan: helper"),
+              std::string::npos);
+    const IoCompiled scanned = compile_io(lamp_tree("safe", std::string(SIM)));
+    ASSERT_TRUE(scanned.status.ok()) << scanned.errors;
+    EXPECT_TRUE(scanned.config.channels.at(0).not_run.empty());
 }
 
 // A gpio or iio channel is compiled and not run until its backend is

@@ -2,12 +2,15 @@
 
 #include "scan_runner.h"
 
+#include "channel_end.h"
 #include "channel_opener.h"
 #include "channel_thread.h"
 #include "fail_safe.h"
 #include "fail_safe_log.h"
 #include "helper_mailbox.h"
 #include "helper_thread.h"
+#include "kept_lines.h"
+#include "local_stop.h"
 #include "log_limit.h"
 #include "pending_texts.h"
 #include "scada/common/clock.h"
@@ -20,6 +23,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/reload.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
@@ -553,10 +557,11 @@ std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
     return next;
 }
 
-void ScanRunner::feed_refusal(int code, const scada_map_status& status,
-                              std::int64_t now) noexcept {
+void ScanRunner::feed_refusal(int code,
+                              const scada_map_status& status) noexcept {
     if (opener_ != nullptr && scan_ != nullptr) {
-        detail::feed_refusal(scan_->refusals(), code, status, now);
+        detail::feed_refusal(scan_->refusals(), code, status,
+                             clock_->monotonic_ns());
     }
 }
 
@@ -743,13 +748,96 @@ void ScanRunner::stop_opening() noexcept {
     }
 }
 
+LocalStop* ScanRunner::make_ending() noexcept {
+    ScanEngine* const engine = scan_ == nullptr ? nullptr : scan_->engine();
+    if (engine == nullptr || opener_ == nullptr || ending_.has_value()) {
+        return nullptr;
+    }
+    LocalStop& made = ending_.emplace(*engine, *opener_, *clock_);
+    made.set_log(log_);
+    return &made;
+}
+
+bool ScanRunner::begin_stop(std::int64_t now, std::int64_t budget_ns) noexcept {
+    LocalStop* const ending = make_ending();
+    if (ending == nullptr) {
+        return false;
+    }
+    ending->begin(now, budget_ns);
+    return true;
+}
+
+bool ScanRunner::begin_end(std::int64_t now, std::int64_t budget_ns,
+                           const ChannelEnd& end,
+                           EndFailureLimit& failures) noexcept {
+    LocalStop* const ending = make_ending();
+    if (ending == nullptr) {
+        return false;
+    }
+    ending->begin_end(now, budget_ns, end, failures);
+    return true;
+}
+
+bool ScanRunner::step_end(std::int64_t now) noexcept {
+    return !ending_.has_value() || ending_->step(now);
+}
+
+void ScanRunner::generation_limit() noexcept {
+    if (scan_ != nullptr && scan_->engine() != nullptr) {
+        scan_->engine()->request_generation_limit();
+    }
+}
+
+void ScanRunner::keep(KeptLines& kept) noexcept {
+    // No helper has a state any more that is held from here on (D-359).
+    if (!join_helpers()) {
+        // One given up on: the process ends as a stall before the next
+        // generation, so no line is held for it. The stop step writes every
+        // `on_shutdown`.
+        kept.drop_not_held();
+        return;
+    }
+    const ScanEngine* const engine =
+        scan_ == nullptr ? nullptr : scan_->engine();
+    if (engine != nullptr && opener_ != nullptr) {
+        for (std::size_t index = 0; index < opener_->size(); ++index) {
+            if (!kept.plans(index)) {
+                continue;
+            }
+            std::unique_ptr<HalChannelState> state = opener_->take_state(index);
+            if (state != nullptr) {  // open: there is a line to hold
+                kept.hold(index, std::move(state));
+            }
+        }
+        kept.written([engine](const OutputAt& place) {
+            return engine->last_written(place);
+        });
+    }
+    kept.drop_not_held();
+}
+
 std::size_t ScanRunner::close_all() noexcept {
     if (opener_ == nullptr) {
         return 0;
     }
     // The helpers after the scan, before any channel is closed (D-305 step
     // 4): no helper holds a state its channel's close frees.
-    if (!join_helpers()) {
+    const bool joined = join_helpers();
+    if (ending_.has_value()) {
+        // Every row's end, then the journal, then the lines (13.5). The rows
+        // still PENDING are journalled NOT_APPLIED there, a stuck helper's
+        // included.
+        drain_journal();
+        return ending_
+            ->finish([this](const FailSafeRecord& record) {
+                if (journal_ != nullptr && scan_ != nullptr &&
+                    scan_->engine() != nullptr) {
+                    journal_->record(*scan_->engine(), record);
+                }
+            })
+            .unadopted;
+    }
+    if (!joined) {
         // A helper given up on (DI 13.1; D-359): the rows still PENDING are
         // journalled NOT_APPLIED, left to the stop step. The scan thread has
         // ended, so this thread is the journal's one producer.
@@ -901,7 +989,9 @@ void ScanRunner::log_helper_started(std::size_t index) noexcept {
 }
 
 void ScanRunner::release() noexcept {
-    if (!join_helpers()) {
+    const bool joined = join_helpers();
+    ending_.reset();
+    if (!joined) {
         // A helper was given up on: its opener, mailbox and state stay, for
         // the process ends without destructors (D-359).
         [[maybe_unused]] const ChannelOpener* left = opener_.release();
