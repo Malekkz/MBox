@@ -1968,8 +1968,11 @@ TEST(ChannelEngine, WithAUnitEligibleAProbeAnswerLeavesTheRun) {
     for (const Fault answer : {Fault::BUSY, Fault::UNREACHABLE}) {
         const auto run = run_around_a_probe(answer);
         ASSERT_TRUE(run.has_value());
-        EXPECT_GE(run->first, 1U);
-        EXPECT_EQ(run->second, run->first);
+        // A setup that failed gives (0, 1), which fails both checks below.
+        const auto [before, after] =
+            run.value_or(std::pair<std::uint32_t, std::uint32_t>{0, 1});
+        EXPECT_GE(before, 1U);
+        EXPECT_EQ(after, before);
     }
 }
 
