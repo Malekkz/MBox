@@ -17,6 +17,8 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   - CF-662: two points of one channel, chip or IIO device on one line;
   - CF-663: an output line that no output targets;
   - CW-664: every simulator channel;
+  - CF-667 and CW-668: more points than a coordinated restart can read in
+    time, or may not, in a file with an output (D-355);
   - CF-665: a profile against B.3's rules;
   - CF-666: a `gpio` chip named by number (`gpiochipN`) or by a `/dev/`
     path, not by its label (0.26.1).
@@ -57,8 +59,8 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   - It is built where `<linux/gpio.h>` has version 2 (Linux 5.10 or later;
     CMake option `SCADA_IO_GPIO`, on by default). Without it a `gpio` channel
     is not run, and its `driver-channel-not-run` record says why.
-  - A `gpio` channel with an output is not run in this build: outputs come
-    with their fail-safe rules (107-c2b). None of its lines is requested.
+  - A `gpio` channel with an output is not run in this build (D-355; #525),
+    and `scada-io` refuses its configuration. None of its lines is requested.
   - The open finds the chip by its label among the chips' character
     devices, never by number, and requests the input lines of the enabled
     devices (DI 3.5): at most 64 lines and 10 attribute sets a request,

@@ -10,6 +10,7 @@
 #include "scada/driver/driver.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <ostream>
 #include <span>
@@ -89,6 +90,14 @@ struct TestHooks {
     // clock_check_interval_ns, D-331); 0: once a minute. Set only by
     // `scada-io-counted`, to keep the check due through the counted cycles.
     std::int64_t clock_check_interval_ns = 0;
+    // Called on the loader thread after and before each load
+    // (DriverSettings::load_hold and load_open_hold); empty: none. Set only
+    // by the test executable `scada-io-held` (D-355).
+    std::function<void()> load_hold;
+    std::function<void()> load_open_hold;
+    // Asked on the command thread before it takes requests
+    // (DriverSettings::take_gate); empty: none. Set only by the same.
+    std::function<bool()> take_gate;
 };
 
 // The process `io`. `--check` first, before anything else (no signals, no

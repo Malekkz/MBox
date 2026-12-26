@@ -2,10 +2,12 @@
 
 #include "loader_thread.h"
 
+#include "last_served.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/common/thread_policy.h"
 #include "scada/confstore/store.h"
+#include "scada/driver/compiled.h"
 #include "scada/driver/load.h"
 
 #include <atomic>
@@ -83,7 +85,14 @@ void LoaderThread::run() noexcept {
         }
         Result<confstore::Store> store =
             confstore::Store::open(request_.store_dir);
-        if (request_.fault && request_.fault()) {
+        if (request_.compare_only) {
+            if (store.ok() && request_.hal != nullptr) {
+                const DirectoryZones zones(request_.zone_dir);
+                result_.last_served = compare_last_served(
+                    store.value(), request_.process, request_.running_dir,
+                    CompiledConfig{}, *request_.hal, zones);
+            }
+        } else if (request_.fault && request_.fault()) {
             result_.loaded.outcome = LoadOutcome::UNREADABLE;
             result_.loaded.config_hash = request_.config_hash;
             result_.loaded.reason = "a file cannot be read now (test)";
@@ -121,6 +130,12 @@ void LoaderThread::run() noexcept {
             result_.context.version = result_.loaded.version;
             result_.context.zone_digest = zones.digest();
             result_.context.zone_names = zones.names();
+            if (request_.hal != nullptr && !request_.running_dir.empty() &&
+                result_.loaded.config != nullptr) {
+                result_.last_served = compare_last_served(
+                    store.value(), request_.process, request_.running_dir,
+                    *result_.loaded.config, *request_.hal, zones);
+            }
         }
         if (request_.hold) {
             request_.hold();
