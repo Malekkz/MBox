@@ -5,12 +5,14 @@
 // ruling's parity condition (§3): the same random devices through both
 // sides, side_effect and exclusive ranges and quality companions included.
 
+#include "compile_fixture.h"
 #include "modbus_fixture.h"
 #include "scada/common/result.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/driver/check.h"
 #include "scada/driver/compile.h"
+#include "scada/driver/compiled.h"
 #include "scada/drv_modbus/process.h"
 #include "scada/drv_modbus/protocol.h"
 #include "scada/test/temp_directory.h"
@@ -18,6 +20,7 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -32,6 +35,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -87,10 +91,10 @@ std::string whole(const fs::path& path) {
                : std::string();
 }
 
-// A point `name` on holding register `at`.
-std::string point_at(std::string_view name, std::uint32_t at) {
+// A point `name` on holding register `address`.
+std::string point_at(std::string_view name, std::uint32_t address) {
     return "        - { name: " + std::string(name) +
-           ", address: { table: holding, register: " + std::to_string(at) +
+           ", address: { table: holding, register: " + std::to_string(address) +
            " } }\n";
 }
 
@@ -126,13 +130,13 @@ Lines start_errors(std::string_view yaml) {
 // What the check mode writes as errors (CS 13.1: tab-separated lines of
 // `code file line column message`; notes and warnings left out).
 Lines check_errors(std::string_view text, const fs::path& dir, int number) {
-    const fs::path in = dir / ("in" + std::to_string(number));
+    const fs::path input_path = dir / ("in" + std::to_string(number));
     const fs::path out = dir / ("out" + std::to_string(number));
     const fs::path err = dir / ("err" + std::to_string(number));
-    std::ofstream(in, std::ios::binary) << text;
-    ::chmod(in.c_str(), OWNER_READ);
+    std::ofstream(input_path, std::ios::binary) << text;
+    ::chmod(input_path.c_str(), OWNER_READ);
     // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open has no other form
-    const int input = ::open(in.c_str(), O_RDONLY | O_CLOEXEC);
+    const int input = ::open(input_path.c_str(), O_RDONLY | O_CLOEXEC);
     const int output =
         ::open(out.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, OWNER_READ_WRITE);
     const int error =
@@ -172,13 +176,13 @@ std::string random_device(std::mt19937_64& random) {
     std::uniform_int_distribution<int> count(1, MOST_POINTS);
     std::uniform_int_distribution<int> coin(0, 1);
     const int points = count(random);
-    std::vector<std::uint32_t> at;
+    std::vector<std::uint32_t> addresses;
     std::string text;
     for (int index = 0; index < points; ++index) {
-        at.push_back(address(random));
+        addresses.push_back(address(random));
         text += "        - { name: p" + std::to_string(index) +
                 ", address: { table: holding, register: " +
-                std::to_string(at.back()) + " }";
+                std::to_string(addresses.back()) + " }";
         if (index > 0 && coin(random) == 1) {
             text += ", quality_from: [ { point: p" +
                     std::to_string(random() % static_cast<unsigned>(index)) +
@@ -193,8 +197,8 @@ std::string random_device(std::mt19937_64& random) {
         std::uint32_t last = first + length(random);
         if (coin(random) == 1) {
             // Over two points (or one twice): from the lower to the higher.
-            const std::uint32_t one = at[random() % at.size()];
-            const std::uint32_t other = at[random() % at.size()];
+            const std::uint32_t one = addresses[random() % addresses.size()];
+            const std::uint32_t other = addresses[random() % addresses.size()];
             first = std::min(one, other);
             last = std::max(one, other);
         }

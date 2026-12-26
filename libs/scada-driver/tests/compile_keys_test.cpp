@@ -959,43 +959,46 @@ TEST(CompileKeys, APlanRefusalOfAnOwnedFileStandsAtTheDevice) {
         << lines[0];
 }
 
+// The code of the one refusal a plan refused with `refusal` gives when the
+// protocol names `code`, or the whole line if it has none.
+std::string plan_refusal_line(StatusCode refusal, std::uint16_t code) {
+    SaysOk protocol;
+    protocol.refuse_plans(refusal);
+    protocol.set_plan_refusal_code(code);
+    CompiledConfig out;
+    conf::Diagnostics errors;
+    const std::optional<conf::ExpandedConfig> parsed =
+        test::expanded_of(tree("", "", PLAIN));
+    if (!parsed) {
+        ADD_FAILURE() << "no fixture";
+        return {};
+    }
+    EXPECT_FALSE(
+        compile_config(CompileSource{.file = &*parsed}, protocol, out, errors)
+            .ok());
+    const std::vector<std::string> lines = test::lines_of(errors);
+    if (lines.size() != 1U) {
+        ADD_FAILURE() << joined(lines);
+        return {};
+    }
+    const std::size_t found = lines[0].find("CF-");
+    return found == std::string::npos ? lines[0] : lines[0].substr(found, 6);
+}
+
 // The code of a refused plan (DI 2.2, 17.1; #136 D-6, D-384): the
 // protocol's own, 650 to 699, only for OUT_OF_RANGE (points it cannot read
 // within the request limits); any other refusal, a protocol that names no
 // code, and a code outside its range are CF-641.
 TEST(CompileKeys, APlanRefusalCodeIsTheProtocolsOnlyForOutOfRange) {
-    const auto code_of = [](StatusCode refusal, std::uint16_t code) {
-        SaysOk protocol;
-        protocol.refuse_plans(refusal);
-        protocol.set_plan_refusal_code(code);
-        CompiledConfig out;
-        conf::Diagnostics errors;
-        const std::optional<conf::ExpandedConfig> parsed =
-            test::expanded_of(tree("", "", PLAIN));
-        if (!parsed) {
-            ADD_FAILURE() << "no fixture";
-            return std::string();
-        }
-        EXPECT_FALSE(compile_config(CompileSource{.file = &*parsed}, protocol,
-                                    out, errors)
-                         .ok());
-        const std::vector<std::string> lines = test::lines_of(errors);
-        if (lines.size() != 1U) {
-            ADD_FAILURE() << joined(lines);
-            return std::string();
-        }
-        const std::size_t at = lines[0].find("CF-");
-        return at == std::string::npos ? lines[0] : lines[0].substr(at, 6);
-    };
-    EXPECT_EQ(code_of(StatusCode::OUT_OF_RANGE, 650), "CF-650");
-    EXPECT_EQ(code_of(StatusCode::OUT_OF_RANGE, 699), "CF-699");
-    EXPECT_EQ(code_of(StatusCode::INVALID_ARGUMENT, 650), "CF-641");
-    EXPECT_EQ(code_of(StatusCode::OUT_OF_RANGE,
-                      FrameProtocol::DEFAULT_PLAN_REFUSAL_CODE),
+    EXPECT_EQ(plan_refusal_line(StatusCode::OUT_OF_RANGE, 650), "CF-650");
+    EXPECT_EQ(plan_refusal_line(StatusCode::OUT_OF_RANGE, 699), "CF-699");
+    EXPECT_EQ(plan_refusal_line(StatusCode::INVALID_ARGUMENT, 650), "CF-641");
+    EXPECT_EQ(plan_refusal_line(StatusCode::OUT_OF_RANGE,
+                                FrameProtocol::DEFAULT_PLAN_REFUSAL_CODE),
               "CF-641");
-    EXPECT_EQ(code_of(StatusCode::OUT_OF_RANGE, 649), "CF-641");
-    EXPECT_EQ(code_of(StatusCode::OUT_OF_RANGE, 700), "CF-641");
-    EXPECT_EQ(code_of(StatusCode::OUT_OF_RANGE, 610), "CF-641");
+    EXPECT_EQ(plan_refusal_line(StatusCode::OUT_OF_RANGE, 649), "CF-641");
+    EXPECT_EQ(plan_refusal_line(StatusCode::OUT_OF_RANGE, 700), "CF-641");
+    EXPECT_EQ(plan_refusal_line(StatusCode::OUT_OF_RANGE, 610), "CF-641");
 }
 
 // Every device is planned and each refusal is reported, not only the
