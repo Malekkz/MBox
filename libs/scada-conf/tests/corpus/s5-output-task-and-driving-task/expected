@@ -1,0 +1,4 @@
+# Stage 5: output ps1.pump names the task slow, but its program runs in
+# the task normal (CF-917, c64, D-373), at the output's task. Output
+# ps1.lamp names the task normal, the program's: no error. Invented.
+outputs/ps1.yaml:2:130: CF-917

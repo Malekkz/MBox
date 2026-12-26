@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.37 |
+| Contract version | 0.35 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -1695,6 +1695,9 @@ An interlock (reference 8.2 step 5, 8.4) is declared once, in the
   An output block of a program uses it as its interlock input (reference 8.4).
 - Device-side preconditions (a local/remote selector on the device, a
   jumper) are interlocks on the tags that report them.
+- An interlock given twice is CF-303 alone, though its tag is given twice
+  too: one cause, one error. An interlock with the name of another tag is
+  CF-302.
 
 ### 7.4 Safe states and fail-safe behaviour
 
@@ -1893,7 +1896,8 @@ blocks:
   `prev: true`, which reads the value of the previous cycle (reference 12.5,
   "unintended loops").
 - An output is driven by at most one block of one program (CF-916), and only
-  from the task that owns its AUTO request.
+  from the task that owns its AUTO request: an output whose `task` names
+  another task than the program's is CF-917, at that `task`.
 - The block catalogue (types, pins, parameters, defaults) is the block
   library's declaration, built in phase 6; the validator reads it from the
   library. Phase 2 validates the structure above and the block types the
@@ -2015,7 +2019,7 @@ runtime diagnostics only.
 | Code | Rule | Message |
 | --- | --- | --- |
 | CF-301 | A user tag name in `sys` | `tag names starting with sys. are reserved` |
-| CF-302 | A tag name used twice | `tag {name} is defined twice; first at {file}:{line}` |
+| CF-302 | A tag name used twice; not an interlock given twice, which is CF-303 alone (section 7.3) | `tag {name} is defined twice; first at {file}:{line}` |
 | CF-303 | A device, channel, template, policy, area, program, task, enumeration or interlock name used twice | `{kind} {name} is defined twice; first at {file}:{line}` |
 | CF-310 | A reference that does not resolve | `{kind} {name} does not exist` |
 | CF-311 | A pattern that matches nothing | `pattern {pattern} matches no tag` |
@@ -2158,6 +2162,7 @@ runtime diagnostics only.
 | CF-914 | Pin types do not match | `block {id}: input {pin} needs {type}, {source} is {other}` |
 | CF-915 | A loop in the block graph | `blocks form a loop: {ids}; mark one source prev: true if intended` |
 | CF-916 | An output driven twice | `output {name} is driven by {a} and {b}` |
+| CF-917 | An output whose `task` is not the task of the program that drives it (section 9.2) | `output {name} has the task {t} but is driven from the task {u}` |
 | CF-920 | A structured-text error; in this version, every `.st` file (section 9.3) | `{reason}`; in this version `structured text is not available in this version` |
 | CF-921 | A `FOR` loop with non-literal bounds or more than 10,000 iterations | `FOR loop: {reason}` |
 | CF-922 | An assignment to something the program may not write | `{target} cannot be written by program {name}` |
@@ -3855,7 +3860,7 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     CF-665, and each profile it allows is accepted (0.26); a chip named
     by number (`gpiochipN`) or by a `/dev/` path gives CF-666 (0.26.1);
     a file with an output gives CW-668 from 3,500 points and CF-667 above
-    18,000, and one without outputs neither (0.37); a line, chip or
+    18,000, and one without outputs neither (0.35); a line, chip or
     IIO channel that is not present gives no
     validation code (the check mode opens nothing, test 22); the stop step's set (outputs with `on_shutdown` `safe` or
     `release`) read from an expanded file. The behaviour (control loss,
@@ -4144,7 +4149,8 @@ the reference finds it.
 | 0.31 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c69, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-363). 4.7 and A.5: `invert` and an explicit write encoding (`value`, `values`, `on` and `off`, `mask`) exclude each other; an output whose target has both is CF-646, the driver framework's code (driver interface contract 0.41, 17.1), given at stage 7. **Migration:** a tree with the combination was accepted and wrote the encoding as written; it is now refused at stage 7. Offline validation, which does not run stage 7, does not report it, as for every other stage-7 code. |
 | 0.32 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c47.6; the clarification https://github.com/Malekkz/MBox/issues/136#issuecomment-8058602198; #565, D-365). 10: CW-712 is retired and kept reserved. A switching output with `interlocks: []`, or with the map form and both lists empty, gets no diagnostic: the empty list is the decision ruling O-21 asks for. A switching output without `interlocks` is still refused with CF-711 (O-21 unchanged). **Migration:** CW-712 is no longer emitted; no tree that was accepted is refused, and none that was refused is accepted. A tree's warnings, and their count in `scadactl config validate` and the commit question, drop by one for each output with an empty interlock list. |
 | 0.33 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 2, C-23 option B and C-22 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-371). 5.6: the quoting advice ("Quoting in YAML") and CW-530, a stage 3 warning for every scalar typed as an expression that a YAML comment ended, interlock `condition` above all; the misreadings and CW-531, a stage 5 warning for a subtraction written with no space, or a literal word as written, whose text names an existing tag. 10.5: the two rows. **Migration:** none. Both are warnings: every tree that validated still validates, and the same tree is committed; a tree with such an expression now reports the warning. Erratum, with no change of behaviour: the header's "Agrees with" cites tag database contract 2.11 (D-369), not 2.10. |
-| 0.37 | 2026-12-25 | 0.34 to 0.36 are held by other changes. Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. The numbers are where the measured p99 of the read reaches the bound and a fifth of it (D-355). A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
+| 0.34 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c64 option A and c10.O4 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-373). 9.2 and 10.9: CF-917, at stage 5, for an output whose `task` is not the task of the program that drives it, at that `task`; it replaces the interim CF-1011 of stage 6 (D-163), which stays as a guard. 7.3 and 10.3: one interlock given twice is CF-303 alone, no longer CF-302 for its tag as well; an interlock with the name of another tag is still CF-302. **Migration:** no tree changes from accepted to refused or back. A tree whose output is driven from another task than its `task` was refused with CF-1011 at stage 6 and is now refused with CF-917 at stage 5, which offline validation also reports. A tree with an interlock given twice reports one error fewer. |
+| 0.35 | 2026-12-26 | Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. The numbers are where the measured p99 of the read reaches the bound and a fifth of it (D-355). A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4511,8 +4517,8 @@ keys, besides `type`, which is required (0.26, #107):
 | CW-664 | A channel with `backend: simulator` (B.1; 0.26) | `channel {name}: simulated: inputs are not read from and outputs are not written to hardware` |
 | CF-665 | A `profile` that B.3 does not allow (0.26) | `point {name}: profile {type}: {what}` |
 | CF-666 | `chip` names a GPIO chip by number (`gpiochipN`) or by a path (`/dev/…`), either of which can change between boots; name it by its label (B.1; 0.26.1) | `channel {name}: chip {chip}: name the chip by its label, not by number or path` |
-| CF-667 | More than 18,000 points in an `io` file with an output: `scada-io` could not read the new version within the 500 ms it has at a coordinated restart (driver interface contract 13.5), and every output would take its `on_shutdown` (0.37) | `{n} points in a configuration with outputs, the limit is {limit}` |
-| CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that (0.37) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
+| CF-667 | More than 18,000 points in an `io` file with an output: `scada-io` could not read the new version within the 500 ms it has at a coordinated restart (driver interface contract 13.5), and every output would take its `on_shutdown` (0.35) | `{n} points in a configuration with outputs, the limit is {limit}` |
+| CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that (0.35) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
 
 CF-660 and CF-661 were removed in 0.3 and CW-661 in 0.4; none is used
 again. 663 to 668 are new numbers. Every code of this table is given by the `io` `configure` at

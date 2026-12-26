@@ -5,3 +5,7 @@ blocks:
     in: { value: true }
     out: { done: ps1.written }
     output: ps1.pump
+  - id: light
+    type: digital_output
+    in: { value: true }
+    output: ps1.lamp
