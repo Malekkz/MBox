@@ -570,6 +570,8 @@ if(NOT SCADA_SANITIZER)
     COMMAND scada-driver-scan-integration-test "--gtest_filter=IoMemoryPerf.*")
   set_tests_properties(scada-io-memory-perf-test PROPERTIES
     LABELS perf TIMEOUT 120 RUN_SERIAL ON ENVIRONMENT "${memory_env}")
+  scada_perf_share(SHARE 2 TARGETS scada-driver-scan-integration-test
+    TESTS scada-io-memory-perf-test)
 endif()
 # The expanded files are written from YAML as the driver's unit tests
 # write them (compile_fixture.h).
