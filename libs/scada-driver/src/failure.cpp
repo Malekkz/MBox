@@ -169,18 +169,46 @@ bool FailureTracker::add_to_run(std::uint32_t device) noexcept {
     }
     // Every eligible unit must be in the run (with none eligible, the run
     // alone decides, as the contract's rule reads).
+    return run_holds_every_eligible_unit();
+}
+
+bool FailureTracker::eligible(std::uint32_t device) const noexcept {
+    // A device whose identity check is pending reads only its identity,
+    // which adds nothing to the run: not eligible (review S8).
+    return polled(device) && devices_[device].has_poll_group &&
+           !runs_[device].identity_pending;
+}
+
+bool FailureTracker::run_holds_every_eligible_unit() const noexcept {
     for (std::uint32_t other = 0; other < devices_.size(); ++other) {
-        // A device whose identity check is pending reads only its identity,
-        // which adds nothing to the run: not eligible (review S8).
-        if (!polled(other) || !devices_[other].has_poll_group ||
-            runs_[other].identity_pending) {
-            continue;
-        }
-        if (!run_units_[unit_index_[other]]) {
+        if (eligible(other) && !run_units_[unit_index_[other]]) {
             return false;
         }
     }
     return true;
+}
+
+bool FailureTracker::any_eligible() const noexcept {
+    for (std::uint32_t other = 0; other < devices_.size(); ++other) {
+        if (eligible(other)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+FailureTracker::TimeoutEnd FailureTracker::probe_timed_out(
+    std::uint32_t device, std::int64_t now_ns) noexcept {
+    if (device >= devices_.size()) {
+        return {};
+    }
+    // Only with no unit eligible: otherwise the run of the polled units
+    // decides alone (D-140), and a probe adds nothing (D-375).
+    if (lost_after_ != 0 && !any_eligible() && add_to_run(device)) {
+        return {.lost = true};  // the back-off is not doubled (as D-139)
+    }
+    probe_ended(device, false, now_ns);
+    return {};
 }
 
 void FailureTracker::answer_seen() noexcept {

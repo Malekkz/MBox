@@ -1323,15 +1323,30 @@ void ChannelEngine::failed(const Choice& choice, End end) noexcept {
     run.attempts = 0;
     run.verdict_pending = false;
     if (probe) {
+        bool lost = false;
+        if (end == End::UNREACHABLE) {
+            // A gateway's exception is a valid frame, as for a read: it
+            // proves the connection and empties the run (7.3; D-375).
+            answered_since_connect_ = true;
+            backoff_ns_ = channel_->connection.reconnect_min_ns;
+            failures_.answer_seen();
+            failures_.probe_ended(device, false, now);
+        } else if (end != End::TIMEOUT) {
+            failures_.probe_ended(device, false, now);
+        } else if (!choice.windowed) {
+            // No byte by its time-out: with no unit eligible, it adds to the
+            // run, which may lose the connection (7.3; D-375).
+            lost = failures_.probe_timed_out(device, now).lost;
+        }
         // A probe cut short to a window and not answered in it is no failed
         // probe: the device may only be slower than the window. The due
         // time stands, and the floor probe with the whole time-out follows
         // (review J1).
-        if (!choice.windowed || end != End::TIMEOUT) {
-            failures_.probe_ended(device, false, now);
-        }
         scheduler_.probe_done();
         drop_chain(run);
+        if (lost && connected_) {
+            close_own(now, true, CloseReason::TIMEOUTS);
+        }
         return;
     }
     // A failed part of a chain is part of the chain: the points that depend
