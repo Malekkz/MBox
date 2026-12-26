@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.34 |
+| Contract version | 0.36 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -1842,7 +1842,11 @@ tasks:
 | `tasks.<name>.programs` | list of program references | `[]` | The ordered list of programs (reference 7.1) |
 
 - Without `control/tasks.yaml`, the tasks `fast` (10 ms), `normal` (100 ms)
-  and `slow` (1 s) exist (reference 7.1). A file replaces them all.
+  and `slow` (1 s) exist (reference 7.1). A file replaces them all. What
+  falls to the default task `normal` (a virtual tag or an interlock
+  without `task`, an internal tag without `task` that no program writes,
+  an output without `task` that no program drives) needs a `normal` in
+  that file: without it, each is CF-310 at its name (stage 5).
 - The shortest period of the tree's tasks, capped at 100 ms, is
   `scada-io`'s scan period, and 10 ms when the tree has no task (a
   `tasks.yaml` whose `tasks` is empty). Validation writes it into `io`'s
@@ -2083,7 +2087,7 @@ runtime diagnostics only.
 | CW-606 | Pacing cannot serve a poll group. Ruled by the product owner (X-13): a warning. Given by a protocol's check mode at stage 7 (13.1), from the block plans: the larger of the group's requests of one period times the channel's `min_request_interval`, and each unit's times its interval; a lower bound | `channel {name}: poll group {group} needs about {needed} per cycle at the configured pacing, its period is {period}` |
 | CW-607 | The slowest poll period or `backoff_max` is longer than the device's `idle_timeout` and `keepalive` is off | `device {name}: the connection may be closed between polls; set keepalive` |
 | CW-608 | The requests of a poll group, with their line time at the channel's baud rate (section 4.11), do not fit its period. Serial lines only; given by a protocol's check mode at stage 7 (13.1): each request's frame, its longest answer's and the 3.5-character silences, at the channel's character format. The pacing is not counted here; it is CW-606's | `channel {name}: poll group {group} needs {needed} on the line, its period is {period}` |
-| CF-610 | Points decoded from one side-effect range in different poll groups; a side-effect range used by an identity check or a write; a side-effect or `exclusive` range that overlaps another range kind | `range {range} of device {device}: {reason}` |
+| CF-610 | Points decoded from one side-effect range in different poll groups; a side-effect range used by an identity check or a write; a `no_read` range read by a point or an identity check; a side-effect or `exclusive` range that overlaps another range kind | `range {range} of device {device}: {reason}` |
 | CF-611 | `max_age` below `update_period` | `point {name}: max_age is shorter than the device's update period` |
 | CF-612 | A companion (exponent, quality, time, health) in another poll group than the point that uses it, or not read by the same device | `point {name}: {companion} must be in poll group {group}` |
 | CF-613 | A double point without a needed `states` map | `point {name}: states must be given` |
@@ -4148,6 +4152,7 @@ the reference finds it.
 | 0.32 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c47.6; the clarification https://github.com/Malekkz/MBox/issues/136#issuecomment-8058602198; #565, D-365). 10: CW-712 is retired and kept reserved. A switching output with `interlocks: []`, or with the map form and both lists empty, gets no diagnostic: the empty list is the decision ruling O-21 asks for. A switching output without `interlocks` is still refused with CF-711 (O-21 unchanged). **Migration:** CW-712 is no longer emitted; no tree that was accepted is refused, and none that was refused is accepted. A tree's warnings, and their count in `scadactl config validate` and the commit question, drop by one for each output with an empty interlock list. |
 | 0.33 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 2, C-23 option B and C-22 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-371). 5.6: the quoting advice ("Quoting in YAML") and CW-530, a stage 3 warning for every scalar typed as an expression that a YAML comment ended, interlock `condition` above all; the misreadings and CW-531, a stage 5 warning for a subtraction written with no space, or a literal word as written, whose text names an existing tag. 10.5: the two rows. **Migration:** none. Both are warnings: every tree that validated still validates, and the same tree is committed; a tree with such an expression now reports the warning. Erratum, with no change of behaviour: the header's "Agrees with" cites tag database contract 2.11 (D-369), not 2.10. |
 | 0.34 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c64 option A and c10.O4 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-373). 9.2 and 10.9: CF-917, at stage 5, for an output whose `task` is not the task of the program that drives it, at that `task`; it replaces the interim CF-1011 of stage 6 (D-163), which stays as a guard. 7.3 and 10.3: one interlock given twice is CF-303 alone, no longer CF-302 for its tag as well; an interlock with the name of another tag is still CF-302. **Migration:** no tree changes from accepted to refused or back. A tree whose output is driven from another task than its `task` was refused with CF-1011 at stage 6 and is now refused with CF-917 at stage 5, which offline validation also reports. A tree with an interlock given twice reports one error fewer. |
+| 0.36 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c43.2 option A and c61.3 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-374). A.4 and 10.6: a `no_read` range read by a point or an identity check is CF-610 at stage 5, as the framework's planner refuses it at stage 7 (CF-641, kept); writing it is allowed. 9.1: what falls to the default task `normal` (a virtual tag or interlock without `task`, an internal tag without `task` that no program writes, an output without `task` that no program drives) needs it; without it each is CF-310 at its name, at stage 5. **Migration:** no tree changes from accepted to refused or back. A read of a `no_read` range was refused at stage 7 or at the driver's start (CF-641) and is now refused at stage 5 (CF-610), which offline validation also reports; an internal tag or output without the default task was refused at stage 6 (CF-1011) and is now refused at stage 5 (CF-310). |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4269,7 +4274,7 @@ A **range** is `{ kind, table, first, last, unit_id }` (registers, with
 | `side_effect` | Reading these registers changes the device (latch bits that clear, a pointer that moves). Every point decoded from the range is served by one read of it per poll, so all must share a poll group (CF-610). The range is never retried after a lost answer, never read by `READ_NOW`, a keep-alive, an identity check or a demotion probe, and never split. A status word that clears on read and also qualifies values (`quality_from`) is one such range; the points that use it read it in the same read |
 | `exclusive` | Read alone, in a request of its own, never merged with anything else (a record pointer). Implies everything of `side_effect` |
 | `atomic` | Always read in one request and never split; a multi-register value is always atomic |
-| `no_read` | Never read, also not inside a block (an event log the driver must not disturb) |
+| `no_read` | Never read, also not inside a block (an event log the driver must not disturb). A readable point or an identity check that reads any of it is CF-610 (stage 5); writing it is allowed |
 
 Ranges of different kinds must not overlap (CF-610). The block plan the
 driver makes from these rules is its own (driver interface contract), and

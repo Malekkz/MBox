@@ -923,10 +923,51 @@ TEST(TagSetBuilder, AnUndrivenOutputWithoutATaskNormal) {
         replaced(replaced(std::string(TAGS), "task: normal", "task: fast"),
                  "value_type: bool }", "value_type: bool, task: fast }"),
         "* 2\" }", "* 2\", task: fast }");
+    // CF-310 of stage 5 at the output's name (c61.3, D-374); stage 6's
+    // CF-1011 stays behind it as a guard, which no tree reaches.
     EXPECT_EQ(built_lines(files),
-              Lines{"outputs/ps1.yaml:3:13: error CF-1011: tag set: output tag "
-                    "ps1.lamp.req_auto has the task normal, which "
-                    "control/tasks.yaml does not define"});
+              Lines{"outputs/ps1.yaml:3:13: error CF-310: task \"normal\" "
+                    "does not exist"});
+}
+
+// c61.3 (D-374): what names no task and that no program gives one falls to
+// `normal`, which this tasks file does not define: CF-310 at stage 5 for an
+// internal tag no program writes and an output no program drives. A
+// program's write or drive gives its own task, and a tasks file with
+// `normal`, or none at all, has it.
+TEST(TagSetBuilder, ADefaultTaskNormalThatDoesNotExist) {
+    Files files = base_tree();
+    files["control/tasks.yaml"] =
+        "tasks:\n  fast: { period: 100ms, programs: [ps1_pump] }\n";
+    files["tags/site.yaml"] =
+        replaced(replaced(std::string(TAGS), "task: normal", "task: fast"),
+                 "* 2\" }", "* 2\", task: fast }");
+    files["tags/site.yaml"] +=
+        "  - { name: ps1.idle, type: internal, value_type: bool }\n";
+    // ps1.written is written by ps1_pump and ps1.pump driven by it: both
+    // take the task fast. ps1.idle is written by nothing.
+    EXPECT_EQ(built_lines(files),
+              Lines{"tags/site.yaml:6:13: error CF-310: task \"normal\" does "
+                    "not exist"});
+    // Without the program, ps1.written and ps1.pump have no task either.
+    Files unwritten = files;
+    unwritten.erase("control/ps1_pump.yaml");
+    unwritten["control/tasks.yaml"] = "tasks:\n  fast: { period: 100ms }\n";
+    EXPECT_EQ(built_lines(unwritten),
+              (Lines{"outputs/ps1.yaml:2:13: error CF-310: task \"normal\" "
+                     "does not exist",
+                     "tags/site.yaml:4:13: error CF-310: task \"normal\" "
+                     "does not exist",
+                     "tags/site.yaml:6:13: error CF-310: task \"normal\" "
+                     "does not exist"}));
+    // A tree without control/tasks.yaml has the default tasks, normal too.
+    Files defaults = unwritten;
+    defaults.erase("control/tasks.yaml");
+    defaults["tags/site.yaml"] =
+        std::string(TAGS) +
+        "  - { name: ps1.idle, type: internal, value_type: bool }\n";
+    EXPECT_EQ(starting_with(built_lines(defaults), "tag ps1.idle "),
+              Lines{"tag ps1.idle control.normal bool"});
 }
 
 // 101c: the hash scada-conf stores is the one scada-tagd computes from the
@@ -1143,9 +1184,9 @@ TEST(TagSetBuilder, ATaskNamedCmdIsCF1014) {
 }
 
 // A task that control/tasks.yaml does not define never gets an owner: stage
-// 5 refuses a virtual tag's default `normal` (CF-310), and stage 6 an
-// internal tag that names no task and that no program writes, whose task
-// is then `normal` (D-161).
+// 5 refuses a virtual tag's default `normal` (CF-310), and an internal tag
+// that names no task and that no program writes, whose task is then
+// `normal` (CF-310 since D-374; CF-1011 at stage 6 before, D-161).
 TEST(TagSetBuilder, TheDefaultTaskMustExist) {
     Files files = base_tree();
     files["control/tasks.yaml"] =
@@ -1163,9 +1204,8 @@ TEST(TagSetBuilder, TheDefaultTaskMustExist) {
         "  - { name: ps1.written, type: internal, value_type: bool }\n"
         "  - { name: ps1.free, type: internal, value_type: bool }\n";
     EXPECT_EQ(errors_on(files),
-              Lines{"tags/site.yaml:3:13: error CF-1011: tag set: internal tag "
-                    "ps1.free has the task normal, which control/tasks.yaml "
-                    "does not define"});
+              Lines{"tags/site.yaml:3:13: error CF-310: task \"normal\" does "
+                    "not exist"});
     // Written by the program of `main`, ps1.written is in `main`.
     files["tags/site.yaml"] =
         "tags:\n  - { name: ps1.written, type: internal, value_type: bool }\n";
