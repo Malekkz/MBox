@@ -161,7 +161,7 @@ request, and each runs the commands above and nothing else:
 
 | Check | Runs | Machine |
 | --- | --- | --- |
-| `build and test (A, S)` | For A `x86-64` and `ARM64`, S `unit`, `drivers` and `integration`: builds `dev`, checks that its three shares hold every test of `dev` once, and runs share S (`ctest --preset dev-share-S`); the `unit` share then runs the `root` tests with sudo and prints the 300-device test's rate, demotion and recovery figures from that run (`.github/actions/rate-figures`, D-338) | A, natively |
+| `build and test (A, S)` | For A `x86-64` and `ARM64`, S `unit`, `drivers` and `integration`: builds `dev`, checks that its three shares hold every test of `dev` once, and runs share S (`ctest --preset dev-share-S`); the `integration` share first sets `vm.compact_unevictable_allowed` to 0 with sudo and fails unless it reads 0, the setting under which its zero-fault tests' bound holds (hosted runners only; D-357); the `unit` share then runs the `root` tests with sudo and prints the 300-device test's rate, demotion and recovery figures from that run (`.github/actions/rate-figures`, D-338) | A, natively |
 | `build and test (A)` | Passes only if the three `build and test (A, S)` shares passed | x86-64 |
 | `release build and test (A, S)` | The same for `release`; the `unit` share then runs conformance test 26 with sudo and makes the staged install tree and the licence report | A, natively |
 | `release build and test (A)` | Passes only if the three `release build and test (A, S)` shares passed | x86-64 |
@@ -193,7 +193,24 @@ the required checks `build and test (A)`, `release build and test (A)`,
 `perf`, `sanitizers`, `clang build`, `fuzz` and `model check` pass with
 "docs only: not built". `check` then requires `check (format)` and the
 lint shares skipped. The skipped share jobs are not required under `docs`.
-The full pipeline still runs on `main` after every merge. `events` must not be a required check, because it succeeds in
+The full pipeline still runs on `main` after every merge. A draft pull
+request has scope `check` (D-368): the lint runs as under `full`, nothing is
+built, and the required checks pass with "check only: not built"; marking
+it ready runs the pipeline in full. A draft that changes only `docs/` is
+`docs`.
+
+The jobs that compile put the compiler cache sccache in front of the
+compilers (`.github/actions/setup-build-machine`, D-368): a release binary
+pinned by its SHA-256, through `CMAKE_<LANG>_COMPILER_LAUNCHER` in the
+job's environment, so nothing in the CMake files changes. Its cache is kept
+under the preset, the architecture and the compilers' versions. Every run
+reads it; only a push to `main` saves it, one job per key, so that every
+pull request reads `main`'s cache. Each such job prints its hits in a step
+`Compiler cache (record)`. The pipeline's perf shares use it, one key per
+share; the `measurements` workflow does not. Each key holds at most
+512 MiB, so that the 15 keys stay within the repository's 10 GB of caches.
+
+`events` must not be a required check, because it succeeds in
 a run that tests nothing. The checks meant to be required are these nine
 of the table: `build and test (x86-64)`, `build and test (ARM64)`,
 `release build and test (x86-64)`, `release build and test (ARM64)`,

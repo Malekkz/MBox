@@ -344,9 +344,11 @@ python3 tools/check/ci_scope.py --event pull_request --base <base sha> --head <h
 ```
 
 It prints `scope=docs` when every path of `git diff --name-only --no-renames
-<base>...<head>` is under `docs/`, and `scope=full` otherwise, for any
-event but a pull request (a dispatch with `--requested auto` excepted), for
-the label `ci: full`, and when the diff cannot be read or names no path. Its
+<base>...<head>` is under `docs/`, `scope=check` for a draft pull request
+(`--draft true`) that changes anything else, and `scope=full` otherwise,
+for any event but a pull request (a dispatch with `--requested auto`
+excepted), for the label `ci: full`, and when the diff cannot be read or
+names no path. Its
 self-test is `scada-check-ci-scope-test`.
 
 `check (format)` runs, in both scopes:

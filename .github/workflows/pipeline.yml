@@ -91,6 +91,7 @@ jobs:
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && github.sha || '') }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           REQUESTED: ${{ inputs.scope || 'full' }}
+          DRAFT: ${{ github.event.pull_request.draft == true }}
         run: |
           rule="${RUNNER_TEMP}/ci_scope.py"
           if [ -n "${BASE}" ] &&
@@ -100,9 +101,15 @@ jobs:
             cp tools/check/ci_scope.py "${rule}"
             echo "The rule of the scope: the head's (the base has none)."
           fi
+          # A base's rule from before the draft scope (D-368, part B) takes
+          # no --draft; its pull request is then judged without it.
+          draft=()
+          if grep -q -- '"--draft"' "${rule}"; then
+            draft=(--draft "${DRAFT}")
+          fi
           python3 "${rule}" --event "${EVENT}" \
             --base "${BASE}" --head "${HEAD}" --labels "${LABELS:-[]}" \
-            --requested "${REQUESTED}" >> "${GITHUB_OUTPUT}"
+            --requested "${REQUESTED}" "${draft[@]}" >> "${GITHUB_OUTPUT}"
 
   # The dev build and its tests, on each architecture, in three shares of
   # their own time limit (decision D-302): `unit` (every test not labelled
@@ -133,6 +140,10 @@ jobs:
       # build is configured, into the test's CTest environment, since sudo
       # drops the job's.
       SCADA_REQUIRE_GPIO_SIM: "1"
+      # The zero-fault tests (D-357) require the setting the step below
+      # makes: read when the build is configured, into their CTest
+      # environment. Only the integration share runs them.
+      SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION: ${{ matrix.share == 'integration' && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -142,6 +153,22 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
+        with:
+          # The compiler cache (D-368): read always, saved by one job of
+          # each key on a push to main.
+          compiler-cache: dev
+          compiler-cache-save: ${{ github.event_name == 'push' && matrix.share == 'unit' }}
+      # Conformance test 3's process row (D-312) and test 22 expect no page
+      # fault in locked memory, but with vm.compact_unevictable_allowed 1
+      # compaction moves locked pages (D-357, the committee's ruling on
+      # #557). Set on GitHub-hosted runners only, which are discarded after
+      # the job, so it is never restored. A self-hosted runner or real
+      # hardware must not run this step.
+      - name: Keep compaction off locked pages (hosted runners only)
+        if: matrix.share == 'integration'
+        run: |
+          sudo sysctl -w vm.compact_unevictable_allowed=0
+          test "$(cat /proc/sys/vm/compact_unevictable_allowed)" = 0
       - uses: ./.github/actions/test-share
         with:
           preset: dev
@@ -203,10 +230,10 @@ jobs:
           SHARES_RESULT: ${{ needs.build-test-x86-64-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
-          # A docs-only pull request builds nothing (D-368).
-          if [ "${SCOPE}" = docs ]; then
+          # A docs-only pull request, and a draft, build nothing (D-368).
+          if [ "${SCOPE}" != full ]; then
             test "${EVENTS_RESULT}" = success
-            echo "docs only: not built"
+            echo "${SCOPE} only: not built"
             exit 0
           fi
           echo "build and test (x86-64) shares: ${SHARES_RESULT}"
@@ -232,6 +259,10 @@ jobs:
       # build is configured, into the test's CTest environment, since sudo
       # drops the job's.
       SCADA_REQUIRE_GPIO_SIM: "1"
+      # The zero-fault tests (D-357) require the setting the step below
+      # makes: read when the build is configured, into their CTest
+      # environment. Only the integration share runs them.
+      SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION: ${{ matrix.share == 'integration' && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -241,6 +272,22 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
+        with:
+          # The compiler cache (D-368): read always, saved by one job of
+          # each key on a push to main.
+          compiler-cache: dev
+          compiler-cache-save: ${{ github.event_name == 'push' && matrix.share == 'unit' }}
+      # Conformance test 3's process row (D-312) and test 22 expect no page
+      # fault in locked memory, but with vm.compact_unevictable_allowed 1
+      # compaction moves locked pages (D-357, the committee's ruling on
+      # #557). Set on GitHub-hosted runners only, which are discarded after
+      # the job, so it is never restored. A self-hosted runner or real
+      # hardware must not run this step.
+      - name: Keep compaction off locked pages (hosted runners only)
+        if: matrix.share == 'integration'
+        run: |
+          sudo sysctl -w vm.compact_unevictable_allowed=0
+          test "$(cat /proc/sys/vm/compact_unevictable_allowed)" = 0
       - uses: ./.github/actions/test-share
         with:
           preset: dev
@@ -302,10 +349,10 @@ jobs:
           SHARES_RESULT: ${{ needs.build-test-arm64-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
-          # A docs-only pull request builds nothing (D-368).
-          if [ "${SCOPE}" = docs ]; then
+          # A docs-only pull request, and a draft, build nothing (D-368).
+          if [ "${SCOPE}" != full ]; then
             test "${EVENTS_RESULT}" = success
-            echo "docs only: not built"
+            echo "${SCOPE} only: not built"
             exit 0
           fi
           echo "build and test (ARM64) shares: ${SHARES_RESULT}"
@@ -331,6 +378,10 @@ jobs:
       # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
       # (D-294, amended for #439).
       SCADA_REQUIRE_IPV6: "1"
+      # The zero-fault tests (D-357) require the setting the step below
+      # makes: read when the build is configured, into their CTest
+      # environment. Only the integration share runs them.
+      SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION: ${{ matrix.share == 'integration' && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -340,6 +391,22 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
+        with:
+          # The compiler cache (D-368): read always, saved by one job of
+          # each key on a push to main.
+          compiler-cache: release
+          compiler-cache-save: ${{ github.event_name == 'push' && matrix.share == 'unit' }}
+      # Conformance test 3's process row (D-312) and test 22 expect no page
+      # fault in locked memory, but with vm.compact_unevictable_allowed 1
+      # compaction moves locked pages (D-357, the committee's ruling on
+      # #557). Set on GitHub-hosted runners only, which are discarded after
+      # the job, so it is never restored. A self-hosted runner or real
+      # hardware must not run this step.
+      - name: Keep compaction off locked pages (hosted runners only)
+        if: matrix.share == 'integration'
+        run: |
+          sudo sysctl -w vm.compact_unevictable_allowed=0
+          test "$(cat /proc/sys/vm/compact_unevictable_allowed)" = 0
       - uses: ./.github/actions/test-share
         with:
           preset: release
@@ -401,10 +468,10 @@ jobs:
           SHARES_RESULT: ${{ needs.release-build-test-x86-64-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
-          # A docs-only pull request builds nothing (D-368).
-          if [ "${SCOPE}" = docs ]; then
+          # A docs-only pull request, and a draft, build nothing (D-368).
+          if [ "${SCOPE}" != full ]; then
             test "${EVENTS_RESULT}" = success
-            echo "docs only: not built"
+            echo "${SCOPE} only: not built"
             exit 0
           fi
           echo "release build and test (x86-64) shares: ${SHARES_RESULT}"
@@ -426,6 +493,10 @@ jobs:
       # T5 needs IPv6 on the loopback: here a missing ::1 fails, never skips
       # (D-294, amended for #439).
       SCADA_REQUIRE_IPV6: "1"
+      # The zero-fault tests (D-357) require the setting the step below
+      # makes: read when the build is configured, into their CTest
+      # environment. Only the integration share runs them.
+      SCADA_REQUIRE_NO_UNEVICTABLE_COMPACTION: ${{ matrix.share == 'integration' && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -435,6 +506,22 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
+        with:
+          # The compiler cache (D-368): read always, saved by one job of
+          # each key on a push to main.
+          compiler-cache: release
+          compiler-cache-save: ${{ github.event_name == 'push' && matrix.share == 'unit' }}
+      # Conformance test 3's process row (D-312) and test 22 expect no page
+      # fault in locked memory, but with vm.compact_unevictable_allowed 1
+      # compaction moves locked pages (D-357, the committee's ruling on
+      # #557). Set on GitHub-hosted runners only, which are discarded after
+      # the job, so it is never restored. A self-hosted runner or real
+      # hardware must not run this step.
+      - name: Keep compaction off locked pages (hosted runners only)
+        if: matrix.share == 'integration'
+        run: |
+          sudo sysctl -w vm.compact_unevictable_allowed=0
+          test "$(cat /proc/sys/vm/compact_unevictable_allowed)" = 0
       - uses: ./.github/actions/test-share
         with:
           preset: release
@@ -496,10 +583,10 @@ jobs:
           SHARES_RESULT: ${{ needs.release-build-test-arm64-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
-          # A docs-only pull request builds nothing (D-368).
-          if [ "${SCOPE}" = docs ]; then
+          # A docs-only pull request, and a draft, build nothing (D-368).
+          if [ "${SCOPE}" != full ]; then
             test "${EVENTS_RESULT}" = success
-            echo "docs only: not built"
+            echo "${SCOPE} only: not built"
             exit 0
           fi
           echo "release build and test (ARM64) shares: ${SHARES_RESULT}"
@@ -551,6 +638,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
+        with:
+          # The compiler cache (D-368): read always, saved by one job of
+          # each key on a push to main.
+          compiler-cache: perf-share-${{ matrix.share }}
+          compiler-cache-save: ${{ github.event_name == 'push' }}
 
       # A runner label that resolved to the wrong architecture must not
       # produce a green ARM64 check.
@@ -561,6 +653,10 @@ jobs:
         run: |
           cmake --preset perf
           cmake --build --preset perf --target scada-perf-share-${{ matrix.share }}
+      # The compiler cache's hits for this build (D-368): a record.
+      - name: Compiler cache (record)
+        if: always() && env.CMAKE_CXX_COMPILER_LAUNCHER == 'sccache'
+        run: sccache --show-stats || true
       - name: Every perf test in exactly one share
         run: python3 tools/check/perf_shares.py verify --build-dir build/perf --shares 3
       # Ends before the job's 30 min (#505, D-270): a step past its limit
@@ -619,10 +715,10 @@ jobs:
           SHARES_RESULT: ${{ needs.perf-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
-          # A docs-only pull request builds nothing (D-368).
-          if [ "${SCOPE}" = docs ]; then
+          # A docs-only pull request, and a draft, build nothing (D-368).
+          if [ "${SCOPE}" != full ]; then
             test "${EVENTS_RESULT}" = success
-            echo "docs only: not built"
+            echo "${SCOPE} only: not built"
             exit 0
           fi
           echo "perf shares: ${SHARES_RESULT}"
@@ -651,12 +747,21 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
+        with:
+          # The compiler cache (D-368): read always, saved by one job of
+          # each key on a push to main.
+          compiler-cache: ${{ matrix.preset }}
+          compiler-cache-save: ${{ github.event_name == 'push' }}
       - name: The Clang presets pick only the compiler
         run: python3 tools/check/clang_presets.py verify --presets CMakePresets.json
       - name: Build
         run: |
           cmake --preset ${{ matrix.preset }}
           cmake --build --preset ${{ matrix.preset }}
+      # The compiler cache's hits for this build (D-368): a record.
+      - name: Compiler cache (record)
+        if: always() && env.CMAKE_CXX_COMPILER_LAUNCHER == 'sccache'
+        run: sccache --show-stats || true
 
   clang-build:
     name: ${{ needs.events.outputs.prefix }}clang build
@@ -674,10 +779,10 @@ jobs:
           SHARES_RESULT: ${{ needs.clang-build-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
-          # A docs-only pull request builds nothing (D-368).
-          if [ "${SCOPE}" = docs ]; then
+          # A docs-only pull request, and a draft, build nothing (D-368).
+          if [ "${SCOPE}" != full ]; then
             test "${EVENTS_RESULT}" = success
-            echo "docs only: not built"
+            echo "${SCOPE} only: not built"
             exit 0
           fi
           echo "clang build shares: ${SHARES_RESULT}"
@@ -696,11 +801,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      # A docs-only pull request builds nothing (D-368); the check still
-      # reports, under its required name.
-      - name: Docs only
-        if: needs.events.outputs.scope == 'docs'
-        run: 'echo "docs only: not built"'
+      # A docs-only pull request, and a draft, build nothing (D-368); the
+      # check still reports, under its required name.
+      - name: Not built
+        if: needs.events.outputs.scope != 'full'
+        run: 'echo "${{ needs.events.outputs.scope }} only: not built"'
       - uses: actions/checkout@v5
         if: needs.events.outputs.scope == 'full'
         with:
@@ -773,7 +878,7 @@ jobs:
   check-query:
     name: ${{ needs.events.outputs.prefix }}check (banned, rt, share ${{ matrix.share }} of ${{ strategy.job-total }})
     needs: events
-    if: needs.events.outputs.run == 'true' && needs.events.outputs.scope == 'full'
+    if: needs.events.outputs.run == 'true' && needs.events.outputs.scope != 'docs'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -811,7 +916,7 @@ jobs:
   check-tidy:
     name: ${{ needs.events.outputs.prefix }}check (tidy ${{ matrix.share }} of ${{ strategy.job-total }})
     needs: events
-    if: needs.events.outputs.run == 'true' && needs.events.outputs.scope == 'full'
+    if: needs.events.outputs.run == 'true' && needs.events.outputs.scope != 'docs'
     runs-on: ubuntu-24.04
     # A share of a full lint took about 10 minutes (D-68); it now takes 13
     # to 23 minutes, and 25 cut four shares that were still linting (D-197).
@@ -890,17 +995,17 @@ jobs:
           test "${QUERY_RESULT}" = success
           test "${TIDY_RESULT}" = success
       - uses: actions/checkout@v5
-        if: needs.events.outputs.scope == 'full'
+        if: needs.events.outputs.scope != 'docs'
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v6
-        if: needs.events.outputs.scope == 'full'
+        if: needs.events.outputs.scope != 'docs'
         with:
           pattern: tidy-share-*
           path: ${{ runner.temp }}/tidy-records
           merge-multiple: true
       - uses: actions/download-artifact@v6
-        if: needs.events.outputs.scope == 'full'
+        if: needs.events.outputs.scope != 'docs'
         with:
           pattern: query-share-*
           path: ${{ runner.temp }}/query-records
@@ -908,12 +1013,12 @@ jobs:
       # Every share 1 to N, with the same selection, together each selected
       # unit exactly once, none with findings. Prints the totals.
       - name: Every unit linted exactly once
-        if: needs.events.outputs.scope == 'full'
+        if: needs.events.outputs.scope != 'docs'
         run: python3 tools/check/lint_shares.py verify "${RUNNER_TEMP}"/tidy-records/tidy-share-*.json
       # Every share 1 to N of the banned and rt checks, both checks, together
       # every unit exactly once, none with findings.
       - name: Every unit checked for banned functions and SCADA_RT exactly once
-        if: needs.events.outputs.scope == 'full'
+        if: needs.events.outputs.scope != 'docs'
         run: python3 tools/check/lint_shares.py verify --check banned-rt "${RUNNER_TEMP}"/query-records/query-share-*.json
 
   # The sanitizer builds in three shares each (decision D-284, D-302), the
@@ -943,6 +1048,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
+        with:
+          # The compiler cache (D-368): read always, saved by one job of
+          # each key on a push to main.
+          compiler-cache: ${{ matrix.preset }}
+          compiler-cache-save: ${{ github.event_name == 'push' && matrix.share == 'unit' }}
       - uses: ./.github/actions/test-share
         with:
           preset: ${{ matrix.preset }}
@@ -998,10 +1108,10 @@ jobs:
           SHARES_RESULT: ${{ needs.sanitizers-share.result }}
         run: |
           echo "events: ${EVENTS_RESULT}"
-          # A docs-only pull request builds nothing (D-368).
-          if [ "${SCOPE}" = docs ]; then
+          # A docs-only pull request, and a draft, build nothing (D-368).
+          if [ "${SCOPE}" != full ]; then
             test "${EVENTS_RESULT}" = success
-            echo "docs only: not built"
+            echo "${SCOPE} only: not built"
             exit 0
           fi
           echo "sanitizer shares: ${SHARES_RESULT}"
@@ -1015,17 +1125,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      # A docs-only pull request builds nothing (D-368); the check still
-      # reports, under its required name.
-      - name: Docs only
-        if: needs.events.outputs.scope == 'docs'
-        run: 'echo "docs only: not built"'
+      # A docs-only pull request, and a draft, build nothing (D-368); the
+      # check still reports, under its required name.
+      - name: Not built
+        if: needs.events.outputs.scope != 'full'
+        run: 'echo "${{ needs.events.outputs.scope }} only: not built"'
       - uses: actions/checkout@v5
         if: needs.events.outputs.scope == 'full'
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-machine
         if: needs.events.outputs.scope == 'full'
+        with:
+          # The compiler cache (D-368): read always, saved by one job of
+          # each key on a push to main.
+          compiler-cache: fuzz
+          compiler-cache-save: ${{ github.event_name == 'push' }}
       # The preset builds only the fuzz targets (D-280); the check fails the
       # job if a fuzz test's executable was not built.
       - name: Build
@@ -1033,6 +1148,10 @@ jobs:
         run: |
           cmake --preset fuzz
           cmake --build --preset fuzz
+      # The compiler cache's hits for this build (D-368): a record.
+      - name: Compiler cache (record)
+        if: always() && env.CMAKE_CXX_COMPILER_LAUNCHER == 'sccache'
+        run: sccache --show-stats || true
       - name: Every fuzz test's executable built
         if: needs.events.outputs.scope == 'full'
         run: python3 tools/check/fuzz_targets.py verify --build-dir build/fuzz

@@ -229,9 +229,9 @@ one host and port, the host compared as an address.
 
 Then stage 5 checks the outputs and areas (`src/output_rules.cpp`,
 D-124; review by a person): CF-702 and CF-703 for targets; CF-708 for a
-shape no write carries; CF-709 to CF-711 and warning CW-712 for the keys an
-output needs; CF-705 for a dangerous target, CF-706 and CF-714 for
-`refresh`, CF-707 for an on-only output, CF-713 for a value that does not
+shape no write carries; CF-709 to CF-711 for the keys an output needs (an
+empty interlock list is accepted without a warning, D-365); CF-705 for a
+dangerous target, CF-706 and CF-714 for `refresh`, CF-707 for an on-only output, CF-713 for a value that does not
 fit the target or survive its scaling (`src/output_values.cpp`), CF-715 for
 feedback, CF-719, CF-720, CF-722 and CF-723 for safe states and fail-safe
 keys, written or by default; CF-718 and warning CW-701 for areas; warning
@@ -458,7 +458,6 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-723 | `src/output_rules.cpp` |
 | CF-722 | `src/output_rules.cpp` |
 | CW-701 | `src/output_rules.cpp` |
-| CW-712 | `src/output_rules.cpp` |
 | CW-721 | `src/output_rules.cpp` |
 | CF-801 | `src/tag_rules.cpp` |
 | CF-802 | `src/tag_rules.cpp` |

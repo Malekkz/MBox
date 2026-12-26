@@ -29,13 +29,14 @@ namespace scada::driver::detail {
 namespace {
 
 // A tag value as read, as a value of `type`, when it reads GOOD with no
-// flag but LOCAL_TIME (#197); nothing otherwise.
+// flag but LOCAL_TIME (#197); nothing otherwise. The rate's reference:
+// TIME_UNCERTAIN fails it (ruling c59, D-362).
 std::optional<TagValue> good_value(const TagReading& reading,
                                    tag::TagType type) noexcept {
     if (reading.code != SCADA_OK ||
         reading.value.type != static_cast<std::uint8_t>(type) ||
         reading.value.quality != SCADA_QUALITY_GOOD ||
-        value_flags(reading.value.quality_flags) != 0) {
+        reference_flags(reading.value.quality_flags) != 0) {
         return std::nullopt;
     }
     switch (type) {

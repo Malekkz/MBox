@@ -140,6 +140,12 @@ struct LapseCase {
 TEST(SelectionLapse, Table) {
     TagReading local_time = mode_reading();
     local_time.value.quality_flags = SCADA_FLAG_LOCAL_TIME;
+    TagReading time_uncertain = mode_reading();
+    time_uncertain.value.quality_flags =
+        SCADA_FLAG_LOCAL_TIME | SCADA_FLAG_TIME_UNCERTAIN;
+    TagReading uncertain_and_stale = mode_reading();
+    uncertain_and_stale.value.quality_flags =
+        SCADA_FLAG_TIME_UNCERTAIN | SCADA_FLAG_STALE;
     TagReading owner_down = mode_reading();
     owner_down.value.quality = SCADA_QUALITY_BAD;
     owner_down.value.quality_flags = SCADA_FLAG_OWNER_DOWN;
@@ -159,6 +165,10 @@ TEST(SelectionLapse, Table) {
         {"timeout", until, mode_reading(), 9, SelectionEnd::TIMEOUT},
         {"LOCAL_TIME is no flag of the value (#197)", NOW, local_time, 9,
          SelectionEnd::NONE},
+        {"nor TIME_UNCERTAIN: no change of the mode (c59, D-362)", NOW,
+         time_uncertain, 9, SelectionEnd::NONE},
+        {"a flag of the value beside it", NOW, uncertain_and_stale, 9,
+         SelectionEnd::MODE_CHANGE},
         {"the mode tag changed and back (Q4)", NOW, mode_reading(MANUAL, 6), 9,
          SelectionEnd::MODE_CHANGE},
         {"another mode", NOW, mode_reading(1), 9, SelectionEnd::MODE_CHANGE},

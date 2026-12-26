@@ -67,6 +67,10 @@ std::string_view event_word(FailSafeEvent event) noexcept {
             return "first_write";
         case FailSafeEvent::NOT_APPLIED:
             return "not_applied";
+        case FailSafeEvent::LATE_WRITE:
+            return "late_write";
+        case FailSafeEvent::LEVEL_UNKNOWN:
+            return "level_unknown";
     }
     return "unknown";
 }
@@ -77,7 +81,9 @@ namespace {
 constexpr std::size_t MAX_RECORD_FIELDS = 8;
 
 LogLevel level_of(const FailSafeRecord& record) noexcept {
-    if (record.event == FailSafeEvent::NOT_APPLIED) {
+    if (record.event == FailSafeEvent::NOT_APPLIED ||
+        record.event == FailSafeEvent::LATE_WRITE ||
+        record.event == FailSafeEvent::LEVEL_UNKNOWN) {
         return LogLevel::WARNING;
     }
     if (record.event == FailSafeEvent::STATE) {
@@ -99,6 +105,12 @@ std::string_view message_of(const FailSafeRecord& record) noexcept {
             return "output's fail-safe write sent";
         case FailSafeEvent::NOT_APPLIED:
             return "output's fail-safe write not applied at the stop";
+        case FailSafeEvent::LATE_WRITE:
+            return "output's fail-safe write answered after its condition "
+                   "changed: no current condition asked for it";
+        case FailSafeEvent::LEVEL_UNKNOWN:
+            return "output's channel went away: the level of its fail-safe "
+                   "write is not known, and it is sent again at the reopen";
     }
     return "output's fail-safe journal record";
 }
@@ -131,7 +143,8 @@ void FailSafeLog::record(const ScanEngine& engine,
         fields.push_back({"OUTPUT", name});
         fields.push_back({"EVENT", event_word(record.event)});
         fields.push_back({"CONDITION", condition_word(record.condition)});
-        if (record.event == FailSafeEvent::STATE) {
+        if (record.event == FailSafeEvent::STATE ||
+            record.event == FailSafeEvent::LEVEL_UNKNOWN) {
             fields.push_back({"FROM", state_word(record.from)});
             fields.push_back({"TO", state_word(record.to)});
         }

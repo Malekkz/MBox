@@ -6,6 +6,7 @@
 #include "attachment.h"
 
 #include "attach_fixture.h"
+#include "change_ring.h"
 #include "header_view.h"
 #include "layout.h"
 #include "own_region.h"
@@ -211,9 +212,12 @@ std::vector<RegionFile> region_files(const std::filesystem::path& dir,
 
 // The spec scada-tagd would give `attach_owner_regions` for the owner `io`
 // of the test configuration; its slots in name order are label, level,
-// note, running.
+// note, running. A reused region is marked with the times
+// `mark_real_ns` and `mark_mono_ns` (decision D-369).
 OwnerRegionsSpec io_regions_spec(std::uint32_t uid,
-                                 std::span<const TagType> types) {
+                                 std::span<const TagType> types,
+                                 std::int64_t mark_real_ns = 0,
+                                 std::int64_t mark_mono_ns = 0) {
     return {.generation = 1,
             .owner_index = OWNER_IO,
             .name = "io",
@@ -222,7 +226,10 @@ OwnerRegionsSpec io_regions_spec(std::uint32_t uid,
             .string_slots = 2,
             .ring_capacity = MIN_CHANGE_RING_CAPACITY,
             .types = types,
-            .restore = nullptr};
+            .restore = nullptr,
+            .before_mark = nullptr,
+            .mark_real_ns = mark_real_ns,
+            .mark_mono_ns = mark_mono_ns};
 }
 
 // Success if `found` is in the initial state of a record of type `type`
@@ -239,6 +246,20 @@ OwnerRegionsSpec io_regions_spec(std::uint32_t uid,
                          << "seq " << found.seq << ", type " << int{found.type}
                          << ", quality " << int{found.quality} << ", flags "
                          << found.quality_flags;
+}
+
+// Success if `found` holds the mark of decision D-369: BAD with NOT_INIT
+// and LOCAL_TIME, its value aside.
+::testing::AssertionResult is_marked(const TagRecord& found) {
+    const bool marked =
+        found.quality == to_raw(Quality::BAD) &&
+        found.quality_flags ==
+            (to_raw(QualityFlag::NOT_INIT) | to_raw(QualityFlag::LOCAL_TIME));
+    return marked ? ::testing::AssertionSuccess()
+                  : ::testing::AssertionFailure()
+                        << "seq " << found.seq << ", quality "
+                        << int{found.quality} << ", flags "
+                        << found.quality_flags;
 }
 
 TEST_F(Attach, ANewTagsRegionHoldsTheInitialStateOfEveryRecord) {
@@ -441,7 +462,12 @@ TEST_F(Attach, TheStatusFollowsTheLivenessOfTagd) {
     EXPECT_EQ(feeder->heartbeat(), SCADA_OK);
 }
 
-TEST_F(Attach, ARestartReusesTheRegionsAndKeepsTheirContent) {
+// Section 6.3 and decision D-369 (#136 ruling c23.1): a restart reuses the
+// regions and keeps the values, but writes every tag that is not retained
+// BAD with NOT_INIT before the process is RUNNING, so that no record of the
+// previous life reads GOOD; the write is that of section 6.1, change entry
+// included.
+TEST_F(Attach, ARestartReusesTheRegionsKeepsTheValuesAndMarksThem) {
     start_host();
     Attached feeder = attached("io");
     ASSERT_NE(feeder, nullptr);
@@ -464,11 +490,21 @@ TEST_F(Attach, ARestartReusesTheRegionsAndKeepsTheirContent) {
     EXPECT_EQ(status.regions_created, 0U);
     EXPECT_EQ(status.regions_reused, 6U);
     EXPECT_EQ(status.records_repaired, 0U);
+    EXPECT_EQ(feeder->owners()[0].marked, IO_TAG_COUNT);
+    EXPECT_EQ(status.records_marked, IO_TAG_COUNT);
     const TagRecord& level =
         record(feeder->owners()[0].tags.memory.bytes(), SLOT_LEVEL);
     EXPECT_EQ(level.value, KEPT_VALUE);
-    EXPECT_EQ(level.quality, to_raw(Quality::GOOD));
-    EXPECT_EQ(level.seq, EVEN_SEQ);
+    EXPECT_TRUE(is_marked(level));
+    EXPECT_EQ(level.seq, EVEN_SEQ + 2);
+    EXPECT_GT(level.update_time_ns, 0);
+    EXPECT_EQ(level.source_time_ns, level.update_time_ns);
+    EXPECT_GT(level.update_mono_ns, 0);
+    EXPECT_EQ(level.change_count, 1U);
+    // Every record the mark changed has its change entry: all of them, since
+    // even those still in their initial state gain LOCAL_TIME.
+    EXPECT_EQ(ring_header(feeder->owners()[0].changes.memory.bytes()).write_seq,
+              IO_TAG_COUNT);
 }
 
 // Leaves the regions of the owner `io` as its process leaves them when it
@@ -499,11 +535,10 @@ void leave_mid_write(const OwnedOwner& owner) {
     }
 }
 
-// Success if `found` was repaired after ODD_SEQ (contract, section 6.3).
+// Success if `found` was repaired after ODD_SEQ (contract, section 6.3)
+// and then marked (decision D-369): two writes, one of each.
 ::testing::AssertionResult is_repaired(const TagRecord& found) {
-    const bool repaired = found.seq == ODD_SEQ + 1 &&
-                          found.quality == to_raw(Quality::BAD) &&
-                          found.quality_flags == to_raw(QualityFlag::NOT_INIT);
+    const bool repaired = found.seq == ODD_SEQ + 3 && is_marked(found);
     return repaired ? ::testing::AssertionSuccess()
                     : ::testing::AssertionFailure()
                           << "seq " << found.seq << ", quality "
@@ -511,11 +546,10 @@ void leave_mid_write(const OwnedOwner& owner) {
                           << found.quality_flags;
 }
 
-// Success if `found` is as `leave_mid_write` left a complete record.
-::testing::AssertionResult is_kept(const TagRecord& found) {
-    const bool kept = found.seq == EVEN_SEQ &&
-                      found.quality == to_raw(Quality::GOOD) &&
-                      found.quality_flags == 0;
+// Success if `found`, a complete record as `leave_mid_write` left it, was
+// marked by one write of section 6.1 (decision D-369); its value is kept.
+::testing::AssertionResult is_kept_and_marked(const TagRecord& found) {
+    const bool kept = found.seq == EVEN_SEQ + 2 && is_marked(found);
     return kept ? ::testing::AssertionSuccess()
                 : ::testing::AssertionFailure()
                       << "seq " << found.seq << ", quality "
@@ -536,14 +570,16 @@ struct OwnedByRegions {
 // in `owned_by`.
 ::testing::AssertionResult own_io_by_regions(
     const std::filesystem::path& dir, std::uint32_t uid,
-    std::span<const std::string_view> names, OwnedByRegions& owned_by) {
+    std::span<const std::string_view> names, OwnedByRegions& owned_by,
+    std::int64_t mark_real_ns = 0, std::int64_t mark_mono_ns = 0) {
     const std::array<TagType, IO_TAG_COUNT> types{
         TagType::STRING, TagType::FLOAT64, TagType::STRING, TagType::BOOL};
     const scada::Fd directory = open_directory(dir);
     std::string failure;
-    const Result<OwnedOwner> owned =
-        attach_owner_regions(directory.get(), io_regions_spec(uid, types),
-                             owned_by.repaired, failure);
+    const Result<OwnedOwner> owned = attach_owner_regions(
+        directory.get(),
+        io_regions_spec(uid, types, mark_real_ns, mark_mono_ns),
+        owned_by.repaired, failure);
     if (!owned.ok()) {
         return ::testing::AssertionFailure()
                << owned.status().message() << ": " << failure;
@@ -573,6 +609,16 @@ void remove_files(const std::filesystem::path& dir,
     for (const std::string_view name : names) {
         EXPECT_TRUE(std::filesystem::remove(dir / name)) << name;
     }
+}
+
+// The field of type T at `offset` of the file `file`.
+template <typename T>
+T field_in(const RegionFile& file, std::size_t offset) {
+    std::array<char, sizeof(T)> raw{};
+    std::ranges::copy(
+        std::span<const char>(file.bytes).subspan(offset, raw.size()),
+        raw.begin());
+    return std::bit_cast<T>(raw);
 }
 
 // The epoch of the change ring in the file `changes`.
@@ -642,9 +688,18 @@ TEST_F(Attach, BothCallersOfTheOwnerAttachRepairAReusedRegionAlike) {
 
     const std::uint32_t owner = non_root_owner(uid(), other_uid());
     put_back(generation_dir(), left, owner);
+    // Decision D-369: scada-tagd's call marks with the time the process's
+    // attach used, read from a record it marked, so that the files compare.
+    const std::size_t running =
+        sizeof(RegionHeader) + (std::size_t{SLOT_RUNNING} * sizeof(TagRecord));
+    const RegionFile& tags_by_attach = by_attach.front();
     OwnedByRegions by_regions;
-    ASSERT_TRUE(own_io_by_regions(generation_dir(), owner, IO_REGION_NAMES,
-                                  by_regions));
+    ASSERT_TRUE(own_io_by_regions(
+        generation_dir(), owner, IO_REGION_NAMES, by_regions,
+        field_in<std::int64_t>(tags_by_attach,
+                               running + offsetof(TagRecord, update_time_ns)),
+        field_in<std::int64_t>(tags_by_attach,
+                               running + offsetof(TagRecord, update_mono_ns))));
     EXPECT_TRUE(by_regions.tags_reused);
     EXPECT_TRUE(by_regions.changes_reused);
     EXPECT_EQ(repaired_by_attach, 2U);
@@ -717,11 +772,90 @@ TEST_F(Attach, Conformance07AnOwnerRestartRepairsItsRegion) {
     // The string slot of the repaired record is empty.
     EXPECT_EQ(string_slot(seen_strings, STRING_SLOT_NOTE).len, 0);
 
-    // Complete records keep their last value.
-    EXPECT_TRUE(is_kept(record(seen_tags, SLOT_RUNNING)));
+    // Complete records keep their last value, a string its text, but are
+    // marked BAD with NOT_INIT before the owner is RUNNING (D-369).
+    EXPECT_TRUE(is_kept_and_marked(record(seen_tags, SLOT_RUNNING)));
     EXPECT_EQ(record(seen_tags, SLOT_RUNNING).value, KEPT_VALUE);
-    EXPECT_TRUE(is_kept(record(seen_tags, SLOT_LABEL)));
+    EXPECT_TRUE(is_kept_and_marked(record(seen_tags, SLOT_LABEL)));
     EXPECT_EQ(string_slot(seen_strings, STRING_SLOT_LABEL).len, KEPT_LENGTH);
+}
+
+// The record of slot `slot` in the `tags` region `tags`.
+TagRecord& io_record(std::span<std::byte> tags, std::size_t slot) {
+    return shared_at<TagRecord>(
+        tags, sizeof(RegionHeader) + (slot * sizeof(TagRecord)));
+}
+
+// Leaves the `tags` region of `io`, which an attach has just marked, as a
+// process leaves it when it is killed in the middle of its marks: it had
+// marked `plant.label` (slot 0) and was writing the mark of `plant.level`
+// (slot 1); `plant.note` and `plant.running` are as the previous life left
+// them, GOOD.
+void leave_killed_mid_mark(std::span<std::byte> tags) {
+    for (const std::uint32_t slot : {SLOT_NOTE, SLOT_RUNNING}) {
+        io_record(tags, slot).quality = to_raw(Quality::GOOD);
+        io_record(tags, slot).quality_flags = 0;
+        io_record(tags, slot).seq = EVEN_SEQ + 2;
+    }
+    io_record(tags, SLOT_LEVEL).seq = EVEN_SEQ + 3;
+}
+
+// Success if every record of `io` in `tags` is complete and marked.
+::testing::AssertionResult all_marked(std::span<std::byte> tags) {
+    for (const std::uint32_t slot :
+         {SLOT_LABEL, SLOT_LEVEL, SLOT_NOTE, SLOT_RUNNING}) {
+        const TagRecord& found = io_record(tags, slot);
+        if (!is_marked(found) || found.seq % 2 != 0) {
+            return ::testing::AssertionFailure()
+                   << "slot " << slot << ": " << is_marked(found).message();
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// Decision D-369, condition 2 of the ruling: a process that dies in the
+// middle of its marks leaves some records marked, with their change
+// entries, at most one record in the middle of its mark (odd sequence
+// number), the others as the previous life left them, and its state
+// STARTING (the process region is attached, and STARTING stored, before
+// any owner). The state is built by hand: no kill lands between two marks
+// deterministically, and these are all the states one can leave. The next
+// attach marks every record again (the mark does not depend on what it
+// finds), repairs the odd one first, and no record keeps GOOD.
+TEST_F(Attach, AProcessKilledInTheMiddleOfItsMarksMarksEveryRecordAgain) {
+    start_host();
+    Attached feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    // The first life ends cleanly: every record complete and GOOD.
+    leave_mid_write(feeder->owners()[0]);
+    io_record(feeder->owners()[0].tags.memory.bytes(), SLOT_LEVEL).seq =
+        EVEN_SEQ;
+    io_record(feeder->owners()[0].tags.memory.bytes(), SLOT_NOTE).seq =
+        EVEN_SEQ;
+    feeder.reset();
+
+    feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    const std::uint64_t entries_of_second_life =
+        ring_header(feeder->owners()[0].changes.memory.bytes()).write_seq;
+    leave_killed_mid_mark(feeder->owners()[0].tags.memory.bytes());
+    feeder.reset();
+
+    feeder = attached("io");
+    ASSERT_NE(feeder, nullptr);
+    const std::span<std::byte> tags = feeder->owners()[0].tags.memory.bytes();
+    EXPECT_EQ(feeder->status().records_repaired, 1U);
+    EXPECT_EQ(feeder->status().records_marked, IO_TAG_COUNT);
+    EXPECT_TRUE(all_marked(tags));
+    // A complete record keeps the value the previous life left.
+    EXPECT_EQ(io_record(tags, SLOT_RUNNING).value, KEPT_VALUE);
+    // The odd record: repaired (one step), then marked (two).
+    EXPECT_EQ(io_record(tags, SLOT_LEVEL).seq, EVEN_SEQ + 6);
+    // Every record the mark changed has its change entry of this life; the
+    // one the killed life had marked already is not changed again (section
+    // 6.1), so marking twice is marking once.
+    EXPECT_EQ(ring_header(feeder->owners()[0].changes.memory.bytes()).write_seq,
+              entries_of_second_life + IO_TAG_COUNT - 1);
 }
 
 TEST_F(Attach, Conformance07EveryRestartOfAnOwnerIncrementsTheEpochOfItsRing) {
