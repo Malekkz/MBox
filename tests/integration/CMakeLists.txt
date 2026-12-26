@@ -566,12 +566,17 @@ endif()
 if(NOT SCADA_SANITIZER)
   get_test_property(scada-driver-scan-integration-test ENVIRONMENT memory_env)
   list(FILTER memory_env EXCLUDE REGEX "^GTEST_FILTER=")
+  # As root, so that the memory lock is not refused, and with the one arena
+  # that the unit of scada-io sets (D-312): the figure is its LimitMEMLOCK's.
+  list(APPEND memory_env "MALLOC_ARENA_MAX=1")
   add_test(NAME scada-io-memory-perf-test
     COMMAND scada-driver-scan-integration-test "--gtest_filter=IoMemoryPerf.*")
   set_tests_properties(scada-io-memory-perf-test PROPERTIES
-    LABELS perf TIMEOUT 120 RUN_SERIAL ON ENVIRONMENT "${memory_env}")
+    LABELS "perf;perf-root" TIMEOUT 120 RUN_SERIAL ON
+    ENVIRONMENT "${memory_env}")
   scada_perf_share(SHARE 2 TARGETS scada-driver-scan-integration-test
-    TESTS scada-io-memory-perf-test)
+    TESTS scada-io-memory-perf-test
+    ROOT_TESTS scada-io-memory-perf-test)
 endif()
 # The expanded files are written from YAML as the driver's unit tests
 # write them (compile_fixture.h).
