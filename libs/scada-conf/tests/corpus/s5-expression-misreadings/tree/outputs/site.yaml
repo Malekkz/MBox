@@ -1,0 +1,2 @@
+interlocks:
+  - { name: ps1.permit, condition: "ps1.pump-2 > 1.0", message: "not ready" }

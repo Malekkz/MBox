@@ -98,6 +98,9 @@ struct TestLines {
     // Called at the start of each read_inputs when set: a test moves its
     // clock here to make the call slow.
     std::function<void()> before_read;
+    // Called at the start of each close_channel when set: what a test must
+    // see done before the lines are released.
+    std::function<void()> before_close;
     // What placement answers after an OK open (13.1, 13.5; D-359): the
     // test's choice of the scan thread or a helper, and the call bound.
     HalPlacement placement{.helper = false,

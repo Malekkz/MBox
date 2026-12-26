@@ -174,6 +174,10 @@ struct LocalDevice {
     ResponseWindow response;              // read_inputs calls that were OK
     std::uint64_t points_absent = 0;      // while the open is ABSENT
     std::uint64_t requests_per_scan = 0;  // 1 with an input point, else 0
+    // The write call that counted this device last (LocalChannel::
+    // write_calls), and whether it counted an error (11.1; D-355).
+    std::uint64_t counted_call = 0;
+    bool call_failed = false;
 };
 
 // The achieved period of the scan of one channel over its last PERIODS
@@ -215,8 +219,9 @@ private:
 struct LocalChannel {
     ChannelLink link = ChannelLink::DISCONNECTED;
     std::uint64_t connects = 0;        // open states taken over
-    RateWindow requests;               // read_inputs calls
-    ReadPeriods periods;               // the same calls' times
+    RateWindow requests;               // HAL calls: reads and writes
+    std::uint64_t write_calls = 0;     // write_outputs and set_safe_state
+    ReadPeriods periods;               // the read_inputs calls' times
     std::vector<LocalDevice> devices;  // one per device of the channel
 };
 

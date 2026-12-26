@@ -1,0 +1,7 @@
+# A `no_read` range is never read (A.4; c43.2, D-374): CF-610 for a point
+# that reads part of one (level, a uint32 at holding 18 and 19) and for an
+# identity check that reads one (input 40). The write-only setpoint at
+# holding 30 writes its range freely, and flow is in another table.
+# Invented.
+drivers/modbus/net1.yaml:10:19: CF-610
+drivers/modbus/net1.yaml:11:19: CF-610

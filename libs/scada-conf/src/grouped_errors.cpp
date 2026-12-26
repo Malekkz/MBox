@@ -68,7 +68,12 @@ void GroupedErrors::add(Diagnostic diagnostic, std::string_view key,
         }
     }
     if (pending_.size() >= kept_limit_) {
-        diagnostics.count_unlisted_errors(1);
+        // A warning (CW-531, D-371) past the limit is a warning still.
+        if (diagnostic.severity == Severity::WARNING) {
+            diagnostics.count_unlisted_warnings(1);
+        } else {
+            diagnostics.count_unlisted_errors(1);
+        }
         return;
     }
     if (!reported_.insert(format(diagnostic)).second) {

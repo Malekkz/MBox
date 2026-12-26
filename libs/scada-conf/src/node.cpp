@@ -67,6 +67,11 @@ bool Document::verbatim(NodeId node) const noexcept {
     return verbatim_[node];
 }
 
+bool Document::comment_follows(NodeId node) const noexcept {
+    static_cast<void>(record(node));
+    return comment_follows_[node];
+}
+
 Location Document::location(NodeId node) const {
     const Record& found = record(node);
     std::string file;
@@ -211,6 +216,7 @@ Result<NodeId> DocumentBuilder::add(NodeKind kind, ScalarStyle style,
     }
     document_.nodes_.push_back(record);
     document_.verbatim_.push_back(false);
+    document_.comment_follows_.push_back(false);
     return node;
 }
 
@@ -227,6 +233,7 @@ Status DocumentBuilder::reserve(std::size_t nodes, std::size_t text_bytes,
     try {
         document_.nodes_.reserve(nodes);
         document_.verbatim_.reserve(nodes);
+        document_.comment_follows_.reserve(nodes);
         document_.text_.reserve(text_bytes);
         document_.items_.reserve(items);
         document_.entries_.reserve(entries);
@@ -239,12 +246,15 @@ Status DocumentBuilder::reserve(std::size_t nodes, std::size_t text_bytes,
 }
 
 Result<NodeId> DocumentBuilder::scalar(std::string_view text, ScalarStyle style,
-                                       SourcePosition where, bool verbatim) {
+                                       SourcePosition where, bool verbatim,
+                                       bool comment_follows) {
     const Result<NodeId> node = add(NodeKind::SCALAR, style, where, text);
     if (!node.ok()) {
         return node;
     }
     document_.verbatim_[node.value()] = verbatim;
+    document_.comment_follows_[node.value()] =
+        comment_follows && style == ScalarStyle::PLAIN;
     if (const Status placed = place_value(node.value()); !placed.ok()) {
         return placed;
     }

@@ -4,7 +4,9 @@
 // and orders of a channel not open, the scan thread's take-over, and the
 // fail-safe write still due after it.
 
+#include "channel_end.h"
 #include "channel_opener.h"
+#include "channel_thread.h"
 #include "command_link.h"
 #include "compile_fixture.h"
 #include "fail_safe.h"
@@ -22,6 +24,7 @@
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/reload.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
@@ -1144,6 +1147,22 @@ TEST_F(ScanGoneOutputTest, AGoneReadEndsAChannelWithOutputs) {
     EXPECT_EQ(lines_hal_.calls_after_close, 0U);
 }
 
+// The level last written to a line is not known once its device went away
+// (D-351, D-355), nor when the write before the failing one was OK: a reopen
+// after a generation change then holds the line as it is found.
+TEST_F(ScanGoneOutputTest, AGoneChannelForgetsTheLevelsWritten) {
+    const OutputAt horn{.channel = 0, .device = 0, .output = 1};
+    open(tags_);
+    Order before = horn_order();
+    ASSERT_TRUE(link_.admit(before));
+    engine_->scan();
+    ASSERT_TRUE(engine_->last_written(horn).has_value());
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_FALSE(engine_->last_written(horn).has_value());
+}
+
 // A write_outputs that answers GONE ends the channel in that call: no read
 // follows, and its order is answered once, REJECTED COMM_FAIL with nothing
 // sent, by a device already CONNECTING. An order checked before is refused
@@ -1227,6 +1246,30 @@ TEST_F(ScanGoneOutputTest,
     EXPECT_EQ(lines_hal_.lines[HORN_LINE].writes, 0U);
     engine_->scan();
     EXPECT_EQ(watch.seen().size(), 1U);
+}
+
+// A write withheld because the channel is gone is no call (D-355): the
+// device's counters show the safe write that answered GONE, and no more.
+TEST_F(ScanGoneOutputTest, AWithheldWriteIsNotCounted) {
+    open(tags_);
+    host_.set(true, ControlRead::UP);
+    engine_->scan();
+    const detail::LocalChannel* const local = engine_->local(0);
+    ASSERT_NE(local, nullptr);
+    const DeviceCounts& counts = local->devices.at(0).counts;
+    const std::uint64_t requests = counts.requests;
+    const std::uint64_t errors = counts.errors;
+    const std::uint32_t write_calls = lines_hal_.write_calls;
+    Order horn = horn_order();
+    ASSERT_TRUE(link_.admit(horn));
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    ASSERT_EQ(lines_hal_.write_calls, write_calls);
+    EXPECT_EQ(counts.requests, requests + 1);
+    EXPECT_EQ(counts.errors, errors + 1);
 }
 
 // A chip that goes in the middle of a write_outputs (the committee on
@@ -1523,8 +1566,8 @@ TEST_F(ScanGoneOutputTest, AReloadEndWhileGoneIsNotAppliedAndNotFailed) {
     clock_.advance(1);
     engine_->scan();
     ASSERT_EQ(engine_->counts(0).gone, 1U);
-    const std::array<bool, 2> rows{true, true};
-    engine_->request_channel_end(rows);
+    const detail::ChannelEnd every{.every = true, .gone = {}};
+    engine_->request_channel_end(every);
     engine_->scan();
     ASSERT_GT(engine_->stop_cycles(), 0U);
     EXPECT_TRUE(engine_->stop_settled());
@@ -1615,6 +1658,28 @@ TEST_F(ScanReopenHoldTest, AHeldOutputIsSettledBeforeTheDeviceIsRunning) {
     EXPECT_EQ(seen.quality, tag::Quality::BAD);
     EXPECT_NE(seen.flags & static_cast<std::uint16_t>(SCADA_FLAG_NOT_INIT), 0);
     EXPECT_EQ(seen.reopens, 1U);
+}
+
+// D-355's LEVEL (the open after a generation change, at the level this
+// process wrote last) is for START only: a REOPEN after a GONE requests an
+// output with no safe value as it is, never at its old level, since the
+// device that came back replays nothing (D-351).
+TEST_F(ScanReopenHoldTest, AReopenNeverUsesTheLevelLastWritten) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    lamp.fail_safe.at_start = AtStart::LEVEL;
+    lamp.fail_safe.start_level = raw_bool(false);
+    lines_hal_.lines[LAMP_LINE].level = true;
+    open(tags_);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);  // START: at LEVEL
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    reopen();  // the line came back high
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);  // as it was, not LEVEL
+    engine_->scan();
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
 }
 
 // An output its backend holds (W1) was never driven by this process: at a
@@ -1901,6 +1966,40 @@ TEST(ScanThreadRetime, TheStallLimitFollowsTheScanPeriod) {
         scan_waits_for(rig.thread(), [&] { return rig.limit_is(MILLI_NS); }));
     EXPECT_FALSE(rig.thread().returned()) << rig.thread().failure().message();
     stop_and_join(rig.thread());
+}
+
+// The main thread's look at the refused regions is stamped with the clock the
+// scan judges its age by (the C++ review of PR 558): here one that the
+// test moves, whose times are not the system's.
+TEST(ScanRunnerRefusals, ALookIsStampedWithTheScansOwnClock) {
+    test::TestLines lines;
+    const test::TestHal hal(lines);
+    test::HalCompiled compiled = test::compile_with(hal, test::io_tree("hold"));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    test::StepClock clock;
+    detail::ScanRunner runner(hal, MILLI_NS);
+    const std::unique_ptr<detail::ChannelThread> made =
+        runner.make_writer(nullptr, std::nullopt, clock, nullptr);
+    auto* const scan = dynamic_cast<detail::ScanThread*>(made.get());
+    ASSERT_NE(scan, nullptr);
+    ASSERT_TRUE(
+        runner
+            .assign(*scan, compiled.config.channels, clock, 0, nullptr, nullptr)
+            .ok());
+    // Two looks, at two times of that clock: neither can match by chance.
+    for (int look = 0; look < 2; ++look) {
+        clock.advance(3'600'000 * MILLI_NS);
+        scada_map_status refused{};
+        refused.refused_now = 1;
+        runner.feed_refusal(SCADA_OK, refused);
+        const std::int64_t now = clock.monotonic_ns();
+        // Fresh for exactly REFUSAL_MAX_AGE_NS from then on, no longer.
+        EXPECT_TRUE(scan->refusals().refused_fresh(
+            now + detail::REFUSAL_MAX_AGE_NS, detail::REFUSAL_MAX_AGE_NS));
+        EXPECT_FALSE(scan->refusals().refused_fresh(
+            now + detail::REFUSAL_MAX_AGE_NS + 1, detail::REFUSAL_MAX_AGE_NS));
+    }
+    (void)runner.close_all();
 }
 
 // The scan thread held once its worker is built, before the worker is

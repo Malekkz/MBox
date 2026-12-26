@@ -680,5 +680,70 @@ TEST(Yaml, VerbatimScalars) {
     EXPECT_TRUE(verbatim_of(document, "g"));
     EXPECT_FALSE(document.verbatim(document.root()));
 }
+
+// True if the value of `key` in `document`'s root ended at a comment.
+bool comment_follows_of(const Document& document, std::string_view key) {
+    const std::optional<NodeId> value = document.find(document.root(), key);
+    return value.has_value() && document.comment_follows(value.value_or(0));
+}
+
+// A plain scalar that YAML ends at " #" says so (D-371), in block and flow
+// context; its text is cut there as before. A quoted or block scalar, a `#`
+// with no space before it, a plain scalar that ends at its line's end, one
+// that ends at a comment line, and a collection do not.
+TEST(Yaml, APlainScalarCutAtACommentSaysSo) {
+    const Document document = parsed_document(
+        "a: x > 5 #y and z\n"
+        "b: x > 5   # y\n"
+        "c: \"x > 5\" # y\n"
+        "d: 'x > 5' # y\n"
+        "e: x#y\n"
+        "f: x > 5\n"
+        "g: x > 5\n"
+        "  # a comment line\n"
+        "h: |\n"
+        "  x # y\n"
+        "i: {j: x > 5 #y\n"
+        "  }\n"
+        "k: [x > 6 #y\n"
+        "  ]\n"
+        "l: {m: x > 5, n: y}\n"
+        "o: [x > 6]\n");
+    EXPECT_TRUE(comment_follows_of(document, "a"));
+    EXPECT_EQ(
+        document.text(document.find(document.root(), "a").value_or(NodeId{0})),
+        "x > 5");
+    EXPECT_TRUE(comment_follows_of(document, "b"));
+    EXPECT_EQ(
+        document.text(document.find(document.root(), "b").value_or(NodeId{0})),
+        "x > 5");
+    EXPECT_FALSE(comment_follows_of(document, "c"));
+    EXPECT_FALSE(comment_follows_of(document, "d"));
+    EXPECT_FALSE(comment_follows_of(document, "e"));
+    EXPECT_FALSE(comment_follows_of(document, "f"));
+    EXPECT_FALSE(comment_follows_of(document, "g"));
+    EXPECT_FALSE(comment_follows_of(document, "h"));
+    const NodeId flow_map =
+        document.find(document.root(), "i").value_or(NodeId{0});
+    EXPECT_FALSE(document.comment_follows(flow_map));
+    EXPECT_TRUE(document.comment_follows(
+        document.find(flow_map, "j").value_or(NodeId{0})));
+    const NodeId flow_list =
+        document.find(document.root(), "k").value_or(NodeId{0});
+    EXPECT_TRUE(document.comment_follows(document.items(flow_list)[0]));
+    // A flow scalar that `,`, `}` or `]` ends, with no comment on the line.
+    const NodeId plain_map =
+        document.find(document.root(), "l").value_or(NodeId{0});
+    EXPECT_FALSE(document.comment_follows(
+        document.find(plain_map, "m").value_or(NodeId{0})));
+    EXPECT_FALSE(document.comment_follows(
+        document.find(plain_map, "n").value_or(NodeId{0})));
+    const NodeId plain_list =
+        document.find(document.root(), "o").value_or(NodeId{0});
+    EXPECT_FALSE(document.comment_follows(document.items(plain_list)[0]));
+    // A key is never marked.
+    EXPECT_FALSE(
+        document.comment_follows(document.entries(document.root())[0].key));
+}
 }  // namespace
 }  // namespace scada::conf

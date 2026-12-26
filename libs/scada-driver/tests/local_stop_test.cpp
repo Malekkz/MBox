@@ -5,7 +5,9 @@
 // Conformance test 38's framework rows for the orderly stop.
 
 #include "local_stop.h"
+#include "channel_end.h"
 #include "channel_opener.h"
+#include "channel_thread.h"
 #include "command_link.h"
 #include "compile_fixture.h"
 #include "fail_safe.h"
@@ -19,11 +21,14 @@
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/reload.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
 #include "scan_hosts.h"
+#include "scan_runner.h"
 #include "sim_transport.h"
+#include "tag_writer.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
@@ -41,6 +46,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -146,6 +152,37 @@ bool aborted(const detail::Outcome& outcome) {
     return outcome.status == SCADA_RESULT_ABORTED &&
            outcome.reason == static_cast<std::uint16_t>(Reason::NOT_STARTED) &&
            !outcome.sent;
+}
+
+// Whether `done` holds within WAIT.
+template <typename Done>
+[[nodiscard]] bool eventually(Done done) {
+    const auto deadline = std::chrono::steady_clock::now() + WAIT;
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+// What a scan thread is given for tree()'s one channel, without a tag file:
+// its context of none refuses every handle.
+std::vector<detail::ScanBegin> one_channel_begin() {
+    constexpr std::size_t POINTS = 3;
+    constexpr std::size_t OUTPUTS = 2;
+    std::vector<detail::ScanBegin> begins(1);
+    detail::PointHandles& points = begins.front().points;
+    points.first = {0};
+    points.handles.assign(POINTS, 1);
+    points.bit_first.assign(POINTS, 0);
+    points.panels.assign(OUTPUTS, SCADA_INVALID_HANDLE);
+    points.panel_first = {0};
+    points.fail_safes.assign(OUTPUTS, SCADA_INVALID_HANDLE);
+    begins.front().watch.first = {0};
+    begins.front().watch.outputs.resize(OUTPUTS);
+    return begins;
 }
 
 class LocalStopTest : public ::testing::Test {
@@ -300,6 +337,9 @@ TEST_F(LocalStopTest, TheStopWritesSafeLeavesHoldThenClosesTheLines) {
     EXPECT_GT(report.journalled, 0U);
 }
 
+const detail::ChannelEnd EVERY{.every = true, .gone = {}};
+const detail::ChannelEnd NONE{};
+
 // --- A channel that ends while the process goes on (Q4 of 107-c2b; D-353) ---
 
 // One attempt although the last call failed, which D-253 would hold back:
@@ -312,7 +352,7 @@ TEST_F(LocalStopTest, AnEndWritesOnceEvenAfterAFailedCall) {
     engine_->scan();
     EXPECT_EQ(link_.device(0).state(), DeviceStatus::DEMOTED);
     detail::EndFailureLimit failures;
-    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, {}, failures);
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, EVERY, failures);
     const LocalStopReport report = run_stop();
     EXPECT_FALSE(report.timed_out);
     EXPECT_EQ(report.failed + report.not_applied, 0U);
@@ -328,7 +368,7 @@ TEST_F(LocalStopTest, AFailedEndWriteIsNotRepeatedAndIsLogged) {
     open_and_run();
     lines_hal_.refusing_writes = 5;
     detail::EndFailureLimit failures;
-    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, {}, failures);
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, EVERY, failures);
     for (int cycle = 0; cycle < 3; ++cycle) {
         engine_->scan();
         clock_.advance(100 * SECOND_NS);
@@ -352,8 +392,7 @@ TEST_F(LocalStopTest, ARowNotNamedIsNotWritten) {
     Order lamp_on = order_of(LAMP, 0);
     ASSERT_TRUE(link_.admit(lamp_on));
     detail::EndFailureLimit failures;
-    const std::array<bool, 1> none{false};
-    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, none, failures);
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, NONE, failures);
     engine_->scan();
     EXPECT_TRUE(stop_->step(clock_.monotonic_ns()));
     const std::optional<detail::Outcome> outcome = one_outcome();
@@ -383,8 +422,7 @@ TEST_F(LocalStopTest, AnEndDoesNotWaitForAPendingRowNotNamed) {
     constexpr auto PENDING = static_cast<std::int64_t>(FailSafeState::PENDING);
     ASSERT_EQ(tags_.fail_safe(0, 0), PENDING);
     detail::EndFailureLimit failures;
-    const std::array<bool, 1> none{false};
-    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, none, failures);
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, NONE, failures);
     engine_->scan();
     EXPECT_TRUE(stop_->step(clock_.monotonic_ns()));
     EXPECT_EQ(tags_.fail_safe(0, 0), PENDING);
@@ -392,6 +430,97 @@ TEST_F(LocalStopTest, AnEndDoesNotWaitForAPendingRowNotNamed) {
     EXPECT_FALSE(report.timed_out);
     EXPECT_EQ(report.failed + report.not_applied, 0U);
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+}
+
+// Of the outputs that are gone, the lamp is written and the horn, which
+// holds, is not: it is journalled and logged with its last level known, here
+// none, since nothing wrote it (Q3 on #528).
+TEST_F(LocalStopTest, AGoneOutputThatHoldsIsRecordedAndNotWritten) {
+    build();
+    open_and_run();
+    EXPECT_FALSE(engine_->last_written(OutputAt{}).has_value());
+    const detail::ChannelEnd gone{.every = false,
+                                  .gone = detail::served_outputs(config_)};
+    ASSERT_EQ(gone.gone.size(), 2U);
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
+    const LocalStopReport report = run_stop();
+    EXPECT_EQ(report.uncontrolled, 1U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 0U);
+    const std::vector<std::string> records = logged();
+    EXPECT_EQ(count_with(records,
+                         "OUTPUT=horn_cmd|EVENT=uncontrolled|"
+                         "LEVEL=unknown"),
+              1U);
+    EXPECT_EQ(count_with(records,
+                         "MESSAGE_ID=io-output-uncontrolled|"
+                         "OUTPUT=horn_cmd|LEVEL=unknown"),
+              1U);
+    EXPECT_EQ(count_with(records, "io-output-uncontrolled"), 1U);
+}
+
+// The level is the last one written OK.
+TEST_F(LocalStopTest, TheRecordOfAGoneOutputCarriesItsLastLevel) {
+    build();
+    open_and_run();
+    Order horn_on = order_of(HORN, 1);
+    ASSERT_TRUE(link_.admit(horn_on));
+    engine_->scan();
+    ASSERT_TRUE(lines_hal_.lines[HORN_LINE].level);
+    const detail::ChannelEnd gone{.every = false,
+                                  .gone = detail::served_outputs(config_)};
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
+    EXPECT_EQ(run_stop().uncontrolled, 1U);
+    EXPECT_TRUE(lines_hal_.lines[HORN_LINE].level);
+    // What the next generation would request each line at: the horn's order,
+    // and the lamp's end value.
+    constexpr OutputAt LAMP_CMD{.channel = 0, .device = 0, .output = 0};
+    constexpr OutputAt HORN_CMD{.channel = 0, .device = 0, .output = 1};
+    EXPECT_EQ(engine_->last_written(HORN_CMD).value_or(RawValue{}).pattern, 1U);
+    ASSERT_TRUE(engine_->last_written(LAMP_CMD).has_value());
+    EXPECT_EQ(engine_->last_written(LAMP_CMD).value_or(RawValue{}).pattern, 0U);
+    EXPECT_EQ(count_with(logged(),
+                         "io-output-uncontrolled|OUTPUT=horn_cmd|"
+                         "LEVEL=1"),
+              1U);
+}
+
+// After a write whose result is not known the level is not known either, and
+// the next generation asks for none.
+TEST_F(LocalStopTest, AWriteOfUnknownResultLeavesNoLevel) {
+    build();
+    open_and_run();
+    Order horn_on = order_of(HORN, 1);
+    ASSERT_TRUE(link_.admit(horn_on));
+    engine_->scan();
+    constexpr OutputAt HORN_CMD{.channel = 0, .device = 0, .output = 1};
+    ASSERT_TRUE(engine_->last_written(HORN_CMD).has_value());
+    lines_hal_.unknown_writes = 1;
+    Order again = order_of(HORN, 1);
+    ASSERT_TRUE(link_.admit(again));
+    engine_->scan();
+    EXPECT_FALSE(engine_->last_written(HORN_CMD).has_value());
+    const detail::ChannelEnd gone{.every = false, .gone = {HORN_CMD}};
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
+    EXPECT_EQ(run_stop().uncontrolled, 1U);
+    EXPECT_EQ(count_with(logged(),
+                         "io-output-uncontrolled|OUTPUT=horn_cmd|"
+                         "LEVEL=unknown"),
+              1U);
+}
+
+// An output that stays, ended by a reload through the detach, has a writer
+// again: no record.
+TEST_F(LocalStopTest, AnEndOfOutputsThatStayRecordsNoneUncontrolled) {
+    build();
+    open_and_run();
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, EVERY, failures);
+    EXPECT_EQ(run_stop().uncontrolled, 0U);
+    EXPECT_EQ(count_with(logged(), "uncontrolled"), 0U);
 }
 
 constexpr std::int64_t START = 1000;
@@ -633,6 +762,104 @@ TEST_F(LocalStopBudgetTest, ASpentBudgetFailsTheWriteAndLogsIt) {
                          "L3|output's fail-safe write failed at the "
                          "stop|MESSAGE_ID=io-failsafe-stop-failed"),
               1U);
+}
+
+// A scan runner whose scan thread runs tree()'s channel, with no tag file and
+// its log's records in `logged`. The clock stands still.
+class ScanRunnerEnd : public ::testing::Test {
+protected:
+    void SetUp() override {
+        make_log();
+        compiled_ = compile_with(hal_, tree());
+        ASSERT_TRUE(compiled_.status.ok()) << compiled_.errors;
+        thread_ = runner_.make_writer(nullptr, std::nullopt, clock_,
+                                      &scada_tag_write);
+        ASSERT_TRUE(thread_->start().ok());
+        ASSERT_TRUE(runner_
+                        .assign(*thread_, compiled_.config.channels, clock_, 0,
+                                queue_, nullptr)
+                        .ok());
+        scan().begin(one_channel_begin());
+        ASSERT_EQ(runner_.poll(clock_.monotonic_ns()), NEVER_NS);
+        ASSERT_TRUE(eventually([&] { return scan().counts(0).reads > 0; }));
+    }
+
+    void TearDown() override {
+        if (thread_ != nullptr) {
+            join();
+        }
+        runner_.release();
+    }
+
+    // Begins `end` and lets the scan's cycles carry it out, then joins it.
+    void run_end(detail::ChannelEnd end) {
+        end_ = std::move(end);
+        ASSERT_TRUE(runner_.begin_end(clock_.monotonic_ns(), SECOND_NS, end_,
+                                      failures_));
+        EXPECT_TRUE(eventually(
+            [&] { return runner_.step_end(clock_.monotonic_ns()); }));
+        join();
+    }
+
+    [[nodiscard]] std::vector<std::string> logged() {
+        EXPECT_TRUE(logger_->flush(WAIT).ok());
+        return lines_.snapshot();
+    }
+
+    [[nodiscard]] TestLines& hal_lines() { return lines_hal_; }
+    [[nodiscard]] detail::ScanRunner& runner() { return runner_; }
+
+private:
+    void make_log() {
+        Result<Logger> logger = Logger::create(
+            std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
+        ASSERT_TRUE(logger.ok());
+        logger_ = std::make_unique<Logger>(std::move(logger).value());
+        Result<std::shared_ptr<LogQueue>> queue = logger_->make_queue(16);
+        ASSERT_TRUE(queue.ok());
+        queue_ = queue.value();
+    }
+
+    [[nodiscard]] detail::ScanThread& scan() {
+        return dynamic_cast<detail::ScanThread&>(*thread_);
+    }
+
+    void join() {
+        thread_->request_stop();
+        EXPECT_TRUE(eventually([&] { return thread_->join_if_returned(); }));
+    }
+
+    TestLines lines_hal_;
+    TestHal hal_{lines_hal_};
+    HalCompiled compiled_;
+    Lines lines_;
+    std::unique_ptr<Logger> logger_;
+    std::shared_ptr<LogQueue> queue_;
+    StepClock clock_;
+    // Borrowed by the runner until its release.
+    detail::ChannelEnd end_;
+    detail::EndFailureLimit failures_;
+    detail::ScanRunner runner_{hal_, SECOND_NS / 1'000, nullptr};
+    std::unique_ptr<detail::ChannelThread> thread_;
+};
+
+// The scan runner ends what it began (the owner's ruling on #528): at its
+// close_all every journal record of the end is posted to the log before the
+// first line is released: the scan's own, the lamp's safe write, and the
+// one the end makes, the horn's, which is held and served no longer.
+TEST_F(ScanRunnerEnd, TheJournalIsPostedBeforeTheLinesAreReleased) {
+    run_end(
+        {.every = true, .gone = {{.channel = 0, .device = 0, .output = 1}}});
+    // Nothing posted yet: what the close sees is close_all's own.
+    ASSERT_EQ(count_with(logged(), "io-failsafe"), 0U);
+    std::vector<std::string> at_close;
+    hal_lines().before_close = [&] { at_close = logged(); };
+    EXPECT_EQ(runner().close_all(), 0U);
+    hal_lines().before_close = nullptr;
+    EXPECT_EQ(hal_lines().closes, 1U);
+    EXPECT_EQ(count_with(at_close, "TO=applied"), 1U);
+    EXPECT_EQ(count_with(at_close, "EVENT=uncontrolled"), 1U);
+    EXPECT_EQ(at_close, logged());
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

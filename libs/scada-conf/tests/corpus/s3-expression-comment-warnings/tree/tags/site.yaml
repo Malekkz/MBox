@@ -1,0 +1,17 @@
+tags:
+  - name: site.a
+    type: internal
+    value_type: float64
+  - name: site.b
+    type: internal
+    value_type: bool
+  - name: site.cut
+    type: virtual
+    expr: site.a + 1 # site.a * 2
+  - name: site.quoted
+    type: virtual
+    expr: "site.a + 2" # a comment after a quoted expression
+  - name: site.own_line
+    type: virtual
+    # a comment on a line of its own
+    expr: site.a + 3

@@ -6,9 +6,11 @@
 // framework's Driver. The executable's `main` only hands it the command
 // line; the logic is here, so that it is unit-tested.
 
+#include "scada/common/log.h"
 #include "scada/driver/driver.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <ostream>
 #include <span>
@@ -58,6 +60,17 @@ struct ProcessOptions {
 // The usage text, for `--help` and for a malformed command line.
 [[nodiscard]] std::string_view usage(Program program = Program::IO) noexcept;
 
+// The kernel setting that lets compaction move locked pages (D-357).
+inline constexpr std::string_view COMPACT_UNEVICTABLE_ALLOWED =
+    "/proc/sys/vm/compact_unevictable_allowed";
+
+// Once at the start, after the memory lock is held (D-312), never in the
+// scan: reads the file at `path` once, read only, and logs one WARNING
+// `io-locked-pages-movable` if it holds exactly "1", with or without a
+// newline (DI 11.3; D-357). Anything else, a missing or unreadable file
+// included, logs nothing. Never stops the start. May throw std::bad_alloc.
+void warn_if_locked_pages_movable(Logger& logger, const std::string& path);
+
 // What a test build changes of a run. The product's `main` passes none.
 struct TestHooks {
     // Called right before the Driver runs.
@@ -77,6 +90,14 @@ struct TestHooks {
     // clock_check_interval_ns, D-331); 0: once a minute. Set only by
     // `scada-io-counted`, to keep the check due through the counted cycles.
     std::int64_t clock_check_interval_ns = 0;
+    // Called on the loader thread after and before each load
+    // (DriverSettings::load_hold and load_open_hold); empty: none. Set only
+    // by the test executable `scada-io-held` (D-355).
+    std::function<void()> load_hold;
+    std::function<void()> load_open_hold;
+    // Asked on the command thread before it takes requests
+    // (DriverSettings::take_gate); empty: none. Set only by the same.
+    std::function<bool()> take_gate;
 };
 
 // The process `io`. `--check` first, before anything else (no signals, no

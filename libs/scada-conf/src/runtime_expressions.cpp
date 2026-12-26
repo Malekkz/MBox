@@ -40,6 +40,9 @@ namespace {
 
 constexpr std::uint16_t CF_SIZE_LIMIT = 113;
 constexpr std::uint16_t CF_NO_SUCH_NAME = 310;
+// A reference or literal that reads as something else than the tag of the
+// same name (D-371).
+constexpr std::uint16_t CW_MISREAD_NAME = 531;
 constexpr std::uint16_t CF_TYPE_MISMATCH = 523;
 constexpr std::uint16_t CF_CYCLE = 525;
 constexpr std::uint16_t CF_DERIVED_TYPE = 527;
@@ -148,6 +151,13 @@ struct Site {
     bool expanded = false;
     std::string device;
     std::string detail;
+};
+
+// What checking one expression found: its error, if any, and its warnings
+// (CW-531), kept together for the next site of the same text.
+struct Checked {
+    std::optional<TypeError> error;
+    std::vector<TypeError> warnings;
 };
 
 // A virtual tag or an interlock: a vertex of the graph of what reads what
@@ -928,6 +938,10 @@ private:
     void type_virtual(const Named& tag, const Expression& tree) {
         TypeError error;
         place_at(*tag.site.document, tag.site.scalar);
+        for (const TypeError& warning :
+             misreadings(tree, tag.site.document->text(tag.site.scalar))) {
+            report(tag.site, warning, Severity::WARNING);
+        }
         const std::optional<ValueType> type =
             run_time_type(tree, context_of(tag.site.task), error);
         if (over_budget_) {
@@ -1065,45 +1079,118 @@ private:
         const std::pair<std::string_view, std::string_view> key(site.task,
                                                                 text);
         if (const auto kept = results_.find(key); kept != results_.end()) {
-            const std::optional<TypeError>& kept_error = kept->second;
-            if (kept_error.has_value()) {
-                report(site, kept_error.value());
-            }
+            report_checked(site, kept->second);
             return;
         }
         place_at(*site.document, site.scalar);
-        std::optional<TypeError> failed = type_of(site);
+        Checked checked;
+        const std::optional<Expression> tree =
+            parse(*site.document, site.scalar);
+        // Without a tree, stage 3 refused the expression already.
+        if (tree) {
+            checked.error = type_of(site, *tree);
+            checked.warnings = misreadings(*tree, text);
+        }
         if (over_budget_) {
             return;
         }
-        if (results_.size() < kept_ &&
-            keep_bytes(failed ? failed->message.size() : 0)) {
-            results_.emplace(key, failed);
+        if (results_.size() < kept_ && keep_bytes(bytes_of(checked))) {
+            results_.emplace(key, checked);
             counts_.kept_results = results_.size();
         }
-        if (failed) {
-            report(site, *failed);
+        report_checked(site, checked);
+    }
+
+    // The error and the warnings of one expression, as kept.
+    void report_checked(const Site& site, const Checked& checked) {
+        for (const TypeError& warning : checked.warnings) {
+            report(site, warning, Severity::WARNING);
+        }
+        if (checked.error.has_value()) {
+            report(site, checked.error.value());
         }
     }
 
-    // The error of the expression at `site`, or nothing if it fits.
-    std::optional<TypeError> type_of(const Site& site) {
-        const std::optional<Expression> tree =
-            parse(*site.document, site.scalar);
-        if (!tree) {
-            // Stage 3 refused it already.
-            return std::nullopt;
+    [[nodiscard]] static std::size_t bytes_of(const Checked& checked) {
+        std::size_t bytes =
+            checked.error ? checked.error->message.size() : std::size_t{0};
+        for (const TypeError& warning : checked.warnings) {
+            bytes += warning.message.size();
         }
+        return bytes;
+    }
+
+    // CW-531 (D-371): what in `tree`, the expression `text`, reads as
+    // something else than an existing tag of the same name. A subtraction
+    // written with no space or parenthesis, whose text is a tag's name
+    // (`ps1.pump-2`); a spaced one (`a - 2`) is meant as one, since a tag
+    // name holds no space. A literal word whose text, exactly as written,
+    // is a tag's name (`good`); `GOOD` beside a tag `good` is not.
+    [[nodiscard]] std::vector<TypeError> misreadings(
+        const Expression& tree, std::string_view text) const {
+        std::vector<TypeError> found;
+        for (const ExprNode& node : tree.nodes) {
+            const bool subtraction = node.op == ExprOp::SUBTRACT;
+            const bool word =
+                node.op == ExprOp::BOOLEAN || node.op == ExprOp::QUALITY;
+            if ((!subtraction && !word) || node.end > text.size() ||
+                node.begin >= node.end) {
+                continue;
+            }
+            const std::string_view written =
+                text.substr(node.begin, node.end - node.begin);
+            if (subtraction && !is_name_text(written)) {
+                continue;
+            }
+            if (!tags_->find(written)) {
+                continue;
+            }
+            const std::string reading =
+                subtraction ? std::string("a subtraction")
+                            : "the literal " + upper_case(written);
+            found.push_back(TypeError{
+                .code = CW_MISREAD_NAME,
+                .column = node.begin + 1,
+                .message = std::string(written) + " is read as " + reading +
+                           ", but tag " + std::string(written) +
+                           " exists; write tag(\"" + std::string(written) +
+                           "\")"});
+        }
+        return found;
+    }
+
+    // True if `text` holds only characters a tag name can (letters, digits,
+    // `_`, `.` and `-`): no space and no parenthesis.
+    [[nodiscard]] static bool is_name_text(std::string_view text) noexcept {
+        return std::ranges::all_of(text, [](char chr) {
+            return (chr >= 'a' && chr <= 'z') || (chr >= 'A' && chr <= 'Z') ||
+                   (chr >= '0' && chr <= '9') || chr == '_' || chr == '.' ||
+                   chr == '-';
+        });
+    }
+
+    [[nodiscard]] static std::string upper_case(std::string_view text) {
+        std::string upper(text);
+        for (char& chr : upper) {
+            if (chr >= 'a' && chr <= 'z') {
+                chr = static_cast<char>(chr - 'a' + 'A');
+            }
+        }
+        return upper;
+    }
+
+    // The error of the expression `tree` at `site`, or nothing if it fits.
+    std::optional<TypeError> type_of(const Site& site, const Expression& tree) {
         TypeError error;
         const std::optional<ValueType> type =
-            run_time_type(*tree, context_of(site.task), error);
+            run_time_type(tree, context_of(site.task), error);
         if (!type) {
             return error;
         }
         if (site.needs_bool && *type != ValueType::BOOL) {
             return TypeError{
                 .code = CF_TYPE_MISMATCH,
-                .column = tree->nodes.at(tree->root).column,
+                .column = tree.nodes.at(tree.root).column,
                 .message = "expression: the result must be BOOL, not " +
                            std::string(value_type_name(*type))};
         }
@@ -1112,7 +1199,8 @@ private:
 
     // `error` at its character of the expression at `site` (D-109); in the
     // expanded tree at the instance, with the template note, grouped.
-    void report(const Site& site, const TypeError& error) {
+    void report(const Site& site, const TypeError& error,
+                Severity severity = Severity::ERROR) {
         if (error.code == 0) {
             return;
         }
@@ -1122,7 +1210,7 @@ private:
         if (!site.document->verbatim(site.scalar)) {
             message += place.where;
         }
-        Diagnostic diagnostic{.severity = Severity::ERROR,
+        Diagnostic diagnostic{.severity = severity,
                               .code = error.code,
                               .location = std::move(place.location),
                               .message = message,
@@ -1180,9 +1268,7 @@ private:
     std::map<std::string, std::size_t, std::less<>> pattern_index_;
     // What the tags of each pattern are read as.
     std::map<std::string, PatternReads, std::less<>> matches_;
-    std::map<std::pair<std::string_view, std::string_view>,
-             std::optional<TypeError>>
-        results_;
+    std::map<std::pair<std::string_view, std::string_view>, Checked> results_;
     RunTimeCounts counts_;
 };
 

@@ -91,6 +91,7 @@ std::string word_of(driver::AtStart at_start) {
             return "hold";
         case driver::AtStart::SAFE:
             return "safe";
+        case driver::AtStart::LEVEL:  // never compiled
         case driver::AtStart::NOT_COMPILED:
             break;
     }

@@ -18,6 +18,7 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/tag_set.h"
 #include "scada/test/child_process.h"
+#include "scada/test/compaction.h"
 #include "scada/test/syscall_trace.h"
 
 #include <gtest/gtest.h>
@@ -124,6 +125,19 @@ class RealTimeSafety : public TagProcesses {
 protected:
     RealTimeSafety() { on_tmpfs = true; }
 
+    // Where the pipeline requires it, the kernel setting under which the
+    // probe's bound of 0 page faults in locked memory holds, checked
+    // before anything starts (D-357). Elsewhere the bound stays and the
+    // test runs.
+    void SetUp() override {
+        TagProcesses::SetUp();
+        const std::string refusal =
+            scada::test::unevictable_compaction_refusal();
+        if (!refusal.empty()) {
+            FAIL() << refusal;
+        }
+    }
+
     // Runs the probe as the process `probe` against a running scada-tagd,
     // a running owner `io` and `feeder`, which posts one request to the
     // probe that expires 1 ms later, with `fault` as its last argument
@@ -186,6 +200,7 @@ protected:
                   std::string::npos)
             << result.out;
         EXPECT_NE(result.out.find(" page_faults=0 "), std::string::npos)
+            << scada::test::unevictable_compaction_note() << "\n"
             << result.out;
     }
 };

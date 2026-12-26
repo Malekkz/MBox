@@ -165,13 +165,15 @@ public:
     // identity (a GPIO chip's label, an IIO device's name), never by its
     // number, so a device plugged back in under another number is found
     // again (13.5). Requests the lines of `channel`, inputs as inputs and
-    // each output by `kind` (OpenKind, opens_at_safe): at its safe value
-    // where opens_at_safe says so, else as it is (hold); and on OK sets
-    // `state`. An output is requested at its level in the line request
-    // itself (the level read for hold, the safe value), so the line never
-    // takes another level on the way. Allocates. Strong guarantee: on
-    // FAILED or ABSENT every line it requested is released, `state` stays
-    // empty, and no close_channel follows.
+    // each output by `kind`: at its safe value where opens_at_safe says so;
+    // at START, an output whose `at_start` is LEVEL at `start_level` (the
+    // open after a generation change, D-355); else as it is (hold). A
+    // REOPEN never uses LEVEL: the device that came back replays nothing
+    // (D-351). An output is requested at its level in the line request
+    // itself (the level read for hold, the safe value, `start_level`), so
+    // the line never takes another level on the way. Allocates. Strong
+    // guarantee: on FAILED or ABSENT every line it requested is released,
+    // `state` stays empty, and no close_channel follows.
     [[nodiscard]] virtual HalStatus open_channel(
         const CompiledChannel& channel, OpenKind kind,
         std::unique_ptr<HalChannelState>& state) const noexcept = 0;

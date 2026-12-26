@@ -45,6 +45,7 @@ constexpr std::uint16_t CF_STRING_RETAINED = 507;
 constexpr std::uint16_t CF_AGE_NOT_ALLOWED = 508;
 constexpr std::uint16_t CF_RETAIN_NOW_NOT_ALLOWED = 509;
 constexpr std::uint16_t CW_AGE_NO_EFFECT = 510;
+constexpr std::uint16_t CW_AGE_UNSYNCED = 511;
 // The least `retain_max_age` (#89, the owner's decision): five times the
 // 60 s alive period of tag database contract 1.2, so that an owner that
 // restarts within its alive period does not restore its values BAD (D-127).
@@ -63,9 +64,10 @@ constexpr std::uint16_t CF_LIMIT_ORDER = 813;
 constexpr std::uint16_t CF_STRING_ALARM = 814;
 constexpr std::uint16_t CF_BOOL_LIMIT_ALARM = 815;
 
-// 8: the four limit types, which compare a number with a limit.
-constexpr std::array<std::string_view, 4> LIMIT_TYPES = {"high_high", "high",
-                                                         "low", "low_low"};
+// 8: the six types that take a `limit`, none of which means anything on a
+// BOOL tag (CF-815; c35.27 of #591, D-377).
+constexpr std::array<std::string_view, 6> LIMIT_TYPES = {
+    "high_high", "high", "low", "low_low", "deviation", "rate_of_change"};
 
 // 8: the keys of an alarms file that one file of the tree may give.
 constexpr std::array<std::string_view, 3> ALARM_LISTS = {
@@ -162,7 +164,9 @@ public:
             readers_.emplace_back(*file.document);
         }
         for (std::size_t i = 0; i < files_.size(); ++i) {
-            if (files_[i].source->path_class.type == FileType::LOGGING) {
+            if (files_[i].source->path_class.type == FileType::SYSTEM) {
+                read_system(i);
+            } else if (files_[i].source->path_class.type == FileType::LOGGING) {
                 read_logging(i);
             } else if (files_[i].source->path_class.type == FileType::TASKS) {
                 read_tasks(i);
@@ -240,6 +244,19 @@ private:
                 reader.scalar(root, "default_policy")) {
             default_policy_ = reader.document().text(*name);
         }
+    }
+
+    // --- system.yaml -----------------------------------------------------
+
+    // Whether the unit has no time source (`time.sync.mode: none`, 3);
+    // the mode defaults to `ntp`.
+    void read_system(std::size_t index) {
+        const Reader& reader = readers_[index];
+        const std::optional<NodeId> time =
+            reader.child(reader.document().root(), "time");
+        const std::optional<NodeId> sync =
+            time ? reader.child(*time, "sync") : std::nullopt;
+        unsynced_ = sync && reader.text_of(*sync, "mode") == "none";
     }
 
     // --- control/tasks.yaml ----------------------------------------------
@@ -511,10 +528,13 @@ private:
         const Reader& reader = *site.source.reader;
         const std::optional<NodeId> retain_node =
             reader.scalar(site.keys, "retain");
+        // A manual tag is retained unless it says otherwise, or is a STRING
+        // tag, which cannot be (c35.25 of #591, D-377).
         const bool retain =
             retain_node ? reader.document().text(*retain_node) == "true"
                         : site.tag_file &&
-                              reader.text_of(site.keys, "type") == "manual";
+                              reader.text_of(site.keys, "type") == "manual" &&
+                              type != "string";
         if (const std::optional<NodeId> now =
                 reader.scalar(site.keys, "retain_now")) {
             if (reader.text_of(site.keys, "type") == "virtual") {
@@ -544,14 +564,20 @@ private:
             warning(site.source, *age, CW_AGE_NO_EFFECT,
                     "retain_max_age has no effect until the service that "
                     "owns the tag supports it");
+            // CW-511 (5.2; #136 c58.3, D-378): without a time source the
+            // age of a value from another boot is unknown, so the bound
+            // restores it BAD after every reboot or power cut. A restart
+            // within one boot is aged by CLOCK_BOOTTIME (TD 3, 12). Beside
+            // CW-510, on every key, as CW-510 is.
+            if (unsynced_) {
+                warning(site.source, *age, CW_AGE_UNSYNCED,
+                        "retain_max_age restores the value BAD after every "
+                        "reboot or power cut: time.sync.mode is none");
+            }
         }
-        if (retain && type == "string") {
-            // At `retain`, or at what makes a manual tag retained.
-            const NodeId retained_at =
-                retain_node ? *retain_node
-                            : reader.scalar(site.keys, "value_type")
-                                  .value_or(site.name_node);
-            error(site.source, retained_at, CF_STRING_RETAINED,
+        // Only `retain: true` retains a STRING tag, so the error is there.
+        if (retain && type == "string" && retain_node) {
+            error(site.source, *retain_node, CF_STRING_RETAINED,
                   "string tags cannot be retained");
         }
     }
@@ -672,6 +698,12 @@ private:
             return;
         }
         const NodeId place = logging ? *logging : site.name_node;
+        // `default_policy` logs a STRING tag on change, whatever its mode;
+        // the rest of its settings stand, `interval` as the least time
+        // between two samples (c35.26 of #591, D-377).
+        if (!logging && type == "string") {
+            logged.mode = "on_change";
+        }
         if (type == "string" && !logged.mode.empty() &&
             logged.mode != "on_change") {
             error(site.source, place, CF_STRING_LOGGING,
@@ -1034,6 +1066,8 @@ private:
     // walked: views into the trees' Documents, or constants (CW-805).
     std::map<std::string_view, Period, std::less<>> tasks_;
     bool tasks_file_ = false;
+    // `time.sync.mode: none` in system.yaml (CW-511).
+    bool unsynced_ = false;
     std::map<std::string_view, Period, std::less<>> groups_;
     // The retention classes met (CW-804), and the first tag past 32.
     std::set<std::pair<std::uint64_t,

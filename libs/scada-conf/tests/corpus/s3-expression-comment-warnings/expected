@@ -1,0 +1,9 @@
+# A comment after a plain run-time expression (contract 5.6, 10.5; D-371,
+# C-23 of #136): YAML ends the scalar at " #", so the interlock condition is
+# only "site.a > 5" and the virtual tag's expression only "site.a + 1".
+# Both are CW-530 at the scalar, and the tree still validates. A quoted
+# expression followed by a comment, and a comment on a line of its own,
+# give nothing. Area site is used by nothing (CW-701). Invented.
+outputs/site.yaml:3:16: CW-530
+tags/site.yaml:10:11: CW-530
+areas.yaml:2:3: CW-701

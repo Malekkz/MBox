@@ -59,7 +59,11 @@ Expressions (contract 5.6) are parsed at stage 3 by `parse_expression`
 (`include/scada/conf/expression.h`): run-time expressions (`expr`,
 `suppress_when`, interlock `condition`) and configuration expressions
 (`when`, addresses and scaling, `repeat` ranges), each with its own syntax
-codes (CF-520, CF-526, CF-528, CF-529).
+codes (CF-520, CF-526, CF-528, CF-529). A plain expression that YAML cut
+at a comment (" #") is warning CW-530: the parser marks such a scalar
+(`Document::comment_follows`, D-371). Stage 5 warns CW-531 for a
+subtraction written with no space, or a literal word, whose text names an
+existing tag (`ps1.pump-2`, `true`).
 
 Stage 4 runs when stages 1 to 3 found no error: `expand_tree`
 (`include/scada/conf/expand.h`, D-114) expands every device instance in the
@@ -136,7 +140,8 @@ error that names the others, as in stage 4. About 2 µs a computed value:
   the template's chain or `enums.yaml`), tasks, programs, interlocks,
   outputs, alarm priorities and classes;
 - names given twice: channels, devices and interlocks (CF-303), and the tags
-  of tag files and interlocks (CF-301, CF-302);
+  of tag files and interlocks (CF-301, CF-302); one interlock given twice is
+  CF-303 alone (D-373);
 - the Modbus channel rules of Annex A.1 (CF-622);
 - the types of a template's configuration expressions, over the names of
   its chain upward (CF-410; CF-523 for the type of a `for` value), and a
@@ -179,8 +184,8 @@ Last, stage 5 checks the keys of the tags, logging and alarms
 (`src/tag_rules.cpp`, D-119): CF-505 for a percentage deadband a tag
 writes in its own alarm or `logging`, without `range`; CF-506 to CF-509
 for the retain keys, with warning CW-510 for each `retain_max_age` until
-#89; CF-801 for aggregate tiers out of
-order; CF-802 and CF-803 for logging settings; CF-811 for an alarm list
+#89, and warning CW-511 for each on a unit with `time.sync.mode: none`
+(D-378); CF-801 for aggregate tiers out of order; CF-802 and CF-803 for logging settings; CF-811 for an alarm list
 given in two files; CF-812 for an alarm id given twice on a tag; CF-813 for
 limits out of order; CF-814 and CF-815 for alarms on STRING and BOOL tags;
 warning CW-805 for a logging `interval` shorter than the tag's refresh, its
@@ -213,13 +218,14 @@ raw type, a read range outside the table); CF-602 for two points of one
 device that read one register as whole values or write a bit in common;
 CF-601 for two devices of one channel whose registers meet; CF-610 for a
 `side_effect` or `exclusive` range read in two poll groups, read by an
-identity check or written, and for any range overlapping a range of
-another kind; CF-615
+identity check or written, for a `no_read` range read by a point or an
+identity check (D-374, with a parity test against the framework's
+planner), and for any range overlapping a range of another kind; CF-615
 for a function a point needs that `functions` excludes, with no
 substitution; warning CW-607 for an `idle_timeout` shorter than the
 device's slowest poll or `backoff_max`, with no `keepalive`. The warnings
-that need the block plan (CW-606, CW-608) are the Modbus check mode's
-(#104).
+that need the block plan (CW-606, CW-608, CW-609) are the Modbus check
+mode's (#104, D-366).
 
 Then stage 5 checks the channels (`src/channel_rules.cpp`, D-123): CF-605
 for a channel with more devices than `limits.max_devices_per_channel`;
@@ -231,12 +237,15 @@ Then stage 5 checks the outputs and areas (`src/output_rules.cpp`,
 D-124; review by a person): CF-702 and CF-703 for targets; CF-708 for a
 shape no write carries; CF-709 to CF-711 for the keys an output needs (an
 empty interlock list is accepted without a warning, D-365); CF-705 for a
-dangerous target, CF-706 and CF-714 for `refresh`, CF-707 for an on-only output, CF-713 for a value that does not
-fit the target or survive its scaling (`src/output_values.cpp`), CF-715 for
-feedback, CF-719, CF-720, CF-722 and CF-723 for safe states and fail-safe
-keys, written or by default; CF-718 and warning CW-701 for areas; warning
-CW-721 for a switching output that holds on control loss. D-124 lists the
-rules (a) to (k), fail-safe and owner-decided.
+dangerous target, CF-706 and CF-714 for `refresh`, CF-707 for an on-only
+output, CF-713 for a value that does not fit the target or survive its
+scaling (`src/output_values.cpp`), CF-715 for feedback, CF-719, CF-720,
+CF-722 and CF-723 for safe states and fail-safe keys, written or by
+default; CF-718 and warning CW-701 for areas; warning
+CW-721 for a switching output that holds on control loss; warning CW-725
+for a pulse or trigger on scada-io that leaves out `on_shutdown` or
+`on_control_loss`, so holds by default (D-367). D-124 lists the rules (a)
+to (k), fail-safe and owner-decided.
 
 Then stage 5 checks the control tasks (`src/task_rules.cpp`, D-125):
 CF-901 and CF-902 for a program's task; CF-906 for a priority not below
@@ -244,7 +253,11 @@ the I/O scan's; warning CW-903 for a program's source or an interlock's
 condition whose slowest input is polled more slowly than its task runs (not
 for a virtual tag); CF-904 for an `rt_required` task that reads a tag a protocol
 driver owns, directly or through virtual tags; CF-905 for an internal tag
-written by two tasks or by a task other than its own.
+written by two tasks or by a task other than its own; CF-917 for an output
+whose `task` is not the task of the program that drives it (D-373);
+CF-310 for an internal tag no program writes and an output no program
+drives that name no task, in a tree whose `control/tasks.yaml` has no
+`normal` (D-374).
 
 Stage 6 builds the tag set of a tree that stages 1 to 5 accept
 (`src/tag_set_builder.cpp`, contract section 12, D-161; slice 101a of
@@ -375,7 +388,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-301 | `src/tag_names.cpp` |
 | CF-302 | `src/tag_names.cpp` |
 | CF-303 | `src/references.cpp` |
-| CF-310 | `src/expression_types.cpp`, `src/merged_points.cpp`, `src/references.cpp`, `src/tag_names.cpp` |
+| CF-310 | `src/expression_types.cpp`, `src/merged_points.cpp`, `src/references.cpp`, `src/tag_names.cpp`, `src/task_rules.cpp` (the default task, D-374) |
 | CF-311 | `src/tag_names.cpp` (`applies_to`); `src/expression_types.cpp` (expressions) |
 | CF-312 | `src/tag_names.cpp` |
 | CF-401 | `src/expand.cpp` |
@@ -400,6 +413,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-508 | `src/tag_rules.cpp` |
 | CF-509 | `src/tag_rules.cpp` |
 | CW-510 | `src/tag_rules.cpp` |
+| CW-511 | `src/tag_rules.cpp` |
 | CF-520 | `src/expression.cpp`, `src/schema.cpp` |
 | CF-521 | `src/expression_types.cpp` |
 | CF-522 | `src/expression_types.cpp` |
@@ -410,6 +424,8 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-527 | `src/runtime_expressions.cpp` |
 | CF-528 | `src/expression.cpp` |
 | CF-529 | `src/expression.cpp` |
+| CW-530 | `src/schema.cpp` |
+| CW-531 | `src/runtime_expressions.cpp` |
 | CF-516 | `src/merged_points.cpp` |
 | CF-517 | `src/merged_points.cpp`, `src/rules.cpp` |
 | CF-601 | `src/modbus_rules.cpp` |
@@ -459,6 +475,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-722 | `src/output_rules.cpp` |
 | CW-701 | `src/output_rules.cpp` |
 | CW-721 | `src/output_rules.cpp` |
+| CW-725 | `src/output_rules.cpp` |
 | CF-801 | `src/tag_rules.cpp` |
 | CF-802 | `src/tag_rules.cpp` |
 | CF-803 | `src/tag_rules.cpp` |
@@ -482,6 +499,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-914 | not in phase 2 (block library and structured text) |
 | CF-915 | not in phase 2 (block library and structured text) |
 | CF-916 | not in phase 2 (block library and structured text) |
+| CF-917 | `src/task_rules.cpp`; `src/tag_set_builder.cpp` keeps its CF-1011 as a guard |
 | CF-920 | `src/validate.cpp` |
 | CF-921 | not in phase 2 (block library and structured text) |
 | CF-922 | not in phase 2 (block library and structured text) |

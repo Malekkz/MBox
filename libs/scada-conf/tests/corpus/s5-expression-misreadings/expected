@@ -1,0 +1,11 @@
+# What reads as something else than the tag of its name (contract 5.6,
+# 10.5; D-371, C-22 of #136): "ps1.pump-2" written with no space is the
+# subtraction ps1.pump - 2 though a tag ps1.pump-2 exists, in the interlock
+# condition and in a virtual tag; "true" is the literal though a tag true
+# exists. Each is CW-531 at its first character. The spaced "ps1.pump - 2",
+# "TRUE" (not the tag's spelling) and tag("...") give nothing. Area site is
+# used by nothing (CW-701). Invented.
+areas.yaml:2:3: CW-701
+outputs/site.yaml:2:37: CW-531
+tags/site.yaml:6:47: CW-531
+tags/site.yaml:8:45: CW-531

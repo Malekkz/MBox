@@ -226,22 +226,29 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
     return HalStatus::OK;
 }
 
-// The output's safe level for an open of `kind` (driver::opens_at_safe:
-// START by its `at_start`, REOPEN by its safe value; D-351), or empty for
-// hold, an output that is not one line of the channel, or one of a
-// disabled device, to which nothing is sent (3.5); `index` is set to its
-// point.
-std::optional<bool> safe_at_start(const CompiledDevice& device,
-                                  const CompiledOutput& output,
-                                  driver::OpenKind kind, std::size_t first,
-                                  std::size_t points,
-                                  std::size_t& index) noexcept {
+// The output's level for an open of `kind` (D-355, D-351): its safe
+// level where driver::opens_at_safe says so (START: `at_start: safe`;
+// REOPEN: any safe value), the level given for LEVEL at START only (a
+// reopen after a GONE replays nothing), or empty for hold, an output that
+// is not one line of the channel, or one of a disabled device, to which
+// nothing is sent (3.5); `index` is set to its point.
+std::optional<bool> level_at_start(const CompiledDevice& device,
+                                   const CompiledOutput& output,
+                                   driver::OpenKind kind, std::size_t first,
+                                   std::size_t points,
+                                   std::size_t& index) noexcept {
     index = first + output.point;
+    if (!device.enabled || output.point >= device.points.size() ||
+        index >= points || !output.held.empty()) {
+        return std::nullopt;
+    }
     const std::optional<driver::OrderChoice>& safe = output.fail_safe.safe;
-    if (device.enabled && output.point < device.points.size() &&
-        index < points && safe.has_value() &&
-        driver::opens_at_safe(output, kind)) {
+    if (safe.has_value() && driver::opens_at_safe(output, kind)) {
         return safe_level(*safe);
+    }
+    if (kind == driver::OpenKind::START &&
+        output.fail_safe.at_start == driver::AtStart::LEVEL) {
+        return (output.fail_safe.start_level.pattern & 1U) != 0;
     }
     return std::nullopt;
 }
@@ -258,7 +265,7 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
-            const std::optional<bool> level = safe_at_start(
+            const std::optional<bool> level = level_at_start(
                 device, output, kind, first, lines.levels.size(), index);
             const std::uint32_t line =
                 shared_line(lines, static_cast<std::uint32_t>(index));
@@ -292,7 +299,7 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
-            const std::optional<bool> level = safe_at_start(
+            const std::optional<bool> level = level_at_start(
                 device, output, kind, first, lines.levels.size(), index);
             if (!level) {
                 continue;

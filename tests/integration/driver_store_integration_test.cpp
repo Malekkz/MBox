@@ -2050,6 +2050,43 @@ TEST_F(LiveReload, AChannelDisabledByAReloadGoesThroughTheDetach) {
     EXPECT_TRUE(stops_cleanly());
 }
 
+// DI 12 (0.44; #528): a device with an output that a reload disables goes
+// through the detach, so that the output ends; a device without one is
+// disabled live, as before.
+TEST_F(LiveReload, ADeviceWithAnOutputDisabledGoesThroughTheDetach) {
+    const auto disabled = [](std::string yaml) {
+        constexpr std::string_view POINTS = "        points:\n";
+        return yaml.insert(yaml.find(POINTS), "        enabled: false\n");
+    };
+    start_tagd({{.name = "c1", .tags = {"d1.p", "d1.level"}}});
+    add_version(1, ID_A, generation_hash(), output_yaml());
+    set_active(1);
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, generation_hash(), disabled(output_yaml()));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), "a device with outputs disabled"));
+    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(stops_cleanly());
+}
+
+TEST_F(LiveReload, ADeviceWithoutAnOutputIsDisabledLive) {
+    start_tagd(channels());
+    add_version(1, ID_A, generation_hash(), one_device(ONE_POINT));
+    set_active(1);
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    add_version(2, ID_B, generation_hash(),
+                one_device(ONE_POINT, "        enabled: false\n"));
+    set_active(2);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
+    EXPECT_TRUE(stops_cleanly());
+}
+
 // The owner's (a) (D-223): both expanded files together at the memory
 // bound (forced here by a bound of 1 byte) go through the detach and
 // reattach, with no load aside; the attach loads the new version.

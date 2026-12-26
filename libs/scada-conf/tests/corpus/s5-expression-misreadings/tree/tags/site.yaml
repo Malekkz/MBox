@@ -1,0 +1,10 @@
+tags:
+  - { name: ps1.pump, type: internal, value_type: float64 }
+  - { name: ps1.pump-2, type: internal, value_type: float64 }
+  - { name: true, type: internal, value_type: bool }
+  - { name: ps1.flag, type: internal, value_type: bool }
+  - { name: ps1.joined, type: virtual, expr: "ps1.pump-2 + 0.0" }
+  - { name: ps1.spaced, type: virtual, expr: "ps1.pump - 2" }
+  - { name: ps1.word, type: virtual, expr: "true AND ps1.flag" }
+  - { name: ps1.upper, type: virtual, expr: "TRUE AND ps1.flag" }
+  - { name: ps1.named, type: virtual, expr: "tag(\"ps1.pump-2\") > 0.0 AND tag(\"true\")" }

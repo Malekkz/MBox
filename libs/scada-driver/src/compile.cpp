@@ -21,6 +21,7 @@
 #include "scada/driver/driver.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
@@ -500,6 +501,21 @@ Status plan_devices(const Binding& binding, std::vector<ToPlan>& plans,
             continue;
         }
         device.plan.requests.shrink_to_fit();
+        // D-366: once demoted, nothing but a connect or a restart would
+        // poll it again. A HAL plans no requests (13.5).
+        if (binding.frame_protocol() != nullptr && device.enabled &&
+            !probeable(device.plan)) {
+            conf::Diagnostic warning = std::move(each.place);
+            warning.severity = conf::Severity::WARNING;
+            warning.code = FRAMEWORK_WARNING_NO_PROBE;
+            warning.message =
+                "device " + device.name +
+                ": no request can probe it without reading a side_effect or "
+                "exclusive range; once demoted it is polled again only after "
+                "a reconnect or a restart (a reload that changes it, or of "
+                "the process)";
+            errors.add(std::move(warning));
+        }
     }
     if (!planned_all) {
         return {StatusCode::INVALID_ARGUMENT, "the file is refused"};
@@ -835,9 +851,18 @@ std::string stop_budget_refusal(const CompiledChannel& channel,
         named_parts += named_parts.empty() ? "" : "; ";
         named_parts += "longest single write: " + single;
     }
-    return "channel " + channel.name + ": stop budget " + ms_of(budget_ns) +
-           " ms exceeds " + ms_of(STOP_BUDGET_LIMIT_NS) + " ms (" +
-           named_parts + ")";
+    std::string message = "channel " + channel.name + ": stop budget " +
+                          ms_of(budget_ns) + " ms exceeds " +
+                          ms_of(STOP_BUDGET_LIMIT_NS) + " ms (" + named_parts +
+                          ")";
+    if (channel.transport == TransportKind::RTU_OVER_TCP) {
+        // Why a step counts its time-out twice here (7.1; D-372), so that
+        // the user knows which keys to lower.
+        message +=
+            "; on rtu_over_tcp the rest of a forwarded answer has the "
+            "time-out again";
+    }
+    return message;
 }
 
 }  // namespace detail

@@ -22,9 +22,11 @@
 //      stop cycle (E), and only then is every opened channel closed: the
 //      write, the journal, the release (13.5; #528).
 
+#include "channel_end.h"
 #include "channel_opener.h"
 #include "fail_safe.h"
 #include "scada/common/log.h"
+#include "scada/driver/tag_value.h"
 #include "scada/driver/transport.h"
 #include "scan_engine.h"
 
@@ -34,7 +36,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 
@@ -55,6 +56,8 @@ struct LocalStopReport {
     std::size_t unadopted = 0;
     bool timed_out = false;      // the bound ended the wait
     std::size_t journalled = 0;  // journal records drained by finish()
+    // Outputs that are gone and hold their level with no writer (Q3).
+    std::size_t uncontrolled = 0;
 };
 
 // The rate limit of `io-failsafe-end-failed` (11.3; D-148's rule): per
@@ -88,6 +91,15 @@ private:
 void log_end_failed(LogQueue* log, const Clock& clock, std::string_view output,
                     std::uint64_t count) noexcept;
 
+// An output the new configuration no longer serves keeps its level, since
+// its `on_shutdown` is `hold`, and nothing controls it from here on (the
+// committee on #528, Q3): the journal record `io-failsafe` EVENT
+// `uncontrolled`, and the WARNING `io-output-uncontrolled`, both with LEVEL,
+// the last level known (`unknown` without one). `log` may be null.
+void log_uncontrolled(LogQueue* log, const Clock& clock,
+                      std::string_view output,
+                      const std::optional<TagValue>& level) noexcept;
+
 class LocalStop {
 public:
     // `engine`, `opener` and `clock` must outlive the stop.
@@ -112,11 +124,11 @@ public:
 
     // Instead of begin(): the channels end while the process goes on (a
     // reload or a generation change; the committee on 107-c2b, Q4; D-353).
-    // Each row set in `rows` (ScanEngine::request_channel_end; empty: every
-    // row) writes its `on_shutdown` once. `failures` outlives the stop.
+    // Each output `end` names writes its `on_shutdown` once; one that is
+    // gone and holds its level is recorded by finish(). `end` and
+    // `failures` outlive the stop.
     void begin_end(std::int64_t now, std::int64_t remaining_budget_ns,
-                   std::span<const bool> rows,
-                   EndFailureLimit& failures) noexcept;
+                   const ChannelEnd& end, EndFailureLimit& failures) noexcept;
 
     // Main thread: true once the stop's writes are done or its bound has
     // passed; then stop and join the scan thread, and call finish().
@@ -131,6 +143,8 @@ private:
     void log_row(std::uint32_t row, bool failed) noexcept;
     // A row of an end whose one write was not answered OK.
     void end_failed(std::uint32_t row) noexcept;
+    // Records each output gone at its level; how many.
+    std::size_t record_uncontrolled() noexcept;
     void start(std::int64_t now, std::int64_t remaining_budget_ns) noexcept;
 
     ScanEngine* engine_;
@@ -142,6 +156,7 @@ private:
     bool begun_ = false;
     bool timed_out_ = false;
     EndFailureLimit* failures_ = nullptr;  // set by begin_end
+    const ChannelEnd* end_ = nullptr;      // set by begin_end
 };
 
 }  // namespace scada::driver::detail

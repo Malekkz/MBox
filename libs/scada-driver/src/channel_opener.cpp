@@ -246,6 +246,14 @@ std::size_t ChannelOpener::close_all() noexcept {
         if (entry.state == nullptr) {
             continue;
         }
+        if (slots_[index]->abandoned()) {
+            // Its helper may still be in a call with it (D-359): never
+            // closed, never freed, before the process ends without
+            // destructors.
+            [[maybe_unused]] const HalChannelState* left =
+                entry.state.release();
+            continue;
+        }
         if (!slots_[index]->adopted()) {
             ++unadopted;
         }
@@ -291,7 +299,7 @@ bool ChannelOpener::place(std::size_t index, HalChannelState& state) noexcept {
             return false;
         }
     }
-    slots_[index]->hand_over(&state, placed.helper);
+    slots_[index]->hand_over(&state, placed.helper, placed.call_bound_ns);
     log_placement(index, placed, {});
     return true;
 }

@@ -110,6 +110,11 @@ public:
     // has a column in the file (D-109). False for anything else.
     [[nodiscard]] bool verbatim(NodeId node) const noexcept;
 
+    // True if a plain scalar ended at a comment (" #") on its last line,
+    // which YAML drops: the text after it is not part of the value. False
+    // for any other scalar, and for a comment on a line of its own (D-371).
+    [[nodiscard]] bool comment_follows(NodeId node) const noexcept;
+
     // The position of `node` with its file's name, for a diagnostic.
     [[nodiscard]] Location location(NodeId node) const;
 
@@ -164,8 +169,9 @@ private:
     // which find scans instead, in entry order (D-128). Only find reads it.
     LargeVector<std::uint32_t> sorted_;
     LargeVector<NodeId> items_;
-    // One bit per node: `verbatim`.
+    // One bit per node each: `verbatim` and `comment_follows`.
     LargeVector<bool> verbatim_;
+    LargeVector<bool> comment_follows_;
     NodeId root_ = 0;
 };
 
@@ -204,9 +210,11 @@ public:
 
     // Adds a scalar as a sequence item, a map's value or the root.
     // `verbatim`: its text is its source characters on one line (see
-    // Document::verbatim).
+    // Document::verbatim); `comment_follows`: a plain scalar ended at a
+    // comment (see Document::comment_follows).
     Result<NodeId> scalar(std::string_view text, ScalarStyle style,
-                          SourcePosition where, bool verbatim = false);
+                          SourcePosition where, bool verbatim = false,
+                          bool comment_follows = false);
 
     // Adds the key of the next entry of the innermost map. ALREADY_EXISTS if
     // the map has a key of the same text, unless the builder copies a

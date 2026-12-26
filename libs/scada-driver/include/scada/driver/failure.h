@@ -86,6 +86,10 @@ public:
         bool enabled = true;
         bool has_poll_group = true;  // at least one point in a poll group
         bool identify = false;       // has identity checks (3.6; D-147)
+        // Its plan can probe it without reading a side-effect or exclusive
+        // range (`probeable`, plan.h; D-366). Unset, it is never probed: a
+        // demoted or refusing device leaves its state only at a connect.
+        bool probeable = true;
         // With `identify`: how long a pending check may take before a value
         // it cannot read is a mismatch (ruling item 2), from
         // `identity_wait_ns()` (identity_setup.h). Unset, never: the check
@@ -104,8 +108,10 @@ public:
 
     // A connection was made at `now_ns`: every enabled device starts its
     // grace and is INITIALISING, but a demoted one is DEMOTED again with its
-    // probe schedule; failure counts are kept (7.3, 7.4). An INITIALISING
-    // device with identity checks has its check pending (D-147).
+    // probe schedule; failure counts are kept (7.3, 7.4). A demoted or
+    // refusing device that is not `probeable` is INITIALISING too, since
+    // nothing else would ever poll it again (D-366). An INITIALISING device
+    // with identity checks has its check pending (D-147).
     void connected(std::int64_t now_ns) noexcept;
 
     // The connection is lost: every enabled device is CONNECTING (7.3); a
@@ -266,8 +272,9 @@ public:
     // The device is polled: INITIALISING or RUNNING.
     [[nodiscard]] bool polled(std::uint32_t device) const noexcept;
     // The device is probed: the demoted device that probes for its unit
-    // (the first demoted one of the unit, in device order), or a refusing
-    // device, which probes for itself.
+    // (the first demoted `probeable` one of the unit, in device order), or
+    // a refusing `probeable` device, which probes for itself. Never one
+    // that is not `probeable` (D-366).
     [[nodiscard]] bool probes_for_unit(std::uint32_t device) const noexcept;
 
 private:

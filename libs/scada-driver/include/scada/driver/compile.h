@@ -90,6 +90,10 @@ inline constexpr std::uint16_t FRAMEWORK_REFUSAL_STOP_BUDGET = 645;
 // An output whose target has `invert: true` and an explicit write
 // encoding (CS 4.7, A.5; #136 c69, D-363).
 inline constexpr std::uint16_t FRAMEWORK_REFUSAL_INVERT_ENCODING = 646;
+// CW-609 (CS 10.6; D-366): a device of a frame protocol that no request can
+// probe without reading a side-effect or exclusive range (`probeable`,
+// plan.h), given after the devices are planned, so at stage 7.
+inline constexpr std::uint16_t FRAMEWORK_WARNING_NO_PROBE = 609;
 
 // Compiles `source` with `protocol` into `out`, built aside (the running
 // configuration is never touched). OK: `out` is complete and every device

@@ -1,0 +1,7 @@
+interlocks:
+  - name: site.permit
+    condition: site.a > 5 #x and site.b
+    message: not ready
+  - name: site.permit2
+    condition: "site.a > 6 and site.b" # quoted
+    message: not ready

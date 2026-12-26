@@ -2,9 +2,12 @@
 
 #include "scada/io/process.h"
 
+#include "scada/common/log.h"
+
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <ostream>
@@ -166,6 +169,22 @@ std::optional<ProcessOptions> parse_options(std::span<const char* const> argv,
         options.runtime_dir = std::string(DEFAULT_RUNTIME_DIR);
     }
     return options;
+}
+
+void warn_if_locked_pages_movable(Logger& logger, const std::string& path) {
+    // A missing file (a kernel without compaction) fails the open, and the
+    // stream then reads nothing: no exception, no record.
+    std::ifstream file(path);
+    std::string line;
+    if (!std::getline(file, line) || line != "1" ||
+        file.peek() != std::ifstream::traits_type::eof()) {
+        return;
+    }
+    logger.log(LogLevel::WARNING,
+               "vm.compact_unevictable_allowed is 1: the kernel's compaction "
+               "can move locked pages, and the scan thread can take a minor "
+               "page fault",
+               {{"MESSAGE_ID", "io-locked-pages-movable"}});
 }
 
 }  // namespace scada::io

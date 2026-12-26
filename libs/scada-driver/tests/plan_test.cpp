@@ -747,6 +747,83 @@ TEST(Plan, ARequestInNoPollGroupIsNeverTheKeepAlive) {
     EXPECT_EQ(plan.requests[plan.keepalive.value_or(0)].count, 2U);
 }
 
+// --- What can probe a demoted device (DI 7.4; D-366) ----------------------
+
+TEST(Plan, ADeviceWithAProbeRequestIsProbeable) {
+    const ReadPlan plan = planned({at(0, 0)}, ReadRules{.max_units = 4});
+    ASSERT_TRUE(plan.probe.has_value());
+    EXPECT_TRUE(probeable(plan));
+}
+
+TEST(Plan, ADeviceWhoseReadsAreAllSideEffectsOrExclusiveIsNotProbeable) {
+    for (const Kind kind : {Kind::SIDE_EFFECT, Kind::EXCLUSIVE}) {
+        ReadRules rules{.max_units = 4};
+        rules.ranges = {range(kind, 0, 1)};
+        const ReadPlan plan = planned({at(0, 0), at(1, 1)}, rules);
+        EXPECT_FALSE(plan.probe.has_value());
+        EXPECT_FALSE(probeable(plan));
+    }
+}
+
+TEST(Plan, AnExclusiveRequestOfAProtocolsOwnPlanIsNotProbeable) {
+    // The framework's planner marks an exclusive request `side_effect` too;
+    // a protocol's own plan may set `exclusive` alone (plan.h), and its
+    // poll cycle still may not probe.
+    ReadPlan plan;
+    plan.requests.push_back(Request{.poll_group = 0,
+                                    .first = 0,
+                                    .count = 1,
+                                    .points = {0},
+                                    .exclusive = true});
+    plan.by_group.resize(1);
+    plan.by_group[0].push_back(0);
+    EXPECT_FALSE(probeable(plan));
+    plan.requests[0].exclusive = false;
+    EXPECT_TRUE(probeable(plan));
+}
+
+TEST(Plan, AChainWithoutASideEffectIsProbeableByItsCycle) {
+    // K1: a value and its companion in two requests, no range: no probe
+    // request, but a poll cycle that reads no side effect (R8).
+    PlanPoint companion = at(1, 100);
+    companion.cluster = 0;
+    const ReadPlan plan =
+        planned({at(0, 0), companion}, ReadRules{.max_units = 4});
+    ASSERT_FALSE(plan.probe.has_value());
+    EXPECT_TRUE(probeable(plan));
+}
+
+TEST(Plan, AChainWithASideEffectIsNotProbeable) {
+    // The same chain with its companion in a side-effect range: its cycle
+    // would read the range.
+    PlanPoint companion = at(1, 100);
+    companion.cluster = 0;
+    ReadRules rules{.max_units = 4};
+    rules.ranges = {range(Kind::SIDE_EFFECT, 100, 100)};
+    const ReadPlan plan = planned({at(0, 0), companion}, rules);
+    ASSERT_FALSE(plan.probe.has_value());
+    EXPECT_FALSE(probeable(plan));
+}
+
+TEST(Plan, AnIdentityCycleMakesADeviceProbeable) {
+    // Its only polled read is a side effect, but its identity point, in no
+    // poll group and outside every range, is read by its identity cycle,
+    // which probes it (D-147).
+    ReadRules rules{.max_units = 4};
+    rules.ranges = {range(Kind::SIDE_EFFECT, 0, 0)};
+    const ReadPlan plan =
+        planned({at(0, 0), identity_at(1, 50, NO_POLL_GROUP)}, rules);
+    ASSERT_FALSE(plan.probe.has_value());
+    ASSERT_FALSE(plan.identity.empty());
+    EXPECT_TRUE(probeable(plan));
+}
+
+TEST(Plan, ADeviceThatReadsNothingIsNotProbeable) {
+    // A device of `wo` points only plans no read at all.
+    const ReadPlan plan = planned({}, ReadRules{.max_units = 4});
+    EXPECT_FALSE(probeable(plan));
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace

@@ -85,6 +85,18 @@ TEST(TagNames, AUserTagOfAPointTagsName) {
                     "defined twice; first at drivers/modbus/line1.yaml:7"});
 }
 
+// An interlock of a point tag's name is CF-302 too: only an interlock given
+// twice is CF-303 alone (c10.O4, D-373).
+TEST(TagNames, AnInterlockOfAPointTagsName) {
+    EXPECT_EQ(expand({{"templates/meter_a.yaml", std::string(METER)},
+                      {"drivers/modbus/line1.yaml", one_device()},
+                      {"outputs/ps1.yaml",
+                       "interlocks:\n  - { name: ps1.m1.flow, condition: "
+                       "\"TRUE\", message: m }\n"}}),
+              Lines{"outputs/ps1.yaml:2:13: error CF-302: tag \"ps1.m1.flow\" "
+                    "is defined twice; first at drivers/modbus/line1.yaml:7"});
+}
+
 // The generated tags (12.5): of an output, an area, an alarm, a process,
 // a channel, a poll group and a device; the identity tags only for a
 // device with `identify`, the `refresh` tag only for an output with it, a
