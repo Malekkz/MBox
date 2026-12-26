@@ -1,0 +1,4 @@
+alarms:
+  - { tag: ps1.level, type: high, limit: 4, priority: high, deadband: -0.1 }
+  - { tag: ps1.level, type: low, limit: 1, priority: high, deadband: -5% }
+  - { tag: ps1.level, type: low_low, limit: 0.5, priority: high, deadband: 0 }

@@ -1,13 +1,17 @@
 #include "scada/driver/driver.h"
 
 #include "active_watch.h"
+#include "channel_end.h"
 #include "channel_thread.h"
 #include "command_core.h"
 #include "command_link.h"
 #include "command_thread.h"
 #include "element.h"
 #include "event_log.h"
+#include "kept_lines.h"
+#include "last_served.h"
 #include "loader_thread.h"
+#include "local_stop.h"
 #include "log_limit.h"
 #include "pending_texts.h"
 #include "running_config.h"
@@ -131,6 +135,14 @@ constexpr std::size_t MAIN_LOG_QUEUE = 1024;
 constexpr std::size_t COMMAND_LOG_QUEUE = 256;
 // "process paused" is logged at most this often, with the pauses since.
 constexpr std::int64_t PAUSE_LOG_PERIOD_NS = 10 * NS_PER_S;
+// How often the main thread looks whether the scan has written the ends of
+// its outputs (13.4): half the shortest scan period.
+constexpr std::int64_t LOCAL_END_STEP_NS = 5 * NS_PER_MS;
+// What the ends of local outputs leave of the stop budget for the scan
+// thread to return in: five of its longest periods (100 ms, CS 13.3). A
+// line that refuses its write until the end of the budget would otherwise
+// make every stop an overrun, whose channels are not closed (D-355).
+constexpr std::int64_t LOCAL_JOIN_RESERVE_NS = 500 * NS_PER_MS;
 constexpr std::chrono::milliseconds LOG_FLUSH_LIMIT{1000};
 
 std::int64_t add(std::int64_t left, std::int64_t right) noexcept {
@@ -785,6 +797,13 @@ private:
     // lacks, with their `on_shutdown` (8.13.1). A refused new generation
     // runs none, so every output counts (the committee on PR 265).
     void log_removed(const CompiledConfig& now) noexcept;
+    // Once per process, at its first start of a configuration: the outputs
+    // the one last served left without a writer (13.5, D-355).
+    void log_last_served(const detail::LastServed& last) noexcept;
+    // The same for a start with no file of this process, on the loader
+    // thread; `connect_step` takes the result. The record stays, so each
+    // start reports them until a configuration is served.
+    void compare_with_none() noexcept;
     // The `active` version's number, or nothing.
     [[nodiscard]] std::optional<confstore::VersionNumber> active_number()
         const noexcept;
@@ -1116,6 +1135,45 @@ private:
     // channels are closed, and the opener freed with them.
     // False when a helper of a local channel was given up on (D-359).
     [[nodiscard]] bool close_local() noexcept;
+    // Whether the configuration run has a local output that is served.
+    [[nodiscard]] bool serves_local_outputs() const noexcept;
+    // Waits, with the heartbeat and the stall check going on, until the end
+    // begun on the scan (ScanRunner::begin_stop, begin_end) is done or
+    // `until` has passed; the scan thread if it stalled meanwhile.
+    [[nodiscard]] ChannelThread* await_local_end(std::int64_t until) noexcept;
+    // Which outputs end when the running configuration is left while the
+    // process goes on: every one, and those the reload's new configuration no
+    // longer serves are gone.
+    [[nodiscard]] detail::ChannelEnd local_end() const noexcept;
+    // At a generation change (13.5): reads the new version's file on the
+    // loader thread and says which outputs end. The read is begun by
+    // `begin_new_read` and waited for by `new_version_end`, with the
+    // heartbeat going on, until GENERATION_READ_BOUND_NS after `retiring_ns`;
+    // past it, or for a file that cannot be used, every output ends.
+    struct NewRead {
+        bool begun = false;    // the loader has it
+        bool same = false;     // the configuration run: nothing ends
+        bool none = false;     // no file of this process: every output is gone
+        std::string_view why;  // not begun: the reason
+    };
+    [[nodiscard]] NewRead begin_new_read() noexcept;
+    [[nodiscard]] detail::ChannelEnd new_version_end(
+        const NewRead& read, std::int64_t retiring_ns) noexcept;
+    // Every output ends since the new version's file is not known: logged.
+    [[nodiscard]] detail::ChannelEnd unread_end(
+        std::string_view reason, std::string_view detail) noexcept;
+    // Makes room for the lines of the outputs that stay, before any output
+    // ends. False without memory: then every output ends.
+    [[nodiscard]] bool plan_kept() noexcept;
+    // Moves those lines from the scan, whose thread is joined, to
+    // `kept_lines_`.
+    void keep_lines() noexcept;
+    // Once per heartbeat period while running: the local channels' opens and
+    // retries, outside the cycle (13.5); their back-off is at least that
+    // period.
+    void poll_local(std::int64_t now) noexcept;
+    // The summaries due of the outputs whose ends failed (11.3).
+    void log_end_failures() noexcept;
     // With sources: one link per channel and the command thread, made
     // before the workers start, and each worker given its link (D-151).
     [[nodiscard]] Status make_links() noexcept;
@@ -1196,10 +1254,6 @@ private:
     detail::ConfigState running_state_ = detail::ConfigState::LOADING;
     // The store mode's loop.
     StorePhase store_phase_ = StorePhase::CONNECTING;
-    std::int64_t backoff_ = 0;
-    std::int64_t next_try_ = 0;
-    std::int64_t next_beat_ = 0;
-    std::int64_t next_poll_ = 0;
     // A load still running, or its result not taken, of a generation the
     // driver detached from: its result is dropped when it comes (item 3 of
     // the review of PR 254).
@@ -1210,6 +1264,10 @@ private:
     // for the 9.1 writes or for the workers said RETIRING. The store mode
     // detaches and attaches again; it never ends the run (Q1).
     bool start_retired_ = false;
+    std::int64_t backoff_ = 0;
+    std::int64_t next_try_ = 0;
+    std::int64_t next_beat_ = 0;
+    std::int64_t next_poll_ = 0;
     // The reason `active` is damaged, found before the attach (B1): once
     // attached, `config_state` 2 with that record (item 4 of the review of
     // PR 254).
@@ -1245,6 +1303,8 @@ private:
     // When `config_state` 1 was last written: the end of a change's
     // DURATION_MS.
     std::int64_t applied_ns_ = 0;
+    // When the process attached to the generation, by `clock_`.
+    std::int64_t attached_ns_ = 0;
     // The configuration left, until the new generation's `config_hash` is
     // known (`reuse_kept`), and the start log's context of the one running.
     // The connections the workers kept at the last stop of a generation
@@ -1337,6 +1397,14 @@ private:
     bool heartbeat_logged_ = false;
     // `driver-digest-key-weak` was logged (D-214).
     bool weak_key_logged_ = false;
+    // The configuration last served was compared with the first one started.
+    bool last_served_compared_ = false;
+    bool comparing_ = false;  // the loader has `compare_with_none`'s request
+    // The process stop of local outputs joined it first (D-305): no outcome
+    // is waited for any more.
+    bool commands_joined_ = false;
+    // The running configuration is in the runtime directory (D-354).
+    bool recorded_ = false;
     Fd signals_;
     // The watch of the store's `active` (D-222), and a look it asked for
     // that the loop has not made yet.
@@ -1358,7 +1426,18 @@ private:
     std::vector<ChannelThread*> workers_;
     // After the workers: freed first, before them and the links.
     std::unique_ptr<detail::CommandThread> command_;
+    // The outputs that end with the configuration left, borrowed by the scan
+    // runner until its `release`; and the limit of their failures' records,
+    // kept across the ends (11.3).
+    detail::ChannelEnd local_end_;
+    detail::EndFailureLimit end_failures_;
+    // The lines of the outputs that stay, between the scan thread's join at
+    // a generation change and the open under the new configuration (13.5).
+    std::unique_ptr<detail::KeptLines> planned_lines_;  // before the join
+    std::unique_ptr<detail::KeptLines> kept_lines_;
     std::optional<std::uint16_t> process_owner_;  // the main thread's
+    // The generation the orders are of, set by `make_links` (DI 9.2 step 7).
+    std::uint32_t order_generation_ = 0;
     std::optional<detail::ProcessTags> process_tags_;
     // After the workers and the command thread, so that it is freed first
     // (its hand-overs borrow them); `release` frees it after them when a
@@ -1368,11 +1447,7 @@ private:
     // until the enclosing class is complete, which std::optional asks.
     std::unique_ptr<LiveReload> reload_;
     std::uint64_t config_epoch_ = 1;
-    // The generation the orders are of, set by `make_links` (DI 9.2 step 7).
-    std::uint32_t order_generation_ = 0;
-    // The running configuration is in the runtime directory; when the next
-    // `io-running-not-recorded` may be logged (D-354).
-    bool recorded_ = false;
+    // When the next `io-running-not-recorded` may be logged (D-354).
     std::int64_t record_log_ns_ = 0;
     // A reload going through the detach and reattach (D-222): the
     // configuration loaded for it, kept until the attach; when the reload
@@ -2139,24 +2214,29 @@ Status Driver::Impl::assign_local() noexcept {
 }
 
 Status Driver::Impl::refuse_local_outputs() noexcept {
-    // Outputs come with 107-c2b (D-305, temporary): until the scan has its
-    // tag-backed fail-safe host and the orderly stop, a configuration with
-    // a local output is refused, before any channel is given or opened.
+    // Outputs are served on the simulator only, on the scan thread. A channel
+    // its backend does not run (`gpio`, `iio`, a helper's) has no writer and no
+    // stop step for its lines, so a configuration with an output there is
+    // refused, before any channel is given or opened (D-305, D-355; #525).
     for (const CompiledChannel& channel : config_->channels) {
+        if (channel.not_run.empty()) {
+            continue;
+        }
         for (const CompiledDevice& device : channel.devices) {
             if (!device.outputs.empty()) {
                 const std::string& name = device.outputs.front().name;
                 log(LogLevel::ERROR,
-                    "local outputs are not served yet: they come with "
-                    "107-c2b",
+                    "an output of this channel is not served yet",
                     {{"MESSAGE_ID", "io-outputs-not-served"},
                      {"OUTPUT", name},
-                     {"CHANNEL", channel.name}});
+                     {"CHANNEL", channel.name},
+                     {"REASON", channel.not_run}});
                 return fail_start({StatusCode::FAILED_PRECONDITION,
-                                   "local outputs are not served yet"},
+                                   "outputs of this channel are not served "
+                                   "yet"},
                                   "output " + name +
-                                      ": local outputs come with 107-c2b; the "
-                                      "configuration is refused");
+                                      ": its channel serves no outputs yet; "
+                                      "the configuration is refused");
             }
         }
     }
@@ -2302,7 +2382,12 @@ Status Driver::Impl::begin_local() noexcept {
         return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
                           "no memory for the scan thread's handles");
     }
-    scan->begin(std::move(begins), config_->control_attach_grace_ns);
+    // The grace runs from the attach (8.13.2, rule 3): the load since then
+    // is a part of it.
+    const std::int64_t attached_for = clock_->monotonic_ns() - attached_ns_;
+    scan->begin(std::move(begins),
+                std::max<std::int64_t>(
+                    config_->control_attach_grace_ns - attached_for, 0));
     return {};
 }
 
@@ -2366,8 +2451,9 @@ bool Driver::Impl::close_local() noexcept {
         return true;
     }
     scan_->stop_opening();
-    // Inputs only (107-c1b1): no `on_shutdown` to wait for, so a state the
-    // scan thread did not take over is closed as it is.
+    // The write, the journal, the release (13.5): the writes were made by the
+    // scan's last cycles. A state the scan thread never took over is closed
+    // as it is.
     (void)scan_->close_all();
     scan_->release();
     if (scan_->helpers_joined()) {
@@ -2381,6 +2467,39 @@ bool Driver::Impl::close_local() noexcept {
     return false;
 }
 
+bool Driver::Impl::serves_local_outputs() const noexcept {
+    if (!scan_ || config_ == nullptr) {
+        return false;
+    }
+    return std::ranges::any_of(
+        config_->channels, [](const CompiledChannel& channel) {
+            return channel.enabled && channel.not_run.empty() &&
+                   std::ranges::any_of(
+                       channel.devices, [](const CompiledDevice& device) {
+                           return device.enabled && !device.outputs.empty();
+                       });
+        });
+}
+
+ChannelThread* Driver::Impl::await_local_end(std::int64_t until) noexcept {
+    for (;;) {
+        const std::int64_t now = scada::monotonic_ns();
+        // The journal and the demotions of the end's cycles; opens nothing.
+        (void)scan_->poll(now, false);
+        if (scan_->step_end(now) || now >= until) {
+            return nullptr;
+        }
+        if (ChannelThread* const stuck = stalled(now); stuck != nullptr) {
+            return stuck;
+        }
+        if (ctx_ != nullptr) {
+            (void)beat();
+        }
+        check_late(now);
+        pause_for(std::min(until - now, LOCAL_END_STEP_NS));
+    }
+}
+
 void Driver::Impl::publish_counts() noexcept {
     if (!process_tags_.has_value()) {
         return;
@@ -2392,8 +2511,7 @@ void Driver::Impl::publish_counts() noexcept {
     bool regions = false;
     const int looked = scada_tag_map_status(ctx_, &map_status_);
     if (scan_) {
-        // The scan judges the look's age by its own clock.
-        scan_->feed_refusal(looked, map_status_, clock_->monotonic_ns());
+        scan_->feed_refusal(looked, map_status_);
     }
     if (looked == SCADA_OK) {
         regions = process_tags_->regions_refused(map_status_.refused_now);
@@ -2767,8 +2885,9 @@ RunEnd Driver::Impl::after_stall(ChannelThread* stalled) noexcept {
 bool Driver::Impl::stopped_and_answered(std::int64_t until) noexcept {
     // Every worker stopped, and each outcome it posted answered (or the
     // budget spent retrying a full result queue; D-181).
-    return all_joined() && (!command_ || command_->held_by_workers() == 0 ||
-                            scada::monotonic_ns() >= until);
+    return all_joined() &&
+           (!command_ || commands_joined_ || command_->held_by_workers() == 0 ||
+            scada::monotonic_ns() >= until);
 }
 
 RunEnd Driver::Impl::overrun(ChannelThread& stuck, RunEnd end) noexcept {
@@ -2806,6 +2925,28 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
     // (the committee on PR 271).
     const bool began = !command_ || command_->begin_stop();
     withdraw_command_reload();
+    const std::int64_t until = add(scada::monotonic_ns(), stop_budget_ns_);
+    if (serves_local_outputs()) {
+        // D-305: the command thread is joined first, so that no order is
+        // admitted any more; then the scan writes each output's
+        // `on_shutdown`, and ends every order it still gets. What is left in
+        // flight has no one to answer it: counted (9.3).
+        if (command_) {
+            command_->stop();
+            commands_joined_ = true;
+            log(LogLevel::INFO, "command thread stopped",
+                {{"MESSAGE_ID", "driver-commands-stopped"},
+                 {"UNANSWERED", std::to_string(command_->unanswered())}});
+        }
+        const std::int64_t now = scada::monotonic_ns();
+        const std::int64_t written_by = until - LOCAL_JOIN_RESERVE_NS;
+        if (scan_->begin_stop(now, written_by - now)) {
+            if (ChannelThread* const stuck = await_local_end(written_by);
+                stuck != nullptr) {
+                return overrun(*stuck, end);
+            }
+        }
+    }
     stop_all();
     if (!command_) {
         // No command thread: nothing to say.
@@ -2816,8 +2957,7 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
         log(LogLevel::WARNING, "command thread late to the stop",
             {{"MESSAGE_ID", "driver-commands-stop-late"}});
     }
-    ChannelThread* stuck =
-        await_stopped(add(scada::monotonic_ns(), stop_budget_ns_));
+    ChannelThread* stuck = await_stopped(until);
     if (stuck != nullptr) {
         return overrun(*stuck, end);
     }
@@ -2830,6 +2970,8 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
     if (!close_local() && end == RunEnd::STOPPED) {
         end = RunEnd::STALLED;
     }
+    // Lines held across a generation change the process did not finish.
+    kept_lines_.reset();
     // The answers dropped during the stop: no heartbeat publishes them
     // after it (found by the test of SHOULD 9 on PR 214).
     publish_counts();
@@ -2896,6 +3038,13 @@ void Driver::Impl::check_late(std::int64_t now) noexcept {
         return;
     }
     change_->late = true;
+    // G6 (CS 13.5): every output that stays goes safe, by the scan while it
+    // runs, else by this thread, which then holds the lines alone.
+    if (kept_lines_) {
+        kept_lines_->limit_passed();
+    } else if (scan_) {
+        scan_->generation_limit();
+    }
     try {
         for (const StartRecord& record :
              late_change_records(change_->outputs, change_->limit_ns)) {
@@ -2941,10 +3090,31 @@ std::optional<RunEnd> Driver::Impl::change_generation(
     // workers stop at their next boundary, a write in flight completing
     // within its deadline, a read abandoned; their outcomes are answered
     // before the detach (DI 9.2).
+    const bool reading = change_.has_value() && serves_local_outputs();
+    const NewRead read = reading ? begin_new_read() : NewRead{};
     const bool began = !command_ || command_->begin_retire();
     withdraw_command_reload();
     if (settings_.stop_hold) {
         settings_.stop_hold(add(now, stop_budget_ns_));
+    }
+    if (serves_local_outputs()) {
+        // Every output ends (13.5) before its line is released: written once,
+        // then journalled. The command thread still runs, so every order in
+        // flight is answered (9.2 step 3).
+        local_end_ = reading ? new_version_end(read, now) : local_end();
+        if (reading && !local_end_.every && !plan_kept()) {
+            local_end_ = unread_end("unreadable", "out of memory");
+        }
+        const std::int64_t began_ns = scada::monotonic_ns();
+        const std::int64_t until =
+            add(now, stop_budget_ns_) - LOCAL_JOIN_RESERVE_NS;
+        if (scan_->begin_end(began_ns, until - began_ns, local_end_,
+                             end_failures_)) {
+            if (ChannelThread* const stalled_scan = await_local_end(until);
+                stalled_scan != nullptr) {
+                return overrun(*stalled_scan, RunEnd::STALLED);
+            }
+        }
     }
     stop_all();
     if (command_ && !began) {
@@ -2960,6 +3130,196 @@ std::optional<RunEnd> Driver::Impl::change_generation(
     }
     publish_counts();
     return reconnect(scada::monotonic_ns(), failure);
+}
+
+Driver::Impl::NewRead Driver::Impl::begin_new_read() noexcept {
+    try {
+        const Result<confstore::Store> store =
+            confstore::Store::open(settings_.store_dir);
+        if (!store.ok()) {
+            return {.why = "the version store cannot be opened"};
+        }
+        Result<std::optional<HeldFile>> held =
+            hold_active_file(store.value(), settings_.process);
+        if (!held.ok()) {
+            return {.why = "the active version's file cannot be opened"};
+        }
+        std::optional<HeldFile> file = std::move(held).value();
+        if (!file.has_value()) {
+            return {.none = true, .why = {}};
+        }
+        if (file->config_id == running_id_) {
+            return {.same = true, .why = {}};
+        }
+        if (loader_.busy()) {
+            // A reload's load, cut short by this change: its result is of no
+            // use any more. Taken if it is done, else it keeps the loader.
+            if (!loader_.take().has_value()) {
+                return {.why = "the loader is still busy with a reload"};
+            }
+        }
+        detail::LoadRequest request{
+            .store_dir = settings_.store_dir,
+            .process = settings_.process,
+            .config_hash = file->config_hash,
+            .zone_dir = settings_.zone_dir.empty()
+                            ? std::string(zone_directory())
+                            : settings_.zone_dir,
+            .protocol = protocol_,
+            .hal = hal_,
+            .hold = settings_.load_hold,
+            .open_hold = settings_.load_open_hold,
+            .fault = settings_.load_fault,
+            .held = std::make_shared<const HeldFile>(std::move(*file))};
+        if (!loader_.begin(std::move(request)).ok()) {
+            return {.why = "the loader cannot start"};
+        }
+        return {.begun = true, .why = {}};
+    } catch (const std::bad_alloc&) {
+        return {.why = "out of memory"};
+    }
+}
+
+detail::ChannelEnd Driver::Impl::unread_end(std::string_view reason,
+                                            std::string_view detail) noexcept {
+    log(LogLevel::ERROR,
+        "the new version's file is not known: every output takes its "
+        "on_shutdown",
+        {{"MESSAGE_ID", "io-generation-unread"},
+         {"REASON", reason},
+         {"DETAIL", detail}});
+    detail::ChannelEnd end{.every = true, .gone = {}};
+    try {
+        end.gone = detail::served_outputs(*config_);
+    } catch (const std::bad_alloc&) {
+        end.gone.clear();  // written all the same; only Q3's records are lost
+    }
+    return end;
+}
+
+detail::ChannelEnd Driver::Impl::new_version_end(
+    const NewRead& read, std::int64_t retiring_ns) noexcept {
+    if (read.same) {
+        return {};
+    }
+    if (read.none) {
+        // The process has no channel in the new version (13.7).
+        detail::ChannelEnd end{.every = true, .gone = {}};
+        try {
+            end.gone = detail::served_outputs(*config_);
+        } catch (const std::bad_alloc&) {
+            end.gone.clear();
+        }
+        return end;
+    }
+    if (!read.begun) {
+        return unread_end("unreadable", read.why);
+    }
+    const std::int64_t until =
+        add(retiring_ns, detail::GENERATION_READ_BOUND_NS);
+    std::optional<detail::LoadResult> result = loader_.take();
+    std::int64_t now = scada::monotonic_ns();
+    while (!result.has_value()) {
+        if (now >= until) {
+            // The load goes on, and is dropped when it ends (`stale_load_`).
+            return unread_end("timeout", "not read within the bound");
+        }
+        if (ctx_ != nullptr) {
+            (void)beat();
+        }
+        pause_for(std::min(until - now, LOCAL_END_STEP_NS));
+        result = loader_.take();
+        now = scada::monotonic_ns();
+    }
+    const std::int64_t took_ns = now - retiring_ns;
+    log(took_ns > detail::GENERATION_READ_BOUND_NS / 2 ? LogLevel::WARNING
+                                                       : LogLevel::INFO,
+        "the new version's file was read",
+        {{"MESSAGE_ID", "io-generation-read"},
+         {"DURATION_MS", std::to_string(took_ns / NS_PER_MS)}});
+    if (result->loaded.outcome != LoadOutcome::LOADED ||
+        result->loaded.config == nullptr) {
+        return unread_end("unreadable", result->loaded.reason);
+    }
+    try {
+        return {.every = false,
+                .gone = detail::gone_outputs(*config_, *result->loaded.config)};
+    } catch (const std::bad_alloc&) {
+        return unread_end("unreadable", "out of memory");
+    }
+}
+
+bool Driver::Impl::plan_kept() noexcept {
+    if (owned_ == nullptr || config_ != owned_.get() || hal_ == nullptr) {
+        return true;  // `--config`: the process ends with its generation
+    }
+    try {
+        std::vector<OutputAt> staying = detail::served_outputs(*config_);
+        std::erase_if(staying, [this](const OutputAt& place) {
+            return std::ranges::find(local_end_.gone, place) !=
+                   local_end_.gone.end();
+        });
+        auto planned =
+            std::make_unique<detail::KeptLines>(*hal_, *clock_, main_queue_);
+        planned->plan(*config_, staying);
+        planned_lines_ = std::move(planned);
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+void Driver::Impl::keep_lines() noexcept {
+    std::unique_ptr<detail::KeptLines> planned =
+        std::exchange(planned_lines_, nullptr);
+    if (planned == nullptr || !scan_) {
+        return;
+    }
+    scan_->keep(*planned);
+    if (!planned->empty()) {
+        kept_lines_ = std::move(planned);
+    }
+}
+
+void Driver::Impl::poll_local(std::int64_t now) noexcept {
+    if (!scan_) {
+        return;
+    }
+    // No line opens before the stop step can know whose it is.
+    const bool recorded = running_recorded(now);
+    if (recorded && kept_lines_) {
+        // Back to back with the open below (13.5).
+        kept_lines_->close();
+        kept_lines_.reset();
+    }
+    (void)scan_->poll(now, recorded);
+    log_end_failures();
+    apply_scan_retimes();
+}
+
+void Driver::Impl::log_end_failures() noexcept {
+    try {
+        while (const std::optional<detail::EndFailureLimit::Held> held =
+                   end_failures_.due(clock_->monotonic_ns())) {
+            detail::log_end_failed(main_queue_.get(), *clock_, held->output,
+                                   held->count);
+        }
+    } catch (const std::bad_alloc&) {
+        return;  // the summary is lost; the first record was logged
+    }
+}
+
+detail::ChannelEnd Driver::Impl::local_end() const noexcept {
+    detail::ChannelEnd end{.every = true, .gone = {}};
+    if (!fallback_.has_value() || fallback_->loaded.config == nullptr) {
+        return end;
+    }
+    try {
+        end.gone = detail::gone_outputs(*config_, *fallback_->loaded.config);
+    } catch (const std::bad_alloc&) {
+        end.gone.clear();  // written all the same; only Q3's records are lost
+    }
+    return end;
 }
 
 bool Driver::Impl::signalled(std::int64_t until) noexcept {
@@ -3525,6 +3885,7 @@ detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
             waiting_for("idle: the active version has no file of this process",
                         LogLevel::NOTICE, "driver-idle-no-file");
             load_settled("cleared");
+            compare_with_none();
             return detail::AttachVerdict::IDLE;
         }
     } catch (const std::bad_alloc&) {
@@ -3548,6 +3909,7 @@ detail::AttachVerdict Driver::Impl::connect(Status& failure) noexcept {
     }
     switch (verdict) {
         case detail::AttachVerdict::ATTACHED:
+            attached_ns_ = clock_->monotonic_ns();
             pin_small_block();
             apply_clock_check_interval();
             log_retained();
@@ -3617,7 +3979,9 @@ Status Driver::Impl::begin_load() noexcept {
             .hal = hal_,
             .hold = settings_.load_hold,
             .open_hold = settings_.load_open_hold,
-            .fault = settings_.load_fault};
+            .fault = settings_.load_fault,
+            .running_dir =
+                last_served_compared_ ? std::string() : settings_.running_dir};
         const Status begun = loader_.begin(std::move(request));
         if (!begun.ok()) {
             return fail_start(begun, "cannot start the load");
@@ -3775,6 +4139,9 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     running_bytes_ = result.loaded.file_bytes;
     owned_ = std::move(result.loaded.config);
     config_ = owned_.get();
+    if (kept_lines_ && owned_) {
+        kept_lines_->hand_over(*owned_);
+    }
     try {
         running_context_ = result.context;
     } catch (const std::bad_alloc&) {
@@ -3823,6 +4190,7 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
         log(LogLevel::NOTICE, "configuration loaded",
             {{"MESSAGE_ID", "driver-config-loaded"}});
     }
+    log_last_served(result.last_served);
     // The reload digests' key, drawn at the first compile: once, if the
     // kernel had no random bytes for it (D-214).
     if (!weak_key_logged_ && detail::reload_digest_key_weak()) {
@@ -3836,6 +4204,63 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     reload_settled();
     waiting_for(RUNNING_STATUS, LogLevel::INFO, "driver-ready");
     return {};
+}
+
+void Driver::Impl::compare_with_none() noexcept {
+    if (last_served_compared_ || hal_ == nullptr ||
+        settings_.running_dir.empty() || loader_.busy()) {
+        return;
+    }
+    try {
+        detail::LoadRequest request;
+        request.store_dir = settings_.store_dir;
+        request.process = settings_.process;
+        request.zone_dir = settings_.zone_dir.empty()
+                               ? std::string(zone_directory())
+                               : settings_.zone_dir;
+        request.hal = hal_;
+        request.running_dir = settings_.running_dir;
+        request.compare_only = true;
+        comparing_ = loader_.begin(std::move(request)).ok();
+    } catch (const std::bad_alloc&) {
+        comparing_ = false;  // asked again at the next poll
+    }
+}
+
+void Driver::Impl::log_last_served(const detail::LastServed& last) noexcept {
+    if (last_served_compared_) {
+        return;
+    }
+    last_served_compared_ = true;
+    if (!main_queue_ && logger_ != nullptr && !last.uncontrolled.empty()) {
+        // An idle process has not made its queues yet; `make_log_queues`
+        // takes this one over.
+        Result<std::shared_ptr<LogQueue>> made =
+            logger_->make_queue(MAIN_LOG_QUEUE, "main");
+        if (made.ok()) {
+            main_queue_ = std::move(made).value();
+        } else {
+            log(LogLevel::WARNING,
+                "outputs are no longer served and hold their level: nothing "
+                "controls them",
+                {{"MESSAGE_ID", "io-output-uncontrolled"},
+                 {"OUTPUT", last.uncontrolled.front()},
+                 {"LEVEL", "unknown"},
+                 {"COUNT", std::to_string(last.uncontrolled.size())}});
+        }
+    }
+    // The level is not known: the process that wrote it is gone.
+    for (const std::string& output : last.uncontrolled) {
+        detail::log_uncontrolled(main_queue_.get(), *clock_, output,
+                                 std::nullopt);
+    }
+    if (!last.not_compared.empty()) {
+        log(LogLevel::INFO,
+            "the configuration last served cannot be loaded: outputs it had "
+            "and this one has not are not known",
+            {{"MESSAGE_ID", "io-served-not-compared"},
+             {"REASON", last.not_compared}});
+    }
 }
 
 void Driver::Impl::log_removed(const CompiledConfig& now) noexcept {
@@ -4580,6 +5005,15 @@ std::optional<std::string_view> Driver::Impl::fallback_reason(
         if (channel.enable != EnableChange::NONE) {
             return "a channel enabled or disabled";
         }
+        // Its outputs end as at a stop of the writer (8.13.1, 12; D-355).
+        const CompiledChannel& old = config_->channels[channel.old_index];
+        if (std::ranges::any_of(
+                channel.devices, [&old](const DevicePlan& device) {
+                    return device.enable == EnableChange::DISABLED &&
+                           !old.devices[device.old_index].outputs.empty();
+                })) {
+            return "a device with outputs disabled";
+        }
     }
     return std::nullopt;
 }
@@ -5100,6 +5534,7 @@ bool Driver::Impl::release() noexcept {
         pause_for(settings_.heartbeat_period_ns);
     }
     collect_kept();
+    keep_lines();
     if (!close_local()) {
         // A helper given up on at a channel end (D-359): no next generation
         // starts; the run ends as a stall.
@@ -5122,7 +5557,13 @@ bool Driver::Impl::release() noexcept {
     watched_.clear();
     logged_refused_.clear();
     config_ = nullptr;
-    if (change_.has_value() && owned_) {
+    if (kept_lines_ && owned_) {
+        // The configuration the lines are held with, theirs from now on.
+        kept_lines_->own(std::move(owned_));
+        if (change_.has_value() && change_->late) {
+            kept_lines_->limit_passed_before();
+        }
+    } else if (change_.has_value() && owned_) {
         // Kept only until the new generation's `config_hash` is read,
         // before any load (`reuse_kept`; D-213).
         kept_ = std::move(owned_);
@@ -5280,6 +5721,14 @@ std::optional<RunEnd> Driver::Impl::store_beat(std::int64_t now,
 
 std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
                                                  Status& failure) noexcept {
+    if (comparing_) {
+        const std::optional<detail::LoadResult> compared = loader_.take();
+        if (!compared.has_value()) {
+            return std::nullopt;  // about a load's time
+        }
+        comparing_ = false;
+        log_last_served(compared->last_served);
+    }
     if (stale_load_ && loader_.take().has_value()) {
         drop_load("of a generation detached from");
     }
@@ -5300,6 +5749,7 @@ std::optional<RunEnd> Driver::Impl::connect_step(std::int64_t now,
             return std::nullopt;
         case detail::AttachVerdict::IDLE:
             release_kept("idle");
+            kept_lines_.reset();  // no configuration follows: ended
             next_try_ = add(now, detail::POLL_PERIOD_NS);
             wait_in(StorePhase::IDLE);
             return std::nullopt;
@@ -5821,13 +6271,7 @@ std::optional<RunEnd> Driver::Impl::run_loop(Status& failure) noexcept {
         if (ChannelThread* worker = stalled(now); worker != nullptr) {
             return after_stall(worker);
         }
-        if (scan_) {
-            // The local channels' opens and retries, outside the cycle
-            // (13.5); their back-off is at least the heartbeat period.
-            // No line opens before the stop step can know whose it is.
-            (void)scan_->poll(now, running_recorded(now));
-            apply_scan_retimes();
-        }
+        poll_local(now);
         if (from_store_ && now >= next_poll &&
             (!settings_.running_poll_gate || settings_.running_poll_gate())) {
             next_poll = add(now, detail::POLL_PERIOD_NS);
