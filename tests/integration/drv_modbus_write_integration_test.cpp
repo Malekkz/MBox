@@ -371,6 +371,18 @@ protected:
         });
     }
 
+    // The integer tag `name` holds `value`, written after `since_ns`
+    // (CLOCK_MONOTONIC): a value a restarted driver wrote, not one its
+    // killed predecessor left (#606).
+    bool holds_int_since(const std::string& name, std::int64_t value,
+                         std::int64_t since_ns) {
+        return eventually(
+            handle(name), [value, since_ns](const scada_value& read) {
+                return std::bit_cast<std::int64_t>(read.value) == value &&
+                       read.update_mono_ns > since_ns;
+            });
+    }
+
     // A DIRECT of `value` to `target` by an operator, and its result.
     std::optional<scada_write_result> direct(const std::string& target,
                                              std::uint64_t value) {
@@ -893,7 +905,9 @@ TEST_F(ModbusCommands, AWholeWordCommandReadsNothingBeforeItsOneWrite) {
 // request the dead driver took is never executed again: two writes in
 // all, the second of the new value. The claim behind it is the tag
 // library's and the framework's, whose tests break it
-// (`KilledWithRequests.*`).
+// (`KilledWithRequests.*`). The DIRECT is posted once the restarted
+// driver has d1 RUNNING again (#606): posted while d1 is still
+// connecting, it is rightly REJECTED DEVICE_UNAVAILABLE (check 8).
 TEST_F(ModbusCommands, ARequestTakenByAKilledDriverIsNeverExecutedTwice) {
     ASSERT_TRUE(start_writing("        write_timeout: 5s\n"));
     ASSERT_EQ(sim("fault gw 1 delay 2000 function 6"), "ok");
@@ -905,10 +919,16 @@ TEST_F(ModbusCommands, ARequestTakenByAKilledDriverIsNeverExecutedTwice) {
     })) << sim_out();
     ASSERT_TRUE(killed());
     ASSERT_EQ(sim("clear gw 1"), "ok");
+    // steady_clock is CLOCK_MONOTONIC on Linux, the clock of update_mono_ns.
+    const std::int64_t restarted_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
     ASSERT_TRUE(driver_started());
     EXPECT_TRUE(sim_says([](std::string_view out) {
         return read_again_on_a_second_connection(out, 1);
     })) << sim_out();
+    ASSERT_TRUE(holds_int_since("sys.dev.d1.state", RUNNING, restarted_ns));
     std::uint64_t answered = 0;
     EXPECT_TRUE(
         answered_ok(post("d1.level", SCADA_OP_DIRECT, QUEUED), answered));
