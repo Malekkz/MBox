@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.35 |
+| Contract version | 0.37 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -1065,7 +1065,7 @@ Keys of every tag in `tags/*.yaml`:
 | `description`, `unit`, `range`, `enum` | | none | As for points |
 | `area` | area reference | none; required for `manual` | Permissions and grouping |
 | `alarms`, `logging` | | none, not logged | Sections 8, 6 |
-| `retain` | bool | `true` for `manual`, else `false` | Section 5.2 |
+| `retain` | bool | `true` for `manual` other than STRING, else `false` | Section 5.2 |
 | `retain_now` | bool | `false` | `internal` and `manual` only; needs `retain` (CF-506) |
 | `retain_max_age` | duration | none | Section 5.2 |
 
@@ -1082,7 +1082,8 @@ Keys of one kind only:
 ### 5.2 Retained values and their age
 
 - `retain: true` makes the tag RETAIN in the tag set (tag database contract
-  12). A STRING tag cannot be retained (CF-507). `retain_now` adds
+  12). A STRING tag cannot be retained (CF-507, at `retain: true`), so a
+  manual STRING tag without `retain` is not retained. `retain_now` adds
   RETAIN_NOW and needs `retain` (CF-506).
 - `retain_max_age` (#89) is an optional bound on the age of a restored value,
   a duration from `5m` to `3650d`, unset by default; a smaller or larger one
@@ -1403,7 +1404,7 @@ policies:
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `aggregate_tiers` | list of `{ name, interval }`, 1 to 4 | `1m` and `1h` | Reference 9.1. Intervals from `1s` to `1d`, increasing, each a whole multiple of the one before (CF-801) |
-| `default_policy` | policy reference | none | Policy of tags that give no `logging`. Without it, such tags are not logged |
+| `default_policy` | policy reference | none | Policy of tags that give no `logging`. Without it, such tags are not logged. It logs a STRING tag `on_change`, whatever its `mode`, with its other settings |
 | `policies` | map of identifier to settings | none | Named settings |
 
 Settings (reference 9.1):
@@ -1421,7 +1422,11 @@ The `logging` key of a tag or point takes one of: a policy name; `none`; a map
 `{ policy, <settings> }` whose settings override the policy's one by one; or a
 map of settings without `policy`, complete by itself (`mode` and
 `raw_retention` required, CF-802). A STRING tag is logged `on_change` only
-(CF-803).
+(CF-803). A STRING tag without `logging` takes `default_policy` with the
+mode `on_change`, whatever the policy's mode, and the policy's other
+settings: its `interval` is then the least time between two samples. A
+STRING tag that names a `periodic` or `both` policy, or gives such a `mode`,
+is CF-803.
 
 - Quality changes are always logged (reference 9.1).
 - **Retention classes** are derived after every tag's settings are resolved:
@@ -1810,7 +1815,9 @@ Keys of an alarm:
 
 - Limits are checked against the type: `high_high` above `high`, `low` above
   `low_low`, where both are numbers (CF-813). An alarm on a STRING tag is
-  CF-814, a limit alarm on a BOOL tag CF-815.
+  CF-814. On a BOOL tag, an alarm of one of the six types that take a
+  `limit` (the four limit types, `deviation`, `rate_of_change`) is CF-815;
+  `state` and `bad_quality` are allowed.
 - Every alarm gets generated state tags owned by `scada-alarm` (section 12.5).
   They are retained, so acknowledgement and shelving survive a restart
   (reference 10.2), and refuse `retain_max_age` (section 5.2).
@@ -2056,7 +2063,7 @@ runtime diagnostics only.
 | CF-504 | A `value_type` that cannot hold the raw value | `{name}: value_type {type} cannot hold {raw_type}` |
 | CF-505 | A percentage without `range` | `{name}: a percentage needs range` |
 | CF-506 | `retain_now` or `retain_max_age` without `retain` | `{key} needs retain: true` |
-| CF-507 | A STRING tag retained | `string tags cannot be retained` |
+| CF-507 | A STRING tag with `retain: true` | `string tags cannot be retained` |
 | CF-508 | `retain_max_age` on a mode, authority, alarm state or counter tag (#89) | `retain_max_age is not allowed on {kind} tags` |
 | CF-509 | `retain_now` on a point tag or virtual tag | `retain_now is allowed on internal and manual tags only` |
 | CW-510 | `retain_max_age` before the service that owns the tag passes its bounds at attach (#101) | `retain_max_age has no effect until the service that owns the tag supports it` |
@@ -2140,14 +2147,14 @@ runtime diagnostics only.
 | --- | --- | --- |
 | CF-801 | Tier intervals not increasing or not multiples | `aggregate tier {name}: {reason}` |
 | CF-802 | Inline logging settings without `mode` or `raw_retention` | `logging of {name} needs {key}` |
-| CF-803 | A STRING tag logged other than `on_change` | `string tag {name} can be logged on change only` |
+| CF-803 | A STRING tag whose `logging` gives a mode other than `on_change` | `string tag {name} can be logged on change only` |
 | CW-804 | More than 32 retention classes | `{n} retention classes; more than 32 increases the number of open files` |
 | CW-805 | A logging interval finer than the tag's refresh | `{name}: interval {i} is finer than the tag's refresh {r}` |
 | CF-811 | `priorities`, `max_shelve` or `classes` in two files | `{key} is given in {a} and {b}` |
 | CF-812 | Two alarms of one id on one tag | `tag {name} has two alarms with id {id}` |
 | CF-813 | Limits in the wrong order | `tag {name}: {a} must be above {b}` |
 | CF-814 | An alarm on a STRING tag | `string tag {name} cannot have alarms` |
-| CF-815 | A limit alarm on a BOOL tag | `BOOL tag {name} cannot have a {type} alarm` |
+| CF-815 | A limit, `deviation` or `rate_of_change` alarm on a BOOL tag | `BOOL tag {name} cannot have a {type} alarm` |
 
 ### 10.9 Control (CF-9xx)
 
@@ -2408,7 +2415,7 @@ case) is CF-1014, so that its queues cannot be those of `scada-cmd`:
 | Point tag `<device>.<point>` | The channel's owner | `value_type` (section 4.7) | RETAIN if `retain`; WRITABLE_BY_COMMAND if the target of an output |
 | Bit tag of a point | The channel's owner | BOOL | RETAIN if its `retain` |
 | Internal tag | `control.<T(task)>` | `value_type` | RETAIN, RETAIN_NOW as given |
-| Manual tag | `cmd` | `value_type` | RETAIN (default true), RETAIN_NOW as given |
+| Manual tag | `cmd` | `value_type` | RETAIN (default true, false for STRING), RETAIN_NOW as given |
 | Virtual tag | `control.<T(task)>` | From `expr` | RETAIN if `retain` |
 
 ### 12.5 Generated tags
@@ -4153,6 +4160,7 @@ the reference finds it.
 | 0.33 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 2, C-23 option B and C-22 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-371). 5.6: the quoting advice ("Quoting in YAML") and CW-530, a stage 3 warning for every scalar typed as an expression that a YAML comment ended, interlock `condition` above all; the misreadings and CW-531, a stage 5 warning for a subtraction written with no space, or a literal word as written, whose text names an existing tag. 10.5: the two rows. **Migration:** none. Both are warnings: every tree that validated still validates, and the same tree is committed; a tree with such an expression now reports the warning. Erratum, with no change of behaviour: the header's "Agrees with" cites tag database contract 2.11 (D-369), not 2.10. |
 | 0.34 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c64 option A and c10.O4 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-373). 9.2 and 10.9: CF-917, at stage 5, for an output whose `task` is not the task of the program that drives it, at that `task`; it replaces the interim CF-1011 of stage 6 (D-163), which stays as a guard. 7.3 and 10.3: one interlock given twice is CF-303 alone, no longer CF-302 for its tag as well; an interlock with the name of another tag is still CF-302. **Migration:** no tree changes from accepted to refused or back. A tree whose output is driven from another task than its `task` was refused with CF-1011 at stage 6 and is now refused with CF-917 at stage 5, which offline validation also reports. A tree with an interlock given twice reports one error fewer. |
 | 0.35 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c43.2 option A and c61.3 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-374). A.4 and 10.6: a `no_read` range read by a point or an identity check is CF-610 at stage 5, as the framework's planner refuses it at stage 7 (CF-641, kept); writing it is allowed. 9.1: what falls to the default task `normal` (a virtual tag or interlock without `task`, an internal tag without `task` that no program writes, an output without `task` that no program drives) needs it; without it each is CF-310 at its name, at stage 5. **Migration:** no tree changes from accepted to refused or back. A read of a `no_read` range was refused at stage 7 or at the driver's start (CF-641) and is now refused at stage 5 (CF-610), which offline validation also reports; an internal tag or output without the default task was refused at stage 6 (CF-1011) and is now refused at stage 5 (CF-310). |
+| 0.37 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c35.25, c35.26 and c35.27, option B each, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-377). 5.1 and 5.2: a manual STRING tag without `retain` is not retained; CF-507 is at `retain: true` only. 6: `default_policy` logs a STRING tag `on_change` whatever its mode, with its other settings (`interval` as the least time between two samples); a STRING tag that names a `periodic` or `both` policy, or gives such a mode, stays CF-803. 8 and 10.8: CF-815 also covers `deviation` and `rate_of_change` on a BOOL tag. Migration: c35.25 and c35.26, no valid tree changes (a manual STRING tag without `retain`, and a STRING tag without `logging` under a periodic or `both` default policy, were refused and are now accepted); c35.27, a valid tree with a `deviation` or `rate_of_change` alarm on a BOOL tag is now refused with CF-815 at stage 5. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
