@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.37 |
+| Contract version | 0.38 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -1065,7 +1065,7 @@ Keys of every tag in `tags/*.yaml`:
 | `description`, `unit`, `range`, `enum` | | none | As for points |
 | `area` | area reference | none; required for `manual` | Permissions and grouping |
 | `alarms`, `logging` | | none, not logged | Sections 8, 6 |
-| `retain` | bool | `true` for `manual`, else `false` | Section 5.2 |
+| `retain` | bool | `true` for `manual` other than STRING, else `false` | Section 5.2 |
 | `retain_now` | bool | `false` | `internal` and `manual` only; needs `retain` (CF-506) |
 | `retain_max_age` | duration | none | Section 5.2 |
 
@@ -1082,7 +1082,8 @@ Keys of one kind only:
 ### 5.2 Retained values and their age
 
 - `retain: true` makes the tag RETAIN in the tag set (tag database contract
-  12). A STRING tag cannot be retained (CF-507). `retain_now` adds
+  12). A STRING tag cannot be retained (CF-507, at `retain: true`), so a
+  manual STRING tag without `retain` is not retained. `retain_now` adds
   RETAIN_NOW and needs `retain` (CF-506).
 - `retain_max_age` (#89) is an optional bound on the age of a restored value,
   a duration from `5m` to `3650d`, unset by default; a smaller or larger one
@@ -1403,7 +1404,7 @@ policies:
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `aggregate_tiers` | list of `{ name, interval }`, 1 to 4 | `1m` and `1h` | Reference 9.1. Intervals from `1s` to `1d`, increasing, each a whole multiple of the one before (CF-801) |
-| `default_policy` | policy reference | none | Policy of tags that give no `logging`. Without it, such tags are not logged |
+| `default_policy` | policy reference | none | Policy of tags that give no `logging`. Without it, such tags are not logged. It logs a STRING tag `on_change`, whatever its `mode`, with its other settings |
 | `policies` | map of identifier to settings | none | Named settings |
 
 Settings (reference 9.1):
@@ -1421,7 +1422,11 @@ The `logging` key of a tag or point takes one of: a policy name; `none`; a map
 `{ policy, <settings> }` whose settings override the policy's one by one; or a
 map of settings without `policy`, complete by itself (`mode` and
 `raw_retention` required, CF-802). A STRING tag is logged `on_change` only
-(CF-803).
+(CF-803). A STRING tag without `logging` takes `default_policy` with the
+mode `on_change`, whatever the policy's mode, and the policy's other
+settings: its `interval` is then the least time between two samples. A
+STRING tag that names a `periodic` or `both` policy, or gives such a `mode`,
+is CF-803.
 
 - Quality changes are always logged (reference 9.1).
 - **Retention classes** are derived after every tag's settings are resolved:
@@ -1818,7 +1823,9 @@ Keys of an alarm:
 
 - Limits are checked against the type: `high_high` above `high`, `low` above
   `low_low`, where both are numbers (CF-813). An alarm on a STRING tag is
-  CF-814, a limit alarm on a BOOL tag CF-815.
+  CF-814. On a BOOL tag, an alarm of one of the six types that take a
+  `limit` (the four limit types, `deviation`, `rate_of_change`) is CF-815;
+  `state` and `bad_quality` are allowed.
 - Every alarm gets generated state tags owned by `scada-alarm` (section 12.5).
   They are retained, so acknowledgement and shelving survive a restart
   (reference 10.2), and refuse `retain_max_age` (section 5.2).
@@ -2064,7 +2071,7 @@ runtime diagnostics only.
 | CF-504 | A `value_type` that cannot hold the raw value | `{name}: value_type {type} cannot hold {raw_type}` |
 | CF-505 | A percentage without `range` | `{name}: a percentage needs range` |
 | CF-506 | `retain_now` or `retain_max_age` without `retain` | `{key} needs retain: true` |
-| CF-507 | A STRING tag retained | `string tags cannot be retained` |
+| CF-507 | A STRING tag with `retain: true` | `string tags cannot be retained` |
 | CF-508 | `retain_max_age` on a mode, authority, alarm state or counter tag (#89) | `retain_max_age is not allowed on {kind} tags` |
 | CF-509 | `retain_now` on a point tag or virtual tag | `retain_now is allowed on internal and manual tags only` |
 | CW-510 | `retain_max_age` before the service that owns the tag passes its bounds at attach (#101) | `retain_max_age has no effect until the service that owns the tag supports it` |
@@ -2149,14 +2156,14 @@ runtime diagnostics only.
 | --- | --- | --- |
 | CF-801 | Tier intervals not increasing or not multiples | `aggregate tier {name}: {reason}` |
 | CF-802 | Inline logging settings without `mode` or `raw_retention` | `logging of {name} needs {key}` |
-| CF-803 | A STRING tag logged other than `on_change` | `string tag {name} can be logged on change only` |
+| CF-803 | A STRING tag whose `logging` gives a mode other than `on_change` | `string tag {name} can be logged on change only` |
 | CW-804 | More than 32 retention classes | `{n} retention classes; more than 32 increases the number of open files` |
 | CW-805 | A logging interval finer than the tag's refresh | `{name}: interval {i} is finer than the tag's refresh {r}` |
 | CF-811 | `priorities`, `max_shelve` or `classes` in two files | `{key} is given in {a} and {b}` |
 | CF-812 | Two alarms of one id on one tag | `tag {name} has two alarms with id {id}` |
 | CF-813 | Limits in the wrong order | `tag {name}: {a} must be above {b}` |
 | CF-814 | An alarm on a STRING tag | `string tag {name} cannot have alarms` |
-| CF-815 | A limit alarm on a BOOL tag | `BOOL tag {name} cannot have a {type} alarm` |
+| CF-815 | A limit, `deviation` or `rate_of_change` alarm on a BOOL tag | `BOOL tag {name} cannot have a {type} alarm` |
 
 ### 10.9 Control (CF-9xx)
 
@@ -2417,7 +2424,7 @@ case) is CF-1014, so that its queues cannot be those of `scada-cmd`:
 | Point tag `<device>.<point>` | The channel's owner | `value_type` (section 4.7) | RETAIN if `retain`; WRITABLE_BY_COMMAND if the target of an output |
 | Bit tag of a point | The channel's owner | BOOL | RETAIN if its `retain` |
 | Internal tag | `control.<T(task)>` | `value_type` | RETAIN, RETAIN_NOW as given |
-| Manual tag | `cmd` | `value_type` | RETAIN (default true), RETAIN_NOW as given |
+| Manual tag | `cmd` | `value_type` | RETAIN (default true, false for STRING), RETAIN_NOW as given |
 | Virtual tag | `control.<T(task)>` | From `expr` | RETAIN if `retain` |
 
 ### 12.5 Generated tags
@@ -3873,7 +3880,7 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     CF-665, and each profile it allows is accepted (0.26); a chip named
     by number (`gpiochipN`) or by a `/dev/` path gives CF-666 (0.26.1);
     a file with an output gives CW-668 from 3,500 points and CF-667 above
-    18,000, and one without outputs neither (0.37); a line, chip or
+    18,000, and one without outputs neither (0.38); a line, chip or
     IIO channel that is not present gives no
     validation code (the check mode opens nothing, test 22); the stop step's set (outputs with `on_shutdown` `safe` or
     `release`) read from an expanded file. The behaviour (control loss,
@@ -4165,7 +4172,8 @@ the reference finds it.
 | 0.34 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c64 option A and c10.O4 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-373). 9.2 and 10.9: CF-917, at stage 5, for an output whose `task` is not the task of the program that drives it, at that `task`; it replaces the interim CF-1011 of stage 6 (D-163), which stays as a guard. 7.3 and 10.3: one interlock given twice is CF-303 alone, no longer CF-302 for its tag as well; an interlock with the name of another tag is still CF-302. **Migration:** no tree changes from accepted to refused or back. A tree whose output is driven from another task than its `task` was refused with CF-1011 at stage 6 and is now refused with CF-917 at stage 5, which offline validation also reports. A tree with an interlock given twice reports one error fewer. |
 | 0.35 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c43.2 option A and c61.3 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-374). A.4 and 10.6: a `no_read` range read by a point or an identity check is CF-610 at stage 5, as the framework's planner refuses it at stage 7 (CF-641, kept); writing it is allowed. 9.1: what falls to the default task `normal` (a virtual tag or interlock without `task`, an internal tag without `task` that no program writes, an output without `task` that no program drives) needs it; without it each is CF-310 at its name, at stage 5. **Migration:** no tree changes from accepted to refused or back. A read of a `no_read` range was refused at stage 7 or at the driver's start (CF-641) and is now refused at stage 5 (CF-610), which offline validation also reports; an internal tag or output without the default task was refused at stage 6 (CF-1011) and is now refused at stage 5 (CF-310). |
 | 0.36 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 1, c44.T4, c47.5 and c71, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-367), with driver interface contract 0.47. 7.2 and 7.4: the `scada-io` defaults `on_shutdown: safe` and `on_control_loss: { action: safe, after: 0s }` are for a `single`, `double` or `setpoint` output; a `step`, `pulse` or `trigger` defaults to `hold` in every fail-safe key on every protocol, and a dangerous target holds by default. 7.2: the dangerous-output rule is reworded so that it gives no default `safe_state`, which stays required (CF-710). New **CW-725** for a `step`, `pulse` or `trigger` on `scada-io` that leaves out `on_shutdown` or `on_control_loss`. 7.2 and 7.4 (c71): `on_generation_change: safe` holds while the restart runs and goes safe once it exceeds its limit, as `hold` does (driver interface contract 8.13.2). **Migration:** the behaviour of `scada-conf` and the drivers does not change; the contract now says what they do. Silent change against the former text: it gave a `step`, `pulse` or `trigger` on `scada-io` the default `safe`, under which CF-719 refused one without these keys; `scada-conf` has defaulted them to `hold` since D-124, so such an output holds on shutdown and on control loss. CW-725 names each one where a key is left out; writing `on_shutdown: hold` and `on_control_loss: { action: hold }` silences it. No tree that this software accepted is refused. |
-| 0.37 | 2026-12-26 | Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. The numbers are where the measured p99 of the read reaches the bound and a fifth of it (D-355). A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
+| 0.37 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c35.25, c35.26 and c35.27, option B each, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-377). 5.1 and 5.2: a manual STRING tag without `retain` is not retained; CF-507 is at `retain: true` only. 6: `default_policy` logs a STRING tag `on_change` whatever its mode, with its other settings (`interval` as the least time between two samples); a STRING tag that names a `periodic` or `both` policy, or gives such a mode, stays CF-803. 8 and 10.8: CF-815 also covers `deviation` and `rate_of_change` on a BOOL tag. Migration: c35.25 and c35.26, no valid tree changes (a manual STRING tag without `retain`, and a STRING tag without `logging` under a periodic or `both` default policy, were refused and are now accepted); c35.27, a valid tree with a `deviation` or `rate_of_change` alarm on a BOOL tag is now refused with CF-815 at stage 5. |
+| 0.38 | 2026-12-26 | Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. The numbers are where the measured p99 of the read reaches the bound and a fifth of it (D-355). A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4532,8 +4540,8 @@ keys, besides `type`, which is required (0.26, #107):
 | CW-664 | A channel with `backend: simulator` (B.1; 0.26) | `channel {name}: simulated: inputs are not read from and outputs are not written to hardware` |
 | CF-665 | A `profile` that B.3 does not allow (0.26) | `point {name}: profile {type}: {what}` |
 | CF-666 | `chip` names a GPIO chip by number (`gpiochipN`) or by a path (`/dev/…`), either of which can change between boots; name it by its label (B.1; 0.26.1) | `channel {name}: chip {chip}: name the chip by its label, not by number or path` |
-| CF-667 | More than 18,000 points in an `io` file with an output: `scada-io` could not read the new version within the 500 ms it has at a coordinated restart (driver interface contract 13.5), and every output would take its `on_shutdown` (0.37) | `{n} points in a configuration with outputs, the limit is {limit}` |
-| CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that (0.37) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
+| CF-667 | More than 18,000 points in an `io` file with an output: `scada-io` could not read the new version within the 500 ms it has at a coordinated restart (driver interface contract 13.5), and every output would take its `on_shutdown` (0.38) | `{n} points in a configuration with outputs, the limit is {limit}` |
+| CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that (0.38) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
 
 CF-660 and CF-661 were removed in 0.3 and CW-661 in 0.4; none is used
 again. 663 to 668 are new numbers. Every code of this table is given by the `io` `configure` at
