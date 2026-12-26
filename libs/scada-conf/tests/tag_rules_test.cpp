@@ -170,20 +170,80 @@ constexpr std::string_view AGE_NO_EFFECT =
     "warning CW-510: retain_max_age has no effect until the service that "
     "owns the tag supports it";
 
+// A unit with a time source: CW-510 alone (CW-511 is for one without).
+std::string system_with_sync(std::string_view sync) {
+    return "unit: { id: site-0042, name: Test unit }\n"
+           "time: { timezone: Etc/UTC, sync: " +
+           std::string(sync) + " }\n";
+}
+
+constexpr std::string_view NTP = "{ mode: ntp, servers: [time.example] }";
+
 TEST(TagRules, AnAgeBoundHasNoEffectYet) {
-    EXPECT_EQ(warnings_of(tags("  - { name: a, type: manual, value_type: "
-                               "int64, area: ps1, retain_max_age: 1h }\n")),
+    Files files = tags(
+        "  - { name: a, type: manual, value_type: int64, area: ps1, "
+        "retain_max_age: 1h }\n");
+    files.emplace("system.yaml", system_with_sync(NTP));
+    EXPECT_EQ(warnings_of(files),
               Lines{"tags/site.yaml:2:76: " + std::string(AGE_NO_EFFECT)});
     const std::string meter =
         std::string(METER) +
         "  - { name: total, retain: true, retain_max_age: 1d, address: { "
         "table: holding, register: 5, type: uint32 } }\n";
     EXPECT_EQ(
-        warnings_of({}, meter,
+        warnings_of({{"system.yaml", system_with_sync(NTP)}}, meter,
                     "  - { name: ps1.m1, template: meter_a, unit_id: 1 }\n"
                     "  - { name: ps1.m2, template: meter_a, unit_id: 2 }\n"),
         Lines{"drivers/modbus/line1.yaml:7:13: " + std::string(AGE_NO_EFFECT) +
               "\n  from template templates/meter_a.yaml:7:50 (point total)"});
+}
+
+// CW-511 (#136 c58.3, D-378): on a unit without a time source
+// (`time.sync.mode: none`) every restored value with a bound restores BAD,
+// since its age is unknown after every restart. Beside CW-510, at the same
+// key; not with a time source (ntp, ptp, or the mode left out, which is
+// ntp), and not on a retained tag without a bound.
+constexpr std::string_view AGE_UNSYNCED =
+    "warning CW-511: retain_max_age restores the value BAD after every "
+    "restart: time.sync.mode is none";
+
+TEST(TagRules, AnAgeBoundOnAUnitWithoutATimeSource) {
+    const Files bounded = tags(
+        "  - { name: a, type: manual, value_type: int64, area: ps1, "
+        "retain_max_age: 1h }\n");
+    const auto with = [](Files files, std::string_view sync) {
+        files.emplace("system.yaml", system_with_sync(sync));
+        return warnings_of(std::move(files));
+    };
+    const Lines no_effect{"tags/site.yaml:2:76: " + std::string(AGE_NO_EFFECT)};
+    EXPECT_EQ(with(bounded, "{ mode: none }"),
+              (Lines{"tags/site.yaml:2:76: " + std::string(AGE_NO_EFFECT),
+                     "tags/site.yaml:2:76: " + std::string(AGE_UNSYNCED)}));
+    EXPECT_EQ(with(bounded, NTP), no_effect);
+    EXPECT_EQ(with(bounded, "{ mode: ptp, servers: [time.example] }"),
+              no_effect);
+    EXPECT_EQ(with(bounded, "{ servers: [time.example] }"), no_effect);
+    // Retained, but with no bound.
+    EXPECT_EQ(with(tags("  - { name: b, type: manual, value_type: int64, "
+                        "area: ps1, retain: true }\n"),
+                   "{ mode: none }"),
+              Lines{});
+    // A template's bound is one warning for all its instances, as CW-510's.
+    const std::string meter =
+        std::string(METER) +
+        "  - { name: total, retain: true, retain_max_age: 1d, address: { "
+        "table: holding, register: 5, type: uint32 } }\n";
+    const std::string from =
+        "\n  from template templates/meter_a.yaml:7:50 (point total)";
+    EXPECT_EQ(
+        warnings_of({{"system.yaml", system_with_sync("{ mode: none }")}},
+                    meter,
+                    "  - { name: ps1.m1, template: meter_a, unit_id: 1 }\n"
+                    "  - { name: ps1.m2, template: meter_a, unit_id: 2 }\n"),
+        (Lines{"drivers/modbus/line1.yaml:7:13: " + std::string(AGE_NO_EFFECT) +
+                   from,
+               "drivers/modbus/line1.yaml:7:13: " + std::string(AGE_UNSYNCED) +
+                   from}));
 }
 
 // 7f of #100, D-127, the owner's decision on #89: a bound below 5 min, five
