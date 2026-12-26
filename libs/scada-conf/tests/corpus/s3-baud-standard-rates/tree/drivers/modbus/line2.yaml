@@ -1,0 +1,3 @@
+channel: { name: line2, type: rtu, device: /dev/ttyS2, baud: 4000000 }
+devices:
+  - { name: ps1.m2, template: meter, unit_id: 1 }
