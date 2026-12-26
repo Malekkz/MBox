@@ -1126,6 +1126,33 @@ TEST(ChannelEngine, WithNoUnitEligibleAProbesDataAnswerEmptiesTheRun) {
     EXPECT_EQ(rig.engine.failures().timeout_run(), 0U);
 }
 
+// The peer closes the connection now; steps until the engine has
+// reconnected, up to `limit_ns`. The time from the close to the connect,
+// or -1 if it did not reconnect.
+std::int64_t peer_close_and_reconnect(Rig& rig, std::int64_t limit_ns) {
+    const int connects = rig.transport.connects();
+    rig.transport.close_by_peer();
+    const std::int64_t closed_at = rig.clock.monotonic_ns();
+    while (rig.transport.connects() == connects &&
+           rig.clock.monotonic_ns() < limit_ns) {
+        rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);
+    }
+    return rig.transport.connects() == connects
+               ? -1
+               : rig.transport.connect_times().back() - closed_at;
+}
+
+// Steps `rig` a millisecond at a time until the bus has logged one more
+// request, up to `limit_ns`; true when it did.
+bool run_until_a_request(Rig& rig, std::int64_t limit_ns) {
+    const std::size_t sent = rig.bus.log().size();
+    while (rig.bus.log().size() == sent &&
+           rig.clock.monotonic_ns() < limit_ns) {
+        rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);
+    }
+    return rig.bus.log().size() > sent;
+}
+
 TEST(ChannelEngine, WithNoUnitEligibleAnAnsweredProbeKeepsTheBackOffAtMin) {
     // D-375: every unit demoted behind a gateway that answers each probe
     // with an exception, and closes the session after each answered probe.
@@ -1143,42 +1170,13 @@ TEST(ChannelEngine, WithNoUnitEligibleAnAnsweredProbeKeepsTheBackOffAtMin) {
     ASSERT_EQ(rig.state(1), DeviceStatus::DEMOTED);
     constexpr std::int64_t LIMIT = 120 * SECOND;
     for (int session = 0; session < 4; ++session) {
-        // Until a probe of this session has been answered.
-        const std::size_t sent = rig.bus.log().size();
-        while (rig.bus.log().size() == sent &&
-               rig.clock.monotonic_ns() < LIMIT) {
-            rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);
-        }
-        ASSERT_GT(rig.bus.log().size(), sent);
-        const int connects = rig.transport.connects();
-        rig.transport.close_by_peer();
-        const std::int64_t closed_at = rig.clock.monotonic_ns();
-        while (rig.transport.connects() == connects &&
-               rig.clock.monotonic_ns() < LIMIT) {
-            rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);
-        }
-        ASSERT_GT(rig.transport.connects(), connects);
-        // A peer's close waits the back-off (7.3): `min` each time.
-        EXPECT_EQ(rig.transport.connect_times().back() - closed_at,
+        // A probe of this session answered, then the peer's close, which
+        // waits the back-off (7.3): `min` each time.
+        ASSERT_TRUE(run_until_a_request(rig, LIMIT));
+        EXPECT_EQ(peer_close_and_reconnect(rig, LIMIT),
                   rig.channel.connection.reconnect_min_ns)
             << "session " << session;
     }
-}
-
-// The peer closes the connection now; steps until the engine has
-// reconnected, up to `limit_ns`. The time from the close to the connect,
-// or -1 if it did not reconnect.
-std::int64_t peer_close_and_reconnect(Rig& rig, std::int64_t limit_ns) {
-    const int connects = rig.transport.connects();
-    rig.transport.close_by_peer();
-    const std::int64_t closed_at = rig.clock.monotonic_ns();
-    while (rig.transport.connects() == connects &&
-           rig.clock.monotonic_ns() < limit_ns) {
-        rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);
-    }
-    return rig.transport.connects() == connects
-               ? -1
-               : rig.transport.connect_times().back() - closed_at;
 }
 
 // Two units with the reconnect back-off grown to 4 s by two sessions that
@@ -1203,8 +1201,9 @@ std::int64_t wait_after_an_answered_probe(bool eligible) {
         return -2;
     }
     // Two closes with no valid answer since the connect: 1 s, then 2 s.
-    if (peer_close_and_reconnect(rig, LIMIT) != SECOND ||
-        peer_close_and_reconnect(rig, LIMIT) != 2 * SECOND) {
+    const std::int64_t first_wait = peer_close_and_reconnect(rig, LIMIT);
+    const std::int64_t second_wait = peer_close_and_reconnect(rig, LIMIT);
+    if (first_wait != SECOND || second_wait != 2 * SECOND) {
         return -3;
     }
     rig.bus.fault(2, Fault::BUSY);
