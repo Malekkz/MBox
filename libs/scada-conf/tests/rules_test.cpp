@@ -410,8 +410,8 @@ TEST(Rules, ValuesBeyondTheContractAreRefused) {
             "write: {}, parts: [], length: 2 }, off: { table: coil, "
             "register: 2 } }\n"),
         // NOLINTBEGIN(bugprone-suspicious-missing-comma): each message is cut
-        (Lines{"3:27 CF-201: unknown key \"description\" in params.n",
-               "4:44 CF-201: unknown key \"uint17\" in "
+        // A parameter's `description` is taken since C-6 of #591 (D-379).
+        (Lines{"4:44 CF-201: unknown key \"uint17\" in "
                "defaults.invalid_values",
                "8:34 CF-203: points[0].quality_from[0].map.0 must be "
                "good, uncertain or bad, or a list of one of them and "

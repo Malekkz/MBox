@@ -1,0 +1,8 @@
+# A negative deadband is CF-204 at stage 3, as a number or a percentage:
+# an alarm's (its hysteresis), a logging policy's and an output's
+# auto_deadband; 0 and 0% pass (C-4 of #591, D-379). Invented.
+alarms/ps1.yaml:2:71: CF-204
+alarms/ps1.yaml:3:70: CF-204
+logging.yaml:2:54: CF-204
+logging.yaml:3:54: CF-204
+outputs/ps1.yaml:2:94: CF-204
