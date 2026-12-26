@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.40 |
+| Contract version | 0.41 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -3890,7 +3890,9 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     CW-660; an output line that no output targets gives CF-663; a
     simulator channel gives CW-664; each profile rule of B.3 broken gives
     CF-665, and each profile it allows is accepted (0.26); a chip named
-    by number (`gpiochipN`) or by a `/dev/` path gives CF-666 (0.26.1); a line, chip or
+    by number (`gpiochipN`) or by a `/dev/` path gives CF-666 (0.26.1);
+    a file with an output gives CW-668 from 3,500 points and CF-667 above
+    18,000, and one without outputs neither (0.41); a line, chip or
     IIO channel that is not present gives no
     validation code (the check mode opens nothing, test 22); the stop step's set (outputs with `on_shutdown` `safe` or
     `release`) read from an expanded file. The behaviour (control loss,
@@ -4186,6 +4188,7 @@ the reference finds it.
 | 0.38 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 1, c8.1, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-366). 10.6: **CW-609**, a device that no request can probe without reading a `side_effect` or `exclusive` range, given by the framework at stage 7 with CW-606 and CW-608; 13.1 accepts it from a check (as a warning only; `CF-609` is CF-1012). **Migration:** a file with such a device, accepted without a word before, now gets CW-609 at stage 7; it stays valid. The device's behaviour once demoted changes with driver interface contract 7.4 (it is no longer probed by a poll cycle that reads its side-effect range). No key or default changes. |
 | 0.39 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c58.3 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-378). 5.2, 10.5 and 14 (test 10): new **CW-511** for a `retain_max_age` on a unit without a time source (`time.sync.mode: none`), where every value with a bound restores BAD after a power cut or a reboot because the age of a value from another boot is unknown; a restart of a service within one boot is judged by CLOCK_BOOTTIME and is not affected (tag database contract 3, 12). The batch 2 ruling's "after each restart" is corrected here (SCADA review of PR 605). It is given at each such key, beside CW-510, which is unchanged. **Migration:** no tree that was accepted is refused, and none that was refused is accepted. A tree with `time.sync.mode: none` has one more warning for each `retain_max_age`, and their count in `scadactl config validate` and the commit question grows by as many. |
 | 0.40 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, C-4 option A and C-6 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-379). 2.2, 6 and 8: a `deadband` is at least 0, as a number or a percentage; a negative one is CF-204 at stage 3, for a logging deadband and for an alarm's hysteresis. 7: `auto_deadband` is at least 0 as well (D-379 extends the ruling to every deadband). 4.4: a template parameter takes an optional `description`. Migration: a valid tree with a negative `deadband` (number or percentage) or a negative `auto_deadband` is now refused with CF-204 at stage 3; give 0 or a positive value. A parameter with `description`, CF-201 before, is now accepted; no valid tree changes for it. |
+| 0.41 | 2026-12-26 | 0.39 and 0.40 are other changes'. Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. 18,000 is where the p99 of the read reaches the bound on the slowest machine measured, and 3,500 is below a fifth of the bound on every one (D-355). Both are provisional upper limits until the target board is measured (#41): they may then be raised with a minor version; a board slower than those measured would lower them, so it is measured before outputs go to hardware. A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4552,9 +4555,11 @@ keys, besides `type`, which is required (0.26, #107):
 | CW-664 | A channel with `backend: simulator` (B.1; 0.26) | `channel {name}: simulated: inputs are not read from and outputs are not written to hardware` |
 | CF-665 | A `profile` that B.3 does not allow (0.26) | `point {name}: profile {type}: {what}` |
 | CF-666 | `chip` names a GPIO chip by number (`gpiochipN`) or by a path (`/dev/…`), either of which can change between boots; name it by its label (B.1; 0.26.1) | `channel {name}: chip {chip}: name the chip by its label, not by number or path` |
+| CF-667 | More than 18,000 points in an `io` file with an output: `scada-io` could not read the new version within the 500 ms it has at a coordinated restart (driver interface contract 13.5), and every output would take its `on_shutdown`. The limit is provisional until the target board is measured (0.41) | `{n} points in a configuration with outputs, the limit is {limit}` |
+| CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that. Provisional as CF-667's limit (0.41) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
 
 CF-660 and CF-661 were removed in 0.3 and CW-661 in 0.4; none is used
-again. 663 to 666 are new numbers. Every code of this table is given by the `io` `configure` at
+again. 663 to 668 are new numbers. Every code of this table is given by the `io` `configure` at
 stage 7, through the check mode (13.1), as CF-662 and CW-660 are
 (D-123).
 
