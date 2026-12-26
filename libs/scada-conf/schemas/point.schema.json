@@ -203,7 +203,7 @@
           "enum": ["high_high", "high", "low", "low_low", "deviation", "rate_of_change", "state", "bad_quality", "expression"]
         },
         "limit": { "description": "In the tag's engineering units, or a tag reference. Required for the limit types, deviation and rate_of_change", "type": ["number", "string"], "x-scada-type": "number_or_tag" },
-        "deadband": { "description": "Hysteresis on return to normal, in engineering units or a percentage of range. Default 0", "type": ["number", "string"], "x-scada-type": "number_or_percentage" },
+        "deadband": { "description": "Hysteresis on return to normal, in engineering units or a percentage of range, at least 0. Default 0", "type": ["number", "string"], "x-scada-type": "number_or_percentage", "minimum": 0 },
         "setpoint": { "description": "Required for deviation", "$ref": "common.schema.json#/$defs/tag_name" },
         "per": { "description": "The rate is change per this time. Default 1s for rate_of_change", "type": "string", "x-scada-type": "duration", "x-scada-min": "1ms" },
         "alarm_on": {

@@ -797,6 +797,70 @@ TEST(Refusing, NoFullPeriodNeverRefusing) {
     EXPECT_NE(tracked.state(FIRST), DeviceStatus::REFUSING);
 }
 
+// --- D-366: a device no request can probe without a side effect -----------
+
+TEST(Failure, ADeviceThatIsNotProbeableIsNeverProbed) {
+    // Demoted, it is not the probing device of its unit, and its demotion
+    // stands until a connect.
+    FailureTracker tracked =
+        tracker({{.unit_id = 1, .rules = rules(1), .probeable = false}});
+    fail(tracked, FIRST, 1, SECOND);
+    ASSERT_EQ(tracked.state(FIRST), DeviceStatus::DEMOTED);
+    EXPECT_FALSE(tracked.probes_for_unit(FIRST));
+}
+
+TEST(Failure, AnotherDeviceOfTheUnitProbesForIt) {
+    // Two devices of one unit, the first not probeable: the second probes
+    // for the unit, and its answer recovers both (Q5).
+    FailureTracker tracked =
+        tracker({{.unit_id = 1, .rules = rules(1), .probeable = false},
+                 {.unit_id = 1, .rules = rules(1)}});
+    fail(tracked, FIRST, 1, SECOND);
+    fail(tracked, SECOND_DEVICE, 1, SECOND);
+    ASSERT_EQ(tracked.state(FIRST), DeviceStatus::DEMOTED);
+    ASSERT_EQ(tracked.state(SECOND_DEVICE), DeviceStatus::DEMOTED);
+    EXPECT_FALSE(tracked.probes_for_unit(FIRST));
+    EXPECT_TRUE(tracked.probes_for_unit(SECOND_DEVICE));
+    tracked.probe_ended(SECOND_DEVICE, true, 20 * SECOND);
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::INITIALISING);
+    EXPECT_EQ(tracked.state(SECOND_DEVICE), DeviceStatus::INITIALISING);
+}
+
+TEST(Failure, AConnectEndsTheDemotionOfADeviceThatIsNotProbeable) {
+    // A connect after a loss makes it INITIALISING, to be polled again; a
+    // close the driver made itself and resumed within `connect_timeout`
+    // (R-17) keeps it DEMOTED, and a probeable device stays DEMOTED across
+    // a connect as before (7.3).
+    FailureTracker tracked =
+        tracker({{.unit_id = 1, .rules = rules(1), .probeable = false},
+                 {.unit_id = OTHER_UNIT, .rules = rules(1)}});
+    fail(tracked, FIRST, 1, SECOND);
+    fail(tracked, SECOND_DEVICE, 1, SECOND);
+    tracked.resumed();
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::DEMOTED);
+    tracked.lost();
+    tracked.connected(2 * SECOND);
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::INITIALISING);
+    EXPECT_TRUE(tracked.polled(FIRST));
+    EXPECT_EQ(tracked.state(SECOND_DEVICE), DeviceStatus::DEMOTED);
+}
+
+TEST(Failure, AConnectEndsTheRefusalOfADeviceThatIsNotProbeable) {
+    // REFUSING, kept across a connect as a demotion is (D-278), unless no
+    // probe would ever end it.
+    FailureTracker tracked = tracker({{.unit_id = 1,
+                                       .rules = rules(1),
+                                       .probeable = false,
+                                       .full_period_ns = SECOND}});
+    ASSERT_FALSE(tracked.refused_service(FIRST, SECOND));
+    ASSERT_TRUE(tracked.refused_service(FIRST, 2 * SECOND));
+    ASSERT_EQ(tracked.state(FIRST), DeviceStatus::REFUSING);
+    EXPECT_FALSE(tracked.probes_for_unit(FIRST));
+    tracked.lost();
+    tracked.connected(3 * SECOND);
+    EXPECT_EQ(tracked.state(FIRST), DeviceStatus::INITIALISING);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace

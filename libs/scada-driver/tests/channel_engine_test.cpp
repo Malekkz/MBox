@@ -1348,27 +1348,29 @@ TEST(ChannelEngine, TheProbeBudgetKeepsTheLivePeriod) {
 
 // --- C++ review: R8, P3, Q11 to Q15 ---------------------------------------
 
-// A one-device channel whose only point lies in a side-effect range, so its
-// plan has no probe request.
-CompiledChannel side_effect_only(TransportKind transport) {
-    ReadRules rules{.max_units = LARGE};
-    rules.ranges = {ReadRange{.kind = ReadRange::Kind::SIDE_EFFECT,
-                              .unit_id = 1,
-                              .first = 0,
-                              .last = 0}};
+// A one-device channel whose only reads are a chain (a value at 0 and its
+// companion at 100, 4 units per request) and no range: no probe request
+// (K1), but a poll cycle that reads no side effect, so it is probed by that
+// cycle (R8; D-366).
+CompiledChannel chain_only(TransportKind transport) {
     CompiledChannel channel = make_channel(
-        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 1)}}, rules);
+        {{.name = "d1",
+          .unit_id = 1,
+          .points = {{.first = 0, .companions = {1}}, {.first = 100}}}},
+        ReadRules{.max_units = 4});
     channel.transport = transport;
     channel.devices[0].failure = quick_failure(0, 1);
+    quality_from_companions(channel, 0, 0);
     return channel;
 }
 
 TEST(ChannelEngine, ADeviceWithoutAProbeRequestIsProbedByAWholePollCycle) {
-    // R8: its only request reads a side-effect range, so no probe request
-    // exists. It is demoted, probed by one poll cycle per back-off (the
-    // range read once each time), and recovers when the unit answers.
-    Rig rig(side_effect_only(TransportKind::SERIAL), 1);
+    // R8: its only requests are a chain, so no probe request exists. It is
+    // demoted, probed by one poll cycle per back-off (the cycle's first
+    // request each time, the probe), and recovers when the unit answers.
+    Rig rig(chain_only(TransportKind::SERIAL), 1);
     ASSERT_FALSE(rig.channel.devices[0].plan.probe.has_value());
+    ASSERT_TRUE(probeable(rig.channel.devices[0].plan));
     rig.bus.fault(1, Fault::SILENT);
     rig.run_until(500 * MILLISECOND);
     ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
@@ -1450,7 +1452,7 @@ TEST(ChannelEngine, AProbeCycleAnsweredAbsentWritesItsPointsAbsent) {
     // The review of PR 366: a whole poll cycle read as a probe (R8) and
     // answered ABSENT writes its points ABSENT, as a poll's answer does,
     // whatever the protocol left in the sink.
-    Rig rig(side_effect_only(TransportKind::SERIAL), 1);
+    Rig rig(chain_only(TransportKind::SERIAL), 1);
     rig.bus.fault(1, Fault::SILENT);
     rig.run_until(500 * MILLISECOND);
     ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
@@ -1461,7 +1463,116 @@ TEST(ChannelEngine, AProbeCycleAnsweredAbsentWritesItsPointsAbsent) {
         rig.run_until(when);
     }
     ASSERT_NE(rig.state(0), DeviceStatus::DEMOTED);
-    EXPECT_EQ(rig.engine.points_absent(0), 1U);
+    // The chain is published whole at its last part, which follows the
+    // probe in the same cycle, before the group's next period.
+    rig.run_until(when + 50 * MILLISECOND);
+    EXPECT_EQ(rig.engine.points_absent(0), 2U);
+}
+
+// --- D-366: a device no request can probe without a side effect ----------
+
+// Unit 1 reads only a `kind` range at 0 (`side_effect` or `exclusive`), so
+// neither a probe request nor a poll cycle can probe it without a side
+// effect; with `live`, unit 2 reads a plain point.
+CompiledChannel unprobeable(TransportKind transport, ReadRange::Kind kind,
+                            bool live) {
+    ReadRules rules{.max_units = LARGE};
+    rules.ranges = {
+        ReadRange{.kind = kind, .unit_id = 1, .first = 0, .last = 0}};
+    std::vector<DeviceSpec> devices{
+        {.name = "d1", .unit_id = 1, .points = adjacent(0, 1)}};
+    if (live) {
+        devices.push_back(
+            {.name = "d2", .unit_id = 2, .points = adjacent(0, 1)});
+    }
+    CompiledChannel channel = make_channel(devices, rules);
+    channel.transport = transport;
+    for (CompiledDevice& device : channel.devices) {
+        device.failure = quick_failure(0, 1);
+    }
+    return channel;
+}
+
+// #136 c8.1: a probe never reads a side-effect or exclusive range. A unit
+// that reads only a `kind` range, demoted, is sent nothing more for 2,000 s,
+// though it answers again, and stays DEMOTED with its point BAD and
+// COMM_FAIL.
+// The plan of a unit that reads only a side-effect or exclusive range: no
+// probe request, and nothing else probes it (`probeable`).
+void expect_unprobeable(const ReadPlan& plan) {
+    ASSERT_FALSE(plan.probe.has_value());
+    ASSERT_FALSE(probeable(plan));
+}
+
+// Nothing was sent to unit 1 since `before`, and its device is still DEMOTED
+// with its point BAD and COMM_FAIL.
+void expect_still_demoted(Rig& rig, std::size_t before) {
+    EXPECT_EQ(requests_of(rig.bus, 1), before);
+    EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
+    EXPECT_TRUE(rig.tags.has_flag(0, 0, Flag::COMM_FAIL));
+}
+
+void expect_never_probed(ReadRange::Kind kind) {
+    Rig rig(unprobeable(TransportKind::SERIAL, kind, false), 1);
+    expect_unprobeable(rig.channel.devices[0].plan);
+    if (::testing::Test::HasFatalFailure()) {
+        return;
+    }
+    rig.bus.fault(1, Fault::SILENT);
+    rig.run_until(500 * MILLISECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    const std::size_t before = requests_of(rig.bus, 1);
+    rig.bus.fault(1, Fault::NONE);
+    rig.run_until(2000 * SECOND);
+    expect_still_demoted(rig, before);
+}
+
+TEST(ChannelEngine, ADeviceThatReadsOnlyASideEffectIsNeverProbed) {
+    expect_never_probed(ReadRange::Kind::SIDE_EFFECT);
+    expect_never_probed(ReadRange::Kind::EXCLUSIVE);
+}
+
+TEST(ChannelEngine, AReconnectPollsADeviceThatIsNotProbeableAgain) {
+    // D-366: after a peer close and a reconnect the demoted unit is polled
+    // again, its side-effect range read by its poll, and RUNNING when it
+    // answers.
+    Rig rig(unprobeable(TransportKind::TCP, ReadRange::Kind::SIDE_EFFECT, true),
+            2);
+    rig.bus.fault(1, Fault::SILENT);
+    rig.run_until(2 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    ASSERT_EQ(rig.state(1), DeviceStatus::RUNNING);
+    rig.bus.fault(1, Fault::NONE);
+    rig.bus.set(1, 0, 0, 5);
+    rig.run_until(20 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    rig.transport.close_by_peer();
+    rig.run_until(40 * SECOND);
+    EXPECT_GE(rig.engine.counts().losses, 1U);
+    EXPECT_EQ(rig.state(0), DeviceStatus::RUNNING);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(rig.tags.point(0, 0).value, 5);
+}
+
+TEST(ChannelEngine, AnOwnCloseResumedKeepsADeviceThatIsNotProbeableDemoted) {
+    // D-366, R-17: a close the driver made itself and resumed within
+    // `connect_timeout` is no reconnect: the unit stays DEMOTED and is sent
+    // nothing.
+    Rig rig(unprobeable(TransportKind::TCP, ReadRange::Kind::SIDE_EFFECT, true),
+            2);
+    rig.bus.fault(1, Fault::SILENT);
+    rig.run_until(2 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    rig.bus.fault(1, Fault::NONE);
+    const std::size_t before = requests_of(rig.bus, 1);
+    rig.transport.partial_sends(1);
+    rig.run_until(20 * SECOND);
+    EXPECT_GE(rig.engine.counts().own_closes, 1U);
+    EXPECT_EQ(rig.engine.counts().resumed, rig.engine.counts().own_closes);
+    EXPECT_EQ(rig.engine.counts().losses, 0U);
+    EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    EXPECT_EQ(requests_of(rig.bus, 1), before);
 }
 
 TEST(ChannelEngine, BytesThatStartNoAnswerEndTheSecondStage) {
@@ -2218,22 +2329,10 @@ TEST(ChannelEngine, ABrokenAnswerIsRetriedExceptOnTcp) {
 }
 
 TEST(ChannelEngine, ABusyCycleProbeCutsItsChain) {
-    // H4: a chain in a side-effect range, so no probe request: the probe is
-    // a poll cycle. Its first part answers busy: the unit recovers, but
-    // nothing of that chain is written.
-    ReadRules rules{.max_units = 4};
-    rules.ranges = {ReadRange{.kind = ReadRange::Kind::SIDE_EFFECT,
-                              .unit_id = 1,
-                              .first = 100,
-                              .last = 100}};
-    CompiledChannel side = make_channel(
-        {{.name = "d1",
-          .unit_id = 1,
-          .points = {{.first = 0, .companions = {1}}, {.first = 100}}}},
-        rules);
-    side.transport = TransportKind::SERIAL;
-    side.devices[0].failure = quick_failure(0, 1);
-    quality_from_companions(side, 0, 0);
+    // H4: a chain only, so no probe request: the probe is a poll cycle
+    // (R8; with no side effect, D-366). Its first part answers busy: the
+    // unit recovers, but nothing of that chain is written.
+    CompiledChannel side = chain_only(TransportKind::SERIAL);
     ASSERT_FALSE(side.devices[0].plan.probe.has_value());
     Rig rig(std::move(side), 1);
     rig.bus.fault(1, Fault::SILENT);
@@ -2344,11 +2443,11 @@ TEST(ChannelEngine, AProbesAnswerDoesNotResetTheReconnectBackOff) {
     EXPECT_GE(rig.transport.connect_times()[4] - probe_at, 8 * SECOND);
 }
 
-// The writes of the point of a side-effect-only device (R8) by its cycle
-// probe when the unit comes back, `busy` or answering: the difference
-// between just after the probe and just before it.
+// The writes of the point of a chain-only device (R8) by its cycle probe
+// when the unit comes back, `busy` or answering: the difference between
+// just after the probe and just before it.
 int written_by_a_cycle_probe(bool busy) {
-    Rig rig(side_effect_only(TransportKind::SERIAL), 1);
+    Rig rig(chain_only(TransportKind::SERIAL), 1);
     rig.bus.fault(1, Fault::SILENT);
     rig.run_until(500 * MILLISECOND);
     EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
@@ -2481,7 +2580,7 @@ TEST(ChannelEngine, OnALineWithNoWindowAProbeWaitsTenOfItsCappedTimeOuts) {
 TEST(ChannelEngine, ACycleProbeWaitsOneSecondAtMost) {
     // 7.4: the first request of a cycle probe is the probe: it waits at most
     // 1 s, though its device's time-out is 3 s.
-    CompiledChannel channel = side_effect_only(TransportKind::SERIAL);
+    CompiledChannel channel = chain_only(TransportKind::SERIAL);
     channel.devices[0].failure.timeout_ns = 3 * SECOND;
     Rig rig(std::move(channel), 1);
     rig.bus.fault(1, Fault::SILENT);
@@ -3038,18 +3137,18 @@ TEST(ChannelEngine, AnAnsweredBlockStartsItsRestOver) {
 }
 
 TEST(ChannelEngine, ACycleProbeHasNoWindow) {
-    // K6, G7: a demoted device with no probe request (side-effect only) and a
+    // K6, G7: a demoted device with no probe request (a chain only) and a
     // live one in a 1 s group: the cycle probe has no window, so it goes at
     // its floor, 10 time-outs after its due time.
-    ReadRules rules{.max_units = LARGE};
-    rules.ranges = {ReadRange{.kind = ReadRange::Kind::SIDE_EFFECT,
-                              .unit_id = 1,
-                              .first = 0,
-                              .last = 0}};
     CompiledChannel channel = make_channel(
-        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 1, 1)},
+        {{.name = "d1",
+          .unit_id = 1,
+          .points = {{.first = 0, .group = 1, .companions = {1}},
+                     {.first = 100, .group = 1}}},
          {.name = "d2", .unit_id = 2, .points = adjacent(0, 1, 1)}},
-        rules);
+        ReadRules{.max_units = 4});
+    quality_from_companions(channel, 0, 0);
+    ASSERT_FALSE(channel.devices[0].plan.probe.has_value());
     channel.transport = TransportKind::SERIAL;
     for (CompiledDevice& device : channel.devices) {
         device.failure = quick_failure(0, 1);

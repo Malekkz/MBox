@@ -1356,6 +1356,22 @@ TEST(TagSetBuilder, EveryValueType) {
                      "tag t.u cmd uint64 retain"}));
 }
 
+// A manual tag that gives no `retain` is retained unless it is a STRING
+// tag, by the same rule as the check of 5.2 (c35.25 of #591, D-377): the
+// STRING tag passes validation and reaches the tag set without RETAIN.
+TEST(TagSetBuilder, AManualStringTagIsNotRetainedByDefault) {
+    Files files = base_tree();
+    files["tags/types.yaml"] =
+        "tags:\n"
+        "  - { name: t.s, type: manual, value_type: string, area: ps1 }\n"
+        "  - { name: t.i, type: manual, value_type: int64, area: ps1 }\n"
+        "  - { name: t.n, type: manual, value_type: int64, area: ps1, "
+        "retain: false }\n";
+    EXPECT_EQ(starting_with(built_lines(files), "tag t."),
+              (Lines{"tag t.i cmd int64 retain", "tag t.n cmd int64",
+                     "tag t.s cmd string"}));
+}
+
 // A tree of `tasks` tasks whose programs each drive an output on Modbus.
 Files driving_tasks(std::size_t tasks) {
     std::string meter = "template: meter_c\nprotocol: modbus\npoints:\n";
