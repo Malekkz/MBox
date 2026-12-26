@@ -216,7 +216,8 @@ public:
     // One scan of every channel, on the scan thread. A stop or generation
     // limit requested since the last cycle is applied first. Then per
     // channel (13.5, D-272): the orders taken and checked; each order to
-    // be written ends control lost of its output (`order_accepted`); every
+    // be written ends control lost of its output, and an AUTO one its
+    // grace (`order_accepted`; D-380); every
     // fail-safe row is evaluated and its write sent if due
     // (set_safe_state); the orders written (write_outputs, D-265), a line
     // with a fail-safe write in this cycle left out; then read_inputs, each

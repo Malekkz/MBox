@@ -82,7 +82,7 @@ SCADA_RT bool ScanEngine::helper_cycle(Channel& channel) noexcept {
             const std::uint32_t row =
                 row_of(channel, order.device, order.output);
             if (row != NO_FAIL_SAFE_ROW) {
-                table_->order_accepted(row, now);
+                table_->order_accepted(row, now, order.request.source);
             }
         }
     }

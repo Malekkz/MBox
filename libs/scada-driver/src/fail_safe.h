@@ -293,7 +293,11 @@ public:
     // lost ends at once, with no write, and does not start again until
     // rule 1 or rule 2 has stopped holding. Call it before `evaluate` in
     // the same cycle, so the request supersedes the fail-safe write.
-    SCADA_RT void order_accepted(std::uint32_t row, std::int64_t now) noexcept;
+    // `source` is the request's (SCADA_SOURCE_*): an AUTO one also ends the
+    // grace of rule 3 for this output until the next `attach`, whatever its
+    // write is answered, since it proves that its controller acted (D-380).
+    SCADA_RT void order_accepted(std::uint32_t row, std::int64_t now,
+                                 std::uint8_t source) noexcept;
 
     // The write of the order `order_accepted` named was answered: anything
     // but OK takes the superseding back, so that control lost can start
@@ -330,7 +334,8 @@ private:
         FailSafeState state = FailSafeState::NONE;
         FailSafeCondition condition = FailSafeCondition::NONE;
         ControlRead control = ControlRead::UP;  // at the condition's start
-        bool seen_up = false;     // rule 3: control read UP since attach
+        // Rule 3, since attach: control read UP, or an AUTO request accepted.
+        bool grace_over = false;
         bool superseded = false;  // a request was accepted while 1, 2 hold
         std::int64_t superseded_ns = 0;  // when that request was accepted
         bool lost_armed = false;         // rules 1 and 2 hold after the grace

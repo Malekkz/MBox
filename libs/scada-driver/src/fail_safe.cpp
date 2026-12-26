@@ -111,7 +111,7 @@ void FailSafeTable::attach(std::int64_t now) noexcept {
     generation_ = false;
     for (std::size_t i = 0; i < rows_.size(); ++i) {
         Row& row = rows_[i];
-        row.seen_up = false;
+        row.grace_over = false;
         row.superseded = false;
         row.lost_armed = false;
         row.first_written = false;
@@ -157,7 +157,7 @@ void FailSafeTable::generation_limit(std::int64_t now) noexcept {
 bool FailSafeTable::control_lost(Row& row, std::int64_t now,
                                  const FailSafeInput& input) const noexcept {
     if (input.control == ControlRead::UP) {
-        row.seen_up = true;
+        row.grace_over = true;
     }
     const bool down =
         input.control == ControlRead::DOWN ||
@@ -190,9 +190,10 @@ bool FailSafeTable::control_lost(Row& row, std::int64_t now,
         row.lost_armed = true;
         row.lost_since_ns = row.superseded_ns;
     }
-    // Rule 3: the grace ends at the first UP after the attach, or after
-    // `grace_ns`, whichever comes first.
-    if (!row.seen_up && now - attach_ns_ < grace_ns_) {
+    // Rule 3: the grace ends at the first UP after the attach, at the first
+    // AUTO request accepted for the output (D-380), or after `grace_ns`,
+    // whichever comes first.
+    if (!row.grace_over && now - attach_ns_ < grace_ns_) {
         return false;
     }
     if (!row.lost_armed) {
@@ -363,9 +364,14 @@ void FailSafeTable::limit_spent(std::uint32_t row_index,
     }
 }
 
-void FailSafeTable::order_accepted(std::uint32_t row_index,
-                                   std::int64_t now) noexcept {
+void FailSafeTable::order_accepted(std::uint32_t row_index, std::int64_t now,
+                                   std::uint8_t source) noexcept {
     Row& row = rows_[row_index];
+    if (source == SCADA_SOURCE_AUTO) {
+        // The output may now hold a level its controller set: if that
+        // controller is gone, no grace covers it (D-380).
+        row.grace_over = true;
+    }
     // Kept until rule 1 or 2 stops holding (the next `evaluate` clears it
     // if neither holds now), so that a request accepted in the cycle in
     // which control is first lost is written and the fail-safe write is not.
