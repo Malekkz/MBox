@@ -11,6 +11,7 @@
 #include "scada/conf/node.h"
 #include "scada/conf/read.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/connections.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
@@ -168,9 +169,16 @@ void bind_serial(Binder& binder, NodeId keys, ModbusChannel& binding,
     } else {
         binder.missing(keys, "device");
     }
-    binding.baud = static_cast<std::uint32_t>(
-        binder.integer(keys, "baud", MIN_BAUD, MAX_BAUD, DEFAULT_BAUD)
-            .value_or(DEFAULT_BAUD));
+    const std::optional<std::int64_t> baud =
+        binder.integer(keys, "baud", MIN_BAUD, MAX_BAUD, DEFAULT_BAUD);
+    binding.baud = static_cast<std::uint32_t>(baud.value_or(DEFAULT_BAUD));
+    // Only the standard terminal rates, as the schema lists them (CS A.1;
+    // #136 c17.1, D-381): the transport sets no other, so a hand-written
+    // expanded file with another is refused here, not at connect.
+    if (const std::optional<NodeId> node = binder.child(keys, "baud");
+        node && baud && !driver::is_standard_baud(binding.baud)) {
+        binder.not_allowed(*node, "baud");
+    }
     binding.data_bits =
         static_cast<std::uint8_t>(binder
                                       .integer(keys, "data_bits", RTU_DATA_BITS,
