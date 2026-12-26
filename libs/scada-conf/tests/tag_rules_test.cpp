@@ -199,13 +199,14 @@ TEST(TagRules, AnAgeBoundHasNoEffectYet) {
 }
 
 // CW-511 (#136 c58.3, D-378): on a unit without a time source
-// (`time.sync.mode: none`) every restored value with a bound restores BAD,
-// since its age is unknown after every restart. Beside CW-510, at the same
-// key; not with a time source (ntp, ptp, or the mode left out, which is
-// ntp), and not on a retained tag without a bound.
+// (`time.sync.mode: none`) every value with a bound restores BAD after a
+// reboot or a power cut, since the age of a value from another boot is
+// unknown (a restart within one boot is aged by CLOCK_BOOTTIME). Beside CW-510,
+// at the same key; not with a time source (ntp, ptp, or the mode left out,
+// which is ntp), and not on a retained tag without a bound.
 constexpr std::string_view AGE_UNSYNCED =
     "warning CW-511: retain_max_age restores the value BAD after every "
-    "restart: time.sync.mode is none";
+    "reboot or power cut: time.sync.mode is none";
 
 TEST(TagRules, AnAgeBoundOnAUnitWithoutATimeSource) {
     const Files bounded = tags(

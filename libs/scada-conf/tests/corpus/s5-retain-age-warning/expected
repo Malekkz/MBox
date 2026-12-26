@@ -2,6 +2,6 @@
 # until the service that owns the tag passes its bounds at attach (#101;
 # contract 5.2, conformance test 10; D-119, slice 7c of #100). The unit
 # has time.sync.mode none, so it also gives CW-511: the value restores BAD
-# after every restart (D-378). Invented.
+# after every reboot or power cut (D-378). Invented.
 tags/site.yaml:2:91: CW-510
 tags/site.yaml:2:91: CW-511

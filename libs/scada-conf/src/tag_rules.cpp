@@ -561,13 +561,14 @@ private:
                     "retain_max_age has no effect until the service that "
                     "owns the tag supports it");
             // CW-511 (5.2; #136 c58.3, D-378): without a time source the
-            // age of a restored value is unknown after every restart, so
-            // the bound restores it BAD each time. Beside CW-510, on every
-            // key, as CW-510 is.
+            // age of a value from another boot is unknown, so the bound
+            // restores it BAD after every reboot or power cut. A restart
+            // within one boot is aged by CLOCK_BOOTTIME (TD 3, 12). Beside
+            // CW-510, on every key, as CW-510 is.
             if (unsynced_) {
                 warning(site.source, *age, CW_AGE_UNSYNCED,
                         "retain_max_age restores the value BAD after every "
-                        "restart: time.sync.mode is none");
+                        "reboot or power cut: time.sync.mode is none");
             }
         }
         if (retain && type == "string") {
