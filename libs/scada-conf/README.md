@@ -140,7 +140,8 @@ error that names the others, as in stage 4. About 2 µs a computed value:
   the template's chain or `enums.yaml`), tasks, programs, interlocks,
   outputs, alarm priorities and classes;
 - names given twice: channels, devices and interlocks (CF-303), and the tags
-  of tag files and interlocks (CF-301, CF-302);
+  of tag files and interlocks (CF-301, CF-302); one interlock given twice is
+  CF-303 alone (D-373);
 - the Modbus channel rules of Annex A.1 (CF-622);
 - the types of a template's configuration expressions, over the names of
   its chain upward (CF-410; CF-523 for the type of a `for` value), and a
@@ -248,7 +249,8 @@ the I/O scan's; warning CW-903 for a program's source or an interlock's
 condition whose slowest input is polled more slowly than its task runs (not
 for a virtual tag); CF-904 for an `rt_required` task that reads a tag a protocol
 driver owns, directly or through virtual tags; CF-905 for an internal tag
-written by two tasks or by a task other than its own.
+written by two tasks or by a task other than its own; CF-917 for an output
+whose `task` is not the task of the program that drives it (D-373).
 
 Stage 6 builds the tag set of a tree that stages 1 to 5 accept
 (`src/tag_set_builder.cpp`, contract section 12, D-161; slice 101a of
@@ -488,6 +490,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-914 | not in phase 2 (block library and structured text) |
 | CF-915 | not in phase 2 (block library and structured text) |
 | CF-916 | not in phase 2 (block library and structured text) |
+| CF-917 | `src/task_rules.cpp`; `src/tag_set_builder.cpp` keeps its CF-1011 as a guard |
 | CF-920 | `src/validate.cpp` |
 | CF-921 | not in phase 2 (block library and structured text) |
 | CF-922 | not in phase 2 (block library and structured text) |

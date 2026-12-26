@@ -395,19 +395,20 @@ Files driven_from(std::string_view driver, std::string_view task) {
     return files;
 }
 
-// The review of #208 (M2): an output is driven only from the task that
-// owns its AUTO request (control schema 9.2). A written `task` other than
-// the driving program's is CF-1011 at that `task`, in either order; when
-// the two agree, or only one is given, that task owns `req_auto`.
+// Control schema 9.2: an output is driven only from the task that owns
+// its AUTO request. A written `task` other than the driving program's is
+// CF-917 of stage 5 at that `task`, in either order (c64, D-373; stage 6's
+// CF-1011 stays behind it as a guard, which no tree reaches); when the two
+// agree, or only one is given, that task owns `req_auto`.
 TEST(TagSetBuilder, AnOutputsTaskAndTheTaskThatDrivesIt) {
     EXPECT_EQ(built_lines(driven_from("normal", "slow")),
-              Lines{"outputs/ps1.yaml:2:130: error CF-1011: tag set: output "
-                    "ps1.pump has the task slow but is driven from the task "
-                    "normal"});
+              Lines{"outputs/ps1.yaml:2:130: error CF-917: output "
+                    "\"ps1.pump\" has the task \"slow\" but is driven from "
+                    "the task \"normal\""});
     EXPECT_EQ(built_lines(driven_from("slow", "normal")),
-              Lines{"outputs/ps1.yaml:2:130: error CF-1011: tag set: output "
-                    "ps1.pump has the task normal but is driven from the task "
-                    "slow"});
+              Lines{"outputs/ps1.yaml:2:130: error CF-917: output "
+                    "\"ps1.pump\" has the task \"normal\" but is driven from "
+                    "the task \"slow\""});
     const Lines agree = built_lines(driven_from("slow", "slow"));
     EXPECT_EQ(starting_with(agree, "tag ps1.pump.req_auto"),
               Lines{"tag ps1.pump.req_auto control.slow bool"});
@@ -415,6 +416,44 @@ TEST(TagSetBuilder, AnOutputsTaskAndTheTaskThatDrivesIt) {
     EXPECT_EQ(starting_with(driver_only, "tag ps1.pump.req_auto"),
               Lines{"tag ps1.pump.req_auto control.slow bool"});
     // Only the written task: TheOwnersOfAnOutputsTags, ps1.lamp.
+}
+
+// CF-917 only where its cause is: a written task that does not exist is
+// CF-310 alone; a program in no task (CF-901) drives from no task; an
+// output no program drives has no driving task; and one output driven by
+// two programs is reported once, for the first.
+TEST(TagSetBuilder, CF917OnlyWhereItsCauseIs) {
+    EXPECT_EQ(built_lines(driven_from("normal", "fast")),
+              Lines{"outputs/ps1.yaml:2:130: error CF-310: task \"fast\" "
+                    "does not exist"});
+    Files unlisted = driven_from("normal", "slow");
+    unlisted["control/tasks.yaml"] =
+        "tasks:\n  normal: { period: 100ms }\n  slow: { period: 1s }\n";
+    EXPECT_EQ(built_lines(unlisted),
+              Lines{"control/ps1_pump.yaml:1:10: error CF-901: program "
+                    "\"ps1_pump\" must be in exactly one task"});
+    Files undriven = driven_from("normal", "slow");
+    undriven.erase("control/ps1_pump.yaml");
+    undriven["control/tasks.yaml"] =
+        "tasks:\n  normal: { period: 100ms }\n  slow: { period: 1s }\n";
+    EXPECT_EQ(starting_with(built_lines(undriven), "tag ps1.pump.req_auto"),
+              Lines{"tag ps1.pump.req_auto control.slow bool"});
+    Files twice = driven_from("normal", "slow");
+    twice["control/tasks.yaml"] =
+        "tasks:\n  normal: { period: 100ms, programs: [ps1_pump] }\n"
+        "  slow: { period: 1s }\n"
+        "  fast: { period: 10ms, programs: [ps1_pump2] }\n";
+    std::string second(PROGRAM);
+    for (const std::string_view name : {"ps1_pump", "ps1.written"}) {
+        second.insert(second.find(name) + name.size(), "2");
+    }
+    twice["control/ps1_pump2.yaml"] = second;
+    twice["tags/site.yaml"] +=
+        "  - { name: ps1.written2, type: internal, value_type: bool }\n";
+    EXPECT_EQ(built_lines(twice),
+              Lines{"outputs/ps1.yaml:2:130: error CF-917: output "
+                    "\"ps1.pump\" has the task \"slow\" but is driven from "
+                    "the task \"normal\""});
 }
 
 // The smallest tree: the processes always there, their owners, the two
