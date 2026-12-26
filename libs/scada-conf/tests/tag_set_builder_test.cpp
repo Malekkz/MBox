@@ -456,6 +456,53 @@ TEST(TagSetBuilder, CF917OnlyWhereItsCauseIs) {
                     "the task \"normal\""});
 }
 
+// The review of PR 597: which driver and which definition CF-917 judges.
+// The first program that drives an output counts, even when it agrees (a
+// second driver is CF-916's, phase 6); an output given twice is judged by
+// its first definition's `task`; a program in two tasks drives from none.
+TEST(TagSetBuilder, CF917JudgesTheFirstDriverAndDefinition) {
+    // The agreeing driver first, then one of another task: no CF-917.
+    Files agree_first = driven_from("slow", "slow");
+    agree_first["control/tasks.yaml"] =
+        "tasks:\n  normal: { period: 100ms, programs: [ps1_pump2] }\n"
+        "  slow: { period: 1s, programs: [ps1_pump] }\n";
+    std::string second(PROGRAM);
+    for (const std::string_view name : {"ps1_pump", "ps1.written"}) {
+        second.insert(second.find(name) + name.size(), "2");
+    }
+    agree_first["control/ps1_pump2.yaml"] = second;
+    agree_first["tags/site.yaml"] +=
+        "  - { name: ps1.written2, type: internal, value_type: bool }\n";
+    EXPECT_EQ(starting_with(built_lines(agree_first), "tag ps1.pump.req_auto"),
+              Lines{"tag ps1.pump.req_auto control.slow bool"});
+    // One output in two files, `slow` first: judged against `slow`.
+    Files twice = driven_from("normal", "slow");
+    twice["outputs/ps2.yaml"] =
+        "outputs:\n  - { name: ps1.pump, area: ps1, kind: single, target: "
+        "ps1.m1.run_cmd, no_feedback: true, interlocks: [], safe_state: off, "
+        "task: normal }\n";
+    const Lines lines = built_lines(twice);
+    EXPECT_EQ(starting_with(lines, "outputs/ps1.yaml"),
+              Lines{"outputs/ps1.yaml:2:130: error CF-917: output "
+                    "\"ps1.pump\" has the task \"slow\" but is driven from "
+                    "the task \"normal\""});
+    // The second definition is CF-302 alone (an output given twice; its
+    // first generated tag names it, OutputRules).
+    EXPECT_EQ(starting_with(lines, "outputs/ps2.yaml"),
+              Lines{"outputs/ps2.yaml:2:13: error CF-302: tag "
+                    "\"ps1.pump.mode\" is defined twice; first at "
+                    "outputs/ps1.yaml:2"});
+    // A program in two tasks: CF-901 alone.
+    Files two_tasks = driven_from("normal", "slow");
+    two_tasks["control/tasks.yaml"] =
+        "tasks:\n  normal: { period: 100ms, programs: [ps1_pump] }\n"
+        "  slow: { period: 1s }\n"
+        "  fast: { period: 10ms, programs: [ps1_pump] }\n";
+    EXPECT_EQ(built_lines(two_tasks),
+              Lines{"control/ps1_pump.yaml:1:10: error CF-901: program "
+                    "\"ps1_pump\" must be in exactly one task"});
+}
+
 // The smallest tree: the processes always there, their owners, the two
 // event queues and no tag. No `io` or driver process without a channel.
 TEST(TagSetBuilder, ATreeWithoutChannels) {
