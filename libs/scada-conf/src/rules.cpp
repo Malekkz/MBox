@@ -229,6 +229,13 @@ private:
     // --- Templates and channels ------------------------------------------
 
     void check_template(NodeId root) {
+        // An `io` template has no read rules: `scada-io` reads its lines each
+        // scan, and a `read` it would ignore misleads (Annex B; #136 c24.11,
+        // D-388).
+        if (text_of(root, "protocol") == "io") {
+            refuse_key(root, "read",
+                       "template (protocol " + quote_text("io") + ")");
+        }
         if (const std::optional<NodeId> params = find_map(root, "params")) {
             refuse_reserved_names(*params, "parameter");
         }

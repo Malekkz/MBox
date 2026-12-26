@@ -3,6 +3,7 @@
 // tree that gives it and one that does not.
 
 #include "io_fixture.h"
+#include "scada/conf/diagnostic.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/raw_value.h"
 #include "scada/io/binding.h"
@@ -233,6 +234,66 @@ TEST(IoDescribe, AChipLabelThatLooksLikeANumberIsALabel) {
             compile_io(lamp_tree("safe", "backend: gpio, chip: " + chip));
         EXPECT_TRUE(compiled.status.ok()) << compiled.errors;
     }
+}
+
+// The kernel's GPIO name field holds 31 bytes and the NUL (D-345): a chip
+// label of 32 bytes or more is CF-669 at validation (B.1; D-387), counted
+// in bytes, so 16 two-byte characters are refused as 32 ASCII ones are.
+TEST(IoDescribe, AChipLabelTooLongForTheKernelGivesCf669) {
+    const std::string fits(GPIO_NAME_BYTES - 1, 'g');
+    EXPECT_TRUE(compile_io(lamp_tree("safe", "backend: gpio, chip: " + fits))
+                    .status.ok());
+    std::string wide;
+    for (std::size_t each = 0; each < GPIO_NAME_BYTES / 2; ++each) {
+        wide += "\u00e9";  // é: two bytes in UTF-8
+    }
+    for (const std::string& chip :
+         {std::string(GPIO_NAME_BYTES, 'g'), std::string(64, 'g'), wide}) {
+        SCOPED_TRACE(chip);
+        const IoCompiled compiled =
+            compile_io(lamp_tree("safe", "backend: gpio, chip: " + chip));
+        EXPECT_FALSE(compiled.status.ok());
+        EXPECT_NE(compiled.errors.find("CF-669"), std::string::npos)
+            << compiled.errors;
+        EXPECT_NE(compiled.errors.find("channel c1: chip \"" + chip +
+                                       "\" is longer than 31 bytes"),
+                  std::string::npos)
+            << compiled.errors;
+    }
+}
+
+// CF-669 echoes the name as other codes echo a value from the file: quoted,
+// and cut after conf::MAX_QUOTED_BYTES (the systems review of PR 618).
+TEST(IoDescribe, ACf669NameIsQuotedAndCut) {
+    const IoCompiled cut = compile_io(
+        lamp_tree("safe", "backend: gpio, chip: " + std::string(1000, 'g')));
+    EXPECT_NE(cut.errors.find("channel c1: chip \"" +
+                              std::string(conf::MAX_QUOTED_BYTES, 'g') +
+                              "\"... is longer than 31 bytes"),
+              std::string::npos)
+        << cut.errors;
+}
+
+// The same for a line given by name (B.2; D-387); a line given by its
+// offset is a number and has no such limit.
+TEST(IoDescribe, ALineNameTooLongForTheKernelGivesCf669) {
+    const auto tree = [](const std::string& line) {
+        return io_tree("backend: gpio, chip: board-gpio",
+                       "          - { name: button, address: { line: " + line +
+                           ", direction: input } }\n");
+    };
+    EXPECT_TRUE(
+        compile_io(tree(std::string(GPIO_NAME_BYTES - 1, 'l'))).status.ok());
+    EXPECT_TRUE(compile_io(tree("1023")).status.ok());
+    const std::string long_name(GPIO_NAME_BYTES, 'l');
+    const IoCompiled compiled = compile_io(tree(long_name));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_NE(compiled.errors.find("CF-669"), std::string::npos)
+        << compiled.errors;
+    EXPECT_NE(compiled.errors.find("channel c1: line \"" + long_name +
+                                   "\" is longer than 31 bytes"),
+              std::string::npos)
+        << compiled.errors;
 }
 
 // CF-662 (B.2): two points on one line of a channel.

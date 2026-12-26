@@ -325,6 +325,19 @@ TEST(Rules, KindsRequireTheirKeys) {
                      "must be between 1 and 2"}));
 }
 
+// An `io` template has no read rules (Annex B; #136 c24.11, D-388): its
+// `read` is CF-201. A Modbus template keeps it.
+TEST(Rules, AnIoTemplateHasNoReadRules) {
+    EXPECT_EQ(check(FileType::TEMPLATE, IO_TEMPLATE, "io",
+                    "template: t\nprotocol: io\nread: { max_gap: 0 }\n"
+                    "points:\n  - { name: p, address: { line: 3 } }\n"),
+              Lines{"3:1 CF-201: unknown key \"read\" in template (protocol "
+                    "\"io\")"});
+    EXPECT_EQ(check_template("template: t\nprotocol: modbus\n"
+                             "read: { max_gap: 0 }\npoints: []\n"),
+              Lines{});
+}
+
 // A logging policy named `none` is CF-212 at its name: `logging: none`
 // means "not logged" (section 6; #136 c10.O7, D-390). Another name, and
 // `none` as the word for a tag, are not touched.

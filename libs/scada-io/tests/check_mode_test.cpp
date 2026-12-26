@@ -257,6 +257,18 @@ TEST_F(IoCheckMode, AChipNamedByNumberIsCf666) {
         << ran.out;
 }
 
+// CF-669 (B.1, D-387) reaches stage 7 the same way, for a chip label too
+// long for the kernel's field, placed at the channel.
+TEST_F(IoCheckMode, AChipLabelTooLongIsCf669) {
+    const std::string chip(GPIO_NAME_BYTES, 'g');
+    const Ran ran = check(lamp_tree("backend: gpio, chip: " + chip, false));
+    EXPECT_EQ(ran.status, driver::CHECK_REFUSED) << ran.err;
+    EXPECT_TRUE(ran.out.starts_with("CF-669\tdrivers/modbus/c1.yaml\t"))
+        << ran.out;
+    EXPECT_NE(ran.out.find("is longer than 31 bytes"), std::string::npos)
+        << ran.out;
+}
+
 // CF-663 (B.2): an output line that no output targets.
 TEST_F(IoCheckMode, AnOutputLineNoOutputTargetsIsCf663) {
     const Ran ran = check(io_tree(
