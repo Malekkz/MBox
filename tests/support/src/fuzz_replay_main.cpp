@@ -8,9 +8,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <iterator>
 #include <span>
+#include <sstream>
+#include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 // Defined by the fuzz target this file is linked with.
@@ -21,13 +23,15 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
 namespace {
 
 bool replay(const std::filesystem::path& file) {
-    std::ifstream stream(file, std::ios::binary);
+    const std::ifstream stream(file, std::ios::binary);
     if (!stream) {
         std::cerr << "cannot read " << file << '\n';
         return false;
     }
-    const std::vector<char> bytes{std::istreambuf_iterator<char>(stream),
-                                  std::istreambuf_iterator<char>()};
+    // Through rdbuf, not std::istreambuf_iterator (D-382).
+    std::ostringstream read;
+    read << stream.rdbuf();
+    const std::string bytes = std::move(read).str();
     const std::vector<std::uint8_t> input(bytes.begin(), bytes.end());
     LLVMFuzzerTestOneInput(input.data(), input.size());
     return true;
