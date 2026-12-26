@@ -1927,36 +1927,49 @@ TEST(ChannelEngine, WithNoUnitEligibleAProbeAnswerEmptiesTheRun) {
     EXPECT_EQ(rig.engine.failures().timeout_run(), 0U);
 }
 
+// The run before and after the exchange of unit 1's probe, answered as
+// `answer`, with unit 2 polled and silent building the run (lost after 10)
+// and unit 1 demoted at its first failure. Empty on a setup that failed.
+std::optional<std::pair<std::uint32_t, std::uint32_t>> run_around_a_probe(
+    Fault answer) {
+    CompiledChannel channel =
+        channel_of(2, quick_failure(0, 100), TransportKind::TCP);
+    channel.devices[0].failure.demote_after = 1;
+    channel.connection.lost_after_timeouts = 10;
+    Rig rig(std::move(channel), 2);
+    rig.bus.fault(1, Fault::SILENT);
+    rig.bus.fault(2, Fault::SILENT);
+    rig.run_until(500 * MILLISECOND);
+    if (rig.state(0) != DeviceStatus::DEMOTED ||
+        rig.state(1) == DeviceStatus::DEMOTED) {
+        return std::nullopt;
+    }
+    rig.bus.fault(1, answer);
+    // One exchange at a time, until unit 1's probe has gone out.
+    const std::size_t sent = requests_of(rig.bus, 1);
+    std::uint32_t before = 0;
+    for (int index = 0; index < 10'000 && requests_of(rig.bus, 1) == sent;
+         ++index) {
+        before = rig.engine.failures().timeout_run();
+        rig.clock.advance_to(
+            std::max(rig.clock.monotonic_ns(), rig.engine.step()));
+    }
+    if (requests_of(rig.bus, 1) == sent) {
+        return std::nullopt;
+    }
+    return std::pair{before, rig.engine.failures().timeout_run()};
+}
+
 TEST(ChannelEngine, WithAUnitEligibleAProbeAnswerLeavesTheRun) {
     // R10, where it stands (D-375): unit 2 is polled and silent, so its
-    // read time-outs build the run (lost_after_timeouts 10: nothing is
-    // lost); unit 1 is demoted, then its probe is answered, with data
-    // (busy) or by a gateway's exception. That exchange leaves the run as
-    // it was.
+    // read time-outs build the run; unit 1 is demoted, then its probe is
+    // answered, with data (busy) or by a gateway's exception. That
+    // exchange leaves the run as it was.
     for (const Fault answer : {Fault::BUSY, Fault::UNREACHABLE}) {
-        CompiledChannel channel =
-            channel_of(2, quick_failure(0, 100), TransportKind::TCP);
-        channel.devices[0].failure.demote_after = 1;
-        channel.connection.lost_after_timeouts = 10;
-        Rig rig(std::move(channel), 2);
-        rig.bus.fault(1, Fault::SILENT);
-        rig.bus.fault(2, Fault::SILENT);
-        rig.run_until(500 * MILLISECOND);
-        ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
-        ASSERT_NE(rig.state(1), DeviceStatus::DEMOTED);
-        rig.bus.fault(1, answer);
-        // One exchange at a time, until unit 1's probe has gone out.
-        const std::size_t sent = requests_of(rig.bus, 1);
-        std::uint32_t before = 0;
-        for (int index = 0; index < 10'000 && requests_of(rig.bus, 1) == sent;
-             ++index) {
-            before = rig.engine.failures().timeout_run();
-            rig.clock.advance_to(
-                std::max(rig.clock.monotonic_ns(), rig.engine.step()));
-        }
-        ASSERT_GT(requests_of(rig.bus, 1), sent);
-        ASSERT_GE(before, 1U);
-        EXPECT_EQ(rig.engine.failures().timeout_run(), before);
+        const auto run = run_around_a_probe(answer);
+        ASSERT_TRUE(run.has_value());
+        EXPECT_GE(run->first, 1U);
+        EXPECT_EQ(run->second, run->first);
     }
 }
 
