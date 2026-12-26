@@ -325,6 +325,19 @@ TEST(Rules, KindsRequireTheirKeys) {
                      "must be between 1 and 2"}));
 }
 
+// An `io` template has no read rules (Annex B; #136 c24.11, D-388): its
+// `read` is CF-201. A Modbus template keeps it.
+TEST(Rules, AnIoTemplateHasNoReadRules) {
+    EXPECT_EQ(check(FileType::TEMPLATE, IO_TEMPLATE, "io",
+                    "template: t\nprotocol: io\nread: { max_gap: 0 }\n"
+                    "points:\n  - { name: p, address: { line: 3 } }\n"),
+              Lines{"3:1 CF-201: unknown key \"read\" in template (protocol "
+                    "\"io\")"});
+    EXPECT_EQ(check_template("template: t\nprotocol: modbus\n"
+                             "read: { max_gap: 0 }\npoints: []\n"),
+              Lines{});
+}
+
 // Keys that belong to another kind of the same object (D-108).
 TEST(Rules, KindsRefuseTheKeysOfOtherKinds) {
     EXPECT_EQ(

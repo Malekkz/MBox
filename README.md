@@ -221,10 +221,11 @@ the owner's setting in the repository (decision D-295). The share jobs
 are not: their aggregate fails when any of them does not pass.
 
 `build and test (A)`, `release build and test (A)`, `perf`, `check`, `sanitizers` and `clang build` run whatever their parts did, so that a failed,
-cancelled or skipped part fails them, except when `events` itself was
-cancelled. That happens only when the whole run was cancelled, for example
-an edit's run that the next edit replaced (#354, D-273). They are then
-skipped. Each architecture's `build and test` and `release build and test` has share jobs of its own,
+cancelled or skipped part fails them, except when the whole run was
+cancelled: an edit's run that the next edit replaced (#354, D-273), a
+pull request's run that a push replaced, or a draft's run that
+`ready_for_review` replaced. They are then skipped, not failed (D-368
+part C), and the run that replaced it gives the commit its checks. Each architecture's `build and test` and `release build and test` has share jobs of its own,
 so that a failure on one architecture does not fail the other's check (D-302). A skipped aggregate shows the name's
 template, never the name itself, so it never takes the place of the real
 check of the same commit. GitHub's own view counts a skipped required check as passed,

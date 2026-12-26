@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.45 |
+| Contract version | 0.46 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -4326,6 +4326,10 @@ Decision D-101. The protocol keys of `drivers/io/*.yaml` for `scada-io` (referen
 The hardware abstraction layer resolves every name; no path is written in
 the tree, so that no distribution-specific path appears in configuration
 (`CLAUDE.md`).
+
+A template of `protocol: io` takes no `read`: `scada-io` reads its lines
+and channels each scan, with no read rules to give. Its `read` is CF-201
+at stage 3 (#136 c24.11, D-388).
 
 ### B.1 Channel keys
 
