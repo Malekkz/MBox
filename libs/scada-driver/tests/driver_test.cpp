@@ -87,7 +87,8 @@ TEST(Driver, OnRtuOverTcpTheStallLimitCountsTheTimeOutTwice) {
     const TestProtocol protocol;
     CompiledChannel forwarded = two_devices(2 * SECOND, SECOND);
     forwarded.transport = TransportKind::RTU_OVER_TCP;
-    EXPECT_EQ(stall_limit_ns(forwarded, protocol), 3 * (2 * SECOND + 2 * SECOND));
+    EXPECT_EQ(stall_limit_ns(forwarded, protocol),
+              3 * (2 * SECOND + 2 * SECOND));
     CompiledChannel tcp = two_devices(2 * SECOND, SECOND);
     tcp.transport = TransportKind::TCP;
     EXPECT_EQ(stall_limit_ns(tcp, protocol), 3 * (2 * SECOND + MIN_MARGIN_NS));

@@ -752,8 +752,8 @@ TEST(EngineOrders, OnRtuOverTcpAWritesPiecesHaveItsWriteTimeOut) {
     // D-372: a write's second stage is its own `write_timeout` (300 ms
     // here), not the read `timeout` (100 ms): pieces 70 ms apart, 140 ms
     // from the first byte to the last, are answered.
-    CompiledChannel channel = channel_with_outputs(
-        1, 1, TransportKind::RTU_OVER_TCP, 0, 0);
+    CompiledChannel channel =
+        channel_with_outputs(1, 1, TransportKind::RTU_OVER_TCP, 0, 0);
     channel.devices[0].failure.write_timeout_ns = 300 * MILLISECOND;
     Rig rig(std::move(channel));
     rig.start();

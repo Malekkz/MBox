@@ -100,14 +100,15 @@ IoStatus SimTransport::send(std::span<const std::byte> frame) noexcept {
     const std::int64_t arrival = clock_->monotonic_ns() + latency;
     if (chunk_unit_ != 0 && unit == chunk_unit_ && chunk_bytes_ > 0) {
         chunk_unit_ = 0;
-        std::int64_t at = arrival;
+        std::int64_t piece_at = arrival;
         for (std::size_t from = 0; from < answer.size(); from += chunk_bytes_) {
-            const std::size_t to = std::min(answer.size(), from + chunk_bytes_);
+            const std::size_t until =
+                std::min(answer.size(), from + chunk_bytes_);
             inject(std::vector<std::byte>(
                        answer.begin() + static_cast<std::ptrdiff_t>(from),
-                       answer.begin() + static_cast<std::ptrdiff_t>(to)),
-                   at);
-            at += chunk_gap_ns_;
+                       answer.begin() + static_cast<std::ptrdiff_t>(until)),
+                   piece_at);
+            piece_at += chunk_gap_ns_;
         }
         return IoStatus::OK;
     }

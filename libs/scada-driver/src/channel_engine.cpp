@@ -1003,10 +1003,9 @@ ChannelEngine::End ChannelEngine::wait_answer(
             deadline = first_deadline;
         } else if (!started) {
             started = true;
-            deadline = std::min(
-                answer_deadline_ns(line, clock_->monotonic_ns(), expected_max,
-                                   forwarded),
-                latest);
+            deadline = std::min(answer_deadline_ns(line, clock_->monotonic_ns(),
+                                                   expected_max, forwarded),
+                                latest);
         }
         if (have >= rx_.size()) {
             return End::BROKEN;  // more than `max_frame_bytes` (7.1)
