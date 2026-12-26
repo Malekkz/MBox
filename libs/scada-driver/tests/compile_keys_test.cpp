@@ -625,7 +625,10 @@ public:
                               const ReadRules& rules,
                               ReadPlan& out) const noexcept override {
         return planned_ ? inner_.plan(device, rules, out)
-                        : Status{StatusCode::INVALID_ARGUMENT, "no plan"};
+                        : Status{plan_refusal_, "no plan"};
+    }
+    [[nodiscard]] std::uint16_t plan_refusal_code() const noexcept override {
+        return refusal_code_;
     }
     SCADA_RT [[nodiscard]] EncodeResult encode(
         const CompiledDevice& device, ChannelState& channel,
@@ -645,7 +648,11 @@ public:
         SampleSink& out) const noexcept override {
         return inner_.decode(device, state, request, attempt, frame, out);
     }
-    void refuse_plans() { planned_ = false; }
+    void refuse_plans(StatusCode code = StatusCode::INVALID_ARGUMENT) {
+        planned_ = false;
+        plan_refusal_ = code;
+    }
+    void set_plan_refusal_code(std::uint16_t code) { refusal_code_ = code; }
     void fail_silently() { silent_failure_ = true; }
     void add_a_point() { add_point_ = true; }
     void drop_the_outputs() { drop_outputs_ = true; }
@@ -654,6 +661,8 @@ public:
 private:
     test::TestProtocol inner_;
     bool planned_ = true;
+    StatusCode plan_refusal_ = StatusCode::INVALID_ARGUMENT;
+    std::uint16_t refusal_code_ = FrameProtocol::DEFAULT_PLAN_REFUSAL_CODE;
     bool silent_failure_ = false;
     bool add_point_ = false;
     bool drop_outputs_ = false;
@@ -948,6 +957,45 @@ TEST(CompileKeys, APlanRefusalOfAnOwnedFileStandsAtTheDevice) {
         << lines[0];
     EXPECT_NE(lines[0].find("cannot be planned"), std::string::npos)
         << lines[0];
+}
+
+// The code of a refused plan (DI 2.2, 17.1; #136 D-6, D-384): the
+// protocol's own, 650 to 699, only for OUT_OF_RANGE (points it cannot read
+// within the request limits); any other refusal, a protocol that names no
+// code, and a code outside its range are CF-641.
+TEST(CompileKeys, APlanRefusalCodeIsTheProtocolsOnlyForOutOfRange) {
+    const auto code_of = [](StatusCode refusal, std::uint16_t code) {
+        SaysOk protocol;
+        protocol.refuse_plans(refusal);
+        protocol.set_plan_refusal_code(code);
+        CompiledConfig out;
+        conf::Diagnostics errors;
+        const std::optional<conf::ExpandedConfig> parsed =
+            test::expanded_of(tree("", "", PLAIN));
+        if (!parsed) {
+            ADD_FAILURE() << "no fixture";
+            return std::string();
+        }
+        EXPECT_FALSE(compile_config(CompileSource{.file = &*parsed}, protocol,
+                                    out, errors)
+                         .ok());
+        const std::vector<std::string> lines = test::lines_of(errors);
+        if (lines.size() != 1U) {
+            ADD_FAILURE() << joined(lines);
+            return std::string();
+        }
+        const std::size_t at = lines[0].find("CF-");
+        return at == std::string::npos ? lines[0] : lines[0].substr(at, 6);
+    };
+    EXPECT_EQ(code_of(StatusCode::OUT_OF_RANGE, 650), "CF-650");
+    EXPECT_EQ(code_of(StatusCode::OUT_OF_RANGE, 699), "CF-699");
+    EXPECT_EQ(code_of(StatusCode::INVALID_ARGUMENT, 650), "CF-641");
+    EXPECT_EQ(code_of(StatusCode::OUT_OF_RANGE,
+                      FrameProtocol::DEFAULT_PLAN_REFUSAL_CODE),
+              "CF-641");
+    EXPECT_EQ(code_of(StatusCode::OUT_OF_RANGE, 649), "CF-641");
+    EXPECT_EQ(code_of(StatusCode::OUT_OF_RANGE, 700), "CF-641");
+    EXPECT_EQ(code_of(StatusCode::OUT_OF_RANGE, 610), "CF-641");
 }
 
 // Every device is planned and each refusal is reported, not only the

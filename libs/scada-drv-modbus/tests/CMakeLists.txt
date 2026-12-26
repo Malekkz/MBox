@@ -45,6 +45,20 @@ if(NOT SCADA_SANITIZER STREQUAL "")
     SCADA_TEST_SANITIZER)
 endif()
 
+# The plan's refusals at validation (the check mode of stage 7) and at the
+# start give the same diagnostics, CF-650 for points one request cannot
+# read (#136 D-6, D-384). A test of its own; fewer devices of the same seed
+# under the sanitizers.
+scada_add_test(scada-drv-modbus-plan-refusal-parity-test KIND unit
+  SOURCES plan_refusal_parity_test.cpp
+  DEPENDS scada::drv-modbus scada::driver scada::conf scada::test-support)
+target_include_directories(scada-drv-modbus-plan-refusal-parity-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+if(NOT SCADA_SANITIZER STREQUAL "")
+  target_compile_definitions(scada-drv-modbus-plan-refusal-parity-test PRIVATE
+    SCADA_TEST_SANITIZER)
+endif()
+
 # `configure` and `plan` take no large block from the heap (D-240, D-242):
 # a program of its own, which replaces the global allocator to count. Not
 # in the sanitizer builds, whose runtime replaces operator new itself.

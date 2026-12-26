@@ -517,7 +517,11 @@ longest group's period without a restart. When each rule is wrong:
   point and bit, each default from `scada/conf/defaults.h`; the protocol's
   `configure` reads its own binding; then each device is planned. A value
   it cannot take is refused at its file, line and column, as validation
-  places it (CF-641 to CF-644, provisional). It is pure and allocates;
+  places it (CF-641 to CF-644, provisional). A device whose plan is
+  refused is CF-641, or the protocol's `plan_refusal_code()` (650 to 699)
+  when the refusal is OUT_OF_RANGE, points that cannot be read within the
+  request limits (driver interface contract 2.2, D-384; Modbus CF-650).
+  It is pure and allocates;
   nothing compiled points into the file. It compiles the framework keys,
   the bits, the point and device rules of 4.6 to 4.9 and 5.3 to 5.5 (scaling and the
   derived tag type, markers, counters, double points, enumerations,
