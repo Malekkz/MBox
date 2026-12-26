@@ -379,6 +379,65 @@ TEST(ScanAllocation, AThousandHelperExchangesAllocateNothing) {
     EXPECT_GT(engine->counts(0).reads, 900U);
 }
 
+// `rounds` rounds on a helper channel: 50 exchanges, then the helper out
+// for `out_steps` scans 1 ms apart (a stall), then its late result.
+void stall_rounds(ScanEngine& engine, const Hal& hal,
+                  const CompiledChannel& channel, HalChannelState& state,
+                  detail::HelperMailbox& mailbox, ReadClock& clock, int rounds,
+                  std::int64_t out_steps) {
+    for (int round = 0; round < rounds; ++round) {
+        (void)exchanges(engine, hal, channel, state, mailbox, clock, 50);
+        for (std::int64_t step = 0; step < out_steps; ++step) {
+            clock.tick();
+            engine.scan();
+        }
+        (void)detail::serve_request(hal, channel, state, mailbox, clock);
+    }
+    (void)exchanges(engine, hal, channel, state, mailbox, clock, 50);
+}
+
+// 107-f1b (D-359): stalls and their returns on a helper channel allocate
+// nothing: three rounds of exchanges, each followed by the helper out past
+// its call bound plus 1 s (a stall, applied as a failed call) and its late
+// result.
+TEST(ScanAllocation, HelperStallsAndTheirReturnsAllocateNothing) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled = compile_with(hal, scanned_tree());
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+              HalStatus::OK);
+    ReadClock clock;
+    NullTags tags;
+    detail::ChannelSlot slot;
+    slot.hand_over(state.get(), true, TEST_CALL_BOUND_NS);
+    detail::HelperMailbox mailbox(4, 4);
+    const std::array<ScanChannel, 1> channels{
+        ScanChannel{.compiled = &compiled.config.channels.at(0),
+                    .slot = &slot,
+                    .mailbox = &mailbox,
+                    .tags = &tags,
+                    .host = &test::no_control()}};
+    auto made = ScanEngine::create(hal, channels, clock);
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    const CompiledChannel& channel = compiled.config.channels.at(0);
+    // Past the stall bound in 1 ms steps.
+    constexpr std::int64_t OUT_STEPS =
+        (TEST_CALL_BOUND_NS + detail::HELPER_STALL_MARGIN_NS) / MILLISECOND_NS +
+        10;
+    constexpr int ROUNDS = 3;
+    const std::uint64_t counted = allocations_on_a_thread([&] {
+        stall_rounds(*engine, hal, channel, *state, mailbox, clock, ROUNDS,
+                     OUT_STEPS);
+    });
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(engine->counts(0).helper_stalls,
+              static_cast<std::uint64_t>(ROUNDS));
+    EXPECT_FALSE(engine->counts(0).helper_stalled);
+}
+
 TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     TestLines lines;
     const TestHal hal(lines);

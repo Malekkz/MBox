@@ -95,6 +95,12 @@ public:
     // (one acquire load; its sequence must equal the request's), else null.
     // The result is the scan thread's until its next post.
     SCADA_RT [[nodiscard]] const HelperResult* take() noexcept;
+    // When the helper's call in progress, or its last, began
+    // (CLOCK_MONOTONIC; one acquire load): a stall is measured from the
+    // later of this and the post, per call (DI 13.1; D-359).
+    SCADA_RT [[nodiscard]] std::int64_t call_started() const noexcept {
+        return call_started_.load(std::memory_order_acquire);
+    }
 
     // ---- The helper thread ----
 
@@ -105,6 +111,11 @@ public:
     SCADA_RT [[nodiscard]] HelperResult& result() noexcept { return result_; }
     // Publishes the result (one release store of the request's sequence).
     SCADA_RT void answer() noexcept;
+    // Before each HAL call of a request: the call begins at `now` (one
+    // release store).
+    SCADA_RT void call_starts(std::int64_t now) noexcept {
+        call_started_.store(now, std::memory_order_release);
+    }
 
     // The room the mailbox was built with.
     [[nodiscard]] std::size_t outputs() const noexcept { return outputs_; }
@@ -114,6 +125,8 @@ private:
     // Each written by one side and read by the other, on lines of their own.
     alignas(MAILBOX_LINE_BYTES) std::atomic<std::uint64_t> request_seq_{0};
     alignas(MAILBOX_LINE_BYTES) std::atomic<std::uint64_t> result_seq_{0};
+    // The helper's, read by the scan.
+    alignas(MAILBOX_LINE_BYTES) std::atomic<std::int64_t> call_started_{0};
     // The scan thread's own.
     alignas(MAILBOX_LINE_BYTES) std::uint64_t posted_ = 0;
     std::uint64_t taken_ = 0;
@@ -129,8 +142,9 @@ private:
 // The helper's work on one channel in one of its cycles (13.5's order):
 // if a request is posted, set_safe_state with its fail-safe writes,
 // write_outputs with its orders' writes, read_inputs if asked, each timed
-// on `clock`, then the answer. False when no request was posted. Allocates
-// nothing; the only system calls are the HAL's and the clock's.
+// on `clock` and its start published (call_starts), then the answer. False when
+// no request was posted. Allocates nothing; the only system calls are the HAL's
+// and the clock's.
 SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
                             HalChannelState& state, HelperMailbox& mailbox,
                             const Clock& clock) noexcept;

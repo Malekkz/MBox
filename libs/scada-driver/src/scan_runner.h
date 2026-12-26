@@ -295,6 +295,37 @@ private:
     LogLimit limit_;
 };
 
+// The records of helper stalls (DI 11.3, 13.1; D-359), apart from the
+// thread and the log as DemotionLog is: per channel, `io-helper-stalled` for
+// the stalls since the last look, the first at once, then at most one
+// summary per 10 s (D-148's LogLimit), each with EPISODES, so that a
+// chronically slow helper writes at most two records per 10 s and the
+// EPISODES add up to its stalls. The return has no record of its own:
+// `io-device-recovered` carries it. Main thread.
+class StallLog {
+public:
+    struct Record {
+        std::size_t channel = 0;
+        std::uint64_t episodes = 0;
+    };
+
+    // For `channels` channels. May throw bad_alloc.
+    explicit StallLog(std::size_t channels);
+
+    // Channel `channel` has counted `stalls` stalls by `now_ns`: a record
+    // of the new ones goes to `out` if the limit admits it, else they are
+    // held for the summary; then every summary due goes to `out`, which is
+    // appended to.
+    void look(std::size_t channel, std::uint64_t stalls, std::int64_t now_ns,
+              std::vector<Record>& out);
+    // A record that could not be logged: its stalls are held again.
+    void give_back(const Record& record) noexcept;
+
+private:
+    std::vector<std::uint64_t> seen_;
+    LogLimit limit_;
+};
+
 // The runner of local I/O. Held by its `Driver::Impl`, declared before the
 // threads it makes so that it outlives every one of them; the opener it
 // holds is the main thread's.
@@ -382,6 +413,9 @@ private:
     // Logs what `demotions_` gives for every device (D-344): the
     // demotions and returns since the last look, and the summaries due.
     void log_demotions(std::int64_t now) noexcept;
+    // Logs what `stalls_` gives for every helper channel (D-359).
+    void log_stalls(std::int64_t now) noexcept;
+    bool log_stall(const StallLog::Record& record) noexcept;
     // Makes `ending_` and gives it; null when there is nothing to end.
     LocalStop* make_ending() noexcept;
     // The journal's records, if any output has a fail-safe action.
@@ -411,6 +445,8 @@ private:
     // Each device's key in `demotions_`: channel, then device.
     std::vector<std::pair<std::size_t, std::size_t>> keys_;
     std::vector<DemotionLog::Record> records_;  // one look's, reused
+    std::optional<StallLog> stalls_;
+    std::vector<StallLog::Record> stall_records_;  // one look's, reused
     // The channels of the assign, and their helpers by index (null: none).
     std::span<const CompiledChannel> channels_;
     std::vector<std::unique_ptr<HelperThread>> helpers_;

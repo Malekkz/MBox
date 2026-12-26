@@ -65,8 +65,13 @@ public:
     // before OPEN, each with release, so that a scan thread that reads OPEN
     // with acquire reads both. For a helper channel the scan keeps the state
     // only as the mark that the channel is open: it never passes it to the
-    // HAL (only the helper does). Once, or again after `reclaim`.
-    void hand_over(HalChannelState* state, bool helper = false) noexcept {
+    // HAL (only the helper does). `call_bound_ns` is the placement's call
+    // bound, which the scan's stall rule of a helper channel reads (13.1;
+    // D-359); the cap when not given, so that a stall is never early. Once,
+    // or again after `reclaim`.
+    void hand_over(HalChannelState* state, bool helper = false,
+                   std::int64_t call_bound_ns = MAX_CALL_BOUND_NS) noexcept {
+        call_bound_ns_.store(call_bound_ns, std::memory_order_release);
         helper_.store(helper, std::memory_order_release);
         state_.store(state, std::memory_order_release);
         status_.store(OpenStatus::OPEN, std::memory_order_release);
@@ -74,6 +79,10 @@ public:
     // Scan thread, after reading OPEN: the channel's calls run on its helper.
     SCADA_RT [[nodiscard]] bool on_helper() const noexcept {
         return helper_.load(std::memory_order_acquire);
+    }
+    // Scan thread, after reading OPEN: the call bound of the placement.
+    SCADA_RT [[nodiscard]] std::int64_t call_bound_ns() const noexcept {
+        return call_bound_ns_.load(std::memory_order_acquire);
     }
 
     // Scan thread: the state handed over; null until then.
@@ -115,6 +124,7 @@ private:
     std::atomic<OpenStatus> status_{OpenStatus::NOT_TRIED};
     std::atomic<bool> adopted_{false};
     std::atomic<bool> helper_{false};
+    std::atomic<std::int64_t> call_bound_ns_{MAX_CALL_BOUND_NS};
 };
 
 // Where the opener sends a channel that runs on a helper (13.1; D-359):
