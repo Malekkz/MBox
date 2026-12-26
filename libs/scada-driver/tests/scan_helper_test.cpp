@@ -472,7 +472,7 @@ TEST_F(ScanHelperTest, AStallIsMeasuredFromTheCallInProgress) {
     taken_over();  // a read was just posted
     const std::int64_t posted = now();
     const std::int64_t started = posted + (STALL_NS / 2);
-    mailbox().call_starts(started);  // as the helper does before a call
+    mailbox().call_starts(started, detail::HelperCallKind::READ_INPUTS);
     scan_at(posted + STALL_NS);
     EXPECT_EQ(counts().helper_stalls, 0U);
     scan_at(started + STALL_NS - 1);

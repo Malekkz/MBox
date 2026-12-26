@@ -384,6 +384,10 @@ public:
     // Main thread, after `close_all` and once its threads are gone: the
     // opener is freed, for the next attach.
     void release() noexcept;
+    // Main thread: every helper returned when asked to stop (D-359). False
+    // once one was given up on: its thread, its channel's state and what
+    // they borrow are left, and the process must end without destructors.
+    [[nodiscard]] bool helpers_joined() const noexcept { return !stuck_; }
 
 private:
     // Logs what `demotions_` gives for every device (D-344): the
@@ -399,8 +403,20 @@ private:
     [[nodiscard]] bool give_to_helper(std::size_t index,
                                       HalChannelState& state) noexcept override;
     // Stops and joins every helper (D-305 step 4); each returns at its next
-    // cycle boundary, after the call it is in.
-    void join_helpers() noexcept;
+    // cycle boundary, after the call it is in. The wait is bounded (DI 13.1;
+    // D-359, the committee's ruling on the f1b plan): per call, a helper
+    // whose call in progress has run the channel's call bound plus 1 s is
+    // given up on, and none is waited for past twice its bound plus 1 s from
+    // the start of the wait, so at most 11 s. One given up on is abandoned,
+    // logged `io-helper-stuck`, its slot abandoned and its thread left.
+    // False if one was.
+    bool join_helpers() noexcept;
+    // join_helpers' wait for the helper of channel `index`, asked to stop at
+    // `start_ns`: true once it ended.
+    bool wait_for(std::size_t index, HelperThread& helper,
+                  std::int64_t start_ns) noexcept;
+    void give_up(std::size_t index, std::unique_ptr<HelperThread>& helper,
+                 std::int64_t start_ns) noexcept;
     void log_helper_started(std::size_t index) noexcept;
     // One record of `record`; false if it could not be made or queued.
     bool log_record(const DemotionLog::Record& record) noexcept;
@@ -423,6 +439,7 @@ private:
     // The channels of the assign, and their helpers by index (null: none).
     std::span<const CompiledChannel> channels_;
     std::vector<std::unique_ptr<HelperThread>> helpers_;
+    bool stuck_ = false;  // a helper was given up on
 };
 
 }  // namespace scada::driver::detail

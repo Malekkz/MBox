@@ -6,9 +6,11 @@
 #include "channel_thread.h"
 #include "fail_safe.h"
 #include "fail_safe_log.h"
+#include "helper_mailbox.h"
 #include "helper_thread.h"
 #include "log_limit.h"
 #include "pending_texts.h"
+#include "scada/common/clock.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
@@ -490,6 +492,9 @@ Status ScanRunner::assign(ChannelThread& thread,
     if (scan == nullptr || channels.empty()) {
         return {StatusCode::INVALID_ARGUMENT, "not a scan thread's channels"};
     }
+    // The helpers of an earlier assign were joined by its close_all or
+    // release, before its opener went.
+    (void)join_helpers();
     try {
         opener_ = std::make_unique<ChannelOpener>(*hal_, channels, clock);
         keys_.clear();
@@ -501,7 +506,6 @@ Status ScanRunner::assign(ChannelThread& thread,
         }
         demotions_.emplace(keys_.size());
         stalls_.emplace(channels.size());
-        join_helpers();
         helpers_.clear();
         helpers_.resize(channels.size());
         // A look gives at most a record and a summary of each kind per
@@ -745,7 +749,15 @@ std::size_t ScanRunner::close_all() noexcept {
     }
     // The helpers after the scan, before any channel is closed (D-305 step
     // 4): no helper holds a state its channel's close frees.
-    join_helpers();
+    if (!join_helpers()) {
+        // A helper given up on (DI 13.1; D-359): the rows still PENDING are
+        // journalled NOT_APPLIED, left to the stop step. The scan thread has
+        // ended, so this thread is the journal's one producer.
+        if (ScanEngine* const engine =
+                scan_ == nullptr ? nullptr : scan_->engine()) {
+            (void)engine->journal_not_applied(clock_->monotonic_ns());
+        }
+    }
     // The journal before the lines are released (the owner's ruling on
     // #528). It is best-effort and holds nothing back (8.13.5).
     drain_journal();
@@ -785,17 +797,86 @@ bool ScanRunner::give_to_helper(std::size_t index,
     return true;
 }
 
-void ScanRunner::join_helpers() noexcept {
+bool ScanRunner::join_helpers() noexcept {
     for (const std::unique_ptr<HelperThread>& helper : helpers_) {
         if (helper != nullptr) {
             helper->request_stop();
         }
     }
-    for (std::unique_ptr<HelperThread>& helper : helpers_) {
-        if (helper != nullptr) {
-            helper->join();
-            helper.reset();
+    // One start for every helper, so that the waits do not add up.
+    const std::int64_t start = scada::monotonic_ns();
+    for (std::size_t index = 0; index < helpers_.size(); ++index) {
+        std::unique_ptr<HelperThread>& helper = helpers_[index];
+        if (helper == nullptr) {
+            continue;
         }
+        if (opener_ != nullptr && !wait_for(index, *helper, start)) {
+            give_up(index, helper, start);
+            continue;
+        }
+        helper->join();
+        helper.reset();
+    }
+    return !stuck_;
+}
+
+bool ScanRunner::wait_for(std::size_t index, HelperThread& helper,
+                          std::int64_t start_ns) noexcept {
+    const HelperMailbox& mailbox = opener_->mailbox(index);
+    const std::int64_t bound = opener_->slot(index).call_bound_ns();
+    const std::int64_t cap = start_ns + (2 * bound) + HELPER_STALL_MARGIN_NS;
+    // A call past its own bound plus 1 s is stuck.
+    const auto call_deadline = [&mailbox, bound] {
+        return mailbox.call_in_progress() == HelperCallKind::NONE
+                   ? NEVER_NS
+                   : mailbox.call_started() + bound + HELPER_STALL_MARGIN_NS;
+    };
+    for (;;) {
+        if (helper.wait_ended(std::min(cap, call_deadline()))) {
+            return true;
+        }
+        const std::int64_t now = scada::monotonic_ns();
+        if (now >= cap || now >= call_deadline()) {
+            return false;
+        }
+        // A new call began since: its own bound from its start.
+    }
+}
+
+void ScanRunner::give_up(std::size_t index,
+                         std::unique_ptr<HelperThread>& helper,
+                         std::int64_t start_ns) noexcept {
+    // Abandoned before anything is logged (the systems review of the f1b
+    // plan): the thread touches nothing more after its call.
+    helper->abandon();
+    stuck_ = true;
+    opener_->slot(index).abandon();
+    const HelperCallKind call = opener_->mailbox(index).call_in_progress();
+    [[maybe_unused]] const HelperThread* left = helper.release();
+    if (log_ == nullptr || clock_ == nullptr) {
+        return;
+    }
+    std::string_view name = "none";
+    if (call == HelperCallKind::SET_SAFE_STATE) {
+        name = "set_safe_state";
+    } else if (call == HelperCallKind::WRITE_OUTPUTS) {
+        name = "write_outputs";
+    } else if (call == HelperCallKind::READ_INPUTS) {
+        name = "read_inputs";
+    }
+    try {
+        (void)log_->push(
+            LogLevel::ERROR, clock_->realtime_ns(),
+            "a local channel's helper did not return within its bound at a "
+            "stop or a channel end: the process ends with the stall's status",
+            {{"MESSAGE_ID", "io-helper-stuck"},
+             {"CHANNEL", channels_[index].name},
+             {"CALL", name},
+             {"CALL_BOUND_NS",
+              std::to_string(opener_->slot(index).call_bound_ns())},
+             {"WAITED_NS", std::to_string(scada::monotonic_ns() - start_ns)}});
+    } catch (const std::bad_alloc&) {
+        return;  // the record only: the stop goes on
     }
 }
 
@@ -820,7 +901,11 @@ void ScanRunner::log_helper_started(std::size_t index) noexcept {
 }
 
 void ScanRunner::release() noexcept {
-    join_helpers();
+    if (!join_helpers()) {
+        // A helper was given up on: its opener, mailbox and state stay, for
+        // the process ends without destructors (D-359).
+        [[maybe_unused]] const ChannelOpener* left = opener_.release();
+    }
     opener_.reset();
     // The engine it reads goes with the scan thread.
     journal_.reset();
