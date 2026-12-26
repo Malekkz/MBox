@@ -269,10 +269,12 @@ CF-641), and writes the diagnostics in the line form of 13.1. Exit 0:
 accepted; 1: refused, at least one error line (the first error is always
 written, its notes cut to what fits); 2: it could not run, the reason on
 standard error, also when a diagnostic's code is one a check may not give:
-outside CF-641 to CF-699 and not the warning CW-606 or CW-608 (CS 0.29).
-The compile gives those two warnings after the plans, per poll group, when
+outside CF-641 to CF-699 and not the warning CW-606, CW-608 or CW-609.
+The compile gives the first two after the plans, per poll group, when
 the channel's pacing or, on a serial line, the line time of one period's
-requests exceeds the group's period (`pacing_warnings.h`, D-341). They never
+requests exceeds the group's period (`pacing_warnings.h`, D-341), and
+CW-609 per enabled device that no request can probe without reading a
+`side_effect` or `exclusive` range (`probeable`, plan.h; D-366). They never
 refuse a tree.
 It attaches to nothing, starts no thread, opens no port, socket or device,
 reads no standard input and writes no file; conformance test 22 traces its
@@ -666,6 +668,11 @@ longest group's period without a restart. When each rule is wrong:
   returned unit is found also on a line where a request is always due, and
   once the dead are demoted a live unit waits at most its period and one
   probe time-out (2.03 s on the 250-unit line; D-138).
+- **A probe never reads a side effect.** It is the plan's probe request,
+  else the identity cycle, else one whole poll cycle if none of its
+  requests reads a `side_effect` or `exclusive` range. A device with none of
+  these (CW-609) is never probed: once demoted it is polled again only
+  after a reconnect that follows a lost connection, or a restart (D-366).
 - **Dead values go bad on time.** A poll's points are COMM_FAIL at the
   latest one period (or its retries' time-outs, if longer) after its first
   time-out, however long its retries wait for their turn (D-140).

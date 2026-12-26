@@ -1628,9 +1628,11 @@ bool Scheduler::take_probe(std::uint32_t device, std::int64_t now_ns,
         return true;
     }
     if (!compiled.plan.probe.has_value()) {
-        // R8: no request may serve as a probe (all side-effect or
-        // chained): one whole normal poll cycle of the device is.
-        if (!start_probe_cycle(device, now_ns, out)) {
+        // R8: no request may serve as a probe (all chained): one whole
+        // normal poll cycle of the device is, if it reads no side-effect or
+        // exclusive range; else nothing probes it (D-366).
+        if (!probeable(compiled.plan) ||
+            !start_probe_cycle(device, now_ns, out)) {
             return false;
         }
         probe_in_flight_ = true;

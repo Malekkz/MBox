@@ -4,6 +4,10 @@
 
 #include "compile_fixture.h"
 #include "modbus_fixture.h"
+#include "scada/common/status.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
@@ -15,6 +19,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -572,6 +577,87 @@ TEST(Plan, AGapIsNotBridgedUnlessTheDeviceAnswersIt) {
     compiled = compile_ok(one_device(
         points, "        read: { max_gap: 2, gap_policy: reads_zero }\n"));
     EXPECT_EQ(first_device(compiled)->plan.by_group.at(1).size(), 1U);
+}
+
+// --- CW-609: a device no request can probe without a side effect ----------
+
+// The warnings of compiling `yaml` with the Modbus protocol, each as
+// `conf::format` writes it; the compile must accept the file.
+std::vector<std::string> warnings_of(std::string_view yaml) {
+    const std::optional<conf::ExpandedConfig> file =
+        driver::test::expanded_of(yaml);
+    if (!file) {
+        ADD_FAILURE() << "no fixture";
+        return {};
+    }
+    const ModbusProtocol protocol;
+    conf::Diagnostics diagnostics;
+    driver::CompiledConfig config;
+    const Status status = driver::compile_config(
+        driver::CompileSource{.file = &*file}, protocol, config, diagnostics);
+    conf::Report report;
+    diagnostics.move_into(report);
+    EXPECT_TRUE(status.ok()) << status.message();
+    std::vector<std::string> out;
+    out.reserve(report.warnings.size());
+    for (const conf::Diagnostic& warning : report.warnings) {
+        out.push_back(conf::format(warning));
+    }
+    return out;
+}
+
+bool has_no_probe_warning(const std::vector<std::string>& warnings) {
+    return std::ranges::any_of(warnings, [](const std::string& warning) {
+        return warning.find("CW-609") != std::string::npos;
+    });
+}
+
+TEST(Configure, ADeviceThatReadsOnlySideEffectsIsCW609) {
+    // #136 c8.1, D-366: given at stage 7 by the framework, at the device,
+    // naming it, for a `side_effect` and an `exclusive` range alike.
+    for (const std::string_view kind : {"side_effect", "exclusive"}) {
+        const std::vector<std::string> warnings = warnings_of(one_device(
+            point("p", "table: holding, register: 1"),
+            "        read: { ranges: [ { kind: " + std::string(kind) +
+                ", table: holding, first: 0, last: 1 } ] }\n"));
+        ASSERT_EQ(warnings.size(), 1U) << joined(warnings);
+        EXPECT_EQ(warnings.front(),
+                  "drivers/modbus/c1.yaml:6:9: warning CW-609: device d1: no "
+                  "request can probe it without reading a side_effect or "
+                  "exclusive range; once demoted it is polled again only "
+                  "after a reconnect or a restart (a reload that changes it, "
+                  "or of the process)")
+            << kind;
+    }
+}
+
+TEST(Configure, ADeviceWithAReadablePointOutsideTheRangesHasNoCW609) {
+    // Another point outside every range is the probe.
+    EXPECT_FALSE(has_no_probe_warning(warnings_of(one_device(
+        point("p", "table: holding, register: 1") +
+            point("q", "table: holding, register: 20"),
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n"))));
+    EXPECT_FALSE(has_no_probe_warning(
+        warnings_of(one_device(point("p", "table: holding, register: 1")))));
+}
+
+TEST(Configure, AnIdentityCycleOutsideTheRangesHasNoCW609) {
+    // D-147: the identity cycle probes, and never reads a range.
+    EXPECT_FALSE(has_no_probe_warning(warnings_of(one_device(
+        point("p", "table: holding, register: 1"),
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n"
+        "        identify: [ { address: { table: holding, register: 50 }, "
+        "equals: 7 } ]\n"))));
+}
+
+TEST(Configure, ADisabledDeviceHasNoCW609) {
+    EXPECT_FALSE(has_no_probe_warning(warnings_of(one_device(
+        point("p", "table: holding, register: 1"),
+        "        enabled: false\n"
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n"))));
 }
 
 }  // namespace
