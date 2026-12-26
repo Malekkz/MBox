@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.35 |
+| Contract version | 0.36 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -3860,7 +3860,7 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     CF-665, and each profile it allows is accepted (0.26); a chip named
     by number (`gpiochipN`) or by a `/dev/` path gives CF-666 (0.26.1);
     a file with an output gives CW-668 from 3,500 points and CF-667 above
-    18,000, and one without outputs neither (0.35); a line, chip or
+    18,000, and one without outputs neither (0.36); a line, chip or
     IIO channel that is not present gives no
     validation code (the check mode opens nothing, test 22); the stop step's set (outputs with `on_shutdown` `safe` or
     `release`) read from an expanded file. The behaviour (control loss,
@@ -4150,7 +4150,7 @@ the reference finds it.
 | 0.32 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c47.6; the clarification https://github.com/Malekkz/MBox/issues/136#issuecomment-8058602198; #565, D-365). 10: CW-712 is retired and kept reserved. A switching output with `interlocks: []`, or with the map form and both lists empty, gets no diagnostic: the empty list is the decision ruling O-21 asks for. A switching output without `interlocks` is still refused with CF-711 (O-21 unchanged). **Migration:** CW-712 is no longer emitted; no tree that was accepted is refused, and none that was refused is accepted. A tree's warnings, and their count in `scadactl config validate` and the commit question, drop by one for each output with an empty interlock list. |
 | 0.33 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 2, C-23 option B and C-22 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-371). 5.6: the quoting advice ("Quoting in YAML") and CW-530, a stage 3 warning for every scalar typed as an expression that a YAML comment ended, interlock `condition` above all; the misreadings and CW-531, a stage 5 warning for a subtraction written with no space, or a literal word as written, whose text names an existing tag. 10.5: the two rows. **Migration:** none. Both are warnings: every tree that validated still validates, and the same tree is committed; a tree with such an expression now reports the warning. Erratum, with no change of behaviour: the header's "Agrees with" cites tag database contract 2.11 (D-369), not 2.10. |
 | 0.34 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c64 option A and c10.O4 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-373). 9.2 and 10.9: CF-917, at stage 5, for an output whose `task` is not the task of the program that drives it, at that `task`; it replaces the interim CF-1011 of stage 6 (D-163), which stays as a guard. 7.3 and 10.3: one interlock given twice is CF-303 alone, no longer CF-302 for its tag as well; an interlock with the name of another tag is still CF-302. **Migration:** no tree changes from accepted to refused or back. A tree whose output is driven from another task than its `task` was refused with CF-1011 at stage 6 and is now refused with CF-917 at stage 5, which offline validation also reports. A tree with an interlock given twice reports one error fewer. |
-| 0.35 | 2026-12-26 | Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. The numbers are where the measured p99 of the read reaches the bound and a fifth of it (D-355). A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
+| 0.36 | 2026-12-26 | 0.35 is #599's. Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. The numbers are where the measured p99 of the read reaches the bound and a fifth of it (D-355). A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4517,8 +4517,8 @@ keys, besides `type`, which is required (0.26, #107):
 | CW-664 | A channel with `backend: simulator` (B.1; 0.26) | `channel {name}: simulated: inputs are not read from and outputs are not written to hardware` |
 | CF-665 | A `profile` that B.3 does not allow (0.26) | `point {name}: profile {type}: {what}` |
 | CF-666 | `chip` names a GPIO chip by number (`gpiochipN`) or by a path (`/dev/…`), either of which can change between boots; name it by its label (B.1; 0.26.1) | `channel {name}: chip {chip}: name the chip by its label, not by number or path` |
-| CF-667 | More than 18,000 points in an `io` file with an output: `scada-io` could not read the new version within the 500 ms it has at a coordinated restart (driver interface contract 13.5), and every output would take its `on_shutdown` (0.35) | `{n} points in a configuration with outputs, the limit is {limit}` |
-| CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that (0.35) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
+| CF-667 | More than 18,000 points in an `io` file with an output: `scada-io` could not read the new version within the 500 ms it has at a coordinated restart (driver interface contract 13.5), and every output would take its `on_shutdown` (0.36) | `{n} points in a configuration with outputs, the limit is {limit}` |
+| CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that (0.36) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
 
 CF-660 and CF-661 were removed in 0.3 and CW-661 in 0.4; none is used
 again. 663 to 668 are new numbers. Every code of this table is given by the `io` `configure` at
