@@ -268,6 +268,15 @@ std::optional<bool> level_at_open(const CompiledOutput& output) noexcept {
     return std::nullopt;
 }
 
+// A line's `level` as a raw of `kind`, not the bool its point takes
+// (`TestLines::wrong_kind`, D-376): SIGNED as 8 bits, else unsigned.
+SCADA_RT RawValue wrong_raw(RawKind kind, bool level) noexcept {
+    const unsigned bit = level ? 1U : 0U;
+    constexpr unsigned SIGNED_WIDTH = 8;
+    return kind == RawKind::SIGNED ? raw_signed(bit, SIGNED_WIDTH)
+                                   : raw_unsigned(bit, 1);
+}
+
 }  // namespace
 
 Status TestHal::describe_channels(const DriverConfig& config,
@@ -396,7 +405,7 @@ SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
                                          ? Outcome::COMM_FAIL
                                          : Outcome::VALUE,
                           .raw = lines_->wrong_kind_point == this_point
-                                     ? raw_unsigned(level ? 1U : 0U, 1)
+                                     ? wrong_raw(lines_->wrong_kind, level)
                                      : raw_bool(level)});
         }
     }

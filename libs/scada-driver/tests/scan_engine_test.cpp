@@ -220,13 +220,19 @@ TEST_F(ScanEngineTest, ASampleOfAnotherKindIsBadCountedAndKeptOnce) {
     EXPECT_EQ(local->devices.at(1).counts.invalid, 1U);
     EXPECT_EQ(local->devices.at(0).counts.invalid, 0U);
     EXPECT_FALSE(engine().sample_kind(0, 0).has_value());
-    const std::optional<SampleKindFault> first = engine().sample_kind(0, 1);
-    ASSERT_TRUE(first.has_value());
-    EXPECT_EQ(first->point, 0U);
-    EXPECT_EQ(first->kind, RawKind::UNSIGNED);
+    // None reads as a point no device has, so that it fails the checks.
+    constexpr SampleKindFault NONE{.point = 99, .kind = RawKind::BOOL};
+    const SampleKindFault first = engine().sample_kind(0, 1).value_or(NONE);
+    EXPECT_EQ(first.point, 0U);
+    EXPECT_EQ(first.kind, RawKind::UNSIGNED);
+    // A second mismatch, of another kind: counted, and the first one kept,
+    // its point and kind (the record names the first, D-376).
+    lines().wrong_kind = RawKind::SIGNED;
     engine().scan();
     EXPECT_EQ(local->devices.at(1).counts.invalid, 2U);
-    EXPECT_TRUE(engine().sample_kind(0, 1).has_value());
+    const SampleKindFault kept = engine().sample_kind(0, 1).value_or(NONE);
+    EXPECT_EQ(kept.point, 0U);
+    EXPECT_EQ(kept.kind, RawKind::UNSIGNED);
     // The sample of the raw type again: GOOD, and nothing counted.
     lines().wrong_kind_point.reset();
     engine().scan();

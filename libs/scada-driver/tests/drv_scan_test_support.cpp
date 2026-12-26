@@ -170,6 +170,16 @@ private:
         return true;
     }
 
+    bool optional_count(std::optional<std::uint32_t>& out,
+                        std::uint32_t limit) {
+        std::uint32_t value = 0;
+        if (!count(value, limit)) {
+            return false;
+        }
+        out = value;
+        return true;
+    }
+
     bool millis(std::int64_t& out, std::uint32_t limit) {
         std::uint32_t value = 0;
         if (!count(value, limit) || value == 0) {
@@ -199,6 +209,9 @@ private:
         if (arg == "--slow-read-ms") {
             return count(options_.slow_read_ms, MAX_SLOW_READ_MS) &&
                    options_.slow_read_ms > 0;
+        }
+        if (arg == "--wrong-kind-point") {
+            return optional_count(options_.wrong_kind_point, MAX_COUNT);
         }
         return std::nullopt;
     }
@@ -271,14 +284,6 @@ private:
         }
         if (arg == "--helper") {
             options_.helper = true;
-            return true;
-        }
-        if (arg == "--wrong-kind-point") {
-            std::uint32_t index = 0;
-            if (!count(index, MAX_COUNT)) {
-                return false;
-            }
-            options_.wrong_kind_point = index;
             return true;
         }
         if (arg == "--failing-warning-ms") {
