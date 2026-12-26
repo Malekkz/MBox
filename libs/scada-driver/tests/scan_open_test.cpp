@@ -1166,6 +1166,30 @@ TEST_F(ScanGoneOutputTest,
     EXPECT_EQ(watch.seen().size(), 1U);
 }
 
+// A write withheld because the channel is gone is no call (D-355): the
+// device's counters show the safe write that answered GONE, and no more.
+TEST_F(ScanGoneOutputTest, AWithheldWriteIsNotCounted) {
+    open(tags_);
+    host_.set(true, ControlRead::UP);
+    engine_->scan();
+    const detail::LocalChannel* const local = engine_->local(0);
+    ASSERT_NE(local, nullptr);
+    const DeviceCounts& counts = local->devices.at(0).counts;
+    const std::uint64_t requests = counts.requests;
+    const std::uint64_t errors = counts.errors;
+    const std::uint32_t write_calls = lines_hal_.write_calls;
+    Order horn = horn_order();
+    ASSERT_TRUE(link_.admit(horn));
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    ASSERT_EQ(lines_hal_.write_calls, write_calls);
+    EXPECT_EQ(counts.requests, requests + 1);
+    EXPECT_EQ(counts.errors, errors + 1);
+}
+
 // A chip that goes in the middle of a write_outputs (the committee on
 // #525, D-351): the write of the line request that went keeps its OK, and
 // its order is answered OK; the one that failed and those after it are
