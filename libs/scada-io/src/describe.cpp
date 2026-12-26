@@ -446,6 +446,12 @@ Scan scan_of(Describer& describer, NodeId map, const std::string& name) {
     return Scan::AUTO;
 }
 
+// A chip label or line name the kernel's field cannot hold: counted in
+// bytes, as the `gpio` backend counts them at open (D-345, D-387).
+bool too_long_for_gpio(std::string_view name) {
+    return name.size() >= GPIO_NAME_BYTES;
+}
+
 // `gpiochipN` or `/dev/...`: a chip named by its number or a path, not by
 // its label; either can change between boots (B.1; CF-666).
 bool not_a_label(std::string_view chip) {
@@ -490,6 +496,13 @@ void describe_channel(Describer& describer, NodeId item,
             CF_CHIP_NUMBER, describer.child(*map, "chip").value_or(*map),
             "channel " + channel.name + ": chip " + binding->chip +
                 ": name the chip by its label, not by number or path");
+    }
+    if (*backend == Backend::GPIO && too_long_for_gpio(binding->chip)) {
+        describer.refuse(
+            CF_NAME_TOO_LONG, describer.child(*map, "chip").value_or(*map),
+            "channel " + channel.name + ": chip " +
+                conf::quote_text(binding->chip) + " is longer than " +
+                std::to_string(GPIO_NAME_BYTES - 1) + " bytes");
     }
     binding->device =
         backend_text(describer, *map, "device", *backend == Backend::IIO);
@@ -647,9 +660,9 @@ bool read_place(Describer& describer, NodeId address, Backend backend,
     return true;
 }
 
-// One point's address (B.2, B.3).
+// One point's address (B.2, B.3), on channel `channel_name`.
 void describe_point(Describer& describer, NodeId node, Backend backend,
-                    CompiledPoint& out) {
+                    std::string_view channel_name, CompiledPoint& out) {
     const std::optional<NodeId> address = describer.child(node, "address");
     if (!address) {
         describer.missing(node, "address");
@@ -658,6 +671,14 @@ void describe_point(Describer& describer, NodeId node, Backend backend,
     auto binding = std::make_unique<PointBinding>();
     if (!read_place(describer, *address, backend, *binding)) {
         return;
+    }
+    if (backend == Backend::GPIO && too_long_for_gpio(binding->line_name)) {
+        describer.refuse(CF_NAME_TOO_LONG,
+                         describer.child(*address, "line").value_or(*address),
+                         "channel " + std::string(channel_name) + ": line " +
+                             conf::quote_text(binding->line_name) +
+                             " is longer than " +
+                             std::to_string(GPIO_NAME_BYTES - 1) + " bytes");
     }
     if (const std::optional<NodeId> at_start =
             describer.child(*address, "at_start");
@@ -919,7 +940,7 @@ Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
                  index < points.size() && index < device.points.size();
                  ++index) {
                 describe_point(describer, points[index], binding->backend,
-                               device.points[index]);
+                               channel.name, device.points[index]);
                 lines.claim(describer, *binding, channel_index, points[index],
                             device.points[index]);
             }
