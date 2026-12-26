@@ -6,6 +6,7 @@
 #include "scada/driver/exchange.h"
 #include "scada/driver/identity_setup.h"
 #include "scada/driver/plan.h"
+#include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
