@@ -3600,9 +3600,12 @@ protected:
             "/proc/" + std::to_string(driver().pid()) + "/maps";
         if (!until([&maps] {
                 std::ifstream file(maps);
-                const std::string text{std::istreambuf_iterator<char>(file),
-                                       std::istreambuf_iterator<char>()};
-                return text.find("proc.control") != std::string::npos;
+                for (std::string line; std::getline(file, line);) {
+                    if (line.find("proc.control") != std::string::npos) {
+                        return true;
+                    }
+                }
+                return false;
             })) {
             return ::testing::AssertionFailure()
                    << "scada-io never mapped control's region: "
