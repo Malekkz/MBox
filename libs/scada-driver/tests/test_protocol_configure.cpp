@@ -362,6 +362,7 @@ private:
             return false;
         }
         out.bit = true;
+        out.bit_index = static_cast<std::uint8_t>(read.value());
         return true;
     }
 

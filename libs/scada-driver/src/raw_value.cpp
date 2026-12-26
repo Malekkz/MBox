@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 
 namespace scada::driver {
 
@@ -56,6 +57,24 @@ RawValue raw_float64(double value) noexcept {
 
 RawValue raw_string(std::span<const std::byte> text) noexcept {
     return RawValue{.kind = RawKind::STRING, .bytes = text};
+}
+
+std::string_view raw_kind_name(RawKind kind) noexcept {
+    switch (kind) {
+        case RawKind::BOOL:
+            return "bool";
+        case RawKind::SIGNED:
+            return "signed";
+        case RawKind::UNSIGNED:
+            return "unsigned";
+        case RawKind::FLOAT:
+            return "float";
+        case RawKind::STRING:
+            return "string";
+        case RawKind::TIME:
+            return "time";
+    }
+    return "unknown";
 }
 
 RawValue raw_time(std::int64_t device_ns) noexcept {

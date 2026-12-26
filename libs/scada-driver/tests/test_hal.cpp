@@ -268,6 +268,23 @@ std::optional<bool> level_at_open(const CompiledOutput& output) noexcept {
     return std::nullopt;
 }
 
+// A line's `level` as a raw of `kind`, not the bool its point takes
+// (`TestLines::wrong_kind`, D-376): SIGNED as 8 bits, else unsigned.
+SCADA_RT RawValue wrong_raw(RawKind kind, bool level) noexcept {
+    const unsigned bit = level ? 1U : 0U;
+    constexpr unsigned SIGNED_WIDTH = 8;
+    return kind == RawKind::SIGNED ? raw_signed(bit, SIGNED_WIDTH)
+                                   : raw_unsigned(bit, 1);
+}
+
+// The raw value of point `point`'s sample: its line's level as a bool, or
+// as `wrong_kind` for the point `wrong_kind_point` names.
+SCADA_RT RawValue sample_raw(const TestLines& lines, std::uint32_t point,
+                             bool level) noexcept {
+    return lines.wrong_kind_point == point ? wrong_raw(lines.wrong_kind, level)
+                                           : raw_bool(level);
+}
+
 }  // namespace
 
 Status TestHal::describe_channels(const DriverConfig& config,
@@ -395,7 +412,7 @@ SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
                 RawSample{.outcome = lines_->failing_point == this_point
                                          ? Outcome::COMM_FAIL
                                          : Outcome::VALUE,
-                          .raw = raw_bool(level)});
+                          .raw = sample_raw(*lines_, this_point, level)});
         }
     }
     for (const std::uint32_t extra : lines_->extra_samples) {

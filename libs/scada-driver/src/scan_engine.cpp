@@ -354,6 +354,23 @@ Demotions ScanEngine::demotions(std::size_t index,
                      .count = health.count.load(std::memory_order_relaxed)};
 }
 
+std::optional<SampleKindFault> ScanEngine::sample_kind(
+    std::size_t index, std::size_t device) const noexcept {
+    if (index >= channels_.size() ||
+        device >= channels_[index].local.devices.size()) {
+        return std::nullopt;
+    }
+    const std::uint64_t first = channels_[index].health[device].first_kind.load(
+        std::memory_order_relaxed);
+    if (first == 0) {
+        return std::nullopt;
+    }
+    constexpr std::uint64_t KIND_MASK = (std::uint64_t{1} << KIND_BITS) - 1;
+    return SampleKindFault{
+        .point = static_cast<std::uint32_t>((first >> KIND_BITS) - 1),
+        .kind = static_cast<RawKind>(first & KIND_MASK)};
+}
+
 bool ScanEngine::hal_disagrees(std::size_t index) const noexcept {
     return index < channels_.size() &&
            channels_[index].counters->disagrees.load(std::memory_order_relaxed);
@@ -690,6 +707,20 @@ SCADA_RT void ScanEngine::deliver(Channel& channel,
         }
         process_sample(point.rules, channel.states[sample.point], sample.sample,
                        NO_COMPANIONS, times, processed_);
+        if (processed_.counts.kind_mismatch) {
+            // A protocol fault, refused BAD: counted in `invalid` (11.1),
+            // and the device's first one kept for the main thread's record
+            // (D-376).
+            ++counted.invalid;
+            std::atomic<std::uint64_t>& first =
+                channel.health[ref.device].first_kind;
+            if (first.load(std::memory_order_relaxed) == 0) {
+                first.store(
+                    ((std::uint64_t{ref.point} + 1) << KIND_BITS) |
+                        static_cast<std::uint8_t>(sample.sample.raw.kind),
+                    std::memory_order_relaxed);
+            }
+        }
         channel.delivered_in[sample.point] = channel.scans;
         write(channel, sample.point);
     }

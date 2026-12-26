@@ -58,6 +58,7 @@ constexpr std::string_view USAGE =
     "           [--fault-loads PATH] [--hold-loads PATH]\n"
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
     "           [--gone-after-reads K] [--absent-reopens K] [--helper]\n"
+    "           [--wrong-kind-point INDEX]\n"
     "A driver of local I/O on the test HAL (D-305), for the integration\n"
     "tests of the scan runner. It loads the configuration of the process\n"
     "(--process, by default io) from the version store DIR.\n"
@@ -85,6 +86,8 @@ constexpr std::string_view USAGE =
     "as a chip unplugged, until the channel is closed; --absent-reopens\n"
     "then makes the next K opens answer ABSENT, the chip still away.\n"
     "--helper places the channel on a helper thread (D-359).\n"
+    "--wrong-kind-point gives the point INDEX of its channel as an unsigned\n"
+    "raw, a kind its bool point does not take (D-376).\n"
     "At the end of a run whose threads are joined, the line `scan-test:\n"
     "opens=A closes=B calls_after_close=C attempts=D` is printed on\n"
     "standard error once the HAL is destroyed, before the tag database is\n"
@@ -167,6 +170,16 @@ private:
         return true;
     }
 
+    bool optional_count(std::optional<std::uint32_t>& out,
+                        std::uint32_t limit) {
+        std::uint32_t value = 0;
+        if (!count(value, limit)) {
+            return false;
+        }
+        out = value;
+        return true;
+    }
+
     bool millis(std::int64_t& out, std::uint32_t limit) {
         std::uint32_t value = 0;
         if (!count(value, limit) || value == 0) {
@@ -196,6 +209,9 @@ private:
         if (arg == "--slow-read-ms") {
             return count(options_.slow_read_ms, MAX_SLOW_READ_MS) &&
                    options_.slow_read_ms > 0;
+        }
+        if (arg == "--wrong-kind-point") {
+            return optional_count(options_.wrong_kind_point, MAX_COUNT);
         }
         return std::nullopt;
     }
@@ -511,6 +527,7 @@ int scan_test_run(int argc, char** argv) {
     TestLines lines;
     lines.gone_after_reads = options->gone_after_reads;
     lines.absent_reopens = options->absent_reopens;
+    lines.wrong_kind_point = options->wrong_kind_point;
     lines.placement.helper = options->helper;
     if (options->helper) {
         lines.placement.reason = PlacementReason::HELPER_EXPLICIT;

@@ -20,6 +20,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
@@ -270,6 +271,14 @@ Demotions ScanThread::demotions(std::size_t index,
     return engine == nullptr ? Demotions{} : engine->demotions(index, device);
 }
 
+std::optional<SampleKindFault> ScanThread::sample_kind(
+    std::size_t index, std::size_t device) const noexcept {
+    const ScanEngine* const engine =
+        engine_ready_.load(std::memory_order_acquire);
+    return engine == nullptr ? std::nullopt
+                             : engine->sample_kind(index, device);
+}
+
 std::string_view ScanThread::channel_name(std::size_t index) const noexcept {
     return index < channels_.size() ? std::string_view(channels_[index].name)
                                     : std::string_view();
@@ -505,6 +514,7 @@ Status ScanRunner::assign(ChannelThread& thread,
             }
         }
         demotions_.emplace(keys_.size());
+        kinds_logged_.assign(keys_.size(), false);
         stalls_.emplace(channels.size());
         helpers_.clear();
         helpers_.resize(channels.size());
@@ -549,6 +559,7 @@ std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
     }
     log_demotions(now);
     log_stalls(now);
+    log_sample_kinds();
     drain_journal();
     return next;
 }
@@ -638,6 +649,39 @@ void ScanRunner::log_demotions(std::int64_t now) noexcept {
         if (!log_record(record)) {
             demotions_->give_back(record);
         }
+    }
+}
+
+void ScanRunner::log_sample_kinds() noexcept {
+    if (scan_ == nullptr || log_ == nullptr || clock_ == nullptr) {
+        return;
+    }
+    for (std::size_t key = 0; key < keys_.size(); ++key) {
+        if (kinds_logged_[key]) {
+            continue;
+        }
+        const auto [index, device] = keys_[key];
+        const std::optional<SampleKindFault> fault =
+            scan_->sample_kind(index, device);
+        if (!fault.has_value() || index >= channels_.size() ||
+            device >= channels_[index].devices.size()) {
+            continue;
+        }
+        const auto& points = channels_[index].devices[device].points;
+        if (fault->point >= points.size()) {
+            continue;
+        }
+        const CompiledPoint& point = points[fault->point];
+        // A full queue refuses it: tried again at the next poll.
+        kinds_logged_[key] = log_->push(
+            LogLevel::WARNING, clock_->realtime_ns(),
+            "a sample of another kind than the point's raw type was refused",
+            {{"MESSAGE_ID", "io-sample-kind"},
+             {"CHANNEL", scan_->channel_name(index)},
+             {"DEVICE", scan_->device_name(index, device)},
+             {"POINT", point.name},
+             {"KIND", raw_kind_name(fault->kind)},
+             {"RAW_TYPE", raw_kind_name(point.rules.raw_kind)}});
     }
 }
 

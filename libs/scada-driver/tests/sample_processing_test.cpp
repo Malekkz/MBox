@@ -142,12 +142,14 @@ private:
 
 PointRules int_rules() {
     PointRules rules;
+    rules.raw_kind = RawKind::SIGNED;  // value() reads a signed raw
     rules.tag_type = TagType::INT64;
     return rules;
 }
 
 PointRules float_point_rules() {
     PointRules rules;
+    rules.raw_kind = RawKind::SIGNED;  // value() reads a signed raw
     rules.tag_type = TagType::FLOAT64;
     return rules;
 }
@@ -657,19 +659,19 @@ TEST(SampleProcessing, ASubstituteOfEveryTypeIsSubstituted) {
           float64_value(-1.0)}) {
         PointRules rules;
         rules.tag_type = substitute.type;
-        if (substitute.type == TagType::BOOL) {
-            rules.raw_kind = RawKind::BOOL;  // CF-504 (#169)
-        }
+        // A BOOL tag reads a bool raw (CF-504, #169), the others a 16-bit
+        // unsigned one; each sample is of its point's raw type (D-376).
+        const bool is_bool = substitute.type == TagType::BOOL;
+        rules.raw_kind = is_bool ? RawKind::BOOL : RawKind::UNSIGNED;
+        const RawValue raw =
+            is_bool ? raw_bool(true) : raw_unsigned(UINT16_ALL_ONES, INT16);
         rules.markers.push_back(
-            InvalidMarker{.pattern = UINT16_ALL_ONES,
+            InvalidMarker{.pattern = raw.pattern,
                           .action = InvalidAction::SUBSTITUTE,
                           .substitute = substitute});
         Point point(rules);
         const TagWrite write =
-            point
-                .feed(RawSample{.outcome = Outcome::VALUE,
-                                .raw = raw_unsigned(UINT16_ALL_ONES, INT16)},
-                      SECOND)
+            point.feed(RawSample{.outcome = Outcome::VALUE, .raw = raw}, SECOND)
                 .tag;
         EXPECT_EQ(write.quality, Quality::UNCERTAIN)
             << static_cast<int>(substitute.type);
@@ -885,6 +887,7 @@ TEST(SampleProcessing, KeepLastWithoutAValidValueIsBad) {
 
 TEST(SampleProcessing, NamedBitsFromOneReadWithInvert) {
     PointRules rules = int_rules();
+    rules.raw_kind = RawKind::UNSIGNED;
     rules.has_tag = false;
     rules.bits = {BitRule{.bit = 0}, BitRule{.bit = 3},
                   BitRule{.bit = BIT_7, .invert = true}};
@@ -1050,6 +1053,7 @@ TEST(SampleProcessing, TimePointValueIsUtcNanoseconds) {
     auto zone = ZoneTable::build("Europe/Berlin");
     ASSERT_TRUE(zone.ok());
     PointRules rules = int_rules();
+    rules.raw_kind = RawKind::TIME;
     rules.device_time = DeviceTimeRule{.local = true, .zone = &zone.value()};
     Point point(rules);
     const TagWrite write =
@@ -1068,6 +1072,7 @@ TEST(SampleProcessing, TimePointValueIsUtcNanoseconds) {
 PointRules gateway_rules(InvalidAction action) {
     PointRules rules;
     rules.tag_type = TagType::FLOAT64;
+    rules.raw_kind = RawKind::FLOAT;  // a float32 raw (NAN_SAMPLE)
     rules.max_age_ns = MAX_AGE_S * SECOND;
     rules.companions = {COMPANION_INDEX, COMPANION_INDEX + 1};
     add_online_rule(rules);
@@ -1605,6 +1610,7 @@ TEST(SampleProcessing, CounterOnANegativeOrFloatingRawIsBad) {
 
 TEST(SampleProcessing, DoublePointFromAFloatRawUsesTheTolerance) {
     PointRules rules = int_rules();
+    rules.raw_kind = RawKind::FLOAT;
     rules.double_point = DoublePointRule{
         .states = {{1, DoublePoint::OPEN}, {2, DoublePoint::CLOSED}}};
     Point point(rules);
@@ -1617,6 +1623,7 @@ TEST(SampleProcessing, DoublePointFromAFloatRawUsesTheTolerance) {
     EXPECT_EQ(near_one.quality, Quality::GOOD);
     // 3 (faulty) then a valid code: GOOD again.
     rules.double_point->states.push_back({3, DoublePoint::BAD_STATE});
+    rules.raw_kind = RawKind::SIGNED;  // value() reads a signed raw
     Point again(rules);
     EXPECT_EQ(again.value(3, SECOND).tag.quality, Quality::BAD);
     EXPECT_EQ(again.value(2, 2 * SECOND).tag.quality, Quality::GOOD);
@@ -1714,6 +1721,7 @@ TEST(SampleProcessing, ExponentAtItsLimits) {
 
 TEST(SampleProcessing, TimeValueWithTrustUnknownIsTimeUncertain) {
     PointRules rules = int_rules();
+    rules.raw_kind = RawKind::TIME;
     rules.device_time = DeviceTimeRule{};  // UTC, trust unknown
     Point point(rules);
     const TagWrite write =
@@ -1737,6 +1745,7 @@ TEST(SampleProcessing, TimeValueInTheRepeatedAndSkippedHour) {
     auto zone = ZoneTable::build("Europe/Berlin");
     ASSERT_TRUE(zone.ok());
     PointRules rules = int_rules();
+    rules.raw_kind = RawKind::TIME;
     rules.device_time =
         DeviceTimeRule{.local = true, .zone = &zone.value(), .synced = true};
     Point point(rules);

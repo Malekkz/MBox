@@ -18,6 +18,9 @@
 #
 #   rules <name> <key>=<value>...
 #     tag=bool|int64|uint64|float64   the tag's type (required)
+#     raw_type=<kind>                 the point's raw type (required): a
+#                                     `sample` of another kind is refused,
+#                                     BAD with OUT_OF_RANGE (DI 5.1, D-376)
 #     gain=<decimal> offset=<decimal> binary64 scaling, `{ gain, offset }`
 #     gain_i=<int> offset_i=<int>     the same written as integers
 #     divide_by=<int>                 `{ divide_by, offset }`
@@ -47,51 +50,54 @@
 #           | float32:<0xbits> | float64:<0xbits> | bool:<0|1>
 #           | time:<nanoseconds since 1970, UTC>
 #   <value> int64:<decimal> | uint64:<decimal> | float64:<0xbits> | bool:<0|1>
-#   <kind>  signed | unsigned | float | bool
+#   <kind>  signed | unsigned | float | bool | time (a `write` line's
+#           raw_type= is the type written, with its width)
 #   <Q>     GOOD | UNCERTAIN | BAD; <F> the flag names of tag database 6, or -
 
 # --- Rules ----------------------------------------------------------------
 
-rules plain_int tag=int64
-rules temp_tenths tag=float64 gain=0.1 marker=0x7FFF:OUT_OF_RANGE marker=0x8000
-rules gain_offset tag=float64 gain=0.1 offset=0.2
-rules tenths tag=float64 divide_by=10
-rules thousandths tag=float64 divide_by=1000
-rules int_gain tag=int64 gain_i=3 offset_i=-7
-rules int_gain10 tag=int64 gain_i=10
-rules uint_exact tag=uint64 gain_i=1 offset_i=1
-rules int_edge tag=int64 gain_i=1 offset_i=9223372036854775807
-rules power tag=float64 marker=nan
-rules power_inf tag=float64 marker=0x7F800000
-rules no_marker tag=float64
-rules ranged tag=int64 raw_range=0:4000
-rules states tag=int64 enum=-1,0,1,3
-rules flag_inverted tag=bool invert
-rules huge_gain tag=float64 gain=1e300
-rules setpoint_kw tag=float64 gain=0.1
-rules setpoint_pct tag=float64 divide_by=10
-rules setpoint_offset tag=float64 gain=0.1 offset=-40
-rules float_target tag=float64
-rules energy_exp tag=float64 exponent=multiply
-rules energy_div tag=float64 exponent=divide
-rules stamped tag=int64 time_from=synced
-rules stamped_unknown tag=int64 time_from=unknown
-rules event_time tag=int64 device_time=synced
-rules event_time_unknown tag=int64 device_time=unknown
-rules pulses tag=uint64 counter=65535:wrap:accept
-rules pulses_hold tag=uint64 counter=65535:wrap:hold
-rules pulses_saturate tag=uint64 counter=9999:saturate:accept
-rules breaker tag=int64 double_point=10:1,20:2,30:0
-rules temp_substitute tag=float64 gain=0.1 substitute=0x8000:float64:0xBFF0000000000000
-rules temp_keep tag=float64 gain=0.1 keep_last=0x7FFF max_age=10
-rules int_gain2 tag=int64 gain_i=2
-rules int_offset1 tag=int64 offset_i=1
-rules int_gain_neg tag=int64 gain_i=-2
-rules half_gain tag=float64 gain=0.5
-rules offset_plus1 tag=float64 offset=1
-rules offset_minus1 tag=float64 offset=-1
-rules uint_offset_neg tag=uint64 offset_i=-1
-rules dp_places tag=int64 double_point=0:0,1:1,2:2,3:3
+rules plain_int tag=int64 raw_type=signed
+rules plain_uint tag=int64 raw_type=unsigned
+rules temp_tenths tag=float64 raw_type=signed gain=0.1 marker=0x7FFF:OUT_OF_RANGE marker=0x8000
+rules gain_offset tag=float64 raw_type=signed gain=0.1 offset=0.2
+rules tenths tag=float64 raw_type=signed divide_by=10
+rules thousandths tag=float64 raw_type=signed divide_by=1000
+rules int_gain tag=int64 raw_type=signed gain_i=3 offset_i=-7
+rules int_gain10 tag=int64 raw_type=signed gain_i=10
+rules uint_exact tag=uint64 raw_type=unsigned gain_i=1 offset_i=1
+rules int_edge tag=int64 raw_type=signed gain_i=1 offset_i=9223372036854775807
+rules power tag=float64 raw_type=float marker=nan
+rules power_inf tag=float64 raw_type=float marker=0x7F800000
+rules no_marker tag=float64 raw_type=float
+rules ranged tag=int64 raw_type=unsigned raw_range=0:4000
+rules states tag=int64 raw_type=signed enum=-1,0,1,3
+rules states_float tag=int64 raw_type=float enum=-1,0,1,3
+rules flag_inverted tag=bool raw_type=bool invert
+rules huge_gain tag=float64 raw_type=float gain=1e300
+rules setpoint_kw tag=float64 raw_type=signed gain=0.1
+rules setpoint_pct tag=float64 raw_type=unsigned divide_by=10
+rules setpoint_offset tag=float64 raw_type=unsigned gain=0.1 offset=-40
+rules float_target tag=float64 raw_type=float
+rules energy_exp tag=float64 raw_type=signed exponent=multiply
+rules energy_div tag=float64 raw_type=unsigned exponent=divide
+rules stamped tag=int64 raw_type=signed time_from=synced
+rules stamped_unknown tag=int64 raw_type=signed time_from=unknown
+rules event_time tag=int64 raw_type=time device_time=synced
+rules event_time_unknown tag=int64 raw_type=time device_time=unknown
+rules pulses tag=uint64 raw_type=unsigned counter=65535:wrap:accept
+rules pulses_hold tag=uint64 raw_type=unsigned counter=65535:wrap:hold
+rules pulses_saturate tag=uint64 raw_type=unsigned counter=9999:saturate:accept
+rules breaker tag=int64 raw_type=unsigned double_point=10:1,20:2,30:0
+rules temp_substitute tag=float64 raw_type=unsigned gain=0.1 substitute=0x8000:float64:0xBFF0000000000000
+rules temp_keep tag=float64 raw_type=signed gain=0.1 keep_last=0x7FFF max_age=10
+rules int_gain2 tag=int64 raw_type=signed gain_i=2
+rules int_offset1 tag=int64 raw_type=signed offset_i=1
+rules int_gain_neg tag=int64 raw_type=signed gain_i=-2
+rules half_gain tag=float64 raw_type=unsigned gain=0.5
+rules offset_plus1 tag=float64 raw_type=unsigned offset=1
+rules offset_minus1 tag=float64 raw_type=unsigned offset=-1
+rules uint_offset_neg tag=uint64 raw_type=unsigned offset_i=-1
+rules dp_places tag=int64 raw_type=unsigned double_point=0:0,1:1,2:2,3:3
 
 # --- Samples: markers on the pattern (step 1) -------------------------------
 
@@ -126,8 +132,18 @@ sample ranged raw=unsigned:16:4000 -> value=int64:4000 quality=GOOD flags=LOCAL_
 sample ranged raw=unsigned:16:4001 -> value=int64:4001 quality=UNCERTAIN flags=OUT_OF_RANGE,LOCAL_TIME
 sample states raw=signed:16:3 -> value=int64:3 quality=GOOD flags=LOCAL_TIME
 sample states raw=signed:16:2 -> value=int64:2 quality=UNCERTAIN flags=OUT_OF_RANGE,LOCAL_TIME
-sample states raw=float32:0x403FFDF4 -> value=int64:3 quality=GOOD flags=LOCAL_TIME
+sample states_float raw=float32:0x403FFDF4 -> value=int64:3 quality=GOOD flags=LOCAL_TIME
 sample flag_inverted raw=bool:1 -> value=bool:0 quality=GOOD flags=LOCAL_TIME
+
+# --- A sample of another kind than the raw type (DI 5.1; D-376) ------------
+# A protocol fault: refused, never converted by its own kind. A fresh
+# point stays at its initial value; a point with a value keeps it.
+
+sample plain_int raw=unsigned:32:5 -> value=int64:0 quality=BAD flags=OUT_OF_RANGE,NOT_INIT,LOCAL_TIME
+sample plain_int raw=signed:32:7 raw=float32:0x41100000 -> value=int64:7 quality=BAD flags=OUT_OF_RANGE,LOCAL_TIME
+sample power raw=signed:16:1500 -> value=float64:0x0000000000000000 quality=BAD flags=OUT_OF_RANGE,NOT_INIT,LOCAL_TIME
+sample flag_inverted raw=unsigned:16:1 -> value=bool:0 quality=BAD flags=OUT_OF_RANGE,NOT_INIT,LOCAL_TIME
+sample event_time raw=signed:64:1700000000000000000 -> value=int64:0 quality=BAD flags=OUT_OF_RANGE,NOT_INIT,LOCAL_TIME
 
 # --- Raw values of the protocols' address shapes (#105) ---------------------
 # The framework's half of the Modbus lines below: integers of 32 and 64
@@ -135,9 +151,9 @@ sample flag_inverted raw=bool:1 -> value=bool:0 quality=GOOD flags=LOCAL_TIME
 # from date fields, and a double point's code.
 sample plain_int raw=signed:32:-123456789 -> value=int64:-123456789 quality=GOOD flags=LOCAL_TIME
 sample plain_int raw=signed:64:-1234567890123 -> value=int64:-1234567890123 quality=GOOD flags=LOCAL_TIME
-sample plain_int raw=unsigned:32:305419896 -> value=int64:305419896 quality=GOOD flags=LOCAL_TIME
-sample plain_int raw=unsigned:32:12345678 -> value=int64:12345678 quality=GOOD flags=LOCAL_TIME
-sample plain_int raw=unsigned:48:1234567890 -> value=int64:1234567890 quality=GOOD flags=LOCAL_TIME
+sample plain_uint raw=unsigned:32:305419896 -> value=int64:305419896 quality=GOOD flags=LOCAL_TIME
+sample plain_uint raw=unsigned:32:12345678 -> value=int64:12345678 quality=GOOD flags=LOCAL_TIME
+sample plain_uint raw=unsigned:48:1234567890 -> value=int64:1234567890 quality=GOOD flags=LOCAL_TIME
 sample event_time raw=time:1700000000000000000 -> value=int64:1700000000000000000 quality=GOOD flags=LOCAL_TIME
 sample event_time raw=time:1700000000123000000 -> value=int64:1700000000123000000 quality=GOOD flags=LOCAL_TIME
 sample event_time raw=time:1700000000123456700 -> value=int64:1700000000123456700 quality=GOOD flags=LOCAL_TIME
@@ -241,11 +257,11 @@ sample plain_int raw=signed:32:-123456789 bytes=32EBF8A4 binding={table:holding,
 sample plain_int raw=signed:64:-1234567890123 bytes=FFFFFEE08E04FB35 binding={table:input,register:0,type:int64} -> value=int64:-1234567890123 quality=GOOD flags=LOCAL_TIME
 sample plain_int raw=signed:64:-1234567890123 bytes=FB358E04FEE0FFFF binding={table:input,register:0,type:int64,word_order:little} -> value=int64:-1234567890123 quality=GOOD flags=LOCAL_TIME
 # `parts`, most significant first: register 1 holds the high word.
-sample plain_int raw=unsigned:32:305419896 bytes=56781234 binding={table:holding,parts:[{register:1},{register:0}],type:uint32} -> value=int64:305419896 quality=GOOD flags=LOCAL_TIME
+sample plain_uint raw=unsigned:32:305419896 bytes=56781234 binding={table:holding,parts:[{register:1},{register:0}],type:uint32} -> value=int64:305419896 quality=GOOD flags=LOCAL_TIME
 # `mod10k`: 1234, 5678 is 12,345,678; 12, 3456, 7890 in little word order
 # is 1,234,567,890. The pattern is the registers, most significant first.
-sample plain_int raw=unsigned:32:12345678 raw_pattern=32:0x04D2162E bytes=04D2162E binding={table:holding,register:0,type:mod10k,count:2} -> value=int64:12345678 quality=GOOD flags=LOCAL_TIME
-sample plain_int raw=unsigned:48:1234567890 raw_pattern=48:0x000C0D801ED2 bytes=1ED20D80000C binding={table:input,register:0,type:mod10k,count:3,word_order:little} -> value=int64:1234567890 quality=GOOD flags=LOCAL_TIME
+sample plain_uint raw=unsigned:32:12345678 raw_pattern=32:0x04D2162E bytes=04D2162E binding={table:holding,register:0,type:mod10k,count:2} -> value=int64:12345678 quality=GOOD flags=LOCAL_TIME
+sample plain_uint raw=unsigned:48:1234567890 raw_pattern=48:0x000C0D801ED2 bytes=1ED20D80000C binding={table:input,register:0,type:mod10k,count:3,word_order:little} -> value=int64:1234567890 quality=GOOD flags=LOCAL_TIME
 # `epoch` in steps of 1 s, 1 ms and 100 ns: the pattern is the count.
 sample event_time raw=time:1700000000000000000 raw_pattern=32:0x6553F100 bytes=6553F100 binding={table:input,register:0,type:epoch,width:32,resolution:1s} -> value=int64:1700000000000000000 quality=GOOD flags=LOCAL_TIME
 sample event_time raw=time:1700000000123000000 raw_pattern=64:0x0000018BCFE5687B bytes=0000018BCFE5687B binding={table:input,register:0,type:epoch,width:64,resolution:1ms} -> value=int64:1700000000123000000 quality=GOOD flags=LOCAL_TIME

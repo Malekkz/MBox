@@ -11,9 +11,11 @@
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/types.h"
 #include "sim_transport.h"
+#include "system_tags.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
@@ -21,12 +23,14 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
 namespace scada::driver::test {
 namespace {
 
+using detail::SampleKindFault;
 using detail::ScanChannel;
 using detail::ScanCounts;
 using detail::ScanEngine;
@@ -198,6 +202,42 @@ TEST_F(ScanEngineTest, SamplesBeyondTheBufferAreCountedStray) {
     EXPECT_EQ(engine().counts(0).stray_samples, 2U);
     EXPECT_EQ(tags().point(0, 1).writes, 0);
     EXPECT_EQ(engine().counts(0).missing_samples, 0U);
+}
+
+// A sample of another kind than its point's raw type is a protocol fault:
+// BAD with OUT_OF_RANGE, counted in the device's `invalid`, and the
+// device's first one kept for the main thread's one record (D-376).
+TEST_F(ScanEngineTest, ASampleOfAnotherKindIsBadCountedAndKeptOnce) {
+    // Index 2 within the channel: d2's `sensor`, point 0 of device 1.
+    lines().wrong_kind_point = 2;
+    lines().lines[7].level = true;
+    engine().scan();
+    EXPECT_EQ(tags().point(1, 0).quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags().has_flag(1, 0, tag::QualityFlag::OUT_OF_RANGE));
+    EXPECT_EQ(tags().point(0, 0).quality, tag::Quality::GOOD);
+    const detail::LocalChannel* const local = engine().local(0);
+    ASSERT_NE(local, nullptr);
+    EXPECT_EQ(local->devices.at(1).counts.invalid, 1U);
+    EXPECT_EQ(local->devices.at(0).counts.invalid, 0U);
+    EXPECT_FALSE(engine().sample_kind(0, 0).has_value());
+    // None reads as a point no device has, so that it fails the checks.
+    constexpr SampleKindFault NONE{.point = 99, .kind = RawKind::BOOL};
+    const SampleKindFault first = engine().sample_kind(0, 1).value_or(NONE);
+    EXPECT_EQ(first.point, 0U);
+    EXPECT_EQ(first.kind, RawKind::UNSIGNED);
+    // A second mismatch, of another kind: counted, and the first one kept,
+    // its point and kind (the record names the first, D-376).
+    lines().wrong_kind = RawKind::SIGNED;
+    engine().scan();
+    EXPECT_EQ(local->devices.at(1).counts.invalid, 2U);
+    const SampleKindFault kept = engine().sample_kind(0, 1).value_or(NONE);
+    EXPECT_EQ(kept.point, 0U);
+    EXPECT_EQ(kept.kind, RawKind::UNSIGNED);
+    // The sample of the raw type again: GOOD, and nothing counted.
+    lines().wrong_kind_point.reset();
+    engine().scan();
+    EXPECT_EQ(tags().point(1, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(local->devices.at(1).counts.invalid, 2U);
 }
 
 TEST_F(ScanEngineTest, ACallOverOneMillisecondIsCountedSlow) {

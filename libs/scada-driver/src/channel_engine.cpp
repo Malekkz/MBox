@@ -1711,6 +1711,19 @@ void ChannelEngine::bound_text(std::uint32_t device) noexcept {
     }
 }
 
+void ChannelEngine::sample_kind(std::uint32_t device,
+                                const DeliveredSample& sample) noexcept {
+    DeviceRun& run = devices_[device];
+    ++run.diag.sample_kind;
+    ++run.diag.invalid;
+    if (!run.kind_noted) {
+        run.kind_noted = true;
+        note_event(device, DeviceEvent::SAMPLE_KIND,
+                   static_cast<std::uint8_t>(sample.sample.raw.kind),
+                   sample.point, {});
+    }
+}
+
 void ChannelEngine::process(std::uint32_t device,
                             std::span<const DeliveredSample> samples) noexcept {
     DeviceRun& run = devices_[device];
@@ -1741,6 +1754,9 @@ void ChannelEngine::process(std::uint32_t device,
         }
         if (processed_.counts.invalid) {
             ++run.diag.invalid;
+        }
+        if (processed_.counts.kind_mismatch) {
+            sample_kind(device, sample);
         }
         tags_->write_point(device, sample.point, processed_);
     }
