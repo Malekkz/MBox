@@ -5,6 +5,7 @@
 // fail-safe write still due after it.
 
 #include "channel_opener.h"
+#include "channel_thread.h"
 #include "command_link.h"
 #include "compile_fixture.h"
 #include "fail_safe.h"
