@@ -4027,6 +4027,21 @@ protected:
         }
         std::cout << "\n";
     }
+    // The figure that `LimitMEMLOCK` is sized from, with what it depends on.
+    void print_locked(std::uint64_t locked) {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): this process has no other thread
+        const char* const arenas = std::getenv("MALLOC_ARENA_MAX");
+        std::cout << "scada-io most locked during the change: " << locked
+                  << "KiB, with MALLOC_ARENA_MAX="
+                  << (arenas == nullptr ? "unset" : arenas) << " and pages of "
+                  << ::sysconf(_SC_PAGESIZE) << " bytes\n";
+        if (::geteuid() == 0) {
+            // The perf jobs' root step: a figure of 0 would size nothing.
+            EXPECT_GT(locked, 0U);
+            EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="io-memory-locked")"))
+                << driver().err();
+        }
+    }
 };
 
 TEST_F(IoMemoryPerf, AGenerationChangeAtTheSizeLimitIsMeasured) {
@@ -4052,18 +4067,7 @@ TEST_F(IoMemoryPerf, AGenerationChangeAtTheSizeLimitIsMeasured) {
     }
     ASSERT_TRUE(has(driver().err(), CHANGED)) << driver().err();
     print_memory("after the change:");
-    // NOLINTNEXTLINE(concurrency-mt-unsafe): this process has no other thread
-    const char* const arenas = std::getenv("MALLOC_ARENA_MAX");
-    std::cout << "scada-io most locked during the change: " << locked
-              << "KiB, with MALLOC_ARENA_MAX="
-              << (arenas == nullptr ? "unset" : arenas) << " and pages of "
-              << ::sysconf(_SC_PAGESIZE) << " bytes\n";
-    if (::geteuid() == 0) {
-        // The perf jobs' root step: a figure of 0 would size nothing.
-        EXPECT_GT(locked, 0U);
-        EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="io-memory-locked")"))
-            << driver().err();
-    }
+    print_locked(locked);
     // At the limit the file may not be read within the 500 ms, and then no
     // line is held and the old configuration is freed first: the figure of
     // both at once is the one of a run that held it.
