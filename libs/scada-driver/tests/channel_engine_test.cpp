@@ -355,19 +355,27 @@ struct LostSideEffect {
     EventRecord lost;  // the device's SIDE_EFFECT_LOST, count 0 if none
 };
 
-LostSideEffect lose_a_side_effect_read(TransportKind transport,
-                                       Fault fault = Fault::SILENT) {
+// One read of a range of unit 1, a side effect unless `side_effect` is
+// false, ended by `fault` and by what `arm` makes the transport do.
+LostSideEffect read_a_range(TransportKind transport, Fault fault,
+                            bool side_effect,
+                            void (*arm)(SimTransport&) = nullptr) {
     ReadRules rules{.max_units = LARGE};
-    rules.ranges = {ReadRange{.kind = ReadRange::Kind::SIDE_EFFECT,
-                              .unit_id = 1,
-                              .first = 0,
-                              .last = 0}};
+    if (side_effect) {
+        rules.ranges = {ReadRange{.kind = ReadRange::Kind::SIDE_EFFECT,
+                                  .unit_id = 1,
+                                  .first = 0,
+                                  .last = 0}};
+    }
     CompiledChannel side = make_channel(
         {{.name = "d1", .unit_id = 1, .points = adjacent(0, 1, SLOW)}}, rules);
     side.transport = transport;
     side.devices[0].failure = quick_failure(2, 3);
     Rig rig(std::move(side), 1);
     rig.bus.fault(1, fault);
+    if (arm != nullptr) {
+        arm(rig.transport);
+    }
     rig.run_until(500 * MILLISECOND);
     LostSideEffect lost{.requests = requests_of(rig.bus, 1),
                         .retries = rig.engine.counts().retries,
@@ -376,6 +384,11 @@ LostSideEffect lose_a_side_effect_read(TransportKind transport,
                         .lost = {}};
     (void)rig.engine.take_event(0, DeviceEvent::SIDE_EFFECT_LOST, lost.lost);
     return lost;
+}
+
+LostSideEffect lose_a_side_effect_read(TransportKind transport,
+                                       Fault fault = Fault::SILENT) {
+    return read_a_range(transport, fault, true);
 }
 
 TEST(ChannelEngine, ALostSideEffectReadOnTcpClosesAndIsNotReadAgain) {
@@ -461,6 +474,65 @@ TEST(ChannelEngine, AnUnreachableUnitBehindAGatewayIsNoLostSideEffect) {
         TransportKind::RTU_OVER_TCP, Fault::UNREACHABLE);
     EXPECT_GE(lost.requests, 1U);
     EXPECT_EQ(lost.lost.count, 0U);
+}
+
+TEST(ChannelEngine, AGatewaysSilentUnitIsALostSideEffect) {
+    // D-386 (c76.1): a gateway's TARGET_SILENT says it passed the request
+    // on and the unit did not answer; the unit may have read and cleared
+    // its flags, so the loss is logged with its range. As R-19 for reads,
+    // the connection is kept.
+    for (const TransportKind transport :
+         {TransportKind::RTU_OVER_TCP, TransportKind::TCP}) {
+        SCOPED_TRACE(static_cast<int>(transport));
+        const LostSideEffect lost =
+            lose_a_side_effect_read(transport, Fault::TARGET_SILENT);
+        EXPECT_EQ(lost.retries, 0U);
+        EXPECT_EQ(lost.own_closes, 0U);
+        EXPECT_GE(lost.lost.count, 1U);
+        EXPECT_EQ(lost.lost.lost,
+                  (LostRange{.space = 0, .first = 0, .last = 0}));
+    }
+}
+
+TEST(ChannelEngine, AGatewaysSilentUnitOnAPlainReadIsNoLostSideEffect) {
+    // D-386: only a side-effect read is lost.
+    const LostSideEffect lost =
+        read_a_range(TransportKind::RTU_OVER_TCP, Fault::TARGET_SILENT, false);
+    EXPECT_GE(lost.requests, 1U);
+    EXPECT_EQ(lost.lost.count, 0U);
+}
+
+TEST(ChannelEngine, AConnectionClosedAfterAWholeSendIsALostSideEffect) {
+    // D-386 (c76.2): the peer closes while the read waits; `write` had
+    // taken the whole request, so the device may have cleared its flags.
+    // Logged once, with its range, as the channel is lost (7.3).
+    const LostSideEffect lost =
+        read_a_range(TransportKind::TCP, Fault::NONE, true,
+                     [](SimTransport& transport) { transport.empty_read(); });
+    EXPECT_EQ(lost.lost.count, 1U);
+    EXPECT_EQ(lost.lost.lost, (LostRange{.space = 0, .first = 0, .last = 0}));
+}
+
+TEST(ChannelEngine, AConnectionClosedAfterAWholeSendOfAPlainReadIsNoLoss) {
+    const LostSideEffect lost =
+        read_a_range(TransportKind::TCP, Fault::NONE, false,
+                     [](SimTransport& transport) { transport.empty_read(); });
+    EXPECT_GE(lost.requests, 1U);
+    EXPECT_EQ(lost.lost.count, 0U);
+}
+
+TEST(ChannelEngine, ASideEffectReadNotSentWholeIsNoLoss) {
+    // D-386, the committee's ruling: "sent whole" means `write` took the
+    // whole request. A send that failed, one taken in part, and a peer
+    // that had closed before the write lose nothing.
+    for (void (*arm)(SimTransport&) :
+         {+[](SimTransport& transport) { transport.failed_sends(1); },
+          +[](SimTransport& transport) { transport.partial_sends(1); },
+          +[](SimTransport& transport) { transport.close_by_peer(); }}) {
+        const LostSideEffect lost =
+            read_a_range(TransportKind::TCP, Fault::NONE, true, arm);
+        EXPECT_EQ(lost.lost.count, 0U);
+    }
 }
 
 TEST(ChannelEngine, ALostSideEffectReadOnASerialLineIsNotReadAgain) {

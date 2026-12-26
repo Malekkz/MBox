@@ -883,6 +883,7 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
     // just before this send (7.2, G3).
     discard_before_send_ = false;
     attempt_sent_ = false;
+    attempt_silent_ = false;
     if (transport_->closed_by_peer()) {
         return End::CLOSED;  // checked before a write (7.3)
     }
@@ -952,9 +953,10 @@ ChannelEngine::End ChannelEngine::attempt(const Choice& choice,
         return End::BROKEN;
     }
     // Either gateway answer is an unreachable unit for the reads (7.4);
-    // a write tells them apart (write_outcome.h; R-19).
-    return decoded.kind == DecodeResult::Kind::UNREACHABLE ||
-                   decoded.kind == DecodeResult::Kind::TARGET_SILENT
+    // a write tells them apart (write_outcome.h; R-19). TARGET_SILENT is
+    // kept aside: on a side-effect read it is a loss (7.3, D-386).
+    attempt_silent_ = decoded.kind == DecodeResult::Kind::TARGET_SILENT;
+    return decoded.kind == DecodeResult::Kind::UNREACHABLE || attempt_silent_
                ? End::UNREACHABLE
                : End::ANSWER;
 }
@@ -1077,7 +1079,15 @@ void ChannelEngine::exchange(const Choice& choice) noexcept {
             }
             return;
         case End::CLOSED:
-            // Every device of the channel at once, no retries (7.3).
+            // A side-effect read sent whole may have cleared its flags
+            // (7.3, D-386); then every device of the channel at once, no
+            // retries.
+            if (attempt_sent_) {
+                note_side_effect_lost(choice.device,
+                                      channel_->devices[choice.device]
+                                          .plan.requests[choice.request],
+                                      End::CLOSED);
+            }
             lose(now);
             return;
         case End::ABANDONED:
