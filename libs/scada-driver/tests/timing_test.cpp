@@ -63,6 +63,28 @@ TEST(Timing, AStreamHasNoLineTimeButKeepsTheMargin) {
               7 * MSEC + 20 * MSEC);
 }
 
+TEST(Timing, AForwardedAnswerHasTheLongerOfTheTimeOutAndTheFrameTime) {
+    // D-372: on `rtu_over_tcp` the rest of an answer has the request's
+    // time-out when that is longer than the frame time plus the margin;
+    // never less than without it.
+    const LineTiming tcp{};
+    EXPECT_EQ(answer_deadline_ns(tcp, 7 * MSEC, ANSWER_BYTES, 0),
+              7 * MSEC + 20 * MSEC);  // 0: as before
+    EXPECT_EQ(answer_deadline_ns(tcp, 7 * MSEC, ANSWER_BYTES, TIMEOUT),
+              7 * MSEC + TIMEOUT);
+    // A 10 ms time-out keeps the 20 ms floor.
+    EXPECT_EQ(answer_deadline_ns(tcp, 7 * MSEC, ANSWER_BYTES, 10 * MSEC),
+              7 * MSEC + 20 * MSEC);
+    // With a line time, the longer of the two.
+    EXPECT_EQ(answer_deadline_ns(LINE_1200_8E1, 0, ANSWER_BYTES, TIMEOUT),
+              answer_deadline_ns(LINE_1200_8E1, 0, ANSWER_BYTES));
+    constexpr std::int64_t LONG = 10'000 * MSEC;
+    EXPECT_EQ(answer_deadline_ns(LINE_1200_8E1, 0, ANSWER_BYTES, LONG), LONG);
+    constexpr std::int64_t MAX = std::numeric_limits<std::int64_t>::max();
+    EXPECT_EQ(answer_deadline_ns(tcp, MAX - 1, ANSWER_BYTES, TIMEOUT), MAX);
+    EXPECT_EQ(answer_deadline_ns(tcp, 1, ANSWER_BYTES, MAX), MAX);
+}
+
 TEST(Timing, TheInterFrameGapIsFixedAbove19200BitPerSecond) {
     // 3.5 characters up to 19,200 bit/s, then at least 1.75 ms (G2).
     EXPECT_EQ(inter_frame_gap_ns(LineTiming{.bit_rate = 9'600}), 3'645'834);

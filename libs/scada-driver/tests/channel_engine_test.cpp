@@ -1758,6 +1758,54 @@ TEST(ChannelEngine, OnRtuOverTcpAReadTimeOutNeverClosesTheConnection) {
     EXPECT_GE(sent[1] - sent[0], 100 * MILLISECOND + MIN_MARGIN_NS);
 }
 
+// D-372: an answer a gateway forwards in pieces 30 ms apart, well over the
+// 20 ms margin, and inside the 100 ms time-out: 8 bytes in pieces of 3.
+constexpr std::size_t CHUNK_BYTES = 3;
+constexpr std::int64_t CHUNK_GAP = 30 * MILLISECOND;
+
+// The first read of unit 1 on `transport`, answered in pieces; the run
+// ends before the next poll.
+Rig& read_in_pieces(Rig& rig) {
+    rig.bus.set(1, 0, 0, 7);
+    rig.transport.chunked(1, CHUNK_BYTES, CHUNK_GAP);
+    rig.run_until(FAST_PERIOD - MILLISECOND);
+    return rig;
+}
+
+TEST(ChannelEngine, OnRtuOverTcpAReadForwardedInPiecesIsAnswered) {
+    // 7.1, D-372: the rest of the answer has the request's time-out, not
+    // the 20 ms margin: the read is GOOD, and nothing is closed.
+    Rig rig(channel_of(1, quick_failure(0, 5), TransportKind::RTU_OVER_TCP), 1);
+    read_in_pieces(rig);
+    EXPECT_EQ(rig.tags.point(0, 0).value, 7);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(rig.engine.counts().broken, 0U);
+    EXPECT_EQ(rig.engine.counts().own_closes, 0U);
+}
+
+TEST(ChannelEngine, OnRtuOverTcpALatePieceStillHasTheTimeOutAfterIt) {
+    // D-372: the bound of an answer begun at the last instant of its first
+    // stage moves with it. The first piece 90 ms after the send, the last
+    // 60 ms later: 150 ms, past the 120 ms of a margin-only bound, within
+    // the 200 ms of the time-out twice.
+    Rig rig(channel_of(1, quick_failure(0, 5), TransportKind::RTU_OVER_TCP), 1);
+    rig.transport.latency(1, 90 * MILLISECOND);
+    read_in_pieces(rig);
+    EXPECT_EQ(rig.tags.point(0, 0).value, 7);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(rig.engine.counts().broken, 0U);
+}
+
+TEST(ChannelEngine, OnTcpAReadForwardedInPiecesIsBroken) {
+    // 7.1: `tcp` keeps the margin. The same answer is broken after its
+    // first piece; the connection is closed (7.3) and the point COMM_FAIL.
+    Rig rig(channel_of(1, quick_failure(0, 5), TransportKind::TCP), 1);
+    read_in_pieces(rig);
+    EXPECT_EQ(rig.engine.counts().broken, 1U);
+    EXPECT_GE(rig.engine.counts().own_closes, 1U);
+    EXPECT_TRUE(rig.tags.has_flag(0, 0, Flag::COMM_FAIL));
+}
+
 TEST(ChannelEngine, ARefusedEncodeEndsTheRequestAndTheEngineMovesOn) {
     // Q11: a request the protocol cannot encode (more units than the test
     // protocol reads) fails without I/O; the clock moves on.

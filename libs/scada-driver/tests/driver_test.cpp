@@ -80,6 +80,19 @@ TEST(Driver, TheStallLimitIsThreeTimesTheLongestWait) {
               MIN_STALL_LIMIT_NS);
 }
 
+TEST(Driver, OnRtuOverTcpTheStallLimitCountsTheTimeOutTwice) {
+    // D-372: the rest of an answer has the time-out too, so the whole wait
+    // is the time-out for the first byte and again for the rest; `tcp`
+    // keeps the margin.
+    const TestProtocol protocol;
+    CompiledChannel forwarded = two_devices(2 * SECOND, SECOND);
+    forwarded.transport = TransportKind::RTU_OVER_TCP;
+    EXPECT_EQ(stall_limit_ns(forwarded, protocol), 3 * (2 * SECOND + 2 * SECOND));
+    CompiledChannel tcp = two_devices(2 * SECOND, SECOND);
+    tcp.transport = TransportKind::TCP;
+    EXPECT_EQ(stall_limit_ns(tcp, protocol), 3 * (2 * SECOND + MIN_MARGIN_NS));
+}
+
 TEST(Driver, TheStallLimitCountsTheLineTimeOfTheLongestFrames) {
     // A serial line: both frames of the device's largest size on the wire
     // (7.1), then the margin.
@@ -140,6 +153,22 @@ TEST(Driver, TheStopBudgetHoldsTheLongestWriteListAfterTheFixedPart) {
     // A disabled device's lists are never sent.
     channel.devices[1].enabled = false;
     EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS);
+}
+
+TEST(Driver, OnRtuOverTcpAStopBudgetStepWaitsItsWriteTimeOutTwice) {
+    // D-372: a write step's whole wait on `rtu_over_tcp` is its write
+    // time-out for the first byte and again for the rest of the answer,
+    // so a stop waits for a forwarded answer (CF-645 counts the same).
+    const TestProtocol protocol;
+    CompiledChannel channel = with_list(3, 4);
+    channel.transport = TransportKind::RTU_OVER_TCP;
+    channel.devices[1].failure.write_timeout_ns = 5 * SECOND;
+    channel.devices[1].failure.write_timeout_per_value_ns = 10 * MILLISECOND;
+    channel.devices[1].pacing.min_write_interval_ns = 200 * MILLISECOND;
+    channel.pacing.min_request_interval_ns = 100 * MILLISECOND;
+    const std::int64_t write = 5 * SECOND + 40 * MILLISECOND;
+    const std::int64_t step = 200 * MILLISECOND + write + write;
+    EXPECT_EQ(stop_budget_ns(channel, protocol), STOP_BUDGET_NS + 3 * step);
 }
 
 TEST(Driver, TheStallLimitCountsTheWriteTimeOutsPerValuePart) {

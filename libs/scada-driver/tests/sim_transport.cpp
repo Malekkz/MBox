@@ -97,8 +97,21 @@ IoStatus SimTransport::send(std::span<const std::byte> frame) noexcept {
     const auto found = latencies_.find(unit);
     const std::int64_t latency =
         found == latencies_.end() ? latency_ns_ : found->second;
-    Delivery delivery{.arrival_ns = clock_->monotonic_ns() + latency,
-                      .bytes = answer};
+    const std::int64_t arrival = clock_->monotonic_ns() + latency;
+    if (chunk_unit_ != 0 && unit == chunk_unit_ && chunk_bytes_ > 0) {
+        chunk_unit_ = 0;
+        std::int64_t at = arrival;
+        for (std::size_t from = 0; from < answer.size(); from += chunk_bytes_) {
+            const std::size_t to = std::min(answer.size(), from + chunk_bytes_);
+            inject(std::vector<std::byte>(
+                       answer.begin() + static_cast<std::ptrdiff_t>(from),
+                       answer.begin() + static_cast<std::ptrdiff_t>(to)),
+                   at);
+            at += chunk_gap_ns_;
+        }
+        return IoStatus::OK;
+    }
+    Delivery delivery{.arrival_ns = arrival, .bytes = answer};
     const auto place = std::upper_bound(
         deliveries_.begin(), deliveries_.end(), delivery.arrival_ns,
         [](std::int64_t time, const Delivery& other) {

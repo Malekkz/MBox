@@ -713,6 +713,56 @@ TEST(EngineOrders, AWriteThatTimesOutClosesTheStreamAndIsNotSentAgain) {
     EXPECT_EQ(rig.writes().size(), 1U);
 }
 
+// D-372: a write's answer (6 bytes) that a gateway forwards in pieces of 2,
+// `gap_ns` apart, over the 20 ms margin; `rig` started, its device
+// RUNNING. The order is the next send to the unit: orders go first.
+void write_answered_in_pieces(Rig& rig, std::int64_t gap_ns) {
+    rig.transport.chunked(1, 2, gap_ns);
+    rig.engine.add_order(rig.order(1));
+    rig.run_until(rig.clock.monotonic_ns() + SECOND);
+}
+
+TEST(EngineOrders, OnRtuOverTcpAWriteAnsweredInPiecesIsOk) {
+    // 7.1, D-372: the rest of the answer has the write's time-out, not the
+    // 20 ms margin. The result is the device's answer, OK, and the
+    // connection stays (7.3).
+    Rig rig(1, 1, TransportKind::RTU_OVER_TCP);
+    rig.start();
+    write_answered_in_pieces(rig, 30 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_OK, Reason::NONE));
+    EXPECT_EQ(rig.transport.abortive_closes(), 0);
+    EXPECT_EQ(rig.writes().size(), 1U);
+}
+
+TEST(EngineOrders, OnTcpAWriteAnsweredInPiecesTimesOutAndCloses) {
+    // 7.1: `tcp` keeps the margin. The same answer is broken after its
+    // first piece: TIMEOUT NO_RESPONSE, the stream closed abortively
+    // (7.3), the write not sent again.
+    Rig rig(1, 1, TransportKind::TCP);
+    rig.start();
+    write_answered_in_pieces(rig, 30 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_TIMEOUT, Reason::NO_RESPONSE));
+    EXPECT_EQ(rig.transport.abortive_closes(), 1);
+    EXPECT_EQ(rig.writes().size(), 1U);
+}
+
+TEST(EngineOrders, OnRtuOverTcpAWritesPiecesHaveItsWriteTimeOut) {
+    // D-372: a write's second stage is its own `write_timeout` (300 ms
+    // here), not the read `timeout` (100 ms): pieces 70 ms apart, 140 ms
+    // from the first byte to the last, are answered.
+    CompiledChannel channel = channel_with_outputs(
+        1, 1, TransportKind::RTU_OVER_TCP, 0, 0);
+    channel.devices[0].failure.write_timeout_ns = 300 * MILLISECOND;
+    Rig rig(std::move(channel));
+    rig.start();
+    write_answered_in_pieces(rig, 70 * MILLISECOND);
+    ASSERT_EQ(rig.host.ends.size(), 1U);
+    EXPECT_EQ(rig.end().answer, of(SCADA_RESULT_OK, Reason::NONE));
+    EXPECT_EQ(rig.transport.abortive_closes(), 0);
+}
+
 // Device 1 of `rig` is as it was: RUNNING in the same epoch (no loss, no
 // identity check again), its point GOOD without COMM_FAIL.
 bool second_device_kept(const Rig& rig, std::uint64_t epoch) {

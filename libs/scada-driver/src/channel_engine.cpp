@@ -964,6 +964,11 @@ ChannelEngine::End ChannelEngine::wait_answer(
     std::int64_t timeout_ns, std::size_t& have, std::size_t& frame_bytes,
     std::int64_t cap_ns) noexcept {
     const LineTiming& line = channel_->line;
+    // A gateway forwards the serial line's answer as it arrives, in pieces
+    // further apart than the margin: the rest of an answer on
+    // `rtu_over_tcp` has the request's time-out too (7.1; D-372).
+    const std::int64_t forwarded =
+        channel_->transport == TransportKind::RTU_OVER_TCP ? timeout_ns : 0;
     const std::int64_t first_deadline =
         std::min(first_byte_deadline_ns(line, clock_->monotonic_ns(),
                                         request_bytes, timeout_ns),
@@ -972,7 +977,8 @@ ChannelEngine::End ChannelEngine::wait_answer(
     // stage. A stale frame never moves the wait past it (P3), nor does
     // anything move it past `cap_ns` (8.7).
     const std::int64_t latest = std::min(
-        answer_deadline_ns(line, first_deadline, expected_max), cap_ns);
+        answer_deadline_ns(line, first_deadline, expected_max, forwarded),
+        cap_ns);
     std::int64_t deadline = first_deadline;
     bool started = false;  // bytes that may start this request's answer
     have = carry_;  // bytes a stream delivered after the last frame (Q12)
@@ -998,7 +1004,8 @@ ChannelEngine::End ChannelEngine::wait_answer(
         } else if (!started) {
             started = true;
             deadline = std::min(
-                answer_deadline_ns(line, clock_->monotonic_ns(), expected_max),
+                answer_deadline_ns(line, clock_->monotonic_ns(), expected_max,
+                                   forwarded),
                 latest);
         }
         if (have >= rx_.size()) {
