@@ -63,6 +63,9 @@ constexpr std::string_view GPIO_NOT_RUN =
     "the gpio backend is not in this build: its <linux/gpio.h> has no "
     "version 2 of the GPIO character device (Linux 5.10 or later)";
 #endif
+constexpr std::string_view HELPER_OUTPUTS_NOT_RUN =
+    "outputs on a helper thread (scan: helper) are not served in this build "
+    "yet (#107)";
 constexpr std::string_view IIO_NOT_RUN =
     "the iio backend is not in this build yet (#107)";
 
@@ -836,6 +839,24 @@ void refuse_gpio_outputs([[maybe_unused]] CompiledChannel& channel) {
 #endif
 }
 
+// A simulator channel with an output on a helper thread is not run until the
+// helper's bounded join and the rule for a write in flight come (D-355,
+// D-359). A `gpio` one is refused above, whatever its `scan`.
+void refuse_helper_outputs(CompiledChannel& channel) {
+    const ChannelBinding* const binding = channel_binding(channel);
+    if (binding == nullptr || binding->backend != Backend::SIMULATOR ||
+        binding->scan != Scan::HELPER || !channel.enabled ||
+        !channel.not_run.empty()) {
+        return;
+    }
+    if (std::any_of(channel.devices.begin(), channel.devices.end(),
+                    [](const CompiledDevice& device) {
+                        return !device.outputs.empty();
+                    })) {
+        channel.not_run = std::string(HELPER_OUTPUTS_NOT_RUN);
+    }
+}
+
 // The size of a file with an output (B.5; D-355). At a generation change the
 // new version's file must be read within a bound; when it is not, every
 // output takes its `on_shutdown`, although nothing is wrong with it.
@@ -905,6 +926,7 @@ Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
             describe_outputs(describer, points, device);
         }
         refuse_gpio_outputs(channel);
+        refuse_helper_outputs(channel);
         ++channel_index;
     }
     check_size(describer, config.root, out);

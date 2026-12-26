@@ -276,6 +276,25 @@ TEST(IoDescribe, AnOutputLineNoOutputTargetsGivesCf663) {
     EXPECT_TRUE(input.status.ok()) << input.errors;
 }
 
+// A simulator channel on a helper thread runs with inputs alone; with an
+// output it is not run until the helper's rules for one come (D-355, D-359).
+TEST(IoDescribe, AHelperChannelWithAnOutputIsCompiledAndNotRun) {
+    const std::string helper = std::string(SIM) + ", scan: helper";
+    const IoCompiled inputs = compile_io(
+        io_tree(helper,
+                "          - { name: spare, address: { line: 7, direction: "
+                "input } }\n"));
+    ASSERT_TRUE(inputs.status.ok()) << inputs.errors;
+    EXPECT_TRUE(inputs.config.channels.at(0).not_run.empty());
+    const IoCompiled output = compile_io(lamp_tree("safe", helper));
+    ASSERT_TRUE(output.status.ok()) << output.errors;
+    EXPECT_NE(output.config.channels.at(0).not_run.find("scan: helper"),
+              std::string::npos);
+    const IoCompiled scanned = compile_io(lamp_tree("safe", std::string(SIM)));
+    ASSERT_TRUE(scanned.status.ok()) << scanned.errors;
+    EXPECT_TRUE(scanned.config.channels.at(0).not_run.empty());
+}
+
 // A gpio or iio channel is compiled and not run until its backend is
 // built (DI 11.3).
 TEST(IoDescribe, GpioAndIioChannelsAreCompiledAndNotRun) {

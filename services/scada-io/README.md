@@ -8,8 +8,9 @@ so a consumer of an io tag is woken within a scan period (DI 2.5, D-331).
 With command sources in its configuration it takes requests (D-335): a
 `READ_NOW` of an input is answered after the scan's next read, and a command
 to an output is written by the scan. Outputs are served on the simulator
-backend only (D-355); a configuration with an output on a `gpio` or `iio`
-channel is refused at start (`io-outputs-not-served`).
+backend only, on the scan thread (D-355); a configuration with an output on a
+`gpio` or `iio` channel, or on one with `scan: helper`, is refused at start
+(`io-outputs-not-served`).
 
 What becomes of an output's line (D-355):
 - **At a stop** its `on_shutdown` is written before the lines are released.

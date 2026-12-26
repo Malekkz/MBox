@@ -2213,10 +2213,10 @@ Status Driver::Impl::assign_local() noexcept {
 }
 
 Status Driver::Impl::refuse_local_outputs() noexcept {
-    // Outputs are served on the simulator only. A channel its backend does
-    // not run (`gpio`, `iio`) has no writer and no stop step for its lines,
-    // so a configuration with an output there is refused, before any channel
-    // is given or opened (D-305, D-355; #525).
+    // Outputs are served on the simulator only, on the scan thread. A channel
+    // its backend does not run (`gpio`, `iio`, a helper's) has no writer and no
+    // stop step for its lines, so a configuration with an output there is
+    // refused, before any channel is given or opened (D-305, D-355; #525).
     for (const CompiledChannel& channel : config_->channels) {
         if (channel.not_run.empty()) {
             continue;
@@ -2225,15 +2225,16 @@ Status Driver::Impl::refuse_local_outputs() noexcept {
             if (!device.outputs.empty()) {
                 const std::string& name = device.outputs.front().name;
                 log(LogLevel::ERROR,
-                    "an output of this channel's backend is not served yet",
+                    "an output of this channel is not served yet",
                     {{"MESSAGE_ID", "io-outputs-not-served"},
                      {"OUTPUT", name},
-                     {"CHANNEL", channel.name}});
+                     {"CHANNEL", channel.name},
+                     {"REASON", channel.not_run}});
                 return fail_start({StatusCode::FAILED_PRECONDITION,
-                                   "outputs of this backend are not served "
+                                   "outputs of this channel are not served "
                                    "yet"},
                                   "output " + name +
-                                      ": its backend serves no outputs yet; "
+                                      ": its channel serves no outputs yet; "
                                       "the configuration is refused");
             }
         }

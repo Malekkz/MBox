@@ -2982,6 +2982,27 @@ TEST_F(IoOutputs, AnOutputOnAGpioChannelIsStillRefused) {
     EXPECT_FALSE(has(driver().err(), OPENED)) << driver().err();
 }
 
+// Nor is one on a simulator channel of a helper thread: a write in flight
+// and the helper's bounded join have no rule here yet (D-355, D-359).
+TEST_F(IoOutputs, AnOutputOnAHelperChannelIsRefused) {
+    std::string yaml(SIM_OUTPUT);
+    constexpr std::string_view KEY = "backend: simulator";
+    yaml.insert(yaml.find(KEY) + KEY.size(), ", scan: helper");
+    sources = {"cmd"};
+    with_requester({.sources = {"cmd"}, .tags = {{"other_cmd.mode", "int64"}}});
+    start_tagd({output_tags()});
+    add_active(1, ID_A, yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    const std::optional<int> status =
+        driver().wait_for_exit(std::chrono::seconds(30));
+    EXPECT_EQ(status, EXIT_ERROR) << driver().err();
+    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="io-outputs-not-served")"))
+        << driver().err();
+    EXPECT_TRUE(has(driver().err(), "scan: helper")) << driver().err();
+    EXPECT_FALSE(has(driver().err(), OPENED)) << driver().err();
+}
+
 // The version last served is not in the store any more: said once, and the
 // process runs.
 TEST_F(IoOutputs, AVersionLastServedThatIsGoneIsNotCompared) {
