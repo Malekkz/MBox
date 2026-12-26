@@ -80,6 +80,8 @@ std::optional<ScalingRule> scaling_of(const std::vector<std::string>& fields) {
             rule.offset = value;
         } else if (key == "divide_by") {
             rule.divide_by = value;
+        } else if (key == "raw_type") {
+            continue;  // the raw type, which the scaling does not take
         } else {
             return std::nullopt;
         }

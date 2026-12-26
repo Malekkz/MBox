@@ -16,6 +16,10 @@
 // - rules that validate_point_rules refuses, or that pair the tag and raw
 //   types CF-504 refuses, give BAD with OUT_OF_RANGE, never SUBSTITUTED
 //   (#169);
+// - a VALUE whose kind is not the point's raw type gives BAD with
+//   OUT_OF_RANGE, never SUBSTITUTED, and is counted as such, and no other
+//   sample is (DI 5.1; D-376). A sample is of its point's raw type unless
+//   bit 7 of its first byte draws its own kind;
 // - a write conversion that succeeds gives a pattern within its width, and
 //   on the integer path reads back as the request.
 // The features byte of the header turns each companion rule on or off and
@@ -251,10 +255,19 @@ constexpr std::size_t PATTERN_OFFSET = 4;
 constexpr std::size_t NUMBER_OFFSET = 12;
 constexpr std::size_t FLOAT_OFFSET = 20;
 
+// Bit 7 of a sample's first byte: its kind is drawn from the other bits,
+// not taken from the point's raw type, so that a protocol fault (a kind
+// that is not the raw type, D-376) occurs without hiding the other paths.
+constexpr std::uint8_t OWN_KIND = 0x80U;
+
 RawValue raw_from(std::span<const std::uint8_t> bytes,
-                  std::span<const std::byte> text) {
+                  std::span<const std::byte> text, RawKind raw_type) {
     RawValue raw;
-    raw.kind = static_cast<RawKind>(1U + (bytes[0] % KINDS));
+    raw.kind = (bytes[0] & OWN_KIND) != 0
+                   ? static_cast<RawKind>(
+                         1U + (static_cast<unsigned>(bytes[0] & ~OWN_KIND) %
+                               KINDS))
+                   : raw_type;
     raw.width = WIDTHS.at(bytes[1] % WIDTHS.size());
     raw.pattern =
         word_at(bytes, PATTERN_OFFSET) & scada::driver::width_mask(raw.width);
@@ -401,6 +414,23 @@ void check_refused(const PointRules& rules, const TagWrite& write) {
     }
 }
 
+// A VALUE of another kind than the raw type gives BAD with OUT_OF_RANGE,
+// never SUBSTITUTED, and is counted; no other sample is counted (D-376).
+void check_kind(const PointRules& rules, const RawSample& sample,
+                const ProcessedSample& out) {
+    const bool mismatch = sample.outcome == Outcome::VALUE &&
+                          sample.raw.kind != rules.raw_kind;
+    if (out.counts.kind_mismatch != mismatch) {
+        std::abort();
+    }
+    if (mismatch &&
+        (out.tag.quality != Quality::BAD ||
+         (out.tag.flags & scada::tag::to_raw(QualityFlag::OUT_OF_RANGE)) == 0 ||
+         (out.tag.flags & scada::tag::to_raw(QualityFlag::SUBSTITUTED)) != 0)) {
+        std::abort();
+    }
+}
+
 // What a run saw, by write (#165): each quality, and the paths that hold
 // or substitute a value and what follows them. Printed at exit when
 // SCADA_FUZZ_STATS is set, so that a replay of the corpus shows them.
@@ -415,6 +445,7 @@ struct Stats {
     std::uint64_t good_bools = 0;       // a BOOL tag written GOOD
     std::uint64_t good_double_points = 0;
     std::uint64_t outside_raw_range = 0;  // UNCERTAIN by `raw_range`
+    std::uint64_t kind_mismatches = 0;    // a VALUE of another kind (D-376)
 };
 
 // The process-wide counts of the run.
@@ -440,7 +471,8 @@ void print_stats() {
         std::to_string(stats.good_strings) + ", good bool " +
         std::to_string(stats.good_bools) + ", good double point " +
         std::to_string(stats.good_double_points) + ", outside raw_range " +
-        std::to_string(stats.outside_raw_range) + "\n";
+        std::to_string(stats.outside_raw_range) + ", kind mismatch " +
+        std::to_string(stats.kind_mismatches) + "\n";
     (void)std::fputs(text.c_str(), stderr);
 }
 
@@ -450,7 +482,7 @@ void print_stats() {
 void check_reach() {
     print_stats();
     const Stats& stats = run_stats();
-    const std::array<std::uint64_t, 11> needed{
+    const std::array<std::uint64_t, 12> needed{
         stats.by_quality.at(scada::tag::to_raw(Quality::GOOD)),
         stats.by_quality.at(scada::tag::to_raw(Quality::UNCERTAIN)),
         stats.substitutes,
@@ -461,7 +493,8 @@ void check_reach() {
         stats.good_strings,
         stats.good_bools,
         stats.good_double_points,
-        stats.outside_raw_range};
+        stats.outside_raw_range,
+        stats.kind_mismatches};
     if (std::ranges::find(needed, std::uint64_t{0}) != needed.end()) {
         (void)std::fputs("not every quality and path was reached\n", stderr);
         std::_Exit(EXIT_FAILURE);
@@ -673,7 +706,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
     for (std::size_t index = 0; index < samples; ++index) {
         const std::span<const std::uint8_t> bytes =
             input.subspan(HEADER_BYTES + (index * SAMPLE_BYTES), SAMPLE_BYTES);
-        const RawValue raw = raw_from(bytes, text);
+        const RawValue raw = raw_from(bytes, text, rules.raw_kind);
         const RawSample sample{
             .outcome = static_cast<Outcome>(1U + (bytes[2] % OUTCOMES)),
             .raw = raw,
@@ -692,6 +725,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
         check(out.tag);
         check_substituted(out.tag, other.tag);
         check_refused(rules, out.tag);
+        check_kind(rules, sample, out);
+        if (out.counts.kind_mismatch) {
+            ++run_stats().kind_mismatches;
+        }
         last = count(rules, &sample, out.tag, other.tag, last, true);
         const std::int64_t later = (step * SECOND) + (SECOND / 2);
         const bool stale = scada::driver::check_stale(rules, state, later, out);

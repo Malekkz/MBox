@@ -126,6 +126,9 @@ struct SampleCounts {
     bool counter_reset = false;  // `on_decrease: reset` applied
     bool became_absent = false;  // the point went ABSENT
     bool left_absent = false;    // the point was ABSENT and is no longer
+    // A VALUE whose kind is not the point's raw type (DI 5.1; D-376): the
+    // point is BAD with OUT_OF_RANGE, a protocol fault the caller records.
+    bool kind_mismatch = false;
 };
 
 // The result of processing one sample of a point. The caller keeps one and
@@ -166,7 +169,8 @@ struct SampleTimes {
 // `state`, and is valid until the next call with `state`. Rules that
 // validate_point_rules refuses give BAD with OUT_OF_RANGE for every outcome,
 // the value kept, never undefined behaviour: no marker, hold or companion
-// rule is applied to them (#169).
+// rule is applied to them (#169). So does a VALUE whose kind is not
+// `rules.raw_kind` (DI 5.1; D-376), with `out.counts.kind_mismatch` set.
 SCADA_RT void process_sample(const PointRules& rules, PointState& state,
                              const RawSample& sample,
                              std::span<const CompanionInput> companions,

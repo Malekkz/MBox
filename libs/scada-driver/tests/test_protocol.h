@@ -109,6 +109,11 @@ struct TestPoint final : ProtocolData {
     // A bit of its register: its raw shape cannot be written alone, only
     // through an encoding (`PointCaps::writable_shape`, 8.4; D-181).
     bool bit = false;
+    std::uint8_t bit_index = 0;  // of a `bit` point: 0 to 15
+    // The kind its VALUE samples are sent as in place of the point's raw
+    // type, a protocol fault the processing refuses (5.1, D-376); none:
+    // the raw type, as a protocol sends.
+    std::optional<RawKind> sent_kind;
     TextForm text = TextForm::FRAME;  // for a STRING point
 };
 

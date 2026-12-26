@@ -961,7 +961,12 @@ void process_sample(const PointRules& rules, PointState& state,
     // Rules that validate_point_rules refuses give BAD with OUT_OF_RANGE on
     // every path, the value kept: no marker, hold or companion applies to
     // them (#169; decision D-131). The compile step refuses them first.
-    const bool refused = !validate_point_rules(rules).ok();
+    // So does a VALUE whose kind is not the point's raw type (DI 5.1; #136
+    // c32, D-376): a protocol fault, never converted by its own kind.
+    const bool kind_mismatch =
+        sample.outcome == Outcome::VALUE && sample.raw.kind != rules.raw_kind;
+    out.counts.kind_mismatch = kind_mismatch;
+    const bool refused = kind_mismatch || !validate_point_rules(rules).ok();
     if (refused) {
         state.holding = false;
         work.mark = bad(flag(QualityFlag::OUT_OF_RANGE));

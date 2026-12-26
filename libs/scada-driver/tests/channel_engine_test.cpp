@@ -4155,6 +4155,90 @@ TEST(EngineChainText, AStringThatDoesNotFitTheRoomOverflowsTheChain) {
     EXPECT_FALSE(rig.tags.has_flag(0, 0, Flag::OUT_OF_RANGE));
 }
 
+// --- A sample of another kind than the raw type (5.1, D-376) ---------------
+
+// Two devices of two unsigned points each; the protocol sends point 0 of
+// each as a signed value, a protocol fault.
+CompiledChannel sample_kind_channel() {
+    CompiledChannel channel = make_channel(
+        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 2, FAST)},
+         {.name = "d2", .unit_id = 2, .points = adjacent(0, 2, FAST)}},
+        ReadRules{.max_units = LARGE});
+    channel.transport = TransportKind::TCP;
+    for (std::size_t device = 0; device < 2; ++device) {
+        test_point(channel, device, 0).sent_kind = RawKind::SIGNED;
+    }
+    return channel;
+}
+
+// Registers 0 and 1 of both units hold 5 and 6.
+void set_sample_kind_registers(Rig& rig) {
+    for (std::uint8_t unit = 1; unit <= 2; ++unit) {
+        rig.bus.set(unit, 0, 0, 5);
+        rig.bus.set(unit, 0, 1, 6);
+    }
+}
+
+// The sample of another kind is BAD with OUT_OF_RANGE, never converted, and
+// counted in `sample_kind` and in `invalid` (11.1); the point of the right
+// kind beside it is written as usual, and the answer is not broken.
+TEST(EngineSampleKind, ASampleOfAnotherKindIsBadAndCountedInInvalid) {
+    Rig rig(sample_kind_channel(), 2);
+    set_sample_kind_registers(rig);
+    ASSERT_TRUE(rig.engine.status().ok());
+    rig.run_until(300 * MILLISECOND);
+    for (std::uint32_t device = 0; device < 2; ++device) {
+        EXPECT_EQ(rig.tags.point(device, 0).quality, tag::Quality::BAD);
+        EXPECT_TRUE(rig.tags.has_flag(device, 0, Flag::OUT_OF_RANGE));
+        EXPECT_NE(rig.tags.point(device, 0).value, 5);
+        EXPECT_EQ(rig.tags.point(device, 1).quality, tag::Quality::GOOD);
+        EXPECT_EQ(rig.tags.point(device, 1).value, 6);
+        const std::uint64_t counted =
+            rig.engine.device_counts(device).sample_kind;
+        EXPECT_GE(counted, 1U) << device;
+        EXPECT_EQ(rig.engine.device_counts(device).invalid, counted);
+    }
+    EXPECT_EQ(rig.engine.counts().broken, 0U);
+}
+
+// The record is noted once per device, the first time, with the point and
+// the sample's kind, however many samples follow; the count goes on.
+TEST(EngineSampleKind, TheRecordIsNotedOncePerDevice) {
+    Rig rig(sample_kind_channel(), 2);
+    set_sample_kind_registers(rig);
+    rig.run_until(300 * MILLISECOND);
+    for (std::uint32_t device = 0; device < 2; ++device) {
+        EventRecord record;
+        EXPECT_EQ(taken(rig.engine, device, DeviceEvent::SAMPLE_KIND, &record),
+                  1U)
+            << device;
+        EXPECT_EQ(record.check, 0U);
+        EXPECT_EQ(record.reason, static_cast<std::uint8_t>(RawKind::SIGNED));
+    }
+    const std::uint64_t counted = rig.engine.device_counts(0).sample_kind;
+    rig.run_until(2 * SECOND);
+    EXPECT_GT(rig.engine.device_counts(0).sample_kind, counted);
+    for (std::uint32_t device = 0; device < 2; ++device) {
+        EXPECT_EQ(taken(rig.engine, device, DeviceEvent::SAMPLE_KIND), 0U)
+            << device;
+    }
+}
+
+// Samples of the raw type note and count nothing.
+TEST(EngineSampleKind, SamplesOfTheRawTypeNoteNothing) {
+    CompiledChannel channel = make_channel(
+        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 2, FAST)}},
+        ReadRules{.max_units = LARGE});
+    channel.transport = TransportKind::TCP;
+    Rig rig(std::move(channel), 1);
+    rig.bus.set(1, 0, 0, 5);
+    rig.run_until(300 * MILLISECOND);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(rig.engine.device_counts(0).sample_kind, 0U);
+    EXPECT_EQ(rig.engine.device_counts(0).invalid, 0U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::SAMPLE_KIND), 0U);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace

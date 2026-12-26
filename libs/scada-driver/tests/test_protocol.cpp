@@ -9,6 +9,8 @@
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
+#include "scada/driver/timing.h"
+#include "scada/driver/write_conversion.h"
 #include "scada/tag/types.h"
 
 #include <algorithm>
@@ -218,6 +220,32 @@ SCADA_RT RawSample string_sample(const TestPoint& binding, Outcome outcome,
     return RawSample{
         .outcome = outcome,
         .raw = raw_string(std::span<const std::byte>(room).first(viewed))};
+}
+
+// The units `value` of a numeric point decoded to its raw type, as a
+// protocol does (DI 5.1), or to the binding's `sent_kind`: a sample of
+// another kind is a protocol fault the processing refuses (D-376). An
+// epoch counts seconds.
+SCADA_RT RawValue decoded(const TestPoint& binding, const PointRules& rules,
+                          std::uint64_t value) noexcept {
+    const RawKind kind = binding.sent_kind.value_or(rules.raw_kind);
+    switch (kind) {
+        case RawKind::BOOL:
+            return raw_bool(binding.bit ? ((value >> binding.bit_index) & 1U) != 0
+                                        : value != 0);
+        case RawKind::TIME:
+            return raw_time(static_cast<std::int64_t>(value) * NS_PER_SECOND);
+        case RawKind::SIGNED:
+        case RawKind::UNSIGNED:
+        case RawKind::FLOAT:
+        case RawKind::STRING:
+            break;
+    }
+    // The units' width where the rules give none (rules built in code).
+    const auto units = static_cast<std::uint8_t>(UNIT_BITS * binding.count);
+    const std::uint8_t width = rules.raw_width != 0 ? rules.raw_width : units;
+    return raw_from_pattern(kind, width, value & width_mask(width))
+        .value_or(raw_unsigned(value, units));
 }
 
 }  // namespace
@@ -496,9 +524,9 @@ DecodeResult TestProtocol::decode(const CompiledDevice& device,
         }
         (void)out.add(index,
                       RawSample{.outcome = outcome,
-                                .raw = raw_unsigned(
-                                    value, static_cast<std::uint8_t>(
-                                               UNIT_BITS * binding.count))});
+                                .raw = decoded(binding,
+                                               device.points[index].rules,
+                                               value)});
     }
     return DecodeResult{.kind = Kind::SAMPLES};
 }

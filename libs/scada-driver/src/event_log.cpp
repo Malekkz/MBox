@@ -8,6 +8,7 @@
 #include "scada/driver/exchange.h"
 #include "scada/driver/identity_run.h"
 #include "scada/driver/protocol.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/transport.h"
 
 #include <algorithm>
@@ -204,7 +205,7 @@ namespace {
 // The devices' kinds of record that keep details while their first record
 // waits (D-314), and their place among a device's kept details.
 // A lost side-effect read keeps its range in `lost_` instead (D-322).
-constexpr std::size_t DETAIL_KINDS = 6;
+constexpr std::size_t DETAIL_KINDS = 7;
 constexpr std::size_t NO_DETAIL = DETAIL_KINDS;
 
 // The kinds in the order of their places; the first TEXT_KINDS keep a
@@ -212,7 +213,28 @@ constexpr std::size_t NO_DETAIL = DETAIL_KINDS;
 constexpr std::array<DeviceEvent, DETAIL_KINDS> DETAIL_ORDER{
     DeviceEvent::MISMATCH,      DeviceEvent::MATCH,
     DeviceEvent::POINT_ABSENT,  DeviceEvent::TEXT_OVER_BOUND,
-    DeviceEvent::ECHO_MISMATCH, DeviceEvent::STALE_FRAME};
+    DeviceEvent::ECHO_MISMATCH, DeviceEvent::STALE_FRAME,
+    DeviceEvent::SAMPLE_KIND};
+
+// The name of a raw kind as the configuration's raw types say it (CS A.1):
+// the KIND and RAW_TYPE of `driver-sample-kind` (D-376).
+std::string_view raw_kind_text(std::uint8_t kind) noexcept {
+    switch (static_cast<RawKind>(kind)) {
+        case RawKind::BOOL:
+            return "bool";
+        case RawKind::SIGNED:
+            return "signed";
+        case RawKind::UNSIGNED:
+            return "unsigned";
+        case RawKind::FLOAT:
+            return "float";
+        case RawKind::STRING:
+            return "string";
+        case RawKind::TIME:
+            return "time";
+    }
+    return "unknown";
+}
 
 std::size_t detail_place(DeviceEvent kind) noexcept {
     const auto* found =
@@ -256,6 +278,8 @@ std::string_view held_kind_name(std::size_t kind) noexcept {
                 return "stale frame dropped";
             case DeviceEvent::SIDE_EFFECT_LOST:
                 return "side-effect lost";
+            case DeviceEvent::SAMPLE_KIND:
+                return "wrong sample kind";
         }
         return "unknown";
     }
@@ -1173,6 +1197,10 @@ bool EventLog::push_device(std::size_t device, DeviceEvent kind,
             message = "device restart";
             message_id = "driver-device-restart";
             break;
+        case DeviceEvent::SAMPLE_KIND:
+            message = "sample of another kind than the raw type";
+            message_id = "driver-sample-kind";
+            break;
         default:
             return true;  // no such kind: nothing to log
     }
@@ -1183,6 +1211,20 @@ bool EventLog::push_device(std::size_t device, DeviceEvent kind,
     if (kind == DeviceEvent::TEXT_OVER_BOUND) {
         // Once per device: the bound in BOUND, and no COUNT (DI 5.1, D-238).
         record.add("BOUND", check.view());
+        return send_record(*queue_, level, wall_ns, message, record, timing,
+                           false);
+    }
+    if (kind == DeviceEvent::SAMPLE_KIND) {
+        // Once per device, the first one: its point, the sample's kind and
+        // the point's raw type, and no COUNT (DI 5.1, D-376).
+        const auto& points = channel_->devices[device].points;
+        if (details && events.check < points.size()) {
+            const CompiledPoint& point = points[events.check];
+            record.add("POINT", point.name)
+                .add("KIND", raw_kind_text(events.reason))
+                .add("RAW_TYPE", raw_kind_text(static_cast<std::uint8_t>(
+                                     point.rules.raw_kind)));
+        }
         return send_record(*queue_, level, wall_ns, message, record, timing,
                            false);
     }
