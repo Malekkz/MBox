@@ -106,12 +106,31 @@ private:
             while (take(size)) {
             }
         }
+        // Else the limit is not enforced here, and the test would show
+        // nothing: end it.
+        if (maps(SMALLEST)) {
+            std::cerr << "scada-io-held: a mapping is not refused: "
+                         "RLIMIT_MEMLOCK does not hold here\n";
+            std::_Exit(EXIT_FAILURE);
+        }
         std::cerr << "scada-io-held: starved\n";
     }
 
-    // One more block of `size` bytes kept; false when there is none.
+    // Whether a new mapping of `size` bytes is still given.
+    static bool maps(std::size_t size) {
+        void* const made = ::mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (made == MAP_FAILED) {
+            return false;
+        }
+        (void)::munmap(made, size);
+        return true;
+    }
+
+    // One more block of `size` bytes kept; false when there is none, or when
+    // MOST_BYTES would be passed.
     bool take(std::size_t size) {
-        if (taken_.size() == MOST_BLOCKS) {
+        if (taken_.size() == MOST_BLOCKS || size > MOST_BYTES - bytes_) {
             return false;
         }
         try {
@@ -119,6 +138,7 @@ private:
         } catch (const std::bad_alloc&) {
             return false;
         }
+        bytes_ += size;
         return true;
     }
 
@@ -129,6 +149,7 @@ private:
         }
         starved_ = false;
         taken_.clear();
+        bytes_ = 0;
         if (::munlockall() != 0 || ::setrlimit(RLIMIT_MEMLOCK, &saved_) != 0) {
             std::cerr << "scada-io-held: cannot restore the limit\n";
         }
@@ -136,6 +157,10 @@ private:
 
     static constexpr std::size_t LARGEST = std::size_t{16} << 20U;
     static constexpr std::size_t MOST_BLOCKS = 4096;
+    // Several times the heap of scada-io at its size limit (D-355: about 53
+    // MiB resident), and no danger to a shared machine where the limit of
+    // locked memory does not hold.
+    static constexpr std::size_t MOST_BYTES = std::size_t{512} << 20U;
     static constexpr std::size_t SMALLEST = std::size_t{16} << 10U;
 
     std::string path_;
@@ -143,6 +168,7 @@ private:
     bool starved_ = false;
     rlimit saved_{};
     std::vector<std::vector<std::byte>> taken_;
+    std::size_t bytes_ = 0;  // of `taken_`
 };
 
 // The command thread held between its look at the stop and its take.

@@ -336,6 +336,9 @@ HalStatus TestHal::open_channel(
 
 void TestHal::close_channel(const CompiledChannel& channel,
                             HalChannelState& state) const noexcept {
+    if (lines_->before_close) {
+        lines_->before_close();
+    }
     ++lines_->closes;
     lines_->last_close_call = ++lines_->calls;
     if (lines_->gone.exchange(false)) {

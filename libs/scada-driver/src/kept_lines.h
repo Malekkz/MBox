@@ -44,14 +44,15 @@ public:
     // As `end`: no line is left held, and none released without its end.
     ~KeptLines();
 
-    // Before any output ends: the outputs that stay, of a configuration of
-    // `channels` channels. Takes all the memory `hold` and `written` need,
-    // so that no line is lost for want of it once the scan is joined. May
-    // throw std::bad_alloc, and then holds nothing.
-    void plan(std::span<const OutputAt> staying, std::size_t channels);
+    // Before any output ends: the outputs that stay, of `config`, which every
+    // call reads until the lines are closed and which outlives it or is given
+    // to it by `own`. Takes all the memory `hold` and `written` need, so that
+    // no line is lost for want of it once the scan is joined. May throw
+    // std::bad_alloc, and then holds nothing.
+    void plan(const CompiledConfig& config, std::span<const OutputAt> staying);
     // Whether channel `index` has an output that stays.
     [[nodiscard]] bool plans(std::size_t index) const noexcept;
-    // The state of channel `index`, whose scan thread is joined.
+    // The state of channel `index`, planned, whose scan thread is joined.
     void hold(std::size_t index,
               std::unique_ptr<HalChannelState> state) noexcept;
     // The value the scan wrote last to the line of each output planned, by
@@ -64,10 +65,9 @@ public:
     }
     // The outputs of channels never opened have no line to hold: forgotten.
     void drop_not_held() noexcept;
-    // The configuration left, which every call reads until the lines are
-    // closed.
+    // The configuration planned, now this object's: no one else keeps it.
     void own(std::unique_ptr<CompiledConfig> config) noexcept {
-        config_ = std::move(config);
+        owned_ = std::move(config);
     }
     [[nodiscard]] bool empty() const noexcept { return channels_.empty(); }
 
@@ -121,7 +121,8 @@ private:
     const Hal* hal_;
     const Clock* clock_;
     std::shared_ptr<LogQueue> log_;
-    std::unique_ptr<CompiledConfig> config_;
+    const CompiledConfig* config_ = nullptr;  // from the plan to the close
+    std::unique_ptr<CompiledConfig> owned_;   // the same, once given
     std::vector<Held> channels_;
     std::vector<Output> outputs_;
     bool limited_ = false;

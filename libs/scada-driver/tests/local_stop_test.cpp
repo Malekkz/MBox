@@ -7,6 +7,7 @@
 #include "local_stop.h"
 #include "channel_end.h"
 #include "channel_opener.h"
+#include "channel_thread.h"
 #include "command_link.h"
 #include "compile_fixture.h"
 #include "fail_safe.h"
@@ -25,7 +26,9 @@
 #include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
 #include "scan_hosts.h"
+#include "scan_runner.h"
 #include "sim_transport.h"
+#include "tag_writer.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
@@ -43,6 +46,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -148,6 +152,37 @@ bool aborted(const detail::Outcome& outcome) {
     return outcome.status == SCADA_RESULT_ABORTED &&
            outcome.reason == static_cast<std::uint16_t>(Reason::NOT_STARTED) &&
            !outcome.sent;
+}
+
+// Whether `done` holds within WAIT.
+template <typename Done>
+[[nodiscard]] bool eventually(Done done) {
+    const auto deadline = std::chrono::steady_clock::now() + WAIT;
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+// What a scan thread is given for tree()'s one channel, without a tag file:
+// its context of none refuses every handle.
+std::vector<detail::ScanBegin> one_channel_begin() {
+    constexpr std::size_t POINTS = 3;
+    constexpr std::size_t OUTPUTS = 2;
+    std::vector<detail::ScanBegin> begins(1);
+    detail::PointHandles& points = begins.front().points;
+    points.first = {0};
+    points.handles.assign(POINTS, 1);
+    points.bit_first.assign(POINTS, 0);
+    points.panels.assign(OUTPUTS, SCADA_INVALID_HANDLE);
+    points.panel_first = {0};
+    points.fail_safes.assign(OUTPUTS, SCADA_INVALID_HANDLE);
+    begins.front().watch.first = {0};
+    begins.front().watch.outputs.resize(OUTPUTS);
+    return begins;
 }
 
 class LocalStopTest : public ::testing::Test {
@@ -727,6 +762,104 @@ TEST_F(LocalStopBudgetTest, ASpentBudgetFailsTheWriteAndLogsIt) {
                          "L3|output's fail-safe write failed at the "
                          "stop|MESSAGE_ID=io-failsafe-stop-failed"),
               1U);
+}
+
+// A scan runner whose scan thread runs tree()'s channel, with no tag file and
+// its log's records in `logged`. The clock stands still.
+class ScanRunnerEnd : public ::testing::Test {
+protected:
+    void SetUp() override {
+        make_log();
+        compiled_ = compile_with(hal_, tree());
+        ASSERT_TRUE(compiled_.status.ok()) << compiled_.errors;
+        thread_ = runner_.make_writer(nullptr, std::nullopt, clock_,
+                                      &scada_tag_write);
+        ASSERT_TRUE(thread_->start().ok());
+        ASSERT_TRUE(runner_
+                        .assign(*thread_, compiled_.config.channels, clock_, 0,
+                                queue_, nullptr)
+                        .ok());
+        scan().begin(one_channel_begin());
+        ASSERT_EQ(runner_.poll(clock_.monotonic_ns()), NEVER_NS);
+        ASSERT_TRUE(eventually([&] { return scan().counts(0).reads > 0; }));
+    }
+
+    void TearDown() override {
+        if (thread_ != nullptr) {
+            join();
+        }
+        runner_.release();
+    }
+
+    // Begins `end` and lets the scan's cycles carry it out, then joins it.
+    void run_end(detail::ChannelEnd end) {
+        end_ = std::move(end);
+        ASSERT_TRUE(runner_.begin_end(clock_.monotonic_ns(), SECOND_NS, end_,
+                                      failures_));
+        EXPECT_TRUE(eventually(
+            [&] { return runner_.step_end(clock_.monotonic_ns()); }));
+        join();
+    }
+
+    [[nodiscard]] std::vector<std::string> logged() {
+        EXPECT_TRUE(logger_->flush(WAIT).ok());
+        return lines_.snapshot();
+    }
+
+    [[nodiscard]] TestLines& hal_lines() { return lines_hal_; }
+    [[nodiscard]] detail::ScanRunner& runner() { return runner_; }
+
+private:
+    void make_log() {
+        Result<Logger> logger = Logger::create(
+            std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
+        ASSERT_TRUE(logger.ok());
+        logger_ = std::make_unique<Logger>(std::move(logger).value());
+        Result<std::shared_ptr<LogQueue>> queue = logger_->make_queue(16);
+        ASSERT_TRUE(queue.ok());
+        queue_ = queue.value();
+    }
+
+    [[nodiscard]] detail::ScanThread& scan() {
+        return dynamic_cast<detail::ScanThread&>(*thread_);
+    }
+
+    void join() {
+        thread_->request_stop();
+        EXPECT_TRUE(eventually([&] { return thread_->join_if_returned(); }));
+    }
+
+    TestLines lines_hal_;
+    TestHal hal_{lines_hal_};
+    HalCompiled compiled_;
+    Lines lines_;
+    std::unique_ptr<Logger> logger_;
+    std::shared_ptr<LogQueue> queue_;
+    StepClock clock_;
+    // Borrowed by the runner until its release.
+    detail::ChannelEnd end_;
+    detail::EndFailureLimit failures_;
+    detail::ScanRunner runner_{hal_, SECOND_NS / 1'000, nullptr};
+    std::unique_ptr<detail::ChannelThread> thread_;
+};
+
+// The scan runner ends what it began (the owner's ruling on #528): at its
+// close_all every journal record of the end is posted to the log before the
+// first line is released: the scan's own, the lamp's safe write, and the
+// one the end makes, the horn's, which is held and served no longer.
+TEST_F(ScanRunnerEnd, TheJournalIsPostedBeforeTheLinesAreReleased) {
+    run_end(
+        {.every = true, .gone = {{.channel = 0, .device = 0, .output = 1}}});
+    // Nothing posted yet: what the close sees is close_all's own.
+    ASSERT_EQ(count_with(logged(), "io-failsafe"), 0U);
+    std::vector<std::string> at_close;
+    hal_lines().before_close = [&] { at_close = logged(); };
+    EXPECT_EQ(runner().close_all(), 0U);
+    hal_lines().before_close = nullptr;
+    EXPECT_EQ(hal_lines().closes, 1U);
+    EXPECT_EQ(count_with(at_close, "TO=applied"), 1U);
+    EXPECT_EQ(count_with(at_close, "EVENT=uncontrolled"), 1U);
+    EXPECT_EQ(at_close, logged());
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

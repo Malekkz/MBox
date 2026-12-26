@@ -3261,7 +3261,7 @@ bool Driver::Impl::plan_kept() noexcept {
         });
         auto planned =
             std::make_unique<detail::KeptLines>(*hal_, *clock_, main_queue_);
-        planned->plan(staying, config_->channels.size());
+        planned->plan(*config_, staying);
         planned_lines_ = std::move(planned);
         return true;
     } catch (const std::bad_alloc&) {
@@ -5558,7 +5558,7 @@ bool Driver::Impl::release() noexcept {
     logged_refused_.clear();
     config_ = nullptr;
     if (kept_lines_ && owned_) {
-        // The lines held are read through it until they are closed.
+        // The configuration the lines are held with, theirs from now on.
         kept_lines_->own(std::move(owned_));
         if (change_.has_value() && change_->late) {
             kept_lines_->limit_passed_before();

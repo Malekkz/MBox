@@ -48,13 +48,15 @@ KeptLines::~KeptLines() {
     end();
 }
 
-void KeptLines::plan(std::span<const OutputAt> staying, std::size_t channels) {
-    channels_.reserve(channels);
+void KeptLines::plan(const CompiledConfig& config,
+                     std::span<const OutputAt> staying) {
+    channels_.reserve(config.channels.size());
     outputs_.reserve(staying.size());
     for (const OutputAt& place : staying) {
         outputs_.push_back(
             Output{.place = place, .written = std::nullopt, .gone = false});
     }
+    config_ = &config;
 }
 
 bool KeptLines::plans(std::size_t index) const noexcept {
@@ -227,6 +229,8 @@ void KeptLines::close() noexcept {
 }
 
 void KeptLines::end() noexcept {
+    // A plan never carried out has no line of its own to end.
+    drop_not_held();
     if (config_ != nullptr) {
         for (Output& output : outputs_) {
             end_output(output);
@@ -243,7 +247,8 @@ void KeptLines::release() noexcept {
     }
     channels_.clear();
     outputs_.clear();
-    config_.reset();
+    config_ = nullptr;
+    owned_.reset();
 }
 
 }  // namespace scada::driver::detail
