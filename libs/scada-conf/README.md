@@ -218,8 +218,9 @@ raw type, a read range outside the table); CF-602 for two points of one
 device that read one register as whole values or write a bit in common;
 CF-601 for two devices of one channel whose registers meet; CF-610 for a
 `side_effect` or `exclusive` range read in two poll groups, read by an
-identity check or written, and for any range overlapping a range of
-another kind; CF-615
+identity check or written, for a `no_read` range read by a point or an
+identity check (D-374, with a parity test against the framework's
+planner), and for any range overlapping a range of another kind; CF-615
 for a function a point needs that `functions` excludes, with no
 substitution; warning CW-607 for an `idle_timeout` shorter than the
 device's slowest poll or `backoff_max`, with no `keepalive`. The warnings
@@ -250,7 +251,10 @@ condition whose slowest input is polled more slowly than its task runs (not
 for a virtual tag); CF-904 for an `rt_required` task that reads a tag a protocol
 driver owns, directly or through virtual tags; CF-905 for an internal tag
 written by two tasks or by a task other than its own; CF-917 for an output
-whose `task` is not the task of the program that drives it (D-373).
+whose `task` is not the task of the program that drives it (D-373);
+CF-310 for an internal tag no program writes and an output no program
+drives that name no task, in a tree whose `control/tasks.yaml` has no
+`normal` (D-374).
 
 Stage 6 builds the tag set of a tree that stages 1 to 5 accept
 (`src/tag_set_builder.cpp`, contract section 12, D-161; slice 101a of
@@ -381,7 +385,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-301 | `src/tag_names.cpp` |
 | CF-302 | `src/tag_names.cpp` |
 | CF-303 | `src/references.cpp` |
-| CF-310 | `src/expression_types.cpp`, `src/merged_points.cpp`, `src/references.cpp`, `src/tag_names.cpp` |
+| CF-310 | `src/expression_types.cpp`, `src/merged_points.cpp`, `src/references.cpp`, `src/tag_names.cpp`, `src/task_rules.cpp` (the default task, D-374) |
 | CF-311 | `src/tag_names.cpp` (`applies_to`); `src/expression_types.cpp` (expressions) |
 | CF-312 | `src/tag_names.cpp` |
 | CF-401 | `src/expand.cpp` |

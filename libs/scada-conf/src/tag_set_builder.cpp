@@ -813,6 +813,9 @@ private:
         } else if (task.empty()) {
             task = DEFAULT_TASK;
         }
+        // A task that does not exist is CF-310 of stage 5: given, of the
+        // references; the default `normal`, of the task rules (D-374). This
+        // CF-1011 is kept as a guard that no tree reaches.
         const auto owner_name = task_owner_.find(task);
         if (owner_name == task_owner_.end()) {
             error_place(place, CF_TAG_SET,
@@ -943,8 +946,10 @@ private:
         return false;
     }
 
-    // A tag of a task's thread: `task`, or `normal` when it is empty; one of
-    // no task is CF-1011, as for an internal tag.
+    // A tag of a task's thread: `task`, or `normal` when it is empty. Stage
+    // 5 refuses a task that does not exist (CF-310: the references, the
+    // run-time expressions for interlocks, the task rules for an output's
+    // default, D-374); this CF-1011 is kept as a guard that no tree reaches.
     void make_task_tag(std::string_view name, const TagInfo& info,
                        std::string_view task, std::string_view what) {
         if (task.empty()) {
