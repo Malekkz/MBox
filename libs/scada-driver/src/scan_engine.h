@@ -233,7 +233,7 @@ public:
 
     // The outputs of channel `index`, each device's in order (none out of
     // range), and the reopens of output `output` among them at hold: its
-    // level not known, so its target UNCERTAIN until its next OK write
+    // level not known, so its target BAD NOT_INIT until its next OK write
     // (the committee on #525, D-351). Any thread.
     [[nodiscard]] std::size_t output_count(std::size_t index) const noexcept {
         return index < channels_.size() ? channels_[index].row_of.size() : 0;
@@ -537,13 +537,14 @@ private:
     // At the take-over of a reopened state (13.5; the committee on #525,
     // D-351): each output's row told of the reopen (FailSafeTable::
     // reopened), the target of an output the open requested at its safe
-    // value shown as that write's, and that of any other output UNCERTAIN,
-    // its level not known, with its reopen counted for the main thread.
+    // value shown as that write's, and that of any other output BAD with
+    // NOT_INIT, its level not known, with its reopen counted for the main
+    // thread.
     SCADA_RT void reopen_outputs(Channel& channel) noexcept;
-    // Writes the target `point_index` of `device` UNCERTAIN, its value kept
-    // and no LOCAL_TIME: a level not known (reopen_outputs).
-    SCADA_RT void show_uncertain(Channel& channel, std::uint32_t device,
-                                 std::uint32_t point_index) noexcept;
+    // Writes the target `point_index` of `device` BAD with NOT_INIT, as
+    // before any write: a level not known (reopen_outputs).
+    SCADA_RT void show_not_init(Channel& channel, std::uint32_t device,
+                                std::uint32_t point_index) noexcept;
     SCADA_RT void fail_unopened(Channel& channel, OpenStatus status) noexcept;
     SCADA_RT void take_fail_safe_requests(std::int64_t now) noexcept;
     SCADA_RT void publish_stop() noexcept;

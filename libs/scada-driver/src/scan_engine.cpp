@@ -400,12 +400,8 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
         // input state starts again, as at an attach; its tag stays ABSENT
         // until the first read that delivers it.
         const std::int64_t now = clock_->monotonic_ns();
-        // An output's target keeps its state: reopen_outputs shows it.
         for (std::uint32_t index = 0; index < channel.points.size(); ++index) {
             const PointRef ref = channel.points[index];
-            if (!ref.input) {
-                continue;
-            }
             const CompiledPoint& point =
                 channel.served.compiled->devices[ref.device].points[ref.point];
             reset_point_state(channel.states[index], point.rules.tag_type, now);
@@ -459,7 +455,7 @@ SCADA_RT void ScanEngine::reopen_outputs(Channel& channel) noexcept {
                              out.fail_safe.safe_shown);
                 continue;
             }
-            show_uncertain(channel, device, out.point);
+            show_not_init(channel, device, out.point);
             // A held output was never driven by this process (W1): its
             // level was never one it set, so no reopen of it is counted.
             if (out.held.empty()) {
@@ -473,8 +469,8 @@ SCADA_RT void ScanEngine::reopen_outputs(Channel& channel) noexcept {
     publish_fail_safe_states(channel);
 }
 
-SCADA_RT void ScanEngine::show_uncertain(Channel& channel, std::uint32_t device,
-                                         std::uint32_t point_index) noexcept {
+SCADA_RT void ScanEngine::show_not_init(Channel& channel, std::uint32_t device,
+                                        std::uint32_t point_index) noexcept {
     const CompiledPoint& point =
         channel.served.compiled->devices[device].points[point_index];
     if (!point.rules.has_tag) {
@@ -482,12 +478,12 @@ SCADA_RT void ScanEngine::show_uncertain(Channel& channel, std::uint32_t device,
     }
     const std::uint32_t index = channel.first_point[device] + point_index;
     PointState& state = channel.states[index];
-    // The line was requested as it was: its level is not known, and nothing
-    // this process set stands. UNCERTAIN, the value last shown kept, with
-    // no LOCAL_TIME, so that it differs from a written value's UNCERTAIN
-    // (the committee on #525, D-351); the next OK write settles it.
-    state.quality = tag::Quality::UNCERTAIN;
-    state.flags = 0;
+    // The line was requested as it was: its level is not known, and after
+    // a device reset it is likely the chip's power-on default, not what
+    // this process last wrote. BAD with NOT_INIT, as before any write, so
+    // that no old level is shown (the SCADA review of PR 596; D-351); the
+    // next OK write settles it as any write does.
+    reset_point_state(state, point.rules.tag_type, clock_->monotonic_ns());
     state.source_time_ns = clock_->realtime_ns();
     processed_ = ProcessedSample{
         .write_tag = true,

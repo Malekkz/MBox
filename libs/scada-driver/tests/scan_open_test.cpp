@@ -964,6 +964,58 @@ std::size_t count_of(const std::vector<detail::FailSafeRecord>& records,
                       }));
 }
 
+// Forwards to the test's RecordingTags and, each time device 0 is written
+// RUNNING, calls `at_running`: a test sees what was settled when a
+// requester could first see the device RUNNING. Single-threaded.
+class RunningWatch final : public TagSink {
+public:
+    explicit RunningWatch(RecordingTags& tags) : tags_(&tags) {}
+    SCADA_RT void write_point(std::uint32_t device, std::uint32_t point,
+                              const ProcessedSample& sample) noexcept override {
+        tags_->write_point(device, point, sample);
+    }
+    SCADA_RT void device_state(std::uint32_t device,
+                               DeviceStatus state) noexcept override {
+        tags_->device_state(device, state);
+        if (device == 0 && state == DeviceStatus::RUNNING && at_running_) {
+            at_running_();
+        }
+    }
+    SCADA_RT void fail_safe_state(std::uint32_t device, std::uint32_t output,
+                                  std::int64_t state) noexcept override {
+        tags_->fail_safe_state(device, output, state);
+    }
+    SCADA_RT void delivery_begins() noexcept override {
+        tags_->delivery_begins();
+    }
+    SCADA_RT void delivery_ends() noexcept override { tags_->delivery_ends(); }
+    SCADA_RT void sample_begins(std::uint32_t device, std::uint32_t point,
+                                std::size_t text_bytes) noexcept override {
+        tags_->sample_begins(device, point, text_bytes);
+    }
+    void channel_link(ChannelLink link) noexcept override {
+        tags_->channel_link(link);
+    }
+
+    // The hook called at each RUNNING of device 0.
+    void on_running(std::function<void()> hook) {
+        at_running_ = std::move(hook);
+    }
+
+private:
+    RecordingTags* tags_;
+    std::function<void()> at_running_;
+};
+
+// What a test reads at RUNNING: the lamp's target, its row and its count.
+struct AtRunning {
+    tag::Quality quality = tag::Quality::BAD;
+    std::uint16_t flags = 0;
+    std::int64_t value = -1;
+    FailSafeState row = FailSafeState::NONE;
+    std::uint64_t reopens = 0;
+};
+
 // d1 with the button, the lamp, and a horn on line 6, both outputs safe at
 // a control loss; the largest back-off at 1 s.
 class ScanGoneOutputTest : public ScanOpenTest {
@@ -1401,6 +1453,38 @@ TEST_F(ScanGoneOutputTest, AFailedRowStartsAfreshAtASuccessfulReopen) {
     EXPECT_EQ(count_of(records, LAMP_ROW, detail::FailSafeEvent::REOPEN), 1U);
 }
 
+// The order of the take-over (the C++ review of PR 596): the reopen's
+// outputs are settled before the device is published RUNNING, so that a
+// requester that sees RUNNING finds the safe target shown and its row
+// APPLIED.
+TEST_F(ScanGoneOutputTest, TheOutputsAreSettledBeforeTheDeviceIsRunning) {
+    RunningWatch watch(tags_);
+    AtRunning seen{};
+    watch.on_running([this, &seen] {
+        if (engine_ == nullptr) {
+            return;
+        }
+        seen = AtRunning{.quality = tags_.point(0, LAMP).quality,
+                         .flags = tags_.point(0, LAMP).flags,
+                         .value = tags_.point(0, LAMP).value,
+                         .row = engine_->fail_safe_state(LAMP_ROW)};
+    });
+    open(watch);
+    applied();
+    lines_hal_.gone.store(true);
+    clock_.advance(1);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    reopen();
+    seen = AtRunning{};
+    engine_->scan();
+    EXPECT_EQ(seen.quality, tag::Quality::UNCERTAIN);
+    EXPECT_NE(seen.flags & static_cast<std::uint16_t>(SCADA_FLAG_LOCAL_TIME),
+              0);
+    EXPECT_EQ(seen.value, 0);  // safe_state: off
+    EXPECT_EQ(seen.row, FailSafeState::APPLIED);
+}
+
 // A row that never wrote is left alone: NONE claims nothing.
 TEST_F(ScanGoneOutputTest, ARowWithNoConditionIsLeftAlone) {
     open(tags_);
@@ -1468,11 +1552,14 @@ protected:
     }
 };
 
-// An output with no safe value is reopened as it is: its target UNCERTAIN,
-// the value last shown kept and no LOCAL_TIME, its reopen counted; no
-// earlier order is written again; the next OK write settles it (the
-// committee on #525, Q2 and rule 2).
-TEST_F(ScanReopenHoldTest, AHeldOutputIsUncertainUntilItsNextOkWrite) {
+// An output with no safe value is reopened as it is (the committee on #525,
+// Q2 and rule 2; the SCADA review of PR 596): its level is not known, and
+// after a device reset likely the chip's power-on default, so its target
+// shows no old level: BAD with NOT_INIT, not the "on" it had. Its reopen is
+// counted, no earlier order is written again, and the next OK write
+// settles the target as any write does (UNCERTAIN with LOCAL_TIME: a local
+// output is never read back, 13.2).
+TEST_F(ScanReopenHoldTest, AHeldOutputIsNotInitUntilItsNextOkWrite) {
     open(tags_);
     Order lamp_on = lamp_order();
     ASSERT_TRUE(link_.admit(lamp_on));
@@ -1482,27 +1569,76 @@ TEST_F(ScanReopenHoldTest, AHeldOutputIsUncertainUntilItsNextOkWrite) {
     lines_hal_.gone.store(true);
     engine_->scan();
     ASSERT_EQ(engine_->counts(0).gone, 1U);
-    lines_hal_.lines[LAMP_LINE].level = false;  // a reset chip
     reopen();
-    lines_hal_.lines[LAMP_LINE].level = false;
+    lines_hal_.lines[LAMP_LINE].level = false;  // a reset chip's default
     engine_->scan();
     engine_->scan();
-    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, writes);  // no replay
-    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::UNCERTAIN);
-    EXPECT_EQ(tags_.point(0, LAMP).flags, 0);
-    EXPECT_EQ(tags_.point(0, LAMP).value, 1);
+    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+    EXPECT_NE(tags_.point(0, LAMP).value, 1);  // not the old "on"
     EXPECT_EQ(engine_->uncertain_reopens(0, 0), 1U);
     EXPECT_EQ(engine_->output_name(0, 0), "lamp_cmd");
-    Order off = lamp_order();
-    off.list = OrderList::OFF;
-    off.value.written = bool_value(false);
-    ASSERT_TRUE(link_.admit(off));
+    Order again = lamp_order();
+    ASSERT_TRUE(link_.admit(again));
     engine_->scan();
     EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::UNCERTAIN);
     EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
-    EXPECT_EQ(tags_.point(0, LAMP).value, 0);
+    EXPECT_FALSE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+    EXPECT_EQ(tags_.point(0, LAMP).value, 1);
     EXPECT_EQ(engine_->uncertain_reopens(0, 0), 1U);
+}
+
+// The same order for a held output: at RUNNING its target already reads
+// BAD NOT_INIT and its reopen is counted (the C++ review of PR 596).
+TEST_F(ScanReopenHoldTest, AHeldOutputIsSettledBeforeTheDeviceIsRunning) {
+    RunningWatch watch(tags_);
+    AtRunning seen{};
+    watch.on_running([this, &seen] {
+        if (engine_ == nullptr) {
+            return;
+        }
+        seen = AtRunning{.quality = tags_.point(0, LAMP).quality,
+                         .flags = tags_.point(0, LAMP).flags,
+                         .reopens = engine_->uncertain_reopens(0, 0)};
+    });
+    open(watch);
+    Order lamp_on = lamp_order();
+    ASSERT_TRUE(link_.admit(lamp_on));
+    engine_->scan();
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    reopen();
+    seen = AtRunning{};
+    engine_->scan();
+    EXPECT_EQ(seen.quality, tag::Quality::BAD);
+    EXPECT_NE(seen.flags & static_cast<std::uint16_t>(SCADA_FLAG_NOT_INIT), 0);
+    EXPECT_EQ(seen.reopens, 1U);
+}
+
+// An output its backend holds (W1) was never driven by this process: at a
+// reopen its target reads BAD NOT_INIT, as any output reopened as it is,
+// but its reopen is not counted and logs nothing (D-351).
+class ScanReopenBackendHeldTest : public ScanReopenHoldTest {
+protected:
+    void SetUp() override {
+        lines_hal_.holds_outputs = true;
+        ScanReopenHoldTest::SetUp();
+    }
+};
+
+TEST_F(ScanReopenBackendHeldTest, ItsTargetIsNotInitAndItsReopenNotCounted) {
+    open(tags_);
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    reopen();
+    engine_->scan();
+    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 0U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
 }
 
 // The end and the reopen under ThreadSanitizer, many times: the scan
