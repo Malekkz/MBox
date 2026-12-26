@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.38 |
+| Contract version | 0.40 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -310,7 +310,8 @@ with the commit.
 - A **percentage** is a string of a decimal number followed by `%`: `0.5%`.
   Where a key takes "a number or a percentage" (`deadband`), a percentage
   is relative to the tag's `range` (section 5.1), which must then be given
-  (CF-505).
+  (CF-505). A deadband is at least 0, as a number or a percentage; a
+  negative one is CF-204.
 
 ### 2.3 Numbers and values
 
@@ -567,8 +568,8 @@ repeat:
 ```
 
 - A **parameter** has a `type` (`int`, `number`, `bool`, `string`, `enum` with
-  `values`, `set` with `values`), an optional `default`, and `min` and `max`
-  for numbers. An instance gives values in `params`. A parameter without a
+  `values`, `set` with `values`), an optional `default`, `min` and `max`
+  for numbers, and an optional `description` (text, section 2.1). An instance gives values in `params`. A parameter without a
   default and without a value is CF-411; a value of the wrong type or out of
   range is CF-412. A `set` value is a list of its `values`; `'meter' in
   options` is true when the string is in the list (section 5.6).
@@ -1412,7 +1413,7 @@ Settings (reference 9.1):
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `mode` | `on_change`, `periodic`, `both` | Required |
-| `deadband` | number or percentage | `on_change`: least change that gives a sample. Default 0 (every change) |
+| `deadband` | number or percentage, at least 0 | `on_change`: least change that gives a sample. Default 0 (every change) |
 | `interval` | duration, `10ms` upward | `periodic`, `both`: sample period, required for them. `on_change`: the least time between two samples of the tag, a rate limit (as in the reference 12.3 example, `{ policy: process_default, interval: 1s }` on an `on_change` policy); a change within it is sampled when it ends, so the last value is never lost |
 | `max_interval` | duration | `on_change`, `both`: a sample is forced after this time |
 | `raw_retention` | duration | Required |
@@ -1526,7 +1527,7 @@ An output is the configured controllable point of reference 8.1. Keys:
 | `limits` | `{ min, max, ranges, rate, release }` | none | Value validation (reference 8.2, step 4), in engineering units: `min`, `max`, or `ranges`, a list of `[lo, hi]` intervals (a union); `rate` (most change per second); `release` (below) |
 | `interlocks` | list of interlock references, or `{ on: [...], off: [...] }` | required for kinds other than `setpoint` | Reference 8.2, step 5. The map form gives the interlocks per commanded direction (a close only when an earth switch is open, an open always). Ruled by the product owner (O-21) |
 | `refresh` | duration, `1s` to `1d` | none | `kind: setpoint` only. The driver writes the accepted value again at this period, for devices whose setpoint lapses or that fall back when writes stop. Ruled by the product owner (X-5) |
-| `auto_deadband` | number | 0 | For `setpoint` outputs driven by a program: `scada-control` posts a new AUTO request only when the value moved by more than this (reference 7.2, step 3 posts on change) |
+| `auto_deadband` | number, at least 0 | 0 | For `setpoint` outputs driven by a program: `scada-control` posts a new AUTO request only when the value moved by more than this (reference 7.2, step 3 posts on change) |
 | `safe_state` | per kind: `off`, `on` or `hold` for `single` and `double` (for `double`, `off` is code 1 open, `on` code 2 closed); `{ value }`, `{ raw }` or `hold` for `setpoint`; `hold` only for `step`, `pulse` and `trigger` | required (reference 12.5). A fail-safe key with `safe` and a `safe_state` of `hold` is CF-722 | The state the output is driven to when a rule says "safe". `value` is in engineering units, `raw` is the raw pattern written as it stands (section 2.3). A `step`, `pulse` or `trigger` has no safe action: its `safe_state`, `on_shutdown`, `on_control_loss` and `on_generation_change` must be `hold` (CF-719) |
 | `failsafe_retry` | duration, `1s` to `60s` | `5s` | The first interval at which a fail-safe write that was not confirmed is repeated while its condition holds; it doubles after each time-out, up to 60 s (driver interface contract 8.13.4, section 7.4) |
 | `failsafe_max_refusals` | 1 to 10 | 3 | After this many refusals of the fail-safe write (as the driver interface contract 8.13.4 counts them), the repeats stop, `<output>.failsafe` becomes 3 and an alarm is raised; they also stop when a write limit is spent; a new condition starts them again (8.13.3, 8.13.4) |
@@ -1807,7 +1808,7 @@ Keys of an alarm:
 | `name` | tag name | none | Required for `type: expression`: the base name of its state tags |
 | `type` | `high_high`, `high`, `low`, `low_low`, `deviation`, `rate_of_change`, `state`, `bad_quality`, `expression` | required | Reference 10.1 |
 | `limit` | number, or tag reference | required for the four limit types, `deviation`, `rate_of_change` | A tag reference makes the limit adjustable (reference 10.1) |
-| `deadband` | number or percentage | 0 | Hysteresis on return to normal |
+| `deadband` | number or percentage, at least 0 | 0 | Hysteresis on return to normal |
 | `setpoint` | tag reference | required for `deviation` | Alarm when the absolute difference exceeds `limit` |
 | `per` | duration | `1s` for `rate_of_change` | Rate is change per this time |
 | `alarm_on` | value or list | required for `state` | Values, or enumeration names, that are the alarm state |
@@ -4174,6 +4175,7 @@ the reference finds it.
 | 0.36 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 1, c44.T4, c47.5 and c71, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-367), with driver interface contract 0.47. 7.2 and 7.4: the `scada-io` defaults `on_shutdown: safe` and `on_control_loss: { action: safe, after: 0s }` are for a `single`, `double` or `setpoint` output; a `step`, `pulse` or `trigger` defaults to `hold` in every fail-safe key on every protocol, and a dangerous target holds by default. 7.2: the dangerous-output rule is reworded so that it gives no default `safe_state`, which stays required (CF-710). New **CW-725** for a `step`, `pulse` or `trigger` on `scada-io` that leaves out `on_shutdown` or `on_control_loss`. 7.2 and 7.4 (c71): `on_generation_change: safe` holds while the restart runs and goes safe once it exceeds its limit, as `hold` does (driver interface contract 8.13.2). **Migration:** the behaviour of `scada-conf` and the drivers does not change; the contract now says what they do. Silent change against the former text: it gave a `step`, `pulse` or `trigger` on `scada-io` the default `safe`, under which CF-719 refused one without these keys; `scada-conf` has defaulted them to `hold` since D-124, so such an output holds on shutdown and on control loss. CW-725 names each one where a key is left out; writing `on_shutdown: hold` and `on_control_loss: { action: hold }` silences it. No tree that this software accepted is refused. |
 | 0.37 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c35.25, c35.26 and c35.27, option B each, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-377). 5.1 and 5.2: a manual STRING tag without `retain` is not retained; CF-507 is at `retain: true` only. 6: `default_policy` logs a STRING tag `on_change` whatever its mode, with its other settings (`interval` as the least time between two samples); a STRING tag that names a `periodic` or `both` policy, or gives such a mode, stays CF-803. 8 and 10.8: CF-815 also covers `deviation` and `rate_of_change` on a BOOL tag. Migration: c35.25 and c35.26, no valid tree changes (a manual STRING tag without `retain`, and a STRING tag without `logging` under a periodic or `both` default policy, were refused and are now accepted); c35.27, a valid tree with a `deviation` or `rate_of_change` alarm on a BOOL tag is now refused with CF-815 at stage 5. |
 | 0.38 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 1, c8.1, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-366). 10.6: **CW-609**, a device that no request can probe without reading a `side_effect` or `exclusive` range, given by the framework at stage 7 with CW-606 and CW-608; 13.1 accepts it from a check (as a warning only; `CF-609` is CF-1012). **Migration:** a file with such a device, accepted without a word before, now gets CW-609 at stage 7; it stays valid. The device's behaviour once demoted changes with driver interface contract 7.4 (it is no longer probed by a poll cycle that reads its side-effect range). No key or default changes. |
+| 0.40 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, C-4 option A and C-6 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-379). 2.2, 6 and 8: a `deadband` is at least 0, as a number or a percentage; a negative one is CF-204 at stage 3, for a logging deadband and for an alarm's hysteresis. 7: `auto_deadband` is at least 0 as well (D-379 extends the ruling to every deadband). 4.4: a template parameter takes an optional `description`. Migration: a valid tree with a negative `deadband` (number or percentage) or a negative `auto_deadband` is now refused with CF-204 at stage 3; give 0 or a positive value. A parameter with `description`, CF-201 before, is now accepted; no valid tree changes for it. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
