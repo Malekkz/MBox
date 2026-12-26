@@ -37,10 +37,13 @@
 // counters are written every 10 s (D-389), all channels in the same cycle.
 // `scada_tag_write` is wrapped too, and each armed cycle's work (from the
 // return of one sleep to the next sleep) and its writes are kept. A cycle
-// with more writes than the median cycle is one that wrote counters. The
+// with COUNTER_WRITES more writes than the median cycle, or more, is one
+// that wrote counters: those write 9 or 10 tags here, where a state's or a
+// status's change writes 1 to 4 more than the median (measured, D-389). The
 // line ends with `cycle_us=P50/P99/MAX` of every cycle's work,
-// `counter_cycles=K`, and `counter_us=P50/P99/MAX` of those K cycles' work, in
-// microseconds, measured only, for the jitter of D-344.
+// `counter_cycles=K`, `counter_us=P50/P99/MAX` of those K cycles' work, in
+// microseconds, measured only, for the jitter of D-344, and `armed_ms=T`,
+// the milliseconds from the first armed wake to the last.
 //
 // The source of a minor fault (#557, D-357): the reporter thread snapshots
 // the process's mappings and present pages when the first armed cycle has
@@ -156,6 +159,10 @@ std::array<std::int64_t, CYCLES> work_ns{};
 std::array<std::uint32_t, CYCLES> cycle_writes{};
 std::atomic<std::uint32_t> writes_now{0};
 std::atomic<std::int64_t> woke_ns{0};
+std::atomic<std::int64_t> first_woke_ns{0};
+// A cycle that wrote counters writes at least this many tags more than the
+// median cycle (D-389).
+constexpr std::uint32_t COUNTER_WRITES = 5;
 // The self-test of the capture: whether the scan thread touches `untouched`
 // at its TOUCH_AT-th armed sleep, and the page it touches, which nothing
 // else does.
@@ -352,8 +359,9 @@ std::string spread_us(std::vector<std::int64_t> values) {
            std::to_string(values.back() / NS_PER_US);
 }
 
-// "cycle_us=... counter_cycles=K counter_us=...": the work of every
-// recorded cycle, and of those that wrote more tags than the median cycle.
+// "cycle_us=... counter_cycles=K counter_us=... armed_ms=T": the work of
+// every recorded cycle, and of those that wrote counters, and the time from
+// the first armed wake to the last.
 // Main thread, after the run.
 std::string work_text() {
     const std::size_t count = std::min<std::size_t>(
@@ -370,13 +378,20 @@ std::string work_text() {
     const std::uint32_t median = sorted.empty() ? 0 : sorted[sorted.size() / 2];
     std::vector<std::int64_t> counters;
     for (std::size_t index = 0; index < writes.size(); ++index) {
-        if (writes[index] > median) {
+        if (writes[index] >= median + COUNTER_WRITES) {
             counters.push_back(all[index]);
         }
     }
+    constexpr std::int64_t NS_PER_MS = 1'000'000;
+    const std::int64_t first = first_woke_ns.load(std::memory_order_relaxed);
+    const std::int64_t armed_ms =
+        first > 0
+            ? (woke_ns.load(std::memory_order_relaxed) - first) / NS_PER_MS
+            : 0;
     return "cycle_us=" + spread_us(all) +
            " counter_cycles=" + std::to_string(counters.size()) +
-           " counter_us=" + spread_us(counters);
+           " counter_us=" + spread_us(counters) +
+           " armed_ms=" + std::to_string(armed_ms);
 }
 
 }  // namespace
@@ -463,6 +478,9 @@ int __wrap_clock_nanosleep(clockid_t clock, int flags, const timespec* request,
                 woke.tv_nsec;
             lateness_ns.at(before) = woke_at - deadline;
             woke_ns.store(woke_at, std::memory_order_relaxed);
+            if (before == 0) {
+                first_woke_ns.store(woke_at, std::memory_order_relaxed);
+            }
             late_count.fetch_add(1, std::memory_order_relaxed);
         }
         return slept;

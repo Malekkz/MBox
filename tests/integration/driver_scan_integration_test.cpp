@@ -4176,14 +4176,20 @@ void print_lateness(const std::string& err) {
 
 // The work of each cycle, and of the cycles that wrote the system tags'
 // counters (#518, D-344): every 10 s (D-389), all channels in one cycle, so
-// one or two in the 10,000 cycles of about 10 s here, at least one. The
-// times are measured only: printed for the record.
+// one or two in the 10,000 cycles of about 10 s here: at least one, and at
+// most one more than the whole periods of the run's measured time, so that
+// counters written every second again fail here too (the C++ review of
+// PR 627). The times are measured only: printed for the record.
 void print_cycle_work(const std::string& err) {
     const std::string cycle = counted_word(err, "cycle_us");
     const std::string counter = counted_word(err, "counter_us");
     EXPECT_FALSE(cycle.empty()) << err;
     EXPECT_FALSE(counter.empty()) << err;
-    EXPECT_GE(counted(err, "counter_cycles"), 1U) << err;
+    constexpr std::uint64_t COUNTER_PERIOD_MS = 10'000;
+    const std::uint64_t counters = counted(err, "counter_cycles");
+    EXPECT_GE(counters, 1U) << err;
+    EXPECT_LE(counters, 1 + (counted(err, "armed_ms") / COUNTER_PERIOD_MS))
+        << err;
     std::cout << "scan cycle work, p50/p99/max in us: " << cycle << "; the "
               << counted_word(err, "counter_cycles")
               << " cycles that wrote counters, p50/p99/max in us: " << counter
