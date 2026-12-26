@@ -434,6 +434,12 @@ data_plane:
   plane (section 12.7). The editor says so before the commit (D-26).
 - Network, time and security changes need the confirm-or-revert step of
   reference 12.4.
+- A `data_plane.processes` entry names one of the processes of section 12.2
+  (CF-212 otherwise, at stage 3). One for a process the tree does not run
+  (`io` without an `io` channel, `drv-<protocol>` without a channel of that
+  protocol) has no effect and is CW-1017 at its key, at stage 6, so that a
+  misspelt driver name does not silently keep the defaults (#136 c61.5,
+  D-392).
 
 ## 4. Templates and device instances
 
@@ -2221,6 +2227,7 @@ runtime diagnostics only.
 | CF-1016 | The expanded file of one process would exceed the limits of section 13.3 (size, nodes, depth) | `process {name}: the expanded configuration has {n} {unit}, the limit is {limit}` |
 | CF-1014 | A task named `cmd` (its queues would be those of `scada-cmd`, section 12.3) | `task name cmd is reserved` |
 | CW-1015 | A process needs more threads, descriptors or locked memory than the limits of its installed unit (`/usr/share/scada/unit-limits.json`, installed with the units by #105). Nothing writes a unit file at run time | `process {name} needs {n} {resource}; its unit allows {limit}` |
+| CW-1017 | A `data_plane.processes` entry for a process the tree does not run (section 3; #136 c61.5, D-392). Stage 6 | `data_plane.processes.{process} names no process of the tree` |
 
 A refusal of the tag-set builder names the configuration line that caused it:
 the tag's definition, the channel file of an owner, `system.yaml` for data
@@ -4194,6 +4201,7 @@ the reference finds it.
 | 0.41 | 2026-12-26 | 0.39 and 0.40 are other changes'. Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. 18,000 is where the p99 of the read reaches the bound on the slowest machine measured, and 3,500 is below a fifth of the bound on every one (D-355). Both are provisional upper limits until the target board is measured (#41): they may then be raised with a minor version; a board slower than those measured would lower them, so it is measured before outputs go to hardware. A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
 | 0.42 | 2026-12-26 | With driver interface contract DI-R2 (#136 batch 2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-370), so that the two contracts never disagree. 4.6 `lost_after_timeouts`: the word-for-word quote of DI 7.3 follows its new text (a probe's answer never empties the run; the eligible units leave out a device whose identity check is pending; with none eligible the run's length alone decides; D-10, D-15, c34.3). 4.6 `retries`: what is retried (D-12). 4.6 `backoff`: a re-demotion after a probe's recovery doubles it (c12.5). 4.9: `decreases` fires on a counter's wrap (c36.1). 10.6 CW-606: a lower-priority group may be starved too (c80). **Migration:** text aligned to DI-R2; no behaviour change. No key, default or `config_hash` changes. |
 | 0.43 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c17.1 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-381). A.1: `baud` is one of Linux's standard terminal rates from 300 to 4,000,000 bit/s, listed; another rate within that range is CF-205 at stage 3 (the ruling's "as CF-204" read as the existing stage-3 schema refusal; CF-205 is the code for a value outside an enumerated set). The Modbus `configure` refuses it too (CF-641, `baud {rate} is not a standard terminal rate (CS A.1)`), so check mode agrees. **Migration:** a tree with a `baud` within 300 to 4,000,000 that is not a standard rate (250,000, say), accepted before, is now refused at stage 3. Such a channel could never connect: the transport refused the rate at connect (D-141). No other tree changes. |
+| (number at release) | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c61.5 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-392). 3 and 10.10: new **CW-1017** at stage 6 for a `data_plane.processes` entry for a process the tree does not run (`io` without an `io` channel, `drv-<protocol>` without a channel of that protocol); such an entry has no effect. A name that is no process at all was and stays CF-212 at stage 3. **Migration:** no tree that was accepted is refused, and none that was refused is accepted. A tree with such an entry has one more warning per entry. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

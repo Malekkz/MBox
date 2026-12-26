@@ -519,6 +519,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-1014 | `src/tag_set_builder.cpp` (stage 6) |
 | CW-1013 | #102 (stage 7: a protocol whose driver is not installed) |
 | CW-1015 | #105 (the limits of the installed units) |
+| CW-1017 | `src/tag_set_builder.cpp` (stage 6; D-392) |
 | CF-651 | #104 (the Modbus `configure`; stage 5 gives CF-615, D-120) |
 | CF-652 | #104 (the Modbus `configure`, stage 7; D-122) |
 | CF-653 | #104 (the Modbus `configure`, stage 7; D-122) |
