@@ -105,7 +105,7 @@
           ]
         },
         "refresh": { "description": "setpoint only. Default none", "type": "string", "x-scada-type": "duration", "x-scada-min": "1s", "x-scada-max": "1d" },
-        "auto_deadband": { "description": "In engineering units. Default 0", "$ref": "point.schema.json#/$defs/number" },
+        "auto_deadband": { "description": "In engineering units, at least 0. Default 0", "type": "number", "x-scada-type": "number", "minimum": 0 },
         "safe_state": {
           "description": "Required",
           "oneOf": [
