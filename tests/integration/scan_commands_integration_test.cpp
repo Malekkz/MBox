@@ -117,6 +117,9 @@ struct Wiring {
     // The lamp has no safe value (`safe_state: hold`): a reopen requests it
     // as it is (D-351).
     bool no_safe_value = false;
+    // The channel's first open is a REOPEN, as the driver marks a channel
+    // whose device went GONE while its lines were held (D-351).
+    bool reopen_first = false;
 };
 
 // Every record as `|KEY=VALUE` fields, for the tests of what is logged.
@@ -558,6 +561,15 @@ private:
         std::vector<ScanBegin> begins;
         begins.push_back(begin_of(wiring, button, lamp));
         thread_->begin(std::move(begins), wiring.grace_ns);
+        first_open(wiring);
+    }
+
+    // The main thread's first open, a REOPEN where the wiring marks it, and
+    // the scan running on it.
+    void first_open(const Wiring& wiring) {
+        if (wiring.reopen_first) {
+            runner_->reopen_next(0);
+        }
         (void)runner_->poll(clock_.monotonic_ns());
         using scada::driver::DeviceStatus;
         const DeviceStatus wanted = wiring.open_fails ? DeviceStatus::CONNECTING
@@ -924,6 +936,21 @@ TEST_F(ScanCommands, AnOutputReopenedAsItWasIsLoggedUncertain) {
                         "OUTPUT=lamp_cmd", "EPISODES=1"}));
     EXPECT_EQ(records_with({"MESSAGE_ID=io-output-level-uncertain"}), 1U);
     EXPECT_EQ(writes(), 1U);  // the DIRECT's: nothing written again
+}
+
+// A channel the driver marked a reopen (its device went GONE while its
+// lines were held across a generation change) is taken over as one with
+// no GONE of the scan's own (the SCADA review of PR 596): the output with
+// no safe value is logged uncertain.
+TEST_F(ScanCommands, AChannelMarkedAReopenIsLoggedUncertain) {
+    Wiring wiring;
+    wiring.no_safe_value = true;
+    wiring.reopen_first = true;
+    ASSERT_TRUE(runs(wiring));
+    main_thread_looks(0);
+    EXPECT_TRUE(logged({"MESSAGE_ID=io-output-level-uncertain",
+                        "OUTPUT=lamp_cmd", "EPISODES=1"}));
+    EXPECT_EQ(writes(), 0U);
 }
 
 // A selection held when its channel goes (the committee on #525, D-351):

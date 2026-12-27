@@ -1111,6 +1111,42 @@ protected:
         return config_.channels[0].connection.reconnect_max_ns;
     }
 
+    // Control lost before the channel is open: both rows PENDING, nothing
+    // written, as when the engine of a new generation starts (D-355).
+    void pending_before_the_open() {
+        build(tags_);
+        host_.set(true, ControlRead::UP);
+        engine_->scan();
+        host_.set(true, ControlRead::DOWN);
+        clock_.advance(1);
+        engine_->scan();
+        ASSERT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::PENDING);
+        (void)journal(*engine_);
+    }
+
+    // The first open, a REOPEN as the opener was told or found, taken over:
+    // the lamp's row APPLIED by the open, with its `reopen` record, and
+    // nothing written (D-351).
+    void the_reopen_is_the_rows_write() {
+        lines_hal_.lines[LAMP_LINE].level = true;  // found high
+        ASSERT_EQ(opener_->poll(clock_.monotonic_ns() + max_ns()), NEVER_NS);
+        EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+        EXPECT_TRUE(opener_->slot(0).reopened());
+        EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);  // at its safe value
+        the_take_over_is_the_rows_write();
+    }
+
+    // The scan's take-over of that open: the row APPLIED with its `reopen`
+    // record, the lamp not written again.
+    void the_take_over_is_the_rows_write() {
+        engine_->scan();
+        EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::APPLIED);
+        const std::vector<detail::FailSafeRecord> records = journal(*engine_);
+        EXPECT_GE(count_of(records, detail::FailSafeEvent::REOPEN), 1U);
+        EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+        EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    }
+
     // The main thread takes the gone state back and, at the maximum
     // back-off, opens it again.
     void reopen() {
@@ -1473,6 +1509,43 @@ TEST_F(ScanGoneOutputTest, AFailedFirstOpenWithoutALevelIsRetriedAtStart) {
     EXPECT_EQ(lines_hal_.reopens, 0U);
 }
 
+// The scan's take-over follows the open's kind as the opener handed it
+// over, not the scan's own GONE (the SCADA review of PR 596): a failed
+// open at LEVEL retried as a REOPEN applies the safe row and journals it.
+TEST_F(ScanGoneOutputTest, ARetryAfterAFailedLevelOpenIsTakenOverAsAReopen) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    lamp.fail_safe.at_start = AtStart::LEVEL;
+    lamp.fail_safe.start_level = raw_bool(true);
+    lines_hal_.absent = true;
+    (void)opener_->poll(clock_.monotonic_ns());
+    lines_hal_.absent = false;
+    pending_before_the_open();
+    the_reopen_is_the_rows_write();
+}
+
+// The same for a channel whose device went GONE while its lines were held
+// across a generation change, marked by the main thread (D-351, D-355).
+TEST_F(ScanGoneOutputTest, AChannelMarkedAReopenIsTakenOverAsOne) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    lamp.fail_safe.at_start = AtStart::SAFE;  // as KeptLines hands it over
+    opener_->reopen_next(0);
+    pending_before_the_open();
+    the_reopen_is_the_rows_write();
+}
+
+// A first open that is a START is taken over as one: no `reopen` record,
+// the row still PENDING and written by the scan.
+TEST_F(ScanGoneOutputTest, AStartIsNotTakenOverAsAReopen) {
+    pending_before_the_open();
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
+    EXPECT_FALSE(opener_->slot(0).reopened());
+    engine_->scan();
+    const std::vector<detail::FailSafeRecord> records = journal(*engine_);
+    EXPECT_EQ(count_of(records, detail::FailSafeEvent::REOPEN), 0U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+}
+
 // The first open holds an output whose `at_start` is hold; the reopen
 // requests it at its safe value all the same (the committee on #525,
 // D-351), and its target shows that write.
@@ -1715,6 +1788,46 @@ TEST_F(ScanReopenHoldTest, AReopenNeverUsesTheLevelLastWritten) {
     engine_->scan();
     EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
     EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+}
+
+// An output with no safe value opened by a REOPEN that is not after the
+// scan's own GONE (the SCADA review of PR 596): a failed open at LEVEL
+// retried, or a channel marked by the main thread. Either way its target
+// reads NOT_INIT and its reopen is counted for io-output-level-uncertain.
+TEST_F(ScanReopenHoldTest, ARetryAfterAFailedLevelOpenIsNotInitAndCounted) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    lamp.fail_safe.at_start = AtStart::LEVEL;
+    lamp.fail_safe.start_level = raw_bool(true);
+    lines_hal_.absent = true;
+    (void)opener_->poll(clock_.monotonic_ns());
+    lines_hal_.absent = false;
+    lines_hal_.lines[LAMP_LINE].level = false;
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns() + max_ns()), NEVER_NS);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);  // not LEVEL
+    build(tags_);
+    engine_->scan();
+    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 1U);
+}
+
+TEST_F(ScanReopenHoldTest, AChannelMarkedAReopenIsNotInitAndCounted) {
+    opener_->reopen_next(0);
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    build(tags_);
+    engine_->scan();
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 1U);
+}
+
+// A START of the same output is no reopen: nothing counted.
+TEST_F(ScanReopenHoldTest, AStartIsNotCounted) {
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    build(tags_);
+    engine_->scan();
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 0U);
 }
 
 // An output its backend holds (W1) was never driven by this process: at a

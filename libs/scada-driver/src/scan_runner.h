@@ -377,6 +377,14 @@ public:
     // come, NEVER_NS without an opener. With `open` false no channel is
     // opened, the rest is done, and NEVER_NS is returned (D-354).
     std::int64_t poll(std::int64_t now, bool open = true) noexcept;
+    // Main thread, after `assign` and before the first `poll`: channel
+    // `index`'s opens are reopens until one succeeds (D-351): its device
+    // answered GONE while its lines were held (KeptLines::reopens).
+    void reopen_next(std::size_t index) noexcept {
+        if (opener_) {
+            opener_->reopen_next(index);
+        }
+    }
     // Main thread: what scada_tag_map_status returned just now, for rule 2
     // of control lost (#308; D-272), stamped with the clock given at the
     // assign, by which the scan judges its age. Nothing without a scan

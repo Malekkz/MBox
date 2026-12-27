@@ -88,6 +88,12 @@ public:
     // `hold`, never LEVEL (D-351). One the new configuration does not serve
     // after all ends when the lines are closed.
     void hand_over(CompiledConfig& next) noexcept;
+    // After `hand_over`: the channels of the new configuration, by index,
+    // that have an output whose channel went GONE while held. Their opens
+    // are reopens (D-351), so that the scan's take-over is a reopen's too.
+    [[nodiscard]] std::span<const std::size_t> reopens() const noexcept {
+        return reopens_;
+    }
 
     // Closes every line, right before the opener opens them again: first
     // each output that `hand_over` found gone writes its `on_shutdown`.
@@ -129,6 +135,7 @@ private:
     std::unique_ptr<CompiledConfig> owned_;   // the same, once given
     std::vector<Held> channels_;
     std::vector<Output> outputs_;
+    std::vector<std::size_t> reopens_;  // set by hand_over
     bool limited_ = false;
 };
 

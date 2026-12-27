@@ -195,6 +195,7 @@ TEST_F(KeptLinesTest, AnOutputThatStaysIsReopenedAtItsLevel) {
     EXPECT_EQ(next_keys(LAMP).at_start, AtStart::LEVEL);
     EXPECT_EQ(next_keys(LAMP).start_level.pattern, 1U);
     EXPECT_EQ(next_keys(HORN).at_start, AtStart::LEVEL);
+    EXPECT_TRUE(kept_->reopens().empty());  // not gone: a START
     kept_->close();
     EXPECT_EQ(lines_.closes, 1U);
     EXPECT_EQ(lines_.lines[LAMP_LINE].safe_writes, 0U);
@@ -318,6 +319,10 @@ TEST_F(KeptLinesTest, AChannelGoneWhileHeldIsNotWrittenAgain) {
     kept_->hand_over(next_);
     EXPECT_EQ(next_keys(LAMP).at_start, AtStart::SAFE);
     EXPECT_EQ(next_keys(HORN).at_start, AtStart::SAFE);
+    // Its channel's opens are reopens, so that the scan's take-over is a
+    // reopen's (the SCADA review of PR 596): named once.
+    ASSERT_EQ(kept_->reopens().size(), 1U);
+    EXPECT_EQ(kept_->reopens().front(), 0U);
     kept_->close();
     EXPECT_EQ(lines_.closes, 1U);
     EXPECT_EQ(lines_.calls_after_close, 0U);

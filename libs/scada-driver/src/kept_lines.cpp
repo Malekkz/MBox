@@ -176,6 +176,7 @@ void KeptLines::hand_over(CompiledConfig& next) noexcept {
         return;
     }
     try {
+        reopens_.clear();
         const std::vector<OutputAt> gone = gone_outputs(*config_, next);
         const std::vector<OutputAt> served = served_outputs(next);
         for (Output& output : outputs_) {
@@ -205,6 +206,10 @@ void KeptLines::hand_over(CompiledConfig& next) noexcept {
                 keys.at_start =
                     keys.safe.has_value() ? AtStart::SAFE : AtStart::HOLD;
                 keys.start_level = RawValue{};
+                if (std::ranges::find(reopens_, found->channel) ==
+                    reopens_.end()) {
+                    reopens_.push_back(found->channel);
+                }
                 continue;
             }
             keys.at_start =
@@ -212,7 +217,9 @@ void KeptLines::hand_over(CompiledConfig& next) noexcept {
             keys.start_level = output.written.value_or(RawValue{});
         }
     } catch (const std::bad_alloc&) {
-        // Not known which stay: each takes its end, the safe side (Q5).
+        // Not known which stay: each takes its end, the safe side (Q5); no
+        // output stays, so no channel needs to be marked a reopen.
+        reopens_.clear();
         for (Output& output : outputs_) {
             output.gone = true;
         }

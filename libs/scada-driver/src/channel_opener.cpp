@@ -123,12 +123,12 @@ bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
     // that came back may be a new or a reset one (13.5; D-351). So after an
     // open at LEVEL that failed: the device may have gone and come back,
     // and must not be given the level written last.
-    const bool reopen = entry.gone || entry.level_lost;
+    const bool reopen = entry.gone || entry.reopen_due;
     const HalStatus status = hal_->open_channel(
         channel, reopen ? OpenKind::REOPEN : OpenKind::START, state);
     bool placed = false;
     if (status == HalStatus::OK && state != nullptr) {
-        placed = place(index, *state);
+        placed = place(index, *state, reopen);
         if (!placed) {
             // Refused by its placement (D-359): the lines are released, and
             // the open counts as FAILED below, retried at the back-off.
@@ -138,7 +138,12 @@ bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
     }
     if (placed) {
         entry.state = std::move(state);
-        entry.level_lost = false;
+        // Only a later GONE makes the next try a reopen again. No test sees
+        // this clear: the opener lives one generation, and none of them
+        // fails an open after a success on the same channel without a
+        // GONE, which reopens anyway. Kept so that a stale flag can never
+        // make a START a REOPEN (D-351).
+        entry.reopen_due = false;
         if (entry.gone) {
             // The device is back (13.5): one limited record.
             entry.gone = false;
@@ -158,7 +163,7 @@ bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
         state.reset();
     }
     if (opens_at_level(channel)) {
-        entry.level_lost = true;
+        entry.reopen_due = true;
     }
     const std::int64_t max_ns =
         std::max<std::int64_t>(channel.connection.reconnect_max_ns, 1);
@@ -307,7 +312,8 @@ std::string_view reason_name(PlacementReason reason) noexcept {
 
 }  // namespace
 
-bool ChannelOpener::place(std::size_t index, HalChannelState& state) noexcept {
+bool ChannelOpener::place(std::size_t index, HalChannelState& state,
+                          bool reopen) noexcept {
     const HalPlacement placed = hal_->placement(channels_[index], state);
     if (placed.call_bound_ns <= 0 || placed.call_bound_ns > MAX_CALL_BOUND_NS) {
         // 13.1: a call bound above the cap fails the open, so that the stop
@@ -322,7 +328,8 @@ bool ChannelOpener::place(std::size_t index, HalChannelState& state) noexcept {
             return false;
         }
     }
-    slots_[index]->hand_over(&state, placed.helper, placed.call_bound_ns);
+    slots_[index]->hand_over(&state, placed.helper, placed.call_bound_ns,
+                             reopen);
     log_placement(index, placed, {});
     return true;
 }

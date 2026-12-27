@@ -398,8 +398,11 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
         return;
     }
     // Taken over (13.5): from this cycle on the channel is read and
-    // written. `at_start` was applied in the open itself.
-    const bool reopened = channel.gone;
+    // written. `at_start` was applied in the open itself. The take-over is
+    // a reopen's when the open was one, as the opener handed it over: after
+    // a GONE, and also after a failed open at LEVEL or a GONE while the
+    // lines were held across a generation change (D-351).
+    const bool reopened = slot->reopened();
     if (channel.gone) {
         // A reopen after the device came back (13.5; D-346): each point's
         // input state starts again, as at an attach; its tag stays ABSENT

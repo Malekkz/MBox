@@ -601,7 +601,9 @@ void run_gone(ReadClock& clock, TestLines& lines, detail::ChannelSlot& slot,
             lines.gone.store(true);
         }
         if (cycle == run.hand_at && run.reopened != nullptr) {
-            slot.hand_over(run.reopened);
+            // A try after a GONE is a REOPEN, as the opener hands it over
+            // (D-351).
+            slot.hand_over(run.reopened, false, MAX_CALL_BOUND_NS, true);
         }
         engine.scan();
     }
