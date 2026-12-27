@@ -66,8 +66,6 @@ constexpr std::string_view GPIO_NOT_RUN =
 constexpr std::string_view HELPER_OUTPUTS_NOT_RUN =
     "outputs on a helper thread (scan: helper) are not served in this build "
     "yet (#107)";
-constexpr std::string_view IIO_NOT_RUN =
-    "the iio backend is not in this build yet (#107)";
 
 // The keys each profile type takes besides `type` (B.3), and which of them
 // it requires.
@@ -512,9 +510,6 @@ void describe_channel(Describer& describer, NodeId item,
                        "channel " + channel.name +
                            ": simulated: inputs are not read from and "
                            "outputs are not written to hardware");
-    } else if (*backend == Backend::IIO && channel.enabled &&
-               channel.not_run.empty()) {
-        channel.not_run = std::string(IIO_NOT_RUN);
     }
 #if !SCADA_IO_GPIO_V2
     if (*backend == Backend::GPIO && channel.enabled &&

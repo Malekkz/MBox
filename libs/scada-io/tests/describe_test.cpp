@@ -356,9 +356,10 @@ TEST(IoDescribe, AHelperChannelWithAnOutputIsCompiledAndNotRun) {
     EXPECT_TRUE(scanned.config.channels.at(0).not_run.empty());
 }
 
-// A gpio or iio channel is compiled and not run until its backend is
-// built (DI 11.3).
-TEST(IoDescribe, GpioAndIioChannelsAreCompiledAndNotRun) {
+// A gpio channel with an output is compiled and not run until the gpio
+// outputs come (DI 11.3); an iio channel is compiled and run (107-h1,
+// D-403).
+TEST(IoDescribe, GpioAndIioChannelsAreCompiled) {
     const IoCompiled gpio =
         compile_io(lamp_tree("safe", "backend: gpio, chip: board-gpio"));
     ASSERT_TRUE(gpio.status.ok()) << gpio.errors;
@@ -370,6 +371,7 @@ TEST(IoDescribe, GpioAndIioChannelsAreCompiledAndNotRun) {
         "backend: iio, device: adc0",
         "          - { name: v, address: { channel: in_voltage0 } }\n"));
     ASSERT_TRUE(iio.status.ok()) << iio.errors;
+    EXPECT_TRUE(iio.config.channels.at(0).not_run.empty());
     const PointBinding* voltage = point_binding(device_of(iio).points.at(0));
     ASSERT_NE(voltage, nullptr);
     EXPECT_FALSE(voltage->digital);
