@@ -33,6 +33,14 @@ target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
 target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
   "SCADA_DRIVER_VECTORS=\"${PROJECT_SOURCE_DIR}/libs/scada-driver/tests/golden/driver-vectors.txt\"")
 
+# Stage 5 of scada-conf against the Modbus configure on every raw type's
+# `field`: a field is refused by both or by neither (c21.8, D-394).
+scada_add_test(scada-drv-modbus-field-parity-test KIND unit
+  SOURCES field_parity_test.cpp
+  DEPENDS scada::drv-modbus scada::driver scada::conf scada::test-support)
+target_include_directories(scada-drv-modbus-field-parity-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+
 # Stage 5 of scada-conf against the framework's planner on random devices:
 # a read of a `no_read` range is refused by both or by neither (c43.2,
 # D-374). A test of its own; under the sanitizers it runs fewer devices of

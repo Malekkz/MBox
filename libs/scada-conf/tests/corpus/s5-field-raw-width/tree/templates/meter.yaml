@@ -1,0 +1,9 @@
+template: meter
+protocol: modbus
+bit_order: lsb0
+points:
+  - { name: low_ok, address: { table: holding, register: 1, type: uint8, byte: low, field: [0, 7] } }
+  - { name: low_wide, address: { table: holding, register: 2, type: int8, byte: high, field: [4, 8] } }
+  - { name: pair_ok, address: { table: holding, register: 3, type: int32, field: [16, 31] } }
+  - { name: pair_wide, address: { table: holding, register: 5, type: uint32, field: [24, 32] } }
+  - { name: real, address: { table: holding, register: 7, type: float32, field: [0, 3] } }
