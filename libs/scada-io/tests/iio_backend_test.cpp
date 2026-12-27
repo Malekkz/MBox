@@ -294,11 +294,12 @@ TEST(IioSysfs, ADeviceNameIsIioDeviceAndDigits) {
     }
 }
 
-TEST(IioSysfs, AnAttributeNameIsLettersDigitsAndUnderscores) {
+TEST(IioSysfs, AnAttributeNameIsLettersDigitsUnderscoresAndHyphens) {
     EXPECT_TRUE(iio::attribute_name("in_voltage0_raw"));
+    EXPECT_TRUE(iio::attribute_name("in_voltage1-voltage2_raw"));
     EXPECT_TRUE(iio::attribute_name("name"));
     for (const std::string_view bad :
-         {"", "../name", "a/b", ".", "in voltage", "x-y"}) {
+         {"", "../name", "a/b", ".", "..", "in voltage", "x.y", "a:b"}) {
         EXPECT_FALSE(iio::attribute_name(bad)) << bad;
     }
     EXPECT_FALSE(iio::attribute_name(std::string(65, 'a')));
@@ -534,6 +535,19 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<OpenCase>& each) {
         return each.param.name;
     });
+
+// A differential channel, named with a `-`, is read as any other.
+TEST(IioBackend, ADifferentialChannelIsRead) {
+    Fixture fixture(input("d", "in_voltage1-voltage2"));
+    ASSERT_TRUE(fixture.temp.has_value());
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    fixture.device("iio:device0", "adc",
+                   {{"in_voltage1-voltage2_raw", "-34\n"}});
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    HalStatus status = HalStatus::FAILED;
+    EXPECT_TRUE(value_of(fixture.read(status), 0, -34.0));
+    EXPECT_EQ(status, HalStatus::OK);
+}
 
 // A device whose name cannot be read is passed over when another has the
 // name: it is not the one.

@@ -3563,7 +3563,8 @@ public:
     could not be read and none matched (it might be the one); for a channel
     with only `_input`, "channel {c} has no `_raw` (only `_input`); not
     supported"; for a channel name that is not an attribute name (only
-    letters, digits and `_`, at most 64 bytes with the suffix); and for
+    letters, digits, `_` and `-`, at most 64 bytes with the suffix, so a
+    differential channel such as `in_voltage1-voltage2` is one); and for
     EACCES and every other error. Each failed open is logged as
     `io-iio-channel-not-opened` (11.3).
   - `placement`: a helper, reason `IIO`, call bound 1 s, fixed, with no

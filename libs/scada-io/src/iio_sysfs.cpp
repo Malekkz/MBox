@@ -41,9 +41,11 @@ constexpr std::uint64_t MAX_MAGNITUDE = std::uint64_t{1} << 53U;
 constexpr std::uint64_t DECIMAL = 10;
 constexpr int MAX_INTERRUPTED = 3;
 
+// A character of an attribute's name: a differential channel's has a `-`
+// (`in_voltage1-voltage2_raw`); none is a `/` or a `.`.
 bool letter_or_digit(char each) noexcept {
     return (each >= 'a' && each <= 'z') || (each >= 'A' && each <= 'Z') ||
-           (each >= '0' && each <= '9') || each == '_';
+           (each >= '0' && each <= '9') || each == '_' || each == '-';
 }
 
 // The path of `attribute` of `device` under `root`, both names checked.

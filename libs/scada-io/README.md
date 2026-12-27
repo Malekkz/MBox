@@ -140,7 +140,7 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
     device's name cannot be read and none matched, a channel has only
     `_input` ("channel {c} has no `_raw` (only `_input`); not supported":
     a processed value would be scaled twice), a channel name is not an
-    attribute name (only letters, digits and `_`, so no configuration text
+    attribute name (only letters, digits, `_` and `-`, so no configuration text
     reaches another file), and for EACCES or any other error. One WARNING
     record, "iio channel not opened" (MESSAGE_ID
     `io-iio-channel-not-opened`), with CHANNEL, REASON and, when it

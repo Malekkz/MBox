@@ -72,7 +72,8 @@ public:
 // A directory laid out as the IIO bus's devices directory: `root` holds
 // the devices' directories (or links to them). A device's name is a
 // `iio:device` followed by digits; an attribute's name holds only letters,
-// digits and `_`, so that no name from a configuration reaches another file.
+// digits, `_` and `-` (a differential channel's, `in_voltage1-voltage2`), so
+// that no name from a configuration reaches another file.
 class SysfsTree final : public Sysfs {
 public:
     explicit SysfsTree(std::string root) noexcept;
@@ -100,7 +101,8 @@ private:
 // Whether `name` is a device directory's name: `iio:device` and digits.
 [[nodiscard]] bool device_name(std::string_view name) noexcept;
 
-// Whether `name` can name an attribute: 1 to 64 letters, digits and `_`.
+// Whether `name` can name an attribute: 1 to 64 letters, digits, `_` and
+// `-`.
 [[nodiscard]] bool attribute_name(std::string_view name) noexcept;
 
 // The value of a `_raw` attribute's text, the integer the converter gave:
