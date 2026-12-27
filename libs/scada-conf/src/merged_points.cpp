@@ -762,8 +762,10 @@ private:
     //   does;
     // - `int64` does not hold `uint64`, nor `uint64` a signed raw type,
     //   without a scaling (`check_scaling_range`).
-    // Other pairs (`epoch`, `datetime`, `mod10k`; `float64` on a 64-bit
-    // integer) are not refused here; they are on #136. False after a CF-504.
+    // - a device time (`epoch`, `datetime`) is held by `int64` only (D-396).
+    // `mod10k` is held as any integer its range fits (`check_scaling_range`),
+    // and `float64` on a 64-bit integer is accepted, exact to 2^53 (4.7;
+    // D-396). False after a CF-504.
     // validate_point_rules in libscada-driver refuses the string and bool
     // pairs and a counter on a floating raw too, for every protocol; the two
     // must change together (#169).
@@ -783,6 +785,11 @@ private:
             return refuse();
         }
         if (type == "bool" && raw != "bool") {
+            return refuse();
+        }
+        // A device time is an INT64 tag of nanoseconds (A.2; #136 c21.9 P5,
+        // D-396): the processing writes it into no other type.
+        if ((raw == "epoch" || raw == "datetime") && type != "int64") {
             return refuse();
         }
         const bool floating = raw == "float32" || raw == "float64";

@@ -824,7 +824,25 @@ value is at most 10^16 − 1; D-398); `kind: double_point` and `enum` give
 `int64`. A FLOAT64
 holds integers exactly up to 2^53; a 64-bit counter scaled by a fraction is
 written as a raw integer point plus a virtual tag. A `value_type` that cannot
-hold the raw type is CF-504.
+hold the raw type is CF-504; which hold which (D-396):
+
+| Raw type | `bool` | `int64` | `uint64` | `float64` | `string` |
+|---|---|---|---|---|---|
+| `bool` | yes | yes (0, 1) | yes (0, 1) | yes | no |
+| `int8` to `int64` | no | yes | without a scale, no | yes | no |
+| `uint8` to `uint32` | no | yes | yes | yes | no |
+| `uint64` | no | without a scale, no | yes | yes | no |
+| `float32`, `float64` | no | no, but for a code (D-134) | no, but for a code | yes | no |
+| `string`, `bytes` | no | no | no | no | yes |
+| `mod10k` | no | yes | yes | yes | no |
+| `epoch`, `datetime` | no | yes | no | no | no |
+
+"Without a scale" is the raw range, of the type or of its `field` (a signed
+type's field is sign-extended, so it can be negative): with a scale, raw ×
+gain + offset must fit instead (CF-516), and a value at run time that does
+not fit is BAD with OVERFLOW. `float64` holds integers exactly up to 2^53
+only: an `int64` or `uint64` raw, or a `mod10k` of `count: 4`, beyond it is
+rounded.
 
 **Scaling.** The engineering value is computed from the raw value in this
 order, in binary64 unless every step stays an integer:
@@ -4220,6 +4238,7 @@ the reference finds it.
 | 0.48 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c61.5 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-392). 3 and 10.10: new **CW-1017** at stage 6 for a `data_plane.processes` entry for a process the tree does not run (`io` without an `io` channel, `drv-<protocol>` without a channel of that protocol); such an entry has no effect. A name that is no process at all was and stays CF-212 at stage 3. **Migration:** no tree that was accepted is refused, and none that was refused is accepted. A tree with such an entry has one more warning per entry. |
 | 0.49 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c25.8 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-391). 10.3: CF-311's text names what the pattern looks for: `matches no point` for a pattern of `applies_to`, which matches points, and `matches no tag` for an expression's pattern, as before. **Migration:** only the text of CF-311 at `applies_to` changes; no tree that was accepted is refused, and none that was refused is accepted. |
 | 0.xx | 2026-12-27 | A bug fix against A.2, from the committee's table for #136 batch 2 c21.9 (P4, ruled by the SCADA reviewer; #591, D-398). 4.7: the derived value type of `epoch` and `datetime`, and of `mod10k` whatever its `count`, is `int64`, as A.2 ("converted to INT64 ns UTC") and the framework's compile already had it; scada-conf derived `float64`, so the tag set held a FLOAT64 tag that the driver's start refused (its tag-type check). **Migration:** a tree with an `epoch` or `datetime` point and no `value_type` validated, then failed at the driver's start; it now validates and runs, its tag INT64. A tree that writes `value_type: float64` on one is #136 c21.9 P5's. The same for `mod10k`: the compile derived UINT64 for one of `count: 4` (64 bits), scada-conf `int64`, so such a tree failed at the driver's start; both now derive `int64`, whatever its `count`. A `mod10k` that writes `value_type: uint64` or `int64` is accepted at both stages, as before (its range fits either; stage 5's range rule). |
+| 0.xx | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c21.9 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365), pair by pair by the SCADA reviewer (#591, D-396). 4.7 gives the table of which value type holds which raw type. Stage 5 and the framework's compile now give the same answer for every pair without a scale. P1: a signed raw type (or its field) in `uint64` without a scale is refused at both. P2: a `uint64` raw (of 64 bits after its `field`) in `int64` without a scale is refused at both (`mod10k` is not one). P5: `epoch` and `datetime` are held by `int64` only. P3: an integer past 2^53 in `float64` is kept, as 4.7 says. **Migration:** stage 5 already refused P1 and P2, so a tree that validated is not changed by them; the compile now refuses them too (a file written by hand, or a protocol's check at stage 7). A point with `epoch` or `datetime` and `value_type: uint64` or `float64`, accepted before but BAD on every sample, is now refused at both stages (CF-504, CF-641); write `int64` or leave `value_type` out. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
