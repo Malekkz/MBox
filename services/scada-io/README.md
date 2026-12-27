@@ -12,8 +12,8 @@ backend only, on the scan thread (D-355). A channel with an output on a
 `gpio` or `iio` backend, or with `scan: helper`, is not run: it is not opened,
 its points read as a disabled channel's, its output's lines are not driven
 (`driver-channel-not-run`, and `io-outputs-not-served` at ERROR), and every
-other channel runs (D-305). The check mode refuses such an output on `gpio`
-or `iio` (CF-671), so only a tree that was active before an upgrade has one.
+other channel runs (D-305). The check mode refuses each such output
+(CF-671), so only a tree that was active before an upgrade has one.
 
 What becomes of an output's line (D-355):
 - **At a stop** its `on_shutdown` is written before the lines are released.

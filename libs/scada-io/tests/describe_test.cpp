@@ -383,6 +383,30 @@ TEST(IoDescribe, AGpioOutputIsCf671InTheCheckAndNotRunAtRunTime) {
     EXPECT_TRUE(compile_io(lamp_tree(), std::nullopt, true).status.ok());
 }
 
+// The same for an output on a simulator channel with `scan: helper`, which
+// this build does not serve either (D-355): not run at run time, CF-671 in
+// the check, with that reason.
+TEST(IoDescribe, AHelperChannelOutputIsCf671InTheCheckAndNotRunAtRunTime) {
+    const std::string tree =
+        lamp_tree("safe", "backend: simulator, scan: helper");
+    const IoCompiled run = compile_io(tree);
+    ASSERT_TRUE(run.status.ok()) << run.errors;
+    EXPECT_FALSE(run.config.channels.at(0).not_run.empty());
+    EXPECT_EQ(run.errors.find("CF-671"), std::string::npos) << run.errors;
+    const IoCompiled checked = compile_io(tree, std::nullopt, true);
+    EXPECT_FALSE(checked.status.ok());
+    EXPECT_NE(checked.errors.find("CF-671"), std::string::npos)
+        << checked.errors;
+    EXPECT_NE(checked.errors.find("channel c1: output lamp_cmd: outputs on "
+                                  "a helper channel are not served by this "
+                                  "build (D-355)"),
+              std::string::npos)
+        << checked.errors;
+    EXPECT_TRUE(compile_io(lamp_tree("safe", "backend: simulator, scan: auto"),
+                           std::nullopt, true)
+                    .status.ok());
+}
+
 TEST(IoDescribe, GpioAndIioChannelsAreCompiledAndNotRun) {
     const IoCompiled gpio =
         compile_io(lamp_tree("safe", "backend: gpio, chip: board-gpio"));

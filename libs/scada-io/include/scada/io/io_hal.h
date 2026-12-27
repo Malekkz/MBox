@@ -56,9 +56,10 @@ inline constexpr std::uint16_t CF_CHIP_NUMBER = 666;
 inline constexpr std::uint16_t CF_NOT_READ_IN_TIME = 667;
 inline constexpr std::uint16_t CW_MAY_NOT_BE_READ_IN_TIME = 668;
 inline constexpr std::uint16_t CF_NAME_TOO_LONG = 669;
-// An output on a `gpio` or `iio` channel, whose outputs no build serves
-// yet: refused by the check mode only, so that such a tree is not
-// committed; a run-time compile marks the channel not run (D-305).
+// An output on a `gpio` or `iio` channel, or on a simulator channel with
+// `scan: helper`, which no build serves yet: refused by the check mode only, so
+// that such a tree is not committed; a run-time compile marks the channel not
+// run (D-305).
 inline constexpr std::uint16_t CF_OUTPUT_NOT_SERVED = 671;
 
 // The bytes of a GPIO chip label or line name field, the terminating NUL
@@ -107,8 +108,10 @@ public:
     static constexpr CheckMode CHECK{};
 
     // The HAL of `scada-io --check` (stage 7): as above with no logger, and
-    // its `describe_channels` also refuses an output on a `gpio` or `iio`
-    // channel (CF-671), which a run-time compile only marks not run.
+    // its `describe_channels` also refuses an output that this build does
+    // not serve (CF-671): on a `gpio` or `iio` channel, or a simulator one
+    // with `scan: helper`; a run-time compile only marks the channel not
+    // run.
     IoHal(const driver::Clock& clock, CheckMode /*check*/) noexcept;
 
     // Main thread, loader thread or check mode. Compiles each channel's

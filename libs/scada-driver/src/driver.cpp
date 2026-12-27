@@ -2223,9 +2223,8 @@ void Driver::Impl::report_unserved_outputs() noexcept {
     // the hardware. That is said once per channel at each start, at ERROR,
     // and the start goes on with that channel not run, as a disabled one,
     // and every other channel running (D-305, amended by the committee's
-    // ruling on 107-e2 Q5; D-355; #525). Stage 7 refuses such an output on
-    // `gpio` and `iio` (CF-671), so only a tree active before an upgrade
-    // reaches here.
+    // ruling on 107-e2 Q5; D-355; #525). Stage 7 refuses each such output
+    // (CF-671), so only a tree active before an upgrade reaches here.
     for (const CompiledChannel& channel : config_->channels) {
         if (channel.not_run.empty()) {
             continue;
