@@ -28,9 +28,10 @@ namespace scada::io::detail {
 // input (CS 7.2) differs, since the electrical level then means another
 // thing; else RECONFIGURE when any other key of the line differs (`bias`,
 // `debounce`, `filter`, the clamp, a simulator's `profile`); else SAME.
-// Every other point is REPLACE with no old point. `out` sized to `next`;
-// an entry past its end is not written, one short of it stays REPLACE with
-// no old point. No system call; nothing allocated.
+// Every other point is REPLACE with no old point. `out` is sized to
+// `next`'s points; an `out` of another size gets every entry REPLACE with
+// no old point, so that no line is kept by mistake. No system call;
+// nothing allocated.
 void classify_lines(const driver::CompiledChannel& old,
                     const driver::CompiledChannel& next,
                     std::span<driver::LineChange> out) noexcept;

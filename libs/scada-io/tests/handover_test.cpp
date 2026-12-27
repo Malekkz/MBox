@@ -190,6 +190,24 @@ TEST(HandOverClassify, AnotherChipHasNoneOfTheOldLines) {
     EXPECT_TRUE(is(classify(old_keys, old_keys)[0], LineChangeKind::SAME, 0));
 }
 
+// `out` not sized to `next` (a caller's mistake): every entry REPLACE with
+// no old point, so that no line is kept by it (DI 13.5's precondition).
+TEST(HandOverClassify, AnOutOfAnotherSizeKeepsNoLine) {
+    const IoCompiled before = compiled({});
+    const IoCompiled after = compiled({});
+    ASSERT_FALSE(before.config.channels.empty());
+    ASSERT_FALSE(after.config.channels.empty());
+    const TestClock clock;
+    const IoHal hal(clock);
+    std::array<LineChange, 4> out{};
+    out.fill({.kind = LineChangeKind::SAME, .old_point = 0});
+    hal.classify_change(before.config.channels.at(0),
+                        after.config.channels.at(0), out);
+    for (const LineChange& change : out) {
+        EXPECT_TRUE(is(change, LineChangeKind::REPLACE, NO_OLD));
+    }
+}
+
 // The simulator reconfigured in place.
 struct HandedOver {
     TestClock clock;
@@ -314,6 +332,82 @@ TEST(HandOverReconfigure, TheOldConfigurationMayGoOnceReconfigured) {
         HalStatus::OK);
     EXPECT_EQ(results[0], HalWriteResult::OK);
     EXPECT_EQ(detail::simulator_level(*handed.state, 2), false);
+    handed.hal->close_channel(channel, *handed.state);
+}
+
+// A digital input's sample of one read of `channel`: 0 or 1, or -1 when
+// point `point` was not read.
+int sample_of(const IoHal& hal, const CompiledChannel& channel,
+              HalChannelState& state, std::uint32_t point) {
+    std::array<driver::DeliveredSample, 4> storage{};
+    driver::SampleSink sink(storage);
+    EXPECT_EQ(hal.read_inputs(channel, state, sink), HalStatus::OK);
+    for (const driver::DeliveredSample& sample : sink.samples()) {
+        if (sample.point == point) {
+            return static_cast<int>(sample.sample.raw.number_u);
+        }
+    }
+    return -1;
+}
+
+// Hazard 2 of D-404 (the C++ review of PR 647): a debounced input whose
+// point moves index between the two configurations keeps its debounce
+// state, a change of level pending included, through the correspondence;
+// the reads of `next` index by `next`'s size alone (under the address
+// sanitizer). The input reads 1 from the open, goes to 0 at 0.6 s (the
+// square's second half), and its 200 ms debounce holds 1 until 0.8 s. A
+// debounce started afresh at the move would take 0 at once.
+// A channel whose debounced `button` (200 ms, a square of 1 s) is at point
+// 0, opened; `next` has it at point 1.
+void open_debounced(HandedOver& handed) {
+    Keys old_keys;
+    old_keys.button =
+        "line: 1, direction: input, debounce: 200ms, profile: { type: square, "
+        "period: 1s }";
+    Keys next_keys = old_keys;
+    next_keys.button_first = false;
+    handed.hal = std::make_unique<IoHal>(handed.clock);
+    handed.old = std::make_unique<IoCompiled>(compiled(old_keys));
+    handed.next = std::make_unique<IoCompiled>(compiled(next_keys));
+    ASSERT_FALSE(handed.old->config.channels.empty());
+    ASSERT_FALSE(handed.next->config.channels.empty());
+    ASSERT_EQ(handed.hal->open_channel(handed.old->config.channels.at(0),
+                                       driver::OpenKind::START, handed.state),
+              HalStatus::OK);
+}
+
+// `old` reconfigured to `next`, the button found SAME at its new point,
+// then `old` destroyed.
+void move_button(HandedOver& handed) {
+    const std::array<LineChange, 3> changes = changes_of(handed);
+    ASSERT_TRUE(is(changes[1], LineChangeKind::SAME, 0));
+    ASSERT_EQ(handed.hal->reconfigure_channel(
+                  handed.old->config.channels.at(0),
+                  handed.next->config.channels.at(0), changes, *handed.state),
+              HalStatus::OK);
+    handed.old.reset();
+}
+
+TEST(HandOverReconfigure, AMovedInputKeepsItsDebounce) {
+    constexpr std::int64_t NS_PER_MS = 1'000'000;
+    HandedOver handed;
+    const std::int64_t opened = handed.clock.now_ns;
+    open_debounced(handed);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(sample_of(*handed.hal, handed.old->config.channels.at(0),
+                        *handed.state, 0),
+              1);
+    handed.clock.now_ns = opened + 600 * NS_PER_MS;  // 0 from here: pending
+    EXPECT_EQ(sample_of(*handed.hal, handed.old->config.channels.at(0),
+                        *handed.state, 0),
+              1);
+    move_button(handed);
+    ASSERT_FALSE(HasFatalFailure());
+    const CompiledChannel& channel = handed.next->config.channels.at(0);
+    handed.clock.now_ns = opened + 700 * NS_PER_MS;
+    EXPECT_EQ(sample_of(*handed.hal, channel, *handed.state, 1), 1);
+    handed.clock.now_ns = opened + 850 * NS_PER_MS;  // 250 ms since
+    EXPECT_EQ(sample_of(*handed.hal, channel, *handed.state, 1), 0);
     handed.hal->close_channel(channel, *handed.state);
 }
 

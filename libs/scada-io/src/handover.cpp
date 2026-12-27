@@ -166,11 +166,11 @@ std::size_t points_of(const CompiledChannel& channel) noexcept {
 
 void classify_lines(const CompiledChannel& old, const CompiledChannel& next,
                     std::span<LineChange> out) noexcept {
-    const bool lines = same_lines(old, next);
-    const std::size_t points = points_of(next);
+    // An `out` not sized to `next` is the caller's mistake: no line is
+    // kept then (DI 13.5's precondition).
+    const bool lines = same_lines(old, next) && out.size() == points_of(next);
     for (std::size_t index = 0; index < out.size(); ++index) {
-        out[index] = lines && index < points ? classify_point(old, next, index)
-                                             : LineChange{};
+        out[index] = lines ? classify_point(old, next, index) : LineChange{};
     }
 }
 
