@@ -82,6 +82,7 @@ public:
     std::optional<ValueType> run() {
         types_.resize(tree_->nodes.size());
         tag_reference_.assign(tree_->nodes.size(), false);
+        mark_status_arguments();
         for (std::size_t i = 0; i < tree_->nodes.size(); ++i) {
             current_ = i;
             types_[i] = type_of(tree_->nodes[i]);
@@ -361,6 +362,20 @@ private:
                     "tag " + quote_text(name) + " does not exist");
     }
 
+    // The argument of `quality(x)`, `age(x)` or `is_good(x)` reads no value
+    // of `x`, only its status, so a STRING tag may be one (5.6; #136 c29.21,
+    // D-395). Marked before the walk, which types a node before its call.
+    void mark_status_arguments() {
+        status_argument_.assign(tree_->nodes.size(), false);
+        for (const ExprNode& node : tree_->nodes) {
+            if (node.op == ExprOp::CALL && node.children.size() == 1 &&
+                (node.text == "quality" || node.text == "age" ||
+                 node.text == "is_good")) {
+                status_argument_.at(node.children.front()) = true;
+            }
+        }
+    }
+
     // The type a tag is read as (5.6): a UINT64 tag reads as INT.
     std::optional<ValueType> read_as(TagRead read, std::string_view name,
                                      const ExprNode& node) {
@@ -372,6 +387,9 @@ private:
             case TagRead::REAL:
                 return ValueType::REAL;
             case TagRead::STRING:
+                if (status_argument_.at(current_)) {
+                    return ValueType::STRING;
+                }
                 return string_tag(name, node);
             case TagRead::UNKNOWN:
                 break;
@@ -740,6 +758,8 @@ private:
     // (not its `.quality` or `.age`) or `tag("...")`.
     std::vector<bool> tag_reference_;
     std::size_t current_ = 0;
+    // The nodes that are the argument of a status function (c29.21).
+    std::vector<bool> status_argument_;
 };
 
 }  // namespace

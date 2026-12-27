@@ -344,6 +344,26 @@ TEST(RunTimeTypes, TagsAndAttributes) {
               "CF-523 at 1: expression: NOT needs BOOL, not INT");
 }
 
+// `quality()`, `age()` and `is_good()` read a STRING tag's status, not its
+// value, so they take one (5.6; #136 c29.21, D-395); its value, and the
+// `.quality` and `.age` forms the ruling did not name, stay CF-522.
+TEST(RunTimeTypes, TheStatusOfAStringTag) {
+    EXPECT_EQ(run_time_of("quality(a.s)"), "INT");
+    EXPECT_EQ(run_time_of("age(a.s)"), "TIME");
+    EXPECT_EQ(run_time_of("is_good(a.s)"), "BOOL");
+    EXPECT_EQ(run_time_of("is_good(tag(\"a.s\"))"), "BOOL");
+    EXPECT_EQ(run_time_of("quality(a.s) = GOOD AND age(a.s) < T#5s"), "BOOL");
+    EXPECT_EQ(run_time_of("a.s = 1"),
+              "CF-522 at 1: string tag \"a.s\" cannot be used in an "
+              "expression");
+    EXPECT_EQ(run_time_of("is_good(a.b) AND a.s = 1"),
+              "CF-522 at 18: string tag \"a.s\" cannot be used in an "
+              "expression");
+    EXPECT_EQ(run_time_of("a.s.quality"),
+              "CF-522 at 1: string tag \"a.s\" cannot be used in an "
+              "expression");
+}
+
 // The functions that read tags (5.6).
 TEST(RunTimeTypes, FunctionsOfTags) {
     EXPECT_EQ(run_time_of("quality(a.r)"), "INT");
