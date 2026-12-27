@@ -3324,7 +3324,7 @@ public:
         return system_retain_file_ops().unlink(dir_fd, name);
     }
 
-    void fail(bool on) { on_.store(on); }
+    void fail(bool enabled) { on_.store(enabled); }
 
 private:
     const std::string file_;
@@ -3413,13 +3413,16 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
+    [[nodiscard]] SwitchedStorage& storage() { return storage_; }
+
+private:
     SwitchedStorage storage_{"io.bin"};
 };
 
 // At the first check, before anything was written, every process's tags
 // read GOOD: not failing, no failure.
 TEST_F(RetainHealth, TheTagsReadGoodAtTheFirstCheck) {
-    start_host(health_set(), &storage_);
+    start_host(health_set(), &storage());
     look();
     EXPECT_TRUE(reads("io", false, 0));
     EXPECT_TRUE(reads("web", false, 0));
@@ -3429,8 +3432,8 @@ TEST_F(RetainHealth, TheTagsReadGoodAtTheFirstCheck) {
 // whose file is written, is not. Once io's file is written again, io is no
 // longer failing, and its count stays.
 TEST_F(RetainHealth, AFailedWriteIsFailingUntilAWriteSucceeds) {
-    storage_.fail(true);
-    start_host(health_set(), &storage_);
+    storage().fail(true);
+    start_host(health_set(), &storage());
     const Attached io_owner = attached("io");
     const Attached web_owner = attached("web");
     ASSERT_TRUE(io_owner != nullptr && web_owner != nullptr);
@@ -3441,7 +3444,7 @@ TEST_F(RetainHealth, AFailedWriteIsFailingUntilAWriteSucceeds) {
     EXPECT_TRUE(reads("web", false, 0));
     EXPECT_TRUE(has_file("web"));
     EXPECT_FALSE(has_file("io"));
-    storage_.fail(false);
+    storage().fail(false);
     write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_7);
     EXPECT_TRUE(comes_to("io", false, 1));
     EXPECT_TRUE(has_file("io"));
@@ -3451,8 +3454,8 @@ TEST_F(RetainHealth, AFailedWriteIsFailingUntilAWriteSucceeds) {
 // tags, resolved again, read failing with the count from before at their
 // first check, and nothing is lost for want of a write in the new one.
 TEST_F(RetainHealth, AGenerationChangeKeepsTheState) {
-    storage_.fail(true);
-    start_host(health_set(), &storage_);
+    storage().fail(true);
+    start_host(health_set(), &storage());
     const Attached io_owner = attached("io");
     ASSERT_NE(io_owner, nullptr);
     write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
@@ -3471,8 +3474,8 @@ TEST_F(RetainHealth, AGenerationChangeKeepsTheState) {
 // Each failed write is counted, not each episode: two writes that fail are
 // two, and io stays failing between them.
 TEST_F(RetainHealth, EachFailedWriteIsCounted) {
-    storage_.fail(true);
-    start_host(health_set(), &storage_);
+    storage().fail(true);
+    start_host(health_set(), &storage());
     const Attached io_owner = attached("io");
     ASSERT_NE(io_owner, nullptr);
     write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_5);

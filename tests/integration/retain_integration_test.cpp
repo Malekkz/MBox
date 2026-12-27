@@ -200,6 +200,43 @@ protected:
                << int{count.quality};
     }
 
+    // io's retain tags read GOOD and so (D-402), within WAIT_LIMIT.
+    [[nodiscard]] ::testing::AssertionResult health_is(bool failing,
+                                                       bool counted) const {
+        return health_comes_to(
+            [failing, counted](bool now, std::uint64_t count) {
+                return now == failing && (count >= 1) == counted;
+            },
+            WAIT_LIMIT);
+    }
+
+    // With a directory in place of the temporary file of io's retain file
+    // that scada-tagd `pid` writes (made with O_EXCL), io reads failing with
+    // a count; once it is removed, io reads not failing, its count kept, and
+    // the file is written again.
+    [[nodiscard]] ::testing::AssertionResult fails_then_clears(int pid) const {
+        const std::filesystem::path blocker =
+            std::filesystem::path(retain_) /
+            (".tmp.io.bin." + std::to_string(pid));
+        if (!std::filesystem::create_directory(blocker)) {
+            return ::testing::AssertionFailure() << "no " << blocker;
+        }
+        if (::testing::AssertionResult failing = health_is(true, true);
+            !failing) {
+            return failing << " (while blocked)";
+        }
+        const std::int64_t before = on_file().value_or(-1);
+        std::filesystem::remove(blocker);
+        if (::testing::AssertionResult cleared = health_is(false, true);
+            !cleared) {
+            return cleared << " (once unblocked)";
+        }
+        if (!file_reaches(before + 1, WAIT_LIMIT)) {
+            return ::testing::AssertionFailure() << "io.bin not written again";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // Decision D-59, point 4: processes tagd, io and web; plant.count
     // (INT64, retain) owned by io, or with `moved` by web, which then is
     // the only owner. Another tag set each way.
@@ -460,26 +497,8 @@ TEST_F(Retained, AFailedWriteIsSeenInTheRetainTagsUntilAWriteSucceeds) {
         return;
     }
     ASSERT_TRUE(file_reaches(1, WAIT_LIMIT));
-    EXPECT_TRUE(health_comes_to(
-        [](bool failing, std::uint64_t count) {
-            return !failing && count == 0;
-        },
-        WAIT_LIMIT));
-    const std::filesystem::path blocker =
-        std::filesystem::path(retain()) /
-        (".tmp.io.bin." + std::to_string(service->child.pid()));
-    ASSERT_TRUE(std::filesystem::create_directory(blocker));
-    EXPECT_TRUE(health_comes_to(
-        [](bool failing, std::uint64_t count) { return failing && count >= 1; },
-        WAIT_LIMIT));
-    const std::int64_t before = on_file().value_or(-1);
-    std::filesystem::remove(blocker);
-    EXPECT_TRUE(health_comes_to(
-        [](bool failing, std::uint64_t count) {
-            return !failing && count >= 1;
-        },
-        WAIT_LIMIT));
-    EXPECT_GT(on_file().value_or(-1), before);
+    EXPECT_TRUE(health_is(false, false));
+    EXPECT_TRUE(fails_then_clears(service->child.pid()));
     ASSERT_TRUE(stops_cleanly(*feeder));
     stop(*service);
 }
