@@ -2946,6 +2946,62 @@ TEST_F(IoOutputs, AStopWritesTheSafeStateBeforeTheLinesAreReleased) {
     EXPECT_EQ(taken().back(), "safe 1 scada-io-safe");
 }
 
+// SIM_OUTPUT's output as a setpoint whose `on_shutdown` is `release`: its
+// release value (1) is not its safe state (0), so the level the line ends
+// at says which of the two was written (CS 7.2; DI 15, test 38).
+constexpr std::string_view SIM_RELEASE_OUTPUT =
+    "channels:\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c1.yaml\n"
+    "    channel: { name: c1, backend: simulator }\n"
+    "    devices:\n"
+    "      - name: d1\n"
+    "        points:\n"
+    "          - { name: button, value_type: int64, address: { line: 3, "
+    "direction: input } }\n"
+    "          - { name: other, access: rw, storage: volatile, address: { "
+    "line: 4, direction: output, at_start: hold } }\n"
+    "outputs:\n"
+    "  - { name: other_cmd, area: a, safe_state: { raw: 0 }, kind: setpoint, "
+    "target: d1.other, no_feedback: true, on_shutdown: release, "
+    "limits: { release: { raw: 1 } } }\n";
+
+// n1r. As n1 with `on_shutdown: release`: the stop writes the release
+// value, not the safe state, journals it and exits 0; the stop step after
+// it writes the same value (13.4).
+TEST_F(IoOutputs, AStopWritesTheReleaseValueOfAReleaseOutput) {
+    start_outputs(SIM_RELEASE_OUTPUT);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(taken(), (std::vector<std::string>{"write 0 scada-io",
+                                                 "safe 1 scada-io"}));
+    EXPECT_TRUE(has_record(
+        driver().err(), {R"(MESSAGE_ID="io-failsafe")", R"(OUTPUT="other_cmd")",
+                         R"(TO="applied")"}))
+        << driver().err();
+    const Step step = stop_step();
+    EXPECT_EQ(step.status, EXIT_OK) << step.err;
+    ASSERT_FALSE(taken().empty());
+    EXPECT_EQ(taken().back(), "safe 1 scada-io-safe");
+}
+
+// n1k. A kill of scada-io leaves the line where the command put it; the
+// stop step then writes the release value of a `release` output, from the
+// configuration that ran (13.4; DI 15, test 38).
+TEST_F(IoOutputs, AfterAKillTheStopStepWritesTheReleaseValue) {
+    start_outputs(SIM_RELEASE_OUTPUT);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    kill_driver();
+    EXPECT_EQ(taken(), (std::vector<std::string>{"write 0 scada-io"}));
+    const Step step = stop_step();
+    EXPECT_EQ(step.status, EXIT_OK) << step.err;
+    EXPECT_EQ(taken(), (std::vector<std::string>{"write 0 scada-io",
+                                                 "safe 1 scada-io-safe"}))
+        << step.err;
+}
+
 // n2. A changed reload goes through the detach (D-324): the output ends
 // once, at its `on_shutdown`, its line is opened again as it stands
 // (`at_start: hold`), and it takes commands again.
