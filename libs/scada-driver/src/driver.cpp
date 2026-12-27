@@ -4160,6 +4160,14 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     if (!status.ok()) {
         return status;
     }
+    if (kept_lines_ && scan_) {
+        // Before the first open (poll_local): a channel whose device went
+        // away while its lines were held is opened as a REOPEN, so that the
+        // scan takes it over as one (D-351).
+        for (const std::size_t index : kept_lines_->reopens()) {
+            scan_->reopen_next(index);
+        }
+    }
     running_id_ = config_->config_id;
     running_hash_ = config_->config_hash;
     // `config_id` and `config_state` 1 once every channel has its writer,

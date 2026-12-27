@@ -845,9 +845,9 @@ public:
         return {};
     }
     [[nodiscard]] HalStatus open_channel(
-        const CompiledChannel& channel,
+        const CompiledChannel& channel, OpenKind kind,
         std::unique_ptr<HalChannelState>& state) const noexcept override {
-        return inner_.open_channel(channel, state);
+        return inner_.open_channel(channel, kind, state);
     }
     void close_channel(const CompiledChannel& channel,
                        HalChannelState& state) const noexcept override {
