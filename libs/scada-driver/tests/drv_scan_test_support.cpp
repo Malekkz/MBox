@@ -87,7 +87,7 @@ constexpr std::string_view USAGE =
     "as a chip unplugged, until the channel is closed; --absent-reopens\n"
     "then makes the next K opens answer ABSENT, the chip still away.\n"
     "--helper places the channel on a helper thread (D-359).\n"
-    "--gone-at-held-write makes the first set_safe_state off the scan\n"
+    "--gone-at-held-write makes the first set_safe_state on the main\n"
     "thread, the write of a line held across a generation change, answer\n"
     "GONE, and the reads too until the channel is closed.\n"
     "--fail-level-opens makes the next K opens of a channel with an output\n"
@@ -355,7 +355,8 @@ ScriptedHal::ScriptedHal(TestLines& lines,
       fail_left_(options.fail_opens),
       absent_left_(options.absent_opens),
       fail_level_left_(options.fail_level_opens),
-      gone_armed_(options.gone_at_held_write) {}
+      gone_armed_(options.gone_at_held_write),
+      main_thread_(std::this_thread::get_id()) {}
 
 ScriptedHal::~ScriptedHal() {
     print_counts();
@@ -482,9 +483,6 @@ SCADA_RT void ScriptedHal::hold_open_for(std::int64_t hold_ns) const noexcept {
 SCADA_RT HalStatus ScriptedHal::read_inputs(const CompiledChannel& channel,
                                             HalChannelState& state,
                                             SampleSink& out) const noexcept {
-    std::thread::id none{};
-    (void)scan_thread_.compare_exchange_strong(none, std::this_thread::get_id(),
-                                               std::memory_order_acq_rel);
     if (hold_reads_after_ > 0 &&
         held_reads_.fetch_add(1, std::memory_order_relaxed) >=
             hold_reads_after_) {
@@ -522,9 +520,10 @@ SCADA_RT HalStatus ScriptedHal::set_safe_state(
     const CompiledChannel& channel, HalChannelState& state,
     std::span<const HalWrite> writes,
     std::span<HalWriteResult> results) const noexcept {
-    if (gone_armed_.load(std::memory_order_acquire) &&
-        std::this_thread::get_id() !=
-            scan_thread_.load(std::memory_order_acquire) &&
+    // Keyed on the main thread, not on "not the scan thread": a scan thread
+    // of the next generation has another id, and its first write must not
+    // take the fault the held write was meant to.
+    if (std::this_thread::get_id() == main_thread_ &&
         gone_armed_.exchange(false, std::memory_order_acq_rel)) {
         // As the test HAL's own GONE: nothing written, the results left as
         // they were, and every call GONE until the close (13.5, D-351).

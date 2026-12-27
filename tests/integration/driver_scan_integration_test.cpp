@@ -3406,8 +3406,11 @@ protected:
     // The scan took the open over as a reopen (D-351): the lamp, opened at
     // its safe value, shows it as an OK write; the horn, requested as found,
     // BAD with NOT_INIT and logged uncertain once. No row is pending in a new
-    // generation, so no `reopen` record is due: that needs a row PENDING at
-    // the safe value (FailSafeTable::reopened).
+    // generation, so no `reopen` record is written as D-351 stands: that
+    // needs a row PENDING at the safe value (FailSafeTable::reopened). #640
+    // gives every output a REOPEN sets to its safe value a `reopen` record,
+    // whatever its row's state; when it lands, these tests expect one record
+    // for the lamp and none for the horn: they are changed, not deleted.
     void expect_taken_over_as_a_reopen() {
         ASSERT_TRUE(logs(driver(), UNCERTAIN)) << driver().err();
         const std::string& err = driver().err();
@@ -3433,7 +3436,9 @@ protected:
 // t1. A channel whose device answers GONE while its lines are held (the
 // lamp's write at the limit) is opened as a REOPEN after the change, never
 // at the level written last, and the scan takes it over as one: the
-// driver's marking through the runner and the opener (D-351).
+// driver's marking through the runner and the opener (D-351). Until #640,
+// no `reopen` record (expect_taken_over_as_a_reopen); with it, one for the
+// lamp.
 TEST_F(ScanOutputChange, AChannelGoneWhileHeldOpensAsAReopen) {
     start_written({"--gone-at-held-write"});
     ASSERT_FALSE(HasFatalFailure());

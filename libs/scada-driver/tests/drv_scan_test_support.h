@@ -80,11 +80,12 @@ struct ScanTestOptions {
     // `--absent-reopens K`: then the next K opens answer ABSENT (#525).
     std::uint32_t gone_after_reads = 0;
     std::uint32_t absent_reopens = 0;
-    // `--gone-at-held-write`: the first set_safe_state called off the scan
+    // `--gone-at-held-write`: the first set_safe_state called on the main
     // thread answers GONE and makes the lines gone until the channel is
-    // closed. In this process that is the main thread's write of a line held
-    // across a generation change (D-355's G6), so the device goes away while
-    // its lines are held, whatever the timing (#636).
+    // closed. In this process that is the write of a line held across a
+    // generation change (D-355's G6): a scan thread, of any generation, never
+    // takes it, so the device goes away while its lines are held, whatever
+    // the timing (#636).
     bool gone_at_held_write = false;
     // `--fail-level-opens K`: the next K opens of a channel with an output
     // at `AtStart::LEVEL` answer FAILED, at START, where LEVEL is used (#636).
@@ -114,7 +115,8 @@ struct ScanTestOptions {
 // REOPEN) and the STARTs with an output at `AtStart::LEVEL` (#636).
 class ScriptedHal final : public Hal {
 public:
-    // `lines` is borrowed and outlives the HAL.
+    // `lines` is borrowed and outlives the HAL. Made on the main thread,
+    // which `--gone-at-held-write` keys on.
     ScriptedHal(TestLines& lines, const ScanTestOptions& options) noexcept;
     ~ScriptedHal() override;
     ScriptedHal(const ScriptedHal&) = delete;
@@ -174,8 +176,9 @@ private:
     mutable std::atomic<std::uint32_t> fail_level_left_;
     // `--gone-at-held-write`, until it has answered GONE once.
     mutable std::atomic<bool> gone_armed_;
-    // The thread of the first read_inputs: the scan thread.
-    mutable std::atomic<std::thread::id> scan_thread_;
+    // The thread that made the HAL, `main`'s: the one that holds the lines
+    // across a generation change. Set once, before any other thread runs.
+    std::thread::id main_thread_;
     mutable std::atomic<std::uint64_t> opened_{0};
     mutable std::atomic<std::uint64_t> closed_{0};
     // The scan thread's.
