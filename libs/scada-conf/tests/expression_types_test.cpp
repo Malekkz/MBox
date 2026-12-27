@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -249,39 +250,36 @@ TEST(ExpressionTypes, NamesAndTags) {
     }
 }
 
-// The type of `text`, a run-time expression over the tags `a.b` (BOOL),
-// `a.i` (INT), `a.r` (REAL), `a.s` (STRING), `v.x` (a virtual tag of unknown
-// type), `q` and `q.quality` (two INT tags), `inv1.power` (REAL) and
-// `inv2.power` (INT), `f1` and `f2` (BOOL), in task `normal` of 100 ms; or
-// its error as "CF-<code> at <column>: <message>" ("silent" for an error of
-// code 0).
-std::string run_time_of(std::string_view text) {
-    ExpressionError syntax;
-    const std::optional<Expression> tree =
-        parse_expression(text, ExpressionKind::RUN_TIME, syntax);
-    if (!tree) {
-        return "syntax: " + syntax.message;
-    }
-    const std::vector<std::pair<std::string_view, TagRead>> tags = {
+// The tags of the run-time cases: `a.b` (BOOL), `a.i` (INT), `a.r` (REAL),
+// `a.s` (STRING), `v.x` (a virtual tag of unknown type), `q` and
+// `q.quality` (two INT tags), `inv1.power` (REAL) and `inv2.power` (INT),
+// `f1` and `f2` (BOOL).
+const std::vector<std::pair<std::string_view, TagRead>>& run_time_tags() {
+    static const std::vector<std::pair<std::string_view, TagRead>> TAGS = {
         {"a.b", TagRead::BOOL},       {"a.i", TagRead::INT},
         {"a.r", TagRead::REAL},       {"a.s", TagRead::STRING},
         {"v.x", TagRead::UNKNOWN},    {"q", TagRead::INT},
         {"q.quality", TagRead::INT},  {"inv1.power", TagRead::REAL},
         {"inv2.power", TagRead::INT}, {"f1", TagRead::BOOL},
         {"f2", TagRead::BOOL}};
+    return TAGS;
+}
+
+// The context of those tags, in task `normal` of 100 ms.
+RunTimeContext run_time_context() {
     RunTimeContext context;
-    context.tag = [&tags](std::string_view name) -> std::optional<TagRead> {
-        for (const auto& [tag, read] : tags) {
+    context.tag = [](std::string_view name) -> std::optional<TagRead> {
+        for (const auto& [tag, read] : run_time_tags()) {
             if (tag == name) {
                 return read;
             }
         }
         return std::nullopt;
     };
-    context.matching = [&tags](std::string_view pattern) {
+    context.matching = [](std::string_view pattern) {
         PatternReads found;
         // The few patterns of these cases, by their text.
-        for (const auto& [tag, read] : tags) {
+        for (const auto& [tag, read] : run_time_tags()) {
             const bool hit =
                 (pattern == "inv*.power" && tag.starts_with("inv")) ||
                 (pattern == "f?" && tag.starts_with("f")) ||
@@ -296,8 +294,22 @@ std::string run_time_of(std::string_view text) {
     constexpr std::int64_t NORMAL_PERIOD_MS = 100;
     context.task = "normal";
     context.period_ms = NORMAL_PERIOD_MS;
+    return context;
+}
+
+// The type of `text`, a run-time expression over `run_time_tags`; or its
+// error as "CF-<code> at <column>: <message>" ("silent" for an error of
+// code 0).
+std::string run_time_of(std::string_view text) {
+    ExpressionError syntax;
+    const std::optional<Expression> tree =
+        parse_expression(text, ExpressionKind::RUN_TIME, syntax);
+    if (!tree) {
+        return "syntax: " + syntax.message;
+    }
     TypeError error;
-    const std::optional<ValueType> type = run_time_type(*tree, context, error);
+    const std::optional<ValueType> type =
+        run_time_type(*tree, run_time_context(), error);
     if (!type) {
         if (error.code == 0) {
             return "silent";
@@ -306,6 +318,41 @@ std::string run_time_of(std::string_view text) {
                std::to_string(error.column) + ": " + error.message;
     }
     return std::string(value_type_name(*type));
+}
+
+// What reads each STRING tag of `text`, which must type: the name of the
+// call whose argument it is, or "operand" for anything else; one entry a
+// read, in node order (#136 c29.21, D-395).
+std::vector<std::string> readers_of_string_tags(std::string_view text) {
+    ExpressionError syntax;
+    const std::optional<Expression> tree =
+        parse_expression(text, ExpressionKind::RUN_TIME, syntax);
+    if (!tree) {
+        ADD_FAILURE() << "syntax: " << syntax.message;
+        return {};
+    }
+    TypeError error;
+    std::vector<ValueType> types;
+    if (!run_time_type(*tree, run_time_context(), error, &types)) {
+        ADD_FAILURE() << "CF-" << error.code << ": " << error.message;
+        return {};
+    }
+    const auto is_string_tag = [&](std::size_t index) {
+        const ExprNode& node = tree->nodes.at(index);
+        return types.at(index) == ValueType::STRING &&
+               (node.op == ExprOp::REFERENCE ||
+                (node.op == ExprOp::CALL && node.text == "tag"));
+    };
+    std::vector<std::string> readers;
+    for (const ExprNode& node : tree->nodes) {
+        for (const std::size_t child : node.children) {
+            if (is_string_tag(child)) {
+                readers.push_back(node.op == ExprOp::CALL ? node.text
+                                                          : "operand");
+            }
+        }
+    }
+    return readers;
 }
 
 // A tag reads as its type, its `.quality` as INT and its `.age` as TIME
@@ -328,10 +375,10 @@ TEST(RunTimeTypes, TagsAndAttributes) {
               "CF-310 at 1: tag \"a.nothing.quality\" does not exist");
     EXPECT_EQ(run_time_of("a.s = 1"),
               "CF-522 at 1: string tag \"a.s\" cannot be used in an "
-              "expression");
+              "expression; use quality(a.s), age(a.s) or is_good(a.s)");
     EXPECT_EQ(run_time_of("a.s.quality"),
               "CF-522 at 1: string tag \"a.s\" cannot be used in an "
-              "expression");
+              "expression; use quality(a.s), age(a.s) or is_good(a.s)");
     EXPECT_EQ(run_time_of("v.x + 1"), "silent");
     EXPECT_EQ(run_time_of("v.x.quality"), "INT");
     EXPECT_EQ(run_time_of("tag(\"a.i\") + 1"), "INT");
@@ -353,15 +400,33 @@ TEST(RunTimeTypes, TheStatusOfAStringTag) {
     EXPECT_EQ(run_time_of("is_good(a.s)"), "BOOL");
     EXPECT_EQ(run_time_of("is_good(tag(\"a.s\"))"), "BOOL");
     EXPECT_EQ(run_time_of("quality(a.s) = GOOD AND age(a.s) < T#5s"), "BOOL");
+    // Only the three: another call of one argument reads the value, so it
+    // is CF-522 at the tag (C++ review of #631: a whitelist that marked
+    // every one-argument call would pass these as STRING).
+    EXPECT_EQ(run_time_of("abs(a.s)"),
+              "CF-522 at 5: string tag \"a.s\" cannot be used in an "
+              "expression; use quality(a.s), age(a.s) or is_good(a.s)");
+    EXPECT_EQ(run_time_of("to_int(a.s)"),
+              "CF-522 at 8: string tag \"a.s\" cannot be used in an "
+              "expression; use quality(a.s), age(a.s) or is_good(a.s)");
+    EXPECT_EQ(run_time_of("sqrt(a.s)"),
+              "CF-522 at 6: string tag \"a.s\" cannot be used in an "
+              "expression; use quality(a.s), age(a.s) or is_good(a.s)");
+    // No STRING tag is the operand of anything but a status call: each read
+    // is the argument of `quality`, `age` or `is_good`, whose own types
+    // are INT, TIME and BOOL above.
+    EXPECT_EQ(readers_of_string_tags("quality(a.s) = GOOD AND age(a.s) < "
+                                     "T#5s AND is_good(tag(\"a.s\"))"),
+              (std::vector<std::string>{"quality", "age", "is_good"}));
     EXPECT_EQ(run_time_of("a.s = 1"),
               "CF-522 at 1: string tag \"a.s\" cannot be used in an "
-              "expression");
+              "expression; use quality(a.s), age(a.s) or is_good(a.s)");
     EXPECT_EQ(run_time_of("is_good(a.b) AND a.s = 1"),
               "CF-522 at 18: string tag \"a.s\" cannot be used in an "
-              "expression");
+              "expression; use quality(a.s), age(a.s) or is_good(a.s)");
     EXPECT_EQ(run_time_of("a.s.quality"),
               "CF-522 at 1: string tag \"a.s\" cannot be used in an "
-              "expression");
+              "expression; use quality(a.s), age(a.s) or is_good(a.s)");
 }
 
 // The functions that read tags (5.6).
@@ -387,7 +452,7 @@ TEST(RunTimeTypes, FunctionsOfTags) {
               "CF-311 at 8: pattern \"none.*\" matches no tag");
     EXPECT_EQ(run_time_of("count_good(\"a.*\")"),
               "CF-522 at 12: string tag \"a.s\" cannot be used in an "
-              "expression");
+              "expression; use quality(a.s), age(a.s) or is_good(a.s)");
     EXPECT_EQ(run_time_of("avg(\"v.*\")"), "silent");
     EXPECT_EQ(run_time_of("sum(a.i)"),
               "CF-523 at 1: expression: sum takes one pattern or two or more "

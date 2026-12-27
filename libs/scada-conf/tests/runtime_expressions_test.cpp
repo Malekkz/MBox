@@ -215,9 +215,16 @@ TEST(RunTimeExpressions, TheStatusOfAStringTagInInterlocksAndSuppression) {
                   std::string(when) + "\" }\n";
     }
     EXPECT_EQ(with_tags(text_tag, {{"alarms/site.yaml", alarms}}), Lines{});
-    EXPECT_EQ(with_interlocks(interlock("il.v", "a.s = 1"), text_tag),
-              Lines{"outputs/ps1.yaml:2:31: error CF-522: string tag \"a.s\" "
-                    "cannot be used in an expression"});
+    // Another call of one argument reads the value: CF-522 (C++ review).
+    EXPECT_EQ(with_interlocks(interlock("il.n", "abs(a.s) > 0"), text_tag),
+              Lines{"outputs/ps1.yaml:2:35: error CF-522: string tag \"a.s\" "
+                    "cannot be used in an expression; use quality(a.s), "
+                    "age(a.s) or is_good(a.s)"});
+    EXPECT_EQ(
+        with_interlocks(interlock("il.v", "a.s = 1"), text_tag),
+        Lines{"outputs/ps1.yaml:2:31: error CF-522: string tag \"a.s\" "
+              "cannot be used in an expression; use quality(a.s), age(a.s) "
+              "or is_good(a.s)"});
 }
 
 // N16 of the delta check: a pattern's walk goes past a name it does not

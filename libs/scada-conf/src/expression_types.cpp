@@ -400,9 +400,12 @@ private:
 
     std::optional<ValueType> string_tag(std::string_view name,
                                         const ExprNode& node) {
+        // The remedy (#136 c29.21, D-395): its status is readable.
+        const std::string tag(name);
         return fail(CF_STRING_TAG, node,
                     "string tag " + quote_text(name) +
-                        " cannot be used in an expression");
+                        " cannot be used in an expression; use quality(" + tag +
+                        "), age(" + tag + ") or is_good(" + tag + ")");
     }
 
     [[nodiscard]] bool is_tag(std::size_t child_index,
@@ -786,9 +789,14 @@ std::string_view value_type_name(ValueType type) noexcept {
 
 std::optional<ValueType> run_time_type(const Expression& tree,
                                        const RunTimeContext& context,
-                                       TypeError& error) {
+                                       TypeError& error,
+                                       std::vector<ValueType>* node_types) {
     Checker checker(tree, context, error);
-    return checker.run();
+    std::optional<ValueType> type = checker.run();
+    if (type && node_types != nullptr) {
+        *node_types = checker.types();
+    }
+    return type;
 }
 
 std::optional<ValueType> configuration_type(
