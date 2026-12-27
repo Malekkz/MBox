@@ -127,6 +127,12 @@ Status validate_point_rules(const PointRules& rules) noexcept {
     if (rules.counter.has_value() && rules.raw_kind == RawKind::FLOAT) {
         return refused("a counter cannot hold a floating raw type (CF-504)");
     }
+    // Its codes are written as INT64 values (5.4), into no other tag type
+    // (#136 c21.2, D-393).
+    if (rules.double_point.has_value() &&
+        rules.tag_type != tag::TagType::INT64) {
+        return refused("a double point is an INT64 tag (CF-504)");
+    }
     if (rules.double_point.has_value() &&
         !strictly_sorted(
             rules.double_point->states,

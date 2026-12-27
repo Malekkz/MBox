@@ -239,7 +239,8 @@ TEST(GpioAllocation, TenThousandReadsAllocateNothing) {
     const test::TestClock clock;
     const IoHal hal(clock, nullptr, sim::SimWriter::IO, &kernel);
     std::unique_ptr<driver::HalChannelState> state;
-    ASSERT_EQ(hal.open_channel(channel, state), driver::HalStatus::OK);
+    ASSERT_EQ(hal.open_channel(channel, driver::OpenKind::START, state),
+              driver::HalStatus::OK);
     ASSERT_EQ(kernel.requests_made.size(), 2U);
 
     ReadCounts counts;
@@ -273,7 +274,8 @@ TEST(GpioAllocation, TenThousandReadsWithTheDecodeDebounceAllocateNothing) {
     test::TestClock clock;
     const IoHal hal(clock, nullptr, sim::SimWriter::IO, &kernel);
     std::unique_ptr<driver::HalChannelState> state;
-    ASSERT_EQ(hal.open_channel(channel, state), driver::HalStatus::OK);
+    ASSERT_EQ(hal.open_channel(channel, driver::OpenKind::START, state),
+              driver::HalStatus::OK);
     // Two requests granted, after their refused attempts: the fallback.
     ASSERT_TRUE(kernel.requests_made.size() == 2 &&
                 kernel.attempts_made.size() > 2);

@@ -293,7 +293,8 @@ public:
 private:
     HalStatus open() noexcept {
         std::unique_ptr<HalChannelState> state;
-        const HalStatus opened = hal_->open_channel(*channel_, state);
+        const HalStatus opened =
+            hal_->open_channel(*channel_, OpenKind::START, state);
         if (opened == HalStatus::OK && state != nullptr) {
             state_ = std::move(state);
             ++report_->opened;

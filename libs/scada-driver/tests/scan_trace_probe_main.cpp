@@ -150,8 +150,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::unique_ptr<HalChannelState> state;
-    if (hal.open_channel(compiled.config.channels.at(0), state) !=
-        HalStatus::OK) {
+    if (hal.open_channel(compiled.config.channels.at(0),
+                         scada::driver::OpenKind::START,
+                         state) != HalStatus::OK) {
         return 1;
     }
     const SystemClock clock;

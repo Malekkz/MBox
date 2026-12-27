@@ -33,6 +33,15 @@ target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
 target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
   "SCADA_DRIVER_VECTORS=\"${PROJECT_SOURCE_DIR}/libs/scada-driver/tests/golden/driver-vectors.txt\"")
 
+# Stage 5 of scada-conf against the framework's compile on the value type
+# of an enumeration and a double point: refused by both or by neither
+# (c21.2, D-393).
+scada_add_test(scada-drv-modbus-code-parity-test KIND unit
+  SOURCES code_parity_test.cpp
+  DEPENDS scada::drv-modbus scada::driver scada::conf scada::test-support)
+target_include_directories(scada-drv-modbus-code-parity-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+
 # The tag set of scada-conf against the framework's compile: every raw
 # type's derived tag type is the same in both (c21.9 P4, D-398).
 scada_add_test(scada-drv-modbus-tag-type-parity-test KIND unit

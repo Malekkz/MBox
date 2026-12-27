@@ -554,6 +554,9 @@ private:
     void check_point(NodeId point) {
         check_completeness(point);
         check_enumeration(point);
+        if (!check_code_value_type(point)) {
+            return;
+        }
         const std::optional<NodeId> address = child_map(point, "address");
         std::string raw;
         std::string value_type = text_of(point, "value_type");
@@ -711,6 +714,28 @@ private:
     // default is `bool` for coils and discrete inputs, `uint16` otherwise.
     [[nodiscard]] std::string raw_type_of(NodeId address) const {
         return modbus_raw_type(*document_, address);
+    }
+
+    // CF-504 (4.7, 5.4; #136 c21.2, D-393): an enumeration and a double
+    // point are INT64 tags of the device's code, so a written `value_type`
+    // is `int64`. The driver's compile refuses another too (CF-641, the
+    // backstop). False if refused.
+    bool check_code_value_type(NodeId point) {
+        const std::optional<NodeId> given = child(point, "value_type");
+        if (!given || !is_code(point)) {
+            return true;
+        }
+        const std::string type = text_of(point, "value_type");
+        if (type == "int64") {
+            return true;
+        }
+        const std::string_view what = child(point, "enum").has_value()
+                                          ? "an enumeration"
+                                          : "a double point";
+        error(CF_VALUE_TYPE, *given,
+              quoted_tag() + ": value_type " + type + " cannot hold " +
+                  std::string(what) + "; use int64");
+        return false;
     }
 
     [[nodiscard]] bool is_code(NodeId point) const {

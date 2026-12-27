@@ -47,8 +47,9 @@ public:
                      "single, target: d1.lamp, no_feedback: true }\n");
         EXPECT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
-        EXPECT_EQ(hal.open_channel(config_.channels.at(0), state_),
-                  HalStatus::OK);
+        EXPECT_EQ(
+            hal.open_channel(config_.channels.at(0), OpenKind::START, state_),
+            HalStatus::OK);
     }
     [[nodiscard]] const CompiledChannel& channel() const {
         return config_.channels.at(0);
