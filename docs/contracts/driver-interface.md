@@ -3437,7 +3437,9 @@ public:
 
     // Loader or main thread (0.xx; D-404). What each line of `next` keeps
     // of `old`, the same channel in two configurations: `out` has one
-    // entry per point of `next`, sized by the caller. Compares the
+    // entry per point of `next`, sized by the caller; an `out` of another
+    // size gets every entry REPLACE with no old point. Run as soon as
+    // `next` is loaded, before the old outputs end (13.5's order). Compares the
     // backend's own bindings (the line identity of 13.5's hand-over), so
     // that the framework needs no canonical form of them. Makes no system
     // call and allocates nothing.
@@ -3737,10 +3739,17 @@ public:
     The rules of a crash hold between that close and open (13.4).
   - A channel whose device answered GONE while its lines were held is not
     handed over: it is closed and opened as a REOPEN, as before.
-  - **The order** (D-354): the ended outputs' `on_shutdown`, under the
-    running record of the old version; the joins; the running record of
-    the new version; then the hand-over. If the record cannot be written,
-    nothing of the new version takes effect and the lines stay held.
+  - **The order** (D-354): `classify_change` as soon as the new
+    configuration is loaded; then the ended outputs' `on_shutdown`, under
+    the running record of the old version: those no longer served, those
+    whose line is REPLACE, and the old outputs no new line corresponds to;
+    the joins; the running record of the new version; then
+    `reconfigure_channel`, which only releases and requests again the
+    REPLACE lines, whose old outputs have already ended. So up to the new
+    record every old line not kept has had its `on_shutdown` written, and
+    no crash leaves one undriven by the stop step (13.4). If the record
+    cannot be written, nothing of the new version takes effect and the
+    lines stay held.
   - **Line requests.** A backend requests each output line in a line
     request of its own, so that an output's line is reconfigured or
     replaced without touching another's. Inputs may share a request.
