@@ -16,6 +16,7 @@
 namespace {
 
 constexpr double MAX_MAGNITUDE = 9007199254740992.0;  // 2^53
+constexpr double DECIMAL = 10.0;
 
 void require(bool condition) {
     if (!condition) {
@@ -25,6 +26,7 @@ void require(bool condition) {
 
 }  // namespace
 
+// NOLINTNEXTLINE(readability-identifier-naming): the name is set by libFuzzer
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
                                       std::size_t size) {
     const std::span<const std::uint8_t> input(data, size);
@@ -33,21 +35,22 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
     for (const std::uint8_t byte : input) {
         text.push_back(static_cast<char>(byte));
     }
-    const std::optional<double> value = scada::io::iio::parse_raw(text);
-    if (!value) {
+    const std::optional<double> parsed = scada::io::iio::parse_raw(text);
+    if (!parsed.has_value()) {
         return 0;
     }
-    require(std::isfinite(*value) && std::trunc(*value) == *value);
-    require(std::fabs(*value) <= MAX_MAGNITUDE);
+    const double value = parsed.value();
+    require(std::isfinite(value) && std::trunc(value) == value);
+    require(std::fabs(value) <= MAX_MAGNITUDE);
     // The text spells the value: an optional `-`, digits, an optional
     // newline; a leading zero is the converter's to write.
-    std::size_t at = text.starts_with('-') ? 1U : 0U;
+    std::size_t position = text.starts_with('-') ? 1U : 0U;
     double spelled = 0.0;
-    for (; at < text.size() && text[at] != '\n'; ++at) {
-        require(text[at] >= '0' && text[at] <= '9');
-        spelled = spelled * 10.0 + static_cast<double>(text[at] - '0');
+    for (; position < text.size() && text[position] != '\n'; ++position) {
+        require(text[position] >= '0' && text[position] <= '9');
+        spelled = spelled * DECIMAL + static_cast<double>(text[position] - '0');
     }
-    require(at + 1 >= text.size());
-    require((text.starts_with('-') ? -spelled : spelled) == *value);
+    require(position + 1 >= text.size());
+    require((text.starts_with('-') ? -spelled : spelled) == value);
     return 0;
 }

@@ -538,15 +538,16 @@ void IoHal::note_open(const CompiledChannel& channel, HalStatus status,
         return;
     }
     const std::string message = std::string(backend) + " channel not opened";
-    const std::string id = "io-" + std::string(backend) + "-channel-not-opened";
+    const std::string message_id =
+        "io-" + std::string(backend) + "-channel-not-opened";
     if (points.empty()) {
         logger_->log(LogLevel::WARNING, message,
-                     {{"MESSAGE_ID", id},
+                     {{"MESSAGE_ID", message_id},
                       {"CHANNEL", channel.name},
                       {"REASON", reason}});
     } else {
         logger_->log(LogLevel::WARNING, message,
-                     {{"MESSAGE_ID", id},
+                     {{"MESSAGE_ID", message_id},
                       {"CHANNEL", channel.name},
                       {"REASON", reason},
                       {"POINTS", points}});

@@ -13,6 +13,7 @@
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/io/iio_sysfs.h"
 #include "scada/io/io_hal.h"
 #include "scada/io/sim_state.h"
@@ -166,7 +167,8 @@ struct Fixture {
     explicit Fixture(std::string_view points,
                      std::string_view channel = CHANNEL)
         : temp(scada::test::TempDirectory::create("scada-io-iio-")),
-          tree(temp ? temp->path().string() : std::string("/nonexistent")),
+          root(temp ? temp->path() : fs::path("/nonexistent")),
+          tree(root.string()),
           sysfs(tree),
           compiled(compile_io(test::io_tree(channel, points))) {
         Result<Logger> made =
@@ -183,7 +185,7 @@ struct Fixture {
     // A device directory `directory` named `name`, with `attributes`.
     void device(std::string_view directory, std::string_view name,
                 const std::map<std::string, std::string>& attributes) const {
-        const fs::path where = temp->path() / directory;
+        const fs::path where = root / directory;
         fs::create_directories(where);
         std::ofstream(where / "name") << name << "\n";
         for (const auto& [attribute, text] : attributes) {
@@ -194,7 +196,7 @@ struct Fixture {
     // The attribute's text, as the converter's next value.
     void set(std::string_view directory, std::string_view attribute,
              std::string_view text) const {
-        std::ofstream(temp->path() / directory / attribute) << text;
+        std::ofstream(root / directory / attribute) << text;
     }
 
     [[nodiscard]] const driver::CompiledChannel& channel() const {
@@ -225,6 +227,7 @@ struct Fixture {
 
     // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a test's fixture, read and set by the test
     std::optional<scada::test::TempDirectory> temp;
+    fs::path root;  // the bus's directory
     iio::SysfsTree tree;
     FaultySysfs sysfs;
     TestClock clock;
@@ -255,16 +258,25 @@ struct Fixture {
     return ::testing::AssertionSuccess();
 }
 
+std::optional<double> parse(std::string_view text) {
+    return iio::parse_raw(std::span<const char>(text.data(), text.size()));
+}
+
 TEST(IioRaw, TheConvertersIntegerIsItsValue) {
-    const auto parse = [](std::string_view text) {
-        return iio::parse_raw(std::span<const char>(text.data(), text.size()));
-    };
-    EXPECT_EQ(parse("0\n"), 0.0);
-    EXPECT_EQ(parse("1234\n"), 1234.0);
-    EXPECT_EQ(parse("-512\n"), -512.0);
-    EXPECT_EQ(parse("65535"), 65535.0);
-    EXPECT_EQ(parse("9007199254740992\n"), 9007199254740992.0);  // 2^53
-    EXPECT_EQ(parse("-9007199254740992\n"), -9007199254740992.0);
+    const std::array<std::pair<std::string_view, double>, 6> accepted = {{
+        {"0\n", 0.0},
+        {"1234\n", 1234.0},
+        {"-512\n", -512.0},
+        {"65535", 65535.0},
+        {"9007199254740992\n", 9007199254740992.0},  // 2^53
+        {"-9007199254740992\n", -9007199254740992.0},
+    }};
+    for (const auto& [text, value] : accepted) {
+        EXPECT_EQ(parse(text), value) << text;
+    }
+}
+
+TEST(IioRaw, AnyOtherTextIsNoValue) {
     for (const std::string_view bad :
          {"", "\n", "-", "-\n", "+5\n", " 5\n", "5 \n", "5\n\n", "5x\n",
           "1.5\n", "0x10\n", "9007199254740993\n", "12345678901234567\n",
@@ -273,13 +285,16 @@ TEST(IioRaw, TheConvertersIntegerIsItsValue) {
     }
 }
 
-TEST(IioSysfs, OnlyDeviceAndAttributeNamesReachAFile) {
+TEST(IioSysfs, ADeviceNameIsIioDeviceAndDigits) {
     EXPECT_TRUE(iio::device_name("iio:device0"));
     EXPECT_TRUE(iio::device_name("iio:device12"));
     for (const std::string_view bad :
          {"iio:device", "iio:device1/..", "trigger0", "iio:devicex", ""}) {
         EXPECT_FALSE(iio::device_name(bad)) << bad;
     }
+}
+
+TEST(IioSysfs, AnAttributeNameIsLettersDigitsAndUnderscores) {
     EXPECT_TRUE(iio::attribute_name("in_voltage0_raw"));
     EXPECT_TRUE(iio::attribute_name("name"));
     for (const std::string_view bad :
@@ -347,6 +362,19 @@ TEST(IioBackend, ADisabledDevicesPointIsNotOpened) {
               HalStatus::FAILED);
 }
 
+// One read OK, point 0 DEVICE_INVALID and point 1 VALUE 5.
+::testing::AssertionResult invalid_beside_five(const Fixture& fixture) {
+    HalStatus status = HalStatus::FAILED;
+    const auto samples = fixture.read(status);
+    if (status != HalStatus::OK || samples.count(0) != 1 ||
+        samples.at(0).outcome != Outcome::DEVICE_INVALID) {
+        return ::testing::AssertionFailure()
+               << "status " << static_cast<int>(status) << ", "
+               << samples.size() << " samples";
+    }
+    return value_of(samples, 1, 5.0);
+}
+
 // A value that is not one is that point's DEVICE_INVALID; the others read.
 TEST(IioBackend, AValueThatIsNotOneIsDeviceInvalid) {
     Fixture fixture(input("a", "in_voltage0") + input("b", "in_voltage1"));
@@ -359,13 +387,29 @@ TEST(IioBackend, AValueThatIsNotOneIsDeviceInvalid) {
           std::string_view("1.5\n"),
           std::string_view("999999999999999999999999999999999\n")}) {
         fixture.set("iio:device0", "in_voltage0_raw", bad);
-        HalStatus status = HalStatus::FAILED;
-        const auto samples = fixture.read(status);
-        EXPECT_EQ(status, HalStatus::OK) << bad;
-        ASSERT_EQ(samples.count(0), 1U) << bad;
-        EXPECT_EQ(samples.at(0).outcome, Outcome::DEVICE_INVALID) << bad;
-        EXPECT_TRUE(value_of(samples, 1, 5.0)) << bad;
+        EXPECT_TRUE(invalid_beside_five(fixture)) << bad;
     }
+}
+
+// One read with the next reads' errors `errors`: `expected`, with both
+// points' values when OK and no sample otherwise.
+::testing::AssertionResult read_with(Fixture& fixture, std::deque<int> errors,
+                                     HalStatus expected) {
+    fixture.sysfs.read_errors = std::move(errors);
+    HalStatus status = HalStatus::OK;
+    const auto samples = fixture.read(status);
+    fixture.sysfs.read_errors.clear();
+    if (status != expected) {
+        return ::testing::AssertionFailure()
+               << "status " << static_cast<int>(status);
+    }
+    if (expected != HalStatus::OK) {
+        return samples.empty() ? ::testing::AssertionSuccess()
+                               : ::testing::AssertionFailure()
+                                     << samples.size() << " samples";
+    }
+    const ::testing::AssertionResult first = value_of(samples, 0, 1.0);
+    return first ? value_of(samples, 1, 2.0) : first;
 }
 
 // A read answering ENODEV is GONE, any other error FAILED, both with no
@@ -376,24 +420,12 @@ TEST(IioBackend, AFailedReadGivesNoSample) {
     fixture.device("iio:device0", "adc",
                    {{"in_voltage0_raw", "1\n"}, {"in_voltage1_raw", "2\n"}});
     ASSERT_EQ(fixture.open(), HalStatus::OK);
-    const std::vector<std::pair<std::deque<int>, HalStatus>> cases = {
-        {{0, ENODEV}, HalStatus::GONE},      {{ENODEV}, HalStatus::GONE},
-        {{0, EIO}, HalStatus::FAILED},       {{EBUSY}, HalStatus::FAILED},
-        {{EINTR, EINTR}, HalStatus::FAILED}, {{EINTR, 0, EINTR}, HalStatus::OK},
-    };
-    for (const auto& [errors, expected] : cases) {
-        fixture.sysfs.read_errors = errors;
-        HalStatus status = HalStatus::OK;
-        const auto samples = fixture.read(status);
-        EXPECT_EQ(status, expected) << errors.size();
-        if (expected == HalStatus::OK) {
-            EXPECT_TRUE(value_of(samples, 0, 1.0));
-            EXPECT_TRUE(value_of(samples, 1, 2.0));
-        } else {
-            EXPECT_TRUE(samples.empty());
-        }
-        fixture.sysfs.read_errors.clear();
-    }
+    EXPECT_TRUE(read_with(fixture, {0, ENODEV}, HalStatus::GONE));
+    EXPECT_TRUE(read_with(fixture, {ENODEV}, HalStatus::GONE));
+    EXPECT_TRUE(read_with(fixture, {0, EIO}, HalStatus::FAILED));
+    EXPECT_TRUE(read_with(fixture, {EBUSY}, HalStatus::FAILED));
+    EXPECT_TRUE(read_with(fixture, {EINTR, EINTR}, HalStatus::FAILED));
+    EXPECT_TRUE(read_with(fixture, {EINTR, 0, EINTR}, HalStatus::OK));
 }
 
 // One way an open fails: the bus as the case lays it out, the outcome, and
@@ -543,7 +575,7 @@ TEST(IioBackend, TheRecordIsWrittenOncePerChange) {
     ASSERT_EQ(fixture.open(), HalStatus::OK);
     fixture.hal->close_channel(fixture.channel(), *fixture.state);
     fixture.state.reset();
-    fs::remove(fixture.temp->path() / "iio:device0" / "in_voltage0_raw");
+    fs::remove(fixture.root / "iio:device0" / "in_voltage0_raw");
     EXPECT_EQ(fixture.open(), HalStatus::ABSENT);  // the same as before
     const std::vector<std::string> records = fixture.records_now();
     EXPECT_EQ(records.size(), 3U) << ::testing::PrintToString(records);

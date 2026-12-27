@@ -10,6 +10,7 @@
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/io/binding.h"
 #include "scada/io/iio_sysfs.h"
 #include "scada/io/io_hal.h"

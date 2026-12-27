@@ -14,6 +14,7 @@
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
+#include "scada/driver/sample_processing.h"
 #include "scada/io/iio_sysfs.h"
 #include "scada/io/io_hal.h"
 #include "scada/io/sim_state.h"
@@ -204,11 +205,11 @@ TEST(IioAllocation, TheCounterSeesAnAllocation) {
     EXPECT_EQ(counted, 1U);
 }
 
-TEST(IioAllocation, TenThousandReadsAllocateNothing) {
-    const std::optional<scada::test::TempDirectory> temp =
-        scada::test::TempDirectory::create("scada-io-iio-alloc-");
-    ASSERT_TRUE(temp.has_value());
-    const std::filesystem::path device = temp->path() / "iio:device0";
+// A device `adc` in `root` with POINTS channels, each holding its index,
+// but INVALID_POINT, whose text is not a value; the points of a channel on
+// them.
+std::string lay_out(const std::filesystem::path& root) {
+    const std::filesystem::path device = root / "iio:device0";
     std::filesystem::create_directories(device);
     std::ofstream(device / "name") << "adc\n";
     std::string points;
@@ -219,11 +220,64 @@ TEST(IioAllocation, TenThousandReadsAllocateNothing) {
         points += "          - { name: p" + std::to_string(each) +
                   ", address: { channel: " + channel + " } }\n";
     }
-    const test::IoCompiled compiled =
-        test::compile_io(test::io_tree("backend: iio, device: adc", points));
+    return points;
+}
+
+// What READS reads gave.
+struct ReadCounts {
+    std::uint64_t good = 0;
+    std::uint64_t failed = 0;
+    std::uint64_t values = 0;   // VALUE samples of their point's index
+    std::uint64_t invalid = 0;  // DEVICE_INVALID samples
+};
+
+ReadCounts read_many(const IoHal& hal, const driver::CompiledChannel& channel,
+                     driver::HalChannelState& state) {
+    ReadCounts counts;
+    std::array<driver::DeliveredSample, POINTS> storage{};
+    for (std::uint32_t read = 0; read < READS; ++read) {
+        driver::SampleSink sink(storage);
+        if (hal.read_inputs(channel, state, sink) != driver::HalStatus::OK) {
+            ++counts.failed;
+            continue;
+        }
+        ++counts.good;
+        for (const driver::DeliveredSample& each : sink.samples()) {
+            const driver::Outcome outcome = each.sample.outcome;
+            counts.values += outcome == driver::Outcome::VALUE &&
+                                     each.sample.raw.number_f == each.point
+                                 ? 1U
+                                 : 0U;
+            counts.invalid +=
+                outcome == driver::Outcome::DEVICE_INVALID ? 1U : 0U;
+        }
+    }
+    return counts;
+}
+
+// Every kind of read ran, whole and failed, and every sample was right.
+::testing::AssertionResult every_read_ran(const ReadCounts& counts) {
+    if (counts.good > 0 && counts.failed > 0 &&
+        counts.values == counts.good * (POINTS - 1) &&
+        counts.invalid == counts.good) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << counts.good << " good, " << counts.failed << " failed, "
+           << counts.values << " values, " << counts.invalid << " invalid";
+}
+
+TEST(IioAllocation, TenThousandReadsAllocateNothing) {
+    const std::optional<scada::test::TempDirectory> temp =
+        scada::test::TempDirectory::create("scada-io-iio-alloc-");
+    ASSERT_TRUE(temp.has_value());
+    const std::filesystem::path root =
+        temp ? temp->path() : std::filesystem::path("/nonexistent");
+    const test::IoCompiled compiled = test::compile_io(
+        test::io_tree("backend: iio, device: adc", lay_out(root)));
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     const driver::CompiledChannel& channel = compiled.config.channels.at(0);
-    const iio::SysfsTree tree(temp->path().string());
+    const iio::SysfsTree tree(root.string());
     const FailingReads sysfs(tree);
     const test::TestClock clock;
     const IoHal hal(clock, nullptr, sim::SimWriter::IO, nullptr, &sysfs);
@@ -231,36 +285,11 @@ TEST(IioAllocation, TenThousandReadsAllocateNothing) {
     ASSERT_EQ(hal.open_channel(channel, driver::OpenKind::START, state),
               driver::HalStatus::OK);
 
-    std::uint64_t good = 0;
-    std::uint64_t failed = 0;
-    std::uint64_t values = 0;
-    std::uint64_t invalid = 0;
-    std::array<driver::DeliveredSample, POINTS> storage{};
-    const std::uint64_t counted = allocations_on_a_thread([&] {
-        for (std::uint32_t read = 0; read < READS; ++read) {
-            driver::SampleSink sink(storage);
-            if (hal.read_inputs(channel, *state, sink) !=
-                driver::HalStatus::OK) {
-                ++failed;
-                continue;
-            }
-            ++good;
-            for (const driver::DeliveredSample& each : sink.samples()) {
-                const bool value =
-                    each.sample.outcome == driver::Outcome::VALUE &&
-                    each.sample.raw.number_f == each.point;
-                values += value ? 1U : 0U;
-                invalid +=
-                    each.sample.outcome == driver::Outcome::DEVICE_INVALID ? 1U
-                                                                           : 0U;
-            }
-        }
-    });
+    ReadCounts counts;
+    const std::uint64_t counted = allocations_on_a_thread(
+        [&] { counts = read_many(hal, channel, *state); });
     EXPECT_EQ(counted, 0U);
-    // Every kind of read ran: whole, failed, and with each sample.
-    EXPECT_TRUE(good > 0 && failed > 0) << good << " good, " << failed;
-    EXPECT_EQ(values, good * (POINTS - 1));
-    EXPECT_EQ(invalid, good);
+    EXPECT_TRUE(every_read_ran(counts));
     hal.close_channel(channel, *state);
 }
 

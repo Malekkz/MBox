@@ -8,8 +8,10 @@
 #include "scada/common/realtime.h"
 
 #include <fcntl.h>
+#include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -37,6 +39,7 @@ constexpr std::size_t MAX_ATTRIBUTE_TEXT = 256;
 constexpr std::size_t MAX_DIGITS = 16;
 constexpr std::uint64_t MAX_MAGNITUDE = std::uint64_t{1} << 53U;
 constexpr std::uint64_t DECIMAL = 10;
+constexpr int MAX_INTERRUPTED = 3;
 
 bool letter_or_digit(char each) noexcept {
     return (each >= 'a' && each <= 'z') || (each >= 'A' && each <= 'Z') ||
@@ -64,47 +67,39 @@ bool device_name(std::string_view name) noexcept {
         name.size() == DEVICE_PREFIX.size()) {
         return false;
     }
-    for (const char each : name.substr(DEVICE_PREFIX.size())) {
-        if (each < '0' || each > '9') {
-            return false;
-        }
-    }
-    return true;
+    return std::ranges::all_of(
+        name.substr(DEVICE_PREFIX.size()),
+        [](char each) { return each >= '0' && each <= '9'; });
 }
 
 bool attribute_name(std::string_view name) noexcept {
     if (name.empty() || name.size() > MAX_ATTRIBUTE_NAME) {
         return false;
     }
-    for (const char each : name) {
-        if (!letter_or_digit(each)) {
-            return false;
-        }
-    }
-    return true;
+    return std::ranges::all_of(name, letter_or_digit);
 }
 
 SCADA_RT std::optional<double> parse_raw(std::span<const char> text) noexcept {
-    std::size_t at = 0;
     const bool negative = !text.empty() && text[0] == '-';
-    at += negative ? 1U : 0U;
+    std::size_t position = negative ? 1U : 0U;
     std::uint64_t magnitude = 0;
     std::size_t digits = 0;
-    while (at < text.size() && text[at] >= '0' && text[at] <= '9') {
+    while (position < text.size() && text[position] >= '0' &&
+           text[position] <= '9') {
         if (++digits > MAX_DIGITS) {
             return std::nullopt;
         }
-        magnitude =
-            magnitude * DECIMAL + static_cast<std::uint64_t>(text[at] - '0');
-        ++at;
+        magnitude = magnitude * DECIMAL +
+                    static_cast<std::uint64_t>(text[position] - '0');
+        ++position;
     }
     if (digits == 0 || magnitude > MAX_MAGNITUDE) {
         return std::nullopt;
     }
-    if (at < text.size() && text[at] == '\n') {
-        ++at;
+    if (position < text.size() && text[position] == '\n') {
+        ++position;
     }
-    if (at != text.size()) {
+    if (position != text.size()) {
         return std::nullopt;
     }
     const auto value = static_cast<double>(magnitude);
@@ -139,10 +134,12 @@ int SysfsTree::read_attribute(std::string_view device,
     }
     std::array<char, MAX_ATTRIBUTE_TEXT> buffer{};
     std::size_t bytes = 0;
-    int error = 0;
-    do {
+    // A main-thread read, outside the cycle: a few interruptions are read
+    // again.
+    int error = read_value(descriptor, buffer, bytes);
+    for (int again = 0; error == EINTR && again < MAX_INTERRUPTED; ++again) {
         error = read_value(descriptor, buffer, bytes);
-    } while (error == EINTR);
+    }
     close(descriptor);
     if (error != 0) {
         return error;
@@ -193,8 +190,8 @@ SCADA_RT int SysfsTree::read_value(int descriptor, std::span<char> buffer,
 
 const Sysfs& system_sysfs() noexcept {
     // A process-wide resource (CLAUDE.md, "Code"): the kernel's bus.
-    static const SysfsTree system{std::string(SYSTEM_ROOT)};
-    return system;
+    static const SysfsTree SYSTEM{std::string(SYSTEM_ROOT)};
+    return SYSTEM;
 }
 
 }  // namespace scada::io::iio
