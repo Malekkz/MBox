@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.46 |
+| Contract version | 0.47 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -1431,6 +1431,10 @@ Settings (reference 9.1):
 | `max_interval` | duration | `on_change`, `both`: a sample is forced after this time |
 | `raw_retention` | duration | Required |
 | `tiers` | map of tier name to duration | Tiers kept and their retention; a tier not listed is not kept; an unknown tier name is CF-310 |
+
+No policy is named `none` (CF-212 at its name): `none` is the word for
+"not logged" below, so a tag could not name such a policy (#136 c10.O7,
+D-390).
 
 The `logging` key of a tag or point takes one of: a policy name; `none`; a map
 `{ policy, <settings> }` whose settings override the policy's one by one; or a

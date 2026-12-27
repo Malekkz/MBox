@@ -338,6 +338,22 @@ TEST(Rules, AnIoTemplateHasNoReadRules) {
               Lines{});
 }
 
+// A logging policy named `none` is CF-212 at its name: `logging: none`
+// means "not logged" (section 6; #136 c10.O7, D-390). Another name, and
+// `none` as the word for a tag, are not touched.
+TEST(Rules, NoLoggingPolicyIsNamedNone) {
+    const std::string_view settings = "{ mode: on_change, raw_retention: 30d }";
+    EXPECT_EQ(check(FileType::LOGGING, "logging.schema.json", "",
+                    "policies:\n  none: " + std::string(settings) +
+                        "\n  fast: " + std::string(settings) + "\n"),
+              Lines{"2:3 CF-212: \"none\" is not a valid policy name: it "
+                    "means not logged"});
+    EXPECT_EQ(
+        check(FileType::LOGGING, "logging.schema.json", "",
+              "policies:\n  none_at_all: " + std::string(settings) + "\n"),
+        Lines{});
+}
+
 // Keys that belong to another kind of the same object (D-108).
 TEST(Rules, KindsRefuseTheKeysOfOtherKinds) {
     EXPECT_EQ(
