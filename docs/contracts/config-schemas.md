@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.50 |
+| Contract version | 0.51 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -818,7 +818,8 @@ every point decoded from such a register is served by the same single read.
 `exponent_from`, or with a `gain` and `offset` both written as integers
 (section 1.2), gives `int64` (`uint64` for an unsigned raw type of 64 bits);
 any other scaling and any floating raw type gives `float64`; a string raw
-type gives `string`; `kind: double_point` and `enum` give `int64`. A FLOAT64
+type gives `string`; `kind: double_point` and `enum` give `int64`, and a
+written `value_type` on them is `int64` too (CF-504; D-393). A FLOAT64
 holds integers exactly up to 2^53; a 64-bit counter scaled by a fraction is
 written as a raw integer point plus a virtual tag. A `value_type` that cannot
 hold the raw type is CF-504.
@@ -2095,7 +2096,7 @@ runtime diagnostics only.
 
 | Code | Rule | Message |
 | --- | --- | --- |
-| CF-504 | A `value_type` that cannot hold the raw value | `{name}: value_type {type} cannot hold {raw_type}` |
+| CF-504 | A `value_type` that cannot hold the raw value; a `value_type` other than `int64` on an enumeration or a double point (4.7; D-393) | `{name}: value_type {type} cannot hold {raw_type}`; for a code, `{name}: value_type {type} cannot hold an enumeration; use int64` or `… cannot hold a double point; use int64` |
 | CF-505 | A percentage without `range` | `{name}: a percentage needs range` |
 | CF-506 | `retain_now` or `retain_max_age` without `retain` | `{key} needs retain: true` |
 | CF-507 | A STRING tag with `retain: true` | `string tags cannot be retained` |
@@ -4219,6 +4220,7 @@ the reference finds it.
 | 0.48 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c61.5 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-392). 3 and 10.10: new **CW-1017** at stage 6 for a `data_plane.processes` entry for a process the tree does not run (`io` without an `io` channel, `drv-<protocol>` without a channel of that protocol); such an entry has no effect. A name that is no process at all was and stays CF-212 at stage 3. **Migration:** no tree that was accepted is refused, and none that was refused is accepted. A tree with such an entry has one more warning per entry. |
 | 0.49 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c25.8 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-391). 10.3: CF-311's text names what the pattern looks for: `matches no point` for a pattern of `applies_to`, which matches points, and `matches no tag` for an expression's pattern, as before. **Migration:** only the text of CF-311 at `applies_to` changes; no tree that was accepted is refused, and none that was refused is accepted. |
 | 0.50 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c29.21 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-395). 5.6 and 10.5: `quality(x)`, `age(x)` and `is_good(x)` take a STRING tag, since they read its status and not its value; CF-522 no longer refuses them. A STRING tag's value, its `.quality` and `.age` attribute forms, a pattern over STRING tags, and any other function's argument stay CF-522, whose message now names the remedy (`; use quality({tag}), age({tag}) or is_good({tag})`). The evaluators of interlocks (`scada-cmd`) and of `suppress_when` (`scada-alarm`) read the status of a STRING tag named in the three, never its text (D-395). **Person review** (interlock conditions and `suppress_when` may use them). **Migration:** no tree that was accepted is refused. A tree that was refused only because it used one of the three forms on a STRING tag is now accepted. |
+| 0.51 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c21.2 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; the SCADA reviewer's ruling on the code; #591, D-393). 4.7 and 10.5 CF-504: a written `value_type` other than `int64` on an enumeration or a double point is refused at stage 5, `{name}: value_type {type} cannot hold an enumeration; use int64` (or `a double point`); the existing `cannot hold {raw_type}` form is unchanged. The framework's compile refuses the same (CF-641, the backstop): it already did for an enumeration, and now does for a double point, which it accepted as UINT64 or FLOAT64 against 4.7 and 5.4. **Migration:** an enumeration with a `value_type` other than `int64` now fails at stage 5 where it failed at stage 7. A double point with `value_type: uint64` or `float64`, which both stages accepted against 4.7 and 5.4, is now refused at both; write `int64` or leave `value_type` out. Before updating, run the new release's `scadactl config validate` on the site's tree: each such point is CF-504 at its file and line. Unfixed, the driver that holds it (`scada-drv-modbus`, `scada-io`) refuses the configuration at its start (CF-641) and does not acquire. The tag becomes INT64, so the tag set and `config_hash` change, its retained value is not restored, and its history before holds the reinterpreted values; review the alarms, interlocks and displays that used it, whose positions now read 0 to 3 (DI 5.4). |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
