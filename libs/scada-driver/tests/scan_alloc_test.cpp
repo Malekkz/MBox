@@ -352,7 +352,8 @@ TEST(ScanAllocation, AThousandHelperExchangesAllocateNothing) {
     HalCompiled compiled = compile_with(hal, scanned_tree());
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     std::unique_ptr<HalChannelState> state;
-    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), OpenKind::START,
+                               state),
               HalStatus::OK);
     ReadClock clock;
     NullTags tags;
@@ -406,7 +407,8 @@ TEST(ScanAllocation, HelperStallsAndTheirReturnsAllocateNothing) {
     HalCompiled compiled = compile_with(hal, scanned_tree());
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     std::unique_ptr<HalChannelState> state;
-    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), OpenKind::START,
+                               state),
               HalStatus::OK);
     ReadClock clock;
     NullTags tags;
@@ -444,7 +446,8 @@ TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     HalCompiled compiled = compile_with(hal, scanned_tree());
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     std::unique_ptr<HalChannelState> state;
-    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), OpenKind::START,
+                               state),
               HalStatus::OK);
     ReadClock clock;
     NullTags tags;
@@ -495,7 +498,7 @@ TEST(ScanAllocation, TenThousandCyclesWithTheSystemTagsAllocateNothing) {
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     const CompiledChannel& channel = compiled.config.channels.at(0);
     std::unique_ptr<HalChannelState> state;
-    ASSERT_EQ(hal.open_channel(channel, state), HalStatus::OK);
+    ASSERT_EQ(hal.open_channel(channel, OpenKind::START, state), HalStatus::OK);
     ReadClock clock;
     NullTags tags;
     const std::array<ScanChannel, 1> channels{
@@ -543,7 +546,8 @@ TEST(ScanAllocation, TenThousandCyclesWithALateOpenAllocateNothing) {
     HalCompiled compiled = compile_with(hal, scanned_tree());
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     std::unique_ptr<HalChannelState> state;
-    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), OpenKind::START,
+                               state),
               HalStatus::OK);
     ReadClock clock;
     NullTags tags;
@@ -597,7 +601,9 @@ void run_gone(ReadClock& clock, TestLines& lines, detail::ChannelSlot& slot,
             lines.gone.store(true);
         }
         if (cycle == run.hand_at && run.reopened != nullptr) {
-            slot.hand_over(run.reopened);
+            // A try after a GONE is a REOPEN, as the opener hands it over
+            // (D-351).
+            slot.hand_over(run.reopened, false, MAX_CALL_BOUND_NS, true);
         }
         engine.scan();
     }
@@ -621,7 +627,8 @@ protected:
         HalCompiled compiled = compile_with(hal_, tree());
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
-        ASSERT_EQ(hal_.open_channel(channel(), first_), HalStatus::OK);
+        ASSERT_EQ(hal_.open_channel(channel(), OpenKind::START, first_),
+                  HalStatus::OK);
         slot_.hand_over(first_.get());
         const std::array<ScanChannel, 1> channels{
             ScanChannel{.compiled = &channel(),
@@ -655,7 +662,8 @@ protected:
         first_.reset();
         slot_.reclaim();
         slot_.failed(detail::OpenStatus::ABSENT);
-        return hal_.open_channel(channel(), second_) == HalStatus::OK
+        return hal_.open_channel(channel(), OpenKind::REOPEN, second_) ==
+                       HalStatus::OK
                    ? second_.get()
                    : nullptr;
     }
@@ -719,8 +727,8 @@ private:
 
 // The same with an output whose control is lost (#525's second part,
 // D-351): at the end its APPLIED row goes back to PENDING and is
-// journalled, and at the take-over of the reopened state its safe write
-// goes again, each on the counted thread.
+// journalled, and at the take-over of the reopened state the reopen's open
+// at the safe value makes it APPLIED (D-351), each on the counted thread.
 class GoneOutputAllocation : public GoneAllocation {
 protected:
     [[nodiscard]] std::string tree() const override {
@@ -755,7 +763,9 @@ TEST_F(GoneOutputAllocation, AnOutputsEndAndItsReopenAllocateNothing) {
                                  .reopened = reopened}),
               0U);
     EXPECT_TRUE(slot_.adopted());
-    EXPECT_EQ(engine_->counts(0).safe_writes, 2U);
+    // The reopen's open at the safe value is the row's write (D-351): no
+    // second set_safe_state.
+    EXPECT_EQ(engine_->counts(0).safe_writes, 1U);
     EXPECT_EQ(engine_->fail_safe_state(0), detail::FailSafeState::APPLIED);
 }
 
@@ -825,8 +835,9 @@ protected:
         HalCompiled compiled = compile_with(hal_, scanned_tree());
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
-        ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
-                  HalStatus::OK);
+        ASSERT_EQ(
+            hal_.open_channel(config_.channels.at(0), OpenKind::START, state_),
+            HalStatus::OK);
         link_ = std::make_unique<OrderLink>(
             4, config_.channels.at(0).devices.size());
         ASSERT_TRUE(link_->open(wake_.get()).ok());
@@ -1071,7 +1082,8 @@ TEST(ScanAllocation, TenThousandFailSafeCyclesAllocateNothing) {
                  "on_generation_change: hold, failsafe_retry: 1s }\n");
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     std::unique_ptr<HalChannelState> state;
-    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), OpenKind::START,
+                               state),
               HalStatus::OK);
     ReadClock clock;
     NullTags tags;

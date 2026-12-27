@@ -67,18 +67,26 @@ public:
     // only as the mark that the channel is open: it never passes it to the
     // HAL (only the helper does). `call_bound_ns` is the placement's call
     // bound, which the scan's stall rule of a helper channel reads (13.1;
-    // D-359); the cap when not given, so that a stall is never early. Once,
-    // or again after `reclaim`.
+    // D-359); the cap when not given, so that a stall is never early.
+    // `reopen`: the open was a REOPEN, which the scan's take-over follows
+    // (13.5; D-351). Once, or again after `reclaim`.
     void hand_over(HalChannelState* state, bool helper = false,
-                   std::int64_t call_bound_ns = MAX_CALL_BOUND_NS) noexcept {
+                   std::int64_t call_bound_ns = MAX_CALL_BOUND_NS,
+                   bool reopen = false) noexcept {
         call_bound_ns_.store(call_bound_ns, std::memory_order_release);
         helper_.store(helper, std::memory_order_release);
+        reopen_.store(reopen, std::memory_order_release);
         state_.store(state, std::memory_order_release);
         status_.store(OpenStatus::OPEN, std::memory_order_release);
     }
     // Scan thread, after reading OPEN: the channel's calls run on its helper.
     SCADA_RT [[nodiscard]] bool on_helper() const noexcept {
         return helper_.load(std::memory_order_acquire);
+    }
+    // Scan thread, after reading OPEN: the open handed over was a REOPEN
+    // (13.5; D-351), so its take-over is a reopen's.
+    SCADA_RT [[nodiscard]] bool reopened() const noexcept {
+        return reopen_.load(std::memory_order_acquire);
     }
     // Scan thread, after reading OPEN: the call bound of the placement.
     SCADA_RT [[nodiscard]] std::int64_t call_bound_ns() const noexcept {
@@ -133,6 +141,7 @@ private:
     std::atomic<OpenStatus> status_{OpenStatus::NOT_TRIED};
     std::atomic<bool> adopted_{false};
     std::atomic<bool> helper_{false};
+    std::atomic<bool> reopen_{false};
     std::atomic<bool> abandoned_{false};
     std::atomic<std::int64_t> call_bound_ns_{MAX_CALL_BOUND_NS};
 };
@@ -221,6 +230,15 @@ public:
         return std::move(entries_[index].state);
     }
 
+    // Main thread, before channel `index` is opened: its opens are reopens
+    // until one succeeds. For a channel whose device answered GONE while
+    // its lines were held across a generation change (D-351, D-355).
+    void reopen_next(std::size_t index) noexcept {
+        if (index < entries_.size()) {
+            entries_[index].reopen_due = true;
+        }
+    }
+
 private:
     struct Entry {
         std::unique_ptr<HalChannelState> state;
@@ -231,12 +249,17 @@ private:
         // retry is not a change to log (13.5), and the open that succeeds
         // is its return.
         bool gone = false;
+        // The next tries are reopens until one succeeds, which never use
+        // LEVEL (D-351): after an open at LEVEL (the open after a generation
+        // change, D-355) that failed, since the device may have gone away
+        // and come back since; or as `reopen_next` asked.
+        bool reopen_due = false;
     };
     // The placement of a state just opened (13.1, 13.5; D-359): true if it
     // was handed over, to the scan thread or the channel's helper; false
     // if the open is to fail (a call bound above the cap, or no helper),
     // with its record logged.
-    bool place(std::size_t index, HalChannelState& state) noexcept;
+    bool place(std::size_t index, HalChannelState& state, bool reopen) noexcept;
     // The record of a placement, or of an open failed by one.
     void log_placement(std::size_t index, const HalPlacement& placed,
                        std::string_view failure) noexcept;
