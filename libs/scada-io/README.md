@@ -80,13 +80,34 @@ What it does (slices 107-b1, 107-b2 and 107-g):
     version 2; two chips with the label; a chip that could not be read when
     none matched; a label or line name longer than the kernel's 31 bytes;
     two lines of one name; two points on one line; a line in use (EBUSY);
-    no permission; a chip that needs
-    a helper thread (`scan: helper`, or `scan: auto` on a chip not on the
-    platform bus), which this build has not. ABSENT: no chip of the label,
+    no permission. ABSENT: no chip of the label,
     no line of the name or offset. One WARNING record, "gpio channel not
     opened" (MESSAGE_ID `io-gpio-channel-not-opened`), with CHANNEL, REASON
     and POINTS, each time the reason changes. The simulator backend's
     refusal is `io-sim-channel-not-opened`.
+  - **Where its calls run** (DI 13.1, 13.5; slice 107-f3, D-407). The open
+    reads where the chip sits from the system file system: the chip's
+    device under `/sys/bus/gpio/devices/gpiochipN`, then each device above
+    it. A chip whose every device above with a bus is on the `platform` bus
+    is memory-mapped; one with a device on another bus (an I2C, SPI or USB
+    expander, or a multi-function device on such a bus) sits off the
+    platform, and so does one whose bus cannot be read. Then:
+    - `scan: auto` runs a memory-mapped chip on the scan thread and any
+      other chip on a helper thread (`io-channel-placement` WHY
+      `auto_platform` or `auto_off_platform`);
+    - `scan: helper` always runs on a helper, `scan: every_cycle` always
+      on the scan thread (CW-660 warns of it);
+    - the call bound is 10 ms on a memory-mapped chip, and the cap, 5 s, on
+      any other, whatever the thread (D-407): user space cannot read an
+      expander's bus timeout or its transfers per call. A helper whose call
+      does not return within the bound plus 1 s is a stall (D-359), so a
+      kernel call longer than 5 s is called a stall early; its late result
+      is still applied.
+    - `io-channel-placement` names the bus in BUS: `platform`, `i2c`,
+      `spi`, `usb`, `other` or `unknown` (`none` for the simulator).
+
+    To see where a chip sits: `readlink -f /sys/bus/gpio/devices/gpiochipN`;
+    each directory above it with a `subsystem` link names its bus.
   - **Debounce in the kernel, else in the decode** (DI 13.1; #524, D-350).
     A request whose debounce the kernel refuses (EINVAL, or ENXIO where the
     line gives the kernel no interrupt) is made again with a debounce of 0
@@ -167,6 +188,19 @@ ctest --preset integration -R scada-io-sim
   `board`): `scada-io` against a chip of the kernel's GPIO simulator,
   `gpio-sim`, made through configfs; it needs the module loaded and is
   reported as not run without it (`tests/README.md`).
+- `gpio_backend_test.cpp`, `GpioPlacement` and `GpioBackend.APlacement…`:
+  the placement of every `scan` on every kind of bus, on the fake kernel,
+  and `placement` answering from the state without the kernel (D-407).
+  `gpio_kernel_test.cpp`: `gpio::chip_bus` on trees built in the shape of
+  `/sys`.
+- `scada-io-gpio-board-root-test` (`tests/integration/`, labels `root` and
+  `board`): `scada-io` with `scan: auto` on a board's GPIO expander off the
+  platform bus, run on a helper thread. The board names the chip's label
+  and one input line in the configure step's environment,
+  `SCADA_IO_OFF_PLATFORM_CHIP` and `SCADA_IO_OFF_PLATFORM_LINE`. Without
+  them, or without such a chip, it is reported as not run with the reason;
+  with `SCADA_REQUIRE_OFF_PLATFORM_GPIO=1` it fails instead. It prints the
+  chip's device path, which names its bus.
 - `sim_layout_test.cpp`, `sim_state_test.cpp`: the state's layout, each
   refused open, positions checked at each use, the ring, refused attempts
   and writers, a slot changed by something other than a writer, the lock.

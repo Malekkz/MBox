@@ -530,6 +530,8 @@ add_dependencies(scada-driver-scan-integration-test
 # backend is built.
 if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
   target_sources(scada-driver-scan-integration-test PRIVATE gpio_sim.cpp)
+  # The board test's chip lookup and bus walk (107-f3, D-407).
+  target_link_libraries(scada-driver-scan-integration-test PRIVATE scada::io)
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE
     SCADA_IT_GPIO_SIM=1)
   get_test_property(scada-driver-scan-integration-test ENVIRONMENT scan_env)
@@ -554,8 +556,31 @@ if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
     RESOURCE_LOCK gpio-sim
     ENVIRONMENT "${scan_env}"
     SKIP_RETURN_CODE 77)
+  # scada-io on a board's GPIO chip off the platform bus (#107 slice 107-f3,
+  # D-407): the suite IoGpioBoard, a test of its own, labelled `root` and
+  # `board`. A board runner names its expander chip and one input line in
+  # the configure step's environment (SCADA_IO_OFF_PLATFORM_CHIP, its
+  # label; SCADA_IO_OFF_PLATFORM_LINE, an offset or a name). Without such a
+  # chip it ends with status 77 and CTest reports it as not run, with the
+  # reason; with SCADA_REQUIRE_OFF_PLATFORM_GPIO=1 it fails instead. They go
+  # into the test's own environment because `sudo ctest` drops the caller's.
+  set(board_env "${scan_env}")
+  foreach(board_var SCADA_IO_OFF_PLATFORM_CHIP SCADA_IO_OFF_PLATFORM_LINE
+          SCADA_REQUIRE_OFF_PLATFORM_GPIO)
+    if(DEFINED ENV{${board_var}})
+      list(APPEND board_env "${board_var}=$ENV{${board_var}}")
+    endif()
+  endforeach()
+  add_test(NAME scada-io-gpio-board-root-test
+    COMMAND scada-driver-scan-integration-test "--gtest_filter=IoGpioBoard.*")
+  # No CI time yet: D-270's floor of 120 s, as gpio-sim's.
+  set_tests_properties(scada-io-gpio-board-root-test PROPERTIES
+    LABELS "root;board"
+    TIMEOUT 120
+    ENVIRONMENT "${board_env}"
+    SKIP_RETURN_CODE 77)
   set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
-    ENVIRONMENT "GTEST_FILTER=-IoGpioSim.*:IoMemoryPerf.*")
+    ENVIRONMENT "GTEST_FILTER=-IoGpioSim.*:IoGpioBoard.*:IoMemoryPerf.*")
 else()
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE
     SCADA_IT_GPIO_SIM=0)

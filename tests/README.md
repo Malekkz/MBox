@@ -190,6 +190,18 @@ with `SCADA_REQUIRE_GPIO_SIM=1`, which makes a missing module or chip fail
 the test instead of skipping it (decision D-348). A self-hosted runner
 must not load it.
 
+`scada-io-gpio-board-root-test` has the labels `root` and `board` too: it
+runs `scada-io` with `scan: auto` on a real GPIO expander off the platform
+bus (I2C, SPI or USB), which `gpio-sim` cannot give, and checks that the
+channel runs on a helper thread (decision D-407). A board names the
+expander's chip label and one input line when it configures:
+`SCADA_IO_OFF_PLATFORM_CHIP=<label> SCADA_IO_OFF_PLATFORM_LINE=<offset or
+name> cmake --preset dev`, then `sudo ctest --preset root -R gpio-board`.
+Without them, or when the chip is missing or on the platform bus, it ends
+with status 77 and is reported as not run, with the reason;
+`SCADA_REQUIRE_OFF_PLATFORM_GPIO=1` at configure makes that a failure. It
+prints the kernel and the chip's device path.
+
 ### Performance gate
 
 `ctest --preset perf` is the gate of the pipeline (decision D-57). A

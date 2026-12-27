@@ -81,6 +81,19 @@ inline constexpr std::int64_t SIM_CALL_BOUND_NS =
     static_cast<std::int64_t>(sim::MAX_DELAY_MS) * 1'000'000 +
     GPIO_PLATFORM_CALL_BOUND_NS;
 static_assert(SIM_CALL_BOUND_NS <= driver::MAX_CALL_BOUND_NS);
+// The call bound of a `gpio` chip off the platform bus (an I2C, SPI or USB
+// expander, or one whose bus could not be read; DI 13.1, 13.5; D-407): the
+// cap. User space cannot read what DI 13.5 derives a bus's bound from: an
+// I2C adapter's timeout has no file of its own, and how many transfers one
+// `get values` makes is the chip driver's; a table by bus would guess low
+// and call a stall early (the systems reviewer's ruling). A smaller bound
+// may replace it only once measured never to fall below what the kernel
+// can take. A kernel call longer than this is called a stall early; its
+// late result is still applied (D-359).
+inline constexpr std::int64_t GPIO_OFF_PLATFORM_CALL_BOUND_NS =
+    driver::MAX_CALL_BOUND_NS;
+static_assert(GPIO_OFF_PLATFORM_CALL_BOUND_NS > 0 &&
+              GPIO_OFF_PLATFORM_CALL_BOUND_NS <= driver::MAX_CALL_BOUND_NS);
 
 class IoHal final : public driver::Hal {
 public:

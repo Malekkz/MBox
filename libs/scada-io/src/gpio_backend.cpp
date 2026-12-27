@@ -117,8 +117,18 @@ public:
     }
     [[nodiscard]] std::span<Request> requests() noexcept { return requests_; }
 
+    // Where the open placed the channel (D-407), fixed until the next open.
+    void place(const driver::HalPlacement& placement) noexcept {
+        placement_ = placement;
+    }
+    [[nodiscard]] const driver::HalPlacement& placement() const noexcept {
+        return placement_;
+    }
+
 private:
     const gpio::Kernel* kernel_;
+    driver::HalPlacement placement_ =
+        gpio_placement_of(Scan::AUTO, gpio::Bus::UNKNOWN);
     std::vector<Request> requests_;
     std::vector<LineDebounce> debounce_;  // by the point's index
     bool decodes_ = false;
@@ -708,11 +718,6 @@ GpioOpened check_channel(const gpio::Kernel& kernel,
     if (binding == nullptr || binding->backend != Backend::GPIO) {
         return failed("not a gpio channel");
     }
-    if (binding->scan == Scan::HELPER) {
-        return failed(
-            "scan: helper needs a helper thread, not in this build yet (DI "
-            "13.1)");
-    }
     if (binding->chip.size() >= MAX_NAME) {
         return failed("the chip label has more than " +
                       std::to_string(MAX_NAME - 1) +
@@ -744,12 +749,10 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
         found.status != HalStatus::OK) {
         return found;
     }
-    if (binding->scan == Scan::AUTO &&
-        kernel.placement(name) != gpio::Placement::PLATFORM) {
-        return failed(name +
-                      " is not memory-mapped, or its bus is unknown: it "
-                      "needs a helper thread (DI 13.1)");
-    }
+    // For every `scan`: the thread follows the binding, the call bound the
+    // chip's bus (D-407).
+    const driver::HalPlacement placement =
+        gpio_placement_of(binding->scan, kernel.bus(name));
     ChipLines lines{.kernel = &kernel,
                     .chip = chip.get(),
                     .count = info.lines,
@@ -766,6 +769,7 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
         points += device.points.size();
     }
     held->size_points(points);
+    held->place(placement);
     Decoded decoded;
     for (Building& building : pack(wanted)) {
         const gpio_v2_line_request asked = building.request;
@@ -816,6 +820,39 @@ GpioOpened gpio_open(const gpio::Kernel& kernel, const CompiledChannel& channel,
         // reason is empty, as no memory is left to write it.
         return {};
     }
+}
+
+driver::HalPlacement gpio_placement_of(Scan scan, gpio::Bus chip) noexcept {
+    const bool on_platform = chip == gpio::Bus::PLATFORM;
+    driver::HalPlacement placed{
+        .helper = !on_platform,
+        .call_bound_ns = on_platform ? GPIO_PLATFORM_CALL_BOUND_NS
+                                     : GPIO_OFF_PLATFORM_CALL_BOUND_NS,
+        .reason = on_platform ? driver::PlacementReason::AUTO_PLATFORM
+                              : driver::PlacementReason::AUTO_OFF_PLATFORM,
+        .bus = chip};
+    switch (scan) {
+        case Scan::EVERY_CYCLE:
+            // Taken as given (CW-660), on a chip that may sleep too.
+            placed.helper = false;
+            placed.reason = driver::PlacementReason::SCAN_EXPLICIT;
+            break;
+        case Scan::HELPER:
+            placed.helper = true;
+            placed.reason = driver::PlacementReason::HELPER_EXPLICIT;
+            break;
+        case Scan::AUTO:
+            break;
+    }
+    return placed;
+}
+
+driver::HalPlacement gpio_placement(const HalChannelState& state) noexcept {
+    if (const auto* lines = dynamic_cast<const GpioChannel*>(&state);
+        lines != nullptr) {
+        return lines->placement();
+    }
+    return gpio_placement_of(Scan::AUTO, gpio::Bus::UNKNOWN);
 }
 
 void gpio_close(HalChannelState& state) noexcept {
