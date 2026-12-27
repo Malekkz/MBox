@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.49 |
+| Contract version | 0.50 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -1332,7 +1332,9 @@ pattern_string = '"' { any character but '"' } '"' ;      (the pattern argument 
 `STRING` (parameters of type `string` and `enum`, and string literals) and
 `SET` (parameters of type `set`). A BOOL tag reads as BOOL, INT64 as INT,
 FLOAT64 as REAL; a UINT64 tag reads as INT, and its value above 2^63 − 1
-gives a BAD result with OVERFLOW. STRING tags cannot be used (CF-522).
+gives a BAD result with OVERFLOW. STRING tags cannot be used (CF-522), except
+as the argument of `quality(x)`, `age(x)` and `is_good(x)`, which read a
+tag's status and not its value (#136 c29.21, D-395).
 
 | Operator | Operands | Result |
 | --- | --- | --- |
@@ -1377,7 +1379,7 @@ Functions:
 | `bit(a, n)` | INT, INT | BOOL |
 | `sum`, `avg`, `min_of`, `max_of`, `count_good` | one pattern string, or two or more tag references | `avg`: always REAL. `sum`, `min_of`, `max_of`: INT when every input is INT, REAL when any is REAL (a pattern that matches INT and REAL tags gives REAL). BOOL inputs are refused for these four (CF-523); `count_good` takes inputs of any type but STRING and gives INT. Aggregates: `quality: ignore_bad` leaves BAD inputs out |
 | `moving_avg(x, T#5m)`, `rate(x, T#1m)`, `totalise(x, T#1h)` | a tag reference and a TIME literal | REAL. `rate` is change per second over the window; `totalise` integrates `x`, a rate per given time, into a quantity. Each call keeps its own state in the task; the window is 1 to 10,000 task cycles (CF-524) |
-| `quality(x)`, `age(x)`, `is_good(x)` | a tag reference | INT (`GOOD`, `UNCERTAIN`, `BAD` are the INT constants 0, 1, 2 of the tag database; compare with `=`, not `<`), TIME, BOOL |
+| `quality(x)`, `age(x)`, `is_good(x)` | a tag reference, a STRING tag included | INT (`GOOD`, `UNCERTAIN`, `BAD` are the INT constants 0, 1, 2 of the tag database; compare with `=`, not `<`), TIME, BOOL |
 | `tag("name")` | a `pattern_string` with no wildcard | the tag |
 
 The transcendental functions and `**` are not correctly rounded by every C
@@ -2103,7 +2105,7 @@ runtime diagnostics only.
 | CW-511 | `retain_max_age` on a unit whose `time.sync.mode` is `none` (section 5.2; #136 c58.3, D-378) | `retain_max_age restores the value BAD after every reboot or power cut: time.sync.mode is none` |
 | CF-520 | Expression syntax | `expression: {reason} at column {col}` |
 | CF-521 | An ambiguous `.quality` or `.age` | `{ref} is both a tag and an attribute; use quality() or age()` |
-| CF-522 | A STRING tag in an expression | `string tag {name} cannot be used in an expression` |
+| CF-522 | A STRING tag in an expression, except as the argument of `quality()`, `age()` or `is_good()` (5.6; D-395) | `string tag {name} cannot be used in an expression; use quality({tag}), age({tag}) or is_good({tag})`, `{tag}` the name unquoted |
 | CF-523 | A type mismatch | `expression: {reason}` |
 | CF-524 | A time function window out of range | `{function}: the window must be 1 to 10000 cycles of task {task}` |
 | CF-525 | A cycle of virtual tags | `virtual tags form a cycle: {names}` |
@@ -4216,6 +4218,7 @@ the reference finds it.
 | 0.47 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c10.O7 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-390). 6: a logging policy named `none` is CF-212 at its name, at stage 3. `logging: none` means "not logged", so a policy of that name could never be named by a tag. **Migration:** a tree with a policy named `none`, accepted before, is now refused at stage 3. Rename the policy; no tag could name it, so nothing else changes. |
 | 0.48 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c61.5 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-392). 3 and 10.10: new **CW-1017** at stage 6 for a `data_plane.processes` entry for a process the tree does not run (`io` without an `io` channel, `drv-<protocol>` without a channel of that protocol); such an entry has no effect. A name that is no process at all was and stays CF-212 at stage 3. **Migration:** no tree that was accepted is refused, and none that was refused is accepted. A tree with such an entry has one more warning per entry. |
 | 0.49 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c25.8 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-391). 10.3: CF-311's text names what the pattern looks for: `matches no point` for a pattern of `applies_to`, which matches points, and `matches no tag` for an expression's pattern, as before. **Migration:** only the text of CF-311 at `applies_to` changes; no tree that was accepted is refused, and none that was refused is accepted. |
+| 0.50 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c29.21 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-395). 5.6 and 10.5: `quality(x)`, `age(x)` and `is_good(x)` take a STRING tag, since they read its status and not its value; CF-522 no longer refuses them. A STRING tag's value, its `.quality` and `.age` attribute forms, a pattern over STRING tags, and any other function's argument stay CF-522, whose message now names the remedy (`; use quality({tag}), age({tag}) or is_good({tag})`). The evaluators of interlocks (`scada-cmd`) and of `suppress_when` (`scada-alarm`) read the status of a STRING tag named in the three, never its text (D-395). **Person review** (interlock conditions and `suppress_when` may use them). **Migration:** no tree that was accepted is refused. A tree that was refused only because it used one of the three forms on a STRING tag is now accepted. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
