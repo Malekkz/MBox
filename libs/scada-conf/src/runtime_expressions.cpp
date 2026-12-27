@@ -147,6 +147,9 @@ struct Site {
     // Its result must be BOOL: an alarm's `expr`, `suppress_when`, an
     // interlock's `condition`.
     bool needs_bool = false;
+    // An alarm's `expr` or `suppress_when`, set by `check_alarm` only: the
+    // window of a time function is an alarm's (D-397), whatever the task.
+    bool alarm = false;
     // In the expanded tree: the device that holds it, and the note's detail.
     bool expanded = false;
     std::string device;
@@ -538,11 +541,11 @@ private:
 
     // --- What a run-time expression is checked against --------------------
 
-    // The context of a site: an alarm's (D-397) when it names no task, as
-    // `check_alarm` gives it; else its task's.
-    [[nodiscard]] RunTimeContext alarm_or_task(std::string_view task) {
-        RunTimeContext context = context_of(task);
-        context.alarm = task.empty();
+    // The context of a site: its task's, and an alarm's when `check_alarm`
+    // gave it (D-397).
+    [[nodiscard]] RunTimeContext context_of_site(const Site& site) {
+        RunTimeContext context = context_of(site.task);
+        context.alarm = site.alarm;
         return context;
     }
 
@@ -1036,6 +1039,7 @@ private:
                 .scalar = *scalar,
                 .task = {},
                 .needs_bool = true,
+                .alarm = true,
                 .expanded = &document == &tree_->document,
                 .device = device,
                 .detail = point.empty() ? std::string() : "point " + point});
@@ -1191,7 +1195,7 @@ private:
     std::optional<TypeError> type_of(const Site& site, const Expression& tree) {
         TypeError error;
         const std::optional<ValueType> type =
-            run_time_type(tree, alarm_or_task(site.task), error);
+            run_time_type(tree, context_of_site(site), error);
         if (!type) {
             return error;
         }

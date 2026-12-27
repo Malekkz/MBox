@@ -224,6 +224,102 @@ TEST(Failure, WithoutTheRuleATimeoutRunNeverLosesTheConnection) {
     }
 }
 
+// --- Probes of an all-demoted channel (7.3; D-375) ------------------------
+
+// Two units demoted at once (demote_after 1, lost_after_timeouts `lost`),
+// at 1 s: no unit is eligible.
+FailureTracker all_demoted(std::uint32_t lost) {
+    FailureTracker tracked(
+        {{.unit_id = 1, .rules = rules(1)}, {.unit_id = 2, .rules = rules(1)}},
+        lost);
+    tracked.connected(0);
+    fail(tracked, FIRST, 1, SECOND);
+    fail(tracked, SECOND_DEVICE, 1, SECOND);
+    return tracked;
+}
+
+TEST(Failure, WithNoUnitEligibleAProbeTimeOutAddsToTheRun) {
+    // lost_after_timeouts 3: the third probe time-out loses the connection.
+    FailureTracker tracked = all_demoted(3);
+    ASSERT_EQ(tracked.state(FIRST), DeviceStatus::DEMOTED);
+    ASSERT_EQ(tracked.state(SECOND_DEVICE), DeviceStatus::DEMOTED);
+    EXPECT_FALSE(tracked.probe_timed_out(FIRST, 11 * SECOND).lost);
+    EXPECT_FALSE(tracked.probe_timed_out(SECOND_DEVICE, 11 * SECOND).lost);
+    EXPECT_EQ(tracked.timeout_run(), 2U);
+    EXPECT_TRUE(tracked.probe_timed_out(FIRST, 31 * SECOND).lost);
+}
+
+TEST(Failure, WithNoUnitEligibleAProbeAnswerEmptiesTheRun) {
+    // Two probe time-outs, then a probe answered (a gateway's exception or
+    // data, as the engine passes either), then two more: never three in a
+    // row (D-375: an answer empties the run when its time-out would add).
+    FailureTracker tracked = all_demoted(3);
+    EXPECT_FALSE(tracked.probe_timed_out(FIRST, 11 * SECOND).lost);
+    EXPECT_FALSE(tracked.probe_timed_out(SECOND_DEVICE, 11 * SECOND).lost);
+    tracked.probe_answer_seen();
+    EXPECT_EQ(tracked.timeout_run(), 0U);
+    EXPECT_FALSE(tracked.probe_timed_out(FIRST, 31 * SECOND).lost);
+    EXPECT_FALSE(tracked.probe_timed_out(SECOND_DEVICE, 31 * SECOND).lost);
+}
+
+TEST(Failure, WithNoUnitEligibleTimeOutAnswerTimeOutNeverLoses) {
+    // lost_after_timeouts 2: a time-out, a probe answered, a time-out.
+    FailureTracker tracked = all_demoted(2);
+    EXPECT_FALSE(tracked.probe_timed_out(FIRST, 11 * SECOND).lost);
+    tracked.probe_answer_seen();
+    EXPECT_FALSE(tracked.probe_timed_out(FIRST, 31 * SECOND).lost);
+    EXPECT_EQ(tracked.timeout_run(), 1U);
+}
+
+TEST(Failure, WithAnEligibleUnitAProbeAnswerLeavesTheRun) {
+    // R10 stands while a unit is eligible: unit 2's read time-outs build
+    // the run, and an answer to unit 1's probe neither empties it nor adds.
+    FailureTracker tracked(
+        {{.unit_id = 1, .rules = rules(1)}, {.unit_id = 2, .rules = rules(9)}},
+        5);
+    tracked.connected(0);
+    fail(tracked, FIRST, 1, SECOND);
+    ASSERT_EQ(tracked.state(FIRST), DeviceStatus::DEMOTED);
+    EXPECT_FALSE(tracked.read_timed_out(SECOND_DEVICE, 2 * SECOND).lost);
+    EXPECT_FALSE(tracked.read_timed_out(SECOND_DEVICE, 2 * SECOND).lost);
+    tracked.probe_answer_seen();
+    EXPECT_EQ(tracked.timeout_run(), 2U);
+}
+
+TEST(Failure, WithAnEligibleUnitAProbeTimeOutAddsNothing) {
+    // D-140 unchanged: unit 2 is still polled, so unit 1's probes add
+    // nothing to the run however many time out.
+    FailureTracker tracked(
+        {{.unit_id = 1, .rules = rules(1)}, {.unit_id = 2, .rules = rules()}},
+        2);
+    tracked.connected(0);
+    fail(tracked, FIRST, 1, SECOND);
+    ASSERT_EQ(tracked.state(FIRST), DeviceStatus::DEMOTED);
+    for (int index = 0; index < 5; ++index) {
+        EXPECT_FALSE(tracked.probe_timed_out(FIRST, 11 * SECOND).lost);
+    }
+    EXPECT_EQ(tracked.timeout_run(), 0U);
+}
+
+TEST(Failure, WithoutTheRuleAProbeTimeOutNeverLosesTheConnection) {
+    FailureTracker tracked = all_demoted(0);
+    for (int index = 0; index < 10; ++index) {
+        EXPECT_FALSE(tracked.probe_timed_out(FIRST, 11 * SECOND).lost);
+    }
+    EXPECT_EQ(tracked.timeout_run(), 0U);
+}
+
+TEST(Failure, AProbeTimeOutThatLosesTheConnectionKeepsTheBackOff) {
+    // As D-139 for a read: the probe that loses the connection is not a
+    // failed probe, so the back-off is not doubled. The one before it
+    // doubles it (10 s to 20 s from 11 s: due at 31 s).
+    FailureTracker tracked = all_demoted(2);
+    EXPECT_FALSE(tracked.probe_timed_out(FIRST, 11 * SECOND).lost);
+    EXPECT_EQ(tracked.probe_due_ns(FIRST), 31 * SECOND);
+    EXPECT_TRUE(tracked.probe_timed_out(SECOND_DEVICE, 11 * SECOND).lost);
+    EXPECT_EQ(tracked.probe_due_ns(SECOND_DEVICE), 11 * SECOND);
+}
+
 // --- The lead's ruling on 7.3 (D-139) -------------------------------------
 
 TEST(Failure, TheTimeOutThatLosesTheConnectionIsNotCountedTowardDemotion) {

@@ -6,6 +6,7 @@
 #include "scada/tag/generation_host.h"
 
 #include "layout.h"
+#include "lock_holders.h"
 #include "proc_region.h"
 #include "region_file.h"
 #include "shared_memory.h"
@@ -58,6 +59,7 @@ using scada::MapAccess;
 using scada::MappedRegion;
 using scada::Result;
 using scada::StatusCode;
+using scada::tag::testing::base_lock_refused;
 using scada::tag::testing::GROUP_WRITABLE_BASE_MODE;
 using scada::tag::testing::inode_of;
 using scada::tag::testing::mode_of;
@@ -1020,6 +1022,32 @@ TEST_F(Host, TagSetMustHoldTheProcessTagdWithTheUidOfTheCaller) {
     set.tags.push_back(set.tags.front());
     EXPECT_EQ(start(set).status().code(), StatusCode::ALREADY_EXISTS);
     EXPECT_TRUE(std::filesystem::is_empty(base()));
+}
+
+// The fixtures' check that a host's lock is free once it is gone (#638):
+// while a host runs, it reports the lock with its holders, this process's
+// fd and the /proc/locks line with this pid; after the host, it finds the
+// lock free at once.
+TEST_F(Host, TheLockCheckNamesWhoHoldsTheBaseDirectory) {
+    EXPECT_EQ(base_lock_refused(base()), "");
+    {
+        const std::unique_ptr<GenerationHost> host = started();
+        ASSERT_NE(host, nullptr);
+        const std::string held = base_lock_refused(base());
+        EXPECT_NE(held.find("the base directory is still locked"),
+                  std::string::npos)
+            << held;
+        EXPECT_NE(held.find("of this process names the base directory"),
+                  std::string::npos)
+            << held;
+        EXPECT_NE(held.find("thread "), std::string::npos) << held;
+        EXPECT_NE(held.find("/proc/locks: "), std::string::npos) << held;
+        EXPECT_NE(held.find(" FLOCK "), std::string::npos) << held;
+        EXPECT_NE(held.find(" " + std::to_string(::getpid()) + " "),
+                  std::string::npos)
+            << held;
+    }
+    EXPECT_EQ(base_lock_refused(base()), "");
 }
 
 TEST_F(Host, SecondInstanceOnTheSameBaseDirectoryIsRefused) {

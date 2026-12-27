@@ -1,0 +1,6 @@
+# An enumeration and a double point are INT64 tags (CS 4.7, 5.4; #136
+# c21.2, D-393): `int64`, written or derived, is accepted; an enumeration
+# with uint64 and a double point with float64 are CF-504 at stage 5, at
+# their value_type. Invented.
+drivers/modbus/line1.yaml:7:61: CF-504
+drivers/modbus/line1.yaml:9:54: CF-504

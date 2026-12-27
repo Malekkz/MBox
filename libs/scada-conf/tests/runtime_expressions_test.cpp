@@ -253,6 +253,42 @@ TEST(RunTimeExpressions, TheWindowsOfAnAlarm) {
               Lines{});
 }
 
+// c29.21 (D-395; person review): `quality()`, `age()` and `is_good()` of a
+// STRING tag are accepted where they gate commands and alarms: each form in
+// an interlock condition and in a `suppress_when`. Reading the STRING value
+// itself stays CF-522.
+TEST(RunTimeExpressions, TheStatusOfAStringTagInInterlocksAndSuppression) {
+    const std::string text_tag =
+        "  - { name: a.s, type: internal, value_type: string }\n";
+    EXPECT_EQ(with_interlocks(interlock("il.q", "quality(a.s) = GOOD") +
+                                  interlock("il.a", "age(a.s) < T#5s") +
+                                  interlock("il.g", "is_good(a.s)"),
+                              text_tag),
+              Lines{});
+    // One alarm per form; each its own id, as three alarms of one type on
+    // one tag need (CF-812).
+    std::string alarms = "alarms:\n";
+    int index = 0;
+    for (const std::string_view when :
+         {"quality(a.s) = GOOD", "age(a.s) < T#5s", "is_good(a.s)"}) {
+        alarms += "  - { tag: a.r, id: s" + std::to_string(index++) +
+                  ", type: high, limit: 4, priority: high, area: ps1, "
+                  "suppress_when: \"" +
+                  std::string(when) + "\" }\n";
+    }
+    EXPECT_EQ(with_tags(text_tag, {{"alarms/site.yaml", alarms}}), Lines{});
+    // Another call of one argument reads the value: CF-522 (C++ review).
+    EXPECT_EQ(with_interlocks(interlock("il.n", "abs(a.s) > 0"), text_tag),
+              Lines{"outputs/ps1.yaml:2:35: error CF-522: string tag \"a.s\" "
+                    "cannot be used in an expression; use quality(a.s), "
+                    "age(a.s) or is_good(a.s)"});
+    EXPECT_EQ(
+        with_interlocks(interlock("il.v", "a.s = 1"), text_tag),
+        Lines{"outputs/ps1.yaml:2:31: error CF-522: string tag \"a.s\" "
+              "cannot be used in an expression; use quality(a.s), age(a.s) "
+              "or is_good(a.s)"});
+}
+
 // N16 of the delta check: a pattern's walk goes past a name it does not
 // match, so a later one closes the cycle; a pattern of an interlock's
 // condition that matches the interlock itself is a cycle too.

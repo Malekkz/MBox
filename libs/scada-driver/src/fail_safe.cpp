@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 
 namespace scada::driver::detail {
@@ -351,6 +352,41 @@ void FailSafeTable::level_unknown(std::uint32_t row_index,
                            .event = FailSafeEvent::LEVEL_UNKNOWN,
                            .from = FailSafeState::APPLIED,
                            .to = FailSafeState::PENDING,
+                           .condition = row.condition,
+                           .control = row.control});
+}
+
+void FailSafeTable::reopened(std::uint32_t row_index, std::int64_t now,
+                             bool opened_at_safe) noexcept {
+    Row& row = rows_[row_index];
+    if (row.ending) {
+        return;
+    }
+    if (row.state == FailSafeState::FAILED) {
+        // Only at a reopen that succeeded, not at each failed retry (the
+        // systems reviewer on #525): as a condition that starts.
+        row.refusals = 0;
+        row.interval_ns =
+            std::max<std::int64_t>(row.output->fail_safe.retry_ns, 1);
+        row.next_send_ns = SEND_NOW_NS;
+        row.first_written = false;
+        set_state(row_index, row, FailSafeState::PENDING, now);
+    }
+    const OrderChoice* const choice = action_of(*row.output, row.condition);
+    const std::optional<OrderChoice>& safe = row.output->fail_safe.safe;
+    if (row.state != FailSafeState::PENDING || !opened_at_safe ||
+        choice == nullptr || !safe.has_value() || choice != &*safe) {
+        return;
+    }
+    // The open's safe level is the write: a "fail-safe action taken"
+    // record, and nothing sent again at the device's return.
+    row.first_written = true;
+    row.state = FailSafeState::APPLIED;
+    journal(FailSafeRecord{.mono_ns = now,
+                           .row = row_index,
+                           .event = FailSafeEvent::REOPEN,
+                           .from = FailSafeState::PENDING,
+                           .to = FailSafeState::APPLIED,
                            .condition = row.condition,
                            .control = row.control});
 }
