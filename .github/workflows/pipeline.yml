@@ -53,6 +53,11 @@ jobs:
     name: events
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # `pull-requests: read` reads the pull request's draft state as it is
+    # when the run starts (D-368, part C2); nothing wider.
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       run: ${{ steps.decide.outputs.run }}
       prefix: ${{ steps.decide.outputs.prefix }}
@@ -91,8 +96,29 @@ jobs:
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && github.sha || '') }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           REQUESTED: ${{ inputs.scope || 'full' }}
-          DRAFT: ${{ github.event.pull_request.draft == true }}
+          PAYLOAD_DRAFT: ${{ github.event.pull_request.draft == true }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          # The draft state as it is now, not as the event recorded it: a
+          # push and `ready_for_review` in the same second gave a run whose
+          # payload still said draft, which cancelled the ready run and
+          # passed with nothing built (PR 624; D-368, part C2). The run that
+          # enters the group last reads the state after both events. If the
+          # state cannot be read, the pull request counts as ready: a
+          # failure builds more, never less.
+          DRAFT=false
+          if [ "${EVENT}" = pull_request ]; then
+            if live="$(gh api "repos/${REPOSITORY}/pulls/${NUMBER}" --jq .draft)" &&
+               { [ "${live}" = true ] || [ "${live}" = false ]; }; then
+              DRAFT="${live}"
+            else
+              live="unread"
+              echo "The draft state could not be read: counted as ready."
+            fi
+            echo "draft: payload ${PAYLOAD_DRAFT}, live ${live}; used ${DRAFT}."
+          fi
           rule="${RUNNER_TEMP}/ci_scope.py"
           if [ -n "${BASE}" ] &&
              git show "${BASE}:tools/check/ci_scope.py" > "${rule}" 2> /dev/null; then
