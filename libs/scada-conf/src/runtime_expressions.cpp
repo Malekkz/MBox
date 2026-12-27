@@ -538,6 +538,14 @@ private:
 
     // --- What a run-time expression is checked against --------------------
 
+    // The context of a site: an alarm's (D-397) when it names no task, as
+    // `check_alarm` gives it; else its task's.
+    [[nodiscard]] RunTimeContext alarm_or_task(std::string_view task) {
+        RunTimeContext context = context_of(task);
+        context.alarm = task.empty();
+        return context;
+    }
+
     [[nodiscard]] RunTimeContext context_of(std::string_view task) {
         RunTimeContext context;
         context.tag = [this](std::string_view name) -> std::optional<TagRead> {
@@ -1183,7 +1191,7 @@ private:
     std::optional<TypeError> type_of(const Site& site, const Expression& tree) {
         TypeError error;
         const std::optional<ValueType> type =
-            run_time_type(tree, context_of(site.task), error);
+            run_time_type(tree, alarm_or_task(site.task), error);
         if (!type) {
             return error;
         }

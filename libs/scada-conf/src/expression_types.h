@@ -87,6 +87,9 @@ struct RunTimeContext {
     // a time function (CF-524); an empty name where no task runs it.
     std::string task;
     std::int64_t period_ms = 0;
+    // An alarm's `expr` or `suppress_when`, which no task runs: the window
+    // of a time function is 1 s to 1 d (CF-524; #136 c28.12, D-397).
+    bool alarm = false;
 };
 
 // The type of `tree`, a run-time expression that parsed, or nothing with
