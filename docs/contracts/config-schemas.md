@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.48 |
+| Contract version | 0.49 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -2066,7 +2066,7 @@ runtime diagnostics only.
 | CF-302 | A tag name used twice; not an interlock given twice, which is CF-303 alone (section 7.3) | `tag {name} is defined twice; first at {file}:{line}` |
 | CF-303 | A device, channel, template, policy, area, program, task, enumeration or interlock name used twice | `{kind} {name} is defined twice; first at {file}:{line}` |
 | CF-310 | A reference that does not resolve | `{kind} {name} does not exist` |
-| CF-311 | A pattern that matches nothing | `pattern {pattern} matches no tag` |
+| CF-311 | A pattern that matches nothing: a tag pattern of an expression, or a point pattern of `applies_to` (4.9) | `pattern {pattern} matches no {tag\|point}`: `tag` for an expression's pattern, `point` for `applies_to`'s (#136 c25.8, D-391) |
 | CF-312 | A reference to a tag of the wrong type | `{name} must be a {type} tag` |
 
 ### 10.4 Templates and instances (CF-4xx)
@@ -4215,6 +4215,7 @@ the reference finds it.
 | 0.46 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c24.11 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-388). Annex B: a template of `protocol: io` takes no `read`; it is CF-201 at stage 3, where it was accepted and ignored. **Migration:** a tree with `read:` on an `io` template is now refused at stage 3. Its `read` had no effect, so removing it changes nothing else. |
 | 0.47 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c10.O7 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-390). 6: a logging policy named `none` is CF-212 at its name, at stage 3. `logging: none` means "not logged", so a policy of that name could never be named by a tag. **Migration:** a tree with a policy named `none`, accepted before, is now refused at stage 3. Rename the policy; no tag could name it, so nothing else changes. |
 | 0.48 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c61.5 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-392). 3 and 10.10: new **CW-1017** at stage 6 for a `data_plane.processes` entry for a process the tree does not run (`io` without an `io` channel, `drv-<protocol>` without a channel of that protocol); such an entry has no effect. A name that is no process at all was and stays CF-212 at stage 3. **Migration:** no tree that was accepted is refused, and none that was refused is accepted. A tree with such an entry has one more warning per entry. |
+| 0.49 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c25.8 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-391). 10.3: CF-311's text names what the pattern looks for: `matches no point` for a pattern of `applies_to`, which matches points, and `matches no tag` for an expression's pattern, as before. **Migration:** only the text of CF-311 at `applies_to` changes; no tree that was accepted is refused, and none that was refused is accepted. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
