@@ -24,6 +24,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace scada::driver::test {
@@ -79,6 +80,15 @@ struct ScanTestOptions {
     // `--absent-reopens K`: then the next K opens answer ABSENT (#525).
     std::uint32_t gone_after_reads = 0;
     std::uint32_t absent_reopens = 0;
+    // `--gone-at-held-write`: the first set_safe_state called off the scan
+    // thread answers GONE and makes the lines gone until the channel is
+    // closed. In this process that is the main thread's write of a line held
+    // across a generation change (D-355's G6), so the device goes away while
+    // its lines are held, whatever the timing (#636).
+    bool gone_at_held_write = false;
+    // `--fail-level-opens K`: the next K opens of a channel with an output
+    // at `AtStart::LEVEL` answer FAILED, at START, where LEVEL is used (#636).
+    std::uint32_t fail_level_opens = 0;
     // `--helper`: the test HAL places its channel on a helper thread
     // (13.1, 13.5 `placement`; D-359).
     bool helper = false;
@@ -98,9 +108,10 @@ struct ScanTestOptions {
 // contract gives it: describe_channels on the loader thread, open and close
 // on the main thread, read_inputs on the scan thread; what two threads
 // touch is atomic. Its destructor prints the line `scan-test: opens=A
-// closes=B calls_after_close=C attempts=D` on standard error: the states
-// opened, those closed, the HAL calls on a state already closed, and every
-// open_channel call.
+// closes=B calls_after_close=C attempts=D start=E reopen=F level=G` on
+// standard error: the states opened, those closed, the HAL calls on a state
+// already closed, every open_channel call, and those calls by kind (START,
+// REOPEN) and the STARTs with an output at `AtStart::LEVEL` (#636).
 class ScriptedHal final : public Hal {
 public:
     // `lines` is borrowed and outlives the HAL.
@@ -157,6 +168,14 @@ private:
     mutable std::atomic<std::uint32_t> fail_left_;
     mutable std::atomic<std::uint32_t> absent_left_;
     mutable std::atomic<std::uint64_t> attempts_{0};
+    mutable std::atomic<std::uint64_t> start_attempts_{0};
+    mutable std::atomic<std::uint64_t> reopen_attempts_{0};
+    mutable std::atomic<std::uint64_t> level_attempts_{0};
+    mutable std::atomic<std::uint32_t> fail_level_left_;
+    // `--gone-at-held-write`, until it has answered GONE once.
+    mutable std::atomic<bool> gone_armed_;
+    // The thread of the first read_inputs: the scan thread.
+    mutable std::atomic<std::thread::id> scan_thread_{};
     mutable std::atomic<std::uint64_t> opened_{0};
     mutable std::atomic<std::uint64_t> closed_{0};
     // The scan thread's.
