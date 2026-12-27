@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.53 |
+| Contract version | 0.54 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -825,7 +825,25 @@ value is at most 10^16 − 1; D-398); `kind: double_point` and `enum` give
 D-393). A FLOAT64
 holds integers exactly up to 2^53; a 64-bit counter scaled by a fraction is
 written as a raw integer point plus a virtual tag. A `value_type` that cannot
-hold the raw type is CF-504.
+hold the raw type is CF-504; which hold which (D-396):
+
+| Raw type | `bool` | `int64` | `uint64` | `float64` | `string` |
+|---|---|---|---|---|---|
+| `bool` | yes | yes (0, 1) | yes (0, 1) | yes | no |
+| `int8` to `int64` | no | yes | without a scale, no | yes | no |
+| `uint8` to `uint32` | no | yes | yes | yes | no |
+| `uint64` | no | without a scale, no | yes | yes | no |
+| `float32`, `float64` | no | no, but for a code (D-134) | no, but for a code | yes | no |
+| `string`, `bytes` | no | no | no | no | yes |
+| `mod10k` | no | yes | yes | yes | no |
+| `epoch`, `datetime` | no | yes | no | no | no |
+
+"Without a scale" is the raw range, of the type or of its `field` (a signed
+type's field is sign-extended, so it can be negative): with a scale, raw ×
+gain + offset must fit instead (CF-516), and a value at run time that does
+not fit is BAD with OVERFLOW. `float64` holds integers exactly up to 2^53
+only: an `int64` or `uint64` raw, or a `mod10k` of `count: 4`, beyond it is
+rounded.
 
 **Scaling.** The engineering value is computed from the raw value in this
 order, in binary64 unless every step stays an integer:
@@ -4226,6 +4244,7 @@ the reference finds it.
 | 0.51 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c21.2 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; the SCADA reviewer's ruling on the code; #591, D-393). 4.7 and 10.5 CF-504: a written `value_type` other than `int64` on an enumeration or a double point is refused at stage 5, `{name}: value_type {type} cannot hold an enumeration; use int64` (or `a double point`); the existing `cannot hold {raw_type}` form is unchanged. The framework's compile refuses the same (CF-641, the backstop): it already did for an enumeration, and now does for a double point, which it accepted as UINT64 or FLOAT64 against 4.7 and 5.4. **Migration:** an enumeration with a `value_type` other than `int64` now fails at stage 5 where it failed at stage 7. A double point with `value_type: uint64` or `float64`, which both stages accepted against 4.7 and 5.4, is now refused at both; write `int64` or leave `value_type` out. Before updating, run the new release's `scadactl config validate` on the site's tree: each such point is CF-504 at its file and line. Unfixed, the driver that holds it (`scada-drv-modbus`, `scada-io`) refuses the configuration at its start (CF-641) and does not acquire. The tag becomes INT64, so the tag set and `config_hash` change, its retained value is not restored, and its history before holds the reinterpreted values; review the alarms, interlocks and displays that used it, whose positions now read 0 to 3 (DI 5.4). |
 | 0.52 | 2026-12-27 | A bug fix against A.2, from the committee's table for #136 batch 2 c21.9 (P4, ruled by the SCADA reviewer; #591, D-398). 4.7: the derived value type of `epoch` and `datetime`, and of `mod10k` whatever its `count`, is `int64`, as A.2 ("converted to INT64 ns UTC") and the framework's compile already had it; scada-conf derived `float64`, so the tag set held a FLOAT64 tag that the driver's start refused (its tag-type check). **Migration:** a tree with an `epoch` or `datetime` point and no `value_type` validated, then failed at the driver's start; it now validates and runs, its tag INT64. A tree that writes `value_type: float64` on one is #136 c21.9 P5's. The same for `mod10k`: the compile derived UINT64 for one of `count: 4` (64 bits), scada-conf `int64`, so such a tree failed at the driver's start; both now derive `int64`, whatever its `count`. A `mod10k` that writes `value_type: uint64` or `int64` is accepted at both stages, as before (its range fits either; stage 5's range rule). |
 | 0.53 | 2026-12-27 | Text aligned to driver interface 0.52, 7.3 (#136 batch 2, c8.4 option A; #591; D-375); no other change. 4.6 `lost_after_timeouts`: the word-for-word quote of DI 7.3 follows its new text (while no unit id is eligible, a probe's time-out adds to the run and a probe's answer empties it and counts for the `reconnect` back-off; while some unit id is eligible a probe does neither, as before). **Migration:** none for a tree: no key, default or `config_hash` changes. The behaviour and its effect on a `tcp` channel whose every unit is demoted are driver interface 0.52's. |
+| 0.54 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c21.9 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365), pair by pair by the SCADA reviewer (#591, D-396). 4.7 gives the table of which value type holds which raw type. Stage 5 and the framework's compile now give the same answer for every pair without a scale. P1: a signed raw type (or its field) in `uint64` without a scale is refused at both. P2: a `uint64` raw (of 64 bits after its `field`) in `int64` without a scale is refused at both (`mod10k` is not one). P5: `epoch` and `datetime` are held by `int64` only. P3: an integer past 2^53 in `float64` is kept, as 4.7 says. **Migration:** stage 5 already refused P1 and P2, so a tree that validated is not changed by them; the compile now refuses them too (a file written by hand, or a protocol's check at stage 7). A point with `epoch` or `datetime` and `value_type: uint64` or `float64`, accepted before but BAD on every sample, is now refused at both stages (CF-504, CF-641); write `int64` or leave `value_type` out. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

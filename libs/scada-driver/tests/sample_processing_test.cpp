@@ -1381,6 +1381,52 @@ TEST(SampleProcessing, DivideByOneOnAnIntegerTagIsExact) {
     EXPECT_EQ(write.value.i, FIRST_VALUE + OFFSET_MINUS_3);
 }
 
+// #136 c21.9 (D-396): with a scale, the compile does not check that an
+// integer tag holds every raw value; the run time does, and a value that
+// does not fit is BAD with OVERFLOW, never wrapped: a negative result into
+// UINT64 here, and one above INT64_MAX into INT64 below.
+TEST(SampleProcessing, ANegativeIntegerIntoUint64IsBadWithOverflow) {
+    constexpr std::int64_t NEGATIVE = -20;
+    constexpr std::int64_t PLUS_10 = 10;
+    PointRules into_unsigned = int_rules();
+    into_unsigned.tag_type = TagType::UINT64;
+    into_unsigned.scale =
+        ScaleRule{.integer = true, .gain_i = 1, .offset_i = PLUS_10};
+    ASSERT_TRUE(validate_point_rules(into_unsigned).ok());
+    Point unsigned_point(into_unsigned);
+    const TagWrite below = unsigned_point.value(NEGATIVE, SECOND).tag;
+    EXPECT_EQ(below.quality, Quality::BAD);
+    EXPECT_TRUE(has(below.flags, QualityFlag::OVERFLOW));
+    const TagWrite fits = unsigned_point.value(0, 2 * SECOND).tag;
+    EXPECT_EQ(fits.quality, Quality::GOOD);
+    EXPECT_EQ(fits.value.u, static_cast<std::uint64_t>(PLUS_10));
+}
+
+TEST(SampleProcessing, AnIntegerAboveInt64MaxIsBadWithOverflow) {
+    PointRules into_signed = int_rules();
+    into_signed.tag_type = TagType::INT64;
+    into_signed.raw_kind = RawKind::UNSIGNED;
+    into_signed.raw_width = RAW_MAX_WIDTH;
+    into_signed.scale = ScaleRule{.integer = true, .gain_i = 1, .offset_i = 0};
+    ASSERT_TRUE(validate_point_rules(into_signed).ok());
+    Point signed_point(into_signed);
+    const auto feed = [&signed_point](std::uint64_t raw, std::int64_t when) {
+        return signed_point
+            .feed(RawSample{.outcome = Outcome::VALUE,
+                            .raw = raw_unsigned(raw, RAW_MAX_WIDTH)},
+                  when)
+            .tag;
+    };
+    const TagWrite above = feed(
+        std::uint64_t{std::numeric_limits<std::int64_t>::max()} + 1, SECOND);
+    EXPECT_EQ(above.quality, Quality::BAD);
+    EXPECT_TRUE(has(above.flags, QualityFlag::OVERFLOW));
+    const TagWrite top = feed(
+        std::uint64_t{std::numeric_limits<std::int64_t>::max()}, 2 * SECOND);
+    EXPECT_EQ(top.quality, Quality::GOOD);
+    EXPECT_EQ(top.value.i, std::numeric_limits<std::int64_t>::max());
+}
+
 // A floating raw value on an integer tag: BAD, and refused by the rules.
 void expect_floating_raw_refused(const PointRules& rules) {
     Point point(rules);

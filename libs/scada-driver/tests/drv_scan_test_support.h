@@ -24,6 +24,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace scada::driver::test {
@@ -83,6 +84,16 @@ struct ScanTestOptions {
     // with this index within its channel as an unsigned raw, a kind its
     // bool point does not take (D-376).
     std::optional<std::uint32_t> wrong_kind_point;
+    // `--gone-at-held-write`: the first set_safe_state called on the main
+    // thread answers GONE and makes the lines gone until the channel is
+    // closed. In this process that is the write of a line held across a
+    // generation change (D-355's G6): a scan thread, of any generation, never
+    // takes it, so the device goes away while its lines are held, whatever
+    // the timing (#636).
+    bool gone_at_held_write = false;
+    // `--fail-level-opens K`: the next K opens of a channel with an output
+    // at `AtStart::LEVEL` answer FAILED, at START, where LEVEL is used (#636).
+    std::uint32_t fail_level_opens = 0;
     // `--helper`: the test HAL places its channel on a helper thread
     // (13.1, 13.5 `placement`; D-359).
     bool helper = false;
@@ -102,12 +113,14 @@ struct ScanTestOptions {
 // contract gives it: describe_channels on the loader thread, open and close
 // on the main thread, read_inputs on the scan thread; what two threads
 // touch is atomic. Its destructor prints the line `scan-test: opens=A
-// closes=B calls_after_close=C attempts=D` on standard error: the states
-// opened, those closed, the HAL calls on a state already closed, and every
-// open_channel call.
+// closes=B calls_after_close=C attempts=D start=E reopen=F level=G` on
+// standard error: the states opened, those closed, the HAL calls on a state
+// already closed, every open_channel call, and those calls by kind (START,
+// REOPEN) and the STARTs with an output at `AtStart::LEVEL` (#636).
 class ScriptedHal final : public Hal {
 public:
-    // `lines` is borrowed and outlives the HAL.
+    // `lines` is borrowed and outlives the HAL. Made on the main thread,
+    // which `--gone-at-held-write` keys on.
     ScriptedHal(TestLines& lines, const ScanTestOptions& options) noexcept;
     ~ScriptedHal() override;
     ScriptedHal(const ScriptedHal&) = delete;
@@ -161,6 +174,15 @@ private:
     mutable std::atomic<std::uint32_t> fail_left_;
     mutable std::atomic<std::uint32_t> absent_left_;
     mutable std::atomic<std::uint64_t> attempts_{0};
+    mutable std::atomic<std::uint64_t> start_attempts_{0};
+    mutable std::atomic<std::uint64_t> reopen_attempts_{0};
+    mutable std::atomic<std::uint64_t> level_attempts_{0};
+    mutable std::atomic<std::uint32_t> fail_level_left_;
+    // `--gone-at-held-write`, until it has answered GONE once.
+    mutable std::atomic<bool> gone_armed_;
+    // The thread that made the HAL, `main`'s: the one that holds the lines
+    // across a generation change. Set once, before any other thread runs.
+    std::thread::id main_thread_;
     mutable std::atomic<std::uint64_t> opened_{0};
     mutable std::atomic<std::uint64_t> closed_{0};
     // The scan thread's.

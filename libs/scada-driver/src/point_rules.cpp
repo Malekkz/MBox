@@ -49,6 +49,31 @@ bool is_integer_scaling(const ScaleRule& scale) noexcept {
 
 namespace {
 
+// Without a scale, an integer tag holds every raw value the point can give,
+// or none is written (#136 c21.9 P1, P2, D-396): a signed raw (sign-extended,
+// a `field` too) can be negative, and an unsigned raw of 64 bits can pass
+// INT64_MAX unless the protocol says it does not (`fits_int64`). With a scale
+// it is stage 5's range check (CF-516) and the run time's OVERFLOW: the
+// compile does no range arithmetic. A device time is an INT64 tag of
+// nanoseconds (5.4; P5).
+Status validate_integer_ranges(const PointRules& rules) noexcept {
+    if (!rules.scale.has_value() && rules.tag_type == tag::TagType::UINT64 &&
+        rules.raw_kind == RawKind::SIGNED) {
+        return refused("a UINT64 tag cannot hold a signed raw type (CF-504)");
+    }
+    if (!rules.scale.has_value() && rules.tag_type == tag::TagType::INT64 &&
+        rules.raw_kind == RawKind::UNSIGNED &&
+        rules.raw_width == RAW_MAX_WIDTH && !rules.fits_int64) {
+        return refused(
+            "an INT64 tag cannot hold a 64-bit unsigned raw (CF-504)");
+    }
+    if (rules.raw_kind == RawKind::TIME &&
+        rules.tag_type != tag::TagType::INT64) {
+        return refused("a device time is an INT64 tag (CF-504)");
+    }
+    return {};
+}
+
 // The companion references and the bit and field numbers.
 Status validate_references(const PointRules& rules) noexcept {
     if (rules.exponent.has_value() &&
@@ -93,6 +118,37 @@ Status validate_references(const PointRules& rules) noexcept {
     return {};
 }
 
+// The tag and raw types the compile step pairs, each CF-504.
+Status validate_tag_types(const PointRules& rules) noexcept {
+    // CF-504 as the compile step gives it (`check_value_type` in
+    // libscada-conf, decision D-115): a string raw is held by a STRING tag
+    // only, and a STRING tag holds nothing else; a BOOL tag holds a bool raw
+    // only; a counter holds no floating raw. The two must change together
+    // (#169).
+    if ((rules.tag_type == tag::TagType::STRING) !=
+        (rules.raw_kind == RawKind::STRING)) {
+        return refused(
+            "a STRING tag needs a string raw type, and only it (CF-504)");
+    }
+    if (rules.tag_type == tag::TagType::BOOL &&
+        rules.raw_kind != RawKind::BOOL) {
+        return refused("a BOOL tag needs a bool raw type (CF-504)");
+    }
+    if (const Status status = validate_integer_ranges(rules); !status.ok()) {
+        return status;
+    }
+    if (rules.counter.has_value() && rules.raw_kind == RawKind::FLOAT) {
+        return refused("a counter cannot hold a floating raw type (CF-504)");
+    }
+    // Its codes are written as INT64 values (5.4), into no other tag type
+    // (#136 c21.2, D-393).
+    if (rules.double_point.has_value() &&
+        rules.tag_type != tag::TagType::INT64) {
+        return refused("a double point is an INT64 tag (CF-504)");
+    }
+    return {};
+}
+
 }  // namespace
 
 std::span<const HealthUse> health_uses(const PointHealth& health) noexcept {
@@ -110,28 +166,8 @@ Status validate_point_rules(const PointRules& rules) noexcept {
     if (const Status status = validate_references(rules); !status.ok()) {
         return status;
     }
-    // CF-504 as the compile step gives it (`check_value_type` in
-    // libscada-conf, decision D-115): a string raw is held by a STRING tag
-    // only, and a STRING tag holds nothing else; a BOOL tag holds a bool raw
-    // only; a counter holds no floating raw. The two must change together
-    // (#169).
-    if ((rules.tag_type == tag::TagType::STRING) !=
-        (rules.raw_kind == RawKind::STRING)) {
-        return refused(
-            "a STRING tag needs a string raw type, and only it (CF-504)");
-    }
-    if (rules.tag_type == tag::TagType::BOOL &&
-        rules.raw_kind != RawKind::BOOL) {
-        return refused("a BOOL tag needs a bool raw type (CF-504)");
-    }
-    if (rules.counter.has_value() && rules.raw_kind == RawKind::FLOAT) {
-        return refused("a counter cannot hold a floating raw type (CF-504)");
-    }
-    // Its codes are written as INT64 values (5.4), into no other tag type
-    // (#136 c21.2, D-393).
-    if (rules.double_point.has_value() &&
-        rules.tag_type != tag::TagType::INT64) {
-        return refused("a double point is an INT64 tag (CF-504)");
+    if (const Status status = validate_tag_types(rules); !status.ok()) {
+        return status;
     }
     if (rules.double_point.has_value() &&
         !strictly_sorted(

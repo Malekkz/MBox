@@ -312,7 +312,10 @@ struct PointRules {
 // an INT64 or UINT64 value other than an enumeration or a double point
 // (CF-504, decision D-134), the tag and raw types the compile step pairs
 // (CF-504: a STRING tag on a string raw and only there, a BOOL tag on a bool
-// raw, no counter on a floating raw; #169), a zone table for every local
+// raw, no counter on a floating raw; #169; without a scale, no UINT64 tag
+// on a signed raw nor INT64 on a 64-bit unsigned raw that is not
+// `fits_int64`, and a device time on an INT64 tag only; D-396), a zone
+// table for every local
 // device time. Returns INVALID_ARGUMENT naming the first failure.
 // Real-time: no allocation, one pass over the rules' lists; process_sample
 // calls it for every sample, so that refused rules give BAD (#169).

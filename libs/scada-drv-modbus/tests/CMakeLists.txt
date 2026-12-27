@@ -48,6 +48,14 @@ scada_add_test(scada-drv-modbus-tag-type-parity-test KIND unit
   SOURCES tag_type_parity_test.cpp
   DEPENDS scada::drv-modbus scada::driver scada::conf scada::test-support)
 
+# Stage 5 of scada-conf against the framework's compile on the value type
+# of every raw type: refused by both or by neither (c21.9, D-396).
+scada_add_test(scada-drv-modbus-value-type-parity-test KIND unit
+  SOURCES value_type_parity_test.cpp
+  DEPENDS scada::drv-modbus scada::driver scada::conf scada::test-support)
+target_include_directories(scada-drv-modbus-value-type-parity-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+
 # Stage 5 of scada-conf against the framework's planner on random devices:
 # a read of a `no_read` range is refused by both or by neither (c43.2,
 # D-374). A test of its own; under the sanitizers it runs fewer devices of
