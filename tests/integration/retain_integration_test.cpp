@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <ios>
 #include <memory>
 #include <optional>
@@ -135,6 +136,68 @@ protected:
                 << R"(, {"name": "plant.more", "owner": "io", "type": "bool"})";
         }
         file << "]}\n";
+    }
+
+    // write_tag_set's set with retain_now, the owner `tagd` and io's two
+    // retain tags (configuration schemas 12.5; D-402).
+    void write_health_tag_set() const {
+        const std::string uid = std::to_string(::geteuid());
+        std::ofstream file(root_ / "tag-set.json");
+        file << R"({"format": 1, "heartbeat_check_ms": )" << CHECK_MS
+             << R"(, "processes": [{"name": "tagd", "uid": )" << uid
+             << R"(}, {"name": "io", "uid": )" << uid
+             << R"(}], "owners": [{"name": "io", "process": "io", )"
+             << R"("change_ring_capacity": 1024}, {"name": "tagd", )"
+             << R"("process": "tagd", "change_ring_capacity": 1024}], )"
+             << R"("queues": [], "tags": [{"name": "plant.count", )"
+             << R"("owner": "io", "type": "int64", "retain": true, )"
+             << R"("retain_now": true}, )"
+             << R"({"name": "sys.proc.tagd.retain.io.failing", )"
+             << R"("owner": "tagd", "type": "bool"}, )"
+             << R"({"name": "sys.proc.tagd.retain.io.write_failures", )"
+             << R"("owner": "tagd", "type": "uint64"}]})" << "\n";
+    }
+
+    // Waits until io's two retain tags read GOOD and `holds` their values
+    // (failing, write_failures), as an observer reads them, within `limit`.
+    [[nodiscard]] ::testing::AssertionResult health_comes_to(
+        const std::function<bool(bool, std::uint64_t)>& holds,
+        std::chrono::milliseconds limit) const {
+        const scada_attach_opts options{.base_dir = base_.c_str(),
+                                        .retain_dir = nullptr,
+                                        .tagd_uid = std::int64_t{::geteuid()}};
+        scada_ctx* raw = nullptr;
+        if (scada_tag_observe_opts(&options, &raw) != SCADA_OK) {
+            return ::testing::AssertionFailure() << "no observer";
+        }
+        const std::unique_ptr<scada_ctx, decltype(&scada_tag_detach)> ctx(
+            raw, &scada_tag_detach);
+        std::uint32_t failing = SCADA_INVALID_HANDLE;
+        std::uint32_t failures = SCADA_INVALID_HANDLE;
+        if (scada_tag_resolve(ctx.get(), "sys.proc.tagd.retain.io.failing",
+                              &failing) != SCADA_OK ||
+            scada_tag_resolve(ctx.get(),
+                              "sys.proc.tagd.retain.io.write_failures",
+                              &failures) != SCADA_OK) {
+            return ::testing::AssertionFailure() << "tags not resolved";
+        }
+        scada_value flag{};
+        scada_value count{};
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (scada_tag_read(ctx.get(), failing, &flag) == SCADA_OK &&
+                scada_tag_read(ctx.get(), failures, &count) == SCADA_OK &&
+                flag.quality == SCADA_QUALITY_GOOD &&
+                count.quality == SCADA_QUALITY_GOOD &&
+                holds(flag.value != 0, count.value)) {
+                return ::testing::AssertionSuccess();
+            }
+            std::this_thread::yield();
+        }
+        return ::testing::AssertionFailure()
+               << "failing " << flag.value << " quality " << int{flag.quality}
+               << ", write_failures " << count.value << " quality "
+               << int{count.quality};
     }
 
     // Decision D-59, point 4: processes tagd, io and web; plant.count
@@ -381,6 +444,43 @@ TEST_F(Retained, Conformance25ARetainNowTagIsOnDiskWithinOneSecond) {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             RETAIN_NOW_LIMIT - (std::chrono::steady_clock::now() - stopped))));
     EXPECT_EQ(on_file(), last);
+    stop(*service);
+}
+
+// D-402: a write of io's retain file that fails is seen by any process in
+// sys.proc.tagd.retain.io.failing and .write_failures, from scada-tagd
+// itself, and failing ends once a write succeeds. The write is made to fail
+// by a directory in place of scada-tagd's temporary file, which it creates
+// with O_EXCL (a fault of the storage that root cannot write past).
+TEST_F(Retained, AFailedWriteIsSeenInTheRetainTagsUntilAWriteSucceeds) {
+    write_health_tag_set();
+    std::optional<RunningTagd> service = tagd();
+    std::optional<ChildProcess> feeder = retainer(SLOW_PERIOD_MS);
+    if (!service.has_value() || !feeder.has_value()) {
+        return;
+    }
+    ASSERT_TRUE(file_reaches(1, WAIT_LIMIT));
+    EXPECT_TRUE(health_comes_to(
+        [](bool failing, std::uint64_t count) {
+            return !failing && count == 0;
+        },
+        WAIT_LIMIT));
+    const std::filesystem::path blocker =
+        std::filesystem::path(retain()) /
+        (".tmp.io.bin." + std::to_string(service->child.pid()));
+    ASSERT_TRUE(std::filesystem::create_directory(blocker));
+    EXPECT_TRUE(health_comes_to(
+        [](bool failing, std::uint64_t count) { return failing && count >= 1; },
+        WAIT_LIMIT));
+    const std::int64_t before = on_file().value_or(-1);
+    std::filesystem::remove(blocker);
+    EXPECT_TRUE(health_comes_to(
+        [](bool failing, std::uint64_t count) {
+            return !failing && count >= 1;
+        },
+        WAIT_LIMIT));
+    EXPECT_GT(on_file().value_or(-1), before);
+    ASSERT_TRUE(stops_cleanly(*feeder));
     stop(*service);
 }
 

@@ -1379,8 +1379,12 @@ Status GenerationHost::Impl::attach_own_owner(std::string& detail) {
         if (!failing.has_value() || !failures.has_value()) {
             continue;  // a tag set from before D-402: nothing written
         }
-        RetainHealthTags tags{.failing = *failing,
-                              .write_failures = *failures};
+        RetainHealthTags tags{.owners = {},
+                              .failing = *failing,
+                              .write_failures = *failures,
+                              .written = false,
+                              .failing_value = false,
+                              .failures_value = 0};
         for (const OwnerInfo& each : owners) {
             if (each.process_index == index) {
                 tags.owners.push_back(each.name);
