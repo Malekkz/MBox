@@ -3949,6 +3949,22 @@ protected:
         return all;
     }
 
+    // A new generation of the same output (one input tag more), with no
+    // control in it: scada-io attaches to it and serves it again, and the
+    // requester attaches to it.
+    void new_generation(const std::string& yaml = lost_goes_safe()) {
+        ChannelTags tags = output_tags();
+        tags.tags.emplace_back("d1.extra");
+        prepare_tag_set({tags});
+        add_active(2, ID_B, yaml);
+        ASSERT_FALSE(HasFatalFailure());
+        restart_tagd();
+        ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"))
+            << driver().err();
+        attach_again();
+        observe();
+    }
+
 private:
     std::optional<ChildProcess> control_;
 };
@@ -4025,6 +4041,72 @@ TEST_F(IoControlLost, AControlNeverUpIsLostOnceTheGraceHasPassed) {
     const std::size_t before = taken().size();
     ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
     EXPECT_GE(std::chrono::steady_clock::now() - started, GRACE);
+    EXPECT_EQ(taken().size(), before + 1);
+    EXPECT_TRUE(stops());
+}
+
+// Conformance 37, the grace row in a new generation (DI 8.13.2, rule 3;
+// #107 107-d2e). `scada-io` attaches to the new generation before
+// `scada-control` does: its grace runs again from that attach, so a control
+// that never comes up in it is lost once the grace has passed since the
+// attach, and not before, and the output is written once.
+TEST_F(IoControlLost, ANewGenerationWithoutControlIsLostOnceItsGraceHasPassed) {
+    constexpr std::chrono::milliseconds GRACE{3000};
+    attach_grace = "3s";
+    start_in_auto();
+    ASSERT_FALSE(HasFatalFailure());
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    // Generation 2: scada-io attaches, and no control ever starts in it.
+    const auto changing = std::chrono::steady_clock::now();
+    new_generation();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    // The kept line's open at its level is the simulator's one report of
+    // it (D-355): counted from here.
+    const std::size_t before = taken().size();
+    // Within the grace: nothing done, although no control is up.
+    EXPECT_TRUE(reads("other_cmd.failsafe", NONE));
+    EXPECT_EQ(taken().size(), before);
+    // Then lost, once, no sooner than the grace from the change.
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_GE(std::chrono::steady_clock::now() - changing, GRACE);
+    EXPECT_EQ(taken().size(), before + 1);
+    EXPECT_TRUE(stops());
+}
+
+// Conformance 37, the grace row: a control that comes up in the new
+// generation within the grace ends it, and nothing is done past it. The
+// control lost after that is acted on at once.
+TEST_F(IoControlLost, ANewGenerationsControlSeenUpWithinTheGraceEndsIt) {
+    constexpr std::chrono::milliseconds GRACE{3000};
+    attach_grace = "3s";
+    start_in_auto();
+    ASSERT_FALSE(HasFatalFailure());
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    new_generation();
+    ASSERT_FALSE(HasFatalFailure());
+    const auto attached = std::chrono::steady_clock::now();
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
+    control_starts();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(control_seen_up());
+    ASSERT_LT(std::chrono::steady_clock::now() - attached, GRACE)
+        << "control came up only after the grace";
+    const std::size_t before = taken().size();
+    // Past the grace: control is up, so nothing is done.
+    ASSERT_TRUE(until([&attached, &GRACE] {
+        return std::chrono::steady_clock::now() - attached > 2 * GRACE;
+    }));
+    EXPECT_TRUE(reads("other_cmd.failsafe", NONE));
+    EXPECT_EQ(taken().size(), before);
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
     EXPECT_EQ(taken().size(), before + 1);
     EXPECT_TRUE(stops());
 }
