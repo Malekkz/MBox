@@ -5055,13 +5055,13 @@ protected:
     // answered first, so both were taken); out1's panel goes local and A's
     // answer is released. A and B are OK, C is NOT_AUTHORISED
     // LOCAL_AUTHORITY, and the device saw A's and B's writes.
+    // `first_id` is A's request id.
     ::testing::AssertionResult only_the_other_panel_is_written(
-        Requester& requester) {
+        Requester& requester, std::uint64_t first_id) {
         constexpr std::uint64_t A_VALUE = 50;
         constexpr std::uint64_t B_VALUE = 60;
         constexpr std::uint64_t C_VALUE = 51;
-        constexpr std::uint32_t NO_TAG = 0xFFFF'FFF0U;
-        constexpr std::uint64_t FIRST_ID = std::uint64_t{1} << 48U;
+        constexpr std::uint32_t NO_TAG = Requester::NO_TAG;
         const std::uint32_t on_d1 = requester.handle("d1.p");
         const std::uint32_t on_d2 = requester.handle("d2.p");
         if (requester.post(0, auto_write(on_d1, A_VALUE), LONG_LIFETIME) !=
@@ -5076,7 +5076,7 @@ protected:
             return ::testing::AssertionFailure() << "B and C not posted";
         }
         const std::optional<scada_write_result> refused = requester.result(0);
-        if (!refused.has_value() || refused->request_id != FIRST_ID + 3) {
+        if (!refused.has_value() || refused->request_id != first_id + 3) {
             return ::testing::AssertionFailure() << "B and C not taken";
         }
         if (!requester.write_bool("area.panel", true) ||
@@ -5094,9 +5094,9 @@ protected:
             got[result->request_id] = {result->status, result->protocol_error};
         }
         const std::map<std::uint64_t, std::pair<int, std::int32_t>> want{
-            {FIRST_ID, {SCADA_RESULT_OK, 0}},
-            {FIRST_ID + 1, {SCADA_RESULT_OK, 0}},
-            {FIRST_ID + 2, {SCADA_RESULT_NOT_AUTHORISED, LOCAL_AUTHORITY}}};
+            {first_id, {SCADA_RESULT_OK, 0}},
+            {first_id + 1, {SCADA_RESULT_OK, 0}},
+            {first_id + 2, {SCADA_RESULT_NOT_AUTHORISED, LOCAL_AUTHORITY}}};
         if (got != want) {
             return ::testing::AssertionFailure() << "results differ";
         }
@@ -5251,7 +5251,16 @@ TEST_F(AutoAcrossAReload, EachOutputIsCheckedAgainstItsOwnPanel) {
                 logs(driver(), R"(MESSAGE_ID="driver-running")"));
     observe();
     ASSERT_TRUE(both_run());
-    EXPECT_TRUE(only_the_other_panel_is_written(*requester));
+    // The requester attached before the driver: its result queue's file
+    // came later, and the requester finds it at its next look, at most once
+    // a second (TD 9.2, D-51). The release below waits for the answer to
+    // the request to no tag, and A's time-out is 100 ms: a result that came
+    // late would let A time out and C be sent before out1's panel turns
+    // local. So a result is seen first.
+    const std::optional<std::uint64_t> seen =
+        requester->results_flow(0, WAIT_LIMIT);
+    ASSERT_TRUE(seen.has_value()) << "no result reached the requester";
+    EXPECT_TRUE(only_the_other_panel_is_written(*requester, *seen + 1));
     EXPECT_TRUE(stops_cleanly());
 }
 
