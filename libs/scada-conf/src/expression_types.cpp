@@ -32,6 +32,9 @@ constexpr std::uint16_t CF_WINDOW = 524;
 
 // The window of a time function, in task cycles (5.6).
 constexpr std::int64_t MAX_WINDOW_CYCLES = 10'000;
+// The window of a time function in an alarm, inclusive (D-397).
+constexpr std::int64_t ALARM_WINDOW_MIN_MS = 1'000;
+constexpr std::int64_t ALARM_WINDOW_MAX_MS = 86'400'000;
 
 // The aggregates of 5.6: one pattern, or two or more tag references.
 constexpr std::array<std::string_view, 5> AGGREGATES = {"sum", "avg", "min_of",
@@ -460,6 +463,13 @@ private:
         if (window.op != ExprOp::TIME) {
             return mismatch(node,
                             node.text + " needs a TIME literal as argument 2");
+        }
+        if (run_time_->alarm && (window.integer < ALARM_WINDOW_MIN_MS ||
+                                 window.integer > ALARM_WINDOW_MAX_MS)) {
+            return fail(CF_WINDOW, window,
+                        node.text +
+                            ": the window of an alarm must be 1s "
+                            "to 1d");
         }
         const std::int64_t period = run_time_->period_ms;
         if (!run_time_->task.empty() && period > 0 &&

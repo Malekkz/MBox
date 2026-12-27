@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace scada::conf {
 namespace {
@@ -95,7 +96,7 @@ TEST(RunTimeExpressions, ACycleOfVirtualTags) {
 // A time function's window is 1 to 10,000 cycles of the task that runs the
 // expression: a virtual tag's or an interlock's, `normal` by default, of
 // control/tasks.yaml where it is given (9.1). An alarm runs in no task:
-// its windows are not checked (D-117, on #136).
+// its windows are 1s to 1d (#136 c28.12, D-397).
 TEST(RunTimeExpressions, TheWindowsOfTheirTasks) {
     EXPECT_EQ(with_tags(virtual_tag("v.m", "rate(a.r, T#50ms)")),
               Lines{"tags/site.yaml:5:50: error CF-524: rate: the window must "
@@ -109,11 +110,13 @@ TEST(RunTimeExpressions, TheWindowsOfTheirTasks) {
               Lines{"tags/site.yaml:5:50: error CF-524: rate: the window must "
                     "be 1 to 10000 "
                     "cycles of task \"normal\""});
-    EXPECT_EQ(with_tags("", {{"alarms/site.yaml",
-                              "alarms:\n  - { name: a.x, type: expression, "
-                              "expr: \"rate(a.r, T#1ms) > 1\", priority: high, "
-                              "area: ps1 }\n"}}),
-              Lines{});
+    EXPECT_EQ(
+        with_tags("", {{"alarms/site.yaml",
+                        "alarms:\n  - { name: a.x, type: expression, "
+                        "expr: \"rate(a.r, T#1ms) > 1\", priority: high, "
+                        "area: ps1 }\n"}}),
+        Lines{"alarms/site.yaml:2:53: error CF-524: rate: the window of an "
+              "alarm must be 1s to 1d"});
 }
 
 // An alarm's expr, its suppress_when and an interlock's condition are BOOL.
@@ -189,6 +192,65 @@ std::string interlock(std::string_view name, std::string_view condition,
 Lines with_interlocks(std::string_view interlocks, std::string_view tags = {}) {
     return with_tags(tags, {{"outputs/ps1.yaml",
                              "interlocks:\n" + std::string(interlocks)}});
+}
+
+// The messages of `lines`, after "error ", without the place.
+Lines messages(const Lines& lines) {
+    constexpr std::string_view MARK = "error ";
+    Lines found;
+    for (const std::string& line : lines) {
+        const std::size_t place = line.find(MARK);
+        found.push_back(place == std::string::npos
+                            ? line
+                            : line.substr(place + MARK.size()));
+    }
+    return found;
+}
+
+// c28.12 (D-397): in an alarm's `expr` and `suppress_when`, which no task
+// runs, the window of `moving_avg`, `rate` and `totalise` is 1s to 1d,
+// inclusive (CF-524, its alarm form). An interlock keeps its task's cycle
+// rule, a window that is not a whole number of cycles included.
+TEST(RunTimeExpressions, TheWindowsOfAnAlarm) {
+    std::string alarms = "alarms:\n";
+    Lines expected;
+    int index = 0;
+    for (const std::string_view function : {"moving_avg", "rate", "totalise"}) {
+        for (const auto& [window, refused] :
+             {std::pair<std::string_view, bool>{"T#999ms", true},
+              {"T#1s", false},
+              {"T#1d", false},
+              {"T#86400001ms", true}}) {
+            std::string call(function);
+            call += "(a.r, ";
+            call += window;
+            call += ") > 1";
+            const std::string number = std::to_string(index++);
+            alarms += "  - { name: a.x";
+            alarms += number;
+            alarms += ", type: expression, expr: \"";
+            alarms += call;
+            alarms += "\", priority: high, area: ps1 }\n";
+            alarms += "  - { tag: a.r, id: s";
+            alarms += number;
+            alarms +=
+                ", type: high, limit: 4, priority: high, area: ps1, "
+                "suppress_when: \"";
+            alarms += call;
+            alarms += "\" }\n";
+            if (refused) {
+                std::string message = "CF-524: ";
+                message += function;
+                message += ": the window of an alarm must be 1s to 1d";
+                expected.push_back(message);
+                expected.push_back(message);
+            }
+        }
+    }
+    EXPECT_EQ(messages(with_tags("", {{"alarms/site.yaml", alarms}})),
+              expected);
+    EXPECT_EQ(with_interlocks(interlock("il.w", "rate(a.r, T#150ms) > 1")),
+              Lines{});
 }
 
 // c29.21 (D-395; person review): `quality()`, `age()` and `is_good()` of a
