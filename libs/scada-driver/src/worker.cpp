@@ -52,12 +52,6 @@ constexpr std::int64_t NEVER = std::numeric_limits<std::int64_t>::max();
 // the clock, so that a clock that does not move cannot hold the stop.
 constexpr std::int64_t LOG_ROOM_STEP_NS = 5'000'000;
 constexpr int LOG_ROOM_STEPS = 100;
-// The longest a running worker sleeps between two steps: 1 s, the period
-// the system tags' counters had before they went to 10 s (D-389). An order
-// to an idle channel is sent at this wake, not at its order wake (the
-// follow-up issue of D-389), so it bounds that order's wait; the counters
-// still wait for their own 10 s.
-constexpr std::int64_t STEP_WAKE_NS = NS_PER_S;
 
 // A worker's stack (DI 2.4): 256 KiB, a build setting; the sanitizer
 // builds give it more (CMake SCADA_DRIVER_WORKER_STACK_BYTES).
@@ -437,6 +431,11 @@ void Worker::serve(TagWriter& writer) noexcept {
     // progress. Every order not started was claimed by the stop, which the
     // command thread made first: the engine sends nothing of it.
     while (!stopping() || engine->order_in_progress()) {
+        // The orders posted since the last turn, before the step: the step
+        // sends them, and its next time counts them. Taken after it, an
+        // order woke the worker only to wait for the next timed wake, its
+        // eventfd already read (#622; DI 6.2).
+        answer_orders(engine.get());
         if (stopping()) {
             // Only the steps of the orders in progress, nothing between
             // them (the committee's MUST 5 on PR 214).
@@ -445,7 +444,6 @@ void Worker::serve(TagWriter& writer) noexcept {
         const std::int64_t next = engine->step();
         moved();
         publish_states(*engine);
-        answer_orders(engine.get());
         // A reload's hand-over, at this boundary (D-218); not at the stop.
         if (!stopping() && offers_open() &&
             (!offer_with_strings_pending_ || writer.has_pending())) {
@@ -462,11 +460,8 @@ void Worker::serve(TagWriter& writer) noexcept {
         // After a stop the stop eventfd is readable: this wait returns at
         // once, and the loop ends at its check, or, with an order still in
         // progress, waits for its next step without it.
-        const std::int64_t woken = clock_->monotonic_ns();
-        const std::int64_t at_latest =
-            woken > NEVER - STEP_WAKE_NS ? NEVER : woken + STEP_WAKE_NS;
-        wait_until(std::min({next, writer.system_due_ns(), at_latest}),
-                   order_wake(), !stopping());
+        wait_until(std::min(next, writer.system_due_ns()), order_wake(),
+                   !stopping() || !engine->order_in_progress());
         moved();
     }
     engine_ = nullptr;
