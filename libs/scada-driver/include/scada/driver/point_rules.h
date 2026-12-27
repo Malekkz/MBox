@@ -302,7 +302,8 @@ struct PointRules {
 // Checks what the processing relies on: companion slots within
 // `companions`, bit and field numbers within 0 to 63 with lo <= hi, at most
 // MAX_POINT_BITS bits, sorted and unique tables, a positive `divide_by`, an
-// enumeration only on an INT64 tag and without a scale, an integer tag only
+// enumeration only on an INT64 tag and without a scale, a double point only
+// on an INT64 tag (CF-504, D-393), an integer tag only
 // with an integer scaling and no exponent (CF-517), no floating raw type on
 // an INT64 or UINT64 value other than an enumeration or a double point
 // (CF-504, decision D-134), the tag and raw types the compile step pairs
