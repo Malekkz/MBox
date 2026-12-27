@@ -1472,7 +1472,8 @@ TEST_F(FailSafeBurstTest, AQueueThatStandsStillLosesNothing) {
 
 // The last look takes every record and waits for room, but only for 100 ms
 // in all: the lines are released after it. Here the queue stands still, so
-// the rest is dropped, and counted.
+// the rest is dropped, and counted: by the queue, and in the logger's own
+// record of the drop.
 TEST_F(FailSafeBurstTest, TheLastLookWaitsForRoomAndGivesUp) {
     burst(16);
     ASSERT_FALSE(HasFatalFailure());
@@ -1485,7 +1486,12 @@ TEST_F(FailSafeBurstTest, TheLastLookWaitsForRoomAndGivesUp) {
     EXPECT_FALSE(engine().take_fail_safe_record(left));
     EXPECT_GT(queue_->dropped(), 0U);
     gate_.open();
-    EXPECT_EQ(lines_with(logged(), "io-failsafe|") + queue_->dropped(), taken);
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(lines_with(lines, "io-failsafe|") + queue_->dropped(), taken);
+    EXPECT_EQ(
+        lines_with(lines, "log records dropped: the queue was full|DROPPED=" +
+                              std::to_string(queue_->dropped())),
+        1U);
 }
 
 // The journal's lost records are logged once per growth, with the total.
