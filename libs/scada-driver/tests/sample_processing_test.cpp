@@ -603,6 +603,42 @@ TEST(SampleProcessing, ARefusedValueKeepsAKeptSubstitute) {
             .tag));
 }
 
+// A VALUE of another kind than the point's raw type is a protocol fault
+// (DI 5.1, D-376): BAD with OUT_OF_RANGE, never converted, the value read
+// before kept, the receive time with LOCAL_TIME, and counted; a sample of
+// the raw type after it is read as usual.
+TEST(SampleProcessing, ASampleOfAnotherKindIsBadAndKeepsTheValue) {
+    Point point(int_rules());
+    (void)point.value(FIRST_VALUE, SECOND);
+    const ProcessedSample refused = point.feed(
+        RawSample{.outcome = Outcome::VALUE, .raw = raw_float32(3.0F)},
+        2 * SECOND);
+    EXPECT_TRUE(refused.counts.kind_mismatch);
+    EXPECT_EQ(refused.tag.quality, Quality::BAD);
+    EXPECT_TRUE(has(refused.tag.flags, QualityFlag::OUT_OF_RANGE));
+    EXPECT_TRUE(has(refused.tag.flags, QualityFlag::LOCAL_TIME));
+    EXPECT_EQ(refused.tag.value.i, FIRST_VALUE);
+    EXPECT_EQ(refused.tag.source_time_ns, RECEIVE_NS + (2 * SECOND));
+    const ProcessedSample read = point.value(FIRST_VALUE + 1, 3 * SECOND);
+    EXPECT_FALSE(read.counts.kind_mismatch);
+    EXPECT_EQ(read.tag.quality, Quality::GOOD);
+    EXPECT_EQ(read.tag.value.i, FIRST_VALUE + 1);
+}
+
+// A sample of another kind keeps a kept substitute and its flag, as a
+// refused value does: SUBSTITUTED describes the value kept (review R1 of
+// #157; the fuzz finding on PR 607).
+TEST(SampleProcessing, ASampleOfAnotherKindKeepsAKeptSubstitute) {
+    Point point(substituting_rules());
+    (void)point.value(-1, SECOND);
+    const ProcessedSample refused = point.feed(
+        RawSample{.outcome = Outcome::VALUE, .raw = raw_float32(3.0F)},
+        2 * SECOND);
+    EXPECT_TRUE(refused.counts.kind_mismatch);
+    EXPECT_TRUE(keeps_the_substitute(refused.tag));
+    EXPECT_TRUE(has(refused.tag.flags, QualityFlag::OUT_OF_RANGE));
+}
+
 // A reset point holds no substitute (review of PR 157).
 TEST(SampleProcessing, AResetEndsASubstitute) {
     Point point(substituting_rules());

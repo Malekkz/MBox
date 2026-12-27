@@ -129,6 +129,11 @@ seeds = {
     # A value, then a float32 sample of a signed point, a protocol fault:
     # BAD with OUT_OF_RANGE, the value kept, never converted (D-376); then a
     # value again.
+    # A substitute, then a float32 sample of the signed point: BAD with
+    # OUT_OF_RANGE, the substitute kept, with SUBSTITUTED, which describes
+    # the value kept (review R1 of #157; the fuzz finding on PR 607).
+    'kind-mismatch-after-substitute': header(marker=SUBSTITUTE, choice=MARKER)
+        + sample(number=SUBSTITUTE) + sample(kind='float', width=32, flt=43.0, own_kind=True),
     'kind-mismatch': header()
         + sample(number=42) + sample(kind='float', width=32, flt=43.0, own_kind=True)
         + sample(number=44),

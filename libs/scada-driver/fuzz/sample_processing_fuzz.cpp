@@ -17,9 +17,10 @@
 //   types CF-504 refuses, give BAD with OUT_OF_RANGE, never SUBSTITUTED
 //   (#169);
 // - a VALUE whose kind is not the point's raw type gives BAD with
-//   OUT_OF_RANGE, never SUBSTITUTED, and is counted as such, and no other
-//   sample is (DI 5.1; D-376). A sample is of its point's raw type unless
-//   bit 7 of its first byte draws its own kind;
+//   OUT_OF_RANGE, the value kept, and is counted as such, and no other
+//   sample is (DI 5.1; D-376). SUBSTITUTED stays with a kept substitute,
+//   as check_substituted checks (review R1 of #157). A sample is of its point's
+//   raw type unless bit 7 of its first byte draws its own kind;
 // - a write conversion that succeeds gives a pattern within its width, and
 //   on the integer path reads back as the request.
 // The features byte of the header turns each companion rule on or off and
@@ -414,8 +415,9 @@ void check_refused(const PointRules& rules, const TagWrite& write) {
     }
 }
 
-// A VALUE of another kind than the raw type gives BAD with OUT_OF_RANGE,
-// never SUBSTITUTED, and is counted; no other sample is counted (D-376).
+// A VALUE of another kind than the raw type gives BAD with OUT_OF_RANGE and
+// is counted; no other sample is counted (D-376). Its SUBSTITUTED is the
+// kept value's, which check_substituted checks.
 void check_kind(const PointRules& rules, const RawSample& sample,
                 const ProcessedSample& out) {
     const bool mismatch =
@@ -423,10 +425,9 @@ void check_kind(const PointRules& rules, const RawSample& sample,
     if (out.counts.kind_mismatch != mismatch) {
         std::abort();
     }
-    if (mismatch &&
-        (out.tag.quality != Quality::BAD ||
-         (out.tag.flags & scada::tag::to_raw(QualityFlag::OUT_OF_RANGE)) == 0 ||
-         (out.tag.flags & scada::tag::to_raw(QualityFlag::SUBSTITUTED)) != 0)) {
+    if (mismatch && (out.tag.quality != Quality::BAD ||
+                     (out.tag.flags &
+                      scada::tag::to_raw(QualityFlag::OUT_OF_RANGE)) == 0)) {
         std::abort();
     }
 }
