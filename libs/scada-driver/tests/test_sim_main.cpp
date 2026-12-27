@@ -12,6 +12,7 @@
 //   scada-driver-test-sim (--tcp | --pty)
 //       [--map UNIT SPACE FIRST LAST] [--set UNIT SPACE ADDRESS VALUE]
 //       [--silent UNIT] [--silent-for UNIT REQUESTS] [--device-invalid UNIT]
+//       [--device-invalid-after UNIT REQUESTS]
 //       [--refuse-service UNIT]
 //       [--silent-between UNIT AFTER REQUESTS] [--close-after ANSWERS]
 //       [--hold-writes UNIT] [--target-silent-write UNIT]
@@ -39,7 +40,9 @@
 // is answered as a gateway's 0x0B (forwarded, executed, the unit did not
 // answer) or 0x0A (not forwarded, not executed) would be (R-19, D-182).
 // `--device-invalid`: every read of UNIT is answered, as a whole, that the
-// device cannot serve its values now (#364). `--refuse-service`: every
+// device cannot serve its values now (#364); `--device-invalid-after`,
+// every read after its first REQUESTS requests, which are answered as
+// usual, so that the point was read first (#628). `--refuse-service`: every
 // read of UNIT is answered that the device refuses service (a Modbus
 // exception 04; DI 0.19, D-278).
 //
@@ -161,6 +164,13 @@ struct SilentFor {
     std::uint32_t answered = 0;
 };
 
+// A unit answering as usual for its first `left` requests, then that it
+// cannot serve its values now (`--device-invalid-after`, #628).
+struct InvalidAfter {
+    std::uint8_t unit = 0;
+    std::uint32_t left = 0;
+};
+
 struct Options {
     bool tcp = false;
     bool pty = false;
@@ -168,6 +178,7 @@ struct Options {
     std::optional<std::size_t> close_after;
     std::vector<LaterSet> later;
     std::vector<SilentFor> silent_for;
+    std::vector<InvalidAfter> invalid_after;
     std::optional<std::uint8_t> hold_writes;
     // The answers held, oldest first, and how many were held in all.
     std::vector<std::vector<std::byte>> held;
@@ -251,7 +262,7 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
     } else if (arg == "--delay-writes-from" || arg == "--silent-between") {
         count = 3;
     } else if (arg == "--silent-for" || arg == "--delay-writes" ||
-               arg == "--refuse-write") {
+               arg == "--refuse-write" || arg == "--device-invalid-after") {
         count = 2;
     }
     const std::vector<std::uint32_t> values = numbers_after(args, index, count);
@@ -277,6 +288,9 @@ bool apply(std::span<char*> args, std::size_t& index, SimBus& bus,
         bus.fault(unit, SimBus::Fault::SILENT);
     } else if (arg == "--device-invalid") {
         bus.fault(unit, SimBus::Fault::DEVICE_INVALID);
+    } else if (arg == "--device-invalid-after") {
+        options.invalid_after.push_back(
+            InvalidAfter{.unit = unit, .left = values[1]});
     } else if (arg == "--refuse-service") {
         bus.fault(unit, SimBus::Fault::REFUSES_SERVICE);
     } else if (arg == "--silent-for") {
@@ -422,6 +436,22 @@ void count_silent(std::vector<SilentFor>& silent_for, unsigned unit,
     }
 }
 
+// Counts a request to `unit` against each `--device-invalid-after` of it:
+// after its last request answered as usual, every later read is answered
+// DEVICE_INVALID.
+void count_invalid_after(std::vector<InvalidAfter>& invalid_after,
+                         unsigned unit, SimBus& bus) {
+    for (InvalidAfter& after : invalid_after) {
+        if (after.unit != unit || after.left == 0) {
+            continue;
+        }
+        --after.left;
+        if (after.left == 0) {
+            bus.fault(after.unit, SimBus::Fault::DEVICE_INVALID);
+        }
+    }
+}
+
 // Takes the whole requests out of `pending` and answers each on `fd`, but
 // holds the answer to a write to `options.hold_writes`. Returns the answers
 // written.
@@ -452,6 +482,7 @@ std::size_t serve(std::vector<std::byte>& pending, SimBus& bus, int descriptor,
         apply_later(later, unit, bus);
         const std::vector<std::byte> answer = answer_counted(bus, request, now);
         count_silent(options.silent_for, unit, bus);
+        count_invalid_after(options.invalid_after, unit, bus);
         pending.erase(pending.begin(),
                       pending.begin() + static_cast<std::ptrdiff_t>(length));
         if (answer.empty()) {
@@ -783,6 +814,7 @@ int main(int argc, char** argv) {
         say("usage: scada-driver-test-sim (--tcp | --pty) [--map U S F L] "
             "[--set U S A V] [--set-after U S A V N] [--silent U] "
             "[--silent-for U N] [--silent-between U A N] "
+            "[--device-invalid U] [--device-invalid-after U N] "
             "[--close-after N] [--hold-writes U] [--target-silent-write U] "
             "[--unreachable-write U] [--delay-writes U MS] "
             "[--delay-writes-from U MS N] "
