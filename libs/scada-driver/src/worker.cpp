@@ -459,9 +459,11 @@ void Worker::serve(TagWriter& writer) noexcept {
         hand_events(*engine);
         // After a stop the stop eventfd is readable: this wait returns at
         // once, and the loop ends at its check, or, with an order still in
-        // progress, waits for its next step without it.
+        // progress, waits for its next step without it. A stop that came
+        // after the loop's check and before this line, with no order in
+        // progress, still wakes it (#622, D-400).
         wait_until(std::min(next, writer.system_due_ns()), order_wake(),
-                   !stopping() || !engine->order_in_progress());
+                   stop_wakes_wait(stopping(), engine->order_in_progress()));
         moved();
     }
     engine_ = nullptr;

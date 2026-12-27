@@ -79,6 +79,17 @@ struct EngineHandover {
     std::optional<EventLog> events;
 };
 
+// Whether the stop eventfd wakes the worker's wait at the end of a turn
+// (#622, D-400). It does, unless the stop came with an order in progress:
+// then the eventfd stays readable, and the worker waits for that order's
+// next step without it. A stop seen with no order in progress wakes the
+// wait at once, so the loop ends at its check rather than at its next
+// timed wake.
+[[nodiscard]] constexpr bool stop_wakes_wait(bool stopping,
+                                             bool order_in_progress) noexcept {
+    return !stopping || !order_in_progress;
+}
+
 // The protocol drivers' channel thread (ProtocolThread, channel_thread.h).
 class Worker final : public ProtocolThread, private OrderHost {
 public:
