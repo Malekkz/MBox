@@ -3075,44 +3075,79 @@ TEST_F(IoOutputs, AnOutputGoneAtARestartThatWentSafeIsNotReported) {
     EXPECT_EQ(uncontrolled_in_a_life(OPENED), 0U) << driver().err();
 }
 
-// An output on a backend whose outputs are not run yet is still refused at
-// the start, before any line is opened (D-305, D-355).
-TEST_F(IoOutputs, AnOutputOnAGpioChannelIsStillRefused) {
-    std::string yaml(SIM_OUTPUT);
-    constexpr std::string_view KEY = "backend: simulator";
-    yaml.replace(yaml.find(KEY), KEY.size(), "backend: gpio, chip: board");
+// A simulator channel with an input beside a `gpio` channel with an output,
+// whose outputs no build serves yet: the `gpio` channel is not run, as a
+// disabled one, with its record and the output's at ERROR; the simulator
+// channel opens and is read; the process runs on and stops cleanly (D-305,
+// amended by the committee's ruling on 107-e2 Q5). Stage 7 refuses such a
+// tree (CF-671), so this is a tree active before an upgrade.
+constexpr std::string_view SIM_BESIDE_GPIO_OUTPUT =
+    "channels:\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c1.yaml\n"
+    "    channel: { name: c1, backend: simulator }\n"
+    "    devices:\n"
+    "      - name: d1\n"
+    "        points:\n"
+    "          - { name: button, value_type: int64, address: { line: 3, "
+    "direction: input } }\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c2.yaml\n"
+    "    channel: { name: c2, backend: gpio, chip: board }\n"
+    "    devices:\n"
+    "      - name: d2\n"
+    "        points:\n"
+    "          - { name: lamp, access: rw, storage: volatile, address: { "
+    "line: 5, direction: output, at_start: hold } }\n"
+    "outputs:\n"
+    "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, target: "
+    "d2.lamp, no_feedback: true }\n";
+
+TEST_F(IoOutputs, AGpioChannelWithAnOutputIsNotRunAndTheOthersRun) {
     sources = {"cmd"};
-    with_requester({.sources = {"cmd"}, .tags = {{"other_cmd.mode", "int64"}}});
-    start_tagd({output_tags()});
-    add_active(1, ID_A, yaml);
+    with_requester({.sources = {"cmd"}});
+    start_tagd(
+        {ChannelTags{.name = "c1", .tags = {"d1.button"}, .owner = "io.scan"},
+         ChannelTags{.name = "c2",
+                     .tags = {},
+                     .owner = "io.scan",
+                     .bool_tags = {"d2.lamp"},
+                     .typed_tags = {{"lamp_cmd.failsafe", "int64"}}}});
+    add_active(1, ID_A, SIM_BESIDE_GPIO_OUTPUT);
+    attach_again();
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(launch());
-    const std::optional<int> status =
-        driver().wait_for_exit(std::chrono::seconds(30));
-    EXPECT_EQ(status, EXIT_ERROR) << driver().err();
-    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="io-outputs-not-served")"))
-        << driver().err();
-    EXPECT_FALSE(has(driver().err(), OPENED)) << driver().err();
+    launch_serving();
+    ASSERT_FALSE(HasFatalFailure());
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has_record(
+        err, {R"(MESSAGE_ID="driver-channel-not-run")", R"(CHANNEL="c2")"}))
+        << err;
+    EXPECT_TRUE(has_record(
+        err, {R"(MESSAGE_ID="io-outputs-not-served")",
+              "ERROR scada-io: an output of this channel is not served",
+              R"(CHANNEL="c2")", R"(OUTPUT="lamp_cmd")"}))
+        << err;
+    EXPECT_FALSE(
+        has_record(err, {R"(MESSAGE_ID="io-channel-open")", R"(CHANNEL="c2")"}))
+        << err;
+    EXPECT_TRUE(stops());
 }
 
-// Nor is one on a simulator channel of a helper thread: a helper's
-// write in flight, and at the stop, has no rule here yet (D-355, D-359).
-TEST_F(IoOutputs, AnOutputOnAHelperChannelIsRefused) {
+// The same for a simulator channel on a helper thread with an output, which
+// is not run either: a helper's write in flight, and at the stop, has no
+// rule yet (D-355, D-359). The process runs on and stops cleanly.
+TEST_F(IoOutputs, AnOutputOnAHelperChannelIsNotRunAndTheProcessRuns) {
     std::string yaml(SIM_OUTPUT);
     constexpr std::string_view KEY = "backend: simulator";
     yaml.insert(yaml.find(KEY) + KEY.size(), ", scan: helper");
-    sources = {"cmd"};
-    with_requester({.sources = {"cmd"}, .tags = {{"other_cmd.mode", "int64"}}});
     start_tagd({output_tags()});
     add_active(1, ID_A, yaml);
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(launch());
-    const std::optional<int> status =
-        driver().wait_for_exit(std::chrono::seconds(30));
-    EXPECT_EQ(status, EXIT_ERROR) << driver().err();
-    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="io-outputs-not-served")"))
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-outputs-not-served")"))
         << driver().err();
     EXPECT_TRUE(has(driver().err(), "scan: helper")) << driver().err();
+    EXPECT_TRUE(stops());
     EXPECT_FALSE(has(driver().err(), OPENED)) << driver().err();
 }
 

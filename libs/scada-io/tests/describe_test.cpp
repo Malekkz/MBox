@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <optional>
 #include <ostream>
 #include <string>
 
@@ -358,6 +359,30 @@ TEST(IoDescribe, AHelperChannelWithAnOutputIsCompiledAndNotRun) {
 
 // A gpio or iio channel is compiled and not run until its backend is
 // built (DI 11.3).
+// An output on a `gpio` channel (D-305, amended): the run-time compile
+// accepts it and marks the channel not run, so a tree active before an
+// upgrade still starts; the check mode's compile refuses it, once, at its
+// target line (CF-671), so such a tree is not committed. A simulator
+// output is accepted by both.
+TEST(IoDescribe, AGpioOutputIsCf671InTheCheckAndNotRunAtRunTime) {
+    const std::string tree = lamp_tree("safe", "backend: gpio, chip: board");
+    const IoCompiled run = compile_io(tree);
+    ASSERT_TRUE(run.status.ok()) << run.errors;
+    EXPECT_FALSE(run.config.channels.at(0).not_run.empty());
+    EXPECT_EQ(run.errors.find("CF-671"), std::string::npos) << run.errors;
+    const IoCompiled checked = compile_io(tree, std::nullopt, true);
+    EXPECT_FALSE(checked.status.ok());
+    const std::size_t first = checked.errors.find("CF-671");
+    ASSERT_NE(first, std::string::npos) << checked.errors;
+    EXPECT_EQ(checked.errors.find("CF-671", first + 1), std::string::npos)
+        << checked.errors;
+    EXPECT_NE(checked.errors.find("channel c1: output lamp_cmd: a gpio "
+                                  "channel serves no outputs yet"),
+              std::string::npos)
+        << checked.errors;
+    EXPECT_TRUE(compile_io(lamp_tree(), std::nullopt, true).status.ok());
+}
+
 TEST(IoDescribe, GpioAndIioChannelsAreCompiledAndNotRun) {
     const IoCompiled gpio =
         compile_io(lamp_tree("safe", "backend: gpio, chip: board-gpio"));

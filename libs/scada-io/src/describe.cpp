@@ -909,10 +909,41 @@ void check_size(Describer& describer, NodeId root,
     }
 }
 
+// Stage 7's refusal of each output on a `gpio` or `iio` channel, at its
+// target line (CF-671; D-305): no build serves those outputs yet, so such a
+// tree is not committed. A run-time compile does not refuse it: a tree
+// active before an upgrade runs with that channel not run. Only an output
+// whose target is a digital output line, which `describe_outputs` let
+// stand: any other target is refused there already, once.
+void refuse_unserved_outputs(Describer& describer, const std::string& channel,
+                             Backend backend,
+                             std::span<const NodeId> point_nodes,
+                             const CompiledDevice& device) {
+    if (backend != Backend::GPIO && backend != Backend::IIO) {
+        return;
+    }
+    for (const CompiledOutput& output : device.outputs) {
+        if (output.point >= point_nodes.size() ||
+            output.point >= device.points.size()) {
+            continue;
+        }
+        const PointBinding* line = point_binding(device.points[output.point]);
+        if (line == nullptr || !line->digital ||
+            line->direction != Direction::OUTPUT) {
+            continue;
+        }
+        describer.refuse(CF_OUTPUT_NOT_SERVED, point_nodes[output.point],
+                         "channel " + channel + ": output " + output.name +
+                             ": a " +
+                             (backend == Backend::GPIO ? "gpio" : "iio") +
+                             " channel serves no outputs yet");
+    }
+}
+
 }  // namespace
 
 Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
-                driver::ConfigErrors& errors) {
+                driver::ConfigErrors& errors, bool checking) {
     Describer describer(*config.document, config.tree, errors);
     LineUse lines;
     std::size_t channel_index = 0;
@@ -945,6 +976,10 @@ Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
                             device.points[index]);
             }
             describe_outputs(describer, points, device);
+            if (checking) {
+                refuse_unserved_outputs(describer, channel.name,
+                                        binding->backend, points, device);
+            }
         }
         refuse_gpio_outputs(channel);
         refuse_helper_outputs(channel);
