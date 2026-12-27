@@ -323,6 +323,17 @@ public:
     std::uint64_t refusals(std::vector<RegionRefusal>& procs,
                            RegionRefusal& latest_tags);
 
+    // Whether the retained values of `owner` reach the disk (tag database
+    // 12; D-402): `failing` from a failed write of its newest file until a
+    // write of it succeeds, and the writes of its files that failed since
+    // this keeper was opened. Nothing failed for an owner never written,
+    // and without a retain directory.
+    struct Health {
+        bool failing = false;
+        std::uint64_t write_failures = 0;
+    };
+    [[nodiscard]] Health health(std::string_view owner) const;
+
 private:
     struct RetainedTag {
         std::string name;
@@ -408,6 +419,7 @@ private:
         std::uint64_t token = 0;       // of the last file submitted
         std::uint64_t done_token = 0;  // of the last file the writer finished
         bool failing = false;          // the last write failed and was reported
+        std::uint64_t write_failures = 0;  // every write that failed (D-402)
         // At the last read: the `tags` region of the owner in the current
         // generation was mapped, and it held a value restored BAD under an
         // age bound that this keeper keeps on file (decision D-171).

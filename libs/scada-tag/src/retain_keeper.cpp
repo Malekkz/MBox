@@ -1084,6 +1084,7 @@ void RetainKeeper::collect(std::int64_t now_mono_ns, CheckReport& report) {
             continue;
         }
         note_failed_write(done, state);
+        ++state.write_failures;
         // Only the newest file matters; an older one was replaced.
         if (done.token == state.token) {
             state.dirty = true;
@@ -1099,6 +1100,15 @@ void RetainKeeper::collect(std::int64_t now_mono_ns, CheckReport& report) {
             }
         }
     }
+}
+
+RetainKeeper::Health RetainKeeper::health(std::string_view owner) const {
+    const auto found = states_.find(owner);
+    if (found == states_.end()) {
+        return {};
+    }
+    return {.failing = found->second.failing,
+            .write_failures = found->second.write_failures};
 }
 
 bool RetainKeeper::newer_region_exists(int base_fd, std::uint64_t generation,

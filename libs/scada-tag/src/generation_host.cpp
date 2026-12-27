@@ -742,6 +742,10 @@ constexpr std::string_view REGIONS_REFUSED_TAG =
 // D-300, D-304).
 constexpr std::string_view FOREIGN_LAYOUT_PROCESSES_TAG =
     "sys.proc.tagd.foreign_layout_processes";
+// Per process, whether the retained values of its owners reach the disk
+// (12.5, tag database 12; D-402): `<prefix><process>.failing` and
+// `<prefix><process>.write_failures`.
+constexpr std::string_view RETAIN_HEALTH_PREFIX = "sys.proc.tagd.retain.";
 
 // Everything a GenerationHost holds. The public class forwards to it.
 class GenerationHost::Impl {
@@ -899,6 +903,9 @@ private:
     // map, into `report.regions_refused` and, when it changed, into
     // `sys.proc.tagd.regions_refused` (D-271).
     void note_regions_refused(CheckReport& report);
+    // Writes `sys.proc.tagd.retain.<process>.*` from the keeper's health of
+    // the process's owners, on change and at the first check (D-402).
+    void note_retain_health();
     // The processes attached to a generation of another layout version,
     // into `report.foreign_attached` (#234, D-300) and, after a complete
     // look that changed the count, into
@@ -939,6 +946,18 @@ private:
     // runs on the thread of `set_config`.
     std::optional<OwnTag> regions_refused_tag_;
     std::optional<OwnTag> foreign_tag_;
+    // `sys.proc.tagd.retain.<process>.*` of each process whose two tags the
+    // tag set gives (D-402), with its owners and what was last written.
+    // Written by `check`, after the keeper's look.
+    struct RetainHealthTags {
+        std::vector<std::string> owners;
+        OwnTag failing;
+        OwnTag write_failures;
+        bool written = false;
+        bool failing_value = false;
+        std::uint64_t failures_value = 0;
+    };
+    std::vector<RetainHealthTags> retain_health_;
     std::uint64_t regions_refused_ = 0;
     std::uint64_t foreign_written_value_ = 0;
     bool regions_refused_written_ = false;
@@ -1350,6 +1369,25 @@ Status GenerationHost::Impl::attach_own_owner(std::string& detail) {
     }
     regions_refused_tag_ = own_tag(REGIONS_REFUSED_TAG, TagType::UINT64);
     foreign_tag_ = own_tag(FOREIGN_LAYOUT_PROCESSES_TAG, TagType::UINT64);
+    for (std::size_t index = 0; index < processes.size(); ++index) {
+        const std::string base =
+            std::string(RETAIN_HEALTH_PREFIX) + processes[index].name;
+        const std::optional<OwnTag> failing =
+            own_tag(base + ".failing", TagType::BOOL);
+        const std::optional<OwnTag> failures =
+            own_tag(base + ".write_failures", TagType::UINT64);
+        if (!failing.has_value() || !failures.has_value()) {
+            continue;  // a tag set from before D-402: nothing written
+        }
+        RetainHealthTags tags{.failing = *failing,
+                              .write_failures = *failures};
+        for (const OwnerInfo& each : owners) {
+            if (each.process_index == index) {
+                tags.owners.push_back(each.name);
+            }
+        }
+        retain_health_.push_back(std::move(tags));
+    }
     return {};
 }
 
@@ -1811,6 +1849,7 @@ CheckReport GenerationHost::Impl::check(std::int64_t now_mono_ns) {
     note_foreign_attached(report);
     keeper_->check(base_.get(), now_mono_ns, report, sample, alive);
     note_regions_refused(report);
+    note_retain_health();
     if (!start_report_.retain_written.empty() ||
         !start_report_.retain_problems.empty()) {
         report.retain_written.insert(report.retain_written.begin(),
@@ -1938,6 +1977,29 @@ void GenerationHost::Impl::note_foreign_attached(CheckReport& report) {
         write_own(*foreign_tag_, count, realtime_ns(), monotonic_ns());
         foreign_written_value_ = count;
         foreign_written_ = true;
+    }
+}
+
+void GenerationHost::Impl::note_retain_health() {
+    for (RetainHealthTags& tags : retain_health_) {
+        bool failing = false;
+        std::uint64_t failures = 0;
+        for (const std::string& owner : tags.owners) {
+            const RetainKeeper::Health health = keeper_->health(owner);
+            failing = failing || health.failing;
+            failures += health.write_failures;
+        }
+        const std::int64_t time_ns = realtime_ns();
+        const std::int64_t mono_ns = monotonic_ns();
+        if (!tags.written || failing != tags.failing_value) {
+            write_own(tags.failing, failing ? 1U : 0U, time_ns, mono_ns);
+            tags.failing_value = failing;
+        }
+        if (!tags.written || failures != tags.failures_value) {
+            write_own(tags.write_failures, failures, time_ns, mono_ns);
+            tags.failures_value = failures;
+        }
+        tags.written = true;
     }
 }
 
