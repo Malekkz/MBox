@@ -15,6 +15,7 @@
 #include "scada/driver/protocol.h"
 #include "test_hal.h"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -58,6 +59,8 @@ constexpr std::string_view USAGE =
     "           [--fault-loads PATH] [--hold-loads PATH]\n"
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
     "           [--gone-after-reads K] [--absent-reopens K] [--helper]\n"
+    "           [--wrong-kind-point INDEX]\n"
+    "           [--gone-at-held-write] [--fail-level-opens K]\n"
     "A driver of local I/O on the test HAL (D-305), for the integration\n"
     "tests of the scan runner. It loads the configuration of the process\n"
     "(--process, by default io) from the version store DIR.\n"
@@ -85,10 +88,18 @@ constexpr std::string_view USAGE =
     "as a chip unplugged, until the channel is closed; --absent-reopens\n"
     "then makes the next K opens answer ABSENT, the chip still away.\n"
     "--helper places the channel on a helper thread (D-359).\n"
+    "--wrong-kind-point gives the point INDEX of its channel as an unsigned\n"
+    "raw, a kind its bool point does not take (D-376).\n"
+    "--gone-at-held-write makes the first set_safe_state on the main\n"
+    "thread, the write of a line held across a generation change, answer\n"
+    "GONE, and the reads too until the channel is closed.\n"
+    "--fail-level-opens makes the next K opens of a channel with an output\n"
+    "at the level written last answer FAILED.\n"
     "At the end of a run whose threads are joined, the line `scan-test:\n"
-    "opens=A closes=B calls_after_close=C attempts=D` is printed on\n"
-    "standard error once the HAL is destroyed, before the tag database is\n"
-    "detached.\n"
+    "opens=A closes=B calls_after_close=C attempts=D start=E reopen=F\n"
+    "level=G` is printed on standard error once the HAL is destroyed, before\n"
+    "the tag database is detached: E and F count the opens by kind, G the\n"
+    "STARTs with an output at the level written last.\n"
     "Exit status: 0 stopped, 1 failed, 2 usage, 4 stall.\n";
 
 // The state of a channel the scripted HAL opened: the test HAL's, and
@@ -167,6 +178,16 @@ private:
         return true;
     }
 
+    bool optional_count(std::optional<std::uint32_t>& out,
+                        std::uint32_t limit) {
+        std::uint32_t value = 0;
+        if (!count(value, limit)) {
+            return false;
+        }
+        out = value;
+        return true;
+    }
+
     bool millis(std::int64_t& out, std::uint32_t limit) {
         std::uint32_t value = 0;
         if (!count(value, limit) || value == 0) {
@@ -196,6 +217,9 @@ private:
         if (arg == "--slow-read-ms") {
             return count(options_.slow_read_ms, MAX_SLOW_READ_MS) &&
                    options_.slow_read_ms > 0;
+        }
+        if (arg == "--wrong-kind-point") {
+            return optional_count(options_.wrong_kind_point, MAX_COUNT);
         }
         return std::nullopt;
     }
@@ -266,6 +290,13 @@ private:
         if (arg == "--absent-reopens") {
             return count(options_.absent_reopens, MAX_COUNT);
         }
+        if (arg == "--gone-at-held-write") {
+            options_.gone_at_held_write = true;
+            return true;
+        }
+        if (arg == "--fail-level-opens") {
+            return count(options_.fail_level_opens, MAX_COUNT);
+        }
         if (arg == "--helper") {
             options_.helper = true;
             return true;
@@ -306,6 +337,18 @@ bool take_one(std::atomic<std::uint32_t>& left) noexcept {
     return now > 0;
 }
 
+// Whether `channel` has an output whose open is at the level written last
+// (D-355's `AtStart::LEVEL`).
+bool opens_at_level(const CompiledChannel& channel) noexcept {
+    return std::ranges::any_of(
+        channel.devices, [](const CompiledDevice& device) {
+            return std::ranges::any_of(
+                device.outputs, [](const CompiledOutput& output) {
+                    return output.fail_safe.at_start == AtStart::LEVEL;
+                });
+        });
+}
+
 }  // namespace
 
 std::string_view scan_test_usage() noexcept {
@@ -326,7 +369,10 @@ ScriptedHal::ScriptedHal(TestLines& lines,
       slow_read_after_(options.slow_read_after),
       slow_read_ns_(std::int64_t{options.slow_read_ms} * NS_PER_MS),
       fail_left_(options.fail_opens),
-      absent_left_(options.absent_opens) {}
+      absent_left_(options.absent_opens),
+      fail_level_left_(options.fail_level_opens),
+      gone_armed_(options.gone_at_held_write),
+      main_thread_(std::this_thread::get_id()) {}
 
 ScriptedHal::~ScriptedHal() {
     print_counts();
@@ -342,7 +388,12 @@ void ScriptedHal::print_counts() const {
         std::to_string(calls_after_close_.load(std::memory_order_relaxed) +
                        lines_->calls_after_close) +
         " attempts=" +
-        std::to_string(attempts_.load(std::memory_order_relaxed)) + "\n";
+        std::to_string(attempts_.load(std::memory_order_relaxed)) + " start=" +
+        std::to_string(start_attempts_.load(std::memory_order_relaxed)) +
+        " reopen=" +
+        std::to_string(reopen_attempts_.load(std::memory_order_relaxed)) +
+        " level=" +
+        std::to_string(level_attempts_.load(std::memory_order_relaxed)) + "\n";
     std::cerr << line << std::flush;
 }
 
@@ -353,18 +404,25 @@ Status ScriptedHal::describe_channels(const DriverConfig& config,
 }
 
 HalStatus ScriptedHal::open_channel(
-    const CompiledChannel& channel,
+    const CompiledChannel& channel, OpenKind kind,
     std::unique_ptr<HalChannelState>& state) const noexcept {
     attempts_.fetch_add(1, std::memory_order_relaxed);
+    (kind == OpenKind::REOPEN ? reopen_attempts_ : start_attempts_)
+        .fetch_add(1, std::memory_order_relaxed);
+    // LEVEL is used at START only: a REOPEN never replays it (D-351).
+    const bool at_level = kind == OpenKind::START && opens_at_level(channel);
+    if (at_level) {
+        level_attempts_.fetch_add(1, std::memory_order_relaxed);
+    }
     // 13.5's strong guarantee: a scripted failure leaves `state` empty.
-    if (take_one(fail_left_)) {
+    if (take_one(fail_left_) || (at_level && take_one(fail_level_left_))) {
         return HalStatus::FAILED;
     }
     if (take_one(absent_left_)) {
         return HalStatus::ABSENT;
     }
     std::unique_ptr<HalChannelState> opened;
-    const HalStatus status = inner_.open_channel(channel, opened);
+    const HalStatus status = inner_.open_channel(channel, kind, opened);
     if (status != HalStatus::OK || !opened) {
         return status;
     }
@@ -478,6 +536,17 @@ SCADA_RT HalStatus ScriptedHal::set_safe_state(
     const CompiledChannel& channel, HalChannelState& state,
     std::span<const HalWrite> writes,
     std::span<HalWriteResult> results) const noexcept {
+    // Keyed on the main thread, not on "not the scan thread": a scan thread
+    // of the next generation has another id, and its first write must not
+    // take the fault the held write was meant to.
+    if (std::this_thread::get_id() == main_thread_ &&
+        gone_armed_.exchange(false, std::memory_order_acq_rel)) {
+        // As the test HAL's own GONE: nothing written, the results left as
+        // they were, and every call GONE until the close (13.5, D-351).
+        (void)inner_of(state);
+        lines_->gone.store(true);
+        return HalStatus::GONE;
+    }
     return inner_.set_safe_state(channel, inner_of(state), writes, results);
 }
 
@@ -511,6 +580,7 @@ int scan_test_run(int argc, char** argv) {
     TestLines lines;
     lines.gone_after_reads = options->gone_after_reads;
     lines.absent_reopens = options->absent_reopens;
+    lines.wrong_kind_point = options->wrong_kind_point;
     lines.placement.helper = options->helper;
     if (options->helper) {
         lines.placement.reason = PlacementReason::HELPER_EXPLICIT;

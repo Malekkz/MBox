@@ -256,12 +256,16 @@ std::span<const WriteStep> steps_of(const WriteList& list) noexcept {
 // The whole wait of one request to a device of the channel whose frames
 // are at most `frame` bytes, with `timeout_ns` for its first answer byte
 // (7.1): the request on the wire, the time-out, the answer on the wire and
-// the margin. Saturates.
+// the margin, or on `rtu_over_tcp` the time-out again if that is longer
+// (D-372). Saturates.
 std::int64_t request_wait_ns(const CompiledChannel& channel, std::size_t frame,
                              std::int64_t timeout_ns) noexcept {
+    const std::int64_t forwarded =
+        channel.transport == TransportKind::RTU_OVER_TCP ? timeout_ns : 0;
     return answer_deadline_ns(
         channel.line,
-        first_byte_deadline_ns(channel.line, 0, frame, timeout_ns), frame);
+        first_byte_deadline_ns(channel.line, 0, frame, timeout_ns), frame,
+        forwarded);
 }
 
 }  // namespace
@@ -4155,6 +4159,14 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     Status status = assign_channels();
     if (!status.ok()) {
         return status;
+    }
+    if (kept_lines_ && scan_) {
+        // Before the first open (poll_local): a channel whose device went
+        // away while its lines were held is opened as a REOPEN, so that the
+        // scan takes it over as one (D-351).
+        for (const std::size_t index : kept_lines_->reopens()) {
+            scan_->reopen_next(index);
+        }
     }
     running_id_ = config_->config_id;
     running_hash_ = config_->config_hash;

@@ -22,6 +22,9 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   - CF-665: a profile against B.3's rules;
   - CF-666: a `gpio` chip named by number (`gpiochipN`) or by a `/dev/`
     path, not by its label (0.26.1).
+  - CF-669: a `gpio` chip label or line name of 32 bytes or more, which the
+    kernel's field cannot hold (D-387). The backend still refuses one at
+    open, for a tree validated before this code (D-345).
   A key's bad value is CF-641 and a missing key CF-642, as DI 17.1 has them.
   An output without `at_start` is refused by the framework (CF-642, DI 13.5).
 - The simulator backend (`backend: simulator`) runs from the process's own
@@ -31,7 +34,9 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   gives `value_type`, as on `gpio`; a `channel` point is FLOAT64 (D-361). A simulator has no kernel, so a digital input's
   `debounce` is always done in the decode, as below (D-350). Each output line keeps the last level written, from
   `at_start` at the open: `safe` drives the output's safe state, `hold` keeps
-  the level found (0 in fresh memory).
+  the level found (0 in fresh memory). An open after the channel went away
+  (a REOPEN, DI 13.5; D-351) drives every output that has a safe state to
+  it, `at_start: hold` included.
 - With `SCADA_IO_SIM_STATE` naming a state file (DI 14, D-307), the
   simulator's lines live in that file instead (`scada/io/sim_state.h`).
   The control tool `scada-io-sim` creates it and drives it: it sets inputs

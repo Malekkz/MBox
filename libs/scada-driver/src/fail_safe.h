@@ -161,6 +161,10 @@ enum class FailSafeEvent : std::uint8_t {
     LEVEL_UNKNOWN,  // the row's channel went away (GONE, 13.5): the level
                     // its write set is no longer known, so APPLIED went back
                     // to PENDING (the committee's rule 1 on #525; D-351)
+    REOPEN,  // the fail-safe action taken by the channel's reopen: the open
+             // requested the output at its safe value, which is the row's
+             // write, so PENDING went to APPLIED (the committee on #525,
+             // D-351)
 };
 
 // One journal record. `control` is the read of rule 2 when the condition
@@ -279,6 +283,17 @@ public:
     // waits, FAILED has stopped trying, NONE claims nothing, and a row that
     // ends had its one write answered and its line is released next.
     SCADA_RT void level_unknown(std::uint32_t row, std::int64_t now) noexcept;
+
+    // The channel of `row` was opened again after it went away (a REOPEN
+    // that succeeded, 13.5; the committee on #525, D-351). A FAILED row
+    // starts again as PENDING, its refusals reset and journalled, since the
+    // device may be a new one. Then, when `opened_at_safe` (the open
+    // requested the output at its safe value, opens_at_safe) and the row's
+    // action is that safe value, the open was the row's write: PENDING goes
+    // to APPLIED with one REOPEN record, and nothing is sent again. A row
+    // that ends is left as it is.
+    SCADA_RT void reopened(std::uint32_t row, std::int64_t now,
+                           bool opened_at_safe) noexcept;
 
     // The write limit of `row`'s target is spent (8.9): PENDING becomes
     // FAILED (8.13.4 "Refusals and budgets").

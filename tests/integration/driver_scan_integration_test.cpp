@@ -167,11 +167,16 @@ struct HalCounts {
     std::uint64_t closes = 0;
     std::uint64_t calls_after_close = 0;
     std::uint64_t attempts = 0;
+    // The attempts by kind, and those with an output at the level written
+    // last (#636).
+    std::uint64_t start = 0;
+    std::uint64_t reopen = 0;
+    std::uint64_t level = 0;
 };
 
-// The line `scan-test: opens=A closes=B calls_after_close=C attempts=D`
-// of `err`, once, at the start of a line; nothing if it is missing,
-// malformed or printed twice.
+// The line `scan-test: opens=A closes=B calls_after_close=C attempts=D
+// start=E reopen=F level=G` of `err`, once, at the start of a line; nothing
+// if it is missing, malformed or printed twice.
 std::optional<HalCounts> hal_counts(std::string_view err) {
     constexpr std::string_view PREFIX = "\nscan-test: ";
     const std::size_t found = err.find(PREFIX);
@@ -202,12 +207,19 @@ std::optional<HalCounts> hal_counts(std::string_view err) {
             counts.calls_after_close = value;
         } else if (key == "attempts") {
             counts.attempts = value;
+        } else if (key == "start") {
+            counts.start = value;
+        } else if (key == "reopen") {
+            counts.reopen = value;
+        } else if (key == "level") {
+            counts.level = value;
         } else {
             return std::nullopt;
         }
         ++seen;
     }
-    if (seen != 4) {
+    constexpr int KEYS = 7;
+    if (seen != KEYS) {
         return std::nullopt;
     }
     return counts;
@@ -601,6 +613,37 @@ TEST_F(ScanProcess, AChannelGoneDuringARetimeComesBackAtTheNewPeriod) {
     EXPECT_EQ(counts.opens, 2U);
     EXPECT_EQ(counts.closes, 2U);
     EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// b4. A sample of another kind than its point's raw type (DI 5.1, 11.3;
+// D-376): a backend's fault. The point is BAD with OUT_OF_RANGE, the sample
+// is counted in the device's `invalid`, and the main thread logs
+// `io-sample-kind` once for the device, however many scans follow; the
+// other input is read as usual.
+TEST_F(ScanProcess, ASampleOfAnotherKindIsBadCountedAndLoggedOnce) {
+    // Point 0 of c1: d1's `button`, read as a bool.
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--wrong-kind-point", "0"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-sample-kind")"));
+    EXPECT_TRUE(has_record(
+        driver().err(),
+        {R"(MESSAGE_ID="io-sample-kind")", R"(CHANNEL="c1")", R"(DEVICE="d1")",
+         R"(POINT="button")", R"(KIND="unsigned")", R"(RAW_TYPE="bool")"}))
+        << driver().err();
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_OUT_OF_RANGE) != 0;
+    }));
+    EXPECT_TRUE(reads_so("d1.other", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_GOOD;
+    }));
+    // Many scans later, each sample counted, the record still once.
+    constexpr std::uint64_t SCANS = 50;
+    EXPECT_TRUE(reads_so("sys.dev.d1.invalid", [](const scada_value& value) {
+        return value.value >= SCANS;
+    }));
+    (void)stop_cleanly();
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-sample-kind")"), 1U)
+        << driver().err();
 }
 
 // c. A scan that stops cycling (a read that never returns, without a
@@ -3252,6 +3295,226 @@ TEST_F(IoOutputChange, PastTheLimitAKeptOutputGoesSafeAndStaysSafe) {
     EXPECT_EQ(records_with(driver().err(), R"(CONDITION="generation")"), 1U)
         << driver().err();
     EXPECT_TRUE(stops());
+}
+
+// A generation change through the driver of local I/O on the test HAL with
+// outputs (#636): KeptLines' reopen marking (D-351) and D-355's open at the
+// level written last, end to end. The lamp (line 4) has a safe value, on;
+// the horn (line 5) has none. Both are found at 0 and requested `hold`.
+class ScanOutputChange : public WithCommands<ScanProcess> {
+protected:
+    static constexpr std::int64_t MANUAL = 2;
+    static constexpr std::string_view CHANGED =
+        R"(MESSAGE_ID="driver-generation-changed")";
+    static constexpr std::string_view FAILSAFE = R"(MESSAGE_ID="io-failsafe")";
+    static constexpr std::string_view UNCERTAIN =
+        R"(MESSAGE_ID="io-output-level-uncertain")";
+    static constexpr std::string_view LAMP = R"(OUTPUT="lamp_cmd")";
+    static constexpr std::string_view HORN = R"(OUTPUT="horn_cmd")";
+    static constexpr std::string_view REOPEN = R"(EVENT="reopen")";
+
+    static constexpr std::string_view OUTPUTS =
+        "channels:\n"
+        "  - protocol: io\n"
+        "    file: drivers/io/c1.yaml\n"
+        "    channel: { name: c1, reconnect: { min: 1s, max: 2s } }\n"
+        "    devices:\n"
+        "      - name: d1\n"
+        "        points:\n"
+        "          - { name: button, value_type: int64, address: { line: 3, "
+        "direction: input } }\n"
+        "          - { name: lamp, access: rw, storage: volatile, address: { "
+        "line: 4, direction: output, at_start: hold } }\n"
+        "          - { name: horn, access: rw, storage: volatile, address: { "
+        "line: 5, direction: output, at_start: hold } }\n"
+        "outputs:\n"
+        "  - { name: lamp_cmd, area: a, safe_state: on, kind: single, target: "
+        "d1.lamp, no_feedback: true, on_shutdown: safe }\n"
+        "  - { name: horn_cmd, area: a, safe_state: hold, kind: single, "
+        "target: d1.horn, no_feedback: true, on_shutdown: hold }\n";
+
+    // The tags of c1; `extra`, one input tag more: a new generation.
+    static ChannelTags output_tags(bool extra = false) {
+        ChannelTags tags{.name = "c1",
+                         .tags = {"d1.button"},
+                         .owner = "io.scan",
+                         .bool_tags = {"d1.lamp", "d1.horn"},
+                         .typed_tags = {{"lamp_cmd.failsafe", "int64"},
+                                        {"horn_cmd.failsafe", "int64"}}};
+        if (extra) {
+            tags.tags.emplace_back("d1.extra");
+        }
+        return tags;
+    }
+
+    // Generation 1, the driver with `extra` taking requests and its channel
+    // open, both outputs in MANUAL, and each written: the lamp 0 (its safe
+    // value is 1), the horn 1.
+    void start_written(const std::vector<std::string>& extra) {
+        change_limit = "1s";
+        sources = {"cmd"};
+        with_requester({.sources = {"cmd"},
+                        .tags = {{"lamp_cmd.mode", "int64"},
+                                 {"horn_cmd.mode", "int64"},
+                                 {"area.panel", "bool"}},
+                        .control_tags = {{"lamp_cmd.req_auto", "bool"},
+                                         {"horn_cmd.req_auto", "bool"}}});
+        start_tagd({output_tags()});
+        add_active(1, ID_A, OUTPUTS);
+        ASSERT_FALSE(HasFatalFailure());
+        in_manual();
+        ASSERT_FALSE(HasFatalFailure());
+        launch_and_write(extra);
+    }
+
+    // The driver with `extra`, observed, taking requests and its channel
+    // open; then the lamp written 0 and the horn 1.
+    void launch_and_write(const std::vector<std::string>& extra) {
+        ASSERT_TRUE(launch(extra));
+        observe();
+        ASSERT_TRUE(logs(driver(), COMMANDS_RUNNING)) << driver().err();
+        ASSERT_TRUE(reads_now_once_open("d1.button"));
+        ASSERT_TRUE(writes("d1.lamp", 0));
+        ASSERT_TRUE(writes("d1.horn", 1));
+    }
+
+    // The requester attached, the panel not local, both outputs in MANUAL.
+    void in_manual() {
+        attach_again();
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(requester().write_bool("area.panel", false) &&
+                    requester().write_int("lamp_cmd.mode", MANUAL) &&
+                    requester().write_int("horn_cmd.mode", MANUAL));
+    }
+
+    // A DIRECT of `value` to `target` is answered OK.
+    ::testing::AssertionResult writes(const std::string& target,
+                                      std::uint64_t value) {
+        scada_write_request request = direct(requester().handle(target), value);
+        request.value_type = SCADA_TYPE_BOOL;
+        return answers(request, SCADA_RESULT_OK, 0);
+    }
+
+    // The generation changes and no version of it can run, so the held
+    // lines reach the change limit (G6, 1 s): the lamp's held write is
+    // journalled. Then version 3 runs, and its channel is open.
+    void change_past_the_limit() {
+        add_active(2, ID_B, OUTPUTS);  // of the old tag set: of no generation
+        prepare_tag_set({output_tags(true)});
+        ASSERT_FALSE(HasFatalFailure());
+        restart_tagd();
+        ASSERT_TRUE(logs(driver(), R"(CONDITION="generation")"))
+            << driver().err();
+        ASSERT_TRUE(has_record(driver().err(),
+                               {FAILSAFE, LAMP, R"(CONDITION="generation")"}))
+            << driver().err();
+        add_active(3, ID_C, OUTPUTS);
+        changed_and_open();
+    }
+
+    // The generation changes and version 2 runs at once: the held lines
+    // are opened again within the limit.
+    void change_within_the_limit() {
+        prepare_tag_set({output_tags(true)});
+        ASSERT_FALSE(HasFatalFailure());
+        add_active(2, ID_B, OUTPUTS);
+        ASSERT_FALSE(HasFatalFailure());
+        restart_tagd();
+        changed_and_open();
+    }
+
+    void changed_and_open() {
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
+        attach_again();
+        ASSERT_FALSE(HasFatalFailure());
+        // The observer of the new generation.
+        close_observer();
+        observe();
+        ASSERT_TRUE(reads_now_once_open("d1.button"));
+    }
+
+    // The scan took the open over as a reopen (D-351): the lamp, opened at
+    // its safe value, shows it as an OK write; the horn, requested as found,
+    // BAD with NOT_INIT and logged uncertain once. No row is pending in a new
+    // generation, so no `reopen` record is written as D-351 stands: that
+    // needs a row PENDING at the safe value (FailSafeTable::reopened). #640
+    // gives every output a REOPEN sets to its safe value a `reopen` record,
+    // whatever its row's state; when it lands, these tests expect one record
+    // for the lamp and none for the horn: they are changed, not deleted.
+    void expect_taken_over_as_a_reopen() {
+        ASSERT_TRUE(logs(driver(), UNCERTAIN)) << driver().err();
+        const std::string& err = driver().err();
+        EXPECT_FALSE(has(err, REOPEN)) << err;
+        EXPECT_EQ(records_with(err, UNCERTAIN), 1U) << err;
+        EXPECT_TRUE(has_record(err, {UNCERTAIN, HORN})) << err;
+        EXPECT_FALSE(has_record(err, {UNCERTAIN, LAMP})) << err;
+        expect_targets_after_a_reopen();
+    }
+
+    // The horn BAD with NOT_INIT, the lamp its safe value, not BAD.
+    void expect_targets_after_a_reopen() {
+        EXPECT_TRUE(reads_so("d1.horn", [](const scada_value& value) {
+            return value.quality == SCADA_QUALITY_BAD &&
+                   (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0;
+        }));
+        EXPECT_TRUE(reads_so("d1.lamp", [](const scada_value& value) {
+            return value.quality != SCADA_QUALITY_BAD && value.value == 1;
+        }));
+    }
+};
+
+// t1. A channel whose device answers GONE while its lines are held (the
+// lamp's write at the limit) is opened as a REOPEN after the change, never
+// at the level written last, and the scan takes it over as one: the
+// driver's marking through the runner and the opener (D-351). Until #640,
+// no `reopen` record (expect_taken_over_as_a_reopen); with it, one for the
+// lamp.
+TEST_F(ScanOutputChange, AChannelGoneWhileHeldOpensAsAReopen) {
+    start_written({"--gone-at-held-write"});
+    ASSERT_FALSE(HasFatalFailure());
+    change_past_the_limit();
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(has_record(
+        driver().err(),
+        {FAILSAFE, LAMP, R"(CONDITION="generation")", R"(TO="failed")"}))
+        << driver().err();
+    expect_taken_over_as_a_reopen();
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.start, 1U);  // the first open
+    EXPECT_EQ(counts.reopen, 1U);
+    EXPECT_EQ(counts.level, 0U);
+}
+
+// t2. D-355's path: a kept output with no GONE is opened after the change
+// at the level written last (START), and nothing is taken over as a reopen.
+TEST_F(ScanOutputChange, AKeptOutputOpensAtTheLevelWrittenLast) {
+    start_written({});
+    ASSERT_FALSE(HasFatalFailure());
+    change_within_the_limit();
+    ASSERT_FALSE(HasFatalFailure());
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.start, 2U);
+    EXPECT_EQ(counts.reopen, 0U);
+    EXPECT_EQ(counts.level, 1U);
+    const std::string& err = driver().err();
+    EXPECT_FALSE(has(err, REOPEN)) << err;
+    EXPECT_FALSE(has(err, UNCERTAIN)) << err;
+}
+
+// t3. An open at the level written last that fails is retried as a REOPEN,
+// since the device may have gone and come back meanwhile (D-351), and the
+// scan takes it over as one.
+TEST_F(ScanOutputChange, AFailedOpenAtTheLevelIsRetriedAsAReopen) {
+    start_written({"--fail-level-opens", "1"});
+    ASSERT_FALSE(HasFatalFailure());
+    change_within_the_limit();
+    ASSERT_FALSE(HasFatalFailure());
+    expect_taken_over_as_a_reopen();
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.start, 2U);  // the first open, and the failed one
+    EXPECT_EQ(counts.reopen, 1U);
+    EXPECT_EQ(counts.level, 1U);
 }
 
 // SIM_OUTPUT with `key` replaced by `with`.

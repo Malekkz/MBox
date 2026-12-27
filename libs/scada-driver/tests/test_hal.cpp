@@ -250,22 +250,42 @@ const TestHalPoint* binding_at(const CompiledChannel& channel,
     return nullptr;
 }
 
-// The level an open places the line of `output` at, or none where the line
-// keeps the level found. `at_start: safe` requests it at its safe state,
-// LEVEL at the level given, and `hold` keeps it (13.4).
-std::optional<bool> level_at_open(const CompiledOutput& output) noexcept {
+// The level an open of `kind` places the line of `output` at, or none
+// where the line keeps the level found: its safe state where opens_at_safe
+// says so (START: `at_start: safe`; REOPEN: any safe value), the level
+// given for LEVEL at START only (a reopen after a GONE replays nothing),
+// and `hold` keeps it (13.4, 13.5; D-351, D-355).
+std::optional<bool> level_at_open(const CompiledOutput& output,
+                                  OpenKind kind) noexcept {
     const OutputFailSafe& fail_safe = output.fail_safe;
     // A held output is never written, `at_start` included (W1).
     if (!output.held.empty()) {
         return std::nullopt;
     }
-    if (fail_safe.at_start == AtStart::SAFE && fail_safe.safe.has_value()) {
+    if (fail_safe.safe.has_value() && opens_at_safe(output, kind)) {
         return safe_level(*fail_safe.safe);
     }
-    if (fail_safe.at_start == AtStart::LEVEL) {
+    if (kind == OpenKind::START && fail_safe.at_start == AtStart::LEVEL) {
         return (fail_safe.start_level.pattern & 1U) != 0;
     }
     return std::nullopt;
+}
+
+// A line's `level` as a raw of `kind`, not the bool its point takes
+// (`TestLines::wrong_kind`, D-376): SIGNED as 8 bits, else unsigned.
+SCADA_RT RawValue wrong_raw(RawKind kind, bool level) noexcept {
+    const unsigned bit = level ? 1U : 0U;
+    constexpr unsigned SIGNED_WIDTH = 8;
+    return kind == RawKind::SIGNED ? raw_signed(bit, SIGNED_WIDTH)
+                                   : raw_unsigned(bit, 1);
+}
+
+// The raw value of point `point`'s sample: its line's level as a bool, or
+// as `wrong_kind` for the point `wrong_kind_point` names.
+SCADA_RT RawValue sample_raw(const TestLines& lines, std::uint32_t point,
+                             bool level) noexcept {
+    return lines.wrong_kind_point == point ? wrong_raw(lines.wrong_kind, level)
+                                           : raw_bool(level);
 }
 
 }  // namespace
@@ -281,9 +301,11 @@ Status TestHal::describe_channels(const DriverConfig& config,
 }
 
 HalStatus TestHal::open_channel(
-    const CompiledChannel& channel,
+    const CompiledChannel& channel, OpenKind kind,
     std::unique_ptr<HalChannelState>& state) const noexcept {
     ++lines_->opens;
+    lines_->last_open_kind = kind;
+    lines_->reopens += kind == OpenKind::REOPEN ? 1U : 0U;
     if (lines_->before_open) {
         lines_->before_open();
     }
@@ -319,12 +341,15 @@ HalStatus TestHal::open_channel(
                 line.output = binding->output;
             }
         }
+        // Placed where level_at_open says so (START: `at_start: safe` or
+        // LEVEL; REOPEN: a safe value); else the level found is kept (13.4,
+        // 13.5; D-351, D-355).
         for (const CompiledOutput& output : device.outputs) {
             const TestHalPoint* binding =
                 output.point < device.points.size()
                     ? binding_of(device.points[output.point])
                     : nullptr;
-            const std::optional<bool> level = level_at_open(output);
+            const std::optional<bool> level = level_at_open(output, kind);
             if (binding != nullptr && level.has_value()) {
                 line_of(*lines_, *binding).level = *level;
             }
@@ -398,7 +423,7 @@ SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
                 RawSample{.outcome = lines_->failing_point == this_point
                                          ? Outcome::COMM_FAIL
                                          : Outcome::VALUE,
-                          .raw = raw_bool(level)});
+                          .raw = sample_raw(*lines_, this_point, level)});
         }
     }
     for (const std::uint32_t extra : lines_->extra_samples) {

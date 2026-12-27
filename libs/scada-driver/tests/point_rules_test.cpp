@@ -101,6 +101,55 @@ TEST(PointRules, FloatingRawTypeOnAnIntegerValueTypeIsRefused) {
     EXPECT_TRUE(validate_point_rules(floating).ok());
 }
 
+// #136 c21.9 (D-396): without a scale, an integer tag holds every raw
+// value of its point (P1, P2), and a device time is INT64 (P5). With a scale
+// the range is stage 5's and the run time's (OVERFLOW), not this check's.
+TEST(PointRules, AnIntegerTagHoldsItsRawRange) {
+    constexpr std::uint8_t WIDTH_16 = 16;
+    const auto status = [](TagType type, RawKind kind, std::uint8_t width) {
+        PointRules rules;
+        rules.tag_type = type;
+        rules.raw_kind = kind;
+        rules.raw_width = width;
+        return validate_point_rules(rules);
+    };
+    // P1: a signed raw, any width, in a UINT64 tag.
+    EXPECT_EQ(status(TagType::UINT64, RawKind::SIGNED, WIDTH_16).code(),
+              StatusCode::INVALID_ARGUMENT);
+    // P2: a 64-bit unsigned raw in an INT64 tag; a narrower one fits.
+    EXPECT_EQ(status(TagType::INT64, RawKind::UNSIGNED, RAW_MAX_WIDTH).code(),
+              StatusCode::INVALID_ARGUMENT);
+    EXPECT_TRUE(status(TagType::INT64, RawKind::UNSIGNED, WIDTH_16).ok());
+    // P5: a device time in a tag of another type than INT64.
+    for (const TagType type : {TagType::UINT64, TagType::FLOAT64}) {
+        EXPECT_EQ(status(type, RawKind::TIME, RAW_MAX_WIDTH).code(),
+                  StatusCode::INVALID_ARGUMENT);
+    }
+    EXPECT_TRUE(status(TagType::INT64, RawKind::TIME, RAW_MAX_WIDTH).ok());
+}
+
+// What passes: a protocol's raw that fits, and any scaled pair (D-396).
+TEST(PointRules, AnIntegerTagWithAScaleOrAFittingRawPasses) {
+    // A protocol's 64-bit unsigned raw that never passes INT64_MAX
+    // (`mod10k`, D-398) fits an INT64 tag.
+    PointRules decimal;
+    decimal.tag_type = TagType::INT64;
+    decimal.raw_kind = RawKind::UNSIGNED;
+    decimal.raw_width = RAW_MAX_WIDTH;
+    decimal.fits_int64 = true;
+    EXPECT_TRUE(validate_point_rules(decimal).ok());
+    // With a scale, both pass here.
+    PointRules scaled;
+    scaled.scale = ScaleRule{.integer = true, .gain_i = 1, .offset_i = 1};
+    scaled.tag_type = TagType::UINT64;
+    scaled.raw_kind = RawKind::SIGNED;
+    EXPECT_TRUE(validate_point_rules(scaled).ok());
+    scaled.tag_type = TagType::INT64;
+    scaled.raw_kind = RawKind::UNSIGNED;
+    scaled.raw_width = RAW_MAX_WIDTH;
+    EXPECT_TRUE(validate_point_rules(scaled).ok());
+}
+
 // The uses `count` from `first` in health()'s table.
 std::span<const HealthUse> view(std::uint32_t first, std::uint8_t count) {
     return health_uses(
@@ -180,6 +229,19 @@ TEST(PointRules, EachFaultIsRefused) {
             rules.exponent.reset();
             rules.tag_type = TagType::INT64;
             rules.scale = ScaleRule{.gain = HALF};
+        },
+        // A double point is an INT64 tag (CS 4.7, 5.4; #136 c21.2, D-393):
+        // FLOAT64 (the valid rules' type) and UINT64 are refused.
+        [](PointRules& rules) {
+            rules.exponent.reset();
+            rules.double_point = DoublePointRule{
+                .states = {{1, DoublePoint::OPEN}, {2, DoublePoint::CLOSED}}};
+        },
+        [](PointRules& rules) {
+            rules.exponent.reset();
+            rules.tag_type = TagType::UINT64;
+            rules.double_point = DoublePointRule{
+                .states = {{1, DoublePoint::OPEN}, {2, DoublePoint::CLOSED}}};
         },
         // An enumeration is an INT64 tag without a scale.
         [](PointRules& rules) {
