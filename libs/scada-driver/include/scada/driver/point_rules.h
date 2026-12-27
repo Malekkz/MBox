@@ -268,6 +268,10 @@ struct PointRules {
     // `configure` reads it from the address; the invalid markers and a
     // `raw` safe state are patterns of this width (CS 2.3). 0: not set.
     std::uint8_t raw_width = 0;
+    // An unsigned raw value that never exceeds INT64_MAX whatever its width,
+    // set by the protocol's `configure` (a Modbus `mod10k`, at most
+    // 10^16 - 1): its derived tag type is INT64, not UINT64 (CS 4.7; D-398).
+    bool fits_int64 = false;
     bool has_tag = true;  // `tag: false` writes only the bits
     bool invert = false;  // BOOL points: the device's 1 is `false`
 
