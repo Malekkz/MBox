@@ -7,12 +7,13 @@
 //
 // `describe_channels` compiles the `io` keys of every backend
 // (configuration schemas contract annex B, 0.26.1) and gives the codes of
-// B.5: CW-660, CF-662, CF-663, CW-664, CF-665, CF-666, and the framework's
-// CF-641 and CF-642 for a key's value and a missing key (DI 17.1). The calls of
-// the cycle serve `backend: simulator` channels: from the shared state that
-// `SCADA_IO_SIM_STATE` names (DI 14, D-307; `scada/io/sim_state.h`), or,
-// without the variable, from the lines' private memory. A
-// `gpio` or `iio` channel is compiled and checked, and marked as not run
+// B.5: CW-660, CF-662, CF-663, CW-664, CF-665, CF-666, CF-667, CW-668, CF-669,
+// and the framework's CF-641 and CF-642 for a key's value and a missing key
+// (DI 17.1). The calls of the cycle serve `backend: simulator` channels: from
+// the shared state that `SCADA_IO_SIM_STATE` names (DI 14, D-307;
+// `scada/io/sim_state.h`), or, without the variable, from the lines' private
+// memory. A `gpio` or `iio` channel is compiled and checked, and marked as not
+// run
 // (`CompiledChannel::not_run`, DI 11.3) until its backend is built (107-g,
 // 107-h).
 
@@ -52,6 +53,24 @@ inline constexpr std::uint16_t CF_UNTARGETED_OUTPUT = 663;
 inline constexpr std::uint16_t CW_SIMULATED = 664;
 inline constexpr std::uint16_t CF_PROFILE = 665;
 inline constexpr std::uint16_t CF_CHIP_NUMBER = 666;
+inline constexpr std::uint16_t CF_NOT_READ_IN_TIME = 667;
+inline constexpr std::uint16_t CW_MAY_NOT_BE_READ_IN_TIME = 668;
+inline constexpr std::uint16_t CF_NAME_TOO_LONG = 669;
+
+// The bytes of a GPIO chip label or line name field, the terminating NUL
+// included: the kernel's GPIO_MAX_NAME_SIZE (<linux/gpio.h>), which the
+// `gpio` backend checks at open (D-345). A name of this many bytes or more
+// is refused at validation, CF-669 (B.1, B.2; D-387). A constant of its
+// own, since the compile also builds where <linux/gpio.h> has no version 2.
+inline constexpr std::size_t GPIO_NAME_BYTES = 32;
+
+// The points of an `io` file with an output from which a generation change
+// may not read the file within its 500 ms on a loaded unit, and the most it
+// takes (driver interface contract 13.5; B.5, D-355): below a fifth of the
+// bound on every machine measured, and where the slowest of them reaches the
+// bound. Provisional until the target board is measured.
+inline constexpr std::size_t POINTS_WARNED = 3'500;
+inline constexpr std::size_t MAX_POINTS_WITH_OUTPUTS = 18'000;
 
 // The call bounds of `IoHal::placement` (DI 13.5; D-359). A memory-mapped
 // GPIO controller's ioctl takes microseconds; 10 ms leaves room for a
@@ -101,8 +120,10 @@ public:
     // with a record, if the state cannot be opened or locked, or names no
     // such channel or line; FAILED or ABSENT as the tool set the channel's
     // next opens. FAILED, with each refused attempt reported and no level
-    // stored, if the tool set an output's line to refuse and the output's
-    // `at_start` is `safe`: the safe level is part of the open (DI 13.5),
+    // stored, if the tool set an output's line to refuse and the open of
+    // `kind` requests the output at its safe level (driver::opens_at_safe:
+    // `at_start: safe` at START, a safe value at REOPEN; D-351): the safe
+    // level is part of the open (DI 13.5),
     // so the open did not happen. FAILED as well if the tool sets the line
     // to refuse while the open places the levels: each placement's own
     // result counts, no line is placed after a refused one, and a line
@@ -116,7 +137,7 @@ public:
     // record of the reason ("gpio channel not opened", CHANNEL and REASON)
     // each time the reason changes, not at every retry.
     [[nodiscard]] driver::HalStatus open_channel(
-        const driver::CompiledChannel& channel,
+        const driver::CompiledChannel& channel, driver::OpenKind kind,
         std::unique_ptr<driver::HalChannelState>& state)
         const noexcept override;
 
@@ -171,7 +192,7 @@ private:
     // The shared state, opened and locked at the first open that needs it;
     // empty without the variable or until then. Main thread only.
     [[nodiscard]] driver::HalStatus open_shared(
-        const driver::CompiledChannel& channel,
+        const driver::CompiledChannel& channel, driver::OpenKind kind,
         std::unique_ptr<driver::HalChannelState>& state,
         const std::string& path) const noexcept;
     void refuse(const driver::CompiledChannel& channel,

@@ -16,6 +16,7 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/transport.h"
+#include "scada/io/binding.h"
 #include "scada/io/gpio_kernel.h"
 #include "scada/io/io_hal.h"
 #include "scada/io/sim_state.h"
@@ -136,7 +137,9 @@ struct Fixture {
         return compiled.config.channels.at(0);
     }
 
-    HalStatus open() { return hal->open_channel(channel(), state); }
+    HalStatus open() {
+        return hal->open_channel(channel(), driver::OpenKind::START, state);
+    }
 
     // The samples of one read, by point index; empty on FAILED.
     std::map<std::uint32_t, bool> read(HalStatus& status) const {
@@ -370,14 +373,16 @@ struct OpenCase {
     OpenCase(std::string name_is, std::string points_are,
              std::string channel_is, void (*kernel_is)(FakeKernel&),
              HalStatus expected_is, std::string reason_is,
-             std::string record_points_are = {})
+             std::string record_points_are = {},
+             void (*after_compile_is)(driver::CompiledConfig&) = nullptr)
         : name(std::move(name_is)),
           points(std::move(points_are)),
           channel(std::move(channel_is)),
           kernel(kernel_is),
           expected(expected_is),
           reason(std::move(reason_is)),
-          record_points(std::move(record_points_are)) {}
+          record_points(std::move(record_points_are)),
+          after_compile(after_compile_is) {}
 
     // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a test's case, read by the test
     std::string name;
@@ -388,6 +393,8 @@ struct OpenCase {
     HalStatus expected;
     std::string reason;
     std::string record_points;  // the record's POINTS, if it has the field
+    // Changes the compiled configuration before the open, if set.
+    void (*after_compile)(driver::CompiledConfig&) = nullptr;
     // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes)
 };
 
@@ -398,6 +405,24 @@ void PrintTo(const OpenCase& each, std::ostream* out) {
 
 void board_of_8(FakeKernel& kernel) {
     kernel.add_chip("gpiochip0", "board", 8);
+}
+
+// A tree validated before CF-669 (D-387) can still hold a name the
+// kernel's field cannot: validation refuses one now, so these lengthen a
+// valid compiled name to GPIO_NAME_BYTES, and the backend's own refusal at
+// open (D-345) is what is tested.
+void lengthen_line_name(driver::CompiledConfig& config) {
+    auto* point = dynamic_cast<PointBinding*>(
+        config.channels.at(0).devices.at(0).points.at(0).protocol.get());
+    ASSERT_NE(point, nullptr);
+    point->line_name = std::string(GPIO_NAME_BYTES, 'l');
+}
+
+void lengthen_chip_label(driver::CompiledConfig& config) {
+    auto* channel =
+        dynamic_cast<ChannelBinding*>(config.channels.at(0).protocol.get());
+    ASSERT_NE(channel, nullptr);
+    channel->chip = std::string(GPIO_NAME_BYTES, 'c');
 }
 
 class GpioOpenFails : public ::testing::TestWithParam<OpenCase> {};
@@ -443,6 +468,9 @@ TEST_P(GpioOpenFails, NothingIsLeftHeldAndTheReasonIsRecorded) {
     const OpenCase& each = GetParam();
     Fixture fixture(each.points, each.channel.empty() ? CHANNEL : each.channel);
     ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    if (each.after_compile != nullptr) {
+        each.after_compile(fixture.compiled.config);
+    }
     each.kernel(fixture.kernel);
     EXPECT_EQ(fixture.open(), each.expected);
     EXPECT_TRUE(nothing_held(fixture));
@@ -510,13 +538,18 @@ INSTANTIATE_TEST_SUITE_P(
                  },
                  HalStatus::FAILED, "two lines of the chip are named twice",
                  "a"},
-        OpenCase{"ANameTooLong", input("a", "a-line-name-of-thirty-two-bytes!"),
-                 "", board_of_8, HalStatus::FAILED,
-                 "a line name has more than 31 bytes, the kernel's limit", "a"},
-        OpenCase{"ALabelTooLong", input("a", "1"),
-                 "backend: gpio, chip: a-chip-label-of-thirty-two-bytes",
-                 board_of_8, HalStatus::FAILED,
-                 "the chip label has more than 31 bytes, the kernel's limit"},
+        OpenCase{"ANameTooLong", input("a", "lamp"), "", board_of_8,
+                 HalStatus::FAILED,
+                 "a line name has more than 31 bytes, the kernel's limit", "a",
+                 lengthen_line_name},
+        OpenCase{"ALabelTooLong",
+                 input("a", "1"),
+                 "",
+                 board_of_8,
+                 HalStatus::FAILED,
+                 "the chip label has more than 31 bytes, the kernel's limit",
+                 {},
+                 lengthen_chip_label},
         OpenCase{"OneLineByNameAndByOffset",
                  input("a", "line3") + input("b", "3"), "", board_of_8,
                  HalStatus::FAILED, "two points are line 3 of the chip",

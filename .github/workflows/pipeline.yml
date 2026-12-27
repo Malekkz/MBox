@@ -53,6 +53,11 @@ jobs:
     name: events
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # `pull-requests: read` reads the pull request's draft state as it is
+    # when the run starts (D-368, part C2); nothing wider.
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       run: ${{ steps.decide.outputs.run }}
       prefix: ${{ steps.decide.outputs.prefix }}
@@ -91,8 +96,29 @@ jobs:
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && github.sha || '') }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           REQUESTED: ${{ inputs.scope || 'full' }}
-          DRAFT: ${{ github.event.pull_request.draft == true }}
+          PAYLOAD_DRAFT: ${{ github.event.pull_request.draft == true }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          # The draft state as it is now, not as the event recorded it: a
+          # push and `ready_for_review` in the same second gave a run whose
+          # payload still said draft, which cancelled the ready run and
+          # passed with nothing built (PR 624; D-368, part C2). The run that
+          # enters the group last reads the state after both events. If the
+          # state cannot be read, the pull request counts as ready: a
+          # failure builds more, never less.
+          DRAFT=false
+          if [ "${EVENT}" = pull_request ]; then
+            if live="$(gh api "repos/${REPOSITORY}/pulls/${NUMBER}" --jq .draft)" &&
+               { [ "${live}" = true ] || [ "${live}" = false ]; }; then
+              DRAFT="${live}"
+            else
+              live="unread"
+              echo "The draft state could not be read: counted as ready."
+            fi
+            echo "draft: payload ${PAYLOAD_DRAFT}, live ${live}; used ${DRAFT}."
+          fi
           rule="${RUNNER_TEMP}/ci_scope.py"
           if [ -n "${BASE}" ] &&
              git show "${BASE}:tools/check/ci_scope.py" > "${rule}" 2> /dev/null; then
@@ -216,10 +242,10 @@ jobs:
   build-test-x86-64:
     name: ${{ needs.events.outputs.prefix }}build and test (x86-64)
     needs: [events, build-test-x86-64-share]
-    # As `sanitizers`: always, so that a failed, cancelled or skipped share
-    # fails this job, except when the whole run was cancelled (#354, D-273).
+    # As `perf`: whenever the run is not cancelled, so that a failed,
+    # cancelled or skipped share fails this job (#354, D-273; D-368 part C).
     # It keeps the name of the required check the shares replaced (D-302).
-    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    if: ${{ !cancelled() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -335,10 +361,10 @@ jobs:
   build-test-arm64:
     name: ${{ needs.events.outputs.prefix }}build and test (ARM64)
     needs: [events, build-test-arm64-share]
-    # As `sanitizers`: always, so that a failed, cancelled or skipped share
-    # fails this job, except when the whole run was cancelled (#354, D-273).
+    # As `perf`: whenever the run is not cancelled, so that a failed,
+    # cancelled or skipped share fails this job (#354, D-273; D-368 part C).
     # It keeps the name of the required check the shares replaced (D-302).
-    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    if: ${{ !cancelled() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -454,10 +480,10 @@ jobs:
   release-build-test-x86-64:
     name: ${{ needs.events.outputs.prefix }}release build and test (x86-64)
     needs: [events, release-build-test-x86-64-share]
-    # As `sanitizers`: always, so that a failed, cancelled or skipped share
-    # fails this job, except when the whole run was cancelled (#354, D-273).
+    # As `perf`: whenever the run is not cancelled, so that a failed,
+    # cancelled or skipped share fails this job (#354, D-273; D-368 part C).
     # It keeps the name of the required check the shares replaced (D-302).
-    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    if: ${{ !cancelled() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -569,10 +595,10 @@ jobs:
   release-build-test-arm64:
     name: ${{ needs.events.outputs.prefix }}release build and test (ARM64)
     needs: [events, release-build-test-arm64-share]
-    # As `sanitizers`: always, so that a failed, cancelled or skipped share
-    # fails this job, except when the whole run was cancelled (#354, D-273).
+    # As `perf`: whenever the run is not cancelled, so that a failed,
+    # cancelled or skipped share fails this job (#354, D-273; D-368 part C).
     # It keeps the name of the required check the shares replaced (D-302).
-    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    if: ${{ !cancelled() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -695,16 +721,18 @@ jobs:
   perf:
     name: ${{ needs.events.outputs.prefix }}perf
     needs: [events, perf-share]
-    # Always, so that a failed, cancelled or skipped share fails this job:
-    # a job left out because a needed job failed would be skipped, and a
-    # skipped job counts as passed for a required check. Not when `events`
-    # was cancelled: the whole run was, as when an edit's run is replaced by
-    # the next edit's, and a failure here would put a red check on a commit
-    # whose code run is green (#354, D-273). Skipped, its name stays the
-    # template, which takes the place of no real check (D-112). A failed or
-    # otherwise skipped `events` still fails it, and a run whose `events`
-    # succeeded always runs it.
-    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    # Whenever the run is not cancelled (`!cancelled()`, not `always()`), so
+    # that a failed, cancelled or skipped share fails this job: a job left
+    # out because a needed job failed would be skipped, and a skipped job
+    # counts as passed for a required check. Not when the whole run was
+    # cancelled, as when a push, the next edit's run or `ready_for_review`
+    # replaces it: a failure here would put a red check on a commit whose
+    # code run is green (#354, D-273; D-368 part C). `cancelled()` sees the
+    # run, not a needed job, so a share that timed out or was cancelled
+    # alone still fails it. Skipped, its name stays the template, which
+    # takes the place of no real check (D-112). A failed or otherwise
+    # skipped `events` still fails it.
+    if: ${{ !cancelled() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -766,9 +794,9 @@ jobs:
   clang-build:
     name: ${{ needs.events.outputs.prefix }}clang build
     needs: [events, clang-build-share]
-    # As `sanitizers`: always, so that a failed, cancelled or skipped share
-    # fails this job, except when the whole run was cancelled (#354, D-273).
-    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    # As `perf`: whenever the run is not cancelled, so that a failed,
+    # cancelled or skipped share fails this job (#354, D-273; D-368 part C).
+    if: ${{ !cancelled() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -957,16 +985,18 @@ jobs:
   check:
     name: ${{ needs.events.outputs.prefix }}check
     needs: [events, check-format, check-query, check-tidy]
-    # Always, so that a failed, cancelled or skipped part fails this job:
-    # a job left out because a needed job failed would be skipped, and a
-    # skipped job counts as passed for a required check. Not when `events`
-    # was cancelled: the whole run was, as when an edit's run is replaced by
-    # the next edit's, and a failure here would put a red check on a commit
-    # whose code run is green (#354, D-273). Skipped, its name stays the
-    # template, which takes the place of no real check (D-112). A failed or
-    # otherwise skipped `events` still fails it, and a run whose `events`
-    # succeeded always runs it.
-    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    # Whenever the run is not cancelled (`!cancelled()`, not `always()`), so
+    # that a failed, cancelled or skipped part fails this job: a job left
+    # out because a needed job failed would be skipped, and a skipped job
+    # counts as passed for a required check. Not when the whole run was
+    # cancelled, as when a push, the next edit's run or `ready_for_review`
+    # replaces it: a failure here would put a red check on a commit whose
+    # code run is green (#354, D-273; D-368 part C). `cancelled()` sees the
+    # run, not a needed job, so a part that timed out or was cancelled
+    # alone still fails it. Skipped, its name stays the template, which
+    # takes the place of no real check (D-112). A failed or otherwise
+    # skipped `events` still fails it.
+    if: ${{ !cancelled() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -1095,9 +1125,9 @@ jobs:
   sanitizers:
     name: ${{ needs.events.outputs.prefix }}sanitizers
     needs: [events, sanitizers-share]
-    # As `perf`: always, so that a failed, cancelled or skipped share fails
-    # this job, except when the whole run was cancelled (#354, D-273).
-    if: always() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false'
+    # As `perf`: whenever the run is not cancelled, so that a failed,
+    # cancelled or skipped share fails this job (#354, D-273; D-368 part C).
+    if: ${{ !cancelled() && needs.events.result != 'cancelled' && needs.events.outputs.run != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

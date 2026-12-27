@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.40 |
+| Contract version | 0.53 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -434,6 +434,12 @@ data_plane:
   plane (section 12.7). The editor says so before the commit (D-26).
 - Network, time and security changes need the confirm-or-revert step of
   reference 12.4.
+- A `data_plane.processes` entry names one of the processes of section 12.2
+  (CF-212 otherwise, at stage 3). One for a process the tree does not run
+  (`io` without an `io` channel, `drv-<protocol>` without a channel of that
+  protocol) has no effect and is CW-1017 at its key, at stage 6, so that a
+  misspelt driver name does not silently keep the defaults (#136 c61.5,
+  D-392).
 
 ## 4. Templates and device instances
 
@@ -718,7 +724,7 @@ Framework keys of a channel (the protocol's keys are in its schema):
 | `min_write_interval` | duration, `0s` to `60s` | `0s` | Least time between two writes on the channel (a gateway that limits writes for all its devices); a device's own interval applies as well |
 | `reconnect` | `{ min, max }` durations, `100ms` to `10m` | `{ min: 1s, max: 30s }` | Reconnect back-off after a connection failure, doubling from `min` to `max`. It starts again from `min` after the first valid answer, not after a connect |
 | `max_pending_writes` | 1 to 256 | 16 | Write requests the channel holds in its own order queue; one more is answered `BUSY` (driver interface contract) |
-| `lost_after_timeouts` | 1 to 10 | 3 | `tcp` channels only; on `rtu_over_tcp` a read time-out never closes the connection. The rule is the driver interface contract's (7.3), quoted word for word: "The worker keeps one run per connection. A read request that times out after its retries (a planned read of a poll group or a keep-alive) adds one to the run and records its unit id; identity reads, `READ_NOW` and probes neither add to the run nor reset it. Any valid answer from any unit, an exception answer included, empties the run. The eligible unit ids are those of the channel that have at least one device in state `INITIALISING` or `RUNNING` with at least one poll group. After each addition, and before the timed-out device's own demotion count is applied, the connection is lost when the run holds at least `lost_after_timeouts` requests and its unit ids include every eligible unit id. A reconnect empties the run; a second close before any valid answer reconnects with the `reconnect` back-off, not at once." A write time-out, a read time-out on a `side_effect` range, or a frame the kernel does not take whole, closes the connection at once whatever this key says (same section). Ruled by the product owner (R-15 and R-17 of the driver interface contract) |
+| `lost_after_timeouts` | 1 to 10 | 3 | `tcp` channels only; on `rtu_over_tcp` a read time-out never closes the connection. The rule is the driver interface contract's (7.3), quoted word for word: "The worker keeps one run per connection. A read request that times out after its retries (a planned read of a poll group or a keep-alive) adds one to the run and records its unit id; identity reads and `READ_NOW` neither add to the run nor reset it. A probe of a demoted or refusing device counts exactly where its time-out would: while no unit id is eligible (below), a probe that ends with no byte of an answer by its time-out adds one, and a probe answered, with data or by a gateway's exception, empties the run and is the connection's valid answer for the `reconnect` back-off (below); while some unit id is eligible, a probe neither adds to the run, nor empties it, nor counts for the back-off (D-375, which amends D-140 R10; 0.52). Any other valid answer from any unit (a poll's, a keep-alive's, a write's), an exception answer included, empties the run (#136 D-15). The eligible unit ids are those of the channel that have at least one device with at least one poll group in state `RUNNING`, or `INITIALISING` with no identity check pending (3.6): a device whose check is pending sends only identity reads, which add nothing to the run (#136 c34.3; D-147, S8). So on a `tcp` channel whose devices all have a check pending the run never loses the connection: their failed identity reads demote them (7.4), and a dead path ends by `TCP_USER_TIMEOUT`. After each addition, and before the timed-out device's own demotion count is applied, the connection is lost when the run holds at least `lost_after_timeouts` requests and its unit ids include every eligible unit id (with none eligible, the run's length alone decides; #136 D-10, D-139). A reconnect empties the run; a second close before any valid answer reconnects with the `reconnect` back-off, not at once." A write time-out, a read time-out on a `side_effect` range, or a frame the kernel does not take whole, closes the connection at once whatever this key says (same section). Ruled by the product owner (R-15 and R-17 of the driver interface contract) |
 | `change_ring_capacity` | power of two, 1,024 to 1,048,576 | computed (section 12.3) | Override of the computed ring size of the channel's owner, for channels whose changes come in bursts. At least twice the owner's tags (CF-1003) |
 | `process_group` | reserved | | Several driver processes for one protocol (ruling O-3) |
 
@@ -733,10 +739,10 @@ Framework keys of a device instance:
 | `timeout` | duration, `10ms` to `60s` | `1s` | Section 4.11 |
 | `write_timeout` | duration, `10ms` to `60s` | `timeout` | Section 4.11; the channel's stop budget, which it sets, is at most 62 s (CF-645) |
 | `write_timeout_per_value` | duration, `0s` to `10s` | `0s` | Added to `write_timeout` for each value written, for devices whose write time grows with the number of values |
-| `retries` | 0 to 10 | 2 | Retries of a failed read. A write is never retried |
+| `retries` | 0 to 10 | 2 | Retries of a read that timed out, or on a serial framing (`rtu`, `rtu_over_tcp`) of one whose answer was broken; a probe and a `READ_NOW` are never retried. A write is never retried (driver interface contract 7.1) |
 | `busy_retries` | 0 to 10 | 3 | Times a read answered "busy" is tried again at later turns before it counts as failed. Reads only: a write answered busy is refused `BUSY` and never sent again by the driver (driver interface contract) |
 | `demote_after` | 1 to 100 | 3 | Consecutive failed transactions before the device is demoted (reference 6.2). A read whose retries all failed counts once; "busy", a sentinel answer and failures within `startup_grace` do not count |
-| `backoff` | duration, `1s` to `1h` | `10s` | First retry period of a demoted device; it doubles at each failed probe up to `backoff_max` |
+| `backoff` | duration, `1s` to `1h` | `10s` | First retry period of a demoted device; it doubles at each failed probe up to `backoff_max`. A demotion that follows a probe's recovery with no answered poll in between doubles it too; only an answered poll resets it to `backoff` (driver interface contract 7.4) |
 | `backoff_max` | duration, `1s` to `1h` | `300s` | Largest retry period of a demoted device |
 | `startup_grace` | duration, `0s` to `10m` | `0s` | After a connect or a detected restart, time-outs in this time do not count toward demotion |
 | `min_request_interval` | duration, `0s` to `60s` | `0s` | Pacing of the device: least time between two requests to it, on top of the channel's |
@@ -812,7 +818,11 @@ every point decoded from such a register is served by the same single read.
 `exponent_from`, or with a `gain` and `offset` both written as integers
 (section 1.2), gives `int64` (`uint64` for an unsigned raw type of 64 bits);
 any other scaling and any floating raw type gives `float64`; a string raw
-type gives `string`; `kind: double_point` and `enum` give `int64`. A FLOAT64
+type gives `string`; a device time (`epoch`, `datetime`: INT64 ns UTC, A.2)
+gives `int64` (D-398); `mod10k` gives `int64`, whatever its `count` (its
+value is at most 10^16 − 1; D-398); `kind: double_point` and `enum` give
+`int64`, and a written `value_type` on them is `int64` too (CF-504;
+D-393). A FLOAT64
 holds integers exactly up to 2^53; a 64-bit counter scaled by a fraction is
 written as a raw integer point plus a virtual tag. A `value_type` that cannot
 hold the raw type is CF-504.
@@ -949,7 +959,10 @@ that it takes past 16.
 `restart_indication` is a list of `{ point, rule }`, where `rule` is
 `decreases` (a run-time or uptime counter going back), `changes` (an identity
 or boot counter), or `{ equals: <value> }` (a power-up flag). When one holds,
-the driver treats the device as restarted (driver interface contract).
+the driver treats the device as restarted (driver interface contract 7.6).
+`decreases` fires on every decrease, a counter's wrap included: one false
+restart per wrap period, with the effects of 7.6: one more identity check,
+and `startup_grace` re-armed at most once per full poll period.
 
 ### 4.10 Shared keys and defaults
 
@@ -993,7 +1006,8 @@ driver interface contract's (timeouts and the frame time), stated once
 there: a request with no first byte by its end on the wire plus `timeout`
 has timed out; after the first byte, the expected answer has its frame time
 at the channel's character format plus a margin of the larger of 3.5
-characters and 20 ms. On a TCP channel the line time is zero; on
+characters and 20 ms, and on `rtu_over_tcp` the `timeout` (or the write's)
+when that is longer (D-372). On a TCP channel the line time is zero; on
 `rtu_over_tcp` the serial line behind the gateway is not seen by the
 driver, so the `timeout` given must cover the gateway's time on its line.
 **`write_timeout`** is the same for a write, plus `write_timeout_per_value`
@@ -1009,9 +1023,11 @@ channel's and the device's pacing, and each list or write at most the
 refused (CF-645, the check mode of section 13.1, step 7), naming the
 channel, the parts and the budget: lower `write_timeout` or split the
 channel, so that an orderly shutdown ends within the driver unit's stop
-time of 65 s. A channel whose writes are all single steps, as every Modbus
-write is, stays within 62 s. A disabled channel, and an `io` channel, have
-no stop budget.
+time of 65 s. On `rtu_over_tcp` the rest of a forwarded answer has the
+time-out again, so each step counts its `write_timeout` twice, and the
+message says so (D-372). A channel whose writes are all single steps, as
+every Modbus write is, stays within 62 s. A disabled channel, and an `io`
+channel, have no stop budget.
 
 Warning CW-608 is given when the requests of a poll group, with their line
 times and the pacing, cannot be served within the group's period
@@ -1320,7 +1336,9 @@ pattern_string = '"' { any character but '"' } '"' ;      (the pattern argument 
 `STRING` (parameters of type `string` and `enum`, and string literals) and
 `SET` (parameters of type `set`). A BOOL tag reads as BOOL, INT64 as INT,
 FLOAT64 as REAL; a UINT64 tag reads as INT, and its value above 2^63 − 1
-gives a BAD result with OVERFLOW. STRING tags cannot be used (CF-522).
+gives a BAD result with OVERFLOW. STRING tags cannot be used (CF-522), except
+as the argument of `quality(x)`, `age(x)` and `is_good(x)`, which read a
+tag's status and not its value (#136 c29.21, D-395).
 
 | Operator | Operands | Result |
 | --- | --- | --- |
@@ -1365,7 +1383,7 @@ Functions:
 | `bit(a, n)` | INT, INT | BOOL |
 | `sum`, `avg`, `min_of`, `max_of`, `count_good` | one pattern string, or two or more tag references | `avg`: always REAL. `sum`, `min_of`, `max_of`: INT when every input is INT, REAL when any is REAL (a pattern that matches INT and REAL tags gives REAL). BOOL inputs are refused for these four (CF-523); `count_good` takes inputs of any type but STRING and gives INT. Aggregates: `quality: ignore_bad` leaves BAD inputs out |
 | `moving_avg(x, T#5m)`, `rate(x, T#1m)`, `totalise(x, T#1h)` | a tag reference and a TIME literal | REAL. `rate` is change per second over the window; `totalise` integrates `x`, a rate per given time, into a quantity. Each call keeps its own state in the task; the window is 1 to 10,000 task cycles (CF-524) |
-| `quality(x)`, `age(x)`, `is_good(x)` | a tag reference | INT (`GOOD`, `UNCERTAIN`, `BAD` are the INT constants 0, 1, 2 of the tag database; compare with `=`, not `<`), TIME, BOOL |
+| `quality(x)`, `age(x)`, `is_good(x)` | a tag reference, a STRING tag included | INT (`GOOD`, `UNCERTAIN`, `BAD` are the INT constants 0, 1, 2 of the tag database; compare with `=`, not `<`), TIME, BOOL |
 | `tag("name")` | a `pattern_string` with no wildcard | the tag |
 
 The transcendental functions and `**` are not correctly rounded by every C
@@ -1425,6 +1443,10 @@ Settings (reference 9.1):
 | `max_interval` | duration | `on_change`, `both`: a sample is forced after this time |
 | `raw_retention` | duration | Required |
 | `tiers` | map of tier name to duration | Tiers kept and their retention; a tier not listed is not kept; an unknown tier name is CF-310 |
+
+No policy is named `none` (CF-212 at its name): `none` is the word for
+"not logged" below, so a tag could not name such a policy (#136 c10.O7,
+D-390).
 
 The `logging` key of a tag or point takes one of: a policy name; `none`; a map
 `{ policy, <settings> }` whose settings override the policy's one by one; or a
@@ -2050,7 +2072,7 @@ runtime diagnostics only.
 | CF-302 | A tag name used twice; not an interlock given twice, which is CF-303 alone (section 7.3) | `tag {name} is defined twice; first at {file}:{line}` |
 | CF-303 | A device, channel, template, policy, area, program, task, enumeration or interlock name used twice | `{kind} {name} is defined twice; first at {file}:{line}` |
 | CF-310 | A reference that does not resolve | `{kind} {name} does not exist` |
-| CF-311 | A pattern that matches nothing | `pattern {pattern} matches no tag` |
+| CF-311 | A pattern that matches nothing: a tag pattern of an expression, or a point pattern of `applies_to` (4.9) | `pattern {pattern} matches no {tag\|point}`: `tag` for an expression's pattern, `point` for `applies_to`'s (#136 c25.8, D-391) |
 | CF-312 | A reference to a tag of the wrong type | `{name} must be a {type} tag` |
 
 ### 10.4 Templates and instances (CF-4xx)
@@ -2077,7 +2099,7 @@ runtime diagnostics only.
 
 | Code | Rule | Message |
 | --- | --- | --- |
-| CF-504 | A `value_type` that cannot hold the raw value | `{name}: value_type {type} cannot hold {raw_type}` |
+| CF-504 | A `value_type` that cannot hold the raw value; a `value_type` other than `int64` on an enumeration or a double point (4.7; D-393) | `{name}: value_type {type} cannot hold {raw_type}`; for a code, `{name}: value_type {type} cannot hold an enumeration; use int64` or `… cannot hold a double point; use int64` |
 | CF-505 | A percentage without `range` | `{name}: a percentage needs range` |
 | CF-506 | `retain_now` or `retain_max_age` without `retain` | `{key} needs retain: true` |
 | CF-507 | A STRING tag with `retain: true` | `string tags cannot be retained` |
@@ -2087,7 +2109,7 @@ runtime diagnostics only.
 | CW-511 | `retain_max_age` on a unit whose `time.sync.mode` is `none` (section 5.2; #136 c58.3, D-378) | `retain_max_age restores the value BAD after every reboot or power cut: time.sync.mode is none` |
 | CF-520 | Expression syntax | `expression: {reason} at column {col}` |
 | CF-521 | An ambiguous `.quality` or `.age` | `{ref} is both a tag and an attribute; use quality() or age()` |
-| CF-522 | A STRING tag in an expression | `string tag {name} cannot be used in an expression` |
+| CF-522 | A STRING tag in an expression, except as the argument of `quality()`, `age()` or `is_good()` (5.6; D-395) | `string tag {name} cannot be used in an expression; use quality({tag}), age({tag}) or is_good({tag})`, `{tag}` the name unquoted |
 | CF-523 | A type mismatch | `expression: {reason}` |
 | CF-524 | A time function window out of range | `{function}: the window must be 1 to 10000 cycles of task {task}` |
 | CF-525 | A cycle of virtual tags | `virtual tags form a cycle: {names}` |
@@ -2109,7 +2131,7 @@ runtime diagnostics only.
 | CF-603 | An address not valid for the protocol | `{name}: {reason}` |
 | CF-604 | An unknown poll group | `poll group {name} does not exist on channel {channel}` |
 | CF-605 | More devices on a channel than `limits.max_devices_per_channel` | `channel {name} has {n} devices, the limit is {limit}` |
-| CW-606 | Pacing cannot serve a poll group. Ruled by the product owner (X-13): a warning. Given by a protocol's check mode at stage 7 (13.1), from the block plans: the larger of the group's requests of one period times the channel's `min_request_interval`, and each unit's times its interval; a lower bound | `channel {name}: poll group {group} needs about {needed} per cycle at the configured pacing, its period is {period}` |
+| CW-606 | Pacing cannot serve a poll group. Ruled by the product owner (X-13): a warning. Given by a protocol's check mode at stage 7 (13.1), from the block plans: the larger of the group's requests of one period times the channel's `min_request_interval`, and each unit's times its interval; a lower bound. Groups are served by priority (driver interface contract 6.2), so a lower-priority group on the same channel may be starved too | `channel {name}: poll group {group} needs about {needed} per cycle at the configured pacing, its period is {period}` |
 | CW-607 | The slowest poll period or `backoff_max` is longer than the device's `idle_timeout` and `keepalive` is off | `device {name}: the connection may be closed between polls; set keepalive` |
 | CW-608 | The requests of a poll group, with their line time at the channel's baud rate (section 4.11), do not fit its period. Serial lines only; given by a protocol's check mode at stage 7 (13.1): each request's frame, its longest answer's and the 3.5-character silences, at the channel's character format. The pacing is not counted here; it is CW-606's | `channel {name}: poll group {group} needs {needed} on the line, its period is {period}` |
 | CW-609 | A device of a protocol driver that no request can probe without reading a `side_effect` or `exclusive` range (driver interface contract 7.4; #136 c8.1, D-366): it has no probe request, no identity cycle, and a poll request that reads such a range, or it reads nothing. Given by a protocol's check mode at stage 7 (13.1), from the block plans, at the device; not for a disabled device. Once demoted or refusing, such a device is not probed: a reconnect after a lost connection or a restart polls it again; on a serial line, or on a connection that other devices keep alive, only a restart polls it again. Add a readable point outside every range, or an identity check, to have it probed | `device {name}: no request can probe it without reading a side_effect or exclusive range; once demoted it is polled again only after a reconnect or a restart (a reload that changes it, or of the process)` |
@@ -2218,6 +2240,7 @@ runtime diagnostics only.
 | CF-1016 | The expanded file of one process would exceed the limits of section 13.3 (size, nodes, depth) | `process {name}: the expanded configuration has {n} {unit}, the limit is {limit}` |
 | CF-1014 | A task named `cmd` (its queues would be those of `scada-cmd`, section 12.3) | `task name cmd is reserved` |
 | CW-1015 | A process needs more threads, descriptors or locked memory than the limits of its installed unit (`/usr/share/scada/unit-limits.json`, installed with the units by #105). Nothing writes a unit file at run time | `process {name} needs {n} {resource}; its unit allows {limit}` |
+| CW-1017 | A `data_plane.processes` entry for a process the tree does not run (section 3; #136 c61.5, D-392). Stage 6 | `data_plane.processes.{process} names no process of the tree` |
 
 A refusal of the tag-set builder names the configuration line that caused it:
 the tag's definition, the channel file of an owner, `system.yaml` for data
@@ -3890,7 +3913,11 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     CW-660; an output line that no output targets gives CF-663; a
     simulator channel gives CW-664; each profile rule of B.3 broken gives
     CF-665, and each profile it allows is accepted (0.26); a chip named
-    by number (`gpiochipN`) or by a `/dev/` path gives CF-666 (0.26.1); a line, chip or
+    by number (`gpiochipN`) or by a `/dev/` path gives CF-666 (0.26.1);
+    a file with an output gives CW-668 from 3,500 points and CF-667 above
+    18,000, and one without outputs neither (0.41); a chip label or line
+    name of 32 bytes or more gives CF-669, one of 31 bytes none, counted in
+    bytes (0.45); a line, chip or
     IIO channel that is not present gives no
     validation code (the check mode opens nothing, test 22); the stop step's set (outputs with `on_shutdown` `safe` or
     `release`) read from an expanded file. The behaviour (control loss,
@@ -4186,6 +4213,19 @@ the reference finds it.
 | 0.38 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 1, c8.1, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-366). 10.6: **CW-609**, a device that no request can probe without reading a `side_effect` or `exclusive` range, given by the framework at stage 7 with CW-606 and CW-608; 13.1 accepts it from a check (as a warning only; `CF-609` is CF-1012). **Migration:** a file with such a device, accepted without a word before, now gets CW-609 at stage 7; it stays valid. The device's behaviour once demoted changes with driver interface contract 7.4 (it is no longer probed by a poll cycle that reads its side-effect range). No key or default changes. |
 | 0.39 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c58.3 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-378). 5.2, 10.5 and 14 (test 10): new **CW-511** for a `retain_max_age` on a unit without a time source (`time.sync.mode: none`), where every value with a bound restores BAD after a power cut or a reboot because the age of a value from another boot is unknown; a restart of a service within one boot is judged by CLOCK_BOOTTIME and is not affected (tag database contract 3, 12). The batch 2 ruling's "after each restart" is corrected here (SCADA review of PR 605). It is given at each such key, beside CW-510, which is unchanged. **Migration:** no tree that was accepted is refused, and none that was refused is accepted. A tree with `time.sync.mode: none` has one more warning for each `retain_max_age`, and their count in `scadactl config validate` and the commit question grows by as many. |
 | 0.40 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, C-4 option A and C-6 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-379). 2.2, 6 and 8: a `deadband` is at least 0, as a number or a percentage; a negative one is CF-204 at stage 3, for a logging deadband and for an alarm's hysteresis. 7: `auto_deadband` is at least 0 as well (D-379 extends the ruling to every deadband). 4.4: a template parameter takes an optional `description`. Migration: a valid tree with a negative `deadband` (number or percentage) or a negative `auto_deadband` is now refused with CF-204 at stage 3; give 0 or a positive value. A parameter with `description`, CF-201 before, is now accepted; no valid tree changes for it. |
+| 0.41 | 2026-12-26 | 0.39 and 0.40 are other changes'. Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. 18,000 is where the p99 of the read reaches the bound on the slowest machine measured, and 3,500 is below a fifth of the bound on every one (D-355). Both are provisional upper limits until the target board is measured (#41): they may then be raised with a minor version; a board slower than those measured would lower them, so it is measured before outputs go to hardware. A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
+| 0.42 | 2026-12-26 | With driver interface contract DI-R2 (#136 batch 2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-370), so that the two contracts never disagree. 4.6 `lost_after_timeouts`: the word-for-word quote of DI 7.3 follows its new text (a probe's answer never empties the run; the eligible units leave out a device whose identity check is pending; with none eligible the run's length alone decides; D-10, D-15, c34.3). 4.6 `retries`: what is retried (D-12). 4.6 `backoff`: a re-demotion after a probe's recovery doubles it (c12.5). 4.9: `decreases` fires on a counter's wrap (c36.1). 10.6 CW-606: a lower-priority group may be starved too (c80). **Migration:** text aligned to DI-R2; no behaviour change. No key, default or `config_hash` changes. |
+| 0.43 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c17.1 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-381). A.1: `baud` is one of Linux's standard terminal rates from 300 to 4,000,000 bit/s, listed; another rate within that range is CF-205 at stage 3 (the ruling's "as CF-204" read as the existing stage-3 schema refusal; CF-205 is the code for a value outside an enumerated set). The Modbus `configure` refuses it too (CF-641, `baud {rate} is not a standard terminal rate (CS A.1)`), so check mode agrees. **Migration:** a tree with a `baud` within 300 to 4,000,000 that is not a standard rate (250,000, say), accepted before, is now refused at stage 3. Such a channel could never connect: the transport refused the rate at connect (D-141). No other tree changes. |
+| 0.44 | 2026-12-26 | Text aligned to driver interface 0.50, 7.1 (#136 batch 2, D-17 option B; #591; D-372); no other change. 4.11: on `rtu_over_tcp` the rest of an answer after its first byte has the `timeout`, or the write's, when that is longer than the frame time plus the margin. **Migration:** CF-645's stop budget now counts, on `rtu_over_tcp`, each write step's time-out a second time (driver interface 0.50), so a channel near 62 s may now be refused; no key, default or `config_hash` changes. The behaviour and its effect on command results are driver interface 0.50's. |
+| 0.45 | 2026-12-26 | #591 c75 (#136 batch 2, D-387): B.1 `chip` and B.2 `line`, when a name, hold at most 31 bytes, the kernel's GPIO name field less its NUL, counted in bytes; a longer one could never match and fails the channel's open (D-345). B.5 gains **CF-669**, `channel {name}: {chip\|line} {value} is longer than 31 bytes`, given by the `io` `configure` at stage 7 as CF-662 to CF-668 are (D-123); test 20 names it. The ruling's placeholder number CF-667 was taken by 0.41. **Migration:** as for CF-666 in 0.26.1: a stored tree with such a name is accepted by the check after an upgrade (stages 1 to 6, D-271), and is refused by `scada-io`'s load, by the stop step's compile and by the next commit; `scada-io` already failed such a channel at open. **Action:** shorten each such chip label or line name to 31 bytes or fewer, as the kernel reports it, and commit the tree. No other key, default or `config_hash` changes. |
+| 0.46 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c24.11 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-388). Annex B: a template of `protocol: io` takes no `read`; it is CF-201 at stage 3, where it was accepted and ignored. **Migration:** a tree with `read:` on an `io` template is now refused at stage 3. Its `read` had no effect, so removing it changes nothing else. |
+| 0.47 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c10.O7 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-390). 6: a logging policy named `none` is CF-212 at its name, at stage 3. `logging: none` means "not logged", so a policy of that name could never be named by a tag. **Migration:** a tree with a policy named `none`, accepted before, is now refused at stage 3. Rename the policy; no tag could name it, so nothing else changes. |
+| 0.48 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c61.5 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-392). 3 and 10.10: new **CW-1017** at stage 6 for a `data_plane.processes` entry for a process the tree does not run (`io` without an `io` channel, `drv-<protocol>` without a channel of that protocol); such an entry has no effect. A name that is no process at all was and stays CF-212 at stage 3. **Migration:** no tree that was accepted is refused, and none that was refused is accepted. A tree with such an entry has one more warning per entry. |
+| 0.49 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c25.8 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-391). 10.3: CF-311's text names what the pattern looks for: `matches no point` for a pattern of `applies_to`, which matches points, and `matches no tag` for an expression's pattern, as before. **Migration:** only the text of CF-311 at `applies_to` changes; no tree that was accepted is refused, and none that was refused is accepted. |
+| 0.50 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c29.21 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-395). 5.6 and 10.5: `quality(x)`, `age(x)` and `is_good(x)` take a STRING tag, since they read its status and not its value; CF-522 no longer refuses them. A STRING tag's value, its `.quality` and `.age` attribute forms, a pattern over STRING tags, and any other function's argument stay CF-522, whose message now names the remedy (`; use quality({tag}), age({tag}) or is_good({tag})`). The evaluators of interlocks (`scada-cmd`) and of `suppress_when` (`scada-alarm`) read the status of a STRING tag named in the three, never its text (D-395). **Person review** (interlock conditions and `suppress_when` may use them). **Migration:** no tree that was accepted is refused. A tree that was refused only because it used one of the three forms on a STRING tag is now accepted. |
+| 0.51 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c21.2 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; the SCADA reviewer's ruling on the code; #591, D-393). 4.7 and 10.5 CF-504: a written `value_type` other than `int64` on an enumeration or a double point is refused at stage 5, `{name}: value_type {type} cannot hold an enumeration; use int64` (or `a double point`); the existing `cannot hold {raw_type}` form is unchanged. The framework's compile refuses the same (CF-641, the backstop): it already did for an enumeration, and now does for a double point, which it accepted as UINT64 or FLOAT64 against 4.7 and 5.4. **Migration:** an enumeration with a `value_type` other than `int64` now fails at stage 5 where it failed at stage 7. A double point with `value_type: uint64` or `float64`, which both stages accepted against 4.7 and 5.4, is now refused at both; write `int64` or leave `value_type` out. Before updating, run the new release's `scadactl config validate` on the site's tree: each such point is CF-504 at its file and line. Unfixed, the driver that holds it (`scada-drv-modbus`, `scada-io`) refuses the configuration at its start (CF-641) and does not acquire. The tag becomes INT64, so the tag set and `config_hash` change, its retained value is not restored, and its history before holds the reinterpreted values; review the alarms, interlocks and displays that used it, whose positions now read 0 to 3 (DI 5.4). |
+| 0.52 | 2026-12-27 | A bug fix against A.2, from the committee's table for #136 batch 2 c21.9 (P4, ruled by the SCADA reviewer; #591, D-398). 4.7: the derived value type of `epoch` and `datetime`, and of `mod10k` whatever its `count`, is `int64`, as A.2 ("converted to INT64 ns UTC") and the framework's compile already had it; scada-conf derived `float64`, so the tag set held a FLOAT64 tag that the driver's start refused (its tag-type check). **Migration:** a tree with an `epoch` or `datetime` point and no `value_type` validated, then failed at the driver's start; it now validates and runs, its tag INT64. A tree that writes `value_type: float64` on one is #136 c21.9 P5's. The same for `mod10k`: the compile derived UINT64 for one of `count: 4` (64 bits), scada-conf `int64`, so such a tree failed at the driver's start; both now derive `int64`, whatever its `count`. A `mod10k` that writes `value_type: uint64` or `int64` is accepted at both stages, as before (its range fits either; stage 5's range rule). |
+| 0.53 | 2026-12-27 | Text aligned to driver interface 0.52, 7.3 (#136 batch 2, c8.4 option A; #591; D-375); no other change. 4.6 `lost_after_timeouts`: the word-for-word quote of DI 7.3 follows its new text (while no unit id is eligible, a probe's time-out adds to the run and a probe's answer empties it and counts for the `reconnect` back-off; while some unit id is eligible a probe does neither, as before). **Migration:** none for a tree: no key, default or `config_hash` changes. The behaviour and its effect on a `tcp` channel whose every unit is demoted are driver interface 0.52's. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4198,7 +4238,7 @@ keys. `scada-conf` runs the protocol's `configure` on them (section 13.1).
 | --- | --- | --- | --- | --- |
 | `type` | channel | `rtu`, `tcp`, `rtu_over_tcp` | required | `rtu_over_tcp`: RTU frames with their CRC over a TCP connection (serial servers, some meters' ports). `ascii` and `udp` are reserved |
 | `device` | channel, `rtu` | absolute path under `/dev/`, no `..`, at most 255 bytes | required | The serial port. Prefer the stable names (`/dev/serial/by-id/...`, `/dev/serial/by-path/...`): a USB adapter's `ttyUSBn` changes when it is plugged in again. A link must stay within `/dev`. Two channels on one path are CF-620; the driver opens the port exclusively |
-| `baud` | channel, `rtu` | 300 to 4,000,000 | 19,200 | A rate the port refuses is a connect error with its own diagnostic, never the nearest rate |
+| `baud` | channel, `rtu` | One of the standard terminal rates of Linux: 300, 600, 1,200, 1,800, 2,400, 4,800, 9,600, 19,200, 38,400, 57,600, 115,200, 230,400, 460,800, 500,000, 576,000, 921,600, 1,000,000, 1,152,000, 1,500,000, 2,000,000, 2,500,000, 3,000,000, 3,500,000, 4,000,000. Another is CF-205; one outside 300 to 4,000,000 is CF-204 (#136 c17.1, D-381) | 19,200 | Non-standard rates (`termios2`, BOTHER) are not supported. A listed rate the port refuses is a connect error with its own diagnostic, never the nearest rate |
 | `data_bits` | channel, `rtu` | 8 | 8 | RTU frames have 8 data bits; 7 belongs to ASCII, which is reserved (CF-622) |
 | `parity` | channel, `rtu` | `none`, `even`, `odd` | `even` | |
 | `stop_bits` | channel, `rtu` | 1, 2 | 1 | |
@@ -4365,12 +4405,16 @@ The hardware abstraction layer resolves every name; no path is written in
 the tree, so that no distribution-specific path appears in configuration
 (`CLAUDE.md`).
 
+A template of `protocol: io` takes no `read`: `scada-io` reads its lines
+and channels each scan, with no read rules to give. Its `read` is CF-201
+at stage 3 (#136 c24.11, D-388).
+
 ### B.1 Channel keys
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `backend` | `simulator`, `gpio`, `iio` | required | Reference 6.5. Vendor backends are added as further values |
-| `chip` | text | required for `gpio` | The GPIO chip by its label, as the kernel reports it, never by `gpiochipN` (the number can change between boots), nor by a `/dev/` path (CF-666, 0.26.1) |
+| `chip` | text | required for `gpio` | The GPIO chip by its label, as the kernel reports it, never by `gpiochipN` (the number can change between boots), nor by a `/dev/` path (CF-666, 0.26.1); at most 31 bytes, the kernel's field less its NUL (CF-669, 0.45) |
 | `device` | text | required for `iio` | The IIO device by its name, never by `iio:deviceN` |
 | `scan` | `auto`, `every_cycle`, `helper` | `auto` | `every_cycle`: read and written by the scan thread in every cycle; only for lines whose calls do not sleep (a memory-mapped controller). `helper`: read and written by a helper thread that hands samples to the scan and takes its writes, safe-state writes included, one helper cycle later (driver interface contract); for GPIO expanders on I2C or SPI, whose calls sleep or take milliseconds. `auto`: `scada-io` chooses at run time from the bus the chip sits on: `every_cycle` only when the chip and every ancestor device are on the platform bus (memory-mapped); `helper` when any ancestor is on another bus (I2C, SPI, USB, a multi-function device on such a bus). An IIO channel is always read through the helper in phase 2 |
 
@@ -4411,7 +4455,7 @@ interface contract 11.3).
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `line` | text or 0 to 1,023 | required for `gpio` | The line by its name, or its offset on the chip |
+| `line` | text or 0 to 1,023 | required for `gpio` | The line by its name, or its offset on the chip; a name of at most 31 bytes, the kernel's field less its NUL (CF-669, 0.45) |
 | `direction` | `input`, `output` | required for `gpio` | |
 | `active_low` | bool | `false` | |
 | `bias` | `none`, `pull_up`, `pull_down` | `none` | |
@@ -4552,9 +4596,12 @@ keys, besides `type`, which is required (0.26, #107):
 | CW-664 | A channel with `backend: simulator` (B.1; 0.26) | `channel {name}: simulated: inputs are not read from and outputs are not written to hardware` |
 | CF-665 | A `profile` that B.3 does not allow (0.26) | `point {name}: profile {type}: {what}` |
 | CF-666 | `chip` names a GPIO chip by number (`gpiochipN`) or by a path (`/dev/…`), either of which can change between boots; name it by its label (B.1; 0.26.1) | `channel {name}: chip {chip}: name the chip by its label, not by number or path` |
+| CF-667 | More than 18,000 points in an `io` file with an output: `scada-io` could not read the new version within the 500 ms it has at a coordinated restart (driver interface contract 13.5), and every output would take its `on_shutdown`. The limit is provisional until the target board is measured (0.41) | `{n} points in a configuration with outputs, the limit is {limit}` |
+| CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that. Provisional as CF-667's limit (0.41) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
+| CF-669 | A `gpio` chip label (B.1) or line name (B.2) of 32 bytes or more: the kernel's field holds 31 and the NUL, so the name can never match, and the channel's open fails (D-345). Counted in bytes (0.45) | `channel {name}: {chip\|line} {value} is longer than 31 bytes` |
 
 CF-660 and CF-661 were removed in 0.3 and CW-661 in 0.4; none is used
-again. 663 to 666 are new numbers. Every code of this table is given by the `io` `configure` at
+again. 663 to 669 are new numbers. Every code of this table is given by the `io` `configure` at
 stage 7, through the check mode (13.1), as CF-662 and CW-660 are
 (D-123).
 

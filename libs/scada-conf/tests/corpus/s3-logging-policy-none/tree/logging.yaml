@@ -1,0 +1,3 @@
+policies:
+  none: { mode: on_change, raw_retention: 30d }
+  fast: { mode: periodic, interval: 1s, raw_retention: 7d }

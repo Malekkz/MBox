@@ -3,13 +3,16 @@
 // tree that gives it and one that does not.
 
 #include "io_fixture.h"
+#include "scada/conf/diagnostic.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/raw_value.h"
 #include "scada/io/binding.h"
+#include "scada/io/io_hal.h"
 #include "scada/io/profile.h"
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <ostream>
 #include <string>
 
@@ -131,6 +134,64 @@ TEST(IoDescribe, ASimulatorChannelGivesCw664) {
         << compiled.warnings;
 }
 
+// An `io` tree of simulator channels with `points` points, 1,000 a channel;
+// the first is an output when `output`.
+std::string tree_of(std::size_t points, bool output) {
+    constexpr std::size_t PER_CHANNEL = 1'000;
+    std::string text = "channels:\n";
+    for (std::size_t point = 0; point < points; ++point) {
+        const std::size_t line = point % PER_CHANNEL;
+        if (line == 0) {
+            const std::string name = "c" + std::to_string(point / PER_CHANNEL);
+            text.append("  - protocol: io\n    file: drivers/io/")
+                .append(name)
+                .append(".yaml\n    channel: { name: ")
+                .append(name)
+                .append(", backend: simulator }\n    devices:\n      - name: ")
+                .append(name)
+                .append("d\n        points:\n");
+        }
+        const bool drives = output && point == 0;
+        text.append("          - { name: p")
+            .append(std::to_string(line))
+            .append(drives ? ", access: rw, storage: volatile" : "")
+            .append(", address: { line: ")
+            .append(std::to_string(line))
+            .append(drives ? ", direction: output, at_start: hold } }\n"
+                           : ", direction: input } }\n");
+    }
+    if (output) {
+        text +=
+            "outputs:\n"
+            "  - { name: o, area: a, safe_state: off, kind: single, target: "
+            "c0d.p0, no_feedback: true }\n";
+    }
+    return text;
+}
+
+// CF-667 and CW-668 (B.5, D-355): the size from which a file with an output
+// may not be read in time at a generation change, and the one above which it
+// is not. A file without an output has no such limit.
+TEST(IoDescribe, ALargeFileWithAnOutputIsWarnedOfAndThenRefused) {
+    const IoCompiled fits = compile_io(tree_of(POINTS_WARNED - 1, true));
+    EXPECT_TRUE(fits.status.ok()) << fits.errors;
+    EXPECT_EQ(fits.warnings.find("CW-668"), std::string::npos);
+    const IoCompiled warned = compile_io(tree_of(POINTS_WARNED, true));
+    EXPECT_TRUE(warned.status.ok()) << warned.errors;
+    EXPECT_NE(warned.warnings.find("CW-668"), std::string::npos);
+    const IoCompiled most = compile_io(tree_of(MAX_POINTS_WITH_OUTPUTS, true));
+    EXPECT_TRUE(most.status.ok()) << most.errors;
+    const IoCompiled refused =
+        compile_io(tree_of(MAX_POINTS_WITH_OUTPUTS + 1, true));
+    EXPECT_FALSE(refused.status.ok());
+    EXPECT_NE(refused.errors.find("CF-667"), std::string::npos)
+        << refused.errors;
+    const IoCompiled inputs =
+        compile_io(tree_of(MAX_POINTS_WITH_OUTPUTS + 1, false));
+    EXPECT_TRUE(inputs.status.ok()) << inputs.errors;
+    EXPECT_EQ(inputs.warnings.find("CW-668"), std::string::npos);
+}
+
 // CW-660 (B.1): `scan: every_cycle` given explicitly; `auto` and `helper`
 // give nothing.
 TEST(IoDescribe, AnExplicitEveryCycleGivesCw660) {
@@ -175,6 +236,66 @@ TEST(IoDescribe, AChipLabelThatLooksLikeANumberIsALabel) {
     }
 }
 
+// The kernel's GPIO name field holds 31 bytes and the NUL (D-345): a chip
+// label of 32 bytes or more is CF-669 at validation (B.1; D-387), counted
+// in bytes, so 16 two-byte characters are refused as 32 ASCII ones are.
+TEST(IoDescribe, AChipLabelTooLongForTheKernelGivesCf669) {
+    const std::string fits(GPIO_NAME_BYTES - 1, 'g');
+    EXPECT_TRUE(compile_io(lamp_tree("safe", "backend: gpio, chip: " + fits))
+                    .status.ok());
+    std::string wide;
+    for (std::size_t each = 0; each < GPIO_NAME_BYTES / 2; ++each) {
+        wide += "\u00e9";  // é: two bytes in UTF-8
+    }
+    for (const std::string& chip :
+         {std::string(GPIO_NAME_BYTES, 'g'), std::string(64, 'g'), wide}) {
+        SCOPED_TRACE(chip);
+        const IoCompiled compiled =
+            compile_io(lamp_tree("safe", "backend: gpio, chip: " + chip));
+        EXPECT_FALSE(compiled.status.ok());
+        EXPECT_NE(compiled.errors.find("CF-669"), std::string::npos)
+            << compiled.errors;
+        EXPECT_NE(compiled.errors.find("channel c1: chip \"" + chip +
+                                       "\" is longer than 31 bytes"),
+                  std::string::npos)
+            << compiled.errors;
+    }
+}
+
+// CF-669 echoes the name as other codes echo a value from the file: quoted,
+// and cut after conf::MAX_QUOTED_BYTES (the systems review of PR 618).
+TEST(IoDescribe, ACf669NameIsQuotedAndCut) {
+    const IoCompiled cut = compile_io(
+        lamp_tree("safe", "backend: gpio, chip: " + std::string(1000, 'g')));
+    EXPECT_NE(cut.errors.find("channel c1: chip \"" +
+                              std::string(conf::MAX_QUOTED_BYTES, 'g') +
+                              "\"... is longer than 31 bytes"),
+              std::string::npos)
+        << cut.errors;
+}
+
+// The same for a line given by name (B.2; D-387); a line given by its
+// offset is a number and has no such limit.
+TEST(IoDescribe, ALineNameTooLongForTheKernelGivesCf669) {
+    const auto tree = [](const std::string& line) {
+        return io_tree("backend: gpio, chip: board-gpio",
+                       "          - { name: button, address: { line: " + line +
+                           ", direction: input } }\n");
+    };
+    EXPECT_TRUE(
+        compile_io(tree(std::string(GPIO_NAME_BYTES - 1, 'l'))).status.ok());
+    EXPECT_TRUE(compile_io(tree("1023")).status.ok());
+    const std::string long_name(GPIO_NAME_BYTES, 'l');
+    const IoCompiled compiled = compile_io(tree(long_name));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_NE(compiled.errors.find("CF-669"), std::string::npos)
+        << compiled.errors;
+    EXPECT_NE(compiled.errors.find("channel c1: line \"" + long_name +
+                                   "\" is longer than 31 bytes"),
+              std::string::npos)
+        << compiled.errors;
+}
+
 // CF-662 (B.2): two points on one line of a channel.
 TEST(IoDescribe, TwoPointsOnOneLineGiveCf662) {
     const IoCompiled compiled = compile_io(io_tree(
@@ -214,6 +335,25 @@ TEST(IoDescribe, AnOutputLineNoOutputTargetsGivesCf663) {
                 "          - { name: spare, address: { line: 7, direction: "
                 "input } }\n"));
     EXPECT_TRUE(input.status.ok()) << input.errors;
+}
+
+// A simulator channel on a helper thread runs with inputs alone; with an
+// output it is not run until the helper's rules for one come (D-355, D-359).
+TEST(IoDescribe, AHelperChannelWithAnOutputIsCompiledAndNotRun) {
+    const std::string helper = std::string(SIM) + ", scan: helper";
+    const IoCompiled inputs = compile_io(
+        io_tree(helper,
+                "          - { name: spare, address: { line: 7, direction: "
+                "input } }\n"));
+    ASSERT_TRUE(inputs.status.ok()) << inputs.errors;
+    EXPECT_TRUE(inputs.config.channels.at(0).not_run.empty());
+    const IoCompiled output = compile_io(lamp_tree("safe", helper));
+    ASSERT_TRUE(output.status.ok()) << output.errors;
+    EXPECT_NE(output.config.channels.at(0).not_run.find("scan: helper"),
+              std::string::npos);
+    const IoCompiled scanned = compile_io(lamp_tree("safe", std::string(SIM)));
+    ASSERT_TRUE(scanned.status.ok()) << scanned.errors;
+    EXPECT_TRUE(scanned.config.channels.at(0).not_run.empty());
 }
 
 // A gpio or iio channel is compiled and not run until its backend is

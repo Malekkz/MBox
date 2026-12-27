@@ -725,6 +725,109 @@ TEST(FailSafeLevelUnknown, ARowThatEndsIsLeftApplied) {
     EXPECT_TRUE(rig.records().empty());
 }
 
+// --- A channel opened again (13.5; the committee on #525, D-351) ---------
+
+// The reopen's open at the safe value is the row's write: PENDING goes to
+// APPLIED with one REOPEN record, and nothing is sent at the return.
+TEST(FailSafeReopened, ThePendingSafeRowIsAppliedByTheOpen) {
+    Rig rig;
+    seen_up(rig);
+    const auto unusable = input(ControlRead::DOWN, auto_mode(), false);
+    rig.step(2 * SECOND_NS, unusable);
+    ASSERT_EQ(rig.state(), FailSafeState::PENDING);
+    (void)rig.records();
+    rig.table.reopened(0, 3 * SECOND_NS, true);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    const std::vector<FailSafeRecord> taken = rig.records();
+    ASSERT_EQ(taken.size(), 1U);
+    EXPECT_EQ(taken.front().event, FailSafeEvent::REOPEN);
+    EXPECT_EQ(taken.front().from, FailSafeState::PENDING);
+    EXPECT_EQ(taken.front().to, FailSafeState::APPLIED);
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+// An open that did not request the safe value (`opened_at_safe` false), or
+// a row whose action is another value (`release`), keeps it PENDING: its
+// write goes at the return.
+TEST(FailSafeReopened, AnotherValueOrAnOpenAtHoldStaysPending) {
+    Rig rig;
+    seen_up(rig);
+    const auto unusable = input(ControlRead::DOWN, auto_mode(), false);
+    rig.step(2 * SECOND_NS, unusable);
+    rig.table.reopened(0, 3 * SECOND_NS, false);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    EXPECT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+
+    CompiledOutput releasing = make_output();
+    releasing.fail_safe.on_control_loss = FailSafeAction::RELEASE;
+    Rig release(releasing);
+    seen_up(release);
+    release.step(2 * SECOND_NS, unusable);
+    release.table.reopened(0, 3 * SECOND_NS, true);
+    EXPECT_EQ(release.state(), FailSafeState::PENDING);
+}
+
+// A FAILED row by its three refusals (max_refusals) at `now`, moved on.
+Rig& failed_by_refusals(Rig& rig, std::int64_t& now) {
+    seen_up(rig);
+    for (int refusal = 0; refusal < 3; ++refusal) {
+        EXPECT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+        rig.table.result(0, now, HalWriteResult::REFUSED);
+        now += RETRY_NS;
+    }
+    EXPECT_EQ(rig.state(), FailSafeState::FAILED);
+    return rig;
+}
+
+// A FAILED row starts again at a reopen that succeeded: PENDING with a
+// STATE record, its refusals reset, so at an open at hold it is sent at
+// the return and two refusals do not make it FAILED again.
+TEST(FailSafeReopened, AFailedRowStartsAfresh) {
+    Rig rig;
+    std::int64_t now = 2 * SECOND_NS;
+    failed_by_refusals(rig, now);
+    (void)rig.records();
+    rig.table.reopened(0, now, false);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    const std::vector<FailSafeRecord> taken = rig.records();
+    ASSERT_EQ(taken.size(), 1U);
+    EXPECT_EQ(taken.front().event, FailSafeEvent::STATE);
+    EXPECT_EQ(taken.front().from, FailSafeState::FAILED);
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    now += RETRY_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+}
+
+// The same at an open at the safe value: APPLIED by the open.
+TEST(FailSafeReopened, AFailedRowIsAppliedByAnOpenAtItsSafeValue) {
+    Rig rig;
+    std::int64_t now = 2 * SECOND_NS;
+    failed_by_refusals(rig, now);
+    rig.table.reopened(0, now, true);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+}
+
+// NONE claims nothing, and a row being ended is left as it is.
+TEST(FailSafeReopened, NoneAndARowThatEndsAreLeftAlone) {
+    Rig none;
+    seen_up(none);
+    none.table.reopened(0, 2 * SECOND_NS, true);
+    EXPECT_EQ(none.state(), FailSafeState::NONE);
+    EXPECT_TRUE(none.records().empty());
+
+    Rig ending;
+    seen_up(ending);
+    ending.table.end(0, 2 * SECOND_NS);
+    ASSERT_EQ(ending.state(), FailSafeState::PENDING);
+    (void)ending.records();
+    ending.table.reopened(0, 3 * SECOND_NS, true);
+    EXPECT_EQ(ending.state(), FailSafeState::PENDING);
+    EXPECT_TRUE(ending.records().empty());
+}
+
 TEST(FailSafeRepeats, ASpentWriteLimitFails) {
     Rig rig;
     seen_up(rig);

@@ -795,6 +795,15 @@ private:
     // The sink holds one sample of `outcome` per point of `request`.
     void request_samples(const Request& request, Outcome outcome) noexcept;
     void failed(const Choice& choice, End end) noexcept;
+    // A probe ended `end` at `now`, after its retries. While no unit is
+    // eligible, a gateway's exception empties the run and a time-out adds
+    // to it and may close the connection; otherwise neither (7.3, 7.4;
+    // D-375, R10).
+    void probe_failed(const Choice& choice, DeviceRun& run, End end,
+                      std::int64_t now) noexcept;
+    // A probe was answered while no unit was eligible (D-375): the answer
+    // counts as the connection's valid answer for the reconnect back-off.
+    void probe_proves_connection() noexcept;
     void after_bad_frame(const Request& request, End end) noexcept;
     // A poll request failed after its retries and was counted: it rests for
     // its own back-off when it failed `demote_after` times in a row while

@@ -181,6 +181,19 @@ TEST(PointRules, EachFaultIsRefused) {
             rules.tag_type = TagType::INT64;
             rules.scale = ScaleRule{.gain = HALF};
         },
+        // A double point is an INT64 tag (CS 4.7, 5.4; #136 c21.2, D-393):
+        // FLOAT64 (the valid rules' type) and UINT64 are refused.
+        [](PointRules& rules) {
+            rules.exponent.reset();
+            rules.double_point = DoublePointRule{
+                .states = {{1, DoublePoint::OPEN}, {2, DoublePoint::CLOSED}}};
+        },
+        [](PointRules& rules) {
+            rules.exponent.reset();
+            rules.tag_type = TagType::UINT64;
+            rules.double_point = DoublePointRule{
+                .states = {{1, DoublePoint::OPEN}, {2, DoublePoint::CLOSED}}};
+        },
         // An enumeration is an INT64 tag without a scale.
         [](PointRules& rules) {
             rules.exponent.reset();

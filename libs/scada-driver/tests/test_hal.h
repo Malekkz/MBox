@@ -104,6 +104,9 @@ struct TestLines {
     // Called at the start of each read_inputs when set: a test moves its
     // clock here to make the call slow.
     std::function<void()> before_read;
+    // Called at the start of each close_channel when set: what a test must
+    // see done before the lines are released.
+    std::function<void()> before_close;
     // What placement answers after an OK open (13.1, 13.5; D-359): the
     // test's choice of the scan thread or a helper, and the call bound.
     HalPlacement placement{.helper = false,
@@ -114,6 +117,9 @@ struct TestLines {
     bool forbid_calls = false;
     std::uint32_t forbidden_calls = 0;
     std::uint32_t opens = 0;
+    // The kind of each open_channel call, the last one's (D-351).
+    std::optional<OpenKind> last_open_kind;
+    std::uint32_t reopens = 0;  // open_channel calls of kind REOPEN
     std::uint32_t closes = 0;
     std::uint32_t write_calls = 0;  // write_outputs calls
     // The order of the write calls: each takes the next number, and the
@@ -141,7 +147,7 @@ public:
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept override;
     [[nodiscard]] HalStatus open_channel(
-        const CompiledChannel& channel,
+        const CompiledChannel& channel, OpenKind kind,
         std::unique_ptr<HalChannelState>& state) const noexcept override;
     void close_channel(const CompiledChannel& channel,
                        HalChannelState& state) const noexcept override;
