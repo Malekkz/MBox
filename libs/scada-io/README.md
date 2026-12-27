@@ -143,6 +143,11 @@ ctest --preset unit -R scada-io
 ctest --preset integration -R scada-io-sim
 ```
 
+`conformance.md` maps each test of driver interface section 15 to the tests
+that run it for `scada-io` with its simulator, or to the framework's or a
+protocol's index; `scada-io-conformance-index` (a unit test) checks it
+against the contract and the sources (#107).
+
 - `describe_test.cpp`: every key and code, with a tree that gives it and one
   that does not.
 - `profile_test.cpp`: each profile type at chosen times; `random` against
