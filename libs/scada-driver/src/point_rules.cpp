@@ -118,23 +118,8 @@ Status validate_references(const PointRules& rules) noexcept {
     return {};
 }
 
-}  // namespace
-
-std::span<const HealthUse> health_uses(const PointHealth& health) noexcept {
-    if (health.count == 0 || health.table == nullptr) {
-        return {};
-    }
-    const std::span<const HealthUse> all = health.table->uses;
-    if (health.first > all.size() || health.count > all.size() - health.first) {
-        return {};
-    }
-    return all.subspan(health.first, health.count);
-}
-
-Status validate_point_rules(const PointRules& rules) noexcept {
-    if (const Status status = validate_references(rules); !status.ok()) {
-        return status;
-    }
+// The tag and raw types the compile step pairs, each CF-504.
+Status validate_tag_types(const PointRules& rules) noexcept {
     // CF-504 as the compile step gives it (`check_value_type` in
     // libscada-conf, decision D-115): a string raw is held by a STRING tag
     // only, and a STRING tag holds nothing else; a BOOL tag holds a bool raw
@@ -160,6 +145,29 @@ Status validate_point_rules(const PointRules& rules) noexcept {
     if (rules.double_point.has_value() &&
         rules.tag_type != tag::TagType::INT64) {
         return refused("a double point is an INT64 tag (CF-504)");
+    }
+    return {};
+}
+
+}  // namespace
+
+std::span<const HealthUse> health_uses(const PointHealth& health) noexcept {
+    if (health.count == 0 || health.table == nullptr) {
+        return {};
+    }
+    const std::span<const HealthUse> all = health.table->uses;
+    if (health.first > all.size() || health.count > all.size() - health.first) {
+        return {};
+    }
+    return all.subspan(health.first, health.count);
+}
+
+Status validate_point_rules(const PointRules& rules) noexcept {
+    if (const Status status = validate_references(rules); !status.ok()) {
+        return status;
+    }
+    if (const Status status = validate_tag_types(rules); !status.ok()) {
+        return status;
     }
     if (rules.double_point.has_value() &&
         !strictly_sorted(
