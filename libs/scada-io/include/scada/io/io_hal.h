@@ -155,6 +155,27 @@ public:
         const driver::CompiledChannel& channel,
         const driver::HalChannelState& state) const noexcept override;
 
+    // Every backend's lines compared by their bindings (DI 13.5's
+    // hand-over; D-404): `detail::classify_lines`.
+    void classify_change(
+        const driver::CompiledChannel& old, const driver::CompiledChannel& next,
+        std::span<driver::LineChange> out) const noexcept override;
+
+    // A simulator channel: its lines' levels, shared-state lines and
+    // debounce rebuilt for `next` through the correspondence, aside, then
+    // swapped in. A SAME or RECONFIGURE line keeps its level; a SAME input
+    // its debounce, a RECONFIGURE one the new debounce; a REPLACE output is
+    // placed by its `at_start`, as a START open places it (with the shared
+    // state, reported). FAILED, `state` unchanged, without memory, for a
+    // line the shared state does not have, for `changes` not sized to
+    // `next`, or when the shared state refuses a placement. A `gpio`
+    // channel: FAILED until its write path (107-g3), which takes the
+    // fallback; any other backend: FAILED.
+    [[nodiscard]] driver::HalStatus reconfigure_channel(
+        const driver::CompiledChannel& old, const driver::CompiledChannel& next,
+        std::span<const driver::LineChange> changes,
+        driver::HalChannelState& state) const noexcept override;
+
     // Scan thread. A `gpio` channel: one `get values` call per line
     // request, one sample per input line, a line whose debounce the kernel
     // refused debounced in the decode (D-350); FAILED, with no sample, if a

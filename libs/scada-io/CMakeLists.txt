@@ -7,6 +7,7 @@ scada_add_library(scada-io
     src/describe.cpp
     src/gpio_backend.cpp
     src/gpio_kernel.cpp
+    src/handover.cpp
     src/io_hal.cpp
     src/process.cpp
     src/profile.cpp

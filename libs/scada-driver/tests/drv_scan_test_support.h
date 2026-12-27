@@ -139,6 +139,40 @@ public:
     [[nodiscard]] HalPlacement placement(
         const CompiledChannel& channel,
         const HalChannelState& state) const noexcept override;
+    // A hand-over (D-404): a point of `next` is SAME as the point of `old`
+    // of its device's name and its own; every other is REPLACE with no old
+    // point. No reconfiguration yet: FAILED, the framework's fallback.
+    void classify_change(const CompiledChannel& old,
+                         const CompiledChannel& next,
+                         std::span<LineChange> out) const noexcept override {
+        std::size_t index = 0;
+        for (const CompiledDevice& device : next.devices) {
+            for (const CompiledPoint& point : device.points) {
+                if (index >= out.size()) {
+                    return;
+                }
+                out[index] = {};
+                std::uint32_t old_index = 0;
+                for (const CompiledDevice& before : old.devices) {
+                    for (const CompiledPoint& was : before.points) {
+                        if (before.name == device.name &&
+                            was.name == point.name) {
+                            out[index] = {.kind = LineChangeKind::SAME,
+                                          .old_point = old_index};
+                        }
+                        ++old_index;
+                    }
+                }
+                ++index;
+            }
+        }
+    }
+    [[nodiscard]] HalStatus reconfigure_channel(
+        const CompiledChannel& /*old*/, const CompiledChannel& /*next*/,
+        std::span<const LineChange> /*changes*/,
+        HalChannelState& /*state*/) const noexcept override {
+        return HalStatus::FAILED;
+    }
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,
         SampleSink& out) const noexcept override;

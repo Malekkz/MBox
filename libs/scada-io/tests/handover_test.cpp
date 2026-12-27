@@ -1,0 +1,323 @@
+// The hand-over of a channel's lines (driver interface contract 13.5; #107
+// 107-d2b, D-404): what each line of a new configuration keeps of the old
+// one, by the backend's bindings (F3), and the simulator's reconfiguration
+// in place. Review by a person: fail-safe output behaviour.
+
+#include "handover.h"
+#include "io_fixture.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/exchange.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
+#include "scada/io/io_hal.h"
+#include "simulator.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace scada::io {
+namespace {
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+using driver::CompiledChannel;
+using driver::HalChannelState;
+using driver::HalStatus;
+using driver::HalWrite;
+using driver::HalWriteResult;
+using driver::LineChange;
+using driver::LineChangeKind;
+using test::compile_io;
+using test::IoCompiled;
+using test::TestClock;
+
+constexpr std::uint32_t NO_OLD = LineChange::NO_POINT;
+
+// The keys of the tree's lines, each changeable.
+struct Keys {
+    std::string channel = "backend: simulator";
+    std::string button = "line: 1, direction: input";
+    std::string level = "channel: level";  // an analog input: simulator only
+    std::string lamp_name = "lamp";
+    std::string lamp = "line: 2, direction: output, at_start: hold";
+    bool button_first = true;  // else `level` before `button`
+};
+
+// Points: `button` (digital input) and `level` (by default an analog input), in
+// the order `keys` says, then `lamp` (an output line, safe state on).
+std::string tree(const Keys& keys) {
+    const std::string button =
+        "          - { name: button, address: { " + keys.button + " } }\n";
+    const std::string level =
+        "          - { name: level, address: { " + keys.level + " } }\n";
+    return test::io_tree(
+        keys.channel,
+        (keys.button_first ? button + level : level + button) +
+            "          - { name: " + keys.lamp_name +
+            ", access: rw, storage: volatile, address: { " + keys.lamp +
+            " } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: on, kind: single, "
+        "target: d1." +
+            keys.lamp_name + ", no_feedback: true }\n");
+}
+
+IoCompiled compiled(const Keys& keys) {
+    IoCompiled out = compile_io(tree(keys));
+    EXPECT_TRUE(out.status.ok()) << out.errors;
+    return out;
+}
+
+// What each of the three points of `next` keeps of `old`.
+std::array<LineChange, 3> classify(const Keys& old, const Keys& next) {
+    const IoCompiled before = compiled(old);
+    const IoCompiled after = compiled(next);
+    std::array<LineChange, 3> out{};
+    if (before.config.channels.empty() || after.config.channels.empty()) {
+        ADD_FAILURE() << "not compiled";
+        return out;
+    }
+    const TestClock clock;
+    const IoHal hal(clock);
+    EXPECT_EQ(detail::points_of(after.config.channels.at(0)), out.size());
+    hal.classify_change(before.config.channels.at(0),
+                        after.config.channels.at(0), out);
+    return out;
+}
+
+testing::AssertionResult is(const LineChange& change, LineChangeKind kind,
+                            std::uint32_t old_point) {
+    if (change.kind == kind && change.old_point == old_point) {
+        return testing::AssertionSuccess();
+    }
+    return testing::AssertionFailure()
+           << "kind " << static_cast<int>(change.kind) << " old point "
+           << change.old_point;
+}
+
+// Nothing changed: every line is SAME, on its own point.
+TEST(HandOverClassify, AnUnchangedChannelIsSameEverywhere) {
+    const std::array<LineChange, 3> out = classify({}, {});
+    EXPECT_TRUE(is(out[0], LineChangeKind::SAME, 0));
+    EXPECT_TRUE(is(out[1], LineChangeKind::SAME, 1));
+    EXPECT_TRUE(is(out[2], LineChangeKind::SAME, 2));
+}
+
+// What the electrical level means: `active_low` is always REPLACE, never
+// RECONFIGURE (the SCADA ruling on D-404); the old point is still named, so
+// its output ends.
+TEST(HandOverClassify, ActiveLowIsAlwaysReplace) {
+    Keys next;
+    next.lamp = "line: 2, direction: output, at_start: hold, active_low: true";
+    const std::array<LineChange, 3> out = classify({}, next);
+    EXPECT_TRUE(is(out[2], LineChangeKind::REPLACE, 2));
+    EXPECT_TRUE(is(out[0], LineChangeKind::SAME, 0));
+}
+
+// Another line is a new line: REPLACE with no old point.
+TEST(HandOverClassify, AnotherLineIsANewLine) {
+    Keys next;
+    next.lamp = "line: 5, direction: output, at_start: hold";
+    EXPECT_TRUE(is(classify({}, next)[2], LineChangeKind::REPLACE, NO_OLD));
+    // A line named where it was numbered is not known to be the same one.
+    next.lamp = "line: two, direction: output, at_start: hold";
+    EXPECT_TRUE(is(classify({}, next)[2], LineChangeKind::REPLACE, NO_OLD));
+}
+
+// Settings of the same line, its meaning unchanged: RECONFIGURE.
+TEST(HandOverClassify, ASettingOfTheSameLineIsReconfigure) {
+    Keys next;
+    next.button = "line: 1, direction: input, debounce: 20ms";
+    EXPECT_TRUE(is(classify({}, next)[0], LineChangeKind::RECONFIGURE, 0));
+    next.button = "line: 1, direction: input, bias: pull_up";
+    EXPECT_TRUE(is(classify({}, next)[0], LineChangeKind::RECONFIGURE, 0));
+}
+
+// A point renamed on the same line, or moved within the channel, is found
+// by its line (C++ (a) of D-404), not by its name or its place.
+TEST(HandOverClassify, APointIsFoundByItsLine) {
+    Keys renamed;
+    renamed.lamp_name = "light";
+    EXPECT_TRUE(is(classify({}, renamed)[2], LineChangeKind::SAME, 2));
+    Keys moved;
+    moved.button_first = false;  // level 0, button 1
+    const std::array<LineChange, 3> out = classify({}, moved);
+    EXPECT_TRUE(is(out[0], LineChangeKind::SAME, 1));
+    EXPECT_TRUE(is(out[1], LineChangeKind::SAME, 0));
+}
+
+// A feedback input's `bias` is what its level means (CS 7.2): REPLACE; the
+// same change on an input that is no feedback is RECONFIGURE (above).
+TEST(HandOverClassify, AFeedbackInputsBiasIsReplace) {
+    IoCompiled before = compiled({});
+    Keys next_keys;
+    next_keys.button = "line: 1, direction: input, bias: pull_up";
+    IoCompiled after = compiled(next_keys);
+    ASSERT_FALSE(before.config.channels.empty());
+    ASSERT_FALSE(after.config.channels.empty());
+    for (IoCompiled* each : {&before, &after}) {
+        driver::CompiledOutput& lamp =
+            each->config.channels.at(0).devices.at(0).outputs.at(0);
+        lamp.feedback_points[0] = 0;  // the button
+        lamp.feedback_count = 1;
+    }
+    const TestClock clock;
+    const IoHal hal(clock);
+    std::array<LineChange, 3> out{};
+    hal.classify_change(before.config.channels.at(0),
+                        after.config.channels.at(0), out);
+    EXPECT_TRUE(is(out[0], LineChangeKind::REPLACE, 0));
+}
+
+// Another chip is other lines: every point REPLACE with no old point.
+TEST(HandOverClassify, AnotherChipHasNoneOfTheOldLines) {
+    Keys old_keys;
+    old_keys.channel = "backend: gpio, chip: board";
+    old_keys.level = "line: 7, direction: input";  // no analog on gpio
+    Keys next_keys = old_keys;
+    next_keys.channel = "backend: gpio, chip: other";
+    const std::array<LineChange, 3> out = classify(old_keys, next_keys);
+    for (const LineChange& change : out) {
+        EXPECT_TRUE(is(change, LineChangeKind::REPLACE, NO_OLD));
+    }
+    // The same chip: the same lines.
+    EXPECT_TRUE(is(classify(old_keys, old_keys)[0], LineChangeKind::SAME, 0));
+}
+
+// The simulator reconfigured in place.
+struct HandedOver {
+    TestClock clock;
+    std::unique_ptr<IoHal> hal;
+    std::unique_ptr<IoCompiled> old;
+    std::unique_ptr<IoCompiled> next;
+    std::unique_ptr<HalChannelState> state;
+};
+
+// `old` opened, the lamp written on, then `next`'s changes classified.
+void open_and_write(HandedOver& out, const Keys& old_keys,
+                    const Keys& next_keys) {
+    out.hal = std::make_unique<IoHal>(out.clock);
+    out.old = std::make_unique<IoCompiled>(compiled(old_keys));
+    out.next = std::make_unique<IoCompiled>(compiled(next_keys));
+    ASSERT_FALSE(out.old->config.channels.empty());
+    ASSERT_FALSE(out.next->config.channels.empty());
+    ASSERT_EQ(out.hal->open_channel(out.old->config.channels.at(0),
+                                    driver::OpenKind::START, out.state),
+              HalStatus::OK);
+    const std::array<HalWrite, 1> writes{
+        HalWrite{.point = 2, .value = driver::raw_bool(true)}};
+    std::array<HalWriteResult, 1> results{};
+    ASSERT_EQ(out.hal->write_outputs(out.old->config.channels.at(0), *out.state,
+                                     writes, results),
+              HalStatus::OK);
+    ASSERT_EQ(detail::simulator_level(*out.state, 2), true);
+}
+
+std::array<LineChange, 3> changes_of(const HandedOver& handed) {
+    std::array<LineChange, 3> out{};
+    handed.hal->classify_change(handed.old->config.channels.at(0),
+                                handed.next->config.channels.at(0), out);
+    return out;
+}
+
+// A kept output keeps the level it was written, through a change elsewhere
+// and through a move within the channel; nothing is placed again.
+TEST(HandOverReconfigure, AKeptOutputKeepsItsLevel) {
+    HandedOver handed;
+    Keys next;
+    next.button = "line: 1, direction: input, debounce: 20ms";
+    next.button_first = false;
+    open_and_write(handed, {}, next);
+    ASSERT_FALSE(HasFatalFailure());
+    const std::array<LineChange, 3> changes = changes_of(handed);
+    ASSERT_EQ(handed.hal->reconfigure_channel(
+                  handed.old->config.channels.at(0),
+                  handed.next->config.channels.at(0), changes, *handed.state),
+              HalStatus::OK);
+    EXPECT_EQ(detail::simulator_level(*handed.state, 2), true);
+}
+
+// A REPLACE output is a new output, requested by its `at_start`: `safe`
+// places its safe state (on), `hold` the fresh line's 0.
+TEST(HandOverReconfigure, AReplacedOutputIsPlacedByItsAtStart) {
+    for (const auto& [at_start, expected] :
+         {std::pair<std::string, bool>{"safe", true}, {"hold", false}}) {
+        HandedOver handed;
+        Keys next;
+        next.lamp =
+            "line: 2, direction: output, active_low: true, "
+            "at_start: " +
+            at_start;
+        open_and_write(handed, {}, next);
+        ASSERT_FALSE(HasFatalFailure());
+        const std::array<LineChange, 3> changes = changes_of(handed);
+        ASSERT_EQ(changes[2].kind, LineChangeKind::REPLACE);
+        ASSERT_EQ(
+            handed.hal->reconfigure_channel(handed.old->config.channels.at(0),
+                                            handed.next->config.channels.at(0),
+                                            changes, *handed.state),
+            HalStatus::OK);
+        EXPECT_EQ(detail::simulator_level(*handed.state, 2), expected)
+            << at_start;
+    }
+}
+
+// FAILED leaves the state as it was, still good for its close: changes not
+// sized to `next`, and a channel of a backend that does not reconfigure.
+TEST(HandOverReconfigure, AFailedReconfigurationChangesNothing) {
+    HandedOver handed;
+    Keys next;
+    next.lamp = "line: 2, direction: output, active_low: true, at_start: safe";
+    open_and_write(handed, {}, next);
+    ASSERT_FALSE(HasFatalFailure());
+    std::array<LineChange, 3> changes = changes_of(handed);
+    EXPECT_EQ(handed.hal->reconfigure_channel(
+                  handed.old->config.channels.at(0),
+                  handed.next->config.channels.at(0),
+                  std::span<const LineChange>(changes).first(2), *handed.state),
+              HalStatus::FAILED);
+    EXPECT_EQ(detail::simulator_level(*handed.state, 2), true);
+    handed.hal->close_channel(handed.old->config.channels.at(0), *handed.state);
+}
+
+// After an OK reconfiguration the state refers to `next` only (C++ (d) 1 of
+// D-404): `old` is destroyed, and the reads and writes go on with `next`.
+// Under the address sanitizer a use of `old` would be reported.
+TEST(HandOverReconfigure, TheOldConfigurationMayGoOnceReconfigured) {
+    HandedOver handed;
+    Keys next;
+    next.button_first = false;
+    open_and_write(handed, {}, next);
+    ASSERT_FALSE(HasFatalFailure());
+    const std::array<LineChange, 3> changes = changes_of(handed);
+    ASSERT_EQ(handed.hal->reconfigure_channel(
+                  handed.old->config.channels.at(0),
+                  handed.next->config.channels.at(0), changes, *handed.state),
+              HalStatus::OK);
+    handed.old.reset();
+    const CompiledChannel& channel = handed.next->config.channels.at(0);
+    std::array<driver::DeliveredSample, 4> storage{};
+    driver::SampleSink sink(storage);
+    EXPECT_EQ(handed.hal->read_inputs(channel, *handed.state, sink),
+              HalStatus::OK);
+    const std::array<HalWrite, 1> writes{
+        HalWrite{.point = 2, .value = driver::raw_bool(false)}};
+    std::array<HalWriteResult, 1> results{};
+    EXPECT_EQ(
+        handed.hal->write_outputs(channel, *handed.state, writes, results),
+        HalStatus::OK);
+    EXPECT_EQ(results[0], HalWriteResult::OK);
+    EXPECT_EQ(detail::simulator_level(*handed.state, 2), false);
+    handed.hal->close_channel(channel, *handed.state);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::io
