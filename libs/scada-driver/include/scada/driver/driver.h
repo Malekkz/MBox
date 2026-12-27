@@ -286,8 +286,11 @@ struct DriverSettings {
     // For tests only: asked by each worker at each boundary before it takes
     // a reload's hand-over over; false holds the hand-over there, the main
     // loop running on (the committee on PR 271, a newer active during a
-    // hand-over). Empty: never held. Called on the workers' threads.
-    std::function<bool()> offer_gate;
+    // hand-over). Empty: never held. Called on the workers' threads, with
+    // the monotonic time the turn's step asks the worker to wake at (its
+    // engine's `next`; INT64_MAX: none, as for a disabled channel), so that
+    // a test can tell an idle turn (#622, D-400).
+    std::function<bool(std::int64_t next_ns)> offer_gate;
     // For tests only: asked by the main thread once every worker took a
     // reload over, before the command thread is released; false holds the
     // release (a stop or a generation change after a take-over). Empty:

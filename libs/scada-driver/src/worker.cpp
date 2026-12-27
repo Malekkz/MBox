@@ -445,7 +445,7 @@ void Worker::serve(TagWriter& writer) noexcept {
         moved();
         publish_states(*engine);
         // A reload's hand-over, at this boundary (D-218); not at the stop.
-        if (!stopping() && offers_open() &&
+        if (!stopping() && offers_open(next) &&
             (!offer_with_strings_pending_ || writer.has_pending())) {
             adopt(engine);
             // Not real-time: the close is the transport's own system call,
@@ -659,7 +659,7 @@ void Worker::run() noexcept {
             // Check 8 refuses every order to a disabled device; one that
             // came before the state was published still gets its outcome.
             answer_orders(nullptr);
-            if (offers_open() && adopt_idle()) {
+            if (offers_open(NEVER) && adopt_idle()) {
                 writer.notify();
             }
             wait_until(NEVER, order_wake());

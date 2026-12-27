@@ -115,6 +115,14 @@ bool readable_within_limit(int descriptor) {
     return ::ppoll(&entry, 1, &left, nullptr) == 1;
 }
 
+using Gate = std::function<bool(std::int64_t next_ns)>;
+
+// True when `descriptor` is readable now, without reading it.
+bool readable_now(int descriptor) {
+    pollfd entry{.fd = descriptor, .events = POLLIN, .revents = 0};
+    return ::poll(&entry, 1, 0) == 1;
+}
+
 class WorkerOrders : public ::testing::Test {
 protected:
     WorkerOrders()
@@ -142,8 +150,9 @@ protected:
     // Starts the worker on the idle channel and waits for its device's
     // first poll to be answered (RUNNING). `gate`, if any, is the worker's
     // offer gate, asked in every turn after its step and before its wait
-    // while it is not stopping (Worker::set_offer_gate, a test hook).
-    void start(std::function<bool()> gate = {}) {
+    // while it is not stopping, with the time the step asks to wake at
+    // (Worker::set_offer_gate, a test hook).
+    void start(Gate gate = {}) {
         outcome_wake_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         ASSERT_GE(outcome_wake_, 0);
         ASSERT_TRUE(link_.open(outcome_wake_).ok());
@@ -247,22 +256,42 @@ TEST(StopWakesWait, NotWhenStoppingWithAnOrderInProgress) {
 
 // The stop placed in the window, every run. The offer gate is asked in a
 // turn after the loop checked for a stop and before the wait's arguments;
-// it asks for the stop in the first turn that publishes RUNNING, which
-// leaves no order in progress and nothing due before the counters, at
-// least WAKE_FLOOR away. The wait must return at once and end the loop;
-// before D-400 it left the stop eventfd out and slept to that time.
-TEST_F(WorkerOrders, AStopAfterTheLoopsCheckEndsTheWaitAtOnce) {
+// it asks for the stop in the first idle turn, the first whose step asks
+// to wake a second or more away (the clock is frozen at 0), with no order
+// in progress. The wait must return at once and end the loop; before
+// D-400 it left the stop eventfd out and slept to the counters' next due,
+// WAKE_FLOOR away.
+TEST_F(WorkerOrders, AStopInAnIdleTurnEndsTheWaitAtOnce) {
     std::atomic<bool> asked{false};
-    start([this, &asked] {
-        if (link_.device(0).state() == DeviceStatus::RUNNING &&
-            !asked.exchange(true)) {
+    start([this, &asked](std::int64_t next_ns) {
+        if (next_ns >= SECOND && !asked.exchange(true)) {
             worker_.request_stop();
         }
         return false;  // no offer is ever taken over here
     });
-    // RUNNING is published before the gate is asked in the same turn.
     ASSERT_TRUE(within_limit([&asked] { return asked.load(); }));
     EXPECT_TRUE(within_limit([this] { return worker_.returned(); }));
+}
+
+// The order eventfd is read when the orders are taken (OrderLink::
+// take_order), so that an idle worker waits on it again: at the first idle
+// turn after an order's outcome it is not readable. Left readable, every
+// wait would return at once and the idle worker would turn without end.
+TEST_F(WorkerOrders, TheOrderWakeIsReadOnceTheOrdersAreTaken) {
+    std::atomic<int> idle_after{0};  // 0: not yet; 1: clear; 2: readable
+    // On the worker's thread: the outcome posted (the command thread's
+    // eventfd readable, left unread here) and the turn idle.
+    start([this, &idle_after](std::int64_t next_ns) {
+        if (next_ns >= SECOND && idle_after.load() == 0 &&
+            readable_now(outcome_wake_)) {
+            idle_after.store(readable_now(link_.order_wake()) ? 2 : 1);
+        }
+        return false;
+    });
+    ASSERT_TRUE(post(1, 0x1234).has_value());
+    ASSERT_TRUE(
+        within_limit([&idle_after] { return idle_after.load() != 0; }));
+    EXPECT_EQ(idle_after.load(), 1);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

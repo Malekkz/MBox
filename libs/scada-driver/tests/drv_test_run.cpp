@@ -233,7 +233,8 @@ void set_holds(scada::driver::test::DrvTestOptions& options) {
         };
     }
     if (!options.gate_offers.empty()) {
-        options.settings.offer_gate = [path = options.gate_offers] {
+        options.settings.offer_gate = [path = options.gate_offers](
+                                          std::int64_t /*next_ns*/) {
             std::error_code error;
             return !std::filesystem::exists(path, error);
         };
