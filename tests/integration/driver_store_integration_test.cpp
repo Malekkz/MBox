@@ -5255,13 +5255,12 @@ TEST_F(AutoAcrossAReload, EachOutputIsCheckedAgainstItsOwnPanel) {
     EXPECT_TRUE(stops_cleanly());
 }
 
-// D-389: an AUTO order to a channel whose devices are idle (the 60 s
-// group) reaches the device within the worker's timed wake of 1 s, well
-// under the counters' period of 10 s, which no longer wakes the worker
-// each second. The order is sent at that wake, not at its order wake (the
-// follow-up issue of D-389): if the wake went back to the counters'
-// period, the order would wait up to 10 s and this test fails.
-TEST_F(AutoAcrossAReload, AnOrderToAnIdleChannelIsSentWithinTheWorkersWake) {
+// D-389, D-400: an AUTO order to a channel whose devices are idle (the
+// 60 s group) reaches the device at its order wake, well under the
+// counters' period of 10 s, the worker's longest sleep. Before #622 it was
+// sent only at the worker's next timed wake, and waited up to 10 s: this
+// test failed at 9.95 s.
+TEST_F(AutoAcrossAReload, AnOrderToAnIdleChannelIsSentAtItsOrderWake) {
     constexpr std::int64_t COUNTER_PERIOD_MS = 10'000;
     with_requester({.sources = {"cmd"},
                     .tags = {{"out1.mode", "int64"},
