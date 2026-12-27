@@ -325,6 +325,35 @@ TEST(Rules, KindsRequireTheirKeys) {
                      "must be between 1 and 2"}));
 }
 
+// An `io` template has no read rules (Annex B; #136 c24.11, D-388): its
+// `read` is CF-201. A Modbus template keeps it.
+TEST(Rules, AnIoTemplateHasNoReadRules) {
+    EXPECT_EQ(check(FileType::TEMPLATE, IO_TEMPLATE, "io",
+                    "template: t\nprotocol: io\nread: { max_gap: 0 }\n"
+                    "points:\n  - { name: p, address: { line: 3 } }\n"),
+              Lines{"3:1 CF-201: unknown key \"read\" in template (protocol "
+                    "\"io\")"});
+    EXPECT_EQ(check_template("template: t\nprotocol: modbus\n"
+                             "read: { max_gap: 0 }\npoints: []\n"),
+              Lines{});
+}
+
+// A logging policy named `none` is CF-212 at its name: `logging: none`
+// means "not logged" (section 6; #136 c10.O7, D-390). Another name, and
+// `none` as the word for a tag, are not touched.
+TEST(Rules, NoLoggingPolicyIsNamedNone) {
+    const std::string_view settings = "{ mode: on_change, raw_retention: 30d }";
+    EXPECT_EQ(check(FileType::LOGGING, "logging.schema.json", "",
+                    "policies:\n  none: " + std::string(settings) +
+                        "\n  fast: " + std::string(settings) + "\n"),
+              Lines{"2:3 CF-212: \"none\" is not a valid policy name: it "
+                    "means not logged"});
+    EXPECT_EQ(
+        check(FileType::LOGGING, "logging.schema.json", "",
+              "policies:\n  none_at_all: " + std::string(settings) + "\n"),
+        Lines{});
+}
+
 // Keys that belong to another kind of the same object (D-108).
 TEST(Rules, KindsRefuseTheKeysOfOtherKinds) {
     EXPECT_EQ(
@@ -410,8 +439,8 @@ TEST(Rules, ValuesBeyondTheContractAreRefused) {
             "write: {}, parts: [], length: 2 }, off: { table: coil, "
             "register: 2 } }\n"),
         // NOLINTBEGIN(bugprone-suspicious-missing-comma): each message is cut
-        (Lines{"3:27 CF-201: unknown key \"description\" in params.n",
-               "4:44 CF-201: unknown key \"uint17\" in "
+        // A parameter's `description` is taken since C-6 of #591 (D-379).
+        (Lines{"4:44 CF-201: unknown key \"uint17\" in "
                "defaults.invalid_values",
                "8:34 CF-203: points[0].quality_from[0].map.0 must be "
                "good, uncertain or bad, or a list of one of them and "

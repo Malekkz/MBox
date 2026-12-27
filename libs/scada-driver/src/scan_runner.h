@@ -18,6 +18,7 @@
 // sources each channel has its order link (107-c2a, D-335): the orders of a
 // real configuration are READ_NOWs, until outputs are accepted.
 
+#include "channel_end.h"
 #include "channel_opener.h"
 #include "channel_thread.h"
 #include "command_link.h"
@@ -25,6 +26,8 @@
 #include "fail_safe_log.h"
 #include "fd_io.h"
 #include "helper_thread.h"
+#include "kept_lines.h"
+#include "local_stop.h"
 #include "log_limit.h"
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
@@ -188,6 +191,15 @@ public:
     // Any thread.
     [[nodiscard]] Demotions demotions(std::size_t index,
                                       std::size_t device) const noexcept;
+    // The outputs of channel `index`, each device's in order, the name of
+    // output `output` among them (empty out of range), and its reopens at
+    // hold (ScanEngine::uncertain_reopens; none before the engine is
+    // built). Any thread, once assigned.
+    [[nodiscard]] std::size_t output_count(std::size_t index) const noexcept;
+    [[nodiscard]] std::string_view output_name(
+        std::size_t index, std::size_t output) const noexcept;
+    [[nodiscard]] std::uint64_t uncertain_reopens(
+        std::size_t index, std::size_t output) const noexcept;
 
 private:
     void run() noexcept;
@@ -359,15 +371,25 @@ public:
                                 std::shared_ptr<LogQueue> main_log,
                                 std::shared_ptr<LogQueue> scan_log) noexcept;
     // Main thread, outside the cycle: the opener's opens and retries
-    // (13.5), then the devices' demotions logged (D-344), then the
+    // (13.5), then the devices' demotions logged (D-344), then the outputs
+    // reopened at hold (io-output-level-uncertain; D-351), then the
     // fail-safe journal (8.13.5, D-274). Returns the earliest retry still to
     // come, NEVER_NS without an opener. With `open` false no channel is
     // opened, the rest is done, and NEVER_NS is returned (D-354).
     std::int64_t poll(std::int64_t now, bool open = true) noexcept;
-    // Main thread: what scada_tag_map_status returned at `now`, for rule 2
-    // of control lost (#308; D-272). Nothing without a scan thread.
-    void feed_refusal(int code, const scada_map_status& status,
-                      std::int64_t now) noexcept;
+    // Main thread, after `assign` and before the first `poll`: channel
+    // `index`'s opens are reopens until one succeeds (D-351): its device
+    // answered GONE while its lines were held (KeptLines::reopens).
+    void reopen_next(std::size_t index) noexcept {
+        if (opener_) {
+            opener_->reopen_next(index);
+        }
+    }
+    // Main thread: what scada_tag_map_status returned just now, for rule 2
+    // of control lost (#308; D-272), stamped with the clock given at the
+    // assign, by which the scan judges its age. Nothing without a scan
+    // thread.
+    void feed_refusal(int code, const scada_map_status& status) noexcept;
     // Main thread: no open from now on (the start of the stop).
     void stop_opening() noexcept;
     // Any thread: `thread` (one this runner made) scans at `period_ns` from
@@ -376,6 +398,26 @@ public:
     // of 0 or less.
     [[nodiscard]] static Status retime(ChannelThread& thread,
                                        std::int64_t period_ns) noexcept;
+    // Main thread, once per attach, while the scan runs: the outputs end
+    // (13.4, 13.5; D-355), at a process stop by `begin_stop`, once the command
+    // thread is joined, or while the process goes on by `begin_end`. `end` and
+    // `failures` outlive the runner's `release`. False, and nothing is begun,
+    // without a scan that serves channels, or once one was begun.
+    bool begin_stop(std::int64_t now, std::int64_t budget_ns) noexcept;
+    bool begin_end(std::int64_t now, std::int64_t budget_ns,
+                   const ChannelEnd& end, EndFailureLimit& failures) noexcept;
+    // Main thread, at each tick after it: true once the writes are done or
+    // the bound has passed, and when nothing was begun; then the scan thread
+    // is stopped and joined, and `close_all` ends it.
+    [[nodiscard]] bool step_end(std::int64_t now) noexcept;
+    // Main thread, while the scan runs: the limit of the generation change
+    // passed before it was joined (CS 13.5, G6): every row that does not end
+    // goes safe.
+    void generation_limit() noexcept;
+    // Main thread, after the scan thread is joined and before `close_all`:
+    // the open channels with an output `kept` plans, moved to it, which then
+    // holds their lines (13.5, D-355). Allocates nothing.
+    void keep(KeptLines& kept) noexcept;
     // Main thread, after the scan thread is joined (D-305 step 5): logs
     // what is left of the fail-safe journal, then closes every channel
     // opened. Returns how many states the scan thread never
@@ -384,6 +426,10 @@ public:
     // Main thread, after `close_all` and once its threads are gone: the
     // opener is freed, for the next attach.
     void release() noexcept;
+    // Main thread: every helper returned when asked to stop (D-359). False
+    // once one was given up on: its thread, its channel's state and what
+    // they borrow are left, and the process must end without destructors.
+    [[nodiscard]] bool helpers_joined() const noexcept { return !stuck_; }
 
 private:
     // Logs what `demotions_` gives for every device (D-344): the
@@ -392,6 +438,8 @@ private:
     // Logs what `stalls_` gives for every helper channel (D-359).
     void log_stalls(std::int64_t now) noexcept;
     bool log_stall(const StallLog::Record& record) noexcept;
+    // Makes `ending_` and gives it; null when there is nothing to end.
+    LocalStop* make_ending() noexcept;
     // The journal's records, if any output has a fail-safe action.
     void drain_journal() noexcept;
     // HelperHost: channel `index` runs on its helper with `state` (D-359),
@@ -399,11 +447,32 @@ private:
     [[nodiscard]] bool give_to_helper(std::size_t index,
                                       HalChannelState& state) noexcept override;
     // Stops and joins every helper (D-305 step 4); each returns at its next
-    // cycle boundary, after the call it is in.
-    void join_helpers() noexcept;
+    // cycle boundary, after the call it is in. The wait is bounded (DI 13.1;
+    // D-359, the committee's ruling on the f1b plan): per call, a helper
+    // whose call in progress has run the channel's call bound plus 1 s is
+    // given up on, and none is waited for past twice its bound plus 1 s from
+    // the start of the wait, so at most 11 s. One given up on is abandoned,
+    // logged `io-helper-stuck`, its slot abandoned and its thread left.
+    // False if one was.
+    bool join_helpers() noexcept;
+    // join_helpers' wait for the helper of channel `index`, asked to stop at
+    // `start_ns`: true once it ended.
+    bool wait_for(std::size_t index, HelperThread& helper,
+                  std::int64_t start_ns) noexcept;
+    void give_up(std::size_t index, std::unique_ptr<HelperThread>& helper,
+                 std::int64_t start_ns) noexcept;
     void log_helper_started(std::size_t index) noexcept;
     // One record of `record`; false if it could not be made or queued.
     bool log_record(const DemotionLog::Record& record) noexcept;
+    // Logs the outputs reopened at hold since the last look (the committee
+    // on #525, Q2; D-351): one WARNING `io-output-level-uncertain` per
+    // output, limited as `io-device-demoted` (D-148), with EPISODES.
+    void log_uncertain(std::int64_t now) noexcept;
+    struct Uncertain {
+        std::size_t key = 0;  // in `output_keys_`
+        std::uint64_t episodes = 0;
+    };
+    bool log_uncertain_record(const Uncertain& record) noexcept;
 
     const Hal* hal_;
     std::int64_t period_ns_;
@@ -415,6 +484,7 @@ private:
     std::shared_ptr<LogQueue> log_;
     std::optional<DemotionLog> demotions_;
     std::unique_ptr<FailSafeLog> journal_;  // made at the first look
+    std::optional<LocalStop> ending_;       // set by begin_stop, begin_end
     // Each device's key in `demotions_`: channel, then device.
     std::vector<std::pair<std::size_t, std::size_t>> keys_;
     std::vector<DemotionLog::Record> records_;  // one look's, reused
@@ -423,6 +493,15 @@ private:
     // The channels of the assign, and their helpers by index (null: none).
     std::span<const CompiledChannel> channels_;
     std::vector<std::unique_ptr<HelperThread>> helpers_;
+    bool stuck_ = false;  // a helper was given up on
+
+    // Each output's key for `log_uncertain`: channel, then the output's
+    // index within it; the reopens seen at the last look; the limit; one
+    // look's records, reused.
+    std::vector<std::pair<std::size_t, std::size_t>> output_keys_;
+    std::vector<std::uint64_t> uncertain_seen_;
+    std::optional<LogLimit> uncertain_limit_;
+    std::vector<Uncertain> uncertain_records_;
 };
 
 }  // namespace scada::driver::detail

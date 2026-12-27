@@ -431,7 +431,7 @@ TEST(TagNames, HealthAppliesToPoints) {
                      "\"nope\" does not exist\n  from template "
                      "templates/meter_a.yaml:11:78",
                      "drivers/modbus/line1.yaml:7:11: error CF-311: pattern "
-                     "\"zz*\" matches no tag\n  from template "
+                     "\"zz*\" matches no point\n  from template "
                      "templates/meter_a.yaml:11:71"}));
 }
 

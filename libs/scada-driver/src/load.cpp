@@ -540,11 +540,8 @@ std::vector<StartRecord> removed_output_records(
                     why = " cannot be carried out: " +
                           std::string(output.held.text());
                 } else if (output.local) {
-                    // The scan engine writes it when a reload ends the
-                    // channel; that step of `scada-io` is #107's (D-254).
-                    why =
-                        " is not acted on until scada-io ends the "
-                        "channel at a reload";
+                    // Written before the change, and logged there (13.5).
+                    why = " was applied before the change";
                 } else {
                     why = " is not acted on until phase 5";
                 }
@@ -572,7 +569,9 @@ std::vector<StartRecord> late_change_records(
     OutputRecords held;
     std::size_t count = 0;
     for (const OutputShutdown& output : old) {
-        if (!output.late_safe) {
+        // A local output is sent safe by its writer (13.5, D-355), which
+        // logs it.
+        if (!output.late_safe || output.local) {
             continue;
         }
         ++count;

@@ -55,6 +55,7 @@ constexpr std::uint16_t CF_TOO_MANY_COMMAND_QUEUES = 1009;
 constexpr std::uint16_t CF_RETAIN_NOW_CHECK = 1010;
 constexpr std::uint16_t CF_TAG_SET = 1011;
 constexpr std::uint16_t CF_RESERVED_TASK = 1014;
+constexpr std::uint16_t CW_UNKNOWN_PROCESS = 1017;
 
 // 12.2: the processes always in the tag set, in the order of the table.
 constexpr std::array<std::string_view, 7> ALWAYS = {
@@ -622,7 +623,33 @@ private:
             }
             set_.processes.push_back(std::move(process));
         }
+        warn_unknown_processes(names);
         return {};
+    }
+
+    // CW-1017 (3, 10.10; #136 c61.5, D-392): a `data_plane.processes` entry
+    // for a process the tree does not have has no effect, so a misspelt
+    // name would silently keep the defaults.
+    void warn_unknown_processes(const std::set<std::string>& names) {
+        if (system_ == nullptr) {
+            return;
+        }
+        const Reader reader(*system_);
+        const std::optional<NodeId> data_plane =
+            reader.child(system_->root(), "data_plane");
+        const std::optional<NodeId> processes =
+            data_plane ? reader.child(*data_plane, "processes") : std::nullopt;
+        if (!processes || system_->kind(*processes) != NodeKind::MAP) {
+            return;
+        }
+        for (const Entry& entry : system_->entries(*processes)) {
+            const std::string name(system_->text(entry.key));
+            if (!names.contains(name)) {
+                reporter_.warning(*system_, entry.key, CW_UNKNOWN_PROCESS,
+                                  "data_plane.processes." + name +
+                                      " names no process of the tree");
+            }
+        }
     }
 
     // CF-1005 for the user of `process`; true if its uid is usable.
@@ -797,8 +824,11 @@ private:
             return;
         }
         const std::string_view retain_text = reader.text_of(item, "retain");
-        const bool retain =
-            retain_text.empty() ? kind == "manual" : retain_text == "true";
+        // As check_retain: a manual tag is retained by default unless it is
+        // a STRING tag (c35.25 of #591, D-377).
+        const bool retain = retain_text.empty()
+                                ? kind == "manual" && *type != TagType::STRING
+                                : retain_text == "true";
         const bool retain_now = reader.text_of(item, "retain_now") == "true";
         if (kind == "manual") {
             add_tag(std::move(name), std::string(CMD), CMD, *type, retain,
@@ -813,6 +843,9 @@ private:
         } else if (task.empty()) {
             task = DEFAULT_TASK;
         }
+        // A task that does not exist is CF-310 of stage 5: given, of the
+        // references; the default `normal`, of the task rules (D-374). This
+        // CF-1011 is kept as a guard that no tree reaches.
         const auto owner_name = task_owner_.find(task);
         if (owner_name == task_owner_.end()) {
             error_place(place, CF_TAG_SET,
@@ -943,8 +976,10 @@ private:
         return false;
     }
 
-    // A tag of a task's thread: `task`, or `normal` when it is empty; one of
-    // no task is CF-1011, as for an internal tag.
+    // A tag of a task's thread: `task`, or `normal` when it is empty. Stage
+    // 5 refuses a task that does not exist (CF-310: the references, the
+    // run-time expressions for interlocks, the task rules for an output's
+    // default, D-374); this CF-1011 is kept as a guard that no tree reaches.
     void make_task_tag(std::string_view name, const TagInfo& info,
                        std::string_view task, std::string_view what) {
         if (task.empty()) {

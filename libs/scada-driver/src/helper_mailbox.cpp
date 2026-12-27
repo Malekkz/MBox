@@ -61,9 +61,14 @@ SCADA_RT void HelperMailbox::answer() noexcept {
 namespace {
 
 // One write call of the request, timed; its results in `results`.
+// True once the main thread has given up on this helper (D-359).
+SCADA_RT bool given_up(const std::atomic<bool>* flag) noexcept {
+    return flag != nullptr && flag->load(std::memory_order_acquire);
+}
+
 template <typename Call>
 SCADA_RT void call_writes(const Clock& clock, HelperMailbox& mailbox,
-                          std::span<const HalWrite> writes,
+                          HelperCallKind kind, std::span<const HalWrite> writes,
                           std::span<HalWriteResult> results, HelperCall& out,
                           const Call& call) noexcept {
     out = HelperCall{};
@@ -73,8 +78,9 @@ SCADA_RT void call_writes(const Clock& clock, HelperMailbox& mailbox,
     // A backend that leaves a result unset must not read as written.
     std::fill(results.begin(), results.end(), HalWriteResult::NOT_WRITTEN);
     const std::int64_t before = clock.monotonic_ns();
-    mailbox.call_starts(before);
+    mailbox.call_starts(before, kind);
     out.status = call(writes, results);
+    mailbox.call_ends();
     out.duration_ns = clock.monotonic_ns() - before;
     out.made = true;
 }
@@ -83,7 +89,8 @@ SCADA_RT void call_writes(const Clock& clock, HelperMailbox& mailbox,
 
 SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
                             HalChannelState& state, HelperMailbox& mailbox,
-                            const Clock& clock) noexcept {
+                            const Clock& clock, const std::atomic<bool>* stop,
+                            const std::atomic<bool>* abandoned) noexcept {
     const HelperRequest* const request = mailbox.next();
     if (request == nullptr) {
         return false;
@@ -91,30 +98,41 @@ SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
     HelperResult& result = mailbox.result();
     const std::span<const HalWrite> safe(request->safe.data(),
                                          request->safe_count);
-    call_writes(clock, mailbox, safe,
+    call_writes(clock, mailbox, HelperCallKind::SET_SAFE_STATE, safe,
                 std::span(result.safe_results).first(request->safe_count),
                 result.safe,
                 [&](std::span<const HalWrite> writes,
                     std::span<HalWriteResult> results) noexcept {
                     return hal.set_safe_state(channel, state, writes, results);
                 });
+    if (given_up(abandoned)) {
+        return true;  // nothing more: no call, no answer
+    }
     const std::span<const HalWrite> writes(request->writes.data(),
                                            request->write_count);
-    call_writes(clock, mailbox, writes,
+    call_writes(clock, mailbox, HelperCallKind::WRITE_OUTPUTS, writes,
                 std::span(result.write_results).first(request->write_count),
                 result.write,
                 [&](std::span<const HalWrite> each,
                     std::span<HalWriteResult> results) noexcept {
                     return hal.write_outputs(channel, state, each, results);
                 });
+    if (given_up(abandoned)) {
+        return true;
+    }
     result.read = HelperCall{};
     result.sample_count = 0;
     result.dropped = 0;
-    if (request->read) {
+    // At a stop only the writes the stop's rows need are made (D-359).
+    if (request->read && !given_up(stop)) {
         SampleSink sink{std::span<DeliveredSample>(result.samples)};
         const std::int64_t before = clock.monotonic_ns();
-        mailbox.call_starts(before);
+        mailbox.call_starts(before, HelperCallKind::READ_INPUTS);
         result.read.status = hal.read_inputs(channel, state, sink);
+        mailbox.call_ends();
+        if (given_up(abandoned)) {
+            return true;
+        }
         result.times = SampleTimes{.receive_time_ns = clock.realtime_ns(),
                                    .receive_mono_ns = clock.monotonic_ns()};
         result.read.duration_ns = result.times.receive_mono_ns - before;

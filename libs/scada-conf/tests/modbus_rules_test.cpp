@@ -442,6 +442,72 @@ TEST(ModbusRules, SideEffectRanges) {
                "  from template templates/meter_a.yaml:6:15 (read)"}));
 }
 
+// c43.2 (D-374): a `no_read` range is never read (A.4). A point that reads
+// any of it, a bit or a field of a register included, is CF-610 at stage
+// 5, as the framework's planner refuses it at stage 7 (CF-641); so is an
+// identity check that reads it (widened for parity, D-374). A write-only
+// point writes it freely; another table or unit is another range. One
+// reason per range: a check of a point reads what the point reads.
+TEST(ModbusRules, NoReadRanges) {
+    const std::string points =
+        "points:\n"
+        "  - { name: a, address: { table: holding, register: 10, type: "
+        "uint16 } }\n"
+        "  - { name: b, access: wo, storage: volatile, address: { table: "
+        "holding, register: 20, type: uint16 } }\n"
+        "  - { name: c, address: { table: input, register: 30, type: uint16 "
+        "} }\n"
+        "  - { name: d, address: { table: coil, register: 40 } }\n"
+        "  - { name: f, address: { table: holding, register: 60, type: "
+        "uint32 } }\n";
+    EXPECT_EQ(
+        errors_of("read:\n  ranges:\n"
+                  "    - { kind: no_read, table: holding, first: 10, last: 10 "
+                  "}\n"
+                  "    - { kind: no_read, table: holding, first: 20, last: 20 "
+                  "}\n"
+                  "    - { kind: no_read, table: input, first: 30, last: 30 "
+                  "}\n"
+                  "    - { kind: no_read, table: coil, first: 40, last: 40 "
+                  "}\n"
+                  "    - { kind: no_read, table: holding, first: 61, last: 61 "
+                  "}\n"
+                  "    - { kind: no_read, table: input, first: 10, last: 10 "
+                  "}\n" +
+                  points),
+        (Lines{"drivers/modbus/line1.yaml:7:11: error CF-610: range no_read "
+               "holding 10 to 10 of device \"ps1.m1\": point \"a\" reads it\n"
+               "  from template templates/meter_a.yaml:5:15 (read)",
+               "drivers/modbus/line1.yaml:7:11: error CF-610: range no_read "
+               "input 30 to 30 of device \"ps1.m1\": point \"c\" reads it\n"
+               "  from template templates/meter_a.yaml:7:15 (read)",
+               "drivers/modbus/line1.yaml:7:11: error CF-610: range no_read "
+               "coil 40 to 40 of device \"ps1.m1\": point \"d\" reads it\n"
+               "  from template templates/meter_a.yaml:8:15 (read)",
+               "drivers/modbus/line1.yaml:7:11: error CF-610: range no_read "
+               "holding 61 to 61 of device \"ps1.m1\": point \"f\" reads it\n"
+               "  from template templates/meter_a.yaml:9:15 (read)"}));
+    // An identity check by address, and one of a point (once, the point).
+    EXPECT_EQ(
+        errors_of("read:\n  ranges:\n"
+                  "    - { kind: no_read, table: holding, first: 70, last: 70 "
+                  "}\n"
+                  "    - { kind: no_read, table: holding, first: 10, last: 10 "
+                  "}\n"
+                  "identify:\n"
+                  "  - { address: { table: holding, register: 70, type: "
+                  "uint16 }, equals: 1 }\n"
+                  "  - { point: a, equals: 1 }\n" +
+                  points),
+        (Lines{"drivers/modbus/line1.yaml:7:11: error CF-610: range no_read "
+               "holding 70 to 70 of device \"ps1.m1\": identity check 1 reads "
+               "it\n"
+               "  from template templates/meter_a.yaml:5:15 (read)",
+               "drivers/modbus/line1.yaml:7:11: error CF-610: range no_read "
+               "holding 10 to 10 of device \"ps1.m1\": point \"a\" reads it\n"
+               "  from template templates/meter_a.yaml:6:15 (read)"}));
+}
+
 // --- CF-615: functions ---------------------------------------------------
 
 TEST(ModbusRules, FunctionsTheDeviceSupports) {

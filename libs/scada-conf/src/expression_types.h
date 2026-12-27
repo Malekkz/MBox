@@ -95,9 +95,12 @@ struct RunTimeContext {
 // CF-522 for a STRING tag, CF-523 for a type that does not fit, CF-524 for
 // a time function's window out of range. An error of code 0 is a tag of
 // unknown type: the expression is not checked further, and nothing is
-// reported.
+// reported. A STRING tag is accepted only as the argument of `quality`,
+// `age` or `is_good` (D-395). With `node_types`, the type of every node, by
+// index, once it succeeds.
 [[nodiscard]] std::optional<ValueType> run_time_type(
-    const Expression& tree, const RunTimeContext& context, TypeError& error);
+    const Expression& tree, const RunTimeContext& context, TypeError& error,
+    std::vector<ValueType>* node_types = nullptr);
 
 }  // namespace scada::conf
 

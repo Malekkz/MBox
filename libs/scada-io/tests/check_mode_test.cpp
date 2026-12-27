@@ -257,6 +257,18 @@ TEST_F(IoCheckMode, AChipNamedByNumberIsCf666) {
         << ran.out;
 }
 
+// CF-669 (B.1, D-387) reaches stage 7 the same way, for a chip label too
+// long for the kernel's field, placed at the channel.
+TEST_F(IoCheckMode, AChipLabelTooLongIsCf669) {
+    const std::string chip(GPIO_NAME_BYTES, 'g');
+    const Ran ran = check(lamp_tree("backend: gpio, chip: " + chip, false));
+    EXPECT_EQ(ran.status, driver::CHECK_REFUSED) << ran.err;
+    EXPECT_TRUE(ran.out.starts_with("CF-669\tdrivers/modbus/c1.yaml\t"))
+        << ran.out;
+    EXPECT_NE(ran.out.find("is longer than 31 bytes"), std::string::npos)
+        << ran.out;
+}
+
 // CF-663 (B.2): an output line that no output targets.
 TEST_F(IoCheckMode, AnOutputLineNoOutputTargetsIsCf663) {
     const Ran ran = check(io_tree(
@@ -304,12 +316,13 @@ TEST_F(IoCheckMode, GpioAndIioChannelsAreCheckedWithoutTheirDevices) {
     EXPECT_EQ(iio.status, driver::CHECK_ACCEPTED) << iio.err << iio.out;
 }
 
-// THE GAP OF D-358, named so that it cannot outlive c2b-3 unnoticed: a tree
-// with a local output is accepted by the check, as R-22 requires (the
-// compile and the check mode refuse nothing for it), while scada-io's start
-// still refuses it (`io-outputs-not-served`, D-305) until 107-c2b serves
-// outputs. c2b-3 adds the matching assertion that the start accepts it.
-TEST_F(IoCheckMode, ATreeWithALocalOutputIsAcceptedUntilC2b3) {
+// A tree with a local output is accepted by the check, as R-22 requires
+// (the compile and the check mode refuse nothing for it). scada-io's start
+// accepts the simulator's too, and serves it (`IoOutputs` in
+// scada-driver-scan-integration-test); an output on a backend that is not
+// run is still refused there (`io-outputs-not-served`, D-355), which is what
+// is left of D-358's gap.
+TEST_F(IoCheckMode, ATreeWithALocalOutputIsAccepted) {
     const Ran simulator = check(lamp_tree(SIM, true));
     EXPECT_EQ(simulator.status, driver::CHECK_ACCEPTED)
         << simulator.err << simulator.out;

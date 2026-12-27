@@ -70,9 +70,9 @@ void open(Opened& out, const std::string& lamp_at_start = "hold",
     ASSERT_TRUE(out.compiled.status.ok()) << out.compiled.errors;
     out.compiled.config.channels.at(0).devices.at(0).enabled = device_enabled;
     out.hal = std::make_unique<IoHal>(out.clock);
-    ASSERT_EQ(
-        out.hal->open_channel(out.compiled.config.channels.at(0), out.state),
-        HalStatus::OK);
+    ASSERT_EQ(out.hal->open_channel(out.compiled.config.channels.at(0),
+                                    driver::OpenKind::START, out.state),
+              HalStatus::OK);
     ASSERT_NE(out.state, nullptr);
 }
 
@@ -124,13 +124,17 @@ TEST(IoHal, TheOpenPlacesAnOutputAtTheLevelGiven) {
         channel.devices.at(0).outputs.at(0).fail_safe;
     lamp.at_start = driver::AtStart::LEVEL;
     lamp.start_level = driver::raw_bool(false);
-    ASSERT_EQ(opened.hal->open_channel(channel, opened.state), HalStatus::OK);
+    ASSERT_EQ(opened.hal->open_channel(channel, driver::OpenKind::START,
+                                       opened.state),
+              HalStatus::OK);
     EXPECT_EQ(level(opened, 2), false);  // not `safe`
     EXPECT_EQ(level(opened, 3), true);
     opened.hal->close_channel(channel, *opened.state);
     opened.state.reset();
     lamp.start_level = driver::raw_bool(true);
-    ASSERT_EQ(opened.hal->open_channel(channel, opened.state), HalStatus::OK);
+    ASSERT_EQ(opened.hal->open_channel(channel, driver::OpenKind::START,
+                                       opened.state),
+              HalStatus::OK);
     EXPECT_EQ(level(opened, 2), true);  // not `hold`, 0 in fresh memory
 }
 
@@ -193,9 +197,9 @@ void open_points(Opened& out, std::string_view points) {
     out.compiled = compile_io(test::io_tree("backend: simulator", points));
     ASSERT_TRUE(out.compiled.status.ok()) << out.compiled.errors;
     out.hal = std::make_unique<IoHal>(out.clock);
-    ASSERT_EQ(
-        out.hal->open_channel(out.compiled.config.channels.at(0), out.state),
-        HalStatus::OK);
+    ASSERT_EQ(out.hal->open_channel(out.compiled.config.channels.at(0),
+                                    driver::OpenKind::START, out.state),
+              HalStatus::OK);
 }
 
 constexpr std::int64_t NS_MS = 1'000'000;
@@ -293,7 +297,8 @@ TEST(IoHal, AChannelOfABackendNotBuiltFailsToOpen) {
     const TestClock clock;
     const IoHal hal(clock);
     std::unique_ptr<HalChannelState> state;
-    EXPECT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+    EXPECT_EQ(hal.open_channel(compiled.config.channels.at(0),
+                               driver::OpenKind::START, state),
               HalStatus::FAILED);
     EXPECT_EQ(state, nullptr);
 }

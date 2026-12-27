@@ -1,0 +1,18 @@
+channel:
+  name: net1
+  type: tcp
+  host: 192.0.2.20
+devices:
+  - name: ps1.m1
+    unit_id: 1
+    read:
+      ranges:
+        - { kind: no_read, table: holding, first: 10, last: 19 }
+        - { kind: no_read, table: input, first: 40, last: 40 }
+        - { kind: no_read, table: holding, first: 30, last: 30 }
+    identify:
+      - { address: { table: input, register: 40 }, equals: 1 }
+    points:
+      - { name: level, address: { table: holding, register: 18, type: uint32 } }
+      - { name: setpoint, access: wo, storage: volatile, address: { table: holding, register: 30, type: uint16 } }
+      - { name: flow, address: { table: input, register: 10, type: uint16 } }

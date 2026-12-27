@@ -1,0 +1,5 @@
+# baud is one of the standard terminal rates of Linux (CS A.1; #136 c17.1,
+# D-381): 1,800 and 4,000,000 are accepted, and 250,000 and 14,400, within
+# 300 to 4,000,000 but not standard, are CF-205 at stage 3. Invented.
+drivers/modbus/line3.yaml:1:62: CF-205
+drivers/modbus/line4.yaml:1:62: CF-205

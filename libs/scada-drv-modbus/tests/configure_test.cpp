@@ -4,7 +4,12 @@
 
 #include "compile_fixture.h"
 #include "modbus_fixture.h"
+#include "scada/common/status.h"
+#include "scada/conf/diagnostic.h"
+#include "scada/conf/expanded_config.h"
+#include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/connections.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
 #include "scada/drv_modbus/binding.h"
@@ -15,8 +20,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <ios>
+#include <optional>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the addresses, widths and counts are the test data, each beside the rule it checks
@@ -85,6 +97,84 @@ TEST(Configure, EveryChannelTypeRuns) {
         EXPECT_TRUE(runs.config.channels.front().enabled) << keys;
         EXPECT_TRUE(runs.config.channels.front().not_run.empty()) << keys;
     }
+}
+
+// #136 c17.1, D-381: only the standard terminal rates, as the schema lists
+// them; the transport sets no other. A rate within 300 to 4,000,000 that
+// is not one is refused by the compile too, so check mode agrees with
+// validation.
+TEST(Configure, ARtuBaudIsAStandardTerminalRate) {
+    for (const std::string_view baud : {"1800", "4000000", "300"}) {
+        const Compiled runs = compile_ok(one_device(
+            point("p", "table: holding, register: 1"), {},
+            "type: rtu, device: /dev/ttyS0, baud: " + std::string(baud)));
+        ASSERT_FALSE(runs.config.channels.empty()) << baud;
+    }
+    const Compiled refused = compile_modbus(
+        one_device(point("p", "table: holding, register: 1"), {},
+                   "type: rtu, device: /dev/ttyS0, baud: 250000"));
+    EXPECT_FALSE(refused.status.ok());
+    EXPECT_TRUE(
+        has_error(refused, "CF-641",
+                  "baud 250000 is not a standard terminal rate (CS A.1)"))
+        << joined(refused.errors);
+}
+
+// The rates modbus.schema.json lists for `baud`; empty when the file or
+// the list cannot be read.
+std::set<std::uint32_t> schema_baud_rates() {
+    // Read by its size: an istreambuf_iterator gives GCC 13 a false
+    // -Wnull-dereference at -O2 (as in corpus_test.cpp).
+    const std::filesystem::path path =
+        std::filesystem::path(SCADA_CONF_SCHEMAS_DIR) / "modbus.schema.json";
+    std::error_code error;
+    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    std::string text(error ? 0 : static_cast<std::size_t>(size), '\0');
+    std::ifstream file(path, std::ios::binary);
+    file.read(text.data(), static_cast<std::streamsize>(text.size()));
+    if (file.gcount() != static_cast<std::streamsize>(text.size())) {
+        return {};
+    }
+    const std::size_t key = text.find("\"baud\":");
+    const std::size_t open = text.find("\"enum\": [", key);
+    const std::size_t close = text.find(']', open);
+    std::set<std::uint32_t> listed;
+    if (key == std::string::npos || open == std::string::npos ||
+        close == std::string::npos) {
+        return listed;
+    }
+    constexpr std::size_t PREFIX = std::string_view("\"enum\": [").size();
+    std::istringstream items(text.substr(open + PREFIX, close - open - PREFIX));
+    for (std::string item; std::getline(items, item, ',');) {
+        listed.insert(static_cast<std::uint32_t>(std::stoul(item)));
+    }
+    return listed;
+}
+
+// Whether `listed` holds exactly the rates in CS A.1's range of `baud`,
+// 300 to 4,000,000, that the transport sets.
+::testing::AssertionResult the_transports_rates(
+    const std::set<std::uint32_t>& listed) {
+    constexpr std::uint32_t LOWEST = 300;
+    constexpr std::uint32_t HIGHEST = 4'000'000;
+    for (std::uint32_t baud = LOWEST; baud <= HIGHEST; ++baud) {
+        if (driver::is_standard_baud(baud) != listed.contains(baud)) {
+            return ::testing::AssertionFailure()
+                   << baud
+                   << (listed.contains(baud) ? " is listed but not set"
+                                             : " is set but not listed");
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The rates of modbus.schema.json's `baud` are exactly those the transport
+// sets (`is_standard_baud`), on the architecture the test runs on: a C
+// library without one of them fails here, not at a site (D-381).
+TEST(Configure, TheSchemasBaudRatesAreTheTransports) {
+    const std::set<std::uint32_t> listed = schema_baud_rates();
+    ASSERT_EQ(listed.size(), 24U);
+    EXPECT_TRUE(the_transports_rates(listed));
 }
 
 TEST(Configure, ARtuChannelDefaultsTo19200EvenParity) {
@@ -572,6 +662,87 @@ TEST(Plan, AGapIsNotBridgedUnlessTheDeviceAnswersIt) {
     compiled = compile_ok(one_device(
         points, "        read: { max_gap: 2, gap_policy: reads_zero }\n"));
     EXPECT_EQ(first_device(compiled)->plan.by_group.at(1).size(), 1U);
+}
+
+// --- CW-609: a device no request can probe without a side effect ----------
+
+// The warnings of compiling `yaml` with the Modbus protocol, each as
+// `conf::format` writes it; the compile must accept the file.
+std::vector<std::string> warnings_of(std::string_view yaml) {
+    const std::optional<conf::ExpandedConfig> file =
+        driver::test::expanded_of(yaml);
+    if (!file) {
+        ADD_FAILURE() << "no fixture";
+        return {};
+    }
+    const ModbusProtocol protocol;
+    conf::Diagnostics diagnostics;
+    driver::CompiledConfig config;
+    const Status status = driver::compile_config(
+        driver::CompileSource{.file = &*file}, protocol, config, diagnostics);
+    conf::Report report;
+    diagnostics.move_into(report);
+    EXPECT_TRUE(status.ok()) << status.message();
+    std::vector<std::string> out;
+    out.reserve(report.warnings.size());
+    for (const conf::Diagnostic& warning : report.warnings) {
+        out.push_back(conf::format(warning));
+    }
+    return out;
+}
+
+bool has_no_probe_warning(const std::vector<std::string>& warnings) {
+    return std::ranges::any_of(warnings, [](const std::string& warning) {
+        return warning.find("CW-609") != std::string::npos;
+    });
+}
+
+TEST(Configure, ADeviceThatReadsOnlySideEffectsIsCW609) {
+    // #136 c8.1, D-366: given at stage 7 by the framework, at the device,
+    // naming it, for a `side_effect` and an `exclusive` range alike.
+    for (const std::string_view kind : {"side_effect", "exclusive"}) {
+        const std::vector<std::string> warnings = warnings_of(one_device(
+            point("p", "table: holding, register: 1"),
+            "        read: { ranges: [ { kind: " + std::string(kind) +
+                ", table: holding, first: 0, last: 1 } ] }\n"));
+        ASSERT_EQ(warnings.size(), 1U) << joined(warnings);
+        EXPECT_EQ(warnings.front(),
+                  "drivers/modbus/c1.yaml:6:9: warning CW-609: device d1: no "
+                  "request can probe it without reading a side_effect or "
+                  "exclusive range; once demoted it is polled again only "
+                  "after a reconnect or a restart (a reload that changes it, "
+                  "or of the process)")
+            << kind;
+    }
+}
+
+TEST(Configure, ADeviceWithAReadablePointOutsideTheRangesHasNoCW609) {
+    // Another point outside every range is the probe.
+    EXPECT_FALSE(has_no_probe_warning(warnings_of(one_device(
+        point("p", "table: holding, register: 1") +
+            point("q", "table: holding, register: 20"),
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n"))));
+    EXPECT_FALSE(has_no_probe_warning(
+        warnings_of(one_device(point("p", "table: holding, register: 1")))));
+}
+
+TEST(Configure, AnIdentityCycleOutsideTheRangesHasNoCW609) {
+    // D-147: the identity cycle probes, and never reads a range.
+    EXPECT_FALSE(has_no_probe_warning(warnings_of(one_device(
+        point("p", "table: holding, register: 1"),
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n"
+        "        identify: [ { address: { table: holding, register: 50 }, "
+        "equals: 7 } ]\n"))));
+}
+
+TEST(Configure, ADisabledDeviceHasNoCW609) {
+    EXPECT_FALSE(has_no_probe_warning(warnings_of(one_device(
+        point("p", "table: holding, register: 1"),
+        "        enabled: false\n"
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n"))));
 }
 
 }  // namespace

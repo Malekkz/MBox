@@ -6,6 +6,7 @@
 #include "expand_cases.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/conf/diagnostic.h"
 #include "scada/conf/tag_set.h"
 #include "scada/conf/validate.h"
 #include "scada/tag/tag_set.h"
@@ -582,6 +583,43 @@ TEST(TagSetBuilder, TheDataPlaneSettings) {
               Lines{"queue result.io.cmd io -> cmd 4096"});
 }
 
+// CW-1017 (#136 c61.5, D-392): a `data_plane.processes` entry for a
+// process the tree does not have has no effect, and is named at its key:
+// a driver of a protocol no channel uses, a misspelt one among them
+// (`drv-modbu`). A name that is no process at all is CF-212 at stage 3.
+// The base tree's processes (control, and drv-modbus for its channel) take
+// theirs without one.
+TEST(TagSetBuilder, AProcessEntryForNoProcessIsWarned) {
+    Files files = base_tree();
+    files["system.yaml"] = std::string(SYSTEM) +
+                           "data_plane:\n"
+                           "  processes:\n"
+                           "    control: { heartbeat_timeout_ms: 800 }\n"
+                           "    drv-modbus: { heartbeat_timeout_ms: 1500 }\n"
+                           "    drv-modbu: { heartbeat_timeout_ms: 800 }\n"
+                           "    drv-x: { heartbeat_timeout_ms: 1500 }\n";
+    const FixedUidLookup lookup(unit_users());
+    const Result<Validation> validation =
+        validated_with(files, Users::on_unit(lookup));
+    ASSERT_TRUE(validation.ok());
+    for (const Diagnostic& error : validation.value().report.errors) {
+        ADD_FAILURE() << format(error);
+    }
+    Lines warned;
+    for (const Diagnostic& warning : validation.value().report.warnings) {
+        if (code_text(warning) == "CW-1017") {
+            warned.push_back(format(warning));
+        }
+    }
+    EXPECT_EQ(warned, (Lines{"system.yaml:7:5: warning CW-1017: "
+                             "data_plane.processes.drv-modbu names no "
+                             "process "
+                             "of the tree",
+                             "system.yaml:8:5: warning CW-1017: "
+                             "data_plane.processes.drv-x names no process "
+                             "of the tree"}));
+}
+
 // The uids of `set`, each checked to be a usable placeholder: not 0 and
 // not the "no user" value.
 std::set<std::uint32_t> placeholder_uids(const scada::tag::TagSet& set) {
@@ -923,10 +961,71 @@ TEST(TagSetBuilder, AnUndrivenOutputWithoutATaskNormal) {
         replaced(replaced(std::string(TAGS), "task: normal", "task: fast"),
                  "value_type: bool }", "value_type: bool, task: fast }"),
         "* 2\" }", "* 2\", task: fast }");
+    // CF-310 of stage 5 at the output's name (c61.3, D-374); stage 6's
+    // CF-1011 stays behind it as a guard, which no tree reaches.
     EXPECT_EQ(built_lines(files),
-              Lines{"outputs/ps1.yaml:3:13: error CF-1011: tag set: output tag "
-                    "ps1.lamp.req_auto has the task normal, which "
-                    "control/tasks.yaml does not define"});
+              Lines{"outputs/ps1.yaml:3:13: error CF-310: task \"normal\" "
+                    "does not exist"});
+}
+
+// The review of PR 599: in a tasks file without `normal`, an internal tag
+// without `task` that a program of another task writes takes that task,
+// and no CF-310: the tree is valid.
+TEST(TagSetBuilder, AProgramsWriteGivesAnInternalTagItsTask) {
+    Files files = base_tree();
+    files["control/tasks.yaml"] =
+        "tasks:\n  fast: { period: 100ms, programs: [ps1_pump] }\n";
+    files["tags/site.yaml"] =
+        replaced(replaced(std::string(TAGS), "task: normal", "task: fast"),
+                 "* 2\" }", "* 2\", task: fast }");
+    files["outputs/ps1.yaml"] =
+        replaced(std::string(OUTPUTS), " }\n", ", task: fast }\n");
+    const Lines lines = built_lines(files);
+    EXPECT_EQ(starting_with(lines, "tag ps1.written "),
+              Lines{"tag ps1.written control.fast bool"});
+    EXPECT_TRUE(starting_with(lines, "outputs/").empty() &&
+                starting_with(lines, "tags/").empty())
+        << lines.front();
+}
+
+// c61.3 (D-374): what names no task and that no program gives one falls to
+// `normal`, which this tasks file does not define: CF-310 at stage 5 for an
+// internal tag no program writes and an output no program drives. A
+// program's write or drive gives its own task, and a tasks file with
+// `normal`, or none at all, has it.
+TEST(TagSetBuilder, ADefaultTaskNormalThatDoesNotExist) {
+    Files files = base_tree();
+    files["control/tasks.yaml"] =
+        "tasks:\n  fast: { period: 100ms, programs: [ps1_pump] }\n";
+    files["tags/site.yaml"] =
+        replaced(replaced(std::string(TAGS), "task: normal", "task: fast"),
+                 "* 2\" }", "* 2\", task: fast }");
+    files["tags/site.yaml"] +=
+        "  - { name: ps1.idle, type: internal, value_type: bool }\n";
+    // ps1.written is written by ps1_pump and ps1.pump driven by it: both
+    // take the task fast. ps1.idle is written by nothing.
+    EXPECT_EQ(built_lines(files),
+              Lines{"tags/site.yaml:6:13: error CF-310: task \"normal\" does "
+                    "not exist"});
+    // Without the program, ps1.written and ps1.pump have no task either.
+    Files unwritten = files;
+    unwritten.erase("control/ps1_pump.yaml");
+    unwritten["control/tasks.yaml"] = "tasks:\n  fast: { period: 100ms }\n";
+    EXPECT_EQ(built_lines(unwritten),
+              (Lines{"outputs/ps1.yaml:2:13: error CF-310: task \"normal\" "
+                     "does not exist",
+                     "tags/site.yaml:4:13: error CF-310: task \"normal\" "
+                     "does not exist",
+                     "tags/site.yaml:6:13: error CF-310: task \"normal\" "
+                     "does not exist"}));
+    // A tree without control/tasks.yaml has the default tasks, normal too.
+    Files defaults = unwritten;
+    defaults.erase("control/tasks.yaml");
+    defaults["tags/site.yaml"] =
+        std::string(TAGS) +
+        "  - { name: ps1.idle, type: internal, value_type: bool }\n";
+    EXPECT_EQ(starting_with(built_lines(defaults), "tag ps1.idle "),
+              Lines{"tag ps1.idle control.normal bool"});
 }
 
 // 101c: the hash scada-conf stores is the one scada-tagd computes from the
@@ -1143,9 +1242,9 @@ TEST(TagSetBuilder, ATaskNamedCmdIsCF1014) {
 }
 
 // A task that control/tasks.yaml does not define never gets an owner: stage
-// 5 refuses a virtual tag's default `normal` (CF-310), and stage 6 an
-// internal tag that names no task and that no program writes, whose task
-// is then `normal` (D-161).
+// 5 refuses a virtual tag's default `normal` (CF-310), and an internal tag
+// that names no task and that no program writes, whose task is then
+// `normal` (CF-310 since D-374; CF-1011 at stage 6 before, D-161).
 TEST(TagSetBuilder, TheDefaultTaskMustExist) {
     Files files = base_tree();
     files["control/tasks.yaml"] =
@@ -1163,9 +1262,8 @@ TEST(TagSetBuilder, TheDefaultTaskMustExist) {
         "  - { name: ps1.written, type: internal, value_type: bool }\n"
         "  - { name: ps1.free, type: internal, value_type: bool }\n";
     EXPECT_EQ(errors_on(files),
-              Lines{"tags/site.yaml:3:13: error CF-1011: tag set: internal tag "
-                    "ps1.free has the task normal, which control/tasks.yaml "
-                    "does not define"});
+              Lines{"tags/site.yaml:3:13: error CF-310: task \"normal\" does "
+                    "not exist"});
     // Written by the program of `main`, ps1.written is in `main`.
     files["tags/site.yaml"] =
         "tags:\n  - { name: ps1.written, type: internal, value_type: bool }\n";
@@ -1294,6 +1392,22 @@ TEST(TagSetBuilder, EveryValueType) {
               (Lines{"tag t.b cmd bool retain", "tag t.f cmd float64 retain",
                      "tag t.i cmd int64 retain", "tag t.s cmd string",
                      "tag t.u cmd uint64 retain"}));
+}
+
+// A manual tag that gives no `retain` is retained unless it is a STRING
+// tag, by the same rule as the check of 5.2 (c35.25 of #591, D-377): the
+// STRING tag passes validation and reaches the tag set without RETAIN.
+TEST(TagSetBuilder, AManualStringTagIsNotRetainedByDefault) {
+    Files files = base_tree();
+    files["tags/types.yaml"] =
+        "tags:\n"
+        "  - { name: t.s, type: manual, value_type: string, area: ps1 }\n"
+        "  - { name: t.i, type: manual, value_type: int64, area: ps1 }\n"
+        "  - { name: t.n, type: manual, value_type: int64, area: ps1, "
+        "retain: false }\n";
+    EXPECT_EQ(starting_with(built_lines(files), "tag t."),
+              (Lines{"tag t.i cmd int64 retain", "tag t.n cmd int64",
+                     "tag t.s cmd string"}));
 }
 
 // A tree of `tasks` tasks whose programs each drive an output on Modbus.

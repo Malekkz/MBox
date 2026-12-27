@@ -264,6 +264,7 @@ no logging inside `SCADA_RT` functions. In addition:
 | `using namespace` in headers | Qualified names |
 | Detached threads, manual `lock`/`unlock` | `std::jthread`, scoped locks |
 | `goto`, `setjmp`, `longjmp` | Structured control flow |
+| `std::istreambuf_iterator` (GCC 13 at `-O2` reports a false `-Wnull-dereference`, so the release build fails; D-382) | Read a file by its size (`std::filesystem::file_size`, then `read`), or through `out << in.rdbuf()` |
 
 ## 13. Tools and gates
 

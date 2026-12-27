@@ -124,8 +124,9 @@ protected:
         HalCompiled compiled = compile_with(hal_, tree(limits, horn));
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
-        ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
-                  HalStatus::OK);
+        ASSERT_EQ(
+            hal_.open_channel(config_.channels.at(0), OpenKind::START, state_),
+            HalStatus::OK);
         ASSERT_TRUE(wake_.valid());
         ASSERT_TRUE(link_.open(wake_.get()).ok());
     }
@@ -535,6 +536,37 @@ TEST_F(ScanFailSafeTest, TheGenerationLimitSendsAHoldOutputSafe) {
                   .outputs.at(0)
                   .fail_safe.on_generation_change,
               FailSafeAction::HOLD);
+    engine().request_generation_limit();
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 1U);
+    EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
+}
+
+// The lamp with `on_generation_change: safe` (c71 of #136, D-367).
+class ScanGenerationSafeTest : public ScanFailSafeTest {
+protected:
+    void SetUp() override {
+        set_up("");
+        config_.channels.at(0)
+            .devices.at(0)
+            .outputs.at(0)
+            .fail_safe.on_generation_change = FailSafeAction::SAFE;
+        build(state_.get());
+    }
+};
+
+// `safe` holds while the change runs and goes safe only past its limit, as
+// a `hold` output does (driver interface 8.13.2, G6).
+TEST_F(ScanGenerationSafeTest, ASafeOutputHoldsUntilTheGenerationLimit) {
+    lines_.lines[LAMP_LINE].level = true;
+    seen_up();
+    for (int cycle = 0; cycle < 30; ++cycle) {
+        clock_.advance(SECOND_NS);
+        engine().scan();
+    }
+    EXPECT_EQ(safe_writes(), 0U);
+    EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
     engine().request_generation_limit();
     clock_.advance(1);
     engine().scan();
@@ -1252,6 +1284,27 @@ TEST_F(FailSafeLogTest, ALevelNoLongerKnownIsAWarningWithItsChange) {
               1U);
     // At WARNING (4).
     EXPECT_EQ(lines_with(lines, "L4|output's channel went away"), 1U);
+}
+
+// The reopen's fail-safe action taken (D-351): one NOTICE record with
+// EVENT reopen, FROM pending and TO applied.
+TEST_F(FailSafeLogTest, AnActionTakenByAReopenIsANoticeWithItsChange) {
+    log_->record(
+        engine(),
+        FailSafeRecord{.mono_ns = 9,
+                       .row = 0,
+                       .event = detail::FailSafeEvent::REOPEN,
+                       .from = detail::FailSafeState::PENDING,
+                       .to = detail::FailSafeState::APPLIED,
+                       .condition = detail::FailSafeCondition::CONTROL_LOST,
+                       .control = ControlRead::DOWN});
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(lines_with(lines,
+                         "io-failsafe|OUTPUT=lamp_cmd|EVENT=reopen|"
+                         "CONDITION=control_lost|FROM=pending|TO=applied|"
+                         "CONTROL=down|MONO_NS=9"),
+              1U);
+    EXPECT_EQ(lines_with(lines, "L5|output's fail-safe action taken"), 1U);
 }
 
 // The journal's lost records are logged once per growth, with the total.

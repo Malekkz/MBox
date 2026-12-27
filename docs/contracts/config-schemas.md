@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.34 |
+| Contract version | 0.52 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -251,7 +251,7 @@ no error, except stage 3, which checks every file that parsed in stage 2.
 | 4 | Expansion of templates and instances | CF-4xx; CF-113 for the `repeat` limit; CF-1001 when the expanded tags pass `limits.max_tags` (expansion stops); CF-212 on a name made by expansion |
 | 5 | Names, references and cross-file rules of the expanded tree | CF-3xx, CF-5xx to CF-9xx (CF-517 when merging brought its keys together) |
 | 6 | The tag set, which gives the `config_hash` the expanded files carry | CF-10xx, but CF-1001, CF-1012 and CW-1013 |
-| 7 | Each protocol's check mode on the expanded files, run by `scada-conf` (section 13.1) | CF-641 to CF-649 and CW-641 to CW-649 (the shared driver framework), CW-606 and CW-608 (the framework, from the block plans), CF-650 to CF-699, CF-1012, CW-1013 |
+| 7 | Each protocol's check mode on the expanded files, run by `scada-conf` (section 13.1) | CF-641 to CF-649 and CW-641 to CW-649 (the shared driver framework), CW-606, CW-608 and CW-609 (the framework, from the block plans), CF-650 to CF-699, CF-1012, CW-1013 |
 
 A code belongs to the stage in which it arises; the table lists where each
 can arise, and the corpus (test 5) pins it. Within a stage, errors are
@@ -310,7 +310,8 @@ with the commit.
 - A **percentage** is a string of a decimal number followed by `%`: `0.5%`.
   Where a key takes "a number or a percentage" (`deadband`), a percentage
   is relative to the tag's `range` (section 5.1), which must then be given
-  (CF-505).
+  (CF-505). A deadband is at least 0, as a number or a percentage; a
+  negative one is CF-204.
 
 ### 2.3 Numbers and values
 
@@ -433,6 +434,12 @@ data_plane:
   plane (section 12.7). The editor says so before the commit (D-26).
 - Network, time and security changes need the confirm-or-revert step of
   reference 12.4.
+- A `data_plane.processes` entry names one of the processes of section 12.2
+  (CF-212 otherwise, at stage 3). One for a process the tree does not run
+  (`io` without an `io` channel, `drv-<protocol>` without a channel of that
+  protocol) has no effect and is CW-1017 at its key, at stage 6, so that a
+  misspelt driver name does not silently keep the defaults (#136 c61.5,
+  D-392).
 
 ## 4. Templates and device instances
 
@@ -567,8 +574,8 @@ repeat:
 ```
 
 - A **parameter** has a `type` (`int`, `number`, `bool`, `string`, `enum` with
-  `values`, `set` with `values`), an optional `default`, and `min` and `max`
-  for numbers. An instance gives values in `params`. A parameter without a
+  `values`, `set` with `values`), an optional `default`, `min` and `max`
+  for numbers, and an optional `description` (text, section 2.1). An instance gives values in `params`. A parameter without a
   default and without a value is CF-411; a value of the wrong type or out of
   range is CF-412. A `set` value is a list of its `values`; `'meter' in
   options` is true when the string is in the list (section 5.6).
@@ -717,7 +724,7 @@ Framework keys of a channel (the protocol's keys are in its schema):
 | `min_write_interval` | duration, `0s` to `60s` | `0s` | Least time between two writes on the channel (a gateway that limits writes for all its devices); a device's own interval applies as well |
 | `reconnect` | `{ min, max }` durations, `100ms` to `10m` | `{ min: 1s, max: 30s }` | Reconnect back-off after a connection failure, doubling from `min` to `max`. It starts again from `min` after the first valid answer, not after a connect |
 | `max_pending_writes` | 1 to 256 | 16 | Write requests the channel holds in its own order queue; one more is answered `BUSY` (driver interface contract) |
-| `lost_after_timeouts` | 1 to 10 | 3 | `tcp` channels only; on `rtu_over_tcp` a read time-out never closes the connection. The rule is the driver interface contract's (7.3), quoted word for word: "The worker keeps one run per connection. A read request that times out after its retries (a planned read of a poll group or a keep-alive) adds one to the run and records its unit id; identity reads, `READ_NOW` and probes neither add to the run nor reset it. Any valid answer from any unit, an exception answer included, empties the run. The eligible unit ids are those of the channel that have at least one device in state `INITIALISING` or `RUNNING` with at least one poll group. After each addition, and before the timed-out device's own demotion count is applied, the connection is lost when the run holds at least `lost_after_timeouts` requests and its unit ids include every eligible unit id. A reconnect empties the run; a second close before any valid answer reconnects with the `reconnect` back-off, not at once." A write time-out, a read time-out on a `side_effect` range, or a frame the kernel does not take whole, closes the connection at once whatever this key says (same section). Ruled by the product owner (R-15 and R-17 of the driver interface contract) |
+| `lost_after_timeouts` | 1 to 10 | 3 | `tcp` channels only; on `rtu_over_tcp` a read time-out never closes the connection. The rule is the driver interface contract's (7.3), quoted word for word: "The worker keeps one run per connection. A read request that times out after its retries (a planned read of a poll group or a keep-alive) adds one to the run and records its unit id; identity reads and `READ_NOW` neither add to the run nor reset it. A probe of a demoted or refusing device counts exactly where its time-out would: while no unit id is eligible (below), a probe that ends with no byte of an answer by its time-out adds one, and a probe answered, with data or by a gateway's exception, empties the run and is the connection's valid answer for the `reconnect` back-off (below); while some unit id is eligible, a probe neither adds to the run, nor empties it, nor counts for the back-off (D-375, which amends D-140 R10; 0.52). Any other valid answer from any unit (a poll's, a keep-alive's, a write's), an exception answer included, empties the run (#136 D-15). The eligible unit ids are those of the channel that have at least one device with at least one poll group in state `RUNNING`, or `INITIALISING` with no identity check pending (3.6): a device whose check is pending sends only identity reads, which add nothing to the run (#136 c34.3; D-147, S8). So on a `tcp` channel whose devices all have a check pending the run never loses the connection: their failed identity reads demote them (7.4), and a dead path ends by `TCP_USER_TIMEOUT`. After each addition, and before the timed-out device's own demotion count is applied, the connection is lost when the run holds at least `lost_after_timeouts` requests and its unit ids include every eligible unit id (with none eligible, the run's length alone decides; #136 D-10, D-139). A reconnect empties the run; a second close before any valid answer reconnects with the `reconnect` back-off, not at once." A write time-out, a read time-out on a `side_effect` range, or a frame the kernel does not take whole, closes the connection at once whatever this key says (same section). Ruled by the product owner (R-15 and R-17 of the driver interface contract) |
 | `change_ring_capacity` | power of two, 1,024 to 1,048,576 | computed (section 12.3) | Override of the computed ring size of the channel's owner, for channels whose changes come in bursts. At least twice the owner's tags (CF-1003) |
 | `process_group` | reserved | | Several driver processes for one protocol (ruling O-3) |
 
@@ -732,10 +739,10 @@ Framework keys of a device instance:
 | `timeout` | duration, `10ms` to `60s` | `1s` | Section 4.11 |
 | `write_timeout` | duration, `10ms` to `60s` | `timeout` | Section 4.11; the channel's stop budget, which it sets, is at most 62 s (CF-645) |
 | `write_timeout_per_value` | duration, `0s` to `10s` | `0s` | Added to `write_timeout` for each value written, for devices whose write time grows with the number of values |
-| `retries` | 0 to 10 | 2 | Retries of a failed read. A write is never retried |
+| `retries` | 0 to 10 | 2 | Retries of a read that timed out, or on a serial framing (`rtu`, `rtu_over_tcp`) of one whose answer was broken; a probe and a `READ_NOW` are never retried. A write is never retried (driver interface contract 7.1) |
 | `busy_retries` | 0 to 10 | 3 | Times a read answered "busy" is tried again at later turns before it counts as failed. Reads only: a write answered busy is refused `BUSY` and never sent again by the driver (driver interface contract) |
 | `demote_after` | 1 to 100 | 3 | Consecutive failed transactions before the device is demoted (reference 6.2). A read whose retries all failed counts once; "busy", a sentinel answer and failures within `startup_grace` do not count |
-| `backoff` | duration, `1s` to `1h` | `10s` | First retry period of a demoted device; it doubles at each failed probe up to `backoff_max` |
+| `backoff` | duration, `1s` to `1h` | `10s` | First retry period of a demoted device; it doubles at each failed probe up to `backoff_max`. A demotion that follows a probe's recovery with no answered poll in between doubles it too; only an answered poll resets it to `backoff` (driver interface contract 7.4) |
 | `backoff_max` | duration, `1s` to `1h` | `300s` | Largest retry period of a demoted device |
 | `startup_grace` | duration, `0s` to `10m` | `0s` | After a connect or a detected restart, time-outs in this time do not count toward demotion |
 | `min_request_interval` | duration, `0s` to `60s` | `0s` | Pacing of the device: least time between two requests to it, on top of the channel's |
@@ -948,7 +955,10 @@ that it takes past 16.
 `restart_indication` is a list of `{ point, rule }`, where `rule` is
 `decreases` (a run-time or uptime counter going back), `changes` (an identity
 or boot counter), or `{ equals: <value> }` (a power-up flag). When one holds,
-the driver treats the device as restarted (driver interface contract).
+the driver treats the device as restarted (driver interface contract 7.6).
+`decreases` fires on every decrease, a counter's wrap included: one false
+restart per wrap period, with the effects of 7.6: one more identity check,
+and `startup_grace` re-armed at most once per full poll period.
 
 ### 4.10 Shared keys and defaults
 
@@ -992,7 +1002,8 @@ driver interface contract's (timeouts and the frame time), stated once
 there: a request with no first byte by its end on the wire plus `timeout`
 has timed out; after the first byte, the expected answer has its frame time
 at the channel's character format plus a margin of the larger of 3.5
-characters and 20 ms. On a TCP channel the line time is zero; on
+characters and 20 ms, and on `rtu_over_tcp` the `timeout` (or the write's)
+when that is longer (D-372). On a TCP channel the line time is zero; on
 `rtu_over_tcp` the serial line behind the gateway is not seen by the
 driver, so the `timeout` given must cover the gateway's time on its line.
 **`write_timeout`** is the same for a write, plus `write_timeout_per_value`
@@ -1008,9 +1019,11 @@ channel's and the device's pacing, and each list or write at most the
 refused (CF-645, the check mode of section 13.1, step 7), naming the
 channel, the parts and the budget: lower `write_timeout` or split the
 channel, so that an orderly shutdown ends within the driver unit's stop
-time of 65 s. A channel whose writes are all single steps, as every Modbus
-write is, stays within 62 s. A disabled channel, and an `io` channel, have
-no stop budget.
+time of 65 s. On `rtu_over_tcp` the rest of a forwarded answer has the
+time-out again, so each step counts its `write_timeout` twice, and the
+message says so (D-372). A channel whose writes are all single steps, as
+every Modbus write is, stays within 62 s. A disabled channel, and an `io`
+channel, have no stop budget.
 
 Warning CW-608 is given when the requests of a poll group, with their line
 times and the pacing, cannot be served within the group's period
@@ -1065,7 +1078,7 @@ Keys of every tag in `tags/*.yaml`:
 | `description`, `unit`, `range`, `enum` | | none | As for points |
 | `area` | area reference | none; required for `manual` | Permissions and grouping |
 | `alarms`, `logging` | | none, not logged | Sections 8, 6 |
-| `retain` | bool | `true` for `manual`, else `false` | Section 5.2 |
+| `retain` | bool | `true` for `manual` other than STRING, else `false` | Section 5.2 |
 | `retain_now` | bool | `false` | `internal` and `manual` only; needs `retain` (CF-506) |
 | `retain_max_age` | duration | none | Section 5.2 |
 
@@ -1082,7 +1095,8 @@ Keys of one kind only:
 ### 5.2 Retained values and their age
 
 - `retain: true` makes the tag RETAIN in the tag set (tag database contract
-  12). A STRING tag cannot be retained (CF-507). `retain_now` adds
+  12). A STRING tag cannot be retained (CF-507, at `retain: true`), so a
+  manual STRING tag without `retain` is not retained. `retain_now` adds
   RETAIN_NOW and needs `retain` (CF-506).
 - `retain_max_age` (#89) is an optional bound on the age of a restored value,
   a duration from `5m` to `3650d`, unset by default; a smaller or larger one
@@ -1114,6 +1128,13 @@ Keys of one kind only:
   they judge; the library implements both. Until the service that owns a
   tag passes its bounds at attach (#101), `retain_max_age` is validated
   but has no effect, and `scada-conf` warns (CW-510).
+- **A unit without a time source** (`time.sync.mode: none`, section 3). The
+  age of a value last seen in another boot is then unknown, so after a
+  power cut or a reboot every value with a bound restores BAD, however
+  short the downtime. A restart of a service within one boot is judged by
+  CLOCK_BOOTTIME and is not affected (tag database contract 3, 12).
+  `scada-conf` warns at each `retain_max_age` on such a unit (CW-511),
+  beside CW-510 (#136 c58.3, D-378).
 
 ### 5.3 Counters and double points
 
@@ -1311,7 +1332,9 @@ pattern_string = '"' { any character but '"' } '"' ;      (the pattern argument 
 `STRING` (parameters of type `string` and `enum`, and string literals) and
 `SET` (parameters of type `set`). A BOOL tag reads as BOOL, INT64 as INT,
 FLOAT64 as REAL; a UINT64 tag reads as INT, and its value above 2^63 − 1
-gives a BAD result with OVERFLOW. STRING tags cannot be used (CF-522).
+gives a BAD result with OVERFLOW. STRING tags cannot be used (CF-522), except
+as the argument of `quality(x)`, `age(x)` and `is_good(x)`, which read a
+tag's status and not its value (#136 c29.21, D-395).
 
 | Operator | Operands | Result |
 | --- | --- | --- |
@@ -1356,7 +1379,7 @@ Functions:
 | `bit(a, n)` | INT, INT | BOOL |
 | `sum`, `avg`, `min_of`, `max_of`, `count_good` | one pattern string, or two or more tag references | `avg`: always REAL. `sum`, `min_of`, `max_of`: INT when every input is INT, REAL when any is REAL (a pattern that matches INT and REAL tags gives REAL). BOOL inputs are refused for these four (CF-523); `count_good` takes inputs of any type but STRING and gives INT. Aggregates: `quality: ignore_bad` leaves BAD inputs out |
 | `moving_avg(x, T#5m)`, `rate(x, T#1m)`, `totalise(x, T#1h)` | a tag reference and a TIME literal | REAL. `rate` is change per second over the window; `totalise` integrates `x`, a rate per given time, into a quantity. Each call keeps its own state in the task; the window is 1 to 10,000 task cycles (CF-524) |
-| `quality(x)`, `age(x)`, `is_good(x)` | a tag reference | INT (`GOOD`, `UNCERTAIN`, `BAD` are the INT constants 0, 1, 2 of the tag database; compare with `=`, not `<`), TIME, BOOL |
+| `quality(x)`, `age(x)`, `is_good(x)` | a tag reference, a STRING tag included | INT (`GOOD`, `UNCERTAIN`, `BAD` are the INT constants 0, 1, 2 of the tag database; compare with `=`, not `<`), TIME, BOOL |
 | `tag("name")` | a `pattern_string` with no wildcard | the tag |
 
 The transcendental functions and `**` are not correctly rounded by every C
@@ -1403,7 +1426,7 @@ policies:
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `aggregate_tiers` | list of `{ name, interval }`, 1 to 4 | `1m` and `1h` | Reference 9.1. Intervals from `1s` to `1d`, increasing, each a whole multiple of the one before (CF-801) |
-| `default_policy` | policy reference | none | Policy of tags that give no `logging`. Without it, such tags are not logged |
+| `default_policy` | policy reference | none | Policy of tags that give no `logging`. Without it, such tags are not logged. It logs a STRING tag `on_change`, whatever its `mode`, with its other settings |
 | `policies` | map of identifier to settings | none | Named settings |
 
 Settings (reference 9.1):
@@ -1411,17 +1434,25 @@ Settings (reference 9.1):
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `mode` | `on_change`, `periodic`, `both` | Required |
-| `deadband` | number or percentage | `on_change`: least change that gives a sample. Default 0 (every change) |
+| `deadband` | number or percentage, at least 0 | `on_change`: least change that gives a sample. Default 0 (every change) |
 | `interval` | duration, `10ms` upward | `periodic`, `both`: sample period, required for them. `on_change`: the least time between two samples of the tag, a rate limit (as in the reference 12.3 example, `{ policy: process_default, interval: 1s }` on an `on_change` policy); a change within it is sampled when it ends, so the last value is never lost |
 | `max_interval` | duration | `on_change`, `both`: a sample is forced after this time |
 | `raw_retention` | duration | Required |
 | `tiers` | map of tier name to duration | Tiers kept and their retention; a tier not listed is not kept; an unknown tier name is CF-310 |
 
+No policy is named `none` (CF-212 at its name): `none` is the word for
+"not logged" below, so a tag could not name such a policy (#136 c10.O7,
+D-390).
+
 The `logging` key of a tag or point takes one of: a policy name; `none`; a map
 `{ policy, <settings> }` whose settings override the policy's one by one; or a
 map of settings without `policy`, complete by itself (`mode` and
 `raw_retention` required, CF-802). A STRING tag is logged `on_change` only
-(CF-803).
+(CF-803). A STRING tag without `logging` takes `default_policy` with the
+mode `on_change`, whatever the policy's mode, and the policy's other
+settings: its `interval` is then the least time between two samples. A
+STRING tag that names a `periodic` or `both` policy, or gives such a `mode`,
+is CF-803.
 
 - Quality changes are always logged (reference 9.1).
 - **Retention classes** are derived after every tag's settings are resolved:
@@ -1521,13 +1552,13 @@ An output is the configured controllable point of reference 8.1. Keys:
 | `limits` | `{ min, max, ranges, rate, release }` | none | Value validation (reference 8.2, step 4), in engineering units: `min`, `max`, or `ranges`, a list of `[lo, hi]` intervals (a union); `rate` (most change per second); `release` (below) |
 | `interlocks` | list of interlock references, or `{ on: [...], off: [...] }` | required for kinds other than `setpoint` | Reference 8.2, step 5. The map form gives the interlocks per commanded direction (a close only when an earth switch is open, an open always). Ruled by the product owner (O-21) |
 | `refresh` | duration, `1s` to `1d` | none | `kind: setpoint` only. The driver writes the accepted value again at this period, for devices whose setpoint lapses or that fall back when writes stop. Ruled by the product owner (X-5) |
-| `auto_deadband` | number | 0 | For `setpoint` outputs driven by a program: `scada-control` posts a new AUTO request only when the value moved by more than this (reference 7.2, step 3 posts on change) |
+| `auto_deadband` | number, at least 0 | 0 | For `setpoint` outputs driven by a program: `scada-control` posts a new AUTO request only when the value moved by more than this (reference 7.2, step 3 posts on change) |
 | `safe_state` | per kind: `off`, `on` or `hold` for `single` and `double` (for `double`, `off` is code 1 open, `on` code 2 closed); `{ value }`, `{ raw }` or `hold` for `setpoint`; `hold` only for `step`, `pulse` and `trigger` | required (reference 12.5). A fail-safe key with `safe` and a `safe_state` of `hold` is CF-722 | The state the output is driven to when a rule says "safe". `value` is in engineering units, `raw` is the raw pattern written as it stands (section 2.3). A `step`, `pulse` or `trigger` has no safe action: its `safe_state`, `on_shutdown`, `on_control_loss` and `on_generation_change` must be `hold` (CF-719) |
 | `failsafe_retry` | duration, `1s` to `60s` | `5s` | The first interval at which a fail-safe write that was not confirmed is repeated while its condition holds; it doubles after each time-out, up to 60 s (driver interface contract 8.13.4, section 7.4) |
 | `failsafe_max_refusals` | 1 to 10 | 3 | After this many refusals of the fail-safe write (as the driver interface contract 8.13.4 counts them), the repeats stop, `<output>.failsafe` becomes 3 and an alarm is raised; they also stop when a write limit is spent; a new condition starts them again (8.13.3, 8.13.4) |
-| `on_shutdown` | `hold`, `safe`, `release` | `safe` for a target of `scada-io` (reference 6.5); `hold` otherwise, remote switching outputs included (below) | Section 7.4 |
-| `on_control_loss` | `{ action: hold \| safe \| release, after }` | `{ action: safe, after: 0s }` for a target of `scada-io`; `{ action: safe, after: 30s }` for a remote switching output (below); `{ action: hold }` otherwise | Section 7.4: `scada-control` down while the output is in AUTO; `after` from `0s` to `10m` |
-| `on_generation_change` | `hold`, `safe` | `hold` | During a coordinated restart of the data plane (reference 5.5, 19.2: "each output's behaviour during the restart" is a setting). An output goes safe anyway when the restart exceeds its limit |
+| `on_shutdown` | `hold`, `safe`, `release` | `safe` for a `single`, `double` or `setpoint` output on `scada-io` (reference 6.5); `hold` otherwise: remote switching outputs (below), a `step`, `pulse` or `trigger` on every protocol, and a dangerous target | Section 7.4 |
+| `on_control_loss` | `{ action: hold \| safe \| release, after }` | `{ action: safe, after: 0s }` for a `single`, `double` or `setpoint` output on `scada-io`; `{ action: safe, after: 30s }` for a remote switching output (below); `{ action: hold }` otherwise, a `step`, `pulse` or `trigger` and a dangerous target included | Section 7.4: `scada-control` down while the output is in AUTO; `after` from `0s` to `10m` |
+| `on_generation_change` | `hold`, `safe` | `hold` | During a coordinated restart of the data plane (reference 5.5, 19.2: "each output's behaviour during the restart" is a setting). Both values hold the output while the restart runs, and both send it safe once the restart exceeds its limit, measured by its writer (driver interface contract 8.13.1 and 8.13.2; section 13.5, G6). `safe` does not act at the start of the restart. In this version the two values behave the same; the key is kept for compatibility (D-367; follow-up #593). The one difference is interim: until a protocol driver carries out 8.13, it refuses orders to an output with `safe` (driver interface contract 8.13, R-22) |
 | `task` | task reference | the task of the program that drives it, else `normal` | Owner of the AUTO request tag |
 | `termination_timeout` | duration | reserved | For two-phase results of phase 9 (driver interface contract) |
 
@@ -1598,9 +1629,17 @@ Rules (each has its code in section 10):
   select and operate together at OPERATE, which needs a device window of at
   least twice the device's `timeout` (CF-716).
 - A target point that is `dangerous` makes the output dangerous: no program
-  may drive it (CF-705), it cannot have `refresh` or a `safe_state`,
-  `on_shutdown`, `on_control_loss` or `on_generation_change` other than `hold`, which are its defaults whatever the target (CF-705), and
-  `reason_required` and `reauth` are forced true.
+  may drive it (CF-705), it cannot have `refresh`, or a `safe_state`,
+  `on_shutdown`, `on_control_loss` or `on_generation_change` other than
+  `hold` (CF-705), and `reason_required` and `reauth` are forced true. Its
+  `on_shutdown`, `on_control_loss` and `on_generation_change` default to
+  `hold` on every protocol. Its `safe_state` has no default and must be
+  written, as on every output (CF-710).
+- A `step`, `pulse` or `trigger` output defaults to `hold` in every
+  fail-safe key, on `scada-io` too, since it has no safe action (CF-719).
+  On `scada-io`, where the other kinds default to `safe`, one that leaves
+  out `on_shutdown` or `on_control_loss` is CW-725; writing the key (`hold`)
+  makes the hold a decision (#136 c44.T4, D-367).
 - `refresh` only with `kind: setpoint`, a `volatile` target, no `sbo` and no
   `dangerous` (CF-714). A target with `storage: nvm` cannot be driven by a
   program (CF-706).
@@ -1622,8 +1661,8 @@ Rules (each has its code in section 10):
   started again leaves such outputs as they were. With `safe_state: hold` (a
   breaker that keeps its position), a `dangerous` output (CF-705), and the
   kinds `setpoint`, `step`, `pulse` and `trigger`, both defaults stay
-  `hold`. A `scada-io` output keeps `on_shutdown: safe` and `{ action:
-  safe, after: 0s }`. The control-loss default departs from reference 14.4,
+  `hold`. A `single`, `double` or `setpoint` output on `scada-io` keeps
+  `on_shutdown: safe` and `{ action: safe, after: 0s }`. The control-loss default departs from reference 14.4,
   section 16.
 - A remote switching output whose `on_control_loss` is set explicitly so
   that it holds on control loss (`hold`, or an `action` of `hold`) while its
@@ -1707,11 +1746,11 @@ driver interface contract's (protocol drivers) and #107's (`scada-io`);
 
 | Situation | Key | Values | Delay | Default, `scada-io` output | Default, remote output |
 | --- | --- | --- | --- | --- | --- |
-| Orderly stop of the writer of the target (the driver or `scada-io`), an update | `on_shutdown` | `hold`, `safe`, `release` | none | `safe` (reference 6.5) | `hold`, remote switching outputs included, so that a driver stop or update does not stop pumps (ruling O-12) |
-| `scada-control` reads as down while the output is in AUTO | `on_control_loss` | `hold`, `safe`, `release` | `after` | `safe` at once (reference 6.5) | `safe` after 30 s for a remote switching output; `hold` for the others (ruling O-12) |
+| Orderly stop of the writer of the target (the driver or `scada-io`), an update | `on_shutdown` | `hold`, `safe`, `release` | none | `safe` (reference 6.5) for a `single`, `double` or `setpoint`; `hold` for a `step`, `pulse` or `trigger` (CW-725 where left out) and a dangerous target | `hold`, remote switching outputs included, so that a driver stop or update does not stop pumps (ruling O-12) |
+| `scada-control` reads as down while the output is in AUTO | `on_control_loss` | `hold`, `safe`, `release` | `after` | `safe` at once (reference 6.5) for a `single`, `double` or `setpoint`; `hold` for a `step`, `pulse` or `trigger` (CW-725 where left out) and a dangerous target | `safe` after 30 s for a remote switching output; `hold` for the others (ruling O-12) |
 | The requester of a refreshed setpoint reads as down (`scada-control` in AUTO, `scada-cmd` in MANUAL) | none | refreshing stops; in AUTO `on_control_loss` then applies; in MANUAL the device's own fallback acts | | | |
 | `scada-cmd` reads as down while the output is in MANUAL | none | hold: an operator-held output does not drop at a restart of `scada-cmd` | | hold | hold |
-| Coordinated restart of the data plane (a generation change) | `on_generation_change` | `hold`, `safe`; safe anyway when the limit is exceeded, measured by the writer itself (reference 5.5, 19.2; section 13.5, G6) | `data_plane.generation_change_limit` | `hold` | `hold` |
+| Coordinated restart of the data plane (a generation change) | `on_generation_change` | `hold`, `safe`: both hold while the restart runs and go safe once it exceeds its limit, measured by the writer itself (reference 5.5, 19.2; section 13.5, G6; driver interface contract 8.13.2) | `data_plane.generation_change_limit` | `hold` | `hold` |
 | The unit or its link to the device fails | none on the unit | the device's own communication-loss behaviour, set on the device (reference 14.4) | | | |
 | After a restart | `areas.<area>.auto_resume` | outputs are not driven until a full control cycle with valid inputs and the restore of retained modes and setpoints; AUTO resumes per area | | A GPIO output must be given a level when it is requested: its `at_start` key (Annex B) | |
 
@@ -1794,7 +1833,7 @@ Keys of an alarm:
 | `name` | tag name | none | Required for `type: expression`: the base name of its state tags |
 | `type` | `high_high`, `high`, `low`, `low_low`, `deviation`, `rate_of_change`, `state`, `bad_quality`, `expression` | required | Reference 10.1 |
 | `limit` | number, or tag reference | required for the four limit types, `deviation`, `rate_of_change` | A tag reference makes the limit adjustable (reference 10.1) |
-| `deadband` | number or percentage | 0 | Hysteresis on return to normal |
+| `deadband` | number or percentage, at least 0 | 0 | Hysteresis on return to normal |
 | `setpoint` | tag reference | required for `deviation` | Alarm when the absolute difference exceeds `limit` |
 | `per` | duration | `1s` for `rate_of_change` | Rate is change per this time |
 | `alarm_on` | value or list | required for `state` | Values, or enumeration names, that are the alarm state |
@@ -1810,7 +1849,9 @@ Keys of an alarm:
 
 - Limits are checked against the type: `high_high` above `high`, `low` above
   `low_low`, where both are numbers (CF-813). An alarm on a STRING tag is
-  CF-814, a limit alarm on a BOOL tag CF-815.
+  CF-814. On a BOOL tag, an alarm of one of the six types that take a
+  `limit` (the four limit types, `deviation`, `rate_of_change`) is CF-815;
+  `state` and `bad_quality` are allowed.
 - Every alarm gets generated state tags owned by `scada-alarm` (section 12.5).
   They are retained, so acknowledgement and shelving survive a restart
   (reference 10.2), and refuse `retain_max_age` (section 5.2).
@@ -1842,7 +1883,11 @@ tasks:
 | `tasks.<name>.programs` | list of program references | `[]` | The ordered list of programs (reference 7.1) |
 
 - Without `control/tasks.yaml`, the tasks `fast` (10 ms), `normal` (100 ms)
-  and `slow` (1 s) exist (reference 7.1). A file replaces them all.
+  and `slow` (1 s) exist (reference 7.1). A file replaces them all. What
+  falls to the default task `normal` (a virtual tag or an interlock
+  without `task`, an internal tag without `task` that no program writes,
+  an output without `task` that no program drives) needs a `normal` in
+  that file: without it, each is CF-310 at its name (stage 5).
 - The shortest period of the tree's tasks, capped at 100 ms, is
   `scada-io`'s scan period, and 10 ms when the tree has no task (a
   `tasks.yaml` whose `tasks` is empty). Validation writes it into `io`'s
@@ -1979,7 +2024,8 @@ knowledge: `scada-conf` runs each protocol's `configure` (section 13.1),
 whose refusals carry codes CF-650 to CF-699, listed in the protocol's annex,
 and the shared driver framework's own refusals and warnings on the same run
 carry CF-641 to CF-649 and CW-641 to CW-649 (10.6). The framework also gives
-CW-606 and CW-608 on that run, because both need the block plans.
+CW-606, CW-608 and CW-609 on that run, because all three need the block
+plans.
 The driver interface contract cites these codes; its own codes are for
 runtime diagnostics only.
 
@@ -2022,7 +2068,7 @@ runtime diagnostics only.
 | CF-302 | A tag name used twice; not an interlock given twice, which is CF-303 alone (section 7.3) | `tag {name} is defined twice; first at {file}:{line}` |
 | CF-303 | A device, channel, template, policy, area, program, task, enumeration or interlock name used twice | `{kind} {name} is defined twice; first at {file}:{line}` |
 | CF-310 | A reference that does not resolve | `{kind} {name} does not exist` |
-| CF-311 | A pattern that matches nothing | `pattern {pattern} matches no tag` |
+| CF-311 | A pattern that matches nothing: a tag pattern of an expression, or a point pattern of `applies_to` (4.9) | `pattern {pattern} matches no {tag\|point}`: `tag` for an expression's pattern, `point` for `applies_to`'s (#136 c25.8, D-391) |
 | CF-312 | A reference to a tag of the wrong type | `{name} must be a {type} tag` |
 
 ### 10.4 Templates and instances (CF-4xx)
@@ -2052,13 +2098,14 @@ runtime diagnostics only.
 | CF-504 | A `value_type` that cannot hold the raw value | `{name}: value_type {type} cannot hold {raw_type}` |
 | CF-505 | A percentage without `range` | `{name}: a percentage needs range` |
 | CF-506 | `retain_now` or `retain_max_age` without `retain` | `{key} needs retain: true` |
-| CF-507 | A STRING tag retained | `string tags cannot be retained` |
+| CF-507 | A STRING tag with `retain: true` | `string tags cannot be retained` |
 | CF-508 | `retain_max_age` on a mode, authority, alarm state or counter tag (#89) | `retain_max_age is not allowed on {kind} tags` |
 | CF-509 | `retain_now` on a point tag or virtual tag | `retain_now is allowed on internal and manual tags only` |
 | CW-510 | `retain_max_age` before the service that owns the tag passes its bounds at attach (#101) | `retain_max_age has no effect until the service that owns the tag supports it` |
+| CW-511 | `retain_max_age` on a unit whose `time.sync.mode` is `none` (section 5.2; #136 c58.3, D-378) | `retain_max_age restores the value BAD after every reboot or power cut: time.sync.mode is none` |
 | CF-520 | Expression syntax | `expression: {reason} at column {col}` |
 | CF-521 | An ambiguous `.quality` or `.age` | `{ref} is both a tag and an attribute; use quality() or age()` |
-| CF-522 | A STRING tag in an expression | `string tag {name} cannot be used in an expression` |
+| CF-522 | A STRING tag in an expression, except as the argument of `quality()`, `age()` or `is_good()` (5.6; D-395) | `string tag {name} cannot be used in an expression; use quality({tag}), age({tag}) or is_good({tag})`, `{tag}` the name unquoted |
 | CF-523 | A type mismatch | `expression: {reason}` |
 | CF-524 | A time function window out of range | `{function}: the window must be 1 to 10000 cycles of task {task}` |
 | CF-525 | A cycle of virtual tags | `virtual tags form a cycle: {names}` |
@@ -2080,10 +2127,11 @@ runtime diagnostics only.
 | CF-603 | An address not valid for the protocol | `{name}: {reason}` |
 | CF-604 | An unknown poll group | `poll group {name} does not exist on channel {channel}` |
 | CF-605 | More devices on a channel than `limits.max_devices_per_channel` | `channel {name} has {n} devices, the limit is {limit}` |
-| CW-606 | Pacing cannot serve a poll group. Ruled by the product owner (X-13): a warning. Given by a protocol's check mode at stage 7 (13.1), from the block plans: the larger of the group's requests of one period times the channel's `min_request_interval`, and each unit's times its interval; a lower bound | `channel {name}: poll group {group} needs about {needed} per cycle at the configured pacing, its period is {period}` |
+| CW-606 | Pacing cannot serve a poll group. Ruled by the product owner (X-13): a warning. Given by a protocol's check mode at stage 7 (13.1), from the block plans: the larger of the group's requests of one period times the channel's `min_request_interval`, and each unit's times its interval; a lower bound. Groups are served by priority (driver interface contract 6.2), so a lower-priority group on the same channel may be starved too | `channel {name}: poll group {group} needs about {needed} per cycle at the configured pacing, its period is {period}` |
 | CW-607 | The slowest poll period or `backoff_max` is longer than the device's `idle_timeout` and `keepalive` is off | `device {name}: the connection may be closed between polls; set keepalive` |
 | CW-608 | The requests of a poll group, with their line time at the channel's baud rate (section 4.11), do not fit its period. Serial lines only; given by a protocol's check mode at stage 7 (13.1): each request's frame, its longest answer's and the 3.5-character silences, at the channel's character format. The pacing is not counted here; it is CW-606's | `channel {name}: poll group {group} needs {needed} on the line, its period is {period}` |
-| CF-610 | Points decoded from one side-effect range in different poll groups; a side-effect range used by an identity check or a write; a side-effect or `exclusive` range that overlaps another range kind | `range {range} of device {device}: {reason}` |
+| CW-609 | A device of a protocol driver that no request can probe without reading a `side_effect` or `exclusive` range (driver interface contract 7.4; #136 c8.1, D-366): it has no probe request, no identity cycle, and a poll request that reads such a range, or it reads nothing. Given by a protocol's check mode at stage 7 (13.1), from the block plans, at the device; not for a disabled device. Once demoted or refusing, such a device is not probed: a reconnect after a lost connection or a restart polls it again; on a serial line, or on a connection that other devices keep alive, only a restart polls it again. Add a readable point outside every range, or an identity check, to have it probed | `device {name}: no request can probe it without reading a side_effect or exclusive range; once demoted it is polled again only after a reconnect or a restart (a reload that changes it, or of the process)` |
+| CF-610 | Points decoded from one side-effect range in different poll groups; a side-effect range used by an identity check or a write; a `no_read` range read by a point or an identity check; a side-effect or `exclusive` range that overlaps another range kind | `range {range} of device {device}: {reason}` |
 | CF-611 | `max_age` below `update_period` | `point {name}: max_age is shorter than the device's update period` |
 | CF-612 | A companion (exponent, quality, time, health) in another poll group than the point that uses it, or not read by the same device | `point {name}: {companion} must be in poll group {group}` |
 | CF-613 | A double point without a needed `states` map | `point {name}: states must be given` |
@@ -2128,6 +2176,7 @@ runtime diagnostics only.
 | CF-723 | `release` in a fail-safe key of an output that is not a `setpoint` (a release value has a meaning only for a setpoint, driver interface contract 8.3) | `output {name}: release is only for setpoints` |
 | CF-722 | `safe` in `on_shutdown`, `on_control_loss` or `on_generation_change` while `safe_state` is `hold` | `output {name}: action safe needs a safe_state other than hold` |
 | CF-724 | `limits.rate` on an output whose target is `wo` (section 7.2). #136 | `output {name}: limits.rate needs a reference value, and none exists for a write-only target` |
+| CW-725 | A `step`, `pulse` or `trigger` output on `scada-io`, not `dangerous`, without `on_shutdown` or without `on_control_loss`'s `action` (section 7.2; #136 c44.T4, D-367) | `output {name}: a {kind} on scada-io holds on shutdown and on control loss; write {keys} to say so`, where `{keys}` names what is missing: `on_shutdown`, `on_control_loss.action`, or both |
 | CW-721 | A `single` or `double` output on a protocol driver, not `dangerous`, with `safe_state` `off` or `on`, whose `on_control_loss` is set explicitly so that it holds on control loss (section 7.2, ruling O-12) | `output {name} holds on control loss although its safe_state is {state}` |
 
 ### 10.8 Alarms and logging (CF-8xx)
@@ -2136,14 +2185,14 @@ runtime diagnostics only.
 | --- | --- | --- |
 | CF-801 | Tier intervals not increasing or not multiples | `aggregate tier {name}: {reason}` |
 | CF-802 | Inline logging settings without `mode` or `raw_retention` | `logging of {name} needs {key}` |
-| CF-803 | A STRING tag logged other than `on_change` | `string tag {name} can be logged on change only` |
+| CF-803 | A STRING tag whose `logging` gives a mode other than `on_change` | `string tag {name} can be logged on change only` |
 | CW-804 | More than 32 retention classes | `{n} retention classes; more than 32 increases the number of open files` |
 | CW-805 | A logging interval finer than the tag's refresh | `{name}: interval {i} is finer than the tag's refresh {r}` |
 | CF-811 | `priorities`, `max_shelve` or `classes` in two files | `{key} is given in {a} and {b}` |
 | CF-812 | Two alarms of one id on one tag | `tag {name} has two alarms with id {id}` |
 | CF-813 | Limits in the wrong order | `tag {name}: {a} must be above {b}` |
 | CF-814 | An alarm on a STRING tag | `string tag {name} cannot have alarms` |
-| CF-815 | A limit alarm on a BOOL tag | `BOOL tag {name} cannot have a {type} alarm` |
+| CF-815 | A limit, `deviation` or `rate_of_change` alarm on a BOOL tag | `BOOL tag {name} cannot have a {type} alarm` |
 
 ### 10.9 Control (CF-9xx)
 
@@ -2187,6 +2236,7 @@ runtime diagnostics only.
 | CF-1016 | The expanded file of one process would exceed the limits of section 13.3 (size, nodes, depth) | `process {name}: the expanded configuration has {n} {unit}, the limit is {limit}` |
 | CF-1014 | A task named `cmd` (its queues would be those of `scada-cmd`, section 12.3) | `task name cmd is reserved` |
 | CW-1015 | A process needs more threads, descriptors or locked memory than the limits of its installed unit (`/usr/share/scada/unit-limits.json`, installed with the units by #105). Nothing writes a unit file at run time | `process {name} needs {n} {resource}; its unit allows {limit}` |
+| CW-1017 | A `data_plane.processes` entry for a process the tree does not run (section 3; #136 c61.5, D-392). Stage 6 | `data_plane.processes.{process} names no process of the tree` |
 
 A refusal of the tag-set builder names the configuration line that caused it:
 the tag's definition, the channel file of an owner, `system.yaml` for data
@@ -2404,7 +2454,7 @@ case) is CF-1014, so that its queues cannot be those of `scada-cmd`:
 | Point tag `<device>.<point>` | The channel's owner | `value_type` (section 4.7) | RETAIN if `retain`; WRITABLE_BY_COMMAND if the target of an output |
 | Bit tag of a point | The channel's owner | BOOL | RETAIN if its `retain` |
 | Internal tag | `control.<T(task)>` | `value_type` | RETAIN, RETAIN_NOW as given |
-| Manual tag | `cmd` | `value_type` | RETAIN (default true), RETAIN_NOW as given |
+| Manual tag | `cmd` | `value_type` | RETAIN (default true, false for STRING), RETAIN_NOW as given |
 | Virtual tag | `control.<T(task)>` | From `expr` | RETAIN if `retain` |
 
 ### 12.5 Generated tags
@@ -2803,7 +2853,7 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   - `<code>\t<file>\t<line>\t<column>\t<message>`: a diagnostic. `code` is
     `CF-NNN` or `CW-NNN`, with NNN from 650 to 699 (the protocol's codes,
     listed in its annex) or from 641 to 649 (the shared driver
-    framework's, 10.6), or exactly `CW-606` or `CW-608` (the framework's
+    framework's, 10.6), or exactly `CW-606`, `CW-608` or `CW-609` (the framework's
     warnings from the block plans, 10.6; never as `CF`); `message` is not
     empty.
   - `note\t<kind>\t<file>\t<line>\t<column>\t<detail>`: a note of the
@@ -2829,8 +2879,8 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   10,000 lines of at most 4 KiB with the line feed, read by a strict line
   parser that is a fuzz target (section 14). An output over a limit, a
   line outside the form above, a code outside the protocol's range and the
-  framework's (CF-641 to CF-649, CW-641 to CW-649, CW-606, CW-608, 10.6),
-  `CF-606` or `CF-608`, or an exit status
+  framework's (CF-641 to CF-649, CW-641 to CW-649, CW-606, CW-608, CW-609,
+  10.6), `CF-606`, `CF-608` or `CF-609`, or an exit status
   that disagrees with the lines (exit 0 with an error line, exit 1 with
   none) is CF-1012, and so is exit 2 whatever was written. A framework code
   is accepted and reported as it is, not as CF-1012. Diagnostics the check
@@ -3737,7 +3787,8 @@ order of section 1.4. The tests run on x86-64 and ARM64.
    tag (CF-403); a device name of 101 bytes is CF-212 (#119).
 9. `heartbeat_check_ms` 400 with a `retain_now` tag is valid; 401 is CF-1010
    with its message (#96).
-10. `retain_max_age` on an internal tag is valid with CW-510; on an output
+10. `retain_max_age` on an internal tag is valid with CW-510, and with
+    CW-511 beside it on a unit with `time.sync.mode: none`; on an output
     mode tag (through an override), an authority tag, an alarm state tag and
     a counter it is CF-508 (#89).
 11. Expressions: every operator and function of section 5.6 with every type
@@ -3858,7 +3909,11 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     CW-660; an output line that no output targets gives CF-663; a
     simulator channel gives CW-664; each profile rule of B.3 broken gives
     CF-665, and each profile it allows is accepted (0.26); a chip named
-    by number (`gpiochipN`) or by a `/dev/` path gives CF-666 (0.26.1); a line, chip or
+    by number (`gpiochipN`) or by a `/dev/` path gives CF-666 (0.26.1);
+    a file with an output gives CW-668 from 3,500 points and CF-667 above
+    18,000, and one without outputs neither (0.41); a chip label or line
+    name of 32 bytes or more gives CF-669, one of 31 bytes none, counted in
+    bytes (0.45); a line, chip or
     IIO channel that is not present gives no
     validation code (the check mode opens nothing, test 22); the stop step's set (outputs with `on_shutdown` `safe` or
     `release`) read from an expanded file. The behaviour (control loss,
@@ -4148,6 +4203,23 @@ the reference finds it.
 | 0.32 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 1, c47.6; the clarification https://github.com/Malekkz/MBox/issues/136#issuecomment-8058602198; #565, D-365). 10: CW-712 is retired and kept reserved. A switching output with `interlocks: []`, or with the map form and both lists empty, gets no diagnostic: the empty list is the decision ruling O-21 asks for. A switching output without `interlocks` is still refused with CF-711 (O-21 unchanged). **Migration:** CW-712 is no longer emitted; no tree that was accepted is refused, and none that was refused is accepted. A tree's warnings, and their count in `scadactl config validate` and the commit question, drop by one for each output with an empty interlock list. |
 | 0.33 | 2026-12-25 | Ruled by the committee under the product owner's delegation (#136 batch 2, C-23 option B and C-22 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-371). 5.6: the quoting advice ("Quoting in YAML") and CW-530, a stage 3 warning for every scalar typed as an expression that a YAML comment ended, interlock `condition` above all; the misreadings and CW-531, a stage 5 warning for a subtraction written with no space, or a literal word as written, whose text names an existing tag. 10.5: the two rows. **Migration:** none. Both are warnings: every tree that validated still validates, and the same tree is committed; a tree with such an expression now reports the warning. Erratum, with no change of behaviour: the header's "Agrees with" cites tag database contract 2.11 (D-369), not 2.10. |
 | 0.34 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c64 option A and c10.O4 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-373). 9.2 and 10.9: CF-917, at stage 5, for an output whose `task` is not the task of the program that drives it, at that `task`; it replaces the interim CF-1011 of stage 6 (D-163), which stays as a guard. 7.3 and 10.3: one interlock given twice is CF-303 alone, no longer CF-302 for its tag as well; an interlock with the name of another tag is still CF-302. **Migration:** no tree changes from accepted to refused or back. A tree whose output is driven from another task than its `task` was refused with CF-1011 at stage 6 and is now refused with CF-917 at stage 5, which offline validation also reports. A tree with an interlock given twice reports one error fewer. |
+| 0.35 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c43.2 option A and c61.3 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-374). A.4 and 10.6: a `no_read` range read by a point or an identity check is CF-610 at stage 5, as the framework's planner refuses it at stage 7 (CF-641, kept); writing it is allowed. 9.1: what falls to the default task `normal` (a virtual tag or interlock without `task`, an internal tag without `task` that no program writes, an output without `task` that no program drives) needs it; without it each is CF-310 at its name, at stage 5. **Migration:** no tree changes from accepted to refused or back. A read of a `no_read` range was refused at stage 7 or at the driver's start (CF-641) and is now refused at stage 5 (CF-610), which offline validation also reports; an internal tag or output without the default task was refused at stage 6 (CF-1011) and is now refused at stage 5 (CF-310). |
+| 0.36 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 1, c44.T4, c47.5 and c71, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-367), with driver interface contract 0.47. 7.2 and 7.4: the `scada-io` defaults `on_shutdown: safe` and `on_control_loss: { action: safe, after: 0s }` are for a `single`, `double` or `setpoint` output; a `step`, `pulse` or `trigger` defaults to `hold` in every fail-safe key on every protocol, and a dangerous target holds by default. 7.2: the dangerous-output rule is reworded so that it gives no default `safe_state`, which stays required (CF-710). New **CW-725** for a `step`, `pulse` or `trigger` on `scada-io` that leaves out `on_shutdown` or `on_control_loss`. 7.2 and 7.4 (c71): `on_generation_change: safe` holds while the restart runs and goes safe once it exceeds its limit, as `hold` does (driver interface contract 8.13.2). **Migration:** the behaviour of `scada-conf` and the drivers does not change; the contract now says what they do. Silent change against the former text: it gave a `step`, `pulse` or `trigger` on `scada-io` the default `safe`, under which CF-719 refused one without these keys; `scada-conf` has defaulted them to `hold` since D-124, so such an output holds on shutdown and on control loss. CW-725 names each one where a key is left out; writing `on_shutdown: hold` and `on_control_loss: { action: hold }` silences it. No tree that this software accepted is refused. |
+| 0.37 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c35.25, c35.26 and c35.27, option B each, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-377). 5.1 and 5.2: a manual STRING tag without `retain` is not retained; CF-507 is at `retain: true` only. 6: `default_policy` logs a STRING tag `on_change` whatever its mode, with its other settings (`interval` as the least time between two samples); a STRING tag that names a `periodic` or `both` policy, or gives such a mode, stays CF-803. 8 and 10.8: CF-815 also covers `deviation` and `rate_of_change` on a BOOL tag. Migration: c35.25 and c35.26, no valid tree changes (a manual STRING tag without `retain`, and a STRING tag without `logging` under a periodic or `both` default policy, were refused and are now accepted); c35.27, a valid tree with a `deviation` or `rate_of_change` alarm on a BOOL tag is now refused with CF-815 at stage 5. |
+| 0.38 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 1, c8.1, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-366). 10.6: **CW-609**, a device that no request can probe without reading a `side_effect` or `exclusive` range, given by the framework at stage 7 with CW-606 and CW-608; 13.1 accepts it from a check (as a warning only; `CF-609` is CF-1012). **Migration:** a file with such a device, accepted without a word before, now gets CW-609 at stage 7; it stays valid. The device's behaviour once demoted changes with driver interface contract 7.4 (it is no longer probed by a poll cycle that reads its side-effect range). No key or default changes. |
+| 0.39 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c58.3 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-378). 5.2, 10.5 and 14 (test 10): new **CW-511** for a `retain_max_age` on a unit without a time source (`time.sync.mode: none`), where every value with a bound restores BAD after a power cut or a reboot because the age of a value from another boot is unknown; a restart of a service within one boot is judged by CLOCK_BOOTTIME and is not affected (tag database contract 3, 12). The batch 2 ruling's "after each restart" is corrected here (SCADA review of PR 605). It is given at each such key, beside CW-510, which is unchanged. **Migration:** no tree that was accepted is refused, and none that was refused is accepted. A tree with `time.sync.mode: none` has one more warning for each `retain_max_age`, and their count in `scadactl config validate` and the commit question grows by as many. |
+| 0.40 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, C-4 option A and C-6 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-379). 2.2, 6 and 8: a `deadband` is at least 0, as a number or a percentage; a negative one is CF-204 at stage 3, for a logging deadband and for an alarm's hysteresis. 7: `auto_deadband` is at least 0 as well (D-379 extends the ruling to every deadband). 4.4: a template parameter takes an optional `description`. Migration: a valid tree with a negative `deadband` (number or percentage) or a negative `auto_deadband` is now refused with CF-204 at stage 3; give 0 or a positive value. A parameter with `description`, CF-201 before, is now accepted; no valid tree changes for it. |
+| 0.41 | 2026-12-26 | 0.39 and 0.40 are other changes'. Ruled by the committee under the product owner's delegation, for 107-c2b-3 (#107; D-355). At a coordinated restart `scada-io` reads the new version's file within 500 ms to know which outputs end (driver interface contract 13.5); a file too large for that sends every output to its `on_shutdown`, although nothing is wrong with it. B.5: CF-667 refuses an `io` file with an output and more than 18,000 points, and CW-668 warns of one from 3,500 points. 18,000 is where the p99 of the read reaches the bound on the slowest machine measured, and 3,500 is below a fifth of the bound on every one (D-355). Both are provisional upper limits until the target board is measured (#41): they may then be raised with a minor version; a board slower than those measured would lower them, so it is measured before outputs go to hardware. A file without an output has no such limit. Test 20. **Migration:** no key, default, file format or `config_hash` changes. An `io` file with an output and more than 18,000 points is now refused, by validation and by `scada-io`; no tree of the corpus and no reference tree has as many. No installed `scada-io` serves outputs yet. |
+| 0.42 | 2026-12-26 | With driver interface contract DI-R2 (#136 batch 2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-370), so that the two contracts never disagree. 4.6 `lost_after_timeouts`: the word-for-word quote of DI 7.3 follows its new text (a probe's answer never empties the run; the eligible units leave out a device whose identity check is pending; with none eligible the run's length alone decides; D-10, D-15, c34.3). 4.6 `retries`: what is retried (D-12). 4.6 `backoff`: a re-demotion after a probe's recovery doubles it (c12.5). 4.9: `decreases` fires on a counter's wrap (c36.1). 10.6 CW-606: a lower-priority group may be starved too (c80). **Migration:** text aligned to DI-R2; no behaviour change. No key, default or `config_hash` changes. |
+| 0.43 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c17.1 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-381). A.1: `baud` is one of Linux's standard terminal rates from 300 to 4,000,000 bit/s, listed; another rate within that range is CF-205 at stage 3 (the ruling's "as CF-204" read as the existing stage-3 schema refusal; CF-205 is the code for a value outside an enumerated set). The Modbus `configure` refuses it too (CF-641, `baud {rate} is not a standard terminal rate (CS A.1)`), so check mode agrees. **Migration:** a tree with a `baud` within 300 to 4,000,000 that is not a standard rate (250,000, say), accepted before, is now refused at stage 3. Such a channel could never connect: the transport refused the rate at connect (D-141). No other tree changes. |
+| 0.44 | 2026-12-26 | Text aligned to driver interface 0.50, 7.1 (#136 batch 2, D-17 option B; #591; D-372); no other change. 4.11: on `rtu_over_tcp` the rest of an answer after its first byte has the `timeout`, or the write's, when that is longer than the frame time plus the margin. **Migration:** CF-645's stop budget now counts, on `rtu_over_tcp`, each write step's time-out a second time (driver interface 0.50), so a channel near 62 s may now be refused; no key, default or `config_hash` changes. The behaviour and its effect on command results are driver interface 0.50's. |
+| 0.45 | 2026-12-26 | #591 c75 (#136 batch 2, D-387): B.1 `chip` and B.2 `line`, when a name, hold at most 31 bytes, the kernel's GPIO name field less its NUL, counted in bytes; a longer one could never match and fails the channel's open (D-345). B.5 gains **CF-669**, `channel {name}: {chip\|line} {value} is longer than 31 bytes`, given by the `io` `configure` at stage 7 as CF-662 to CF-668 are (D-123); test 20 names it. The ruling's placeholder number CF-667 was taken by 0.41. **Migration:** as for CF-666 in 0.26.1: a stored tree with such a name is accepted by the check after an upgrade (stages 1 to 6, D-271), and is refused by `scada-io`'s load, by the stop step's compile and by the next commit; `scada-io` already failed such a channel at open. **Action:** shorten each such chip label or line name to 31 bytes or fewer, as the kernel reports it, and commit the tree. No other key, default or `config_hash` changes. |
+| 0.46 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c24.11 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-388). Annex B: a template of `protocol: io` takes no `read`; it is CF-201 at stage 3, where it was accepted and ignored. **Migration:** a tree with `read:` on an `io` template is now refused at stage 3. Its `read` had no effect, so removing it changes nothing else. |
+| 0.47 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c10.O7 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-390). 6: a logging policy named `none` is CF-212 at its name, at stage 3. `logging: none` means "not logged", so a policy of that name could never be named by a tag. **Migration:** a tree with a policy named `none`, accepted before, is now refused at stage 3. Rename the policy; no tag could name it, so nothing else changes. |
+| 0.48 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c61.5 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-392). 3 and 10.10: new **CW-1017** at stage 6 for a `data_plane.processes` entry for a process the tree does not run (`io` without an `io` channel, `drv-<protocol>` without a channel of that protocol); such an entry has no effect. A name that is no process at all was and stays CF-212 at stage 3. **Migration:** no tree that was accepted is refused, and none that was refused is accepted. A tree with such an entry has one more warning per entry. |
+| 0.49 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c25.8 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-391). 10.3: CF-311's text names what the pattern looks for: `matches no point` for a pattern of `applies_to`, which matches points, and `matches no tag` for an expression's pattern, as before. **Migration:** only the text of CF-311 at `applies_to` changes; no tree that was accepted is refused, and none that was refused is accepted. |
+| 0.50 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c29.21 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-395). 5.6 and 10.5: `quality(x)`, `age(x)` and `is_good(x)` take a STRING tag, since they read its status and not its value; CF-522 no longer refuses them. A STRING tag's value, its `.quality` and `.age` attribute forms, a pattern over STRING tags, and any other function's argument stay CF-522, whose message now names the remedy (`; use quality({tag}), age({tag}) or is_good({tag})`). The evaluators of interlocks (`scada-cmd`) and of `suppress_when` (`scada-alarm`) read the status of a STRING tag named in the three, never its text (D-395). **Person review** (interlock conditions and `suppress_when` may use them). **Migration:** no tree that was accepted is refused. A tree that was refused only because it used one of the three forms on a STRING tag is now accepted. |
+| 0.52 | 2026-12-27 | Text aligned to driver interface 0.52, 7.3 (#136 batch 2, c8.4 option A; #591; D-375); no other change. 4.6 `lost_after_timeouts`: the word-for-word quote of DI 7.3 follows its new text (while no unit id is eligible, a probe's time-out adds to the run and a probe's answer empties it and counts for the `reconnect` back-off; while some unit id is eligible a probe does neither, as before). **Migration:** none for a tree: no key, default or `config_hash` changes. The behaviour and its effect on a `tcp` channel whose every unit is demoted are driver interface 0.52's. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4160,7 +4232,7 @@ keys. `scada-conf` runs the protocol's `configure` on them (section 13.1).
 | --- | --- | --- | --- | --- |
 | `type` | channel | `rtu`, `tcp`, `rtu_over_tcp` | required | `rtu_over_tcp`: RTU frames with their CRC over a TCP connection (serial servers, some meters' ports). `ascii` and `udp` are reserved |
 | `device` | channel, `rtu` | absolute path under `/dev/`, no `..`, at most 255 bytes | required | The serial port. Prefer the stable names (`/dev/serial/by-id/...`, `/dev/serial/by-path/...`): a USB adapter's `ttyUSBn` changes when it is plugged in again. A link must stay within `/dev`. Two channels on one path are CF-620; the driver opens the port exclusively |
-| `baud` | channel, `rtu` | 300 to 4,000,000 | 19,200 | A rate the port refuses is a connect error with its own diagnostic, never the nearest rate |
+| `baud` | channel, `rtu` | One of the standard terminal rates of Linux: 300, 600, 1,200, 1,800, 2,400, 4,800, 9,600, 19,200, 38,400, 57,600, 115,200, 230,400, 460,800, 500,000, 576,000, 921,600, 1,000,000, 1,152,000, 1,500,000, 2,000,000, 2,500,000, 3,000,000, 3,500,000, 4,000,000. Another is CF-205; one outside 300 to 4,000,000 is CF-204 (#136 c17.1, D-381) | 19,200 | Non-standard rates (`termios2`, BOTHER) are not supported. A listed rate the port refuses is a connect error with its own diagnostic, never the nearest rate |
 | `data_bits` | channel, `rtu` | 8 | 8 | RTU frames have 8 data bits; 7 belongs to ASCII, which is reserved (CF-622) |
 | `parity` | channel, `rtu` | `none`, `even`, `odd` | `even` | |
 | `stop_bits` | channel, `rtu` | 1, 2 | 1 | |
@@ -4269,7 +4341,7 @@ A **range** is `{ kind, table, first, last, unit_id }` (registers, with
 | `side_effect` | Reading these registers changes the device (latch bits that clear, a pointer that moves). Every point decoded from the range is served by one read of it per poll, so all must share a poll group (CF-610). The range is never retried after a lost answer, never read by `READ_NOW`, a keep-alive, an identity check or a demotion probe, and never split. A status word that clears on read and also qualifies values (`quality_from`) is one such range; the points that use it read it in the same read |
 | `exclusive` | Read alone, in a request of its own, never merged with anything else (a record pointer). Implies everything of `side_effect` |
 | `atomic` | Always read in one request and never split; a multi-register value is always atomic |
-| `no_read` | Never read, also not inside a block (an event log the driver must not disturb) |
+| `no_read` | Never read, also not inside a block (an event log the driver must not disturb). A readable point or an identity check that reads any of it is CF-610 (stage 5); writing it is allowed |
 
 Ranges of different kinds must not overlap (CF-610). The block plan the
 driver makes from these rules is its own (driver interface contract), and
@@ -4327,12 +4399,16 @@ The hardware abstraction layer resolves every name; no path is written in
 the tree, so that no distribution-specific path appears in configuration
 (`CLAUDE.md`).
 
+A template of `protocol: io` takes no `read`: `scada-io` reads its lines
+and channels each scan, with no read rules to give. Its `read` is CF-201
+at stage 3 (#136 c24.11, D-388).
+
 ### B.1 Channel keys
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `backend` | `simulator`, `gpio`, `iio` | required | Reference 6.5. Vendor backends are added as further values |
-| `chip` | text | required for `gpio` | The GPIO chip by its label, as the kernel reports it, never by `gpiochipN` (the number can change between boots), nor by a `/dev/` path (CF-666, 0.26.1) |
+| `chip` | text | required for `gpio` | The GPIO chip by its label, as the kernel reports it, never by `gpiochipN` (the number can change between boots), nor by a `/dev/` path (CF-666, 0.26.1); at most 31 bytes, the kernel's field less its NUL (CF-669, 0.45) |
 | `device` | text | required for `iio` | The IIO device by its name, never by `iio:deviceN` |
 | `scan` | `auto`, `every_cycle`, `helper` | `auto` | `every_cycle`: read and written by the scan thread in every cycle; only for lines whose calls do not sleep (a memory-mapped controller). `helper`: read and written by a helper thread that hands samples to the scan and takes its writes, safe-state writes included, one helper cycle later (driver interface contract); for GPIO expanders on I2C or SPI, whose calls sleep or take milliseconds. `auto`: `scada-io` chooses at run time from the bus the chip sits on: `every_cycle` only when the chip and every ancestor device are on the platform bus (memory-mapped); `helper` when any ancestor is on another bus (I2C, SPI, USB, a multi-function device on such a bus). An IIO channel is always read through the helper in phase 2 |
 
@@ -4373,7 +4449,7 @@ interface contract 11.3).
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `line` | text or 0 to 1,023 | required for `gpio` | The line by its name, or its offset on the chip |
+| `line` | text or 0 to 1,023 | required for `gpio` | The line by its name, or its offset on the chip; a name of at most 31 bytes, the kernel's field less its NUL (CF-669, 0.45) |
 | `direction` | `input`, `output` | required for `gpio` | |
 | `active_low` | bool | `false` | |
 | `bias` | `none`, `pull_up`, `pull_down` | `none` | |
@@ -4514,9 +4590,12 @@ keys, besides `type`, which is required (0.26, #107):
 | CW-664 | A channel with `backend: simulator` (B.1; 0.26) | `channel {name}: simulated: inputs are not read from and outputs are not written to hardware` |
 | CF-665 | A `profile` that B.3 does not allow (0.26) | `point {name}: profile {type}: {what}` |
 | CF-666 | `chip` names a GPIO chip by number (`gpiochipN`) or by a path (`/dev/…`), either of which can change between boots; name it by its label (B.1; 0.26.1) | `channel {name}: chip {chip}: name the chip by its label, not by number or path` |
+| CF-667 | More than 18,000 points in an `io` file with an output: `scada-io` could not read the new version within the 500 ms it has at a coordinated restart (driver interface contract 13.5), and every output would take its `on_shutdown`. The limit is provisional until the target board is measured (0.41) | `{n} points in a configuration with outputs, the limit is {limit}` |
+| CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that. Provisional as CF-667's limit (0.41) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
+| CF-669 | A `gpio` chip label (B.1) or line name (B.2) of 32 bytes or more: the kernel's field holds 31 and the NUL, so the name can never match, and the channel's open fails (D-345). Counted in bytes (0.45) | `channel {name}: {chip\|line} {value} is longer than 31 bytes` |
 
 CF-660 and CF-661 were removed in 0.3 and CW-661 in 0.4; none is used
-again. 663 to 666 are new numbers. Every code of this table is given by the `io` `configure` at
+again. 663 to 669 are new numbers. Every code of this table is given by the `io` `configure` at
 stage 7, through the check mode (13.1), as CF-662 and CW-660 are
 (D-123).
 

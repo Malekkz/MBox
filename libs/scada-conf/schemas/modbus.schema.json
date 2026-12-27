@@ -221,7 +221,7 @@
           "x-scada-reserved-values": ["ascii", "udp"]
         },
         "device": { "description": "rtu: the serial port, an absolute path under /dev/", "type": "string", "x-scada-type": "dev_path" },
-        "baud": { "description": "rtu: in bit/s. Default 19200", "type": "integer", "x-scada-type": "integer", "minimum": 300, "maximum": 4000000 },
+        "baud": { "description": "rtu: in bit/s, one of the standard terminal rates of Linux (CS A.1). Default 19200", "type": "integer", "x-scada-type": "integer", "minimum": 300, "maximum": 4000000, "enum": [300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000] },
         "data_bits": { "description": "rtu: default 8. Only 8 is valid: 7 is refused at stage 5 (CF-622); stage 3 refuses any other value", "type": "integer", "x-scada-type": "integer" },
         "parity": { "description": "rtu: default even", "type": "string", "enum": ["none", "even", "odd"] },
         "stop_bits": { "description": "rtu: default 1", "type": "integer", "x-scada-type": "integer", "enum": ["1", "2"] },

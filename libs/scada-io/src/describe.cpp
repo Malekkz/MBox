@@ -63,6 +63,9 @@ constexpr std::string_view GPIO_NOT_RUN =
     "the gpio backend is not in this build: its <linux/gpio.h> has no "
     "version 2 of the GPIO character device (Linux 5.10 or later)";
 #endif
+constexpr std::string_view HELPER_OUTPUTS_NOT_RUN =
+    "outputs on a helper thread (scan: helper) are not served in this build "
+    "yet (#107)";
 constexpr std::string_view IIO_NOT_RUN =
     "the iio backend is not in this build yet (#107)";
 
@@ -443,6 +446,12 @@ Scan scan_of(Describer& describer, NodeId map, const std::string& name) {
     return Scan::AUTO;
 }
 
+// A chip label or line name the kernel's field cannot hold: counted in
+// bytes, as the `gpio` backend counts them at open (D-345, D-387).
+bool too_long_for_gpio(std::string_view name) {
+    return name.size() >= GPIO_NAME_BYTES;
+}
+
 // `gpiochipN` or `/dev/...`: a chip named by its number or a path, not by
 // its label; either can change between boots (B.1; CF-666).
 bool not_a_label(std::string_view chip) {
@@ -487,6 +496,13 @@ void describe_channel(Describer& describer, NodeId item,
             CF_CHIP_NUMBER, describer.child(*map, "chip").value_or(*map),
             "channel " + channel.name + ": chip " + binding->chip +
                 ": name the chip by its label, not by number or path");
+    }
+    if (*backend == Backend::GPIO && too_long_for_gpio(binding->chip)) {
+        describer.refuse(
+            CF_NAME_TOO_LONG, describer.child(*map, "chip").value_or(*map),
+            "channel " + channel.name + ": chip " +
+                conf::quote_text(binding->chip) + " is longer than " +
+                std::to_string(GPIO_NAME_BYTES - 1) + " bytes");
     }
     binding->device =
         backend_text(describer, *map, "device", *backend == Backend::IIO);
@@ -644,9 +660,9 @@ bool read_place(Describer& describer, NodeId address, Backend backend,
     return true;
 }
 
-// One point's address (B.2, B.3).
+// One point's address (B.2, B.3), on channel `channel_name`.
 void describe_point(Describer& describer, NodeId node, Backend backend,
-                    CompiledPoint& out) {
+                    std::string_view channel_name, CompiledPoint& out) {
     const std::optional<NodeId> address = describer.child(node, "address");
     if (!address) {
         describer.missing(node, "address");
@@ -655,6 +671,14 @@ void describe_point(Describer& describer, NodeId node, Backend backend,
     auto binding = std::make_unique<PointBinding>();
     if (!read_place(describer, *address, backend, *binding)) {
         return;
+    }
+    if (backend == Backend::GPIO && too_long_for_gpio(binding->line_name)) {
+        describer.refuse(CF_NAME_TOO_LONG,
+                         describer.child(*address, "line").value_or(*address),
+                         "channel " + std::string(channel_name) + ": line " +
+                             conf::quote_text(binding->line_name) +
+                             " is longer than " +
+                             std::to_string(GPIO_NAME_BYTES - 1) + " bytes");
     }
     if (const std::optional<NodeId> at_start =
             describer.child(*address, "at_start");
@@ -836,6 +860,55 @@ void refuse_gpio_outputs([[maybe_unused]] CompiledChannel& channel) {
 #endif
 }
 
+// A simulator channel with an output on a helper thread is not run until the
+// rules for a helper's write in flight and at the stop come (D-355, D-359). A
+// `gpio` one is refused above, whatever its `scan`.
+void refuse_helper_outputs(CompiledChannel& channel) {
+    const ChannelBinding* const binding = channel_binding(channel);
+    if (binding == nullptr || binding->backend != Backend::SIMULATOR ||
+        binding->scan != Scan::HELPER || !channel.enabled ||
+        !channel.not_run.empty()) {
+        return;
+    }
+    if (std::any_of(channel.devices.begin(), channel.devices.end(),
+                    [](const CompiledDevice& device) {
+                        return !device.outputs.empty();
+                    })) {
+        channel.not_run = std::string(HELPER_OUTPUTS_NOT_RUN);
+    }
+}
+
+// The size of a file with an output (B.5; D-355). At a generation change the
+// new version's file must be read within a bound; when it is not, every
+// output takes its `on_shutdown`, although nothing is wrong with it.
+void check_size(Describer& describer, NodeId root,
+                const driver::CompiledConfig& out) {
+    std::size_t points = 0;
+    bool outputs = false;
+    for (const CompiledChannel& channel : out.channels) {
+        for (const CompiledDevice& device : channel.devices) {
+            points += device.points.size();
+            outputs = outputs || !device.outputs.empty();
+        }
+    }
+    if (!outputs) {
+        return;
+    }
+    if (points > MAX_POINTS_WITH_OUTPUTS) {
+        describer.refuse(CF_NOT_READ_IN_TIME, root,
+                         std::to_string(points) +
+                             " points in a configuration with outputs, the "
+                             "limit is " +
+                             std::to_string(MAX_POINTS_WITH_OUTPUTS));
+    } else if (points >= POINTS_WARNED) {
+        describer.warn(CW_MAY_NOT_BE_READ_IN_TIME, root,
+                       std::to_string(points) +
+                           " points: on a loaded unit a coordinated restart "
+                           "may not read them in time, and every output then "
+                           "takes its on_shutdown");
+    }
+}
+
 }  // namespace
 
 Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
@@ -867,15 +940,17 @@ Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
                  index < points.size() && index < device.points.size();
                  ++index) {
                 describe_point(describer, points[index], binding->backend,
-                               device.points[index]);
+                               channel.name, device.points[index]);
                 lines.claim(describer, *binding, channel_index, points[index],
                             device.points[index]);
             }
             describe_outputs(describer, points, device);
         }
         refuse_gpio_outputs(channel);
+        refuse_helper_outputs(channel);
         ++channel_index;
     }
+    check_size(describer, config.root, out);
     if (!describer.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "an io key is refused"};
     }

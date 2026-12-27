@@ -116,8 +116,9 @@ struct Choice {
     // NOLINTNEXTLINE(readability-redundant-member-init): designated initializers may omit it (-Wmissing-field-initializers)
     std::optional<std::uint32_t> feedback_device{};
     // A PROBE that opens one whole normal poll cycle of its device, for a
-    // device whose plan has no probe request (the lead's ruling R8): its
-    // samples are published as a poll's; the cycle goes on only if the
+    // device whose plan has no probe request (the lead's ruling R8) and
+    // whose poll requests read no side-effect or exclusive range (D-366):
+    // its samples are published as a poll's; the cycle goes on only if the
     // device recovers.
     bool cycle = false;
     // A PROBE's time-out: its device's, at most 1 s, shortened to end when
@@ -336,14 +337,15 @@ public:
 
     // A demoted `device` is due for a probe at `due_ns` (7.4); a device
     // whose plan has no probe request is probed by one whole poll cycle
-    // (Choice::cycle, R8). The probe waits at most `timeout_ns` for its
-    // answer. A probe is chosen only when no order is queued or in progress
-    // and no polled device has a retry, a chain or a request of a started
-    // cycle left (6.2 step 5), and when no other probe of the channel is in
-    // flight; `probe_done` ends the flight. When the next poll falls due
-    // within `timeout_ns`, the probe goes only if that leaves at least
-    // PROBE_MIN_WINDOW_NS (or `timeout_ns`, if shorter), with its time-out
-    // ending when that poll falls due (`Choice::timeout_ns`). A probe
+    // (Choice::cycle, R8), and one that is not `probeable` (plan.h) by
+    // nothing: no probe of it is ever chosen (D-366). The probe waits at most
+    // `timeout_ns` for its answer. A probe is chosen only when no order is
+    // queued or in progress and no polled device has a retry, a chain or a
+    // request of a started cycle left (6.2 step 5), and when no other probe of
+    // the channel is in flight; `probe_done` ends the flight. When the next
+    // poll falls due within `timeout_ns`, the probe goes only if that leaves at
+    // least PROBE_MIN_WINDOW_NS (or `timeout_ns`, if shorter), with its
+    // time-out ending when that poll falls due (`Choice::timeout_ns`). A probe
     // PROBE_FLOOR time-outs late goes ahead of due polls with its whole
     // time-out, the oldest first, at most one such probe per channel in
     // PROBE_FLOOR + 1 probe time-outs (D-138, G7, the lead's ruling N1). A

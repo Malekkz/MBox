@@ -15,13 +15,14 @@ The library is built in slices. These are the first two:
 | Device local time to UTC, from the unit's zone files | `scada/driver/zone_table.h` | 5.8; CS 4.6 (decision D-130) |
 | Engineering value to raw value for a write; raw patterns | `scada/driver/write_conversion.h` | 8.4; CS 7.2 |
 | The frame protocol interface and the capabilities | `scada/driver/protocol.h` | 2.2, 2.3, 2.8 |
-| The HAL interface of local I/O, for `scada-io` (D-251; the fail-safe of local outputs follows in #287) | `scada/driver/hal.h` | 13.5 |
+| The HAL interface of local I/O, for `scada-io` (D-251) | `scada/driver/hal.h` | 13.5 |
 | The SCHED_FIFO request of the scan thread, which never fails hard (D-252); the scan engine and thread themselves are internal (`src/scan_engine.h`, `src/scan_worker.h`) | `scada/driver/realtime_thread.h` | 2.5, 13.1 |
 | The fail-safe state machine of local outputs: control lost, grace, repeats, precedence, journal (D-253); carried out by the scan cycle, its stop, generation limit and journal for the main thread (D-272), all internal | `src/fail_safe.h`, `src/scan_engine.h`, `src/scan_engine_fail_safe.cpp` | 8.13.2 to 8.13.4, 13.5 |
 | What the fail-safe table and check 6 read of the tags for a local output: its mode, its controller, its panel (D-353), internal | `src/tag_host.h` | 8.2, 8.13.2 |
 | The write budget of fail-safe writes, shared by the scan and command threads without a lock (D-272) | `src/fail_safe_budget.h` | 8.9, 8.13.4 |
-| The open of local channels and their hand-over to the scan thread, and the orderly stop of local outputs and the end of a channel at a reload (D-353), all internal until `scada-io` runs them (D-254, #107) | `src/channel_opener.h`, `src/local_stop.h` | 13.4, 13.5 |
-| Helper threads of local I/O: each channel placed on a helper (`Hal::placement`) gets one, started by the scan runner at its first open; the scan and the helper exchange requests and results through the channel's mailbox, one in flight, with no lock and no system call on the scan's side; a call in progress past its bound plus 1 s is a stall, applied once as a failed call and logged `io-helper-stalled` (D-359) | `src/helper_mailbox.h`, `src/helper_thread.h`, `src/scan_engine_helper.cpp` | 13.1, 13.5 |
+| The open of local channels and their hand-over to the scan thread, and the orderly stop of local outputs and the end of a channel at a reload (D-353, D-355), internal (D-254) | `src/channel_opener.h`, `src/local_stop.h` | 13.4, 13.5 |
+| The local outputs across a change: which ones end, the lines of those that stay, and the ones a restart left without a writer (D-355), internal | `src/channel_end.h`, `src/kept_lines.h`, `src/last_served.h` | 13.5 |
+| Helper threads of local I/O: each channel placed on a helper (`Hal::placement`) gets one, started by the scan runner at its first open; the scan and the helper exchange requests and results through the channel's mailbox, one in flight, with no lock and no system call on the scan's side; a call in progress past its bound plus 1 s is a stall, applied once as a failed call and logged `io-helper-stalled`; at a stop or a channel end a helper is waited for per call, at most 11 s, and one given up on is logged `io-helper-stuck` and ends the process with the stall's status (D-359) | `src/helper_mailbox.h`, `src/helper_thread.h`, `src/scan_engine_helper.cpp` | 13.1, 13.5 |
 | The stop step of local outputs as `scada-io-safe` runs it (D-274, D-354) | `scada/driver/stop_step_process.h`, `src/stop_step.h` | 13.4 |
 | The record of the configuration `scada-io` serves, which its stop step reads (D-354), internal | `src/running_config.h` | 13.4 |
 | The fail-safe journal to the log, internal (D-274) | `src/fail_safe_log.h` | 8.13.5, 13.4 |
@@ -136,7 +137,8 @@ the version store (D-207, amending D-142):
   DURATION_MS, from the RETIRING to `config_state` 1. Past
   `generation_change_limit` the late change is logged at WARNING with the
   hold outputs left held: the safe write past the limit (G6) comes with
-  phase 5.
+  phase 5. `scada-io` makes it for its local outputs, whose lines it holds
+  meanwhile, with the old configuration (D-355).
 - After every attach (at start and after each generation change) the
   driver logs once what the attach did with its retained values (TD 12,
   D-266): `driver-retained` with VALUES_RESTORED, FINAL_WAITS_EXPIRED,
@@ -267,10 +269,12 @@ CF-641), and writes the diagnostics in the line form of 13.1. Exit 0:
 accepted; 1: refused, at least one error line (the first error is always
 written, its notes cut to what fits); 2: it could not run, the reason on
 standard error, also when a diagnostic's code is one a check may not give:
-outside CF-641 to CF-699 and not the warning CW-606 or CW-608 (CS 0.29).
-The compile gives those two warnings after the plans, per poll group, when
+outside CF-641 to CF-699 and not the warning CW-606, CW-608 or CW-609.
+The compile gives the first two after the plans, per poll group, when
 the channel's pacing or, on a serial line, the line time of one period's
-requests exceeds the group's period (`pacing_warnings.h`, D-341). They never
+requests exceeds the group's period (`pacing_warnings.h`, D-341), and
+CW-609 per enabled device that no request can probe without reading a
+`side_effect` or `exclusive` range (`probeable`, plan.h; D-366). They never
 refuse a tree.
 It attaches to nothing, starts no thread, opens no port, socket or device,
 reads no standard input and writes no file; conformance test 22 traces its
@@ -664,6 +668,11 @@ longest group's period without a restart. When each rule is wrong:
   returned unit is found also on a line where a request is always due, and
   once the dead are demoted a live unit waits at most its period and one
   probe time-out (2.03 s on the 250-unit line; D-138).
+- **A probe never reads a side effect.** It is the plan's probe request,
+  else the identity cycle, else one whole poll cycle if none of its
+  requests reads a `side_effect` or `exclusive` range. A device with none of
+  these (CW-609) is never probed: once demoted it is polled again only
+  after a reconnect that follows a lost connection, or a restart (D-366).
 - **Dead values go bad on time.** A poll's points are COMM_FAIL at the
   latest one period (or its retries' time-outs, if longer) after its first
   time-out, however long its retries wait for their turn (D-140).

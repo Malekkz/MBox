@@ -594,7 +594,8 @@ bool check_code_allowed(std::uint16_t code, Severity severity) noexcept {
     }
     return severity == Severity::WARNING &&
            (code == CHECK_PACING_WARNING_CODE ||
-            code == CHECK_LINE_TIME_WARNING_CODE);
+            code == CHECK_LINE_TIME_WARNING_CODE ||
+            code == CHECK_NO_PROBE_WARNING_CODE);
 }
 
 std::string validation_report_lines(const Report& report) {

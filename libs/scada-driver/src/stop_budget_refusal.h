@@ -15,7 +15,9 @@ namespace scada::driver::detail {
 
 // The CF-645 message of `channel`, whose stop budget is `budget_ns` and its
 // parts `parts` (as `stop_budget_parts` gives them): "channel {name}: stop
-// budget {b} ms exceeds 62000 ms ({parts})". Milliseconds are rounded up,
+// budget {b} ms exceeds 62000 ms ({parts})", and on `rtu_over_tcp` "; on
+// rtu_over_tcp the rest of a forwarded answer has the time-out again"
+// (D-372). Milliseconds are rounded up,
 // so that a budget past the limit by a part of a millisecond never reads
 // as the limit (the C++ review of PR 399). A part naming no device of
 // `channel` is left out.
