@@ -55,7 +55,7 @@ constexpr std::chrono::seconds LIMIT{2};
 // poll group's period and the stall watch's third are longer.
 constexpr std::int64_t WAKE_FLOOR = 10 * SECOND;
 constexpr std::uint32_t TARGET = 50;  // the output's register
-constexpr std::uint32_t CELLS = 4;    // the link's capacity
+constexpr std::size_t CELLS = 4;  // the link's capacity
 
 // One device, unit 1, with one point in a 60 s group and one setpoint
 // output of one write to register TARGET, on TCP.
@@ -115,27 +115,26 @@ bool readable_within_limit(int descriptor) {
 }
 
 // The worker's clock: frozen at 0, as the transport's. Once armed with a
-// worker and its link, its first read on any thread after the worker
-// claimed any of the link's cells asks the worker to stop. The worker claims an
-// order's cell at its first byte, inside the step; every read from there to
-// the end of the turn is in the step or in the system tags' publish, after
-// the loop's check of the stop and before the wait's arguments: the window
-// in which a stop once left the stop eventfd out of the wait.
-class StopInTurnClock final : public Clock {
+// worker and the command thread's eventfd, its first read on any thread
+// after an outcome was posted (the eventfd readable) asks the worker to
+// stop. The worker posts an order's outcome inside the step of the turn
+// that ends it; every read from there to the end of that turn is in the
+// step or in the system tags' publish, after the loop's check of the stop
+// and before the wait's arguments, with no order in progress: the window in
+// which a stop was left out of the wait (#622).
+class StopAfterOutcomeClock final : public Clock {
 public:
     SCADA_RT [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
-        stop_if_claimed();
+        stop_once_answered();
         return 0;
     }
     SCADA_RT [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
-        stop_if_claimed();
+        stop_once_answered();
         return SimClock::REALTIME_OFFSET_NS;
     }
-    void arm(detail::Worker& worker, const OrderLink& link,
-             std::uint32_t cells) noexcept {
+    void arm(detail::Worker& worker, int outcome_wake) noexcept {
         worker_ = &worker;
-        link_ = &link;
-        cells_ = cells;
+        outcome_wake_ = outcome_wake;
         armed_.store(true, std::memory_order_release);
     }
     [[nodiscard]] bool fired() const noexcept {
@@ -143,29 +142,24 @@ public:
     }
 
 private:
-    SCADA_RT void stop_if_claimed() const noexcept {
-        if (!armed_.load(std::memory_order_acquire) || !claimed() ||
+    SCADA_RT void stop_once_answered() const noexcept {
+        if (!armed_.load(std::memory_order_acquire) || !answered() ||
             !armed_.exchange(false, std::memory_order_acq_rel)) {
             return;
         }
         worker_->request_stop();
         fired_.store(true, std::memory_order_release);
     }
-
-    SCADA_RT [[nodiscard]] bool claimed() const noexcept {
-        for (std::uint32_t cell = 0; cell < cells_; ++cell) {
-            if (link_->holder(cell) == detail::Claim::WORKER) {
-                return true;
-            }
-        }
-        return false;
+    // The eventfd readable, without reading it: a poll that returns at once.
+    SCADA_RT [[nodiscard]] bool answered() const noexcept {
+        pollfd entry{.fd = outcome_wake_, .events = POLLIN, .revents = 0};
+        return ::poll(&entry, 1, 0) == 1;
     }
 
     mutable std::atomic<bool> armed_{false};
     mutable std::atomic<bool> fired_{false};
     detail::Worker* worker_ = nullptr;
-    const OrderLink* link_ = nullptr;
-    std::uint32_t cells_ = 0;
+    int outcome_wake_ = -1;
 };
 
 class WorkerOrders : public ::testing::Test {
@@ -238,7 +232,7 @@ protected:
     CompiledChannel channel_;
     SimBus bus_;
     SimClock clock_;  // the transport's, frozen: never moved
-    StopInTurnClock worker_clock_;  // the worker's, frozen at 0 as well
+    StopAfterOutcomeClock worker_clock_;  // the worker's, frozen at 0 as well
     TestProtocol protocol_;
     SpaceNames names_;
     OrderLink link_;
@@ -294,20 +288,21 @@ TEST(StopWakesWait, NotWhenStoppingWithAnOrderInProgress) {
     EXPECT_FALSE(detail::stop_wakes_wait(true, true));
 }
 
-// The stop placed in the window, every run: the clock asks for it inside
-// the turn that sends the order, after the loop checked for a stop. The
-// order completes in that turn (the bus answers at once), so none is in
-// progress at the wait, which must return at once and end the loop. Before
-// D-400 it slept to the counters' next due, WAKE_FLOOR away.
-TEST_F(WorkerOrders, AStopInTheTurnOfAnOrderEndsTheWaitAtOnce) {
+// The stop placed in the window, every run: the clock asks for it in the
+// turn whose step ends the order, after the loop checked for a stop and
+// with no order in progress at the wait. The wait must return at once and
+// end the loop; before D-400 it left the stop eventfd out and slept to the
+// counters' next due, WAKE_FLOOR away.
+TEST_F(WorkerOrders, AStopInTheTurnThatEndsAnOrderEndsTheWaitAtOnce) {
     start();
-    // Armed before the post: the worker claims the cell in the turn the
-    // order's eventfd wakes.
-    worker_clock_.arm(worker_, link_, CELLS);
+    // Armed before the post; the outcome is left unread until the end.
+    worker_clock_.arm(worker_, outcome_wake_);
     ASSERT_TRUE(post(1, 0x1234).has_value());
-    ASSERT_TRUE(readable_within_limit(outcome_wake_));
     ASSERT_TRUE(within_limit([this] { return worker_.returned(); }));
     EXPECT_TRUE(worker_clock_.fired());
+    Outcome outcome{};
+    ASSERT_TRUE(link_.take_outcome(outcome));
+    EXPECT_EQ(outcome.status, SCADA_RESULT_OK);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
