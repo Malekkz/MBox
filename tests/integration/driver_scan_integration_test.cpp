@@ -1316,6 +1316,14 @@ protected:
     // scada-io-sim on the state with `words`, exit 0.
     ::testing::AssertionResult sim(
         std::initializer_list<std::string_view> words) {
+        return sim(
+            std::span<const std::string_view>(words.begin(), words.size()));
+    }
+    ::testing::AssertionResult sim(const std::vector<std::string>& words) {
+        const std::vector<std::string_view> views(words.begin(), words.end());
+        return sim(std::span<const std::string_view>(views));
+    }
+    ::testing::AssertionResult sim(std::span<const std::string_view> words) {
         std::vector<std::string> command =
             command_words("SCADA_IO_SIM_COMMAND", {"--state", state_});
         command.insert(command.end(), words.begin(), words.end());
@@ -4501,6 +4509,53 @@ protected:
     }
 
     static constexpr std::size_t POINTS = 18'000;  // MAX_POINTS_WITH_OUTPUTS
+    static constexpr std::size_t MAPPINGS_SHOWN = 6;
+
+    // The MAPPINGS_SHOWN mappings of the driver with the most locked KiB,
+    // one line each: KiB locked, KiB in all, and the mapping's name (empty
+    // for an anonymous one, such as a block malloc mapped on its own).
+    [[nodiscard]] std::string largest_locked_mappings() {
+        std::ifstream smaps("/proc/" + std::to_string(driver().pid()) +
+                            "/smaps");
+        struct Mapping {
+            std::uint64_t locked = 0;
+            std::uint64_t size = 0;
+            std::string name;
+        };
+        std::vector<Mapping> all;
+        for (std::string line; std::getline(smaps, line);) {
+            std::istringstream words(line);
+            std::string first;
+            words >> first;
+            if (!first.empty() && first.find('-') != std::string::npos &&
+                first.find(':') == std::string::npos) {
+                // A mapping's header: range, perms, offset, dev, inode, path.
+                std::string skip;
+                for (int field = 0; field < 4; ++field) {
+                    words >> skip;
+                }
+                std::string name;
+                std::getline(words >> std::ws, name);
+                all.push_back(Mapping{.name = name});
+            } else if (!all.empty() && first == "Size:") {
+                words >> all.back().size;
+            } else if (!all.empty() && first == "Locked:") {
+                words >> all.back().locked;
+            }
+        }
+        std::ranges::sort(all, [](const Mapping& one, const Mapping& other) {
+            return one.locked > other.locked;
+        });
+        std::ostringstream out;
+        for (std::size_t index = 0;
+             index < std::min(all.size(), MAPPINGS_SHOWN); ++index) {
+            out << "  " << all[index].locked << " KiB locked of "
+                << all[index].size << " KiB "
+                << (all[index].name.empty() ? "[anonymous]" : all[index].name)
+                << "\n";
+        }
+        return out.str();
+    }
     // Outputs beside `other`, on channels of their own: a channel has the
     // lines 0 to 1,023, the simulator's state 4,096 in all.
     static constexpr std::size_t MORE_CHANNELS = 4;
@@ -4508,13 +4563,16 @@ protected:
     static constexpr std::size_t MORE_OUTPUTS =
         MORE_CHANNELS * OUTPUTS_PER_CHANNEL;
 
-    // MORE_OUTPUTS outputs added to `yaml`, their tags to `tags`, and a
-    // simulator state with their lines.
-    void more_outputs(std::string& yaml, std::vector<ChannelTags>& tags) {
-        std::array<std::string, MORE_CHANNELS> lines;
+    // OUTPUTS_PER_CHANNEL outputs on each of `count` channels (at most
+    // MORE_CHANNELS) added to `yaml`, their tags to `tags`, and a simulator
+    // state with their lines.
+    void more_outputs(std::string& yaml, std::vector<ChannelTags>& tags,
+                      std::size_t count = MORE_CHANNELS) {
+        ASSERT_LE(count, MORE_CHANNELS);
+        std::vector<std::string> lines(count);
         std::string channels;
         std::string outputs;
-        for (std::size_t index = 0; index < MORE_CHANNELS; ++index) {
+        for (std::size_t index = 0; index < count; ++index) {
             const std::string name = "m" + std::to_string(index);
             channels.append("  - protocol: io\n    file: drivers/io/")
                 .append(name)
@@ -4553,8 +4611,9 @@ protected:
         yaml.insert(yaml.find("outputs:\n"), channels);
         yaml.append(outputs);
         fs::remove(sim_state());
-        ASSERT_TRUE(sim({"create", "c1=3,4", "c2=7", lines[0], lines[1],
-                         lines[2], lines[3]}));
+        std::vector<std::string> create{"create", "c1=3,4", "c2=7"};
+        create.insert(create.end(), lines.begin(), lines.end());
+        ASSERT_TRUE(sim(create));
     }
 
     // scada-io on `yaml` and `tags`, and its memory across a generation
@@ -4571,16 +4630,25 @@ protected:
         add_active(2, ID_B, yaml);
         ASSERT_FALSE(HasFatalFailure());
         restart_tagd();
-        // The most locked at once: the kernel keeps no peak of VmLck.
+        // The most locked at once: the kernel keeps no peak of VmLck. The
+        // largest locked mappings are read at that peak, to show what
+        // holds it (the systems review's question of 2026-12-27).
         std::uint64_t locked = 0;
+        std::string mappings_at_peak;
         const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
         while (!has(driver().err(), CHANGED) &&
                std::chrono::steady_clock::now() < end) {
-            locked = std::max(locked, memory_kib("VmLck:"));
+            const std::uint64_t now = memory_kib("VmLck:");
+            if (now > locked) {
+                locked = now;
+                mappings_at_peak = largest_locked_mappings();
+            }
         }
         ASSERT_TRUE(has(driver().err(), CHANGED)) << driver().err();
         print_memory("after the change:");
         print_locked(locked);
+        std::cout << "scada-io largest locked mappings at the peak:\n"
+                  << mappings_at_peak;
         // At the limit the file may not be read within the 500 ms, and then no
         // line is held and the old configuration is freed first: the figure of
         // both at once is the one of a run that held it.
@@ -4597,6 +4665,26 @@ protected:
 TEST_F(IoMemoryPerf, AGenerationChangeAtTheSizeLimitIsMeasured) {
     std::vector<ChannelTags> tags{output_tags()};
     const std::string yaml = output_among(POINTS, tags);
+    measure_a_change(yaml, tags);
+}
+
+// The slope of the most locked in the number of outputs (the systems review
+// of 2026-12-27, for 107-e2's LimitMEMLOCK; D-312): the same 18,000 points
+// with 1,001 and 2,001 outputs, between the 1 and the 4,001 of the tests
+// around these.
+TEST_F(IoMemoryPerf, AGenerationChangeWith1001OutputsIsMeasured) {
+    std::vector<ChannelTags> tags{output_tags()};
+    std::string yaml = output_among(POINTS - OUTPUTS_PER_CHANNEL, tags);
+    more_outputs(yaml, tags, 1);
+    ASSERT_FALSE(HasFatalFailure());
+    measure_a_change(yaml, tags);
+}
+
+TEST_F(IoMemoryPerf, AGenerationChangeWith2001OutputsIsMeasured) {
+    std::vector<ChannelTags> tags{output_tags()};
+    std::string yaml = output_among(POINTS - 2 * OUTPUTS_PER_CHANNEL, tags);
+    more_outputs(yaml, tags, 2);
+    ASSERT_FALSE(HasFatalFailure());
     measure_a_change(yaml, tags);
 }
 
