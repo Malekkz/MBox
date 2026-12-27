@@ -80,6 +80,10 @@ struct ScanTestOptions {
     // `--absent-reopens K`: then the next K opens answer ABSENT (#525).
     std::uint32_t gone_after_reads = 0;
     std::uint32_t absent_reopens = 0;
+    // `--wrong-kind-point INDEX`: the reads give the VALUE of the point
+    // with this index within its channel as an unsigned raw, a kind its
+    // bool point does not take (D-376).
+    std::optional<std::uint32_t> wrong_kind_point;
     // `--gone-at-held-write`: the first set_safe_state called on the main
     // thread answers GONE and makes the lines gone until the channel is
     // closed. In this process that is the write of a line held across a

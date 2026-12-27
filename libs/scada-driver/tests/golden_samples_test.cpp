@@ -65,8 +65,13 @@ std::uint16_t flags(std::initializer_list<QualityFlag> list) {
 constexpr std::uint16_t LOCAL = tag::to_raw(QualityFlag::LOCAL_TIME);
 
 // Processes one VALUE sample of a fresh point and returns the tag write.
-TagWrite run(const PointRules& rules, const RawValue& raw,
+// The point's raw type is the kind of `raw`: these vectors fix the
+// conversion of each kind; a sample of another kind than its point's raw
+// type is SampleProcessing's (D-376).
+TagWrite run(const PointRules& given, const RawValue& raw,
              std::span<const CompanionInput> companions = {}) {
+    PointRules rules = given;
+    rules.raw_kind = raw.kind;
     PointState state = test::fresh_state(rules);
     const ProcessedSample out = test::processed(
         rules, state, RawSample{.outcome = Outcome::VALUE, .raw = raw},

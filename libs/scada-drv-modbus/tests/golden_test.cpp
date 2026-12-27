@@ -144,7 +144,9 @@ std::string address_of(std::string_view binding) {
 }
 
 // The decoded raw value of point 0 of `yaml`'s device for answer data
-// `data`; nothing when the device does not compile or decode fails.
+// `data`; nothing when the device does not compile, decode fails, or the
+// value's kind is not the point's raw type, which processing refuses
+// (DI 5.1; D-376).
 std::optional<RawValue> decoded(const std::string& yaml,
                                 const std::vector<std::byte>& data) {
     const Compiled compiled = compile_ok(yaml);
@@ -180,7 +182,9 @@ std::optional<RawValue> decoded(const std::string& yaml,
     driver::DeviceState state;
     if (protocol.decode(*device, state, request, attempt, frame, sink).kind !=
             driver::DecodeResult::Kind::SAMPLES ||
-        sink.samples().size() != 1) {
+        sink.samples().size() != 1 ||
+        sink.samples().front().sample.raw.kind !=
+            device->points.at(0).rules.raw_kind) {
         return std::nullopt;
     }
     return sink.samples().front().sample.raw;
