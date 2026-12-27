@@ -69,7 +69,10 @@ std::string modbus_value_type(const ExpandedTree& tree, NodeId point,
     if (raw == "bool") {
         return "bool";
     }
-    if (!is_integer_raw(raw)) {
+    // A device time is an integer: INT64 ns UTC (A.2), derived as the
+    // framework's compile derives it (#136 c21.9 P4, D-398).
+    const bool device_time = raw == "epoch" || raw == "datetime";
+    if (!is_integer_raw(raw) && !device_time) {
         return raw == "string" || raw == "bytes" ? "string" : "float64";
     }
     if (child(document, point, "exponent_from")) {

@@ -33,6 +33,12 @@ target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
 target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
   "SCADA_DRIVER_VECTORS=\"${PROJECT_SOURCE_DIR}/libs/scada-driver/tests/golden/driver-vectors.txt\"")
 
+# The tag set of scada-conf against the framework's compile: every raw
+# type's derived tag type is the same in both (c21.9 P4, D-398).
+scada_add_test(scada-drv-modbus-tag-type-parity-test KIND unit
+  SOURCES tag_type_parity_test.cpp
+  DEPENDS scada::drv-modbus scada::driver scada::conf scada::test-support)
+
 # Stage 5 of scada-conf against the framework's planner on random devices:
 # a read of a `no_read` range is refused by both or by neither (c43.2,
 # D-374). A test of its own; under the sanitizers it runs fewer devices of
