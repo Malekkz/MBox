@@ -55,6 +55,8 @@ constexpr std::chrono::seconds LIMIT{2};
 // The shortest timed wake the worker has here: the counters' period. The
 // poll group's period and the stall watch's third are longer.
 constexpr std::int64_t WAKE_FLOOR = 10 * SECOND;
+// The teardown's bound on the stop: past every timed wake of the worker.
+constexpr std::chrono::seconds TEARDOWN{60};
 constexpr std::uint32_t TARGET = 50;  // the output's register
 constexpr std::size_t CELLS = 4;  // the link's capacity
 
@@ -131,8 +133,11 @@ protected:
         bus_.map(1, 0, 0, 199);
     }
     ~WorkerOrders() override {
+        // Long enough for a worker that missed the stop to reach its next
+        // timed wake, so that its members outlive it; a test that needs the
+        // stop sooner bounds it itself.
         worker_.request_stop();
-        const auto until = std::chrono::steady_clock::now() + LIMIT;
+        const auto until = std::chrono::steady_clock::now() + TEARDOWN;
         while (!worker_.returned() &&
                std::chrono::steady_clock::now() < until) {
             std::this_thread::yield();
