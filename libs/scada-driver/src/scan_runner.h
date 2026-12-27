@@ -191,6 +191,15 @@ public:
     // Any thread.
     [[nodiscard]] Demotions demotions(std::size_t index,
                                       std::size_t device) const noexcept;
+    // The outputs of channel `index`, each device's in order, the name of
+    // output `output` among them (empty out of range), and its reopens at
+    // hold (ScanEngine::uncertain_reopens; none before the engine is
+    // built). Any thread, once assigned.
+    [[nodiscard]] std::size_t output_count(std::size_t index) const noexcept;
+    [[nodiscard]] std::string_view output_name(
+        std::size_t index, std::size_t output) const noexcept;
+    [[nodiscard]] std::uint64_t uncertain_reopens(
+        std::size_t index, std::size_t output) const noexcept;
 
 private:
     void run() noexcept;
@@ -362,11 +371,20 @@ public:
                                 std::shared_ptr<LogQueue> main_log,
                                 std::shared_ptr<LogQueue> scan_log) noexcept;
     // Main thread, outside the cycle: the opener's opens and retries
-    // (13.5), then the devices' demotions logged (D-344), then the
+    // (13.5), then the devices' demotions logged (D-344), then the outputs
+    // reopened at hold (io-output-level-uncertain; D-351), then the
     // fail-safe journal (8.13.5, D-274). Returns the earliest retry still to
     // come, NEVER_NS without an opener. With `open` false no channel is
     // opened, the rest is done, and NEVER_NS is returned (D-354).
     std::int64_t poll(std::int64_t now, bool open = true) noexcept;
+    // Main thread, after `assign` and before the first `poll`: channel
+    // `index`'s opens are reopens until one succeeds (D-351): its device
+    // answered GONE while its lines were held (KeptLines::reopens).
+    void reopen_next(std::size_t index) noexcept {
+        if (opener_) {
+            opener_->reopen_next(index);
+        }
+    }
     // Main thread: what scada_tag_map_status returned just now, for rule 2
     // of control lost (#308; D-272), stamped with the clock given at the
     // assign, by which the scan judges its age. Nothing without a scan
@@ -446,6 +464,15 @@ private:
     void log_helper_started(std::size_t index) noexcept;
     // One record of `record`; false if it could not be made or queued.
     bool log_record(const DemotionLog::Record& record) noexcept;
+    // Logs the outputs reopened at hold since the last look (the committee
+    // on #525, Q2; D-351): one WARNING `io-output-level-uncertain` per
+    // output, limited as `io-device-demoted` (D-148), with EPISODES.
+    void log_uncertain(std::int64_t now) noexcept;
+    struct Uncertain {
+        std::size_t key = 0;  // in `output_keys_`
+        std::uint64_t episodes = 0;
+    };
+    bool log_uncertain_record(const Uncertain& record) noexcept;
 
     const Hal* hal_;
     std::int64_t period_ns_;
@@ -467,6 +494,14 @@ private:
     std::span<const CompiledChannel> channels_;
     std::vector<std::unique_ptr<HelperThread>> helpers_;
     bool stuck_ = false;  // a helper was given up on
+
+    // Each output's key for `log_uncertain`: channel, then the output's
+    // index within it; the reopens seen at the last look; the limit; one
+    // look's records, reused.
+    std::vector<std::pair<std::size_t, std::size_t>> output_keys_;
+    std::vector<std::uint64_t> uncertain_seen_;
+    std::optional<LogLimit> uncertain_limit_;
+    std::vector<Uncertain> uncertain_records_;
 };
 
 }  // namespace scada::driver::detail
