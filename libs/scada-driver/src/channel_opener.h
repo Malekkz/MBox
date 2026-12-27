@@ -231,6 +231,10 @@ private:
         // retry is not a change to log (13.5), and the open that succeeds
         // is its return.
         bool gone = false;
+        // An open at LEVEL (the open after a generation change, D-355) that
+        // failed: the device may have gone away and come back since, so the
+        // next tries are reopens, which never use LEVEL (D-351).
+        bool level_lost = false;
     };
     // The placement of a state just opened (13.1, 13.5; D-359): true if it
     // was handed over, to the scan thread or the channel's helper; false

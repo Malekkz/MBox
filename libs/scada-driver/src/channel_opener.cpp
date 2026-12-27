@@ -99,14 +99,33 @@ std::int64_t ChannelOpener::poll(std::int64_t now, bool open) noexcept {
     return next;
 }
 
+namespace {
+
+// Whether an open of `channel` at START would request an output at LEVEL,
+// the level this process wrote last (D-355).
+bool opens_at_level(const CompiledChannel& channel) noexcept {
+    return std::ranges::any_of(
+        channel.devices, [](const CompiledDevice& device) {
+            return std::ranges::any_of(
+                device.outputs, [](const CompiledOutput& output) {
+                    return output.fail_safe.at_start == AtStart::LEVEL;
+                });
+        });
+}
+
+}  // namespace
+
 bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
     Entry& entry = entries_[index];
     const CompiledChannel& channel = channels_[index];
     std::unique_ptr<HalChannelState> state;
     // After a GONE, every try is a reopen until one succeeds: the device
-    // that came back may be a new or a reset one (13.5; D-351).
+    // that came back may be a new or a reset one (13.5; D-351). So after an
+    // open at LEVEL that failed: the device may have gone and come back,
+    // and must not be given the level written last.
+    const bool reopen = entry.gone || entry.level_lost;
     const HalStatus status = hal_->open_channel(
-        channel, entry.gone ? OpenKind::REOPEN : OpenKind::START, state);
+        channel, reopen ? OpenKind::REOPEN : OpenKind::START, state);
     bool placed = false;
     if (status == HalStatus::OK && state != nullptr) {
         placed = place(index, *state);
@@ -119,6 +138,7 @@ bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
     }
     if (placed) {
         entry.state = std::move(state);
+        entry.level_lost = false;
         if (entry.gone) {
             // The device is back (13.5): one limited record.
             entry.gone = false;
@@ -136,6 +156,9 @@ bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
         // no line descriptor leaks (the systems review of PR 360).
         hal_->close_channel(channel, *state);
         state.reset();
+    }
+    if (opens_at_level(channel)) {
+        entry.level_lost = true;
     }
     const std::int64_t max_ns =
         std::max<std::int64_t>(channel.connection.reconnect_max_ns, 1);

@@ -307,7 +307,8 @@ TEST_F(KeptLinesTest, AWriteOfUnknownResultLeavesNoLevel) {
 
 // The device goes away while its lines are held (D-351): the first write
 // finds it, nothing more is sent to it but the close, and each line is
-// opened again as it is then found.
+// opened again as a reopen requests it: at its safe value (both have one,
+// off), never at the level written last.
 TEST_F(KeptLinesTest, AChannelGoneWhileHeldIsNotWrittenAgain) {
     hold();
     const std::uint32_t calls = lines_.calls;
@@ -315,8 +316,8 @@ TEST_F(KeptLinesTest, AChannelGoneWhileHeldIsNotWrittenAgain) {
     kept_->limit_passed();
     EXPECT_EQ(lines_.calls, calls + 1);
     kept_->hand_over(next_);
-    EXPECT_EQ(next_keys(LAMP).at_start, AtStart::HOLD);
-    EXPECT_EQ(next_keys(HORN).at_start, AtStart::HOLD);
+    EXPECT_EQ(next_keys(LAMP).at_start, AtStart::SAFE);
+    EXPECT_EQ(next_keys(HORN).at_start, AtStart::SAFE);
     kept_->close();
     EXPECT_EQ(lines_.closes, 1U);
     EXPECT_EQ(lines_.calls_after_close, 0U);

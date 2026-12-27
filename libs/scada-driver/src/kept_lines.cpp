@@ -165,6 +165,12 @@ void KeptLines::limit(bool all) noexcept {
     }
 }
 
+bool KeptLines::gone_while_held(std::size_t channel) const noexcept {
+    return std::ranges::any_of(channels_, [channel](const Held& held) {
+        return held.index == channel && held.gone;
+    });
+}
+
 void KeptLines::hand_over(CompiledConfig& next) noexcept {
     if (config_ == nullptr) {
         return;
@@ -191,6 +197,16 @@ void KeptLines::hand_over(CompiledConfig& next) noexcept {
                                        .devices[found->device]
                                        .outputs[found->output]
                                        .fail_safe;
+            if (gone_while_held(output.place.channel)) {
+                // Its device went away while held: the open that follows is
+                // a reopen's (D-351): the safe value where it has one, else
+                // as found, never the level written last, which the device
+                // that came back would replay.
+                keys.at_start =
+                    keys.safe.has_value() ? AtStart::SAFE : AtStart::HOLD;
+                keys.start_level = RawValue{};
+                continue;
+            }
             keys.at_start =
                 output.written.has_value() ? AtStart::LEVEL : AtStart::HOLD;
             keys.start_level = output.written.value_or(RawValue{});

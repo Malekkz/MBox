@@ -83,7 +83,9 @@ public:
 
     // The new configuration, before its channels are opened: each output
     // that stays is given its level (AtStart::LEVEL), or `hold` when none is
-    // known; never its `at_start`. One the new configuration does not serve
+    // known; never its `at_start`. One whose channel went GONE while held is
+    // given what a reopen requests: SAFE where it has a safe value, else
+    // `hold`, never LEVEL (D-351). One the new configuration does not serve
     // after all ends when the lines are closed.
     void hand_over(CompiledConfig& next) noexcept;
 
@@ -117,6 +119,8 @@ private:
     // those not at it.
     void limit(bool all) noexcept;
     void release() noexcept;
+    // Whether channel `channel` is held and a call on it answered GONE.
+    [[nodiscard]] bool gone_while_held(std::size_t channel) const noexcept;
 
     const Hal* hal_;
     const Clock* clock_;

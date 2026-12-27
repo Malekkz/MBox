@@ -24,6 +24,7 @@
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/reload.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
@@ -1436,6 +1437,40 @@ TEST_F(ScanGoneOutputTest, OnlyTheOpensAfterAGoneAreReopens) {
     reopen();
     EXPECT_EQ(lines_hal_.reopens, 2U);
     EXPECT_EQ(lines_hal_.opens, 4U);
+}
+
+// D-355's LEVEL (the open after a generation change) whose open fails: the
+// device may have gone and come back meanwhile, so the retry is a reopen,
+// which never uses LEVEL (D-351, the SCADA check on PR 596): the lamp,
+// whose level written last was on, is requested at its safe value, off.
+TEST_F(ScanGoneOutputTest, AFailedOpenAtTheLevelWrittenLastIsRetriedAsAReopen) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    lamp.fail_safe.at_start = AtStart::LEVEL;
+    lamp.fail_safe.start_level = raw_bool(true);
+    lines_hal_.absent = true;
+    std::int64_t now = clock_.monotonic_ns();
+    (void)opener_->poll(now);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
+    lines_hal_.absent = false;
+    lines_hal_.lines[LAMP_LINE].level = true;  // back, at its old level
+    now += max_ns();
+    ASSERT_EQ(opener_->poll(now), NEVER_NS);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+}
+
+// A channel with no output at LEVEL whose first open fails is opened at
+// START when it comes: only after a GONE or a failed LEVEL open is it a
+// reopen.
+TEST_F(ScanGoneOutputTest, AFailedFirstOpenWithoutALevelIsRetriedAtStart) {
+    lines_hal_.absent = true;
+    std::int64_t now = clock_.monotonic_ns();
+    (void)opener_->poll(now);
+    lines_hal_.absent = false;
+    now += max_ns();
+    ASSERT_EQ(opener_->poll(now), NEVER_NS);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
+    EXPECT_EQ(lines_hal_.reopens, 0U);
 }
 
 // The first open holds an output whose `at_start` is hold; the reopen
