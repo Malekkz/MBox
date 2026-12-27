@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.46 |
+| Contract version | 0.47 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -1431,6 +1431,10 @@ Settings (reference 9.1):
 | `max_interval` | duration | `on_change`, `both`: a sample is forced after this time |
 | `raw_retention` | duration | Required |
 | `tiers` | map of tier name to duration | Tiers kept and their retention; a tier not listed is not kept; an unknown tier name is CF-310 |
+
+No policy is named `none` (CF-212 at its name): `none` is the word for
+"not logged" below, so a tag could not name such a policy (#136 c10.O7,
+D-390).
 
 The `logging` key of a tag or point takes one of: a policy name; `none`; a map
 `{ policy, <settings> }` whose settings override the policy's one by one; or a
@@ -4202,6 +4206,7 @@ the reference finds it.
 | 0.44 | 2026-12-26 | Text aligned to driver interface 0.50, 7.1 (#136 batch 2, D-17 option B; #591; D-372); no other change. 4.11: on `rtu_over_tcp` the rest of an answer after its first byte has the `timeout`, or the write's, when that is longer than the frame time plus the margin. **Migration:** CF-645's stop budget now counts, on `rtu_over_tcp`, each write step's time-out a second time (driver interface 0.50), so a channel near 62 s may now be refused; no key, default or `config_hash` changes. The behaviour and its effect on command results are driver interface 0.50's. |
 | 0.45 | 2026-12-26 | #591 c75 (#136 batch 2, D-387): B.1 `chip` and B.2 `line`, when a name, hold at most 31 bytes, the kernel's GPIO name field less its NUL, counted in bytes; a longer one could never match and fails the channel's open (D-345). B.5 gains **CF-669**, `channel {name}: {chip\|line} {value} is longer than 31 bytes`, given by the `io` `configure` at stage 7 as CF-662 to CF-668 are (D-123); test 20 names it. The ruling's placeholder number CF-667 was taken by 0.41. **Migration:** as for CF-666 in 0.26.1: a stored tree with such a name is accepted by the check after an upgrade (stages 1 to 6, D-271), and is refused by `scada-io`'s load, by the stop step's compile and by the next commit; `scada-io` already failed such a channel at open. **Action:** shorten each such chip label or line name to 31 bytes or fewer, as the kernel reports it, and commit the tree. No other key, default or `config_hash` changes. |
 | 0.46 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c24.11 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-388). Annex B: a template of `protocol: io` takes no `read`; it is CF-201 at stage 3, where it was accepted and ignored. **Migration:** a tree with `read:` on an `io` template is now refused at stage 3. Its `read` had no effect, so removing it changes nothing else. |
+| 0.47 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c10.O7 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-390). 6: a logging policy named `none` is CF-212 at its name, at stage 3. `logging: none` means "not logged", so a policy of that name could never be named by a tag. **Migration:** a tree with a policy named `none`, accepted before, is now refused at stage 3. Rename the policy; no tag could name it, so nothing else changes. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with

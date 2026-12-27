@@ -122,6 +122,9 @@ public:
                                  check_output(output, path);
                              });
                 break;
+            case FileType::LOGGING:
+                check_policy_names(root);
+                break;
             default:
                 break;
         }
@@ -200,6 +203,25 @@ private:
             if (document_->text(entry.key) == key) {
                 error(CF_UNKNOWN_KEY, entry.key,
                       "unknown key " + quote_text(key) + " in " + object_name);
+            }
+        }
+    }
+
+    // --- logging.yaml -----------------------------------------------------
+
+    // A policy named `none` is CF-212 at its name: `logging: none` already
+    // means "not logged", so a tag could not name such a policy (section 6;
+    // #136 c10.O7, D-390).
+    void check_policy_names(NodeId root) const {
+        const std::optional<NodeId> policies = find_map(root, "policies");
+        if (!policies) {
+            return;
+        }
+        for (const Entry& entry : document_->entries(*policies)) {
+            if (document_->text(entry.key) == "none") {
+                error(CF_BAD_NAME, entry.key,
+                      "\"none\" is not a valid policy name: it means not "
+                      "logged");
             }
         }
     }
