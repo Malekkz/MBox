@@ -144,6 +144,27 @@ enum class Table : std::uint8_t { COIL, DISCRETE, INPUT, HOLDING };
 }
 
 // The registers of a raw type (A.2), or nothing for one this cannot count.
+// The bits of an integer raw type (A.2), the types a `field` takes; none for
+// another (`bool`, a float, a string or a numbered type).
+[[nodiscard]] std::optional<std::uint64_t> integer_raw_bits(
+    std::string_view raw) {
+    constexpr std::array<std::pair<std::string_view, std::uint64_t>, 8> TYPES{
+        {{"int8", 8},
+         {"uint8", 8},
+         {"int16", 16},
+         {"uint16", 16},
+         {"int32", 32},
+         {"uint32", 32},
+         {"int64", 64},
+         {"uint64", 64}}};
+    for (const auto& [name, bits] : TYPES) {
+        if (raw == name) {
+            return bits;
+        }
+    }
+    return std::nullopt;
+}
+
 [[nodiscard]] std::optional<std::uint64_t> registers_of_type(
     std::string_view raw) {
     for (const std::string_view one :
@@ -704,15 +725,25 @@ private:
                 return;
             }
         }
+        // A field takes an integer raw type, and ends within its bits (A.2;
+        // #136 c21.8, D-394), as the Modbus `configure` binds it (CF-641
+        // at stage 7, the backstop).
+        if (const std::optional<NodeId> field = expanded_.child(map, "field")) {
+            const std::optional<std::uint64_t> bits = integer_raw_bits(raw);
+            if (!bits) {
+                refuse_address(*field, who,
+                               "a field takes an integer raw type, not " + raw);
+                return;
+            }
+            if (!fits_field(*field, *bits)) {
+                refuse_address(
+                    *field, who,
+                    "field " + field_text(*field) + " is wider than " + raw);
+                return;
+            }
+        }
         std::optional<std::uint64_t> count = registers_of(map, raw, *table);
         if (!count) {
-            return;
-        }
-        if (const std::optional<NodeId> field = expanded_.child(map, "field");
-            field && !fits_field(*field, *count)) {
-            refuse_address(
-                *field, who,
-                "field " + field_text(*field) + " is wider than " + raw);
             return;
         }
         const Use shape{
@@ -786,10 +817,12 @@ private:
         return std::pair{*low, *high};
     }
 
-    [[nodiscard]] bool fits_field(NodeId field, std::uint64_t count) const {
+    // Whether `field` ends within the `bits` of its raw type. A field the
+    // schema refused (no bounds, or past bit 63) is not refused again.
+    [[nodiscard]] bool fits_field(NodeId field, std::uint64_t bits) const {
         const auto bounds = field_of(field);
         return !bounds || bounds->second > SCHEMA_LAST_BIT ||
-               bounds->second < count * REGISTER_BITS;
+               bounds->second < bits;
     }
 
     [[nodiscard]] std::string field_text(NodeId field) const {
