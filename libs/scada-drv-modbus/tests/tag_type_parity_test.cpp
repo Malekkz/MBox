@@ -34,14 +34,16 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// Each raw type, the keys its address needs, and the type CS derives.
+// Each raw type, the keys its address needs, and the type CS derives;
+// `mod10k` of each `count` (2 to 4: 1 is the schema's CF-204), int64
+// whatever its count (D-398).
 struct RawType {
     std::string_view name;
     std::string_view keys;
     std::string_view derived;
 };
 
-constexpr std::array<RawType, 16> RAW_TYPES{{
+constexpr std::array<RawType, 18> RAW_TYPES{{
     {"bool", "table: coil", "bool"},
     {"int8", "table: holding, type: int8, byte: low", "int64"},
     {"uint8", "table: holding, type: uint8, byte: low", "int64"},
@@ -55,7 +57,9 @@ constexpr std::array<RawType, 16> RAW_TYPES{{
     {"float64", "table: holding, type: float64", "float64"},
     {"string", "table: holding, type: string, length: 4", "string"},
     {"bytes", "table: holding, type: bytes, length: 4", "string"},
-    {"mod10k", "table: holding, type: mod10k, count: 2", "int64"},
+    {"mod10k_2", "table: holding, type: mod10k, count: 2", "int64"},
+    {"mod10k_3", "table: holding, type: mod10k, count: 3", "int64"},
+    {"mod10k_4", "table: holding, type: mod10k, count: 4", "int64"},
     {"epoch", "table: holding, type: epoch, width: 32, resolution: 1s",
      "int64"},
     {"datetime",
