@@ -22,6 +22,9 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   - CF-665: a profile against B.3's rules;
   - CF-666: a `gpio` chip named by number (`gpiochipN`) or by a `/dev/`
     path, not by its label (0.26.1).
+  - CF-669: a `gpio` chip label or line name of 32 bytes or more, which the
+    kernel's field cannot hold (D-387). The backend still refuses one at
+    open, for a tree validated before this code (D-345).
   A key's bad value is CF-641 and a missing key CF-642, as DI 17.1 has them.
   An output without `at_start` is refused by the framework (CF-642, DI 13.5).
 - The simulator backend (`backend: simulator`) runs from the process's own

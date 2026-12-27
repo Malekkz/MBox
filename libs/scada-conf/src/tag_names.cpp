@@ -1294,8 +1294,10 @@ private:
                 return;
             }
         }
+        // `applies_to` names points, so the text says "point" (CS 10.3;
+        // #136 c25.8, D-391); an expression's pattern says "tag".
         report(expanded_, CF_NO_MATCH, entry,
-               "pattern " + quote_text(text) + " matches no tag");
+               "pattern " + quote_text(text) + " matches no point");
     }
 
     // The work of matching `applies_to` patterns in one run (#176).

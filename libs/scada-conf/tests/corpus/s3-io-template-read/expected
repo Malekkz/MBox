@@ -1,0 +1,4 @@
+# An io template has no read rules: its read is CF-201 at stage 3, where
+# it was accepted and ignored before (Annex B; #136 c24.11, D-388).
+# Invented.
+templates/io_in.yaml:3:1: CF-201
