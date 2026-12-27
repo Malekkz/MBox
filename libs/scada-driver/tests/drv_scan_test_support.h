@@ -175,7 +175,7 @@ private:
     // `--gone-at-held-write`, until it has answered GONE once.
     mutable std::atomic<bool> gone_armed_;
     // The thread of the first read_inputs: the scan thread.
-    mutable std::atomic<std::thread::id> scan_thread_{};
+    mutable std::atomic<std::thread::id> scan_thread_;
     mutable std::atomic<std::uint64_t> opened_{0};
     mutable std::atomic<std::uint64_t> closed_{0};
     // The scan thread's.

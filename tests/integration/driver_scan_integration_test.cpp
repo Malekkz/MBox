@@ -3331,17 +3331,29 @@ protected:
         start_tagd({output_tags()});
         add_active(1, ID_A, OUTPUTS);
         ASSERT_FALSE(HasFatalFailure());
-        attach_again();
+        in_manual();
         ASSERT_FALSE(HasFatalFailure());
-        ASSERT_TRUE(requester().write_bool("area.panel", false) &&
-                    requester().write_int("lamp_cmd.mode", MANUAL) &&
-                    requester().write_int("horn_cmd.mode", MANUAL));
+        launch_and_write(extra);
+    }
+
+    // The driver with `extra`, observed, taking requests and its channel
+    // open; then the lamp written 0 and the horn 1.
+    void launch_and_write(const std::vector<std::string>& extra) {
         ASSERT_TRUE(launch(extra));
         observe();
         ASSERT_TRUE(logs(driver(), COMMANDS_RUNNING)) << driver().err();
         ASSERT_TRUE(reads_now_once_open("d1.button"));
         ASSERT_TRUE(writes("d1.lamp", 0));
         ASSERT_TRUE(writes("d1.horn", 1));
+    }
+
+    // The requester attached, the panel not local, both outputs in MANUAL.
+    void in_manual() {
+        attach_again();
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(requester().write_bool("area.panel", false) &&
+                    requester().write_int("lamp_cmd.mode", MANUAL) &&
+                    requester().write_int("horn_cmd.mode", MANUAL));
     }
 
     // A DIRECT of `value` to `target` is answered OK.
@@ -3403,6 +3415,11 @@ protected:
         EXPECT_EQ(records_with(err, UNCERTAIN), 1U) << err;
         EXPECT_TRUE(has_record(err, {UNCERTAIN, HORN})) << err;
         EXPECT_FALSE(has_record(err, {UNCERTAIN, LAMP})) << err;
+        expect_targets_after_a_reopen();
+    }
+
+    // The horn BAD with NOT_INIT, the lamp its safe value, not BAD.
+    void expect_targets_after_a_reopen() {
         EXPECT_TRUE(reads_so("d1.horn", [](const scada_value& value) {
             return value.quality == SCADA_QUALITY_BAD &&
                    (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0;
