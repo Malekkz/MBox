@@ -818,7 +818,10 @@ every point decoded from such a register is served by the same single read.
 `exponent_from`, or with a `gain` and `offset` both written as integers
 (section 1.2), gives `int64` (`uint64` for an unsigned raw type of 64 bits);
 any other scaling and any floating raw type gives `float64`; a string raw
-type gives `string`; `kind: double_point` and `enum` give `int64`. A FLOAT64
+type gives `string`; a device time (`epoch`, `datetime`: INT64 ns UTC, A.2)
+gives `int64` (D-398); `mod10k` gives `int64`, whatever its `count` (its
+value is at most 10^16 − 1; D-398); `kind: double_point` and `enum` give
+`int64`. A FLOAT64
 holds integers exactly up to 2^53; a 64-bit counter scaled by a fraction is
 written as a raw integer point plus a virtual tag. A `value_type` that cannot
 hold the raw type is CF-504.
@@ -4216,6 +4219,7 @@ the reference finds it.
 | 0.47 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, c10.O7 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-390). 6: a logging policy named `none` is CF-212 at its name, at stage 3. `logging: none` means "not logged", so a policy of that name could never be named by a tag. **Migration:** a tree with a policy named `none`, accepted before, is now refused at stage 3. Rename the policy; no tag could name it, so nothing else changes. |
 | 0.48 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c61.5 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-392). 3 and 10.10: new **CW-1017** at stage 6 for a `data_plane.processes` entry for a process the tree does not run (`io` without an `io` channel, `drv-<protocol>` without a channel of that protocol); such an entry has no effect. A name that is no process at all was and stays CF-212 at stage 3. **Migration:** no tree that was accepted is refused, and none that was refused is accepted. A tree with such an entry has one more warning per entry. |
 | 0.49 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c25.8 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-391). 10.3: CF-311's text names what the pattern looks for: `matches no point` for a pattern of `applies_to`, which matches points, and `matches no tag` for an expression's pattern, as before. **Migration:** only the text of CF-311 at `applies_to` changes; no tree that was accepted is refused, and none that was refused is accepted. |
+| 0.xx | 2026-12-27 | A bug fix against A.2, from the committee's table for #136 batch 2 c21.9 (P4, ruled by the SCADA reviewer; #591, D-398). 4.7: the derived value type of `epoch` and `datetime`, and of `mod10k` whatever its `count`, is `int64`, as A.2 ("converted to INT64 ns UTC") and the framework's compile already had it; scada-conf derived `float64`, so the tag set held a FLOAT64 tag that the driver's start refused (its tag-type check). **Migration:** a tree with an `epoch` or `datetime` point and no `value_type` validated, then failed at the driver's start; it now validates and runs, its tag INT64. A tree that writes `value_type: float64` on one is #136 c21.9 P5's. The same for `mod10k`: the compile derived UINT64 for one of `count: 4` (64 bits), scada-conf `int64`, so such a tree failed at the driver's start; both now derive `int64`, whatever its `count`. A `mod10k` that writes `value_type: uint64` or `int64` is accepted at both stages, as before (its range fits either; stage 5's range rule). |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
