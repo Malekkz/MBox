@@ -3935,7 +3935,8 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     a file with an output gives CW-668 from 3,500 points and CF-667 above
     18,000, and one without outputs neither (0.41); a chip label or line
     name of 32 bytes or more gives CF-669, one of 31 bytes none, counted in
-    bytes (0.45); a line, chip or
+    bytes (0.45); an analog input's `filter` other than `0ms`, or its
+    `clamp`, gives CF-670, and `filter: 0ms` none (0.NN); a line, chip or
     IIO channel that is not present gives no
     validation code (the check mode opens nothing, test 22); the stop step's set (outputs with `on_shutdown` `safe` or
     `release`) read from an expanded file. The behaviour (control loss,
@@ -4247,6 +4248,7 @@ the reference finds it.
 | 0.54 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c21.9 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365), pair by pair by the SCADA reviewer (#591, D-396). 4.7 gives the table of which value type holds which raw type. Stage 5 and the framework's compile now give the same answer for every pair without a scale. P1: a signed raw type (or its field) in `uint64` without a scale is refused at both. P2: a `uint64` raw (of 64 bits after its `field`) in `int64` without a scale is refused at both (`mod10k` is not one). P5: `epoch` and `datetime` are held by `int64` only. P3: an integer past 2^53 in `float64` is kept, as 4.7 says. **Migration:** stage 5 already refused P1 and P2, so a tree that validated is not changed by them; the compile now refuses them too (a file written by hand, or a protocol's check at stage 7). A point with `epoch` or `datetime` and `value_type: uint64` or `float64`, accepted before but BAD on every sample, is now refused at both stages (CF-504, CF-641); write `int64` or leave `value_type` out. |
 | 0.55 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c21.8 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-394). A.2 `field`: only an integer raw type takes one, `hi` is less than the type's width in bits, and every signed type is sign-extended (`int8` and `int64` were not named). 10.6 CF-603: stage 5 now bounds a field by the raw type's bits, where it bounded it by its registers (16 bits for `int8` and `uint8`), and refuses a field on a float or `bool` raw type (`a field takes an integer raw type, not {raw_type}`). The ruling's CF-204 is read as CF-603, the existing stage-5 refusal (the lead's reading). **Migration:** a `field` on `int8` or `uint8` with `hi` above 7, or a field on a float or `bool` raw type, now fails at stage 5 where it failed at stage 7 (CF-641). No tree changes between accepted and refused. |
 | 0.56 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c28.12 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365), with the SCADA reviewer's ruling on the range, the keys and whole cycles (#591, D-397). 5.6 and 10.5 CF-524: the window of `moving_avg`, `rate` and `totalise` in an alarm's `expr` and `suppress_when` is 1 s to 1 d inclusive, `{function}: the window of an alarm must be 1s to 1d`; interlocks and virtual tags keep the task-cycle rule. An alarm type's `per` (`rate_of_change`) is the unit of the rate, not a window, and is not covered; nor are `on_delay` and `off_delay`. 5.6 adds a requirement: a window that is not a whole number of cycles is applied as the next whole multiple of the evaluator's period, never shorter than written. **Migration:** an alarm expression with a window below 1 s or above 1 d, accepted before, is refused; write a window from 1 s to 1 d. |
+| 0.NN | 2026-12-27 | A defect fix (#107, D-405, the SCADA reviewer's ruling of 2026-12-27): B.2 `filter` and `clamp` of an analog input were accepted and compiled, but neither backend applies them, so a point ran unfiltered and unclamped with no sign of it. B.5 gains **CF-670**, `point {name}: {filter\|clamp} is not applied in this version`, given by the `io` `configure` at stage 7 as CF-662 to CF-669 are (D-123), for a `filter` other than `0ms` (the default, which changes nothing) and for any `clamp`; test 20 names it. A bad value of either stays CF-641 alone. The code is lifted when the decode applies both keys (#107, 107-h3). **Migration:** a tree that sets either key goes from accepted to refused: a stored one is accepted by the check after an upgrade (stages 1 to 6, D-271), and is refused by `scada-io`'s load, by the stop step's compile and by the next commit. Nothing changes at run time for a tree that ran before, since the keys were never applied. **Action:** remove `filter` (or write `0ms`) and `clamp` from each such point and commit the tree. No other key, default or `config_hash` changes. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4483,8 +4485,8 @@ interface contract 11.3).
 | `debounce` | duration, `0ms` to `1s` | `0ms` | Digital inputs (reference 6.5) |
 | `at_start` | `hold`, `safe` | required for an output | A line requested as an output must be given a level when it is requested. `hold`: the line is first requested as it is (no direction given, so a driven output keeps being driven), its level read, and then kept as an output at that level; a line found as an input (the first start after a boot) becomes an output at the level read. `safe`: it is requested at the output's `safe_state`. Reference 14.4's "not driven until one full control cycle" means `hold` here |
 | `channel` | text | required for `iio` | The IIO channel by its name (`in_voltage0`) |
-| `filter` | duration, `0ms` to `60s` | `0ms` | First-order filter time constant of an analog input (reference 6.5) |
-| `clamp` | `[min, max]` | none | Clamping of an analog value after scaling (reference 6.5) |
+| `filter` | duration, `0ms` to `60s` | `0ms` | First-order filter time constant of an analog input (reference 6.5). Not applied in this version: any value but `0ms` is refused (CF-670, 0.NN) |
+| `clamp` | `[min, max]` | none | Clamping of an analog value after scaling (reference 6.5). Not applied in this version: refused (CF-670, 0.NN) |
 
 **One line, one point.** No two points use one line (CF-662), so an input
 cannot read back an output's own line. An output whose state must be
@@ -4620,9 +4622,10 @@ keys, besides `type`, which is required (0.26, #107):
 | CF-667 | More than 18,000 points in an `io` file with an output: `scada-io` could not read the new version within the 500 ms it has at a coordinated restart (driver interface contract 13.5), and every output would take its `on_shutdown`. The limit is provisional until the target board is measured (0.41) | `{n} points in a configuration with outputs, the limit is {limit}` |
 | CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that. Provisional as CF-667's limit (0.41) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
 | CF-669 | A `gpio` chip label (B.1) or line name (B.2) of 32 bytes or more: the kernel's field holds 31 and the NUL, so the name can never match, and the channel's open fails (D-345). Counted in bytes (0.45) | `channel {name}: {chip\|line} {value} is longer than 31 bytes` |
+| CF-670 | An analog input's `filter` other than `0ms`, or its `clamp` (B.2): neither backend applies them yet, so the point would run unfiltered and unclamped. A bad value of either is CF-641 alone (0.NN, D-405) | `point {name}: {filter\|clamp} is not applied in this version` |
 
 CF-660 and CF-661 were removed in 0.3 and CW-661 in 0.4; none is used
-again. 663 to 669 are new numbers. Every code of this table is given by the `io` `configure` at
+again. 663 to 670 are new numbers. Every code of this table is given by the `io` `configure` at
 stage 7, through the check mode (13.1), as CF-662 and CW-660 are
 (D-123).
 

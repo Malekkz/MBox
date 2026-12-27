@@ -56,6 +56,10 @@ inline constexpr std::uint16_t CF_CHIP_NUMBER = 666;
 inline constexpr std::uint16_t CF_NOT_READ_IN_TIME = 667;
 inline constexpr std::uint16_t CW_MAY_NOT_BE_READ_IN_TIME = 668;
 inline constexpr std::uint16_t CF_NAME_TOO_LONG = 669;
+// `filter` and `clamp` of an analog input are compiled and not yet applied
+// by either backend, so a tree that sets one is refused (D-405) until the
+// decode applies them.
+inline constexpr std::uint16_t CF_NOT_APPLIED = 670;
 
 // The bytes of a GPIO chip label or line name field, the terminating NUL
 // included: the kernel's GPIO_MAX_NAME_SIZE (<linux/gpio.h>), which the
