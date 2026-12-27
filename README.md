@@ -197,7 +197,10 @@ The full pipeline still runs on `main` after every merge. A draft pull
 request has scope `check` (D-368): the lint runs as under `full`, nothing is
 built, and the required checks pass with "check only: not built"; marking
 it ready runs the pipeline in full. A draft that changes only `docs/` is
-`docs`.
+`docs`. Whether a pull request is a draft is read when `events` runs, not
+taken from the event, so a push and "ready for review" in the same second
+build in full; if it cannot be read, the pull request counts as ready
+(D-368, part C2).
 
 The jobs that compile put the compiler cache sccache in front of the
 compilers (`.github/actions/setup-build-machine`, D-368): a release binary
