@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <functional>
 #include <chrono>
 #include <cstdint>
 #include <ctime>
@@ -114,59 +115,11 @@ bool readable_within_limit(int descriptor) {
     return ::ppoll(&entry, 1, &left, nullptr) == 1;
 }
 
-// The worker's clock: frozen at 0, as the transport's. Once armed with a
-// worker and the command thread's eventfd, its first read on any thread
-// after an outcome was posted (the eventfd readable) asks the worker to
-// stop. The worker posts an order's outcome inside the step of the turn
-// that ends it; every read from there to the end of that turn is in the
-// step or in the system tags' publish, after the loop's check of the stop
-// and before the wait's arguments, with no order in progress: the window in
-// which a stop was left out of the wait (#622).
-class StopAfterOutcomeClock final : public Clock {
-public:
-    SCADA_RT [[nodiscard]] std::int64_t monotonic_ns() const noexcept override {
-        stop_once_answered();
-        return 0;
-    }
-    SCADA_RT [[nodiscard]] std::int64_t realtime_ns() const noexcept override {
-        stop_once_answered();
-        return SimClock::REALTIME_OFFSET_NS;
-    }
-    void arm(detail::Worker& worker, int outcome_wake) noexcept {
-        worker_ = &worker;
-        outcome_wake_ = outcome_wake;
-        armed_.store(true, std::memory_order_release);
-    }
-    [[nodiscard]] bool fired() const noexcept {
-        return fired_.load(std::memory_order_acquire);
-    }
-
-private:
-    SCADA_RT void stop_once_answered() const noexcept {
-        if (!armed_.load(std::memory_order_acquire) || !answered() ||
-            !armed_.exchange(false, std::memory_order_acq_rel)) {
-            return;
-        }
-        worker_->request_stop();
-        fired_.store(true, std::memory_order_release);
-    }
-    // The eventfd readable, without reading it: a poll that returns at once.
-    SCADA_RT [[nodiscard]] bool answered() const noexcept {
-        pollfd entry{.fd = outcome_wake_, .events = POLLIN, .revents = 0};
-        return ::poll(&entry, 1, 0) == 1;
-    }
-
-    mutable std::atomic<bool> armed_{false};
-    mutable std::atomic<bool> fired_{false};
-    detail::Worker* worker_ = nullptr;
-    int outcome_wake_ = -1;
-};
-
 class WorkerOrders : public ::testing::Test {
 protected:
     WorkerOrders()
         : channel_(idle_channel()), link_(CELLS, 1),
-          worker_(nullptr, std::nullopt, worker_clock_, &no_write) {
+          worker_(nullptr, std::nullopt, clock_, &no_write) {
         bus_.map(1, 0, 0, 199);
     }
     ~WorkerOrders() override {
@@ -187,8 +140,10 @@ protected:
     WorkerOrders& operator=(WorkerOrders&&) = delete;
 
     // Starts the worker on the idle channel and waits for its device's
-    // first poll to be answered (RUNNING).
-    void start() {
+    // first poll to be answered (RUNNING). `gate`, if any, is the worker's
+    // offer gate, asked in every turn after its step and before its wait
+    // while it is not stopping (Worker::set_offer_gate, a test hook).
+    void start(std::function<bool()> gate = {}) {
         outcome_wake_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         ASSERT_GE(outcome_wake_, 0);
         ASSERT_TRUE(link_.open(outcome_wake_).ok());
@@ -200,6 +155,9 @@ protected:
                        std::make_unique<SimTransport>(bus_, clock_, 0),
                        std::move(caps), 9 * WAKE_FLOOR, std::nullopt);
         worker_.set_link(&link_);
+        if (gate) {
+            worker_.set_offer_gate(std::move(gate));
+        }
         ASSERT_TRUE(worker_.prepare().ok());
         SystemTagHandles system;
         system.write = &no_write;
@@ -231,8 +189,7 @@ protected:
 
     CompiledChannel channel_;
     SimBus bus_;
-    SimClock clock_;  // the transport's, frozen: never moved
-    StopAfterOutcomeClock worker_clock_;  // the worker's, frozen at 0 as well
+    SimClock clock_;  // frozen: never moved while the worker runs
     TestProtocol protocol_;
     SpaceNames names_;
     OrderLink link_;
@@ -288,21 +245,24 @@ TEST(StopWakesWait, NotWhenStoppingWithAnOrderInProgress) {
     EXPECT_FALSE(detail::stop_wakes_wait(true, true));
 }
 
-// The stop placed in the window, every run: the clock asks for it in the
-// turn whose step ends the order, after the loop checked for a stop and
-// with no order in progress at the wait. The wait must return at once and
-// end the loop; before D-400 it left the stop eventfd out and slept to the
-// counters' next due, WAKE_FLOOR away.
-TEST_F(WorkerOrders, AStopInTheTurnThatEndsAnOrderEndsTheWaitAtOnce) {
-    start();
-    // Armed before the post; the outcome is left unread until the end.
-    worker_clock_.arm(worker_, outcome_wake_);
-    ASSERT_TRUE(post(1, 0x1234).has_value());
-    ASSERT_TRUE(within_limit([this] { return worker_.returned(); }));
-    EXPECT_TRUE(worker_clock_.fired());
-    Outcome outcome{};
-    ASSERT_TRUE(link_.take_outcome(outcome));
-    EXPECT_EQ(outcome.status, SCADA_RESULT_OK);
+// The stop placed in the window, every run. The offer gate is asked in a
+// turn after the loop checked for a stop and before the wait's arguments;
+// it asks for the stop in the first turn that publishes RUNNING, which
+// leaves no order in progress and nothing due before the counters, at
+// least WAKE_FLOOR away. The wait must return at once and end the loop;
+// before D-400 it left the stop eventfd out and slept to that time.
+TEST_F(WorkerOrders, AStopAfterTheLoopsCheckEndsTheWaitAtOnce) {
+    std::atomic<bool> asked{false};
+    start([this, &asked] {
+        if (link_.device(0).state() == DeviceStatus::RUNNING &&
+            !asked.exchange(true)) {
+            worker_.request_stop();
+        }
+        return false;  // no offer is ever taken over here
+    });
+    // RUNNING is published before the gate is asked in the same turn.
+    ASSERT_TRUE(within_limit([&asked] { return asked.load(); }));
+    EXPECT_TRUE(within_limit([this] { return worker_.returned(); }));
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
