@@ -397,6 +397,29 @@ TEST_F(StopStepTest, ABlockedWriteIsTriedAgainOnTheOpenChannel) {
     EXPECT_EQ(count_with(logged(), "io-safe-write-failed"), 0U);
 }
 
+// A try that fails before it touches a line (FAILED, no result set) is not
+// read as the OK of the try before (D-411): the horn, left by the first try,
+// is written by the third, and counted once.
+TEST_F(StopStepTest, AFailedTryNeverReadsAsTheLastTrysOk) {
+    std::string both = tree();
+    constexpr std::string_view HOLDS = "on_shutdown: hold";
+    both.replace(both.find(HOLDS), HOLDS.size(), "on_shutdown: safe");
+    config_ = compile_with(hal_, both).config;
+    lines_high();
+    lines_hal_.failed_at_write = 1;  // the first try: the horn not known
+    std::uint32_t tries = 1;
+    const StopStepReport report = run_stop_step(
+        hal_, config_, clock_, queue_.get(), [&](std::int64_t wait_ns) {
+            clock_.advance(wait_ns);
+            lines_hal_.failing_safe = ++tries == 2 ? 1U : 0U;
+        });
+    EXPECT_EQ(tries, 3U);
+    EXPECT_EQ(report.written, 2U);
+    EXPECT_EQ(report.not_written, 0U);
+    EXPECT_FALSE(lines_hal_.lines[HORN_LINE].level);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 1U);
+}
+
 // The tries end at the 5 s bound: one record per output, and the lines are
 // released.
 TEST_F(StopStepTest, TheTriesEndAtTheBound) {
