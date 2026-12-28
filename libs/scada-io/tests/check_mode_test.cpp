@@ -269,6 +269,24 @@ TEST_F(IoCheckMode, AChipLabelTooLongIsCf669) {
         << ran.out;
 }
 
+// CF-670 (B.2, D-405) reaches stage 7 the same way: a `filter` or `clamp`
+// that no backend applies yet, placed at the key.
+TEST_F(IoCheckMode, AFilterOrClampIsCf670) {
+    for (const char* keys : {"filter: 500ms", "clamp: [0, 5]"}) {
+        SCOPED_TRACE(keys);
+        const Ran ran = check(io_tree(
+            SIM, std::string("          - { name: level, address: { channel: "
+                             "in_voltage0, ") +
+                     keys + " } }\n"));
+        EXPECT_EQ(ran.status, driver::CHECK_REFUSED) << ran.err;
+        EXPECT_TRUE(ran.out.starts_with("CF-670\tdrivers/modbus/c1.yaml\t"))
+            << ran.out;
+        EXPECT_NE(ran.out.find("is not applied in this version"),
+                  std::string::npos)
+            << ran.out;
+    }
+}
+
 // CF-663 (B.2): an output line that no output targets.
 TEST_F(IoCheckMode, AnOutputLineNoOutputTargetsIsCf663) {
     const Ran ran = check(io_tree(

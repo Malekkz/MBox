@@ -8,9 +8,9 @@
 // `describe_channels` compiles the `io` keys of every backend
 // (configuration schemas contract annex B, 0.26.1) and gives the codes of
 // B.5: CW-660, CF-662, CF-663, CW-664, CF-665, CF-666, CF-667, CW-668, CF-669,
-// CF-671 (in the check mode only), and the framework's CF-641 and CF-642 for a
-// key's value and a missing key (DI 17.1). The calls of the cycle serve
-// `backend: simulator` channels: from the shared state that
+// CF-670, CF-671 (in the check mode only), and the framework's CF-641 and
+// CF-642 for a key's value and a missing key (DI 17.1). The calls of the cycle
+// serve `backend: simulator` channels: from the shared state that
 // `SCADA_IO_SIM_STATE` names (DI 14, D-307; `scada/io/sim_state.h`), or,
 // without the variable, from the lines' private memory. A `gpio` or `iio`
 // channel is compiled and checked, and marked as not run
@@ -56,6 +56,10 @@ inline constexpr std::uint16_t CF_CHIP_NUMBER = 666;
 inline constexpr std::uint16_t CF_NOT_READ_IN_TIME = 667;
 inline constexpr std::uint16_t CW_MAY_NOT_BE_READ_IN_TIME = 668;
 inline constexpr std::uint16_t CF_NAME_TOO_LONG = 669;
+// `filter` and `clamp` of an analog input are compiled and not yet applied
+// by either backend, so a tree that sets one is refused (D-405) until the
+// decode applies them.
+inline constexpr std::uint16_t CF_NOT_APPLIED = 670;
 // An output on a `gpio` or `iio` channel, or on a simulator channel with
 // `scan: helper`, which no build serves yet: refused by the check mode only, so
 // that such a tree is not committed; a run-time compile marks the channel not
