@@ -12,11 +12,12 @@ namespace scada::io::detail {
 
 // Fills `out`'s bindings, raw kinds, outputs' `at_start` and lists, and
 // `not_run` of the channels whose backend this build has not; gives the
-// codes of B.5 into `errors`. May throw std::bad_alloc. INVALID_ARGUMENT
-// when an error was given.
+// codes of B.5 into `errors`; `checking`, the check mode's (stage 7), also
+// CF-671 for each output on a `gpio` or `iio` channel. May throw
+// std::bad_alloc. INVALID_ARGUMENT when an error was given.
 [[nodiscard]] Status describe(const driver::DriverConfig& config,
                               driver::CompiledConfig& out,
-                              driver::ConfigErrors& errors);
+                              driver::ConfigErrors& errors, bool checking);
 
 }  // namespace scada::io::detail
 

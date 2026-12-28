@@ -68,10 +68,12 @@ struct IoCompiled {
 };
 
 // `scan_period_ns`, if given: the file's `process_settings.scan_period`,
-// as the loader resolved it (CS 13.3; D-317).
+// as the loader resolved it (CS 13.3; D-317). `check`: the check mode's
+// compile (stage 7), with its HAL (IoHal::CHECK).
 inline IoCompiled compile_io(
     const std::string& yaml,
-    std::optional<std::int64_t> scan_period_ns = std::nullopt) {
+    std::optional<std::int64_t> scan_period_ns = std::nullopt,
+    bool check = false) {
     IoCompiled out;
     std::optional<conf::ExpandedConfig> file = driver::test::expanded_of(yaml);
     if (!file) {
@@ -82,7 +84,9 @@ inline IoCompiled compile_io(
         file->process_settings.scan_period_ns = scan_period_ns;
     }
     const TestClock clock;
-    const IoHal hal(clock);
+    const IoHal run_hal(clock);
+    const IoHal check_hal(clock, IoHal::CHECK);
+    const IoHal& hal = check ? check_hal : run_hal;
     conf::Diagnostics diagnostics;
     out.status = driver::compile_config(driver::CompileSource{.file = &*file},
                                         hal, out.config, diagnostics);
