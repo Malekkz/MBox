@@ -13,8 +13,9 @@
 namespace scada::io::detail {
 
 // The level stored for the point at `point` (its index within the channel)
-// of a simulator channel's state; empty for any other state or a point past
-// the last.
+// of a simulator channel's state: the level on the wire, so an
+// `active_low` line's is the inverse of what was ordered (#664); empty for
+// any other state or a point past the last.
 [[nodiscard]] std::optional<bool> simulator_level(
     const driver::HalChannelState& state, std::uint32_t point) noexcept;
 

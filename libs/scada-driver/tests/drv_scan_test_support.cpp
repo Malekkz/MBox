@@ -60,8 +60,7 @@ constexpr std::string_view USAGE =
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
     "           [--gone-after-reads K] [--absent-reopens K] [--helper]\n"
     "           [--wrong-kind-point INDEX]\n"
-    "           [--gone-at-held-write] [--fail-level-opens K]\n"
-    "           [--assume-realtime]\n"
+    "           [--gone-at-held-write] [--assume-realtime]\n"
     "A driver of local I/O on the test HAL (D-305), for the integration\n"
     "tests of the scan runner. It loads the configuration of the process\n"
     "(--process, by default io) from the version store DIR.\n"
@@ -94,16 +93,15 @@ constexpr std::string_view USAGE =
     "--gone-at-held-write makes the first set_safe_state on the main\n"
     "thread, the write of a line held across a generation change, answer\n"
     "GONE, and the reads too until the channel is closed.\n"
-    "--fail-level-opens makes the next K opens of a channel with an output\n"
-    "at the level written last answer FAILED.\n"
     "--assume-realtime arms the slow-call rule of 13.1 as if the scan ran\n"
     "under SCHED_FIFO, its scheduling unchanged (D-410). This program's\n"
     "only; scada-io and the drivers refuse it.\n"
     "At the end of a run whose threads are joined, the line `scan-test:\n"
     "opens=A closes=B calls_after_close=C attempts=D start=E reopen=F\n"
-    "level=G` is printed on standard error once the HAL is destroyed, before\n"
-    "the tag database is detached: E and F count the opens by kind, G the\n"
-    "STARTs with an output at the level written last.\n"
+    "level=G reconfigures=H` is printed on standard error once the HAL is\n"
+    "destroyed, before the tag database is detached: E and F count the opens\n"
+    "by kind, G the STARTs with an output at the level written last, H the\n"
+    "calls of reconfigure_channel (each answered FAILED).\n"
     "Exit status: 0 stopped, 1 failed, 2 usage, 4 stall.\n";
 
 // The state of a channel the scripted HAL opened: the test HAL's, and
@@ -302,9 +300,6 @@ private:
             options_.gone_at_held_write = true;
             return true;
         }
-        if (arg == "--fail-level-opens") {
-            return count(options_.fail_level_opens, MAX_COUNT);
-        }
         if (arg == "--helper") {
             options_.helper = true;
             return true;
@@ -378,7 +373,6 @@ ScriptedHal::ScriptedHal(TestLines& lines,
       slow_read_ns_(std::int64_t{options.slow_read_ms} * NS_PER_MS),
       fail_left_(options.fail_opens),
       absent_left_(options.absent_opens),
-      fail_level_left_(options.fail_level_opens),
       gone_armed_(options.gone_at_held_write),
       main_thread_(std::this_thread::get_id()) {}
 
@@ -401,7 +395,9 @@ void ScriptedHal::print_counts() const {
         " reopen=" +
         std::to_string(reopen_attempts_.load(std::memory_order_relaxed)) +
         " level=" +
-        std::to_string(level_attempts_.load(std::memory_order_relaxed)) + "\n";
+        std::to_string(level_attempts_.load(std::memory_order_relaxed)) +
+        " reconfigures=" +
+        std::to_string(reconfigures_.load(std::memory_order_relaxed)) + "\n";
     std::cerr << line << std::flush;
 }
 
@@ -423,7 +419,7 @@ HalStatus ScriptedHal::open_channel(
         level_attempts_.fetch_add(1, std::memory_order_relaxed);
     }
     // 13.5's strong guarantee: a scripted failure leaves `state` empty.
-    if (take_one(fail_left_) || (at_level && take_one(fail_level_left_))) {
+    if (take_one(fail_left_)) {
         return HalStatus::FAILED;
     }
     if (take_one(absent_left_)) {

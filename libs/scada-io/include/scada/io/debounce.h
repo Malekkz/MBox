@@ -37,6 +37,15 @@ public:
     // sample is taken at once. For a failed read and a close (D-350).
     SCADA_RT void reset() noexcept;
 
+    // The same line's state, its stable level and any change pending, with
+    // `period_ns` as its duration: a RECONFIGURE of its `debounce` at a
+    // hand-over (D-404), so that a change in progress is not lost.
+    [[nodiscard]] LineDebounce with_period(
+        std::int64_t period_ns) const noexcept {
+        LineDebounce next = *this;
+        next.period_ns_ = period_ns > 0 ? period_ns : 0;
+        return next;
+    }
     // The configured duration, in ns.
     [[nodiscard]] std::int64_t period_ns() const noexcept { return period_ns_; }
     // Whether a change to the other level is waiting for its duration.

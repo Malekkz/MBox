@@ -184,6 +184,18 @@ std::optional<RawValue> ScanEngine::last_written(
     return channel.written[channel.first_point[place.device] + output->point];
 }
 
+std::optional<OutputSeed> ScanEngine::output_seed(
+    const OutputAt& place) const noexcept {
+    const CompiledOutput* const output = output_at(place);
+    if (output == nullptr) {
+        return std::nullopt;
+    }
+    const Channel& channel = channels_[place.channel];
+    const std::size_t index = channel.first_point[place.device] + output->point;
+    return OutputSeed{.state = channel.states[index],
+                      .written = channel.written[index]};
+}
+
 const CompiledOutput* ScanEngine::fail_safe_output(
     std::uint32_t row) const noexcept {
     return row < places_.size() ? &table_->output(row) : nullptr;

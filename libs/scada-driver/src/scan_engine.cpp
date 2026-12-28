@@ -1,5 +1,6 @@
 #include "scan_engine.h"
 
+#include "channel_end.h"
 #include "channel_opener.h"
 #include "command_link.h"
 #include "fail_safe.h"
@@ -484,8 +485,10 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     // written. `at_start` was applied in the open itself. The take-over is
     // a reopen's when the open was one, as the opener handed it over: after
     // a GONE, and also after a failed open at LEVEL or a GONE while the
-    // lines were held across a generation change (D-351).
-    const bool reopened = slot->reopened();
+    // lines were held across a generation change (D-351). A state handed
+    // from the previous generation (D-404) was neither opened nor written:
+    // its outputs keep their targets, seeded before this take-over.
+    const TakeOver take_over = slot->take_over();
     if (channel.gone) {
         // A reopen after the device came back (13.5; D-346): each point's
         // input state starts again, as at an attach; its tag stays ABSENT
@@ -521,8 +524,10 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     }
     // Before RUNNING is published: a requester that sees it finds the
     // outputs' rows and targets settled, and the main thread their counts.
-    if (reopened) {
+    if (take_over == TakeOver::REOPEN) {
         reopen_outputs(channel);
+    } else if (take_over == TakeOver::HANDED) {
+        show_seeds(channel, *slot);
     }
     publish_devices(channel, DeviceStatus::RUNNING);
     // The rows see the device usable at this cycle's evaluation: that edge
@@ -563,6 +568,80 @@ SCADA_RT void ScanEngine::reopen_outputs(Channel& channel) noexcept {
                     .fetch_add(1, std::memory_order_relaxed);
             }
         }
+    }
+    tags.delivery_ends();
+    publish_fail_safe_states(channel);
+}
+
+SCADA_RT void ScanEngine::show_seeds(Channel& channel,
+                                     ChannelSlot& slot) noexcept {
+    // Handed over (D-404): each output kept shows its target as it was,
+    // value and quality, and its line keeps the value written last; no
+    // record, nothing written. An output with no seed is new (REPLACE or a
+    // new line), requested by its `at_start` in `reconfigure_channel` as at
+    // a START: where that set its line to its safe value, one `replaced`
+    // record says so (the SCADA review of PR 663; 0.59), and the target
+    // shows it as an OK write; `hold` set nothing and records nothing.
+    TagSink& tags = *channel.served.tags;
+    tags.delivery_begins();
+    const std::span<std::optional<OutputSeed>> seeds = slot.seeds();
+    const std::size_t points = std::min(seeds.size(), channel.states.size());
+    const CompiledChannel& compiled = *channel.served.compiled;
+    const std::int64_t now = clock_->monotonic_ns();
+    for (std::uint32_t device = 0; device < compiled.devices.size(); ++device) {
+        const CompiledDevice& each = compiled.devices[device];
+        if (!serves(compiled, each)) {
+            continue;
+        }
+        for (std::uint32_t output = 0; output < each.outputs.size(); ++output) {
+            const CompiledOutput& out = each.outputs[output];
+            const std::size_t index = channel.first_point[device] + out.point;
+            if (index >= points || seeds[index].has_value() ||
+                !opens_at_safe(out, OpenKind::START)) {
+                continue;
+            }
+            if (const std::uint32_t row = row_of(channel, device, output);
+                row != NO_FAIL_SAFE_ROW) {
+                table_->replaced(row, now);
+            }
+            settle_point(channel, device, out.point, HalWriteResult::OK,
+                         out.fail_safe.safe_shown);
+        }
+    }
+    for (std::uint32_t index = 0; index < points; ++index) {
+        std::optional<OutputSeed>& seed = seeds[index];
+        if (!seed.has_value()) {
+            continue;
+        }
+        const OutputSeed taken = *seed;
+        seed.reset();
+        channel.written[index] = taken.written;
+        const PointRef ref = channel.points[index];
+        if (taken.shown == OutputSeed::Shown::NOT_KNOWN) {
+            show_not_init(channel, ref.device, ref.point);
+            continue;
+        }
+        const CompiledDevice& device =
+            channel.served.compiled->devices[ref.device];
+        const auto output = std::ranges::find(device.outputs, ref.point,
+                                              &CompiledOutput::point);
+        if (taken.shown == OutputSeed::Shown::SAFE &&
+            output != device.outputs.end()) {
+            // As an OK write of the safe value (0.16's tag rules), as a
+            // reopen at it shows it (reopen_outputs).
+            settle_point(channel, ref.device, ref.point, HalWriteResult::OK,
+                         output->fail_safe.safe_shown);
+            continue;
+        }
+        channel.states[index] = taken.state;
+        const PointState& state = channel.states[index];
+        processed_ = ProcessedSample{
+            .write_tag = true,
+            .tag = TagWrite{.value = state.value,
+                            .quality = state.quality,
+                            .flags = state.flags,
+                            .source_time_ns = state.source_time_ns}};
+        write(channel, index);
     }
     tags.delivery_ends();
     publish_fail_safe_states(channel);

@@ -2674,6 +2674,10 @@ log at configure), counts per exception code (the log:
     three stops the start.
   - `io-scan-retimed`: NOTICE, once per live re-time of the scan
     (13.1, 12; 0.31): OLD_PERIOD_NS and NEW_PERIOD_NS.
+  - `io-iio-channel-not-opened` (WARNING, 0.57): an `iio` channel's open
+    was FAILED or ABSENT (13.5, "The `iio` backend"): CHANNEL, REASON and,
+    when the reason concerns points, POINTS; once per change of the reason
+    and points, not per retry, and forgotten when the channel opens.
   - `io-simulated`: WARNING at every start, one per channel of
     `backend: simulator`, with CHANNEL: simulated, its inputs are not read
     from and its outputs are not written to hardware, so a command to one
@@ -2756,7 +2760,11 @@ log at configure), counts per exception code (the log:
     row's state, TO `applied` where the open was the row's fail-safe
     write, else TO the same state (`none` in normal control). It is not
     rate-limited: a channel writes at most one return per reconnect
-    back-off times its outputs with a safe value.
+    back-off times its outputs with a safe value. EVENT `replaced`
+    (NOTICE; 0.59): a hand-over requested the output's new line, a REPLACE
+    or a new line, at its safe value by its `at_start` (13.5). One record
+    per such output and hand-over, FROM and TO the row's state, which does
+    not change.
     `uncontrolled` (NOTICE; 0.44): the output is no longer served and holds
     its level (8.13.1): OUTPUT, LEVEL.
   - `io-output-reconfigured` (INFO, CHANNEL, OUTPUT; 0.55): a hand-over
@@ -2765,6 +2773,11 @@ log at configure), counts per exception code (the log:
     `reconfigure_channel` answered FAILED, and the channel was closed and
     opened as a REOPEN (13.5). COUNT is the process's total of such
     fallbacks.
+  - `io-channel-reopened` (NOTICE, CHANNEL, REASON; 0.59): a hand-over
+    closed the channel and opened it as a REOPEN because its backend does
+    not reconfigure (`reconfigures` false; 13.5): the expected path until
+    the backend's own slice (`gpio` and `iio` until 107-g3), not a
+    fallback, and not counted.
   - `io-output-level-uncertain` (WARNING, CHANNEL, OUTPUT, EPISODES;
     0.51): a local output's channel was opened again after it went away,
     with the output requested as it was (it has no safe value), so its
@@ -3508,6 +3521,11 @@ public:
         const CompiledChannel& old, const CompiledChannel& next,
         std::span<const LineChange> changes,
         HalChannelState& state) const noexcept = 0;
+    // Any thread (0.59). Whether the backend reconfigures `channel` at
+    // all; false: no reconfigure_channel is made for it, and a hand-over
+    // closes it and opens it as a REOPEN (io-channel-reopened, NOTICE).
+    [[nodiscard]] virtual bool reconfigures(
+        const CompiledChannel& channel) const noexcept = 0;
 
     // Scan thread, or the channel's helper (13.1). Reads every input point
     // of `channel` once, one sample each, into `out`; a sample's `point`
@@ -3637,6 +3655,40 @@ public:
   - `open_channel` finds a device by a stable identity (a GPIO chip's
     label, an IIO device's name), not by its number, so a device plugged
     back in under another number is found again.
+- **The `iio` backend (0.57; #107 107-h1, D-403).** Analog inputs only,
+  single values, read from the IIO bus of the system file system
+  (`/sys/bus/iio/devices`); buffered capture and outputs are reserved (13.1).
+  - `open_channel` finds the device by its `name` attribute and opens each
+    point's `<channel>_raw` attribute, read-only, one descriptor per point
+    held until `close_channel`; a disabled device's points are not opened
+    (3.5). Any kind opens the same way: the channel has no output.
+  - It is ABSENT when the kernel has no IIO bus, no device has the name, a
+    point's channel is not on the device (neither `_raw` nor `_input`), or
+    an open answers ENOENT or ENODEV (the device went away).
+  - It is FAILED when two devices have the name; when a device's name
+    could not be read and none matched (it might be the one); for a channel
+    with only `_input`, "channel {c} has no `_raw` (only `_input`); not
+    supported"; for a channel name that is not an attribute name (only
+    letters, digits, `_` and `-`, at most 64 bytes with the suffix, so a
+    differential channel such as `in_voltage1-voltage2` is one); and for
+    EACCES and every other error. Each failed open is logged as
+    `io-iio-channel-not-opened` (11.3).
+  - `placement`: a helper, reason `IIO`, call bound 1 s, fixed, with no
+    key. A site whose converter is slower needs a per-channel key, which
+    the configuration schemas contract rules when one appears.
+  - `read_inputs`: one `pread` at offset 0 per point, on the descriptors of
+    the open (13.3), which makes the driver take a new value; a read that
+    answers EINTR is made once more. ENODEV is GONE (on a helper, a failed
+    call until 107-f2); any other error is FAILED; both give no sample.
+    Otherwise there is one sample per point: VALUE with the converter's
+    integer as a FLOAT sample of 64 bits, or DEVICE_INVALID for a text
+    that is not an optional `-`, 1 to 16 decimal digits of at most 2^53 in
+    magnitude, and an optional newline. `scale` (CS 4.7) makes the value;
+    `filter` and `clamp` are not applied by the backend, and validation
+    refuses them until then (configuration schemas CF-670, D-405); the
+    decode applies them in 107-h3.
+  - `write_outputs` and `set_safe_state`: FAILED; an `iio` channel has no
+    output (CS B.1).
 - **A channel whose device is gone (0.37, 0.42; #525, D-346, D-351).** A
   device can go away after the open (an I2C or USB expander unplugged):
   its line requests stay, and every call on them fails with ENODEV. The
@@ -3757,9 +3809,11 @@ public:
   - `classify_change` gives, for each line of the new channel, what it
     keeps of the old one: SAME, RECONFIGURE or REPLACE, and the index of the
     old point on the same physical line, or none (a new line). The backend
-    compares its own bindings: the chip or device, the line, `active_low`,
-    and `bias` where the line is a feedback input. A change of any of these,
-    or of what the electrical level means, is REPLACE, never RECONFIGURE.
+    compares its own bindings: the chip or device, the line, its direction,
+    `active_low`, `bias` where the line is an output or a feedback input
+    (0.58), and any drive-mode key (push-pull, open-drain, open-source) if
+    one is added. A change of any of these, or of what the electrical level
+    means, is REPLACE, never RECONFIGURE.
     A point renamed or moved within the channel is matched by its line, so
     it is SAME or RECONFIGURE. The correspondence carries each output's
     level last written and each point's per-point state (an input's
@@ -3767,8 +3821,10 @@ public:
   - An output whose line has no correspondence, or is REPLACE, is a new
     output: the old line writes its old `on_shutdown` once and is
     released, and the new line is requested by its `at_start`, both
-    journalled. An old point with no new line ends as an output that is no
-    longer served (8.13.1).
+    journalled: the end as any end, and the new line, where its `at_start`
+    set it to its safe value, by one `replaced` record at the take-over
+    (11.3; 0.59); `hold` sets nothing and records nothing. An old point
+    with no new line ends as an output that is no longer served (8.13.1).
   - `reconfigure_channel`, after the joins, applies the changes in place to
     the channel's state: SAME lines untouched; RECONFIGURE lines reconfigured
     in the line request, at the level they hold, never released (logged
@@ -3778,10 +3834,19 @@ public:
     its output lines are not known.
   - The handed state is the channel's open: no `open_channel` follows. It
     is handed to the new scan as an open is, and taken over as HANDED:
-    nothing written and nothing journalled; each output's target keeps its
-    value and quality, and reads UNCERTAIN only where the result of its
-    last write was not known. `placement` is asked again on the handed
-    state.
+    each output's target keeps its value, quality and flags exactly as
+    they were (0.59); nothing is written or journalled. After an OK write
+    that is UNCERTAIN with LOCAL_TIME (8.10), after a write of unknown
+    result BAD with COMM_FAIL, and NOT_INIT if it was never written: a
+    hand-over adds no doubt and takes none away. `placement` is asked again
+    on the handed state.
+  - **A backend that does not reconfigure** (`reconfigures` false for the
+    old or the new version of the channel, its backend changed under the
+    same name included; 0.59):
+    no `reconfigure_channel` is made; the channel is closed, once, and
+    opened as a REOPEN, as the fallback is, but logged
+    `io-channel-reopened` (NOTICE) and not counted: the expected path of a
+    backend whose reconfiguration is not written yet, not a defect.
   - **The fallback**, only when `reconfigure_channel` answers FAILED: the
     channel is closed, once, and opened as a REOPEN (every output with a
     safe value at it, every other as found, never LEVEL), counted and
@@ -4427,6 +4492,9 @@ match, so these are no longer differences from the reference in force.
 | 0.54 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, D-8 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-383). 6.5 states E1 of D-135: the keep-alive request is the shortest planned request outside every `side_effect`, `exclusive` and `no_read` range and every chain, never a chained one; else a request of its own from a whole chain part with no side effect; else none. 17.1: CW-641, the framework's warning for an enabled device with `keepalive` on and no keep-alive request. Migration: none; a tree that compiled before compiles the same, with a new warning for such a device. |
 | 0.55 | 2026-12-27 | The committee's rulings on the plan of #107 107-d2, under the owner's delegation (D-404). **Review by a person: fail-safe output behaviour, restart behaviour.** 13.5: the hand-over of a channel's lines at a generation change and at every reload of `scada-io`: `classify_change` (SAME, RECONFIGURE or REPLACE per line, and the old point on the same physical line) and `reconfigure_channel` (in place; on FAILED the state is good only for `close_channel`); the handed state taken over with nothing written; the fallback to a close and a REOPEN; one line request per output line; what glitch-free means. 12: a reload of `scada-io` is live by the hand-over, its fail-safe rows carried. 13.4: the reload no longer moves every output. 11.3: `io-output-reconfigured`, `io-channel-handover-failed`. **Migration:** every `Hal` backend implements `classify_change` and `reconfigure_channel`; a backend that cannot reconfigure answers FAILED, which takes the fallback. A consumer of `io-failsafe` records sees no record for a line kept by a hand-over, and an `io-failsafe` record of the carried row only where its value changed. |
 | 0.56 | 2026-12-27 | Ruled by the committee (SCADA, with systems on the journal) on #640 and its plan (D-399), on what 0.51 added. Every output that a REOPEN requests at its safe value has one `io-failsafe` EVENT `reopen` record, whatever its row's state; 0.51 wrote it only for a row PENDING at that value, so an output in normal control, and every output after a generation change, moved with no record of its own. 8.13.3: the row for every other state. 11.3: FROM and TO of `reopen`, its bound (no rate limit), the journal's size (at least 64 records and four for each output) and the drain, which takes only what the log queue has room for; and that a drop on queue `main` at a stop or a channel end may include `io-failsafe` records, so that an absent one then proves nothing. 13.5: the same in the reopen's bullets. **Migration:** a consumer of the `io-failsafe` records sees EVENT `reopen` also with FROM and TO `none` (CONDITION `none`), for an output in normal control or after a generation change, and with FROM and TO `pending`, for a `release` still due or an output that ends. One that read `reopen` as "a fail-safe action was taken" must test that TO is `applied`. The text of the record changed. What an output does is unchanged. No key, default, tag, layout or `config_hash` changes. |
+| 0.57 | 2026-12-28 | #107 107-h1 (D-403; the SCADA reviewer's rulings on the 107-h1 plan, relayed by the lead on 2026-12-27). 13.5: the `iio` backend, analog inputs read one value at a time from the system file system's IIO bus: its device found by its `name`, one `_raw` attribute held open per point, its outcomes at the open (ABSENT, or FAILED, with a channel that has only `_input` FAILED, "channel {c} has no `_raw` (only `_input`); not supported"), its placement (a helper, `IIO`, a fixed call bound of 1 s, with no key), and its read (GONE on ENODEV, FAILED on any other error, DEVICE_INVALID for a value that is not one). 11.3: `io-iio-channel-not-opened` (WARNING; CHANNEL, REASON, POINTS). **Migration:** an `iio` channel was compiled and not run (11.3, `driver-channel-not-run`); it is now opened and read on a helper, and its points take values where they were BAD with NOT_INIT. A tree whose `iio` device or channel is not on the unit sees its channel ABSENT, with the new record, in place of not run. `filter` and `clamp` are not applied, and configuration schemas 0.58 refuses a tree that sets them (CF-670, D-405) until 107-h3 applies them. No key, default, tag or `config_hash` changes. |
+| 0.58 | 2026-12-28 | The reviews of PR 655 (#107 107-d2b; D-404). **Review by a person: fail-safe output behaviour.** 13.5: the line identity `classify_change` compares includes the direction, the `bias` of an output line as well as of a feedback input (an output's pull defines "off" where the line is open-drain or keeps its bias in output mode), and any drive-mode key if one is added. **Migration:** a stricter classification only: a line that 0.55 called RECONFIGURE for its `bias` may now be REPLACE; no line moves the other way, and no call or type changes. |
+| 0.59 | 2026-12-28 | SCADA's ruling on 107-d2c (D-404). **Review by a person: fail-safe output behaviour.** 13.5: a HANDED take-over keeps each output's target value, quality and flags exactly as they were; nothing is written or journalled. **Migration:** wording only: 0.55's "UNCERTAIN only where the result of its last write was not known" said the same less exactly; no behaviour changes. Also the SCADA review of PR 663: 8.13.1 and 11.3 add EVENT `replaced` (NOTICE), one record at a HANDED take-over for each new or REPLACE output whose `at_start` set its line to its safe value, as 0.55's 13.5 promised ("both journalled"). **Migration:** a journal reader accepts the new EVENT value; no other record changes. And the C++ review of PR 663: `Hal::reconfigures(channel)`, and 11.3's `io-channel-reopened` (NOTICE): a hand-over of a channel whose backend does not reconfigure (`gpio` and `iio` until 107-g3) closes it and opens it as a REOPEN with no WARNING; a FAILED from a backend that reconfigures stays the fallback's WARNING. **Migration:** every `Hal` backend implements `reconfigures`; a journal or log reader accepts the new EVENT value and message. |
 | 0.yy | 2026-12-28 | #107, 107-f2b-1: the committee's ruling on the 107-f2b plan (D-410), under D-359's slices. Its number is given at merge. 13.1: the slow-call window stated: every slow call counts, of any of the three calls on a scan-thread channel; the rule holds when the oldest of the last 3 is within 1,000 cycles of the newest; a test may arm it without `SCHED_FIFO`, the scheduling unchanged. 11.3: `io-slow-calls` counts the scan thread's calls only, never a helper's, and gains MAX_US, the slowest call it stands for; until the move is built it is logged for a channel whose rule is armed too, so that a unit under `SCHED_FIFO` is never silent; new `io-realtime-assumed` (WARNING), a test's only. The move itself is 107-f2b-2's. **Migration:** none for a backend. `scada-io` now logs `io-slow-calls` (DI 0.38 named it; no build logged it before): a channel whose HAL calls on the scan thread take over 1 ms under the normal scheduler, or with `scan: every_cycle`, now writes a WARNING, at most two per 10 s per channel, and so does one under `SCHED_FIFO` until the move is built. A helper channel never does. No key, default, tag or `config_hash` changes. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |

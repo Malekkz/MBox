@@ -17,6 +17,8 @@ scada_add_test(scada-io-unit-test KIND unit
     debounce_test.cpp
     describe_test.cpp
     hal_test.cpp
+    handover_test.cpp
+    iio_backend_test.cpp
     process_test.cpp
     profile_test.cpp
     sim_command_test.cpp
@@ -65,6 +67,19 @@ if(scada_io_gpio_built AND NOT SCADA_SANITIZER)
     ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests
     ${CMAKE_CURRENT_SOURCE_DIR}/../src)
   target_link_options(scada-io-gpio-alloc-test PRIVATE
+    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=mmap")
+endif()
+
+# The `iio` backend's read allocates nothing (conformance test 3 for an
+# `iio` channel; #107 slice 107-h1, D-403), counted as for `gpio` above.
+if(NOT SCADA_SANITIZER)
+  scada_add_test(scada-io-iio-alloc-test KIND unit
+    SOURCES iio_alloc_test.cpp
+    DEPENDS scada::io scada::driver scada::conf scada::test-support)
+  target_include_directories(scada-io-iio-alloc-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+  target_link_options(scada-io-iio-alloc-test PRIVATE
     "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=mmap")
 endif()
 
