@@ -3685,10 +3685,11 @@ public:
     Otherwise there is one sample per point: VALUE with the converter's
     integer as a FLOAT sample of 64 bits, or DEVICE_INVALID for a text
     that is not an optional `-`, 1 to 16 decimal digits of at most 2^53 in
-    magnitude, and an optional newline. `scale` (CS 4.7) makes the value;
-    `filter` and `clamp` are not applied by the backend, and validation
-    refuses them until then (configuration schemas CF-670, D-405); the
-    decode applies them in 107-h3.
+    magnitude, and an optional newline. `scale` (CS 4.7) makes the value.
+    `filter` and `clamp` are not applied by the backend: the framework
+    clamps, then filters, the scaled value (5.1 step 4; 0.NN, D-412), and
+    validation refuses them until `io` sets that rule (configuration
+    schemas CF-670, D-405, withdrawn in 107-h3 part 2).
   - `write_outputs` and `set_safe_state`: FAILED; an `iio` channel has no
     output (CS B.1).
 - **A channel whose device is gone (0.37, 0.42; #525, D-346, D-351).** A
