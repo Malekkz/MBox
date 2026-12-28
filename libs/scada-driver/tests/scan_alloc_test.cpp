@@ -516,8 +516,8 @@ TEST(ScanAllocation, TenThousandCyclesOfAFilteredPointAllocateNothing) {
     TestLines lines;
     const TestHal hal(lines);
     HalCompiled compiled = compile_with(hal, analog_tree());
-    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
-    ASSERT_TRUE(has_analog_rule(compiled));
+    ASSERT_TRUE(compiled.status.ok() && has_analog_rule(compiled))
+        << compiled.errors;
     std::unique_ptr<HalChannelState> state;
     ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), OpenKind::START,
                                state),

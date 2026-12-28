@@ -1995,6 +1995,15 @@ ProcessedSample analog(Point& point, double value, std::int64_t mono_ns) {
         mono_ns);
 }
 
+// Rules validate_point_rules refuses: every sample is BAD with OUT_OF_RANGE.
+void expect_refused(const PointRules& rules) {
+    EXPECT_FALSE(validate_point_rules(rules).ok());
+    Point point(rules);
+    const ProcessedSample out = analog(point, 50, SECOND);
+    EXPECT_EQ(out.tag.quality, Quality::BAD);
+    EXPECT_TRUE(has(out.tag.flags, QualityFlag::OUT_OF_RANGE));
+}
+
 TEST(SampleProcessing, AnAnalogRuleIsOnlyForAFloatTagWithValidBounds) {
     EXPECT_TRUE(validate_point_rules(analog_rules()).ok());
     // [x, x] is a clamp.
@@ -2009,11 +2018,7 @@ TEST(SampleProcessing, AnAnalogRuleIsOnlyForAFloatTagWithValidBounds) {
           analog_rules({.clamp = true,
                         .min = 0,
                         .max = std::numeric_limits<double>::infinity()})}) {
-        EXPECT_FALSE(validate_point_rules(rules).ok());
-        Point point(rules);
-        const ProcessedSample out = analog(point, 50, SECOND);
-        EXPECT_EQ(out.tag.quality, Quality::BAD);
-        EXPECT_TRUE(has(out.tag.flags, QualityFlag::OUT_OF_RANGE));
+        expect_refused(rules);
     }
 }
 
