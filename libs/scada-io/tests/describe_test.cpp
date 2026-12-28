@@ -703,6 +703,43 @@ TEST(IoDescribe, AnInvertedLineIsCf672) {
         << input.errors;
 }
 
+// A bit's `invert` (CS 5.4) is the same second inversion on the bit's tag,
+// so it is CF-672 too, at the bit's key (the C++ review of PR 665). A bit
+// given by its name alone, or with `invert: false`, is accepted. Whether
+// `bits` belong on a scada-io point at all is another question.
+TEST(IoDescribe, AnInvertedBitIsCf672) {
+    const IoCompiled inverted = compile_io(
+        io_tree(SIM,
+                "          - { name: button, bits: { 0: { name: b0, invert: "
+                "true }, 1: b1 }, address: { line: 3, direction: input } }\n"));
+    EXPECT_FALSE(inverted.status.ok());
+    EXPECT_NE(inverted.errors.find("CF-672"), std::string::npos)
+        << inverted.errors;
+    EXPECT_NE(inverted.errors.find("b0: invert is not used on scada-io lines"),
+              std::string::npos)
+        << inverted.errors;
+    const IoCompiled plain = compile_io(io_tree(
+        SIM,
+        "          - { name: button, bits: { 0: { name: b0, invert: "
+        "false }, 1: b1 }, address: { line: 3, direction: input } }\n"));
+    EXPECT_EQ(plain.errors.find("CF-672"), std::string::npos) << plain.errors;
+}
+
+// And on an analog point, simulator or iio: the rule is every io point's.
+TEST(IoDescribe, AnInvertedAnalogPointIsCf672) {
+    for (const char* channel : {SIM, "backend: iio, device: adc0"}) {
+        const IoCompiled compiled = compile_io(
+            io_tree(channel,
+                    "          - { name: level, invert: true, address: { "
+                    "channel: in_voltage0 } }\n"));
+        EXPECT_FALSE(compiled.status.ok()) << channel;
+        EXPECT_NE(compiled.errors.find("level: invert is not used"),
+                  std::string::npos)
+            << channel << "\n"
+            << compiled.errors;
+    }
+}
+
 // `active_low` is the line's inversion, and `invert: false` changes nothing:
 // both are accepted (#664).
 TEST(IoDescribe, ActiveLowAndInvertFalseAreAccepted) {

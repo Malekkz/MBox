@@ -679,11 +679,9 @@ void refuse_not_applied(Describer& describer, NodeId address,
     }
 }
 
-// `invert: true` on a scada-io point, input or output (CF-672, #664): the
-// framework compiles `invert` for every protocol (CS 4.7), but a local line's
-// inversion is `active_low`. `invert: false`, the default, changes nothing
-// and is accepted; a value that is not a bool is the framework's CF-641.
-void refuse_invert(Describer& describer, NodeId node, std::string_view name) {
+// `invert: true` at `node` (a point, or one of its `bits`): CF-672 at the
+// key, with `name` in the message.
+void refuse_inverted(Describer& describer, NodeId node, std::string_view name) {
     const std::optional<NodeId> invert = describer.child(node, "invert");
     if (!invert) {
         return;
@@ -694,6 +692,28 @@ void refuse_invert(Describer& describer, NodeId node, std::string_view name) {
                          std::string(name) +
                              ": invert is not used on scada-io lines; use "
                              "active_low");
+    }
+}
+
+// `invert: true` on a scada-io point, input or output, or on one of its
+// `bits` (CF-672, #664): the framework compiles both for every protocol
+// (CS 4.7, 5.4), but a local line's inversion is `active_low`. `invert:
+// false`, the default, changes nothing and is accepted; a value that is not
+// a bool is the framework's CF-641.
+void refuse_invert(Describer& describer, NodeId node, std::string_view name) {
+    refuse_inverted(describer, node, name);
+    const std::optional<NodeId> bits = describer.child(node, "bits");
+    if (!bits || describer.document().kind(*bits) != NodeKind::MAP) {
+        return;
+    }
+    for (const conf::Entry& bit : describer.document().entries(*bits)) {
+        if (describer.document().kind(bit.value) != NodeKind::MAP) {
+            continue;  // a bare name: no `invert`
+        }
+        const std::optional<NodeId> bit_name =
+            describer.child(bit.value, "name");
+        refuse_inverted(describer, bit.value,
+                        bit_name ? describer.scalar(*bit_name) : name);
     }
 }
 

@@ -33,7 +33,7 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
     serves yet (D-355); `scada-io`'s start runs such a channel as not run
     (D-305).
   - CF-672: `invert: true` on any point of a scada-io channel, input or
-    output (#664); a line's inversion is `active_low`, which the simulator
+    output, or on one of its `bits` (#664); a line's inversion is `active_low`, which the simulator
     applies as gpio does (CS B.3).
   A key's bad value is CF-641 and a missing key CF-642, as DI 17.1 has them.
   An output without `at_start` is refused by the framework (CF-642, DI 13.5).
