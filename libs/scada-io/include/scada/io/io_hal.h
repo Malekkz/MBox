@@ -207,6 +207,15 @@ public:
         const driver::CompiledChannel& channel,
         const driver::HalChannelState& state) const noexcept override;
 
+    // Main thread, after an OK open or reconfigure (DI 13.5; D-411). A `gpio`
+    // channel: the level read of each line requested for `hold`. A simulator
+    // channel: the line's level in the shared state, or low in the process's
+    // own memory, which starts so. An `iio` channel has no output:
+    // NOT_KNOWN. No system call, no allocation.
+    void found_levels(const driver::CompiledChannel& channel,
+                      const driver::HalChannelState& state,
+                      std::span<driver::LineLevel> out) const noexcept override;
+
     // Every backend's lines compared by their bindings (DI 13.5's
     // hand-over; D-404): `detail::classify_lines`.
     void classify_change(

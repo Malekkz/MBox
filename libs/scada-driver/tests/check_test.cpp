@@ -858,6 +858,11 @@ public:
         const HalChannelState& state) const noexcept override {
         return inner_.placement(channel, state);
     }
+    void found_levels(const CompiledChannel& channel,
+                      const HalChannelState& state,
+                      std::span<LineLevel> out) const noexcept override {
+        inner_.found_levels(channel, state, out);
+    }
     void classify_change(const CompiledChannel& old,
                          const CompiledChannel& next,
                          std::span<LineChange> out) const noexcept override {

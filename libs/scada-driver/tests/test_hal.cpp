@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace scada::driver::test {
 namespace {
@@ -45,6 +46,8 @@ TestLines::Line& line_of(TestLines& lines,
 // channel's set_safe_state).
 struct TestHalChannel final : HalChannelState {
     bool closed = false;
+    // By the point's index: the level found on each output line held.
+    std::vector<LineLevel> found;
 };
 
 // Counts a write call on a state already closed.
@@ -271,6 +274,44 @@ std::optional<bool> level_at_open(const CompiledOutput& output,
     return std::nullopt;
 }
 
+// The lines of `device` requested, but for one that the open leaves out
+// (13.4; D-411).
+void request_lines(TestLines& lines, const CompiledDevice& device) noexcept {
+    for (std::uint32_t point = 0; point < device.points.size(); ++point) {
+        const TestHalPoint* binding = binding_of(device.points[point]);
+        if (binding != nullptr && !leaves_line_out(device, point)) {
+            TestLines::Line& line = line_of(lines, *binding);
+            line.requested = true;
+            line.output = binding->output;
+        }
+    }
+}
+
+// Each output of `device`, whose points start at `first`, placed where
+// level_at_open says so (START: `at_start: safe` or LEVEL; REOPEN: a safe
+// value); else the level found is kept (13.4, 13.5; D-351, D-355), into
+// `found`.
+void place_outputs(TestLines& lines, const CompiledDevice& device,
+                   OpenKind kind, std::size_t first,
+                   std::vector<LineLevel>& found) noexcept {
+    for (const CompiledOutput& output : device.outputs) {
+        const TestHalPoint* binding =
+            output.point < device.points.size()
+                ? binding_of(device.points[output.point])
+                : nullptr;
+        if (binding == nullptr || !requests_line(output)) {
+            continue;
+        }
+        TestLines::Line& line = line_of(lines, *binding);
+        if (const std::optional<bool> level = level_at_open(output, kind)) {
+            line.level = *level;
+        } else {
+            found[first + output.point] =
+                line.level ? LineLevel::HIGH : LineLevel::LOW;
+        }
+    }
+}
+
 // A line's `level` as a raw of `kind`, not the bool its point takes
 // (`TestLines::wrong_kind`, D-376): SIGNED as 8 bits, else unsigned.
 SCADA_RT RawValue wrong_raw(RawKind kind, bool level) noexcept {
@@ -324,36 +365,24 @@ HalStatus TestHal::open_channel(
         --lines_->failing_opens;
         return HalStatus::FAILED;
     }
-    std::unique_ptr<HalChannelState> made;
+    std::size_t points = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        points += device.points.size();
+    }
+    std::unique_ptr<TestHalChannel> made;
     try {
         made = std::make_unique<TestHalChannel>();
+        made->found.assign(points, LineLevel::NOT_KNOWN);
     } catch (const std::bad_alloc&) {
         return HalStatus::FAILED;
     }
+    std::size_t first = 0;
     for (const CompiledDevice& device : channel.devices) {
-        if (!device.enabled) {
-            continue;  // nothing is sent to a disabled device (3.5)
+        if (device.enabled) {  // nothing is sent to a disabled one (3.5)
+            request_lines(*lines_, device);
+            place_outputs(*lines_, device, kind, first, made->found);
         }
-        for (const CompiledPoint& point : device.points) {
-            if (const TestHalPoint* binding = binding_of(point)) {
-                TestLines::Line& line = line_of(*lines_, *binding);
-                line.requested = true;
-                line.output = binding->output;
-            }
-        }
-        // Placed where level_at_open says so (START: `at_start: safe` or
-        // LEVEL; REOPEN: a safe value); else the level found is kept (13.4,
-        // 13.5; D-351, D-355).
-        for (const CompiledOutput& output : device.outputs) {
-            const TestHalPoint* binding =
-                output.point < device.points.size()
-                    ? binding_of(device.points[output.point])
-                    : nullptr;
-            const std::optional<bool> level = level_at_open(output, kind);
-            if (binding != nullptr && level.has_value()) {
-                line_of(*lines_, *binding).level = *level;
-            }
-        }
+        first += device.points.size();
     }
     state = std::move(made);
     return lines_->failing_open_with_state ? HalStatus::FAILED : HalStatus::OK;
@@ -385,6 +414,20 @@ HalPlacement TestHal::placement(
     const CompiledChannel& /*channel*/,
     const HalChannelState& /*state*/) const noexcept {
     return lines_->placement;
+}
+
+void TestHal::found_levels(const CompiledChannel& /*channel*/,
+                           const HalChannelState& state,
+                           std::span<LineLevel> out) const noexcept {
+    std::fill(out.begin(), out.end(), LineLevel::NOT_KNOWN);
+    const auto* const lines = dynamic_cast<const TestHalChannel*>(&state);
+    if (lines == nullptr || lines_->finds_no_level) {
+        return;
+    }
+    for (std::size_t index = 0;
+         index < out.size() && index < lines->found.size(); ++index) {
+        out[index] = lines->found[index];
+    }
 }
 
 SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,

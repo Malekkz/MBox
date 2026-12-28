@@ -55,15 +55,22 @@ struct GpioOpened {
 // own reason. Then the output lines, each in a request of its own (DI 13.5,
 // D-411): at the level an open of `kind` gives it in the request itself, or
 // for `hold` as it is, its level read and the line made an output at that
-// level. The lines whose level an open sets come last, so that a line
-// refused moves none of them where it can be known before. On OK sets `state`;
-// on FAILED or ABSENT every line it requested is released and `state` stays
-// empty. FAILED for a channel that needs a helper thread (13.1), which this
-// build has not. Allocates.
+// level, which `gpio_found` then gives. An output whose `at_start` is
+// NOT_REQUESTED is left out, its line not looked for. The lines whose level an
+// open sets come last, so that a line refused moves none of them where it can
+// be known before. On OK sets `state`; on FAILED or ABSENT every line it
+// requested is released and `state` stays empty. FAILED for a channel that
+// needs a helper thread (13.1), which this build has not. Allocates.
 [[nodiscard]] GpioOpened gpio_open(
     const gpio::Kernel& kernel, const driver::CompiledChannel& channel,
     driver::OpenKind kind,
     std::unique_ptr<driver::HalChannelState>& state) noexcept;
+
+// Main thread, after an OK `gpio_open`: by the point's index, the level read
+// of each output line held as it was (DI 13.5, D-411), NOT_KNOWN for every
+// other point; empty for a state of another backend. Valid with `state`.
+[[nodiscard]] std::span<const driver::LineLevel> gpio_found(
+    const driver::HalChannelState& state) noexcept;
 
 // Main thread: releases the lines of a state `gpio_open` set.
 void gpio_close(driver::HalChannelState& state) noexcept;

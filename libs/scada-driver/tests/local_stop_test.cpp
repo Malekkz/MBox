@@ -439,7 +439,7 @@ TEST_F(LocalStopTest, AnEndDoesNotWaitForAPendingRowNotNamed) {
 
 // Of the outputs that are gone, the lamp is written and the horn, which
 // holds, is not: it is journalled and logged with its last level known, here
-// none, since nothing wrote it (Q3 on #528).
+// the one its open found, since nothing wrote it (Q3 on #528; D-411).
 TEST_F(LocalStopTest, AGoneOutputThatHoldsIsRecordedAndNotWritten) {
     build();
     open_and_run();
@@ -457,11 +457,11 @@ TEST_F(LocalStopTest, AGoneOutputThatHoldsIsRecordedAndNotWritten) {
     const std::vector<std::string> records = logged();
     EXPECT_EQ(count_with(records,
                          "OUTPUT=horn_cmd|EVENT=uncontrolled|"
-                         "LEVEL=unknown"),
+                         "LEVEL=1"),
               1U);
     EXPECT_EQ(count_with(records,
                          "MESSAGE_ID=io-output-uncontrolled|"
-                         "OUTPUT=horn_cmd|LEVEL=unknown"),
+                         "OUTPUT=horn_cmd|LEVEL=1"),
               1U);
     EXPECT_EQ(count_with(records, "io-output-uncontrolled"), 1U);
 }

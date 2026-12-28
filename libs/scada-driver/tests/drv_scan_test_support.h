@@ -136,6 +136,9 @@ public:
     [[nodiscard]] HalPlacement placement(
         const CompiledChannel& channel,
         const HalChannelState& state) const noexcept override;
+    void found_levels(const CompiledChannel& channel,
+                      const HalChannelState& state,
+                      std::span<LineLevel> out) const noexcept override;
     // A hand-over (D-404): a point of `next` is SAME as the point of `old`
     // of its device's name and its own; every other is REPLACE with no old
     // point. No reconfiguration: FAILED, the framework's fallback; counted.

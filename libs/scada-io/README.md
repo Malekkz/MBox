@@ -89,6 +89,8 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
     - Name a line the same way in every version, by its offset or by its
       name: a change from one to the other is taken as another line, so the
       output takes its `on_shutdown` and then its `at_start` (D-404, D-411).
+    - The level found at a `hold` open is shown as the output's target,
+      UNCERTAIN, until the first write (D-411).
     - `hold` needs a controller that can read back an output line; where it
       cannot, use `at_start: safe`.
   - The open finds the chip by its label among the chips' character
