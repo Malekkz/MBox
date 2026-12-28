@@ -616,6 +616,33 @@ protected:
         lines_.forbid_calls = true;
         return served;
     }
+    // Control lost: the row PENDING and its write posted to the helper.
+    void write_out() {
+        lines_.lines[LAMP_LINE].level = true;
+        seen_up();
+        ASSERT_TRUE(serve());
+        host_.set(true, ControlRead::DOWN);
+        clock_.advance(1);
+        engine().scan();
+    }
+    // Served with the chip going away at write `write` of the call (the test
+    // HAL's gone_at_write): true when the helper answered and made no read
+    // after the call that answered GONE.
+    [[nodiscard]] ::testing::AssertionResult served_gone_at(
+        std::uint32_t write) {
+        lines_.gone_at_write = write;
+        int reads = 0;
+        lines_.before_read = [&reads] { ++reads; };
+        const bool served = serve();
+        lines_.before_read = nullptr;
+        if (!served) {
+            return ::testing::AssertionFailure() << "nothing to serve";
+        }
+        if (reads != 0) {
+            return ::testing::AssertionFailure() << "a read after the GONE";
+        }
+        return ::testing::AssertionSuccess();
+    }
     // Ended by a GONE (13.5; D-406): counted once, the state given back
     // through the slot, the device CONNECTING.
     [[nodiscard]] ::testing::AssertionResult ended() {
@@ -703,18 +730,10 @@ TEST_F(ScanHelperFailSafeTest, ASafeAnswerAfterItsConditionEndedIsALateWrite) {
 // answer, ends the channel: the slot GONE, the row PENDING as before (its
 // write was never applied), no late write.
 TEST_F(ScanHelperFailSafeTest, AGoneSafeWriteOfAHelperEndsTheChannel) {
-    lines_.lines[LAMP_LINE].level = true;
-    seen_up();
-    ASSERT_TRUE(serve());
-    host_.set(true, ControlRead::DOWN);
-    clock_.advance(1);
-    engine().scan();  // PENDING, the write posted
+    write_out();
+    ASSERT_FALSE(HasFatalFailure());
     (void)journal();
-    lines_.gone_at_write = 0;
-    int reads = 0;
-    lines_.before_read = [&reads] { ++reads; };
-    ASSERT_TRUE(serve());
-    EXPECT_EQ(reads, 0);
+    ASSERT_TRUE(served_gone_at(0));
     EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
     clock_.advance(1);
     engine().scan();
@@ -771,15 +790,6 @@ constexpr std::int64_t HELPER_STALL_NS =
 // The same, with the helper stalling while the lamp's safe write is out.
 class ScanHelperStallTest : public ScanHelperFailSafeTest {
 protected:
-    // Control lost: the row PENDING and its write posted to the helper.
-    void write_out() {
-        lines_.lines[LAMP_LINE].level = true;
-        seen_up();
-        ASSERT_TRUE(serve());
-        host_.set(true, ControlRead::DOWN);
-        clock_.advance(1);
-        engine().scan();
-    }
     // The helper out past its call bound plus 1 s: the stall.
     void stall() {
         clock_.advance(HELPER_STALL_NS);

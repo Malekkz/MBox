@@ -760,6 +760,39 @@ protected:
         return made;
     }
 
+    // Served with the chip going away at write `write` of the call (the test
+    // HAL's gone_at_write): true when the helper answered and made no read
+    // after the call that answered GONE.
+    [[nodiscard]] ::testing::AssertionResult served_gone_at(
+        std::uint32_t write) {
+        lines().gone_at_write = write;
+        int reads = 0;
+        lines().before_read = [&reads] { ++reads; };
+        const bool served = serve();
+        lines().before_read = nullptr;
+        if (!served) {
+            return ::testing::AssertionFailure() << "nothing to serve";
+        }
+        if (reads != 0) {
+            return ::testing::AssertionFailure() << "a read after the GONE";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Taken over, then both orders admitted, picked and posted in one
+    // request to the helper.
+    void orders_out(Order& lamp, Order& horn) {
+        taken_over();
+        // After the take-over: its new epoch is the one check 8 reads.
+        lamp = lamp_on();
+        horn = horn_on();
+        ASSERT_TRUE(link().admit(lamp));
+        ASSERT_TRUE(link().admit(horn));
+        scan();  // a read is out
+        ASSERT_TRUE(serve());
+        scan();  // the read applied; both orders picked and posted
+    }
+
     // Ended (13.5; D-406): the helper let the state go before its answer,
     // and the scan, which took it, gave it back: the slot reads GONE with
     // no state, for the main thread to close; the end counted once, the
@@ -801,22 +834,14 @@ protected:
 // orders' answers, the rest are answered not written by a device already
 // CONNECTING.
 TEST_F(ScanHelperGoneTest, AGoneWriteOfAHelperEndsTheChannel) {
-    taken_over();
-    Order lamp = lamp_on();
-    Order horn = horn_on();
-    ASSERT_TRUE(link().admit(lamp));
-    ASSERT_TRUE(link().admit(horn));
-    scan();  // a read is out
-    ASSERT_TRUE(serve());
-    scan();  // the read applied; both orders picked and posted
-    lines().gone_at_write = 1;  // the lamp's write goes, then the chip
-    int reads = 0;
-    lines().before_read = [&reads] { ++reads; };
-    ASSERT_TRUE(serve());
+    Order lamp{};
+    Order horn{};
+    orders_out(lamp, horn);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(served_gone_at(1));  // the lamp's write goes, then the chip
     EXPECT_TRUE(lines().lines[5].level);
     EXPECT_FALSE(lines().lines[6].level);
-    EXPECT_EQ(reads, 0);  // no call after the one that answered GONE
-    scan();               // the answer applied
+    scan();  // the answer applied
     EXPECT_TRUE(ended());
     EXPECT_TRUE(went_then_not_written(outcomes(), lamp.ticket));
     // Nothing is posted again while it is gone.
